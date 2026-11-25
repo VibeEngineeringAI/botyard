@@ -1,0 +1,306 @@
+/**
+ * Persistence for conversations and messages, on the DocumentStore only.
+ *
+ * Besides the records in keys.ts this module writes a few documents of its own:
+ *   ws#default        chatidx#direct#<botId>        -> { conversationId }   the direct chat with a bot
+ *   ws#default        chatidx#botdm#<botA>#<botB>   -> { conversationId }   bot-to-bot chat (ids sorted)
+ *   ws#default        spend#<botId>#<yyyy-mm-dd>    -> { usd }              provider-reported spend per UTC day
+ *   conv#<id>         lock#turn                     -> { owner, at }        one running turn per conversation (expires)
+ */
+import {
+  ConditionFailedError,
+  keys,
+  newId,
+  type Bot,
+  type Conversation,
+  type Message,
+  type TransactOp,
+} from "@botyard/core";
+import { HttpError, notFound, type AppContext } from "../../context.ts";
+import { queryAll, update } from "../../lib/http.ts";
+
+export const MESSAGE_PREFIX = "msg#";
+const LOCK_SK = "lock#turn";
+const directIndex = (botId: string) => `chatidx#direct#${botId}`;
+const botDmIndex = (a: string, b: string) => `chatidx#botdm#${[a, b].sort().join("#")}`;
+const spendKey = (botId: string, day: string) => `spend#${botId}#${day}`;
+
+export async function getBot(ctx: AppContext, id: string): Promise<Bot | null> {
+  return (await ctx.docs.get<Bot>(keys.workspace, keys.bot(id)))?.data ?? null;
+}
+
+export async function listBots(ctx: AppContext): Promise<Bot[]> {
+  return (await queryAll<Bot>(ctx.docs, keys.workspace, { prefix: keys.bot("") })).map((doc) => doc.data);
+}
+
+export async function getConversation(ctx: AppContext, id: string): Promise<Conversation | null> {
+  return (await ctx.docs.get<Conversation>(keys.workspace, keys.conversation(id)))?.data ?? null;
+}
+
+export async function requireConversation(ctx: AppContext, id: string): Promise<Conversation> {
+  const conversation = await getConversation(ctx, id);
+  if (!conversation) throw notFound("Conversation");
+  return conversation;
+}
+
+export async function listConversations(ctx: AppContext): Promise<Conversation[]> {
+  return (await queryAll<Conversation>(ctx.docs, keys.workspace, { prefix: keys.conversation("") })).map((doc) => doc.data);
+}
+
+function newConversation(ctx: AppContext, input: Pick<Conversation, "kind" | "botIds"> & Partial<Conversation>): Conversation {
+  const now = ctx.now();
+  return {
+    id: newId("conv", now),
+    title: "",
+    maxBotTurns: 3,
+    ...input,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+/** Creates a conversation and, for direct and bot-dm chats, its index entry, atomically. Returns the existing one on a race. */
+async function createIndexed(ctx: AppContext, indexSk: string | null, conversation: Conversation): Promise<{ conversation: Conversation; created: boolean }> {
+  const ops: TransactOp[] = [{ type: "put", sk: keys.conversation(conversation.id), data: conversation, condition: "absent" }];
+  if (indexSk) ops.push({ type: "put", sk: indexSk, data: { conversationId: conversation.id }, condition: "absent" });
+  try {
+    await ctx.docs.transact(keys.workspace, ops);
+    return { conversation, created: true };
+  } catch (error) {
+    if (!(error instanceof ConditionFailedError) || !indexSk) throw error;
+    const existing = await fromIndex(ctx, indexSk);
+    if (!existing) throw error;
+    return { conversation: existing, created: false };
+  }
+}
+
+async function fromIndex(ctx: AppContext, indexSk: string): Promise<Conversation | null> {
+  const index = await ctx.docs.get<{ conversationId: string }>(keys.workspace, indexSk);
+  if (!index) return null;
+  const conversation = await getConversation(ctx, index.data.conversationId);
+  if (conversation) return conversation;
+  // The conversation was deleted but its index entry was left behind.
+  await ctx.docs.delete(keys.workspace, indexSk, { condition: { version: index.version } }).catch((error) => {
+    if (!(error instanceof ConditionFailedError)) throw error;
+  });
+  return null;
+}
+
+async function findOrCreate(
+  ctx: AppContext,
+  indexSk: string,
+  matches: (conversation: Conversation) => boolean,
+  make: () => Conversation,
+): Promise<{ conversation: Conversation; created: boolean }> {
+  const indexed = await fromIndex(ctx, indexSk);
+  if (indexed) return { conversation: indexed, created: false };
+  // Conversations made before the index existed (e.g. the demo seed) are found by a scan once, then indexed.
+  const scanned = (await listConversations(ctx)).filter(matches).sort((a, b) => a.createdAt - b.createdAt)[0];
+  if (scanned) {
+    try {
+      await ctx.docs.put(keys.workspace, indexSk, { conversationId: scanned.id }, { condition: "absent" });
+      return { conversation: scanned, created: false };
+    } catch (error) {
+      if (!(error instanceof ConditionFailedError)) throw error;
+      const winner = await fromIndex(ctx, indexSk);
+      if (winner) return { conversation: winner, created: false };
+    }
+  }
+  return createIndexed(ctx, indexSk, make());
+}
+
+export function findOrCreateDirect(ctx: AppContext, botId: string, title?: string) {
+  return findOrCreate(
+    ctx,
+    directIndex(botId),
+    (c) => c.kind === "direct" && c.botIds.length === 1 && c.botIds[0] === botId,
+    () => newConversation(ctx, { kind: "direct", botIds: [botId], ...(title ? { title } : {}) }),
+  );
+}
+
+export function findOrCreateBotDm(ctx: AppContext, from: Bot, to: Bot) {
+  return findOrCreate(
+    ctx,
+    botDmIndex(from.id, to.id),
+    (c) => c.kind === "bot-dm" && c.botIds.length === 2 && c.botIds.includes(from.id) && c.botIds.includes(to.id),
+    () => newConversation(ctx, { kind: "bot-dm", botIds: [from.id, to.id], title: `${from.name} ↔ ${to.name}` }),
+  );
+}
+
+export async function createConversation(ctx: AppContext, input: Pick<Conversation, "kind" | "botIds"> & Partial<Conversation>): Promise<Conversation> {
+  return (await createIndexed(ctx, null, newConversation(ctx, input))).conversation;
+}
+
+export async function changeConversation(ctx: AppContext, id: string, change: (current: Conversation) => Conversation | null): Promise<Conversation> {
+  const result = await update<Conversation>(ctx.docs, keys.workspace, keys.conversation(id), (current) => (current ? change(current) : null));
+  if (!result) throw notFound("Conversation");
+  return result;
+}
+
+export async function deleteConversation(ctx: AppContext, conversation: Conversation): Promise<void> {
+  const pk = keys.messages(conversation.id);
+  for (;;) {
+    const page = await ctx.docs.query(pk, { prefix: MESSAGE_PREFIX, limit: 25 });
+    if (page.items.length === 0) break;
+    await ctx.docs.transact(pk, page.items.map((doc) => ({ type: "delete" as const, sk: doc.sk })));
+  }
+  await ctx.docs.delete(keys.workspace, keys.conversation(conversation.id));
+  const indexSk =
+    conversation.kind === "direct" && conversation.botIds.length === 1
+      ? directIndex(conversation.botIds[0]!)
+      : conversation.kind === "bot-dm" && conversation.botIds.length === 2
+        ? botDmIndex(conversation.botIds[0]!, conversation.botIds[1]!)
+        : null;
+  if (indexSk) {
+    const index = await ctx.docs.get<{ conversationId: string }>(keys.workspace, indexSk);
+    if (index?.data.conversationId === conversation.id) {
+      await ctx.docs.delete(keys.workspace, indexSk, { condition: { version: index.version } }).catch((error) => {
+        if (!(error instanceof ConditionFailedError)) throw error;
+      });
+    }
+  }
+}
+
+// --- Messages -----------------------------------------------------------------
+
+export async function putMessage(ctx: AppContext, message: Message): Promise<void> {
+  await ctx.docs.put(keys.messages(message.conversationId), keys.message(message.id), message);
+}
+
+export async function getMessage(ctx: AppContext, conversationId: string, id: string): Promise<{ message: Message; version: number } | null> {
+  const doc = await ctx.docs.get<Message>(keys.messages(conversationId), keys.message(id));
+  return doc ? { message: doc.data, version: doc.version } : null;
+}
+
+export async function pageMessages(
+  ctx: AppContext,
+  conversationId: string,
+  options: { limit: number; cursor?: string; latest: boolean },
+): Promise<{ items: Message[]; cursor?: string }> {
+  const page = await ctx.docs.query<Message>(keys.messages(conversationId), {
+    prefix: MESSAGE_PREFIX,
+    limit: options.limit,
+    reverse: options.latest,
+    ...(options.cursor ? { cursor: options.cursor } : {}),
+  });
+  const items = page.items.map((doc) => doc.data);
+  if (options.latest) items.reverse();
+  return page.cursor ? { items, cursor: page.cursor } : { items };
+}
+
+/** The newest `limit` messages, oldest first. */
+export async function recentMessages(ctx: AppContext, conversationId: string, limit = 200): Promise<Message[]> {
+  return (await pageMessages(ctx, conversationId, { limit, latest: true })).items;
+}
+
+export function messageText(message: Pick<Message, "parts">): string {
+  return message.parts
+    .filter((part) => part.type === "text" && typeof part.text === "string")
+    .map((part) => part.text as string)
+    .join("\n\n")
+    .trim();
+}
+
+export function preview(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > 200 ? `${flat.slice(0, 199)}…` : flat;
+}
+
+/** Stores a message, moves the conversation's activity marker, and publishes the events. */
+export async function recordMessage(ctx: AppContext, message: Message, options: { touch?: boolean } = {}): Promise<void> {
+  await putMessage(ctx, message);
+  if (options.touch !== false) {
+    const text = messageText(message);
+    await changeConversation(ctx, message.conversationId, (current) => ({
+      ...current,
+      lastMessageAt: Math.max(current.lastMessageAt ?? 0, message.createdAt),
+      ...(text ? { lastMessagePreview: preview(text) } : {}),
+      updatedAt: ctx.now(),
+    })).catch((error) => {
+      // The conversation was deleted while the bot was answering; the message is orphaned but harmless.
+      if (!(error instanceof HttpError && error.status === 404)) throw error;
+    });
+  }
+  ctx.events.publish({ type: "message.created", conversationId: message.conversationId, messageId: message.id });
+  ctx.events.publish({ type: "conversation.changed", conversationId: message.conversationId });
+}
+
+// --- Turn lock -----------------------------------------------------------------
+
+export interface TurnLock {
+  readonly conversationId: string;
+  release(): Promise<void>;
+}
+
+export class TurnInProgressError extends HttpError {
+  constructor() {
+    super(409, "turn_in_progress", "A bot is still answering in this conversation. Try again when it has finished.");
+  }
+}
+
+/**
+ * Takes the conversation's turn lock, or returns null when another turn holds it.
+ * The lock document expires, so a crashed server cannot block a conversation
+ * forever; the holder renews it until it releases.
+ */
+export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: number, owner: string): Promise<TurnLock | null> {
+  const pk = keys.messages(conversationId);
+  let version: number;
+  try {
+    version = (await ctx.docs.put(pk, LOCK_SK, { owner, at: ctx.now() }, { condition: "absent", expiresAt: ctx.now() + ttlMs })).version;
+  } catch (error) {
+    if (error instanceof ConditionFailedError) return null;
+    throw error;
+  }
+  let released = false;
+  const renew = setInterval(() => {
+    ctx.docs
+      .put(pk, LOCK_SK, { owner, at: ctx.now() }, { condition: { version }, expiresAt: ctx.now() + ttlMs })
+      .then((doc) => {
+        version = doc.version;
+      })
+      .catch((error) => ctx.log("chat", "could not renew a conversation lock", { conversationId, error: String(error) }));
+  }, Math.max(1000, Math.floor(ttlMs / 3)));
+  renew.unref?.();
+  return {
+    conversationId,
+    async release() {
+      if (released) return;
+      released = true;
+      clearInterval(renew);
+      await ctx.docs.delete(pk, LOCK_SK, { condition: { version } }).catch((error) => {
+        if (!(error instanceof ConditionFailedError)) throw error;
+      });
+    },
+  };
+}
+
+export async function isLocked(ctx: AppContext, conversationId: string): Promise<boolean> {
+  return (await ctx.docs.get(keys.messages(conversationId), LOCK_SK)) !== null;
+}
+
+// --- Spend ------------------------------------------------------------------------
+
+const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+
+export async function spentToday(ctx: AppContext, botId: string): Promise<number> {
+  return (await ctx.docs.get<{ usd: number }>(keys.workspace, spendKey(botId, day(ctx.now()))))?.data.usd ?? 0;
+}
+
+export async function addSpend(ctx: AppContext, botId: string, usd: number): Promise<void> {
+  const now = ctx.now();
+  const sk = spendKey(botId, day(now));
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const current = await ctx.docs.get<{ usd: number }>(keys.workspace, sk);
+    try {
+      await ctx.docs.put(keys.workspace, sk, { usd: (current?.data.usd ?? 0) + usd }, {
+        condition: current ? { version: current.version } : "absent",
+        expiresAt: now + 3 * 86_400_000,
+      });
+      return;
+    } catch (error) {
+      if (!(error instanceof ConditionFailedError)) throw error;
+    }
+  }
+  ctx.log("chat", "could not record spend after several attempts", { botId });
+}

@@ -1,0 +1,19 @@
+{
+  "id": "fetch-mcp",
+  "type": "mcp",
+  "name": "Fetch",
+  "publisher": "Model Context Protocol",
+  "description": "The reference fetch server: downloads a web page and returns it as Markdown, in chunks the bot can page through.",
+  "version": "1.0.0",
+  "categories": ["web", "research"],
+  "icon": { "glyph": "circle", "color": "#0EA5E9" },
+  "readme": "Runs `uvx mcp-server-fetch` inside the bot's computer (source: github.com/modelcontextprotocol/servers, `src/fetch`). By default the server respects robots.txt for requests the model makes.\n\n**Requirements**: `uv` (which provides `uvx`) on the bot's computer, and network access enabled for the computer.\n\n**Caution**: the server can reach any address the computer can, including private network addresses. Keep the computer's network isolated from internal services you would not want a bot to read.",
+  "permissions": ["Makes HTTP requests from the bot's computer to any URL the bot chooses, and reads the responses."],
+  "tools": ["fetch"],
+  "mcp": {
+    "transport": "stdio",
+    "command": "uvx",
+    "args": ["mcp-server-fetch"],
+    "runsOn": "computer"
+  }
+}

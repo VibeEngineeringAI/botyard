@@ -1,0 +1,217 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { keys, type ModelRef } from "@botyard/core";
+import { lastUserText, readChunks, scripted, startHarness, streamedText, type Harness, type Step } from "./test-helpers.ts";
+import type { LanguageModelV4 } from "./router.ts";
+
+let h: Harness | undefined;
+afterEach(async () => {
+  await h?.close();
+  h = undefined;
+});
+
+/** An OpenAI-style streaming chat completion. */
+function sse(text: string, extraUsage: Record<string, unknown> = {}): Response {
+  const base = { id: "c1", object: "chat.completion.chunk", created: 1, model: "m" };
+  const lines = [
+    { ...base, choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] },
+    { ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10, ...extraUsage } },
+  ];
+  const body = lines.map((line) => `data: ${JSON.stringify(line)}\n\n`).join("") + "data: [DONE]\n\n";
+  return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+interface Seen {
+  url: string;
+  headers: Record<string, string>;
+  body: any;
+}
+
+function mockHttp(handler: (seen: Seen) => Response): { fetch: typeof fetch; seen: Seen[] } {
+  const seen: Seen[] = [];
+  const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const headers = Object.fromEntries(new Headers(init?.headers).entries());
+    const entry = { url, headers, body: init?.body ? JSON.parse(String(init.body)) : undefined };
+    seen.push(entry);
+    return handler(entry);
+  }) as typeof fetch;
+  return { fetch: fetchFn, seen };
+}
+
+async function direct(harness: Harness, botId: string): Promise<string> {
+  return (await harness.call("POST", "conversations", { kind: "direct", botIds: [botId] }, 201)).id;
+}
+
+function scriptedRouter(models: Record<string, LanguageModelV4>) {
+  return (_provider: unknown, ref: ModelRef) => models[ref.model];
+}
+
+describe("model routing", () => {
+  it("streams a reply with metadata and stores it", async () => {
+    h = await startHarness();
+    const bot = await h.addBot("Atlas", { role: "Research" });
+    const id = await direct(h, bot.id);
+    const chunks = await readChunks(await h.send(id, "What should we look into?"));
+    const start = chunks.find((c) => c.type === "start");
+    expect(start.messageMetadata).toEqual({ botId: bot.id, createdAt: h.clock.time, provider: "prv_demo", model: "demo" });
+    const finish = chunks.find((c) => c.type === "finish");
+    expect(finish.messageMetadata).toMatchObject({ botId: bot.id, provider: "prv_demo", model: "demo", fellBack: false, inputTokens: expect.any(Number) });
+    expect(streamedText(chunks)).toContain("Atlas here.");
+    expect(streamedText(chunks)).toContain("built-in demo model");
+
+    const [user, answer] = await h.messages(id);
+    expect(user).toMatchObject({ role: "user", author: { type: "user" }, parts: [{ type: "text", text: "What should we look into?" }] });
+    expect(answer).toMatchObject({
+      id: start.messageId,
+      role: "assistant",
+      author: { type: "bot", botId: bot.id },
+      meta: { provider: "prv_demo", model: "demo", fellBack: false },
+    });
+    expect(answer!.parts.find((p) => p.type === "text")).toMatchObject({ text: streamedText(chunks), state: "done" });
+    expect(h.events).toContainEqual({ type: "message.created", conversationId: id, messageId: answer!.id });
+    const conversation = await h.call("GET", `conversations/${id}`);
+    expect(conversation).toMatchObject({ title: "What should we look into", lastMessageAt: h.clock.time, lastMessagePreview: expect.stringContaining("Atlas here.") });
+  });
+
+  it("sends the stored history to the model, with only the newest message from the client", async () => {
+    const model = scripted([{ text: "first answer" }, { text: "second answer" }]);
+    h = await startHarness({ resolveModel: scriptedRouter({ m: model }) });
+    await h.addProvider({ id: "prv_x", kind: "openai-compatible", baseUrl: "http://unused.invalid/v1" });
+    const bot = await h.addBot("Atlas", { routing: { primary: { provider: "prv_x", model: "m" }, fallbacks: [] } });
+    const id = await direct(h, bot.id);
+    await readChunks(await h.send(id, "remember the word kiwi"));
+    await h.idle();
+    await readChunks(await h.send(id, "what was the word?"));
+    const prompt = model.doStreamCalls[1]!.prompt;
+    expect(prompt.map((m) => m.role)).toEqual(["system", "user", "assistant", "user"]);
+    expect(JSON.stringify(prompt[1])).toContain("remember the word kiwi");
+    expect(JSON.stringify(prompt[2])).toContain("first answer");
+    expect(lastUserText(prompt)).toBe("what was the word?");
+    expect(String(prompt[0]!.content)).toContain("You are Atlas");
+  });
+
+  it("fails over to a fallback when the primary errors before any content (real openai-compatible provider over mocked HTTP)", async () => {
+    const http = mockHttp((req) =>
+      req.body.model === "broken" ? new Response(JSON.stringify({ error: { message: "upstream exploded" } }), { status: 503 }) : sse("hello from the fallback"),
+    );
+    h = await startHarness({ fetch: http.fetch });
+    await h.addProvider({ id: "prv_local", kind: "openai-compatible", baseUrl: "http://llm.test/v1", headers: { "x-team": "botyard" } }, "sk-local-secret");
+    const bot = await h.addBot("Atlas", { routing: { primary: { provider: "prv_local", model: "broken" }, fallbacks: [{ provider: "prv_local", model: "good" }] } });
+    const id = await direct(h, bot.id);
+    const chunks = await readChunks(await h.send(id, "hi"));
+    expect(chunks.some((c) => c.type === "error")).toBe(false);
+    expect(streamedText(chunks)).toBe("hello from the fallback");
+    expect(chunks.find((c) => c.type === "finish").messageMetadata).toMatchObject({ provider: "prv_local", model: "good", fellBack: true, inputTokens: 7, outputTokens: 3 });
+    expect(http.seen.map((s) => s.body.model)).toEqual(["broken", "good"]);
+    expect(http.seen[0]).toMatchObject({ url: "http://llm.test/v1/chat/completions", headers: { authorization: "Bearer sk-local-secret", "x-team": "botyard" } });
+    const answer = (await h.messages(id))[1]!;
+    expect(answer.meta).toMatchObject({ provider: "prv_local", model: "good", fellBack: true, inputTokens: 7, outputTokens: 3 });
+  });
+
+  it("does not fail over once content has streamed, and stores what was produced as incomplete", async () => {
+    const fallback = scripted([{ text: "should not be used" }]);
+    h = await startHarness({ resolveModel: scriptedRouter({ a: scripted([{ partial: "Half an answ", fail: "connection reset" }]), b: fallback }) });
+    const bot = await h.addBot("Atlas", { routing: { primary: { provider: "prv_demo", model: "a" }, fallbacks: [{ provider: "prv_demo", model: "b" }] } });
+    const id = await direct(h, bot.id);
+    const chunks = await readChunks(await h.send(id, "hi"));
+    expect(streamedText(chunks)).toBe("Half an answ");
+    expect(chunks.find((c) => c.type === "error").errorText).toContain("connection reset");
+    expect(fallback.doStreamCalls).toHaveLength(0);
+    const answer = (await h.messages(id))[1]!;
+    expect(answer.parts.find((p) => p.type === "text")).toMatchObject({ text: "Half an answ" });
+    expect(answer.parts.at(-1)).toMatchObject({ type: "data-botyard-status", data: { incomplete: true, reason: "error", error: expect.stringContaining("connection reset") } });
+    expect(answer.meta).toMatchObject({ model: "a", fellBack: false });
+  });
+
+  it("fails over when the primary gives no first chunk in time", async () => {
+    h = await startHarness({ firstChunkTimeoutMs: 50, resolveModel: scriptedRouter({ slow: scripted([{ hang: true }]), quick: scripted([{ text: "quick one" }]) }) });
+    const bot = await h.addBot("Atlas", { routing: { primary: { provider: "prv_demo", model: "slow" }, fallbacks: [{ provider: "prv_demo", model: "quick" }] } });
+    const chunks = await readChunks(await h.send(await direct(h, bot.id), "hi"));
+    expect(streamedText(chunks)).toBe("quick one");
+    expect(chunks.find((c) => c.type === "finish").messageMetadata).toMatchObject({ model: "quick", fellBack: true });
+  });
+
+  it("reports a missing provider in the stream, and skips it when a fallback exists", async () => {
+    h = await startHarness();
+    const lonely = await h.addBot("Lonely", { routing: { primary: { provider: "prv_gone", model: "x" }, fallbacks: [] } });
+    const id = await direct(h, lonely.id);
+    const chunks = await readChunks(await h.send(id, "hi"));
+    expect(chunks.find((c) => c.type === "error").errorText).toBe(
+      'No model could answer. The model provider "prv_gone" does not exist. Pick another model in the bot\'s routing.',
+    );
+    const stored = (await h.messages(id))[1]!;
+    expect(stored.parts.at(-1)).toMatchObject({ type: "data-botyard-status", data: { incomplete: true, reason: "error" } });
+
+    const covered = await h.addBot("Covered", { routing: { primary: { provider: "prv_gone", model: "x" }, fallbacks: [{ provider: "prv_demo", model: "demo" }] } });
+    const ok = await readChunks(await h.send(await direct(h, covered.id), "hi"));
+    expect(ok.some((c) => c.type === "error")).toBe(false);
+    expect(ok.find((c) => c.type === "finish").messageMetadata).toMatchObject({ provider: "prv_demo", fellBack: true });
+  });
+
+  it("calls OpenRouter with the bot's routing preferences, records the reported cost and enforces maxDailyUsd", async () => {
+    const http = mockHttp(() => sse("routed", { cost: 0.6 }));
+    h = await startHarness({ fetch: http.fetch });
+    await h.addProvider({ id: "prv_or", kind: "openrouter", baseUrl: "https://openrouter.test/api/v1" }, "sk-or-secret");
+    const bot = await h.addBot("Atlas", {
+      routing: {
+        primary: { provider: "prv_or", model: "anthropic/claude-sonnet-5.5" },
+        fallbacks: [],
+        maxDailyUsd: 1,
+        openrouter: { sort: "price", only: ["anthropic"], allowFallbacks: false, dataCollection: "deny" },
+      },
+    });
+    const id = await direct(h, bot.id);
+    expect(streamedText(await readChunks(await h.send(id, "one")))).toBe("routed");
+    const request = http.seen[0]!;
+    expect(request.url).toBe("https://openrouter.test/api/v1/chat/completions");
+    expect(request.headers.authorization).toBe("Bearer sk-or-secret");
+    expect(request.body).toMatchObject({
+      model: "anthropic/claude-sonnet-5.5",
+      stream: true,
+      usage: { include: true },
+      provider: { sort: "price", only: ["anthropic"], allow_fallbacks: false, data_collection: "deny" },
+    });
+    await h.idle();
+    expect((await h.ctx.docs.get<{ usd: number }>(keys.workspace, `spend#${bot.id}#${new Date(h.clock.time).toISOString().slice(0, 10)}`))?.data.usd).toBeCloseTo(0.6);
+    await readChunks(await h.send(id, "two"));
+    await h.idle();
+    const refused = await h.send(id, "three");
+    expect(refused.status).toBe(429);
+    expect(await refused.json()).toEqual({ error: { code: "budget_exceeded", message: expect.stringContaining("daily budget of $1.00") } });
+    // The next UTC day the budget is fresh.
+    h.clock.time += 86_400_000;
+    expect((await h.send(id, "four")).status).toBe(200);
+  });
+
+  it("uses the cheap model for titles when it is a real model", async () => {
+    const cheap = scripted([{ text: "Kiwi Planning" }]);
+    cheap.doGenerate = async () => ({
+      content: [{ type: "text", text: "“Kiwi Planning.”" }],
+      finishReason: { unified: "stop", raw: "stop" },
+      usage: { inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 1, text: 1, reasoning: undefined } },
+      warnings: [],
+    });
+    h = await startHarness({ resolveModel: scriptedRouter({ cheap, main: scripted([{ text: "ok" }]) }) });
+    await h.addProvider({ id: "prv_x", kind: "openai-compatible", baseUrl: "http://unused.invalid/v1" });
+    const bot = await h.addBot("Atlas", { routing: { primary: { provider: "prv_x", model: "main" }, cheap: { provider: "prv_x", model: "cheap" }, fallbacks: [] } });
+    const id = await direct(h, bot.id);
+    await readChunks(await h.send(id, "let's plan the kiwi harvest"));
+    await h.idle();
+    expect((await h.call("GET", `conversations/${id}`)).title).toBe("Kiwi Planning");
+    expect(h.events).toContainEqual({ type: "conversation.changed", conversationId: id });
+  });
+});
+
+describe("history window", () => {
+  it("drops the oldest turns to fit and tells the model", async () => {
+    const { fitHistory } = await import("./prompt.ts");
+    const big = "x".repeat(400);
+    const messages = Array.from({ length: 10 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? "assistant" : "user", parts: [{ type: "text", text: `${i}${big}` }] })) as any;
+    const fitted = fitHistory(messages, 1_500);
+    expect(fitted[0]).toMatchObject({ role: "user", parts: [{ text: expect.stringContaining("7 earlier messages were left out") }] });
+    expect(fitted.slice(1).map((m) => m.id)).toEqual(["m7", "m8", "m9"]);
+    expect(fitHistory(messages.slice(0, 2), 100_000)).toHaveLength(2);
+  });
+});
+
+export type { Step };

@@ -1,0 +1,235 @@
+/** Right panel: the bot's computer, capabilities and routines (direct), or members (group). */
+import { Link } from "@tanstack/react-router";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import type { Bot, Computer, Conversation, Routine } from "@botyard/core";
+import { api, errorMessage } from "../../lib/api.ts";
+import { countdown, duration } from "../../lib/format.ts";
+import { qk } from "../../lib/queryKeys.ts";
+import { BotAvatar, Button, DefinitionList, Skeleton, StatusPill, UserAvatar, useToast } from "../../ui/index.ts";
+import { useBotCapabilities, useNow, useRoutines } from "./hooks.ts";
+
+const RUNNING = new Set(["booting", "ready", "busy", "idle"]);
+
+export function DirectPanel({ bot, computer, computerLoading, conversationId }: { bot: Bot; computer?: Computer; computerLoading: boolean; conversationId: string }) {
+  return (
+    <div className="flex flex-col gap-5 p-4">
+      <ComputerCard bot={bot} computer={computer} loading={computerLoading} conversationId={conversationId} />
+      <Capabilities botId={bot.id} />
+      <BotRoutines botId={bot.id} />
+    </div>
+  );
+}
+
+function PanelSection({ title, action, children }: { title: string; action?: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <section className="flex flex-col gap-2">
+      <div className="flex items-center justify-between">
+        <h2 className="m-0 label-caps">{title}</h2>
+        {action}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+export function ComputerCard({ bot, computer, loading, conversationId }: { bot: Bot; computer?: Computer; loading: boolean; conversationId: string }) {
+  const now = useNow();
+  const toast = useToast();
+  const client = useQueryClient();
+  const done = (c: Computer) => {
+    client.setQueryData(qk.computers.detail(c.id), c);
+    void client.invalidateQueries({ queryKey: qk.computers.all });
+  };
+  const onError = (e: unknown) => toast.error(errorMessage(e));
+  const start = useMutation({ mutationFn: () => api.computers.start(bot.id), onSuccess: done, onError });
+  const stop = useMutation({ mutationFn: (id: string) => api.computers.stop(id), onSuccess: done, onError });
+  const snapshot = useMutation({
+    mutationFn: (id: string) => api.computers.snapshot(id),
+    onSuccess: (c) => (done(c), toast.success("Snapshot saved.")),
+    onError,
+  });
+
+  if (!bot.computer.enabled) {
+    return (
+      <section className="flex flex-col gap-1 rounded-panel border border-line p-3.5">
+        <span className="label-caps">Computer</span>
+        <p className="m-0 text-[13px] text-subtle">{bot.name} has no computer. Turn one on in the bot's settings.</p>
+      </section>
+    );
+  }
+  if (loading) {
+    return (
+      <section aria-label="Computer" className="flex flex-col gap-3 rounded-panel border border-line p-3.5">
+        <Skeleton className="h-4 w-1/2" />
+        <Skeleton className="h-16 w-full" />
+      </section>
+    );
+  }
+
+  const state = computer?.state ?? "stopped";
+  const running = RUNNING.has(state);
+  const lease = computer?.leases[0];
+  const leaseLabel = !lease ? "None" : lease.holder === `chat:${conversationId}` ? "This chat" : lease.holder;
+  const idleRule = bot.computer.idleShutdownSeconds ? `Stops after ${Math.round(bot.computer.idleShutdownSeconds / 60)}m idle` : "Workspace idle policy";
+  const rows: [React.ReactNode, React.ReactNode][] = [
+    ["Size", `${computer?.memoryMiB ?? bot.computer.memoryMiB} MiB · ${cap(computer?.distro ?? bot.computer.distro)}`],
+  ];
+  if (running && computer?.startedAt) rows.push(["Uptime", <span className="font-mono">{duration(now - computer.startedAt)}</span>]);
+  if (running) rows.push(["Lease", <span className={lease && leaseLabel !== "This chat" ? "font-mono" : undefined}>{leaseLabel}</span>]);
+  rows.push(
+    computer?.shutdownAt && running
+      ? ["Idle stop", <span className="font-mono">in {countdown(computer.shutdownAt - now)}</span>]
+      : ["Idle policy", idleRule],
+  );
+  if (computer?.lastSnapshot) rows.push(["Snapshot", <span className="font-mono">{snapshotWhen(computer.lastSnapshot.at, now)}</span>]);
+
+  return (
+    <section aria-label="Computer" className="flex flex-col gap-3 rounded-panel border border-line p-3.5">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-col">
+          <span className="label-caps">Computer</span>
+          <strong className="truncate font-mono text-[15px] font-medium">{computer?.name ?? `${bot.name.toLowerCase()}'s computer`}</strong>
+        </div>
+        <StatusPill state={state} />
+      </div>
+      <DefinitionList items={rows} />
+      {computer?.error && state === "failed" && <p className="m-0 text-[13px] text-danger">{computer.error}</p>}
+      <div className="flex gap-2">
+        {running && computer ? (
+          <>
+            <Button className="flex-1" loading={snapshot.isPending} disabled={state === "booting"} onClick={() => snapshot.mutate(computer.id)}>
+              Snapshot
+            </Button>
+            <Button className="flex-1" variant="danger" loading={stop.isPending} onClick={() => stop.mutate(computer.id)}>
+              Stop
+            </Button>
+          </>
+        ) : (
+          <Button className="flex-1" variant="primary" loading={start.isPending} disabled={state === "stopping"} onClick={() => start.mutate()}>
+            Start
+          </Button>
+        )}
+      </div>
+      <Link to="/computers" className="text-[13px]">
+        Open computers
+      </Link>
+    </section>
+  );
+}
+
+function cap(s: string) {
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+function snapshotWhen(at: number, now: number) {
+  const d = new Date(at);
+  const t = d.toTimeString().slice(0, 5);
+  return new Date(now).toDateString() === d.toDateString() ? `today ${t}` : `${d.toLocaleDateString(undefined, { day: "numeric", month: "short" })} ${t}`;
+}
+
+function Capabilities({ botId }: { botId: string }) {
+  const q = useBotCapabilities(botId);
+  const items = q.data ? [...q.data.skills.map((s) => ({ id: s.itemId, name: s.name, kind: "Skill" })), ...q.data.mcpServers.map((m) => ({ id: m.itemId, name: m.name, kind: "MCP server" }))] : [];
+  return (
+    <PanelSection title="Skills & MCP" action={<Link to="/marketplace" className="text-[13px]">Add</Link>}>
+      {q.isPending ? (
+        <Skeleton className="h-16 w-full" />
+      ) : q.error ? (
+        <p className="m-0 text-[13px] text-subtle">Couldn't load skills: {errorMessage(q.error)}</p>
+      ) : items.length === 0 ? (
+        <p className="m-0 text-[13px] text-subtle">No skills or MCP servers installed.</p>
+      ) : (
+        <ul className="m-0 flex list-none flex-col p-0 text-[13px]">
+          {items.map((it) => (
+            <li key={`${it.kind}-${it.id}`} className="flex justify-between gap-2 border-b border-line py-1.5 last:border-b-0">
+              <span className="truncate">{it.name}</span>
+              <span className="shrink-0 text-subtle">{it.kind}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </PanelSection>
+  );
+}
+
+export function describeTrigger(r: Routine): React.ReactNode {
+  if (r.trigger.type === "schedule")
+    return (
+      <>
+        Schedule · <span className="font-mono">{r.trigger.cron}</span>
+        {r.trigger.timezone && r.trigger.timezone !== "UTC" ? ` ${r.trigger.timezone}` : ""}
+      </>
+    );
+  if (r.trigger.type === "webhook") return <>Webhook · <span className="font-mono">/hooks/{r.trigger.endpointId}</span></>;
+  return "Run by hand";
+}
+
+function BotRoutines({ botId }: { botId: string }) {
+  const q = useRoutines();
+  const items = (q.data?.items ?? []).filter((r) => r.botId === botId);
+  return (
+    <PanelSection title="Routines" action={<Link to="/routines" className="text-[13px]">Manage</Link>}>
+      {q.isPending ? (
+        <Skeleton className="h-10 w-full" />
+      ) : q.error ? (
+        <p className="m-0 text-[13px] text-subtle">Couldn't load routines: {errorMessage(q.error)}</p>
+      ) : items.length === 0 ? (
+        <p className="m-0 text-[13px] text-subtle">No routines run this bot.</p>
+      ) : (
+        <div className="flex flex-col gap-2.5 text-[13px]">
+          {items.map((r) => (
+            <div key={r.id} className="flex flex-col gap-0.5">
+              <strong className="font-semibold">
+                {r.name}
+                {!r.enabled && <span className="font-normal text-subtle"> · paused</span>}
+              </strong>
+              <span className="truncate text-subtle">{describeTrigger(r)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </PanelSection>
+  );
+}
+
+export function GroupPanel({ conversation, bots, computersByBot }: { conversation: Conversation; bots: ReadonlyMap<string, Bot>; computersByBot: ReadonlyMap<string, Computer> }) {
+  const members = conversation.botIds.map((id) => ({ id, bot: bots.get(id) }));
+  return (
+    <div className="flex flex-col gap-5 p-4">
+      <PanelSection title={`Members · ${members.length + 1}`}>
+        <ul className="m-0 flex list-none flex-col p-0">
+          <li className="flex items-center gap-2.5 border-b border-line py-2">
+            <UserAvatar initials="Y" />
+            <span className="flex flex-col">
+              <strong className="font-semibold">You</strong>
+              <span className="text-[12px] text-subtle">Owner</span>
+            </span>
+          </li>
+          {members.map(({ id, bot }) => {
+            const c = computersByBot.get(id);
+            return (
+              <li key={id} className="flex items-center gap-2.5 border-b border-line py-2 last:border-b-0">
+                {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} /> : <span className="size-8 rounded-control bg-sunken" />}
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <strong className="truncate font-semibold">{bot?.name ?? "Unknown bot"}</strong>
+                  <span className="truncate font-mono text-[12px] text-subtle">{bot?.routing.primary.model ?? id}</span>
+                </span>
+                {bot?.computer.enabled && <StatusPill state={c?.state ?? "stopped"} />}
+              </li>
+            );
+          })}
+        </ul>
+      </PanelSection>
+      <PanelSection title="Group rules">
+        <dl className="m-0 grid grid-cols-[1fr_auto] gap-x-3 gap-y-2 text-[13px] [&_dd]:text-right [&_dd]:whitespace-nowrap">
+          <dt className="text-subtle">Bot turns per message</dt>
+          <dd className="m-0 font-mono">{conversation.maxBotTurns}</dd>
+          <dt className="text-subtle">Bots reply when</dt>
+          <dd className="m-0">@mention or auto</dd>
+          <dt className="text-subtle">Side DMs between bots</dt>
+          <dd className="m-0">Shown as links</dd>
+        </dl>
+      </PanelSection>
+    </div>
+  );
+}

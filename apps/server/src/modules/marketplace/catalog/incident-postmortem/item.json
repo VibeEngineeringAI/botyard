@@ -1,0 +1,13 @@
+{
+  "id": "incident-postmortem",
+  "type": "skill",
+  "name": "Incident postmortem",
+  "publisher": "Botyard",
+  "description": "Drafts a blameless postmortem from incident notes, chat logs and alerts: timeline, impact, contributing factors and concrete follow-up actions.",
+  "version": "1.0.0",
+  "categories": ["engineering", "operations", "writing"],
+  "icon": { "glyph": "cross", "color": "#EF4444" },
+  "readme": "Give the bot the incident channel log, alert history and any notes, and it drafts a blameless postmortem using the bundled `postmortem-template.md`. It builds a timeline in UTC, quantifies impact from the data you provide, separates contributing factors from triggers, and proposes follow-ups that are specific and ownable.\n\nThe draft marks every gap it could not fill so the incident lead can complete it.",
+  "permissions": ["Reads the incident material you give it."],
+  "tools": []
+}

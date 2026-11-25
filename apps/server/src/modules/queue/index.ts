@@ -1,9 +1,9 @@
+import { createJobQueue } from "@botyard/queue";
 import type { ServerModule } from "../../context.ts";
 
-/** Placeholder. The owner of this module replaces this file. */
-const module: ServerModule = {
+export default {
   name: "queue",
-  setup() {},
-};
-
-export default module;
+  setup(_app, ctx) {
+    ctx.services.queue = createJobQueue({ docs: ctx.docs, now: ctx.now, workerId: ctx.config.hostId });
+  },
+} satisfies ServerModule;

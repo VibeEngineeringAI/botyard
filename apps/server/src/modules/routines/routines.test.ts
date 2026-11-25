@@ -1,0 +1,257 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { MemoryDocumentStore, keys, type BotRunRequest, type Job, type JobQueue, type ProcessOptions, type Routine, type RoutineRun, type WorkspaceEvent } from "@botyard/core";
+import { createTestApp, type BotyardApp } from "../../app.ts";
+import routines from "./index.ts";
+
+function fakeQueue(jobs = new Map<string, Job>()) {
+  let handler: (job: Job) => Promise<void>;
+  let options: ProcessOptions | undefined;
+  const queue: JobQueue = {
+    async enqueue(queue, payload, opts) {
+      const id = opts!.id!;
+      const created = !jobs.has(id);
+      if (created) jobs.set(id, { id, queue, payload, status: "queued", attempts: 0, maxAttempts: opts!.maxAttempts!, availableAt: 0, createdAt: 0 });
+      return { id, created };
+    },
+    async get<T>(_: string, id: string) { return jobs.get(id) as Job<T> ?? null; },
+    process(_, fn, opts) {
+      handler = fn as typeof handler;
+      options = opts;
+      return { async stop() {} };
+    },
+    async drain(name) {
+      let count = 0;
+      for (const job of jobs.values()) {
+        if (job.queue !== name || job.status !== "queued") continue;
+        count++;
+        job.attempts++;
+        try {
+          await handler(job);
+          job.status = "done";
+        } catch (error) {
+          if (job.attempts >= job.maxAttempts) {
+            job.status = "failed";
+            await options?.onFailed?.(job, error);
+          }
+        }
+      }
+      return count;
+    },
+  };
+  return { jobs, queue, replay: (id: string) => handler(jobs.get(id)!) };
+}
+
+let now = 0;
+const apps: BotyardApp[] = [];
+async function fixture(docs = new MemoryDocumentStore({ now: () => now }), fake = fakeQueue()) {
+  const app = await createTestApp({ modules: [routines], now: () => now, docs });
+  apps.push(app);
+  const runner = vi.fn(async (_: BotRunRequest) => ({ conversationId: "chat", messageId: "message", text: "X".repeat(800) }));
+  app.ctx.services.runner = { run: runner };
+  app.ctx.services.queue = fake.queue;
+  await docs.put(keys.workspace, keys.bot("bot"), { id: "bot" });
+  const events: WorkspaceEvent[] = [];
+  app.ctx.events.subscribe(e => events.push(e));
+  function req(method: string, path = "", input?: unknown) {
+    return app.app.request(`/api/routines${path}`, { method, ...(input !== undefined && { body: JSON.stringify(input), headers: { "content-type": "application/json" } }) });
+  }
+  async function create(extra: Record<string, unknown> = {}): Promise<Routine> {
+    const res = await req("POST", "", { name: "Daily", prompt: "Review {{payload.name}}", botId: "bot", trigger: { type: "manual" }, ...extra });
+    expect(res.status).toBe(201);
+    return res.json();
+  }
+  return { ...fake, runner, events, req, create, docs, ctx: app.ctx, service: app.ctx.services.routines!, close: app.close };
+}
+afterEach(async () => {
+  for (const app of apps.splice(0)) await app.close();
+  now = 0;
+  vi.useRealTimers();
+});
+
+it("validates cron and timezone, and previews and saves Berlin times across DST", async () => {
+  now = Date.parse("2026-03-27T09:00:00Z");
+  const { req, create } = await fixture();
+  const trigger = { type: "schedule", cron: "0 9 * * *", timezone: "Europe/Berlin" };
+  const routine = await create({ trigger });
+  const preview = await (await req("POST", "/describe-cron", trigger)).json();
+  expect(preview).toEqual({ valid: true, description: "Every day at 09:00 (Europe/Berlin)", next:
+    ["03-28T08", "03-29T07", "03-30T07", "03-31T07", "04-01T07"].map(t => Date.parse(`2026-${t}:00:00Z`)) });
+  expect(routine.nextRunAt).toBe(preview.next[0]);
+  for (const [cron, description] of [["0 9 * * 1-5", "Every weekday at 09:00"], ["*/5 * * * *", "Every 5 minutes"], ["0 * * * *", "Every hour"]]) {
+    expect(await (await req("POST", "/describe-cron", { cron })).json()).toMatchObject({ valid: true, description: description + " (UTC)" });
+  }
+  for (const [change, code] of [[{ cron: "99 0 * * *" }, "invalid_cron"], [{ timezone: "Europe/Never" }, "invalid_timezone"]] as const) {
+    const invalid = { ...trigger, ...change };
+    const response = await req("PATCH", "/" + routine.id, { trigger: invalid });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: { code, message: expect.any(String) } });
+    expect(await (await req("POST", "/describe-cron", invalid)).json()).toMatchObject({ valid: false, next: [] });
+  }
+});
+
+it("lists, reads, updates and deletes routines and preserves omitted PATCH fields", async () => {
+  const { req, create, events } = await fixture();
+  const trigger = { type: "webhook", endpointId: "custom endpoint" };
+  const routine = await create({ trigger });
+  const path = "/" + routine.id;
+  expect(await (await req("GET", path)).json()).toEqual(routine);
+  expect(await (await req("GET")).json()).toEqual({ items: [routine] });
+  expect(await (await req("PATCH", path, { trigger: { type: "schedule", cron: "* * * * *" } })).json()).toMatchObject({ nextRunAt: 60000 });
+  expect(await (await req("PATCH", path, { enabled: false })).json()).not.toHaveProperty("nextRunAt");
+  expect(await (await req("PATCH", path, { name: "Renamed" })).json()).toMatchObject({ enabled: false, name: "Renamed" });
+  expect(await (await req("DELETE", path)).json()).toEqual({ ok: true });
+  expect(events.filter(e => e.type === "routine.changed")).toHaveLength(5);
+  for (const [method, suffix] of [["GET", ""], ["PATCH", ""], ["DELETE", ""], ["POST", "/run"], ["GET", "/runs"]]) {
+    const response = await req(method!, path + suffix, method === "PATCH" ? {} : undefined);
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ error: { code: "not_found", message: expect.any(String) } });
+  }
+});
+
+it("reports invalid bodies, missing bots and invalid paging arguments", async () => {
+  const { req, create } = await fixture();
+  const { id } = await create();
+  for (const [request, code] of [
+    [req("POST"), "invalid_json"], [req("POST", "", {}), "invalid_request"],
+    [req("PATCH", "/" + id, { botId: "no-bot" }), "invalid_bot"],
+    [req("GET", "/" + id + "/runs?limit=0"), "invalid_limit"],
+    [req("GET", "/" + id + "/runs?cursor=!"), "invalid_cursor"],
+  ] as const) {
+    const response = await request;
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code, message: expect.any(String) } });
+  }
+});
+
+it("deduplicates concurrent requests, expands the first payload, publishes transitions and pages newest first", async () => {
+  const f = await fixture();
+  const { id } = await f.create();
+  const request = { trigger: "webhook" as const, dedupeKey: "dlv:one", payload: { name: "Ada" } };
+  const results = await Promise.all(Array.from({ length: 5 }, () => f.service.trigger(id, request)));
+  expect(results.filter(r => r.created)).toHaveLength(1);
+  const run = results[0]!.run;
+  expect(results.every(r => r.run.id === run.id)).toBe(true);
+  expect(f.jobs.size).toBe(1);
+  await expect(f.service.waitFor(id, run.id, 0)).rejects.toThrow("Timed out");
+  const waiting = f.service.waitFor(id, run.id);
+  now = 1;
+  await f.queue.drain("routines");
+  expect(await waiting).toMatchObject({ status: "succeeded", startedAt: 1, finishedAt: 1, conversationId: "chat", resultPreview: "X".repeat(500) });
+  await f.replay(run.id);
+  expect(f.runner).toHaveBeenCalledExactlyOnceWith({
+    botId: "bot", prompt: "Review Ada", title: "Daily — 1970-01-01", trigger: { type: "routine", ref: run.id },
+  });
+  expect(f.events.filter(e => e.type === "routine.run").map(e => e.status)).toEqual(["queued", "running", "succeeded"]);
+  expect(await (await f.req("GET", "/" + id)).json()).toMatchObject({ lastRunStatus: "succeeded", lastRunAt: 1 });
+  const manual = await (await f.req("POST", "/" + id + "/run")).json();
+  const history = "/" + id + "/runs?limit=1";
+  const page = await (await f.req("GET", history)).json();
+  expect(page.items).toEqual([manual]);
+  expect((await (await f.req("GET", history + "&cursor=" + page.cursor)).json()).items).toEqual([await waiting]);
+  for (const sk of [keys.routineRun(run.id), keys.routineDedupe(request.dedupeKey)]) {
+    expect((await f.docs.get(keys.routineRuns(id), sk))?.expiresAt).toBe(90 * 86_400_000);
+  }
+});
+
+it("keeps large webhook payloads in object storage and executes them on retry", async () => {
+  const f = await fixture();
+  const { id } = await f.create();
+  const payload = { name: "A".repeat(6000) };
+  const { run } = await f.service.trigger(id, { trigger: "webhook", dedupeKey: "abc", payload });
+  const object = await f.ctx.objects.get(`routines/${id}/${run.id}/payload.json`);
+  expect(JSON.parse(new TextDecoder().decode(await object!.bytes()))).toEqual(payload);
+  expect(JSON.stringify(f.jobs.get(run.id)!.payload)).not.toContain("AAAA");
+  f.runner.mockRejectedValueOnce(new Error("Busy"));
+  await f.queue.drain("routines");
+  expect(f.jobs.get(run.id)?.status).toBe("queued");
+  await f.queue.drain("routines");
+  expect(f.runner).toHaveBeenCalledTimes(2);
+  expect(f.runner.mock.calls[1]![0].prompt).toBe("Review " + payload.name);
+  expect((await f.service.waitFor(id, run.id)).status).toBe("succeeded");
+});
+
+it("allows disabled routines only through manual HTTP runs and records exhausted retries", async () => {
+  const f = await fixture();
+  const { id } = await f.create({ enabled: false });
+  const request = { trigger: "manual" as const, dedupeKey: "manual" };
+  await expect(f.service.trigger(id, request)).rejects.toMatchObject({ code: "routine_disabled" });
+  await expect(f.service.trigger("missing", request)).rejects.toMatchObject({ code: "not_found" });
+  const response = await f.req("POST", "/" + id + "/run");
+  expect(response.status).toBe(202);
+  const run: RoutineRun = await response.json();
+  f.runner.mockRejectedValue(new Error("Bot unavailable"));
+  await f.queue.drain("routines");
+  await f.queue.drain("routines");
+  expect(await f.service.waitFor(id, run.id)).toMatchObject({ status: "failed", error: "Bot unavailable" });
+  await f.replay(run.id);
+  expect(f.runner).toHaveBeenCalledTimes(2);
+  expect(f.runner.mock.calls[0]![0].prompt).toBe("Review ");
+  expect(await (await f.req("GET", "/" + id)).json()).toMatchObject({ lastRunStatus: "failed" });
+});
+
+it("fails a queued run after deletion", async () => {
+  const f = await fixture();
+  const { id } = await f.create();
+  const { run } = await f.service.trigger(id, { trigger: "manual", dedupeKey: "one" });
+  await f.req("DELETE", "/" + id);
+  await f.queue.drain("routines");
+  expect(await f.service.waitFor(id, run.id)).toMatchObject({ status: "failed", error: expect.stringContaining("deleted") });
+  expect(f.runner).not.toHaveBeenCalled();
+});
+
+it("schedules concurrently on two servers and runs only the latest missed occurrence after restart", async () => {
+  vi.useFakeTimers();
+  const f = await fixture();
+  const { id } = await f.create({ trigger: { type: "schedule", cron: "* * * * *" } });
+  const second = await fixture(f.docs, fakeQueue(f.jobs));
+  async function poll(time: number) {
+    now = time;
+    // Release both interval callbacks before either can resume its storage reads.
+    vi.advanceTimersByTime(5000);
+    await vi.advanceTimersByTimeAsync(0);
+  }
+  await poll(59_999);
+  expect(f.jobs.size).toBe(0);
+  await poll(60_000);
+  await poll(60_001);
+  expect(f.jobs.size).toBe(1);
+  const history = async () => (await f.docs.query<RoutineRun>(keys.routineRuns(id), { prefix: "run#", reverse: true })).items.map(d => d.data.dedupeKey);
+  expect(await history()).toEqual([`sched:${id}:60000`]);
+  await f.close();
+  await second.close();
+  const resumed = await fixture(f.docs);
+  await poll(610_000);
+  await poll(659_999);
+  expect(await history()).toEqual([`sched:${id}:600000`, `sched:${id}:60000`]);
+  expect(await (await resumed.req("GET", "/" + id)).json()).toMatchObject({ nextRunAt: 660_000 });
+  await poll(660_000);
+  expect(await history()).toHaveLength(3);
+});
+
+it("recovers an interrupted enqueue with the original payload", async () => {
+  const f = await fixture();
+  const { id } = await f.create();
+  const request = { trigger: "webhook" as const, dedupeKey: "delivery", payload: { name: "original" } };
+  vi.spyOn(f.queue, "enqueue").mockRejectedValueOnce(new Error("Queue unavailable"));
+  await expect(f.service.trigger(id, request)).rejects.toThrow("Queue unavailable");
+  const retry = await f.service.trigger(id, { ...request, payload: { name: "replacement" } });
+  await f.queue.drain("routines");
+  expect(f.runner.mock.calls[0]![0].prompt).toBe("Review original");
+  expect((await f.service.waitFor(id, retry.run.id)).status).toBe("succeeded");
+});
+
+it("lets the worker complete admission if the caller loses the enqueue response", async () => {
+  const f = await fixture();
+  const { id } = await f.create();
+  const enqueue = f.queue.enqueue.bind(f.queue);
+  vi.spyOn(f.queue, "enqueue").mockImplementationOnce(async (...args) => {
+    await enqueue(...args);
+    throw new Error("Connection interrupted");
+  });
+  const request = { trigger: "manual" as const, dedupeKey: "first" };
+  await expect(f.service.trigger(id, request)).rejects.toThrow("Connection interrupted");
+  await f.queue.drain("routines");
+  const retry = await f.service.trigger(id, request);
+  expect(retry).toMatchObject({ created: false, run: { status: "succeeded" } });
+  expect(f.runner).toHaveBeenCalledTimes(1);
+});

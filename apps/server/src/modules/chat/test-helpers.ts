@@ -1,0 +1,264 @@
+/** Shared fixtures for the chat module's tests. Not imported by the server. */
+import { expect } from "vitest";
+import { simulateReadableStream } from "ai";
+import { MockLanguageModelV4 } from "ai/test";
+import {
+  Bot,
+  ComputerSpec,
+  keys,
+  type BotCapabilities,
+  type ComputerCoordinator,
+  type ComputerHandle,
+  type ExecResult,
+  type InstalledMcpServer,
+  type InstalledSkill,
+  type Message,
+  type Provider,
+  type WorkspaceEvent,
+} from "@botyard/core";
+import { createTestApp, type BotyardApp } from "../../app.ts";
+import { createChatModule, type ChatModule, type ChatOptions } from "./index.ts";
+
+export const T0 = 1_760_000_000_000;
+
+export interface Harness extends BotyardApp {
+  chat: ChatModule;
+  /** The app's clock; tests may move it. */
+  clock: { time: number };
+  events: WorkspaceEvent[];
+  call(method: string, path: string, body?: unknown, status?: number): Promise<any>;
+  send(conversationId: string, text: string, extra?: Record<string, unknown>): Promise<Response>;
+  messages(conversationId: string): Promise<Message[]>;
+  addBot(name: string, patch?: Partial<Bot>): Promise<Bot>;
+  addProvider(provider: Partial<Provider> & Pick<Provider, "id" | "kind">, apiKey?: string): Promise<void>;
+  /** Waits for background turns (group follow-ups, approval continuations). */
+  idle(): Promise<void>;
+}
+
+export async function startHarness(options: ChatOptions = {}, env: Record<string, string> = {}): Promise<Harness> {
+  const chat = createChatModule({ demoDelayMs: 0, ...options });
+  const clock = { time: T0 };
+  const app = await createTestApp({ modules: [chat], now: () => clock.time, config: { env } });
+  const events: WorkspaceEvent[] = [];
+  app.ctx.events.subscribe((event) => events.push(event));
+  const harness: Harness = {
+    ...app,
+    chat,
+    clock,
+    events,
+    async call(method, path, body, status = 200) {
+      const res = await app.app.request(`/api/${path}`, {
+        method,
+        ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { "content-type": "application/json" } }),
+      });
+      const raw = await res.text();
+      expect(res.status, raw).toBe(status);
+      return raw ? JSON.parse(raw) : undefined;
+    },
+    send(conversationId, text, extra = {}) {
+      return Promise.resolve(
+        app.app.request("/api/chat", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: conversationId, message: { id: "client-msg", role: "user", parts: [{ type: "text", text }] }, ...extra }),
+        }),
+      );
+    },
+    async messages(conversationId) {
+      return (await harness.call("GET", `conversations/${conversationId}/messages?limit=200`)).items;
+    },
+    async addBot(name, patch = {}) {
+      const now = clock.time;
+      const bot = Bot.parse({
+        id: `bot_${name.toLowerCase()}`,
+        name,
+        role: "",
+        color: "#336699",
+        glyph: "circle",
+        routing: { primary: { provider: "prv_demo", model: "demo" } },
+        computer: ComputerSpec.parse({ enabled: false }),
+        createdAt: now,
+        updatedAt: now,
+        ...patch,
+      });
+      await app.ctx.docs.put(keys.workspace, keys.bot(bot.id), bot);
+      return bot;
+    },
+    async addProvider(provider, apiKey) {
+      const now = clock.time;
+      await app.ctx.docs.put(keys.workspace, keys.provider(provider.id), {
+        name: provider.id,
+        headers: {},
+        createdAt: now,
+        updatedAt: now,
+        ...provider,
+        ...(apiKey ? { apiKeyEnc: app.ctx.secrets.encrypt(apiKey) } : {}),
+      });
+    },
+    idle: () => chat.idle(),
+  };
+  await harness.addProvider({ id: "prv_demo", kind: "mock", name: "Demo" });
+  return harness;
+}
+
+/** Parses an AI SDK UI message stream (SSE) into its chunks. */
+export async function readChunks(res: Response): Promise<any[]> {
+  expect(res.status, res.status === 200 ? "" : await res.clone().text()).toBe(200);
+  expect(res.headers.get("x-vercel-ai-ui-message-stream")).toBe("v1");
+  const text = await res.text();
+  const chunks: any[] = [];
+  for (const block of text.split("\n\n")) {
+    const line = block.trim();
+    if (!line.startsWith("data: ")) continue;
+    const data = line.slice(6);
+    if (data === "[DONE]") continue;
+    chunks.push(JSON.parse(data));
+  }
+  return chunks;
+}
+
+export function streamedText(chunks: any[]): string {
+  return chunks.filter((c) => c.type === "text-delta").map((c) => c.delta).join("");
+}
+
+export interface FakeComputer extends ComputerCoordinator {
+  log: string[];
+  heartbeats: number;
+  leasesHeld: number;
+  exec: (command: string) => Promise<ExecResult> | ExecResult;
+  files: Map<string, string>;
+  acquireDelayMs: number;
+}
+
+export function fakeCoordinator(): FakeComputer {
+  const fake = {
+    log: [] as string[],
+    heartbeats: 0,
+    leasesHeld: 0,
+    acquireDelayMs: 0,
+    files: new Map<string, string>(),
+    exec: (command: string): ExecResult => ({ stdout: `ran: ${command}\n`, stderr: "", exitCode: 0, timedOut: false }),
+    async acquire(botId: string, options: { holder: string }): Promise<ComputerHandle> {
+      fake.log.push(`acquire ${botId} ${options.holder}`);
+      if (fake.acquireDelayMs) await new Promise((r) => setTimeout(r, fake.acquireDelayMs));
+      fake.leasesHeld++;
+      let released = false;
+      return {
+        computerId: `cmp_${botId}`,
+        leaseId: `lease_${fake.log.length}`,
+        exec: async (command) => {
+          fake.log.push(`exec ${command}`);
+          return fake.exec(command);
+        },
+        writeFile: async (path, content) => {
+          fake.files.set(path, typeof content === "string" ? content : new TextDecoder().decode(content));
+        },
+        readFile: async (path) => {
+          const value = fake.files.get(path);
+          if (value === undefined) throw new Error("The file does not exist.");
+          return new TextEncoder().encode(value);
+        },
+        heartbeat: async () => {
+          fake.heartbeats++;
+        },
+        release: async () => {
+          if (released) return;
+          released = true;
+          fake.leasesHeld--;
+          fake.log.push(`release ${botId}`);
+        },
+      };
+    },
+    list: async () => [],
+    get: async () => null,
+    getForBot: async () => null,
+    start: async () => {
+      throw new Error("not used");
+    },
+    stop: async () => {
+      throw new Error("not used");
+    },
+    snapshot: async () => {
+      throw new Error("not used");
+    },
+    events: async () => [],
+    getPolicy: async () => {
+      throw new Error("not used");
+    },
+    setPolicy: async () => {
+      throw new Error("not used");
+    },
+    tick: async () => {},
+    shutdown: async () => {},
+  };
+  return fake as unknown as FakeComputer;
+}
+
+export function fakeCapabilities(skills: InstalledSkill[] = [], mcpServers: InstalledMcpServer[] = []): BotCapabilities {
+  return { forBot: async () => ({ skills, mcpServers }) };
+}
+
+// --- Scripted models -------------------------------------------------------------
+
+
+export type Step =
+  | { text: string }
+  | { tool: string; input: Record<string, unknown> }
+  /** Fails before any content. */
+  | { fail: string }
+  /** Streams some text, then fails. */
+  | { partial: string; fail: string }
+  /** Never produces a chunk. */
+  | { hang: true };
+
+const usage = (n: number) => ({
+  inputTokens: { total: n, noCache: n, cacheRead: undefined, cacheWrite: undefined },
+  outputTokens: { total: n, text: n, reasoning: undefined },
+});
+
+let callCounter = 0;
+
+/**
+ * A model that plays `steps` in order, one per model call (the last one repeats).
+ * `step` may also be a function of the call's prompt.
+ */
+export function scripted(steps: Step[] | ((prompt: unknown[]) => Step), options: { delayMs?: number; providerMetadata?: Record<string, any> } = {}): MockLanguageModelV4 {
+  let index = 0;
+  return new MockLanguageModelV4({
+    doStream: async (call) => {
+      const step = typeof steps === "function" ? steps(call.prompt) : steps[Math.min(index++, steps.length - 1)]!;
+      const finish = (reason: "stop" | "tool-calls") => ({
+        type: "finish" as const,
+        finishReason: { unified: reason, raw: reason },
+        usage: usage(5),
+        ...(options.providerMetadata ? { providerMetadata: options.providerMetadata } : {}),
+      });
+      if ("hang" in step) return { stream: new ReadableStream({ start() {} }) };
+      if ("fail" in step && !("partial" in step)) throw Object.assign(new Error(step.fail), { statusCode: 500 });
+      let chunks: any[];
+      if ("partial" in step) {
+        chunks = [
+          { type: "text-start", id: "t" },
+          { type: "text-delta", id: "t", delta: step.partial },
+          { type: "error", error: new Error(step.fail) },
+        ];
+      } else if ("tool" in step) {
+        const id = `call_${++callCounter}`;
+        chunks = [{ type: "tool-call", toolCallId: id, toolName: step.tool, input: JSON.stringify(step.input) }, finish("tool-calls")];
+      } else {
+        chunks = [{ type: "text-start", id: "t" }, { type: "text-delta", id: "t", delta: step.text }, { type: "text-end", id: "t" }, finish("stop")];
+      }
+      return { stream: simulateReadableStream({ chunks, chunkDelayInMs: options.delayMs ?? 0, initialDelayInMs: 0 }) };
+    },
+  });
+}
+
+/** Text of the last user turn in a model prompt. */
+export function lastUserText(prompt: unknown[]): string {
+  const users = (prompt as { role: string; content: unknown }[]).filter((m) => m.role === "user");
+  const last = users[users.length - 1];
+  if (!last || !Array.isArray(last.content)) return "";
+  return last.content.map((p: any) => p.text ?? "").join("");
+}
+
+export const lastRole = (prompt: unknown[]) => (prompt as { role: string }[])[prompt.length - 1]?.role;

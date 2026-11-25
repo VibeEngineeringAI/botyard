@@ -1,0 +1,25 @@
+{
+  "id": "github-mcp",
+  "type": "mcp",
+  "name": "GitHub",
+  "publisher": "GitHub",
+  "description": "GitHub's official remote MCP server: read and manage repositories, issues, pull requests, code search and Actions.",
+  "version": "1.0.0",
+  "categories": ["engineering", "developer-tools"],
+  "icon": { "glyph": "hex", "color": "#24292F" },
+  "readme": "Connects the bot to GitHub's hosted MCP server at `https://api.githubcopilot.com/mcp/` (source: github.com/github/github-mcp-server).\n\n**Setup**: create a fine-grained personal access token at GitHub → Settings → Developer settings, limited to the repositories the bot should see, with the narrowest permissions that cover what you want it to do (for example read-only Contents, Issues and Pull requests for a reviewing bot). Paste it as `GITHUB_PERSONAL_ACCESS_TOKEN`.\n\nThe server only works with github.com. For GitHub Enterprise Server, run the github-mcp-server container yourself and add it from your own registry.",
+  "permissions": [
+    "Acts on GitHub as the owner of the token you supply, within that token's permissions.",
+    "Can read code, issues and pull requests in the repositories the token can see.",
+    "Can create or change issues, pull requests, branches and files if the token allows writes."
+  ],
+  "tools": ["get_file_contents", "search_code", "search_repositories", "list_issues", "get_issue", "create_issue", "add_issue_comment", "list_pull_requests", "get_pull_request", "create_pull_request", "list_commits"],
+  "secrets": [
+    { "name": "GITHUB_PERSONAL_ACCESS_TOKEN", "label": "GitHub personal access token", "description": "A fine-grained token limited to the repositories and permissions the bot needs.", "required": true }
+  ],
+  "mcp": {
+    "transport": "http",
+    "url": "https://api.githubcopilot.com/mcp/",
+    "headers": { "Authorization": "Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}" }
+  }
+}

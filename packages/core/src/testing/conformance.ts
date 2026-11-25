@@ -9,7 +9,7 @@
  * fine) and that evaluates expiry with the injected `now`.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { ConditionFailedError, MAX_DOC_BYTES, MAX_TRANSACT_OPS, StorageError, type DocumentStore, type ObjectStore } from "../storage.ts";
+import { ConditionFailedError, MAX_DOC_BYTES, MAX_TRANSACT_BYTES, MAX_TRANSACT_OPS, StorageError, type DocumentStore, type ObjectStore } from "../storage.ts";
 import { readAll } from "../memory.ts";
 
 export interface ConformanceClock {
@@ -350,6 +350,18 @@ export function describeDocumentStore(name: string, factory: (clock: Conformance
             { type: "delete", sk: "a" },
           ]),
         ).rejects.toBeInstanceOf(StorageError);
+        expect((await store.query(pk)).items).toHaveLength(0);
+      });
+
+      it("rejects a transaction whose puts together exceed the size limit", async () => {
+        const pk = unique("p");
+        const each = Math.ceil(MAX_TRANSACT_BYTES / 5);
+        await expect(
+          store.transact(
+            pk,
+            Array.from({ length: 6 }, (_, n) => ({ type: "put" as const, sk: `k${n}`, data: { big: "x".repeat(each) } })),
+          ),
+        ).rejects.toMatchObject({ code: "too_large" });
         expect((await store.query(pk)).items).toHaveLength(0);
       });
 

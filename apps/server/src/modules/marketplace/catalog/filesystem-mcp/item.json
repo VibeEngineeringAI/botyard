@@ -1,0 +1,22 @@
+{
+  "id": "filesystem-mcp",
+  "type": "mcp",
+  "name": "Filesystem",
+  "publisher": "Model Context Protocol",
+  "description": "The reference filesystem server: read, write, move and search files inside an allowed directory on the bot's computer.",
+  "version": "1.0.0",
+  "categories": ["files", "developer-tools"],
+  "icon": { "glyph": "square", "color": "#64748B" },
+  "readme": "Runs `npx -y @modelcontextprotocol/server-filesystem /home` inside the bot's computer (source: github.com/modelcontextprotocol/servers, `src/filesystem`). The bot can only touch files under `/home` on its own computer — never the server's disk.\n\n**Requirements**: Node.js with `npx` on the bot's computer, and the computer must have network access the first time so npm can download the package.",
+  "permissions": [
+    "Reads, creates, edits, moves and searches files under /home on the bot's own computer.",
+    "Cannot reach files outside /home or on the Botyard server."
+  ],
+  "tools": ["read_text_file", "read_multiple_files", "write_file", "edit_file", "create_directory", "list_directory", "directory_tree", "move_file", "search_files", "get_file_info", "list_allowed_directories"],
+  "mcp": {
+    "transport": "stdio",
+    "command": "npx",
+    "args": ["-y", "@modelcontextprotocol/server-filesystem", "/home"],
+    "runsOn": "computer"
+  }
+}

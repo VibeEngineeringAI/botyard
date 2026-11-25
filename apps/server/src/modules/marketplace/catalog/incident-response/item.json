@@ -1,0 +1,13 @@
+{
+  "id": "incident-response",
+  "type": "bundle",
+  "name": "Incident response",
+  "publisher": "Botyard",
+  "description": "Summarise a live incident channel, keep a correct cross-time-zone timeline, and draft the postmortem afterwards.",
+  "version": "1.0.0",
+  "categories": ["operations", "engineering"],
+  "icon": { "glyph": "cross", "color": "#EF4444" },
+  "readme": "Installs **Incident postmortem**, **Thread summary** and the **Time** MCP server. During an incident, ask the bot for a catch-up summary of the channel; afterwards, hand it the log and ask for the postmortem draft.",
+  "permissions": ["Reads the incident material you give it.", "Reads the current time on the bot's computer."],
+  "bundle": { "items": ["incident-postmortem", "thread-summary", "time-mcp"] }
+}

@@ -1,0 +1,23 @@
+{
+  "id": "memory-mcp",
+  "type": "mcp",
+  "name": "Memory (knowledge graph)",
+  "publisher": "Model Context Protocol",
+  "description": "The reference memory server: a persistent knowledge graph of entities, relations and observations the bot can store and search.",
+  "version": "1.0.0",
+  "categories": ["memory", "productivity"],
+  "icon": { "glyph": "ring", "color": "#A855F7" },
+  "readme": "Runs `npx -y @modelcontextprotocol/server-memory` inside the bot's computer (source: github.com/modelcontextprotocol/servers, `src/memory`). The graph is stored as a JSON-lines file.\n\n**Where the memory lives**: set `MEMORY_FILE_PATH` to an absolute path on the computer's data disk (for example `/home/memory.jsonl`) so the memory survives computer restarts and snapshots. Left empty, the server uses its default location inside the npm cache, which may be lost.\n\n**Requirements**: Node.js with `npx` on the bot's computer.",
+  "permissions": ["Stores and reads notes about people, projects and facts in a file on the bot's own computer."],
+  "tools": ["create_entities", "create_relations", "add_observations", "delete_entities", "delete_observations", "delete_relations", "read_graph", "search_nodes", "open_nodes"],
+  "secrets": [
+    { "name": "MEMORY_FILE_PATH", "label": "Memory file path", "description": "Absolute path of the memory file on the bot's computer. Not secret, but stored like one.", "required": false }
+  ],
+  "mcp": {
+    "transport": "stdio",
+    "command": "npx",
+    "args": ["-y", "@modelcontextprotocol/server-memory"],
+    "env": { "MEMORY_FILE_PATH": "${MEMORY_FILE_PATH}" },
+    "runsOn": "computer"
+  }
+}

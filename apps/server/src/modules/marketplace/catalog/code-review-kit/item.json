@@ -1,0 +1,13 @@
+{
+  "id": "code-review-kit",
+  "type": "bundle",
+  "name": "Code review kit",
+  "publisher": "Botyard",
+  "description": "Review pull requests straight from GitHub and write the release notes when they ship.",
+  "version": "1.0.0",
+  "categories": ["engineering"],
+  "icon": { "glyph": "diamond", "color": "#8B5CF6" },
+  "readme": "Installs **Pull request review**, **Release notes** and the **GitHub** MCP server. You will be asked for a GitHub personal access token; give it read access to Contents and Pull requests for reviewing, plus write access to Pull requests if the bot should post its review.",
+  "permissions": ["Acts on GitHub with the token you supply.", "Reads pull requests and diffs; posts review comments if the token allows it."],
+  "bundle": { "items": ["pr-review", "release-notes", "github-mcp"] }
+}

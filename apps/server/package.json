@@ -3,7 +3,9 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
-  "exports": { ".": "./src/app.ts" },
+  "exports": {
+    ".": "./src/app.ts"
+  },
   "scripts": {
     "dev": "tsx watch --clear-screen=false src/index.ts",
     "start": "tsx src/index.ts",
@@ -11,10 +13,27 @@
     "typecheck": "tsc --noEmit -p ."
   },
   "dependencies": {
+    "@ai-sdk/mcp": "2.0.104",
+    "@ai-sdk/openai-compatible": "3.0.94",
     "@botyard/core": "workspace:*",
+    "@botyard/queue": "workspace:*",
+    "@botyard/storage-local": "workspace:*",
     "@hono/node-server": "^2.1.0",
+    "@openrouter/ai-sdk-provider": "3.1.0",
+    "ai": "7.0.181",
+    "croner": "11.0.1",
     "hono": "^4.13.0",
+    "unkernel": "0.2.0-261124-c08e977",
     "zod": "^4.6.0"
   },
-  "devDependencies": { "tsx": "^4.23.0", "typescript": "^7.0.2", "vitest": "^5.0.0" }
+  "devDependencies": {
+    "tsx": "^4.23.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.0.0"
+  },
+  "optionalDependencies": {
+    "@botyard/storage-aws": "workspace:*",
+    "@botyard/storage-azure": "workspace:*",
+    "@botyard/storage-gcp": "workspace:*"
+  }
 }

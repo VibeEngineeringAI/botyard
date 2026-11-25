@@ -1,0 +1,13 @@
+{
+  "id": "weekly-status",
+  "type": "skill",
+  "name": "Weekly status report",
+  "publisher": "Botyard",
+  "description": "Turns a week's notes, tickets and commits into a short status report: progress against goals, risks, decisions needed and next week's plan.",
+  "version": "1.0.0",
+  "categories": ["writing", "productivity"],
+  "icon": { "glyph": "square", "color": "#22C55E" },
+  "readme": "Run it from a Friday routine or ask for it directly. Give the bot what happened this week — notes, closed tickets, merged PRs, meeting summaries — and the goals the team is working toward. It writes a report a busy stakeholder can read in a minute: an overall status colour with the reason, progress per goal, risks with what is being done about them, and the decisions needed from the reader.",
+  "permissions": ["Reads the material you give it."],
+  "tools": []
+}

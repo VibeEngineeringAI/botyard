@@ -74,6 +74,7 @@
  * [marketplace]
  *   GET    /api/marketplace/items                    -> { items: MarketplaceItemSummary[] }   (?type, ?q, ?category)
  *   GET    /api/marketplace/items/:id                -> MarketplaceItem & { install?: PublicInstall }
+ *   POST   /api/marketplace/refresh                  -> { registries: RegistryReport[] }   (re-fetches BOTYARD_REGISTRIES)
  *   GET    /api/installs                             -> { items: PublicInstall[] }
  *   PUT    /api/installs/:itemId     InstallInput    -> PublicInstall   (idempotent: installs or updates)
  *   DELETE /api/installs/:itemId                     -> { ok: true }
@@ -223,6 +224,21 @@ export const InstallInput = z.object({
   secrets: z.record(z.string(), z.string()).optional(),
 });
 export type InstallInput = z.infer<typeof InstallInput>;
+
+/** Outcome of fetching one remote registry. */
+export interface RegistryReport {
+  url: string;
+  source: string;
+  ok: boolean;
+  /** Items accepted from this registry. */
+  items: number;
+  /** Items skipped because they failed validation. */
+  invalid: number;
+  /** Items skipped because a built-in item has the same id. */
+  shadowed: number;
+  error?: string;
+  problems: string[];
+}
 
 export type MarketplaceItemDetail = z.infer<typeof MarketplaceItem> & { install?: PublicInstall };
 

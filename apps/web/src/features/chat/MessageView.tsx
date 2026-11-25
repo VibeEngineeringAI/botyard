@@ -1,0 +1,251 @@
+import { memo, type ReactNode } from "react";
+import { Streamdown } from "streamdown";
+import type { Bot } from "@botyard/core";
+import { clockTime } from "../../lib/format.ts";
+import { BotAvatar, Icon, Spinner } from "../../ui/index.ts";
+import { ApprovalCard } from "./ApprovalCard.tsx";
+import { ToolCall, type ToolContext } from "./ToolCall.tsx";
+import { botyardDataPart, toToolView, type ToolView } from "./tools.ts";
+import type { ChatMessage, ChatPart, ResolvedAuthor } from "./types.ts";
+
+export interface MessageViewProps {
+  message: ChatMessage;
+  author: ResolvedAuthor;
+  bots: ReadonlyMap<string, Bot>;
+  /** Display name of the authoring bot's computer. */
+  computerName?: string;
+  /** True while this message is still streaming in. */
+  streaming?: boolean;
+  /** Group chats: "bot turn 2 of 3". */
+  turnLabel?: string;
+  /** Group chats: show the bot's role next to its name. */
+  showRole?: boolean;
+  /** Names to highlight as @mentions in user text. */
+  mentionNames?: string[];
+  onApproval?: (view: ToolView, approved: boolean) => Promise<void>;
+}
+
+export const MessageView = memo(function MessageView(props: MessageViewProps) {
+  const { message, author } = props;
+  if (author.type === "user") return <UserMessage {...props} />;
+  if (author.type === "system") return <SystemNotice text={textOf(message.parts)} at={message.metadata?.createdAt} />;
+  return <BotMessage {...props} bot={author.bot} />;
+});
+
+function textOf(parts: ChatPart[]): string {
+  return parts.map((p) => (p.type === "text" ? p.text : "")).join("\n").trim();
+}
+
+function UserMessage({ message, mentionNames = [] }: MessageViewProps) {
+  return (
+    <div className="flex justify-end">
+      <div className="flex max-w-[min(560px,85%)] flex-col gap-2">
+        {message.parts.map((p, i) =>
+          p.type === "text" ? (
+            <div key={i} className="whitespace-pre-wrap break-words rounded-panel border border-line bg-surface px-3.5 py-2.5">
+              <Mentions text={p.text} names={mentionNames} />
+            </div>
+          ) : p.type === "file" ? (
+            <FileCard key={i} part={p} />
+          ) : null,
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Highlights `@Name` for known names. */
+export function Mentions({ text, names }: { text: string; names: string[] }) {
+  if (!names.length) return <>{text}</>;
+  const escaped = names.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).sort((a, b) => b.length - a.length);
+  const re = new RegExp(`@(${escaped.join("|")})\\b`, "gi");
+  const out: ReactNode[] = [];
+  let last = 0;
+  for (const m of text.matchAll(re)) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    out.push(
+      <span key={m.index} className="font-medium text-accent">
+        {m[0]}
+      </span>,
+    );
+    last = m.index + m[0].length;
+  }
+  out.push(text.slice(last));
+  return <>{out}</>;
+}
+
+/**
+ * A notice from Botyard (role "system"). The group turn-limit notice gets the
+ * dashed "waiting for you" treatment; anything else is a centred note.
+ */
+function SystemNotice({ text, at }: { text: string; at?: number }) {
+  if (!/waiting for you/i.test(text)) return <SystemNote text={text} at={at} />;
+  return (
+    <div role="status" className="flex flex-wrap items-center gap-2.5 rounded-panel border border-dashed border-line bg-sunken px-3.5 py-2.5 text-[13px]">
+      <Icon.Pause size={16} className="text-subtle" />
+      <span className="flex-1">
+        <strong className="font-semibold">Bot turn limit reached</strong> — waiting for you. Bots won't reply to each other again until you post.
+      </span>
+      {at && <span className="font-mono text-[12px] text-subtle">{clockTime(at)}</span>}
+    </div>
+  );
+}
+
+export function SystemNote({ text, at }: { text: string; at?: number }) {
+  return (
+    <div role="note" className="flex items-center gap-2.5 text-[13px] text-subtle">
+      <span className="h-px flex-1 bg-line" />
+      <span className="text-center">{text}</span>
+      {at && <span className="font-mono text-[12px]">{clockTime(at)}</span>}
+      <span className="h-px flex-1 bg-line" />
+    </div>
+  );
+}
+
+function BotMessage({ message, bot, bots, computerName, streaming, turnLabel, showRole, onApproval }: MessageViewProps & { bot: Bot | undefined }) {
+  const name = bot?.name ?? "Bot";
+  const model = message.metadata?.model ?? bot?.routing.primary.model;
+  const at = message.metadata?.createdAt;
+  const ctx: ToolContext = { bot, computerName, bots };
+  const lastIndex = message.parts.length - 1;
+  return (
+    <article aria-label={`${name} said`} className="flex gap-3">
+      {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} /> : <span className="size-8 shrink-0 rounded-control bg-sunken" aria-hidden="true" />}
+      <div className="flex min-w-0 flex-1 flex-col gap-2.5">
+        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+          <strong className="font-semibold">{name}</strong>
+          {showRole && bot?.role && <span className="text-[12px] text-subtle">{bot.role}</span>}
+          {at && <span className="font-mono text-[12px] text-subtle">{clockTime(at)}</span>}
+          {model && (
+            <span className="min-w-0 truncate font-mono text-[12px] text-subtle" title={message.metadata?.fellBack ? "A fallback model answered" : "Model"}>
+              {model}
+              {message.metadata?.fellBack && " (fallback)"}
+            </span>
+          )}
+          {turnLabel && <span className="ml-auto font-mono text-[12px] text-subtle">{turnLabel}</span>}
+        </div>
+        {message.parts.map((p, i) => (
+          <PartView key={partKey(p, i)} part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} />
+        ))}
+        {streaming && message.parts.length === 0 && <Thinking />}
+      </div>
+    </article>
+  );
+}
+
+function partKey(p: ChatPart, i: number): string {
+  const id = (p as { toolCallId?: string }).toolCallId;
+  return id ? `tool-${id}` : `${p.type}-${i}`;
+}
+
+export function Thinking({ label = "Thinking" }: { label?: string }) {
+  return (
+    <span role="status" className="inline-flex items-center gap-2 text-[13px] text-subtle">
+      <Spinner size={12} className="text-busy" />
+      {label}…
+    </span>
+  );
+}
+
+function PartView({
+  part,
+  ctx,
+  botName,
+  streaming,
+  onApproval,
+}: {
+  part: ChatPart;
+  ctx: ToolContext;
+  botName: string;
+  streaming: boolean;
+  onApproval?: (view: ToolView, approved: boolean) => Promise<void>;
+}) {
+  switch (part.type) {
+    case "text":
+      if (!part.text) return null;
+      return (
+        <div className="md">
+          <Streamdown mode={streaming ? "streaming" : "static"} isAnimating={streaming} controls={false} lineNumbers={false}>
+            {part.text}
+          </Streamdown>
+        </div>
+      );
+    case "reasoning":
+      return <Reasoning text={part.text} streaming={streaming || part.state === "streaming"} />;
+    case "file":
+      return <FileCard part={part} />;
+    case "source-url":
+      return (
+        <a href={part.url} target="_blank" rel="noreferrer" className="inline-flex max-w-full items-center gap-1.5 self-start truncate text-[13px]">
+          <Icon.File size={14} />
+          {part.title ?? part.url}
+        </a>
+      );
+    case "step-start":
+      return null;
+    case "data-botyard-status":
+    case "data-botyard-note": {
+      const d = botyardDataPart(part);
+      if (!d) return null;
+      if (d.kind === "note")
+        return (
+          <p className="m-0 flex items-start gap-2 text-[13px] text-subtle">
+            <Icon.Info size={15} className="mt-0.5 shrink-0" />
+            {d.text}
+          </p>
+        );
+      return (
+        <p className="m-0 flex items-center gap-2 text-[12px] text-subtle">
+          <Icon.Alert size={14} className={d.reason === "aborted" ? "" : "text-danger"} />
+          {d.reason === "aborted" ? "Stopped before finishing" : `Didn't finish${d.error ? `: ${d.error}` : ""}`}
+        </p>
+      );
+    }
+    default: {
+      const view = toToolView(part);
+      if (!view) return null; // data-* and future part types are not shown.
+      if (view.approval && (view.state === "approval-requested" || view.state === "approval-responded")) {
+        return (
+          <ApprovalCard
+            view={view}
+            botName={botName}
+            computerName={ctx.computerName}
+            onRespond={(ok) => (onApproval ? onApproval(view, ok) : Promise.reject(new Error("Approvals aren't available here.")))}
+          />
+        );
+      }
+      return <ToolCall view={view} ctx={ctx} />;
+    }
+  }
+}
+
+export function Reasoning({ text, streaming }: { text: string; streaming?: boolean }) {
+  return (
+    <details className="group rounded-panel text-[13px] text-subtle">
+      <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 rounded-control py-0.5 hover:text-ink [&::-webkit-details-marker]:hidden">
+        <Icon.ChevronRight size={14} className="transition-transform group-open:rotate-90" />
+        <Icon.Brain size={14} />
+        {streaming ? "Thinking…" : "Reasoning"}
+      </summary>
+      <div className="mt-1.5 whitespace-pre-wrap border-l-2 border-line pl-3 leading-normal">{text}</div>
+    </details>
+  );
+}
+
+function FileCard({ part }: { part: Extract<ChatPart, { type: "file" }> }) {
+  if (part.mediaType.startsWith("image/")) {
+    return <img src={part.url} alt={part.filename ?? "Image"} className="max-h-[320px] max-w-full self-start rounded-panel border border-line" />;
+  }
+  return (
+    <div className="flex items-center gap-3 rounded-panel border border-line bg-surface px-3.5 py-3">
+      <Icon.File size={20} className="shrink-0 text-subtle" />
+      <div className="flex min-w-0 flex-1 flex-col">
+        <strong className="truncate font-semibold">{part.filename ?? "File"}</strong>
+        <span className="font-mono text-[12px] text-subtle">{part.mediaType}</span>
+      </div>
+      <a href={part.url} target="_blank" rel="noreferrer" download={part.filename} className="inline-flex h-9 items-center rounded-control border border-line px-3.5 text-[13px] font-medium text-ink hover:bg-sunken hover:no-underline">
+        Open
+      </a>
+    </div>
+  );
+}

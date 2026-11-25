@@ -1,0 +1,19 @@
+{
+  "id": "time-mcp",
+  "type": "mcp",
+  "name": "Time",
+  "publisher": "Model Context Protocol",
+  "description": "The reference time server: current time in any IANA time zone and conversions between zones.",
+  "version": "1.0.0",
+  "categories": ["productivity", "utilities"],
+  "icon": { "glyph": "circle", "color": "#EAB308" },
+  "readme": "Runs `uvx mcp-server-time` inside the bot's computer (source: github.com/modelcontextprotocol/servers, `src/time`). Useful for scheduling across time zones and for building incident timelines.\n\n**Requirements**: `uv` (which provides `uvx`) on the bot's computer.",
+  "permissions": ["Reads the current time; it has no other access."],
+  "tools": ["get_current_time", "convert_time"],
+  "mcp": {
+    "transport": "stdio",
+    "command": "uvx",
+    "args": ["mcp-server-time"],
+    "runsOn": "computer"
+  }
+}

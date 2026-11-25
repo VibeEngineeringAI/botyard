@@ -1,0 +1,278 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { BotGlyph, ComputerSpec, MemoryDocumentStore, keys, type Bot, type Conversation, type Provider } from "@botyard/core";
+import { createTestApp, type BotyardApp } from "../../app.ts";
+import botsModule from "./index.ts";
+
+const apps: BotyardApp[] = [];
+const secret = "sk-private-fixture-never-echo";
+let time = 1_700_000_000_000;
+async function start(env: Record<string, string> = { BOTYARD_SEED: "off" }, docs?: MemoryDocumentStore) {
+  const instance = await createTestApp({ modules: [botsModule], now: () => time, config: { env }, docs: docs ?? new MemoryDocumentStore(), silent: false });
+  apps.push(instance);
+  async function call(method: string, path: string, body?: unknown, status = 200) {
+    const res = await instance.app.request("/api/" + path, {
+      method, ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { "Content-Type": "application/json" } }),
+    });
+    const raw = await res.text();
+    expect(raw).not.toContain(secret);
+    expect(raw).not.toContain("apiKeyEnc");
+    expect(res.status, raw).toBe(status);
+    const json = JSON.parse(raw);
+    if (status >= 400) expect(json).toEqual({ error: { code: expect.any(String), message: expect.any(String) } });
+    return json;
+  }
+  return { ...instance, call };
+}
+afterEach(async () => {
+  await Promise.all(apps.splice(0).map(app => app.close()));
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  time = 1_700_000_000_000;
+});
+const ref = (provider: string) => ({ provider, model: "demo" });
+const botInput = (name: string, provider = "prv_demo") => ({ name, routing: { primary: ref(provider) } });
+
+describe("providers", () => {
+  it("encrypts keys, preserves omitted fields and removes a key on null", async () => {
+    const { call, ctx } = await start();
+    const provider = await call("POST", "providers", { name: "Router", kind: "openrouter", headers: { "X-App": "botyard" }, apiKey: secret }, 201);
+    expect(provider).toMatchObject({ id: expect.stringMatching(/^prv_/), baseUrl: "https://openrouter.ai/api/v1", hasApiKey: true });
+    const path = "providers/" + provider.id;
+    async function stored() { return (await ctx.docs.get<Provider>(keys.workspace, keys.provider(provider.id)))!.data; }
+    expect(JSON.stringify(await stored())).not.toContain(secret);
+    expect(ctx.secrets.decrypt((await stored()).apiKeyEnc!)).toBe(secret);
+    expect(await call("GET", "providers")).toEqual({ items: [provider] });
+    expect(await call("PATCH", path, { name: "Renamed" })).toEqual({ ...provider, name: "Renamed" });
+    expect(ctx.secrets.decrypt((await stored()).apiKeyEnc!)).toBe(secret);
+    await call("PATCH", path, { apiKey: "replacement" });
+    expect(ctx.secrets.decrypt((await stored()).apiKeyEnc!)).toBe("replacement");
+    expect(await call("PATCH", path, { apiKey: null })).toMatchObject({ hasApiKey: false });
+    expect(await stored()).not.toHaveProperty("apiKeyEnc");
+    expect(await call("DELETE", path)).toEqual({ ok: true });
+    expect(await call("GET", "providers")).toEqual({ items: [] });
+  });
+
+  it("validates URLs on creation and merged updates", async () => {
+    const { call } = await start();
+    await call("POST", "providers", { name: "Gateway", kind: "openai-compatible" }, 400);
+    for (const baseUrl of ["file:///tmp/foo", "ftp://example.org", "not a URL"]) {
+      await call("POST", "providers", { name: "Invalid", kind: "openrouter", baseUrl }, 400);
+    }
+    const p = await call("POST", "providers", { name: "Demo", kind: "mock" }, 201);
+    await call("PATCH", "providers/" + p.id, { kind: "openai-compatible" }, 400);
+    await call("PATCH", "providers/" + p.id, { baseUrl: "file:///etc" }, 400);
+  });
+
+  it.each(["openrouter", "openai-compatible"])("normalizes and caches %s models by provider version for five minutes", async kind => {
+    const store = new MemoryDocumentStore();
+    const { call } = await start(undefined, store);
+    const peer = await start(undefined, store);
+    const fetcher = vi.fn(async () => Response.json({ data: [{ id: "one", name: "One", context_length: 8192 }, { id: "two" }] }));
+    vi.stubGlobal("fetch", fetcher);
+    const p = await call("POST", "providers", { kind, name: "Gateway", baseUrl: "http://gateway.test/v1/", apiKey: secret, headers: { "X-App": "bots" } }, 201);
+    const path = "providers/" + p.id;
+    expect(await call("POST", path + "/test")).toMatchObject({ ok: true, latencyMs: expect.any(Number) });
+    expect(fetcher).toHaveBeenCalledWith(new URL("http://gateway.test/v1/models"), expect.objectContaining({
+      method: "GET", headers: new Headers({ Authorization: "Bearer " + secret, "X-App": "bots" }), signal: expect.any(AbortSignal), redirect: "manual",
+    }));
+    const expected = { items: [{ id: "one", name: "One", contextLength: 8192 }, { id: "two" }] };
+    expect(await call("GET", path + "/models")).toEqual(expected);
+    time += 299_999;
+    expect(await call("GET", path + "/models")).toEqual(expected);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    time++;
+    await call("GET", path + "/models");
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    await peer.call("PATCH", path, { baseUrl: "http://another.test" });
+    await call("GET", path + "/models");
+    expect(fetcher).toHaveBeenCalledTimes(4);
+  });
+
+  it("keeps upstream error text, redirects and secrets out of responses and logs", async () => {
+    const { call } = await start();
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const p = await call("POST", "providers", { name: "Router", kind: "openrouter", apiKey: secret }, 201);
+    const path = "providers/" + p.id;
+    const fetcher = vi.fn();
+    vi.stubGlobal("fetch", fetcher);
+    for (const status of [401, 302]) {
+      fetcher.mockResolvedValueOnce(new Response(secret, { status, statusText: secret, headers: { location: "https://another.test" } }));
+      expect(await call("POST", path + "/test")).toMatchObject({ ok: false, message: expect.stringContaining(String(status)), latencyMs: expect.any(Number) });
+    }
+    fetcher.mockRejectedValueOnce(new Error(secret));
+    await call("GET", path + "/models", undefined, 502);
+    fetcher.mockResolvedValueOnce(Response.json({ data: [{ id: secret }] }));
+    await call("GET", path + "/models", undefined, 502);
+    fetcher.mockResolvedValueOnce(Response.json({ wrong: [] }));
+    await call("GET", path + "/models", undefined, 502);
+    expect(fetcher).toHaveBeenCalledTimes(5);
+    expect(JSON.stringify(log.mock.calls)).not.toContain(secret);
+  });
+
+  it("bounds the provider request and reports a timeout without exposing the fetch error", async () => {
+    const { call } = await start({});
+    const controller = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
+    vi.stubGlobal("fetch", vi.fn(async (_url: URL, options: RequestInit) => {
+      expect(options.signal).toBe(controller.signal);
+      controller.abort();
+      throw new Error(secret);
+    }));
+    const provider = await call("POST", "providers", { kind: "openrouter", name: "Router", apiKey: secret }, 201);
+    expect(await call("POST", "providers/" + provider.id + "/test")).toMatchObject({ ok: false, message: "The provider timed out." });
+    expect(timeout).toHaveBeenCalledWith(10_000);
+  });
+
+  it("serves mock models and connectivity without a network call", async () => {
+    const { call } = await start({});
+    const fetcher = vi.fn();
+    vi.stubGlobal("fetch", fetcher);
+    expect(await call("POST", "providers/prv_demo/test")).toMatchObject({ ok: true });
+    expect(await call("GET", "providers/prv_demo/models")).toEqual({ items: [{ id: "demo" }] });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+});
+
+describe("bots", () => {
+  it("allocates eight unique defaults, lists by name, and publishes committed changes", async () => {
+    const { call, ctx } = await start();
+    const events: unknown[] = [];
+    ctx.events.subscribe(e => events.push(e));
+    const p = await call("POST", "providers", { name: "Demo", kind: "mock" }, 201);
+    const names = [..."HGFEDCBA"];
+    const bots = await Promise.all(names.map(name => call("POST", "bots", botInput(name, p.id), 201)));
+    expect(new Set(bots.map(b => b.color)).size).toBe(8);
+    expect(bots.map(b => b.glyph).sort()).toEqual([...BotGlyph.options].sort());
+    expect(bots[0].computer).toEqual(ComputerSpec.parse({}));
+    expect((await call("GET", "bots")).items.map((b: Bot) => b.name)).toEqual(names.toSorted());
+    const path = "bots/" + bots[0].id;
+    expect(await call("GET", path)).toEqual(bots[0]);
+    expect(await call("PATCH", path, { glyph: "ring", color: "#F0A020" })).toMatchObject({ glyph: "ring", color: "#F0A020" });
+    expect(await call("DELETE", path)).toEqual({ ok: true });
+    expect(events).toHaveLength(10);
+    expect(events.slice(-2)).toEqual(Array(2).fill({ type: "bot.changed", botId: bots[0].id }));
+  });
+
+  it("checks names and every reference on creates and merged patches", async () => {
+    const { call } = await start({});
+    await call("POST", "bots", botInput("aTLas"), 409);
+    await call("PATCH", "bots/bot_atlas", { name: "JUNO" }, 409);
+    await call("POST", "bots", { ...botInput("New"), color: "red" }, 400);
+    for (const fields of [
+      { routing: { primary: ref("missing") } },
+      { routing: { primary: ref("prv_demo"), cheap: ref("missing") } },
+      { routing: { primary: ref("prv_demo"), fallbacks: [ref("missing")] } },
+      { canMessage: ["bot_juno", "missing"] },
+    ]) {
+      expect((await call("POST", "bots", { ...botInput("New"), ...fields }, 400)).error.message).toContain("missing");
+      expect((await call("PATCH", "bots/bot_atlas", fields, 400)).error.message).toContain("missing");
+    }
+    expect(await call("PATCH", "bots/bot_atlas", { canMessage: ["bot_juno"] })).toMatchObject({ canMessage: ["bot_juno"] });
+  });
+
+  it("preserves concurrent edits from two servers and enforces unique names across records", async () => {
+    const docs = new MemoryDocumentStore();
+    const a = await start({}, docs);
+    const b = await start({}, docs);
+    await Promise.all([
+      a.call("PATCH", "bots/bot_atlas", { role: "Analyst" }),
+      b.call("PATCH", "bots/bot_atlas", { instructions: "Check the sources." }),
+      a.call("PATCH", "bots/bot_atlas", { name: "Ada" }),
+    ]);
+    expect(await b.call("GET", "bots/bot_atlas")).toMatchObject({ name: "Ada", role: "Analyst", instructions: "Check the sources." });
+    const responses = await Promise.all([a, b].map((peer, i) => peer.app.request("/api/bots", {
+      method: "POST", body: JSON.stringify(botInput(i ? "SAGE" : "Sage")),
+    })));
+    expect(responses.map(r => r.status).sort()).toEqual([201, 409]);
+  });
+
+  it("keeps provider deletion and routing changes consistent across servers", async () => {
+    const docs = new MemoryDocumentStore();
+    const a = await start({}, docs);
+    const b = await start({}, docs);
+    const provider = await a.call("POST", "providers", { kind: "mock", name: "Spare" }, 201);
+    const [patch, remove] = await Promise.all([
+      a.app.request("/api/bots/bot_atlas", { method: "PATCH", body: JSON.stringify({ routing: { primary: ref(provider.id) } }) }),
+      b.app.request("/api/providers/" + provider.id, { method: "DELETE" }),
+    ]);
+    const bot = await a.call("GET", "bots/bot_atlas");
+    if (remove.status === 200) {
+      expect(patch.status).toBe(400);
+      expect(bot.routing.primary.provider).toBe("prv_demo");
+    } else {
+      expect(remove.status).toBe(409);
+      expect(patch.status).toBe(200);
+      expect(bot.routing.primary.provider).toBe(provider.id);
+      expect(await docs.get(keys.workspace, keys.provider(provider.id))).toBeTruthy();
+    }
+  });
+
+  it("guards primary, fallback and cheap providers and preserves conversations on deletion", async () => {
+    const { call, ctx } = await start({});
+    const p = await call("POST", "providers", { name: "Backup", kind: "mock" }, 201);
+    await call("PATCH", "bots/bot_atlas", { routing: { primary: ref(p.id) } });
+    await call("PATCH", "bots/bot_juno", { routing: { primary: ref("prv_demo"), fallbacks: [ref(p.id)] } });
+    await call("PATCH", "bots/bot_wren", { routing: { primary: ref("prv_demo"), cheap: ref(p.id) } });
+    const path = "providers/" + p.id;
+    const conflict = await call("DELETE", path, undefined, 409);
+    for (const name of ["Atlas", "Juno", "Wren"]) {
+      expect(conflict.error.message).toContain(name);
+      await call("DELETE", "bots/bot_" + name.toLowerCase());
+    }
+    await call("DELETE", path);
+    expect((await ctx.docs.get<Conversation>(keys.workspace, keys.conversation("conv_launch")))?.data.botIds).toContain("bot_atlas");
+  });
+
+  it("returns structured errors for absent records and malformed JSON", async () => {
+    const { app, call } = await start();
+    for (const [method, path] of [
+      ["GET", "bots/gone"], ["PATCH", "bots/gone"], ["DELETE", "bots/gone"], ["PATCH", "providers/gone"],
+      ["DELETE", "providers/gone"], ["GET", "providers/gone/models"], ["POST", "providers/gone/test"],
+    ] as const) {
+      expect((await call(method, path, method === "PATCH" ? {} : undefined, 404)).error.code).toBe("not_found");
+    }
+    const response = await app.request("/api/bots", { method: "POST", body: "{" });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: "invalid_json", message: expect.any(String) } });
+  });
+});
+
+describe("first run", () => {
+  it.each([false, true])("seeds once across concurrent starts and restarts (OpenRouter %s)", async keyed => {
+    const env: Record<string, string> = keyed ? { OPENROUTER_API_KEY: secret } : {};
+    const docs = new MemoryDocumentStore();
+    const [a] = await Promise.all([start(env, docs), start(env, docs)]);
+    const before = await docs.query(keys.workspace);
+    time++;
+    await start(env, docs);
+    expect(await docs.query(keys.workspace)).toEqual(before);
+    const bots: Bot[] = (await a.call("GET", "bots")).items;
+    expect(bots.map(b => [b.name, b.role])).toEqual([["Atlas", "Research"], ["Juno", "Ops"], ["Pike", "Support triage"], ["Wren", "Release notes"]]);
+    expect(new Set(bots.map(b => b.color)).size).toBe(4);
+    expect(new Set(bots.map(b => b.glyph)).size).toBe(4);
+    for (const bot of bots) {
+      expect(bot.routing).toEqual(keyed ? { primary: { provider: "prv_openrouter", model: "openrouter/auto" }, fallbacks: [ref("prv_demo")] } : { primary: ref("prv_demo"), fallbacks: [] });
+      expect(bot.computer).toMatchObject({ enabled: true, memoryMiB: 256, distro: "alpine" });
+    }
+    expect((await a.call("GET", "providers")).items).toHaveLength(keyed ? 2 : 1);
+    if (keyed) {
+      const doc = await docs.get<Provider>(keys.workspace, keys.provider("prv_openrouter"));
+      expect(a.ctx.secrets.decrypt(doc!.data.apiKeyEnc!)).toBe(secret);
+      expect(JSON.stringify(before)).not.toContain(secret);
+    }
+    const convs = (await docs.query<Conversation>(keys.workspace, { prefix: keys.conversation("") })).items.map(d => d.data);
+    expect(convs).toHaveLength(5);
+    expect(convs.filter(c => c.kind === "direct").map(c => c.botIds)).toEqual(bots.map(b => [b.id]));
+    expect(convs.find(c => c.kind === "group")).toMatchObject({ id: "conv_launch", title: "Launch room", botIds: ["bot_atlas", "bot_juno", "bot_wren"] });
+  });
+
+  it("honors seed off and leaves an existing workspace alone", async () => {
+    const docs = new MemoryDocumentStore();
+    const { call } = await start({ BOTYARD_SEED: "off", OPENROUTER_API_KEY: secret }, docs);
+    expect((await docs.query(keys.workspace)).items).toEqual([]);
+    await call("POST", "providers", { name: "Existing", kind: "mock" }, 201);
+    const before = await docs.query(keys.workspace);
+    await start({}, docs);
+    expect(await docs.query(keys.workspace)).toEqual(before);
+  });
+});

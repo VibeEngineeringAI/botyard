@@ -1,0 +1,13 @@
+{
+  "id": "pr-review",
+  "type": "skill",
+  "name": "Pull request review",
+  "publisher": "Botyard",
+  "description": "Reviews a pull request diff for correctness, security, tests and clarity, and writes prioritised, actionable review comments.",
+  "version": "1.0.0",
+  "categories": ["engineering"],
+  "icon": { "glyph": "diamond", "color": "#8B5CF6" },
+  "readme": "Paste a diff (or let the bot fetch the pull request through the GitHub MCP server) and get a review that leads with real problems: bugs, security issues, missing tests and breaking changes, each anchored to a file and line with a suggested fix. Style nits are grouped at the end and kept short.\n\nThe skill ships a `review-checklist.md` the bot walks through on every review.",
+  "permissions": ["Reads the diff and any pull request you point it at."],
+  "tools": []
+}

@@ -1,0 +1,13 @@
+{
+  "id": "thread-summary",
+  "type": "skill",
+  "name": "Thread summary",
+  "publisher": "Botyard",
+  "description": "Condenses a long chat, email or issue thread into decisions, open questions, action items with owners, and what changed since you last looked.",
+  "version": "1.0.0",
+  "categories": ["writing", "productivity", "support"],
+  "icon": { "glyph": "ring", "color": "#14B8A6" },
+  "readme": "Hand the bot a long thread — a Slack export, an email chain, a GitHub issue — and get back what was decided, what is still open, and who owes what. It attributes positions to people, keeps dates, and marks anything it is unsure about instead of smoothing it over.",
+  "permissions": ["Reads the text you give it."],
+  "tools": []
+}

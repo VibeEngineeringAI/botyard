@@ -1,0 +1,88 @@
+import { expandTemplate, type Job, type WebhookDelivery } from "@botyard/core";
+import { type AppContext, need } from "../../context.ts";
+import { change, type Delivery, type Reference } from "./deliveries.ts";
+
+export const backoff = (attempt: number) => Math.min(300_000, 2000 * 2 ** (attempt - 1));
+
+export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
+  const ref = job.payload;
+  const delivery = await change(ctx, ref, (d) => {
+    if (d.jobId !== job.id || d.jobAttempt >= job.attempts || d.status === "processed" || d.status === "failed") {
+      return null;
+    }
+    return { ...d, status: "processing", jobAttempt: job.attempts, attempts: d.attempts + 1, nextAttemptAt: undefined };
+  });
+  const owns = (d: Delivery) => d.jobId === job.id && d.jobAttempt === job.attempts && d.status === "processing";
+  if (!owns(delivery)) return;
+  let result: WebhookDelivery["result"];
+  let runnerRejected = false;
+  try {
+    const object = await ctx.objects.get(delivery.request.bodyKey!);
+    if (!object) throw new Error("The webhook body is unavailable.");
+    const text = new TextDecoder().decode(await object.bytes());
+    const mime = delivery.request.contentType?.split(";")[0]?.trim().toLowerCase() ?? "";
+    const payload: unknown = mime.endsWith("/json") || mime.endsWith("+json") ? JSON.parse(text) : text;
+    const target = delivery.target;
+    if (target.type === "routine") {
+      const routines = need(ctx, "routines");
+      const { run } = await routines.trigger(target.routineId, {
+        trigger: "webhook",
+        dedupeKey: "dlv:" + delivery.id,
+        payload,
+      });
+      const finished = await routines.waitFor(target.routineId, run.id);
+      if (finished.status !== "succeeded") {
+        throw new Error(finished.error ?? "The routine did not finish successfully.");
+      }
+      result = { ok: true, runId: run.id, conversationId: finished.conversationId, summary: finished.resultPreview };
+    } else {
+      const runner = need(ctx, "runner");
+      const prompt = expandTemplate(target.promptTemplate, payload);
+      // BotRunner has no idempotency token. An unresolved marker survives even a
+      // manual retry, so an uncertain dispatch can never start a second bot.
+      const marked = await change(ctx, ref, (d) => {
+        if (!owns(d)) return null;
+        if (d.botStarted) throw new Error("The previous bot run has an unknown outcome.");
+        return { ...d, botStarted: true };
+      });
+      if (!owns(marked)) return;
+      try {
+        const run = await runner.run({
+          botId: target.botId,
+          prompt,
+          trigger: { type: "webhook", ref: delivery.id },
+          title: delivery.title,
+        });
+        result = { ok: true, conversationId: run.conversationId, summary: run.text.slice(0, 500) };
+      } catch (error) {
+        runnerRejected = true;
+        throw error;
+      }
+    }
+  } catch (error) {
+    const message = (error instanceof Error ? error.message : String(error)).slice(0, 2000);
+    const failed = job.attempts >= job.maxAttempts;
+    await change(ctx, ref, (d) =>
+      owns(d)
+        ? {
+          ...d,
+          status: failed ? "failed" : "retrying",
+          error: message,
+          botStarted: runnerRejected ? undefined : d.botStarted,
+          nextAttemptAt: failed ? undefined : ctx.now() + backoff(job.attempts),
+          ...(failed && { processedAt: ctx.now(), result: { ok: false } }),
+        }
+        : null);
+    throw new Error(message);
+  }
+  await change(ctx, ref, (d) =>
+    owns(d)
+      ? {
+        ...d,
+        status: "processed",
+        processedAt: ctx.now(),
+        result,
+        error: undefined,
+      }
+      : null);
+}

@@ -1,0 +1,13 @@
+{
+  "id": "support-triage",
+  "type": "skill",
+  "name": "Support ticket triage",
+  "publisher": "Botyard",
+  "description": "Reads an incoming support ticket and returns its category, severity, a routing suggestion, missing information and a first reply draft.",
+  "version": "1.0.0",
+  "categories": ["support"],
+  "icon": { "glyph": "triangle", "color": "#F97316" },
+  "readme": "Paste a support ticket (or point a webhook routine at your help desk) and the bot produces a consistent triage card: category, severity from the bundled rubric, who should own it, what information is missing, and a short, honest first reply.\n\nThe severity rubric ships with the skill as `severity-rubric.md`; edit your own copy by forking the item if your support tiers differ.",
+  "permissions": ["Reads the ticket text you give it.", "Drafts replies; it does not send anything unless another tool lets it."],
+  "tools": []
+}

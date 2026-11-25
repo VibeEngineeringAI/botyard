@@ -1,0 +1,13 @@
+{
+  "id": "support-desk",
+  "type": "bundle",
+  "name": "Support desk",
+  "publisher": "Botyard",
+  "description": "Everything a support bot needs to triage incoming tickets and catch teammates up on long customer threads.",
+  "version": "1.0.0",
+  "categories": ["support"],
+  "icon": { "glyph": "triangle", "color": "#F97316" },
+  "readme": "Installs **Support ticket triage** and **Thread summary**. Pair it with a webhook from your help desk and a routine that triages each new ticket as it arrives.",
+  "permissions": ["Reads the tickets and threads you give it.", "Drafts replies; it does not send them."],
+  "bundle": { "items": ["support-triage", "thread-summary"] }
+}

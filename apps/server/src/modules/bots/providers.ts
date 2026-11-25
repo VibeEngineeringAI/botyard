@@ -1,0 +1,133 @@
+import { STATUS_CODES } from "node:http";
+import { Provider, ProviderInput, ProviderPatch, keys, newId, type PublicProvider } from "@botyard/core";
+import type { Hono } from "hono";
+import { z } from "zod";
+import { HttpError, notFound, type AppContext } from "../../context.ts";
+import { queryAll, readJson, update } from "../../lib/http.ts";
+import { changeWorkspace, listBots, providerIds, readPatch } from "./workspace.ts";
+
+export const openRouterUrl = "https://openrouter.ai/api/v1";
+
+function publicProvider({ apiKeyEnc, ...rest }: Provider): PublicProvider {
+  return { ...rest, hasApiKey: Boolean(apiKeyEnc) };
+}
+
+function configure(ctx: AppContext, current: Provider, patch: ProviderPatch) {
+  const { apiKey, ...fields } = patch;
+  const provider = { ...current, ...fields, updatedAt: ctx.now() };
+  if (provider.kind === "openrouter") provider.baseUrl ??= openRouterUrl;
+  if (provider.kind === "openai-compatible" && !provider.baseUrl) {
+    throw new HttpError(400, "invalid_request", "An OpenAI-compatible provider needs a base URL.");
+  }
+  if (provider.baseUrl) {
+    const url = URL.parse(provider.baseUrl);
+    if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+      throw new HttpError(400, "invalid_request", "Use an HTTP or HTTPS base URL without embedded credentials.");
+    }
+  }
+  if (apiKey === null) delete provider.apiKeyEnc;
+  else if (apiKey !== undefined) provider.apiKeyEnc = ctx.secrets.encrypt(apiKey);
+  return provider;
+}
+
+const catalog = z.object({
+  data: z.array(z.object({ id: z.string(), name: z.string().nullish(), context_length: z.number().nullish() })),
+});
+type Model = { id: string; name?: string; contextLength?: number };
+
+async function fetchModels(ctx: AppContext, provider: Provider): Promise<Model[]> {
+  if (provider.kind === "mock") return [{ id: "demo" }];
+  const signal = AbortSignal.timeout(10_000);
+  try {
+    const url = new URL(provider.baseUrl ?? openRouterUrl);
+    url.pathname = url.pathname.replace(/\/+$/, "") + "/models";
+    const headers = new Headers(provider.headers);
+    const key = provider.apiKeyEnc && ctx.secrets.decrypt(provider.apiKeyEnc);
+    if (key) headers.set("Authorization", `Bearer ${key}`);
+    const response = await fetch(url, { method: "GET", headers, signal, redirect: "manual" });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new HttpError(502, "provider_error", `Provider returned HTTP ${response.status} (${STATUS_CODES[response.status] ?? "request failed"}).`);
+    }
+    const parsed = catalog.safeParse(await response.json());
+    if (!parsed.success) throw new HttpError(502, "provider_error", "The provider returned an invalid model list.");
+    return parsed.data.data.map(({ id, name, context_length }) => {
+      if (key && (id.includes(key) || name?.includes(key))) {
+        throw new HttpError(502, "provider_error", "The provider returned an invalid model list.");
+      }
+      return { id, ...(name != null && { name }), ...(context_length != null && { contextLength: context_length }) };
+    });
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    // Fetch exceptions, remote status text and response bodies may echo credentials.
+    throw new HttpError(502, "provider_error", signal.aborted ? "The provider timed out." : "Could not read the provider's model list.");
+  }
+}
+
+export function registerProviders(app: Hono, ctx: AppContext) {
+  const cache = new Map<string, { version: number; expires: number; items: Model[] }>();
+  async function get(id: string) {
+    const doc = await ctx.docs.get<Provider>(keys.workspace, keys.provider(id));
+    if (!doc) throw notFound("Provider");
+    return doc;
+  }
+  app.get("/api/providers", async c => {
+    const docs = await queryAll<Provider>(ctx.docs, keys.workspace, { prefix: keys.provider("") });
+    return c.json({ items: docs.map(doc => publicProvider(doc.data)) });
+  });
+  app.post("/api/providers", async c => {
+    const input = await readJson(c, ProviderInput);
+    const now = ctx.now();
+    const provider = configure(ctx, {
+      id: newId("prv", now), name: input.name, kind: input.kind, headers: {}, createdAt: now, updatedAt: now,
+    }, input);
+    await changeWorkspace(ctx, async () => ({
+      ops: [{ type: "put", sk: keys.provider(provider.id), data: provider, condition: "absent" }], result: true,
+    }));
+    return c.json(publicProvider(provider), 201);
+  });
+  app.patch("/api/providers/:id", async c => {
+    const id = c.req.param("id");
+    const patch = await readPatch(c, ProviderPatch);
+    const next = await update<Provider>(ctx.docs, keys.workspace, keys.provider(id), current => {
+      if (!current) throw notFound("Provider");
+      return configure(ctx, current, patch);
+    });
+    cache.delete(id);
+    return c.json(publicProvider(next!));
+  });
+  app.delete("/api/providers/:id", async c => {
+    const id = c.req.param("id");
+    await changeWorkspace(ctx, async () => {
+      const doc = await get(id);
+      const names = (await listBots(ctx)).filter(b => providerIds(b.routing).has(id)).map(b => b.name);
+      if (names.length) throw new HttpError(409, "conflict", `Provider is used by ${names.join(", ")}.`);
+      return { ops: [{ type: "delete", sk: doc.sk, condition: { version: doc.version } }], result: true };
+    });
+    cache.delete(id);
+    return c.json({ ok: true });
+  });
+  app.post("/api/providers/:id/test", async c => {
+    const doc = await get(c.req.param("id"));
+    const start = performance.now();
+    let ok = true;
+    let message = "The provider is reachable.";
+    try {
+      await fetchModels(ctx, doc.data);
+    } catch (error) {
+      if (!(error instanceof HttpError)) throw error;
+      ok = false;
+      message = error.message;
+    }
+    return c.json({ ok, message, latencyMs: Math.round(performance.now() - start) });
+  });
+  app.get("/api/providers/:id/models", async c => {
+    const id = c.req.param("id");
+    const doc = await get(id);
+    const cached = cache.get(id);
+    if (cached && cached.version === doc.version && cached.expires > ctx.now()) return c.json({ items: cached.items });
+    const items = await fetchModels(ctx, doc.data);
+    cache.set(id, { version: doc.version, expires: ctx.now() + 300_000, items });
+    return c.json({ items });
+  });
+}

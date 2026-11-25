@@ -1,0 +1,78 @@
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
+import type { Bot, Computer } from "@botyard/core";
+import { api } from "../../lib/api.ts";
+import { qk } from "../../lib/queryKeys.ts";
+import { toChatMessage, type ChatMessage } from "./types.ts";
+
+export function useBots() {
+  const query = useQuery({ queryKey: qk.bots.list, queryFn: api.bots.list });
+  const byId = useMemo(() => new Map<string, Bot>((query.data?.items ?? []).map((b) => [b.id, b])), [query.data]);
+  return { ...query, byId };
+}
+
+export function useConversations() {
+  return useQuery({ queryKey: qk.conversations.list, queryFn: () => api.conversations.list() });
+}
+
+export function useConversation(id: string) {
+  return useQuery({ queryKey: qk.conversations.detail(id), queryFn: () => api.conversations.get(id) });
+}
+
+/** Computers keyed by bot id (each bot has at most one). */
+export function useComputersByBot() {
+  const query = useQuery({ queryKey: qk.computers.list, queryFn: api.computers.list });
+  const byBot = useMemo(() => new Map<string, Computer>((query.data?.items ?? []).map((c) => [c.botId, c])), [query.data]);
+  return { ...query, byBot };
+}
+
+export const MESSAGE_PAGE_SIZE = 50;
+
+/**
+ * Stored messages, newest page first in `pages`; `history` is oldest-first.
+ * `fetchNextPage()` loads older messages.
+ */
+export function useMessageHistory(conversationId: string) {
+  const query = useInfiniteQuery({
+    queryKey: qk.conversations.messages(conversationId),
+    queryFn: ({ pageParam, signal }) => api.conversations.messages(conversationId, { latest: true, limit: MESSAGE_PAGE_SIZE, cursor: pageParam }, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.cursor || undefined,
+  });
+  const history = useMemo<ChatMessage[]>(() => {
+    const pages = query.data?.pages ?? [];
+    const seen = new Set<string>();
+    const out: ChatMessage[] = [];
+    for (let i = pages.length - 1; i >= 0; i--) {
+      for (const m of pages[i]!.items) {
+        if (seen.has(m.id)) continue;
+        seen.add(m.id);
+        out.push(toChatMessage(m));
+      }
+    }
+    return out;
+  }, [query.data]);
+  return { ...query, history };
+}
+
+export function useBotCapabilities(botId: string | undefined) {
+  return useQuery({
+    queryKey: qk.bots.capabilities(botId ?? ""),
+    queryFn: () => api.bots.capabilities(botId!),
+    enabled: !!botId,
+  });
+}
+
+export function useRoutines() {
+  return useQuery({ queryKey: qk.routines.list, queryFn: api.routines.list });
+}
+
+/** Current time, updated every `intervalMs` while mounted. For uptime and countdowns. */
+export function useNow(intervalMs = 1000): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), intervalMs);
+    return () => clearInterval(t);
+  }, [intervalMs]);
+  return now;
+}

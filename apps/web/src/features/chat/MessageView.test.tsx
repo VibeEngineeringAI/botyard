@@ -1,0 +1,136 @@
+import { screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import type { Bot } from "@botyard/core";
+import { fixtureBots } from "../../dev/fixtures.ts";
+import { renderWithProviders } from "../../test/render.tsx";
+import { MessageView } from "./MessageView.tsx";
+import { resolveAuthor, type ChatMessage, type ChatPart } from "./types.ts";
+
+const bots = new Map<string, Bot>(fixtureBots.map((b) => [b.id, b]));
+
+function botMessage(parts: Record<string, unknown>[], extra: Partial<ChatMessage["metadata"]> = {}): ChatMessage {
+  return { id: "m", role: "assistant", parts: parts as unknown as ChatPart[], metadata: { botId: "b_atlas", createdAt: Date.UTC(2026, 10, 25, 10, 42), model: "anthropic/claude-sonnet-5.5", ...extra } };
+}
+
+function show(message: ChatMessage, props: Partial<Parameters<typeof MessageView>[0]> = {}) {
+  return renderWithProviders(
+    <MessageView message={message} author={resolveAuthor(message, bots, "b_atlas")} bots={bots} computerName="atlas-01" {...props} />,
+  );
+}
+
+describe("MessageView", () => {
+  it("shows the bot's name, model slug and markdown text", async () => {
+    show(botMessage([{ type: "text", text: "All **three** runs pass." }]));
+    const article = await screen.findByRole("article", { name: "Atlas said" });
+    expect(within(article).getByText("anthropic/claude-sonnet-5.5")).toBeTruthy();
+    expect(within(article).getByText("three").getAttribute("data-streamdown")).toBe("strong");
+  });
+
+  it("renders user text with @mentions highlighted", async () => {
+    const m: ChatMessage = { id: "u", role: "user", parts: [{ type: "text", text: "@Wren draft it, @atlas help" }], metadata: { author: { type: "user" } } };
+    show(m, { mentionNames: ["Wren", "Atlas"] });
+    expect((await screen.findByText("@Wren")).className).toMatch(/text-accent/);
+    expect(screen.getByText("@atlas").className).toMatch(/text-accent/);
+  });
+
+  it("keeps reasoning collapsed", async () => {
+    show(botMessage([{ type: "reasoning", text: "Thinking about retries", state: "done" }]));
+    const details = (await screen.findByText("Reasoning")).closest("details")!;
+    expect(details.open).toBe(false);
+  });
+
+  it("renders a computer command with its output and exit code", async () => {
+    show(
+      botMessage([
+        { type: "tool-computer_exec", toolCallId: "t1", state: "output-available", input: { command: "pnpm test" }, output: { stdout: "77 passed", stderr: "", exitCode: 0, timedOut: false, truncated: false } },
+      ]),
+    );
+    const block = await screen.findByRole("region", { name: "Tool call: run command on atlas-01" });
+    expect(within(block).getByText(/Ran command on/)).toBeTruthy();
+    expect(within(block).getByText("exit 0")).toBeTruthy();
+    expect(within(block).getByText(/\$ pnpm test\s+77 passed/)).toBeTruthy();
+    await userEvent.click(within(block).getByRole("button", { name: "Collapse" }));
+    expect(within(block).queryByText(/77 passed/)).toBeNull();
+  });
+
+  it("shows a running command and a failed one", async () => {
+    show(
+      botMessage([
+        { type: "tool-computer_exec", toolCallId: "t1", state: "input-available", input: { command: "sleep 5" } },
+        { type: "tool-computer_exec", toolCallId: "t2", state: "output-error", input: { command: "rm x" }, errorText: "The computer is not running." },
+      ]),
+    );
+    expect(await screen.findByText("Running")).toBeTruthy();
+    expect(screen.getByText("Error")).toBeTruthy();
+    expect(screen.getByText(/The computer is not running\./)).toBeTruthy();
+  });
+
+  it("renders message_bot as a hand-off link to the bots' conversation", async () => {
+    show(
+      botMessage([
+        { type: "tool-message_bot", toolCallId: "t3", state: "output-available", input: { bot: "Juno", message: "Check staging" }, output: { botId: "b_juno", botName: "Juno", conversationId: "dm_1", reply: "ok" } },
+      ]),
+    );
+    const link = await screen.findByRole("link", { name: /Hand-off: Atlas to Juno/ });
+    expect(link.getAttribute("href")).toBe("/chats/dm_1");
+    expect(link.textContent).toMatch(/Check staging/);
+  });
+
+  it("renders skill loads, file reads and MCP tools", async () => {
+    show(
+      botMessage([
+        { type: "tool-load_skill", toolCallId: "a", state: "output-available", input: { name: "Gmail" }, output: {} },
+        { type: "tool-computer_read_file", toolCallId: "b", state: "output-available", input: { path: "src/retry.ts" }, output: { path: "src/retry.ts", content: "x", bytes: 2048, truncated: false } },
+        { type: "tool-mcp_github__create_issue", toolCallId: "c", state: "output-available", input: { title: "Bug" }, output: { number: 7 } },
+      ]),
+    );
+    expect(await screen.findByText(/Loaded skill/)).toBeTruthy();
+    expect(screen.getByText("Gmail")).toBeTruthy();
+    expect(screen.getByRole("region", { name: /read file on atlas-01/ }).textContent).toMatch(/Read src\/retry\.ts on atlas-01.*2\.0 KiB/);
+    const mcp = screen.getByRole("region", { name: "Tool call: create_issue" });
+    expect(mcp.textContent).toMatch(/Used create_issue · github/);
+    await userEvent.click(within(mcp).getByRole("button", { name: "Expand" }));
+    expect(within(mcp).getByText(/"number": 7/)).toBeTruthy();
+  });
+
+  it("renders an approval request as an approval card and sends the answer", async () => {
+    const onApproval = vi.fn(async () => {});
+    show(
+      botMessage([
+        { type: "tool-computer_exec", toolCallId: "t9", state: "approval-requested", input: { command: "rm -rf build" }, approval: { id: "ap1" } },
+      ]),
+      { onApproval },
+    );
+    const card = await screen.findByRole("region", { name: "Approval request" });
+    expect(card.textContent).toMatch(/Atlas wants to run a command on atlas-01/);
+    expect(card.textContent).toMatch(/\$ rm -rf build/);
+    await userEvent.click(within(card).getByRole("button", { name: "Deny" }));
+    expect(onApproval).toHaveBeenCalledWith(expect.objectContaining({ toolCallId: "t9" }), false);
+  });
+
+  it("shows Botyard data parts and hides unknown ones", async () => {
+    show(
+      botMessage([
+        { type: "text", text: "Partial answer" },
+        { type: "data-botyard-note", data: { text: "The GitHub MCP server could not be reached." } },
+        { type: "data-botyard-status", data: { incomplete: true, reason: "aborted" } },
+        { type: "data-something-else", data: { x: 1 } },
+      ]),
+    );
+    expect(await screen.findByText("The GitHub MCP server could not be reached.")).toBeTruthy();
+    expect(screen.getByText("Stopped before finishing")).toBeTruthy();
+  });
+
+  it("renders system messages as notes, and the turn-limit notice as a status", async () => {
+    const sys = (t: string): ChatMessage => ({ id: t, role: "system", parts: [{ type: "text", text: t }], metadata: { author: { type: "system" } } });
+    show(sys("The bots are waiting for you before they continue."));
+    expect((await screen.findByRole("status")).textContent).toMatch(/Bot turn limit reached — waiting for you/);
+  });
+
+  it("shows the group turn label and the bot's role", async () => {
+    show(botMessage([{ type: "text", text: "hi" }]), { turnLabel: "bot turn 2 of 3", showRole: true });
+    expect(await screen.findByText("bot turn 2 of 3")).toBeTruthy();
+    expect(screen.getByText("Research")).toBeTruthy();
+  });
+});

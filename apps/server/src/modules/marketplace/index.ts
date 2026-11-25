@@ -1,9 +1,169 @@
-import type { ServerModule } from "../../context.ts";
+/**
+ * Marketplace: a catalog of skills, MCP servers and bundles, the install
+ * records that attach them to bots, and the `capabilities` service the chat
+ * module asks for each bot's installed skills and MCP servers.
+ *
+ * Routes: see `[marketplace]` in packages/core/src/api.ts, plus
+ *   POST /api/marketplace/refresh -> { registries: RegistryReport[] }   (re-fetches BOTYARD_REGISTRIES)
+ */
+import { InstallInput, MarketplaceItemType, keys, type Bot, type Install, type MarketplaceItem, type MarketplaceItemDetail, type MarketplaceItemSummary } from "@botyard/core";
+import { HttpError, notFound, type ServerModule } from "../../context.ts";
+import { readJson } from "../../lib/http.ts";
+import { CapabilityCache } from "./capabilities.ts";
+import { Catalog, DEFAULT_CATALOG_DIR, loadBuiltinCatalog } from "./catalog.ts";
+import { effectiveBots, InstallService, toPublic } from "./installs.ts";
+import { parseRegistryList, refreshRegistries, type RegistryReport } from "./registries.ts";
 
-/** Placeholder. The owner of this module replaces this file. */
-const module: ServerModule = {
-  name: "marketplace",
-  setup() {},
-};
+export interface MarketplaceOptions {
+  /** Folder of built-in items. Default: `./catalog` next to this file. */
+  catalogDir?: string;
+  /** Throw on an invalid built-in item instead of logging and skipping it. Default: on when NODE_ENV is "test" or BOTYARD_STRICT_CATALOG=1. */
+  strictCatalog?: boolean;
+  /** Used for remote registries. Default: the global fetch, looked up at call time. */
+  fetch?: typeof fetch;
+  /** Default 10000. */
+  registryTimeoutMs?: number;
+  /** Largest registry response. Default 5 MiB. */
+  registryMaxBytes?: number;
+  /** Default 1000. */
+  registryMaxItems?: number;
+  /** Fetch registries during setup: in the background (default), awaited (tests), or not at all. */
+  refreshOnStartup?: "background" | "await" | false;
+  /** How stale `forBot` may be with respect to installs changed by other server processes. Default 2000. */
+  revalidateMs?: number;
+}
 
-export default module;
+function summarize(item: MarketplaceItem, installedOn: MarketplaceItemSummary["installedOn"]): MarketplaceItemSummary {
+  const { id, type, name, publisher, description, version, categories, icon, source } = item;
+  return { id, type, name, publisher, description, version, categories, icon, source, installedOn };
+}
+
+function matches(item: MarketplaceItem, query: string): boolean {
+  const needle = query.toLowerCase();
+  return [item.name, item.description, item.publisher, ...item.categories].some((field) => field.toLowerCase().includes(needle));
+}
+
+export function createMarketplaceModule(options: MarketplaceOptions = {}): ServerModule {
+  return {
+    name: "marketplace",
+    async setup(app, ctx) {
+      const env = ctx.config.env;
+      const strict = options.strictCatalog ?? (env.NODE_ENV === "test" || env.BOTYARD_STRICT_CATALOG === "1");
+      const builtin = loadBuiltinCatalog(options.catalogDir ?? DEFAULT_CATALOG_DIR, {
+        strict,
+        onInvalid: (id, reason) => ctx.log("marketplace", `skipping invalid built-in item ${id}: ${reason}`),
+      });
+      const configured = parseRegistryList(env.BOTYARD_REGISTRIES);
+      const hosts = new Set(configured.registries.map((registry) => registry.host));
+      const catalog = new Catalog(ctx, builtin, () => hosts);
+
+      let capabilities: CapabilityCache | undefined;
+      const installs = new InstallService(ctx, catalog, (itemIds) => {
+        capabilities?.invalidate();
+        for (const itemId of itemIds) ctx.events.publish({ type: "install.changed", itemId });
+      });
+      capabilities = new CapabilityCache(ctx, installs, options.revalidateMs ?? 2000);
+      ctx.services.capabilities = capabilities;
+
+      const shutdown = new AbortController();
+      ctx.onShutdown(() => shutdown.abort());
+      let refreshing: Promise<RegistryReport[]> | null = null;
+      const refresh = () => {
+        refreshing ??= refreshRegistries(
+          ctx,
+          new Set(builtin.keys()),
+          configured,
+          {
+            fetch: () => options.fetch ?? globalThis.fetch,
+            timeoutMs: options.registryTimeoutMs ?? 10_000,
+            maxBytes: options.registryMaxBytes ?? 5 * 1024 * 1024,
+            maxItems: options.registryMaxItems ?? 1000,
+          },
+          shutdown.signal,
+        ).finally(() => {
+          refreshing = null;
+        });
+        return refreshing;
+      };
+      const logReports = (reports: RegistryReport[]) => {
+        for (const report of reports) {
+          if (!report.ok) ctx.log("marketplace", `registry ${report.url} was not refreshed: ${report.error}`);
+          else if (report.invalid) ctx.log("marketplace", `registry ${report.url}: skipped ${report.invalid} invalid items`, { problems: report.problems });
+        }
+      };
+
+      const startup = options.refreshOnStartup ?? "background";
+      if (startup !== false && (configured.registries.length || configured.rejected.length)) {
+        if (startup === "await") logReports(await refresh());
+        else
+          refresh().then(logReports, (error: unknown) =>
+            ctx.log("marketplace", "refreshing registries failed", { error: error instanceof Error ? error.message : String(error) }),
+          );
+      }
+
+      app.get("/api/marketplace/items", async (c) => {
+        const type = c.req.query("type");
+        if (type !== undefined && !MarketplaceItemType.safeParse(type).success) {
+          throw new HttpError(400, "invalid_request", `type must be one of ${MarketplaceItemType.options.join(", ")}.`);
+        }
+        const category = c.req.query("category")?.toLowerCase();
+        const q = c.req.query("q")?.trim();
+        const current = await installs.load();
+        const effective = effectiveBots(current, await installs.bundleIndex(current));
+        const items = (await catalog.all())
+          .filter((item) => !type || item.type === type)
+          .filter((item) => !category || item.categories.some((entry) => entry.toLowerCase() === category))
+          .filter((item) => !q || matches(item, q))
+          .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+          .map((item) => {
+            const record = current.get(item.id)?.data;
+            return summarize(item, record ? (item.type === "bundle" ? record.botIds : (effective.get(item.id) ?? record.botIds)) : null);
+          });
+        return c.json({ items });
+      });
+
+      app.get("/api/marketplace/items/:id", async (c) => {
+        const item = await catalog.get(c.req.param("id"));
+        if (!item) throw notFound("Marketplace item");
+        const install = (await ctx.docs.get<Install>(keys.workspace, keys.install(item.id)))?.data;
+        const detail: MarketplaceItemDetail = install ? { ...item, install: toPublic(install) } : item;
+        return c.json(detail);
+      });
+
+      app.post("/api/marketplace/refresh", async (c) => {
+        const registries = await refresh();
+        logReports(registries);
+        return c.json({ registries });
+      });
+
+      app.get("/api/installs", async (c) => {
+        const items = [...(await installs.load()).values()].map((doc) => toPublic(doc.data)).sort((a, b) => a.itemId.localeCompare(b.itemId));
+        return c.json({ items });
+      });
+
+      app.put("/api/installs/:itemId", async (c) => {
+        const input = await readJson(c, InstallInput);
+        const install = await installs.put(c.req.param("itemId"), input);
+        return c.json(toPublic(install));
+      });
+
+      app.delete("/api/installs/:itemId", async (c) => {
+        await installs.remove(c.req.param("itemId"));
+        return c.json({ ok: true });
+      });
+
+      app.get("/api/bots/:id/capabilities", async (c) => {
+        const id = c.req.param("id");
+        const bot = /^[A-Za-z0-9_-]{1,100}$/.test(id) ? await ctx.docs.get<Bot>(keys.workspace, keys.bot(id)) : null;
+        if (!bot) throw notFound("Bot");
+        const { skills, mcpServers } = await capabilities.forBot(id);
+        return c.json({
+          skills: skills.map(({ itemId, name, description }) => ({ itemId, name, description })),
+          mcpServers: mcpServers.map(({ itemId, name, spec }) => ({ itemId, name, transport: spec.transport })),
+        });
+      });
+    },
+  };
+}
+
+export default createMarketplaceModule();

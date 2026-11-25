@@ -1,0 +1,234 @@
+/**
+ * One shared live connection to `GET /api/events` for the whole app.
+ *
+ * It is read with fetch rather than `EventSource` because EventSource cannot
+ * send the `Authorization` header the server needs when BOTYARD_API_TOKEN is
+ * set. It reconnects with backoff, and on every (re)connect it invalidates all
+ * queries so nothing missed while offline stays stale.
+ *
+ * `useWorkspaceEvents()` (mounted once in the app shell) turns each event into
+ * query invalidations; `subscribeEvents()` lets a screen react to events too
+ * (e.g. the "Wren is working…" rows come from `useWorkingBots()`).
+ */
+import { useEffect, useSyncExternalStore } from "react";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import type { Computer, WorkspaceEvent } from "@botyard/core";
+import { getFetch, type List } from "./api.ts";
+import { apiUrl, authHeaders } from "./connection.ts";
+import { qk } from "./queryKeys.ts";
+
+type Listener = (e: WorkspaceEvent) => void;
+const listeners = new Set<Listener>();
+
+export function subscribeEvents(l: Listener): () => void {
+  listeners.add(l);
+  return () => listeners.delete(l);
+}
+
+/** Delivers an event to every subscriber. The stream calls this; tests and dev fixtures may too. */
+export function dispatchWorkspaceEvent(e: WorkspaceEvent): void {
+  for (const l of listeners) l(e);
+}
+
+// --- Query invalidation ------------------------------------------------------
+
+/** Which queries an event makes stale. Exported for tests. */
+export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void {
+  switch (e.type) {
+    case "bot.changed":
+      void client.invalidateQueries({ queryKey: qk.bots.list });
+      void client.invalidateQueries({ queryKey: qk.bots.detail(e.botId) });
+      return;
+    case "conversation.changed":
+      void client.invalidateQueries({ queryKey: qk.conversations.list });
+      void client.invalidateQueries({ queryKey: qk.conversations.detail(e.conversationId) });
+      return;
+    case "message.created":
+      void client.invalidateQueries({ queryKey: qk.conversations.messages(e.conversationId) });
+      void client.invalidateQueries({ queryKey: qk.conversations.list });
+      return;
+    case "bot.working":
+      // Not cached data; see useWorkingBots().
+      return;
+    case "computer.changed":
+      // Patch the state in place so pills update instantly, then refetch the details.
+      client.setQueryData<List<Computer>>(qk.computers.list, (old) =>
+        old ? { ...old, items: old.items.map((c) => (c.id === e.computerId ? { ...c, state: e.state } : c)) } : old,
+      );
+      void client.invalidateQueries({ queryKey: qk.computers.list });
+      void client.invalidateQueries({ queryKey: qk.computers.detail(e.computerId) });
+      return;
+    case "computer.event":
+      void client.invalidateQueries({ queryKey: qk.computers.events });
+      return;
+    case "routine.changed":
+      void client.invalidateQueries({ queryKey: qk.routines.list });
+      void client.invalidateQueries({ queryKey: qk.routines.detail(e.routineId) });
+      return;
+    case "routine.run":
+      void client.invalidateQueries({ queryKey: qk.routines.runs(e.routineId) });
+      void client.invalidateQueries({ queryKey: qk.routines.list });
+      void client.invalidateQueries({ queryKey: qk.routines.detail(e.routineId) });
+      return;
+    case "webhook.delivery":
+      void client.invalidateQueries({ queryKey: qk.webhooks.deliveries(e.endpointId) });
+      return;
+    case "install.changed":
+      void client.invalidateQueries({ queryKey: qk.marketplace.all });
+      void client.invalidateQueries({ queryKey: qk.bots.capabilitiesAll });
+      return;
+  }
+}
+
+// --- Working bots (group follow-ups, routine runs, bot-to-bot) ---------------
+
+const working = new Map<string, ReadonlySet<string>>();
+const workingListeners = new Set<() => void>();
+const EMPTY: ReadonlySet<string> = new Set();
+
+function setWorking(conversationId: string, botId: string, active: boolean) {
+  const cur = new Set(working.get(conversationId) ?? []);
+  if (active) cur.add(botId);
+  else cur.delete(botId);
+  working.set(conversationId, cur);
+  for (const l of workingListeners) l();
+}
+
+subscribeEvents((e) => {
+  if (e.type === "bot.working") setWorking(e.conversationId, e.botId, e.active);
+});
+
+/** Ids of the bots currently working in a conversation outside the request stream. */
+export function useWorkingBots(conversationId: string): ReadonlySet<string> {
+  return useSyncExternalStore(
+    (cb) => {
+      workingListeners.add(cb);
+      return () => workingListeners.delete(cb);
+    },
+    () => working.get(conversationId) ?? EMPTY,
+    () => EMPTY,
+  );
+}
+
+/** Clears working state, for tests. */
+export function resetWorkingBots(): void {
+  working.clear();
+  for (const l of workingListeners) l();
+}
+
+// --- The stream --------------------------------------------------------------
+
+export type StreamStatus = "connecting" | "open" | "offline";
+let status: StreamStatus = "connecting";
+const statusListeners = new Set<() => void>();
+function setStatus(s: StreamStatus) {
+  if (s === status) return;
+  status = s;
+  for (const l of statusListeners) l();
+}
+
+export function useEventStreamStatus(): StreamStatus {
+  return useSyncExternalStore(
+    (cb) => {
+      statusListeners.add(cb);
+      return () => statusListeners.delete(cb);
+    },
+    () => status,
+    () => status,
+  );
+}
+
+/**
+ * Parses a text/event-stream body. Calls `onData` with each event's data
+ * (multi-line `data:` fields joined with "\n"). Exported for tests.
+ */
+export async function readEventStream(body: ReadableStream<Uint8Array>, onData: (data: string) => void): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  let data: string[] = [];
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let nl: number;
+    while ((nl = buf.search(/\r\n|\n|\r/)) >= 0) {
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + (buf.startsWith("\r\n", nl) ? 2 : 1));
+      if (line === "") {
+        if (data.length) onData(data.join("\n"));
+        data = [];
+      } else if (line.startsWith("data:")) {
+        data.push(line.slice(5).replace(/^ /, ""));
+      }
+      // `event:`, `id:`, `retry:` and `:` comments are not used by this server.
+    }
+  }
+}
+
+let refCount = 0;
+let abort: AbortController | null = null;
+
+function start(onOpen: () => void) {
+  const ac = new AbortController();
+  abort = ac;
+  let attempt = 0;
+  void (async () => {
+    while (!ac.signal.aborted) {
+      setStatus("connecting");
+      try {
+        const res = await getFetch()(apiUrl("/api/events"), {
+          headers: { Accept: "text/event-stream", ...authHeaders() },
+          signal: ac.signal,
+        });
+        if (!res.ok || !res.body) throw new Error(`events: HTTP ${res.status}`);
+        attempt = 0;
+        setStatus("open");
+        onOpen();
+        await readEventStream(res.body, (raw) => {
+          let e: WorkspaceEvent;
+          try {
+            e = JSON.parse(raw) as WorkspaceEvent;
+          } catch {
+            return; // Not an event (e.g. a keep-alive payload).
+          }
+          if (e && typeof e.type === "string") dispatchWorkspaceEvent(e);
+        });
+      } catch {
+        // Fall through to the reconnect below.
+      }
+      if (ac.signal.aborted) return;
+      setStatus("offline");
+      // 1s, 2s, 4s … capped at 30s, with jitter so tabs don't reconnect in lockstep.
+      const delay = Math.min(30_000, 1000 * 2 ** attempt++) * (0.75 + Math.random() * 0.5);
+      await new Promise<void>((r) => {
+        const t = setTimeout(r, delay);
+        ac.signal.addEventListener("abort", () => (clearTimeout(t), r()), { once: true });
+      });
+    }
+  })();
+}
+
+/** Mount once near the root. Keeps the stream open while mounted. */
+export function useWorkspaceEvents(enabled = true): void {
+  const client = useQueryClient();
+  useEffect(() => {
+    if (!enabled) return;
+    const off = subscribeEvents((e) => applyEventToCache(client, e));
+    let connectedBefore = false;
+    if (refCount++ === 0) {
+      start(() => {
+        // Anything could have changed while we were disconnected.
+        if (connectedBefore) void client.invalidateQueries();
+        connectedBefore = true;
+      });
+    }
+    return () => {
+      off();
+      if (--refCount === 0) {
+        abort?.abort();
+        abort = null;
+      }
+    };
+  }, [client, enabled]);
+}

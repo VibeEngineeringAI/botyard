@@ -23,6 +23,14 @@ export const MAX_DOC_BYTES = 256 * 1024;
 /** Largest number of operations in one `transact` call. */
 export const MAX_TRANSACT_OPS = 25;
 
+/**
+ * Largest total serialized `data` across the puts of one `transact` call.
+ * Cosmos DB caps a transactional batch at 2 MB and DynamoDB a transaction at
+ * 4 MB, so 25 documents that are each within MAX_DOC_BYTES can still be too
+ * much together.
+ */
+export const MAX_TRANSACT_BYTES = 1024 * 1024;
+
 export interface Doc<T = unknown> {
   /** Partition key. All documents of one partition can be queried and transacted together. */
   pk: string;
@@ -103,7 +111,8 @@ export interface DocumentStore {
 
   /**
    * Applies up to MAX_TRANSACT_OPS operations on ONE partition, all or nothing.
-   * Each sort key may appear at most once. Throws `ConditionFailedError` if any condition fails.
+   * Each sort key may appear at most once, and the puts together may carry at
+   * most MAX_TRANSACT_BYTES of data. Throws `ConditionFailedError` if any condition fails.
    * (One partition only, because Cosmos DB cannot transact across partitions.)
    */
   transact(pk: string, ops: TransactOp[]): Promise<void>;
@@ -164,10 +173,15 @@ export function assertTransact(ops: TransactOp[]): void {
     throw new StorageError("invalid_transact", `transact takes at most ${MAX_TRANSACT_OPS} operations`);
   }
   const seen = new Set<string>();
+  let bytes = 0;
   for (const op of ops) {
     assertKey(op.sk, "sk");
     if (seen.has(op.sk)) throw new StorageError("invalid_transact", `Sort key appears twice: ${op.sk}`);
     seen.add(op.sk);
+    if (op.type === "put") bytes += new TextEncoder().encode(encodeData(op.data)).byteLength;
+  }
+  if (bytes > MAX_TRANSACT_BYTES) {
+    throw new StorageError("too_large", `Transaction carries ${bytes} bytes of data; the limit is ${MAX_TRANSACT_BYTES}`);
   }
 }
 

@@ -1,0 +1,286 @@
+/**
+ * DEV ONLY. A fake API that backs the real screens with fixture data, for
+ * screenshots and for working on the UI before the server modules exist.
+ * Not part of production builds (only imported under `import.meta.env.DEV`).
+ *
+ * Open http://localhost:5181/dev/fixtures?to=/chats/c_atlas&theme=dark
+ * Fixture mode then lasts for the tab (sessionStorage) until you close it.
+ */
+import type { Bot, Computer, Conversation, Message, Routine } from "@botyard/core";
+import { setFetch } from "../lib/api.ts";
+import { setThemePreference } from "../lib/theme.ts";
+
+const FLAG = "botyard.fixtures";
+const T0 = new Date();
+T0.setHours(10, 40, 0, 0);
+const at = (min: number) => T0.getTime() + min * 60_000;
+
+const routing = (model: string) => ({ primary: { provider: "p_or", model }, fallbacks: [] });
+const computer = (memoryMiB = 256) => ({ enabled: true, autoStart: false, memoryMiB, distro: "alpine" as const, network: true, idleShutdownSeconds: 600 });
+const bot = (id: string, name: string, role: string, color: string, glyph: Bot["glyph"], model: string, hasComputer = true): Bot => ({
+  id,
+  name,
+  role,
+  instructions: "",
+  color,
+  glyph,
+  routing: routing(model),
+  computer: hasComputer ? computer() : { ...computer(), enabled: false },
+  canMessage: "all",
+  requireApprovalFor: [],
+  createdAt: at(-10_000),
+  updatedAt: at(-10_000),
+});
+
+export const fixtureBots: Bot[] = [
+  bot("b_atlas", "Atlas", "Research", "#6D4AD9", "circle", "anthropic/claude-sonnet-5.5"),
+  bot("b_juno", "Juno", "Ops", "#2E6F9E", "triangle", "openai/gpt-6-mini"),
+  bot("b_pike", "Pike", "Support triage", "#9C3D78", "hex", "google/gemini-3-flash"),
+  bot("b_wren", "Wren", "Release notes", "#6B7A1E", "bars", "openrouter/auto"),
+];
+
+const comp = (id: string, botId: string, name: string, state: Computer["state"], extra: Partial<Computer> = {}): Computer => ({
+  id,
+  botId,
+  name,
+  state,
+  provider: "mock",
+  memoryMiB: 256,
+  distro: "alpine",
+  leases: [],
+  createdAt: at(-10_000),
+  updatedAt: at(0),
+  ...extra,
+});
+
+const now = () => Date.now();
+export const fixtureComputers = (): Computer[] => [
+  comp("k_atlas", "b_atlas", "atlas-01", "busy", {
+    startedAt: now() - (42 * 60 + 17) * 1000,
+    leases: [{ id: "l1", holder: "chat:c_atlas", acquiredAt: now() - 60_000, expiresAt: now() + 60_000 }],
+    lastSnapshot: { key: "snap/atlas", at: at(-88), bytes: 48_000_000 },
+  }),
+  comp("k_juno", "b_juno", "juno-01", "ready", { startedAt: now() - 3_600_000 }),
+  comp("k_pike", "b_pike", "pike-01", "idle", { startedAt: now() - 7_200_000, idleSince: now() - 60_000, shutdownAt: now() + 9 * 60_000 + 41_000 }),
+];
+
+const conv = (id: string, kind: Conversation["kind"], title: string, botIds: string[], preview: string, last: number, maxBotTurns = 3): Conversation => ({
+  id,
+  kind,
+  title,
+  botIds,
+  maxBotTurns,
+  lastMessageAt: last,
+  lastMessagePreview: preview,
+  createdAt: at(-10_000),
+  updatedAt: last,
+});
+
+export const fixtureConversations: Conversation[] = [
+  conv("c_atlas", "direct", "Atlas", ["b_atlas"], "Wants to send an email — needs approval", at(6)),
+  conv("c_juno", "direct", "Juno", ["b_juno"], "Staging deploy check passed.", at(4)),
+  conv("c_pike", "direct", "Pike", ["b_pike"], "Tagged 6 new tickets as billing.", at(-42)),
+  conv("c_wren", "direct", "Wren", ["b_wren"], "Draft for v2.4 is ready to review.", at(-1500)),
+  conv("g_launch", "group", "Launch room", ["b_atlas", "b_juno", "b_wren"], "3 of 3 bot turns used — waiting for you", at(205)),
+  conv("g_support", "group", "Support rota", ["b_pike", "b_juno"], "Pike: Escalated one to Juno.", at(-2900)),
+];
+
+const msg = (id: string, conversationId: string, author: Message["author"], parts: Record<string, unknown>[], createdAt: number, model?: string): Message => ({
+  id,
+  conversationId,
+  author,
+  role: author.type === "user" ? "user" : author.type === "bot" ? "assistant" : "system",
+  parts,
+  meta: model ? { model } : {},
+  createdAt,
+});
+const user = { type: "user" } as const;
+const b = (botId: string) => ({ type: "bot", botId }) as const;
+const text = (t: string) => ({ type: "text", text: t, state: "done" });
+
+const testOutput = `Switched to branch 'fix/webhook-retry'
+ ✓ webhooks/signature.test.ts (12)
+ ✓ webhooks/idempotency.test.ts (9)
+ ✓ webhooks/retry.test.ts (14)   run 1 of 3
+ ✓ webhooks/retry.test.ts (14)   run 2 of 3
+ ✓ webhooks/retry.test.ts (14)   run 3 of 3
+Test Files  5 passed (5)
+     Tests  77 passed (77)`;
+
+export const fixtureMessages: Record<string, Message[]> = {
+  c_atlas: [
+    msg("m1", "c_atlas", user, [text("Can you check whether the retry fix on `harbor-api` actually passes the flaky webhook tests? If it does, send Dana a short note.")], at(2)),
+    msg(
+      "m2",
+      "c_atlas",
+      b("b_atlas"),
+      [
+        { type: "step-start" },
+        { type: "reasoning", text: "The user wants the webhook suite run a few times on the fix branch. Run it three times to catch flakiness, then read the retry code to explain why it passes.", state: "done" },
+        text("On it. I'll pull the branch onto my computer and run just the webhook suite three times to shake out flakiness."),
+        {
+          type: "tool-computer_exec",
+          toolCallId: "t1",
+          state: "output-available",
+          input: { command: "git checkout fix/webhook-retry && pnpm test webhooks --repeat 3" },
+          output: { stdout: testOutput, stderr: "", exitCode: 0, timedOut: false, durationMs: 38_200 },
+        },
+        {
+          type: "tool-computer_read_file",
+          toolCallId: "t2",
+          state: "output-available",
+          input: { path: "src/webhooks/retry.ts" },
+          output: { path: "src/webhooks/retry.ts", content: "export async function retryDelivery(…) { … }", bytes: 3412, truncated: false },
+        },
+        text(
+          "All three runs pass. The fix backs off with **jitter** and keys retries on the delivery id, so duplicates now replay the stored response instead of re-running:\n\n- `retry.ts` uses exponential backoff capped at 30s\n- the idempotency key is `dlv:<deliveryId>`\n\nI've asked Juno to confirm staging picks it up.",
+        ),
+        {
+          type: "tool-message_bot",
+          toolCallId: "t3",
+          state: "output-available",
+          input: { bot: "Juno", message: "Can you confirm staging is on the fix/webhook-retry build?" },
+          output: { botId: "b_juno", botName: "Juno", conversationId: "c_juno", reply: "Yes, staging runs it." },
+        },
+        { type: "tool-load_skill", toolCallId: "t4", state: "output-available", input: { name: "Gmail" }, output: { ok: true } },
+      ],
+      at(2.5),
+      "anthropic/claude-sonnet-5.5",
+    ),
+    msg(
+      "m3",
+      "c_atlas",
+      b("b_atlas"),
+      [
+        text("Juno confirmed staging is on the new build. Here's the note for Dana — it needs your OK before it goes out."),
+        {
+          type: "tool-mcp_gmail__send_message",
+          toolCallId: "t5",
+          state: "approval-requested",
+          input: {
+            to: "dana@harborlabs.dev",
+            subject: "Webhook retry fix verified",
+            body: "Hi Dana — the retry fix on harbor-api passed the webhook suite three runs in a row and is live on staging. Safe to schedule for Thursday's release.",
+          },
+          approval: { id: "ap1" },
+        },
+      ],
+      at(6),
+      "anthropic/claude-sonnet-5.5",
+    ),
+  ],
+  g_launch: [
+    msg("g1", "g_launch", user, [text("@Wren draft the v2.4 release notes. @Atlas give Wren the list of merged PRs since v2.3. @Juno confirm what actually shipped to production.")], at(200)),
+    msg(
+      "g2",
+      "g_launch",
+      b("b_atlas"),
+      [
+        text("@Wren 14 PRs merged since v2.3. The three worth leading with: webhook retry with idempotent replay, computer snapshots to object storage, and the model fallback chain."),
+        { type: "tool-message_bot", toolCallId: "gt1", state: "output-available", input: { bot: "Wren", message: "Full PR list (14 items)" }, output: { botId: "b_wren", botName: "Wren", conversationId: "c_wren", reply: "Got it." } },
+      ],
+      at(202),
+      "anthropic/claude-sonnet-5.5",
+    ),
+    msg("g3", "g_launch", b("b_juno"), [text('@Atlas one correction: the snapshot change is behind a flag in production and not on by default yet. @Wren list it under "Preview", not "New".')], at(203), "openai/gpt-6-mini"),
+    msg(
+      "g4",
+      "g_launch",
+      b("b_wren"),
+      [text("Thanks both. Draft is below — snapshots moved to Preview per Juno."), { type: "file", mediaType: "text/markdown", filename: "release-notes-v2.4.md", url: "data:text/markdown,%23%20v2.4" }],
+      at(205),
+      "openrouter/auto",
+    ),
+    msg("g5", "g_launch", { type: "system" }, [text("The bots are waiting for you before they continue.")], at(205)),
+  ],
+  g_support: [
+    msg("s1", "g_support", user, [text("Anything new in the queue?")], at(-2950)),
+    msg("s2", "g_support", b("b_pike"), [text("Six new tickets, all billing. One looks like a failed webhook delivery — escalated to @Juno.")], at(-2900), "google/gemini-3-flash"),
+  ],
+};
+
+const routines: Routine[] = [
+  { id: "r1", name: "Morning brief", botId: "b_atlas", prompt: "Summarise overnight activity.", trigger: { type: "schedule", cron: "0 8 * * 1-5", timezone: "UTC" }, enabled: true, createdAt: 0, updatedAt: 0 },
+  { id: "r2", name: "Competitor watch", botId: "b_atlas", prompt: "Read {{payload}}", trigger: { type: "webhook", endpointId: "rss-watch" }, enabled: true, createdAt: 0, updatedAt: 0 },
+];
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+}
+
+/** A short fake reply in the AI SDK UI message stream format. */
+function chatStream(): Response {
+  const id = `live_${Date.now()}`;
+  const words = "Got it. This is a fixture reply streamed in the AI SDK UI message format, so you can try the composer, the stop button and auto-scroll without a server.".split(" ");
+  const chunks: unknown[] = [
+    { type: "start", messageId: id, messageMetadata: { botId: "b_atlas", model: "anthropic/claude-sonnet-5.5", createdAt: Date.now() } },
+    { type: "start-step" },
+    { type: "text-start", id: "t" },
+    ...words.map((w, i) => ({ type: "text-delta", id: "t", delta: (i ? " " : "") + w })),
+    { type: "text-end", id: "t" },
+    { type: "finish-step" },
+    { type: "finish" },
+  ];
+  const enc = new TextEncoder();
+  let i = 0;
+  const body = new ReadableStream<Uint8Array>({
+    async pull(c) {
+      await new Promise((r) => setTimeout(r, 60));
+      if (i < chunks.length) c.enqueue(enc.encode(`data: ${JSON.stringify(chunks[i++])}\n\n`));
+      else {
+        c.enqueue(enc.encode("data: [DONE]\n\n"));
+        c.close();
+      }
+    },
+  });
+  return new Response(body, { headers: { "Content-Type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" } });
+}
+
+export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.origin);
+  const method = (init?.method ?? "GET").toUpperCase();
+  const p = url.pathname;
+  let m: RegExpMatchArray | null;
+  await new Promise((r) => setTimeout(r, 80));
+
+  if (p === "/api/events") return new Response(new ReadableStream({ start() {} }), { headers: { "Content-Type": "text/event-stream" } });
+  if (p === "/api/chat" && method === "POST") return chatStream();
+  if (p === "/api/bots") return json({ items: fixtureBots });
+  if (p === "/api/computers") return json({ items: fixtureComputers() });
+  if (p === "/api/conversations") return json({ items: fixtureConversations });
+  if (p === "/api/routines") return json({ items: routines });
+  if ((m = p.match(/^\/api\/conversations\/([^/]+)$/))) {
+    const c = fixtureConversations.find((x) => x.id === m![1]);
+    return c ? json(c) : json({ error: { code: "not_found", message: "That chat doesn't exist." } }, 404);
+  }
+  if ((m = p.match(/^\/api\/conversations\/([^/]+)\/messages$/))) return json({ items: fixtureMessages[m[1]!] ?? [] });
+  if ((m = p.match(/^\/api\/conversations\/([^/]+)\/approvals$/))) return json({ ok: true });
+  if ((m = p.match(/^\/api\/bots\/([^/]+)\/capabilities$/))) {
+    return json(
+      m[1] === "b_atlas"
+        ? {
+            skills: [
+              { itemId: "web-research", name: "Web research", description: "" },
+              { itemId: "pdf-reader", name: "PDF reader", description: "" },
+            ],
+            mcpServers: [
+              { itemId: "github-mcp", name: "GitHub", transport: "http" },
+              { itemId: "gmail-mcp", name: "Gmail", transport: "http" },
+            ],
+          }
+        : { skills: [], mcpServers: [] },
+    );
+  }
+  return json({ error: { code: "not_found", message: "Not in the dev fixtures." } }, 404);
+}
+
+/** Installs the fixture API when the tab is in fixture mode. */
+export function maybeInstallFixtures(): void {
+  const params = new URLSearchParams(location.search);
+  if (location.pathname.startsWith("/dev/fixtures")) sessionStorage.setItem(FLAG, "1");
+  if (sessionStorage.getItem(FLAG) !== "1") return;
+  const theme = params.get("theme");
+  if (theme === "dark" || theme === "light" || theme === "system") setThemePreference(theme);
+  setFetch(fixtureFetch);
+  console.info("[botyard] Dev fixtures are active for this tab. Close the tab to leave fixture mode.");
+}

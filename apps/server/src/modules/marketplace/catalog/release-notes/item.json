@@ -1,0 +1,13 @@
+{
+  "id": "release-notes",
+  "type": "skill",
+  "name": "Release notes",
+  "publisher": "Botyard",
+  "description": "Turns a changelog, commit list or merged-PR list into release notes written for the people who use the product.",
+  "version": "1.0.0",
+  "categories": ["writing", "engineering"],
+  "icon": { "glyph": "bars", "color": "#3B82F6" },
+  "readme": "Give the bot a raw changelog, a `git log` excerpt or a list of merged pull requests and ask for release notes. It groups changes by what users will notice, drops internal noise, calls out breaking changes and upgrade steps first, and never invents a change that is not in the input.\n\nWorks best with the GitHub MCP server installed, so the bot can read pull request titles and descriptions itself.",
+  "permissions": ["Reads text you give it; it does not need network or file access."],
+  "tools": []
+}

@@ -1,0 +1,298 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { ComputerSpec, Conversation, keys, type Message, type ModelRef, type WorkspaceEvent } from "@botyard/core";
+import { WAITING_NOTICE } from "./index.ts";
+import type { LanguageModelV4 } from "./router.ts";
+import { fakeCoordinator, lastUserText, readChunks, scripted, startHarness, streamedText, type Harness } from "./test-helpers.ts";
+
+let h: Harness | undefined;
+afterEach(async () => {
+  await h?.close();
+  h = undefined;
+});
+
+async function group(harness: Harness, botIds: string[], extra: Record<string, unknown> = {}): Promise<string> {
+  return (await harness.call("POST", "conversations", { kind: "group", botIds, ...extra }, 201)).id;
+}
+
+const answeredBy = (chunks: any[]) => chunks.find((c) => c.type === "start").messageMetadata.botId;
+const authors = (messages: Message[]) => messages.map((m) => (m.author.type === "bot" ? m.author.botId : m.author.type));
+const forConversation = (events: WorkspaceEvent[], id: string) => events.filter((e) => "conversationId" in e && e.conversationId === id);
+
+describe("group chats", () => {
+  async function team(options = {}) {
+    h = await startHarness(options);
+    const atlas = await h.addBot("Atlas", { role: "Research", instructions: "Investigate questions and cite sources." });
+    const juno = await h.addBot("Juno", { role: "Ops", instructions: "Keep the launch on schedule and track blockers." });
+    const wren = await h.addBot("Wren", { role: "Release notes", instructions: "Write release notes from verified changes." });
+    return { atlas, juno, wren };
+  }
+
+  it("lets the bots in `mentions` answer, the first one in the stream and the rest after it", async () => {
+    const { atlas, juno, wren } = await team();
+    const id = await group(h!, [atlas.id, juno.id, wren.id]);
+    const chunks = await readChunks(await h!.send(id, "thoughts?", { mentions: [wren.id, atlas.id] }));
+    expect(answeredBy(chunks)).toBe(wren.id);
+    await h!.idle();
+    expect(authors(await h!.messages(id))).toEqual(["user", wren.id, atlas.id]);
+    const events = forConversation(h!.events, id);
+    const followUp = (await h!.messages(id))[2]!;
+    const working = events.filter((e) => e.type === "bot.working");
+    expect(working).toEqual([
+      { type: "bot.working", conversationId: id, botId: atlas.id, active: true },
+      { type: "bot.working", conversationId: id, botId: atlas.id, active: false },
+    ]);
+    const start = events.indexOf(working[0]!);
+    const end = events.indexOf(working[1]!);
+    expect(events.slice(start, end)).toContainEqual({ type: "message.created", conversationId: id, messageId: followUp.id });
+  });
+
+  it("routes by @Name in the text, by keywords with the demo model, and defaults to the first bot", async () => {
+    const { atlas, juno, wren } = await team();
+    const id = await group(h!, [atlas.id, juno.id, wren.id]);
+    expect(answeredBy(await readChunks(await h!.send(id, "@juno what is blocking us?")))).toBe(juno.id);
+    await h!.idle();
+    expect(answeredBy(await readChunks(await h!.send(id, "Draft the release notes for 2.1")))).toBe(wren.id);
+    await h!.idle();
+    expect(answeredBy(await readChunks(await h!.send(id, "hello there")))).toBe(atlas.id);
+  });
+
+  it("uses the cheap model to pick a responder when it is a real model", async () => {
+    const cheap = scripted([{ text: "x" }]);
+    const cheapPrompts: unknown[] = [];
+    cheap.doGenerate = async (call) => ({
+      ...(cheapPrompts.push(call.prompt) && {}),
+      content: [{ type: "text", text: "Juno should take this." }],
+      finishReason: { unified: "stop", raw: "stop" },
+      usage: { inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 1, text: 1, reasoning: undefined } },
+      warnings: [],
+    });
+    h = await startHarness({ resolveModel: (_p: unknown, ref: ModelRef) => (ref.model === "cheap" ? cheap : undefined) as LanguageModelV4 | undefined });
+    await h.addProvider({ id: "prv_x", kind: "openai-compatible", baseUrl: "http://unused.invalid/v1" });
+    const atlas = await h.addBot("Atlas", { routing: { primary: { provider: "prv_demo", model: "demo" }, cheap: { provider: "prv_x", model: "cheap" }, fallbacks: [] } });
+    const juno = await h.addBot("Juno");
+    const id = await group(h, [atlas.id, juno.id]);
+    expect(answeredBy(await readChunks(await h.send(id, "who wants this?")))).toBe(juno.id);
+    expect(JSON.stringify(cheapPrompts[0])).toContain("- Juno");
+  });
+
+  it("runs a bot that another bot @mentions, and shows each bot the others' messages by name", async () => {
+    const { atlas, juno, wren } = await team();
+    const id = await group(h!, [atlas.id, juno.id, wren.id]);
+    const chunks = await readChunks(await h!.send(id, "@Atlas look into it and hand off to Juno"));
+    expect(streamedText(chunks)).toContain("@Juno, over to you.");
+    await h!.idle();
+    const messages = await h!.messages(id);
+    expect(authors(messages)).toEqual(["user", atlas.id, juno.id]);
+    expect(messages[2]!.parts.find((p) => p.type === "text")).toMatchObject({ text: expect.stringContaining('Juno here. You said: "Atlas here.') });
+  });
+
+  it("shows a follow-up bot the transcript with other bots attributed", async () => {
+    const juno = scripted([{ text: "on it" }]);
+    h = await startHarness({ resolveModel: (_p: unknown, ref: ModelRef) => (ref.model === "juno" ? juno : undefined) as LanguageModelV4 | undefined });
+    const atlas = await h.addBot("Atlas");
+    const j = await h.addBot("Juno", { routing: { primary: { provider: "prv_demo", model: "juno" }, fallbacks: [] } });
+    const id = await group(h, [atlas.id, j.id]);
+    await readChunks(await h.send(id, "@Atlas please hand off to @Juno"));
+    await h.idle();
+    const prompt = juno.doStreamCalls[0]!.prompt;
+    expect(prompt.map((m) => m.role)).toEqual(["system", "user", "user"]);
+    expect(lastUserText(prompt)).toMatch(/^Atlas: Atlas here\./);
+    expect(String(prompt[0]!.content)).toContain("A group chat with the user and these bots: Atlas, Juno.");
+  });
+
+  it("stops at maxBotTurns and stores a notice that the bots are waiting", async () => {
+    const { atlas, juno } = await team();
+    const id = await group(h!, [atlas.id, juno.id], { maxBotTurns: 1 });
+    await readChunks(await h!.send(id, "@Atlas hand off to Juno"));
+    await h!.idle();
+    const messages = await h!.messages(id);
+    expect(authors(messages)).toEqual(["user", atlas.id, "system"]);
+    expect(messages[2]).toMatchObject({ role: "system", parts: [{ type: "text", text: WAITING_NOTICE }] });
+
+    // With room for two turns, the hand-off happens and nothing is left waiting.
+    await h!.call("PATCH", `conversations/${id}`, { maxBotTurns: 2 });
+    await readChunks(await h!.send(id, "@Atlas hand off to Juno"));
+    await h!.idle();
+    expect(authors(await h!.messages(id)).slice(3)).toEqual(["user", atlas.id, juno.id]);
+  });
+
+  it("answers 409 while follow-up turns are still running", async () => {
+    const { atlas, juno } = await team({ demoDelayMs: 5 });
+    const id = await group(h!, [atlas.id, juno.id]);
+    await readChunks(await h!.send(id, "@Atlas hand off to Juno"));
+    const busy = await h!.send(id, "are you done?");
+    expect(busy.status).toBe(409);
+    expect(await busy.json()).toEqual({ error: { code: "turn_in_progress", message: expect.any(String) } });
+    await h!.idle();
+    expect((await h!.send(id, "now?")).status).toBe(200);
+  });
+});
+
+describe("turns", () => {
+  it("allows one turn at a time per conversation", async () => {
+    h = await startHarness({ demoDelayMs: 5 });
+    const bot = await h.addBot("Atlas");
+    const id = (await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201)).id;
+    const first = await h.send(id, "one");
+    const second = await h.send(id, "two");
+    expect(second.status).toBe(409);
+    await readChunks(first);
+    await h.idle();
+    expect(authors(await h.messages(id))).toEqual(["user", bot.id]);
+    expect((await h.send(id, "three")).status).toBe(200);
+  });
+
+  it("rejects messages without text and replies in conversations between bots", async () => {
+    h = await startHarness();
+    const atlas = await h.addBot("Atlas");
+    const juno = await h.addBot("Juno");
+    const id = (await h.call("POST", "conversations", { kind: "direct", botIds: [atlas.id] }, 201)).id;
+    const empty = await h.app.request("/api/chat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id, message: { id: "m", role: "user", parts: [{ type: "text", text: "  " }] } }),
+    });
+    expect(empty.status).toBe(400);
+    const run = await h.ctx.services.runner!.run({ botId: atlas.id, prompt: "ask Juno for status", trigger: { type: "manual" } });
+    const dm = (await h.call("GET", "conversations?kind=bot-dm")).items[0];
+    expect(dm.botIds).toEqual([atlas.id, juno.id]);
+    expect((await h.send(dm.id, "hi")).status).toBe(400);
+    expect((await h.send(run.conversationId, "hi")).status).toBe(400);
+    expect((await h.send("conv_missing", "hi")).status).toBe(404);
+  });
+});
+
+describe("BotRunner", () => {
+  it("runs a bot unattended in a new run conversation", async () => {
+    h = await startHarness();
+    const bot = await h.addBot("Pike", { role: "Support triage" });
+    const result = await h.ctx.services.runner!.run({ botId: bot.id, prompt: "Summarise today's tickets", trigger: { type: "routine", ref: "rt_1" }, title: "Daily triage" });
+    expect(result.text).toContain("Pike here.");
+    const conversation = await h.call("GET", `conversations/${result.conversationId}`);
+    expect(conversation).toMatchObject({ kind: "run", title: "Daily triage", botIds: [bot.id] });
+    const [prompt, answer] = await h.messages(result.conversationId);
+    expect(prompt).toMatchObject({ role: "user", author: { type: "system" }, meta: { trigger: "routine:rt_1" }, parts: [{ type: "text", text: "Summarise today's tickets" }] });
+    expect(answer).toMatchObject({ id: result.messageId, author: { type: "bot", botId: bot.id }, meta: { trigger: "routine:rt_1", provider: "prv_demo" } });
+    expect(String(JSON.stringify(answer!.parts))).not.toContain("data-botyard-status");
+    expect((await h.call("GET", "conversations")).items).toEqual([]);
+    expect((await h.call("GET", "conversations?kind=run")).items.map((c: Conversation) => c.id)).toEqual([result.conversationId]);
+    expect(h.events).toContainEqual({ type: "bot.working", conversationId: result.conversationId, botId: bot.id, active: true });
+
+    // Continuing the same conversation keeps its history.
+    const again = await h.ctx.services.runner!.run({ botId: bot.id, conversationId: result.conversationId, prompt: "and tomorrow?", trigger: { type: "webhook", ref: "dlv_1" } });
+    expect(again.conversationId).toBe(result.conversationId);
+    expect(await h.messages(result.conversationId)).toHaveLength(4);
+  });
+
+  it("honours the abort signal, stores the partial answer and releases the computer", async () => {
+    h = await startHarness();
+    const computer = fakeCoordinator();
+    computer.exec = () => new Promise(() => {});
+    h.ctx.services.coordinator = computer;
+    const bot = await h.addBot("Pike", { computer: ComputerSpec.parse({ enabled: true }) });
+    const controller = new AbortController();
+    const running = h.ctx.services.runner!.run({ botId: bot.id, prompt: "run sleep 1000", trigger: { type: "manual" }, signal: controller.signal });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(computer.leasesHeld).toBe(1);
+    controller.abort();
+    await expect(running).rejects.toThrow("Pike was stopped before it finished.");
+    expect(computer.leasesHeld).toBe(0);
+    const runs = (await h.call("GET", "conversations?kind=run")).items;
+    const [, answer] = await h.messages(runs[0].id);
+    expect(answer!.parts.at(-1)).toMatchObject({ type: "data-botyard-status", data: { incomplete: true, reason: "aborted" } });
+  });
+
+  it("rejects unknown bots", async () => {
+    h = await startHarness();
+    await expect(h.ctx.services.runner!.run({ botId: "bot_nope", prompt: "x", trigger: { type: "manual" } })).rejects.toThrow('The bot "bot_nope" does not exist.');
+  });
+});
+
+describe("conversations", () => {
+  it("reuses the direct conversation with a bot, including one created before the index existed", async () => {
+    h = await startHarness();
+    const atlas = await h.addBot("Atlas");
+    const juno = await h.addBot("Juno");
+    const first = await h.call("POST", "conversations", { kind: "direct", botIds: [atlas.id] }, 201);
+    expect(first).toMatchObject({ kind: "direct", botIds: [atlas.id], title: "", maxBotTurns: 3 });
+    expect(await h.call("POST", "conversations", { kind: "direct", botIds: [atlas.id] }, 200)).toEqual(first);
+
+    const seeded = Conversation.parse({ id: "conv_juno", kind: "direct", title: "Juno", botIds: [juno.id], createdAt: 1, updatedAt: 1 });
+    await h.ctx.docs.put(keys.workspace, keys.conversation(seeded.id), seeded);
+    expect((await h.call("POST", "conversations", { kind: "direct", botIds: [juno.id] }, 200)).id).toBe("conv_juno");
+
+    await h.call("POST", "conversations", { kind: "direct", botIds: [atlas.id, juno.id] }, 400);
+    await h.call("POST", "conversations", { kind: "group", botIds: [atlas.id, atlas.id] }, 400);
+    await h.call("POST", "conversations", { kind: "group", botIds: [atlas.id, "bot_missing"] }, 400);
+  });
+
+  it("lists by newest activity, filters by kind, patches and deletes with all messages", async () => {
+    h = await startHarness();
+    const atlas = await h.addBot("Atlas");
+    const juno = await h.addBot("Juno");
+    const a = await h.call("POST", "conversations", { kind: "direct", botIds: [atlas.id] }, 201);
+    h.clock.time += 1000;
+    const g = await h.call("POST", "conversations", { kind: "group", botIds: [atlas.id, juno.id], title: "Launch" }, 201);
+    expect((await h.call("GET", "conversations")).items.map((c: Conversation) => c.id)).toEqual([g.id, a.id]);
+    h.clock.time += 1000;
+    await readChunks(await h.send(a.id, "hi"));
+    await h.idle();
+    expect((await h.call("GET", "conversations")).items.map((c: Conversation) => c.id)).toEqual([a.id, g.id]);
+    expect((await h.call("GET", "conversations?kind=group")).items.map((c: Conversation) => c.id)).toEqual([g.id]);
+
+    expect(await h.call("PATCH", `conversations/${g.id}`, { title: "Launch room", maxBotTurns: 5, botIds: [juno.id, atlas.id] })).toMatchObject({
+      title: "Launch room",
+      maxBotTurns: 5,
+      botIds: [juno.id, atlas.id],
+    });
+    await h.call("PATCH", `conversations/${a.id}`, { botIds: [juno.id] }, 400);
+    await h.call("PATCH", `conversations/${g.id}`, { botIds: [juno.id] }, 400);
+    await h.call("PATCH", "conversations/conv_missing", { title: "x" }, 404);
+
+    // More messages than one delete page.
+    for (let i = 0; i < 30; i++) {
+      await h.ctx.docs.put(keys.messages(a.id), keys.message(`msg_extra${String(i).padStart(3, "0")}`), { id: `msg_extra${i}` });
+    }
+    expect(await h.call("DELETE", `conversations/${a.id}`)).toEqual({ ok: true });
+    await h.call("GET", `conversations/${a.id}`, undefined, 404);
+    expect((await h.ctx.docs.query(keys.messages(a.id))).items).toEqual([]);
+    expect(h.events).toContainEqual({ type: "conversation.changed", conversationId: a.id });
+    // The direct index was cleared, so a new direct conversation is made.
+    const again = await h.call("POST", "conversations", { kind: "direct", botIds: [atlas.id] }, 201);
+    expect(again.id).not.toBe(a.id);
+  });
+
+  it("refuses to delete a conversation while a bot is answering in it", async () => {
+    h = await startHarness({ demoDelayMs: 5 });
+    const bot = await h.addBot("Atlas");
+    const id = (await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201)).id;
+    const res = await h.send(id, "hi");
+    await h.call("DELETE", `conversations/${id}`, undefined, 409);
+    await readChunks(res);
+    await h.idle();
+    await h.call("DELETE", `conversations/${id}`);
+  });
+
+  it("pages messages oldest first, or from the newest end with latest=1", async () => {
+    h = await startHarness();
+    const bot = await h.addBot("Atlas");
+    const id = (await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201)).id;
+    for (const text of ["one", "two", "three"]) {
+      await readChunks(await h.send(id, text));
+      await h.idle();
+    }
+    const all = await h.messages(id);
+    expect(all).toHaveLength(6);
+    const ids = all.map((m) => m.id);
+    const page1 = await h.call("GET", `conversations/${id}/messages?limit=4`);
+    expect(page1.items.map((m: Message) => m.id)).toEqual(ids.slice(0, 4));
+    const page2 = await h.call("GET", `conversations/${id}/messages?limit=4&cursor=${encodeURIComponent(page1.cursor)}`);
+    expect(page2.items.map((m: Message) => m.id)).toEqual(ids.slice(4));
+    expect(page2.cursor).toBeUndefined();
+    const newest = await h.call("GET", `conversations/${id}/messages?limit=2&latest=1`);
+    expect(newest.items.map((m: Message) => m.id)).toEqual(ids.slice(4));
+    const older = await h.call("GET", `conversations/${id}/messages?limit=2&latest=1&cursor=${encodeURIComponent(newest.cursor)}`);
+    expect(older.items.map((m: Message) => m.id)).toEqual(ids.slice(2, 4));
+    await h.call("GET", `conversations/${id}/messages?limit=500`, undefined, 400);
+  });
+});

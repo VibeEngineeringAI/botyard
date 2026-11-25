@@ -1,0 +1,286 @@
+/**
+ * Install records (`ws#default` / `install#<itemId>`, one per item).
+ *
+ * Bundles: installing a bundle writes the bundle's record and a record for
+ * each member with `viaBundle` set. A member that is already installed
+ * directly is left alone (its own bot list stays the user's); the bundle's
+ * bots get it anyway, because a bot's capabilities are computed as
+ * "record bots ∪ bots of every installed bundle containing the item".
+ * A member installed through bundles stores that union as its own bot list,
+ * and is removed when no installed bundle contains it any more.
+ *
+ * Every change (bundle plus members) is one single-partition transaction with
+ * version conditions on everything it read, so a concurrent change makes it
+ * retry instead of leaving a half-installed bundle. Skill files and item
+ * snapshots are copied to the object store before the transaction and old
+ * versions are removed after it; a crash in between leaves only unreferenced
+ * objects, which the next install of that item overwrites or removes.
+ */
+import { ConditionFailedError, MAX_TRANSACT_OPS, keys, type Doc, type Install, type MarketplaceItem, type PublicInstall, type TransactOp } from "@botyard/core";
+import { HttpError, notFound, type AppContext } from "../../context.ts";
+import { queryAll } from "../../lib/http.ts";
+import type { Catalog } from "./catalog.ts";
+import { materialize, readSnapshot, removeMaterialized } from "./installed.ts";
+import { itemProblems } from "./validate.ts";
+
+export type BotList = "all" | string[];
+
+const MAX_BOTS_PER_INSTALL = 200;
+
+export function unionBots(lists: BotList[]): BotList {
+  if (lists.some((list) => list === "all")) return "all";
+  return [...new Set((lists as string[][]).flat())].sort();
+}
+
+function sameBots(a: BotList, b: BotList): boolean {
+  return JSON.stringify(a === "all" ? a : [...a].sort()) === JSON.stringify(b === "all" ? b : [...b].sort());
+}
+
+export function toPublic(install: Install): PublicInstall {
+  const { secretsEnc, ...rest } = install;
+  return { ...rest, secretNames: Object.keys(secretsEnc).sort() };
+}
+
+export type Installs = Map<string, Doc<Install>>;
+/** Installed bundle id -> member item ids, as installed. */
+export type BundleIndex = Map<string, string[]>;
+
+/** The bots each installed skill or MCP server applies to, bundles included. */
+export function effectiveBots(installs: Installs, bundles: BundleIndex): Map<string, BotList> {
+  const out = new Map<string, BotList>();
+  for (const [id, doc] of installs) {
+    if (doc.data.type === "bundle") continue;
+    const lists: BotList[] = [doc.data.botIds];
+    for (const [bundleId, members] of bundles) {
+      const bundle = installs.get(bundleId);
+      if (bundle && members.includes(id)) lists.push(bundle.data.botIds);
+    }
+    out.set(id, unionBots(lists));
+  }
+  return out;
+}
+
+interface Plan {
+  /** itemId -> new record, or null to delete it. */
+  changes: Map<string, Install | null>;
+  /** Items whose content must be in the object store before the records are written. */
+  materialize: MarketplaceItem[];
+  /** Records the decision depended on without changing them; checked in the transaction. */
+  reads: Set<string>;
+}
+
+export class InstallService {
+  private readonly ctx: AppContext;
+  private readonly catalog: Catalog;
+  private readonly onChange: (itemIds: string[]) => void;
+  private readonly memberCache = new Map<string, string[]>();
+
+  constructor(ctx: AppContext, catalog: Catalog, onChange: (itemIds: string[]) => void) {
+    this.ctx = ctx;
+    this.catalog = catalog;
+    this.onChange = onChange;
+  }
+
+  async load(): Promise<Installs> {
+    const docs = await queryAll<Install>(this.ctx.docs, keys.workspace, { prefix: keys.install("") });
+    return new Map(docs.map((doc) => [doc.data.itemId, doc]));
+  }
+
+  async bundleIndex(installs: Installs): Promise<BundleIndex> {
+    const index: BundleIndex = new Map();
+    for (const [id, doc] of installs) {
+      if (doc.data.type !== "bundle") continue;
+      const cacheKey = `${id}@${doc.data.version}`;
+      let members = this.memberCache.get(cacheKey);
+      if (!members) {
+        const snapshot = await readSnapshot(this.ctx.objects, id, doc.data.version);
+        if (snapshot?.bundle) {
+          members = snapshot.bundle.items;
+          this.memberCache.set(cacheKey, members);
+        } else {
+          this.ctx.log("marketplace", "installed bundle has no readable snapshot; using the catalog's member list", { itemId: id });
+          members = (await this.catalog.get(id))?.bundle?.items ?? [];
+        }
+      }
+      index.set(id, members);
+    }
+    return index;
+  }
+
+  async put(itemId: string, input: { botIds: BotList; secrets?: Record<string, string> | undefined }): Promise<Install> {
+    const item = await this.catalog.get(itemId);
+    if (!item) throw notFound("Marketplace item");
+    const members = new Map<string, MarketplaceItem>();
+    for (const id of item.bundle?.items ?? []) {
+      const member = await this.catalog.get(id);
+      if (!member) throw new HttpError(409, "bundle_incomplete", `${item.name} includes "${id}", which is not in the catalog.`);
+      if (member.type === "bundle") throw new HttpError(409, "bundle_incomplete", `${item.name} includes another bundle, which is not supported.`);
+      members.set(id, member);
+    }
+    const botIds = await this.validateBots(input.botIds);
+    const declared = new Set([item, ...members.values()].flatMap((entry) => entry.secrets.map((secret) => secret.name)));
+    for (const name of Object.keys(input.secrets ?? {})) {
+      if (!declared.has(name)) throw new HttpError(400, "invalid_request", `${item.name} has no secret named ${name}.`);
+    }
+
+    const changes = await this.commit(async (installs, bundles, now) => {
+      const plan: Plan = { changes: new Map(), materialize: [item], reads: new Set() };
+      plan.changes.set(item.id, this.buildRecord(item, installs.get(item.id)?.data, botIds, input.secrets, undefined, now));
+      if (item.bundle) {
+        bundles.set(item.id, item.bundle.items);
+        for (const [id, member] of members) {
+          const current = installs.get(id)?.data;
+          if (current && !current.viaBundle) {
+            plan.reads.add(id);
+            continue;
+          }
+          // Bot list is a placeholder; normalisation sets the union over the bundles containing it.
+          plan.changes.set(id, this.buildRecord(member, current, botIds, input.secrets, current?.viaBundle ?? item.id, now));
+          plan.materialize.push(member);
+        }
+      }
+      return plan;
+    });
+    return changes.get(item.id)!;
+  }
+
+  async remove(itemId: string): Promise<void> {
+    await this.commit(async (installs, bundles, now) => {
+      const current = installs.get(itemId)?.data;
+      if (!current) throw notFound("Install");
+      const plan: Plan = { changes: new Map([[itemId, null]]), materialize: [], reads: new Set() };
+      if (current.type !== "bundle") {
+        const containing = [...bundles].filter(([, members]) => members.includes(itemId)).map(([bundleId]) => bundleId);
+        if (containing.length && current.viaBundle) {
+          const name = (await this.catalog.get(containing[0]!))?.name ?? containing[0]!;
+          throw new HttpError(409, "installed_by_bundle", `This item was installed by the ${name} bundle. Uninstall the bundle instead.`);
+        }
+        // Removing the direct install of an item a bundle also needs hands it back to the bundle.
+        if (containing.length) plan.changes.set(itemId, { ...current, viaBundle: containing[0]!, updatedAt: now });
+      }
+      return plan;
+    });
+  }
+
+  private async validateBots(botIds: BotList): Promise<BotList> {
+    if (botIds === "all") return "all";
+    const unique = [...new Set(botIds)].sort();
+    if (unique.length === 0) throw new HttpError(400, "invalid_request", 'Choose at least one bot, or "all".');
+    if (unique.length > MAX_BOTS_PER_INSTALL) throw new HttpError(400, "invalid_request", `An install can name at most ${MAX_BOTS_PER_INSTALL} bots; use "all" instead.`);
+    const found = await Promise.all(unique.map((id) => (/^[A-Za-z0-9_-]{1,100}$/.test(id) ? this.ctx.docs.get(keys.workspace, keys.bot(id)) : null)));
+    const missing = unique.filter((_id, index) => !found[index]);
+    if (missing.length) throw new HttpError(400, "invalid_request", `Bot ${missing.join(", ")} does not exist.`);
+    return unique;
+  }
+
+  private buildRecord(
+    item: MarketplaceItem,
+    current: Install | undefined,
+    botIds: BotList,
+    supplied: Record<string, string> | undefined,
+    viaBundle: string | undefined,
+    now: number,
+  ): Install {
+    const problems = itemProblems(item);
+    if (problems.length) throw new HttpError(400, "invalid_item", `${item.name} cannot be installed: ${problems.join(" ")}`);
+    const declared = new Set(item.secrets.map((secret) => secret.name));
+    const secretsEnc: Record<string, string> = {};
+    for (const [name, value] of Object.entries(current?.secretsEnc ?? {})) if (declared.has(name)) secretsEnc[name] = value;
+    for (const [name, value] of Object.entries(supplied ?? {})) {
+      if (!declared.has(name)) continue;
+      // An empty value clears a stored secret.
+      if (value === "") delete secretsEnc[name];
+      else secretsEnc[name] = this.ctx.secrets.encrypt(value);
+    }
+    const missing = item.secrets.filter((secret) => secret.required && !secretsEnc[secret.name]);
+    if (missing.length) {
+      throw new HttpError(400, "secret_required", `${item.name} needs ${missing.map((secret) => `${secret.label} (${secret.name})`).join(", ")}.`);
+    }
+    const record: Install = {
+      id: item.id,
+      itemId: item.id,
+      type: item.type,
+      version: item.version,
+      botIds,
+      secretsEnc,
+      installedAt: current?.installedAt ?? now,
+      updatedAt: now,
+    };
+    if (viaBundle) record.viaBundle = viaBundle;
+    return record;
+  }
+
+  /** Makes every bundle-installed record match the bundles that will be installed. */
+  private normalize(plan: Plan, installs: Installs, bundles: BundleIndex, now: number): void {
+    const final = (id: string): Install | null => (plan.changes.has(id) ? plan.changes.get(id)! : (installs.get(id)?.data ?? null));
+    const live = [...bundles].filter(([id]) => final(id)?.type === "bundle");
+    for (const id of new Set([...installs.keys(), ...plan.changes.keys()])) {
+      const record = final(id);
+      if (!record?.viaBundle) continue;
+      const containing = live.filter(([, members]) => members.includes(id)).map(([bundleId]) => bundleId);
+      if (plan.changes.has(id)) for (const bundleId of containing) if (!plan.changes.has(bundleId)) plan.reads.add(bundleId);
+      if (containing.length === 0) {
+        if (installs.has(id) || plan.changes.has(id)) plan.changes.set(id, null);
+        continue;
+      }
+      const owner = containing.includes(record.viaBundle) ? record.viaBundle : containing[0]!;
+      const botIds = unionBots(containing.map((bundleId) => final(bundleId)!.botIds));
+      if (owner !== record.viaBundle || !sameBots(botIds, record.botIds)) {
+        plan.changes.set(id, { ...record, viaBundle: owner, botIds, updatedAt: plan.changes.has(id) ? record.updatedAt : now });
+      }
+    }
+  }
+
+  private async commit(build: (installs: Installs, bundles: BundleIndex, now: number) => Promise<Plan>): Promise<Map<string, Install | null>> {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const installs = await this.load();
+      const bundles = await this.bundleIndex(installs);
+      const now = this.ctx.now();
+      const plan = await build(installs, bundles, now);
+      this.normalize(plan, installs, bundles, now);
+
+      const ops: TransactOp[] = [];
+      for (const [id, record] of plan.changes) {
+        const doc = installs.get(id);
+        if (record === null) {
+          if (doc) ops.push({ type: "delete", sk: keys.install(id), condition: { version: doc.version } });
+        } else {
+          ops.push({ type: "put", sk: keys.install(id), data: record, condition: doc ? { version: doc.version } : "absent" });
+        }
+      }
+      for (const id of plan.reads) {
+        const doc = installs.get(id);
+        if (doc && !plan.changes.has(id)) ops.push({ type: "check", sk: keys.install(id), condition: { version: doc.version } });
+      }
+      if (ops.length > MAX_TRANSACT_OPS) throw new HttpError(400, "too_many_changes", "This change touches too many installs at once. Uninstall some bundles first.");
+      if (ops.length === 0) return plan.changes;
+
+      for (const item of plan.materialize) {
+        const record = plan.changes.get(item.id);
+        if (!record) continue;
+        const before = installs.get(item.id)?.data;
+        await materialize(this.ctx.objects, item, !before || before.version !== item.version);
+      }
+
+      try {
+        await this.ctx.docs.transact(keys.workspace, ops);
+      } catch (error) {
+        if (error instanceof ConditionFailedError) {
+          await new Promise((resolve) => setTimeout(resolve, 5 * 2 ** attempt * Math.random()));
+          continue;
+        }
+        throw error;
+      }
+
+      for (const [id, record] of plan.changes) {
+        const before = installs.get(id)?.data;
+        if (!before) continue;
+        if (record === null) await removeMaterialized(this.ctx.objects, id);
+        else if (record.version !== before.version) await removeMaterialized(this.ctx.objects, id, record.version);
+      }
+      this.onChange([...plan.changes.keys()]);
+      return plan.changes;
+    }
+    throw new HttpError(409, "conflict", "The installs kept changing while saving. Try again.");
+  }
+}

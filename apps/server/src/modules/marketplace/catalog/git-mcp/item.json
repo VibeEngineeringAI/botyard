@@ -1,0 +1,19 @@
+{
+  "id": "git-mcp",
+  "type": "mcp",
+  "name": "Git",
+  "publisher": "Model Context Protocol",
+  "description": "The reference git server: inspect and work with local git repositories — status, diffs, log, branches and commits.",
+  "version": "1.0.0",
+  "categories": ["engineering", "developer-tools"],
+  "icon": { "glyph": "bars", "color": "#F05032" },
+  "readme": "Runs `uvx mcp-server-git` inside the bot's computer (source: github.com/modelcontextprotocol/servers, `src/git`). Each tool call names the repository path, so the bot can work with any repository it has cloned onto its computer.\n\n**Requirements**: `uv` (which provides `uvx`) and `git` on the bot's computer. Pushing to a remote is not part of this server.",
+  "permissions": ["Reads and changes git repositories on the bot's own computer: stage, commit, reset, create and switch branches."],
+  "tools": ["git_status", "git_diff_unstaged", "git_diff_staged", "git_diff", "git_commit", "git_add", "git_reset", "git_log", "git_create_branch", "git_checkout", "git_show", "git_branch"],
+  "mcp": {
+    "transport": "stdio",
+    "command": "uvx",
+    "args": ["mcp-server-git"],
+    "runsOn": "computer"
+  }
+}

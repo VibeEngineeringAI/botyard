@@ -1,0 +1,324 @@
+import { Link, useParams } from "@tanstack/react-router";
+import { useMemo, useState } from "react";
+import type { Bot, Computer, Conversation } from "@botyard/core";
+import { errorMessage, ApiError } from "../../lib/api.ts";
+import { useWorkingBots } from "../../lib/events.ts";
+import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
+import {
+  BotAvatar,
+  Button,
+  Drawer,
+  EmptyState,
+  ErrorState,
+  GroupAvatar,
+  Icon,
+  IconButton,
+  ListSkeleton,
+  Skeleton,
+  StatusPill,
+} from "../../ui/index.ts";
+import { Composer } from "./Composer.tsx";
+import { useBots, useComputersByBot, useConversation } from "./hooks.ts";
+import { MessageView, Thinking } from "./MessageView.tsx";
+import { DirectPanel, GroupPanel } from "./SidePanel.tsx";
+import { ThreadScroller } from "./Thread.tsx";
+import { resolveAuthor, type ChatMessage } from "./types.ts";
+import { useConversationChat } from "./useConversationChat.ts";
+
+export function ThreadPage() {
+  const { conversationId } = useParams({ from: "/chats/$conversationId" });
+  const conversation = useConversation(conversationId);
+  const bots = useBots();
+
+  if (conversation.isPending || bots.isPending) return <ThreadSkeleton />;
+  if (conversation.error || !conversation.data) {
+    const notFound = conversation.error instanceof ApiError && conversation.error.isNotFound;
+    return (
+      <main className="flex min-w-0 flex-1 flex-col bg-ground">
+        <MobileBackBar />
+        <div className="flex flex-1 items-center justify-center">
+          <ErrorState
+            title={notFound ? "Chat not found" : "Couldn't open this chat"}
+            message={errorMessage(conversation.error)}
+            onRetry={() => void conversation.refetch()}
+          />
+        </div>
+      </main>
+    );
+  }
+  return <Thread key={conversationId} conversation={conversation.data} bots={bots.byId} />;
+}
+
+function MobileBackBar() {
+  return (
+    <div className="flex h-14 items-center border-b border-line bg-surface px-1 shell:hidden">
+      <BackLink />
+    </div>
+  );
+}
+
+function BackLink() {
+  return (
+    <Link to="/chats" aria-label="Back to chats" className="flex size-11 shrink-0 items-center justify-center rounded-control text-ink hover:bg-sunken shell:hidden">
+      <Icon.Back size={20} />
+    </Link>
+  );
+}
+
+function ThreadSkeleton() {
+  return (
+    <main className="flex min-w-0 flex-1 flex-col bg-ground" aria-busy="true">
+      <div className="flex h-14 items-center gap-3 border-b border-line bg-surface px-6">
+        <Skeleton className="size-8" />
+        <Skeleton className="h-4 w-32" />
+      </div>
+      <ListSkeleton rows={5} label="Loading chat" />
+    </main>
+  );
+}
+
+function Thread({ conversation, bots }: { conversation: Conversation; bots: ReadonlyMap<string, Bot> }) {
+  const wide = useMediaQuery(BREAKPOINTS.wide);
+  const [panelOpen, setPanelOpen] = useState(false);
+  const computers = useComputersByBot();
+  const working = useWorkingBots(conversation.id);
+  const { chat, historyQuery, messages, send, respondToApproval } = useConversationChat(conversation.id);
+
+  const isGroup = conversation.kind === "group";
+  const readOnly = conversation.kind === "bot-dm" || conversation.kind === "run";
+  const members = useMemo(() => conversation.botIds.map((id) => bots.get(id)).filter((b): b is Bot => !!b), [conversation.botIds, bots]);
+  const directBot = conversation.kind === "direct" ? members[0] : undefined;
+  const directComputer = directBot ? computers.byBot.get(directBot.id) : undefined;
+  const title = isGroup ? conversation.title || "Group chat" : (directBot?.name ?? conversation.title ?? "Chat");
+  const busy = chat.status === "submitted" || chat.status === "streaming";
+
+  const panel = directBot ? (
+    <DirectPanel bot={directBot} computer={directComputer} computerLoading={computers.isPending} conversationId={conversation.id} />
+  ) : isGroup ? (
+    <GroupPanel conversation={conversation} bots={bots} computersByBot={computers.byBot} />
+  ) : null;
+
+  const lastLive = chat.messages[chat.messages.length - 1];
+  const streamingId = chat.status === "streaming" && lastLive?.role === "assistant" ? lastLive.id : undefined;
+  const contentKey = `${messages.length}:${lastLive ? JSON.stringify(lastLive.parts).length : 0}:${working.size}:${chat.status}`;
+
+  const rows = buildRows(messages, conversation, bots, directBot?.id);
+  const lastIsUser = messages[messages.length - 1]?.role === "user";
+
+  return (
+    <>
+      <main className="flex min-w-0 flex-1 flex-col bg-ground">
+        <ThreadHeader
+          conversation={conversation}
+          title={title}
+          members={members}
+          bot={directBot}
+          computer={directComputer}
+          canOpenPanel={!!panel && !wide}
+          onOpenPanel={() => setPanelOpen(true)}
+        />
+        {historyQuery.isPending ? (
+          <ListSkeleton rows={4} label="Loading messages" />
+        ) : (
+          <ThreadScroller
+            contentKey={contentKey}
+            hasOlder={!!historyQuery.hasNextPage}
+            loadingOlder={historyQuery.isFetchingNextPage}
+            onLoadOlder={() => void historyQuery.fetchNextPage()}
+          >
+            {historyQuery.error && (
+              <ErrorState title="Couldn't load earlier messages" message={errorMessage(historyQuery.error)} onRetry={() => void historyQuery.refetch()} />
+            )}
+            {!historyQuery.error && messages.length === 0 && (
+              <EmptyState
+                icon={directBot ? <BotAvatar color={directBot.color} glyph={directBot.glyph} size="lg" /> : <GroupAvatar size="lg" />}
+                title={directBot ? `Start a chat with ${directBot.name}` : `Start ${title}`}
+              >
+                {directBot
+                  ? directBot.role || "Ask anything. It can use its computer, skills and other bots."
+                  : "Mention a bot with @ to have it answer first, or just write and the right bot picks it up."}
+              </EmptyState>
+            )}
+            {rows.map(({ message, author, turnLabel }) => (
+              <MessageView
+                key={message.id}
+                message={message}
+                author={author}
+                bots={bots}
+                computerName={author.type === "bot" && author.botId ? computers.byBot.get(author.botId)?.name : undefined}
+                streaming={message.id === streamingId}
+                turnLabel={turnLabel}
+                showRole={isGroup}
+                mentionNames={members.map((b) => b.name)}
+                onApproval={respondToApproval}
+              />
+            ))}
+            {chat.status === "submitted" && lastIsUser && <WorkingRow bot={directBot} label={directBot ? undefined : "The bots are reading"} />}
+            {[...working]
+              .filter((id) => !(busy && id === directBot?.id))
+              .map((id) => (
+                <WorkingRow key={id} bot={bots.get(id)} />
+              ))}
+            {chat.error && (
+              <div role="alert" className="flex flex-wrap items-center gap-2.5 rounded-panel border border-line bg-surface px-3.5 py-2.5 text-[13px]">
+                <Icon.Alert size={16} className="text-danger" />
+                <span className="flex-1">{chatErrorText(chat.error)}</span>
+                <Button size="sm" icon={<Icon.Retry size={14} />} onClick={() => void chat.regenerate()}>
+                  Retry
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => chat.clearError()}>
+                  Dismiss
+                </Button>
+              </div>
+            )}
+          </ThreadScroller>
+        )}
+        <div className="mx-auto w-full max-w-[840px] shell:px-6 shell:pb-6">
+          {readOnly ? (
+            <p className="m-0 border-t border-line bg-surface px-4 py-3 text-center text-[13px] text-subtle shell:rounded-panel shell:border">
+              {conversation.kind === "bot-dm" ? "Bots talk here on their own. You can watch, but not post." : "This is a routine or webhook run. You can watch, but not post."}
+            </p>
+          ) : (
+            <Composer
+              targetName={title}
+              mentionable={isGroup ? members : []}
+              bot={directBot}
+              computerName={directComputer?.name}
+              busy={busy}
+              onSend={send}
+              onStop={() => void chat.stop()}
+            />
+          )}
+        </div>
+      </main>
+      {panel && wide && (
+        <aside aria-label={isGroup ? "Members" : `${title} details`} className="w-80 shrink-0 overflow-y-auto border-l border-line bg-surface">
+          {panel}
+        </aside>
+      )}
+      {panel && !wide && (
+        <Drawer open={panelOpen} onClose={() => setPanelOpen(false)} title={isGroup ? "Members" : `${title} details`}>
+          {panel}
+        </Drawer>
+      )}
+    </>
+  );
+}
+
+/** useChat errors carry the raw response body; turn it into a sentence. */
+export function chatErrorText(err: Error): string {
+  const msg = err.message?.trim() ?? "";
+  try {
+    const parsed = JSON.parse(msg) as { error?: { code?: string; message?: string } };
+    if (parsed.error?.code === "turn_in_progress") return "A bot is still answering in this chat. Try again when it's done.";
+    if (parsed.error?.message) return parsed.error.message;
+  } catch {
+    // Not JSON: a plain sentence from the stream's error chunk, or a network error.
+  }
+  if (!msg || msg.startsWith("{") || msg.startsWith("<") || msg.length > 300) return "The reply didn't finish. Check the server and try again.";
+  if (msg === "Failed to fetch" || msg.includes("NetworkError")) return "Couldn't reach the Botyard server. Check that it is running.";
+  return msg;
+}
+
+interface Row {
+  message: ChatMessage;
+  author: ReturnType<typeof resolveAuthor>;
+  turnLabel?: string;
+}
+
+/** Resolves authors and, in group chats, numbers bot turns since the last user message. */
+function buildRows(messages: ChatMessage[], conversation: Conversation, bots: ReadonlyMap<string, Bot>, fallbackBotId?: string): Row[] {
+  let turns = 0;
+  return messages.map((message) => {
+    const author = resolveAuthor(message, bots, fallbackBotId);
+    if (author.type === "user") turns = 0;
+    if (conversation.kind !== "group" || author.type !== "bot") return { message, author };
+    turns++;
+    return { message, author, turnLabel: `bot turn ${turns} of ${conversation.maxBotTurns}` };
+  });
+}
+
+function WorkingRow({ bot, label }: { bot?: Bot; label?: string }) {
+  return (
+    <div className="flex items-center gap-3">
+      {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} /> : <GroupAvatar />}
+      <Thinking label={label ?? `${bot?.name ?? "A bot"} is working`} />
+    </div>
+  );
+}
+
+function ThreadHeader({
+  conversation,
+  title,
+  members,
+  bot,
+  computer,
+  canOpenPanel,
+  onOpenPanel,
+}: {
+  conversation: Conversation;
+  title: string;
+  members: Bot[];
+  bot?: Bot;
+  computer?: Computer;
+  /** True when the details panel is not shown inline and opens as a drawer. */
+  canOpenPanel: boolean;
+  onOpenPanel: () => void;
+}) {
+  const isGroup = conversation.kind === "group";
+  const state = computer?.state ?? "stopped";
+  return (
+    <header className="flex min-h-14 shrink-0 items-center gap-3 border-b border-line bg-surface py-2 pl-1 pr-3 shell:px-6">
+      <BackLink />
+      {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} /> : isGroup ? null : <GroupAvatar />}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <h1 className="m-0 truncate font-display text-[17px] font-semibold leading-tight shell:text-[18px]">{title}</h1>
+        <span className="truncate text-[12px] text-subtle">
+          {isGroup ? (
+            <>
+              You, {members.map((b) => b.name).join(", ")} · max {conversation.maxBotTurns} bot turns per message
+            </>
+          ) : bot ? (
+            <>
+              {bot.role && <span className="max-shell:hidden">{bot.role} · </span>}
+              <span className="font-mono">{bot.routing.primary.model}</span>
+            </>
+          ) : (
+            conversation.kind === "bot-dm" && "Between bots"
+          )}
+        </span>
+      </div>
+      {bot?.computer.enabled &&
+        (canOpenPanel ? (
+          <button type="button" onClick={onOpenPanel} className="rounded-full" aria-label={`Computer ${computer?.name ?? ""}: ${state}. Show details`}>
+            <ComputerPill state={state} computer={computer} />
+          </button>
+        ) : (
+          <ComputerPill state={state} computer={computer} />
+        ))}
+      {isGroup && canOpenPanel && <Button onClick={onOpenPanel}>Members</Button>}
+      {!isGroup && canOpenPanel && (
+        <IconButton label="Show details" className="max-shell:hidden" onClick={onOpenPanel}>
+          <Icon.Panel size={18} />
+        </IconButton>
+      )}
+    </header>
+  );
+}
+
+function ComputerPill({ state, computer }: { state: Computer["state"]; computer?: Computer }) {
+  return (
+    <StatusPill state={state} className="h-8 shell:h-[22px]">
+      {computer ? (
+        <>
+          <span className="font-mono">{computer.name}</span>
+          <span>· {statusWord(state)}</span>
+        </>
+      ) : undefined}
+    </StatusPill>
+  );
+}
+
+function statusWord(s: string) {
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
