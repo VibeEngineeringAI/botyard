@@ -524,13 +524,30 @@ it("rate limits each client address and each endpoint, across processes, with Re
   // The minute windows are aligned to the clock: 40 s are left of this one.
   expect(limited.headers.get("retry-after")).toBe("40");
   expect(await limited.json()).toMatchObject({ error: { code: "rate_limited" } });
-  // Another address still gets in until the endpoint's own limit (5 counted requests) is reached.
+  // Other addresses still get in until the endpoint's own limit is reached: 5 accepted requests.
+  // The request refused above was stopped at its address limit and did not count against the endpoint.
   expect((await one.send(e.id, '{"id":"b0"}', from("203.0.113.2", 0))).status).toBe(202);
-  expect((await one.send(e.id, '{"id":"b1"}', from("203.0.113.3", 1))).status).toBe(429);
-  expect((await stored(one.ctx, e.id)).filter((item) => item.sk.startsWith("dlv#"))).toHaveLength(4);
+  expect((await one.send(e.id, '{"id":"b1"}', from("203.0.113.3", 1))).status).toBe(202);
+  expect((await one.send(e.id, '{"id":"b2"}', from("203.0.113.4", 2))).status).toBe(429);
+  expect((await stored(one.ctx, e.id)).filter((item) => item.sk.startsWith("dlv#"))).toHaveLength(5);
   // The next minute is a new window.
   one.advance(60_000);
   expect((await one.send(e.id, '{"id":"c0"}', from("203.0.113.1", 9))).status).toBe(202);
+});
+
+it("does not let callers without the secret use up a signed endpoint's shared budget", async () => {
+  const env = { BOTYARD_TRUST_PROXY: "1", BOTYARD_WEBHOOK_RATE_PER_ADDRESS_PER_MINUTE: "50", BOTYARD_WEBHOOK_RATE_PER_MINUTE: "3" };
+  const { signed, send, sendSigned } = await setup(env);
+  const e = await signed();
+  // Ten unsigned requests from ten addresses: all refused for their signature, none charged to the endpoint.
+  for (let n = 0; n < 10; n++) {
+    expect((await send(e.id, `{"id":"x${n}"}`, { "x-forwarded-for": `198.51.100.${n}` })).status).toBe(401);
+  }
+  // The real sender still has the whole budget of three.
+  for (let n = 0; n < 3; n++) {
+    expect((await sendSigned(e.id, `{"id":"ok${n}"}`, { "x-forwarded-for": "203.0.113.9", "idempotency-key": `k${n}` })).status).toBe(202);
+  }
+  expect((await sendSigned(e.id, '{"id":"ok3"}', { "x-forwarded-for": "203.0.113.9", "idempotency-key": "k3" })).status).toBe(429);
 });
 
 it("refuses new deliveries while an endpoint's backlog is full, and accepts again once it drains", async () => {

@@ -52,6 +52,11 @@ describe("guest network policy", () => {
     expect(allowed.check("192.168.7.7")).toBeNull();
     expect(() => parseNetAllow("10.0.0.0/33")).toThrow("BOTYARD_COMPUTER_NET_ALLOW");
     expect(() => parseNetAllow("http://x")).toThrow("BOTYARD_COMPUTER_NET_ALLOW");
+    // A range wide enough to switch the filter off is refused.
+    for (const broad of ["0.0.0.0/0", "::/0", "10.0.0.0/7", "fc00::/7", "0.0.0.0/1"]) {
+      expect(() => parseNetAllow(broad), broad).toThrow("too broad");
+    }
+    expect(parseNetAllow("10.0.0.0/8,fd00:abcd::/32").allowRanges).toEqual(["10.0.0.0/8", "fd00:abcd::/32"]);
   });
 });
 

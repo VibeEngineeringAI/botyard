@@ -194,7 +194,15 @@ export function parseNetAllow(value: string | undefined): Pick<NetPolicySpec, "a
   for (const raw of (value ?? "").split(",")) {
     const entry = raw.trim();
     if (!entry) continue;
-    if (parseRange(entry)) allowRanges.push(entry);
+    const range = parseRange(entry);
+    if (range) {
+      // A range this wide would switch the filter off, cloud metadata and this server included.
+      const narrowest = range.bytes.length === 4 ? 8 : 32;
+      if (range.prefix < narrowest) {
+        throw new Error(`BOTYARD_COMPUTER_NET_ALLOW: ${entry} is too broad. Use /${narrowest} or narrower, and list only the hosts bots need.`);
+      }
+      allowRanges.push(entry);
+    }
     else if (/^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.?$/i.test(entry)) allowHosts.push(entry);
     else throw new Error(`BOTYARD_COMPUTER_NET_ALLOW must list host names, addresses or CIDR ranges (got ${entry}).`);
   }

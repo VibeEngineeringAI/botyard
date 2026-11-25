@@ -52,13 +52,15 @@ export function createIngest(ctx: AppContext, start: () => void) {
     if (!KEY_PATTERN.test(keys.hook(endpointId))) throw notFound("Webhook endpoint");
     const e = (await ctx.docs.get<WebhookEndpoint>(keys.workspace, keys.hook(endpointId)))?.data;
     if (!e || !e.enabled) throw notFound("Webhook endpoint");
-    await limitRate(ctx, pk, [
-      { key: "rate#endpoint", max: limits.perEndpoint },
-      { key: `rate#address#${hash(clientAddress(c, settings))}`, max: limits.perAddress },
-    ], MINUTE, (seconds) => tooMany("rate_limited", `Too many requests to this webhook. Try again in ${Math.ceil(seconds)} seconds.`, seconds));
+    const limited = (seconds: number) => tooMany("rate_limited", `Too many requests to this webhook. Try again in ${Math.ceil(seconds)} seconds.`, seconds);
+    // Before the signature is checked, only the caller's own address is counted. The budget the
+    // endpoint shares between all senders is charged after verification, so someone who knows
+    // the URL but not the secret cannot use it up and shut out the real sender.
+    await limitRate(ctx, pk, [{ key: `rate#address#${hash(clientAddress(c, settings))}`, max: limits.perAddress }], MINUTE, limited);
     const req = c.req.raw;
     const body = await rawBody(req);
     verify(ctx, e, req.headers, body);
+    await limitRate(ctx, pk, [{ key: "rate#endpoint", max: limits.perEndpoint }], MINUTE, limited);
     const digest = hash(body);
     const { display: key, keyHash } = deliveryKey(e, req.headers, body, digest);
     const idem = keys.idempotency(keyHash);
