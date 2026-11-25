@@ -22,6 +22,8 @@ export interface PromptInput {
   unattended: boolean;
   computer: Bot["computer"] | null;
   now: number;
+  /** The newest compaction checkpoint's summary, standing in for the messages it covers. */
+  summary?: { text: string; messagesCovered: number };
 }
 
 export function systemPrompt(input: PromptInput): string {
@@ -75,6 +77,15 @@ export function systemPrompt(input: PromptInput): string {
     );
   }
   for (const note of input.notes) lines.push(`- Note: ${note}`);
+  if (input.summary) {
+    lines.push(
+      "",
+      "## Earlier in this conversation (summary written by Botyard)",
+      `The ${input.summary.messagesCovered} earliest message${input.summary.messagesCovered === 1 ? " is" : "s are"} not shown; this summary stands in for ${input.summary.messagesCovered === 1 ? "it" : "them"}. Pinned messages and everything after the summary follow as usual.`,
+      "",
+      input.summary.text.trim(),
+    );
+  }
   lines.push("", `Current time: ${new Date(input.now).toISOString()}.`);
   return lines.join("\n");
 }
@@ -85,11 +96,18 @@ function isToolPart(part: Part): boolean {
   return typeof part.type === "string" && (part.type.startsWith("tool-") || part.type === "dynamic-tool");
 }
 
-function cutOutput(part: Part): Part {
+function cutOutput(part: Part, limit = OLD_TOOL_OUTPUT_CHARS): Part {
   if (!isToolPart(part) || part.state !== "output-available") return part;
   const json = JSON.stringify(part.output ?? null);
-  if (json.length <= OLD_TOOL_OUTPUT_CHARS) return part;
-  return { ...part, output: { note: "Output shortened for the context window.", preview: json.slice(0, OLD_TOOL_OUTPUT_CHARS) } };
+  if (json.length <= limit) return part;
+  return { ...part, output: { note: "Output shortened for the context window.", preview: json.slice(0, limit) } };
+}
+
+/** Shortens tool outputs in all but the newest `keep` messages, in what the model sees only. */
+export function shortenOldToolOutputs(messages: UIMessage[], keep: number, chars: number): UIMessage[] {
+  return messages.map((message, index) =>
+    index >= messages.length - keep ? message : { ...message, parts: (message.parts as Part[]).map((part) => cutOutput(part, chars)) as UIMessage["parts"] },
+  );
 }
 
 /** Only parts the model should see, with streaming states settled. */

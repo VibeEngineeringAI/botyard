@@ -2,7 +2,8 @@
  * Persistence for conversations and messages, including oversized message parts.
  *
  * Keys are in keys.ts. Besides conversations and messages this module writes:
- *   keys.directIndex(botId)          -> { conversationId }   the direct chat with a bot
+ *   directIndexFor(userId, botId)    -> { conversationId }   a person's direct chat with a bot (`chatidx#direct#<userId>#<botId>`)
+ *   keys.directIndex(botId)          -> { conversationId }   legacy: the one direct chat with a bot from before accounts (read-only now)
  *   keys.botDmIndex(a, b)            -> { conversationId }   bot-to-bot chat
  *   keys.spendKey(botId, day)        -> { usd }              provider-reported spend per UTC day
  *   keys.turnLock, keys.turnHolder   -> { owner, at }        one running turn per conversation (expires)
@@ -17,12 +18,19 @@ import {
   type Conversation,
   type Message,
   type TransactOp,
+  type Viewer,
 } from "@botyard/core";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
 import { queryAll, update } from "../../lib/http.ts";
 
 export const MESSAGE_PREFIX = "msg#";
 const { directIndex, botDmIndex, spendKey, turnLock: LOCK_SK } = keys;
+
+/**
+ * A person's direct conversation with a bot (workspace partition). Lives here
+ * until keys.ts has it (contract request: `keys.directIndexFor(userId, botId)`).
+ */
+export const directIndexFor = (userId: string, botId: string) => `chatidx#direct#${userId}#${botId}`;
 
 export async function getBot(ctx: AppContext, id: string): Promise<Bot | null> {
   return (await ctx.docs.get<Bot>(keys.workspace, keys.bot(id)))?.data ?? null;
@@ -52,6 +60,7 @@ function newConversation(ctx: AppContext, input: Pick<Conversation, "kind" | "bo
     id: newId("conv", now),
     title: "",
     maxBotTurns: 3,
+    memberIds: [],
     ...input,
     createdAt: now,
     updatedAt: now,
@@ -108,12 +117,20 @@ async function findOrCreate(
   return createIndexed(ctx, indexSk, make());
 }
 
-export function findOrCreateDirect(ctx: AppContext, botId: string, title?: string) {
+/**
+ * The caller's direct conversation with a bot, created on first use. Each
+ * person has their own. Ownerless direct conversations from before accounts
+ * existed stay listed for everyone but are adopted only by the service
+ * identity (the server's API token), which is who created them.
+ */
+export function findOrCreateDirect(ctx: AppContext, viewer: Viewer, botId: string, title?: string) {
   return findOrCreate(
     ctx,
-    directIndex(botId),
-    (c) => c.kind === "direct" && c.botIds.length === 1 && c.botIds[0] === botId,
-    () => newConversation(ctx, { kind: "direct", botIds: [botId], ...(title ? { title } : {}) }),
+    directIndexFor(viewer.userId, botId),
+    (c) =>
+      c.kind === "direct" && c.botIds.length === 1 && c.botIds[0] === botId &&
+      (c.ownerId === viewer.userId || (viewer.via === "service" && !c.ownerId)),
+    () => newConversation(ctx, { kind: "direct", botIds: [botId], ownerId: viewer.userId, ...(title ? { title } : {}) }),
   );
 }
 
@@ -149,13 +166,15 @@ export async function deleteConversation(ctx: AppContext, conversation: Conversa
     await Promise.all(items.map(item => ctx.objects.delete(item.key)));
   }
   await ctx.docs.delete(keys.workspace, keys.conversation(conversation.id));
-  const indexSk =
-    conversation.kind === "direct" && conversation.botIds.length === 1
-      ? directIndex(conversation.botIds[0]!)
-      : conversation.kind === "bot-dm" && conversation.botIds.length === 2
-        ? botDmIndex(conversation.botIds[0]!, conversation.botIds[1]!)
-        : null;
-  if (indexSk) {
+  const indexKeys: string[] = [];
+  if (conversation.kind === "direct" && conversation.botIds.length === 1) {
+    const botId = conversation.botIds[0]!;
+    if (conversation.ownerId) indexKeys.push(directIndexFor(conversation.ownerId, botId));
+    else indexKeys.push(directIndex(botId), directIndexFor("service", botId));
+  } else if (conversation.kind === "bot-dm" && conversation.botIds.length === 2) {
+    indexKeys.push(botDmIndex(conversation.botIds[0]!, conversation.botIds[1]!));
+  }
+  for (const indexSk of indexKeys) {
     const index = await ctx.docs.get<{ conversationId: string }>(keys.workspace, indexSk);
     if (index?.data.conversationId === conversation.id) {
       await ctx.docs.delete(keys.workspace, indexSk, { condition: { version: index.version } }).catch((error) => {

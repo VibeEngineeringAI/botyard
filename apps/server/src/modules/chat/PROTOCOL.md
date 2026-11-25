@@ -1,8 +1,13 @@
 # Chat wire protocol (server `chat` module ⇄ web client)
 
 Server: `ai@7.0.181` (AI SDK v7). Client: `@ai-sdk/react` `useChat` + `DefaultChatTransport` from `ai`.
-All routes are under `/api` and need `Authorization: Bearer <token>` when the server has `BOTYARD_API_TOKEN`.
-Types referenced here live in `packages/core/src/domain.ts` and `packages/core/src/api.ts`.
+All routes are under `/api` and need a signed-in user: the session cookie (browsers) or `Authorization: Bearer <token>`
+(a session token, or the server's `BOTYARD_API_TOKEN`, which acts as the built-in service admin).
+Types referenced here live in `packages/core/src/domain.ts`, `packages/core/src/api.ts` and `packages/core/src/management.ts`.
+
+Two roles: **admins** receive the full shapes below; **members** receive reduced shapes with no model, provider,
+token or routing details (exact list in §10). Every conversation route answers `404 not_found` to anyone who is
+not a participant — being an admin grants no access to someone else's conversation.
 
 ## 1. Loading a conversation
 
@@ -22,10 +27,12 @@ const toUI = (m: Message): BotyardUIMessage => ({
     botId: m.author.type === "bot" ? m.author.botId : undefined,
     author: m.author,                           // { type: "user" } | { type: "bot", botId } | { type: "system" }
     createdAt: m.createdAt,
-    ...m.meta,                                  // provider, model, fellBack, inputTokens, outputTokens, trigger, incomplete
+    ...m.meta,                                  // admins: provider, model, fellBack, inputTokens, outputTokens, routingId; everyone: trigger, incomplete
   },
 });
 ```
+
+User messages also carry `userId`: the person who wrote it (show their name in group chats with several people).
 
 `role` vs `author`: in direct and group chats, the user's messages are `role: "user"` / `author.type: "user"`,
 every bot answer is `role: "assistant"` with `author: { type: "bot", botId }`. In `bot-dm` conversations the
@@ -82,12 +89,15 @@ The assistant message carries metadata. It arrives in the stream's `start` chunk
 type BotyardMessageMetadata = {
   botId: string;        // which bot is answering — use it for name, colour, glyph
   createdAt: number;    // epoch ms
-  provider: string;     // provider id; on "start" it is the primary model's, on "finish" the one that actually answered
-  model: string;        // model slug, same rule
-  fellBack?: boolean;   // on "finish": true when a fallback model answered
+  incomplete?: boolean; // on "finish": true when the turn was aborted or failed partway
+  // Admins only (absent for members):
+  provider?: string;    // provider id; on "start" it is the first candidate's, on "finish" the one that actually answered
+  model?: string;       // model slug, same rule
+  fellBack?: boolean;   // on "finish": true when a model other than the first candidate answered
   inputTokens?: number; // on "finish"
   outputTokens?: number;
-  incomplete?: boolean; // on "finish": true when the turn was aborted or failed partway
+  routingId?: string;   // on "finish": id of the RoutingDecision of the last model call (GET /api/routing/decisions/:id)
+  routing?: { task: "chat" | "tool-use" | "unattended"; tier: "simple" | "standard" | "complex"; decisionId?: string };
 };
 type BotyardUIMessage = UIMessage<BotyardMessageMetadata>;
 ```
@@ -97,11 +107,17 @@ replaces the streamed one rather than duplicating it.
 
 ### Errors inside the stream
 
-If the model fails **before** producing anything, the server silently tries the bot's fallback models first.
+If the model fails **before** producing anything, the server silently tries the next candidate model (see §11).
 If every model fails, or a model fails **after** text was streamed, the stream carries an
-`{"type":"error","errorText":"..."}` chunk (a plain sentence, e.g. `No model could answer. The model provider "prv_x" does not exist. Pick another model in the bot's routing.`),
-then a `message-metadata` chunk `{ incomplete: true }`, then `finish`. The stored message keeps what was produced,
-has `meta.incomplete: true`, and ends with a `data-botyard-status` part (see §3). `useChat` exposes the error as `error`.
+`{"type":"error","errorText":"..."}` chunk, then a `message-metadata` chunk `{ incomplete: true }`, then `finish`.
+- Admins get the detailed sentence, e.g. `No model could answer. The model provider "prv_x" does not exist. Pick another model in the bot's routing.`
+- Members get one of these fixed sentences, by category:
+  `rate_limited` "The bot is busy right now. Try again in a moment." · `auth`/`not_configured` "The bot's model is not set up correctly. Ask an admin to check it." ·
+  `timeout` "The bot took too long to answer. Try again." · `unavailable`/`empty` "The bot could not answer right now. Try again in a moment." ·
+  `bad_request` "The bot could not process this request." · anything else "Something went wrong while the bot was answering."
+
+The stored message keeps what was produced, has `meta.incomplete: true`, and ends with a `data-botyard-status` part (see §3).
+`useChat` exposes the error as `error`.
 
 ### Stop button
 
@@ -135,8 +151,8 @@ Tool failures appear as `state: "output-error"` with a plain-sentence `errorText
 
 Data parts the server adds (render or ignore; they are never sent to the model):
 
-- `data-botyard-status`: `{ incomplete: true, reason: "aborted" | "error", error?: string }` — appended to a stored message
-  that did not finish. Show a small "stopped" / "failed" marker. New messages also carry `meta.incomplete: true`; the
+- `data-botyard-status`: `{ incomplete: true, reason: "aborted" | "error", error?: string, category?: string }` — appended to a stored message
+  that did not finish (`category` is the error category above; members get `error` as the category's plain sentence and no `category`). Show a small "stopped" / "failed" marker. New messages also carry `meta.incomplete: true`; the
   status part is still written for older clients and is the only marker on messages stored before `meta.incomplete` existed.
 - `data-botyard-note`: `{ text: string }` — e.g. "The GitHub MCP server could not be reached; its tools were unavailable for this answer."
 
@@ -177,8 +193,10 @@ If continuing after an approval fails outright, the message gets `meta.incomplet
 ## 5. Group chats (`kind: "group"`)
 
 - Who answers a user message: the bots in `mentions` (in that order), else bots @Named in the text
-  (`@Atlas`, case-insensitive, by bot name), else one bot picked by the conversation's first bot's cheap model
-  (demo model: keyword match on bot name/role/instructions), else the first bot.
+  (`@Atlas`, case-insensitive, by bot name), else one bot picked by the conversation's first bot's `route` model
+  (its policy's `route` task; without a policy its `routing.cheap`; demo model: keyword match on bot name/role/instructions), else the first bot.
+- People: the person who created the group (`ownerId`) and the people in `memberIds` can all read and send. Only the owner
+  changes `memberIds` or deletes the group (`403 forbidden` for other members).
 - The **first** responder streams in the `/api/chat` response (its `metadata.botId` tells you who it is).
 - After that stream ends, further turns run **on the server**:
   - other bots named in `mentions`/@Names of the user message, in order;
@@ -203,6 +221,7 @@ Emitted by the chat module:
 | `message.updated {conversationId, messageId}` | a stored message changed: an approval decision, an approval continuation, a pending approval closed by a new message | refetch and replace that message by id |
 | `conversation.changed {conversationId}` | created, renamed/titled, `lastMessageAt`/preview changed, deleted | refetch the conversation list / header; a 404 on refetch means it was deleted |
 | `bot.working {conversationId, botId, active}` | a bot starts/stops answering **outside** the request stream (group follow-ups, approval continuations, routine/webhook runs, bot-to-bot) | typing indicator |
+| `routing.decision {decisionId}` | **admins only**: a model call's routing decision was stored (one per model call: each step of a turn, titles, group routing, the complexity judge) | refresh routing views |
 
 The streamed first answer in `/api/chat` does not emit `bot.working` (the stream itself shows progress), but it
 does emit `message.created` for the user message and for the assistant message once stored.
@@ -212,15 +231,22 @@ to the `workspace-events` partition and tails the others' (typically within 0.1�
 
 ## 7. Conversations
 
-- `GET /api/conversations` → `{ items }`, newest activity first (`lastMessageAt ?? createdAt`). Default: `direct` and `group`
-  only. `?kind=run` / `?kind=bot-dm` / `?kind=direct` / `?kind=group` returns only that kind.
-- `POST /api/conversations` `{ kind: "direct" | "group", botIds, title?, maxBotTurns? }` → `Conversation`.
-  `direct` needs exactly one bot and **returns the existing direct conversation with that bot** if there is one
-  (`200` when reused, `201` when created). `group` answers `201`.
-  `group` needs ≥ 2 distinct bots. Unknown bot ids → 400.
-- `PATCH /api/conversations/:id` `{ title?, botIds?, maxBotTurns? }` (botIds only for groups, ≥ 2).
-- `DELETE /api/conversations/:id` → `{ ok: true }` (deletes its messages too). 409 while a bot is answering in it.
-- New conversations have `title: ""` until the first exchange, after which the server titles them (cheap model; demo: first words of the message) and publishes `conversation.changed`.
+- `GET /api/conversations` → `{ items }`, newest activity first (`lastMessageAt ?? createdAt`): the caller's own
+  conversations, group chats they are a member of, and conversations with no owner (bot-to-bot, runs, data from before
+  accounts). Default: `direct` and `group` only. `?kind=run` / `?kind=bot-dm` / `?kind=direct` / `?kind=group` returns only that kind.
+- `POST /api/conversations` `{ kind: "direct" | "group", botIds, title?, maxBotTurns?, memberIds? }` → `Conversation`
+  with `ownerId` = the caller. `direct` needs exactly one bot and **returns the caller's existing direct conversation
+  with that bot** if there is one (`200` when reused, `201` when created); each person has their own. `group` answers
+  `201`, needs ≥ 2 distinct bots, and may list other people in `memberIds` (user ids; unknown ids → 400; the owner is
+  dropped from the list). Unknown bot ids → 400. `memberIds` on a direct conversation → 400.
+- `PATCH /api/conversations/:id` `{ title?, botIds?, maxBotTurns?, memberIds? }` (botIds only for groups, ≥ 2;
+  memberIds only for groups, only by the owner, replaces the list).
+- `DELETE /api/conversations/:id` → `{ ok: true }` (deletes its messages too). 409 while a bot is answering in it;
+  403 for a group member who is not the owner.
+- Every route with a conversation id (get, patch, delete, messages, chat, approvals) answers 404 to non-participants.
+- New conversations have `title: ""` until the first exchange, after which the server titles them (the bot's `title` model; demo: first words of the message) and publishes `conversation.changed`.
+- `PUT /api/conversations/:id/tier` `{ tier: "simple" | "standard" | "complex" | null }` → `{ ok: true }` — **admins only**
+  (403 for members), works on any conversation and returns no content. Pins (or with `null` unpins) the complexity tier.
 
 ## 8. Demo model cues (provider kind `mock`, model `demo`)
 
@@ -232,7 +258,54 @@ triggers that bot in a group chat). Streaming speed: `BOTYARD_DEMO_DELAY_MS` (de
 
 ## 9. How history reaches the model
 
-The server loads the newest 200 messages, shows each bot its own answers as assistant turns (with tool calls and
-results) and everyone else's as user turns (`Name: text`), shortens tool outputs older than the last 6 messages to
-2,000 characters, and then drops whole messages from the oldest end until about 96,000 characters (~24k tokens)
-remain, telling the model how many were left out. Data parts (`data-botyard-*`) are never sent to the model.
+- With the compaction service running and the bot's policy allowing compaction (`compaction.enabled`, default on):
+  the system prompt ends with a section **"Earlier in this conversation (summary written by Botyard)"** holding the
+  newest checkpoint's summary; then the pinned messages the checkpoint covers; then every message after the checkpoint.
+  Tool outputs in all but the newest `compaction.keepRecentMessages` messages are shortened to `compaction.toolOutputChars`
+  characters in what the model sees (stored messages keep them whole). If the result is larger than the smallest
+  context window among the models the turn may use, the server compacts first (`reason: "overflow"`) and rebuilds;
+  if it is still too large, the oldest turns are dropped as below. After every turn a background compaction check is queued.
+- Otherwise: the newest 200 messages; tool outputs older than the last 6 messages are shortened to 2,000 characters, and
+  whole messages are dropped from the oldest end until about 96,000 characters (~24k tokens) remain, with a note telling
+  the model how many were left out.
+- Either way each bot sees its own answers as assistant turns (with tool calls and results) and everyone else's as user
+  turns (`Name: text`). Data parts (`data-botyard-*`) are never sent to the model.
+
+## 10. What a member's client receives
+
+Members (`role: "member"`) get the same routes and stream with these fields **absent**:
+
+| where | absent fields |
+|---|---|
+| stream `start` / `finish` / `message-metadata` chunks (`messageMetadata`) | `provider`, `model`, `fellBack`, `inputTokens`, `outputTokens`, `routingId`, `routing`, `usage` |
+| every stream chunk | `providerMetadata` (any key ending in `ProviderMetadata`); `custom` chunks are dropped entirely |
+| stream `error` chunk | the detailed text: `errorText` is the category sentence from §2 |
+| `tool-output-error` / `tool-input-error` `errorText` | replaced by "Something went wrong while the bot was answering." when it could name a provider or model |
+| `Message.meta` (messages route) | `provider`, `model`, `fellBack`, `inputTokens`, `outputTokens`, `routingId` |
+| `Message.parts[*]` | `providerMetadata`, `callProviderMetadata` and any other `*ProviderMetadata` key |
+| `data-botyard-status` part | `category`; `error` is the category sentence |
+| `Conversation` (list, get, create, patch) | `pinnedTier`, `complexity` |
+| live events | `routing.decision`, `models.changed` |
+| routes | `PUT /api/conversations/:id/tier` and `POST /api/models/policies/:id/preview` answer 403 |
+
+Errors that reach other bots (`message_bot` tool errors) and routine/webhook runs use the plain category sentence for everyone.
+The model's own text is not filtered: a model may still describe itself in its answer.
+
+## 11. Model choice (admins: how a turn is routed)
+
+- Each model call has a task: `chat` (a person's turn), `tool-use` (a call after the turn used a tool, or a turn that
+  plainly asks for the computer, a skill or an MCP tool, or an approval continuation), `unattended` (routines, webhooks,
+  bot-to-bot), `title`, `route` (picking the group responder), `classify` (the complexity judge).
+- For `chat`, `tool-use` and `unattended` the turn's complexity tier is assessed first (signals from the conversation's
+  recent messages and the person's recent conversations with the bot; optionally the `classify` model). Stepping up a
+  tier is immediate; stepping down needs `stepDownAfter` lower assessments in a row. `PUT .../tier` and the bot's
+  `pinnedTier` override it.
+- Candidates come from the bot's policy (`ModelDirectory.resolve`) for that tier, then the next tiers' models, then the
+  bot's pinned routing or the demo model. Without the models service: the bot's pinned `primary` + `fallbacks`
+  (`cheap`, else primary, for titles and routing). A candidate that fails before any content is skipped; once content
+  has streamed the model is never switched. A chat turn that starts using tools moves to the `tool-use` list at the step
+  boundary only if that list does not include the current model.
+- One `RoutingDecision` per model call (`GET /api/routing/decisions`), with error categories only; the assistant
+  message's `meta.routingId` is the decision of its last call.
+- `POST /api/models/policies/:id/preview` `{ task?, text, botId?, conversationId? }` → `{ assessment, candidates }` —
+  admins only; stores nothing (the judge, when the policy asks for it and a `botId` is given, is called without recording a decision).

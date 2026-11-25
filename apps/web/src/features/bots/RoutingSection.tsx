@@ -4,7 +4,7 @@ import type { PublicProvider } from "@botyard/core";
 import { Button, Field, Icon, IconButton, Input, Select, Switch } from "../../ui/index.ts";
 import { defaultModel, MAX_FALLBACKS, newKey, usesOpenRouter, type FallbackDraft, type ModelDraft, type OpenRouterDraft } from "./botForm.ts";
 import { ModelCombobox } from "./ModelCombobox.tsx";
-import { ChipsInput, FormCard, Pair, ProviderSelect, ToggleRow, type SectionProps } from "./parts.tsx";
+import { ChipsInput, Pair, ProviderSelect, ToggleRow, type SectionProps } from "./parts.tsx";
 
 /** Move item `from` to index `to`, returning a new array. */
 export function moveItem<T>(list: T[], from: number, to: number): T[] {
@@ -15,7 +15,8 @@ export function moveItem<T>(list: T[], from: number, to: number): T[] {
   return next;
 }
 
-export function RoutingSection({ draft, update, errors, providers }: SectionProps & { providers: PublicProvider[] }) {
+/** The pinned model, its fallback chain, the cheap-task model and spend limit (admin only; inside ModelSection). */
+export function RoutingFields({ draft, update, errors, providers }: SectionProps & { providers: PublicProvider[] }) {
   const byId = new Map(providers.map((p) => [p.id, p]));
   const pickProvider = (current: ModelDraft, id: string): ModelDraft => {
     // A slug from one provider rarely means anything to another; the demo provider has exactly one.
@@ -24,14 +25,7 @@ export function RoutingSection({ draft, update, errors, providers }: SectionProp
   };
 
   return (
-    <FormCard
-      title="Model routing"
-      aside={
-        <Link to="/settings" hash="providers" className="text-[13px]">
-          Providers
-        </Link>
-      }
-    >
+    <>
       {providers.length === 0 && (
         <p role="status" className="m-0 rounded-control bg-sunken px-3 py-2.5 text-[13px]">
           No model providers yet. <Link to="/settings" hash="providers">Add one in Settings</Link> first.
@@ -135,7 +129,10 @@ export function RoutingSection({ draft, update, errors, providers }: SectionProp
       {usesOpenRouter(draft, providers) && (
         <OpenRouterAdvanced value={draft.openrouter} onChange={(openrouter) => update((d) => ({ ...d, openrouter }))} />
       )}
-    </FormCard>
+      <Link to="/settings" hash="providers" className="self-start text-[13px]">
+        Manage providers
+      </Link>
+    </>
   );
 }
 

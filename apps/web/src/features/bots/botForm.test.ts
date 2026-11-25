@@ -64,8 +64,8 @@ describe("bot form model", () => {
     d.primary = { provider: "prv_vllm", model: "x" };
     d.cheapEnabled = false;
     const input = toInput(d, providers);
-    expect(input.routing.openrouter).toBeUndefined();
-    expect(input.routing.cheap).toBeUndefined();
+    expect(input.routing?.openrouter).toBeUndefined();
+    expect(input.routing?.cheap).toBeUndefined();
     d.canMessageAll = true;
     expect(toInput(d, providers).canMessage).toBe("all");
   });
@@ -80,6 +80,7 @@ describe("bot form model", () => {
 
   it("validates in plain sentences", () => {
     const d = newDraft(providers, []);
+    d.modelMode = "pinned";
     d.maxDailyUsd = "lots";
     d.computer.idleMinutes = "0";
     d.fallbacks = [{ key: "k", provider: "prv_gone", model: "m" }];
@@ -90,6 +91,52 @@ describe("bot form model", () => {
     expect(e.maxDailyUsd).toMatch(/US dollars/);
     expect(e.idle).toMatch(/minutes/);
     expect(validate(toDraft(atlas), providers)).toEqual({});
+  });
+
+  it("starts new bots on the workspace default policy", () => {
+    const d = newDraft(providers, []);
+    d.name = "Pike";
+    expect(d.modelMode).toBe("policy");
+    const input = toInput(d, providers);
+    expect(input).not.toHaveProperty("routing");
+    expect(input).not.toHaveProperty("modelPolicyId");
+    expect(validate(d, providers)).toEqual({});
+    d.modelPolicyId = "pol_fast";
+    d.pinnedTier = "complex";
+    expect(toInput(d, providers)).toMatchObject({ modelPolicyId: "pol_fast", pinnedTier: "complex" });
+  });
+
+  it("reads the mode from the bot and clears model fields with null when they go away", () => {
+    expect(toDraft(atlas).modelMode).toBe("pinned");
+    const policyBot: Bot = { ...atlas, routing: undefined, modelPolicyId: "pol_fast", pinnedTier: "simple" };
+    expect(toDraft(policyBot)).toMatchObject({ modelMode: "policy", modelPolicyId: "pol_fast", pinnedTier: "simple" });
+
+    // Pinned -> workspace default policy: the pinned model is removed.
+    const d = toDraft(atlas);
+    d.modelMode = "policy";
+    expect(toPatch(atlas, d, providers)).toEqual({ routing: null });
+    // Pinned -> a named policy.
+    d.modelPolicyId = "pol_fast";
+    expect(toPatch(atlas, d, providers)).toEqual({ routing: null, modelPolicyId: "pol_fast" });
+
+    // Own policy -> default, and unpin the tier.
+    const p = toDraft(policyBot);
+    p.modelPolicyId = "";
+    p.pinnedTier = "";
+    expect(toPatch(policyBot, p, providers)).toEqual({ modelPolicyId: null, pinnedTier: null });
+  });
+
+  it("never reads or sends model fields for members", () => {
+    const member = { scope: { models: false } };
+    const { routing: _r, ...memberBot } = atlas;
+    const d = toDraft(memberBot);
+    d.name = "Atlas 2";
+    const input = toInput(d, [], member.scope);
+    for (const key of ["routing", "modelPolicyId", "pinnedTier"]) expect(input).not.toHaveProperty(key);
+    expect(toPatch(memberBot, d, [], member.scope)).toEqual({ name: "Atlas 2" });
+    // Model problems are not the member's to fix.
+    d.modelMode = "pinned";
+    expect(validate(d, [], member.scope)).toEqual({});
   });
 
   it("maps server errors onto fields", () => {

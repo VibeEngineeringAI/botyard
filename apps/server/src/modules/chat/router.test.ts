@@ -53,11 +53,11 @@ describe("model routing", () => {
     const id = await direct(h, bot.id);
     const chunks = await readChunks(await h.send(id, "What should we look into?"));
     const start = chunks.find((c) => c.type === "start");
-    expect(start.messageMetadata).toEqual({ botId: bot.id, createdAt: h.clock.time, provider: "prv_demo", model: "demo" });
+    expect(start.messageMetadata).toEqual({ botId: bot.id, createdAt: h.clock.time, provider: "prv_demo", model: "demo", routing: { task: "chat", tier: "standard" } });
     const finish = chunks.find((c) => c.type === "finish");
     expect(finish.messageMetadata).toMatchObject({ botId: bot.id, provider: "prv_demo", model: "demo", fellBack: false, inputTokens: expect.any(Number) });
     expect(streamedText(chunks)).toContain("Atlas here.");
-    expect(streamedText(chunks)).toContain("built-in demo model");
+    expect(streamedText(chunks)).toContain("demo mode");
 
     const [user, answer] = await h.messages(id);
     expect(user).toMatchObject({ role: "user", author: { type: "user" } });

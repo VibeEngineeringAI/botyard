@@ -3,8 +3,11 @@
  * (numbers as strings, the cheap model behind a toggle), conversion to and
  * from the API's `Bot` / `BotInput`, client-side validation, and mapping of
  * server error messages onto fields.
+ *
+ * Model fields (`routing`, `modelPolicyId`, `pinnedTier`) are admin-only. For
+ * members (`{ models: false }`) they are never read from the bot nor sent.
  */
-import type { Bot, BotGlyph, BotInput, BotPatch, ModelRef, OpenRouterRouting, PublicProvider } from "@botyard/core";
+import type { Bot, BotGlyph, BotInput, BotPatch, ComplexityTier, MemberBot, ModelRef, OpenRouterRouting, PublicProvider } from "@botyard/core";
 import { ApiError, errorMessage } from "../../lib/api.ts";
 
 /** Same palette the server assigns from, so new bots get distinct colours. */
@@ -38,12 +41,20 @@ export interface OpenRouterDraft {
   allowFallbacks: Tri;
   dataCollection: "" | NonNullable<OpenRouterRouting["dataCollection"]>;
 }
+/** How an admin chose this bot's models: through a policy, or a pinned model with fallbacks. */
+export type ModelMode = "policy" | "pinned";
+
 export interface BotDraft {
   name: string;
   role: string;
   instructions: string;
   color: string;
   glyph: BotGlyph;
+  modelMode: ModelMode;
+  /** "" means the workspace default policy. */
+  modelPolicyId: string;
+  /** "" means the turn's complexity decides. */
+  pinnedTier: "" | ComplexityTier;
   primary: ModelDraft;
   fallbacks: FallbackDraft[];
   cheapEnabled: boolean;
@@ -73,20 +84,32 @@ function trimNumber(n: number): string {
   return String(Math.round(n * 100) / 100);
 }
 
-export function toDraft(bot: Bot): BotDraft {
-  const r = bot.routing;
-  const or = r.openrouter;
+/** Whether the model fields take part: true for admins, false for members (who get `MemberBot`). */
+export interface FormScope {
+  models: boolean;
+}
+const ADMIN: FormScope = { models: true };
+
+export function toDraft(bot: Bot | MemberBot): BotDraft {
+  // Members' bots carry no model fields; their draft keeps empty placeholders that are never sent.
+  const full = bot as Partial<Pick<Bot, "routing" | "modelPolicyId" | "pinnedTier">>;
+  const r = full.routing;
+  const or = r?.openrouter;
   return {
     name: bot.name,
     role: bot.role,
     instructions: bot.instructions,
     color: bot.color,
     glyph: bot.glyph,
-    primary: { ...r.primary },
-    fallbacks: r.fallbacks.map((f) => ({ ...f, key: newKey() })),
-    cheapEnabled: !!r.cheap,
-    cheap: r.cheap ? { ...r.cheap } : { provider: r.primary.provider, model: "" },
-    maxDailyUsd: r.maxDailyUsd === undefined ? "" : String(r.maxDailyUsd),
+    // A bot with its own policy, or with no pinned model at all, is routed by a policy.
+    modelMode: full.modelPolicyId || !r ? "policy" : "pinned",
+    modelPolicyId: full.modelPolicyId ?? "",
+    pinnedTier: full.pinnedTier ?? "",
+    primary: r ? { ...r.primary } : { provider: "", model: "" },
+    fallbacks: (r?.fallbacks ?? []).map((f) => ({ ...f, key: newKey() })),
+    cheapEnabled: !!r?.cheap,
+    cheap: r?.cheap ? { ...r.cheap } : { provider: r?.primary.provider ?? "", model: "" },
+    maxDailyUsd: r?.maxDailyUsd === undefined ? "" : String(r.maxDailyUsd),
     openrouter: or
       ? {
           sort: or.sort ?? "",
@@ -121,7 +144,7 @@ export function defaultModel(provider: PublicProvider | undefined): string {
   return provider?.kind === "mock" ? "demo" : "";
 }
 
-export function newDraft(providers: PublicProvider[], existing: Bot[]): BotDraft {
+export function newDraft(providers: PublicProvider[], existing: (Bot | MemberBot)[]): BotDraft {
   const provider = defaultProvider(providers);
   const usedColors = new Set(existing.map((b) => b.color.toUpperCase()));
   const usedGlyphs = new Set(existing.map((b) => b.glyph));
@@ -132,6 +155,9 @@ export function newDraft(providers: PublicProvider[], existing: Bot[]): BotDraft
     instructions: "",
     color: BOT_COLORS.find((c) => !usedColors.has(c)) ?? BOT_COLORS[existing.length % BOT_COLORS.length]!,
     glyph: BOT_GLYPHS.find((g) => !usedGlyphs.has(g)) ?? BOT_GLYPHS[existing.length % BOT_GLYPHS.length]!,
+    modelMode: "policy",
+    modelPolicyId: "",
+    pinnedTier: "",
     primary,
     fallbacks: [],
     cheapEnabled: false,
@@ -165,24 +191,34 @@ function toOpenRouter(d: OpenRouterDraft): OpenRouterRouting | undefined {
 
 const ref = (m: ModelDraft): ModelRef => ({ provider: m.provider, model: m.model.trim() });
 
-/** The full request body for this draft. Call `validate` first. */
-export function toInput(draft: BotDraft, providers: PublicProvider[]): BotInput {
+function modelFields(draft: BotDraft, providers: PublicProvider[]): Pick<BotInput, "routing" | "modelPolicyId" | "pinnedTier"> {
   const usd = draft.maxDailyUsd.trim();
-  const idle = draft.computer.idleMinutes.trim();
   const openrouter = usesOpenRouter(draft, providers) ? toOpenRouter(draft.openrouter) : undefined;
+  return {
+    ...(draft.modelMode === "policy" && draft.modelPolicyId && { modelPolicyId: draft.modelPolicyId }),
+    ...(draft.modelMode === "pinned" && {
+      routing: {
+        primary: ref(draft.primary),
+        fallbacks: draft.fallbacks.map(ref),
+        ...(draft.cheapEnabled && { cheap: ref(draft.cheap) }),
+        ...(usd !== "" && { maxDailyUsd: Number(usd) }),
+        ...(openrouter && { openrouter }),
+      },
+    }),
+    ...(draft.pinnedTier && { pinnedTier: draft.pinnedTier }),
+  };
+}
+
+/** The full request body for this draft. Call `validate` first. Members' bodies carry no model fields. */
+export function toInput(draft: BotDraft, providers: PublicProvider[], scope: FormScope = ADMIN): BotInput {
+  const idle = draft.computer.idleMinutes.trim();
   return {
     name: draft.name.trim(),
     role: draft.role.trim(),
     instructions: draft.instructions,
     color: draft.color.toUpperCase(),
     glyph: draft.glyph,
-    routing: {
-      primary: ref(draft.primary),
-      fallbacks: draft.fallbacks.map(ref),
-      ...(draft.cheapEnabled && { cheap: ref(draft.cheap) }),
-      ...(usd !== "" && { maxDailyUsd: Number(usd) }),
-      ...(openrouter && { openrouter }),
-    },
+    ...(scope.models && modelFields(draft, providers)),
     computer: {
       enabled: draft.computer.enabled,
       autoStart: draft.computer.autoStart,
@@ -196,25 +232,40 @@ export function toInput(draft: BotDraft, providers: PublicProvider[]): BotInput 
   };
 }
 
+/** Model fields an admin can clear. A PATCH clears one by sending `null`. */
+const CLEARABLE = ["routing", "modelPolicyId", "pinnedTier"] as const;
+
+/**
+ * A PATCH body: `BotPatch`, plus `null` for a model field that is being
+ * cleared (switching to the default policy, unpinning a tier, dropping a
+ * pinned model). See the contract request in the web-models report.
+ */
+export type BotPatchBody = Omit<BotPatch, (typeof CLEARABLE)[number]> & {
+  routing?: BotPatch["routing"] | null;
+  modelPolicyId?: string | null;
+  pinnedTier?: ComplexityTier | null;
+};
+
 /** Only the top-level fields that differ from `original`, for PATCH. */
-export function toPatch(original: Bot, draft: BotDraft, providers: PublicProvider[]): BotPatch {
-  const next = toInput(draft, providers);
-  const base = toInput(toDraft(original), providers);
+export function toPatch(original: Bot | MemberBot, draft: BotDraft, providers: PublicProvider[], scope: FormScope = ADMIN): BotPatchBody {
+  const next = toInput(draft, providers, scope);
+  const base = toInput(toDraft(original), providers, scope);
   const patch: Record<string, unknown> = {};
   for (const key of Object.keys(next) as (keyof BotInput)[]) {
     if (JSON.stringify(next[key]) !== JSON.stringify(base[key])) patch[key] = next[key];
   }
-  return patch as BotPatch;
+  if (scope.models) for (const key of CLEARABLE) if (key in base && !(key in next)) patch[key] = null;
+  return patch as BotPatchBody;
 }
 
-export function isDirty(baseline: BotDraft, draft: BotDraft, providers: PublicProvider[]): boolean {
-  return JSON.stringify(toInput(baseline, providers)) !== JSON.stringify(toInput(draft, providers));
+export function isDirty(baseline: BotDraft, draft: BotDraft, providers: PublicProvider[], scope: FormScope = ADMIN): boolean {
+  return JSON.stringify(toInput(baseline, providers, scope)) !== JSON.stringify(toInput(draft, providers, scope));
 }
 
 /** Field key -> message. Keys: name, role, instructions, color, primary, fallbacks.N, cheap, maxDailyUsd, idle, memory. */
 export type FormErrors = Partial<Record<string, string>>;
 
-export function validate(draft: BotDraft, providers: PublicProvider[]): FormErrors {
+export function validate(draft: BotDraft, providers: PublicProvider[], scope: FormScope = ADMIN): FormErrors {
   const errors: FormErrors = {};
   const known = new Set(providers.map((p) => p.id));
   const name = draft.name.trim();
@@ -229,19 +280,21 @@ export function validate(draft: BotDraft, providers: PublicProvider[]): FormErro
     if (!m.model.trim()) return `Enter the ${what} slug.`;
     return undefined;
   };
-  const p = checkModel(draft.primary, "primary model");
-  if (p) errors.primary = p;
-  draft.fallbacks.forEach((f, i) => {
-    const e = checkModel(f, `fallback ${i + 1} model`);
-    if (e) errors[`fallbacks.${i}`] = e;
-  });
-  if (draft.fallbacks.length > MAX_FALLBACKS) errors.fallbacks = `Use at most ${MAX_FALLBACKS} fallbacks.`;
-  if (draft.cheapEnabled) {
-    const e = checkModel(draft.cheap, "cheap-task model");
-    if (e) errors.cheap = e;
+  if (scope.models && draft.modelMode === "pinned") {
+    const p = checkModel(draft.primary, "primary model");
+    if (p) errors.primary = p;
+    draft.fallbacks.forEach((f, i) => {
+      const e = checkModel(f, `fallback ${i + 1} model`);
+      if (e) errors[`fallbacks.${i}`] = e;
+    });
+    if (draft.fallbacks.length > MAX_FALLBACKS) errors.fallbacks = `Use at most ${MAX_FALLBACKS} fallbacks.`;
+    if (draft.cheapEnabled) {
+      const e = checkModel(draft.cheap, "cheap-task model");
+      if (e) errors.cheap = e;
+    }
+    const usd = draft.maxDailyUsd.trim();
+    if (usd !== "" && !(Number.isFinite(Number(usd)) && Number(usd) >= 0)) errors.maxDailyUsd = "Enter an amount in US dollars, like 25 or 2.50, or leave it empty for no limit.";
   }
-  const usd = draft.maxDailyUsd.trim();
-  if (usd !== "" && !(Number.isFinite(Number(usd)) && Number(usd) >= 0)) errors.maxDailyUsd = "Enter an amount in US dollars, like 25 or 2.50, or leave it empty for no limit.";
   const idle = draft.computer.idleMinutes.trim();
   if (idle !== "") {
     const seconds = Math.round(Number(idle) * 60);
@@ -262,6 +315,7 @@ const serverPaths: [RegExp, string][] = [
   [/^routing\.fallbacks\b/, "fallbacks"],
   [/^routing\.cheap\b/, "cheap"],
   [/^routing\.maxDailyUsd\b/, "maxDailyUsd"],
+  [/^modelPolicyId\b/, "modelPolicyId"],
   [/^computer\.idleShutdownSeconds\b/, "idle"],
   [/^computer\.memoryMiB\b/, "memory"],
 ];

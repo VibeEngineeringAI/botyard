@@ -8,7 +8,16 @@
  * Only types are imported from @botyard/core, so no server code is bundled.
  */
 import type {
+  AccountPatch,
   ApprovalInput,
+  AuthConfig,
+  Checkpoint,
+  LoginInput,
+  LoginResult,
+  PublicUser,
+  SetupInput,
+  UserInput,
+  UserPatch,
   Bot,
   BotInput,
   BotPatch,
@@ -43,7 +52,22 @@ import type {
   WebhookInput,
   WebhookPatch,
 } from "@botyard/core";
-import { apiUrl, authHeaders } from "./connection.ts";
+import type {
+  ComplexityTier,
+  ModelPolicy,
+  ModelPolicyInput,
+  ModelPolicyPatch,
+  ModelProfile,
+  ModelProfileInput,
+  ModelProfilePatch,
+  PolicyPreview,
+  PolicyPreviewInput,
+  RoutingDecision,
+  RoutingSummary,
+  TaskKind,
+} from "@botyard/core";
+import { apiUrl, authHeaders, fetchCredentials } from "./connection.ts";
+import { endSession } from "./session.ts";
 
 export interface List<T> {
   items: T[];
@@ -92,8 +116,17 @@ type Query = Record<string, string | number | boolean | undefined>;
 
 export interface RequestOptions {
   query?: Query;
-  /** Send the workspace token (default). Off for public routes such as `/hooks/...`. */
+  /**
+   * Send this device's credentials (default). Off for public routes such as
+   * `/hooks/...`. A 401 on an authenticated request ends the session.
+   */
   auth?: boolean;
+  /**
+   * Public sign-in routes (config, login, setup, exchange): sent with the
+   * cookie credentials mode so the browser keeps the session cookie the
+   * response sets, but a 401 there is an answer (wrong password), not an ended session.
+   */
+  signIn?: boolean;
   body?: unknown;
   headers?: Record<string, string>;
   signal?: AbortSignal;
@@ -121,7 +154,7 @@ const enc = encodeURIComponent;
 export async function request<T>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
   const headers: Record<string, string> = {
     Accept: "application/json",
-    ...(opts.auth === false ? {} : authHeaders()),
+    ...(opts.auth === false || opts.signIn ? {} : authHeaders()),
     ...opts.headers,
   };
   let body: BodyInit | undefined;
@@ -131,7 +164,13 @@ export async function request<T>(method: string, path: string, opts: RequestOpti
   }
   let res: Response;
   try {
-    res = await fetchImpl(apiUrl(withQuery(path, opts.query)), { method, headers, body, signal: opts.signal });
+    res = await fetchImpl(apiUrl(withQuery(path, opts.query)), {
+      method,
+      headers,
+      body,
+      signal: opts.signal,
+      credentials: opts.auth === false ? "omit" : fetchCredentials(),
+    });
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") throw err;
     throw new ApiError(0, "network", "Could not reach the Botyard server. Check that it is running and the API address is right.");
@@ -145,9 +184,27 @@ export async function request<T>(method: string, path: string, opts: RequestOpti
       if (res.ok) throw new ApiError(res.status, "bad_response", "The server sent a response the app could not read.");
     }
   }
-  if (!res.ok) throw toApiError(res.status, data);
+  if (!res.ok) {
+    if (res.status === 401 && opts.auth !== false && !opts.signIn) endSession("expired");
+    throw toApiError(res.status, data);
+  }
   return data as T;
 }
+
+/**
+ * `fetch` with this device's credentials, for the chat stream and the event
+ * stream (which need the raw Response). A 401 ends the session like `request`.
+ */
+export async function authedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  for (const [k, v] of Object.entries(authHeaders())) headers.set(k, v);
+  const res = await fetchImpl(input, { ...init, headers, credentials: fetchCredentials() });
+  if (res.status === 401) endSession("expired");
+  return res;
+}
+
+/** The sentence for a 401 the server gave no reason for. */
+export const SESSION_ENDED_MESSAGE = "Your session has ended. Sign in again.";
 
 function toApiError(status: number, data: unknown): ApiError {
   const e = (data as { error?: { code?: unknown; message?: unknown } } | undefined)?.error;
@@ -155,7 +212,9 @@ function toApiError(status: number, data: unknown): ApiError {
     return new ApiError(status, typeof e.code === "string" ? e.code : "error", e.message);
   }
   if (status === 404) return new ApiError(status, "not_found", "This isn't available on the server yet.");
-  if (status === 401) return new ApiError(status, "unauthorized", "The server needs an API token. Add it in Settings.");
+  if (status === 401) return new ApiError(status, "unauthorized", SESSION_ENDED_MESSAGE);
+  if (status === 403) return new ApiError(status, "forbidden", "Only an admin can do this.");
+  if (status === 429) return new ApiError(status, "rate_limited", "Too many attempts. Wait a minute and try again.");
   // A proxy or load balancer answering for a server that is down.
   if (status === 502 || status === 503 || status === 504)
     return new ApiError(status, "unavailable", `Couldn't reach the Botyard server (${status}). Check that it is running.`);
@@ -163,6 +222,8 @@ function toApiError(status: number, data: unknown): ApiError {
 }
 
 const get = <T>(path: string, query?: Query, signal?: AbortSignal) => request<T>("GET", path, { query, signal });
+/** Public auth routes: their 401s (a wrong password, a bad code) are answers, not an ended session. */
+const publicPost = <T>(path: string, body: unknown) => request<T>("POST", path, { body, signIn: true });
 const post = <T>(path: string, body?: unknown) => request<T>("POST", path, { body: body ?? {} });
 const put = <T>(path: string, body: unknown) => request<T>("PUT", path, { body });
 const patch = <T>(path: string, body: unknown) => request<T>("PATCH", path, { body });
@@ -170,6 +231,30 @@ const del = (path: string) => request<Ok>("DELETE", path);
 
 export const api = {
   health: () => get<Health>("/api/health"),
+
+  auth: {
+    config: () => request<AuthConfig>("GET", "/api/auth/config", { signIn: true }),
+    setup: (input: SetupInput) => publicPost<LoginResult>("/api/auth/setup", input),
+    login: (input: LoginInput) => publicPost<LoginResult>("/api/auth/login", input),
+    /** Trades the one-time code from a single sign-on deep link for a session. */
+    exchange: (code: string) => publicPost<LoginResult>("/api/auth/exchange", { code }),
+    logout: () => post<Ok>("/api/auth/logout"),
+    me: () => get<PublicUser>("/api/auth/me"),
+    updateMe: (input: AccountPatch) => patch<PublicUser>("/api/auth/me", input),
+    /**
+     * Where single sign-on starts. `redirect` is an app path (web) or the
+     * `botyard://auth` deep link (desktop, mobile). Opened by navigation, not fetch.
+     */
+    oidcStartUrl: (redirect: string) => apiUrl(withQuery("/api/auth/oidc/start", { redirect })),
+  },
+
+  /** [admin] */
+  users: {
+    list: () => get<List<PublicUser>>("/api/users"),
+    create: (input: UserInput) => post<PublicUser>("/api/users", input),
+    update: (id: string, input: UserPatch) => patch<PublicUser>(`/api/users/${enc(id)}`, input),
+    remove: (id: string) => del(`/api/users/${enc(id)}`),
+  },
 
   settings: {
     get: () => get<SettingsView>("/api/settings"),
@@ -207,6 +292,12 @@ export const api = {
     messages: (id: string, q?: { limit?: number; cursor?: string; latest?: boolean }, signal?: AbortSignal) =>
       get<List<Message>>(`/api/conversations/${enc(id)}/messages`, q && { ...q, latest: q.latest ? 1 : undefined }, signal),
     answerApproval: (id: string, input: ApprovalInput) => post<Ok>(`/api/conversations/${enc(id)}/approvals`, input),
+    /** Newest first. */
+    checkpoints: (id: string) => get<List<Checkpoint>>(`/api/conversations/${enc(id)}/checkpoints`),
+    /** Summarises older messages now. 409 when there is nothing to summarise yet. */
+    compact: (id: string) => post<Checkpoint>(`/api/conversations/${enc(id)}/compact`),
+    pin: (id: string, messageId: string, pinned: boolean) =>
+      put<Message>(`/api/conversations/${enc(id)}/messages/${enc(messageId)}/pin`, { pinned }),
   },
 
   computers: {
@@ -269,6 +360,32 @@ export const api = {
     uninstall: (itemId: string) => del(`/api/installs/${enc(itemId)}`),
     /** Re-fetches the remote registries (BOTYARD_REGISTRIES) and reports each one. */
     refresh: () => post<{ registries: RegistryReport[] }>("/api/marketplace/refresh"),
+  },
+
+  /** Admin only: the models the workspace may use and the policies that choose between them. */
+  models: {
+    profiles: () => get<List<ModelProfile>>("/api/models/profiles"),
+    createProfile: (input: ModelProfileInput) => post<ModelProfile>("/api/models/profiles", input),
+    updateProfile: (id: string, input: ModelProfilePatch) => patch<ModelProfile>(`/api/models/profiles/${enc(id)}`, input),
+    removeProfile: (id: string) => del(`/api/models/profiles/${enc(id)}`),
+    policies: () => get<List<ModelPolicy>>("/api/models/policies"),
+    policy: (id: string) => get<ModelPolicy>(`/api/models/policies/${enc(id)}`),
+    createPolicy: (input: ModelPolicyInput) => post<ModelPolicy>("/api/models/policies", input),
+    updatePolicy: (id: string, input: ModelPolicyPatch) => patch<ModelPolicy>(`/api/models/policies/${enc(id)}`, input),
+    removePolicy: (id: string) => del(`/api/models/policies/${enc(id)}`),
+    makeDefault: (id: string) => post<ModelPolicy>(`/api/models/policies/${enc(id)}/default`),
+    /** The text is used once by the server and not stored. */
+    preview: (id: string, input: Partial<PolicyPreviewInput> & { text: string }) => post<PolicyPreview>(`/api/models/policies/${enc(id)}/preview`, input),
+  },
+
+  /** Admin only: why each model call went where it did. Metadata, never message text. */
+  routing: {
+    decisions: (q?: { cursor?: string; limit?: number; botId?: string; tier?: ComplexityTier; profileId?: string; task?: TaskKind; conversationId?: string }) =>
+      get<List<RoutingDecision>>("/api/routing/decisions", q),
+    decision: (id: string) => get<RoutingDecision>(`/api/routing/decisions/${enc(id)}`),
+    summary: (days: number) => get<RoutingSummary>("/api/routing/summary", { days }),
+    /** Pins a conversation to a complexity tier, or clears the pin with `null`. */
+    pinConversationTier: (conversationId: string, tier: ComplexityTier | null) => put<Ok>(`/api/conversations/${enc(conversationId)}/tier`, { tier }),
   },
 } as const;
 

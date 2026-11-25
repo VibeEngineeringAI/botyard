@@ -18,9 +18,29 @@ import { MarketplacePage } from "../features/marketplace/MarketplacePage.tsx";
 import { MarketplaceBrowseRoute, MarketplaceItemRoute, parseBrowseSearch, parseItemSearch } from "../features/marketplace/routes.tsx";
 import { SettingsPage } from "../features/settings/SettingsPage.tsx";
 import { MorePage } from "../features/more/MorePage.tsx";
+import { ModelsRoute, PoliciesIndex, PolicyRoute, ProfilesPage, RoutingRoute } from "../features/models/routes.tsx";
+import { AppRoot } from "../features/auth/AuthGate.tsx";
+import { AuthCallbackPage } from "../features/auth/AuthCallbackPage.tsx";
+import { SetupPage } from "../features/auth/SetupPage.tsx";
+import { parseSignInSearch, SignInPage } from "../features/auth/SignInPage.tsx";
 import { NotFound } from "./NotFound.tsx";
 
-const rootRoute = createRootRoute({ component: Shell, notFoundComponent: NotFound });
+/**
+ * Every route hangs off the root. The root renders /sign-in, /setup and /auth
+ * bare and everything else inside the Shell once someone is signed in (see
+ * features/auth/AuthGate.tsx). Admin-only pages wrap their component in
+ * `<RequireAdmin>` (lib/viewer.tsx) and flag their nav entry `adminOnly`.
+ */
+const rootRoute = createRootRoute({ component: () => <AppRoot shell={<Shell />} />, notFoundComponent: NotFound });
+
+const signInRoute = createRoute({ getParentRoute: () => rootRoute, path: "/sign-in", component: SignInPage, validateSearch: parseSignInSearch });
+const setupRoute = createRoute({ getParentRoute: () => rootRoute, path: "/setup", component: SetupPage });
+const authCallbackRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/auth",
+  component: AuthCallbackPage,
+  validateSearch: (search: Record<string, unknown>): { code?: string } => (typeof search.code === "string" ? { code: search.code } : {}),
+});
 
 const indexRoute = createRoute({
   getParentRoute: () => rootRoute,
@@ -52,9 +72,18 @@ const marketplaceIndexRoute = createRoute({ getParentRoute: () => marketplaceRou
 const marketplaceItemRoute = createRoute({ getParentRoute: () => marketplaceRoute, path: "$itemId", component: MarketplaceItemRoute, validateSearch: parseItemSearch });
 const settingsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings", component: SettingsPage });
 const moreRoute = createRoute({ getParentRoute: () => rootRoute, path: "/more", component: MorePage });
+const modelsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/models", component: ModelsRoute });
+const modelsIndexRoute = createRoute({ getParentRoute: () => modelsRoute, path: "/", component: ProfilesPage });
+const profilesRoute = createRoute({ getParentRoute: () => modelsRoute, path: "profiles", component: ProfilesPage });
+const policiesRoute = createRoute({ getParentRoute: () => modelsRoute, path: "policies", component: PoliciesIndex });
+const policyRoute = createRoute({ getParentRoute: () => modelsRoute, path: "policies/$policyId", component: PolicyRoute });
+const routingRoute = createRoute({ getParentRoute: () => rootRoute, path: "/routing", component: RoutingRoute });
 
 const children = [
   indexRoute,
+  signInRoute,
+  setupRoute,
+  authCallbackRoute,
   chatsRoute.addChildren([chatsIndexRoute, threadRoute]),
   botsRoute.addChildren([botsIndexRoute, botNewRoute, botRoute]),
   computersRoute,
@@ -63,6 +92,8 @@ const children = [
   marketplaceRoute.addChildren([marketplaceIndexRoute, marketplaceItemRoute]),
   settingsRoute,
   moreRoute,
+  modelsRoute.addChildren([modelsIndexRoute, profilesRoute, policiesRoute, policyRoute]),
+  routingRoute,
 ];
 
 const routeTree = rootRoute.addChildren(children);

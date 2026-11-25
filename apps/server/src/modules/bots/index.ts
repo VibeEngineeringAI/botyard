@@ -1,12 +1,72 @@
-import { Bot, BotGlyph, BotInput, BotPatch, KEY_PATTERN, keys, newId, type TransactOp } from "@botyard/core";
+import type { Context } from "hono";
+import { Bot, BotGlyph, BotInput, BotPatch, forMemberBot, KEY_PATTERN, keys, newId, type TransactOp } from "@botyard/core";
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
+import { isAdmin } from "../../lib/auth.ts";
 import { readJson, update } from "../../lib/http.ts";
 import { registerProviders } from "./providers.ts";
 import { removeComputerRecord, retireBot } from "./retire.ts";
 import { seed } from "./seed.ts";
-import { changeWorkspace, listBots, palette, providerIds, readPatch } from "./workspace.ts";
+import { changeWorkspace, listBots, palette, providerIds } from "./workspace.ts";
 
-async function validate(ctx: AppContext, input: unknown, bots: Bot[], previous?: Bot) {
+/** Fields that decide which models a bot uses. Only admins may send or see them. */
+const MODEL_FIELDS = ["routing", "modelPolicyId", "pinnedTier"] as const;
+
+async function rejectModelFields(c: Context) {
+  if (isAdmin(c)) return;
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return; // readJson reports the bad body
+  }
+  if (raw && typeof raw === "object" && MODEL_FIELDS.some((key) => Object.hasOwn(raw, key))) {
+    throw new HttpError(403, "forbidden_field", "Only an admin can change how a bot chooses its model.");
+  }
+}
+
+/**
+ * BotPatch, plus `null` for the model fields to remove them (an admin moving a
+ * bot from pinned routing to a policy, or back to the workspace default).
+ */
+async function readBotPatch(c: Context) {
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    throw new HttpError(400, "invalid_json", "Request body is not valid JSON");
+  }
+  const clear: (typeof MODEL_FIELDS)[number][] = [];
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const body = { ...(raw as Record<string, unknown>) };
+    for (const key of MODEL_FIELDS) {
+      if (body[key] === null) {
+        clear.push(key);
+        delete body[key];
+      }
+    }
+    raw = body;
+  }
+  const parsed = BotPatch.safeParse(raw);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const where = issue?.path.length ? `${issue.path.join(".")}: ` : "";
+    throw new HttpError(400, "invalid_request", `${where}${issue?.message ?? "Invalid request"}`);
+  }
+  // Zod fills defaults for omitted keys; a patch must only carry what was sent.
+  const patch = parsed.data as Record<string, unknown>;
+  for (const key of Object.keys(patch)) if (!Object.hasOwn(raw as object, key)) delete patch[key];
+  return { patch: patch as Partial<Bot>, clear };
+}
+
+const view = (c: Context, bot: Bot) => (isAdmin(c) ? bot : forMemberBot(bot));
+
+/**
+ * Validates a bot. Routing and policy references are checked only when they
+ * are being set (`changed`), so an unrelated edit never fails on them, and a
+ * member's edit never produces an error that names a provider or policy.
+ * Returns the bot and transaction checks that keep the referenced policy alive.
+ */
+async function validate(ctx: AppContext, input: unknown, bots: Bot[], previous: Bot | undefined, changed: (key: (typeof MODEL_FIELDS)[number]) => boolean) {
   const parsed = Bot.safeParse(input);
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
@@ -17,11 +77,22 @@ async function validate(ctx: AppContext, input: unknown, bots: Bot[], previous?:
   if (bots.some(other => other.id !== bot.id && other.name.toLowerCase() === bot.name.toLowerCase())) {
     throw new HttpError(409, "conflict", `A bot named ${bot.name} already exists.`);
   }
-  for (const id of providerIds(bot.routing)) {
-    const sk = keys.provider(id);
-    if (!KEY_PATTERN.test(sk) || !(await ctx.docs.get(keys.workspace, sk))) {
-      throw new HttpError(400, "invalid_request", `Provider ${id} does not exist.`);
+  if (changed("routing")) {
+    for (const id of providerIds(bot.routing)) {
+      const sk = keys.provider(id);
+      if (!KEY_PATTERN.test(sk) || !(await ctx.docs.get(keys.workspace, sk))) {
+        throw new HttpError(400, "invalid_request", `Provider ${id} does not exist.`);
+      }
     }
+  }
+  const checks: TransactOp[] = [];
+  if (bot.modelPolicyId !== undefined && changed("modelPolicyId")) {
+    const sk = keys.modelPolicy(bot.modelPolicyId);
+    if (!KEY_PATTERN.test(sk) || !(await ctx.docs.get(keys.workspace, sk))) {
+      throw new HttpError(400, "invalid_request", `Model policy ${bot.modelPolicyId} does not exist.`);
+    }
+    // Fails the write if the policy is deleted between this read and the commit.
+    checks.push({ type: "check", sk, condition: "exists" });
   }
   if (Array.isArray(bot.canMessage)) {
     const existing = new Set(bots.map(other => other.id));
@@ -32,7 +103,7 @@ async function validate(ctx: AppContext, input: unknown, bots: Bot[], previous?:
     }
     bot.canMessage = bot.canMessage.filter(id => existing.has(id));
   }
-  return bot;
+  return { bot, checks };
 }
 
 function nextValue<T extends string>(choices: T[], used: string[]): T {
@@ -46,48 +117,56 @@ const botsModule: ServerModule = {
     registerProviders(app, ctx);
     const changed = (botId: string) => ctx.events.publish({ type: "bot.changed", botId });
 
-    app.get("/api/bots", async c => c.json({ items: (await listBots(ctx)).sort((a, b) => a.name.localeCompare(b.name)) }));
+    app.get("/api/bots", async c => c.json({ items: (await listBots(ctx)).sort((a, b) => a.name.localeCompare(b.name)).map(bot => view(c, bot)) }));
     app.get("/api/bots/:id", async c => {
-      const bot = await ctx.docs.get<Bot>(keys.workspace, keys.bot(c.req.param("id")));
+      const sk = keys.bot(c.req.param("id"));
+      const bot = KEY_PATTERN.test(sk) ? await ctx.docs.get<Bot>(keys.workspace, sk) : null;
       if (!bot) throw notFound("Bot");
-      return c.json(bot.data);
+      return c.json(view(c, bot.data));
     });
     app.post("/api/bots", async c => {
+      await rejectModelFields(c);
       const input = await readJson(c, BotInput);
       const now = ctx.now();
       const id = newId("bot", now);
       const bot = await changeWorkspace(ctx, async () => {
         const bots = await listBots(ctx);
-        const result = await validate(ctx, {
+        const { bot: result, checks } = await validate(ctx, {
           ...input, id, createdAt: now, updatedAt: now, computer: input.computer ?? {},
           color: input.color ?? nextValue(palette, bots.map(b => b.color.toUpperCase())),
           glyph: input.glyph ?? nextValue(BotGlyph.options, bots.map(b => b.glyph)),
-        }, bots);
-        const ops: TransactOp[] = [{ type: "put", sk: keys.bot(id), data: result, condition: "absent" }];
+        }, bots, undefined, () => true);
+        const ops: TransactOp[] = [{ type: "put", sk: keys.bot(id), data: result, condition: "absent" }, ...checks];
         return { ops, result };
       });
       changed(id);
-      return c.json(bot, 201);
+      return c.json(view(c, bot), 201);
     });
     app.patch("/api/bots/:id", async c => {
-      const patch = await readPatch(c, BotPatch);
+      await rejectModelFields(c);
+      const { patch, clear } = await readBotPatch(c);
       const id = c.req.param("id");
       const sk = keys.bot(id);
-      const merge = async (current: Bot | null) => {
-        if (!current) throw notFound("Bot");
-        return validate(ctx, { ...current, ...patch, updatedAt: ctx.now() }, await listBots(ctx), current);
+      if (!KEY_PATTERN.test(sk)) throw notFound("Bot");
+      const merge = async (current: Bot) => {
+        const next: Record<string, unknown> = { ...current, ...patch, updatedAt: ctx.now() };
+        for (const key of clear) delete next[key];
+        return validate(ctx, next, await listBots(ctx), current, key => Object.hasOwn(patch, key));
       };
       // Changes visible to other bots' validation/default selection must also
       // advance the workspace revision. Ordinary edits only need the bot CAS.
-      const shared = ["name", "routing", "canMessage", "color", "glyph"].some(key => Object.hasOwn(patch, key));
+      const shared = clear.length > 0 || ["name", "routing", "modelPolicyId", "canMessage", "color", "glyph"].some(key => Object.hasOwn(patch, key));
       const bot = shared ? await changeWorkspace(ctx, async () => {
         const doc = await ctx.docs.get<Bot>(keys.workspace, sk);
         if (!doc) throw notFound("Bot");
-        const result = await merge(doc.data);
-        return { ops: [{ type: "put", sk, data: result, condition: { version: doc.version } }], result };
-      }) : await update<Bot>(ctx.docs, keys.workspace, sk, merge);
+        const { bot: result, checks } = await merge(doc.data);
+        return { ops: [{ type: "put", sk, data: result, condition: { version: doc.version } }, ...checks], result };
+      }) : await update<Bot>(ctx.docs, keys.workspace, sk, async current => {
+        if (!current) throw notFound("Bot");
+        return (await merge(current)).bot;
+      });
       changed(id);
-      return c.json(bot);
+      return c.json(view(c, bot!));
     });
     app.delete("/api/bots/:id", async c => {
       const id = c.req.param("id");

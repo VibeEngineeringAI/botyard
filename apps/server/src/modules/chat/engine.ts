@@ -1,7 +1,9 @@
 /**
- * One bot answering once: builds tools and prompt, streams the model through
- * the failover router, and stores the resulting assistant message whether the
- * turn finishes, fails or is aborted.
+ * One bot answering once: assesses the turn's complexity, picks candidate
+ * models by policy, builds tools and the context the model sees, streams the
+ * model through the failover router, records a routing decision per model
+ * call, and stores the resulting assistant message whether the turn finishes,
+ * fails or is aborted. Also the `TextModel` service for one-shot internal calls.
  */
 import {
   convertToModelMessages,
@@ -14,8 +16,19 @@ import {
   type UIMessageChunk,
 } from "ai";
 import {
+  CompactionSettings,
+  keys,
   newId,
   type Bot,
+  type CompactOptions,
+  type Compactor,
+  type ComplexityAssessment,
+  type ComplexityTier,
+  type ModelPolicy,
+  type TaskKind,
+  type TextModel,
+  type Viewer,
+  type Checkpoint,
   type BotRunRequest,
   type BotRunResult,
   type BotRunner,
@@ -26,9 +39,38 @@ import {
   type MessageAuthor,
 } from "@botyard/core";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
+import { update } from "../../lib/http.ts";
+import {
+  assess,
+  extractSignals,
+  higherTier,
+  JUDGE_SYSTEM,
+  parseJudge,
+  recordTurn,
+  scoreSignals,
+  tierIndex,
+  wantsJudge,
+  type ComplexityHistory,
+} from "./complexity.ts";
 import type { DemoContext } from "./demo.ts";
-import { fitHistory, systemPrompt, transcriptFor } from "./prompt.ts";
-import { describeModelError, ModelUnavailableError, providerKind, routeFor, type LanguageModelV4 } from "./router.ts";
+import { isMemberViewer, memberChunk } from "./member.ts";
+import { fitHistory, shortenOldToolOutputs, systemPrompt, transcriptFor, type PromptInput } from "./prompt.ts";
+import {
+  choiceOf,
+  describeModelError,
+  errorCategory,
+  estimateTokens,
+  FailoverModel,
+  memberErrorSentence,
+  ModelUnavailableError,
+  providerKind,
+  resolveModel,
+  type CallRecord,
+  type Candidate,
+  type ErrorCategory,
+  type LanguageModelV4,
+} from "./router.ts";
+import { decisionFrom, planFor, policyFor, recordDecision, smallestWindow, type DecisionContext, type Plan } from "./routing.ts";
 import type { ModelRef, Provider } from "@botyard/core";
 import {
   addSpend,
@@ -37,6 +79,7 @@ import {
   findOrCreateBotDm,
   getBot,
   getConversation,
+  getMessage,
   listBots,
   messageText,
   recentMessages,
@@ -58,6 +101,8 @@ export interface ChatOptions {
   maxSteps?: number;
   /** Test hook: use this model instead of the provider's. */
   resolveModel?: (provider: Provider, ref: ModelRef) => LanguageModelV4 | undefined;
+  /** How long the complexity judge may take before the heuristic is used alone. */
+  judgeTimeoutMs?: number;
 }
 
 export const UNATTENDED_DENIAL = "No one was present to approve this tool call.";
@@ -80,6 +125,8 @@ export interface TurnRequest {
   trigger?: string;
   /** Extend this assistant message instead of starting a new one (after approvals). */
   continueMessageId?: string;
+  /** The person this turn answers. Absent for unattended runs and bot-to-bot messages. Shapes the stream for members. */
+  viewer?: Viewer;
 }
 
 export interface TurnOutcome {
@@ -87,7 +134,10 @@ export interface TurnOutcome {
   text: string;
   incomplete: boolean;
   aborted: boolean;
+  /** Detailed error sentence (may name a provider: admins and logs only). */
   error?: string;
+  /** The same failure as a plain sentence that names no provider or model. */
+  publicError?: string;
   pendingApproval: boolean;
 }
 
@@ -130,9 +180,37 @@ function mcpName(part: Part): string | undefined {
 
 const hasPendingApproval = (parts: Part[]) => parts.some((part) => part.state === "approval-requested");
 
+/** The request plainly asks for the bot's computer, a skill or an MCP tool. */
+export function asksForTools(text: string, toolNames: string[], skillNames: string[]): boolean {
+  if (/`[^`\n]+`|^\s*run\s+\S/m.test(text)) return toolNames.some((name) => name.startsWith("computer_"));
+  if (/\b(on|in|with|use|using) (your|the) (computer|terminal|shell|vm|machine|sandbox)\b/i.test(text)) return toolNames.some((name) => name.startsWith("computer_"));
+  const lower = text.toLowerCase();
+  if (/\b(use|load|apply) the [\w -]{1,40} skill\b/i.test(text) || skillNames.some((name) => lower.includes(`${name.toLowerCase()} skill`))) return skillNames.length > 0;
+  return toolNames.some((name) => name.startsWith("mcp_") && lower.includes(name.toLowerCase()));
+}
+
+interface HistorySource {
+  messages: Message[];
+  checkpoint?: Checkpoint;
+  /** True when the messages came from the compactor (checkpoint-aware); false for the plain newest-200 fallback. */
+  viaCompactor: boolean;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new DOMException("Timed out.", "TimeoutError")), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 export class ChatEngine {
   readonly ctx: AppContext;
   readonly options: Required<Omit<ChatOptions, "fetch" | "resolveModel">> & Pick<ChatOptions, "fetch" | "resolveModel">;
+  /** The `TextModel` service published at `ctx.services.text`. */
+  readonly text: TextModel;
   private readonly inflight = new Set<Promise<unknown>>();
   /** Aborted on server shutdown; every turn listens to it. */
   readonly shutdown = new AbortController();
@@ -146,9 +224,11 @@ export class ChatEngine {
       heartbeatMs: options.heartbeatMs ?? 30_000,
       lockTtlMs: options.lockTtlMs ?? 90_000,
       maxSteps: options.maxSteps ?? 10,
+      judgeTimeoutMs: options.judgeTimeoutMs ?? 4_000,
       ...(options.fetch ? { fetch: options.fetch } : {}),
       ...(options.resolveModel ? { resolveModel: options.resolveModel } : {}),
     };
+    this.text = { generate: (request) => this.generate(request), estimateTokens };
   }
 
   /** Runs background work (group follow-ups, approval continuations) and keeps track of it. */
@@ -195,10 +275,107 @@ export class ChatEngine {
 
   /** Throws when the bot has spent its daily budget. Only providers that report cost (OpenRouter) count. */
   async checkBudget(bot: Bot): Promise<void> {
-    const max = bot.routing.maxDailyUsd;
+    const max = bot.routing?.maxDailyUsd;
     if (max === undefined) return;
     const spent = await spentToday(this.ctx, bot.id);
     if (spent >= max) throw new HttpError(429, "budget_exceeded", `${bot.name} has reached its daily budget of $${max.toFixed(2)}. It can answer again tomorrow (UTC), or raise the budget in its routing.`);
+  }
+
+  /** Messages the model will see: the compactor's view when it runs (and compaction is on), else the newest 200. */
+  private async loadHistory(conversationId: string, compactor: Compactor | undefined): Promise<HistorySource> {
+    if (compactor) {
+      try {
+        const context = await compactor.contextFor(conversationId);
+        return { messages: [...context.pinned, ...context.messages], ...(context.checkpoint ? { checkpoint: context.checkpoint } : {}), viaCompactor: true };
+      } catch (error) {
+        this.ctx.log("chat", "could not load the compacted context; using the newest messages", { conversationId, error: String(error) });
+      }
+    }
+    return { messages: await recentMessages(this.ctx, conversationId), viaCompactor: false };
+  }
+
+  /** Records one model call's decision in the background (never awaited by a turn). Returns its id when it will be stored. */
+  private recordCall(record: CallRecord, context: DecisionContext): string | undefined {
+    if (!this.ctx.services.models) return undefined;
+    const decision = decisionFrom(record, context);
+    if (!decision) return undefined;
+    this.trackQuiet(recordDecision(this.ctx, decision));
+    return decision.id;
+  }
+
+  /** Background work that already handles its own errors. */
+  private trackQuiet(promise: Promise<void>): void {
+    this.inflight.add(promise);
+    void promise.finally(() => this.inflight.delete(promise));
+  }
+
+  private async readHistory(userId: string, botId: string): Promise<ComplexityHistory | undefined> {
+    return (await this.ctx.docs.get<ComplexityHistory>(keys.workspace, keys.complexityHistory(userId, botId)))?.data;
+  }
+
+  /**
+   * The turn's complexity under `policy`. Stores the conversation's new
+   * step-down state. Never fails the turn: any problem means no assessment.
+   */
+  private async assessTurn(input: {
+    bot: Bot;
+    conversationId: string;
+    policy: ModelPolicy;
+    history: Message[];
+    requestMessage: Message | undefined;
+    userId: string | undefined;
+  }): Promise<ComplexityAssessment | undefined> {
+    const { ctx } = this;
+    const { bot, conversationId, policy, history, requestMessage, userId } = input;
+    try {
+      const settings = policy.complexity;
+      const current = await getConversation(ctx, conversationId);
+      const at = requestMessage ? history.lastIndexOf(requestMessage) : -1;
+      const recent = at >= 0 ? history.slice(0, at) : history;
+      const historyDoc = userId && settings.recentConversations > 0 ? await this.readHistory(userId, bot.id) : undefined;
+      const signals = extractSignals({ request: requestMessage ?? { parts: [] }, recent, ...(historyDoc ? { history: historyDoc } : {}), conversationId, settings });
+      const pinned = current?.pinnedTier ?? bot.pinnedTier;
+      let judgeScore: number | undefined;
+      const requestText = requestMessage ? messageText(requestMessage) : "";
+      if (!pinned && settings.enabled && requestText) {
+        const { basedOn: _basedOn, ...plain } = signals;
+        if (wantsJudge(scoreSignals(plain).score, settings)) judgeScore = await this.judge(bot, conversationId, requestText, userId, true);
+      }
+      const state = current?.complexity ? { tier: current.complexity.tier, lowerStreak: current.complexity.lowerStreak ?? 0 } : undefined;
+      const result = assess({ signals, settings, ...(state ? { state } : {}), ...(pinned ? { pinned } : {}), ...(judgeScore !== undefined ? { judgeScore } : {}) });
+      const next = result.state;
+      if (next && (state?.tier !== next.tier || state?.lowerStreak !== next.lowerStreak)) {
+        await changeConversation(ctx, conversationId, (c) => ({ ...c, complexity: next })).catch((error) => {
+          if (!(error instanceof HttpError && error.status === 404)) throw error;
+        });
+      }
+      return result.assessment;
+    } catch (error) {
+      ctx.log("chat", "could not assess the turn's complexity; using the standard tier", { botId: bot.id, conversationId, error: String(error) });
+      return undefined;
+    }
+  }
+
+  /**
+   * Asks the `classify` model for a 0..1 score. Any failure, a timeout or an
+   * answer that is not a bare number yields undefined (the heuristic stands).
+   */
+  async judge(bot: Bot, conversationId: string, text: string, userId: string | undefined, record: boolean): Promise<number | undefined> {
+    try {
+      const plan = await planFor(this.ctx, bot, "classify", "standard");
+      if (await this.isDemo(plan)) return undefined;
+      const timeoutMs = this.options.judgeTimeoutMs;
+      const result = await withTimeout(
+        this.generate(
+          { botId: bot.id, conversationId, task: "classify", system: JUDGE_SYSTEM, prompt: text.slice(0, 4_000), maxOutputTokens: 8, signal: AbortSignal.timeout(timeoutMs) },
+          { userId, record, plan, bot },
+        ),
+        timeoutMs,
+      );
+      return parseJudge(result.text);
+    } catch {
+      return undefined;
+    }
   }
 
   async startTurn(request: TurnRequest): Promise<Turn> {
@@ -217,9 +394,17 @@ export class ChatEngine {
     const byId = new Map(allBots.map((b) => [b.id, b]));
     const members = conversation.botIds.map((id) => byId.get(id)).filter((b): b is Bot => Boolean(b));
     const names = new Map(allBots.map((b) => [b.id, b.name]));
-    const history = await recentMessages(ctx, conversation.id);
-    const continued = request.continueMessageId ? history.find((m) => m.id === request.continueMessageId) : undefined;
-    if (request.continueMessageId && !continued) throw notFound("Message");
+
+    const policy = await policyFor(ctx, bot.id);
+    const compaction = policy?.compaction ?? CompactionSettings.parse({});
+    const compactor = compaction.enabled ? ctx.services.compactor : undefined;
+    let source = await this.loadHistory(conversation.id, compactor);
+    let continued = request.continueMessageId ? source.messages.find((m) => m.id === request.continueMessageId) : undefined;
+    if (request.continueMessageId && !continued) {
+      continued = (await getMessage(ctx, conversation.id, request.continueMessageId))?.message;
+      if (!continued) throw notFound("Message");
+      source = { ...source, messages: [...source.messages, continued] };
+    }
 
     const notes: string[] = [];
     let skills: InstalledSkill[] = [];
@@ -264,6 +449,34 @@ export class ChatEngine {
       const toolApproval = Object.fromEntries(
         approvalTools.map((name) => [name, request.mode === "unattended" ? ({ type: "denied", reason: UNATTENDED_DENIAL } as const) : ("user-approval" as const)]),
       );
+      const toolNames = Object.keys(tools);
+      const hasTools = toolNames.length > 0;
+
+      // --- Task, complexity and candidates -------------------------------------------
+      const requestMessage = [...source.messages].reverse().find((m) => m.role === "user");
+      const requestText = requestMessage ? messageText(requestMessage) : "";
+      const baseTask: TaskKind = request.mode === "unattended" ? "unattended" : "chat";
+      const toolUse = baseTask === "chat" && hasTools && (continued !== undefined || asksForTools(requestText, toolNames, skills.map((s) => s.name)));
+      const firstTask: TaskKind = toolUse ? "tool-use" : baseTask;
+      const userId = request.viewer?.userId;
+      const assessment = policy
+        ? await this.assessTurn({ bot, conversationId: conversation.id, policy, history: source.messages, requestMessage, userId })
+        : undefined;
+      const tier: ComplexityTier = assessment?.tier ?? "standard";
+      const plans = new Map<TaskKind, Promise<Plan>>();
+      const planOf = (task: TaskKind) => {
+        let plan = plans.get(task);
+        if (!plan) {
+          plan = planFor(ctx, bot, task, tier);
+          plans.set(task, plan);
+        }
+        return plan;
+      };
+      const first = await planOf(firstTask);
+      const turnCandidates: Candidate[] = [...first.candidates, ...(firstTask === "chat" && hasTools ? (await planOf("tool-use")).candidates : [])];
+      const window = smallestWindow(turnCandidates);
+      const budgetTokens = Math.floor(window * compaction.triggerRatio);
+      const compactOptions: CompactOptions = { botId: bot.id, budgetTokens, settings: compaction };
 
       const demo: DemoContext = {
         botName: bot.name,
@@ -271,20 +484,19 @@ export class ChatEngine {
         bots: [...new Map([...members, ...messageable].filter((b) => b.id !== bot.id).map((b) => [b.id, { id: b.id, name: b.name }])).values()],
         skills: skills.map((s) => s.name),
       };
-      const model = routeFor(ctx, bot, "main", this.routerOptions(), demo);
-      const system = systemPrompt({
+      const promptInput: Omit<PromptInput, "summary"> = {
         bot,
         conversation,
         members,
         messageable,
         skills,
-        toolNames: Object.keys(tools),
+        toolNames,
         approvalTools,
         notes,
         unattended: request.mode === "unattended",
         computer: lease ? bot.computer : null,
         now: ctx.now(),
-      });
+      };
       if (continued) {
         continued.parts = continued.parts.map(part => {
           const name = mcpName(part);
@@ -294,12 +506,62 @@ export class ChatEngine {
           return { ...part, approval: { ...approval, approved: false, reason: "The installed MCP tool changed after approval was requested." } };
         });
       }
-      const view = fitHistory(transcriptFor(bot, history, names));
+
+      // --- What the model sees ----------------------------------------------------------
+      const build = (from: HistorySource) => {
+        const messages = continued ? from.messages.map((m) => (m.id === continued!.id ? continued! : m)) : from.messages;
+        const transcript = transcriptFor(bot, messages, names);
+        const view = from.viaCompactor ? shortenOldToolOutputs(transcript, compaction.keepRecentMessages, compaction.toolOutputChars) : fitHistory(transcript);
+        const system = systemPrompt({
+          ...promptInput,
+          ...(from.checkpoint ? { summary: { text: from.checkpoint.summary, messagesCovered: from.checkpoint.messagesCovered } } : {}),
+        });
+        return { view, system, tokens: estimateTokens(system) + estimateTokens(JSON.stringify(view)) };
+      };
+      let built = build(source);
+      if (source.viaCompactor && compactor && built.tokens > window) {
+        try {
+          await compactor.compact(conversation.id, { ...compactOptions, reason: "overflow" });
+          source = await this.loadHistory(conversation.id, compactor);
+          if (continued && !source.messages.some((m) => m.id === continued!.id)) source = { ...source, messages: [...source.messages, continued] };
+          built = build(source);
+        } catch (error) {
+          ctx.log("chat", "overflow compaction failed", { conversationId: conversation.id, error: String(error) });
+        }
+        if (built.tokens > window) {
+          // Still too big (or compaction failed): fall back to dropping the oldest turns.
+          const room = Math.max(4_000, (budgetTokens - estimateTokens(built.system)) * 4);
+          built = { ...built, view: fitHistory(built.view, room) };
+        }
+      }
+      const { view, system } = built;
       const messages = await convertToModelMessages(view, { tools, ignoreIncompleteToolCalls: true });
 
       const messageId = continued?.id ?? newId("msg", ctx.now());
       const createdAt = continued?.createdAt ?? ctx.now();
-      const hasTools = Object.keys(tools).length > 0;
+      let routingId: string | undefined;
+      const decisionContext = (): DecisionContext => ({
+        at: ctx.now(),
+        botId: bot.id,
+        conversationId: conversation.id,
+        messageId,
+        ...(userId ? { userId } : {}),
+        ...(first.policy ? { policyId: first.policy.id } : {}),
+        ...(assessment ? { assessment } : {}),
+        ...(source.checkpoint ? { usedCheckpointId: source.checkpoint.id } : {}),
+      });
+      const model = new FailoverModel({
+        task: baseTask,
+        toolUse,
+        initial: first.candidates,
+        plan: async (task) => (await planOf(task)).candidates,
+        resolve: (candidate) => resolveModel(ctx, candidate, this.routerOptions(), { bot, demo }),
+        firstChunkTimeoutMs: this.options.firstChunkTimeoutMs,
+        newCallId: () => newId("dec", ctx.now()),
+        onCall: (record) => {
+          routingId = this.recordCall(record, decisionContext()) ?? routingId;
+        },
+      });
       const result = streamText({
         model,
         instructions: system,
@@ -315,6 +577,7 @@ export class ChatEngine {
 
       let ended: { responseMessage: UIMessage; isAborted: boolean } | undefined;
       const primary = model.primary;
+      const routingMeta = () => ({ task: model.lastCall?.task ?? firstTask, tier, ...(routingId ? { decisionId: routingId } : {}) });
       const finishMetadata = () => ({
         botId: bot.id,
         createdAt,
@@ -323,24 +586,34 @@ export class ChatEngine {
         fellBack: model.answered?.fellBack ?? false,
         inputTokens: model.usage.inputTokens,
         outputTokens: model.usage.outputTokens,
+        ...(routingId ? { routingId } : {}),
+        routing: routingMeta(),
       });
+      let lastStreamError: unknown;
       const ui = toUIMessageStream({
         stream: result.stream,
         ...(hasTools ? { tools } : {}),
         originalMessages: view,
         generateMessageId: () => messageId,
         messageMetadata: ({ part }) => {
-          if (part.type === "start") return { botId: bot.id, createdAt, provider: primary.provider, model: primary.model };
+          if (part.type === "start") return { botId: bot.id, createdAt, provider: primary.provider, model: primary.model, routing: routingMeta() };
           if (part.type === "finish") return finishMetadata();
           return undefined;
         },
-        onError: errorSentence,
+        onError: (error) => {
+          // The SDK may report the same failure again as a plain Error; keep the categorised one.
+          if (lastStreamError === undefined || errorCategory(error) !== "error") lastStreamError = error;
+          return errorSentence(error);
+        },
         redactToolErrors: false,
         onEnd: (event) => {
           ended = { responseMessage: event.responseMessage, isAborted: event.isAborted };
         },
       });
 
+      // Members get a stream with no model, provider, token or routing details, and plain error sentences.
+      const member = isMemberViewer(request.viewer);
+      const hidden = member ? await this.namesToHide(turnCandidates) : [];
       let out: ReadableStreamDefaultController<UIMessageChunk> | undefined;
       let readerGone = !request.attached;
       const stream = new ReadableStream<UIMessageChunk>({
@@ -355,8 +628,13 @@ export class ChatEngine {
       });
       const forward = (chunk: UIMessageChunk) => {
         if (readerGone) return;
+        let shaped: UIMessageChunk | null = chunk;
+        if (member) {
+          shaped = chunk.type === "error" ? { type: "error", errorText: memberErrorSentence(errorCategory(lastStreamError)) } : memberChunk(chunk, hidden);
+          if (!shaped) return;
+        }
         try {
-          out!.enqueue(chunk);
+          out!.enqueue(shaped);
         } catch {
           readerGone = true;
         }
@@ -365,6 +643,7 @@ export class ChatEngine {
 
       const done = (async (): Promise<TurnOutcome> => {
         let error: string | undefined;
+        let category: ErrorCategory | undefined;
         let sawAbort = false;
         try {
           const reader = ui.getReader();
@@ -372,7 +651,10 @@ export class ChatEngine {
             const next = await reader.read();
             if (next.done) break;
             const chunk = next.value;
-            if (chunk.type === "error") error = chunk.errorText;
+            if (chunk.type === "error") {
+              error = chunk.errorText;
+              category = errorCategory(lastStreamError);
+            }
             if (chunk.type === "abort") sawAbort = true;
             if (chunk.type === "finish" && error) forward({ type: "message-metadata", messageMetadata: { incomplete: true } });
             forward(chunk);
@@ -380,6 +662,7 @@ export class ChatEngine {
           }
         } catch (thrown) {
           error ??= errorSentence(thrown);
+          category ??= errorCategory(thrown);
         } finally {
           await cleanup();
         }
@@ -390,7 +673,12 @@ export class ChatEngine {
         let parts = settle((ended?.responseMessage.parts as Part[] | undefined) ?? (continued?.parts as Part[] | undefined) ?? []);
         const known = new Set(parts.filter((p) => p.type === "data-botyard-note").map((p) => JSON.stringify(p.data)));
         parts = [...noteParts.filter((p) => !known.has(JSON.stringify(p.data))), ...parts];
-        if (incomplete) parts.push({ type: "data-botyard-status", data: { incomplete: true, reason: aborted ? "aborted" : "error", ...(error ? { error } : {}) } });
+        if (incomplete) {
+          parts.push({
+            type: "data-botyard-status",
+            data: { incomplete: true, reason: aborted ? "aborted" : "error", ...(error ? { error, category: category ?? "error" } : {}) },
+          });
+        }
         if (hasPendingApproval(parts)) {
           parts = parts.map(part => {
             const name = mcpName(part);
@@ -413,6 +701,7 @@ export class ChatEngine {
             inputTokens: metadata.inputTokens + (continued?.meta.inputTokens ?? 0),
             outputTokens: metadata.outputTokens + (continued?.meta.outputTokens ?? 0),
             ...(request.trigger ? { trigger: request.trigger } : (continued?.meta.trigger ? { trigger: continued.meta.trigger } : {})),
+            ...(routingId ?? continued?.meta.routingId ? { routingId: routingId ?? continued?.meta.routingId } : {}),
             ...(incomplete ? { incomplete: true } : {}),
           },
           createdAt,
@@ -430,12 +719,16 @@ export class ChatEngine {
           }
         }
         if (model.failures.length) ctx.log("chat", "model failover", { botId: bot.id, failures: model.failures, answered: model.answered });
+        if (assessment && userId) this.rememberTurn(userId, bot.id, conversation.id, assessment, model.current?.tier);
+        if (compactor && source.viaCompactor) {
+          this.track(() => compactor.schedule(conversation.id, compactOptions));
+        }
         return {
           message,
           text: messageText(message),
           incomplete,
           aborted,
-          ...(error ? { error } : {}),
+          ...(error ? { error, publicError: memberErrorSentence(category) } : {}),
           pendingApproval: hasPendingApproval(parts),
         };
       })();
@@ -446,22 +739,107 @@ export class ChatEngine {
     }
   }
 
+  /** Provider ids and names, model slugs and profile ids a member's error text must not contain. */
+  private async namesToHide(candidates: Candidate[]): Promise<string[]> {
+    const names = new Set<string>();
+    for (const candidate of candidates) {
+      names.add(candidate.provider);
+      names.add(candidate.model);
+      if (candidate.profileId) names.add(candidate.profileId);
+    }
+    const providers = await Promise.all([...new Set(candidates.map((c) => c.provider))].map((id) => this.ctx.docs.get<Provider>(keys.workspace, keys.provider(id))));
+    for (const provider of providers) if (provider) names.add(provider.data.name);
+    return [...names].filter((name) => name.length >= 3);
+  }
+
+  /** Adds the turn to the person's history with this bot (bounded document, optimistic concurrency). Background. */
+  private rememberTurn(userId: string, botId: string, conversationId: string, assessment: ComplexityAssessment, answeredTier: ComplexityTier | undefined): void {
+    const tier = answeredTier ? higherTier(assessment.tier, answeredTier) : assessment.tier;
+    const escalated =
+      (assessment.previousTier !== undefined && tierIndex(assessment.tier) > tierIndex(assessment.previousTier)) ||
+      (answeredTier !== undefined && tierIndex(answeredTier) > tierIndex(assessment.tier));
+    const at = this.ctx.now();
+    this.track(async () => {
+      await update<ComplexityHistory>(
+        this.ctx.docs,
+        keys.workspace,
+        keys.complexityHistory(userId, botId),
+        (current) => recordTurn(current, { conversationId, tier, escalated, at }),
+        25,
+      );
+    });
+  }
+
+  /**
+   * One-shot generation for an internal task, routed by policy and recorded as
+   * a decision (unless `record: false`, used by previews).
+   */
+  async generate(
+    request: Parameters<TextModel["generate"]>[0],
+    internal: { userId?: string | undefined; record?: boolean; plan?: Plan; bot?: Bot } = {},
+  ): ReturnType<TextModel["generate"]> {
+    const { ctx } = this;
+    const bot = internal.bot ?? (await getBot(ctx, request.botId));
+    if (!bot) throw new Error(`The bot "${request.botId}" does not exist.`);
+    const plan = internal.plan ?? (await planFor(ctx, bot, request.task, "standard"));
+    const demo: DemoContext = { botName: bot.name, role: bot.role, bots: [], skills: [] };
+    const record = internal.record !== false;
+    const model = new FailoverModel({
+      task: request.task,
+      initial: plan.candidates,
+      plan: async (task) => (await planFor(ctx, bot, task, "standard")).candidates,
+      resolve: (candidate) => resolveModel(ctx, candidate, this.routerOptions(), { bot, demo }),
+      firstChunkTimeoutMs: this.options.firstChunkTimeoutMs,
+      newCallId: () => newId("dec", ctx.now()),
+      ...(record
+        ? {
+            onCall: (call: CallRecord) => {
+              this.recordCall(call, {
+                at: ctx.now(),
+                botId: bot.id,
+                conversationId: request.conversationId,
+                ...(internal.userId ? { userId: internal.userId } : {}),
+                ...(plan.policy ? { policyId: plan.policy.id } : {}),
+              });
+            },
+          }
+        : {}),
+    });
+    const result = await generateText({
+      model,
+      ...(request.system ? { instructions: request.system } : {}),
+      prompt: request.prompt,
+      maxOutputTokens: request.maxOutputTokens ?? 256,
+      maxRetries: 0,
+      abortSignal: request.signal ?? AbortSignal.timeout(20_000),
+    });
+    return {
+      text: result.text.trim(),
+      choice: choiceOf(model.current ?? plan.candidates[0]!),
+      inputTokens: model.usage.inputTokens,
+      outputTokens: model.usage.outputTokens,
+    };
+  }
+
   /** A light model call (titles, routing). Returns null when it fails. */
-  async cheapText(bot: Bot, prompt: string): Promise<string | null> {
+  async lightText(bot: Bot, task: TaskKind, conversationId: string, prompt: string, userId?: string): Promise<string | null> {
     try {
-      const model = routeFor(this.ctx, bot, "cheap", this.routerOptions(), { botName: bot.name, role: bot.role, bots: [], skills: [] });
-      const result = await generateText({ model, prompt, maxOutputTokens: 40, maxRetries: 0, abortSignal: AbortSignal.timeout(20_000) });
-      return result.text.trim() || null;
+      const result = await this.generate({ botId: bot.id, conversationId, task, prompt, maxOutputTokens: 40 }, { bot, ...(userId ? { userId } : {}) });
+      return result.text || null;
     } catch (error) {
-      this.ctx.log("chat", "cheap model call failed", { botId: bot.id, error: errorSentence(error) });
+      this.ctx.log("chat", "light model call failed", { botId: bot.id, task, error: errorSentence(error) });
       return null;
     }
   }
 
-  /** True when a bot's light work goes to the built-in demo model (or nowhere), so heuristics should be used. */
-  async cheapIsDemo(bot: Bot): Promise<boolean> {
-    const kind = await providerKind(this.ctx, bot.routing.cheap ?? bot.routing.primary);
+  private async isDemo(plan: Plan): Promise<boolean> {
+    const kind = await providerKind(this.ctx, plan.candidates[0]!);
     return kind === undefined || kind === "mock";
+  }
+
+  /** True when a bot's light work for `task` goes to the built-in demo model (or nowhere), so heuristics should be used. */
+  async lightIsDemo(bot: Bot, task: TaskKind): Promise<boolean> {
+    return this.isDemo(await planFor(this.ctx, bot, task, "standard"));
   }
 
   // --- Unattended runs ------------------------------------------------------------
@@ -511,7 +889,8 @@ export class ChatEngine {
         trigger,
       });
       const outcome = await turn.done;
-      if (outcome.incomplete) throw new Error(outcome.error ?? `${bot.name} was stopped before it finished.`);
+      // The error reaches other bots, routine runs and their readers: never the provider's detail.
+      if (outcome.incomplete) throw new Error(outcome.publicError ?? `${bot.name} was stopped before it finished.`);
       return { conversationId: conversation.id, messageId: outcome.message.id, text: outcome.text };
     } finally {
       ctx.events.publish({ type: "bot.working", conversationId: conversation.id, botId: bot.id, active: false });
@@ -544,12 +923,12 @@ export class ChatEngine {
   }
 
   /** Gives an untitled direct or group conversation a short title after its first exchange. */
-  async titleIfNeeded(conversationId: string, bot: Bot, userText: string): Promise<void> {
+  async titleIfNeeded(conversationId: string, bot: Bot, userText: string, userId?: string): Promise<void> {
     const conversation = await getConversation(this.ctx, conversationId);
     if (!conversation || conversation.title || (conversation.kind !== "direct" && conversation.kind !== "group")) return;
     let title = heuristicTitle(userText);
-    if (!(await this.cheapIsDemo(bot))) {
-      const answer = await this.cheapText(bot, `Write a title of 2 to 6 words for a conversation that starts with the message below. Reply with the title only, no quotes.\n\n${userText.slice(0, 2_000)}`);
+    if (!(await this.lightIsDemo(bot, "title"))) {
+      const answer = await this.lightText(bot, "title", conversationId, `Write a title of 2 to 6 words for a conversation that starts with the message below. Reply with the title only, no quotes.\n\n${userText.slice(0, 2_000)}`, userId);
       if (answer) title = answer.replace(/^["'“]+|["'”.]+$/g, "").replace(/\s+/g, " ").trim().slice(0, 80) || title;
     }
     if (!title) return;

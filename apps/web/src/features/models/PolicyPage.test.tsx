@@ -1,0 +1,127 @@
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it } from "vitest";
+import type { ModelPolicy, PolicyPreview } from "@botyard/core";
+import { renderWithProviders } from "../../test/render.tsx";
+import { apiError, mockApi, resetFetch, type Handler } from "../bots/testApi.ts";
+import { PolicyEditor } from "./PolicyPage.tsx";
+import { atlas, balanced, haiku, policy, sonnet, tiny } from "./testkit.ts";
+
+afterEach(resetFetch);
+
+const fast = policy("pol_fast", "Fast", { tasks: { chat: { simple: ["pf_haiku"], standard: [], complex: [] } } });
+
+function server(extra: Record<string, Handler> = {}) {
+  return mockApi({
+    "GET /api/models/profiles": () => ({ items: [haiku, sonnet, tiny] }),
+    "GET /api/models/policies": () => ({ items: [balanced, fast] }),
+    "GET /api/bots": () => ({ items: [atlas] }),
+    ...extra,
+  });
+}
+
+const render = (p: ModelPolicy, tab?: "models" | "complexity" | "compaction" | "try") => renderWithProviders(<PolicyEditor policy={p} initialTab={tab} />);
+
+describe("PolicyEditor", () => {
+  it("saves only what changed in the matrix", async () => {
+    const api = server({ "PATCH /api/models/policies/pol_fast": (body) => ({ ...fast, ...(body as object), updatedAt: 2 }) });
+    render(fast);
+    const save = await screen.findByRole("button", { name: "Save" });
+    expect((save as HTMLButtonElement).disabled).toBe(true);
+    await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Add a model to Chat · Complex" }), "pf_sonnet");
+    await userEvent.click(save);
+    await waitFor(() =>
+      expect(api.writes()).toEqual([
+        { method: "PATCH", path: "/api/models/policies/pol_fast", body: { tasks: { chat: { simple: ["pf_haiku"], standard: [], complex: ["pf_sonnet"] } } } },
+      ]),
+    );
+    expect(await screen.findByText("Policy saved.")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("saves complexity settings, and blocks saving while one is out of range", async () => {
+    const api = server({ "PATCH /api/models/policies/pol_fast": (body) => ({ ...fast, ...(body as object), updatedAt: 2 }) });
+    render(fast, "complexity");
+    const recent = await screen.findByRole("textbox", { name: "Recent messages looked at" });
+    await userEvent.clear(recent);
+    await userEvent.type(recent, "40");
+    expect(await screen.findByText("Fix the highlighted setting to save.")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+    await userEvent.clear(recent);
+    await userEvent.type(recent, "10");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.writes()).toHaveLength(1));
+    expect(api.writes()[0]!.body).toEqual({ complexity: { ...fast.complexity, recentTurns: 10 } });
+  });
+
+  it("makes a policy the default; the default offers no such action", async () => {
+    const api = server({ "POST /api/models/policies/pol_fast/default": () => ({ ...fast, isDefault: true, updatedAt: 2 }) });
+    render(fast);
+    await userEvent.click(await screen.findByRole("button", { name: "Make default" }));
+    await waitFor(() => expect(api.writes()).toEqual([{ method: "POST", path: "/api/models/policies/pol_fast/default", body: {} }]));
+    expect(await screen.findByText("Fast is now the workspace default.")).toBeTruthy();
+    expect(screen.getByText("Default")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Make default" })).toBeNull();
+  });
+
+  it("names the bots that use it and shows the server's refusal to delete", async () => {
+    server({ "DELETE /api/models/policies/pol_balanced": () => apiError(409, "conflict", "Balanced is the default policy.") });
+    render(balanced);
+    expect(await screen.findByText("Used by Atlas.")).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "More policy actions" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Delete policy" }));
+    const dialog = await screen.findByRole("dialog", { name: "Delete Balanced?" });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Delete policy" }));
+    expect((await within(dialog).findByRole("alert")).textContent).toBe("Balanced is the default policy.");
+  });
+
+  it("tries a request against the policy and explains the result", async () => {
+    const preview: PolicyPreview = {
+      assessment: {
+        score: 0.78,
+        tier: "complex",
+        rawTier: "complex",
+        previousTier: undefined,
+        method: "judge",
+        reasons: ["multi-step-request", "contains-code", "judge-raised"],
+        signals: {
+          requestChars: 1840,
+          hasCode: true,
+          hasAttachment: false,
+          multiStep: true,
+          recentToolCalls: 2,
+          recentToolFailures: 1,
+          dissatisfaction: false,
+          previousIncomplete: false,
+          recentConversationTiers: [],
+          recentEscalationRate: 0,
+          judgeScore: 0.81,
+        },
+        basedOn: { messages: 1, conversations: 0 },
+      },
+      candidates: [
+        { profileId: "pf_sonnet", provider: "prv_or", model: "anthropic/claude-sonnet-5.5" },
+        { provider: "prv_demo", model: "demo" },
+      ],
+    };
+    const api = server({ "POST /api/models/policies/pol_balanced/preview": () => preview });
+    render(balanced, "try");
+    expect(await screen.findByText(/The text is used once to work out the score and is not stored\./)).toBeTruthy();
+    await userEvent.type(screen.getByRole("textbox", { name: "Request" }), "Split this module and add tests");
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "As bot (optional)" }), "bot_atlas");
+    await userEvent.click(screen.getByRole("button", { name: "Try it" }));
+    await waitFor(() => expect(api.writes()[0]).toEqual({ method: "POST", path: "/api/models/policies/pol_balanced/preview", body: { text: "Split this module and add tests", task: "chat", botId: "bot_atlas" } }));
+
+    const result = await screen.findByRole("region", { name: "Result" });
+    expect(within(result).getByRole("img", { name: /Complexity score 0\.78 on a scale of 0 to 1\. Standard from 0\.35, complex from 0\.70\./ })).toBeTruthy();
+    expect(within(result).getByText("Tier").parentElement!.textContent).toContain("TierComplex");
+    expect(within(result).getByText("Scored with the judge model")).toBeTruthy();
+    expect(within(result).getByText("The request asks for several steps")).toBeTruthy();
+    expect(within(result).getByText("The judge model rated it harder")).toBeTruthy();
+    expect(within(result).getByText("Judge score")).toBeTruthy();
+    const tried = within(result)
+      .getByRole("heading", { name: "Models it would try, in order" })
+      .parentElement!.querySelectorAll("li");
+    expect([...tried].map((li) => li.textContent)).toEqual(["1Sonnetanthropic/claude-sonnet-5.5Tried first", "2Built-in demo modeldemoFallback"]);
+  });
+});

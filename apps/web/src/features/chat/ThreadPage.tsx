@@ -1,5 +1,5 @@
 import { Link, useParams } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import type { Bot, Computer, Conversation } from "@botyard/core";
 import { errorMessage, ApiError } from "../../lib/api.ts";
 import { useWorkingBots } from "../../lib/events.ts";
@@ -14,9 +14,14 @@ import {
   Icon,
   IconButton,
   ListSkeleton,
+  Menu,
   Skeleton,
   StatusPill,
 } from "../../ui/index.ts";
+import { useViewer } from "../../lib/viewer.tsx";
+import { CheckpointMarker, markerPlacement, useCheckpoints, useCompactNow, usePinMessage } from "./checkpoints.tsx";
+import { botSubtitle } from "./modelInfo.ts";
+import { conversationPeople, peopleLabel, useDirectory } from "./people.ts";
 import { Composer } from "./Composer.tsx";
 import { useBots, useComputersByBot, useConversation } from "./hooks.ts";
 import { MessageView, Thinking } from "./MessageView.tsx";
@@ -83,6 +88,17 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const computers = useComputersByBot();
   const working = useWorkingBots(conversation.id);
   const { chat, historyQuery, messages, send, respondToApproval } = useConversationChat(conversation.id);
+  const checkpoints = useCheckpoints(conversation.id);
+  const pin = usePinMessage(conversation.id);
+  const storedIds = useMemo(() => new Set(historyQuery.history.map((m) => m.id)), [historyQuery.history]);
+  const { user: me } = useViewer();
+  const directory = useDirectory();
+  /** Another person's name for their messages in a group; undefined for yours. Members can't look names up (no directory). */
+  const personName = (m: ChatMessage) => {
+    const id = m.metadata?.userId;
+    if (!id || id === me.id) return undefined;
+    return directory?.get(id)?.name ?? "Someone else";
+  };
 
   const isGroup = conversation.kind === "group";
   const readOnly = conversation.kind === "bot-dm" || conversation.kind === "run";
@@ -103,6 +119,9 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const contentKey = `${messages.length}:${lastLive ? JSON.stringify(lastLive.parts).length : 0}:${working.size}:${chat.status}`;
 
   const rows = buildRows(messages, conversation, bots, directBot?.id);
+  const checkpointList = checkpoints.data ?? [];
+  const marker = markerPlacement(checkpointList[0], messages.map((m) => m.id));
+  const markerView = <CheckpointMarker checkpoints={checkpointList} />;
   const lastIsUser = messages[messages.length - 1]?.role === "user";
 
   return (
@@ -139,9 +158,10 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
                   : "Mention a bot with @ to have it answer first, or just write and the right bot picks it up."}
               </EmptyState>
             )}
+            {marker?.atTop && messages.length > 0 && markerView}
             {rows.map(({ message, author, turnLabel }) => (
+              <Fragment key={message.id}>
               <MessageView
-                key={message.id}
                 message={message}
                 author={author}
                 bots={bots}
@@ -151,7 +171,11 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
                 showRole={isGroup}
                 mentionNames={members.map((b) => b.name)}
                 onApproval={respondToApproval}
+                personName={author.type === "user" ? personName(message) : undefined}
+                onTogglePin={storedIds.has(message.id) ? (pinned) => pin.mutate({ messageId: message.id, pinned }) : undefined}
               />
+              {marker?.afterId === message.id && markerView}
+              </Fragment>
             ))}
             {chat.status === "submitted" && lastIsUser && <WorkingRow bot={directBot} label={directBot ? undefined : "The bots are reading"} />}
             {[...working]
@@ -267,6 +291,10 @@ function ThreadHeader({
 }) {
   const isGroup = conversation.kind === "group";
   const state = computer?.state ?? "stopped";
+  const { user } = useViewer();
+  const directory = useDirectory();
+  const compact = useCompactNow(conversation.id);
+  const people = peopleLabel(conversationPeople(conversation, user.id, directory));
   return (
     <header className="flex min-h-14 shrink-0 items-center gap-3 border-b border-line bg-surface py-2 pl-1 pr-3 shell:h-14 shell:px-6">
       <BackLink />
@@ -276,13 +304,10 @@ function ThreadHeader({
         <span className="truncate text-[12px] leading-4 text-subtle">
           {isGroup ? (
             <>
-              You, {members.map((b) => b.name).join(", ")} · max {conversation.maxBotTurns} bot turns per message
+              {people}, {members.map((b) => b.name).join(", ")} · max {conversation.maxBotTurns} bot turns per message
             </>
           ) : bot ? (
-            <>
-              {bot.role && <span className="max-shell:hidden">{bot.role} · </span>}
-              <span className="font-mono">{bot.routing.primary.model}</span>
-            </>
+            <BotHeaderSubtitle bot={bot} />
           ) : (
             conversation.kind === "bot-dm" && "Between bots"
           )}
@@ -302,6 +327,14 @@ function ThreadHeader({
           <Icon.Panel size={18} />
         </IconButton>
       )}
+      <Menu
+        trigger={
+          <IconButton label="Chat options" disabled={compact.isPending}>
+            <Icon.More size={18} />
+          </IconButton>
+        }
+        items={[{ label: "Summarise older messages now", onSelect: () => compact.mutate() }]}
+      />
     </header>
   );
 }
@@ -321,4 +354,16 @@ function ComputerPill({ state, computer }: { state: Computer["state"]; computer?
 
 function statusWord(s: string) {
   return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+/** Direct chat header: the bot's role and, for admins, its pinned model. Nothing when there is neither. */
+function BotHeaderSubtitle({ bot }: { bot: Bot }) {
+  const { role, model } = botSubtitle(bot);
+  if (!model) return <>{role}</>;
+  return (
+    <>
+      {role && <span className="max-shell:hidden">{role} · </span>}
+      <span className="font-mono">{model}</span>
+    </>
+  );
 }

@@ -2,8 +2,8 @@
  * One shared live connection to `GET /api/events` for the whole app.
  *
  * It is read with fetch rather than `EventSource` because EventSource cannot
- * send the `Authorization` header the server needs when BOTYARD_API_TOKEN is
- * set. It reconnects with backoff, and on every (re)connect it invalidates all
+ * send the `Authorization` header the desktop and mobile apps sign in with
+ * (browsers on the server's origin use the session cookie). It reconnects with backoff, and on every (re)connect it invalidates all
  * queries so nothing missed while offline stays stale.
  *
  * `useWorkspaceEvents()` (mounted once in the app shell) turns each event into
@@ -13,8 +13,8 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { Computer, WorkspaceEvent } from "@botyard/core";
-import { getFetch, type List } from "./api.ts";
-import { apiUrl, authHeaders } from "./connection.ts";
+import { authedFetch, type List } from "./api.ts";
+import { apiUrl } from "./connection.ts";
 import { qk } from "./queryKeys.ts";
 
 type Listener = (e: WorkspaceEvent) => void;
@@ -73,6 +73,14 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
       return;
     case "webhook.delivery":
       void client.invalidateQueries({ queryKey: qk.webhooks.deliveries(e.endpointId) });
+      return;
+    case "checkpoint.created":
+      void client.invalidateQueries({ queryKey: qk.conversations.checkpoints(e.conversationId) });
+      void client.invalidateQueries({ queryKey: qk.conversations.detail(e.conversationId) });
+      return;
+    case "routing.decision":
+    case "models.changed":
+      // Admin-only; the models and routing pages subscribe themselves.
       return;
     case "install.changed":
       void client.invalidateQueries({ queryKey: qk.marketplace.all });
@@ -200,8 +208,8 @@ function start(onOpen: () => void) {
       };
       setStatus("connecting");
       try {
-        const res = await getFetch()(apiUrl("/api/events"), {
-          headers: { Accept: "text/event-stream", ...authHeaders() },
+        const res = await authedFetch(apiUrl("/api/events"), {
+          headers: { Accept: "text/event-stream" },
           signal: attemptAc.signal,
         });
         if (!res.ok || !res.body) throw new Error(`events: HTTP ${res.status}`);

@@ -7,6 +7,12 @@
 //   node scripts/smoke.mjs <baseUrl> [--token T] --check state.json
 //       Persistence check after a restart: everything from the earlier run is
 //       still there and the bot's computer boots with the file written before.
+//   node scripts/smoke.mjs <baseUrl> --auth-only
+//       Only the sign-in and member checks, against the seeded bots.
+//
+// Signs in as the admin from BOTYARD_ADMIN_EMAIL + BOTYARD_ADMIN_PASSWORD (the
+// same variables that create the first admin on the server). Without them it
+// falls back to the service token (--token or BOTYARD_API_TOKEN).
 //
 // Prints one line per step; exits 1 with the reason on the first failure.
 import { createHmac, randomUUID } from "node:crypto";
@@ -17,9 +23,14 @@ const flag = (name) => {
   const i = args.indexOf(name);
   return i === -1 ? undefined : args.splice(i, 2)[1];
 };
-const token = flag("--token") ?? process.env.BOTYARD_API_TOKEN;
+const serviceToken = flag("--token") ?? process.env.BOTYARD_API_TOKEN;
 const stateFile = flag("--state");
 const checkFile = flag("--check");
+const authOnly = args.includes("--auth-only") ? (args.splice(args.indexOf("--auth-only"), 1), true) : false;
+const adminEmail = process.env.BOTYARD_ADMIN_EMAIL;
+const adminPassword = process.env.BOTYARD_ADMIN_PASSWORD;
+/** Bearer used by default: the admin's session once signed in. */
+let token = serviceToken;
 const base = (args[0] ?? process.env.BOTYARD_URL ?? "").replace(/\/+$/, "");
 if (!base) {
   console.error("Usage: node scripts/smoke.mjs <baseUrl> [--token T] [--state file | --check file]");
@@ -37,9 +48,9 @@ const brief = (value) => {
   return text.length > 400 ? text.slice(0, 400) + "…" : text;
 };
 
-async function request(method, path, body, { expect = [200, 201], headers = {}, raw = false } = {}) {
+async function request(method, path, body, { expect = [200, 201], headers = {}, raw = false, as = token } = {}) {
   const init = { method, headers: { ...headers } };
-  if (token && path.startsWith("/api/")) init.headers.authorization = `Bearer ${token}`;
+  if (as && path.startsWith("/api/")) init.headers.authorization = `Bearer ${as}`;
   if (body !== undefined) {
     init.body = typeof body === "string" ? body : JSON.stringify(body);
     init.headers["content-type"] ??= "application/json";
@@ -67,6 +78,25 @@ const api = {
   put: async (path, body, options) => (await request("PUT", path, body, options)).json,
 };
 
+/** Keys a member must never see anywhere in a bot, message or stream chunk. */
+const MODEL_KEYS = new Set(["routing", "modelPolicyId", "pinnedTier", "provider", "model", "fellBack", "inputTokens", "outputTokens", "routingId", "usage"]);
+function modelKeysIn(value, path = "$", found = []) {
+  if (Array.isArray(value)) value.forEach((item, i) => modelKeysIn(item, `${path}[${i}]`, found));
+  else if (value && typeof value === "object") {
+    for (const [key, inner] of Object.entries(value)) {
+      if (MODEL_KEYS.has(key)) found.push(`${path}.${key}`);
+      modelKeysIn(inner, `${path}.${key}`, found);
+    }
+  }
+  return found;
+}
+
+async function signIn(email, password) {
+  const { json } = await request("POST", "/api/auth/login", { email, password }, { as: null });
+  check(json?.token && json.user?.email === email.toLowerCase(), `Sign-in returned no token: ${brief(json)}`);
+  return json;
+}
+
 async function until(what, fn, { timeoutMs = 120_000, intervalMs = 500 } = {}) {
   const deadline = Date.now() + timeoutMs;
   let last;
@@ -79,7 +109,7 @@ async function until(what, fn, { timeoutMs = 120_000, intervalMs = 500 } = {}) {
 }
 
 /** Sends one chat message and reads the streamed UI message chunks. */
-async function chat(conversationId, text) {
+async function chat(conversationId, text, as = token) {
   let res;
   let body;
   // The server releases a conversation just after the previous stream ends; PROTOCOL.md tells clients to retry a 409.
@@ -87,7 +117,7 @@ async function chat(conversationId, text) {
     res = await request("POST", "/api/chat", {
       id: conversationId,
       message: { id: randomUUID(), role: "user", parts: [{ type: "text", text }] },
-    }, { raw: true });
+    }, { raw: true, as });
     body = await res.text();
     if (res.status !== 409 || !body.includes("turn_in_progress") || attempt >= 50) break;
     await sleep(200);
@@ -129,9 +159,109 @@ async function step(name, fn) {
   }
 }
 
+async function signInAdmin() {
+  await step("anonymous callers get a terse health and no data", async () => {
+    const health = await api.get("/api/health", { as: null });
+    check(JSON.stringify(Object.keys(health).sort()) === '["ok","version"]', `Anonymous health says too much: ${brief(health)}`);
+    await request("GET", "/api/bots", undefined, { as: null, expect: [401] });
+    await request("GET", "/api/bots?token=" + encodeURIComponent(serviceToken ?? "x"), undefined, { as: null, expect: [401] });
+    const config = await api.get("/api/auth/config", { as: null });
+    return `config ${brief(config)}`;
+  });
+  if (!adminEmail || !adminPassword) {
+    check(serviceToken, "Set BOTYARD_ADMIN_EMAIL and BOTYARD_ADMIN_PASSWORD (or pass --token) so the smoke test can sign in.");
+    console.log("     (no admin credentials: using the service token)");
+    return;
+  }
+  await step("sign in as the admin", async () => {
+    const result = await signIn(adminEmail, adminPassword);
+    check(result.user.role === "admin", `${adminEmail} is not an admin: ${brief(result.user)}`);
+    token = result.token;
+    const me = await api.get("/api/auth/me");
+    check(me.email === adminEmail.toLowerCase() && !("passwordHash" in me), `GET /api/auth/me is wrong: ${brief(me)}`);
+    return `${me.email}, session until ${new Date(result.expiresAt).toISOString()}`;
+  });
+}
+
+/** A member account uses the product and never sees which models answer. */
+async function memberSteps(run, botId, adminConversationId, state) {
+  const email = `member-${run}@smoke.botyard.test`;
+  const password = `smoke-${randomUUID()}`;
+  let member;
+  await step("create a member account", async () => {
+    const user = await api.post("/api/users", { email, name: `Smoke member ${run}`, role: "member", password });
+    check(user.role === "member" && user.hasPassword === true && !("passwordHash" in user), `Unexpected user view: ${brief(user)}`);
+    member = await signIn(email, password);
+    if (state) Object.assign(state, { memberEmail: email, memberPassword: password });
+    return user.id;
+  });
+  const as = member.token;
+  await step("member lists bots without model or provider fields", async () => {
+    const { items } = await api.get("/api/bots", { as });
+    check(items.some((b) => b.id === botId), "The member does not see the bot.");
+    const found = modelKeysIn(items);
+    check(found.length === 0, `The member's bot list carries model fields: ${found.slice(0, 5).join(", ")}`);
+    const one = await api.get(`/api/bots/${botId}`, { as });
+    check(modelKeysIn(one).length === 0, `GET /api/bots/:id carries model fields for a member: ${brief(one)}`);
+    return `${items.length} bots`;
+  });
+  let conversation;
+  await step("member chats with a bot", async () => {
+    conversation = await api.post("/api/conversations", { kind: "direct", botIds: [botId] }, { as });
+    const { reply, chunks } = await chat(conversation.id, "Hello from a member.", as);
+    check(reply.length > 0, "The member got an empty reply.");
+    const found = modelKeysIn(chunks.filter((c) => c.messageMetadata).map((c) => c.messageMetadata));
+    check(found.length === 0, `The member's chat stream carries model metadata: ${found.join(", ")}`);
+    return `${reply.length} chars`;
+  });
+  await step("member's messages carry no model or provider fields", async () => {
+    const { items } = await api.get(`/api/conversations/${conversation.id}/messages?limit=50`, { as });
+    check(items.length >= 2, `Expected the member's messages, got ${items.length}.`);
+    const found = modelKeysIn(items.map((m) => m.meta ?? {}));
+    check(found.length === 0, `The member's messages carry model metadata: ${found.join(", ")}`);
+    return `${items.length} messages`;
+  });
+  await step("member gets 403 on providers, model profiles, users and settings", async () => {
+    for (const path of ["/api/providers", "/api/models/profiles", "/api/models/policies", "/api/routing/decisions", "/api/users", "/api/settings"]) {
+      const { json } = await request("GET", path, undefined, { as, expect: [403] });
+      check(json?.error?.code === "forbidden", `${path} answered ${brief(json)}`);
+    }
+    return "6 routes refused";
+  });
+  if (adminConversationId) {
+    await step("member cannot open the admin's conversation", async () => {
+      await request("GET", `/api/conversations/${adminConversationId}/messages`, undefined, { as, expect: [404] });
+      return "404";
+    });
+  }
+  await step("member signs out", async () => {
+    await api.post("/api/auth/logout", {}, { as });
+    await request("GET", "/api/auth/me", undefined, { as, expect: [401] });
+    return "session ended";
+  });
+}
+
+async function authSmoke() {
+  const run = Date.now().toString(36);
+  await signInAdmin();
+  let botId;
+  let conversationId;
+  await step("admin chats with a seeded bot", async () => {
+    const { items } = await api.get("/api/bots");
+    check(items.length >= 1, "No bots are listed; the demo team should be seeded on first start.");
+    botId = items[0].id;
+    conversationId = (await api.post("/api/conversations", { kind: "direct", botIds: [botId] })).id;
+    const { reply } = await chat(conversationId, "Hello from the admin.");
+    return `${items[0].name}: ${reply.length} chars`;
+  });
+  await memberSteps(run, botId, conversationId);
+  console.log(`\nAuth smoke test passed against ${base}.`);
+}
+
 async function smoke() {
   const run = Date.now().toString(36);
   const state = { base, run };
+  await signInAdmin();
 
   await step("health", async () => {
     const health = await api.get("/api/health");
@@ -163,13 +293,19 @@ async function smoke() {
   });
 
   let conversation;
-  await step("chat over POST /api/chat (primary fails, fallback answers)", async () => {
+  // With a workspace default model policy the policy decides and the pinned routing is the last resort;
+  // without one, the failing primary is tried first and the fallback answers.
+  let policyDecides = false;
+  await step("chat over POST /api/chat (policy, or primary fails and fallback answers)", async () => {
+    const policies = await request("GET", "/api/models/policies", undefined, { expect: [200, 404] });
+    policyDecides = policies.status === 200 && policies.json.items.some((p) => p.isDefault);
     conversation = await api.post("/api/conversations", { kind: "direct", botIds: [bot.id] });
     const { reply, metadata } = await chat(conversation.id, "Hello from the smoke test.");
     check(reply.includes(bot.name), `The reply does not come from ${bot.name}: ${brief(reply)}`);
-    check(metadata.fellBack === true, `Expected the fallback model to answer: ${brief(metadata)}`);
+    if (!policyDecides) check(metadata.fellBack === true, `Expected the fallback model to answer: ${brief(metadata)}`);
+    check(metadata.model, `The admin's stream lost its model metadata: ${brief(metadata)}`);
     state.conversationId = conversation.id;
-    return `${reply.length} chars, fellBack=${metadata.fellBack}, model=${metadata.model}`;
+    return `${reply.length} chars, ${policyDecides ? "default policy" : "pinned routing"}, fellBack=${metadata.fellBack}, model=${metadata.model}`;
   });
 
   const marker = `smoke-${run}-${randomUUID().slice(0, 8)}`;
@@ -189,7 +325,7 @@ async function smoke() {
     check(items.map((m) => m.role).join(",") === "user,assistant,user,assistant", `Unexpected roles: ${items.map((m) => m.role)}`);
     const exec = items[3].parts.find((p) => p.type === "tool-computer_exec");
     check(exec?.state === "output-available" && String(exec.output?.stdout).includes(marker), `The stored tool part is wrong: ${brief(exec)}`);
-    check(items[1].meta?.fellBack === true, `The stored answer lost its routing metadata: ${brief(items[1].meta)}`);
+    check(items[1].meta?.model && (policyDecides || items[1].meta.fellBack === true), `The stored answer lost its routing metadata: ${brief(items[1].meta)}`);
     return `${items.length} messages`;
   });
 
@@ -265,12 +401,25 @@ async function smoke() {
     return `documents ${result.documents.latencyMs} ms, objects ${result.objects.latencyMs} ms`;
   });
 
+  if (adminEmail && adminPassword) await memberSteps(run, bot.id, conversation.id, state);
+
   if (stateFile) await writeFile(stateFile, JSON.stringify(state, null, 2));
   console.log(`\nSmoke test passed against ${base}${stateFile ? ` (state in ${stateFile})` : ""}.`);
 }
 
 async function persistence(file) {
   const state = JSON.parse(await readFile(file, "utf8"));
+  await signInAdmin();
+  if (state.memberEmail) {
+    await step("member account survived and still sees no model fields", async () => {
+      const member = await signIn(state.memberEmail, state.memberPassword);
+      check(member.user.role === "member", `The member's role changed: ${brief(member.user)}`);
+      const { items } = await api.get("/api/bots", { as: member.token });
+      check(modelKeysIn(items).length === 0, "The member's bot list carries model fields after the restart.");
+      await request("GET", "/api/providers", undefined, { as: member.token, expect: [403] });
+      return state.memberEmail;
+    });
+  }
   await step("health after restart", async () => {
     const health = await api.get("/api/health");
     check(health.ok === true, `Health is not ok: ${brief(health)}`);
@@ -321,4 +470,4 @@ async function persistence(file) {
   console.log(`\nPersistence check passed against ${base}.`);
 }
 
-await (checkFile ? persistence(checkFile) : smoke());
+await (checkFile ? persistence(checkFile) : authOnly ? authSmoke() : smoke());

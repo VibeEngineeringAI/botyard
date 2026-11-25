@@ -4,10 +4,14 @@ import { queryAll, update } from "../../lib/http.ts";
 
 /**
  * Cleanup for a bot about to be deleted. Routines are disabled through their
- * documents (they cannot be re-enabled without a bot), and the computer is
- * stopped through the coordinator without a snapshot.
+ * documents (they cannot be re-enabled without a bot), the complexity history
+ * people built up with the bot is dropped (it only steers that bot's model
+ * choice), and the computer is stopped through the coordinator without a snapshot.
+ * A bot's own policy reference and pinned routing go with its record.
  */
 export async function retireBot(ctx: AppContext, botId: string) {
+  const history = await queryAll(ctx.docs, keys.workspace, { prefix: keys.complexityHistory("", "").slice(0, -1) });
+  for (const doc of history.filter(doc => doc.sk.endsWith(`#${botId}`))) await ctx.docs.delete(doc.pk, doc.sk);
   const routines = await queryAll<Routine>(ctx.docs, keys.workspace, { prefix: keys.routine("") });
   for (const { data } of routines.filter(doc => doc.data.botId === botId && (doc.data.enabled || doc.data.nextRunAt !== undefined))) {
     await update<Routine>(ctx.docs, keys.workspace, keys.routine(data.id), current => {

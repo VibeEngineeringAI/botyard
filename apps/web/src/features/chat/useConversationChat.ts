@@ -3,8 +3,8 @@ import { DefaultChatTransport } from "ai";
 import { useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { useCallback, useMemo } from "react";
 import type { ApprovalInput, Message } from "@botyard/core";
-import { api, getFetch, type List } from "../../lib/api.ts";
-import { apiUrl, authHeaders } from "../../lib/connection.ts";
+import { api, authedFetch, type List } from "../../lib/api.ts";
+import { apiUrl } from "../../lib/connection.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import type { ComposerSend } from "./Composer.tsx";
 import { useMessageHistory } from "./hooks.ts";
@@ -17,8 +17,8 @@ import { mergeMessages, type ChatMessage } from "./types.ts";
  */
 export function createChatTransport() {
   return new DefaultChatTransport<ChatMessage>({
-    headers: () => authHeaders(),
-    fetch: (input, init) => getFetch()(input, init),
+    // Same credentials as every other request (cookie or bearer); a 401 ends the session.
+    fetch: (input, init) => authedFetch(input, init),
     prepareSendMessagesRequest: ({ id, messages, body }) => {
       const last = messages[messages.length - 1];
       return {

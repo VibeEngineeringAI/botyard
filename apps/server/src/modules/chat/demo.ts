@@ -163,7 +163,7 @@ export class DemoModel implements LanguageModelV4 {
     // Quoting someone's @mention would summon that bot again in a group chat.
     const topic = clip(message.replace(/@(?=\w)/g, ""), 80);
     let text = topic ? `${botName} here. You said: "${topic}". ${voiceLine(role, seed)}` : `${botName} here. ${voiceLine(role, seed)}`;
-    text += ` I'm running on Botyard's built-in demo model, so this is a canned reply. Set a real model in ${botName}'s routing to get real answers.`;
+    text += ` This workspace is in demo mode, so this is a canned reply.`;
     const hints: string[] = [];
     if (tools.has("computer_exec")) hints.push("put a shell command between backticks to use my computer");
     if (tools.has("message_bot") && bots.length) hints.push(`say "ask ${bots[0]!.name} ..." to message a teammate`);

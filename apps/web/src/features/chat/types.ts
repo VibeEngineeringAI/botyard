@@ -10,10 +10,18 @@ export interface ChatMeta {
   author?: MessageAuthor;
   /** Shorthand some streams send instead of `author`. */
   botId?: string;
+  /** Admin-only (the server leaves these out for members). */
   model?: string;
+  provider?: string;
   fellBack?: boolean;
+  inputTokens?: number;
+  outputTokens?: number;
   createdAt?: number;
   trigger?: string;
+  /** Who wrote a user message (group chats can have several people). */
+  userId?: string;
+  /** Stored messages: always sent to the bot verbatim, even after compaction. */
+  pinned?: boolean;
   /** The answer stopped early (stored `meta.incomplete`, or the stream's `finish` metadata). */
   incomplete?: boolean;
 }
@@ -30,9 +38,14 @@ export function toChatMessage(m: Message): ChatMessage {
     metadata: {
       author: m.author,
       model: m.meta?.model,
+      provider: m.meta?.provider,
       fellBack: m.meta?.fellBack,
+      inputTokens: m.meta?.inputTokens,
+      outputTokens: m.meta?.outputTokens,
       trigger: m.meta?.trigger,
       incomplete: m.meta?.incomplete,
+      pinned: m.pinned,
+      userId: m.userId,
       createdAt: m.createdAt,
     },
   };

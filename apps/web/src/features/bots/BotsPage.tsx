@@ -1,10 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link, Outlet, useRouterState } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
-import type { Bot, Computer, PublicProvider } from "@botyard/core";
+import type { Bot, Computer, ModelPolicy, PublicProvider } from "@botyard/core";
 import { api } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useViewer } from "../../lib/viewer.tsx";
 import { BotAvatar, ColumnHeader, EmptyState, Icon, Input, QueryState, computerStateView, toneText } from "../../ui/index.ts";
 
 /**
@@ -28,6 +29,7 @@ export function BotsPage() {
 
 /** Shown beside the roster on desktop when no bot is selected. */
 export function BotsIndex() {
+  const { isAdmin } = useViewer();
   return (
     <main className="flex flex-1 items-center justify-center bg-ground">
       <EmptyState
@@ -39,18 +41,22 @@ export function BotsIndex() {
           </Link>
         }
       >
-        Choose a bot on the left to change its instructions, models and computer.
+        {isAdmin ? "Choose a bot on the left to change its instructions, models and computer." : "Choose a bot on the left to change its instructions and computer."}
       </EmptyState>
     </main>
   );
 }
 
 function BotRoster() {
+  const { isAdmin } = useViewer();
   const bots = useQuery({ queryKey: qk.bots.list, queryFn: api.bots.list });
-  const providers = useQuery({ queryKey: qk.providers.all, queryFn: api.providers.list });
+  // Admin-only routes: members never request them and never see model details.
+  const providers = useQuery({ queryKey: qk.providers.all, queryFn: api.providers.list, enabled: isAdmin });
+  const policies = useQuery({ queryKey: qk.models.policies, queryFn: api.models.policies, enabled: isAdmin, retry: false });
   const computers = useQuery({ queryKey: qk.computers.list, queryFn: api.computers.list, retry: false });
   const [search, setSearch] = useState("");
   const providerById = useMemo(() => new Map((providers.data?.items ?? []).map((p) => [p.id, p])), [providers.data]);
+  const policyById = useMemo(() => new Map((policies.data?.items ?? []).map((p) => [p.id, p])), [policies.data]);
   const computerByBot = useMemo(() => new Map((computers.data?.items ?? []).map((c) => [c.botId, c])), [computers.data]);
 
   return (
@@ -89,45 +95,51 @@ function BotRoster() {
                 </Link>
               }
             >
-              A bot is a named assistant with its own model, instructions and computer.
+              {isAdmin ? "A bot is a named assistant with its own model, instructions and computer." : "A bot is a named assistant with its own instructions and computer."}
             </EmptyState>
           }
         >
-          {(data) => <RosterList bots={data.items} providers={providerById} computers={computerByBot} search={search} />}
+          {(data) => (
+            <RosterList bots={data.items} models={isAdmin ? { providers: providerById, policies: policyById } : undefined} computers={computerByBot} search={search} />
+          )}
         </QueryState>
       </nav>
     </aside>
   );
 }
 
-function RosterList({
-  bots,
-  providers,
-  computers,
-  search,
-}: {
-  bots: Bot[];
+/** What admins see about models. Absent for members. */
+interface ModelInfo {
   providers: ReadonlyMap<string, PublicProvider>;
-  computers: ReadonlyMap<string, Computer>;
-  search: string;
-}) {
+  policies: ReadonlyMap<string, ModelPolicy>;
+}
+
+function RosterList({ bots, models, computers, search }: { bots: Bot[]; models?: ModelInfo; computers: ReadonlyMap<string, Computer>; search: string }) {
   const q = search.trim().toLowerCase();
-  const shown = q ? bots.filter((b) => `${b.name} ${b.role} ${b.routing.primary.model}`.toLowerCase().includes(q)) : bots;
+  const haystack = (b: Bot) => `${b.name} ${b.role} ${models ? modelText(b, models) : ""}`.toLowerCase();
+  const shown = q ? bots.filter((b) => haystack(b).includes(q)) : bots;
   if (shown.length === 0) return <p className="m-0 px-4 py-6 text-center text-[13px] text-subtle">No bots match “{search}”.</p>;
   return (
     <ul className="m-0 flex list-none flex-col gap-0.5 p-2 max-shell:p-0">
       {shown.map((b) => (
         <li key={b.id}>
-          <RosterRow bot={b} provider={providers.get(b.routing.primary.provider)} computer={computers.get(b.id)} />
+          <RosterRow bot={b} models={models} computer={computers.get(b.id)} />
         </li>
       ))}
     </ul>
   );
 }
 
-function RosterRow({ bot, provider, computer }: { bot: Bot; provider?: PublicProvider; computer?: Computer }) {
+/** The policy's name, or the pinned model's slug. */
+function modelText(bot: Bot, models: ModelInfo): string {
+  if (bot.modelPolicyId) return models.policies.get(bot.modelPolicyId)?.name ?? "Missing policy";
+  if (bot.routing) return bot.routing.primary.model;
+  const fallback = [...models.policies.values()].find((p) => p.isDefault);
+  return fallback ? `${fallback.name} (default)` : "Default policy";
+}
+
+function RosterRow({ bot, models, computer }: { bot: Bot; models?: ModelInfo; computer?: Computer }) {
   const view = bot.computer.enabled ? computerStateView[computer?.state ?? "stopped"] : computerStateView.none;
-  const fallbacks = bot.routing.fallbacks.length;
   return (
     <Link
       to="/bots/$botId"
@@ -145,17 +157,34 @@ function RosterRow({ bot, provider, computer }: { bot: Bot; provider?: PublicPro
           <span className={cn("shrink-0 text-[12px] font-medium", toneText[view.tone])}>{view.label}</span>
         </span>
         {bot.role && <span className="truncate text-[13px] text-subtle">{bot.role}</span>}
-        <span className="flex items-baseline gap-1.5 text-[12px] text-subtle">
-          <span className="min-w-0 truncate font-mono">{bot.routing.primary.model}</span>
-          {provider && provider.kind !== "openrouter" && <span className="shrink-0">· {provider.name}</span>}
-          {fallbacks > 0 && (
-            <span className="shrink-0 font-mono" title={`${fallbacks} fallback model${fallbacks === 1 ? "" : "s"}`}>
-              +{fallbacks}
-              <span className="sr-only"> fallback{fallbacks === 1 ? "" : "s"}</span>
-            </span>
-          )}
-        </span>
+        {models && <ModelLine bot={bot} models={models} />}
       </span>
     </Link>
+  );
+}
+
+function ModelLine({ bot, models }: { bot: Bot; models: ModelInfo }) {
+  const pinned = !bot.modelPolicyId && bot.routing;
+  if (!pinned) {
+    return (
+      <span className="flex items-baseline gap-1.5 text-[12px] text-subtle">
+        <span className="shrink-0">Policy</span>
+        <span className="min-w-0 truncate">{modelText(bot, models)}</span>
+      </span>
+    );
+  }
+  const provider = models.providers.get(pinned.primary.provider);
+  const fallbacks = pinned.fallbacks.length;
+  return (
+    <span className="flex items-baseline gap-1.5 text-[12px] text-subtle">
+      <span className="min-w-0 truncate font-mono">{pinned.primary.model}</span>
+      {provider && provider.kind !== "openrouter" && <span className="shrink-0">· {provider.name}</span>}
+      {fallbacks > 0 && (
+        <span className="shrink-0 font-mono" title={`${fallbacks} fallback model${fallbacks === 1 ? "" : "s"}`}>
+          +{fallbacks}
+          <span className="sr-only"> fallback{fallbacks === 1 ? "" : "s"}</span>
+        </span>
+      )}
+    </span>
   );
 }

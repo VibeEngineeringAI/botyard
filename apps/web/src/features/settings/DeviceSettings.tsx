@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { getApiBaseUrl, getApiToken, setApiBaseUrl, setApiToken } from "../../lib/connection.ts";
+import { getApiBaseUrl, setApiBaseUrl } from "../../lib/connection.ts";
 import { useTheme, type ThemePreference } from "../../lib/theme.ts";
 import { Button, Card, Field, Input, SectionLabel, useToast } from "../../ui/index.ts";
 
@@ -9,13 +9,17 @@ const themes: { value: ThemePreference; label: string }[] = [
   { value: "dark", label: "Dark" },
 ];
 
-/** Per-device preferences: theme, API address, API token. Stored in localStorage only. */
+/**
+ * Per-device preferences: theme and server address, stored in localStorage
+ * only. Signing in replaced the old "API token" field: the session token
+ * (desktop, mobile, other API addresses) is kept by lib/connection.ts.
+ */
 export function DeviceSettings() {
   const { preference, setPreference } = useTheme();
   const toast = useToast();
-  const [base, setBase] = useState(getApiBaseUrl());
-  const [token, setToken] = useState("");
-  const hasToken = !!getApiToken();
+  const initial = getApiBaseUrl();
+  const [base, setBase] = useState(initial);
+  const changed = base.trim().replace(/\/+$/, "") !== initial;
   return (
     <Card className="flex flex-col gap-5 p-4">
       <SectionLabel>This device</SectionLabel>
@@ -37,37 +41,22 @@ export function DeviceSettings() {
         onSubmit={(e) => {
           e.preventDefault();
           setApiBaseUrl(base || null);
-          if (token) setApiToken(token);
-          setToken("");
-          toast.success("Connection saved. Reloading…");
+          toast.success("Server address saved. Reloading…");
           setTimeout(() => location.reload(), 600);
         }}
       >
-        <Field label="Server address" hint="Leave empty to use the address this app was loaded from.">
+        <Field
+          label="Server address"
+          hint={changed ? "Saving a different server signs you out of this one on this device." : "Leave empty to use the address this app was loaded from."}
+        >
           {({ id, describedBy }) => (
             <Input id={id} aria-describedby={describedBy} className="font-mono" placeholder="https://botyard.example.com" value={base} onChange={(e) => setBase(e.target.value)} />
           )}
         </Field>
-        <Field label="API token" hint={hasToken ? "A token is saved on this device. Enter a new one to replace it." : "Needed only if the server sets BOTYARD_API_TOKEN."}>
-          {({ id, describedBy }) => (
-            <Input id={id} aria-describedby={describedBy} type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} />
-          )}
-        </Field>
         <div className="flex flex-wrap gap-2">
-          <Button type="submit" variant="primary">
-            Save connection
+          <Button type="submit" variant="primary" disabled={!changed}>
+            Save server address
           </Button>
-          {hasToken && (
-            <Button
-              variant="danger"
-              onClick={() => {
-                setApiToken(null);
-                toast.success("Token removed from this device.");
-              }}
-            >
-              Remove token
-            </Button>
-          )}
         </div>
       </form>
     </Card>

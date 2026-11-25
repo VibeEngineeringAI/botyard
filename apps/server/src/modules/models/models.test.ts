@@ -1,0 +1,263 @@
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  Bot, CompactionSettings, ComplexitySettings, keys, MemoryDocumentStore, ModelPolicy,
+  ModelProfile, Provider, type ComplexityTier, type TaskKind, type Viewer,
+} from "@botyard/core";
+import { createTestApp, type BotyardApp, type CreateAppOptions } from "../../app.ts";
+import modelsModule from "./index.ts";
+
+const apps: BotyardApp[] = [];
+afterEach(async () => { vi.restoreAllMocks(); for (const a of apps.splice(0)) await a.close(); });
+
+async function setup(options: CreateAppOptions = {}) {
+  const a = await createTestApp({ modules: [modelsModule], testViewers: true, config: { env: { BOTYARD_SEED: "off" } }, ...options });
+  apps.push(a);
+  const request = (method: string, path: string, body?: object) => a.app.request("/api/models/" + path, {
+    method, headers: { "content-type": "application/json" }, body: body && JSON.stringify(body),
+  });
+  async function profile(model: string, extra: object = {}) {
+    const res = await request("POST", "profiles", { label: model, provider: "p", model, tier: "medium", ...extra });
+    expect(res.status).toBe(201);
+    return ModelProfile.parse(await res.json());
+  }
+  async function policy(name: string, tasks: object = {}) {
+    const res = await request("POST", "policies", { name, tasks });
+    expect(res.status).toBe(201);
+    return ModelPolicy.parse(await res.json());
+  }
+  return { ...a, request, profile, policy, service: a.ctx.services.models! };
+}
+
+async function provider(docs: BotyardApp["ctx"]["docs"], id = "p", kind: Provider["kind"] = "mock") {
+  await docs.put(keys.workspace, keys.provider(id), Provider.parse({ id, name: id, kind, createdAt: 0, updatedAt: 0 }));
+}
+
+function bot(extra: object = {}) {
+  return Bot.parse({ id: "b", name: "Betty", color: "#000000", glyph: "circle", computer: {}, createdAt: 0, updatedAt: 0, ...extra });
+}
+
+it("validates CRUD, preserves omitted patch fields, publishes changes and guards references", async () => {
+  const { ctx, request, profile, policy } = await setup();
+  const changed = vi.fn();
+  ctx.events.subscribe(changed);
+  const input = { label: "One", provider: "p", model: "m", tier: "small" };
+  expect((await request("POST", "profiles", input)).status).toBe(400);
+  await provider(ctx.docs);
+  const p = await profile("one", { enabled: false, notes: "memo" });
+  expect(p.id).toMatch(/^mpf_/);
+  expect(await (await request("PATCH", "profiles/" + p.id, { label: "Two" })).json()).toMatchObject({ enabled: false, notes: "memo" });
+  expect((await request("PATCH", "profiles/" + p.id, { provider: "unknown" })).status).toBe(400);
+  expect((await request("PATCH", "profiles/" + p.id, { contextTokens: 1 })).status).toBe(400);
+  for (const [tasks, message] of [
+    [{ chat: {} }, "chat"], [{ "tool-use": {} }, "tool-use"], [{ unattended: {} }, "unattended"],
+    [{ chat: { complex: ["nonexistent"] } }, "nonexistent"], [{ title: { standard: [p.id, p.id] } }, p.id],
+  ] as const) {
+    const res = await request("POST", "policies", { name: "invalid", tasks });
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain(message);
+  }
+  const first = await policy("First", { chat: { standard: [p.id], complex: [p.id] } });
+  const second = await policy("Second", { title: { standard: [p.id] } });
+  expect(first).toMatchObject({ id: expect.stringMatching(/^mpl_/), isDefault: true });
+  expect(second.isDefault).toBe(false);
+  expect(await (await request("GET", "policies/" + first.id)).json()).toEqual(first);
+  const blocked = await request("DELETE", "profiles/" + p.id);
+  expect(blocked.status).toBe(409);
+  expect(await blocked.text()).toMatch(/First.*Second/);
+  expect((await request("PATCH", "profiles/" + p.id, { enabled: false })).status).toBe(200);
+  expect((await request("DELETE", "policies/" + first.id)).status).toBe(409);
+  await ctx.docs.put(keys.workspace, keys.bot("b"), bot({ modelPolicyId: second.id }));
+  const used = await request("DELETE", "policies/" + second.id);
+  expect(used.status).toBe(409);
+  expect(await used.text()).toContain("Betty");
+  await ctx.docs.delete(keys.workspace, keys.bot("b"));
+  expect((await request("DELETE", "policies/" + second.id)).status).toBe(200);
+  expect((await request("PATCH", "policies/" + first.id, { tasks: { title: { standard: ["missing"] } } })).status).toBe(400);
+  expect((await request("PATCH", "policies/" + first.id, { tasks: {} })).status).toBe(200);
+  expect((await request("DELETE", "profiles/" + p.id)).status).toBe(200);
+  expect(await (await request("GET", "profiles")).json()).toEqual({ items: [] });
+  expect((await request("DELETE", "profiles/missing")).status).toBe(404);
+  expect(changed.mock.calls.filter(([e]) => e.type === "models.changed")).toHaveLength(8);
+});
+
+it("protects each models and routing endpoint before reading input", async () => {
+  const { app } = await setup();
+  const viewer: Viewer = { userId: "u", name: "M", role: "member", email: "m@example.org", via: "session" };
+  for (const [method, path] of [
+    ["GET", "models/profiles"], ["POST", "models/profiles"], ["PATCH", "models/profiles/id"], ["DELETE", "models/profiles/id"],
+    ["GET", "models/policies"], ["POST", "models/policies"], ["GET", "models/policies/id"], ["PATCH", "models/policies/id"],
+    ["DELETE", "models/policies/id"], ["POST", "models/policies/id/default"], ["GET", "routing/decisions"],
+    ["GET", "routing/decisions/id"], ["GET", "routing/summary"],
+  ] as const) {
+    expect((await app.request("/api/" + path, { method, headers: { "x-botyard-test-viewer": JSON.stringify(viewer) } })).status).toBe(403);
+  }
+});
+
+it("serializes first policy creation and racing default switches on two servers", async () => {
+  const docs = new MemoryDocumentStore();
+  const [a, b] = await Promise.all([setup({ docs }), setup({ docs })]);
+  const policies = await Promise.all([a.policy("one"), b.policy("two"), a.policy("three")]);
+  expect(policies.filter(p => p.isDefault)).toHaveLength(1);
+  await Promise.all(policies.map(async (p, i) => expect((await (i ? a : b).request("POST", "policies/" + p.id + "/default")).status).toBe(200)));
+  const { items } = await (await a.request("GET", "policies")).json() as { items: ModelPolicy[] };
+  const defaults = items.filter(p => p.isDefault);
+  expect(defaults).toHaveLength(1);
+  expect((await docs.get(keys.workspace, keys.defaultModelPolicy))?.data).toEqual({ id: defaults[0]!.id });
+});
+
+it.each([false, true])("seeds once across two apps after providers appear, OpenRouter %s", async router => {
+  const docs = new MemoryDocumentStore();
+  const options = { docs, config: { env: {} } };
+  const [a, b] = await Promise.all([setup(options), setup(options)]);
+  expect(await (await a.request("GET", "profiles")).json()).toEqual({ items: [] });
+  await provider(docs, "prv_demo");
+  await provider(docs, "unsupported", "openai-compatible");
+  if (router) await provider(docs, "or", "openrouter");
+  const [policy] = await Promise.all([a.service.policyForBot("b"), b.request("GET", "profiles")]);
+  const profiles = (await (await a.request("GET", "profiles")).json() as { items: ModelProfile[] }).items;
+  expect(profiles).toHaveLength(router ? 2 : 1);
+  const demo = profiles.find(p => p.tier === "small")!;
+  expect(demo).toMatchObject({ label: "Built-in demo model", model: "demo" });
+  if (router) expect(profiles).toContainEqual(expect.objectContaining({ tier: "medium", model: "openrouter/auto" }));
+  expect(policy).toMatchObject({ name: "Standard", isDefault: true, complexity: ComplexitySettings.parse({}), compaction: CompactionSettings.parse({}) });
+  for (const task of ["chat", "unattended", "tool-use"] as const) {
+    for (const tier of ["simple", "standard", "complex"] as const) expect(policy!.tasks[task]![tier]).toEqual(expect.arrayContaining(profiles.map(p => p.id)));
+  }
+  for (const task of ["title", "classify", "route", "summarize"] as const) expect(policy!.tasks[task]?.standard).toEqual([demo.id]);
+  await setup(options);
+  expect((await docs.query(keys.workspace, { prefix: keys.modelPolicy("") })).items).toHaveLength(1);
+});
+
+it("seeds at startup, honors seed off, and supplies demo without a policy or pin", async () => {
+  const docs = new MemoryDocumentStore();
+  await provider(docs, "prv_demo");
+  const off = await setup({ docs });
+  expect((await off.service.resolve("none", "chat", "complex")).candidates.map(c => c.model)).toEqual(["demo"]);
+  expect(await off.service.policyForBot("none")).toBeUndefined();
+  await setup({ docs, config: { env: {} } });
+  expect((await docs.query(keys.workspace, { prefix: keys.modelPolicy("") })).items).toHaveLength(1);
+});
+
+it("resolves enabled profiles by tier, fills absent tasks, and deduplicates pinned candidates", async () => {
+  const a = await setup();
+  await provider(a.ctx.docs);
+  const [s, m, l, disabled] = await Promise.all(["s", "m", "l", "disabled"].map(label => a.profile(label,
+    { enabled: label !== "disabled", contextTokens: 12345, supports: { tools: false }, price: { inputPerMTok: 1, outputPerMTok: 2 } })));
+  const ref = (model: string) => ({ provider: "p", model });
+  const defaultPolicy = await a.policy("default");
+  const routed = await a.policy("chosen");
+  await a.ctx.docs.put(keys.workspace, keys.bot("b"), bot({ modelPolicyId: routed.id,
+    routing: { primary: ref("m"), fallbacks: [ref("backup"), { provider: "prv_demo", model: "demo" }], cheap: ref("cheap") } }));
+  expect((await a.service.policyForBot("other"))?.id).toBe(defaultPolicy.id);
+  expect((await a.service.policyForBot("b"))?.id).toBe(routed.id);
+  for (const [indexes, task, tier, expected] of [
+    [["s", "m", "l"], "chat", "simple", "s"], [["s", "m", "l"], "chat", "standard", "m"], [["s", "m", "l"], "chat", "complex", "l"],
+    [["s", "", "l"], "chat", "standard", "l"], [["", "m", "l"], "chat", "simple", "m"], [["s", "m", ""], "chat", "complex", "m"],
+    [["s", "", ""], "chat", "complex", "s"], [["", "", "l"], "chat", "simple", "l"], [["s", "disabled", "l"], "chat", "standard", "l"],
+    [["s", "m", "l"], "tool-use", "complex", "l"], [["s", "m", "l"], "summarize", "complex", "m"],
+    [["s", "", "l"], "route", "simple", ""], [["s", "m", "l"], "title", "simple", "l"],
+    [["s", "m", "l"], "classify", "simple", "m"], [["disabled", "", ""], "unattended", "standard", ""],
+  ] as const) {
+    const ids = new Map([s!, m!, l!, disabled!].map(p => [p.model, p.id]));
+    const [simple, standard, complex] = indexes.map(key => key ? [ids.get(key)!] : []);
+    expect((await a.request("PATCH", "policies/" + routed.id, { tasks: {
+      chat: { simple, standard, complex }, title: { simple: [s!.id], standard: [l!.id] },
+    } })).status).toBe(200);
+    const { candidates } = await a.service.resolve("b", task satisfies TaskKind, tier satisfies ComplexityTier);
+    const light = ["title", "route", "classify", "summarize"].includes(task);
+    expect(candidates.map(c => c.model)).toEqual([...new Set([expected, light && "cheap", "m", "backup", "demo"].filter(Boolean))]);
+    if (expected) expect(candidates[0]).toMatchObject({ profileId: ids.get(expected), contextTokens: 12345, supports: { tools: false }, price: { inputPerMTok: 1 } });
+  }
+});
+
+it("uses no storage on warm calls, invalidates local writes and revalidates remote changes after two seconds", async () => {
+  let clock = Date.now();
+  const options = { now: () => clock, docs: new MemoryDocumentStore() };
+  const [a, b] = await Promise.all([setup(options), setup(options)]);
+  const p = await a.policy("first");
+  const q = await a.policy("second");
+  expect((await a.service.policyForBot("b"))?.id).toBe(p.id);
+  const get = vi.spyOn(options.docs, "get");
+  const query = vi.spyOn(options.docs, "query");
+  await a.service.resolve("b", "chat", "complex");
+  expect(get).not.toHaveBeenCalled();
+  expect(query).not.toHaveBeenCalled();
+  await b.request("POST", "policies/" + q.id + "/default");
+  clock += 2000;
+  expect((await a.service.policyForBot("b"))?.id).toBe(q.id);
+  await a.request("POST", "policies/" + p.id + "/default");
+  expect((await a.service.policyForBot("b"))?.id).toBe(p.id);
+  await options.docs.put(keys.workspace, keys.bot("b"), bot({ modelPolicyId: q.id }));
+  clock += 2000;
+  query.mockClear();
+  expect((await a.service.policyForBot("b"))?.id).toBe(q.id);
+  expect(query).not.toHaveBeenCalled();
+});
+
+it("keeps omitted policy settings, unlinks and deletes profiles and policies", async () => {
+  const a = await setup();
+  await provider(a.ctx.docs);
+  const p = await a.profile("p");
+  await a.policy("Default");
+  const other = await a.policy("Other", { title: { standard: [p.id] } });
+  const path = "policies/" + other.id;
+  const edited = await a.request("PATCH", path, { description: "custom", complexity: { enabled: false }, compaction: { keepRecentMessages: 5 } });
+  expect(await edited.json()).toMatchObject({ description: "custom", complexity: { enabled: false }, compaction: { keepRecentMessages: 5 } });
+  expect((await a.request("PATCH", path, { tasks: { title: { standard: ["missing"] } } })).status).toBe(400);
+  expect(await (await a.request("PATCH", path, { tasks: {} })).json()).toMatchObject({ tasks: {}, description: "custom",
+    complexity: { enabled: false }, compaction: { keepRecentMessages: 5 } });
+  expect(await (await a.request("DELETE", "profiles/" + p.id)).json()).toEqual({ ok: true });
+  expect(await (await a.request("DELETE", path)).json()).toEqual({ ok: true });
+  for (const [method, suffix] of [["GET", ""], ["PATCH", ""], ["POST", "/default"], ["DELETE", ""]] as const) {
+    expect((await a.request(method, path + suffix, method === "PATCH" ? {} : undefined)).status).toBe(404);
+  }
+});
+
+it("preserves profile order within a tier, with pins and with no policy", async () => {
+  const a = await setup();
+  const ref = (model: string) => ({ provider: "p", model });
+  await a.ctx.docs.put(keys.workspace, keys.bot("b"), bot({ routing: { primary: ref("one"), cheap: ref("cheap"), fallbacks: [ref("two")] } }));
+  const names = async (task: TaskKind) => (await a.service.resolve("b", task, "simple")).candidates.map(p => p.model);
+  expect(await names("classify")).toEqual(["cheap", "one", "two", "demo"]);
+  expect(await names("tool-use")).toEqual(["one", "two", "demo"]);
+  await provider(a.ctx.docs);
+  const one = await a.profile("one");
+  const two = await a.profile("two");
+  await a.policy("P", { chat: { simple: [two.id, one.id] } });
+  expect(await names("chat")).toEqual(["two", "one", "demo"]);
+  await a.request("PATCH", "profiles/" + two.id, { enabled: false });
+  expect(await names("chat")).toEqual(["one", "two", "demo"]);
+});
+
+it("seeds a profile per eligible provider across transaction limits at concurrent startup", async () => {
+  const docs = new MemoryDocumentStore();
+  await provider(docs, "prv_demo");
+  for (let i = 0; i < 28; i++) await provider(docs, "openrouter" + i, "openrouter");
+  const options = { docs, config: { env: {} } };
+  const [a] = await Promise.all([setup(options), setup(options)]);
+  const profiles = (await docs.query<ModelProfile>(keys.workspace, { prefix: keys.modelProfile("") })).items;
+  expect(new Set(profiles.map(p => p.data.provider)).size).toBe(29);
+  expect(profiles).toHaveLength(29);
+  const policy = await a.service.policyForBot("b");
+  expect(policy?.tasks.chat?.standard).toHaveLength(8);
+  expect(policy?.tasks.title?.standard).toEqual([profiles.find(p => p.data.model === "demo")!.data.id]);
+});
+
+it("keeps profile references valid when policy creation races deletion", async () => {
+  const docs = new MemoryDocumentStore();
+  const [a, b] = await Promise.all([setup({ docs }), setup({ docs })]);
+  await provider(docs);
+  const p = await a.profile("shared");
+  const [created, removed] = await Promise.all([
+    a.request("POST", "policies", { name: "P", tasks: { chat: { simple: [p.id] } } }),
+    b.request("DELETE", "profiles/" + p.id),
+  ]);
+  if (created.status === 201) {
+    expect(removed.status).toBe(409);
+    expect(await docs.get(keys.workspace, keys.modelProfile(p.id))).toBeTruthy();
+  } else {
+    expect(created.status).toBe(400);
+    expect(removed.status).toBe(200);
+    expect((await docs.query(keys.workspace, { prefix: keys.modelPolicy("") })).items).toHaveLength(0);
+  }
+});

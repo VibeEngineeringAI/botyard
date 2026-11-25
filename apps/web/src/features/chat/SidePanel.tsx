@@ -1,11 +1,14 @@
 /** Right panel: the bot's computer, capabilities and routines (direct), or members (group). */
+import { BotSubtitleLine } from "./BotSubtitle.tsx";
 import { Link } from "@tanstack/react-router";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { Bot, Computer, Conversation, Routine } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { countdown, duration } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { BotAvatar, Button, DefinitionList, Skeleton, StatusPill, UserAvatar, useToast } from "../../ui/index.ts";
+import { useViewer } from "../../lib/viewer.tsx";
+import { BotAvatar, Button, DefinitionList, Icon, Skeleton, StatusPill, UserAvatar, useToast } from "../../ui/index.ts";
+import { conversationPeople, useDirectory } from "./people.ts";
 import { useBotCapabilities, useNow, useRoutines } from "./hooks.ts";
 
 const RUNNING = new Set(["booting", "ready", "busy", "idle"]);
@@ -193,18 +196,40 @@ function BotRoutines({ botId }: { botId: string }) {
 }
 
 export function GroupPanel({ conversation, bots, computersByBot }: { conversation: Conversation; bots: ReadonlyMap<string, Bot>; computersByBot: ReadonlyMap<string, Computer> }) {
+  const { user } = useViewer();
+  const directory = useDirectory();
   const members = conversation.botIds.map((id) => ({ id, bot: bots.get(id) }));
+  const people = conversationPeople(conversation, user.id, directory);
+  const unnamed = people.filter((p) => !p.name).length;
   return (
     <div className="flex flex-col gap-5 p-4">
-      <PanelSection title={`Members · ${members.length + 1}`}>
-        <ul className="m-0 flex list-none flex-col p-0">
-          <li className="flex items-center gap-2.5 border-b border-line py-2">
-            <UserAvatar initials="Y" />
-            <span className="flex flex-col">
-              <strong className="font-semibold">You</strong>
-              <span className="text-[12px] text-subtle">Owner</span>
-            </span>
-          </li>
+      <PanelSection title={`People · ${people.length}`}>
+        <ul className="m-0 flex list-none flex-col p-0" aria-label="People">
+          {people
+            .filter((p) => p.name)
+            .map((p) => (
+              <li key={p.id} className="flex items-center gap-2.5 border-b border-line py-2 last:border-b-0">
+                <UserAvatar initials={initials(p.isYou ? user.name : p.name!)} />
+                <span className="flex min-w-0 flex-col">
+                  <strong className="truncate font-semibold">{p.name}</strong>
+                  {(p.isOwner || p.email) && <span className="truncate text-[12px] text-subtle">{p.isOwner ? "Started this chat" : p.email}</span>}
+                </span>
+              </li>
+            ))}
+          {unnamed > 0 && (
+            <li className="flex items-center gap-2.5 py-2">
+              <span className="flex size-8 shrink-0 items-center justify-center rounded-control bg-sunken text-subtle" aria-hidden="true">
+                <Icon.User size={16} />
+              </span>
+              <span className="text-[13px] text-subtle">
+                {unnamed === 1 ? "1 other person" : `${unnamed} other people`} in this chat
+              </span>
+            </li>
+          )}
+        </ul>
+      </PanelSection>
+      <PanelSection title={`Bots · ${members.length}`}>
+        <ul className="m-0 flex list-none flex-col p-0" aria-label="Bots">
           {members.map(({ id, bot }) => {
             const c = computersByBot.get(id);
             return (
@@ -212,7 +237,7 @@ export function GroupPanel({ conversation, bots, computersByBot }: { conversatio
                 {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} /> : <span className="size-8 rounded-control bg-sunken" />}
                 <span className="flex min-w-0 flex-1 flex-col">
                   <strong className="truncate font-semibold">{bot?.name ?? "Unknown bot"}</strong>
-                  <span className="truncate font-mono text-[12px] text-subtle">{bot?.routing.primary.model ?? id}</span>
+                  {bot && <BotSubtitleLine bot={bot} />}
                 </span>
                 {bot?.computer.enabled && <StatusPill state={c?.state ?? "stopped"} />}
               </li>
@@ -232,4 +257,9 @@ export function GroupPanel({ conversation, bots, computersByBot }: { conversatio
       </PanelSection>
     </div>
   );
+}
+
+function initials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  return ((parts[0]?.[0] ?? "") + (parts.length > 1 ? (parts[parts.length - 1]![0] ?? "") : "")).toUpperCase() || "?";
 }

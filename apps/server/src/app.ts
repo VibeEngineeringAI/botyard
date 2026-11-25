@@ -1,11 +1,22 @@
 import { randomBytes } from "node:crypto";
-import { Hono } from "hono";
-import { cors } from "hono/cors";
-import { MemoryDocumentStore, MemoryObjectStore, type DocumentStore, type ObjectStore, type StoragePlugin, type Viewer } from "@botyard/core";
-import { HttpError, type AppContext, type Config, type ServerModule } from "./context.ts";
+import { Hono, type Context } from "hono";
+import {
+  isAdminRoute,
+  isPublicRoute,
+  MemoryDocumentStore,
+  MemoryObjectStore,
+  Role,
+  type DocumentStore,
+  type ObjectStore,
+  type StoragePlugin,
+  type Viewer,
+} from "@botyard/core";
+import { HttpError, type AppContext, type AuthenticatedSession, type Config, type ServerModule } from "./context.ts";
 import { createSharedEventBus } from "./lib/events.ts";
-import { SERVICE_VIEWER, setViewer, TEST_VIEWER_HEADER } from "./lib/auth.ts";
+import { SERVICE_VIEWER, setSessionId, setViewer, TEST_VIEWER_HEADER } from "./lib/auth.ts";
+import { clearCookie, cookieValue, sessionCookie } from "./lib/cookies.ts";
 import { errorResponse } from "./lib/http.ts";
+import { corsMiddleware, isUnsafeMethod, knownOriginOrNone, loadAuthSettings, sameOriginRequest, secretEquals } from "./lib/security.ts";
 import { createSecrets } from "./lib/secrets.ts";
 import { openStorage } from "./storage.ts";
 
@@ -42,6 +53,13 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 
 export { createEventBus } from "./lib/events.ts";
 
+function parseTestViewer(header: string): Viewer {
+  const raw = JSON.parse(header) as Partial<Viewer>;
+  const role = Role.parse(raw.role ?? "member");
+  const userId = raw.userId ?? "test-user";
+  return { userId, role, name: raw.name ?? userId, email: raw.email ?? `${userId}@test.local`, via: raw.via ?? "session" };
+}
+
 export interface CreateAppOptions {
   config?: Partial<Config>;
   /** Supply stores directly (tests). Otherwise they are opened from the config. */
@@ -53,6 +71,13 @@ export interface CreateAppOptions {
   silent?: boolean;
   /** Tests only: let a request act as any viewer by sending the `x-botyard-test-viewer` header (JSON `Viewer`). */
   testViewers?: boolean;
+  /**
+   * Tests only, and only with `testViewers`: the viewer of a request that carries
+   * no credentials. `createTestApp` defaults it to SERVICE_VIEWER (unless the
+   * test sets an API token) so module tests need not sign in; pass null to test
+   * real sign-in rules.
+   */
+  testDefaultViewer?: Viewer | null;
 }
 
 export interface BotyardApp {
@@ -68,6 +93,9 @@ export function createTestApp(options: CreateAppOptions = {}): Promise<BotyardAp
     docs: new MemoryDocumentStore(options.now ? { now: options.now } : {}),
     objects: new MemoryObjectStore(options.now ? { now: options.now } : {}),
     silent: true,
+    testViewers: true,
+    // A test that sets an API token wants it enforced.
+    testDefaultViewer: options.config?.apiToken ? null : SERVICE_VIEWER,
     ...options,
     config: { documents: "memory", objects: "memory", secretKey: "test-secret-key-test-secret-key-0000", ...options.config },
   });
@@ -120,28 +148,75 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
   };
 
   const app = new Hono();
-  app.use("/api/*", cors({ origin: (origin) => origin || "*", allowHeaders: ["authorization", "content-type"], exposeHeaders: ["x-vercel-ai-ui-message-stream"] }));
-  // Skeleton auth: the server token (when set) is required, and every caller is the service admin.
-  // The auth module replaces this with sessions, roles and the route rules in @botyard/core (management.ts).
-  app.use("/api/*", async (c, next) => {
+  const auth = loadAuthSettings(config);
+  app.use("/api/*", corsMiddleware(auth));
+  app.use("*", async (c, next) => {
     if (c.req.method === "OPTIONS") return next();
-    if (options.testViewers) {
-      const header = c.req.header(TEST_VIEWER_HEADER);
-      if (header) {
-        setViewer(c, JSON.parse(header) as Viewer);
-        return next();
+    const path = c.req.path;
+    const unsafe = isUnsafeMethod(c.req.method);
+    const resolved = await resolveCaller(c);
+    if (resolved.viewer) setViewer(c, resolved.viewer);
+    if (resolved.session) setSessionId(c, resolved.session.sessionId);
+    if (resolved.staleCookie) c.header("Set-Cookie", clearCookie(auth.cookieName, auth), { append: true });
+
+    if (isPublicRoute(path)) {
+      if (path.startsWith("/api/") && unsafe && !knownOriginOrNone(c, auth)) {
+        throw new HttpError(403, "forbidden_origin", "Requests from this website are not accepted.");
       }
+      return next();
     }
-    if (config.apiToken) {
-      const header = c.req.header("authorization") ?? "";
-      const token = header.startsWith("Bearer ") ? header.slice(7) : c.req.query("token");
-      if (token !== config.apiToken) throw new HttpError(401, "unauthorized", "Missing or wrong API token");
+    if (!resolved.viewer) {
+      throw new HttpError(401, "unauthorized", resolved.rejected ? "Your session has ended. Sign in again." : "Sign in to continue.");
     }
-    setViewer(c, SERVICE_VIEWER);
+    if (isAdminRoute(c.req.method, path) && resolved.viewer.role !== "admin") {
+      throw new HttpError(403, "forbidden", "Only an admin can do this.");
+    }
+    // The cookie is sent by the browser on its own, so a state-changing request must prove it came from our pages.
+    if (resolved.via === "cookie" && unsafe && !sameOriginRequest(c, auth)) {
+      throw new HttpError(403, "csrf_failed", "This request did not come from a Botyard page. Reload the page and try again.");
+    }
+    if (resolved.via === "cookie" && resolved.session?.renewedUntil) {
+      c.header("Set-Cookie", sessionCookie(auth, cookieValue(c, auth.cookieName)!, resolved.session.renewedUntil - now()), { append: true });
+    }
     await next();
   });
+
+  type Caller = {
+    viewer?: Viewer;
+    via?: "bearer" | "cookie" | "service" | "test";
+    session?: AuthenticatedSession;
+    /** Credentials were sent but are not (or no longer) valid. */
+    rejected?: boolean;
+    staleCookie?: boolean;
+  };
+  /** Resolves who is calling. A bearer header, when present, is the only credential looked at. Tokens in the query string are never read. */
+  async function resolveCaller(c: Context): Promise<Caller> {
+    if (options.testViewers) {
+      const header = c.req.header(TEST_VIEWER_HEADER);
+      if (header) return { viewer: parseTestViewer(header), via: "test" };
+    }
+    const authorization = c.req.header("authorization");
+    if (authorization !== undefined) {
+      const match = /^Bearer\s+(\S+)$/i.exec(authorization.trim());
+      if (!match) return { rejected: true };
+      const token = match[1]!;
+      if (config.apiToken && secretEquals(token, config.apiToken)) return { viewer: SERVICE_VIEWER, via: "service" };
+      const session = await ctx.services.auth?.authenticate(token);
+      return session ? { viewer: session.viewer, via: "bearer", session } : { rejected: true };
+    }
+    const cookie = cookieValue(c, auth.cookieName);
+    if (cookie) {
+      const session = await ctx.services.auth?.authenticate(cookie);
+      return session ? { viewer: session.viewer, via: "cookie", session } : { rejected: true, staleCookie: true };
+    }
+    if (options.testViewers && options.testDefaultViewer) return { viewer: options.testDefaultViewer, via: "test" };
+    return {};
+  }
+
   app.onError((error, c) => {
     const { status, body } = errorResponse(error);
+    const retryAfter = (error as { retryAfter?: unknown }).retryAfter;
+    if (status === 429 && typeof retryAfter === "number") c.header("Retry-After", String(retryAfter));
     if (status >= 500) log("server", `${c.req.method} ${c.req.path} failed`, { error: error instanceof Error ? (error.stack ?? error.message) : String(error) });
     return c.json(body, status as 400);
   });

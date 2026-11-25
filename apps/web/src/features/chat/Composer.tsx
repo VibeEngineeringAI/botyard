@@ -1,4 +1,5 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { botModel } from "./modelInfo.ts";
 import type { Bot } from "@botyard/core";
 import { cn } from "../../lib/cn.ts";
 import { BotAvatar, Button, Icon, IconButton, Switch } from "../../ui/index.ts";
@@ -115,7 +116,7 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, onS
     }
   };
 
-  const model = bot?.routing.primary.model;
+  const model = botModel(bot);
 
   return (
     <form

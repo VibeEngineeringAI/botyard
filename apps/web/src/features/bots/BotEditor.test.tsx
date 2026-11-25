@@ -2,7 +2,8 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Bot, PublicProvider } from "@botyard/core";
-import { renderWithProviders } from "../../test/render.tsx";
+import type { ModelPolicy } from "@botyard/core";
+import { renderWithProviders, testMember } from "../../test/render.tsx";
 import { BotEditor } from "./BotEditor.tsx";
 import { apiError, mockApi, resetFetch } from "./testApi.ts";
 
@@ -33,8 +34,21 @@ const juno: Bot = { ...atlas, id: "bot_juno", name: "Juno", glyph: "triangle", c
 
 afterEach(resetFetch);
 
+const policy = (id: string, name: string, isDefault = false): ModelPolicy => ({
+  id,
+  name,
+  description: "",
+  tasks: {},
+  complexity: { enabled: true, recentTurns: 6, recentConversations: 5, thresholds: { standard: 0.35, complex: 0.7 }, judge: "uncertain", uncertainBand: 0.1, stepDownAfter: 3 },
+  compaction: { enabled: true, triggerRatio: 0.7, keepRecentMessages: 12, toolOutputChars: 2000, summaryMaxTokens: 1500 },
+  isDefault,
+  createdAt: 0,
+  updatedAt: 0,
+});
+const policies = [policy("pol_balanced", "Balanced", true), policy("pol_fast", "Fast and cheap")];
+
 function renderEditor(bot: Bot | null = atlas) {
-  return renderWithProviders(<BotEditor bot={bot ?? undefined} providers={providers} bots={[atlas, juno]} />);
+  return renderWithProviders(<BotEditor bot={bot ?? undefined} providers={providers} policies={policies} bots={[atlas, juno]} />);
 }
 
 describe("BotEditor", () => {
@@ -102,7 +116,7 @@ describe("BotEditor", () => {
     await waitFor(() => expect(server.writes()).toHaveLength(1));
     expect(server.writes()[0]!.body).toEqual({
       routing: {
-        primary: atlas.routing.primary,
+        primary: atlas.routing!.primary,
         fallbacks: [
           { provider: "prv_demo", model: "demo" },
           { provider: "prv_vllm", model: "meta/llama-4-70b" },
@@ -138,6 +152,7 @@ describe("BotEditor", () => {
     const server = mockApi({ "POST /api/bots": (body) => ({ ...atlas, ...(body as object), id: "bot_new" }) });
     renderEditor(null);
     await userEvent.type(await screen.findByRole("textbox", { name: "Name" }), "Pike");
+    await userEvent.click(screen.getByRole("radio", { name: /Pin a specific model/ }));
     await userEvent.type(screen.getByRole("combobox", { name: "Primary model" }), "openai/gpt-6-mini");
     await userEvent.click(screen.getByRole("radio", { name: "hex" }));
     await userEvent.click(screen.getByRole("radio", { name: "Only bots I pick" }));
@@ -154,6 +169,54 @@ describe("BotEditor", () => {
       requireApprovalFor: ["computer_exec"],
       computer: { enabled: true, memoryMiB: 256 },
     });
+  });
+
+  it("creates a bot on a chosen policy with a pinned tier", async () => {
+    const server = mockApi({ "POST /api/bots": (body) => ({ ...atlas, routing: undefined, ...(body as object), id: "bot_new" }) });
+    renderEditor(null);
+    await userEvent.type(await screen.findByRole("textbox", { name: "Name" }), "Pike");
+    // New bots start on the workspace default policy.
+    const select = screen.getByRole("combobox", { name: "Policy" }) as HTMLSelectElement;
+    expect(select.selectedOptions[0]!.textContent).toBe("Workspace default (Balanced)");
+    expect(screen.queryByRole("combobox", { name: "Primary model" })).toBeNull();
+    await userEvent.selectOptions(select, "pol_fast");
+    expect(screen.getByRole("link", { name: "Open Fast and cheap" }).getAttribute("href")).toBe("/models/policies/pol_fast");
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Complexity tier" }), "simple");
+    await userEvent.click(screen.getByRole("button", { name: "Create bot" }));
+    await waitFor(() => expect(server.writes()).toHaveLength(1));
+    const body = server.writes()[0]!.body as Record<string, unknown>;
+    expect(body).toMatchObject({ name: "Pike", modelPolicyId: "pol_fast", pinnedTier: "simple" });
+    expect(body).not.toHaveProperty("routing");
+  });
+
+  it("moves a pinned bot onto the default policy, clearing its pinned model", async () => {
+    const server = mockApi({ "PATCH /api/bots/bot_atlas": (body) => ({ ...atlas, routing: undefined, ...(body as object), updatedAt: 3 }) });
+    renderEditor();
+    const pinned = await screen.findByRole("radio", { name: /Pin a specific model/ });
+    expect((pinned as HTMLInputElement).checked).toBe(true);
+    expect(screen.getByRole("combobox", { name: "Primary model" })).toBeTruthy();
+    await userEvent.click(screen.getByRole("radio", { name: /Use a model policy/ }));
+    expect(screen.getByText(/Saving removes the pinned model/)).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(server.writes()).toEqual([{ method: "PATCH", path: "/api/bots/bot_atlas", body: { routing: null } }]));
+  });
+
+  it("shows members no model section and sends no model fields", async () => {
+    const server = mockApi({ "POST /api/bots": (body) => ({ ...(body as object), id: "bot_new", createdAt: 0, updatedAt: 0 }) });
+    const memberBot: Bot = { ...juno, routing: undefined };
+    const { container } = renderWithProviders(<BotEditor providers={[]} bots={[memberBot]} />, undefined, { viewer: testMember });
+    await userEvent.type(await screen.findByRole("textbox", { name: "Name" }), "Pike");
+    await userEvent.type(screen.getByRole("textbox", { name: "Role" }), "Helper");
+    const text = container.textContent ?? "";
+    for (const word of ["Model routing", "Primary model", "Provider", "Policy", "Fallback", "OpenRouter", "Complexity tier"]) expect(text).not.toContain(word);
+    expect(screen.queryByRole("combobox", { name: /model/i })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Create bot" }));
+    await waitFor(() => expect(server.writes()).toHaveLength(1));
+    const body = server.writes()[0]!.body as Record<string, unknown>;
+    expect(body).toMatchObject({ name: "Pike", role: "Helper" });
+    for (const key of ["routing", "modelPolicyId", "pinnedTier"]) expect(body).not.toHaveProperty(key);
+    // A member's editor never asks for providers or policies.
+    expect(server.calls.some((c) => c.path.startsWith("/api/providers") || c.path.startsWith("/api/models"))).toBe(false);
   });
 
   it("deletes after confirmation and opens the direct chat", async () => {

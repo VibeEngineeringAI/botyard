@@ -58,6 +58,8 @@ export const keys = {
   message: (id: string) => `msg#${id}`,
   /** Lookup of the direct conversation with a bot (workspace partition). */
   directIndex: (botId: string) => `chatidx#direct#${botId}`,
+  /** Lookup of one person's direct conversation with a bot (workspace partition). */
+  directIndexFor: (userId: string, botId: string) => `chatidx#direct#${userId}#${botId}`,
   /** Lookup of the conversation between two bots (workspace partition). */
   botDmIndex: (a: string, b: string) => `chatidx#botdm#${[a, b].sort().join("#")}`,
   /** A bot's model spend for one day, `day` as YYYY-MM-DD (workspace partition). */

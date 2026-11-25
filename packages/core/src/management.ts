@@ -14,7 +14,7 @@
  * - Compaction never changes or deletes a message. It adds `Checkpoint` records.
  */
 import { z } from "zod";
-import type { Bot, Message } from "./domain.ts";
+import type { Bot, Conversation, Message } from "./domain.ts";
 
 // --- Accounts ---------------------------------------------------------------
 
@@ -403,6 +403,14 @@ const MEMBER_HIDDEN_META = ["provider", "model", "fellBack", "inputTokens", "out
 export function forMemberBot<B extends Bot>(bot: B): MemberBot {
   const { routing: _routing, modelPolicyId: _policy, pinnedTier: _tier, ...rest } = bot as B & { modelPolicyId?: unknown; pinnedTier?: unknown };
   return rest as unknown as MemberBot;
+}
+
+/** A conversation as a member sees it: without the routing state an admin may have pinned. */
+export type MemberConversation = Omit<Conversation, "pinnedTier" | "complexity">;
+
+export function forMemberConversation<C extends Conversation>(conversation: C): MemberConversation {
+  const { pinnedTier: _pinned, complexity: _complexity, ...rest } = conversation;
+  return rest as unknown as MemberConversation;
 }
 
 /** Removes model, provider, token and routing details from a message's metadata. */

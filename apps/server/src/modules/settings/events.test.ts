@@ -1,0 +1,151 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { Conversation, keys, type WorkspaceEvent } from "@botyard/core";
+import { ADMIN, startAuth, type AuthHarness, type Client } from "../auth/test-helpers.ts";
+
+const harnesses: AuthHarness[] = [];
+afterEach(async () => {
+  await Promise.all(harnesses.splice(0).map((h) => h.close()));
+});
+
+/** Opens GET /api/events and collects what arrives. */
+async function open(h: AuthHarness, client: Client) {
+  const res = await h.app.request("/api/events", { headers: { authorization: `Bearer ${client.bearer}` } });
+  expect(res.status).toBe(200);
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  const received: { event?: string; data: any }[] = [];
+  let buffer = "";
+  let done = false;
+  const pump = (async () => {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buffer += decoder.decode(chunk.value, { stream: true });
+      let index;
+      while ((index = buffer.indexOf("\n\n")) !== -1) {
+        const block = buffer.slice(0, index);
+        buffer = buffer.slice(index + 2);
+        const event = /^event: (.*)$/m.exec(block)?.[1];
+        const data = /^data: (.*)$/m.exec(block)?.[1];
+        received.push({ ...(event ? { event } : {}), data: data ? JSON.parse(data) : undefined });
+      }
+    }
+    done = true;
+  })();
+  const until = async (test: () => boolean, ms = 2000) => {
+    const deadline = Date.now() + ms;
+    while (!test()) {
+      if (Date.now() > deadline) throw new Error(`timed out; received ${JSON.stringify(received)}`);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
+  await until(() => received.some((r) => r.event === "ready"));
+  return {
+    received,
+    events: () => received.filter((r) => !r.event).map((r) => r.data as WorkspaceEvent),
+    until,
+    get done() {
+      return done;
+    },
+    close: async () => {
+      await reader.cancel();
+      await pump;
+    },
+  };
+}
+
+async function setup() {
+  const h = await startAuth();
+  harnesses.push(h);
+  const admin = await h.bearer(ADMIN.email, ADMIN.password);
+  const memberUser = await h.createUser(admin, { email: "m@example.org", password: "member password 1" });
+  const member = await h.bearer("m@example.org", "member password 1");
+  const adminId = (await admin.request("GET", "/api/auth/me")).json.id;
+  const conversation = async (id: string, extra: Partial<Conversation>) => {
+    const now = h.clock.time;
+    await h.docs.put(keys.workspace, keys.conversation(id), Conversation.parse({ id, kind: "direct", title: id, botIds: ["bot_x"], createdAt: now, updatedAt: now, ...extra }));
+  };
+  await conversation("conv_member", { ownerId: memberUser.id });
+  await conversation("conv_admin", { ownerId: adminId });
+  await conversation("conv_group", { kind: "group", ownerId: adminId, memberIds: [memberUser.id] });
+  await conversation("conv_shared", {});
+  return { h, admin, member, memberId: memberUser.id };
+}
+
+const burst: WorkspaceEvent[] = [
+  { type: "routing.decision", decisionId: "dec_1" },
+  { type: "models.changed" },
+  { type: "message.created", conversationId: "conv_member", messageId: "m1" },
+  { type: "message.created", conversationId: "conv_admin", messageId: "m2" },
+  { type: "message.updated", conversationId: "conv_group", messageId: "m3" },
+  { type: "bot.working", conversationId: "conv_admin", botId: "bot_x", active: true },
+  { type: "checkpoint.created", conversationId: "conv_member", checkpointId: "c1" },
+  { type: "conversation.changed", conversationId: "conv_shared" },
+  { type: "conversation.changed", conversationId: "conv_gone" },
+  { type: "bot.changed", botId: "bot_x" },
+];
+
+describe("live events", () => {
+  it("keeps admin-only events from members and conversation events to participants", async () => {
+    const { h, admin, member } = await setup();
+    const memberStream = await open(h, member);
+    const adminStream = await open(h, admin);
+    for (const event of burst) h.ctx.events.publish(event);
+    await memberStream.until(() => memberStream.events().some((e) => e.type === "bot.changed"));
+    await adminStream.until(() => adminStream.events().some((e) => e.type === "bot.changed"));
+
+    expect(memberStream.events()).toEqual([
+      { type: "message.created", conversationId: "conv_member", messageId: "m1" },
+      { type: "message.updated", conversationId: "conv_group", messageId: "m3" },
+      { type: "checkpoint.created", conversationId: "conv_member", checkpointId: "c1" },
+      { type: "conversation.changed", conversationId: "conv_shared" },
+      { type: "bot.changed", botId: "bot_x" },
+    ]);
+    // Admins get the admin events but no extra conversation access.
+    expect(adminStream.events()).toEqual([
+      { type: "routing.decision", decisionId: "dec_1" },
+      { type: "models.changed" },
+      { type: "message.created", conversationId: "conv_admin", messageId: "m2" },
+      { type: "message.updated", conversationId: "conv_group", messageId: "m3" },
+      { type: "bot.working", conversationId: "conv_admin", botId: "bot_x", active: true },
+      { type: "conversation.changed", conversationId: "conv_shared" },
+      { type: "bot.changed", botId: "bot_x" },
+    ]);
+    await memberStream.close();
+    await adminStream.close();
+  });
+
+  it("notices at once when a member is added to a group", async () => {
+    const { h, member, memberId } = await setup();
+    const stream = await open(h, member);
+    h.ctx.events.publish({ type: "message.created", conversationId: "conv_admin", messageId: "before" });
+    const doc = (await h.docs.get<Conversation>(keys.workspace, keys.conversation("conv_admin")))!;
+    await h.docs.put(keys.workspace, keys.conversation("conv_admin"), { ...doc.data, memberIds: [memberId] });
+    h.ctx.events.publish({ type: "conversation.changed", conversationId: "conv_admin" });
+    h.ctx.events.publish({ type: "message.created", conversationId: "conv_admin", messageId: "after" });
+    await stream.until(() => stream.events().length === 2);
+    expect(stream.events().map((e) => ("messageId" in e ? e.messageId : e.type))).toEqual(["conversation.changed", "after"]);
+    await stream.close();
+  });
+
+  it("ends the stream when the session ends", async () => {
+    const { h, member, admin } = await setup();
+    const stream = await open(h, member);
+    expect((await member.request("POST", "/api/auth/logout")).status).toBe(200);
+    await stream.until(() => stream.done);
+    expect(stream.received.at(-1)).toEqual({ event: "signed-out", data: {} });
+
+    // Expiry is noticed by the periodic check (20 ms in this harness).
+    const adminStream = await open(h, admin);
+    h.clock.time += 8 * 86_400_000;
+    await adminStream.until(() => adminStream.done);
+    expect(adminStream.received.at(-1)?.event).toBe("signed-out");
+  });
+
+  it("ends the stream when the user is disabled by an admin", async () => {
+    const { h, member, admin, memberId } = await setup();
+    const stream = await open(h, member);
+    expect((await admin.request("PATCH", `/api/users/${memberId}`, { disabled: true })).status).toBe(200);
+    await stream.until(() => stream.done);
+  });
+});

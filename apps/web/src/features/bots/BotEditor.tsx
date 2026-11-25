@@ -1,26 +1,31 @@
 import { useMutation, useQueries, useQueryClient } from "@tanstack/react-query";
 import { Link, useBlocker, useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import type { Bot, Computer, PublicProvider } from "@botyard/core";
+import type { Bot, BotPatch, Computer, ModelPolicy, PublicProvider } from "@botyard/core";
 import { api, ApiError, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useViewer } from "../../lib/viewer.tsx";
 import { BotAvatar, Button, Dialog, ErrorState, Icon, IconButton, ListSkeleton, Mono, PageHeader, useToast } from "../../ui/index.ts";
 import { isDirty, newDraft, serverError, toDraft, toInput, toPatch, validate, type BotDraft } from "./botForm.ts";
-import { RoutingSection } from "./RoutingSection.tsx";
+import { ModelSection } from "./ModelSection.tsx";
 import { ApprovalsSection, ComputerSection, IdentitySection, MessagingSection } from "./Sections.tsx";
 
-/** Loads what the editor needs, then renders it. `botId` undefined means a new bot. */
-function useEditorData(botId: string | undefined) {
-  const [bot, providers, bots, computers] = useQueries({
+/**
+ * Loads what the editor needs, then renders it. `botId` undefined means a new bot.
+ * Providers and policies are admin-only routes, so members never request them.
+ */
+function useEditorData(botId: string | undefined, isAdmin: boolean) {
+  const [bot, providers, bots, computers, policies] = useQueries({
     queries: [
       { queryKey: qk.bots.detail(botId ?? ""), queryFn: () => api.bots.get(botId!), enabled: !!botId },
-      { queryKey: qk.providers.all, queryFn: api.providers.list },
+      { queryKey: qk.providers.all, queryFn: api.providers.list, enabled: isAdmin },
       { queryKey: qk.bots.list, queryFn: api.bots.list },
       { queryKey: qk.computers.list, queryFn: api.computers.list, retry: false },
+      { queryKey: qk.models.policies, queryFn: api.models.policies, enabled: isAdmin, retry: false },
     ],
   });
-  const required = botId ? [bot, providers, bots] : [providers, bots];
-  return { bot, providers, bots, computers, required };
+  const required = [...(botId ? [bot] : []), ...(isAdmin ? [providers] : []), bots];
+  return { bot, providers, bots, computers, policies, required };
 }
 
 export function BotPage() {
@@ -33,7 +38,8 @@ export function NewBotPage() {
 }
 
 function EditorLoader({ botId }: { botId?: string }) {
-  const { bot, providers, bots, computers, required } = useEditorData(botId);
+  const { isAdmin } = useViewer();
+  const { bot, providers, bots, computers, policies, required } = useEditorData(botId, isAdmin);
   const failed = required.find((q) => q.error);
   if (failed) {
     const notFound = failed.error instanceof ApiError && failed.error.isNotFound && failed === bot;
@@ -57,7 +63,7 @@ function EditorLoader({ botId }: { botId?: string }) {
     );
   }
   const computer = botId ? computers.data?.items.find((c) => c.botId === botId) : undefined;
-  return <BotEditor bot={bot.data} providers={providers.data!.items} bots={bots.data!.items} computer={computer} />;
+  return <BotEditor bot={bot.data} providers={providers.data?.items ?? []} policies={policies.data?.items} bots={bots.data!.items} computer={computer} />;
 }
 
 function BackToList() {
@@ -69,14 +75,19 @@ function BackToList() {
 }
 
 export interface BotEditorProps {
-  /** The stored bot, or undefined to create one. */
+  /** The stored bot, or undefined to create one. Members get it without model fields. */
   bot?: Bot;
+  /** Admins only; empty for members. */
   providers: PublicProvider[];
+  /** Admins only. Undefined while unavailable. */
+  policies?: ModelPolicy[];
   bots: Bot[];
   computer?: Computer;
 }
 
-export function BotEditor({ bot, providers, bots, computer }: BotEditorProps) {
+export function BotEditor({ bot, providers, policies, bots, computer }: BotEditorProps) {
+  const { isAdmin } = useViewer();
+  const scope = { models: isAdmin };
   const client = useQueryClient();
   const navigate = useNavigate();
   const toast = useToast();
@@ -92,8 +103,8 @@ export function BotEditor({ bot, providers, bots, computer }: BotEditorProps) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [changedElsewhere, setChangedElsewhere] = useState<Bot | null>(null);
 
-  const dirty = isDirty(baselineDraft, draft, providers);
-  const clientErrors = validate(draft, providers);
+  const dirty = isDirty(baselineDraft, draft, providers, scope);
+  const clientErrors = validate(draft, providers, scope);
   const errors = { ...(submitted ? clientErrors : {}), ...(saveError?.field ? { [saveError.field]: saveError.message } : {}) };
 
   // Live updates: follow the server when there is nothing to lose, otherwise say so.
@@ -122,7 +133,11 @@ export function BotEditor({ bot, providers, bots, computer }: BotEditorProps) {
   });
 
   const save = useMutation({
-    mutationFn: () => (baseline ? api.bots.update(baseline.id, toPatch(baseline, draft, providers)) : api.bots.create(toInput(draft, providers))),
+    mutationFn: () =>
+      baseline
+        ? // `null` clears a model field; see BotPatchBody.
+          api.bots.update(baseline.id, toPatch(baseline, draft, providers, scope) as BotPatch)
+        : api.bots.create(toInput(draft, providers, scope)),
     onSuccess: (saved) => {
       client.setQueryData(qk.bots.detail(saved.id), saved);
       void client.invalidateQueries({ queryKey: qk.bots.list });
@@ -285,9 +300,18 @@ export function BotEditor({ bot, providers, bots, computer }: BotEditorProps) {
                 </div>
               </div>
               <div className="contents @[900px]:flex @[900px]:flex-col @[900px]:gap-5">
-                <div className="order-2">
-                  <RoutingSection draft={draft} update={update} errors={errors} providers={providers} />
-                </div>
+                {isAdmin && (
+                  <div className="order-2">
+                    <ModelSection
+                      draft={draft}
+                      update={update}
+                      errors={errors}
+                      providers={providers}
+                      policies={policies}
+                      storedMode={baseline ? baselineDraft.modelMode : undefined}
+                    />
+                  </div>
+                )}
                 <div className="order-4">
                   <MessagingSection draft={draft} update={update} errors={errors} others={others} botName={draft.name.trim() || "this bot"} />
                 </div>

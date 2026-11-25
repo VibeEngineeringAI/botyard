@@ -1,4 +1,20 @@
+import type { ComponentType } from "react";
 import { Icon } from "../ui/index.ts";
+import { ModelsIcon } from "../ui/modelIcons.tsx";
+
+/**
+ * One navigation entry. `adminOnly` entries are hidden from members in the
+ * rail, the tab bar and the More page (their routes should also be wrapped in
+ * `<RequireAdmin>` from lib/viewer.tsx, which redirects members to Chats).
+ */
+export interface NavItem {
+  to: string;
+  label: string;
+  icon: ComponentType<{ size?: number; className?: string }>;
+  /** Shown in the phone tab bar (primary sections only). */
+  tab?: boolean;
+  adminOnly?: boolean;
+}
 
 /** The primary sections. The desktop rail shows all of them; the phone tab bar shows `tab: true` plus "More". */
 export const sections = [
@@ -7,18 +23,25 @@ export const sections = [
   { to: "/computers", label: "Computers", icon: Icon.Computers, tab: true },
   { to: "/routines", label: "Routines", icon: Icon.Routines, tab: false },
   { to: "/marketplace", label: "Marketplace", icon: Icon.Marketplace, tab: false },
-] as const;
+  { to: "/models", label: "Models", icon: ModelsIcon, tab: false, adminOnly: true },
+] as const satisfies readonly NavItem[];
 
 /** Pinned to the bottom of the rail. */
-export const settingsSection = { to: "/settings", label: "Settings", icon: Icon.Settings } as const;
+export const settingsSection = { to: "/settings", label: "Settings", icon: Icon.Settings } as const satisfies NavItem;
 
 /** Listed on the phone "More" page. Webhooks has no rail slot; it is reached from Routines and More. */
 export const moreSections = [
   { to: "/routines", label: "Routines", icon: Icon.Routines },
   { to: "/webhooks", label: "Webhooks", icon: Icon.Webhooks },
   { to: "/marketplace", label: "Marketplace", icon: Icon.Marketplace },
+  { to: "/models", label: "Models", icon: ModelsIcon, adminOnly: true },
   { to: "/settings", label: "Settings", icon: Icon.Settings },
-] as const;
+] as const satisfies readonly NavItem[];
+
+/** The entries a viewer may see: everything for admins, no `adminOnly` entries for members. */
+export function visibleNav<T extends NavItem>(items: readonly T[], isAdmin: boolean): T[] {
+  return items.filter((item: NavItem) => isAdmin || item.adminOnly !== true);
+}
 
 export type RailSection = (typeof sections)[number]["to"] | typeof settingsSection.to;
 export type TabSection = "/chats" | "/bots" | "/computers" | "/more";
@@ -28,6 +51,8 @@ const prefixed = (pathname: string, to: string) => pathname === to || pathname.s
 /** The rail item to highlight for a path. Webhooks live under Routines (the rail has no Webhooks slot). */
 export function railSectionFor(pathname: string): RailSection | null {
   if (prefixed(pathname, "/webhooks")) return "/routines";
+  // The routing log is part of the Models section.
+  if (prefixed(pathname, "/routing")) return "/models";
   if (prefixed(pathname, settingsSection.to)) return settingsSection.to;
   return sections.find((s) => prefixed(pathname, s.to))?.to ?? null;
 }
@@ -35,6 +60,6 @@ export function railSectionFor(pathname: string): RailSection | null {
 /** The phone tab to highlight: the tab bar's own sections, else "More" for anything reached from More. */
 export function tabSectionFor(pathname: string): TabSection | null {
   for (const s of sections) if (s.tab && prefixed(pathname, s.to)) return s.to;
-  if (prefixed(pathname, "/more") || moreSections.some((s) => prefixed(pathname, s.to))) return "/more";
+  if (prefixed(pathname, "/more") || prefixed(pathname, "/routing") || moreSections.some((s) => prefixed(pathname, s.to))) return "/more";
   return null;
 }

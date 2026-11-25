@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotGlyph, ComputerSpec, MemoryDocumentStore, keys, type Bot, type Conversation, type Provider } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
+import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import botsModule from "./index.ts";
 
 const apps: BotyardApp[] = [];
@@ -325,5 +326,102 @@ describe("bot deletion", () => {
     expect(a.enabled).toBe(false);
     expect(a.nextRunAt).toBeUndefined();
     expect((await ctx.docs.get<{ enabled: boolean }>(keys.workspace, keys.routine("rtn_j")))!.data.enabled).toBe(true);
+  });
+});
+
+describe("members and model fields", () => {
+  const member = { [TEST_VIEWER_HEADER]: JSON.stringify({ userId: "usr_member", role: "member", name: "M", email: "m@example.org", via: "session" }) };
+  async function as(instance: Awaited<ReturnType<typeof start>>, headers: Record<string, string>, method: string, path: string, body?: unknown) {
+    const res = await instance.app.request("/api/" + path, {
+      method,
+      headers: { ...headers, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const text = await res.text();
+    return { status: res.status, text, json: text ? JSON.parse(text) : undefined };
+  }
+  async function startDemo() {
+    const app = await start();
+    await app.ctx.docs.put(keys.workspace, keys.provider("prv_demo"), { id: "prv_demo", name: "Demo", kind: "mock", headers: {}, createdAt: time, updatedAt: time });
+    return app;
+  }
+  const leaks = (text: string) => /routing|modelPolicyId|pinnedTier|prv_|"provider"|"model"|smoke-model|demo/.test(text);
+
+  it("shows members bots without routing, policy or pinned tier", async () => {
+    const app = await startDemo();
+    await app.ctx.docs.put(keys.workspace, keys.modelPolicy("pol_fast"), { id: "pol_fast" });
+    const bot = await app.call("POST", "bots", { ...botInput("Atlas"), modelPolicyId: "pol_fast", pinnedTier: "complex" }, 201);
+    expect(bot).toMatchObject({ routing: { primary: { provider: "prv_demo" } }, modelPolicyId: "pol_fast", pinnedTier: "complex" });
+    const list = await as(app, member, "GET", "bots");
+    const one = await as(app, member, "GET", `bots/${bot.id}`);
+    for (const res of [list, one]) {
+      expect(res.status).toBe(200);
+      expect(leaks(res.text), res.text).toBe(false);
+    }
+    expect(one.json).toMatchObject({ id: bot.id, name: "Atlas", computer: expect.any(Object) });
+  });
+
+  it("answers 403 forbidden_field when a member sends a model field", async () => {
+    const app = await startDemo();
+    const bot = await app.call("POST", "bots", botInput("Juno"), 201);
+    for (const field of [{ routing: { primary: ref("prv_demo") } }, { modelPolicyId: "pol_x" }, { pinnedTier: "simple" }, { routing: null }]) {
+      const created = await as(app, member, "POST", "bots", { name: "Sneaky", ...field });
+      expect(created.status).toBe(403);
+      expect(created.json.error.code).toBe("forbidden_field");
+      const patched = await as(app, member, "PATCH", `bots/${bot.id}`, field);
+      expect(patched.status).toBe(403);
+      expect(patched.json.error.code).toBe("forbidden_field");
+      expect(leaks(created.text + patched.text)).toBe(false);
+    }
+  });
+
+  it("lets members create and edit bots that then use the default policy", async () => {
+    const app = await startDemo();
+    const created = await as(app, member, "POST", "bots", { name: "Pike", role: "Triage" });
+    expect(created.status, created.text).toBe(201);
+    expect(leaks(created.text)).toBe(false);
+    const stored = (await app.ctx.docs.get<Bot>(keys.workspace, keys.bot(created.json.id)))!.data;
+    expect(stored.routing).toBeUndefined();
+    expect(stored.modelPolicyId).toBeUndefined();
+
+    // Editing a bot whose pinned provider is gone neither fails nor names it.
+    const admin = await app.call("POST", "bots", botInput("Wren"), 201);
+    const doc = (await app.ctx.docs.get<Bot>(keys.workspace, keys.bot(admin.id)))!;
+    await app.ctx.docs.put(keys.workspace, doc.sk, { ...doc.data, routing: { primary: { provider: "prv_gone", model: "secret-model" }, fallbacks: [] } });
+    const edited = await as(app, member, "PATCH", `bots/${admin.id}`, { role: "Notes" });
+    expect(edited.status, edited.text).toBe(200);
+    expect(leaks(edited.text)).toBe(false);
+    expect((await app.ctx.docs.get<Bot>(keys.workspace, keys.bot(admin.id)))!.data.routing?.primary.model).toBe("secret-model");
+  });
+
+  it("keeps providers and model profiles admin-only", async () => {
+    const app = await startDemo();
+    for (const path of ["providers", "providers/prv_demo/models", "models/profiles"]) {
+      const res = await as(app, member, "GET", path);
+      expect(res.status, path).toBe(403);
+      expect(res.json.error.code).toBe("forbidden");
+    }
+  });
+
+  it("accepts a bot with a policy, pinned routing, both or neither, and checks the policy exists", async () => {
+    const app = await startDemo();
+    await app.ctx.docs.put(keys.workspace, keys.modelPolicy("pol_fast"), { id: "pol_fast" });
+    expect((await app.call("POST", "bots", { name: "Neither" }, 201)).routing).toBeUndefined();
+    await app.call("POST", "bots", { name: "Policy", modelPolicyId: "pol_fast" }, 201);
+    const both = await app.call("POST", "bots", { ...botInput("Both"), modelPolicyId: "pol_fast" }, 201);
+    expect((await app.call("POST", "bots", { name: "Missing", modelPolicyId: "pol_missing" }, 400)).error.message).toContain("pol_missing");
+    await app.call("POST", "bots", { name: "BadKey", modelPolicyId: "bad key!" }, 400);
+    // null removes a field again.
+    const cleared = await app.call("PATCH", `bots/${both.id}`, { routing: null, modelPolicyId: null });
+    expect(cleared).not.toHaveProperty("routing");
+    expect(cleared).not.toHaveProperty("modelPolicyId");
+    // A policy deleted while the bot is being saved fails the save instead of leaving a dangling reference.
+    const docs = app.ctx.docs;
+    const transact = docs.transact.bind(docs);
+    vi.spyOn(docs, "transact").mockImplementationOnce(async (pk, ops) => {
+      await docs.delete(keys.workspace, keys.modelPolicy("pol_fast"));
+      return transact(pk, ops);
+    });
+    await app.call("PATCH", `bots/${both.id}`, { modelPolicyId: "pol_fast" }, 400);
   });
 });

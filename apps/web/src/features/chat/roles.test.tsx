@@ -1,0 +1,293 @@
+/**
+ * What admins and members see in chat. Members get bots and messages without
+ * model fields (the server strips them); nothing model-related may appear.
+ */
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from "@tanstack/react-router";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it } from "vitest";
+import { forMemberBot, forMemberMessage, type Bot, type Checkpoint, type Conversation, type Message, type PublicUser } from "@botyard/core";
+import { fixtureBots, fixtureComputers, fixtureConversations, fixtureMessages } from "../../dev/fixtures.ts";
+import { ViewerProvider } from "../../lib/viewer.tsx";
+import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
+import { testAdmin, testMember } from "../../test/viewers.ts";
+import { ToastProvider } from "../../ui/index.ts";
+import { NewChatDialog } from "./NewChatDialog.tsx";
+import { ThreadPage } from "./ThreadPage.tsx";
+
+afterEach(resetFetch);
+
+/** Everything a member must never see. */
+const MODEL_WORDS = [
+  ...new Set(fixtureBots.map((b) => b.routing!.primary.model)),
+  "anthropic",
+  "openai",
+  "gemini",
+  "p_or",
+  "provider",
+  "tokens",
+  "fell back",
+  "demo",
+  "gpt",
+];
+
+const checkpoints: Checkpoint[] = [
+  {
+    id: "cp2",
+    conversationId: "c_atlas",
+    coversThrough: "m2",
+    messagesCovered: 2,
+    previousId: "cp1",
+    summary: "Atlas verified the retry fix: three green runs.",
+    tokensBefore: 18_420,
+    tokensAfter: 2_310,
+    model: { provider: "p_or", model: "openai/gpt-6-mini" },
+    reason: "threshold",
+    createdAt: Date.UTC(2026, 10, 25, 10, 45),
+  },
+  {
+    id: "cp1",
+    conversationId: "c_atlas",
+    coversThrough: "m1",
+    messagesCovered: 1,
+    summary: "Asked to verify the fix.",
+    tokensBefore: 9_100,
+    tokensAfter: 1_020,
+    model: { provider: "p_or", model: "openai/gpt-6-mini" },
+    reason: "manual",
+    createdAt: Date.UTC(2026, 10, 25, 10, 43),
+  },
+];
+/** What a member would get: the server's member shape leaves the model out (it is conversation metadata). */
+const memberCheckpoints = checkpoints.map(({ model: _m, ...rest }) => rest);
+
+function serve(viewer: PublicUser, over: Record<string, (b: unknown) => unknown> = {}) {
+  const member = viewer.role === "member";
+  const bots: Bot[] = member ? fixtureBots.map((b) => forMemberBot(b) as Bot) : fixtureBots;
+  const messages = (id: string): Message[] => (fixtureMessages[id] ?? []).map((m) => (member ? forMemberMessage(m) : m));
+  const conv = (id: string): Conversation | undefined => fixtureConversations.find((c) => c.id === id);
+  return mockApi({
+    "GET /api/bots": () => ({ items: bots }),
+    "GET /api/computers": () => ({ items: fixtureComputers() }),
+    "GET /api/routines": () => ({ items: [] }),
+    "GET /api/users": () => (member ? apiError(403, "forbidden", "Only an admin can do this.") : { items: [testAdmin, testMember] }),
+    "GET /api/conversations/c_atlas": () => conv("c_atlas"),
+    "GET /api/conversations/g_launch": () => ({ ...conv("g_launch")!, ownerId: testAdmin.id, memberIds: [testMember.id, "u_sam"] }),
+    "GET /api/conversations/c_atlas/messages": () => ({ items: messages("c_atlas") }),
+    // g1 was written by Mo (the member).
+    "GET /api/conversations/g_launch/messages": () => ({ items: messages("g_launch").map((m) => (m.id === "g1" ? { ...m, userId: testMember.id } : m)) }),
+    "GET /api/conversations/c_atlas/checkpoints": () => ({ items: member ? memberCheckpoints : checkpoints }),
+    "GET /api/conversations/g_launch/checkpoints": () => ({ items: [] }),
+    "GET /api/bots/:id/capabilities": () => ({ skills: [], mcpServers: [] }),
+    ...over,
+  });
+}
+
+function renderThread(conversationId: string, viewer: PublicUser) {
+  const rootRoute = createRootRoute();
+  const thread = createRoute({ getParentRoute: () => rootRoute, path: "/chats/$conversationId", component: ThreadPage });
+  const router = createRouter({ routeTree: rootRoute.addChildren([thread]), history: createMemoryHistory({ initialEntries: [`/chats/${conversationId}`] }) });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={client}>
+      <ToastProvider>
+        <ViewerProvider user={viewer}>
+          <RouterProvider router={router as never} />
+        </ViewerProvider>
+      </ToastProvider>
+    </QueryClientProvider>,
+  );
+}
+
+const pageText = () => document.body.textContent ?? "";
+const pageTitles = () => [...document.querySelectorAll("[title]")].map((e) => e.getAttribute("title")).join(" ");
+
+describe("a direct chat", () => {
+  it("shows a member no model, provider, token or fallback text anywhere", async () => {
+    serve(testMember);
+    renderThread("c_atlas", testMember);
+    await screen.findAllByRole("article", { name: "Atlas said" });
+    await screen.findByRole("note", { name: "Summary checkpoint" });
+    // The bot's role stands in for the model in the header.
+    expect(within(screen.getByRole("banner")).getByText("Research")).toBeTruthy();
+    for (const word of MODEL_WORDS) {
+      expect(pageText().toLowerCase()).not.toContain(word.toLowerCase());
+      expect(pageTitles().toLowerCase()).not.toContain(word.toLowerCase());
+    }
+  });
+
+  it("shows an admin the model, provider and tokens", async () => {
+    serve(testAdmin);
+    renderThread("c_atlas", testAdmin);
+    const answer = (await screen.findAllByRole("article", { name: "Atlas said" }))[0]!;
+    expect(within(answer).getByText(/anthropic\/claude-sonnet-5\.5 · 2,252 tokens/)).toBeTruthy();
+    expect(within(answer).getByTitle(/provider p_or/)).toBeTruthy();
+    expect(within(screen.getByRole("banner")).getByText("anthropic/claude-sonnet-5.5")).toBeTruthy();
+  });
+
+  it("marks the newest checkpoint after the last message it covers, and opens the summary and its chain", async () => {
+    serve(testAdmin);
+    renderThread("c_atlas", testAdmin);
+    const marker = await screen.findByRole("note", { name: "Summary checkpoint" });
+    expect(marker.textContent).toContain("Earlier messages are summarised for the bot. Nothing was removed.");
+    // Every message stays in the transcript; the marker sits after m2 (the second message).
+    const articles = screen.getAllByRole("article");
+    expect(articles).toHaveLength(2);
+    expect(articles[0]!.compareDocumentPosition(marker) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(marker.compareDocumentPosition(articles[1]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    await userEvent.click(within(marker).getByRole("button", { name: "View summary" }));
+    const drawer = await screen.findByRole("dialog", { name: "What the bot remembers" });
+    expect(within(drawer).getByText("Atlas verified the retry fix: three green runs.")).toBeTruthy();
+    const chain = within(drawer).getByRole("list", { name: /Summary checkpoints/ });
+    const rows = within(chain).getAllByRole("listitem").map((li) => li.textContent);
+    expect(rows[0]).toMatch(/In use.*Covers 2 messages · The chat grew long.*18,420 → 2,310 tokens.*p_or · openai\/gpt-6-mini/);
+    expect(rows[1]).toMatch(/Earlier.*Covers 1 message · Asked for in this chat.*9,100 → 1,020 tokens/);
+  });
+
+  it("shows a member the summary and chain without model details, even if the server sends them", async () => {
+    serve(testMember, { "GET /api/conversations/c_atlas/checkpoints": () => ({ items: checkpoints }) });
+    renderThread("c_atlas", testMember);
+    const marker = await screen.findByRole("note", { name: "Summary checkpoint" });
+    await userEvent.click(within(marker).getByRole("button", { name: "View summary" }));
+    const drawer = await screen.findByRole("dialog", { name: "What the bot remembers" });
+    expect(within(drawer).getByText(/18,420 → 2,310/)).toBeTruthy();
+    expect(drawer.textContent).not.toMatch(/gpt|p_or/);
+  });
+
+  it("pins and unpins a message from its menu", async () => {
+    const api = serve(testMember, {
+      "PUT /api/conversations/c_atlas/messages/:id/pin": (body) => ({ ...forMemberMessage(fixtureMessages.c_atlas![1]!), pinned: (body as { pinned: boolean }).pinned }),
+    });
+    renderThread("c_atlas", testMember);
+    // The fixture's first message is pinned already.
+    expect(await screen.findByTitle("Always kept in the bot's memory")).toBeTruthy();
+    await userEvent.click(screen.getAllByRole("button", { name: "Actions for Atlas's message" })[0]!);
+    await userEvent.click(screen.getByRole("menuitem", { name: "Always keep in the bot's memory" }));
+    await screen.findByText(/Pinned\. The bot always keeps this message/);
+    await waitFor(() => expect(screen.getAllByTitle("Always kept in the bot's memory")).toHaveLength(2));
+    await userEvent.click(screen.getByRole("button", { name: "Actions for your message" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Stop always keeping in the bot's memory" }));
+    expect(api.writes()).toEqual([
+      { method: "PUT", path: "/api/conversations/c_atlas/messages/m2/pin", body: { pinned: true } },
+      { method: "PUT", path: "/api/conversations/c_atlas/messages/m1/pin", body: { pinned: false } },
+    ]);
+  });
+
+  it("summarises on request, and says when there is nothing to summarise yet", async () => {
+    let calls = 0;
+    serve(testMember, {
+      "POST /api/conversations/c_atlas/compact": () =>
+        calls++ === 0 ? apiError(409, "nothing_to_compact", "There is nothing to compact.") : { ...memberCheckpoints[0], id: "cp3", messagesCovered: 3 },
+    });
+    renderThread("c_atlas", testMember);
+    await screen.findAllByRole("article", { name: "Atlas said" });
+    await userEvent.click(screen.getByRole("button", { name: "Chat options" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Summarise older messages now" }));
+    expect(await screen.findByText(/Nothing to summarise yet/)).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Chat options" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Summarise older messages now" }));
+    expect(await screen.findByText("Summarised 3 earlier messages for the bot. Nothing was removed.")).toBeTruthy();
+  });
+
+  it("works with a server that has no compaction yet", async () => {
+    serve(testMember, { "GET /api/conversations/c_atlas/checkpoints": () => apiError(404, "not_found", "Not here.") });
+    renderThread("c_atlas", testMember);
+    await screen.findAllByRole("article", { name: "Atlas said" });
+    expect(screen.queryByRole("note", { name: "Summary checkpoint" })).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("a group chat", () => {
+  it("shows a member who else is in it and bot roles, with no models", async () => {
+    serve(testMember);
+    renderThread("g_launch", testMember);
+    const header = await screen.findByRole("banner");
+    await waitFor(() => expect(header.textContent).toContain("You and 2 others, Atlas, Juno, Wren"));
+    for (const word of MODEL_WORDS) expect(pageText().toLowerCase()).not.toContain(word.toLowerCase());
+    await userEvent.click(within(header).getByRole("button", { name: "Members" }));
+    const drawer = await screen.findByRole("dialog", { name: "Members" });
+    const people = within(drawer).getByRole("list", { name: "People" });
+    expect(people.textContent).toContain("You");
+    expect(people.textContent).toContain("2 other people in this chat");
+    const bots = within(drawer).getByRole("list", { name: "Bots" });
+    expect(bots.textContent).toContain("Research");
+    expect(bots.textContent).not.toMatch(/anthropic|openai|gemini|openrouter/);
+  });
+
+  it("shows whose message is whose", async () => {
+    serve(testAdmin);
+    renderThread("g_launch", testAdmin);
+    expect(await screen.findByRole("article", { name: "Mo Member said" })).toBeTruthy();
+  });
+
+  it("shows a member their own message as theirs", async () => {
+    serve(testMember);
+    renderThread("g_launch", testMember);
+    await screen.findAllByRole("article", { name: "Atlas said" });
+    expect(screen.queryByRole("article", { name: /Mo Member said|Someone else said/ })).toBeNull();
+  });
+
+  it("shows an admin people by name and bot models", async () => {
+    serve(testAdmin);
+    renderThread("g_launch", testAdmin);
+    const header = await screen.findByRole("banner");
+    await userEvent.click(within(header).getByRole("button", { name: "Members" }));
+    const drawer = await screen.findByRole("dialog", { name: "Members" });
+    const people = within(drawer).getByRole("list", { name: "People" });
+    await waitFor(() => expect(people.textContent).toContain("Mo Member"));
+    expect(people.textContent).toContain("Started this chat");
+    expect(people.textContent).toContain("1 other person in this chat"); // u_sam isn't in the directory
+    expect(within(drawer).getByRole("list", { name: "Bots" }).textContent).toContain("anthropic/claude-sonnet-5.5");
+  });
+});
+
+describe("new chat dialog", () => {
+  function renderDialog(viewer: PublicUser) {
+    const rootRoute = createRootRoute({ component: () => <NewChatDialog open onClose={() => {}} /> });
+    const router = createRouter({ routeTree: rootRoute, history: createMemoryHistory({ initialEntries: ["/"] }) });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    return render(
+      <QueryClientProvider client={client}>
+        <ToastProvider>
+          <ViewerProvider user={viewer}>
+            <RouterProvider router={router as never} />
+          </ViewerProvider>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+  }
+
+  it("shows a member bot roles only, and adds people by email", async () => {
+    const api = serve(testMember, { "POST /api/conversations": (b) => ({ ...fixtureConversations[4]!, ...(b as object), id: "g_new", memberIds: [] }) });
+    renderDialog(testMember);
+    await screen.findByText("Atlas");
+    for (const word of MODEL_WORDS) expect(pageText().toLowerCase()).not.toContain(word.toLowerCase());
+    await userEvent.click(screen.getByRole("radio", { name: "Group" }));
+    await userEvent.click(screen.getByRole("checkbox", { name: /Atlas/ }));
+    await userEvent.click(screen.getByRole("checkbox", { name: /Juno/ }));
+    await userEvent.type(screen.getByLabelText("Add people by email"), "Sam@Example.com, kit@example.com");
+    await userEvent.click(screen.getByRole("button", { name: "Create group" }));
+    await waitFor(() => expect(api.writes()).toHaveLength(1));
+    expect(api.writes()[0]!.body).toEqual({ kind: "group", botIds: ["b_atlas", "b_juno"], maxBotTurns: 3, memberEmails: ["sam@example.com", "kit@example.com"] });
+    // This server ignored them: say so rather than pretend.
+    expect(await screen.findByText(/didn't add the people you listed/)).toBeTruthy();
+    expect(api.calls.some((c) => c.path === "/api/users")).toBe(false);
+  });
+
+  it("lets an admin pick people from the directory", async () => {
+    const api = serve(testAdmin, { "POST /api/conversations": (b) => ({ ...fixtureConversations[4]!, ...(b as object), id: "g_new" }) });
+    renderDialog(testAdmin);
+    expect(await screen.findAllByText("anthropic/claude-sonnet-5.5")).toBeTruthy();
+    await userEvent.click(screen.getByRole("radio", { name: "Group" }));
+    await userEvent.click(screen.getByRole("checkbox", { name: /Atlas/ }));
+    await userEvent.click(screen.getByRole("checkbox", { name: /Juno/ }));
+    await userEvent.click(await screen.findByRole("checkbox", { name: /Mo Member/ }));
+    await userEvent.click(screen.getByRole("button", { name: "Create group" }));
+    await waitFor(() => expect(api.writes()).toHaveLength(1));
+    expect(api.writes()[0]!.body).toMatchObject({ memberIds: ["u_member"] });
+    expect(screen.queryByText(/didn't add the people/)).toBeNull();
+  });
+});

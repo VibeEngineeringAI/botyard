@@ -13,6 +13,7 @@ import type {
   Secrets,
   StoragePlugin,
   TextModel,
+  Viewer,
 } from "@botyard/core";
 
 export interface Config {
@@ -44,6 +45,24 @@ export interface Services {
   models?: ModelDirectory;
   text?: TextModel;
   compactor?: Compactor;
+  auth?: AuthService;
+}
+
+/** Sessions, provided by the auth module. The request middleware and the live event stream use it. */
+export interface AuthService {
+  /** The viewer behind a session token, or null when it is unknown, expired or its user cannot sign in. Renews the sliding expiry. */
+  authenticate(token: string): Promise<AuthenticatedSession | null>;
+  /** Whether a session (by id, the token's SHA-256) is still valid. */
+  isSessionActive(sessionId: string): Promise<boolean>;
+  /** Called in this process when a session is ended here (logout, password change, user disabled or deleted). */
+  onSessionEnded(listener: (sessionId: string) => void): () => void;
+}
+
+export interface AuthenticatedSession {
+  viewer: Viewer;
+  sessionId: string;
+  /** Set when this request moved the sliding expiry; browsers get a refreshed cookie. */
+  renewedUntil?: number;
 }
 
 export interface AppContext {

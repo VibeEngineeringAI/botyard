@@ -21,7 +21,8 @@
  *   GET    /api/health                               -> Health
  *   GET    /api/settings                             -> SettingsView                      [admin]
  *   POST   /api/settings/storage/test                -> StorageTestResult                 [admin]
- *   GET    /api/events                               -> text/event-stream of WorkspaceEvent (`data: <json>`)
+ *   GET    /api/events                               -> text/event-stream of WorkspaceEvent (`data: <json>`); named events `ready`, `ping`,
+ *                                                       and `signed-out` (the session ended: sign in again, do not reconnect)
  *
  * [auth]  (types in management.ts)
  *   GET    /api/auth/config                          -> AuthConfig                        (public)
@@ -53,6 +54,7 @@
  *   GET    /api/routing/decisions                    -> { items: RoutingDecision[], cursor? }   (newest first; ?botId, ?tier, ?profileId, ?task, ?conversationId)
  *   GET    /api/routing/decisions/:id                -> RoutingDecision
  *   GET    /api/routing/summary                      -> RoutingSummary                    (?days=7)
+ *   GET    /api/routing/checkpoints                  -> { items: CheckpointInfo[] }       (?conversationId=; sizes and model only, never the summary text)
  *   PUT    /api/conversations/:id/tier { tier: ComplexityTier | null } -> { ok: true }    (pin or unpin; metadata only, works on any conversation)
  *
  * [bots]
@@ -82,6 +84,7 @@
  *   GET    /api/conversations/:id/checkpoints        -> { items: Checkpoint[] }           (participants; newest first)
  *   POST   /api/conversations/:id/compact            -> Checkpoint                        (participants; compacts now, 409 if there is nothing to compact)
  *   PUT    /api/conversations/:id/messages/:messageId/pin { pinned: boolean } -> Message  (participants)
+ *   POST   /api/conversations/:id/checkpoints/rebuild -> Checkpoint                       (participants; recomputes the newest checkpoint from the original messages only)
  *
  * [coordinator]
  *   GET    /api/computers                            -> { items: Computer[] }
@@ -143,8 +146,9 @@ export interface ApiError {
 export interface Health {
   ok: boolean;
   version: string;
-  storage: { documents: string; objects: string };
-  modules: string[];
+  /** Only admins are told how the server is built. */
+  storage?: { documents: string; objects: string };
+  modules?: string[];
 }
 
 export interface StorageDriverView {
@@ -195,9 +199,11 @@ export const ConversationInput = z.object({
   botIds: z.array(z.string()).min(1),
   title: z.string().max(120).optional(),
   maxBotTurns: z.number().int().min(1).max(12).optional(),
+  /** Other people to add to a group chat (user ids). */
+  memberIds: z.array(z.string()).max(50).optional(),
 });
 export type ConversationInput = z.infer<typeof ConversationInput>;
-export const ConversationPatch = Conversation.pick({ title: true, botIds: true, maxBotTurns: true }).partial();
+export const ConversationPatch = Conversation.pick({ title: true, botIds: true, maxBotTurns: true, memberIds: true }).partial();
 export type ConversationPatch = z.infer<typeof ConversationPatch>;
 
 /**

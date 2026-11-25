@@ -2,8 +2,9 @@ import { memo, type ReactNode } from "react";
 import { Streamdown, defaultComponents, type Components } from "streamdown";
 import type { Bot } from "@botyard/core";
 import { clockTime } from "../../lib/format.ts";
-import { BotAvatar, Icon, Spinner } from "../../ui/index.ts";
+import { BotAvatar, Icon, IconButton, Menu, Spinner, UserAvatar } from "../../ui/index.ts";
 import { ApprovalCard } from "./ApprovalCard.tsx";
+import { answerModel } from "./modelInfo.ts";
 import { ToolCall, type ToolContext } from "./ToolCall.tsx";
 import { botyardDataPart, toToolView, type ToolView } from "./tools.ts";
 import type { ChatMessage, ChatPart, ResolvedAuthor } from "./types.ts";
@@ -23,6 +24,10 @@ export interface MessageViewProps {
   /** Names to highlight as @mentions in user text. */
   mentionNames?: string[];
   onApproval?: (view: ToolView, approved: boolean) => Promise<void>;
+  /** Group chats: the name of the other person who wrote this user message (absent for your own). */
+  personName?: string;
+  /** Stored messages only: pins or unpins the message in the bot's memory. */
+  onTogglePin?: (pinned: boolean) => void;
 }
 
 export const MessageView = memo(function MessageView(props: MessageViewProps) {
@@ -36,10 +41,13 @@ function textOf(parts: ChatPart[]): string {
   return parts.map((p) => (p.type === "text" ? p.text : "")).join("\n").trim();
 }
 
-function UserMessage({ message, mentionNames = [] }: MessageViewProps) {
+function UserMessage({ message, mentionNames = [], onTogglePin, personName }: MessageViewProps) {
+  if (personName) return <OtherPersonMessage message={message} mentionNames={mentionNames} onTogglePin={onTogglePin} personName={personName} />;
   return (
-    <div className="flex justify-end">
-      <div className="flex max-w-[min(560px,85%)] flex-col gap-2">
+    <div className="group flex items-start justify-end gap-1.5">
+      <MessageMenu pinned={!!message.metadata?.pinned} onTogglePin={onTogglePin} label="your message" />
+      <div className="flex max-w-[min(560px,85%)] flex-col items-end gap-2">
+        {message.metadata?.pinned && <PinMarker />}
         {message.parts.map((p, i) =>
           p.type === "text" ? (
             <div key={i} className="whitespace-pre-wrap break-words rounded-panel border border-line bg-surface px-3.5 py-2.5">
@@ -52,6 +60,38 @@ function UserMessage({ message, mentionNames = [] }: MessageViewProps) {
       </div>
     </div>
   );
+}
+
+/** Someone else's message in a group chat: on the left, with their name. */
+function OtherPersonMessage({ message, mentionNames = [], onTogglePin, personName }: Pick<MessageViewProps, "message" | "mentionNames" | "onTogglePin"> & { personName: string }) {
+  const at = message.metadata?.createdAt;
+  return (
+    <article aria-label={`${personName} said`} className="group flex gap-3">
+      <UserAvatar initials={initialsOf(personName)} />
+      <div className="flex min-w-0 max-w-[min(560px,85%)] flex-col gap-2">
+        <div className="flex flex-wrap items-baseline gap-x-2">
+          <strong className="font-semibold">{personName}</strong>
+          {at && <span className="font-mono text-[12px] text-subtle">{clockTime(at)}</span>}
+          {message.metadata?.pinned && <PinMarker />}
+          <MessageMenu pinned={!!message.metadata?.pinned} onTogglePin={onTogglePin} label={`${personName}'s message`} />
+        </div>
+        {message.parts.map((p, i) =>
+          p.type === "text" ? (
+            <div key={i} className="self-start whitespace-pre-wrap break-words rounded-panel border border-line bg-surface px-3.5 py-2.5">
+              <Mentions text={p.text} names={mentionNames} />
+            </div>
+          ) : p.type === "file" ? (
+            <FileCard key={i} part={p} />
+          ) : null,
+        )}
+      </div>
+    </article>
+  );
+}
+
+function initialsOf(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  return ((parts[0]?.[0] ?? "") + (parts.length > 1 ? (parts[parts.length - 1]![0] ?? "") : "")).toUpperCase() || "?";
 }
 
 /** Highlights `@Name` for known names. */
@@ -102,14 +142,14 @@ export function SystemNote({ text, at }: { text: string; at?: number }) {
   );
 }
 
-function BotMessage({ message, bot, bots, computerName, streaming, turnLabel, showRole, onApproval }: MessageViewProps & { bot: Bot | undefined }) {
+function BotMessage({ message, bot, bots, computerName, streaming, turnLabel, showRole, onApproval, onTogglePin }: MessageViewProps & { bot: Bot | undefined }) {
   const name = bot?.name ?? "Bot";
-  const model = message.metadata?.model ?? bot?.routing.primary.model;
+  const model = answerModel(message.metadata, bot);
   const at = message.metadata?.createdAt;
   const ctx: ToolContext = { bot, computerName, bots };
   const lastIndex = message.parts.length - 1;
   return (
-    <article aria-label={`${name} said`} className="flex gap-3">
+    <article aria-label={`${name} said`} className="group flex gap-3">
       {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} /> : <span className="size-8 shrink-0 rounded-control bg-sunken" aria-hidden="true" />}
       <div className="flex min-w-0 flex-1 flex-col gap-2.5">
         <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
@@ -117,12 +157,20 @@ function BotMessage({ message, bot, bots, computerName, streaming, turnLabel, sh
           {showRole && bot?.role && <span className="text-[12px] text-subtle">{bot.role}</span>}
           {at && <span className="font-mono text-[12px] text-subtle">{clockTime(at)}</span>}
           {model && (
-            <span className="min-w-0 truncate font-mono text-[12px] text-subtle" title={message.metadata?.fellBack ? "A fallback model answered" : "Model"}>
-              {model}
-              {message.metadata?.fellBack && " (fallback)"}
+            <span
+              className="min-w-0 truncate font-mono text-[12px] text-subtle"
+              title={[model.fellBack ? "A fallback model answered" : "Model", model.provider && `provider ${model.provider}`].filter(Boolean).join(" · ")}
+            >
+              {model.model}
+              {model.fellBack && " (fell back)"}
+              {model.tokens !== undefined && ` · ${model.tokens.toLocaleString("en-US")} tokens`}
             </span>
           )}
-          {turnLabel && <span className="ml-auto font-mono text-[12px] text-subtle">{turnLabel}</span>}
+          {message.metadata?.pinned && <PinMarker />}
+          <span className="ml-auto flex items-center gap-1.5">
+            {turnLabel && <span className="font-mono text-[12px] text-subtle">{turnLabel}</span>}
+            {!streaming && <MessageMenu pinned={!!message.metadata?.pinned} onTogglePin={onTogglePin} label={`${name}'s message`} />}
+          </span>
         </div>
         {message.parts.map((p, i) => (
           <PartView key={partKey(p, i)} part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} />
@@ -133,6 +181,36 @@ function BotMessage({ message, bot, bots, computerName, streaming, turnLabel, sh
         )}
       </div>
     </article>
+  );
+}
+
+function PinMarker() {
+  return (
+    <span className="inline-flex items-center gap-1 text-[12px] text-accent" title="Always kept in the bot's memory">
+      <Icon.Pin size={12} />
+      Pinned
+    </span>
+  );
+}
+
+/** The per-message menu. Hidden until hover or focus on pointer devices; always shown on touch screens. */
+function MessageMenu({ pinned, onTogglePin, label }: { pinned: boolean; onTogglePin?: (pinned: boolean) => void; label: string }) {
+  if (!onTogglePin) return null;
+  return (
+    <span className="opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
+      <Menu
+        trigger={
+          <IconButton label={`Actions for ${label}`} size="sm">
+            <Icon.More size={16} />
+          </IconButton>
+        }
+        items={[
+          pinned
+            ? { label: "Stop always keeping in the bot's memory", onSelect: () => onTogglePin(false) }
+            : { label: "Always keep in the bot's memory", onSelect: () => onTogglePin(true) },
+        ]}
+      />
+    </span>
   );
 }
 

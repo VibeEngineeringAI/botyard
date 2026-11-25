@@ -17,6 +17,14 @@ BOTYARD_SECRET_KEY=$(openssl rand -hex 32) pnpm --filter @botyard/server start  
 
 It listens on `http://localhost:8787`, stores documents in SQLite and objects on disk under `apps/server/.data`, seeds four demo bots on the key-less demo model and runs real computers. `SIGTERM`/`SIGINT` stops it cleanly: running computers are snapshotted to the object store first.
 
+On first start there are no accounts. Either set `BOTYARD_ADMIN_EMAIL` and `BOTYARD_ADMIN_PASSWORD` (the admin is created at startup, once), or look for this line in the server log and enter the code in the app's setup screen (`POST /api/auth/setup`):
+
+```
+[auth] No accounts exist yet. Create the first admin in the app with this one-time setup code: ABCDE-FGHJK-MNPQR-STVWX
+```
+
+Each process that starts before setup prints its own code; any of them works until the first admin exists. Only a hash of the code is stored.
+
 ## Environment
 
 ### Server
@@ -26,11 +34,68 @@ It listens on `http://localhost:8787`, stores documents in SQLite and objects on
 | `BOTYARD_PORT` | `8787` | HTTP port. |
 | `BOTYARD_PUBLIC_URL` | `http://localhost:<port>` | Base URL shown for webhook endpoints. |
 | `BOTYARD_SECRET_KEY` | built-in dev key (logged warning) | Encrypts provider keys and webhook secrets at rest. Keep it stable: changing it makes stored secrets unreadable. |
-| `BOTYARD_API_TOKEN` | unset | When set, every `/api` request needs `Authorization: Bearer <token>`. `/hooks/*` stays public (signature-checked). |
+| `BOTYARD_API_TOKEN` | unset | A service token for scripts: `Authorization: Bearer <token>` acts as an admin. Tokens in the query string are never accepted. |
 | `BOTYARD_DATA_DIR` | `.data` (relative to the working directory) | SQLite file, local objects and computer disks. |
 | `BOTYARD_HOST_ID` | random per process | Identifies this process as a computer host and as the sender of live events. Must be unique per running process. |
 | `BOTYARD_SEED` | on | `off` skips seeding the demo bots and provider. |
 | `BOTYARD_DEMO_DELAY_MS` | `25` | Delay between streamed chunks of the demo model. |
+
+### Accounts and sign-in
+
+Two roles: **admins** manage the workspace (users, providers, model profiles and policies, settings) and see routing metadata; **members** use every section of the product but never see which models, providers or policies are configured or how a turn was routed. Neither role can read conversations it does not take part in.
+
+Browsers sign in with an `HttpOnly`, `SameSite=Lax` session cookie (`Secure` and `__Host-` prefixed when `BOTYARD_PUBLIC_URL` is https). The desktop and mobile apps use the `token` from the sign-in answer as `Authorization: Bearer`. Only a SHA-256 of each session token is stored.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BOTYARD_ADMIN_EMAIL`, `BOTYARD_ADMIN_PASSWORD` | unset | Creates this admin at startup when no account exists (password ≥ 10 characters). Ignored once any account exists. `BOTYARD_ADMIN_NAME` sets the display name. |
+| `BOTYARD_SESSION_IDLE_HOURS` | `168` (7 days) | A session ends after this long without use. Each use extends it. |
+| `BOTYARD_SESSION_MAX_HOURS` | `720` (30 days) | A session ends this long after sign-in, however active. |
+| `BOTYARD_PUBLIC_URL` | `http://localhost:<port>` | Also the origin whose pages may use the session cookie, and the base of the single sign-on callback. Set it to the URL people open. |
+| `BOTYARD_TRUSTED_ORIGINS` | unset | More origins whose pages may use the cookie (comma-separated), for browsers that send no `Sec-Fetch-Site` header. Not needed for the Vite dev server, whose proxy makes requests same-origin. |
+| `BOTYARD_APP_ORIGINS` | `app://botyard,capacitor://localhost,https://localhost,http://localhost` | Origins allowed to call the API cross-origin with a bearer token (desktop shell, iOS and Android WebViews). They never get cookies. Set it to an empty value to allow none. |
+| `BOTYARD_APP_REDIRECTS` | `botyard://auth` | Exact deep links single sign-on may return to (desktop and mobile apps). |
+| `BOTYARD_TRUST_PROXY` | unset | `1` takes the client address for sign-in throttling from the last `X-Forwarded-For` entry. Set it only behind a reverse proxy you run. |
+| `BOTYARD_LOCAL_LOGIN` | on | `0` turns off email + password sign-in. Honoured only when single sign-on is configured. |
+
+Sign-in is throttled per email (10 attempts per 15 minutes) and per client address (100 per 15 minutes) in expiring documents shared by every process; past the limit the server answers `429 too_many_attempts` with `Retry-After`. Changing a password, changing someone's role, disabling or deleting them ends their sessions (a person changing their own password stays signed in on that device). The last enabled admin cannot be demoted, disabled or deleted.
+
+State-changing requests authenticated by the cookie must be same-origin by the browser's own `Sec-Fetch-Site` header, or carry an `Origin` that is `BOTYARD_PUBLIC_URL` or a trusted origin; bearer requests are exempt. CORS answers trusted origins with credentials, app origins without, and nobody else. `GET /api/health` stays public but answers anonymous callers and members with `{ ok, version }` only.
+
+### Single sign-on (OpenID Connect)
+
+| Variable | Meaning |
+|---|---|
+| `BOTYARD_OIDC_ISSUER` | Issuer URL (https; http only for localhost). Its `/.well-known/openid-configuration` must name exactly this issuer. |
+| `BOTYARD_OIDC_CLIENT_ID`, `BOTYARD_OIDC_CLIENT_SECRET` | The client registered at the provider. The secret is optional (public client with PKCE). |
+| `BOTYARD_OIDC_NAME` | Button label, e.g. `Pocket ID`. Default `Single sign-on`. |
+| `BOTYARD_OIDC_SCOPES` | Default `openid email profile`. `openid` is always added. |
+| `BOTYARD_OIDC_ADMIN_CLAIM`, `BOTYARD_OIDC_ADMIN_VALUE` | People whose ID token (or userinfo) claim contains this value become admins, e.g. `groups` + `botyard-admins`. Dotted paths work (`realm_access.roles`). |
+| `BOTYARD_ADMIN_EMAILS` | Comma-separated verified emails that become admins on single sign-on. |
+| `BOTYARD_OIDC_AUTO_CREATE` | Default on: unknown people get a member account. `0` admits only people an admin has added (matched by verified email). |
+| `BOTYARD_OIDC_TRUST_EMAIL` | `1` accepts the provider's email without `email_verified: true` (only for providers that verify every address themselves). |
+
+The flow is the authorization-code flow with PKCE (S256), a random `state` bound to the browser by a short-lived cookie and used once, and a `nonce`. The ID token's signature is checked against the provider's JWKS (RS*, PS*, ES*, EdDSA; `none` and HMAC are refused), along with issuer, audience, `azp`, expiry and nonce. A person is matched by provider identity first, then by verified email (linking it to the existing account); otherwise a member is created. Admin rules only promote: demoting someone is done in Botyard.
+
+Register the redirect URI `<BOTYARD_PUBLIC_URL>/api/auth/oidc/callback` at the provider. Browsers start at `/api/auth/oidc/start?redirect=/chats` (any path on this server); apps start at `/api/auth/oidc/start?redirect=botyard://auth` in the system browser, receive `botyard://auth?code=…` and trade the code once, within a minute, at `POST /api/auth/exchange` for a bearer token. On failure the browser lands on `/?authError=<code>` (or the deep link with `?authError=<code>`).
+
+Worked example with [Pocket ID](https://pocket-id.org) at `https://id.example.org`, Botyard at `https://botyard.example.org`: in Pocket ID create an OIDC client "Botyard" with callback URL `https://botyard.example.org/api/auth/oidc/callback`, create a group `botyard-admins` and add yourself, then start Botyard with
+
+```bash
+BOTYARD_PUBLIC_URL=https://botyard.example.org \
+BOTYARD_OIDC_ISSUER=https://id.example.org \
+BOTYARD_OIDC_CLIENT_ID=<client id from Pocket ID> \
+BOTYARD_OIDC_CLIENT_SECRET=<client secret from Pocket ID> \
+BOTYARD_OIDC_NAME="Pocket ID" \
+BOTYARD_OIDC_SCOPES="openid email profile groups" \
+BOTYARD_OIDC_ADMIN_CLAIM=groups BOTYARD_OIDC_ADMIN_VALUE=botyard-admins \
+BOTYARD_LOCAL_LOGIN=0 \
+BOTYARD_SECRET_KEY=... pnpm --filter @botyard/server start
+```
+
+The sign-in screen shows "Sign in with Pocket ID"; you become an admin on first sign-in, everyone else in Pocket ID becomes a member. Keycloak works the same way with `BOTYARD_OIDC_ISSUER=https://kc.example.org/realms/<realm>` and `BOTYARD_OIDC_ADMIN_CLAIM=realm_access.roles`.
+
+### Multiple processes
 
 Several processes can share one document store and object store. Live events (`GET /api/events`) reach clients of every process: each process writes its events to the `workspace-events` partition and tails the others' (about 0.1–1 s delay).
 
@@ -120,11 +185,15 @@ BOTYARD_TEST_VM=1 pnpm --filter @botyard/server exec vitest run src/modules/coor
 `scripts/smoke.mjs` drives a running server through the main paths (health, bots, a provider and a bot with primary + fallback routing, streamed chat, a command on the bot's computer, messages, computers, a routine run, a GitHub-signed webhook sent twice, a marketplace install, the storage test) and exits non-zero on the first failure:
 
 ```bash
-node scripts/smoke.mjs http://localhost:8787 [--token $BOTYARD_API_TOKEN] [--state state.json]
+export BOTYARD_ADMIN_EMAIL=admin@example.org BOTYARD_ADMIN_PASSWORD='a long password'   # same values the server started with
+node scripts/smoke.mjs http://localhost:8787 [--state state.json]
 node scripts/smoke.mjs http://localhost:8787 --check state.json     # after a restart: everything is still there
+node scripts/smoke.mjs http://localhost:8787 --auth-only            # only sign-in and member checks, on the seeded bots
 ```
 
-`scripts/smoke-cycle.sh <label> [--wipe-disks]` starts the server with the current environment (`BOTYARD_DATA_DIR` required, `BOTYARD_PORT` default 8811), runs the smoke test, stops it with SIGTERM, optionally deletes the local computer disks, starts it again and runs the persistence check. Example against the AWS emulators:
+It signs in as that admin (or uses `--token $BOTYARD_API_TOKEN` when no admin credentials are set) and also checks the account rules: anonymous callers get 401 and a terse health; a new member can list bots and chat, but no bot, message or stream chunk they receive carries `routing`, `modelPolicyId`, `pinnedTier`, `provider`, `model`, token counts or routing ids; the member gets 403 on providers, model profiles and policies, routing decisions, users and settings, and 404 on the admin's conversation.
+
+`scripts/smoke-cycle.sh <label> [--wipe-disks]` starts the server with the current environment (`BOTYARD_DATA_DIR` required, `BOTYARD_PORT` default 8811, admin credentials default to `smoke-admin@botyard.test` with a password kept in `<data dir>/<label>-admin-password`), runs the smoke test, stops it with SIGTERM, optionally deletes the local computer disks, starts it again and runs the persistence check. Example against the AWS emulators:
 
 ```bash
 packages/storage-aws/scripts/emulators.sh up

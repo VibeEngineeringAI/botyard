@@ -4,7 +4,8 @@ import { restartEventStream, useWorkspaceEvents } from "../lib/events.ts";
 import { cn } from "../lib/cn.ts";
 import { onAppWake, trackVisualViewport, useHardwareBack } from "../lib/native.ts";
 import { Icon } from "../ui/index.ts";
-import { railSectionFor, sections, settingsSection, tabSectionFor } from "./nav.ts";
+import { useViewer } from "../lib/viewer.tsx";
+import { railSectionFor, sections, settingsSection, tabSectionFor, visibleNav } from "./nav.ts";
 
 /**
  * Desktop (≥900px): 64px icon rail + the page. The page decides its own
@@ -49,6 +50,7 @@ function useNativeIntegration() {
 }
 
 function Rail({ active }: { active: string | null }) {
+  const { isAdmin } = useViewer();
   return (
     <nav aria-label="Primary" className="hidden w-16 shrink-0 flex-col items-center gap-1 border-r border-line bg-surface px-2.5 py-3 shell:flex">
       <div
@@ -58,7 +60,7 @@ function Rail({ active }: { active: string | null }) {
       >
         B
       </div>
-      {sections.map((s) => (
+      {visibleNav(sections, isAdmin).map((s) => (
         <RailLink key={s.to} to={s.to} label={s.label} icon={<s.icon />} active={active === s.to} />
       ))}
       <div className="flex-1" />
@@ -85,9 +87,10 @@ function RailLink({ to, label, icon, active }: { to: string; label: string; icon
 }
 
 function TabBar({ active }: { active: string | null }) {
+  const { isAdmin } = useViewer();
   return (
     <nav aria-label="Primary" className="flex shrink-0 border-t border-line bg-surface px-2 pb-[max(8px,env(safe-area-inset-bottom))] pt-1 shell:hidden">
-      {sections
+      {visibleNav(sections, isAdmin)
         .filter((s) => s.tab)
         .map((s) => (
           <TabLink key={s.to} to={s.to} label={s.label} icon={<s.icon />} active={active === s.to} />

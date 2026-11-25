@@ -15,6 +15,15 @@ port=${BOTYARD_PORT:-8811}
 data=${BOTYARD_DATA_DIR:?Set BOTYARD_DATA_DIR}
 export BOTYARD_PORT=$port
 mkdir -p "$data"
+# The server creates this admin on first start and the smoke test signs in with it.
+# The password is kept next to the data so a second cycle on the same stores still signs in.
+export BOTYARD_ADMIN_EMAIL=${BOTYARD_ADMIN_EMAIL:-smoke-admin@botyard.test}
+if [[ -z ${BOTYARD_ADMIN_PASSWORD:-} ]]; then
+  password_file="$data/$label-admin-password"
+  [[ -s $password_file ]] || (umask 077 && openssl rand -hex 16 >"$password_file")
+  BOTYARD_ADMIN_PASSWORD=$(cat "$password_file")
+fi
+export BOTYARD_ADMIN_PASSWORD
 url=http://127.0.0.1:$port
 pid=""
 

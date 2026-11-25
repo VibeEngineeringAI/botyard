@@ -14,8 +14,10 @@ import {
   type InstalledSkill,
   type Message,
   type Provider,
+  type Viewer,
   type WorkspaceEvent,
 } from "@botyard/core";
+import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import { createChatModule, type ChatModule, type ChatOptions } from "./index.ts";
 
@@ -26,9 +28,12 @@ export interface Harness extends BotyardApp {
   /** The app's clock; tests may move it. */
   clock: { time: number };
   events: WorkspaceEvent[];
-  call(method: string, path: string, body?: unknown, status?: number): Promise<any>;
-  send(conversationId: string, text: string, extra?: Record<string, unknown>): Promise<Response>;
-  messages(conversationId: string): Promise<Message[]>;
+  /** `viewer` acts as that person (default: the service admin). */
+  call(method: string, path: string, body?: unknown, status?: number, viewer?: Viewer): Promise<any>;
+  send(conversationId: string, text: string, extra?: Record<string, unknown>, viewer?: Viewer): Promise<Response>;
+  messages(conversationId: string, viewer?: Viewer): Promise<Message[]>;
+  /** Stores a user account and returns a viewer for it. */
+  addUser(id: string, role?: Viewer["role"]): Promise<Viewer>;
   addBot(name: string, patch?: Partial<Bot>): Promise<Bot>;
   addProvider(provider: Partial<Provider> & Pick<Provider, "id" | "kind">, apiKey?: string): Promise<void>;
   /** Waits for background turns (group follow-ups, approval continuations). */
@@ -38,7 +43,7 @@ export interface Harness extends BotyardApp {
 export async function startHarness(options: ChatOptions = {}, env: Record<string, string> = {}): Promise<Harness> {
   const chat = createChatModule({ demoDelayMs: 0, ...options });
   const clock = { time: T0 };
-  const app = await createTestApp({ modules: [chat], now: () => clock.time, config: { env } });
+  const app = await createTestApp({ modules: [chat], now: () => clock.time, config: { env }, testViewers: true });
   const events: WorkspaceEvent[] = [];
   app.ctx.events.subscribe((event) => events.push(event));
   const harness: Harness = {
@@ -46,26 +51,35 @@ export async function startHarness(options: ChatOptions = {}, env: Record<string
     chat,
     clock,
     events,
-    async call(method, path, body, status = 200) {
+    async call(method, path, body, status = 200, viewer) {
+      const headers: Record<string, string> = viewer ? { [TEST_VIEWER_HEADER]: JSON.stringify(viewer) } : {};
+      if (body !== undefined) headers["content-type"] = "application/json";
       const res = await app.app.request(`/api/${path}`, {
         method,
-        ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { "content-type": "application/json" } }),
+        headers,
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
       const raw = await res.text();
       expect(res.status, raw).toBe(status);
       return raw ? JSON.parse(raw) : undefined;
     },
-    send(conversationId, text, extra = {}) {
+    send(conversationId, text, extra = {}, viewer) {
       return Promise.resolve(
         app.app.request("/api/chat", {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: { "content-type": "application/json", ...(viewer ? { [TEST_VIEWER_HEADER]: JSON.stringify(viewer) } : {}) },
           body: JSON.stringify({ id: conversationId, message: { id: "client-msg", role: "user", parts: [{ type: "text", text }] }, ...extra }),
         }),
       );
     },
-    async messages(conversationId) {
-      return (await harness.call("GET", `conversations/${conversationId}/messages?limit=200`)).items;
+    async messages(conversationId, viewer) {
+      return (await harness.call("GET", `conversations/${conversationId}/messages?limit=200`, undefined, 200, viewer)).items;
+    },
+    async addUser(id, role = "member") {
+      const now = clock.time;
+      const viewer: Viewer = { userId: id, role, name: id, email: `${id}@example.test`, via: "session" };
+      await app.ctx.docs.put(keys.workspace, keys.user(id), { id, email: viewer.email, name: id, role, disabled: false, createdAt: now, updatedAt: now });
+      return viewer;
     },
     async addBot(name, patch = {}) {
       const now = clock.time;

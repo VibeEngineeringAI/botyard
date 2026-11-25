@@ -49,10 +49,16 @@ export function keywordPick(text: string, members: Bot[]): Bot {
 
 /**
  * Who answers a user message in a group: the `mentions` (in order), else the
- * @Named bots in the text, else one bot chosen by the first bot's cheap model
- * (keyword match with the demo model), else the first bot.
+ * @Named bots in the text, else one bot chosen by the first bot's `route`
+ * model (keyword match with the demo model), else the first bot.
  */
-export async function chooseResponders(engine: ChatEngine, members: Bot[], text: string, mentions: string[] | undefined): Promise<Bot[]> {
+export async function chooseResponders(
+  engine: ChatEngine,
+  members: Bot[],
+  text: string,
+  mentions: string[] | undefined,
+  context: { conversationId: string; userId?: string },
+): Promise<Bot[]> {
   const byId = new Map(members.map((bot) => [bot.id, bot]));
   const explicit = [...new Set(mentions ?? [])].map((id) => byId.get(id)).filter((bot): bot is Bot => Boolean(bot));
   if (explicit.length) return explicit;
@@ -60,11 +66,14 @@ export async function chooseResponders(engine: ChatEngine, members: Bot[], text:
   if (named.length) return named;
   const first = members[0]!;
   if (members.length === 1) return [first];
-  if (await engine.cheapIsDemo(first)) return [keywordPick(text, members)];
+  if (await engine.lightIsDemo(first, "route")) return [keywordPick(text, members)];
   const roster = members.map((bot) => `- ${bot.name}${bot.role ? `: ${bot.role}` : ""}`).join("\n");
-  const answer = await engine.cheapText(
+  const answer = await engine.lightText(
     first,
+    "route",
+    context.conversationId,
     `A user wrote in a group chat with these bots:\n${roster}\n\nMessage:\n${text.slice(0, 2_000)}\n\nWhich one bot should answer? Reply with its name only.`,
+    context.userId,
   );
   const pick = answer ? members.find((bot) => answer.toLowerCase().includes(bot.name.toLowerCase())) : undefined;
   return [pick ?? first];

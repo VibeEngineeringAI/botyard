@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import type { PublicProvider, SettingsView, StorageDriverView } from "@botyard/core";
 import { renderWithProviders } from "../../test/render.tsx";
-import { apiError, mockApi, resetFetch } from "../bots/testApi.ts";
+import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
 import { providerToDraft, toProviderPatch, validateProvider } from "./providerForm.ts";
 import { ProvidersSection } from "./ProvidersSection.tsx";
 import { SettingsPage } from "./SettingsPage.tsx";
@@ -171,7 +171,7 @@ describe("storage", () => {
     expect(within(aws).getByText("BOTYARD_DYNAMODB_TABLE").parentElement!.textContent).toContain("not set");
     expect(within(aws).getByText("BOTYARD_S3_BUCKET").parentElement!.textContent).not.toContain("not set");
     expect(screen.getByText(/not from this screen/)).toBeTruthy();
-    expect(screen.getByText("Required")).toBeTruthy();
+    expect(screen.getByText("Set")).toBeTruthy();
     expect(screen.getByText("https://botyard.example.com")).toBeTruthy();
     expect(screen.getByText("No providers yet")).toBeTruthy();
 

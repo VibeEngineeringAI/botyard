@@ -144,3 +144,59 @@ export function onAppWake(onWake: (reason: "visible" | "online" | "resume") => v
     offResume();
   };
 }
+
+// --- Native shells and single sign-on ---------------------------------------
+
+interface DesktopBridge {
+  openExternal(url: string): Promise<void>;
+  platform?: string;
+}
+
+/** Which native shell the client runs in, if any. Single sign-on leaves the WebView in both. */
+export function nativeShell(): "desktop" | "mobile" | null {
+  if ((globalThis as { botyardDesktop?: DesktopBridge }).botyardDesktop) return "desktop";
+  if (capacitorApp()) return "mobile";
+  return null;
+}
+
+/**
+ * Opens a URL in the system browser. The desktop shell has a bridge for it;
+ * Capacitor already hands navigation to an outside host to the OS browser.
+ */
+export function openInSystemBrowser(url: string): void {
+  const desktop = (globalThis as { botyardDesktop?: DesktopBridge }).botyardDesktop;
+  // The bridge accepts only absolute http(s) URLs; an API on the page's own origin gives a relative one.
+  const absolute = new URL(url, globalThis.location.href).href;
+  if (desktop) void desktop.openExternal(absolute);
+  else globalThis.location.assign(absolute);
+}
+
+/** The deep link single sign-on returns to in the desktop and mobile apps. */
+export const AUTH_DEEP_LINK = "botyard://auth";
+
+/** The one-time code in `botyard://auth?code=…`, or null for any other link. */
+export function authCodeFromDeepLink(url: string): string | null {
+  const parsed = URL.parse(url);
+  if (!parsed || parsed.protocol !== "botyard:" || parsed.host !== "auth" || (parsed.pathname && parsed.pathname !== "/")) return null;
+  const code = parsed.searchParams.get("code");
+  return code && /^[A-Za-z0-9_-]{8,512}$/.test(code) ? code : null;
+}
+
+/**
+ * Mobile: Capacitor delivers `botyard://` links as `appUrlOpen`. (The desktop
+ * shell turns them into an app route itself.)
+ */
+export function onDeepLink(cb: (url: string) => void): () => void {
+  const app = capacitorApp() as (AppPlugin & { addListener(event: "appUrlOpen", cb: (e: { url: string }) => void): Promise<ListenerHandle> | ListenerHandle }) | undefined;
+  if (!app) return () => {};
+  let removed = false;
+  let handle: ListenerHandle | undefined;
+  void Promise.resolve(app.addListener("appUrlOpen", (e: { url: string }) => cb(e.url))).then((h) => {
+    handle = h;
+    if (removed) void h.remove();
+  });
+  return () => {
+    removed = true;
+    if (handle) void handle.remove();
+  };
+}

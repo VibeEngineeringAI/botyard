@@ -13,21 +13,21 @@ it("keeps multiline SSE data together across a split CRLF", async () => {
   expect(events).toEqual(["one\ntwo"]);
 });
 
-it("omits the workspace token from public webhook submissions", async () => {
+it("omits the session token from public webhook submissions", async () => {
   const { api, setFetch, getFetch } = await import("../../lib/api.ts");
-  const { setApiToken } = await import("../../lib/connection.ts");
+  const { setSessionToken } = await import("../../lib/connection.ts");
   const original = getFetch();
   let auth: string | null = null;
   setFetch(async (_input, init) => {
     auth = new Headers(init?.headers).get("authorization");
     return Response.json({});
   });
-  setApiToken("fixture");
+  setSessionToken("fixture");
   try {
     await api.hooks.send("test", "{}");
     expect(auth).toBeNull();
   } finally {
     setFetch(original);
-    setApiToken(null);
+    setSessionToken(null);
   }
 });

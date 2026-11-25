@@ -73,6 +73,9 @@ export const Icon = {
   Snapshot: make("Snapshot", <><rect x="3" y="7" width="18" height="13" rx="2" /><path d="M8 7l2-3h4l2 3" /><circle cx="12" cy="13.5" r="3.5" /></>),
   Play: make("Play", <path d="M8 5l11 7-11 7z" />),
   Power: make("Power", <><path d="M12 3v8" /><path d="M6.3 7a8 8 0 1011.4 0" /></>),
+  Pin: make("Pin", <><path d="M9 4h6l-1 6 3 3H7l3-3z" /><path d="M12 13v7" /></>),
+  Summary: make("Summary", <><path d="M5 5h14M5 10h14M5 15h8" /><path d="M16 17l2 2 3-4" /></>),
+  User: make("User", <><circle cx="12" cy="8" r="3.5" /><path d="M5 20c1-4 4-5.5 7-5.5s6 1.5 7 5.5" /></>),
 };
 
 export type IconName = keyof typeof Icon;

@@ -23,6 +23,9 @@ export function trustedPage(input: string, entry: string): boolean {
 
 // Match the raw form so URL normalization cannot reinterpret slashes or dot segments.
 export function deepLink(input: string): string | undefined {
+  // Single sign-on returns here from the system browser with a one-time code (see apps/web features/auth).
+  const auth = /^botyard:\/\/auth\/?\?code=([A-Za-z0-9_-]{8,512})$/.exec(input);
+  if (auth) return "/auth?code=" + auth[1];
   const match = /^botyard:\/\/(chats(?:\/[A-Za-z0-9_-]{1,128})?|bots|computers|routines|webhooks|marketplace|settings|more)\/?$/.exec(input);
   return match && match[0] === input ? "/" + match[1] : undefined;
 }

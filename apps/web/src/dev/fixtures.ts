@@ -5,12 +5,31 @@
  *
  * Open http://localhost:5181/dev/fixtures?to=/chats/c_atlas&theme=dark
  * Fixture mode then lasts for the tab (sessionStorage) until you close it.
+ *
+ *   as=member        sign in as a member (member-shaped bots, messages, stream)
+ *   auth=signed-out  no session: the app shows sign-in
+ *   auth=setup       a server with no users yet: the app shows first-run setup
+ *   sso=1            the server also offers single sign-on ("Pocket ID")
  */
-import type { Bot, Computer, Conversation, Message, Routine } from "@botyard/core";
+import { forMemberBot, forMemberMessage, forMemberStreamMetadata, type Bot, type Checkpoint, type Computer, type Conversation, type Message, type PublicUser, type Routine } from "@botyard/core";
 import { setFetch } from "../lib/api.ts";
 import { setThemePreference } from "../lib/theme.ts";
 
 const FLAG = "botyard.fixtures";
+const OPTIONS = "botyard.fixtures.options";
+
+interface FixtureOptions {
+  as: "admin" | "member";
+  auth: "signed-in" | "signed-out" | "setup";
+  sso: boolean;
+}
+function options(): FixtureOptions {
+  try {
+    return { as: "admin", auth: "signed-in", sso: false, ...(JSON.parse(sessionStorage.getItem(OPTIONS) ?? "{}") as Partial<FixtureOptions>) };
+  } catch {
+    return { as: "admin", auth: "signed-in", sso: false };
+  }
+}
 const T0 = new Date();
 T0.setHours(10, 40, 0, 0);
 const at = (min: number) => T0.getTime() + min * 60_000;
@@ -64,12 +83,22 @@ export const fixtureComputers = (): Computer[] => [
   comp("k_pike", "b_pike", "pike-01", "idle", { startedAt: now() - 7_200_000, idleSince: now() - 60_000, shutdownAt: now() + 9 * 60_000 + 41_000 }),
 ];
 
-const conv = (id: string, kind: Conversation["kind"], title: string, botIds: string[], preview: string, last: number, maxBotTurns = 3): Conversation => ({
+export const fixtureUsers: PublicUser[] = [
+  { id: "u_ada", email: "ada@example.com", name: "Ada Okafor", role: "admin", disabled: false, hasPassword: true, lastLoginAt: at(-30), createdAt: at(-20_000), updatedAt: at(-20_000) },
+  { id: "u_mo", email: "mo@example.com", name: "Mo Lindqvist", role: "member", disabled: false, hasPassword: true, lastLoginAt: at(-200), createdAt: at(-15_000), updatedAt: at(-15_000) },
+  { id: "u_sam", email: "sam@example.com", name: "Sam Reyes", role: "member", disabled: false, hasPassword: false, createdAt: at(-9_000), updatedAt: at(-9_000) },
+  { id: "u_kit", email: "kit@example.com", name: "Kit Ward", role: "member", disabled: true, hasPassword: true, lastLoginAt: at(-30_000), createdAt: at(-40_000), updatedAt: at(-1_000) },
+];
+const viewer = (): PublicUser => (options().as === "member" ? fixtureUsers[1]! : fixtureUsers[0]!);
+
+const conv = (id: string, kind: Conversation["kind"], title: string, botIds: string[], preview: string, last: number, maxBotTurns = 3, memberIds: string[] = []): Conversation => ({
   id,
   kind,
   title,
   botIds,
   maxBotTurns,
+  ownerId: "u_ada",
+  memberIds,
   lastMessageAt: last,
   lastMessagePreview: preview,
   createdAt: at(-10_000),
@@ -81,7 +110,7 @@ export const fixtureConversations: Conversation[] = [
   conv("c_juno", "direct", "Juno", ["b_juno"], "Staging deploy check passed.", at(4)),
   conv("c_pike", "direct", "Pike", ["b_pike"], "Tagged 6 new tickets as billing.", at(-42)),
   conv("c_wren", "direct", "Wren", ["b_wren"], "Draft for v2.4 is ready to review.", at(-1500)),
-  conv("g_launch", "group", "Launch room", ["b_atlas", "b_juno", "b_wren"], "3 of 3 bot turns used — waiting for you", at(205)),
+  conv("g_launch", "group", "Launch room", ["b_atlas", "b_juno", "b_wren"], "3 of 3 bot turns used — waiting for you", at(205), 3, ["u_mo", "u_sam"]),
   conv("g_support", "group", "Support rota", ["b_pike", "b_juno"], "Pike: Escalated one to Juno.", at(-2900)),
 ];
 
@@ -91,9 +120,41 @@ const msg = (id: string, conversationId: string, author: Message["author"], part
   author,
   role: author.type === "user" ? "user" : author.type === "bot" ? "assistant" : "system",
   parts,
-  meta: model ? { model } : {},
+  meta: model ? { model, provider: "p_or", inputTokens: 1840, outputTokens: 412 } : {},
   createdAt,
 });
+
+/** c_atlas: the first two messages are summarised; the first is pinned. */
+const fixtureCheckpoints: Record<string, Checkpoint[]> = {
+  c_atlas: [
+    {
+      id: "cp2",
+      conversationId: "c_atlas",
+      coversThrough: "m2",
+      messagesCovered: 2,
+      previousId: "cp1",
+      summary:
+        "The person asked Atlas to verify the webhook retry fix on harbor-api and, if it passes, tell Dana.\n\n- Atlas ran the webhook suite three times on fix/webhook-retry: all 77 tests passed each run.\n- The fix uses exponential backoff with jitter (capped at 30s) and idempotency keys of the form dlv:<deliveryId>.\n- Juno confirmed staging runs the fix build.",
+      tokensBefore: 18_420,
+      tokensAfter: 2_310,
+      model: { provider: "p_or", model: "openai/gpt-6-mini" },
+      reason: "threshold",
+      createdAt: at(5),
+    },
+    {
+      id: "cp1",
+      conversationId: "c_atlas",
+      coversThrough: "m1",
+      messagesCovered: 1,
+      summary: "The person asked Atlas to verify the webhook retry fix.",
+      tokensBefore: 9_100,
+      tokensAfter: 1_020,
+      model: { provider: "p_or", model: "openai/gpt-6-mini" },
+      reason: "manual",
+      createdAt: at(3),
+    },
+  ],
+};
 const user = { type: "user" } as const;
 const b = (botId: string) => ({ type: "bot", botId }) as const;
 const text = (t: string) => ({ type: "text", text: t, state: "done" });
@@ -109,7 +170,7 @@ Test Files  5 passed (5)
 
 export const fixtureMessages: Record<string, Message[]> = {
   c_atlas: [
-    msg("m1", "c_atlas", user, [text("Can you check whether the retry fix on `harbor-api` actually passes the flaky webhook tests? If it does, send Dana a short note.")], at(2)),
+    { ...msg("m1", "c_atlas", user, [text("Can you check whether the retry fix on `harbor-api` actually passes the flaky webhook tests? If it does, send Dana a short note.")], at(2)), pinned: true },
     msg(
       "m2",
       "c_atlas",
@@ -213,7 +274,7 @@ function chatStream(): Response {
   const id = `live_${Date.now()}`;
   const words = "Got it. This is a fixture reply streamed in the AI SDK UI message format, so you can try the composer, the stop button and auto-scroll without a server.".split(" ");
   const chunks: unknown[] = [
-    { type: "start", messageId: id, messageMetadata: { botId: "b_atlas", model: "anthropic/claude-sonnet-5.5", createdAt: Date.now() } },
+    { type: "start", messageId: id, messageMetadata: streamMeta({ botId: "b_atlas", model: "anthropic/claude-sonnet-5.5", provider: "p_or", createdAt: Date.now() }) },
     { type: "start-step" },
     { type: "text-start", id: "t" },
     ...words.map((w, i) => ({ type: "text-delta", id: "t", delta: (i ? " " : "") + w })),
@@ -236,6 +297,14 @@ function chatStream(): Response {
   return new Response(body, { headers: { "Content-Type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" } });
 }
 
+const isMember = () => options().as === "member";
+const streamMeta = (meta: Record<string, unknown>) => (isMember() ? forMemberStreamMetadata(meta) : meta);
+const botsFor = () => (isMember() ? fixtureBots.map((b) => forMemberBot(b) as Bot) : fixtureBots);
+const messagesFor = (id: string) => (fixtureMessages[id] ?? []).map((m) => (isMember() ? forMemberMessage(m) : m));
+const checkpointsFor = (id: string) =>
+  (fixtureCheckpoints[id] ?? []).map((cp) => (isMember() ? ({ ...cp, model: undefined } as unknown as Checkpoint) : cp));
+const forbidden = () => json({ error: { code: "forbidden", message: "Only an admin can do this." } }, 403);
+
 export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.origin);
   const method = (init?.method ?? "GET").toUpperCase();
@@ -243,9 +312,22 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
   let m: RegExpMatchArray | null;
   await new Promise((r) => setTimeout(r, 80));
 
+  const opts = options();
+  if (p === "/api/auth/config") return json({ setupRequired: opts.auth === "setup", local: { enabled: true }, oidc: { enabled: opts.sso, name: "Pocket ID" } });
+  if (p === "/api/auth/login" || p === "/api/auth/setup") {
+    sessionStorage.setItem(OPTIONS, JSON.stringify({ ...opts, auth: "signed-in" }));
+    return json({ token: "fixture-token", expiresAt: Date.now() + 86_400_000, user: viewer() });
+  }
+  if (opts.auth !== "signed-in" && p.startsWith("/api/")) return json({ error: { code: "unauthorized", message: "Sign in to continue." } }, 401);
+  if (p === "/api/auth/me") return json(viewer());
+  if (p === "/api/auth/logout") {
+    sessionStorage.setItem(OPTIONS, JSON.stringify({ ...opts, auth: "signed-out" }));
+    return json({ ok: true });
+  }
+  if (p === "/api/users") return isMember() ? forbidden() : json({ items: fixtureUsers });
   if (p === "/api/events") return new Response(new ReadableStream({ start() {} }), { headers: { "Content-Type": "text/event-stream" } });
   if (p === "/api/chat" && method === "POST") return chatStream();
-  if (p === "/api/bots") return json({ items: fixtureBots });
+  if (p === "/api/bots") return json({ items: botsFor() });
   if (p === "/api/computers") return json({ items: fixtureComputers() });
   if (p === "/api/conversations") return json({ items: fixtureConversations });
   if (p === "/api/routines") return json({ items: routines });
@@ -253,7 +335,16 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     const c = fixtureConversations.find((x) => x.id === m![1]);
     return c ? json(c) : json({ error: { code: "not_found", message: "That chat doesn't exist." } }, 404);
   }
-  if ((m = p.match(/^\/api\/conversations\/([^/]+)\/messages$/))) return json({ items: fixtureMessages[m[1]!] ?? [] });
+  if ((m = p.match(/^\/api\/conversations\/([^/]+)\/messages$/))) return json({ items: messagesFor(m[1]!) });
+  if ((m = p.match(/^\/api\/conversations\/([^/]+)\/checkpoints$/))) return json({ items: checkpointsFor(m[1]!) });
+  if ((m = p.match(/^\/api\/conversations\/([^/]+)\/compact$/)))
+    return json({ error: { code: "nothing_to_compact", message: "There is nothing to summarise yet." } }, 409);
+  if ((m = p.match(/^\/api\/conversations\/([^/]+)\/messages\/([^/]+)\/pin$/))) {
+    const message = (fixtureMessages[m[1]!] ?? []).find((x) => x.id === m![2]);
+    if (!message) return json({ error: { code: "not_found", message: "Message not found." } }, 404);
+    message.pinned = (JSON.parse(String(init?.body ?? "{}")) as { pinned?: boolean }).pinned === true;
+    return json(isMember() ? forMemberMessage(message) : message);
+  }
   if ((m = p.match(/^\/api\/conversations\/([^/]+)\/approvals$/))) return json({ ok: true });
   if ((m = p.match(/^\/api\/bots\/([^/]+)\/capabilities$/))) {
     return json(
@@ -277,7 +368,18 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
 /** Installs the fixture API when the tab is in fixture mode. */
 export function maybeInstallFixtures(): void {
   const params = new URLSearchParams(location.search);
-  if (location.pathname.startsWith("/dev/fixtures")) sessionStorage.setItem(FLAG, "1");
+  if (location.pathname.startsWith("/dev/fixtures")) {
+    sessionStorage.setItem(FLAG, "1");
+    const auth = params.get("auth");
+    sessionStorage.setItem(
+      OPTIONS,
+      JSON.stringify({
+        as: params.get("as") === "member" ? "member" : "admin",
+        auth: auth === "signed-out" || auth === "setup" ? auth : "signed-in",
+        sso: params.get("sso") === "1",
+      } satisfies FixtureOptions),
+    );
+  }
   if (sessionStorage.getItem(FLAG) !== "1") return;
   const theme = params.get("theme");
   if (theme === "dark" || theme === "light" || theme === "system") setThemePreference(theme);

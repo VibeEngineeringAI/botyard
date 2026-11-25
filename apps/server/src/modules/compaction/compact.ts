@@ -1,0 +1,78 @@
+import { ConditionFailedError, keys, newId, type Checkpoint, type CompactOptions } from "@botyard/core";
+import { HttpError, need, type AppContext } from "../../context.ts";
+import { acquire } from "./lease.ts";
+import { context, conversationDoc, messages } from "./store.ts";
+import { chooseCut, contextTokens, entryFor, inputAllowance, safeCuts, speakerNames, summarize } from "./summary.ts";
+
+type Options = CompactOptions & { reason: Checkpoint["reason"]; force?: boolean };
+
+export async function compact(ctx: AppContext, id: string, options: Options, invocation?: "manual" | "rebuild" | { expectedPointer: string | null }) {
+  const lease = await acquire(ctx, id);
+  if (!lease) {
+    if (typeof invocation === "string") throw new HttpError(409, "busy", "A compaction is already running for this conversation.");
+    return null;
+  }
+  try {
+    const doc = await conversationDoc(ctx, id);
+    if (typeof invocation === "object" && invocation.expectedPointer !== (doc.data.latestCheckpointId ?? null)) return null;
+    const history = await context(ctx, doc.data);
+    const previous = history.checkpoint;
+    const rebuilding = invocation === "rebuild";
+    if (rebuilding && !previous) return null;
+    const model = need(ctx, "text");
+    const names = await speakerNames(ctx, doc.data.botIds);
+    const estimate = (summary: string, visible: typeof history.messages) =>
+      contextTokens(model, summary, visible, names, options.botId);
+    const before = estimate(previous?.summary ?? "", [...history.pinned, ...history.messages]);
+    if (!options.force && before <= options.budgetTokens) return null;
+    const cuts = rebuilding ? [] : safeCuts(history.messages, options.settings.keepRecentMessages);
+    if (!rebuilding && !cuts.length) return null;
+    const allowance = await inputAllowance(ctx, options);
+    const eligible = rebuilding ? await messages(ctx, id, undefined, previous!.coversThrough) : history.messages.slice(0, cuts.at(-1));
+    if (rebuilding && (eligible.length !== previous!.messagesCovered || eligible.at(-1)?.id !== previous!.coversThrough)) {
+      throw new HttpError(409, "incomplete_transcript", "The original transcript is incomplete.");
+    }
+    const source = eligible.map(m => entryFor(m, names, options.settings.toolOutputChars));
+    const count = rebuilding ? eligible.length : chooseCut(model, cuts, source, previous?.summary ?? "", allowance, options.settings.summaryMaxTokens);
+    const covered = eligible.slice(0, count);
+    const material = source.slice(0, count);
+    if (previous && !rebuilding) material.unshift({ speaker: "Previous summary", text: previous.summary });
+    const generated = await summarize(ctx, id, options, material, allowance, lease.signal);
+    lease.signal.throwIfAborted();
+    const pinned = rebuilding ? history.pinned : [...history.pinned, ...covered.filter(m => m.pinned)];
+    const item: Checkpoint = {
+      id: newId("ckpt", ctx.now()), conversationId: id, reason: options.reason, createdAt: ctx.now(),
+      coversThrough: covered.at(-1)!.id, messagesCovered: covered.length + (rebuilding ? 0 : previous?.messagesCovered ?? 0),
+      ...(previous && { previousId: previous.id }), summary: generated.text, model: generated.choice,
+      tokensBefore: before, tokensAfter: estimate(generated.text, [...pinned, ...history.messages.slice(rebuilding ? 0 : count)]),
+    };
+    const pk = keys.messages(id);
+    try {
+      await ctx.docs.transact(pk, [
+        { type: "check", sk: lease.holder, condition: "exists" },
+        { type: "put", sk: keys.checkpoint(item.id), data: item, condition: "absent" },
+      ]);
+    } catch (error) {
+      if (error instanceof ConditionFailedError) return null;
+      throw error;
+    }
+    try {
+      await ctx.docs.put(doc.pk, doc.sk, { ...doc.data, latestCheckpointId: item.id }, {
+        condition: { version: doc.version }, expiresAt: doc.expiresAt,
+      });
+    } catch (error) {
+      // Only a definite CAS failure proves this checkpoint was never linked.
+      if (!(error instanceof ConditionFailedError)) throw error;
+      await ctx.docs.delete(pk, keys.checkpoint(item.id), { condition: { version: 1 } });
+      return null;
+    }
+    ctx.events.publish({ type: "checkpoint.created", conversationId: id, checkpointId: item.id });
+    return item;
+  } finally {
+    await lease.release();
+  }
+}
+
+export function rebuildCheckpoint(ctx: AppContext, id: string, options: CompactOptions) {
+  return compact(ctx, id, { ...options, reason: "manual", force: true }, "rebuild");
+}

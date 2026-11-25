@@ -1,12 +1,20 @@
 import { readLocal, writeLocal } from "./storage.ts";
 
 /**
- * Where the API lives and how to authenticate. Desktop and mobile shells load
- * the client from file:// or capacitor://, so the base URL can be set at build
- * time (VITE_API_URL) and overridden per device (Settings).
+ * Where the API lives and how this device authenticates to it.
+ *
+ * - Served from the server's own origin (the usual web deployment, or the Vite
+ *   dev proxy): the server's HttpOnly session cookie does the work. Requests
+ *   go out with `credentials: "include"` and no token is ever stored.
+ * - Anywhere else (desktop `app://`, Capacitor, or a different API address set
+ *   at build time or under Settings → This device): the session token returned
+ *   by sign-in is kept in this device's localStorage and sent as a bearer.
+ *   It never goes in a URL.
  */
 const BASE_KEY = "botyard.apiBaseUrl";
-const TOKEN_KEY = "botyard.apiToken";
+const SESSION_KEY = "botyard.sessionToken";
+/** The old per-device "API token" setting, replaced by sign-in. Removed when seen. */
+const LEGACY_TOKEN_KEY = "botyard.apiToken";
 
 export function getApiBaseUrl(): string {
   const override = readLocal(BASE_KEY);
@@ -14,16 +22,37 @@ export function getApiBaseUrl(): string {
   return (override || fromEnv || "").replace(/\/+$/, "");
 }
 
+/** Changing the server signs this device out: a session belongs to one server. */
 export function setApiBaseUrl(url: string | null): void {
-  writeLocal(BASE_KEY, url ? url.trim() : null);
+  const next = url ? url.trim().replace(/\/+$/, "") : null;
+  if ((next || "") !== (readLocal(BASE_KEY) || "")) setSessionToken(null);
+  writeLocal(BASE_KEY, next);
 }
 
-export function getApiToken(): string | null {
-  return readLocal(TOKEN_KEY);
+export type CredentialMode = "cookie" | "bearer";
+
+/** Cookie when the API is on the page's own http(s) origin, bearer otherwise. */
+export function credentialMode(): CredentialMode {
+  const loc = globalThis.location;
+  if (!loc || !/^https?:$/.test(loc.protocol)) return "bearer";
+  const base = getApiBaseUrl();
+  if (!base) return "cookie";
+  const url = URL.parse(base, loc.href);
+  return url && url.origin === loc.origin ? "cookie" : "bearer";
 }
 
-export function setApiToken(token: string | null): void {
-  writeLocal(TOKEN_KEY, token ? token.trim() : null);
+export function getSessionToken(): string | null {
+  return readLocal(SESSION_KEY);
+}
+
+export function setSessionToken(token: string | null): void {
+  writeLocal(SESSION_KEY, token);
+  writeLocal(LEGACY_TOKEN_KEY, null);
+}
+
+/** Keeps the token from a sign-in response when this device authenticates with bearer tokens. */
+export function rememberSession(token: string): void {
+  setSessionToken(credentialMode() === "bearer" ? token : null);
 }
 
 /** Absolute or same-origin URL for an API path such as `/api/bots`. */
@@ -32,6 +61,11 @@ export function apiUrl(path: string): string {
 }
 
 export function authHeaders(): Record<string, string> {
-  const token = getApiToken();
+  const token = getSessionToken();
   return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+/** The `credentials` every authenticated request uses. */
+export function fetchCredentials(): RequestCredentials {
+  return credentialMode() === "cookie" ? "include" : "omit";
 }

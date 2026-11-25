@@ -34,7 +34,8 @@ export async function listBots(ctx: AppContext) {
   return (await queryAll<Bot>(ctx.docs, keys.workspace, { prefix: keys.bot("") })).map(doc => doc.data);
 }
 
-export function providerIds(routing: ModelRouting) {
+export function providerIds(routing: ModelRouting | undefined) {
+  if (!routing) return new Set<string>();
   const refs = [routing.primary, ...routing.fallbacks];
   if (routing.cheap) refs.push(routing.cheap);
   return new Set(refs.map(ref => ref.provider));

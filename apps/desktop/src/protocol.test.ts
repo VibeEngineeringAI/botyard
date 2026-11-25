@@ -46,6 +46,12 @@ it("permits an HTTP(S) external URL", () => expect(externalUrl("https://example.
 it.each(["botyard://chats/../settings", "botyard://chats/%2f", "botyard://user@settings", "botyard://settings?x=1", "botyard://chats//evil"])("rejects malformed deep link %s", link => {
   expect(deepLink(link)).toBeUndefined();
 });
+it("turns the single sign-on return link into the app's auth route", () => {
+  expect(deepLink("botyard://auth?code=abcDEF123_-xyz")).toBe("/auth?code=abcDEF123_-xyz");
+  for (const link of ["botyard://auth", "botyard://auth?code=short", "botyard://auth?code=abc12345&next=//evil", "botyard://auth?code=abc%2012345", "botyard://auth/x?code=abc12345"]) {
+    expect(deepLink(link)).toBeUndefined();
+  }
+});
 it("accepts section and conversation routes", () => {
   expect(deepLink("botyard://settings")).toBe("/settings");
   expect(deepLink("botyard://chats/conv_123")).toBe("/chats/conv_123");

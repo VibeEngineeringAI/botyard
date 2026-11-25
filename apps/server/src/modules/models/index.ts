@@ -1,9 +1,46 @@
+import { ModelProfileInput, ModelProfilePatch, ModelPolicyInput, ModelPolicyPatch } from "@botyard/core";
 import type { ServerModule } from "../../context.ts";
+import { requireAdmin } from "../../lib/auth.ts";
+import { readJson } from "../../lib/http.ts";
+import { readPatch } from "../bots/workspace.ts";
+import { catalog } from "./catalog.ts";
+import { directory } from "./directory.ts";
+import { routingLog } from "./routing-log.ts";
 
-/** Placeholder. The owner of this module replaces this file. */
-const module: ServerModule = {
+const models: ServerModule = {
   name: "models",
-  setup() {},
-};
+  async setup(app, ctx) {
+    const store = catalog(ctx);
+    const log = routingLog(ctx);
+    ctx.services.models = directory(ctx, store, log.record);
+    await store.seed();
 
-export default module;
+    app.use("/api/models/*", async (c, next) => {
+      requireAdmin(c);
+      await store.seed();
+      await next();
+    });
+    app.use("/api/routing/*", async (c, next) => {
+      requireAdmin(c);
+      await next();
+    });
+    app.get("/api/models/profiles", async c => c.json({ items: (await store.profiles()).map(doc => doc.data) }));
+    app.post("/api/models/profiles", async c => c.json(await store.saveProfile(await readJson(c, ModelProfileInput)), 201));
+    app.patch("/api/models/profiles/:id", async c => c.json(await store.saveProfile(await readPatch(c, ModelProfilePatch), c.req.param("id"))));
+    app.delete("/api/models/profiles/:id", async c => c.json(await store.deleteProfile(c.req.param("id"))));
+    app.get("/api/models/policies", async c => c.json({ items: (await store.policies()).map(doc => doc.data) }));
+    app.get("/api/models/policies/:id", async c => c.json((await store.getPolicy(c.req.param("id"))).data));
+    app.post("/api/models/policies", async c => c.json(await store.savePolicy(await readJson(c, ModelPolicyInput)), 201));
+    app.patch("/api/models/policies/:id", async c => c.json(await store.savePolicy(await readPatch(c, ModelPolicyPatch), c.req.param("id"))));
+    app.delete("/api/models/policies/:id", async c => c.json(await store.deletePolicy(c.req.param("id"))));
+    app.post("/api/models/policies/:id/default", async c => c.json(await store.setDefault(c.req.param("id"))));
+    app.get("/api/routing/decisions", async c => c.json(await log.list(c.req.query())));
+    app.get("/api/routing/decisions/:id", async c => c.json(await log.get(c.req.param("id"))));
+    app.get("/api/routing/summary", async c => {
+      const { totals, limited } = await log.summary(c.req.query("days"));
+      if (limited) c.header("X-Botyard-Summary-Limited", "true");
+      return c.json(totals);
+    });
+  },
+};
+export default models;

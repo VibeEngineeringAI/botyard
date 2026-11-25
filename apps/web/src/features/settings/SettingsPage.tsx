@@ -6,21 +6,36 @@ import { api } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Card, ColumnHeader, DefinitionList, ListSkeleton, Mono, PageHeader, Pill, QueryState, sideNavItem } from "../../ui/index.ts";
+import { useViewer } from "../../lib/viewer.tsx";
+import { AccountSection } from "./AccountSection.tsx";
 import { DeviceSettings } from "./DeviceSettings.tsx";
 import { ProvidersSection } from "./ProvidersSection.tsx";
 import { SettingsSection } from "./SettingsSection.tsx";
 import { StorageSection } from "./StorageSection.tsx";
+import { UsersSection } from "./UsersSection.tsx";
 
-const sections = [
+const adminSections = [
   { id: "providers", label: "Model providers" },
   { id: "storage", label: "Storage" },
   { id: "server", label: "Server" },
+  { id: "users", label: "Users" },
+  { id: "account", label: "Account" },
+  { id: "device", label: "This device" },
+] as const;
+const memberSections = [
+  { id: "account", label: "Account" },
   { id: "device", label: "This device" },
 ] as const;
 
-/** /settings: model providers, storage, server facts, and this device's preferences. */
+/**
+ * /settings. Admins: model providers, storage, server facts, users, their
+ * account and this device. Members: their account and this device only (the
+ * rest is admin-only on the server, so it is not even requested).
+ */
 export function SettingsPage() {
-  const settings = useQuery({ queryKey: qk.settings, queryFn: api.settings.get });
+  const { isAdmin } = useViewer();
+  const sections = isAdmin ? adminSections : memberSections;
+  const settings = useQuery({ queryKey: qk.settings, queryFn: api.settings.get, enabled: isAdmin });
   const hash = useRouterState({ select: (s) => s.location.hash });
 
   // Deep links such as /settings#providers (the bot editor links there).
@@ -54,7 +69,7 @@ export function SettingsPage() {
         <PageHeader
           title="Settings"
           subtitle={
-            settings.data ? (
+            isAdmin && settings.data ? (
               <>
                 Self-hosted · <Mono>botyard {settings.data.version}</Mono>
               </>
@@ -65,15 +80,21 @@ export function SettingsPage() {
         />
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex w-full max-w-[1040px] flex-col gap-8 p-4 pb-10 shell:p-6">
-            <ProvidersSection />
-            <QueryState query={settings} loading={<ListSkeleton rows={3} label="Loading settings" />} errorTitle="Couldn't load the server settings">
-              {(s) => (
-                <>
-                  <StorageSection settings={s} />
-                  <ServerSection settings={s} />
-                </>
-              )}
-            </QueryState>
+            {isAdmin && (
+              <>
+                <ProvidersSection />
+                <QueryState query={settings} loading={<ListSkeleton rows={3} label="Loading settings" />} errorTitle="Couldn't load the server settings">
+                  {(s) => (
+                    <>
+                      <StorageSection settings={s} />
+                      <ServerSection settings={s} />
+                    </>
+                  )}
+                </QueryState>
+                <UsersSection />
+              </>
+            )}
+            <AccountSection />
             <section id="device" aria-label="This device" className="scroll-mt-4">
               <DeviceSettings />
             </section>
@@ -94,23 +115,24 @@ function ServerSection({ settings }: { settings: SettingsView }) {
             ["Version", <Mono key="v">{settings.version}</Mono>],
             ["Public URL", <Mono key="u">{settings.publicUrl}</Mono>],
             [
-              "API token",
+              "Service token",
               settings.auth.tokenRequired ? (
                 <Pill key="t" tone="ready" dot>
-                  Required
+                  Set
                 </Pill>
               ) : (
                 <Pill key="t" tone="idle" dot="hollow">
-                  Not required
+                  Not set
                 </Pill>
               ),
             ],
           ]}
         />
         <p className="m-0 text-[12px] text-subtle">
+          Everyone signs in with their own account.{" "}
           {settings.auth.tokenRequired
-            ? "Every app and script needs the token (BOTYARD_API_TOKEN) to use the API."
-            : "Anyone who can reach the server can use it. Set BOTYARD_API_TOKEN on the server to require a token."}{" "}
+            ? "Scripts can also call the API as an admin with the service token (BOTYARD_API_TOKEN)."
+            : "Set BOTYARD_API_TOKEN on the server to let scripts call the API as an admin."}{" "}
           Webhooks and links use the public URL (BOTYARD_PUBLIC_URL).
         </p>
       </Card>

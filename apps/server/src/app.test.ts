@@ -32,11 +32,21 @@ describe("server skeleton", async () => {
 });
 
 describe("api token", async () => {
-  const { app, close } = await createTestApp({ config: { apiToken: "s3cret" } });
+  const { app, close } = await createTestApp({ config: { apiToken: "s3cret" }, testDefaultViewer: null });
   afterAll(close);
 
-  it("rejects requests without the token and accepts them with it", async () => {
-    expect((await app.request("/api/health")).status).toBe(401);
-    expect((await app.request("/api/health", { headers: { authorization: "Bearer s3cret" } })).status).toBe(200);
+  it("rejects requests without the token and accepts it as a bearer only", async () => {
+    expect((await app.request("/api/settings")).status).toBe(401);
+    expect((await app.request("/api/settings?token=s3cret")).status).toBe(401);
+    expect((await app.request("/api/settings", { headers: { authorization: "Bearer s3cret" } })).status).toBe(200);
+    expect((await app.request("/api/settings", { headers: { authorization: "Bearer s3cres" } })).status).toBe(401);
+  });
+
+  it("keeps health public but terse for anonymous callers", async () => {
+    const anonymous = await app.request("/api/health");
+    expect(anonymous.status).toBe(200);
+    expect(await anonymous.json()).toEqual({ ok: true, version: expect.any(String) });
+    const admin = await app.request("/api/health", { headers: { authorization: "Bearer s3cret" } });
+    expect(await admin.json()).toMatchObject({ storage: { documents: "memory" } });
   });
 });
