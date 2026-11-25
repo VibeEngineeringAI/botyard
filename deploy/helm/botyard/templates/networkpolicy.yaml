@@ -1,0 +1,25 @@
+{{- if .Values.networkPolicy.enabled }}
+# The server takes requests only from the web pod. Its outbound traffic is left open: it has
+# to reach model providers, storage and identity providers. Bot computers are confined
+# separately, inside the server (see computers.netAllow).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "botyard.fullname" . }}-server
+  labels:
+    {{- include "botyard.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "botyard.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: server
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "botyard.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: web
+      ports:
+        - port: 8787
+{{- end }}

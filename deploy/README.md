@@ -1,0 +1,80 @@
+# Deploying Botyard to Kubernetes
+
+A Helm chart in `deploy/helm/botyard` and two container images built from `deploy/docker`.
+
+## What gets deployed
+
+| Piece | What it is |
+|---|---|
+| `botyard-web` Deployment | nginx serving the web client. It also proxies `/api` and `/hooks` to the server, so the browser sees one origin and there is one Service to expose. |
+| `botyard-server` Deployment | The API server, one pod. Bot computers run inside this pod. |
+| Data volume | A claim mounted at `/data`: the SQLite file, local files, and the disks of running computers. |
+| Secret | The key that encrypts stored secrets, the first admin's password, and any storage or sign-in credentials. Kept on uninstall. |
+| Ingress or HTTPRoute | Optional. Points at the web Service. |
+
+Both pods run as a non-root user with a read-only root filesystem and every capability dropped. Neither uses the Kubernetes API.
+
+## Why there is no operator
+
+A bot's computer is an [unkernel](https://github.com/pithings/unkernel) VM: a Linux kernel compiled to WebAssembly that runs as an ordinary child process of the server. It needs no KVM, no privileged pod and no device access, so there is nothing for Kubernetes to schedule or for an operator to reconcile. The server's own coordinator already does the lifecycle work an operator would: it boots a computer when a bot needs one, hands out leases, shuts it down when idle, evicts the least recently used one when full, and snapshots its disk to object storage so it comes back after a restart.
+
+What that design costs:
+
+- **One server pod.** A request for a computer that lives in another pod is refused, not forwarded, so the chart refuses `server.replicas` above 1.
+- **Computers share the pod's memory.** Budget about 300 MiB for the server plus about 200 MiB per running computer (four at once by default).
+- **A pod restart stops every running computer.** They are snapshotted on shutdown and restored on next use.
+
+The step after this, if you outgrow one pod, is a computer provider that starts one pod per computer. The coordinator would create those pods itself through the Kubernetes API; that needs a ServiceAccount with rights to manage pods, and still no custom resources. An operator with its own `Computer` resource only becomes worth it if you want to manage computers with `kubectl` or GitOps.
+
+## Install
+
+1. **Build and push the images** to a registry your cluster can pull from:
+
+   ```sh
+   deploy/build-images.sh <registry>        # prints the image flags for Helm
+   ```
+
+2. **Install the chart.** `publicUrl` must be the exact address people will open; sign-in and cookies depend on it.
+
+   ```sh
+   helm upgrade --install botyard deploy/helm/botyard -n botyard --create-namespace \
+     --set publicUrl=https://botyard.example.com \
+     --set image.server.repository=<registry>/botyard-server --set image.server.tag=<tag> \
+     --set image.web.repository=<registry>/botyard-web --set image.web.tag=<tag> \
+     --set auth.adminEmail=you@example.com --set auth.adminPassword='<choose one>' \
+     --set ingress.enabled=true --set ingress.className=<class> --set ingress.host=botyard.example.com
+   ```
+
+   `deploy/helm/values-k3s-tailscale.example.yaml` is a ready example for k3s with the Tailscale ingress controller.
+
+3. **Check it:** `helm -n botyard test botyard`.
+
+Without `auth.adminEmail` and `auth.adminPassword` the server prints a one-time setup code in its log, and the first visitor finishes setup in the browser.
+
+To try it with no ingress: install with `publicUrl=http://localhost:8080` and run `kubectl -n botyard port-forward svc/botyard 8080:80`.
+
+## Storage
+
+The defaults (`sqlite` documents, `fs` files) keep everything on the data volume. That is the simplest setup, and it ties the server to the node that holds the volume when the storage class is node-local.
+
+| Setting | Values | Notes |
+|---|---|---|
+| `storage.documents.driver` | `sqlite`, `dynamodb`, `firestore`, `cosmos`, `memory` | `sqlite` allows one server pod. |
+| `storage.objects.driver` | `fs`, `s3`, `gcs`, `azure-blob`, `memory` | `s3` works with SeaweedFS and MinIO: set `endpoint` and `forcePathStyle`. |
+| `serviceAccount.annotations` | | For cloud storage without static keys (IRSA, GKE or Azure workload identity). |
+| `persistence.enabled` | `true` | With cloud documents and files the volume only holds computer disks, which are restored from snapshots; `false` (an emptyDir) is then enough. |
+
+Putting files on object storage is worth doing even with SQLite: computer snapshots then survive the loss of the node.
+
+## Operating it
+
+- **Back up the secret key.** `kubectl -n botyard get secret botyard -o jsonpath='{.data.secret-key}' | base64 -d`. Without it, saved provider keys, webhook secrets and install secrets cannot be read. The chart generates it once and keeps it across upgrades.
+- **Upgrades** stop the old server pod before starting the new one (the volume and SQLite allow one writer), so expect a short gap. Running computers are snapshotted first; `server.terminationGracePeriodSeconds` is the time allowed.
+- **Uninstall** keeps the Secret and the data claim. Delete them yourself to remove the data.
+- **Webhooks from the internet** need the address reachable from the sender. Only `/hooks/` has to be public.
+- **Bot computers and the cluster network.** Computers can reach the public internet only. Private ranges, which include the pod and service networks, are refused. Allow specific hosts with `computers.netAllow`, for example a model server inside the cluster.
+- **Real client addresses.** `web.trustedProxies` lists the networks whose `X-Forwarded-For` nginx believes. The default covers the usual pod networks; narrow it to your ingress controller if other pods can reach the web Service.
+
+## Not verified
+
+The chart was rendered and accepted by a real API server in a dry run, and the two images were run together with the chart's nginx config, locked down as the pods are, through the full end-to-end script. See the project log for whether it has been installed on a cluster. The cloud storage settings in the chart are untested against real cloud accounts, as are the Gateway API route and workload identity.

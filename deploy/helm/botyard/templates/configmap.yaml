@@ -1,0 +1,130 @@
+{{- $docs := .Values.storage.documents }}
+{{- $objs := .Values.storage.objects }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "botyard.fullname" . }}-env
+  labels:
+    {{- include "botyard.labels" . | nindent 4 }}
+data:
+  BOTYARD_PORT: "8787"
+  BOTYARD_PUBLIC_URL: {{ .Values.publicUrl | quote }}
+  BOTYARD_DATA_DIR: /data
+  # Requests arrive through the web pod's nginx, which sets X-Forwarded-For to the real client.
+  BOTYARD_TRUST_PROXY: "1"
+  BOTYARD_DOCUMENTS: {{ $docs.driver | quote }}
+  BOTYARD_OBJECTS: {{ $objs.driver | quote }}
+  BOTYARD_COMPUTERS: {{ .Values.computers.provider | quote }}
+  BOTYARD_COMPUTER_MAX_MEMORY_MIB: {{ .Values.computers.maxMemoryMiB | quote }}
+  BOTYARD_COMPUTER_MAX_RECORDS: {{ .Values.computers.maxRecords | quote }}
+  {{- with .Values.computers.netAllow }}
+  BOTYARD_COMPUTER_NET_ALLOW: {{ join "," . | quote }}
+  {{- end }}
+  {{- if not .Values.seed }}
+  BOTYARD_SEED: "off"
+  {{- end }}
+  {{- with .Values.registries }}
+  BOTYARD_REGISTRIES: {{ join "," . | quote }}
+  {{- end }}
+  {{- with .Values.auth.adminEmail }}
+  BOTYARD_ADMIN_EMAIL: {{ . | quote }}
+  {{- end }}
+  {{- if not .Values.auth.localLogin }}
+  BOTYARD_LOCAL_LOGIN: "0"
+  {{- end }}
+  {{- with .Values.auth.oidc }}
+  {{- if .enabled }}
+  BOTYARD_OIDC_ISSUER: {{ .issuer | quote }}
+  BOTYARD_OIDC_CLIENT_ID: {{ .clientId | quote }}
+  {{- with .name }}
+  BOTYARD_OIDC_NAME: {{ . | quote }}
+  {{- end }}
+  {{- with .scopes }}
+  BOTYARD_OIDC_SCOPES: {{ . | quote }}
+  {{- end }}
+  {{- with .adminClaim }}
+  BOTYARD_OIDC_ADMIN_CLAIM: {{ . | quote }}
+  {{- end }}
+  {{- with .adminValue }}
+  BOTYARD_OIDC_ADMIN_VALUE: {{ . | quote }}
+  {{- end }}
+  {{- with .adminEmails }}
+  BOTYARD_ADMIN_EMAILS: {{ join "," . | quote }}
+  {{- end }}
+  {{- if not .autoCreate }}
+  BOTYARD_OIDC_AUTO_CREATE: "0"
+  {{- end }}
+  {{- if .trustEmail }}
+  BOTYARD_OIDC_TRUST_EMAIL: "1"
+  {{- end }}
+  {{- end }}
+  {{- end }}
+  {{- if eq $docs.driver "dynamodb" }}
+  BOTYARD_DYNAMODB_TABLE: {{ $docs.dynamodb.table | quote }}
+  {{- with $docs.dynamodb.endpoint }}
+  BOTYARD_DYNAMODB_ENDPOINT: {{ . | quote }}
+  {{- end }}
+  {{- if $docs.dynamodb.createTable }}
+  BOTYARD_DYNAMODB_CREATE_TABLE: "1"
+  {{- end }}
+  {{- end }}
+  {{- if eq $docs.driver "firestore" }}
+  {{- with $docs.firestore.project }}
+  GOOGLE_CLOUD_PROJECT: {{ . | quote }}
+  {{- end }}
+  {{- with $docs.firestore.collection }}
+  BOTYARD_FIRESTORE_COLLECTION: {{ . | quote }}
+  {{- end }}
+  {{- with $docs.firestore.database }}
+  BOTYARD_FIRESTORE_DATABASE: {{ . | quote }}
+  {{- end }}
+  {{- end }}
+  {{- if eq $docs.driver "cosmos" }}
+  BOTYARD_COSMOS_ENDPOINT: {{ $docs.cosmos.endpoint | quote }}
+  {{- with $docs.cosmos.database }}
+  BOTYARD_COSMOS_DATABASE: {{ . | quote }}
+  {{- end }}
+  {{- with $docs.cosmos.container }}
+  BOTYARD_COSMOS_CONTAINER: {{ . | quote }}
+  {{- end }}
+  {{- if $docs.cosmos.create }}
+  BOTYARD_COSMOS_CREATE: "1"
+  {{- end }}
+  {{- end }}
+  {{- $region := default $docs.dynamodb.region $objs.s3.region }}
+  {{- if and $region (or (eq $docs.driver "dynamodb") (eq $objs.driver "s3")) }}
+  AWS_REGION: {{ $region | quote }}
+  {{- else if eq $objs.driver "s3" }}
+  # S3-compatible stores ignore the region, but the AWS SDK insists on one.
+  AWS_REGION: us-east-1
+  {{- end }}
+  {{- if eq $objs.driver "s3" }}
+  BOTYARD_S3_BUCKET: {{ $objs.s3.bucket | quote }}
+  {{- with $objs.s3.prefix }}
+  BOTYARD_S3_PREFIX: {{ . | quote }}
+  {{- end }}
+  {{- with $objs.s3.endpoint }}
+  BOTYARD_S3_ENDPOINT: {{ . | quote }}
+  {{- end }}
+  {{- if $objs.s3.forcePathStyle }}
+  BOTYARD_S3_FORCE_PATH_STYLE: "1"
+  {{- end }}
+  {{- if $objs.s3.createBucket }}
+  BOTYARD_S3_CREATE_BUCKET: "1"
+  {{- end }}
+  {{- end }}
+  {{- if eq $objs.driver "gcs" }}
+  BOTYARD_GCS_BUCKET: {{ $objs.gcs.bucket | quote }}
+  {{- with $objs.gcs.prefix }}
+  BOTYARD_GCS_PREFIX: {{ . | quote }}
+  {{- end }}
+  {{- end }}
+  {{- if eq $objs.driver "azure-blob" }}
+  BOTYARD_AZURE_BLOB_CONTAINER: {{ $objs.azureBlob.container | quote }}
+  {{- with $objs.azureBlob.accountUrl }}
+  BOTYARD_AZURE_STORAGE_ACCOUNT_URL: {{ . | quote }}
+  {{- end }}
+  {{- if $objs.azureBlob.create }}
+  BOTYARD_AZURE_BLOB_CREATE: "1"
+  {{- end }}
+  {{- end }}

@@ -3,3 +3,6 @@ packages:
   - "apps/*"
 allowBuilds:
   esbuild: true
+  # Its install script only prints a version notice. Left off deliberately; the Google Cloud
+  # storage tests pass without it. Stating the decision keeps a clean install from stopping on it.
+  protobufjs: false

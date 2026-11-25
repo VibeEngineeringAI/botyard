@@ -1,0 +1,32 @@
+Botyard is installing.
+
+  Address:   {{ .Values.publicUrl }}
+  Storage:   documents on {{ .Values.storage.documents.driver }}, files on {{ .Values.storage.objects.driver }}
+  Computers: {{ .Values.computers.provider }}, inside the server pod
+
+{{- if not (or .Values.ingress.enabled .Values.httpRoute.enabled) }}
+
+Nothing exposes it outside the cluster yet. To try it from this machine:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "botyard.fullname" . }} 8080:{{ .Values.service.port }}
+
+and install with publicUrl=http://localhost:8080, since sign-in only works at the address in publicUrl.
+{{- end }}
+
+{{- if and .Values.auth.adminEmail (or .Values.auth.adminPassword .Values.auth.existingSecret) }}
+
+Sign in as {{ .Values.auth.adminEmail }} with the admin password you set.
+{{- else }}
+
+No first admin was given. Read the one-time setup code from the server log and finish setup in the browser:
+
+  kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "botyard.fullname" . }}-server | grep -i "setup code"
+{{- end }}
+
+{{- if not .Values.auth.existingSecret }}
+
+The key that encrypts stored secrets is in Secret {{ include "botyard.fullname" . }} (key "secret-key"). Back it up:
+without it, saved provider keys and webhook secrets cannot be read. The Secret and the data volume are kept on uninstall.
+{{- end }}
+
+Check the install:   helm -n {{ .Release.Namespace }} test {{ .Release.Name }}

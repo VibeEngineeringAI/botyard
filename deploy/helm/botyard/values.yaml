@@ -1,0 +1,190 @@
+# Botyard Helm chart values. Only `publicUrl`, the two images and the first admin need setting
+# for a first install; everything else has a working default.
+
+nameOverride: ""
+fullnameOverride: ""
+
+# The exact address people open in a browser, e.g. https://botyard.example.com
+# Sign-in, cookies and cross-site request checks depend on it. Required.
+publicUrl: ""
+
+image:
+  server:
+    repository: botyard-server
+    tag: ""            # defaults to the chart's appVersion
+    pullPolicy: IfNotPresent
+  web:
+    repository: botyard-web
+    tag: ""
+    pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+auth:
+  # The first admin, created on first start while no user exists. Without these the server
+  # prints a one-time setup code in its log and the first visitor finishes setup with it.
+  adminEmail: ""
+  adminPassword: ""
+  # Encrypts stored secrets (provider keys, webhook secrets, install secrets). Leave empty to
+  # have one generated on first install and kept across upgrades. LOSING IT makes those
+  # stored secrets unreadable, so back it up.
+  secretKey: ""
+  # Optional bearer token that acts as an admin, for scripts.
+  apiToken: ""
+  # Take the secrets from a Secret you manage instead of the values above. Keys read from it:
+  # secret-key, admin-password, api-token, oidc-client-secret, plus the storage keys named below.
+  existingSecret: ""
+  # Email and password sign-in. Turn off only when single sign-on is configured.
+  localLogin: true
+  oidc:
+    enabled: false
+    name: ""            # button label, e.g. "Pocket ID"
+    issuer: ""
+    clientId: ""
+    clientSecret: ""
+    scopes: ""          # default: openid email profile
+    # Who becomes an admin: a claim value (for example a group), and/or a list of emails.
+    adminClaim: ""
+    adminValue: ""
+    adminEmails: []
+    autoCreate: true    # create an account on first sign-in
+    trustEmail: false   # accept emails the provider does not mark as verified
+
+storage:
+  # Where records live. sqlite keeps a file on the data volume and allows ONE server pod.
+  documents:
+    driver: sqlite      # sqlite | dynamodb | firestore | cosmos | memory
+    dynamodb:
+      table: ""
+      region: ""
+      endpoint: ""      # only for DynamoDB-compatible services
+      createTable: false
+    firestore:
+      project: ""
+      collection: ""
+      database: ""
+    cosmos:
+      endpoint: ""
+      database: ""
+      container: ""
+      create: false
+      key: ""           # or key `cosmos-key` in auth.existingSecret; empty uses workload identity
+  # Where files live: computer snapshots, skill files, webhook bodies, large messages.
+  objects:
+    driver: fs          # fs | s3 | gcs | azure-blob | memory
+    s3:
+      bucket: ""
+      prefix: ""
+      region: ""
+      endpoint: ""      # for S3-compatible stores such as SeaweedFS or MinIO
+      forcePathStyle: false
+      createBucket: false
+      # Static credentials, or leave empty and use serviceAccount.annotations (IRSA).
+      # With auth.existingSecret, keys `aws-access-key-id` and `aws-secret-access-key` are read from it.
+      accessKeyId: ""
+      secretAccessKey: ""
+    gcs:
+      bucket: ""
+      prefix: ""
+    azureBlob:
+      container: ""
+      accountUrl: ""    # with workload identity
+      connectionString: ""   # or key `azure-storage-connection-string` in auth.existingSecret
+      create: false
+
+# The data volume, mounted at /data: the SQLite file, local objects, and the disks of running
+# computers. With cloud documents AND objects it only holds computer disks, which are restored
+# from their snapshots, so an emptyDir (enabled: false) is then enough.
+persistence:
+  enabled: true
+  size: 10Gi
+  storageClass: ""      # "" uses the cluster default
+  accessMode: ReadWriteOnce
+  existingClaim: ""
+
+# Bot computers run inside the server pod as child processes (one small Linux VM each).
+computers:
+  provider: unkernel    # unkernel | mock (no VMs; for demos)
+  maxMemoryMiB: 1024    # most memory one bot's computer may ask for
+  maxRecords: 50
+  # Private hosts or CIDR ranges computers MAY reach. By default they can reach the public
+  # internet only: loopback, link-local (cloud metadata) and private ranges, which include
+  # the cluster's pod and service networks, are refused.
+  netAllow: []
+
+seed: true              # create the four demo bots on first start
+registries: []          # extra marketplace registries (https URLs)
+
+server:
+  # Computers live in the server pod and requests for a computer on another pod are refused,
+  # so more than one replica is not supported yet. The chart refuses other values unless
+  # allowMultipleReplicas is set (which also needs a shared documents driver, not sqlite).
+  replicas: 1
+  allowMultipleReplicas: false
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      # About 300 MiB for the server plus roughly 200 MiB per running computer
+      # (the coordinator runs four at once by default).
+      memory: 2Gi
+  # Time to snapshot running computers on shutdown. The server gives up after 30 s by itself.
+  terminationGracePeriodSeconds: 60
+  extraEnv: []
+  extraEnvFrom: []
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+web:
+  replicas: 1
+  resources:
+    requests:
+      cpu: 20m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+  # Proxies in front of the web pod (your ingress controller) whose X-Forwarded-For is believed,
+  # so rate limits see real client addresses. The default covers the usual pod networks.
+  trustedProxies:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 100.64.0.0/10
+  # Send Strict-Transport-Security. Turn on once the site is only ever reached over https.
+  hsts: false
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+serviceAccount:
+  create: true
+  name: ""
+  # For cloud storage without static keys: IRSA (eks.amazonaws.com/role-arn), GKE workload
+  # identity (iam.gke.io/gcp-service-account) or Azure workload identity.
+  annotations: {}
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  host: ""              # leave empty for controllers that take the name from `tls` (Tailscale)
+  # e.g. [{ hosts: [botyard.example.com], secretName: botyard-tls }], or for Tailscale [{ hosts: [botyard] }]
+  tls: []
+
+# Gateway API, as an alternative to an Ingress.
+httpRoute:
+  enabled: false
+  parentRefs: []
+  hostnames: []
+
+# Only the web pod may reach the server pod. Needs a network plugin that enforces policies.
+networkPolicy:
+  enabled: false

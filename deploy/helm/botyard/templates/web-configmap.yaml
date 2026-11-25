@@ -1,0 +1,83 @@
+{{- $server := printf "http://%s-server:8787" (include "botyard.fullname" .) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "botyard.fullname" . }}-web
+  labels:
+    {{- include "botyard.labels" . | nindent 4 }}
+data:
+  default.conf: |
+    # Believe X-Forwarded-For only from the proxies in front of this pod, so the server
+    # sees real client addresses (sign-in and webhook rate limits count per address).
+    {{- range .Values.web.trustedProxies }}
+    set_real_ip_from {{ . }};
+    {{- end }}
+    real_ip_header X-Forwarded-For;
+    real_ip_recursive on;
+
+    map $http_x_forwarded_proto $botyard_proto {
+      default $http_x_forwarded_proto;
+      ""      $scheme;
+    }
+
+    server {
+      listen 8080;
+      server_name _;
+      root /usr/share/nginx/html;
+      index index.html;
+
+      # Response headers are set per location, not here: the API sets its own, and repeating
+      # them on proxied answers would send each one twice.
+
+      location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+      }
+
+      location /api/ {
+        proxy_pass {{ $server }};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $botyard_proto;
+        proxy_set_header Connection "";
+        {{- if .Values.web.hsts }}
+        add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
+        {{- end }}
+        # Chat answers and the live event stream are long-lived and must not be buffered.
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        client_max_body_size 25m;
+      }
+
+      location /hooks/ {
+        proxy_pass {{ $server }};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $botyard_proto;
+        client_max_body_size 2m;
+      }
+
+      location /assets/ {
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        {{- if .Values.web.hsts }}
+        add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
+        {{- end }}
+        try_files $uri =404;
+      }
+
+      location / {
+        # The page's own policy is in a meta tag written by the build; a meta tag cannot forbid framing.
+        add_header Cache-Control "no-cache" always;
+        add_header Content-Security-Policy "frame-ancestors 'none'" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "no-referrer" always;
+        {{- if .Values.web.hsts }}
+        add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
+        {{- end }}
+        try_files $uri /index.html;
+      }
+    }

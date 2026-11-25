@@ -1,0 +1,35 @@
+{{- $fullname := include "botyard.fullname" . }}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ $fullname }}-test
+  labels:
+    {{- include "botyard.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 101
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: check
+      # The web image already has a shell and wget; no extra image to pull.
+      image: {{ include "botyard.webImage" . | quote }}
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      command:
+        - sh
+        - -ec
+        - |
+          base=http://{{ $fullname }}:{{ .Values.service.port }}
+          echo "web client:"; wget -q -O - "$base/" | grep -q "<div id=\"root\"" && echo "  ok"
+          echo "API through the web pod:"; wget -q -O - "$base/api/health" | grep -q '"ok":true' && echo "  ok"
+          echo "sign-in settings:"; wget -q -O - "$base/api/auth/config" | grep -q '"local"' && echo "  ok"

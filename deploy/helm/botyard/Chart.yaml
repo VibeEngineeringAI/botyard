@@ -1,0 +1,7 @@
+apiVersion: v2
+name: botyard
+description: A self-hosted workspace for running a team of AI bots, each with its own Linux computer.
+type: application
+version: 0.1.0
+appVersion: "0.0.1"
+kubeVersion: ">=1.27.0-0"
