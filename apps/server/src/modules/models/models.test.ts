@@ -166,7 +166,9 @@ it("resolves enabled profiles by tier, fills absent tasks, and deduplicates pinn
     } })).status).toBe(200);
     const { candidates } = await a.service.resolve("b", task satisfies TaskKind, tier satisfies ComplexityTier);
     const light = ["title", "route", "classify", "summarize"].includes(task);
-    expect(candidates.map(c => c.model)).toEqual([...new Set([expected, light && "cheap", "m", "backup"].filter(Boolean))]);
+    // With no model from the policy, the bot's pinned routing is used as written, its pinned demo fallback included.
+    // Behind a policy model the demo pin is dropped: a failed real model is not answered by the demo.
+    expect(candidates.map(c => c.model)).toEqual([...new Set([expected, light && "cheap", "m", "backup", !expected && "demo"].filter(Boolean))]);
     if (expected) expect(candidates[0]).toMatchObject({ profileId: ids.get(expected), contextTokens: 12345, supports: { tools: false }, price: { inputPerMTok: 1 } });
   }
 });

@@ -30,7 +30,6 @@ function candidates(snapshot: Snapshot, policy: ModelPolicy | undefined, bot: Bo
   const result: Candidate[] = [];
   const seen = new Set<string>();
   function append(ref: ModelRef, profile?: ModelProfile) {
-    if (!profile && !availability.permitsPin(ref)) return;
     const key = JSON.stringify([ref.provider, ref.model]);
     if (seen.has(key)) return;
     seen.add(key);
@@ -56,9 +55,18 @@ function candidates(snapshot: Snapshot, policy: ModelPolicy | undefined, bot: Bo
     }
   }
   if (bot?.routing) {
-    if (light && bot.routing.cheap) append(bot.routing.cheap);
-    append(bot.routing.primary);
-    for (const ref of bot.routing.fallbacks ?? []) append(ref);
+    // With no model from a policy, the bot's pinned routing IS its configuration and is used as written,
+    // a pinned demo model included (seeded bots keep answering after an admin adds a first provider).
+    // Behind a policy the pins are a last resort, and there a demo pin is dropped once the workspace has
+    // a real provider: failed real models must not be papered over with a canned demo reply.
+    const behindPolicy = result.length > 0;
+    const pin = (ref: ModelRef) => {
+      if (behindPolicy && !availability.permitsPin(ref)) return;
+      append(ref);
+    };
+    if (light && bot.routing.cheap) pin(bot.routing.cheap);
+    pin(bot.routing.primary);
+    for (const ref of bot.routing.fallbacks ?? []) pin(ref);
   }
   if (availability.demoOnly) append(demo);
   return result;
