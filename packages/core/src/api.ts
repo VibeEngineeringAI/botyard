@@ -1,0 +1,228 @@
+/**
+ * The HTTP contract between the server and its clients (web, desktop, mobile).
+ *
+ * Conventions
+ * - JSON in, JSON out. Timestamps are epoch milliseconds.
+ * - Lists return `{ items: T[], cursor?: string }`; pass `?cursor=` for the next page.
+ * - Errors return a non-2xx status and `{ error: { code: string, message: string } }`.
+ * - If the server has BOTYARD_API_TOKEN set, every /api request needs `Authorization: Bearer <token>`.
+ *
+ * Routes (owner module in brackets)
+ *
+ * [settings]
+ *   GET    /api/health                               -> Health
+ *   GET    /api/settings                             -> SettingsView
+ *   POST   /api/settings/storage/test                -> StorageTestResult
+ *   GET    /api/events                               -> text/event-stream of WorkspaceEvent (`data: <json>`)
+ *
+ * [bots]
+ *   GET    /api/providers                            -> { items: PublicProvider[] }
+ *   POST   /api/providers            ProviderInput   -> PublicProvider
+ *   PATCH  /api/providers/:id        ProviderPatch   -> PublicProvider
+ *   DELETE /api/providers/:id                        -> { ok: true }
+ *   POST   /api/providers/:id/test                   -> { ok: boolean, message: string, latencyMs?: number }
+ *   GET    /api/providers/:id/models                 -> { items: { id: string, name?: string, contextLength?: number }[] }
+ *   GET    /api/bots                                 -> { items: Bot[] }
+ *   POST   /api/bots                 BotInput        -> Bot
+ *   GET    /api/bots/:id                             -> Bot
+ *   PATCH  /api/bots/:id             BotPatch        -> Bot
+ *   DELETE /api/bots/:id                             -> { ok: true }
+ *
+ * [chat]
+ *   GET    /api/conversations                        -> { items: Conversation[] }   (newest activity first; excludes kind "run" unless ?kind=run)
+ *   POST   /api/conversations        ConversationInput -> Conversation
+ *   GET    /api/conversations/:id                    -> Conversation
+ *   PATCH  /api/conversations/:id    ConversationPatch -> Conversation
+ *   DELETE /api/conversations/:id                    -> { ok: true }
+ *   GET    /api/conversations/:id/messages           -> { items: Message[], cursor? }  (oldest first; ?limit, ?cursor)
+ *   POST   /api/chat                 ChatRequest     -> AI SDK UI message stream (what `useChat` + DefaultChatTransport consume)
+ *   POST   /api/conversations/:id/approvals ApprovalInput -> { ok: true }   (answers a pending tool approval)
+ *
+ * [coordinator]
+ *   GET    /api/computers                            -> { items: Computer[] }
+ *   GET    /api/computers/:id                        -> Computer
+ *   POST   /api/bots/:id/computer/start              -> Computer
+ *   POST   /api/computers/:id/stop   { force?: boolean, snapshot?: boolean } -> Computer
+ *   POST   /api/computers/:id/snapshot               -> Computer
+ *   POST   /api/computers/:id/exec   { command: string, timeoutMs?: number } -> ExecResult   (takes a short lease)
+ *   GET    /api/computers/events                     -> { items: ComputerEvent[] }   (newest first; ?limit, ?computerId)
+ *   GET    /api/coordinator/policy                   -> CoordinatorPolicy
+ *   PUT    /api/coordinator/policy   CoordinatorPolicy -> CoordinatorPolicy
+ *
+ * [routines]
+ *   GET    /api/routines                             -> { items: Routine[] }
+ *   POST   /api/routines             RoutineInput    -> Routine
+ *   GET    /api/routines/:id                         -> Routine
+ *   PATCH  /api/routines/:id         RoutinePatch    -> Routine
+ *   DELETE /api/routines/:id                         -> { ok: true }
+ *   POST   /api/routines/:id/run                     -> RoutineRun   (manual run, queued)
+ *   GET    /api/routines/:id/runs                    -> { items: RoutineRun[], cursor? }   (newest first)
+ *   POST   /api/routines/describe-cron { cron: string, timezone?: string } -> { valid: boolean, description: string, next: number[] }
+ *
+ * [webhooks]
+ *   GET    /api/webhooks                             -> { items: PublicWebhookEndpoint[] }
+ *   POST   /api/webhooks             WebhookInput    -> PublicWebhookEndpoint & { secret?: string }   (secret shown once)
+ *   GET    /api/webhooks/:id                         -> PublicWebhookEndpoint
+ *   PATCH  /api/webhooks/:id         WebhookPatch    -> PublicWebhookEndpoint
+ *   DELETE /api/webhooks/:id                         -> { ok: true }
+ *   POST   /api/webhooks/:id/rotate-secret           -> { secret: string }
+ *   GET    /api/webhooks/:id/deliveries              -> { items: WebhookDelivery[], cursor? }   (newest first)
+ *   GET    /api/webhooks/:id/deliveries/:deliveryId  -> WebhookDelivery
+ *   POST   /api/webhooks/:id/deliveries/:deliveryId/retry -> WebhookDelivery
+ *   POST   /hooks/:endpointId                        -> WebhookAck   (public ingest; no API token)
+ *
+ * [marketplace]
+ *   GET    /api/marketplace/items                    -> { items: MarketplaceItemSummary[] }   (?type, ?q, ?category)
+ *   GET    /api/marketplace/items/:id                -> MarketplaceItem & { install?: PublicInstall }
+ *   GET    /api/installs                             -> { items: PublicInstall[] }
+ *   PUT    /api/installs/:itemId     InstallInput    -> PublicInstall   (idempotent: installs or updates)
+ *   DELETE /api/installs/:itemId                     -> { ok: true }
+ *   GET    /api/bots/:id/capabilities                -> { skills: { itemId, name, description }[], mcpServers: { itemId, name, transport }[] }
+ */
+import { z } from "zod";
+import {
+  Bot,
+  Conversation,
+  MarketplaceItem,
+  Provider,
+  Routine,
+  WebhookEndpoint,
+  type PublicInstall,
+} from "./domain.ts";
+
+export interface ApiError {
+  error: { code: string; message: string };
+}
+
+export interface Health {
+  ok: boolean;
+  version: string;
+  storage: { documents: string; objects: string };
+  modules: string[];
+}
+
+export interface StorageDriverView {
+  driver: string;
+  label: string;
+  cloud: "local" | "aws" | "gcp" | "azure";
+  kind: "documents" | "objects";
+  active: boolean;
+  /** Environment variables the driver reads. Secret values are never returned. */
+  env: { name: string; required: boolean; description: string; secret?: boolean; set: boolean }[];
+}
+
+export interface SettingsView {
+  version: string;
+  publicUrl: string;
+  auth: { tokenRequired: boolean };
+  storage: { documents: string; objects: string; drivers: StorageDriverView[] };
+}
+
+export interface StorageTestResult {
+  documents: { ok: boolean; message: string; latencyMs: number };
+  objects: { ok: boolean; message: string; latencyMs: number };
+}
+
+export const ProviderInput = Provider.pick({ name: true, kind: true, baseUrl: true, headers: true })
+  .partial({ headers: true })
+  .extend({ apiKey: z.string().min(1).optional() });
+export type ProviderInput = z.infer<typeof ProviderInput>;
+/** `apiKey: null` removes the stored key. */
+export const ProviderPatch = ProviderInput.partial().extend({ apiKey: z.string().min(1).nullable().optional() });
+export type ProviderPatch = z.infer<typeof ProviderPatch>;
+
+export const BotInput = Bot.omit({ id: true, createdAt: true, updatedAt: true }).partial({
+  role: true,
+  instructions: true,
+  color: true,
+  glyph: true,
+  computer: true,
+  canMessage: true,
+  requireApprovalFor: true,
+});
+export type BotInput = z.input<typeof BotInput>;
+export const BotPatch = BotInput.partial();
+export type BotPatch = z.input<typeof BotPatch>;
+
+export const ConversationInput = z.object({
+  kind: z.enum(["direct", "group"]),
+  botIds: z.array(z.string()).min(1),
+  title: z.string().max(120).optional(),
+  maxBotTurns: z.number().int().min(1).max(12).optional(),
+});
+export type ConversationInput = z.infer<typeof ConversationInput>;
+export const ConversationPatch = Conversation.pick({ title: true, botIds: true, maxBotTurns: true }).partial();
+export type ConversationPatch = z.infer<typeof ConversationPatch>;
+
+/**
+ * Body of POST /api/chat. `id` is the conversation id. Only the newest user
+ * message is sent; the server loads the history itself.
+ * In a group chat, bots named in `mentions` answer first; with no mentions the
+ * server picks who should answer.
+ */
+export const ChatRequest = z.object({
+  id: z.string(),
+  message: z.object({
+    id: z.string(),
+    role: z.literal("user"),
+    parts: z.array(z.record(z.string(), z.unknown())),
+  }),
+  mentions: z.array(z.string()).optional(),
+  /** Use the bot's computer for this turn (default true when the bot has one). */
+  useComputer: z.boolean().optional(),
+});
+export type ChatRequest = z.infer<typeof ChatRequest>;
+
+export const ApprovalInput = z.object({ toolCallId: z.string(), approved: z.boolean(), reason: z.string().optional() });
+export type ApprovalInput = z.infer<typeof ApprovalInput>;
+
+export const RoutineInput = Routine.pick({ name: true, botId: true, prompt: true, trigger: true, enabled: true }).partial({ enabled: true });
+export type RoutineInput = z.input<typeof RoutineInput>;
+export const RoutinePatch = RoutineInput.partial();
+export type RoutinePatch = z.input<typeof RoutinePatch>;
+
+export const WebhookInput = WebhookEndpoint.pick({
+  name: true,
+  signature: true,
+  idempotency: true,
+  target: true,
+  enabled: true,
+  maxAttempts: true,
+})
+  .partial({ signature: true, idempotency: true, enabled: true, maxAttempts: true })
+  .extend({
+    /** Provide your own signing secret (e.g. the one the sender shows you). Omit to have one generated. */
+    secret: z.string().min(8).optional(),
+  });
+export type WebhookInput = z.input<typeof WebhookInput>;
+export const WebhookPatch = WebhookInput.partial();
+export type WebhookPatch = z.input<typeof WebhookPatch>;
+
+/**
+ * Response of POST /hooks/:endpointId.
+ * - 202 `{ status: "accepted" }` the first time a key is seen: stored and queued.
+ * - 200 `{ status: "duplicate" }` for a repeat of a key: nothing is queued again;
+ *   `delivery` reports where the original stands. The header `Idempotent-Replayed: true` is set.
+ * - 401 bad or missing signature, 404 unknown or disabled endpoint, 413 body over 1 MiB.
+ */
+export interface WebhookAck {
+  status: "accepted" | "duplicate";
+  deliveryId: string;
+  idempotencyKey: string;
+  delivery: { status: string; attempts: number; receivedAt: number; processedAt?: number };
+}
+
+export type MarketplaceItemSummary = Pick<
+  z.infer<typeof MarketplaceItem>,
+  "id" | "type" | "name" | "publisher" | "description" | "version" | "categories" | "icon" | "source"
+> & { installedOn: "all" | string[] | null };
+
+export const InstallInput = z.object({
+  botIds: z.union([z.literal("all"), z.array(z.string())]),
+  /** Secret name -> value. Omitted names keep their stored value. */
+  secrets: z.record(z.string(), z.string()).optional(),
+});
+export type InstallInput = z.infer<typeof InstallInput>;
+
+export type MarketplaceItemDetail = z.infer<typeof MarketplaceItem> & { install?: PublicInstall };
+

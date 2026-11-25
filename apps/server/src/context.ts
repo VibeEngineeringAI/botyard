@@ -1,0 +1,87 @@
+import type { Hono } from "hono";
+import type {
+  BotCapabilities,
+  BotRunner,
+  ComputerCoordinator,
+  DocumentStore,
+  EventBus,
+  JobQueue,
+  ObjectStore,
+  Secrets,
+  StoragePlugin,
+} from "@botyard/core";
+
+export interface Config {
+  port: number;
+  /** Base URL clients and webhook senders reach this server at. No trailing slash. */
+  publicUrl: string;
+  apiToken?: string;
+  secretKey: string;
+  dataDir: string;
+  documents: string;
+  objects: string;
+  /** Stable id of this server process, used as the computer host id. */
+  hostId: string;
+  /** Raw environment, for storage drivers and modules that read their own settings. */
+  env: Record<string, string | undefined>;
+}
+
+/**
+ * Services modules publish for each other. A module sets its service in
+ * `setup`; modules that need one read it lazily (at request or job time), so
+ * setup order does not matter. Use `need()` to read one.
+ */
+export interface Services {
+  coordinator?: ComputerCoordinator;
+  runner?: BotRunner;
+  capabilities?: BotCapabilities;
+  queue?: JobQueue;
+}
+
+export interface AppContext {
+  config: Config;
+  docs: DocumentStore;
+  objects: ObjectStore;
+  /** Storage packages that were loaded, for the settings screen. */
+  storagePlugins: Record<string, StoragePlugin>;
+  /** Current time in epoch milliseconds. Tests replace it. */
+  now: () => number;
+  events: EventBus;
+  secrets: Secrets;
+  services: Services;
+  /** Names of the modules that finished setup. */
+  modules: string[];
+  /** Registers cleanup to run when the server stops, in reverse order of registration. */
+  onShutdown(fn: () => Promise<void> | void): void;
+  log(scope: string, message: string, extra?: Record<string, unknown>): void;
+}
+
+/**
+ * A server module owns one folder under `src/modules/<name>/` and nothing
+ * outside it. `setup` registers its routes on the app and starts its workers.
+ */
+export interface ServerModule {
+  name: string;
+  setup(app: Hono, ctx: AppContext): Promise<void> | void;
+}
+
+/** Reads a service another module provides, or fails with a clear error. */
+export function need<K extends keyof Services>(ctx: AppContext, name: K): NonNullable<Services[K]> {
+  const service = ctx.services[name];
+  if (!service) throw new HttpError(503, "service_unavailable", `The ${name} service is not available`);
+  return service as NonNullable<Services[K]>;
+}
+
+/** Throw from a route handler to send `{ error: { code, message } }` with this status. */
+export class HttpError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "HttpError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export const notFound = (what: string) => new HttpError(404, "not_found", `${what} not found`);

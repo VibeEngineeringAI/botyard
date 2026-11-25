@@ -1,0 +1,446 @@
+/**
+ * Domain model. These zod schemas are the shape of what is stored and what the
+ * HTTP API returns (see api.ts). Timestamps are epoch milliseconds.
+ * Fields ending in `Enc` hold secrets encrypted by the server's Secrets
+ * service; they never leave the server (see the `Public*` types).
+ */
+import { z } from "zod";
+
+export const WORKSPACE_ID = "default";
+
+// --- Models and providers ---------------------------------------------------
+
+export const ProviderKind = z.enum(["openrouter", "openai-compatible", "mock"]);
+export type ProviderKind = z.infer<typeof ProviderKind>;
+
+export const Provider = z.object({
+  id: z.string(),
+  name: z.string().min(1).max(80),
+  kind: ProviderKind,
+  /** Required for openai-compatible (e.g. a vLLM, Ollama or LiteLLM endpoint). Optional override for openrouter. */
+  baseUrl: z.string().url().optional(),
+  apiKeyEnc: z.string().optional(),
+  /** Extra request headers (non-secret). */
+  headers: z.record(z.string(), z.string()).default({}),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+export type Provider = z.infer<typeof Provider>;
+export type PublicProvider = Omit<Provider, "apiKeyEnc"> & { hasApiKey: boolean };
+
+export const ModelRef = z.object({
+  /** Provider id. */
+  provider: z.string(),
+  /** Model slug as that provider names it, e.g. `anthropic/claude-sonnet-5.5` on OpenRouter. */
+  model: z.string().min(1),
+});
+export type ModelRef = z.infer<typeof ModelRef>;
+
+/** OpenRouter's own provider-routing preferences, passed through untouched. */
+export const OpenRouterRouting = z.object({
+  sort: z.enum(["price", "throughput", "latency"]).optional(),
+  order: z.array(z.string()).optional(),
+  only: z.array(z.string()).optional(),
+  ignore: z.array(z.string()).optional(),
+  allowFallbacks: z.boolean().optional(),
+  dataCollection: z.enum(["allow", "deny"]).optional(),
+});
+export type OpenRouterRouting = z.infer<typeof OpenRouterRouting>;
+
+export const ModelRouting = z.object({
+  primary: ModelRef,
+  /** Tried in order when the primary fails (error, rate limit, timeout). */
+  fallbacks: z.array(ModelRef).max(8).default([]),
+  /** Used for light work: titles, routing decisions, summaries. Falls back to primary. */
+  cheap: ModelRef.optional(),
+  maxDailyUsd: z.number().nonnegative().optional(),
+  openrouter: OpenRouterRouting.optional(),
+});
+export type ModelRouting = z.infer<typeof ModelRouting>;
+
+// --- Bots -------------------------------------------------------------------
+
+export const BotGlyph = z.enum(["circle", "triangle", "square", "hex", "bars", "diamond", "ring", "cross"]);
+export type BotGlyph = z.infer<typeof BotGlyph>;
+
+export const ComputerSpec = z.object({
+  enabled: z.boolean().default(true),
+  /** Boot the computer when the bot gets its first message instead of on first tool use. */
+  autoStart: z.boolean().default(false),
+  /** Overrides the coordinator policy's idle timeout for this bot. */
+  idleShutdownSeconds: z.number().int().min(10).max(86_400).optional(),
+  memoryMiB: z.number().int().min(64).max(4096).default(256),
+  distro: z.enum(["alpine", "debian", "none"]).default("alpine"),
+  network: z.boolean().default(true),
+});
+export type ComputerSpec = z.infer<typeof ComputerSpec>;
+
+export const Bot = z.object({
+  id: z.string(),
+  name: z.string().min(1).max(40),
+  /** One line under the name, e.g. "Research". */
+  role: z.string().max(80).default(""),
+  /** System prompt. */
+  instructions: z.string().max(20_000).default(""),
+  color: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+  glyph: BotGlyph,
+  routing: ModelRouting,
+  computer: ComputerSpec,
+  /** Which bots this bot may message: all of them, or a list of bot ids. */
+  canMessage: z.union([z.literal("all"), z.array(z.string())]).default("all"),
+  /** Tool calls that need the user's approval before they run. */
+  requireApprovalFor: z.array(z.string()).default([]),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+export type Bot = z.infer<typeof Bot>;
+
+// --- Conversations ----------------------------------------------------------
+
+export const ConversationKind = z.enum([
+  "direct", // the user and one bot
+  "group", // the user and several bots
+  "bot-dm", // two bots talking to each other
+  "run", // a routine or webhook run with no human in it
+]);
+export type ConversationKind = z.infer<typeof ConversationKind>;
+
+export const Conversation = z.object({
+  id: z.string(),
+  kind: ConversationKind,
+  title: z.string().max(120),
+  botIds: z.array(z.string()).min(1),
+  /** Group chats: how many bot turns may follow one user message before the bots must wait. */
+  maxBotTurns: z.number().int().min(1).max(12).default(3),
+  lastMessageAt: z.number().optional(),
+  lastMessagePreview: z.string().max(200).optional(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+export type Conversation = z.infer<typeof Conversation>;
+
+export const MessageAuthor = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("user") }),
+  z.object({ type: z.literal("bot"), botId: z.string() }),
+  z.object({ type: z.literal("system") }),
+]);
+export type MessageAuthor = z.infer<typeof MessageAuthor>;
+
+export const Message = z.object({
+  id: z.string(),
+  conversationId: z.string(),
+  author: MessageAuthor,
+  role: z.enum(["user", "assistant", "system"]),
+  /** AI SDK UIMessage parts, stored as produced (text, reasoning, tool-*, data-*, file ...). */
+  parts: z.array(z.record(z.string(), z.unknown())),
+  meta: z
+    .object({
+      provider: z.string().optional(),
+      model: z.string().optional(),
+      /** True when a fallback model answered. */
+      fellBack: z.boolean().optional(),
+      inputTokens: z.number().optional(),
+      outputTokens: z.number().optional(),
+      trigger: z.string().optional(),
+    })
+    .default({}),
+  createdAt: z.number(),
+});
+export type Message = z.infer<typeof Message>;
+
+// --- Computers --------------------------------------------------------------
+
+export const ComputerState = z.enum(["stopped", "booting", "ready", "busy", "idle", "stopping", "failed"]);
+export type ComputerState = z.infer<typeof ComputerState>;
+
+export const Lease = z.object({
+  id: z.string(),
+  /** Who holds it, e.g. `chat:<conversationId>` or `routine:<runId>`. */
+  holder: z.string(),
+  acquiredAt: z.number(),
+  /** A lease that is not renewed by this time is treated as released. */
+  expiresAt: z.number(),
+});
+export type Lease = z.infer<typeof Lease>;
+
+export const Computer = z.object({
+  id: z.string(),
+  botId: z.string(),
+  /** Display name, e.g. `atlas-01`. */
+  name: z.string(),
+  state: ComputerState,
+  provider: z.enum(["unkernel", "mock"]),
+  memoryMiB: z.number(),
+  distro: z.string(),
+  leases: z.array(Lease).default([]),
+  /** Which coordinator process hosts the running VM. Unset when stopped. */
+  hostId: z.string().optional(),
+  startedAt: z.number().optional(),
+  lastActivityAt: z.number().optional(),
+  /** Set when the last lease was released and nothing is running. */
+  idleSince: z.number().optional(),
+  /** When the coordinator plans to stop it if it stays idle. */
+  shutdownAt: z.number().optional(),
+  lastSnapshot: z.object({ key: z.string(), at: z.number(), bytes: z.number() }).optional(),
+  error: z.string().optional(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+export type Computer = z.infer<typeof Computer>;
+
+export const CoordinatorPolicy = z.object({
+  /** Most computers running at once on one host. */
+  maxConcurrent: z.number().int().min(1).max(64).default(4),
+  /** Stop a computer after this long with no lease and no activity. */
+  idleTimeoutSeconds: z.number().int().min(10).max(86_400).default(600),
+  /** When full and a new computer is needed, stop the idle computer that was used least recently. */
+  evictLruWhenFull: z.boolean().default(true),
+  /** Save the computer's data disk to object storage when it stops, and restore it on the next boot. */
+  snapshotOnShutdown: z.boolean().default(true),
+  /** Stop a computer after this long no matter what, once it has no lease. 0 disables. */
+  maxLifetimeSeconds: z.number().int().min(0).default(0),
+  /** Default lease length; holders renew with a heartbeat. */
+  leaseTtlSeconds: z.number().int().min(5).max(3600).default(120),
+});
+export type CoordinatorPolicy = z.infer<typeof CoordinatorPolicy>;
+
+export const ComputerEventType = z.enum([
+  "booting",
+  "booted",
+  "restored",
+  "leased",
+  "released",
+  "lease-expired",
+  "idle",
+  "snapshot",
+  "stopping",
+  "stopped",
+  "evicted",
+  "failed",
+]);
+export type ComputerEventType = z.infer<typeof ComputerEventType>;
+
+export const ComputerEvent = z.object({
+  id: z.string(),
+  computerId: z.string(),
+  botId: z.string(),
+  type: ComputerEventType,
+  at: z.number(),
+  detail: z.string().optional(),
+});
+export type ComputerEvent = z.infer<typeof ComputerEvent>;
+
+// --- Routines ---------------------------------------------------------------
+
+export const RoutineTrigger = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("schedule"), cron: z.string().min(1), timezone: z.string().default("UTC") }),
+  z.object({ type: z.literal("webhook"), endpointId: z.string() }),
+  z.object({ type: z.literal("manual") }),
+]);
+export type RoutineTrigger = z.infer<typeof RoutineTrigger>;
+
+export const Routine = z.object({
+  id: z.string(),
+  name: z.string().min(1).max(80),
+  botId: z.string(),
+  /** What the bot is told to do. `{{payload}}` and `{{payload.some.path}}` expand from a webhook body. */
+  prompt: z.string().min(1).max(20_000),
+  trigger: RoutineTrigger,
+  enabled: z.boolean().default(true),
+  nextRunAt: z.number().optional(),
+  lastRunAt: z.number().optional(),
+  lastRunStatus: z.enum(["succeeded", "failed"]).optional(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+export type Routine = z.infer<typeof Routine>;
+
+export const RoutineRun = z.object({
+  id: z.string(),
+  routineId: z.string(),
+  botId: z.string(),
+  status: z.enum(["queued", "running", "succeeded", "failed"]),
+  trigger: z.enum(["schedule", "webhook", "manual"]),
+  /** Stops the same occurrence running twice, e.g. `sched:<routineId>:<scheduled time>` or `dlv:<deliveryId>`. */
+  dedupeKey: z.string(),
+  queuedAt: z.number(),
+  startedAt: z.number().optional(),
+  finishedAt: z.number().optional(),
+  conversationId: z.string().optional(),
+  /** First ~500 characters of the bot's final answer. */
+  resultPreview: z.string().optional(),
+  error: z.string().optional(),
+});
+export type RoutineRun = z.infer<typeof RoutineRun>;
+
+// --- Webhooks ---------------------------------------------------------------
+
+export const WebhookSignature = z.object({
+  scheme: z.enum(["none", "hmac-sha256", "github", "stripe"]),
+  /** Header carrying the signature for `hmac-sha256` (hex of HMAC-SHA256 over the raw body). Default `x-signature`. */
+  header: z.string().optional(),
+  /** Reject signed timestamps older than this (stripe scheme). */
+  toleranceSeconds: z.number().int().min(0).default(300),
+});
+export type WebhookSignature = z.infer<typeof WebhookSignature>;
+
+export const WebhookIdempotency = z.object({
+  /**
+   * Where the idempotency key comes from:
+   * - `header`: a request header (default `idempotency-key`; GitHub sends `x-github-delivery`).
+   * - `json-path`: a dotted path in the JSON body (Stripe: `id`).
+   * - `body-hash`: SHA-256 of the raw body.
+   * `header` and `json-path` fall back to `body-hash` when the value is missing.
+   */
+  source: z.enum(["header", "json-path", "body-hash"]).default("header"),
+  header: z.string().optional(),
+  jsonPath: z.string().optional(),
+  /** How long a key is remembered. A repeat inside this window is answered from the stored result and not processed again. */
+  ttlSeconds: z.number().int().min(60).max(30 * 86_400).default(86_400),
+});
+export type WebhookIdempotency = z.infer<typeof WebhookIdempotency>;
+
+export const WebhookTarget = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("routine"), routineId: z.string() }),
+  z.object({ type: z.literal("bot"), botId: z.string(), promptTemplate: z.string().min(1).max(20_000) }),
+]);
+export type WebhookTarget = z.infer<typeof WebhookTarget>;
+
+export const WebhookEndpoint = z.object({
+  id: z.string(),
+  name: z.string().min(1).max(80),
+  secretEnc: z.string().optional(),
+  signature: WebhookSignature,
+  idempotency: WebhookIdempotency,
+  target: WebhookTarget,
+  enabled: z.boolean().default(true),
+  maxAttempts: z.number().int().min(1).max(10).default(5),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+export type WebhookEndpoint = z.infer<typeof WebhookEndpoint>;
+export type PublicWebhookEndpoint = Omit<WebhookEndpoint, "secretEnc"> & { hasSecret: boolean; url: string };
+
+export const WebhookDelivery = z.object({
+  id: z.string(),
+  endpointId: z.string(),
+  idempotencyKey: z.string(),
+  status: z.enum(["received", "processing", "processed", "retrying", "failed"]),
+  /** How many later requests carried the same key and were answered from this delivery. */
+  duplicateCount: z.number().int().default(0),
+  lastDuplicateAt: z.number().optional(),
+  attempts: z.number().int().default(0),
+  maxAttempts: z.number().int(),
+  nextAttemptAt: z.number().optional(),
+  receivedAt: z.number(),
+  processedAt: z.number().optional(),
+  request: z.object({
+    /** Lowercased names; authorization, cookie and signature headers are redacted. */
+    headers: z.record(z.string(), z.string()),
+    contentType: z.string().optional(),
+    bodyBytes: z.number(),
+    bodySha256: z.string(),
+    /** First 2000 characters of the body, for display. */
+    bodyPreview: z.string(),
+    /** Object store key of the full raw body. */
+    bodyKey: z.string().optional(),
+  }),
+  /** The outcome recorded once processing ended. */
+  result: z.object({ ok: z.boolean(), runId: z.string().optional(), conversationId: z.string().optional(), summary: z.string().optional() }).optional(),
+  error: z.string().optional(),
+});
+export type WebhookDelivery = z.infer<typeof WebhookDelivery>;
+
+// --- Marketplace ------------------------------------------------------------
+
+export const MarketplaceItemType = z.enum(["skill", "mcp", "bundle"]);
+export type MarketplaceItemType = z.infer<typeof MarketplaceItemType>;
+
+export const SecretSpec = z.object({
+  name: z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/),
+  label: z.string(),
+  description: z.string().optional(),
+  required: z.boolean().default(true),
+});
+export type SecretSpec = z.infer<typeof SecretSpec>;
+
+export const SkillSpec = z.object({
+  /** A skill is a folder: SKILL.md (with name/description front matter) plus optional support files. */
+  files: z.array(z.object({ path: z.string(), content: z.string() })).min(1),
+});
+export type SkillSpec = z.infer<typeof SkillSpec>;
+
+export const McpSpec = z.discriminatedUnion("transport", [
+  z.object({
+    transport: z.literal("http"),
+    url: z.string().url(),
+    /** Header templates; `${NAME}` expands from the install's secrets. */
+    headers: z.record(z.string(), z.string()).default({}),
+  }),
+  z.object({
+    transport: z.literal("stdio"),
+    command: z.string(),
+    args: z.array(z.string()).default([]),
+    /** Environment templates; `${NAME}` expands from the install's secrets. */
+    env: z.record(z.string(), z.string()).default({}),
+    /** Where the process runs: on the server host, or inside the bot's computer. */
+    runsOn: z.enum(["host", "computer"]).default("computer"),
+  }),
+]);
+export type McpSpec = z.infer<typeof McpSpec>;
+
+export const MarketplaceItem = z.object({
+  /** Stable slug, e.g. `github-mcp`. */
+  id: z.string().regex(/^[a-z0-9][a-z0-9-]{1,62}$/),
+  type: MarketplaceItemType,
+  name: z.string(),
+  publisher: z.string(),
+  description: z.string(),
+  version: z.string(),
+  categories: z.array(z.string()).default([]),
+  icon: z.object({ glyph: BotGlyph, color: z.string() }),
+  /** Markdown shown on the item page. */
+  readme: z.string().default(""),
+  /** Plain-language list of what installing it lets a bot do. */
+  permissions: z.array(z.string()).default([]),
+  /** Tool names it adds, for display. */
+  tools: z.array(z.string()).default([]),
+  secrets: z.array(SecretSpec).default([]),
+  skill: SkillSpec.optional(),
+  mcp: McpSpec.optional(),
+  /** Ids of the items a bundle installs. */
+  bundle: z.object({ items: z.array(z.string()).min(1) }).optional(),
+  /** Which registry it came from. */
+  source: z.string().default("builtin"),
+});
+export type MarketplaceItem = z.infer<typeof MarketplaceItem>;
+
+export const Install = z.object({
+  /** Same as itemId: one install record per item. */
+  id: z.string(),
+  itemId: z.string(),
+  type: MarketplaceItemType,
+  version: z.string(),
+  botIds: z.union([z.literal("all"), z.array(z.string())]),
+  secretsEnc: z.record(z.string(), z.string()).default({}),
+  /** Set when the item was installed as part of a bundle. */
+  viaBundle: z.string().optional(),
+  installedAt: z.number(),
+  updatedAt: z.number(),
+});
+export type Install = z.infer<typeof Install>;
+export type PublicInstall = Omit<Install, "secretsEnc"> & { secretNames: string[] };
+
+// --- Live events ------------------------------------------------------------
+
+/** Pushed to clients over `GET /api/events` (server-sent events). Clients refetch what changed. */
+export type WorkspaceEvent =
+  | { type: "bot.changed"; botId: string }
+  | { type: "conversation.changed"; conversationId: string }
+  | { type: "message.created"; conversationId: string; messageId: string }
+  | { type: "computer.changed"; computerId: string; state: ComputerState }
+  | { type: "computer.event"; event: ComputerEvent }
+  | { type: "routine.changed"; routineId: string }
+  | { type: "routine.run"; routineId: string; runId: string; status: RoutineRun["status"] }
+  | { type: "webhook.delivery"; endpointId: string; deliveryId: string; status: WebhookDelivery["status"] | "duplicate" }
+  | { type: "install.changed"; itemId: string };

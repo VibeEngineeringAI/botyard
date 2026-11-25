@@ -1,0 +1,185 @@
+/**
+ * Interfaces the server modules use to talk to each other. A module implements
+ * one of these and puts it on the app context; other modules depend only on
+ * the interface, never on another module's files.
+ */
+import type { Computer, ComputerEvent, CoordinatorPolicy, McpSpec, WorkspaceEvent } from "./domain.ts";
+
+// --- Computers (implemented by the coordinator module) -----------------------
+
+export interface ExecResult {
+  stdout: string;
+  stderr: string;
+  /** Null when the program was killed by a signal or timed out. */
+  exitCode: number | null;
+  timedOut: boolean;
+}
+
+export interface ExecOptions {
+  cwd?: string;
+  env?: Record<string, string>;
+  /** Default 60000. */
+  timeoutMs?: number;
+  /** Default the image's regular user. */
+  user?: string;
+  /** Written to stdin. */
+  input?: string;
+}
+
+/** A leased computer. The lease keeps the computer alive; release it when the work is done. */
+export interface ComputerHandle {
+  readonly computerId: string;
+  readonly leaseId: string;
+  /** Runs `sh -lc <command>` in the computer. Counts as activity. */
+  exec(command: string, options?: ExecOptions): Promise<ExecResult>;
+  writeFile(path: string, content: string | Uint8Array): Promise<void>;
+  readFile(path: string): Promise<Uint8Array>;
+  /** Extends the lease. Long-running holders call this well inside the lease TTL. */
+  heartbeat(): Promise<void>;
+  /** Gives the lease back. Safe to call twice. */
+  release(): Promise<void>;
+}
+
+export interface ComputerCoordinator {
+  /**
+   * Returns a lease on the bot's computer, booting it (and restoring its last
+   * snapshot) if it is not running. When the host is full it evicts an idle
+   * computer per the policy, or rejects with CoordinatorError("capacity").
+   */
+  acquire(botId: string, options: { holder: string; ttlSeconds?: number }): Promise<ComputerHandle>;
+  list(): Promise<Computer[]>;
+  get(computerId: string): Promise<Computer | null>;
+  getForBot(botId: string): Promise<Computer | null>;
+  /** Boots the bot's computer without taking a lease. It will idle out per the policy. */
+  start(botId: string): Promise<Computer>;
+  /** Stops a computer. Rejects with CoordinatorError("leased") if it is leased, unless `force`. */
+  stop(computerId: string, options?: { force?: boolean; snapshot?: boolean; reason?: string }): Promise<Computer>;
+  /** Saves the data disk to object storage now. */
+  snapshot(computerId: string): Promise<Computer>;
+  events(options?: { limit?: number; computerId?: string }): Promise<ComputerEvent[]>;
+  getPolicy(): Promise<CoordinatorPolicy>;
+  setPolicy(policy: CoordinatorPolicy): Promise<CoordinatorPolicy>;
+  /** One pass of the reaper: expire leases, mark idle, stop what is due. The server calls it on a timer; tests call it directly. */
+  tick(): Promise<void>;
+  /** Stops every computer this host runs (snapshotting per policy). Called on server shutdown. */
+  shutdown(): Promise<void>;
+}
+
+export class CoordinatorError extends Error {
+  readonly code: "capacity" | "leased" | "not_found" | "disabled" | "boot_failed" | "not_running";
+  constructor(code: CoordinatorError["code"], message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "CoordinatorError";
+    this.code = code;
+  }
+}
+
+// --- Bot runs (implemented by the chat module) -------------------------------
+
+export interface BotRunRequest {
+  botId: string;
+  /** Continue this conversation; omit to start a new `run` conversation. */
+  conversationId?: string;
+  prompt: string;
+  trigger: { type: "routine" | "webhook" | "bot" | "manual"; ref?: string };
+  /** Title for a new conversation. */
+  title?: string;
+  signal?: AbortSignal;
+}
+
+export interface BotRunResult {
+  conversationId: string;
+  messageId: string;
+  /** The bot's final text. */
+  text: string;
+}
+
+/** Runs a bot to completion with no human watching (routines, webhooks, bot-to-bot messages). */
+export interface BotRunner {
+  run(request: BotRunRequest): Promise<BotRunResult>;
+}
+
+// --- Installed capabilities (implemented by the marketplace module) ----------
+
+export interface InstalledSkill {
+  itemId: string;
+  name: string;
+  /** When to use it; goes into the system prompt. */
+  description: string;
+  /** Body of SKILL.md, loaded when the bot decides to use the skill. */
+  instructions: string;
+  /** Other files of the skill, path -> content. */
+  files: Record<string, string>;
+}
+
+export interface InstalledMcpServer {
+  itemId: string;
+  name: string;
+  /** The item's spec with `${SECRET}` templates already expanded. */
+  spec: McpSpec;
+}
+
+export interface BotCapabilities {
+  forBot(botId: string): Promise<{ skills: InstalledSkill[]; mcpServers: InstalledMcpServer[] }>;
+}
+
+// --- Background jobs (implemented by @botyard/queue) -------------------------
+
+export interface Job<T = unknown> {
+  id: string;
+  queue: string;
+  payload: T;
+  attempts: number;
+  maxAttempts: number;
+  status: "queued" | "running" | "done" | "failed";
+  availableAt: number;
+  createdAt: number;
+  lastError?: string;
+}
+
+export interface EnqueueOptions {
+  /** Jobs with the same id in the same queue are enqueued once; later calls return `created: false`. */
+  id?: string;
+  delayMs?: number;
+  /** Default 5. */
+  maxAttempts?: number;
+}
+
+export interface ProcessOptions {
+  /** Default 2. */
+  concurrency?: number;
+  /** A job not finished within this time becomes available to other workers again. Default 300000. */
+  visibilityTimeoutMs?: number;
+  /** Default 1000. */
+  pollMs?: number;
+  /** Delay before attempt n+1. Default: exponential from 2s, capped at 5 minutes. */
+  backoffMs?: (attempt: number) => number;
+  /** Called when a job has used all its attempts. */
+  onFailed?: (job: Job, error: unknown) => Promise<void> | void;
+}
+
+/**
+ * Durable at-least-once job queue built on the DocumentStore, so it works on
+ * every backend and across several server processes. Handlers must be
+ * idempotent: a job can run more than once if a worker dies mid-job.
+ */
+export interface JobQueue {
+  enqueue<T>(queue: string, payload: T, options?: EnqueueOptions): Promise<{ id: string; created: boolean }>;
+  get<T = unknown>(queue: string, id: string): Promise<Job<T> | null>;
+  /** Starts workers for a queue. `stop()` waits for running handlers to finish. */
+  process<T>(queue: string, handler: (job: Job<T>) => Promise<void>, options?: ProcessOptions): { stop(): Promise<void> };
+  /** Claims and runs due jobs once, then returns how many ran. For tests. */
+  drain(queue: string): Promise<number>;
+}
+
+// --- Events and secrets (provided by the server skeleton) --------------------
+
+export interface EventBus {
+  publish(event: WorkspaceEvent): void;
+  subscribe(listener: (event: WorkspaceEvent) => void): () => void;
+}
+
+export interface Secrets {
+  encrypt(plain: string): string;
+  decrypt(encrypted: string): string;
+}

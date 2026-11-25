@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.data/
+design/
+.mayfly/
+*.log
+.env
+.env.*
+!.env.example
+docs/screenshots/tmp/

@@ -1,0 +1,20 @@
+{
+  "name": "botyard",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.18.0",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @botyard/server --filter @botyard/web dev",
+    "dev:server": "pnpm --filter @botyard/server dev",
+    "dev:web": "pnpm --filter @botyard/web dev",
+    "test": "pnpm -r --workspace-concurrency=1 test",
+    "typecheck": "pnpm -r typecheck"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.0",
+    "tsx": "^4.23.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.0.0"
+  }
+}
