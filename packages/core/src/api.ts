@@ -29,11 +29,13 @@
  *   POST   /api/auth/setup           SetupInput      -> LoginResult                       (public; only while no user exists)
  *   POST   /api/auth/login           LoginInput      -> LoginResult                       (public; throttled)
  *   POST   /api/auth/logout                          -> { ok: true }
+ *   POST   /api/auth/logout-all                      -> { ok: true }                      (ends every session of the caller)
  *   GET    /api/auth/me                              -> PublicUser
  *   PATCH  /api/auth/me              AccountPatch    -> PublicUser
- *   GET    /api/auth/oidc/start                      -> 302 to the identity provider      (public; ?redirect=<path or app deep link>)
+ *   GET    /api/auth/oidc/start                      -> 302 to the identity provider      (public, throttled; ?redirect=<path or app deep link>;
+ *                                                       an app deep link also needs ?challenge=<base64url SHA-256 of its verifier>)
  *   GET    /api/auth/oidc/callback                   -> 302 back to the app               (public; sets the cookie, or passes a one-time code to a deep link)
- *   POST   /api/auth/exchange        { code }        -> LoginResult                       (public; trades the one-time code)
+ *   POST   /api/auth/exchange        ExchangeInput   -> LoginResult                       (public; trades the one-time code, which needs the verifier it was issued for)
  *   GET    /api/users                                -> { items: PublicUser[] }           [admin]
  *   POST   /api/users                UserInput       -> PublicUser                        [admin]
  *   PATCH  /api/users/:id            UserPatch       -> PublicUser                        [admin]
@@ -81,12 +83,20 @@
  *   GET    /api/conversations/:id/messages           -> { items: Message[], cursor? }  (oldest first; ?limit, ?cursor)
  *   POST   /api/chat                 ChatRequest     -> AI SDK UI message stream (what `useChat` + DefaultChatTransport consume)
  *   POST   /api/conversations/:id/approvals ApprovalInput -> { ok: true }   (answers a pending tool approval)
- *   GET    /api/conversations/:id/checkpoints        -> { items: Checkpoint[] }           (participants; newest first)
+ *   GET    /api/conversations/:id/people             -> { items: PersonSummary[] }        (participants; the owner and members, by name)
+ *   GET    /api/conversations/:id/checkpoints        -> { items: Checkpoint[] }           (participants; newest first; members get `MemberCheckpoint`, here and below)
  *   POST   /api/conversations/:id/compact            -> Checkpoint                        (participants; compacts now, 409 if there is nothing to compact)
  *   PUT    /api/conversations/:id/messages/:messageId/pin { pinned: boolean } -> Message  (participants)
  *   POST   /api/conversations/:id/checkpoints/rebuild -> Checkpoint                       (participants; recomputes the newest checkpoint from the original messages only)
  *
- * [coordinator]
+ * Ownership (see `mayManage` in management.ts)
+ *   Bots: everyone may list, chat with and use a bot. PATCH, DELETE and force-stopping its computer need its creator or an admin (403 `not_owner`).
+ *   Routines and webhooks: visible only to their creator and to admins (404 otherwise). Run conversations belong to the creator.
+ *   Webhook endpoints with signature scheme `none` can only be created or switched to by an admin (403 `forbidden_field`).
+ *   Marketplace installs: anyone may install; changing an install's secrets or removing it needs whoever installed it or an admin.
+ *   Items that run on the server host (`mcp.runsOn: "host"`) can only be installed by an admin.
+ *
+ * [coordinator]   (members get computers through `forMemberComputer`: lease holders and host details removed)
  *   GET    /api/computers                            -> { items: Computer[] }
  *   GET    /api/computers/:id                        -> Computer
  *   POST   /api/bots/:id/computer/start              -> Computer
@@ -206,9 +216,18 @@ export const ConversationInput = z.object({
   maxBotTurns: z.number().int().min(1).max(12).optional(),
   /** Other people to add to a group chat (user ids). */
   memberIds: z.array(z.string()).max(50).optional(),
+  /** Other people to add by email address, for callers who cannot list users. Unknown addresses are rejected by name. */
+  memberEmails: z.array(z.string().email()).max(50).optional(),
 });
 export type ConversationInput = z.infer<typeof ConversationInput>;
-export const ConversationPatch = Conversation.pick({ title: true, botIds: true, maxBotTurns: true, memberIds: true }).partial();
+/** Only the fields present in the request change. (Built by hand: `.partial()` on the stored schema would keep its defaults and wipe absent fields.) */
+export const ConversationPatch = z.object({
+  title: z.string().max(120).optional(),
+  botIds: z.array(z.string()).min(1).optional(),
+  maxBotTurns: z.number().int().min(1).max(12).optional(),
+  memberIds: z.array(z.string()).max(50).optional(),
+  memberEmails: z.array(z.string().email()).max(50).optional(),
+});
 export type ConversationPatch = z.infer<typeof ConversationPatch>;
 
 /**

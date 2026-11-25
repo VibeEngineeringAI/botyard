@@ -14,7 +14,7 @@
  * - Compaction never changes or deletes a message. It adds `Checkpoint` records.
  */
 import { z } from "zod";
-import type { Bot, Conversation, Message } from "./domain.ts";
+import type { Bot, Computer, Conversation, Message } from "./domain.ts";
 
 // --- Accounts ---------------------------------------------------------------
 
@@ -78,6 +78,21 @@ export interface LoginResult {
   token: string;
   expiresAt: number;
   user: PublicUser;
+}
+
+/**
+ * App sign-in through single sign-on. The app makes a random verifier, sends
+ * its SHA-256 (base64url) as `challenge` to GET /api/auth/oidc/start, and
+ * later proves it started that flow by sending the verifier with the code.
+ * A code cannot be traded without the verifier it was issued for.
+ */
+export const ExchangeInput = z.object({ code: z.string().min(1), verifier: z.string().min(32).max(200) });
+export type ExchangeInput = z.infer<typeof ExchangeInput>;
+
+/** A person as other participants of a conversation see them. */
+export interface PersonSummary {
+  id: string;
+  name: string;
 }
 
 export const SetupInput = z.object({
@@ -411,6 +426,33 @@ export type MemberConversation = Omit<Conversation, "pinnedTier" | "complexity">
 export function forMemberConversation<C extends Conversation>(conversation: C): MemberConversation {
   const { pinnedTier: _pinned, complexity: _complexity, ...rest } = conversation;
   return rest as unknown as MemberConversation;
+}
+
+/** A checkpoint as a member sees it: the summary, without the model that wrote it or token counts. */
+export type MemberCheckpoint = Omit<Checkpoint, "model" | "tokensBefore" | "tokensAfter">;
+
+export function forMemberCheckpoint(checkpoint: Checkpoint): MemberCheckpoint {
+  const { model: _model, tokensBefore: _before, tokensAfter: _after, ...rest } = checkpoint;
+  return rest;
+}
+
+/**
+ * A computer as a member sees it: who holds each lease is replaced by a plain
+ * marker (holders embed other people's conversation ids), and host details and
+ * raw error text are removed.
+ */
+export function forMemberComputer<C extends Computer>(computer: C): C {
+  const { hostId: _host, ...rest } = computer;
+  return {
+    ...rest,
+    leases: computer.leases.map((lease) => ({ ...lease, holder: "in-use" })),
+    ...(computer.error ? { error: "The computer reported a problem. Ask an admin for details." } : {}),
+  } as unknown as C;
+}
+
+/** May this viewer change or delete something a person created? Its creator or an admin; things with no creator are admin-only. */
+export function mayManage(viewer: Pick<Viewer, "userId" | "role">, createdBy: string | undefined): boolean {
+  return viewer.role === "admin" || (createdBy !== undefined && createdBy === viewer.userId);
 }
 
 /** Removes model, provider, token and routing details from a message's metadata. */

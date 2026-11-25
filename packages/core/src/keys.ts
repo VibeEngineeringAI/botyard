@@ -62,6 +62,8 @@ export const keys = {
   directIndexFor: (userId: string, botId: string) => `chatidx#direct#${userId}#${botId}`,
   /** Lookup of the conversation between two bots (workspace partition). */
   botDmIndex: (a: string, b: string) => `chatidx#botdm#${[a, b].sort().join("#")}`,
+  /** Lookup of the bot-to-bot conversation that belongs to one source conversation (workspace partition). */
+  botDmIndexFor: (sourceConversationId: string, a: string, b: string) => `chatidx#botdm#${sourceConversationId}#${[a, b].sort().join("#")}`,
   /** A bot's model spend for one day, `day` as YYYY-MM-DD (workspace partition). */
   spendKey: (botId: string, day: string) => `spend#${botId}#${day}`,
   /** The one-turn-at-a-time lock of a conversation, and its expiring holder record (conversation partition). */

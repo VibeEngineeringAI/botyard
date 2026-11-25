@@ -91,6 +91,8 @@ export interface BotRunRequest {
   trigger: { type: "routine" | "webhook" | "bot" | "manual"; ref?: string };
   /** Title for a new conversation. */
   title?: string;
+  /** Who a new conversation belongs to (the creator of the routine or webhook). Without it the run is visible to admins only. */
+  ownerId?: string;
   signal?: AbortSignal;
 }
 

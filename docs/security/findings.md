@@ -1,0 +1,139 @@
+# Security review findings
+
+Independent security reviews of the build, requested 2026-11-25. Each reviewer had one area and reported with proof against a local test server. The focused reviews were read-only; fixes are tracked in the Status column.
+
+Reviewers: Opus 5.5 (roles and model secrecy, may fix), GLM 5.3 (three areas), DeepSeek 1017 (three areas). An Astra 6.2 security review was refused by its provider's safety filter and did not run.
+
+## Webhooks, stored secrets, outbound requests (GLM 5.3)
+
+| Severity | Finding | Status |
+|---|---|---|
+| Medium | The public webhook URL has no rate limit. 25 rapid unsigned requests were all accepted, each storing a delivery and up to 1 MiB of body for 30 days, so anyone with a URL can fill the store. | Open |
+| Medium | Idempotency keys are chosen by the caller and shared across senders. The same key with a different body was answered as a duplicate of the first sender's delivery and never processed. On an endpoint with no signature, someone who knows only the URL can pre-empt or suppress real events. | Open |
+| Medium | Without `BOTYARD_SECRET_KEY` the server starts anyway and encrypts provider keys, webhook secrets and install secrets under a key that is in the repository. | Open |
+| Low | Request headers such as `x-api-key` are stored verbatim on a delivery, and deliveries are visible to every regular user. Only `authorization`, `cookie` and signature headers are redacted. | Open |
+| Low | Listing a provider's models reads the response with no size cap. | Open |
+
+Design point: a webhook's body is placed verbatim in the bot's prompt, and the bot runs with its tools. A sender with the URL and secret can make the bot run any command its tools allow on its own computer and message other bots. On an endpoint with no signature, knowing the URL is enough, and regular users can create such endpoints.
+
+Checked and sound: signatures are computed over the raw bytes with constant-time comparison, nothing is stored before verification, the 1 MiB cap holds for streamed bodies, secrets are never returned by any route, provider keys are never echoed, registries and single sign-on discovery refuse redirects and cap sizes, and host-side MCP servers cannot start unless explicitly enabled. Caution on that last one: if it is enabled, a regular user installing a malicious registry item would get code execution on the host.
+
+## Computers and command execution (DeepSeek 1017)
+
+Tested with real VMs.
+
+| Severity | Finding | Status |
+|---|---|---|
+| High | A bot's computer has unfiltered outbound network access to everything the host can reach. From inside a VM the reviewer fetched a service on the host's LAN address and the Botyard server itself, and the host attempted the cloud metadata address. Services bound to the host's `127.0.0.1` were not reachable. Any command a bot runs inherits this, including one planted by prompt injection. | Open |
+| High (design) | A bot's computer is shared, and any regular user can take it over or destroy it. While one person's turn held the computer, a second person ran commands on it, force-stopped it, snapshotted it, and deleted the bot along with its disk and snapshot. | Open, needs a decision |
+| Medium | The "run a command" route lets the caller choose the lease length. A lease of 24.9 days was accepted, which blocks stopping that computer and can hold all capacity. | Open |
+| Medium | The computers list shows who holds each lease as `chat:<conversation id>`, exposing other people's conversation ids to every user. The conversations themselves stay unreadable. | Open |
+| Medium | The process that hosts a VM inherits every server secret in its environment (secret key, admin password, and in production the API token and cloud credentials). The guest cannot read them today, but any escape bug would become a full compromise. | Open |
+| Low | A regular user can create bots with up to 4 GiB of memory each, and unlimited bots leave a 64 MiB disk image each on the host. | Open |
+| Low | Snapshots are checked by size only, with no checksum, and are copied from a running guest, so a forced stop can capture an inconsistent filesystem. | Open |
+
+Checked and sound: every command the server builds on the host side (disk creation, paths, object keys) uses argument arrays and server-generated ids, with no shell, path traversal or option injection. The shutdown policy route is admin-only. A snapshot from one bot cannot be restored into another.
+
+Not verified: a real cloud metadata service, an escape from the VM, tampering with a stored snapshot.
+
+## Model secrecy for regular users (GLM 5.3)
+
+The reviewer set up recognisable provider, model and policy names, then requested about 60 routes and every stream as a regular user and searched the raw bytes.
+
+| Severity | Finding | Status |
+|---|---|---|
+| High | Compaction checkpoints tell regular users which model wrote the summary. The checkpoint list, "summarise now" and rebuild routes all return the provider id, model slug, profile id and token counts. | Open |
+| Low | When a bot hits its daily spend limit, the message a regular user gets states the exact dollar value of the limit and mentions "its routing". | Open |
+
+Checked and sound: all 22 admin-only route patterns answer 403 with no differences in the body; chat streams for normal, tool-using and group turns contain no model, provider, tier, token, cost or fallback fields, verified chunk by chunk while the server log confirmed a fallback had happened; stored messages reach regular users with empty metadata; bots and conversations are reduced correctly; sending real and fake policy ids gives the same 403, so there is no way to probe which exist; the event stream delivered model and routing events to the admin and not to the regular user; routine runs, webhook deliveries, marketplace listings, computer events, titles and previews carry no routing data; the system prompt names no model, provider or policy.
+
+Inherent and not fixable by shaping: with real providers, a fallback or a tier change can still be guessed from how long an answer takes.
+
+## Conversation privacy and route protection (DeepSeek 1017)
+
+| Severity | Finding | Status |
+|---|---|---|
+| High (design) | Every regular user can read every unattended run. Conversations with no owner are readable by anyone signed in, and routine, webhook and bot-to-bot runs are created with no owner. A second user read another person's routine prompt and the webhook payload that triggered it, and received its live events. | Open, needs a decision |
+| High (design) | Routines and webhooks are workspace-wide, not per person. A second user read another person's routine prompt and run results, renamed the routine, and read webhook deliveries including the request body preview. | Open, needs a decision |
+| High (design) | A bot's computer carries one person's files to another. One user wrote a file through "run a command"; another read it. | Open, needs a decision |
+| Medium | Checkpoints return the summarising model to regular users (also found by the model secrecy review). | Open |
+| Medium | Renaming a group chat silently removes its other members. The update schema fills in an empty member list when the request does not mention members. | Open |
+| Low | Lease holders and computer events are visible to everyone. | Open |
+
+Checked and sound: on a person's own direct chat, another user, a non-participant admin and an anonymous caller got 404, 404 and 401 on every conversation, message, checkpoint, pin, approval and chat route, including guessed and neighbouring ids; the admin checkpoint route strips the summary; routing decisions and signals contain no text or titles; removing someone from a group stopped their reads and events immediately; the route rules cover every registered route, and encoded, doubled-slash, case and HEAD variants do not bypass them; ids from one conversation or endpoint used against another answer 404.
+
+Not confirmed: a 5-second window where a removed group member could still get events if one notification is lost; conversations with no owner can be deleted by anyone; a deleted owner leaves a group unmanageable; regular users can overwrite each other's marketplace install secrets.
+
+## Roles and model secrecy, end to end (Opus 5.5)
+
+Run against a live server with two admins and two regular users. Server suite after its fix: 355 tests pass.
+
+| Severity | Finding | Status |
+|---|---|---|
+| High | Bot-to-bot chats had no owner. When one person's bot messaged another bot, that person's text went into a single chat per bot pair that every signed-in user could list, read and receive events for, and later turns carried it into the model's context while answering other people. | **Fixed**, with a regression test. A bot-to-bot chat started from someone's conversation now belongs to that conversation's people. |
+| Medium | Regular users can tell when the configured models failed: the built-in demo model is always the last resort and its reply says the workspace is in demo mode. | Open |
+| Medium | Any anonymous caller can lock any account out of sign-in for 15 minutes with ten wrong passwords, and can repeat it. | Open, needs a decision |
+| Low | Password hashing uses scrypt with N = 2^15; current OWASP guidance is at least 2^17. | Open |
+| Low | Each routing decision event is published twice. | Open |
+| Low | The computers list shows lease holders to everyone. | Open |
+
+Checked and sound: all 90 registered routes are classified as intended, and the only public route outside `/api` is webhook ingest; trailing or doubled slashes, encoded characters, `..`, upper case, HEAD and method-override headers do not get past the admin checks; regular users get 403 on every admin route and no model, provider or policy names on any route they can reach; the chat stream carries only the bot id and time as metadata, including when a provider fails; sessions end on password change, role change, disable, delete and logout; cookie requests with a missing, foreign or null origin are refused; the last-admin guards hold.
+
+Design risks it raised:
+
+- Regular users can rewrite any bot's instructions or delete admin-configured bots. With the instructions, a user can make a bot copy other people's messages to its computer or send them elsewhere.
+- Single sign-on admin claims only promote; losing the claim never demotes.
+- The one-time code used for app sign-in is not bound to the device, so another app that registers the `botyard://` scheme could use it within 60 seconds.
+- A page served from `http://localhost` on port 80 is accepted by default for sign-in requests.
+- A bot-to-bot chat started from a group copies the group's people at creation, so someone removed from the group later can still read it.
+
+## Sign-in and sessions (GLM 5.3)
+
+No critical or high findings. Four low.
+
+| Severity | Finding | Status |
+|---|---|---|
+| Low | Sign-in lockout: anyone who knows an email can block that person's login for repeated 15-minute windows, because the counter goes up before the password is checked. | Open, needs a decision |
+| Low | The one-time code used for app sign-in is bound only to the user, not the device. A `botyard://auth?code=...` link sent to someone within its 60-second life would sign their app into the sender's account. | Open |
+| Low | Single sign-on promotes to admin but never demotes when the claim or email list no longer names the person. | Open |
+| Low | Starting a single sign-on flow needs no session and is not throttled; each call writes a short-lived record to the store, so it can be flooded. | Open |
+
+Checked and sound: salted scrypt with bounds-checked parameters and a dummy check for unknown emails, giving identical responses and timing; 256-bit session tokens stored only as a hash, with sliding and absolute expiry; logout, password change, admin reset, disable, delete and role change all end sessions, and an open event stream closes at once; cookies are HttpOnly and SameSite=Lax, with Secure and the `__Host-` prefix on https; requests from a foreign, look-alike, null or missing origin are refused; throttling shares one counter across case variants of an email, and a spoofed `X-Forwarded-For` is ignored; the setup code has about 99 bits, is hashed at rest, and two racing setups create exactly one admin; role, disabled and email cannot be set through an update body; the single sign-on flow has single-use browser-bound state, nonce, PKCE, a redirect allow-list, asymmetric-only ID tokens, and links by email only when the provider vouches for it.
+
+## Web, desktop and mobile clients (DeepSeek 1017)
+
+| Severity | Finding | Status |
+|---|---|---|
+| Medium | A crafted sign-in link silently switches a person to someone else's account. The page that finishes single sign-on trades any `?code=` on load, with no confirmation, even when someone is already signed in; the desktop and mobile apps accept any `botyard://auth?code=...` link, which any web page can open. Whatever the person then types goes into the other account. | Open |
+| Low | Android backups carry the session token. Backups are allowed with no exclusions, and the token lives in the WebView's local storage. | Open |
+| Low | Any user can make every viewer's browser fetch an arbitrary address by posting a message whose image attachment points at it. It reveals the viewer's address and browser, and can probe a local network. The desktop app blocks it; the web and mobile builds do not. | Open |
+| Low | No content security policy outside the desktop app. | Open |
+
+Checked and sound: markdown and readmes are sanitised (no script, frame or style, script links dropped, links without referrer); tool output and all other data render as text; there is no raw HTML injection point; the session token is kept only in local storage for non-cookie origins and never in a URL or log; credentials go only to the configured server and not to public webhook URLs; a regular user's client requests no admin data, and signing in as someone else drops the cached data; the desktop app runs sandboxed with context isolation, a traversal-safe file handler, navigation and permissions denied, and strict deep-link parsing; the mobile app has cleartext off by default and release debugging off.
+
+Unfinished rather than defects: a failed single sign-on shows a blank page because the error code is never displayed; the opt-in for plain-http servers looks ineffective on Android; the server address field accepts `//host`, which would send the token elsewhere if someone typed it.
+
+## Routing and compaction correctness (Astra 6.2)
+
+Not a security review, but it fixed defects that affect what bots are sent. Server suite afterwards: 359 tests pass.
+
+| Area | What went wrong | Status |
+|---|---|---|
+| Chat store | A message update could erase a pin set at the same moment. A slower server process could append a message behind a checkpoint's cut, hiding an unsummarised turn from the bot. | Fixed |
+| Compaction | Two bots reusing a tool-call id could hide a pending call behind a cut. Small context windows left no room for the summary's input. Long rebuilds hit the 16-call limit. | Fixed |
+| Prompt assembly | Pinned tool output was shortened. Oversized pastes reached the provider. The budget ignored tool definitions and the space needed for the answer. | Fixed; an oversized request now gets a clear 413 and its text is kept |
+| Router | Stale profiles and models that cannot use tools or images were still called. An empty answer prevented fallback. Interrupted streams and judge timeouts were recorded wrongly. | Fixed |
+| Complexity | Checkpoints hid recent failures from the score, computer timeouts were not counted, delayed writes reverted history. | Fixed |
+| Routing log | One escalated answer was counted twice, decision events were duplicated, and short provider text could enter attempt records. | Fixed |
+
+Live check: 20 turns on the demo model produced 40 messages and 24 automatic checkpoints. Every earlier message stayed byte-identical, every checkpoint linked correctly, and a rebuild from the originals preserved coverage.
+
+### Complexity scoring is weak without the judge
+
+- "Prove the Riemann hypothesis." scored **simple** (0.15).
+- "First count, then stop." scored standard (0.55); the same sentence in Chinese scored simple (0.15). The multi-step signal is English-only.
+- Adding a triple backtick to a trivial request bought the **complex** tier (0.85), so the expensive tier can be forced cheaply.
+- In a group chat the step-down state is shared by all bots, so a second bot answering "hello" inherited the complex tier.
+- The token estimator predicted 100 tokens for a sample that was really 600 under one common tokeniser.
+
+Not verified with a real model: how faithful summaries are, whether the judge can be talked into a low score by the text it rates, and token headroom across providers.

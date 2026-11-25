@@ -100,6 +100,13 @@ export const Bot = z.object({
   canMessage: z.union([z.literal("all"), z.array(z.string())]).default("all"),
   /** Tool calls that need the user's approval before they run. */
   requireApprovalFor: z.array(z.string()).default([]),
+  /**
+   * The person who created the bot. Everyone may chat with a bot and use its
+   * computer; changing or deleting it, and force-stopping its computer, need
+   * its creator or an admin. Bots with no creator (seeded, or from before
+   * accounts existed) can only be changed by an admin.
+   */
+  createdBy: z.string().optional(),
   createdAt: z.number(),
   updatedAt: z.number(),
 });
@@ -130,6 +137,10 @@ export const Conversation = z.object({
   pinnedTier: ComplexityTier.optional(),
   /** Where the complexity router stands: the tier in force and how many lower assessments in a row it has seen. */
   complexity: z.object({ tier: ComplexityTier, lowerStreak: z.number().int().default(0) }).optional(),
+  /** The same state per bot, for group chats where each bot's turns are assessed on their own. Takes precedence over `complexity`. */
+  complexityByBot: z.record(z.string(), z.object({ tier: ComplexityTier, lowerStreak: z.number().int().default(0) })).optional(),
+  /** For a bot-to-bot chat started from a person's conversation: that conversation. Whoever takes part in it takes part in this one. */
+  sourceConversationId: z.string().optional(),
   /** The newest compaction checkpoint, if any (see `Checkpoint`). */
   latestCheckpointId: z.string().optional(),
   lastMessageAt: z.number().optional(),
@@ -278,6 +289,8 @@ export const Routine = z.object({
   nextRunAt: z.number().optional(),
   lastRunAt: z.number().optional(),
   lastRunStatus: z.enum(["succeeded", "failed"]).optional(),
+  /** The person who created it. Only they and admins can see or change it; its run conversations belong to them. Absent on older data: admins only. */
+  createdBy: z.string().optional(),
   createdAt: z.number(),
   updatedAt: z.number(),
 });
@@ -343,6 +356,8 @@ export const WebhookEndpoint = z.object({
   target: WebhookTarget,
   enabled: z.boolean().default(true),
   maxAttempts: z.number().int().min(1).max(10).default(5),
+  /** The person who created it. Only they and admins can see or change it or read its deliveries. Absent on older data: admins only. */
+  createdBy: z.string().optional(),
   createdAt: z.number(),
   updatedAt: z.number(),
 });
@@ -450,6 +465,8 @@ export const Install = z.object({
   type: MarketplaceItemType,
   version: z.string(),
   botIds: z.union([z.literal("all"), z.array(z.string())]),
+  /** The person who installed it. Changing its secrets or removing it needs them or an admin. */
+  installedBy: z.string().optional(),
   secretsEnc: z.record(z.string(), z.string()).default({}),
   /** Set when the item was installed as part of a bundle. */
   viaBundle: z.string().optional(),
