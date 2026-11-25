@@ -438,6 +438,8 @@ export type WorkspaceEvent =
   | { type: "bot.changed"; botId: string }
   | { type: "conversation.changed"; conversationId: string }
   | { type: "message.created"; conversationId: string; messageId: string }
+  /** A bot started or stopped working on a reply outside the request stream (group follow-ups, routine runs, bot-to-bot messages). */
+  | { type: "bot.working"; conversationId: string; botId: string; active: boolean }
   | { type: "computer.changed"; computerId: string; state: ComputerState }
   | { type: "computer.event"; event: ComputerEvent }
   | { type: "routine.changed"; routineId: string }

@@ -7,6 +7,7 @@ import type {
   EventBus,
   JobQueue,
   ObjectStore,
+  RoutineRunner,
   Secrets,
   StoragePlugin,
 } from "@botyard/core";
@@ -36,6 +37,7 @@ export interface Services {
   runner?: BotRunner;
   capabilities?: BotCapabilities;
   queue?: JobQueue;
+  routines?: RoutineRunner;
 }
 
 export interface AppContext {

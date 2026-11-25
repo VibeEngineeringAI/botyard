@@ -3,7 +3,7 @@
  * one of these and puts it on the app context; other modules depend only on
  * the interface, never on another module's files.
  */
-import type { Computer, ComputerEvent, CoordinatorPolicy, McpSpec, WorkspaceEvent } from "./domain.ts";
+import type { Computer, ComputerEvent, CoordinatorPolicy, McpSpec, RoutineRun, WorkspaceEvent } from "./domain.ts";
 
 // --- Computers (implemented by the coordinator module) -----------------------
 
@@ -97,6 +97,26 @@ export interface BotRunResult {
 /** Runs a bot to completion with no human watching (routines, webhooks, bot-to-bot messages). */
 export interface BotRunner {
   run(request: BotRunRequest): Promise<BotRunResult>;
+}
+
+// --- Routine runs (implemented by the routines module) -----------------------
+
+export interface RoutineTriggerRequest {
+  trigger: "schedule" | "webhook" | "manual";
+  /**
+   * Identifies this occurrence. Triggering the same routine twice with the same
+   * key queues it once and returns the first run.
+   */
+  dedupeKey: string;
+  /** Webhook body (parsed JSON, or a string) made available to the prompt as `{{payload}}`. */
+  payload?: unknown;
+}
+
+export interface RoutineRunner {
+  /** Queues a run of the routine and returns it. Rejects if the routine is missing or disabled. */
+  trigger(routineId: string, request: RoutineTriggerRequest): Promise<{ run: RoutineRun; created: boolean }>;
+  /** Resolves when the run has finished (succeeded or failed), or rejects after `timeoutMs`. For tests and webhook results. */
+  waitFor(routineId: string, runId: string, timeoutMs?: number): Promise<RoutineRun>;
 }
 
 // --- Installed capabilities (implemented by the marketplace module) ----------

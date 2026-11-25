@@ -8,6 +8,7 @@ import { createSecrets } from "./lib/secrets.ts";
 import { openStorage } from "./storage.ts";
 
 import settings from "./modules/settings/index.ts";
+import queue from "./modules/queue/index.ts";
 import bots from "./modules/bots/index.ts";
 import coordinator from "./modules/coordinator/index.ts";
 import marketplace from "./modules/marketplace/index.ts";
@@ -16,7 +17,7 @@ import routines from "./modules/routines/index.ts";
 import webhooks from "./modules/webhooks/index.ts";
 
 /** Setup order. Modules must not rely on it: services are read lazily with `need()`. */
-export const MODULES: ServerModule[] = [settings, bots, coordinator, marketplace, chat, routines, webhooks];
+export const MODULES: ServerModule[] = [settings, queue, bots, coordinator, marketplace, chat, routines, webhooks];
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
   const port = Number(env.BOTYARD_PORT ?? 8787);
