@@ -296,3 +296,111 @@ describe("conversations", () => {
     await h.call("GET", `conversations/${id}/messages?limit=500`, undefined, 400);
   });
 });
+
+it("resumes the group queue and turn count after approval", async () => {
+  h = await startHarness();
+  h.ctx.services.coordinator = fakeCoordinator();
+  const first = await h.addBot("First");
+  const gated = await h.addBot("Gated", { computer: ComputerSpec.parse({ enabled: true }), requireApprovalFor: ["computer_exec"] });
+  const last = await h.addBot("Last");
+  const extra = await h.addBot("Extra");
+  const ids = [gated.id, first.id, last.id, extra.id];
+  const id = await group(h, ids, { maxBotTurns: 2 });
+  await readChunks(await h.send(id, "run pwd", { mentions: ids }));
+  await h.idle();
+  const pending = (await h.messages(id))[1]!.parts.find(p => p.state === "approval-requested")!;
+  await h.call("POST", `conversations/${id}/approvals`, { toolCallId: pending.toolCallId, approved: true });
+  await h.idle();
+  expect(authors(await h.messages(id))).toEqual(["user", gated.id, first.id, "system"]);
+});
+
+it("skips a queued bot deleted before its turn", async () => {
+  h = await startHarness();
+  const a = await h.addBot("A");
+  const b = await h.addBot("B");
+  const id = await group(h, [a.id, b.id]);
+  const response = await h.send(id, "hello", { mentions: [a.id, b.id] });
+  await h.ctx.docs.delete(keys.workspace, keys.bot(b.id));
+  await readChunks(response);
+  await h.idle();
+  expect(authors(await h.messages(id))).toEqual(["user", a.id]);
+});
+
+it("an expired holder cannot release a successor's turn lock", async () => {
+  h = await startHarness({ lockTtlMs: 9000 });
+  const engine = h.chat.engine!;
+  const first = await engine.lock("shared", "chat");
+  h.clock.time += 9001;
+  const next = await engine.lock("shared", "chat");
+  expect(next).toBeTruthy();
+  await first!.release();
+  const third = await engine.lock("shared", "chat");
+  await next!.release();
+  await third?.release();
+  expect(third).toBeNull();
+});
+
+it("shutdown waits for an unattended lease to be returned", async () => {
+  h = await startHarness();
+  const computer = fakeCoordinator();
+  let signalEntered!: () => void;
+  const entered = new Promise<void>(resolve => { signalEntered = resolve; });
+  let signalRelease!: () => void;
+  const release = new Promise<void>(resolve => { signalRelease = resolve; });
+  const acquire = computer.acquire.bind(computer);
+  computer.acquire = async (...args) => {
+    const handle = await acquire(...args);
+    return { ...handle, release: async () => { await release; await handle.release(); } };
+  };
+  computer.exec = () => { signalEntered(); return new Promise(() => {}); };
+  h.ctx.services.coordinator = computer;
+  const bot = await h.addBot("Pike", { computer: ComputerSpec.parse({ enabled: true }) });
+  const run = h.ctx.services.runner!.run({ botId: bot.id, prompt: "run pwd", trigger: { type: "manual" } }).catch(() => {});
+  await entered;
+  let closed = false;
+  const closing = h.close().then(() => { closed = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  const premature = closed;
+  signalRelease();
+  await Promise.all([run, closing]);
+  expect(premature).toBe(false);
+  expect(computer.leasesHeld).toBe(0);
+});
+
+it("waits for interactive turn setup during shutdown", async () => {
+  h = await startHarness();
+  let started!: () => void;
+  let proceed!: () => void;
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  const loading = new Promise<void>(resolve => { proceed = resolve; });
+  h.ctx.services.capabilities = { async forBot() { started(); await loading; return { skills: [], mcpServers: [] }; } };
+  const bot = await h.addBot("Atlas");
+  const id = (await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201)).id;
+  const response = h.send(id, "hello");
+  await entered;
+  let closed = false;
+  const closing = h.close().then(() => { closed = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  const premature = closed;
+  proceed();
+  await (await response).text();
+  await closing;
+  expect(premature).toBe(false);
+});
+
+it("follows a new handoff when continuing a pending group approval from an older server", async () => {
+  const model = scripted([{ tool: "computer_exec", input: { command: "pwd" } }, { text: "@Juno please continue." }]);
+  h = await startHarness({ resolveModel: (_provider, ref) => ref.model === "gated" ? model : undefined });
+  h.ctx.services.coordinator = fakeCoordinator();
+  const atlas = await h.addBot("Atlas", { computer: ComputerSpec.parse({ enabled: true }), requireApprovalFor: ["computer_exec"], routing: { primary: { provider: "prv_demo", model: "gated" }, fallbacks: [] } });
+  const juno = await h.addBot("Juno");
+  const id = await group(h, [atlas.id, juno.id], { maxBotTurns: 2 });
+  await readChunks(await h.send(id, "@Atlas please check"));
+  await h.idle();
+  const [, pending] = await h.messages(id);
+  const parts = pending!.parts.filter(p => p.type !== "data-botyard-continuation");
+  await h.ctx.docs.put(keys.messages(id), keys.message(pending!.id), { ...pending, parts });
+  await h.call("POST", `conversations/${id}/approvals`, { toolCallId: parts.find(p => p.state === "approval-requested")!.toolCallId, approved: true });
+  await h.idle();
+  expect(authors(await h.messages(id))).toEqual(["user", atlas.id, juno.id]);
+});

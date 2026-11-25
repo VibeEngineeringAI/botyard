@@ -62,13 +62,22 @@ export function messageText(m: ChatMessage): string {
 
 /**
  * Merges stored history with live `useChat` messages, dropping live copies the
- * server already has. Matched by id; a live user message whose id the server
+ * server already has. New records carry the originating client id. For older records, a live user message whose id the server
  * did not keep is matched by text against a stored user message from around
  * the same time (each stored message matches at most one live one).
  */
 export function mergeMessages(history: ChatMessage[], live: ChatMessage[]): ChatMessage[] {
   const ids = new Set(history.map((m) => m.id));
-  const unclaimed = history.filter((m) => m.role === "user" && m.metadata?.author?.type !== "bot");
+  const liveIds = new Set(live.map(m => m.id));
+  const unclaimed = history.filter(m => {
+    if (m.role !== "user" || (m.metadata?.author && m.metadata.author.type !== "user")) return false;
+    const correlation = m.parts.find(p => p.type === "data-botyard-client-id");
+    if (correlation && "data" in correlation && typeof correlation.data === "string") {
+      ids.add(correlation.data);
+      return false;
+    }
+    return !liveIds.has(m.id);
+  });
   const out = [...history];
   for (const m of live) {
     if (ids.has(m.id)) continue;

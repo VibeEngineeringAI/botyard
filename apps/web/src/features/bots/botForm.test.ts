@@ -1,0 +1,109 @@
+import { describe, expect, it } from "vitest";
+import type { Bot, PublicProvider } from "@botyard/core";
+import { ApiError } from "../../lib/api.ts";
+import { isDirty, newDraft, serverError, toDraft, toInput, toPatch, validate } from "./botForm.ts";
+import { filterModels } from "./ModelCombobox.tsx";
+import { moveItem } from "./RoutingSection.tsx";
+
+const provider = (id: string, kind: PublicProvider["kind"], name = id): PublicProvider => ({ id, name, kind, headers: {}, hasApiKey: false, createdAt: 0, updatedAt: 0 });
+const providers = [provider("prv_or", "openrouter", "OpenRouter"), provider("prv_vllm", "openai-compatible"), provider("prv_demo", "mock")];
+
+const atlas: Bot = {
+  id: "bot_atlas",
+  name: "Atlas",
+  role: "Research",
+  instructions: "Be careful.",
+  color: "#3867C8",
+  glyph: "circle",
+  routing: {
+    primary: { provider: "prv_or", model: "anthropic/claude-sonnet-5.5" },
+    fallbacks: [
+      { provider: "prv_vllm", model: "meta/llama-4-70b" },
+      { provider: "prv_demo", model: "demo" },
+    ],
+    cheap: { provider: "prv_or", model: "openai/gpt-6-mini" },
+    maxDailyUsd: 25,
+    openrouter: { sort: "price", order: ["anthropic"], allowFallbacks: false },
+  },
+  computer: { enabled: true, autoStart: false, idleShutdownSeconds: 90, memoryMiB: 512, distro: "alpine", network: true },
+  canMessage: ["bot_juno"],
+  requireApprovalFor: ["computer_exec"],
+  createdAt: 1,
+  updatedAt: 2,
+};
+
+describe("bot form model", () => {
+  it("round-trips a bot without changing it", () => {
+    const input = toInput(toDraft(atlas), providers);
+    const { id: _id, createdAt: _c, updatedAt: _u, ...rest } = atlas;
+    expect(input).toEqual(rest);
+    expect(toDraft(atlas).computer.idleMinutes).toBe("1.5");
+  });
+
+  it("patches only the fields that changed", () => {
+    const d = toDraft(atlas);
+    expect(toPatch(atlas, d, providers)).toEqual({});
+    d.name = "Atlas 2";
+    d.computer.idleMinutes = "10";
+    const patch = toPatch(atlas, d, providers);
+    expect(Object.keys(patch).sort()).toEqual(["computer", "name"]);
+    expect(patch.computer?.idleShutdownSeconds).toBe(600);
+  });
+
+  it("tracks dirtiness by value, not by edits", () => {
+    const base = toDraft(atlas);
+    const d = toDraft(atlas);
+    d.role = "Research!";
+    expect(isDirty(base, d, providers)).toBe(true);
+    d.role = "Research";
+    expect(isDirty(base, d, providers)).toBe(false);
+  });
+
+  it("drops OpenRouter preferences once no model uses OpenRouter, and the cheap model when off", () => {
+    const d = toDraft(atlas);
+    d.primary = { provider: "prv_vllm", model: "x" };
+    d.cheapEnabled = false;
+    const input = toInput(d, providers);
+    expect(input.routing.openrouter).toBeUndefined();
+    expect(input.routing.cheap).toBeUndefined();
+    d.canMessageAll = true;
+    expect(toInput(d, providers).canMessage).toBe("all");
+  });
+
+  it("starts new bots on OpenRouter with an unused colour and glyph", () => {
+    const d = newDraft(providers, [atlas]);
+    expect(d.primary).toEqual({ provider: "prv_or", model: "" });
+    expect(d.color).not.toBe("#3867C8");
+    expect(d.glyph).not.toBe("circle");
+    expect(newDraft([provider("prv_demo", "mock")], []).primary).toEqual({ provider: "prv_demo", model: "demo" });
+  });
+
+  it("validates in plain sentences", () => {
+    const d = newDraft(providers, []);
+    d.maxDailyUsd = "lots";
+    d.computer.idleMinutes = "0";
+    d.fallbacks = [{ key: "k", provider: "prv_gone", model: "m" }];
+    const e = validate(d, providers);
+    expect(e.name).toBe("Give the bot a name.");
+    expect(e.primary).toBe("Enter the primary model slug.");
+    expect(e["fallbacks.0"]).toMatch(/no longer exists/);
+    expect(e.maxDailyUsd).toMatch(/US dollars/);
+    expect(e.idle).toMatch(/minutes/);
+    expect(validate(toDraft(atlas), providers)).toEqual({});
+  });
+
+  it("maps server errors onto fields", () => {
+    expect(serverError(new ApiError(409, "conflict", "A bot named Atlas already exists."))).toEqual({ message: "A bot named Atlas already exists.", field: "name" });
+    expect(serverError(new ApiError(400, "invalid_request", "routing.primary.model: Too small")).field).toBe("primary");
+    expect(serverError(new ApiError(400, "invalid_request", "routing.fallbacks.1.model: Too small")).field).toBe("fallbacks.1");
+    expect(serverError(new ApiError(400, "invalid_request", "Provider prv_x does not exist."))).toEqual({ message: "Provider prv_x does not exist." });
+  });
+
+  it("filters models by every typed word and moves items", () => {
+    const models = [{ id: "anthropic/claude-sonnet-5.5", name: "Claude Sonnet" }, { id: "openai/gpt-6-mini" }];
+    expect(filterModels(models, "claude son").map((m) => m.id)).toEqual(["anthropic/claude-sonnet-5.5"]);
+    expect(filterModels(models, "")).toHaveLength(2);
+    expect(moveItem(["a", "b", "c"], 2, 0)).toEqual(["c", "a", "b"]);
+    expect(moveItem(["a", "b"], 0, -1)).toEqual(["a", "b"]);
+  });
+});

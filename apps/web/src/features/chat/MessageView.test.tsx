@@ -134,3 +134,17 @@ describe("MessageView", () => {
     expect(screen.getByText("Research")).toBeTruthy();
   });
 });
+
+it("suppresses the referrer on remote markdown and attachment images", async () => {
+  show(botMessage([{ type: "text", text: "![Chart](https://media.example/chart.png)" }, { type: "file", mediaType: "image/png", filename: "Plot", url: "https://media.example/plot.png" }]));
+  for (const name of ["Plot", "Chart"]) {
+    expect((await screen.findByRole("img", { name })).getAttribute("referrerpolicy")).toBe("no-referrer");
+  }
+});
+
+it("renders inert markdown without script elements or javascript links", async () => {
+  const view = show(botMessage([{ type: "text", text: 'Before [link](javascript:void(0)) <script type="application/json">{"fixture":true}</script> after' }]));
+  await screen.findByText(/Before/);
+  expect(view.container.querySelector("script")).toBeNull();
+  expect(view.container.querySelector('a[href^="javascript:" i]')).toBeNull();
+});

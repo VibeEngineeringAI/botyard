@@ -391,3 +391,66 @@ it("repairs a maximum-size upload interrupted between its two staging transactio
   expect(await drain()).toBe(1);
   expect(run).toHaveBeenCalledTimes(1);
 });
+
+it("runs the routine again when a failed routine delivery is retried by hand", async () => {
+  const { create, send, ctx, drain, api, delivery } = await setup();
+  const e = await create({ maxAttempts: 1, target: { type: "routine", routineId: "r" } });
+  const { deliveryId: id } = await (await send(e.id)).json() as WebhookAck;
+  // A faithful fake: the same dedupe key returns the first run.
+  const runs = new Map<string, RoutineRun>();
+  let outcome: RoutineRun["status"] = "failed";
+  ctx.services.routines = {
+    trigger: vi.fn(async (_routineId, request) => {
+      let run = runs.get(request.dedupeKey);
+      const created = !run;
+      run ??= {
+        id: "run" + runs.size, routineId: "r", botId: "b", status: outcome, queuedAt: initial,
+        trigger: "webhook", dedupeKey: request.dedupeKey,
+      };
+      runs.set(request.dedupeKey, run);
+      return { run, created };
+    }),
+    waitFor: vi.fn(async (_routineId, runId) => [...runs.values()].find((run) => run.id === runId)!),
+  };
+  await drain();
+  expect(await delivery(e.id, id)).toMatchObject({ status: "failed" });
+  outcome = "succeeded";
+  expect((await api(`/${e.id}/deliveries/${id}/retry`, "POST")).status).toBe(200);
+  await drain();
+  expect(runs.size).toBe(2);
+  expect(await delivery(e.id, id)).toMatchObject({ status: "processed", result: { ok: true, runId: "run1" } });
+});
+
+it("deletes a raw body once its delivery is processed, and every body when the endpoint is deleted", async () => {
+  const { create, send, ctx, drain, api, run } = await setup();
+  const e = await create();
+  const first = await (await send(e.id, '{"id":"a"}')).json() as WebhookAck;
+  const bodyKey = (id: string) => `webhooks/${e.id}/${id}/body`;
+  expect(await ctx.objects.head(bodyKey(first.deliveryId))).not.toBeNull();
+  await drain();
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(await ctx.objects.head(bodyKey(first.deliveryId))).toBeNull();
+
+  const pending = await (await send(e.id, '{"id":"b"}')).json() as WebhookAck;
+  expect(await ctx.objects.head(bodyKey(pending.deliveryId))).not.toBeNull();
+  expect((await api("/" + e.id, "DELETE")).status).toBe(200);
+  expect((await ctx.objects.list(`webhooks/${e.id}/`)).items).toEqual([]);
+  // A queued job of a deleted endpoint does not run its target.
+  await drain();
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+it("sweeps bodies whose delivery expired or finished without cleanup", async () => {
+  const { create, send, ctx, advance } = await setup();
+  const { sweepBodies } = await import("./deliveries.ts");
+  const e = await create();
+  const ack = await (await send(e.id, '{"id":"a"}')).json() as WebhookAck;
+  const orphan = `webhooks/${e.id}/dlv_orphan/body`;
+  await ctx.objects.put(orphan, new Uint8Array([1]));
+  await sweepBodies(ctx);
+  expect(await ctx.objects.head(orphan)).toBeNull();
+  expect(await ctx.objects.head(`webhooks/${e.id}/${ack.deliveryId}/body`)).not.toBeNull();
+  advance(31 * 86_400_000);
+  await sweepBodies(ctx);
+  expect(await ctx.objects.head(`webhooks/${e.id}/${ack.deliveryId}/body`)).toBeNull();
+});

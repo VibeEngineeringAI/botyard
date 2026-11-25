@@ -1,4 +1,4 @@
-import { ConditionFailedError, keys, type WebhookDelivery, type WebhookTarget } from "@botyard/core";
+import { ConditionFailedError, KEY_PATTERN, keys, type WebhookDelivery, type WebhookTarget } from "@botyard/core";
 import { type AppContext, need, notFound } from "../../context.ts";
 
 export type Delivery = WebhookDelivery & {
@@ -88,4 +88,31 @@ export async function enqueueDelivery(ctx: AppContext, d: Delivery, replay?: { b
     id: d.jobId,
     maxAttempts: d.maxAttempts,
   });
+}
+
+/**
+ * Deletes raw bodies that are no longer needed: their delivery expired, was
+ * processed, or belongs to a deleted endpoint. Covers deletes lost to a crash.
+ * A delivery document is written before its body, so a body without one is
+ * never in flight. Pass `endpointId` to sweep one endpoint.
+ */
+export async function sweepBodies(ctx: AppContext, endpointId?: string) {
+  const prefix = endpointId ? `webhooks/${endpointId}/` : "webhooks/";
+  let cursor: string | undefined;
+  let removed = 0;
+  do {
+    const page = await ctx.objects.list(prefix, { cursor, limit: 100 });
+    for (const { key } of page.items) {
+      const [, endpoint, deliveryId, name] = key.split("/");
+      if (!endpoint || !deliveryId || name !== "body") continue;
+      const pk = keys.hookPartition(endpoint);
+      const sk = keys.delivery(deliveryId);
+      if (!KEY_PATTERN.test(pk) || !KEY_PATTERN.test(sk)) continue;
+      const doc = endpointId ? null : await ctx.docs.get<Delivery>(pk, sk);
+      const gone = !doc || doc.data.status === "processed" || await ctx.docs.get(pk, "deleted");
+      if (gone && await ctx.objects.delete(key)) removed++;
+    }
+    cursor = page.cursor;
+  } while (cursor);
+  return removed;
 }

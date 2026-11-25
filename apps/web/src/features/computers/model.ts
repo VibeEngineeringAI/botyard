@@ -1,0 +1,110 @@
+/** Pure helpers for the fleet view (tested in model.test.ts). */
+import type { Computer, ComputerEventType, ComputerState } from "@botyard/core";
+import type { Tone } from "../../ui/index.ts";
+
+/** States that hold a slot on the host. */
+export const RUNNING: ReadonlySet<ComputerState> = new Set(["booting", "ready", "busy", "idle", "stopping"]);
+
+export function isRunning(c: Pick<Computer, "state">): boolean {
+  return RUNNING.has(c.state);
+}
+
+/** States in which Stop / Snapshot / Run a command make sense. */
+export function canOperate(c: Pick<Computer, "state">): boolean {
+  return c.state === "ready" || c.state === "busy" || c.state === "idle";
+}
+
+export interface ConversationRef {
+  title: string;
+  kind: string;
+}
+
+export interface HolderView {
+  /** "Chat", "Routine run", "Command" … */
+  kind: string;
+  /** What is shown after the kind: a conversation title or an id. */
+  detail?: string;
+  conversationId?: string;
+}
+
+/**
+ * Lease holders are strings like `chat:<conversationId>`, `routine:<runId>` or
+ * `api:exec`. `conversations` maps conversation ids to what is known about them.
+ */
+export function holderView(holder: string, conversations: ReadonlyMap<string, ConversationRef> = new Map()): HolderView {
+  const i = holder.indexOf(":");
+  const prefix = i < 0 ? holder : holder.slice(0, i);
+  const rest = i < 0 ? "" : holder.slice(i + 1);
+  switch (prefix) {
+    case "chat": {
+      const c = conversations.get(rest);
+      // Routine and webhook runs talk to the bot through a "run" conversation.
+      return { kind: c?.kind === "run" ? "Run" : "Chat", detail: c?.title || rest, conversationId: rest };
+    }
+    case "routine":
+      return { kind: "Routine run", detail: rest };
+    case "webhook":
+      return { kind: "Webhook delivery", detail: rest };
+    case "api":
+      return rest === "exec" ? { kind: "Command from this page or the API" } : { kind: "API", detail: rest };
+    default:
+      return { kind: holder };
+  }
+}
+
+/** 4m 12s, 2h 05m, 38s. Coarser than a clock, for "idle for" and "expires in". */
+export function humanSpan(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${String(s % 60).padStart(2, "0")}s`;
+  const h = Math.floor(m / 60);
+  if (h < 48) return `${h}h ${String(m % 60).padStart(2, "0")}m`;
+  return `${Math.floor(h / 24)}d ${h % 24}h`;
+}
+
+/** "9:41" until shutdown, or "due" once the time has passed (the coordinator acts on its next sweep). */
+export function shutdownCountdown(shutdownAt: number | undefined, now: number): { text: string; soon: boolean } | null {
+  if (shutdownAt === undefined) return null;
+  const left = shutdownAt - now;
+  if (left <= 0) return { text: "due now", soon: true };
+  const s = Math.ceil(left / 1000);
+  const text = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  return { text, soon: left < 60_000 };
+}
+
+export const eventTone: Record<ComputerEventType, Tone> = {
+  booting: "accent",
+  booted: "ready",
+  restored: "ready",
+  leased: "busy",
+  released: "idle",
+  "lease-expired": "busy",
+  idle: "idle",
+  snapshot: "ready",
+  stopping: "idle",
+  stopped: "idle",
+  evicted: "busy",
+  failed: "danger",
+};
+
+export const eventLabel: Record<ComputerEventType, string> = {
+  booting: "booting",
+  booted: "booted",
+  restored: "restored",
+  leased: "leased",
+  released: "released",
+  "lease-expired": "lease expired",
+  idle: "idle",
+  snapshot: "snapshot saved",
+  stopping: "stopping",
+  stopped: "stopped",
+  evicted: "evicted",
+  failed: "failed",
+};
+
+/** HH:MM:SS in local time. */
+export function clockSeconds(ts: number): string {
+  const d = new Date(ts);
+  return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":");
+}

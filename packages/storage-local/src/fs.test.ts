@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdtemp, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -53,4 +54,40 @@ it("streams 50 MiB in each direction with bounded live buffer memory", async () 
   expect(result.read).toBe(result.size);
   expect(result.actualHash).toBe(result.expectedHash);
   expect(result.peak).toBeLessThan(12 * 1024 * 1024);
+});
+
+it("lists a page without reading objects outside it", async () => {
+  const dir = join(root, "paged");
+  const store = new FsObjectStore({ root: dir });
+  for (let i = 0; i < 10; i++) await store.put(`a/${i}`, Buffer.from(String(i)));
+  const before = new Set(await readdir(dir));
+  await store.put("a/9-late", Buffer.from("late"));
+  const [late] = (await readdir(dir)).filter((name) => !before.has(name));
+  // A damaged object far from the first page must not be opened to list it.
+  await writeFile(join(dir, late!), "");
+  const page = await store.list("a/", { limit: 3 });
+  expect(page.items.map((item) => item.key)).toEqual(["a/0", "a/1", "a/2"]);
+  const next = await store.list("a/", { limit: 3, cursor: page.cursor });
+  expect(next.items.map((item) => item.key)).toEqual(["a/3", "a/4", "a/5"]);
+});
+
+it("still reads, lists and replaces objects stored under the earlier hashed names", async () => {
+  const dir = join(root, "legacy");
+  const store = new FsObjectStore({ root: dir });
+  await store.put("old/key", Buffer.from("old"), { metadata: { v: "1" } });
+  const [name] = await readdir(dir);
+  await rename(join(dir, name!), join(dir, createHash("sha256").update("old/key").digest("hex") + ".obj"));
+  expect(Buffer.from(await (await store.get("old/key"))!.bytes()).toString()).toBe("old");
+  expect((await store.list("old/")).items.map((item) => item.key)).toEqual(["old/key"]);
+  await expect(store.put("old/key", Buffer.from("x"), { ifAbsent: true })).rejects.toMatchObject({ code: "condition_failed" });
+  await store.put("old/key", Buffer.from("new"));
+  expect(await readdir(dir)).toHaveLength(1);
+  expect((await store.list("old/")).items.map((item) => item.key)).toEqual(["old/key"]);
+  expect(Buffer.from(await (await store.get("old/key"))!.bytes()).toString()).toBe("new");
+  const long = "l/" + "x".repeat(400);
+  await store.put(long, Buffer.from("long"));
+  expect((await store.list("l/")).items.map((item) => item.key)).toEqual([long]);
+  expect(await store.delete("old/key")).toBe(true);
+  expect(await store.delete(long)).toBe(true);
+  expect(await readdir(dir)).toHaveLength(0);
 });

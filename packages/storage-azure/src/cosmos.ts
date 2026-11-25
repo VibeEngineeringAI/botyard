@@ -15,6 +15,7 @@ import {
   type DocumentStore,
   type PutOptions,
   type QueryOptions,
+  StorageError,
   type TransactOp,
 } from "@botyard/core";
 import { azure, status } from "./common.ts";
@@ -229,41 +230,53 @@ export class CosmosDocumentStore implements DocumentStore {
     const payload = ops.map((op) => (op.type === "put" ? encodeData(op.data) : ""));
     await azure("apply the document transaction", async () => {
       const container = await this.container();
-      const rows = await Promise.all(ops.map((op) => this.read(container, pk, op.sk)));
-      const now = this.now();
-      const batch: OperationInput[] = [];
-      for (const [i, op] of ops.entries()) {
-        const raw = rows[i];
-        const current = live(raw, now);
-        check(current, op.condition);
-        const id = itemId(op.sk);
-        if (op.type === "put") {
-          const resourceBody = replacement(pk, op.sk, payload[i]!, current, now, op.expiresAt);
-          batch.push(
-            raw
+      // Retry only when the op that lost a race had no condition of its own.
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const rows = await Promise.all(ops.map((op) => this.read(container, pk, op.sk)));
+        const now = this.now();
+        const batch: OperationInput[] = [];
+        const owners: number[] = [];
+        const add = (owner: number, ...operations: OperationInput[]) => {
+          batch.push(...operations);
+          owners.push(...operations.map(() => owner));
+        };
+        for (const [i, op] of ops.entries()) {
+          const raw = rows[i];
+          const current = live(raw, now);
+          check(current, op.condition);
+          const id = itemId(op.sk);
+          if (op.type === "put") {
+            const resourceBody = replacement(pk, op.sk, payload[i]!, current, now, op.expiresAt);
+            add(i, raw
               ? { operationType: "Replace", id, ifMatch: raw._etag, resourceBody }
-              : { operationType: "Create", resourceBody },
-          );
-        } else if (!raw) {
-          // Create proves absence at commit. Deleting in the same batch leaves no visible marker.
-          batch.push({ operationType: "Create", resourceBody: { pk, id } }, { operationType: "Delete", id });
-        } else if (op.type === "delete" || !current) {
-          const guardedDelete = { operationType: "Delete" as const, id, ifMatch: raw._etag };
-          batch.push(guardedDelete);
-        } else {
-          batch.push({ operationType: "Replace", id, ifMatch: raw._etag, resourceBody: { ...raw } });
+              : { operationType: "Create", resourceBody });
+          } else if (!raw) {
+            // Create proves absence at commit. Deleting in the same batch leaves no visible marker.
+            add(i, { operationType: "Create", resourceBody: { pk, id } }, { operationType: "Delete", id });
+          } else if (op.type === "delete" || !current) {
+            const guardedDelete = { operationType: "Delete" as const, id, ifMatch: raw._etag };
+            add(i, guardedDelete);
+          } else {
+            add(i, { operationType: "Replace", id, ifMatch: raw._etag, resourceBody: { ...raw } });
+          }
         }
+        let code: number | undefined;
+        let owner: number | undefined;
+        try {
+          const reply = await container.items.batch(batch, pk);
+          const results = reply.result ?? [];
+          let index = results.findIndex((result) => result.statusCode >= 400 && result.statusCode !== 424);
+          if (index < 0) index = results.findIndex((result) => result.statusCode >= 400);
+          code = index >= 0 ? results[index]!.statusCode : reply.code;
+          owner = index >= 0 ? owners[index] : undefined;
+          if (code && code < 400) return;
+        } catch (error) {
+          code = status(error);
+        }
+        if (![404, 409, 412, 424, 449].includes(code ?? 0)) throw { code };
+        if (code !== 449 && (owner === undefined || ops[owner]!.condition !== undefined)) throw new ConditionFailedError();
       }
-      try {
-        const reply = await container.items.batch(batch, pk);
-        const failures = reply.result?.filter((result) => result.statusCode >= 400);
-        const primary = failures?.find((result) => result.statusCode !== 424);
-        const code = primary?.statusCode ?? failures?.[0]?.statusCode ?? reply.code;
-        if (!code || code >= 400) throw { code };
-      } catch (error) {
-        if ([404, 409, 412, 424, 449].includes(status(error) ?? 0)) throw new ConditionFailedError();
-        throw error;
-      }
+      throw new StorageError("conflict", "The documents changed repeatedly during the transaction.");
     });
   }
 

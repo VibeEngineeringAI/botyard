@@ -1,5 +1,5 @@
 import { memo, type ReactNode } from "react";
-import { Streamdown } from "streamdown";
+import { Streamdown, defaultComponents, type Components } from "streamdown";
 import type { Bot } from "@botyard/core";
 import { clockTime } from "../../lib/format.ts";
 import { BotAvatar, Icon, Spinner } from "../../ui/index.ts";
@@ -147,6 +147,10 @@ export function Thinking({ label = "Thinking" }: { label?: string }) {
   );
 }
 
+const markdownComponents: Components = {
+  img: props => <defaultComponents.img {...props} referrerPolicy="no-referrer" />,
+};
+
 function PartView({
   part,
   ctx,
@@ -165,7 +169,7 @@ function PartView({
       if (!part.text) return null;
       return (
         <div className="md">
-          <Streamdown mode={streaming ? "streaming" : "static"} isAnimating={streaming} controls={false} lineNumbers={false}>
+          <Streamdown components={markdownComponents} mode={streaming ? "streaming" : "static"} isAnimating={streaming} controls={false} lineNumbers={false}>
             {part.text}
           </Streamdown>
         </div>
@@ -234,7 +238,7 @@ export function Reasoning({ text, streaming }: { text: string; streaming?: boole
 
 function FileCard({ part }: { part: Extract<ChatPart, { type: "file" }> }) {
   if (part.mediaType.startsWith("image/")) {
-    return <img src={part.url} alt={part.filename ?? "Image"} className="max-h-[320px] max-w-full self-start rounded-panel border border-line" />;
+    return <img referrerPolicy="no-referrer" src={part.url} alt={part.filename ?? "Image"} className="max-h-[320px] max-w-full self-start rounded-panel border border-line" />;
   }
   return (
     <div className="flex items-center gap-3 rounded-panel border border-line bg-surface px-3.5 py-3">

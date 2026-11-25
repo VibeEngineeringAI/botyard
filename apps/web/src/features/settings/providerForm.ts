@@ -1,0 +1,111 @@
+/** Form model for adding and editing a model provider. */
+import type { ProviderInput, ProviderKind, ProviderPatch, PublicProvider } from "@botyard/core";
+
+export const OPENROUTER_URL = "https://openrouter.ai/api/v1";
+
+export const kindLabel: Record<ProviderKind, string> = {
+  openrouter: "OpenRouter",
+  "openai-compatible": "OpenAI-compatible",
+  mock: "Built-in demo",
+};
+
+export interface HeaderRow {
+  key: string;
+  name: string;
+  value: string;
+}
+
+export interface ProviderDraft {
+  name: string;
+  kind: ProviderKind;
+  baseUrl: string;
+  headers: HeaderRow[];
+  /** What happens to the stored key on save. New providers use "replace" with an optional key. */
+  keyAction: "keep" | "replace" | "remove";
+  apiKey: string;
+}
+
+let seq = 0;
+export const headerKey = () => `h${++seq}`;
+
+export function emptyProviderDraft(): ProviderDraft {
+  return { name: "", kind: "openrouter", baseUrl: "", headers: [], keyAction: "replace", apiKey: "" };
+}
+
+export function providerToDraft(p: PublicProvider): ProviderDraft {
+  return {
+    name: p.name,
+    kind: p.kind,
+    // The server fills in OpenRouter's default; show it as empty so "default" stays the default.
+    baseUrl: p.kind === "openrouter" && p.baseUrl === OPENROUTER_URL ? "" : (p.baseUrl ?? ""),
+    headers: Object.entries(p.headers).map(([name, value]) => ({ key: headerKey(), name, value })),
+    keyAction: "keep",
+    apiKey: "",
+  };
+}
+
+function headersObject(rows: HeaderRow[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const r of rows) if (r.name.trim()) out[r.name.trim()] = r.value;
+  return out;
+}
+
+function baseUrlFor(d: ProviderDraft): string | undefined {
+  const url = d.baseUrl.trim();
+  if (url) return url;
+  return d.kind === "openrouter" ? OPENROUTER_URL : undefined;
+}
+
+export function toProviderInput(d: ProviderDraft): ProviderInput {
+  const baseUrl = baseUrlFor(d);
+  const apiKey = d.apiKey.trim();
+  return {
+    name: d.name.trim(),
+    kind: d.kind,
+    ...(baseUrl && { baseUrl }),
+    headers: headersObject(d.headers),
+    ...(apiKey && { apiKey }),
+  };
+}
+
+/** Changes for PATCH. The demo provider only takes a new name. */
+export function toProviderPatch(p: PublicProvider, d: ProviderDraft): ProviderPatch {
+  if (p.kind === "mock") return { name: d.name.trim() };
+  const patch: ProviderPatch = { name: d.name.trim(), kind: d.kind, headers: headersObject(d.headers) };
+  const baseUrl = baseUrlFor(d);
+  if (baseUrl) patch.baseUrl = baseUrl;
+  if (d.keyAction === "remove") patch.apiKey = null;
+  else if (d.keyAction === "replace" && d.apiKey.trim()) patch.apiKey = d.apiKey.trim();
+  return patch;
+}
+
+export type ProviderErrors = Partial<Record<"name" | "baseUrl" | "headers", string>>;
+
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+
+export function validateProvider(d: ProviderDraft): ProviderErrors {
+  const errors: ProviderErrors = {};
+  const name = d.name.trim();
+  if (!name) errors.name = "Give the provider a name.";
+  else if (name.length > 80) errors.name = "Keep the name to 80 characters or fewer.";
+  if (d.kind === "mock") return errors;
+  const url = d.baseUrl.trim();
+  if (!url && d.kind === "openai-compatible") errors.baseUrl = "Enter the server's base URL, e.g. http://localhost:8000/v1.";
+  else if (url) {
+    const parsed = URL.canParse(url) ? new URL(url) : null;
+    if (!parsed || !["http:", "https:"].includes(parsed.protocol)) errors.baseUrl = "Use an http:// or https:// address.";
+    else if (parsed.username || parsed.password) errors.baseUrl = "Don't put credentials in the URL; use the API key field.";
+  }
+  const seen = new Set<string>();
+  for (const h of d.headers) {
+    const n = h.name.trim();
+    if (!n && !h.value) continue;
+    if (!n) errors.headers = "Every header needs a name.";
+    else if (!HEADER_NAME.test(n)) errors.headers = `"${n}" isn't a valid header name.`;
+    else if (n.toLowerCase() === "authorization") errors.headers = "Put credentials in the API key field. Headers are stored unencrypted.";
+    else if (seen.has(n.toLowerCase())) errors.headers = `The header ${n} is listed twice.`;
+    if (errors.headers) break;
+    seen.add(n.toLowerCase());
+  }
+  return errors;
+}

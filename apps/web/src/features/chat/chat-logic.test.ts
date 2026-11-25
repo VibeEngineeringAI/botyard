@@ -82,3 +82,24 @@ describe("chatErrorText", () => {
     expect(chatErrorText(new Error("No model could answer: Provider X is not configured."))).toBe("No model could answer: Provider X is not configured.");
   });
 });
+
+it("keeps a repeated send visible when only the previous send is stored", () => {
+  const stored = user("server1", "again", 1000);
+  stored.parts.push({ type: "data-botyard-client-id", data: "client1" });
+  expect(mergeMessages([stored], [user("client2", "again", 1001)]).map(m => m.id)).toEqual(["server1", "client2"]);
+  expect(mergeMessages([stored], [user("client1", "again", 800000)]).map(m => m.id)).toEqual(["server1"]);
+});
+
+it("uses the current API address when sending from an existing transport", async () => {
+  const { setApiBaseUrl } = await import("../../lib/connection.ts");
+  const transport = createChatTransport();
+  const f = vi.fn(async (_url: RequestInfo | URL) => new Response("data: [DONE]\n\n"));
+  setFetch(f);
+  setApiBaseUrl("https://new.example");
+  try {
+    await transport.sendMessages({ chatId: "c", messages: [user("m", "hi", 1)], abortSignal: undefined, trigger: "submit-message", messageId: undefined });
+    expect(f.mock.calls[0]?.[0]).toBe("https://new.example/api/chat");
+  } finally {
+    setApiBaseUrl(null);
+  }
+});

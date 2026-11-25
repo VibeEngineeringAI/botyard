@@ -10,7 +10,7 @@
 import type { BotCapabilities, InstalledMcpServer, InstalledSkill, MarketplaceItem } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { readSkill, readSnapshot } from "./installed.ts";
-import { effectiveBots, type BotList, type InstallService, type Installs } from "./installs.ts";
+import { contentId, effectiveBots, type BotList, type InstallService, type Installs } from "./installs.ts";
 import { expandSpec } from "./validate.ts";
 
 type Result = { skills: InstalledSkill[]; mcpServers: InstalledMcpServer[] };
@@ -72,7 +72,7 @@ export class CapabilityCache implements BotCapabilities {
 
   private async reload(generation: number): Promise<View> {
     const installs = await this.installs.load();
-    const records = [...installs.values()].map((doc) => `${doc.sk}:${doc.version}`).sort().join("|");
+    const records = [...installs.values()].map((doc) => `${doc.sk}:${contentId(doc.data)}:${doc.version}`).sort().join("|");
     const checkedAt = this.ctx.now();
     const previous = this.view;
     if (previous && previous.records === records) {
@@ -108,13 +108,13 @@ export class CapabilityCache implements BotCapabilities {
       const contentKey = `${install.type}:${itemId}@${install.version}`;
 
       if (install.type === "skill") {
-        const skill = await this.cached(view, contentKey, () => readSkill(this.ctx.objects, itemId, install.version));
+        const skill = await this.cached(view, contentKey, () => readSkill(this.ctx.objects, itemId, contentId(install)));
         if (skill) skills.push(skill);
         else this.ctx.log("marketplace", "installed skill has no readable SKILL.md in the object store; skipping it", { itemId, version: install.version });
         continue;
       }
 
-      const snapshot = await this.cached(view, contentKey, () => readSnapshot(this.ctx.objects, itemId, install.version));
+      const snapshot = await this.cached(view, contentKey, () => readSnapshot(this.ctx.objects, itemId, contentId(install)));
       if (!snapshot?.mcp) {
         this.ctx.log("marketplace", "installed MCP server has no readable snapshot in the object store; skipping it", { itemId, version: install.version });
         continue;

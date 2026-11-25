@@ -1,0 +1,164 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import type { PublicProvider } from "@botyard/core";
+import { api, ApiError, errorMessage } from "../../lib/api.ts";
+import { clockTime } from "../../lib/format.ts";
+import { qk } from "../../lib/queryKeys.ts";
+import { Button, Card, Dialog, EmptyState, Icon, ListSkeleton, Mono, Pill, QueryState, useToast } from "../../ui/index.ts";
+import { ProviderDialog } from "./ProviderDialog.tsx";
+import { kindLabel, OPENROUTER_URL } from "./providerForm.ts";
+import { SettingsSection } from "./SettingsSection.tsx";
+
+export function ProvidersSection() {
+  const providers = useQuery({ queryKey: qk.providers.all, queryFn: api.providers.list });
+  const [editing, setEditing] = useState<PublicProvider | "new" | null>(null);
+  const [deleting, setDeleting] = useState<PublicProvider | null>(null);
+
+  return (
+    <SettingsSection
+      id="providers"
+      title="Model providers"
+      description="Where bots send model calls. Each bot picks a primary model and fallbacks from these."
+      action={
+        <Button icon={<Icon.Plus size={14} />} onClick={() => setEditing("new")}>
+          Add provider
+        </Button>
+      }
+    >
+      <QueryState
+        query={providers}
+        loading={<ListSkeleton rows={2} label="Loading providers" />}
+        isEmpty={(d) => d.items.length === 0}
+        empty={
+          <Card>
+            <EmptyState icon={<Icon.Plug />} title="No providers yet" action={<Button variant="primary" onClick={() => setEditing("new")}>Add provider</Button>}>
+              Add OpenRouter or any OpenAI-compatible server so your bots have a model to talk to.
+            </EmptyState>
+          </Card>
+        }
+      >
+        {(data) => (
+          <ul className="m-0 flex list-none flex-col gap-3 p-0">
+            {data.items.map((p) => (
+              <li key={p.id}>
+                <ProviderCard provider={p} onEdit={() => setEditing(p)} onDelete={() => setDeleting(p)} />
+              </li>
+            ))}
+          </ul>
+        )}
+      </QueryState>
+      {editing && <ProviderDialog provider={editing === "new" ? undefined : editing} onClose={() => setEditing(null)} />}
+      {deleting && <DeleteProviderDialog provider={deleting} onClose={() => setDeleting(null)} />}
+    </SettingsSection>
+  );
+}
+
+function ProviderCard({ provider: p, onEdit, onDelete }: { provider: PublicProvider; onEdit: () => void; onDelete: () => void }) {
+  const test = useMutation({ mutationFn: () => api.providers.test(p.id) });
+  const headerCount = Object.keys(p.headers).length;
+  const hint =
+    p.kind === "openrouter" ? "Hosted router · many vendors" : p.kind === "mock" ? "Canned replies · no key needed" : "Self-hosted server or gateway";
+  return (
+    <Card className="flex flex-col gap-3 p-4 shell:p-5">
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
+        <strong className="font-semibold">{p.name}</strong>
+        {p.name !== kindLabel[p.kind] && <Pill>{kindLabel[p.kind]}</Pill>}
+        {p.kind !== "mock" &&
+          (p.hasApiKey ? (
+            <Pill tone="ready" dot>
+              Key saved
+            </Pill>
+          ) : (
+            <Pill tone="idle" dot="hollow">
+              No key
+            </Pill>
+          ))}
+        <span className="ml-auto text-[12px] text-subtle max-sm:w-full max-sm:ml-0">{hint}</span>
+      </div>
+      {p.kind !== "mock" && (
+        <dl className="m-0 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-[13px]">
+          <dt className="text-subtle">Base URL</dt>
+          <dd className="m-0 min-w-0 truncate">
+            <Mono>{p.baseUrl ?? OPENROUTER_URL}</Mono>
+          </dd>
+          <dt className="text-subtle">Headers</dt>
+          <dd className="m-0 min-w-0 truncate">{headerCount ? <Mono>{Object.keys(p.headers).join(", ")}</Mono> : "None"}</dd>
+        </dl>
+      )}
+      <div className="flex flex-wrap items-start gap-2">
+        <Button size="sm" loading={test.isPending} onClick={() => test.mutate()}>
+          Test connection
+        </Button>
+        <Button size="sm" onClick={onEdit}>
+          Edit
+        </Button>
+        <Button size="sm" variant="danger" onClick={onDelete}>
+          Delete
+        </Button>
+      </div>
+      {(test.data || test.error) && <TestResult result={test.error ? { ok: false, message: errorMessage(test.error) } : test.data!} at={test.submittedAt} />}
+    </Card>
+  );
+}
+
+function TestResult({ result, at }: { result: { ok: boolean; message: string; latencyMs?: number }; at: number }) {
+  return (
+    <div role="status" className="flex flex-col gap-1 rounded-control bg-sunken px-3 py-2.5 text-[13px]">
+      <span className={result.ok ? "flex items-center gap-2 font-semibold text-ready" : "flex items-center gap-2 font-semibold text-danger"}>
+        {result.ok ? <Icon.Check size={16} /> : <Icon.Alert size={16} />}
+        {result.ok ? "Connection works" : "Connection failed"}
+      </span>
+      <span>{result.message}</span>
+      <Mono className="text-[12px] text-subtle">
+        checked {clockTime(at)}
+        {result.latencyMs !== undefined && ` · ${result.latencyMs} ms`}
+      </Mono>
+    </div>
+  );
+}
+
+function DeleteProviderDialog({ provider, onClose }: { provider: PublicProvider; onClose: () => void }) {
+  const client = useQueryClient();
+  const toast = useToast();
+  const remove = useMutation({
+    mutationFn: () => api.providers.remove(provider.id),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: qk.providers.all });
+      toast.success(`${provider.name} deleted.`);
+      onClose();
+    },
+  });
+  const inUse = remove.error instanceof ApiError && remove.error.status === 409;
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title={`Delete ${provider.name}?`}
+      footer={
+        <>
+          <Button onClick={onClose}>{inUse ? "Close" : "Cancel"}</Button>
+          {!inUse && (
+            <Button variant="danger" loading={remove.isPending} onClick={() => remove.mutate()}>
+              Delete provider
+            </Button>
+          )}
+        </>
+      }
+    >
+      {remove.error ? (
+        <div role="alert" className="flex items-start gap-2 text-[14px]">
+          <Icon.Alert size={16} className="mt-0.5 shrink-0 text-danger" />
+          <div className="flex flex-col gap-1">
+            <strong className="font-semibold">{inUse ? `${provider.name} is still in use.` : "Couldn't delete it."}</strong>
+            <span>{errorMessage(remove.error)}</span>
+            {inUse && <span className="text-[13px] text-subtle">Switch those bots to another provider (primary, fallbacks and cheap-task model), then try again.</span>}
+          </div>
+        </div>
+      ) : (
+        <p className="m-0 text-[14px]">
+          Bots can no longer use {provider.name}. {provider.hasApiKey && "Its saved API key is deleted too. "}This can't be undone.
+        </p>
+      )}
+    </Dialog>
+  );
+}

@@ -276,3 +276,45 @@ describe("first run", () => {
     expect(await docs.query(keys.workspace)).toEqual(before);
   });
 });
+
+describe("bot deletion", () => {
+  it("keeps bots that could message a deleted bot editable", async () => {
+    const { call } = await start({});
+    await call("PATCH", "bots/bot_juno", { canMessage: ["bot_atlas", "bot_wren"] });
+    await call("DELETE", "bots/bot_atlas");
+    expect(await call("PATCH", "bots/bot_juno", { instructions: "Keep going." }))
+      .toMatchObject({ instructions: "Keep going.", canMessage: ["bot_wren"] });
+    await call("PATCH", "bots/bot_juno", { canMessage: ["bot_atlas"] }, 400);
+  });
+
+  it("stops and removes the bot's computer and disables its routines", async () => {
+    const { call, ctx } = await start({});
+    const computer = {
+      id: "cmp_bot_atlas", botId: "bot_atlas", name: "Atlas-01", provider: "mock", state: "busy", leases: [],
+      distro: "alpine", memoryMiB: 512, createdAt: time, updatedAt: time,
+      lastSnapshot: { key: "computers/cmp_bot_atlas/disk.img", bytes: 1, at: time },
+    };
+    await ctx.docs.put(keys.workspace, keys.computer(computer.id), computer);
+    await ctx.objects.put(computer.lastSnapshot.key, new Uint8Array([1]));
+    const stop = vi.fn(async (id: string) => {
+      const doc = (await ctx.docs.get<typeof computer>(keys.workspace, keys.computer(id)))!;
+      await ctx.docs.put(doc.pk, doc.sk, { ...doc.data, state: "stopped" });
+      return { ...doc.data, state: "stopped" };
+    });
+    ctx.services.coordinator = { stop } as never;
+    const routine = (id: string, botId: string) => ({
+      id, botId, name: id, prompt: "Go", trigger: { type: "schedule", cron: "* * * * *", timezone: "UTC" },
+      enabled: true, nextRunAt: time + 60_000, createdAt: time, updatedAt: time,
+    });
+    await ctx.docs.put(keys.workspace, keys.routine("rtn_a"), routine("rtn_a", "bot_atlas"));
+    await ctx.docs.put(keys.workspace, keys.routine("rtn_j"), routine("rtn_j", "bot_juno"));
+    await call("DELETE", "bots/bot_atlas");
+    expect(stop).toHaveBeenCalledWith("cmp_bot_atlas", expect.objectContaining({ force: true, snapshot: false }));
+    expect(await ctx.docs.get(keys.workspace, keys.computer("cmp_bot_atlas"))).toBeNull();
+    expect(await ctx.objects.head("computers/cmp_bot_atlas/disk.img")).toBeNull();
+    const a = (await ctx.docs.get<{ enabled: boolean; nextRunAt?: number }>(keys.workspace, keys.routine("rtn_a")))!.data;
+    expect(a.enabled).toBe(false);
+    expect(a.nextRunAt).toBeUndefined();
+    expect((await ctx.docs.get<{ enabled: boolean }>(keys.workspace, keys.routine("rtn_j")))!.data.enabled).toBe(true);
+  });
+});

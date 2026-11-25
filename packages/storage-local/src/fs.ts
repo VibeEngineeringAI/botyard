@@ -9,6 +9,8 @@ import {
   type ObjectListOptions, type ObjectPutOptions, type ObjectStore,
 } from "@botyard/core";
 
+const DIRECT_KEY_BYTES = 120;
+
 function hasCode(error: unknown, code: string): boolean {
   return error instanceof Error && "code" in error && error.code === code;
 }
@@ -47,16 +49,41 @@ export class FsObjectStore implements ObjectStore {
     mkdirSync(this.root, { recursive: true });
   }
 
-  private objectPath(key: string): string {
+  // Keys up to DIRECT_KEY_BYTES are stored as `k-<hex of key>.obj`: lowercase hex keeps names
+  // case-insensitive-filesystem safe and sorts exactly like the key, so `list` filters and orders
+  // by name and opens only the page it returns. Longer keys exceed NAME_MAX when encoded and use
+  // `<sha256>.obj`, which `list` must open to learn the key. Earlier versions stored every key that
+  // way; those files are still read, and replaced on the next put or delete of their key.
+  private objectPaths(key: string): { primary: string; legacy?: string } {
     assertObjectKey(key);
-    // A flat namespace supports both "a" and "a/b", including keys longer than NAME_MAX.
-    const path = resolve(this.root, createHash("sha256").update(key).digest("hex") + ".obj");
+    const hashed = this.inRoot(createHash("sha256").update(key).digest("hex") + ".obj");
+    if (key.length > DIRECT_KEY_BYTES) return { primary: hashed };
+    return { primary: this.inRoot("k-" + Buffer.from(key).toString("hex") + ".obj"), legacy: hashed };
+  }
+
+  private inRoot(name: string): string {
+    const path = resolve(this.root, name);
     if (dirname(path) !== this.root) throw new StorageError("invalid_key", "The object key escapes the storage directory.");
     return path;
   }
 
+  private async openKey(key: string): Promise<FileHandle | null> {
+    const { primary, legacy } = this.objectPaths(key);
+    return (await this.openObject(primary)) ?? (legacy ? this.openObject(legacy) : null);
+  }
+
+  private async unlinkIfPresent(path: string): Promise<boolean> {
+    try {
+      await unlink(path);
+      return true;
+    } catch (error) {
+      if (hasCode(error, "ENOENT")) return false;
+      throw error;
+    }
+  }
+
   async put(key: string, body: Uint8Array | ReadableStream<Uint8Array>, options: ObjectPutOptions = {}): Promise<ObjectInfo> {
-    const path = this.objectPath(key);
+    const { primary: path, legacy } = this.objectPaths(key);
     const metadata = normalizeMetadata(options.metadata);
     const temp = resolve(this.root, randomUUID() + ".tmp");
     const file = await open(temp, "wx", 0o600);
@@ -75,6 +102,8 @@ export class FsObjectStore implements ObjectStore {
         await file.close();
       }
       if (options.ifAbsent) {
+        // New code never creates legacy files, so one that is absent now stays absent.
+        if (legacy && await this.headPath(legacy)) throw new ConditionFailedError();
         try {
           await link(temp, path);
         } catch (error) {
@@ -84,6 +113,7 @@ export class FsObjectStore implements ObjectStore {
       } else {
         await rename(temp, path);
       }
+      if (legacy) await this.unlinkIfPresent(legacy);
       return info;
     } finally {
       try {
@@ -104,7 +134,7 @@ export class FsObjectStore implements ObjectStore {
   }
 
   async get(key: string): Promise<ObjectBody | null> {
-    const file = await this.openObject(this.objectPath(key));
+    const file = await this.openKey(key);
     if (!file) return null;
     try {
       const info = await infoFrom(file);
@@ -134,31 +164,53 @@ export class FsObjectStore implements ObjectStore {
   }
 
   async head(key: string): Promise<ObjectInfo | null> {
-    return this.headPath(this.objectPath(key));
+    const file = await this.openKey(key);
+    if (!file) return null;
+    try {
+      return await infoFrom(file);
+    } finally {
+      await file.close();
+    }
   }
 
   async delete(key: string): Promise<boolean> {
-    try {
-      await unlink(this.objectPath(key));
-      return true;
-    } catch (error) {
-      if (hasCode(error, "ENOENT")) return false;
-      throw error;
-    }
+    const { primary, legacy } = this.objectPaths(key);
+    const removed = await this.unlinkIfPresent(primary);
+    return (legacy ? await this.unlinkIfPresent(legacy) : false) || removed;
   }
 
   async list(prefix: string, options: ObjectListOptions = {}): Promise<{ items: ObjectInfo[]; cursor?: string }> {
     const limit = clampLimit(options.limit);
     const after = options.cursor ? decodeCursor(options.cursor) : undefined;
-    const items: ObjectInfo[] = [];
-    for (const entry of await readdir(this.root, { withFileTypes: true })) {
-      if (!entry.isFile() || !/^[0-9a-f]{64}\.obj$/.test(entry.name)) continue;
-      const info = await this.headPath(resolve(this.root, entry.name));
-      if (info && info.key.startsWith(prefix) && (after === undefined || info.key > after)) items.push(info);
+    const hexPrefix = Buffer.from(prefix).toString("hex");
+    const wanted = (key: string) => key.startsWith(prefix) && (after === undefined || key > after);
+    // The directory is flat, so reading names is linear in the object count; opening files is
+    // limited to the returned page plus any long-key or legacy objects.
+    const direct = new Map<string, string>();
+    const hashed: string[] = [];
+    for (const name of await readdir(this.root)) {
+      const match = /^k-((?:[0-9a-f]{2})+)\.obj$/.exec(name);
+      if (match) {
+        if (!match[1]!.startsWith(hexPrefix)) continue;
+        const key = Buffer.from(match[1]!, "hex").toString("latin1");
+        if (wanted(key)) direct.set(key, name);
+      } else if (/^[0-9a-f]{64}\.obj$/.test(name)) hashed.push(name);
     }
-    items.sort((a, b) => compareKeys(a.key, b.key));
-    if (items.length <= limit) return { items };
-    return { items: items.slice(0, limit), cursor: encodeCursor(items[limit - 1]!.key) };
+    const candidates: { key: string; name: string; info?: ObjectInfo }[] = [...direct].map(([key, name]) => ({ key, name }));
+    for (const name of hashed) {
+      const info = await this.headPath(resolve(this.root, name));
+      // A legacy file with a newer direct twin is stale until its put finishes unlinking it.
+      if (info && wanted(info.key) && !direct.has(info.key)) candidates.push({ key: info.key, name, info });
+    }
+    candidates.sort((a, b) => compareKeys(a.key, b.key));
+    const items: ObjectInfo[] = [];
+    for (const candidate of candidates) {
+      if (items.length === limit) return { items, cursor: encodeCursor(items[limit - 1]!.key) };
+      // Objects deleted since the directory was read are skipped.
+      const info = candidate.info ?? await this.headPath(resolve(this.root, candidate.name));
+      if (info) items.push(info);
+    }
+    return { items };
   }
 
   async signedUrl(key: string, _options: { method: "GET" | "PUT"; expiresInSeconds: number }): Promise<null> {

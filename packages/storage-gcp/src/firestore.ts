@@ -123,8 +123,10 @@ export class FirestoreDocumentStore implements DocumentStore {
         return { versions, now, json };
       }, { maxAttempts: 5 });
     } catch (error) {
-      if ([6, 9, 10].includes(status(error))) {
-        throw new ConditionFailedError("The Firestore transaction conflicted with another write.");
+      // Conditions fail inside the callback with ConditionFailedError. ABORTED here means the
+      // SDK's retries ran out under contention, which says nothing about the caller's condition.
+      if (status(error) === 10) {
+        throw new StorageError("conflict", "The Firestore transaction kept conflicting with other writes.", { cause: error });
       }
       storageFailure("Firestore transaction", error);
     }

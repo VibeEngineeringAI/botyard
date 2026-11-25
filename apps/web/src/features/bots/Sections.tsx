@@ -1,0 +1,299 @@
+import type { Bot, BotGlyph, Computer } from "@botyard/core";
+import { cn } from "../../lib/cn.ts";
+import { BotAvatar, Checkbox, Field, Input, Mono, Select, StatusPill, Switch, Textarea, glyphPaths } from "../../ui/index.ts";
+import { BOT_COLORS, BOT_GLYPHS, KNOWN_TOOLS, MEMORY_CHOICES } from "./botForm.ts";
+import { ChipsInput, FormCard, Pair, ToggleRow, type SectionProps } from "./parts.tsx";
+
+export function IdentitySection({ draft, update, errors }: SectionProps) {
+  return (
+    <FormCard title="Identity">
+      <div className="flex items-center gap-3 rounded-control bg-sunken p-3" aria-live="polite">
+        <BotAvatar color={draft.color} glyph={draft.glyph} size="lg" label={`Avatar preview: ${draft.glyph} on ${draft.color}`} />
+        <div className="flex min-w-0 flex-col">
+          <strong className="truncate font-display text-[16px] font-semibold">{draft.name.trim() || "Unnamed bot"}</strong>
+          <span className="truncate text-[13px] text-subtle">{draft.role.trim() || "No role yet"}</span>
+        </div>
+      </div>
+      <Pair>
+        <Field label="Name" hint="How you and other bots address it. Must be unique." error={errors.name}>
+          {({ id, describedBy, invalid }) => (
+            <Input
+              id={id}
+              aria-describedby={describedBy}
+              aria-invalid={invalid || undefined}
+              maxLength={40}
+              value={draft.name}
+              onChange={(e) => update((d) => ({ ...d, name: e.target.value }))}
+            />
+          )}
+        </Field>
+        <Field label="Role" hint="One line shown under its name." error={errors.role}>
+          {({ id, describedBy, invalid }) => (
+            <Input
+              id={id}
+              aria-describedby={describedBy}
+              aria-invalid={invalid || undefined}
+              maxLength={80}
+              placeholder="e.g. Research"
+              value={draft.role}
+              onChange={(e) => update((d) => ({ ...d, role: e.target.value }))}
+            />
+          )}
+        </Field>
+      </Pair>
+      <Field label="Instructions" hint="Sent as the system prompt on every turn." error={errors.instructions}>
+        {({ id, describedBy, invalid }) => (
+          <Textarea
+            id={id}
+            aria-describedby={describedBy}
+            aria-invalid={invalid || undefined}
+            rows={8}
+            className="min-h-[180px]"
+            placeholder="What this bot is for, how it should work, who it hands off to."
+            value={draft.instructions}
+            onChange={(e) => update((d) => ({ ...d, instructions: e.target.value }))}
+          />
+        )}
+      </Field>
+      <fieldset className="m-0 flex flex-col gap-1.5 border-0 p-0">
+        <legend className="mb-1.5 p-0 text-[13px] font-medium">Colour</legend>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div role="radiogroup" aria-label="Colour" className="flex flex-wrap gap-1.5">
+            {BOT_COLORS.map((c) => (
+              <Swatch key={c} color={c} checked={draft.color.toUpperCase() === c} onSelect={() => update((d) => ({ ...d, color: c }))} />
+            ))}
+          </div>
+          <label className="relative inline-flex h-8 items-center gap-1.5 rounded-control border border-line px-2 text-[12px] text-subtle hover:bg-sunken touch-target">
+            <input
+              type="color"
+              aria-label="Custom colour"
+              value={draft.color.toLowerCase()}
+              onChange={(e) => update((d) => ({ ...d, color: e.target.value.toUpperCase() }))}
+              className="size-5 cursor-pointer border-0 bg-transparent p-0"
+            />
+            <Mono>{draft.color.toUpperCase()}</Mono>
+          </label>
+        </div>
+        <span className="text-[12px] text-subtle">The tile colour in chats and lists.</span>
+        {errors.color && <span className="text-[12px] text-danger">{errors.color}</span>}
+      </fieldset>
+      <fieldset className="m-0 flex flex-col gap-1.5 border-0 p-0">
+        <legend className="mb-1.5 p-0 text-[13px] font-medium">Glyph</legend>
+        <div role="radiogroup" aria-label="Glyph" className="flex flex-wrap gap-1.5">
+          {BOT_GLYPHS.map((g) => (
+            <GlyphOption key={g} glyph={g} checked={draft.glyph === g} onSelect={() => update((d) => ({ ...d, glyph: g }))} />
+          ))}
+        </div>
+        <span className="text-[12px] text-subtle">The mark on its tile, so bots with similar colours stay distinct.</span>
+      </fieldset>
+    </FormCard>
+  );
+}
+
+function Swatch({ color, checked, onSelect }: { color: string; checked: boolean; onSelect: () => void }) {
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={checked}
+      aria-label={color}
+      onClick={onSelect}
+      className={cn("size-8 cursor-pointer rounded-control border-2 p-0.5 touch-target", checked ? "border-ink" : "border-transparent")}
+    >
+      <span className="block size-full rounded-[5px]" style={{ background: color }} />
+    </button>
+  );
+}
+
+function GlyphOption({ glyph, checked, onSelect }: { glyph: BotGlyph; checked: boolean; onSelect: () => void }) {
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={checked}
+      aria-label={glyph}
+      title={glyph}
+      onClick={onSelect}
+      className={cn(
+        "flex size-9 cursor-pointer items-center justify-center rounded-control border text-ink touch-target",
+        checked ? "border-accent bg-sunken text-accent" : "border-line bg-surface hover:bg-sunken",
+      )}
+    >
+      <svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        {glyphPaths[glyph]}
+      </svg>
+    </button>
+  );
+}
+
+export function ComputerSection({ draft, update, errors, computer }: SectionProps & { computer?: Computer }) {
+  const c = draft.computer;
+  const set = (patch: Partial<typeof c>) => update((d) => ({ ...d, computer: { ...d.computer, ...patch } }));
+  const memoryChoices = MEMORY_CHOICES.includes(c.memoryMiB as (typeof MEMORY_CHOICES)[number]) ? MEMORY_CHOICES : [...MEMORY_CHOICES, c.memoryMiB].sort((a, b) => a - b);
+  return (
+    <FormCard
+      title="Computer"
+      aside={
+        computer ? (
+          <span className="flex items-center gap-2">
+            <Mono className="text-[13px]">{computer.name}</Mono>
+            <StatusPill state={computer.state} />
+          </span>
+        ) : undefined
+      }
+    >
+      <ToggleRow
+        label="Give this bot a computer"
+        hint="A small Linux VM where it can run commands and keep files."
+        control={<Switch aria-label="Give this bot a computer" checked={c.enabled} onChange={(enabled) => set({ enabled })} />}
+      />
+      {c.enabled && (
+        <>
+          <ToggleRow
+            label="Start it with the first message"
+            hint="Off: it boots only when the bot first uses a computer tool."
+            control={<Switch aria-label="Start it with the first message" checked={c.autoStart} onChange={(autoStart) => set({ autoStart })} />}
+          />
+          <ToggleRow
+            label="Network access"
+            hint="Lets the computer reach the internet. Turn off for untrusted work."
+            control={<Switch aria-label="Network access" checked={c.network} onChange={(network) => set({ network })} />}
+          />
+          <Pair>
+            <Field label="Shut down after idle (minutes)" hint="Saves a snapshot and stops it. Empty uses the workspace default." error={errors.idle}>
+              {({ id, describedBy, invalid }) => (
+                <Input
+                  id={id}
+                  aria-describedby={describedBy}
+                  aria-invalid={invalid || undefined}
+                  inputMode="decimal"
+                  className="font-mono"
+                  placeholder="Default"
+                  value={c.idleMinutes}
+                  onChange={(e) => set({ idleMinutes: e.target.value })}
+                />
+              )}
+            </Field>
+            <Field label="Memory" hint="RAM for the VM. More costs more host memory." error={errors.memory}>
+              {({ id, describedBy }) => (
+                <Select id={id} aria-describedby={describedBy} value={c.memoryMiB} onChange={(e) => set({ memoryMiB: Number(e.target.value) })}>
+                  {memoryChoices.map((m) => (
+                    <option key={m} value={m}>
+                      {m >= 1024 ? `${m / 1024} GiB` : `${m} MiB`}
+                    </option>
+                  ))}
+                </Select>
+              )}
+            </Field>
+            <Field label="Distro" hint="The Linux userland it boots into.">
+              {({ id, describedBy }) => (
+                <Select id={id} aria-describedby={describedBy} value={c.distro} onChange={(e) => set({ distro: e.target.value as typeof c.distro })}>
+                  <option value="alpine">Alpine (small, fast to boot)</option>
+                  <option value="debian">Debian (more packages)</option>
+                  <option value="none">None (bare kernel)</option>
+                </Select>
+              )}
+            </Field>
+          </Pair>
+        </>
+      )}
+    </FormCard>
+  );
+}
+
+export function MessagingSection({ draft, update, others, botName }: SectionProps & { others: Bot[]; botName: string }) {
+  const mode = draft.canMessageAll ? "all" : "some";
+  return (
+    <FormCard title={`Who ${botName} may message`}>
+      <div role="radiogroup" aria-label="Who it may message" className="grid grid-cols-2 gap-1 rounded-control bg-sunken p-1">
+        {(
+          [
+            ["all", "All bots"],
+            ["some", "Only bots I pick"],
+          ] as const
+        ).map(([value, label]) => (
+          <button
+            key={value}
+            type="button"
+            role="radio"
+            aria-checked={mode === value}
+            onClick={() => update((d) => ({ ...d, canMessageAll: value === "all" }))}
+            className={cn(
+              "h-8 cursor-pointer rounded-[6px] text-[13px] font-medium touch-target",
+              mode === value ? "bg-surface text-ink" : "text-subtle hover:text-ink",
+            )}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <p className="m-0 text-[12px] text-subtle">
+        {draft.canMessageAll ? "It can hand work to any bot, including ones added later." : "It can message only the bots ticked below. None ticked means it works alone."}
+      </p>
+      {!draft.canMessageAll &&
+        (others.length === 0 ? (
+          <p className="m-0 text-[13px] text-subtle">There are no other bots yet.</p>
+        ) : (
+          <fieldset className="m-0 flex flex-col border-0 p-0">
+            <legend className="sr-only">Bots it may message</legend>
+            {others.map((b) => {
+              const on = draft.canMessage.includes(b.id);
+              return (
+                <label key={b.id} className="flex min-h-11 cursor-pointer items-center gap-2.5 border-b border-line last:border-b-0">
+                  <input
+                    type="checkbox"
+                    className="size-4 shrink-0 cursor-pointer accent-(--accent)"
+                    checked={on}
+                    onChange={() =>
+                      update((d) => ({ ...d, canMessage: on ? d.canMessage.filter((x) => x !== b.id) : [...d.canMessage, b.id] }))
+                    }
+                  />
+                  <BotAvatar color={b.color} glyph={b.glyph} size="xs" className="size-6 rounded-[6px]" />
+                  <span className="flex-1 truncate text-[14px]">{b.name}</span>
+                  <span className="text-[12px] text-subtle">{on ? "Allowed" : "Not allowed"}</span>
+                </label>
+              );
+            })}
+          </fieldset>
+        ))}
+    </FormCard>
+  );
+}
+
+export function ApprovalsSection({ draft, update }: SectionProps) {
+  const known = new Set(KNOWN_TOOLS.map((t) => t.name));
+  const custom = draft.requireApprovalFor.filter((t) => !known.has(t));
+  const toggle = (name: string) =>
+    update((d) => ({
+      ...d,
+      requireApprovalFor: d.requireApprovalFor.includes(name) ? d.requireApprovalFor.filter((x) => x !== name) : [...d.requireApprovalFor, name],
+    }));
+  return (
+    <FormCard title="Ask before using">
+      <p className="m-0 text-[12px] text-subtle">The bot pauses and asks you in the chat before it calls any tool ticked here.</p>
+      <div className="flex flex-col gap-1">
+        {KNOWN_TOOLS.map((t) => (
+          <Checkbox
+            key={t.name}
+            className="min-h-11 items-center"
+            checked={draft.requireApprovalFor.includes(t.name)}
+            onChange={() => toggle(t.name)}
+            label={<Mono className="text-[13px]">{t.name}</Mono>}
+            description={t.description}
+          />
+        ))}
+      </div>
+      <Field label="Other tools" hint="Exact tool names, e.g. mcp_github__create_issue for an MCP tool. Enter adds one.">
+        {({ id, describedBy }) => (
+          <ChipsInput
+            id={id}
+            describedBy={describedBy}
+            values={custom}
+            placeholder="tool_name"
+            onChange={(next) => update((d) => ({ ...d, requireApprovalFor: [...d.requireApprovalFor.filter((t) => known.has(t)), ...next] }))}
+          />
+        )}
+      </Field>
+    </FormCard>
+  );
+}

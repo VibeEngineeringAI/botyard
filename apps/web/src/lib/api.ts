@@ -30,6 +30,7 @@ import type {
   PublicInstall,
   PublicProvider,
   PublicWebhookEndpoint,
+  RegistryReport,
   Routine,
   RoutineInput,
   RoutinePatch,
@@ -255,6 +256,8 @@ export const api = {
     installs: () => get<List<PublicInstall>>("/api/installs"),
     install: (itemId: string, input: InstallInput) => put<PublicInstall>(`/api/installs/${enc(itemId)}`, input),
     uninstall: (itemId: string) => del(`/api/installs/${enc(itemId)}`),
+    /** Re-fetches the remote registries (BOTYARD_REGISTRIES) and reports each one. */
+    refresh: () => post<{ registries: RegistryReport[] }>("/api/marketplace/refresh"),
   },
 } as const;
 

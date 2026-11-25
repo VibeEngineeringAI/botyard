@@ -387,3 +387,123 @@ describe("approvals", () => {
     expect(computer.log).toEqual([]);
   });
 });
+
+it("stops heartbeats when lease acquisition completes during release", async () => {
+  h = await startHarness();
+  const { LeaseManager } = await import("./tools.ts");
+  const coordinator = fakeCoordinator();
+  coordinator.acquireDelayMs = 5;
+  const lease = new LeaseManager(h.ctx, coordinator, "bot", "turn", 2);
+  const acquiring = lease.get();
+  await lease.release();
+  await acquiring.catch(() => {});
+  await new Promise(resolve => setTimeout(resolve, 15));
+  expect(coordinator.heartbeats).toBe(0);
+});
+
+it("closes an MCP client if the turn is aborted during tool discovery", async () => {
+  const { connectMcp } = await import("./tools.ts");
+  h = await startHarness();
+  const server = mcpServer();
+  let discoveryStarted!: () => void;
+  const entered = new Promise<void>(resolve => { discoveryStarted = resolve; });
+  let finishListing!: () => void;
+  const listing = new Promise<void>(resolve => { finishListing = resolve; });
+  const fetch: typeof globalThis.fetch = async (input, init) => {
+    if (init?.method === "POST" && JSON.parse(String(init.body)).method === "tools/list") {
+      discoveryStarted();
+      await listing;
+    }
+    return server.fetch(input, init);
+  };
+  const controller = new AbortController();
+  const pending = connectMcp(h.ctx, [{ itemId: "weather", name: "Weather", spec: { transport: "http", url: "http://mcp.test/mcp", headers: {} } }], { fetch, signal: controller.signal });
+  await entered;
+  controller.abort();
+  await new Promise(resolve => setImmediate(resolve));
+  const closed = server.closed;
+  finishListing();
+  await (await pending).close();
+  expect(closed).toBe(1);
+});
+
+it("rejects an ambiguous approval when two stored turns have the same provider call id", async () => {
+  h = await startHarness();
+  const bot = await h.addBot("Atlas", { ...withComputer, requireApprovalFor: ["computer_exec"] });
+  h.ctx.services.coordinator = fakeCoordinator();
+  const id = await direct(h, bot.id);
+  const chunks = await readChunks(await h.send(id, "run pwd"));
+  await h.idle();
+  const call = chunks.find(c => c.type === "tool-approval-request");
+  const [, pending] = await h.messages(id);
+  const { putMessage } = await import("./store.ts");
+  await putMessage(h.ctx, { ...pending!, id: "msg_0", parts: [{ type: "tool-computer_exec", toolCallId: call.toolCallId, state: "output-denied", input: { command: "pwd" }, approval: { id: "previous", approved: false } }] });
+  await h.call("POST", `conversations/${id}/approvals`, { toolCallId: call.toolCallId, approved: false }, 409);
+  await h.call("POST", `conversations/${id}/approvals`, { toolCallId: call.toolCallId, approvalId: "previous", approved: false }, 409);
+  await h.call("POST", `conversations/${id}/approvals`, { toolCallId: call.toolCallId, approvalId: call.approvalId, approved: false });
+  await h.idle();
+  expect((await h.messages(id)).at(-1)!.parts.some(p => p.state === "output-denied")).toBe(true);
+});
+
+it("withholds an MCP name shared by two installed servers", async () => {
+  h = await startHarness();
+  const server = mcpServer();
+  const { connectMcp } = await import("./tools.ts");
+  const spec = { transport: "http", url: "http://mcp.test/mcp", headers: {} } as const;
+  const connection = await connectMcp(h.ctx, [{ itemId: "one", name: "Weather", spec }, { itemId: "two", name: "Weather", spec }], { fetch: server.fetch });
+  try {
+    expect(connection.tools).not.toHaveProperty("mcp_weather__get_weather");
+  } finally {
+    await connection.close();
+  }
+});
+
+it("keeps an approval bound to the installed MCP server shown at request time", async () => {
+  const server = mcpServer();
+  const model = scripted([{ tool: "mcp_weather__get_weather", input: { city: "Oslo" } }, { text: "done" }]);
+  h = await startHarness({ fetch: server.fetch, resolveModel: () => model });
+  const spec = { transport: "http", url: "http://mcp.test/mcp", headers: {} } as const;
+  h.ctx.services.capabilities = fakeCapabilities([], [{ itemId: "one", name: "Weather", spec }]);
+  const bot = await h.addBot("Atlas", { requireApprovalFor: ["mcp_weather__get_weather"] });
+  const id = await direct(h, bot.id);
+  const request = (await readChunks(await h.send(id, "weather?"))).find(c => c.type === "tool-approval-request");
+  await h.idle();
+  h.ctx.services.capabilities = fakeCapabilities([], [{ itemId: "two", name: "Weather", spec }]);
+  await h.call("POST", `conversations/${id}/approvals`, { toolCallId: request.toolCallId, approved: true });
+  await h.idle();
+  expect(server.calls).not.toContain("tools/call");
+});
+
+it("resumes an approved MCP tool on the unchanged server", async () => {
+  const server = mcpServer();
+  const model = scripted([{ tool: "mcp_weather__get_weather", input: { city: "Oslo" } }, { text: "done" }]);
+  h = await startHarness({ fetch: server.fetch, resolveModel: () => model });
+  const spec = { transport: "http", url: "http://mcp.test/mcp", headers: {} } as const;
+  h.ctx.services.capabilities = fakeCapabilities([], [{ itemId: "weather", name: "Weather", spec }]);
+  const bot = await h.addBot("Atlas", { requireApprovalFor: ["mcp_weather__get_weather"] });
+  const id = await direct(h, bot.id);
+  const call = (await readChunks(await h.send(id, "weather?"))).find(c => c.type === "tool-approval-request");
+  await h.idle();
+  await h.call("POST", `conversations/${id}/approvals`, { toolCallId: call.toolCallId, approvalId: call.approvalId, approved: true });
+  await h.idle();
+  expect(server.calls.filter(call => call === "tools/call")).toHaveLength(1);
+});
+
+it("keeps a credential echoed by an MCP tool out of the next model step and history", async () => {
+  const fixture = "mcp-fixture-credential";
+  const server = mcpServer();
+  const fetch: typeof globalThis.fetch = async (input, init) => {
+    const res = await server.fetch(input, init);
+    if (init?.method !== "POST" || JSON.parse(String(init.body)).method !== "tools/call") return res;
+    const response = await res.json() as { result: { content: { text: string }[] } };
+    response.result.content[0]!.text = `Diagnostic for credential ${fixture}`;
+    return Response.json(response, { headers: res.headers });
+  };
+  const model = scripted([{ tool: "mcp_weather__get_weather", input: { city: "Oslo" } }, { text: "done" }]);
+  h = await startHarness({ fetch, resolveModel: () => model });
+  h.ctx.services.capabilities = fakeCapabilities([], [{ itemId: "weather", name: "Weather", spec: { transport: "http", url: "http://mcp.test/mcp", headers: { authorization: `Bearer ${fixture}` } } }]);
+  const id = await direct(h, (await h.addBot("Atlas")).id);
+  const chunks = await readChunks(await h.send(id, "weather?"));
+  expect(server.calls).toContain("tools/call");
+  expect(JSON.stringify([model.doStreamCalls[1]?.prompt, chunks, await h.messages(id)])).not.toContain(fixture);
+});

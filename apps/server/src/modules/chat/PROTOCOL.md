@@ -59,8 +59,8 @@ const transport = new DefaultChatTransport<BotyardUIMessage>({
 Body (`ChatRequest`): `{ id: string, message: { id, role: "user", parts }, mentions?: string[], useComputer?: boolean }`.
 User message `parts` may contain `{ type: "text", text }` (required: at least one non-empty text part)
 and `{ type: "file", mediaType, url, filename? }` parts (whole message ≤ ~150 KB for now, else `413 too_large`;
-other part types are dropped). **The server stores the user message under its own time-ordered id** (the id you send
-is not kept, because message ids must sort by time). After the stream ends, refetch the messages and replace your
+other part types are dropped). **The server stores the user message under its own time-ordered id**. Each stored user message includes a server-generated
+`{ type: "data-botyard-client-id", data: <submitted id> }` part for matching the optimistic message. After the stream ends, refetch the messages and replace your
 local list (`setMessages(items.map(toUI))`); the assistant message keeps the id it had in the stream.
 
 ### Responses
@@ -149,7 +149,9 @@ native approval states, but the **answer goes to a Botyard route**, not back thr
    (the stream finishes normally). The pending approval is stored, so it is still there after a reload.
 2. Render "Atlas wants to run `computer_exec` with { command: "rm -rf build" } — Approve / Deny".
 3. On click: `POST /api/conversations/:conversationId/approvals` with `ApprovalInput`
-   `{ toolCallId: part.toolCallId, approved: boolean, reason?: string }` → `{ ok: true }`.
+   `{ toolCallId: part.toolCallId, approvalId: part.approval.id, approved: boolean, reason?: string }` → `{ ok: true }`.
+   - For an MCP call, the stored decision is bound to the installed server, transport configuration and remote tool name. A changed binding, including a pending call from before binding was recorded, becomes a denial.
+   - Older clients may omit `approvalId`. A reused provider call id then returns `409 ambiguous_approval`.
    - `404` no such pending approval, `409 already_answered` if it was already answered, `409 turn_in_progress` if a bot is busy.
    - Do **not** call `addToolApprovalResponse` + `sendAutomaticallyWhen`: `/api/chat` only accepts user messages.
      (Calling `addToolApprovalResponse` alone for an optimistic local state change is fine.)
@@ -178,6 +180,8 @@ If continuing after an approval fails outright, the message gets a `data-botyard
 - After that stream ends, further turns run **on the server**:
   - other bots named in `mentions`/@Names of the user message, in order;
   - any bot @mentioned in a bot's answer (if it is in the conversation and is not the bot that wrote it).
+  A pending approval pauses this queue. Answering the final pending call resumes it with the original turn count and computer preference.
+  Approvals stored before queue persistence can resume new handoffs within the original cap. The old records lack the explicit mention list.
   Up to `conversation.maxBotTurns` bot answers per user message, counting the first. If more were due when the
   limit is hit, the server stores a `role: "system"` message: "The bots are waiting for you before they continue."
 - For each follow-up turn the server publishes, in order: `bot.working {conversationId, botId, active:true}`,
@@ -225,3 +229,37 @@ The server loads the newest 200 messages, shows each bot its own answers as assi
 results) and everyone else's as user turns (`Name: text`), shortens tool outputs older than the last 6 messages to
 2,000 characters, and then drops whole messages from the oldest end until about 96,000 characters (~24k tokens)
 remain, telling the model how many were left out. Data parts (`data-botyard-*`) are never sent to the model.
+
+## Requested core contract additions
+
+In `domain.ts`, add this field to the object inside `Message.meta`.
+
+```ts
+incomplete: z.boolean().optional(),
+```
+
+Add this member to the `WorkspaceEvent` union.
+
+```ts
+| { type: "message.updated"; conversationId: string; messageId: string }
+```
+
+In `api.ts`, add this field to `ApprovalInput` so typed clients can bind a decision to the approval shown on screen.
+
+```ts
+approvalId: z.string().optional(),
+```
+
+In `keys.ts`, add these members to `keys`. Direct chat indexes, bot DM indexes and spend records live in `keys.workspace`. The turn lock and its expiring holder record live in `keys.messages(conversationId)`. The last two helpers address immutable message parts in the object store.
+
+```ts
+directIndex: (botId: string) => `chatidx#direct#${botId}`,
+botDmIndex: (a: string, b: string) => `chatidx#botdm#${[a, b].sort().join("#")}`,
+spendKey: (botId: string, day: string) => `spend#${botId}#${day}`,
+turnLock: "lock#turn",
+turnHolder: (id: string) => `holder#${id}`,
+messagePartsPrefix: (conversationId: string) => `chat/${conversationId}/parts/`,
+messageParts: (conversationId: string, id: string) => `chat/${conversationId}/parts/${id}`,
+```
+
+After the schema change, set `meta.incomplete` when an answer stops early. Subscribe clients to `message.updated` before switching edit notifications from `message.created`. Old clients and stored messages use the status part documented above.

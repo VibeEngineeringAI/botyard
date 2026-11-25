@@ -1,0 +1,74 @@
+{
+  "name": "@botyard/desktop",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p .",
+    "dev": "pnpm compile && electron .",
+    "start": "electron .",
+    "compile": "tsc -p tsconfig.build.json",
+    "build": "pnpm --filter @botyard/web build:native && pnpm compile && node stage.mjs",
+    "smoke": "node smoke.mjs",
+    "dist:linux": "pnpm build && electron-builder --linux --publish never",
+    "dist:mac": "pnpm build && electron-builder --mac --publish never",
+    "dist:win": "pnpm build && electron-builder --win --publish never"
+  },
+  "dependencies": {
+    "@botyard/core": "workspace:*"
+  },
+  "devDependencies": {
+    "electron": "^45.4.1",
+    "electron-builder": "27.0.0-alpha.15"
+  },
+  "main": "dist/main.js",
+  "description": "Botyard desktop client",
+  "author": "Botyard contributors",
+  "build": {
+    "appId": "dev.botyard.desktop",
+    "productName": "Botyard",
+    "asar": true,
+    "directories": {
+      "output": "release"
+    },
+    "protocols": [
+      {
+        "name": "Botyard",
+        "schemes": [
+          "botyard"
+        ]
+      }
+    ],
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Utility",
+      "icon": "dist/web/icons/icon-512.png",
+      "maintainer": "Botyard contributors",
+      "executableName": "botyard"
+    },
+    "mac": {
+      "target": "dmg",
+      "icon": "dist/web/icons/icon-512.png"
+    },
+    "win": {
+      "target": "nsis",
+      "icon": "dist/web/icons/icon-512.png"
+    },
+    "fileOptions": {
+      "files": [
+        "dist/**/*",
+        "!dist/**/*.map",
+        "!dist/smoke.js"
+      ]
+    },
+    "deb": {
+      "packageName": "botyard",
+      "artifactName": "botyard_${version}_${arch}.${ext}"
+    }
+  },
+  "desktopName": "dev.botyard.desktop"
+}

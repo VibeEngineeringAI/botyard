@@ -174,7 +174,13 @@ export const ChatRequest = z.object({
 });
 export type ChatRequest = z.infer<typeof ChatRequest>;
 
-export const ApprovalInput = z.object({ toolCallId: z.string(), approved: z.boolean(), reason: z.string().optional() });
+export const ApprovalInput = z.object({
+  toolCallId: z.string(),
+  /** Ties the decision to the approval request shown on screen, so it cannot be applied to a different call. */
+  approvalId: z.string().optional(),
+  approved: z.boolean(),
+  reason: z.string().optional(),
+});
 export type ApprovalInput = z.infer<typeof ApprovalInput>;
 
 export const RoutineInput = Routine.pick({ name: true, botId: true, prompt: true, trigger: true, enabled: true }).partial({ enabled: true });

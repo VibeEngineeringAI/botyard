@@ -1,0 +1,126 @@
+import { useEffect, useState } from "react";
+import { errorMessage } from "../../lib/api.ts";
+import { cn } from "../../lib/cn.ts";
+import { Field, Input, Select, Spinner } from "../../ui/index.ts";
+import { CRON_PRESETS, formatRunTime, timeZones, useCronDescription } from "./model.ts";
+
+/** "valid" once the server has accepted the expression, "invalid" when it rejected it, "pending" while asking. */
+export type CronValidity = "valid" | "invalid" | "pending";
+
+function useDebounced<T>(value: T, ms: number): T {
+  const [v, setV] = useState(value);
+  useEffect(() => {
+    const t = setTimeout(() => setV(value), ms);
+    return () => clearTimeout(t);
+  }, [value, ms]);
+  return v;
+}
+
+/**
+ * Cron expression + time zone, validated live through POST /api/routines/describe-cron:
+ * the plain-English description and the next five run times come from the server,
+ * so what you see is exactly what the scheduler will do.
+ */
+export function CronField({
+  cron,
+  timezone,
+  onChange,
+  onValidity,
+  showErrors,
+}: {
+  cron: string;
+  timezone: string;
+  onChange: (next: { cron: string; timezone: string }) => void;
+  onValidity?: (v: CronValidity) => void;
+  showErrors?: boolean;
+}) {
+  const debounced = useDebounced(cron.trim(), 300);
+  const settled = debounced === cron.trim();
+  const described = useCronDescription(debounced, timezone);
+  const d = settled ? described.data : undefined;
+  const validity: CronValidity = !cron.trim() ? "invalid" : !settled || described.isFetching ? "pending" : d?.valid ? "valid" : "invalid";
+  useEffect(() => onValidity?.(validity), [validity, onValidity]);
+
+  const error = !cron.trim()
+    ? showErrors
+      ? "Enter a cron expression, or pick a preset."
+      : undefined
+    : described.error
+      ? errorMessage(described.error)
+      : d && !d.valid
+        ? d.description
+        : undefined;
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap gap-1.5" role="group" aria-label="Presets">
+        {CRON_PRESETS.map((p) => (
+          <button
+            key={p.cron}
+            type="button"
+            aria-pressed={cron.trim() === p.cron}
+            onClick={() => onChange({ cron: p.cron, timezone })}
+            className={cn(
+              "h-[30px] rounded-full border px-2.5 text-[12px] font-medium touch-target",
+              cron.trim() === p.cron ? "border-accent bg-sunken text-ink" : "border-line bg-surface text-subtle hover:text-ink",
+            )}
+          >
+            {p.label}
+          </button>
+        ))}
+      </div>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <Field label="Cron" error={error} hint={!error ? "minute hour day month weekday" : undefined}>
+          {({ id, describedBy, invalid }) => (
+            <Input
+              id={id}
+              className="font-mono"
+              spellCheck={false}
+              autoComplete="off"
+              placeholder="0 9 * * 1-5"
+              aria-describedby={describedBy}
+              aria-invalid={invalid || undefined}
+              value={cron}
+              onChange={(e) => onChange({ cron: e.target.value, timezone })}
+            />
+          )}
+        </Field>
+        <Field label="Time zone">
+          {({ id }) => (
+            <Select id={id} value={timezone} onChange={(e) => onChange({ cron, timezone: e.target.value })}>
+              {timeZones(timezone).map((z) => (
+                <option key={z} value={z}>
+                  {z}
+                </option>
+              ))}
+            </Select>
+          )}
+        </Field>
+      </div>
+      <div aria-live="polite" className="flex flex-col gap-1.5 rounded-control bg-sunken p-3 text-[13px]">
+        {validity === "pending" && cron.trim() ? (
+          <span className="flex items-center gap-2 text-subtle">
+            <Spinner size={12} /> Checking…
+          </span>
+        ) : d?.valid ? (
+          <>
+            <span className="font-medium">{d.description}</span>
+            <span className="label-caps mt-1">Next runs</span>
+            <ol className="m-0 flex list-none flex-col gap-0.5 p-0">
+              {d.next.slice(0, 5).map((t, i) => (
+                <li key={t} className="flex justify-between gap-3">
+                  <span className="text-subtle">{i === 0 ? "Next" : "Then"}</span>
+                  <time className="font-mono" dateTime={new Date(t).toISOString()}>
+                    {formatRunTime(t, timezone)}
+                  </time>
+                </li>
+              ))}
+            </ol>
+          </>
+        ) : (
+          <span className="text-subtle">The schedule and its next run times appear here once the expression is valid.</span>
+        )}
+      </div>
+    </div>
+  );
+}

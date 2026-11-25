@@ -1,5 +1,5 @@
 /**
- * Persistence for conversations and messages, on the DocumentStore only.
+ * Persistence for conversations and messages, including oversized message parts.
  *
  * Besides the records in keys.ts this module writes a few documents of its own:
  *   ws#default        chatidx#direct#<botId>        -> { conversationId }   the direct chat with a bot
@@ -9,6 +9,7 @@
  */
 import {
   ConditionFailedError,
+  MAX_DOC_BYTES,
   keys,
   newId,
   type Bot,
@@ -144,6 +145,11 @@ export async function deleteConversation(ctx: AppContext, conversation: Conversa
     if (page.items.length === 0) break;
     await ctx.docs.transact(pk, page.items.map((doc) => ({ type: "delete" as const, sk: doc.sk })));
   }
+  for (;;) {
+    const { items } = await ctx.objects.list(partsPrefix(conversation.id), { limit: 100 });
+    if (!items.length) break;
+    await Promise.all(items.map(item => ctx.objects.delete(item.key)));
+  }
   await ctx.docs.delete(keys.workspace, keys.conversation(conversation.id));
   const indexSk =
     conversation.kind === "direct" && conversation.botIds.length === 1
@@ -163,13 +169,40 @@ export async function deleteConversation(ctx: AppContext, conversation: Conversa
 
 // --- Messages -----------------------------------------------------------------
 
-export async function putMessage(ctx: AppContext, message: Message): Promise<void> {
-  await ctx.docs.put(keys.messages(message.conversationId), keys.message(message.id), message);
+type StoredMessage = Message & { partsObject?: string };
+const partsPrefix = (id: string) => `chat/${id}/parts/`;
+
+export async function putMessage(ctx: AppContext, message: Message, options: { lock?: TurnLock; version?: number } = {}): Promise<void> {
+  let stored: StoredMessage = message;
+  if (Buffer.byteLength(JSON.stringify(message)) > MAX_DOC_BYTES) {
+    const partsObject = partsPrefix(message.conversationId) + newId("parts", ctx.now());
+    await ctx.objects.put(partsObject, Buffer.from(JSON.stringify(message.parts)), { contentType: "application/json" });
+    stored = { ...message, parts: [], partsObject };
+  }
+  const pk = keys.messages(message.conversationId);
+  const sk = keys.message(message.id);
+  const condition = options.version === undefined ? {} : { condition: { version: options.version } };
+  if (options.lock) {
+    await ctx.docs.transact(pk, [
+      { type: "check", sk: options.lock.holder, condition: "exists" },
+      { type: "put", sk, data: stored, ...condition },
+    ]);
+  } else {
+    await ctx.docs.put(pk, sk, stored, condition);
+  }
+}
+
+async function hydrate(ctx: AppContext, stored: StoredMessage): Promise<Message> {
+  if (!stored.partsObject) return stored;
+  const { partsObject, ...message } = stored;
+  const object = await ctx.objects.get(partsObject);
+  if (!object) throw new Error("The stored message content is missing.");
+  return { ...message, parts: JSON.parse(new TextDecoder().decode(await object.bytes())) };
 }
 
 export async function getMessage(ctx: AppContext, conversationId: string, id: string): Promise<{ message: Message; version: number } | null> {
-  const doc = await ctx.docs.get<Message>(keys.messages(conversationId), keys.message(id));
-  return doc ? { message: doc.data, version: doc.version } : null;
+  const doc = await ctx.docs.get<StoredMessage>(keys.messages(conversationId), keys.message(id));
+  return doc ? { message: await hydrate(ctx, doc.data), version: doc.version } : null;
 }
 
 export async function pageMessages(
@@ -177,13 +210,13 @@ export async function pageMessages(
   conversationId: string,
   options: { limit: number; cursor?: string; latest: boolean },
 ): Promise<{ items: Message[]; cursor?: string }> {
-  const page = await ctx.docs.query<Message>(keys.messages(conversationId), {
+  const page = await ctx.docs.query<StoredMessage>(keys.messages(conversationId), {
     prefix: MESSAGE_PREFIX,
     limit: options.limit,
     reverse: options.latest,
     ...(options.cursor ? { cursor: options.cursor } : {}),
   });
-  const items = page.items.map((doc) => doc.data);
+  const items = await Promise.all(page.items.map(doc => hydrate(ctx, doc.data)));
   if (options.latest) items.reverse();
   return page.cursor ? { items, cursor: page.cursor } : { items };
 }
@@ -207,8 +240,8 @@ export function preview(text: string): string {
 }
 
 /** Stores a message, moves the conversation's activity marker, and publishes the events. */
-export async function recordMessage(ctx: AppContext, message: Message, options: { touch?: boolean } = {}): Promise<void> {
-  await putMessage(ctx, message);
+export async function recordMessage(ctx: AppContext, message: Message, options: { touch?: boolean; lock?: TurnLock } = {}): Promise<void> {
+  await putMessage(ctx, message, options);
   if (options.touch !== false) {
     const text = messageText(message);
     await changeConversation(ctx, message.conversationId, (current) => ({
@@ -229,6 +262,8 @@ export async function recordMessage(ctx: AppContext, message: Message, options: 
 
 export interface TurnLock {
   readonly conversationId: string;
+  readonly signal: AbortSignal;
+  readonly holder: string;
   release(): Promise<void>;
 }
 
@@ -245,30 +280,42 @@ export class TurnInProgressError extends HttpError {
  */
 export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: number, owner: string): Promise<TurnLock | null> {
   const pk = keys.messages(conversationId);
-  let version: number;
+  // Document versions restart at one after expiry. A unique companion key
+  // fences renewal and release even when the next holder has the same version.
+  const holder = `holder#${newId("turn", ctx.now())}`;
+  const write = (initial: boolean) => {
+    const at = ctx.now();
+    const condition = initial ? "absent" : "exists";
+    return ctx.docs.transact(pk, [
+      { type: "put", sk: LOCK_SK, data: { owner, at }, condition, expiresAt: at + ttlMs },
+      { type: "put", sk: holder, data: {}, condition, expiresAt: at + ttlMs },
+    ]);
+  };
   try {
-    version = (await ctx.docs.put(pk, LOCK_SK, { owner, at: ctx.now() }, { condition: "absent", expiresAt: ctx.now() + ttlMs })).version;
+    await write(true);
   } catch (error) {
     if (error instanceof ConditionFailedError) return null;
     throw error;
   }
-  let released = false;
+  const lost = new AbortController();
   const renew = setInterval(() => {
-    ctx.docs
-      .put(pk, LOCK_SK, { owner, at: ctx.now() }, { condition: { version }, expiresAt: ctx.now() + ttlMs })
-      .then((doc) => {
-        version = doc.version;
-      })
-      .catch((error) => ctx.log("chat", "could not renew a conversation lock", { conversationId, error: String(error) }));
-  }, Math.max(1000, Math.floor(ttlMs / 3)));
+    void write(false).catch((error) => {
+      clearInterval(renew);
+      lost.abort(new DOMException("The conversation lock was lost.", "AbortError"));
+      ctx.log("chat", "could not renew a conversation lock", { conversationId, error: String(error) });
+    });
+  }, Math.max(1, Math.floor(ttlMs / 3)));
   renew.unref?.();
   return {
     conversationId,
+    signal: lost.signal,
+    holder,
     async release() {
-      if (released) return;
-      released = true;
       clearInterval(renew);
-      await ctx.docs.delete(pk, LOCK_SK, { condition: { version } }).catch((error) => {
+      await ctx.docs.transact(pk, [
+        { type: "delete", sk: holder, condition: "exists" },
+        { type: "delete", sk: LOCK_SK },
+      ]).catch((error) => {
         if (!(error instanceof ConditionFailedError)) throw error;
       });
     },

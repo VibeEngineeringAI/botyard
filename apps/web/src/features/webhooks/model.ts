@@ -1,0 +1,137 @@
+import type { PublicWebhookEndpoint, WebhookDelivery, WebhookInput, WebhookSignature } from "@botyard/core";
+import type { Tone } from "../../ui/index.ts";
+
+export type Scheme = WebhookSignature["scheme"];
+export type KeySource = "header" | "json-path" | "body-hash";
+
+export const SCHEMES: { key: Scheme; label: string; help: string }[] = [
+  { key: "github", label: "GitHub", help: "Verifies X-Hub-Signature-256 (HMAC-SHA256 of the raw body)." },
+  { key: "stripe", label: "Stripe", help: "Verifies Stripe-Signature (HMAC-SHA256 of “timestamp.body”) and rejects old timestamps." },
+  { key: "hmac-sha256", label: "Generic HMAC", help: "Verifies the hex HMAC-SHA256 of the raw body, sent in a header you name." },
+  { key: "none", label: "None", help: "Accepts any request to the URL. Anyone who learns the URL can trigger it." },
+];
+
+export interface EndpointDraft {
+  name: string;
+  targetType: "routine" | "bot";
+  routineId: string;
+  botId: string;
+  promptTemplate: string;
+  scheme: Scheme;
+  sigHeader: string;
+  toleranceSeconds: number;
+  keySource: KeySource;
+  keyHeader: string;
+  jsonPath: string;
+  ttlSeconds: number;
+  maxAttempts: number;
+  enabled: boolean;
+  /** Create only: a secret the sender gave you. Empty means "generate one". */
+  secret: string;
+}
+
+export function draftFrom(e?: PublicWebhookEndpoint): EndpointDraft {
+  return {
+    name: e?.name ?? "",
+    targetType: e?.target.type ?? "routine",
+    routineId: e?.target.type === "routine" ? e.target.routineId : "",
+    botId: e?.target.type === "bot" ? e.target.botId : "",
+    promptTemplate: e?.target.type === "bot" ? e.target.promptTemplate : "A webhook arrived:\n\n{{payload}}",
+    scheme: e?.signature.scheme ?? "github",
+    sigHeader: e?.signature.header ?? "",
+    toleranceSeconds: e?.signature.toleranceSeconds ?? 300,
+    keySource: e?.idempotency.source ?? "header",
+    keyHeader: e?.idempotency.header ?? "",
+    jsonPath: e?.idempotency.jsonPath ?? "",
+    ttlSeconds: e?.idempotency.ttlSeconds ?? 86_400,
+    maxAttempts: e?.maxAttempts ?? 5,
+    enabled: e?.enabled ?? true,
+    secret: "",
+  };
+}
+
+export function toInput(d: EndpointDraft, creating: boolean): WebhookInput {
+  return {
+    name: d.name.trim(),
+    target:
+      d.targetType === "routine"
+        ? { type: "routine", routineId: d.routineId }
+        : { type: "bot", botId: d.botId, promptTemplate: d.promptTemplate },
+    signature: {
+      scheme: d.scheme,
+      ...(d.scheme === "hmac-sha256" && d.sigHeader.trim() ? { header: d.sigHeader.trim() } : {}),
+      toleranceSeconds: d.toleranceSeconds,
+    },
+    idempotency: {
+      source: d.keySource,
+      ...(d.keySource === "header" && d.keyHeader.trim() ? { header: d.keyHeader.trim() } : {}),
+      ...(d.keySource === "json-path" && d.jsonPath.trim() ? { jsonPath: d.jsonPath.trim() } : {}),
+      ttlSeconds: d.ttlSeconds,
+    },
+    maxAttempts: d.maxAttempts,
+    enabled: d.enabled,
+    ...(creating && d.secret ? { secret: d.secret } : {}),
+  };
+}
+
+const HEADER = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
+
+export function validateEndpoint(d: EndpointDraft, creating: boolean): Partial<Record<keyof EndpointDraft, string>> {
+  const e: Partial<Record<keyof EndpointDraft, string>> = {};
+  if (!d.name.trim()) e.name = "Give the endpoint a name.";
+  else if (d.name.trim().length > 80) e.name = "Keep the name to 80 characters.";
+  if (d.targetType === "routine" && !d.routineId) e.routineId = "Pick the routine to run.";
+  if (d.targetType === "bot") {
+    if (!d.botId) e.botId = "Pick the bot to message.";
+    if (!d.promptTemplate.trim()) e.promptTemplate = "Write what the bot is told when a delivery arrives.";
+  }
+  if (d.scheme === "hmac-sha256" && d.sigHeader.trim() && !HEADER.test(d.sigHeader.trim())) e.sigHeader = "Use letters, digits and dashes only.";
+  if (d.scheme === "stripe" && (!Number.isInteger(d.toleranceSeconds) || d.toleranceSeconds < 0)) e.toleranceSeconds = "Enter a whole number of seconds.";
+  if (d.keySource === "header" && d.keyHeader.trim() && !HEADER.test(d.keyHeader.trim())) e.keyHeader = "Use letters, digits and dashes only.";
+  if (!Number.isInteger(d.ttlSeconds) || d.ttlSeconds < 60 || d.ttlSeconds > 30 * 86_400) e.ttlSeconds = "Enter a time from 1 minute to 30 days.";
+  if (!Number.isInteger(d.maxAttempts) || d.maxAttempts < 1 || d.maxAttempts > 10) e.maxAttempts = "Enter a whole number from 1 to 10.";
+  if (creating && d.secret && d.secret.length < 8) e.secret = "A secret needs at least 8 characters.";
+  return e;
+}
+
+export function schemeLabel(s: Scheme): string {
+  return SCHEMES.find((x) => x.key === s)?.label ?? s;
+}
+
+export function deliveryStatusView(d: Pick<WebhookDelivery, "status" | "attempts" | "maxAttempts">): { label: string; tone: Tone; hollow: boolean } {
+  switch (d.status) {
+    case "received":
+      return { label: "Received", tone: "idle", hollow: true };
+    case "processing":
+      return { label: "Processing", tone: "busy", hollow: false };
+    case "processed":
+      return { label: "Processed", tone: "ready", hollow: false };
+    case "retrying":
+      return { label: `Retrying ${d.attempts}/${d.maxAttempts}`, tone: "busy", hollow: false };
+    case "failed":
+      return { label: "Failed", tone: "danger", hollow: false };
+  }
+}
+
+/** Pretty-prints JSON bodies; anything else is shown as sent. */
+export function prettyBody(preview: string, contentType?: string): string {
+  if (contentType && !/json/i.test(contentType) && !/^\s*[[{]/.test(preview)) return preview;
+  try {
+    return JSON.stringify(JSON.parse(preview), null, 2);
+  } catch {
+    return preview;
+  }
+}
+
+/** Secrets returned by create, handed from the "new" page to the detail page once and then forgotten. */
+const fresh = new Map<string, string>();
+export function stashSecret(endpointId: string, secret: string): void {
+  fresh.set(endpointId, secret);
+}
+/** Read during render (React may call an initializer twice), then `forgetSecret` from an effect. */
+export function peekSecret(endpointId: string): string | undefined {
+  return fresh.get(endpointId);
+}
+export function forgetSecret(endpointId: string): void {
+  fresh.delete(endpointId);
+}

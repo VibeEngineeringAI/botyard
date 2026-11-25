@@ -14,14 +14,14 @@
  * retry instead of leaving a half-installed bundle. Skill files and item
  * snapshots are copied to the object store before the transaction and old
  * versions are removed after it; a crash in between leaves only unreferenced
- * objects, which the next install of that item overwrites or removes.
+ * objects in the interrupted operation's private prefix.
  */
-import { ConditionFailedError, MAX_TRANSACT_OPS, keys, type Doc, type Install, type MarketplaceItem, type PublicInstall, type TransactOp } from "@botyard/core";
+import { ConditionFailedError, MAX_TRANSACT_OPS, keys, newId, type Doc, type Install, type MarketplaceItem, type PublicInstall, type TransactOp } from "@botyard/core";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
 import type { Catalog } from "./catalog.ts";
 import { materialize, readSnapshot, removeMaterialized } from "./installed.ts";
-import { itemProblems } from "./validate.ts";
+import { expandSpec } from "./validate.ts";
 
 export type BotList = "all" | string[];
 
@@ -36,12 +36,17 @@ function sameBots(a: BotList, b: BotList): boolean {
   return JSON.stringify(a === "all" ? a : [...a].sort()) === JSON.stringify(b === "all" ? b : [...b].sort());
 }
 
-export function toPublic(install: Install): PublicInstall {
-  const { secretsEnc, ...rest } = install;
+// Each new installation or version owns a separate object prefix. Records
+// written before this field existed use their original version-only prefix.
+type StoredInstall = Install & { snapshotId?: string };
+export const contentId = (install: StoredInstall) => install.snapshotId ?? install.version;
+
+export function toPublic(install: StoredInstall): PublicInstall {
+  const { secretsEnc, snapshotId: _snapshotId, ...rest } = install;
   return { ...rest, secretNames: Object.keys(secretsEnc).sort() };
 }
 
-export type Installs = Map<string, Doc<Install>>;
+export type Installs = Map<string, Doc<StoredInstall>>;
 /** Installed bundle id -> member item ids, as installed. */
 export type BundleIndex = Map<string, string[]>;
 
@@ -62,7 +67,7 @@ export function effectiveBots(installs: Installs, bundles: BundleIndex): Map<str
 
 interface Plan {
   /** itemId -> new record, or null to delete it. */
-  changes: Map<string, Install | null>;
+  changes: Map<string, StoredInstall | null>;
   /** Items whose content must be in the object store before the records are written. */
   materialize: MarketplaceItem[];
   /** Records the decision depended on without changing them; checked in the transaction. */
@@ -82,7 +87,7 @@ export class InstallService {
   }
 
   async load(): Promise<Installs> {
-    const docs = await queryAll<Install>(this.ctx.docs, keys.workspace, { prefix: keys.install("") });
+    const docs = await queryAll<StoredInstall>(this.ctx.docs, keys.workspace, { prefix: keys.install("") });
     return new Map(docs.map((doc) => [doc.data.itemId, doc]));
   }
 
@@ -90,16 +95,16 @@ export class InstallService {
     const index: BundleIndex = new Map();
     for (const [id, doc] of installs) {
       if (doc.data.type !== "bundle") continue;
-      const cacheKey = `${id}@${doc.data.version}`;
+      const cacheKey = `${id}@${contentId(doc.data)}`;
       let members = this.memberCache.get(cacheKey);
       if (!members) {
-        const snapshot = await readSnapshot(this.ctx.objects, id, doc.data.version);
+        const snapshot = await readSnapshot(this.ctx.objects, id, contentId(doc.data));
         if (snapshot?.bundle) {
           members = snapshot.bundle.items;
           this.memberCache.set(cacheKey, members);
         } else {
-          this.ctx.log("marketplace", "installed bundle has no readable snapshot; using the catalog's member list", { itemId: id });
-          members = (await this.catalog.get(id))?.bundle?.items ?? [];
+          this.ctx.log("marketplace", "installed bundle has no readable snapshot; using recorded member ownership", { itemId: id });
+          members = [...installs.values()].filter(member => member.data.viaBundle === id).map(member => member.data.itemId);
         }
       }
       index.set(id, members);
@@ -108,22 +113,30 @@ export class InstallService {
   }
 
   async put(itemId: string, input: { botIds: BotList; secrets?: Record<string, string> | undefined }): Promise<Install> {
-    const item = await this.catalog.get(itemId);
-    if (!item) throw notFound("Marketplace item");
-    const members = new Map<string, MarketplaceItem>();
-    for (const id of item.bundle?.items ?? []) {
-      const member = await this.catalog.get(id);
-      if (!member) throw new HttpError(409, "bundle_incomplete", `${item.name} includes "${id}", which is not in the catalog.`);
-      if (member.type === "bundle") throw new HttpError(409, "bundle_incomplete", `${item.name} includes another bundle, which is not supported.`);
-      members.set(id, member);
-    }
+    const listed = await this.catalog.get(itemId);
+    if (!listed) throw notFound("Marketplace item");
     const botIds = await this.validateBots(input.botIds);
-    const declared = new Set([item, ...members.values()].flatMap((entry) => entry.secrets.map((secret) => secret.name)));
-    for (const name of Object.keys(input.secrets ?? {})) {
-      if (!declared.has(name)) throw new HttpError(400, "invalid_request", `${item.name} has no secret named ${name}.`);
-    }
-
     const changes = await this.commit(async (installs, bundles, now) => {
+      const pinned = async (entry: MarketplaceItem): Promise<MarketplaceItem> => {
+        const current = installs.get(entry.id)?.data;
+        if (!current || current.version !== entry.version) return entry;
+        const snapshot = await readSnapshot(this.ctx.objects, entry.id, contentId(current));
+        if (!snapshot) throw new HttpError(409, "missing_snapshot", "The installed item snapshot could not be read.");
+        return snapshot;
+      };
+      const item = await pinned(listed);
+      const members = new Map<string, MarketplaceItem>();
+      for (const id of item.bundle?.items ?? []) {
+        const member = await this.catalog.get(id);
+        if (!member) throw new HttpError(409, "bundle_incomplete", `${item.name} includes "${id}", which is not in the catalog.`);
+        const entry = await pinned(member);
+        if (entry.type === "bundle") throw new HttpError(409, "bundle_incomplete", `${item.name} includes another bundle, which is not supported.`);
+        members.set(id, entry);
+      }
+      const declared = new Set([item, ...members.values()].flatMap(entry => entry.secrets.map(secret => secret.name)));
+      for (const name of Object.keys(input.secrets ?? {})) {
+        if (!declared.has(name)) throw new HttpError(400, "invalid_request", `${item.name} has no secret named ${name}.`);
+      }
       const plan: Plan = { changes: new Map(), materialize: [item], reads: new Set() };
       plan.changes.set(item.id, this.buildRecord(item, installs.get(item.id)?.data, botIds, input.secrets, undefined, now));
       if (item.bundle) {
@@ -141,7 +154,7 @@ export class InstallService {
       }
       return plan;
     });
-    return changes.get(item.id)!;
+    return changes.get(itemId)!;
   }
 
   async remove(itemId: string): Promise<void> {
@@ -175,14 +188,12 @@ export class InstallService {
 
   private buildRecord(
     item: MarketplaceItem,
-    current: Install | undefined,
+    current: StoredInstall | undefined,
     botIds: BotList,
     supplied: Record<string, string> | undefined,
     viaBundle: string | undefined,
     now: number,
-  ): Install {
-    const problems = itemProblems(item);
-    if (problems.length) throw new HttpError(400, "invalid_item", `${item.name} cannot be installed: ${problems.join(" ")}`);
+  ): StoredInstall {
     const declared = new Set(item.secrets.map((secret) => secret.name));
     const secretsEnc: Record<string, string> = {};
     for (const [name, value] of Object.entries(current?.secretsEnc ?? {})) if (declared.has(name)) secretsEnc[name] = value;
@@ -196,7 +207,18 @@ export class InstallService {
     if (missing.length) {
       throw new HttpError(400, "secret_required", `${item.name} needs ${missing.map((secret) => `${secret.label} (${secret.name})`).join(", ")}.`);
     }
-    const record: Install = {
+    if (item.mcp?.transport === "http") {
+      const values = Object.fromEntries(Object.entries(secretsEnc).map(([key, encrypted]) => [key, this.ctx.secrets.decrypt(encrypted)]));
+      const expanded = expandSpec(item.mcp, values);
+      if (expanded.transport === "http") {
+        try {
+          new Headers(expanded.headers);
+        } catch {
+          throw new HttpError(400, "invalid_request", "The MCP configuration contains an invalid HTTP header.");
+        }
+      }
+    }
+    const record: StoredInstall = {
       id: item.id,
       itemId: item.id,
       type: item.type,
@@ -206,6 +228,8 @@ export class InstallService {
       installedAt: current?.installedAt ?? now,
       updatedAt: now,
     };
+    if (current?.version !== item.version) record.snapshotId = `${item.version}@${newId("copy", now)}`;
+    else if (current.snapshotId) record.snapshotId = current.snapshotId;
     if (viaBundle) record.viaBundle = viaBundle;
     return record;
   }
@@ -231,8 +255,10 @@ export class InstallService {
     }
   }
 
-  private async commit(build: (installs: Installs, bundles: BundleIndex, now: number) => Promise<Plan>): Promise<Map<string, Install | null>> {
+  private async commit(build: (installs: Installs, bundles: BundleIndex, now: number) => Promise<Plan>): Promise<Map<string, StoredInstall | null>> {
     for (let attempt = 0; attempt < 8; attempt++) {
+      // Version conditions on individual records cannot distinguish delete/recreate.
+      const revision = await this.ctx.docs.get(keys.workspace, "marketplace#revision");
       const installs = await this.load();
       const bundles = await this.bundleIndex(installs);
       const now = this.ctx.now();
@@ -252,20 +278,25 @@ export class InstallService {
         const doc = installs.get(id);
         if (doc && !plan.changes.has(id)) ops.push({ type: "check", sk: keys.install(id), condition: { version: doc.version } });
       }
-      if (ops.length > MAX_TRANSACT_OPS) throw new HttpError(400, "too_many_changes", "This change touches too many installs at once. Uninstall some bundles first.");
       if (ops.length === 0) return plan.changes;
+      ops.push({ type: "put", sk: "marketplace#revision", data: {}, condition: revision ? { version: revision.version } : "absent" });
+      if (ops.length > MAX_TRANSACT_OPS) throw new HttpError(400, "too_many_changes", "This change touches too many installs at once. Uninstall some bundles first.");
+      const staged: StoredInstall[] = [];
 
       for (const item of plan.materialize) {
         const record = plan.changes.get(item.id);
         if (!record) continue;
         const before = installs.get(item.id)?.data;
-        await materialize(this.ctx.objects, item, !before || before.version !== item.version);
+        if (before && contentId(before) === contentId(record)) continue;
+        await materialize(this.ctx.objects, item, contentId(record));
+        staged.push(record);
       }
 
       try {
         await this.ctx.docs.transact(keys.workspace, ops);
       } catch (error) {
         if (error instanceof ConditionFailedError) {
+          for (const record of staged) await removeMaterialized(this.ctx.objects, record.itemId, contentId(record));
           await new Promise((resolve) => setTimeout(resolve, 5 * 2 ** attempt * Math.random()));
           continue;
         }
@@ -275,8 +306,7 @@ export class InstallService {
       for (const [id, record] of plan.changes) {
         const before = installs.get(id)?.data;
         if (!before) continue;
-        if (record === null) await removeMaterialized(this.ctx.objects, id);
-        else if (record.version !== before.version) await removeMaterialized(this.ctx.objects, id, record.version);
+        if (!record || contentId(record) !== contentId(before)) await removeMaterialized(this.ctx.objects, id, contentId(before));
       }
       this.onChange([...plan.changes.keys()]);
       return plan.changes;

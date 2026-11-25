@@ -15,7 +15,7 @@ packages/storage-azure   Cosmos DB + Blob Storage
 packages/queue           durable job queue on the DocumentStore
 apps/server              Hono server. src/app.ts, src/context.ts, src/storage.ts, src/lib/* and modules/settings are the lead's.
 apps/server/src/modules/<name>/   one folder per module: queue, bots, chat, coordinator, marketplace, routines, webhooks
-apps/web                 Vite + React client (AI SDK UI)
+apps/web                 Vite + React client (AI SDK UI). Read apps/web/README.md. src/lib, src/ui and src/app are shared: add files, do not change existing exports.
 apps/desktop, apps/mobile   native shells around the web client
 ```
 
@@ -51,7 +51,8 @@ apps/desktop, apps/mobile   native shells around the web client
 ## Shared machine etiquette
 
 - Use only the ports your task assigns. Name any Docker container you start `botyard-<your task>-...`, and stop and remove it before you finish. Do not stop, restart or remove containers or processes you did not start.
-- Keep temporary files inside your own folder (gitignored `.tmp/`) or the system temp dir; clean up.
+- `/tmp` on this machine is almost out of inodes. Run your commands with `TMPDIR=<repo>/.tmp` (gitignored; create it if missing), put browser profiles and scratch files there too, and delete what you created when you finish. Do not delete anything in `/tmp` that you did not create.
+- Screenshots: `scripts/screenshot.sh <url> <out.png> [width] [height]` (headless Chromium, profile kept in `.tmp`).
 
 ## Final report (under 350 words)
 

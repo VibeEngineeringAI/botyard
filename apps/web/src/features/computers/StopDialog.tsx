@@ -1,0 +1,97 @@
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import type { Computer } from "@botyard/core";
+import { ApiError, api, errorMessage } from "../../lib/api.ts";
+import { qk } from "../../lib/queryKeys.ts";
+import { Button, Checkbox, Dialog, useToast } from "../../ui/index.ts";
+import { holderView, type ConversationRef } from "./model.ts";
+
+/**
+ * Confirms a stop. The first attempt never forces; if the server answers that
+ * the computer is leased, the dialog explains who holds it and offers a forced stop.
+ */
+export function StopDialog({
+  computer,
+  defaultSnapshot,
+  conversations,
+  open,
+  onClose,
+}: {
+  computer: Computer;
+  defaultSnapshot: boolean;
+  conversations: ReadonlyMap<string, ConversationRef>;
+  open: boolean;
+  onClose: () => void;
+}) {
+  const client = useQueryClient();
+  const toast = useToast();
+  const [snapshot, setSnapshot] = useState(defaultSnapshot);
+  const [leased, setLeased] = useState<string | null>(null);
+  const stop = useMutation({
+    mutationFn: (force: boolean) => api.computers.stop(computer.id, { force, snapshot }),
+    onSuccess: (c) => {
+      client.setQueryData(qk.computers.detail(c.id), c);
+      void client.invalidateQueries({ queryKey: qk.computers.all });
+      toast.success(`${computer.name} stopped.`);
+      close();
+    },
+    onError: (err) => {
+      if (err instanceof ApiError && err.code === "leased") setLeased(err.message);
+    },
+  });
+  const close = () => {
+    setLeased(null);
+    stop.reset();
+    onClose();
+  };
+  const holders = computer.leases.map((l) => holderView(l.holder, conversations));
+  return (
+    <Dialog
+      open={open}
+      onClose={close}
+      title={`Stop ${computer.name}?`}
+      description="Anything running on it ends. Its disk is kept on this host either way."
+      footer={
+        <>
+          <Button variant="ghost" onClick={close}>
+            Cancel
+          </Button>
+          {leased ? (
+            <Button variant="danger" loading={stop.isPending} onClick={() => stop.mutate(true)}>
+              Force stop
+            </Button>
+          ) : (
+            <Button variant="primary" loading={stop.isPending} onClick={() => stop.mutate(false)}>
+              Stop
+            </Button>
+          )}
+        </>
+      }
+    >
+      <div className="flex flex-col gap-3">
+        <Checkbox
+          label="Save a snapshot first"
+          description="Copies the disk to object storage so the next boot, on any host, starts from it."
+          checked={snapshot}
+          onChange={(e) => setSnapshot(e.target.checked)}
+        />
+        {leased && (
+          <div role="alert" className="flex flex-col gap-1 rounded-control border border-line bg-sunken px-3 py-2.5 text-[13px]">
+            <strong className="font-semibold text-danger">It is in use.</strong>
+            <span>
+              {holders.length
+                ? `Held by ${holders.map((h) => (h.detail ? `${h.kind.toLowerCase()} “${h.detail}”` : h.kind.toLowerCase())).join(", ")}.`
+                : leased}{" "}
+              A forced stop ends those leases; the work in them fails.
+            </span>
+          </div>
+        )}
+        {stop.error && !leased && (
+          <p role="alert" className="m-0 text-[13px] text-danger">
+            {errorMessage(stop.error)}
+          </p>
+        )}
+      </div>
+    </Dialog>
+  );
+}

@@ -201,3 +201,29 @@ it("polls at the configured interval while idle and supports independent local p
   expect(work).toHaveBeenCalledTimes(1);
   await b.stop();
 });
+
+it("fails a job whose last attempt was abandoned instead of running it again", async () => {
+  const { queue, instance, advance } = fixture();
+  const other = instance();
+  const started = gate(), release = gate();
+  // Stands in for a worker that dies (for example, the job crashes the process) on its last attempt.
+  const a = queue.process("q", async () => {
+    started.resolve();
+    await release.promise;
+  }, { visibilityTimeoutMs: 60_000 });
+  const handler = vi.fn(async () => {});
+  const onFailed = vi.fn();
+  const b = other.process("q", handler, { onFailed });
+  const { id } = await queue.enqueue("q", {}, { maxAttempts: 1 });
+  const first = queue.drain("q");
+  await started.promise;
+  advance(60_001);
+  await other.drain("q");
+  expect(handler).not.toHaveBeenCalled();
+  expect(await queue.get("q", id)).toMatchObject({ status: "failed", attempts: 1 });
+  expect(onFailed).toHaveBeenCalledTimes(1);
+  release.resolve();
+  await first;
+  expect(await queue.get("q", id)).toMatchObject({ status: "failed" });
+  await Promise.all([a.stop(), b.stop()]);
+});

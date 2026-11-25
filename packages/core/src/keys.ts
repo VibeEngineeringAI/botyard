@@ -9,6 +9,10 @@
  * ws#default                 bot#<id>                    Bot
  * ws#default                 conv#<id>                   Conversation
  * conv#<conversationId>      msg#<messageId>             Message (ids sort by time)
+ * ws#default                 chatidx#direct#<botId>      -> the direct conversation with that bot
+ * ws#default                 chatidx#botdm#<a>#<b>       -> the conversation between two bots
+ * ws#default                 spend#<botId>#<day>         a bot's model spend for one day
+ * conv#<conversationId>      lock#turn, holder#<id>      one-turn-at-a-time lock
  * ws#default                 computer#<id>               Computer (id = `cmp_<botId>`: one per bot)
  * computer-events            evt#<eventId>               ComputerEvent (ids sort by time)
  * ws#default                 policy#coordinator          CoordinatorPolicy
@@ -22,6 +26,14 @@
  * ws#default                 install#<itemId>            Install
  * queue#<name>               job#<jobId>                 Job
  * queue#<name>               due#<availableAt>#<jobId>   index of jobs waiting to run
+ *
+ * Object store prefixes
+ * computers/<computerId>/disk.img                  computer snapshot
+ * webhooks/<endpointId>/<deliveryId>/body          raw webhook body (deleted once processed)
+ * routines/<routineId>/<runId>/payload.json        large routine payload
+ * skills/<itemId>/<version>/<path>                 installed skill files
+ * marketplace/<itemId>/<version>/item.json         snapshot of an installed item
+ * chat/<conversationId>/parts/<id>                 message parts too large for a document
  */
 import { WORKSPACE_ID } from "./domain.ts";
 
@@ -32,6 +44,18 @@ export const keys = {
   conversation: (id: string) => `conv#${id}`,
   messages: (conversationId: string) => `conv#${conversationId}`,
   message: (id: string) => `msg#${id}`,
+  /** Lookup of the direct conversation with a bot (workspace partition). */
+  directIndex: (botId: string) => `chatidx#direct#${botId}`,
+  /** Lookup of the conversation between two bots (workspace partition). */
+  botDmIndex: (a: string, b: string) => `chatidx#botdm#${[a, b].sort().join("#")}`,
+  /** A bot's model spend for one day, `day` as YYYY-MM-DD (workspace partition). */
+  spendKey: (botId: string, day: string) => `spend#${botId}#${day}`,
+  /** The one-turn-at-a-time lock of a conversation, and its expiring holder record (conversation partition). */
+  turnLock: "lock#turn",
+  turnHolder: (id: string) => `holder#${id}`,
+  /** Object store: message parts too large for a document. */
+  messagePartsPrefix: (conversationId: string) => `chat/${conversationId}/parts/`,
+  messageParts: (conversationId: string, id: string) => `chat/${conversationId}/parts/${id}`,
   computer: (id: string) => `computer#${id}`,
   computerEvents: "computer-events",
   computerEvent: (id: string) => `evt#${id}`,

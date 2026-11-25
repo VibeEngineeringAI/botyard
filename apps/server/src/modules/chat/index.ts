@@ -2,8 +2,9 @@
  * The chat runtime: conversations, the streaming chat endpoint, tool approvals,
  * group-chat follow-ups and the BotRunner service. Wire contract: PROTOCOL.md.
  */
+import { z } from "zod";
 import { createUIMessageStreamResponse } from "ai";
-import { ApprovalInput, ChatRequest, ConversationInput, ConversationPatch, keys, newId, type Bot, type Conversation, type Message } from "@botyard/core";
+import { ApprovalInput, ChatRequest, ConversationInput, ConversationPatch, newId, type Bot, type Conversation, type Message } from "@botyard/core";
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { readJson } from "../../lib/http.ts";
 import { ChatEngine, EXPIRED_DENIAL, type ChatOptions, type TurnOutcome } from "./engine.ts";
@@ -23,10 +24,12 @@ import {
   recordMessage,
   requireConversation,
   TurnInProgressError,
+  type TurnLock,
 } from "./store.ts";
 
 export type { ChatOptions } from "./engine.ts";
 
+const ApprovalDecision = ApprovalInput.extend({ approvalId: z.string().optional() });
 const MAX_USER_MESSAGE_CHARS = 200_000;
 export const WAITING_NOTICE = "The bots are waiting for you before they continue.";
 
@@ -43,7 +46,7 @@ async function requireBots(ctx: AppContext, ids: string[]): Promise<Bot[]> {
 }
 
 /** Pending approvals the user walked past are denied so the history stays consistent. */
-async function expirePendingApprovals(ctx: AppContext, conversationId: string): Promise<void> {
+async function expirePendingApprovals(ctx: AppContext, conversationId: string, lock: TurnLock): Promise<void> {
   for (const message of await recentMessages(ctx, conversationId, 5)) {
     if (!message.parts.some((part) => part.state === "approval-requested")) continue;
     const parts = message.parts.map((part) =>
@@ -51,7 +54,7 @@ async function expirePendingApprovals(ctx: AppContext, conversationId: string): 
         ? { ...part, state: "output-denied", approval: { ...(part.approval as object), approved: false, reason: EXPIRED_DENIAL } }
         : part,
     );
-    await recordMessage(ctx, { ...message, parts }, { touch: false });
+    await recordMessage(ctx, { ...message, parts }, { touch: false, lock });
   }
 }
 
@@ -78,42 +81,36 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
       });
 
       /** Runs bot turns after the streamed one in a group chat, while the caller still holds the lock. */
-      async function followUps(conversationId: string, queue: Bot[], first: { bot: Bot; outcome: TurnOutcome }): Promise<void> {
-        let conversation = await requireConversation(ctx, conversationId);
-        let used = 1;
+      async function followUps(conversationId: string, queue: string[], used: number, useComputer: boolean, lock: TurnLock, first: { bot: Bot; outcome: TurnOutcome }): Promise<void> {
         const enqueueMentions = (author: Bot, outcome: TurnOutcome, members: Bot[]) => {
           for (const bot of mentionedBots(outcome.text, members)) {
-            if (bot.id !== author.id && !queue.some((queued) => queued.id === bot.id)) queue.push(bot);
+            if (bot.id !== author.id && !queue.includes(bot.id)) queue.push(bot.id);
           }
         };
-        enqueueMentions(first.bot, first.outcome, await membersOf(ctx, conversation));
-        if (first.outcome.pendingApproval) return;
+        if (first.outcome.incomplete || first.outcome.pendingApproval) return;
+        enqueueMentions(first.bot, first.outcome, await membersOf(ctx, await requireConversation(ctx, conversationId)));
         while (queue.length) {
+          const conversation = await requireConversation(ctx, conversationId);
+          const id = queue.shift()!;
+          const bot = conversation.botIds.includes(id) ? await getBot(ctx, id) : null;
+          if (!bot) continue;
           if (used >= conversation.maxBotTurns) {
             await recordMessage(ctx, {
-              id: newId("msg", ctx.now()),
-              conversationId,
-              author: { type: "system" },
-              role: "system",
-              parts: [{ type: "text", text: WAITING_NOTICE }],
-              meta: {},
-              createdAt: ctx.now(),
-            });
+              id: newId("msg", ctx.now()), conversationId, author: { type: "system" }, role: "system",
+              parts: [{ type: "text", text: WAITING_NOTICE }], meta: {}, createdAt: ctx.now(),
+            }, { lock });
             return;
           }
-          const bot = queue.shift()!;
-          conversation = await requireConversation(ctx, conversationId);
-          if (!conversation.botIds.includes(bot.id)) continue;
           used++;
           ctx.events.publish({ type: "bot.working", conversationId, botId: bot.id, active: true });
           let outcome: TurnOutcome;
           try {
-            const turn = await engine.startTurn({ conversation, bot, mode: "interactive", attached: false, useComputer: true, chain: [bot.id] });
+            const turn = await engine.startTurn({ conversation, bot, mode: "interactive", attached: false, useComputer, lock, group: { queue, used }, chain: [bot.id] });
             outcome = await turn.done;
           } finally {
             ctx.events.publish({ type: "bot.working", conversationId, botId: bot.id, active: false });
           }
-          if (outcome.aborted || outcome.pendingApproval) return;
+          if (outcome.incomplete || outcome.pendingApproval) return;
           enqueueMentions(bot, outcome, await membersOf(ctx, conversation));
         }
       }
@@ -209,7 +206,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         const parts = body.message.parts.filter((part) => part.type === "text" || part.type === "file");
         const text = messageText({ parts });
         if (!text) throw new HttpError(400, "invalid_request", "The message has no text.");
-        if (JSON.stringify(parts).length > MAX_USER_MESSAGE_CHARS) throw new HttpError(413, "too_large", "The message is too large. Attachments over about 150 KB are not supported yet.");
+        if (Buffer.byteLength(JSON.stringify(parts)) + Buffer.byteLength(JSON.stringify(body.message.id)) > MAX_USER_MESSAGE_CHARS) throw new HttpError(413, "too_large", "The message is too large. Attachments over about 150 KB are not supported yet.");
         const members = await membersOf(ctx, conversation);
         if (members.length === 0) throw notFound("Bot");
 
@@ -220,23 +217,27 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           const responders = conversation.kind === "group" ? await chooseResponders(engine, members, text, body.mentions) : [members[0]!];
           const first = responders[0]!;
           await engine.checkBudget(first);
-          await expirePendingApprovals(ctx, conversation.id);
+          await expirePendingApprovals(ctx, conversation.id, lock);
+          const queue = responders.slice(1).map(bot => bot.id);
+          const useComputer = body.useComputer ?? true;
           const userMessage: Message = {
             id: newId("msg", ctx.now()),
             conversationId: conversation.id,
             author: { type: "user" },
             role: "user",
-            parts,
+            parts: [...parts, { type: "data-botyard-client-id", data: body.message.id }],
             meta: {},
             createdAt: ctx.now(),
           };
-          await recordMessage(ctx, userMessage);
+          await recordMessage(ctx, userMessage, { lock });
           const turn = await engine.startTurn({
             conversation,
             bot: first,
             mode: "interactive",
             attached: true,
-            useComputer: body.useComputer ?? true,
+            useComputer,
+            lock,
+            ...(conversation.kind === "group" ? { group: { queue, used: 1 } } : {}),
             chain: [first.id],
             signal: c.req.raw.signal,
           });
@@ -245,7 +246,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             try {
               const outcome = await turn.done;
               await engine.titleIfNeeded(conversation.id, first, text);
-              if (conversation.kind === "group" && !outcome.aborted) await followUps(conversation.id, responders.slice(1), { bot: first, outcome });
+              if (conversation.kind === "group" && !outcome.aborted) await followUps(conversation.id, queue, 1, useComputer, lock, { bot: first, outcome });
             } finally {
               await lock.release();
             }
@@ -257,7 +258,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
       });
 
       app.post("/api/conversations/:id/approvals", async (c) => {
-        const input = await readJson(c, ApprovalInput);
+        const input = await readJson(c, ApprovalDecision);
         const conversation = await requireConversation(ctx, c.req.param("id"));
         const lock = await engine.lock(conversation.id, "approval");
         if (!lock) throw new TurnInProgressError();
@@ -272,36 +273,69 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           const part = message.parts.find((p) => p.toolCallId === input.toolCallId)!;
           if (part.state !== "approval-requested") throw new HttpError(409, "already_answered", "This tool call is not waiting for approval.");
           if (message.author.type !== "bot") throw new HttpError(409, "already_answered", "This tool call is not waiting for approval.");
+          if (input.approvalId !== undefined) {
+            if ((part.approval as { id?: string })?.id !== input.approvalId) throw new HttpError(409, "already_answered", "This approval belongs to a different tool call.");
+          } else {
+            // Older clients send only the provider's call id. Refuse an ambiguous decision.
+            let cursor: string | undefined;
+            do {
+              const page = await pageMessages(ctx, conversation.id, { latest: true, limit: 100, ...(cursor ? { cursor } : {}) });
+              if (page.items.some(m => m.id !== message.id && m.author.type === "bot" && m.parts.some(p => p.toolCallId === input.toolCallId))) {
+                throw new HttpError(409, "ambiguous_approval", "The provider reused this tool call id. Reload with an updated client to answer.");
+              }
+              cursor = page.cursor;
+            } while (cursor);
+          }
+          if (message.parts.filter(p => p.toolCallId === input.toolCallId).length !== 1 || index !== recent.length - 1) {
+            throw new HttpError(409, "ambiguous_approval", "This decision cannot be matched to a unique current tool call.");
+          }
           const answered = {
             ...part,
             state: "approval-responded",
             approval: { ...(part.approval as object), approved: input.approved, ...(input.reason ? { reason: input.reason } : {}) },
           };
           const updated: Message = { ...message, parts: message.parts.map((p) => (p === part ? answered : p)) };
-          await ctx.docs.put(keys.messages(conversation.id), keys.message(message.id), updated, { condition: { version } });
+          await putMessage(ctx, updated, { lock, version });
           ctx.events.publish({ type: "message.created", conversationId: conversation.id, messageId: message.id });
           if (updated.parts.some((p) => p.state === "approval-requested")) return c.json({ ok: true });
 
           const bot = await getBot(ctx, message.author.botId);
           if (!bot) throw notFound("Bot");
+          const continuation = message.parts.find(p => p.type === "data-botyard-continuation")?.data as
+            { useComputer: boolean; group?: { queue: string[]; used: number } | null } | undefined;
+          const useComputer = continuation?.useComputer ?? message.parts.some(p => typeof p.type === "string" && p.type.startsWith("tool-computer_"));
+          let group = continuation?.group;
+          if (!group && conversation.kind === "group") {
+            // Older messages lack the explicit responder queue. New mentions can
+            // still be followed within the budget of the original user message.
+            const lastUser = recent.findLastIndex(m => m.author.type === "user");
+            const used = lastUser < 0 ? conversation.maxBotTurns : recent.slice(lastUser + 1).filter(m => m.role === "assistant").length;
+            group = { queue: [], used };
+          }
           handedOff = true;
           engine.track(async () => {
             ctx.events.publish({ type: "bot.working", conversationId: conversation.id, botId: bot.id, active: true });
+            let continued = false;
             try {
               const turn = await engine.startTurn({
                 conversation,
                 bot,
                 mode: "interactive",
                 attached: false,
-                useComputer: true,
+                useComputer,
+                lock,
+                ...(group ? { group } : {}),
                 chain: [bot.id],
                 continueMessageId: message.id,
               });
-              await turn.done;
+              const outcome = await turn.done;
+              continued = true;
+              if (group) await followUps(conversation.id, group.queue, group.used, useComputer, lock, { bot, outcome });
             } catch (error) {
+              if (continued) throw error;
               // Leave the decision recorded but say the continuation failed, so the user is not left waiting.
               const status = { type: "data-botyard-status", data: { incomplete: true, reason: "error", error: error instanceof Error ? error.message : String(error) } };
-              await putMessage(ctx, { ...updated, parts: [...updated.parts, status] });
+              await putMessage(ctx, { ...updated, parts: [...updated.parts, status] }, { lock });
               ctx.events.publish({ type: "message.created", conversationId: conversation.id, messageId: message.id });
               throw error;
             } finally {

@@ -13,7 +13,16 @@ import {
 } from "@botyard/core";
 import { HttpError, need, notFound, type ServerModule } from "../../context.ts";
 import { queryAll, readJson } from "../../lib/http.ts";
-import { change, type Delivery, enqueueDelivery, publish, type Reference, retention, stage } from "./deliveries.ts";
+import {
+  change,
+  type Delivery,
+  enqueueDelivery,
+  publish,
+  type Reference,
+  retention,
+  stage,
+  sweepBodies,
+} from "./deliveries.ts";
 import { deliveryKey, hash, rawBody, redacted, verify } from "./requests.ts";
 import { backoff, processDelivery } from "./worker.ts";
 
@@ -51,9 +60,18 @@ export default {
       });
     }
     const startup = setImmediate(start);
+    let sweeping: Promise<unknown> | undefined;
+    const sweeper = setInterval(() => {
+      sweeping ??= sweepBodies(ctx)
+        .catch(() => ctx.log("webhooks", "Could not remove unused webhook bodies."))
+        .finally(() => {
+          sweeping = undefined;
+        });
+    }, 3_600_000).unref();
     ctx.onShutdown(async () => {
       clearImmediate(startup);
-      await worker?.stop();
+      clearInterval(sweeper);
+      await Promise.all([worker?.stop(), sweeping]);
     });
 
     function view({ secretEnc, defaultKeySource: _defaultKeySource, ...endpoint }: Endpoint): PublicWebhookEndpoint {
@@ -145,6 +163,8 @@ export default {
         if (!(error instanceof ConditionFailedError)) throw error;
       }
       await ctx.docs.delete(doc.pk, doc.sk, { condition: "exists" });
+      // Bodies written by ingests that committed before the fence are caught by the periodic sweep.
+      await sweepBodies(ctx, doc.data.id);
       return c.json({ ok: true });
     });
     app.post(`${route}/rotate-secret`, async (c) => {

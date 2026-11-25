@@ -17,12 +17,12 @@ import { mergeMessages, type ChatMessage } from "./types.ts";
  */
 export function createChatTransport() {
   return new DefaultChatTransport<ChatMessage>({
-    api: apiUrl("/api/chat"),
     headers: () => authHeaders(),
     fetch: (input, init) => getFetch()(input, init),
     prepareSendMessagesRequest: ({ id, messages, body }) => {
       const last = messages[messages.length - 1];
       return {
+        api: apiUrl("/api/chat"),
         body: {
           id,
           message: last ? { id: last.id, role: "user", parts: last.parts } : undefined,
@@ -76,8 +76,9 @@ export function useConversationChat(conversationId: string) {
    */
   const respondToApproval = useCallback(
     async (view: ToolView, approved: boolean) => {
-      await api.conversations.answerApproval(conversationId, { toolCallId: view.toolCallId, approved });
       const approvalId = view.approval?.id;
+      const decision = { toolCallId: view.toolCallId, approvalId, approved };
+      await api.conversations.answerApproval(conversationId, decision);
       if (approvalId && chat.messages.some((m) => m.parts.some((p) => (p as { toolCallId?: string }).toolCallId === view.toolCallId))) {
         void chat.addToolApprovalResponse({ id: approvalId, approved });
       } else {

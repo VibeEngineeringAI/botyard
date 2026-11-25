@@ -1,0 +1,303 @@
+import { Link } from "@tanstack/react-router";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import type { Bot, MarketplaceItemDetail } from "@botyard/core";
+import { errorMessage } from "../../lib/api.ts";
+import { cn } from "../../lib/cn.ts";
+import { BotAvatar, Button, Dialog, Field, Icon, Input, SectionLabel, useToast } from "../../ui/index.ts";
+import { useInstallMutation, useUninstallMutation } from "./hooks.ts";
+import {
+  hasUpdate,
+  initialForm,
+  joinNames,
+  membersManagedByBundle,
+  missingSecrets,
+  secretRows,
+  toInstallInput,
+  type InstallFormState,
+} from "./logic.ts";
+
+export interface InstallPanelProps {
+  item: MarketplaceItemDetail;
+  /** Bundle members' details (with their installs); undefined while loading or for non-bundles. */
+  members?: MarketplaceItemDetail[];
+  bots: Bot[];
+  /** Name of the bundle that installed this item, when `item.install.viaBundle` is set. */
+  viaBundleName?: string;
+  /** Called after a successful install, update or uninstall (the phone sheet closes itself). */
+  onDone?: () => void;
+}
+
+/** Install / update / uninstall form for one item, bound to PUT and DELETE /api/installs/:itemId. */
+export function InstallPanel({ item, members, bots, viaBundleName, onDone }: InstallPanelProps) {
+  const toast = useToast();
+  const install = item.install;
+  const [form, setForm] = useState<InstallFormState>(() => initialForm(install));
+  const [submitted, setSubmitted] = useState(false);
+  const [confirmUninstall, setConfirmUninstall] = useState(false);
+  const save = useInstallMutation(item.id);
+  const remove = useUninstallMutation(item.id);
+
+  // When the install changes elsewhere (another tab, a bundle), start again from the stored state.
+  const installStamp = install ? `${install.updatedAt}` : "none";
+  useEffect(() => {
+    setForm(initialForm(install));
+    setSubmitted(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the record's timestamp
+  }, [installStamp]);
+
+  const rows = useMemo(() => secretRows(item, members), [item, members]);
+  const missing = missingSecrets(rows, form.secrets);
+  const noBots = form.target === "some" && form.botIds.length === 0;
+  const update = hasUpdate(item.version, install);
+  const installedBots = install ? (install.botIds === "all" ? "all" : new Set(install.botIds)) : null;
+  const botName = (id: string) => bots.find((b) => b.id === id)?.name ?? id;
+
+  const managed = item.type === "bundle" && members ? membersManagedByBundle(members) : [];
+  const ownInstalls = item.type === "bundle" && members ? members.filter((m) => !managed.includes(m)) : [];
+
+  const primaryLabel = install
+    ? update
+      ? `Update to v${item.version}`
+      : "Save changes"
+    : form.target === "all"
+      ? "Install on all bots"
+      : form.botIds.length === 1
+        ? `Install on ${botName(form.botIds[0]!)}`
+        : form.botIds.length > 1
+          ? `Install on ${form.botIds.length} bots`
+          : "Install";
+
+  const onSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    setSubmitted(true);
+    if (noBots || missing.length) return;
+    save.mutate(toInstallInput(form), {
+      onSuccess: (result) => {
+        setForm((f) => ({ ...f, secrets: {} }));
+        setSubmitted(false);
+        const where = result.botIds === "all" ? "all bots" : joinNames(result.botIds.map(botName));
+        toast.success(install ? `${item.name} updated on ${where}.` : `${item.name} installed on ${where}.`);
+        onDone?.();
+      },
+    });
+  };
+
+  const toggleBot = (id: string, on: boolean) =>
+    setForm((f) => ({ ...f, botIds: on ? [...new Set([...f.botIds, id])] : f.botIds.filter((b) => b !== id) }));
+
+  const clientError = submitted
+    ? noBots
+      ? "Choose at least one bot, or pick All bots."
+      : missing.length
+        ? `Fill in ${joinNames(missing.map((s) => s.label))} to install ${item.name}.`
+        : null
+    : null;
+  const serverError = save.error ? errorMessage(save.error) : remove.error ? errorMessage(remove.error) : null;
+
+  return (
+    <form onSubmit={onSubmit} aria-label={`Install ${item.name}`} className="flex flex-col gap-5" noValidate>
+      {install && (
+        <div className="flex flex-col gap-1 rounded-panel border border-line bg-sunken px-3 py-2.5 text-[13px]">
+          <span className="inline-flex items-center gap-1.5 font-medium text-ready">
+            <Icon.Check size={14} />
+            {install.botIds === "all" ? "Installed on all bots" : `Installed on ${joinNames(install.botIds.map(botName))}`}
+          </span>
+          <span className="text-subtle">
+            Version <span className="font-mono">{install.version}</span>
+            {update && (
+              <>
+                {" "}
+                · <span className="text-accent">v{item.version} available</span>
+              </>
+            )}
+          </span>
+          {install.viaBundle && (
+            <span className="text-subtle">
+              Installed as part of the{" "}
+              <Link to="/marketplace/$itemId" params={{ itemId: install.viaBundle }} className="text-accent hover:underline">
+                {viaBundleName ?? install.viaBundle}
+              </Link>{" "}
+              bundle. Saving here makes it a separate install.
+            </span>
+          )}
+        </div>
+      )}
+
+      <fieldset className="m-0 flex flex-col gap-2 border-0 p-0">
+        <legend className="mb-2 p-0 label-caps">Bots</legend>
+        <div role="radiogroup" aria-label="Which bots" className="grid grid-cols-2 gap-1 rounded-control bg-sunken p-1">
+          {(["all", "some"] as const).map((t) => (
+            <button
+              key={t}
+              type="button"
+              role="radio"
+              aria-checked={form.target === t}
+              onClick={() => setForm((f) => ({ ...f, target: t }))}
+              className={cn(
+                "h-8 rounded-[6px] text-[13px] font-medium touch-target",
+                form.target === t ? "bg-surface text-ink shadow-[0_0_0_1px_var(--line)]" : "text-subtle hover:text-ink",
+              )}
+            >
+              {t === "all" ? "All bots" : "Specific bots"}
+            </button>
+          ))}
+        </div>
+        {form.target === "all" ? (
+          <p className="m-0 text-[12px] text-subtle">Every bot gets it, including bots you add later.</p>
+        ) : bots.length === 0 ? (
+          <p className="m-0 text-[13px] text-subtle">There are no bots yet. Create one, or install on All bots.</p>
+        ) : (
+          <ul aria-label="Choose bots" className="m-0 flex list-none flex-col p-0">
+            {bots.map((bot) => {
+              const checked = form.botIds.includes(bot.id);
+              const had = installedBots === "all" || (installedBots?.has(bot.id) ?? false);
+              const status = checked ? (had ? "Installed" : install ? "Will add" : null) : had ? "Will remove" : null;
+              return (
+                <li key={bot.id} className="border-b border-line last:border-b-0">
+                  <label className="flex min-h-11 cursor-pointer items-center gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) => toggleBot(bot.id, e.target.checked)}
+                      className="size-[18px] shrink-0 cursor-pointer accent-(--accent)"
+                    />
+                    <BotAvatar color={bot.color} glyph={bot.glyph} size="sm" />
+                    <span className="min-w-0 flex-1 truncate text-[14px]">{bot.name}</span>
+                    {status && (
+                      <span className={cn("text-[12px] font-medium", status === "Installed" ? "text-ready" : status === "Will remove" ? "text-danger" : "text-accent")}>
+                        {status}
+                      </span>
+                    )}
+                  </label>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </fieldset>
+
+      {item.type === "bundle" && (
+        <section aria-label="Bundle contents" className="flex flex-col gap-1.5 text-[13px]">
+          <SectionLabel as="h3">Also installs</SectionLabel>
+          {!members ? (
+            <p className="m-0 text-subtle">Loading the bundle's items…</p>
+          ) : (
+            <>
+              {managed.length > 0 && (
+                <p className="m-0">
+                  {install ? "Keeps these installed with it" : "Installing this bundle also installs"}: {joinNames(managed.map((m) => m.name))}.
+                </p>
+              )}
+              {ownInstalls.length > 0 && (
+                <p className="m-0 text-subtle">
+                  {joinNames(ownInstalls.map((m) => m.name))} {ownInstalls.length === 1 ? "is" : "are"} already installed on {ownInstalls.length === 1 ? "its" : "their"} own
+                  and {ownInstalls.length === 1 ? "keeps its" : "keep their"} current settings.
+                </p>
+              )}
+            </>
+          )}
+        </section>
+      )}
+
+      {rows.length > 0 && (
+        <section aria-label="Secrets" className="flex flex-col gap-3">
+          <SectionLabel as="h3">{rows.some((r) => r.spec.required) ? "Required secrets" : "Secrets"}</SectionLabel>
+          {rows.map(({ spec, saved, usedBy }) => {
+            const fieldMissing = submitted && missing.some((m) => m.name === spec.name);
+            return (
+              <Field
+                key={spec.name}
+                label={
+                  <span className="flex flex-wrap items-baseline gap-x-1.5">
+                    {spec.label}
+                    {spec.required ? <span className="text-[12px] font-normal text-danger">· required</span> : <span className="text-[12px] font-normal text-subtle">· optional</span>}
+                    {saved && <span className="text-[12px] font-normal text-ready">· saved</span>}
+                  </span>
+                }
+                error={fieldMissing ? `${spec.label} is required.` : undefined}
+                hint={
+                  <>
+                    {spec.description && <span className="block">{spec.description}</span>}
+                    {usedBy.length > 0 && <span className="block">Used by {joinNames(usedBy)}.</span>}
+                    <span className="block">
+                      {saved
+                        ? "A value is saved. Leave this empty to keep it, or type a new one to replace it."
+                        : "Stored encrypted on the server. Bots never see the value."}
+                    </span>
+                  </>
+                }
+              >
+                {({ id, describedBy, invalid }) => (
+                  <Input
+                    id={id}
+                    type="password"
+                    autoComplete="new-password"
+                    spellCheck={false}
+                    className="font-mono"
+                    placeholder={saved ? "•••••••• (saved)" : spec.name}
+                    aria-describedby={describedBy}
+                    aria-invalid={invalid || undefined}
+                    aria-required={spec.required && !saved}
+                    value={form.secrets[spec.name] ?? ""}
+                    onChange={(e) => setForm((f) => ({ ...f, secrets: { ...f.secrets, [spec.name]: e.target.value } }))}
+                  />
+                )}
+              </Field>
+            );
+          })}
+        </section>
+      )}
+
+      {(clientError || serverError) && (
+        <div role="alert" className="flex items-start gap-2 rounded-panel border border-danger/40 bg-sunken px-3 py-2.5 text-[13px] text-danger">
+          <Icon.Alert size={16} className="mt-px shrink-0" />
+          <span>{clientError ?? serverError}</span>
+        </div>
+      )}
+
+      <div className="flex flex-col gap-2">
+        <Button type="submit" variant="primary" className="h-11" loading={save.isPending} disabled={remove.isPending}>
+          {primaryLabel}
+        </Button>
+        {install && (
+          <Button variant="danger" onClick={() => setConfirmUninstall(true)} disabled={save.isPending} loading={remove.isPending}>
+            Uninstall
+          </Button>
+        )}
+      </div>
+
+      <Dialog
+        open={confirmUninstall}
+        onClose={() => setConfirmUninstall(false)}
+        title={`Uninstall ${item.name}?`}
+        footer={
+          <>
+            <Button onClick={() => setConfirmUninstall(false)}>Cancel</Button>
+            <Button
+              variant="primary"
+              className="border-danger bg-danger"
+              loading={remove.isPending}
+              onClick={() => {
+                setConfirmUninstall(false);
+                save.reset();
+                remove.mutate(undefined, {
+                  onSuccess: () => {
+                    toast.success(`${item.name} uninstalled.`);
+                    onDone?.();
+                  },
+                });
+              }}
+            >
+              Uninstall
+            </Button>
+          </>
+        }
+      >
+        <p className="m-0 text-[14px]">
+          {!install || install.botIds === "all" ? "Every bot" : joinNames(install.botIds.map(botName))} will lose it, and its saved secrets are deleted.
+          {item.type === "bundle" && " Items the bundle installed are removed too, unless you installed them on their own or another bundle still needs them."}
+        </p>
+      </Dialog>
+    </form>
+  );
+}

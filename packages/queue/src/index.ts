@@ -95,6 +95,19 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
           job = next;
         }
 
+        if (job.status === "running" && job.attempts >= job.maxAttempts) {
+          // Its last claim expired without a result. Running it again would exceed maxAttempts,
+          // and loop forever if the job itself kills the worker.
+          const abandoned = new Error("The worker stopped before the job finished.");
+          try {
+            await move({ ...job, status: "failed", lastError: abandoned.message }, true);
+          } catch (error) {
+            if (error instanceof ConditionFailedError) return false;
+            throw error;
+          }
+          await options.onFailed?.(structuredClone(job), abandoned);
+          return false;
+        }
         try {
           await move({ ...job, status: "running", attempts: job.attempts + 1, availableAt: now() + visibility });
         } catch (error) {

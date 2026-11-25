@@ -28,7 +28,7 @@ import {
 import { HttpError, notFound, type AppContext } from "../../context.ts";
 import type { DemoContext } from "./demo.ts";
 import { fitHistory, systemPrompt, transcriptFor } from "./prompt.ts";
-import { ModelUnavailableError, providerKind, routeFor, type LanguageModelV4 } from "./router.ts";
+import { describeModelError, ModelUnavailableError, providerKind, routeFor, type LanguageModelV4 } from "./router.ts";
 import type { ModelRef, Provider } from "@botyard/core";
 import {
   addSpend,
@@ -74,6 +74,8 @@ export interface TurnRequest {
   useComputer: boolean;
   /** Bot ids already answering higher up a bot-to-bot chain, ending with this bot. */
   chain: string[];
+  lock: TurnLock;
+  group?: { queue: string[]; used: number };
   signal?: AbortSignal;
   trigger?: string;
   /** Extend this assistant message instead of starting a new one (after approvals). */
@@ -105,8 +107,7 @@ export function errorSentence(error: unknown): string {
   const inner = (error as { lastError?: unknown })?.lastError ?? error;
   if (inner instanceof ModelUnavailableError || inner instanceof HttpError) return inner.message;
   if (isAbortError(inner)) return "The answer was stopped.";
-  const message = ((inner as { message?: string })?.message ?? String(inner)).replace(/\s+/g, " ").slice(0, 300);
-  return `The model stopped with an error: ${message}`;
+  return `The model stopped with an error: ${describeModelError(inner)}`;
 }
 
 function shorten(parts: Part[]): Part[] {
@@ -120,6 +121,11 @@ function shorten(parts: Part[]): Part[] {
 
 function settle(parts: Part[]): Part[] {
   return parts.map((part) => ((part.type === "text" || part.type === "reasoning") && part.state === "streaming" ? { ...part, state: "done" } : part));
+}
+
+function mcpName(part: Part): string | undefined {
+  const name = part.type === "dynamic-tool" ? part.toolName : typeof part.type === "string" && part.type.startsWith("tool-") ? part.type.slice(5) : undefined;
+  return typeof name === "string" && name.startsWith("mcp_") ? name : undefined;
 }
 
 const hasPendingApproval = (parts: Part[]) => parts.some((part) => part.state === "approval-requested");
@@ -158,7 +164,24 @@ export class ChatEngine {
   }
 
   lock(conversationId: string, owner: string): Promise<TurnLock | null> {
-    return tryLock(this.ctx, conversationId, this.options.lockTtlMs, owner);
+    this.shutdown.signal.throwIfAborted();
+    let finish!: () => void;
+    const lifetime = new Promise<void>(resolve => { finish = resolve; });
+    this.inflight.add(lifetime);
+    const finished = () => {
+      this.inflight.delete(lifetime);
+      finish();
+    };
+    return tryLock(this.ctx, conversationId, this.options.lockTtlMs, owner).then(lock => {
+      if (!lock) {
+        finished();
+        return null;
+      }
+      return { ...lock, release: () => lock.release().finally(finished) };
+    }, error => {
+      finished();
+      throw error;
+    });
   }
 
   private routerOptions() {
@@ -185,11 +208,10 @@ export class ChatEngine {
 
     const controller = new AbortController();
     const abort = (reason?: unknown) => controller.abort(reason);
-    const outerSignals = [request.signal, this.shutdown.signal].filter((signal): signal is AbortSignal => Boolean(signal));
-    for (const signal of outerSignals) {
-      if (signal.aborted) abort(signal.reason);
-      else signal.addEventListener("abort", () => abort(signal.reason), { once: true });
-    }
+    const signals = [controller.signal, this.shutdown.signal, request.lock.signal];
+    if (request.signal) signals.push(request.signal);
+    const signal = AbortSignal.any(signals);
+    signal.throwIfAborted();
 
     const allBots = await listBots(ctx);
     const byId = new Map(allBots.map((b) => [b.id, b]));
@@ -228,7 +250,7 @@ export class ChatEngine {
       );
     }
     if (skills.length) Object.assign(tools, withPlainErrors(skillTools(skills)));
-    const mcp = await connectMcp(ctx, mcpServers, { ...(this.options.fetch ? { fetch: this.options.fetch } : {}), signal: controller.signal });
+    const mcp = await connectMcp(ctx, mcpServers, { ...(this.options.fetch ? { fetch: this.options.fetch } : {}), signal });
     Object.assign(tools, withPlainErrors(mcp.tools));
     notes.push(...mcp.notes);
 
@@ -263,6 +285,15 @@ export class ChatEngine {
         computer: lease ? bot.computer : null,
         now: ctx.now(),
       });
+      if (continued) {
+        continued.parts = continued.parts.map(part => {
+          const name = mcpName(part);
+          const approval = part.approval as { approved?: boolean } | undefined;
+          if (!name || part.state !== "approval-responded" || !approval?.approved) return part;
+          if (part.botyardMcpBinding && part.botyardMcpBinding === mcp.bindings.get(name)) return part;
+          return { ...part, approval: { ...approval, approved: false, reason: "The installed MCP tool changed after approval was requested." } };
+        });
+      }
       const view = fitHistory(transcriptFor(bot, history, names));
       const messages = await convertToModelMessages(view, { tools, ignoreIncompleteToolCalls: true });
 
@@ -277,7 +308,9 @@ export class ChatEngine {
         stopWhen: isStepCount(this.options.maxSteps),
         // Failover replaces the SDK's retries: a failing model is skipped, not retried.
         maxRetries: 0,
-        abortSignal: controller.signal,
+        // The SDK default logs the raw provider error, including its response body.
+        onError: ({ error }) => ctx.log("chat", "model stream failed", { botId: bot.id, error: errorSentence(error) }),
+        abortSignal: signal,
       });
 
       let ended: { responseMessage: UIMessage; isAborted: boolean } | undefined;
@@ -351,13 +384,21 @@ export class ChatEngine {
           await cleanup();
         }
 
-        const aborted = sawAbort || controller.signal.aborted || Boolean(ended?.isAborted);
+        const aborted = sawAbort || signal.aborted || Boolean(ended?.isAborted);
         if (aborted && error === "The answer was stopped.") error = undefined;
         const incomplete = aborted || error !== undefined;
         let parts = settle((ended?.responseMessage.parts as Part[] | undefined) ?? (continued?.parts as Part[] | undefined) ?? []);
         const known = new Set(parts.filter((p) => p.type === "data-botyard-note").map((p) => JSON.stringify(p.data)));
         parts = [...noteParts.filter((p) => !known.has(JSON.stringify(p.data))), ...parts];
         if (incomplete) parts.push({ type: "data-botyard-status", data: { incomplete: true, reason: aborted ? "aborted" : "error", ...(error ? { error } : {}) } });
+        if (hasPendingApproval(parts)) {
+          parts = parts.map(part => {
+            const name = mcpName(part);
+            const binding = name && mcp.bindings.get(name);
+            return binding && part.state === "approval-requested" ? { ...part, botyardMcpBinding: binding } : part;
+          });
+          parts.push({ type: "data-botyard-continuation", data: { useComputer: request.useComputer, group: request.group ?? null } });
+        }
         const metadata = finishMetadata();
         const message: Message = {
           id: messageId,
@@ -376,7 +417,7 @@ export class ChatEngine {
           createdAt,
         };
         try {
-          await recordMessage(ctx, message);
+          await recordMessage(ctx, message, { lock: request.lock });
           if (model.costUsd) await addSpend(ctx, bot.id, model.costUsd);
         } finally {
           if (!readerGone) {
@@ -411,7 +452,7 @@ export class ChatEngine {
       const result = await generateText({ model, prompt, maxOutputTokens: 40, maxRetries: 0, abortSignal: AbortSignal.timeout(20_000) });
       return result.text.trim() || null;
     } catch (error) {
-      this.ctx.log("chat", "cheap model call failed", { botId: bot.id, error: String(error) });
+      this.ctx.log("chat", "cheap model call failed", { botId: bot.id, error: errorSentence(error) });
       return null;
     }
   }
@@ -456,10 +497,11 @@ export class ChatEngine {
         parts: [{ type: "text", text: request.prompt }],
         meta: { trigger },
         createdAt: ctx.now(),
-      });
+      }, { lock });
       const turn = await this.startTurn({
         conversation,
         bot,
+        lock,
         mode: "unattended",
         attached: false,
         useComputer: true,
@@ -491,7 +533,13 @@ export class ChatEngine {
   }
 
   runner(): BotRunner {
-    return { run: (request) => this.run(request) };
+    return { run: (request) => {
+      const running = this.run(request);
+      this.inflight.add(running);
+      const finished = () => this.inflight.delete(running);
+      void running.then(finished, finished);
+      return running;
+    } };
   }
 
   /** Gives an untitled direct or group conversation a short title after its first exchange. */

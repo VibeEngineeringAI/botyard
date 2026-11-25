@@ -1,0 +1,286 @@
+/**
+ * The bot editor's form model: a draft that holds what the inputs show
+ * (numbers as strings, the cheap model behind a toggle), conversion to and
+ * from the API's `Bot` / `BotInput`, client-side validation, and mapping of
+ * server error messages onto fields.
+ */
+import type { Bot, BotGlyph, BotInput, BotPatch, ModelRef, OpenRouterRouting, PublicProvider } from "@botyard/core";
+import { ApiError, errorMessage } from "../../lib/api.ts";
+
+/** Same palette the server assigns from, so new bots get distinct colours. */
+export const BOT_COLORS = ["#3867C8", "#16856B", "#B95528", "#854FB2", "#B43567", "#267F94", "#927018", "#586274"] as const;
+export const BOT_GLYPHS: BotGlyph[] = ["circle", "triangle", "square", "hex", "bars", "diamond", "ring", "cross"];
+export const MAX_FALLBACKS = 8;
+export const MEMORY_CHOICES = [64, 128, 256, 512, 1024, 2048, 4096] as const;
+
+/** Tools the server knows that a bot can be made to ask before using. */
+export const KNOWN_TOOLS: { name: string; description: string }[] = [
+  { name: "computer_exec", description: "Run a shell command on its computer" },
+  { name: "computer_write_file", description: "Create or overwrite a file on its computer" },
+  { name: "computer_read_file", description: "Read a file from its computer" },
+  { name: "message_bot", description: "Send a message to another bot" },
+];
+
+export interface ModelDraft {
+  provider: string;
+  model: string;
+}
+export interface FallbackDraft extends ModelDraft {
+  /** Stable React key; not sent to the server. */
+  key: string;
+}
+export type Tri = "" | "yes" | "no";
+export interface OpenRouterDraft {
+  sort: "" | NonNullable<OpenRouterRouting["sort"]>;
+  order: string[];
+  only: string[];
+  ignore: string[];
+  allowFallbacks: Tri;
+  dataCollection: "" | NonNullable<OpenRouterRouting["dataCollection"]>;
+}
+export interface BotDraft {
+  name: string;
+  role: string;
+  instructions: string;
+  color: string;
+  glyph: BotGlyph;
+  primary: ModelDraft;
+  fallbacks: FallbackDraft[];
+  cheapEnabled: boolean;
+  cheap: ModelDraft;
+  maxDailyUsd: string;
+  openrouter: OpenRouterDraft;
+  computer: {
+    enabled: boolean;
+    autoStart: boolean;
+    /** Minutes; empty means "use the workspace default". */
+    idleMinutes: string;
+    memoryMiB: number;
+    distro: "alpine" | "debian" | "none";
+    network: boolean;
+  };
+  canMessageAll: boolean;
+  canMessage: string[];
+  requireApprovalFor: string[];
+}
+
+let keySeq = 0;
+export const newKey = () => `f${++keySeq}`;
+
+const emptyOpenRouter = (): OpenRouterDraft => ({ sort: "", order: [], only: [], ignore: [], allowFallbacks: "", dataCollection: "" });
+
+function trimNumber(n: number): string {
+  return String(Math.round(n * 100) / 100);
+}
+
+export function toDraft(bot: Bot): BotDraft {
+  const r = bot.routing;
+  const or = r.openrouter;
+  return {
+    name: bot.name,
+    role: bot.role,
+    instructions: bot.instructions,
+    color: bot.color,
+    glyph: bot.glyph,
+    primary: { ...r.primary },
+    fallbacks: r.fallbacks.map((f) => ({ ...f, key: newKey() })),
+    cheapEnabled: !!r.cheap,
+    cheap: r.cheap ? { ...r.cheap } : { provider: r.primary.provider, model: "" },
+    maxDailyUsd: r.maxDailyUsd === undefined ? "" : String(r.maxDailyUsd),
+    openrouter: or
+      ? {
+          sort: or.sort ?? "",
+          order: or.order ?? [],
+          only: or.only ?? [],
+          ignore: or.ignore ?? [],
+          allowFallbacks: or.allowFallbacks === undefined ? "" : or.allowFallbacks ? "yes" : "no",
+          dataCollection: or.dataCollection ?? "",
+        }
+      : emptyOpenRouter(),
+    computer: {
+      enabled: bot.computer.enabled,
+      autoStart: bot.computer.autoStart,
+      idleMinutes: bot.computer.idleShutdownSeconds === undefined ? "" : trimNumber(bot.computer.idleShutdownSeconds / 60),
+      memoryMiB: bot.computer.memoryMiB,
+      distro: bot.computer.distro,
+      network: bot.computer.network,
+    },
+    canMessageAll: bot.canMessage === "all",
+    canMessage: bot.canMessage === "all" ? [] : [...bot.canMessage],
+    requireApprovalFor: [...bot.requireApprovalFor],
+  };
+}
+
+/** The provider a new bot starts on: OpenRouter if configured, else whatever comes first. */
+export function defaultProvider(providers: PublicProvider[]): PublicProvider | undefined {
+  return providers.find((p) => p.kind === "openrouter") ?? providers.find((p) => p.kind === "openai-compatible") ?? providers[0];
+}
+
+/** A model slug to prefill when a provider is picked; only the demo provider has an obvious one. */
+export function defaultModel(provider: PublicProvider | undefined): string {
+  return provider?.kind === "mock" ? "demo" : "";
+}
+
+export function newDraft(providers: PublicProvider[], existing: Bot[]): BotDraft {
+  const provider = defaultProvider(providers);
+  const usedColors = new Set(existing.map((b) => b.color.toUpperCase()));
+  const usedGlyphs = new Set(existing.map((b) => b.glyph));
+  const primary = { provider: provider?.id ?? "", model: defaultModel(provider) };
+  return {
+    name: "",
+    role: "",
+    instructions: "",
+    color: BOT_COLORS.find((c) => !usedColors.has(c)) ?? BOT_COLORS[existing.length % BOT_COLORS.length]!,
+    glyph: BOT_GLYPHS.find((g) => !usedGlyphs.has(g)) ?? BOT_GLYPHS[existing.length % BOT_GLYPHS.length]!,
+    primary,
+    fallbacks: [],
+    cheapEnabled: false,
+    cheap: { ...primary, model: "" },
+    maxDailyUsd: "",
+    openrouter: emptyOpenRouter(),
+    computer: { enabled: true, autoStart: false, idleMinutes: "", memoryMiB: 256, distro: "alpine", network: true },
+    canMessageAll: true,
+    canMessage: [],
+    requireApprovalFor: [],
+  };
+}
+
+/** True when any model in the draft routes through an OpenRouter provider. */
+export function usesOpenRouter(draft: BotDraft, providers: PublicProvider[]): boolean {
+  const openrouter = new Set(providers.filter((p) => p.kind === "openrouter").map((p) => p.id));
+  const refs = [draft.primary, ...draft.fallbacks, ...(draft.cheapEnabled ? [draft.cheap] : [])];
+  return refs.some((r) => openrouter.has(r.provider));
+}
+
+function toOpenRouter(d: OpenRouterDraft): OpenRouterRouting | undefined {
+  const out: OpenRouterRouting = {};
+  if (d.sort) out.sort = d.sort;
+  if (d.order.length) out.order = d.order;
+  if (d.only.length) out.only = d.only;
+  if (d.ignore.length) out.ignore = d.ignore;
+  if (d.allowFallbacks) out.allowFallbacks = d.allowFallbacks === "yes";
+  if (d.dataCollection) out.dataCollection = d.dataCollection;
+  return Object.keys(out).length ? out : undefined;
+}
+
+const ref = (m: ModelDraft): ModelRef => ({ provider: m.provider, model: m.model.trim() });
+
+/** The full request body for this draft. Call `validate` first. */
+export function toInput(draft: BotDraft, providers: PublicProvider[]): BotInput {
+  const usd = draft.maxDailyUsd.trim();
+  const idle = draft.computer.idleMinutes.trim();
+  const openrouter = usesOpenRouter(draft, providers) ? toOpenRouter(draft.openrouter) : undefined;
+  return {
+    name: draft.name.trim(),
+    role: draft.role.trim(),
+    instructions: draft.instructions,
+    color: draft.color.toUpperCase(),
+    glyph: draft.glyph,
+    routing: {
+      primary: ref(draft.primary),
+      fallbacks: draft.fallbacks.map(ref),
+      ...(draft.cheapEnabled && { cheap: ref(draft.cheap) }),
+      ...(usd !== "" && { maxDailyUsd: Number(usd) }),
+      ...(openrouter && { openrouter }),
+    },
+    computer: {
+      enabled: draft.computer.enabled,
+      autoStart: draft.computer.autoStart,
+      ...(idle !== "" && { idleShutdownSeconds: Math.round(Number(idle) * 60) }),
+      memoryMiB: draft.computer.memoryMiB,
+      distro: draft.computer.distro,
+      network: draft.computer.network,
+    },
+    canMessage: draft.canMessageAll ? "all" : [...draft.canMessage],
+    requireApprovalFor: [...draft.requireApprovalFor],
+  };
+}
+
+/** Only the top-level fields that differ from `original`, for PATCH. */
+export function toPatch(original: Bot, draft: BotDraft, providers: PublicProvider[]): BotPatch {
+  const next = toInput(draft, providers);
+  const base = toInput(toDraft(original), providers);
+  const patch: Record<string, unknown> = {};
+  for (const key of Object.keys(next) as (keyof BotInput)[]) {
+    if (JSON.stringify(next[key]) !== JSON.stringify(base[key])) patch[key] = next[key];
+  }
+  return patch as BotPatch;
+}
+
+export function isDirty(baseline: BotDraft, draft: BotDraft, providers: PublicProvider[]): boolean {
+  return JSON.stringify(toInput(baseline, providers)) !== JSON.stringify(toInput(draft, providers));
+}
+
+/** Field key -> message. Keys: name, role, instructions, color, primary, fallbacks.N, cheap, maxDailyUsd, idle, memory. */
+export type FormErrors = Partial<Record<string, string>>;
+
+export function validate(draft: BotDraft, providers: PublicProvider[]): FormErrors {
+  const errors: FormErrors = {};
+  const known = new Set(providers.map((p) => p.id));
+  const name = draft.name.trim();
+  if (!name) errors.name = "Give the bot a name.";
+  else if (name.length > 40) errors.name = "Keep the name to 40 characters or fewer.";
+  if (draft.role.trim().length > 80) errors.role = "Keep the role to 80 characters or fewer.";
+  if (draft.instructions.length > 20_000) errors.instructions = `Instructions are limited to 20,000 characters (now ${draft.instructions.length.toLocaleString()}).`;
+  if (!/^#[0-9a-fA-F]{6}$/.test(draft.color)) errors.color = "Pick a colour.";
+  const checkModel = (m: ModelDraft, what: string) => {
+    if (!m.provider) return `Choose a provider for the ${what}.`;
+    if (!known.has(m.provider)) return `The provider for the ${what} no longer exists. Choose another.`;
+    if (!m.model.trim()) return `Enter the ${what} slug.`;
+    return undefined;
+  };
+  const p = checkModel(draft.primary, "primary model");
+  if (p) errors.primary = p;
+  draft.fallbacks.forEach((f, i) => {
+    const e = checkModel(f, `fallback ${i + 1} model`);
+    if (e) errors[`fallbacks.${i}`] = e;
+  });
+  if (draft.fallbacks.length > MAX_FALLBACKS) errors.fallbacks = `Use at most ${MAX_FALLBACKS} fallbacks.`;
+  if (draft.cheapEnabled) {
+    const e = checkModel(draft.cheap, "cheap-task model");
+    if (e) errors.cheap = e;
+  }
+  const usd = draft.maxDailyUsd.trim();
+  if (usd !== "" && !(Number.isFinite(Number(usd)) && Number(usd) >= 0)) errors.maxDailyUsd = "Enter an amount in US dollars, like 25 or 2.50, or leave it empty for no limit.";
+  const idle = draft.computer.idleMinutes.trim();
+  if (idle !== "") {
+    const seconds = Math.round(Number(idle) * 60);
+    if (!Number.isFinite(seconds) || seconds < 10 || seconds > 86_400) errors.idle = "Use a number of minutes between 0.2 and 1440, or leave it empty for the workspace default.";
+  }
+  const mem = draft.computer.memoryMiB;
+  if (!Number.isInteger(mem) || mem < 64 || mem > 4096) errors.memory = "Memory must be between 64 and 4096 MiB.";
+  return errors;
+}
+
+const serverPaths: [RegExp, string][] = [
+  [/^name\b/, "name"],
+  [/^role\b/, "role"],
+  [/^instructions\b/, "instructions"],
+  [/^color\b/, "color"],
+  [/^routing\.primary\b/, "primary"],
+  [/^routing\.fallbacks\.(\d+)/, "fallbacks.$1"],
+  [/^routing\.fallbacks\b/, "fallbacks"],
+  [/^routing\.cheap\b/, "cheap"],
+  [/^routing\.maxDailyUsd\b/, "maxDailyUsd"],
+  [/^computer\.idleShutdownSeconds\b/, "idle"],
+  [/^computer\.memoryMiB\b/, "memory"],
+];
+
+/**
+ * Splits a failed save into a sentence for the banner and, where the server
+ * names a field (`routing.primary.model: …`, or a duplicate name), the field it belongs to.
+ */
+export function serverError(err: unknown): { message: string; field?: string } {
+  const message = errorMessage(err);
+  if (err instanceof ApiError) {
+    if (/^A bot named /.test(message)) return { message, field: "name" };
+    const m = /^([\w.]+): (.+)$/.exec(message);
+    if (m) {
+      for (const [re, field] of serverPaths) {
+        const hit = re.exec(m[1]!);
+        if (hit) return { message, field: field.replace("$1", hit[1] ?? "") };
+      }
+    }
+  }
+  return { message };
+}

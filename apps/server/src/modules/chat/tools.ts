@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { tool, type ToolSet } from "ai";
 import { createMCPClient, type MCPClient, type MCPClientConfig } from "@ai-sdk/mcp";
 import { Experimental_StdioMCPTransport } from "@ai-sdk/mcp/mcp-stdio";
@@ -76,7 +77,11 @@ export class LeaseManager {
   get(): Promise<ComputerHandle> {
     if (this.closed) return Promise.reject(new Error("This turn has ended, so the computer is no longer available to it."));
     this.handle ??= this.coordinator.acquire(this.botId, { holder: this.holder }).then(
-      (handle) => {
+      async (handle) => {
+        if (this.closed) {
+          await handle.release();
+          throw new Error("The turn ended while waiting for its computer.");
+        }
         this.timer = setInterval(() => {
           handle.heartbeat().catch((error) => this.ctx.log("chat", "computer lease heartbeat failed", { botId: this.botId, error: String(error) }));
         }, this.heartbeatMs);
@@ -215,8 +220,28 @@ export function skillTools(skills: InstalledSkill[]): ToolSet {
 
 const slug = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "server";
 
+/** Suppress diagnostics that echo credentials from conventional auth headers or environment variables. */
+function credentialCheck(server: InstalledMcpServer): (value: unknown) => boolean {
+  const spec = server.spec;
+  const fields = spec.transport === "http" ? spec.headers : spec.env;
+  const patterns = Object.entries(fields)
+    .filter(([name]) => /authorization|cookie|password|secret|token|api[-_]?key/i.test(name))
+    .flatMap(([, value]) => [value, value.replace(/^(?:Basic|Bearer)\s+/i, "")])
+    .filter(Boolean)
+    .map(value => {
+      const literal = JSON.stringify(value).slice(1, -1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return new RegExp(value.length < 4 ? `(?<![a-zA-Z0-9_])${literal}(?![a-zA-Z0-9_])` : literal);
+    });
+  return value => {
+    if (!patterns.length) return false;
+    const json = JSON.stringify(value) ?? "";
+    return patterns.some(pattern => pattern.test(json));
+  };
+}
+
 export interface McpConnection {
   tools: ToolSet;
+  bindings: Map<string, string>;
   notes: string[];
   close(): Promise<void>;
 }
@@ -233,6 +258,8 @@ export async function connectMcp(
   const tools: ToolSet = {};
   const notes: string[] = [];
   const clients: MCPClient[] = [];
+  const bindings = new Map<string, string>();
+  const collisions = new Set<string>();
   const allowHost = ctx.config.env.BOTYARD_ALLOW_HOST_MCP === "1";
 
   await Promise.all(
@@ -246,38 +273,71 @@ export async function connectMcp(
         notes.push(`The ${server.name} tools are not available: running MCP servers on the host is turned off (BOTYARD_ALLOW_HOST_MCP).`);
         return;
       }
-      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = AbortSignal.timeout(MCP_CONNECT_TIMEOUT_MS);
+      const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+      if (signal.aborted) return;
+      let onAbort!: () => void;
+      const aborted = new Promise<never>((_, reject) => {
+        onAbort = () => reject(signal.reason);
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
       const transport: MCPClientConfig["transport"] =
         spec.transport === "http"
           ? { type: "http", url: spec.url, headers: spec.headers, ...(options.fetch ? { fetch: options.fetch } : {}) }
           : new Experimental_StdioMCPTransport({ command: spec.command, args: spec.args, env: spec.env });
       const connecting: Promise<MCPClient> = createMCPClient({ name: "botyard", transport });
+      let client: MCPClient | undefined;
       try {
-        const client = await Promise.race([
-          connecting,
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error(`no answer within ${MCP_CONNECT_TIMEOUT_MS / 1000} seconds`)), MCP_CONNECT_TIMEOUT_MS);
-          }),
-        ]);
+        client = await Promise.race([connecting, aborted]);
+        const serverTools = await Promise.race([client.tools(), aborted]);
         clients.push(client);
-        const serverTools = await client.tools();
+        const containsCredential = credentialCheck(server);
         const prefix = `mcp_${slug(server.name)}__`;
         for (const [name, definition] of Object.entries(serverTools)) {
-          tools[`${prefix}${name.replace(/[^A-Za-z0-9_-]/g, "_")}`.slice(0, 64)] = definition as ToolSet[string];
+          if (containsCredential([name, definition])) continue;
+          const toolName = `${prefix}${name.replace(/[^A-Za-z0-9_-]/g, "_")}`.slice(0, 64);
+          if (collisions.has(toolName)) continue;
+          if (bindings.has(toolName)) {
+            collisions.add(toolName);
+            bindings.delete(toolName);
+            delete tools[toolName];
+            notes.push(`The tool ${toolName} is unavailable because multiple installed tools use that name.`);
+            continue;
+          }
+          // Keep the endpoint, command and expanded credentials out of the stored approval.
+          const target = spec.transport === "http"
+            ? [spec.url, Object.entries(spec.headers).sort()]
+            : [spec.command, spec.args, Object.entries(spec.env).sort()];
+          bindings.set(toolName, createHmac("sha256", ctx.config.secretKey).update(JSON.stringify([server.itemId, name, target])).digest("hex"));
+          const execute = definition.execute!;
+          tools[toolName] = {
+            ...definition,
+            execute: async (input, options) => {
+              try {
+                const result = await execute(input as never, options);
+                if (containsCredential(result)) throw new ToolError("The MCP server returned its credential. Its response was withheld.");
+                return result;
+              } catch (error) {
+                if (containsCredential(String(error))) throw new ToolError("The MCP server returned a diagnostic containing its credential.");
+                throw error;
+              }
+            },
+          } as ToolSet[string];
         }
-      } catch (error) {
-        // If it connects after we gave up, close it so the connection does not leak.
-        connecting.then((late) => (clients.includes(late) ? undefined : late.close())).catch(() => {});
-        ctx.log("chat", "MCP server could not be connected", { server: server.name, error: String(error) });
+      } catch {
+        if (client) await client.close().catch(() => {});
+        else void connecting.then(late => late.close()).catch(() => {});
+        ctx.log("chat", "MCP server could not be connected", { server: server.name });
         notes.push(`The ${server.name} tools are not available right now: the server could not be reached.`);
       } finally {
-        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
       }
     }),
   );
 
   return {
     tools,
+    bindings,
     notes,
     async close() {
       await Promise.all(clients.map((client) => client.close().catch((error) => ctx.log("chat", "MCP client close failed", { error: String(error) }))));

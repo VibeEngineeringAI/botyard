@@ -122,10 +122,13 @@ export interface Answered {
 
 const NOT_CONTENT = new Set<StreamPart["type"]>(["stream-start", "response-metadata", "raw", "ping", "text-start", "reasoning-start"]);
 
-function describe(error: unknown): string {
+export function describeModelError(error: unknown): string {
   if (error instanceof ModelUnavailableError) return error.message;
   const e = error as { name?: string; message?: string; statusCode?: number };
   const status = typeof e?.statusCode === "number" ? ` (HTTP ${e.statusCode})` : "";
+  // Provider error bodies can echo Authorization. Retain the HTTP status,
+  // which distinguishes bad credentials, rate limits and upstream outages.
+  if (e?.name === "AI_APICallError") return `The provider rejected the request${status}.`;
   const message = (e?.message ?? String(error)).replace(/\s+/g, " ").slice(0, 300);
   return `${message}${status}`;
 }
@@ -205,7 +208,7 @@ export class FailoverModel implements LanguageModelV4 {
       } catch (error) {
         if (options.abortSignal?.aborted) throw error;
         lastError = error;
-        this.failures.push(`${ref.provider}/${ref.model}: ${describe(error)}`);
+        this.failures.push(`${ref.provider}/${ref.model}: ${describeModelError(error)}`);
       }
     }
     this.allFailed(lastError);
@@ -236,7 +239,7 @@ export class FailoverModel implements LanguageModelV4 {
         const buffered: StreamPart[] = [];
         for (;;) {
           const next = await Promise.race([reader.read(), timedOut]);
-          if (next.done) break;
+          if (next.done) throw new ModelUnavailableError("The provider closed the stream before answering.");
           if (next.value.type === "error") throw next.value.error;
           buffered.push(next.value);
           if (!NOT_CONTENT.has(next.value.type)) break;
@@ -252,7 +255,7 @@ export class FailoverModel implements LanguageModelV4 {
         reader?.cancel().catch(() => {});
         if (options.abortSignal?.aborted) throw error;
         lastError = error;
-        this.failures.push(`${ref.provider}/${ref.model}: ${describe(error)}`);
+        this.failures.push(`${ref.provider}/${ref.model}: ${describeModelError(error)}`);
       }
     }
     this.allFailed(lastError);
@@ -264,7 +267,11 @@ export class FailoverModel implements LanguageModelV4 {
     reader: ReadableStreamDefaultReader<StreamPart> = result.stream.getReader(),
     cleanup: () => void = () => {},
   ): StreamResult {
-    const observe = (part: StreamPart) => this.observe(part);
+    let finished = false;
+    const observe = (part: StreamPart) => {
+      if (part.type === "finish" || part.type === "error") finished = true;
+      this.observe(part);
+    };
     const stream = new ReadableStream<StreamPart>({
       start(controller) {
         for (const part of buffered) {
@@ -277,6 +284,7 @@ export class FailoverModel implements LanguageModelV4 {
           const next = await reader.read();
           if (next.done) {
             cleanup();
+            if (!finished) controller.enqueue({ type: "error", error: new ModelUnavailableError("The provider closed the stream before finishing the answer.") });
             controller.close();
             return;
           }

@@ -1,0 +1,171 @@
+/** Pure helpers for the marketplace screens (no React, no fetch). */
+import type { InstallInput, MarketplaceItemDetail, MarketplaceItemSummary, MarketplaceItemType, PublicInstall, SecretSpec } from "@botyard/core";
+
+export const BUILTIN_SOURCE = "builtin";
+
+/** The browse tabs. `installed` and `updates` filter on the client; the rest map to `?type=`. */
+export type BrowseTab = "all" | "skill" | "mcp" | "bundle" | "installed" | "updates";
+export const BROWSE_TABS: { key: Exclude<BrowseTab, "updates">; label: string }[] = [
+  { key: "all", label: "All" },
+  { key: "skill", label: "Skills" },
+  { key: "mcp", label: "MCP servers" },
+  { key: "bundle", label: "Bundles" },
+  { key: "installed", label: "Installed" },
+];
+
+export interface BrowseSearch {
+  tab?: BrowseTab;
+  q?: string;
+  category?: string;
+}
+
+const TABS = new Set<string>(["all", "skill", "mcp", "bundle", "installed", "updates"]);
+
+/** `validateSearch` for /marketplace: keeps only known keys and drops defaults so URLs stay short. */
+export function parseBrowseSearch(raw: Record<string, unknown>): BrowseSearch {
+  const out: BrowseSearch = {};
+  if (typeof raw.tab === "string" && TABS.has(raw.tab) && raw.tab !== "all") out.tab = raw.tab as BrowseTab;
+  if (typeof raw.q === "string" && raw.q.trim()) out.q = raw.q.slice(0, 200);
+  if (typeof raw.category === "string" && raw.category) out.category = raw.category.slice(0, 64);
+  return out;
+}
+
+export function tabType(tab: BrowseTab): MarketplaceItemType | undefined {
+  return tab === "skill" || tab === "mcp" || tab === "bundle" ? tab : undefined;
+}
+
+export const typeLabel: Record<MarketplaceItemType, string> = { skill: "Skill", mcp: "MCP server", bundle: "Bundle" };
+
+/** "developer-tools" -> "Developer tools". */
+export function categoryLabel(slug: string): string {
+  const words = slug.replace(/[-_]+/g, " ").trim();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/** Distinct categories across items, most used first, then alphabetical. */
+export function categoriesOf(items: Pick<MarketplaceItemSummary, "categories">[]): string[] {
+  const counts = new Map<string, number>();
+  for (const item of items) for (const c of new Set(item.categories.map((x) => x.toLowerCase()))) counts.set(c, (counts.get(c) ?? 0) + 1);
+  return [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([c]) => c);
+}
+
+export function isRemote(source: string): boolean {
+  return source !== BUILTIN_SOURCE;
+}
+
+/** "Installed on all bots" / "Installed on 2 bots", or null when not installed. */
+export function installedLabel(installedOn: "all" | string[] | null | undefined): string | null {
+  if (!installedOn) return null;
+  if (installedOn === "all") return "Installed on all bots";
+  return `Installed on ${installedOn.length} ${installedOn.length === 1 ? "bot" : "bots"}`;
+}
+
+/**
+ * Compares dotted versions numerically ("1.10.0" > "1.9.2"); a pre-release
+ * suffix sorts before the plain release. Returns <0, 0 or >0.
+ */
+export function compareVersions(a: string, b: string): number {
+  const split = (v: string) => {
+    const [main = "", pre] = v.trim().replace(/^v/i, "").split("-", 2);
+    return { parts: main.split(".").map((p) => Number.parseInt(p, 10) || 0), pre };
+  };
+  const x = split(a);
+  const y = split(b);
+  for (let i = 0; i < Math.max(x.parts.length, y.parts.length); i++) {
+    const d = (x.parts[i] ?? 0) - (y.parts[i] ?? 0);
+    if (d !== 0) return d;
+  }
+  if (x.pre === y.pre) return 0;
+  if (x.pre === undefined) return 1;
+  if (y.pre === undefined) return -1;
+  return x.pre.localeCompare(y.pre);
+}
+
+export function hasUpdate(catalogVersion: string, install: Pick<PublicInstall, "version"> | undefined | null): boolean {
+  return !!install && compareVersions(catalogVersion, install.version) > 0;
+}
+
+/** Filters a server result by the client-side tabs. */
+export function filterForTab(items: MarketplaceItemSummary[], tab: BrowseTab, installs: Map<string, PublicInstall>): MarketplaceItemSummary[] {
+  if (tab === "installed") return items.filter((i) => i.installedOn !== null);
+  if (tab === "updates") return items.filter((i) => hasUpdate(i.version, installs.get(i.id)));
+  return items;
+}
+
+// --- Install form -------------------------------------------------------------
+
+export interface InstallFormState {
+  target: "all" | "some";
+  botIds: string[];
+  /** Typed secret values; an empty string means "leave as is". */
+  secrets: Record<string, string>;
+}
+
+export function initialForm(install: PublicInstall | undefined): InstallFormState {
+  if (!install) return { target: "all", botIds: [], secrets: {} };
+  return install.botIds === "all" ? { target: "all", botIds: [], secrets: {} } : { target: "some", botIds: [...install.botIds], secrets: {} };
+}
+
+/**
+ * Required secrets that are neither saved nor typed. The server is the
+ * authority; this only lets the form say so before sending.
+ */
+export function missingSecrets(rows: SecretRow[], typed: Record<string, string>): SecretSpec[] {
+  return rows.filter((r) => r.spec.required && !r.saved && !typed[r.spec.name]?.trim()).map((r) => r.spec);
+}
+
+/** The PUT body. Blank secret fields are left out, so the server keeps the stored value. */
+export function toInstallInput(form: InstallFormState): InstallInput {
+  const secrets: Record<string, string> = {};
+  for (const [name, value] of Object.entries(form.secrets)) if (value !== "") secrets[name] = value;
+  const input: InstallInput = { botIds: form.target === "all" ? "all" : [...new Set(form.botIds)] };
+  if (Object.keys(secrets).length) input.secrets = secrets;
+  return input;
+}
+
+/** "Atlas", "Atlas and Wren", "Atlas, Juno and Wren". */
+export function joinNames(names: string[]): string {
+  if (names.length <= 1) return names[0] ?? "";
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+// --- Secrets and bundles --------------------------------------------------------
+
+type DetailLike = Pick<MarketplaceItemDetail, "id" | "name" | "type" | "secrets" | "install">;
+
+export interface SecretRow {
+  spec: SecretSpec;
+  /** A value is stored for every install that needs it, so leaving the field empty is fine. */
+  saved: boolean;
+  /** Names of the bundle members that use it (bundles only). */
+  usedBy: string[];
+}
+
+/** Bundle members the bundle will install or update, i.e. not ones already installed on their own. */
+export function membersManagedByBundle<T extends DetailLike>(members: T[]): T[] {
+  return members.filter((m) => !m.install || m.install.viaBundle !== undefined);
+}
+
+/**
+ * The secret fields for an item's install form. For a bundle the server
+ * passes the values on to its members, so their secrets are asked here too.
+ */
+export function secretRows(item: DetailLike, members: DetailLike[] = []): SecretRow[] {
+  const sources: { owner: DetailLike; isMember: boolean }[] = [{ owner: item, isMember: false }];
+  if (item.type === "bundle") for (const m of membersManagedByBundle(members)) sources.push({ owner: m, isMember: true });
+  const rows = new Map<string, SecretRow>();
+  for (const { owner, isMember } of sources) {
+    const savedHere = new Set(owner.install?.secretNames ?? []);
+    for (const spec of owner.secrets) {
+      const row = rows.get(spec.name);
+      if (!row) {
+        rows.set(spec.name, { spec, saved: savedHere.has(spec.name), usedBy: isMember ? [owner.name] : [] });
+      } else {
+        row.spec = { ...row.spec, required: row.spec.required || spec.required };
+        row.saved = row.saved && savedHere.has(spec.name);
+        if (isMember) row.usedBy.push(owner.name);
+      }
+    }
+  }
+  return [...rows.values()];
+}

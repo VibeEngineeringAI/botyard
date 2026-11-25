@@ -275,8 +275,10 @@ describe("skill installs", () => {
       secretNames: [],
     });
     expect(h.events).toContainEqual({ type: "install.changed", itemId: "support-triage" });
-    expect(await h.objects.head("skills/support-triage/1.0.0/SKILL.md")).not.toBeNull();
-    expect(await h.objects.head("skills/support-triage/1.0.0/severity-rubric.md")).not.toBeNull();
+    expect((await h.objects.list("skills/support-triage/")).items.map(i => i.key)).toEqual([
+      expect.stringMatching(/^skills\/support-triage\/1\.0\.0@[^/]+\/SKILL\.md$/),
+      expect.stringMatching(/^skills\/support-triage\/1\.0\.0@[^/]+\/severity-rubric\.md$/),
+    ]);
 
     const a = await forBot(h, "bot_a");
     expect(a.mcpServers).toEqual([]);
@@ -580,8 +582,8 @@ describe("remote registries", () => {
     expect(updated.body.version).toBe("2.0.0");
     expect((await forBot(h, "bot_a")).skills[0]!.instructions).toBe("Instructions for version 2.0.0.");
     expect((await h.objects.list("skills/remote-notes/")).items.map((info) => info.key)).toEqual([
-      "skills/remote-notes/2.0.0/SKILL.md",
-      "skills/remote-notes/2.0.0/docs/notes.md",
+      expect.stringMatching(/^skills\/remote-notes\/2\.0\.0@[^/]+\/SKILL\.md$/),
+      expect.stringMatching(/^skills\/remote-notes\/2\.0\.0@[^/]+\/docs\/notes\.md$/),
     ]);
 
     served = [];
@@ -683,4 +685,80 @@ describe("remote registries", () => {
     const h = await harness();
     expect((await h.api("POST", "/api/marketplace/refresh")).body).toEqual({ registries: [] });
   });
+});
+
+it("a reinstall survives the previous uninstall's object cleanup", async () => {
+  const one = await harness();
+  const two = await harness({ docs: one.docs, objects: one.objects });
+  const path = "/api/installs/support-triage";
+  expect((await one.api("PUT", path, { botIds: "all" })).status).toBe(200);
+  let signalEntered!: () => void;
+  const entered = new Promise<void>(resolve => { signalEntered = resolve; });
+  let signalResume!: () => void;
+  const resume = new Promise<void>(resolve => { signalResume = resolve; });
+  const remove = one.objects.delete.bind(one.objects);
+  vi.spyOn(one.objects, "delete").mockImplementationOnce(async key => {
+    signalEntered();
+    await resume;
+    return remove(key);
+  });
+  const removing = one.api("DELETE", path);
+  await entered;
+  const installed = await two.api("PUT", path, { botIds: "all" });
+  signalResume();
+  expect((await removing).status).toBe(200);
+  expect(installed.status).toBe(200);
+  expect((await forBot(two, "bot_a")).skills).toHaveLength(1);
+});
+
+it("invalidates cached capabilities on delete and recreation at the same document version", async () => {
+  const one = await harness();
+  const two = await harness({ docs: one.docs, objects: one.objects, revalidateMs: 0 });
+  const path = "/api/installs/release-notes";
+  await one.api("PUT", path, { botIds: ["bot_a"] });
+  expect((await forBot(two, "bot_a")).skills).toHaveLength(1);
+  await one.api("DELETE", path);
+  await one.api("PUT", path, { botIds: ["bot_b"] });
+  expect((await forBot(two, "bot_a")).skills).toHaveLength(0);
+});
+
+it("rejects an install secret that cannot form an HTTP header without echoing it", async () => {
+  const h = await harness();
+  const result = await h.api("PUT", "/api/installs/github-mcp", { botIds: "all", secrets: { GITHUB_PERSONAL_ACCESS_TOKEN: "fixture\nvalue" } });
+  expect(result.status).toBe(400);
+  expect(JSON.stringify(result.body)).not.toContain("fixture");
+  expect((await h.api("GET", "/api/installs")).body.items).toEqual([]);
+});
+
+it("keeps bundle membership pinned on a same-version registry change", async () => {
+  const bundle = (member: string) => ({
+    ...skillItem("remote-bundle"), type: "bundle", skill: undefined, bundle: { items: [member] },
+  });
+  let member = "release-notes";
+  const h = await harness({ registries: REGISTRY, fetch: mockFetch({ [REGISTRY]: () => json({ items: [bundle(member)] })() }) });
+  const path = "/api/installs/remote-bundle";
+  expect((await h.api("PUT", path, { botIds: ["bot_a"] })).status).toBe(200);
+  member = "weekly-status";
+  await h.api("POST", "/api/marketplace/refresh");
+  expect((await h.api("PUT", path, { botIds: ["bot_b"] })).status).toBe(200);
+  expect((await forBot(h, "bot_b")).skills.map(s => s.itemId)).toEqual(["release-notes"]);
+});
+
+it("a missing bundle snapshot cannot enable a different member from the live registry", async () => {
+  let member = "release-notes";
+  const fetch = mockFetch({ [REGISTRY]: () => json({ items: [{ ...skillItem("remote-bundle"), type: "bundle", skill: undefined, bundle: { items: [member] } }] })() });
+  const h = await harness({ registries: REGISTRY, fetch });
+  await h.api("PUT", "/api/installs/weekly-status", { botIds: ["bot_b"] });
+  await h.api("PUT", "/api/installs/remote-bundle", { botIds: ["bot_a"] });
+  member = "weekly-status";
+  for (const obj of (await h.objects.list("marketplace/remote-bundle/")).items) await h.objects.delete(obj.key);
+  const other = await harness({ registries: REGISTRY, fetch, docs: h.docs, objects: h.objects });
+  expect((await forBot(other, "bot_a")).skills.map(s => s.itemId)).not.toContain("weekly-status");
+});
+
+it("treats template syntax inside an install secret as literal text", async () => {
+  const h = await harness();
+  const saved = await h.api("PUT", "/api/installs/github-mcp", { botIds: "all", secrets: { GITHUB_PERSONAL_ACCESS_TOKEN: "${ANOTHER_KEY}" } });
+  expect(saved.status).toBe(200);
+  expect((await forBot(h, "bot_a")).mcpServers[0]?.spec).toMatchObject({ headers: { Authorization: "Bearer ${ANOTHER_KEY}" } });
 });

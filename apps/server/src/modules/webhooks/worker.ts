@@ -1,4 +1,4 @@
-import { expandTemplate, type Job, type WebhookDelivery } from "@botyard/core";
+import { expandTemplate, type Job, keys, type WebhookDelivery } from "@botyard/core";
 import { type AppContext, need } from "../../context.ts";
 import { change, type Delivery, type Reference } from "./deliveries.ts";
 
@@ -6,6 +6,8 @@ export const backoff = (attempt: number) => Math.min(300_000, 2000 * 2 ** (attem
 
 export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
   const ref = job.payload;
+  // A deleted endpoint's queued deliveries must not reach their target.
+  if (await ctx.docs.get(keys.hookPartition(ref.endpointId), "deleted")) return;
   const delivery = await change(ctx, ref, (d) => {
     if (d.jobId !== job.id || d.jobAttempt >= job.attempts || d.status === "processed" || d.status === "failed") {
       return null;
@@ -27,7 +29,8 @@ export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
       const routines = need(ctx, "routines");
       const { run } = await routines.trigger(target.routineId, {
         trigger: "webhook",
-        dedupeKey: "dlv:" + delivery.id,
+        // One key per job: queue redeliveries share the run, a manual retry starts a new one.
+        dedupeKey: "dlv:" + job.id,
         payload,
       });
       const finished = await routines.waitFor(target.routineId, run.id);
@@ -75,7 +78,7 @@ export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
         : null);
     throw new Error(message);
   }
-  await change(ctx, ref, (d) =>
+  const done = await change(ctx, ref, (d) =>
     owns(d)
       ? {
         ...d,
@@ -85,4 +88,7 @@ export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
         error: undefined,
       }
       : null);
+  // Only failed deliveries can be retried, so a processed body is no longer needed.
+  // If this delete is lost, the periodic sweep removes it.
+  if (done.status === "processed") await ctx.objects.delete(delivery.request.bodyKey!);
 }

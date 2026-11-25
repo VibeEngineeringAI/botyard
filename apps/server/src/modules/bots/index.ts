@@ -2,10 +2,11 @@ import { Bot, BotGlyph, BotInput, BotPatch, KEY_PATTERN, keys, newId, type Trans
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { readJson, update } from "../../lib/http.ts";
 import { registerProviders } from "./providers.ts";
+import { removeComputerRecord, retireBot } from "./retire.ts";
 import { seed } from "./seed.ts";
 import { changeWorkspace, listBots, palette, providerIds, readPatch } from "./workspace.ts";
 
-async function validate(ctx: AppContext, input: unknown, bots: Bot[]) {
+async function validate(ctx: AppContext, input: unknown, bots: Bot[], previous?: Bot) {
   const parsed = Bot.safeParse(input);
   if (!parsed.success) throw new HttpError(400, "invalid_request", "The bot settings are invalid.");
   const bot = parsed.data;
@@ -20,9 +21,12 @@ async function validate(ctx: AppContext, input: unknown, bots: Bot[]) {
   }
   if (Array.isArray(bot.canMessage)) {
     const existing = new Set(bots.map(other => other.id));
+    // A deleted bot can linger in another bot's list. Drop it rather than block unrelated edits.
+    const kept = new Set(Array.isArray(previous?.canMessage) ? previous.canMessage : []);
     for (const id of bot.canMessage) {
-      if (!existing.has(id)) throw new HttpError(400, "invalid_request", `Bot ${id} does not exist.`);
+      if (!existing.has(id) && !kept.has(id)) throw new HttpError(400, "invalid_request", `Bot ${id} does not exist.`);
     }
+    bot.canMessage = bot.canMessage.filter(id => existing.has(id));
   }
   return bot;
 }
@@ -67,7 +71,7 @@ const botsModule: ServerModule = {
       const sk = keys.bot(id);
       const merge = async (current: Bot | null) => {
         if (!current) throw notFound("Bot");
-        return validate(ctx, { ...current, ...patch, updatedAt: ctx.now() }, await listBots(ctx));
+        return validate(ctx, { ...current, ...patch, updatedAt: ctx.now() }, await listBots(ctx), current);
       };
       // Changes visible to other bots' validation/default selection must also
       // advance the workspace revision. Ordinary edits only need the bot CAS.
@@ -83,11 +87,15 @@ const botsModule: ServerModule = {
     });
     app.delete("/api/bots/:id", async c => {
       const id = c.req.param("id");
+      if (!KEY_PATTERN.test(keys.bot(id)) || !(await ctx.docs.get(keys.workspace, keys.bot(id)))) throw notFound("Bot");
+      // Before the bot record goes, so a failed cleanup can be finished by deleting again.
+      await retireBot(ctx, id);
       await changeWorkspace(ctx, async () => {
         const sk = keys.bot(id);
         if (!(await ctx.docs.get(keys.workspace, sk))) throw notFound("Bot");
         return { ops: [{ type: "delete", sk, condition: "exists" }], result: true };
       });
+      await removeComputerRecord(ctx, id);
       changed(id);
       return c.json({ ok: true });
     });

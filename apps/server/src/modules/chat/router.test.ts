@@ -60,7 +60,8 @@ describe("model routing", () => {
     expect(streamedText(chunks)).toContain("built-in demo model");
 
     const [user, answer] = await h.messages(id);
-    expect(user).toMatchObject({ role: "user", author: { type: "user" }, parts: [{ type: "text", text: "What should we look into?" }] });
+    expect(user).toMatchObject({ role: "user", author: { type: "user" } });
+    expect(user!.parts).toContainEqual({ type: "text", text: "What should we look into?" });
     expect(answer).toMatchObject({
       id: start.messageId,
       role: "assistant",
@@ -215,3 +216,91 @@ describe("history window", () => {
 });
 
 export type { Step };
+
+it("records the client id so repeated user messages can be reconciled", async () => {
+  h = await startHarness();
+  const bot = await h.addBot("Atlas");
+  const id = await direct(h, bot.id);
+  await readChunks(await h.send(id, "again"));
+  expect((await h.messages(id))[0]!.parts).toContainEqual({ type: "data-botyard-client-id", data: "client-msg" });
+});
+
+it("falls back if a provider closes the stream before any content", async () => {
+  const empty = scripted([{ text: "" }]);
+  empty.doStream = async () => ({ stream: new ReadableStream({ start(c) { c.close(); } }) });
+  h = await startHarness({ resolveModel: scriptedRouter({ empty, good: scripted([{ text: "complete" }]) }) });
+  const bot = await h.addBot("Atlas", { routing: { primary: { provider: "prv_demo", model: "empty" }, fallbacks: [{ provider: "prv_demo", model: "good" }] } });
+  const chunks = await readChunks(await h.send(await direct(h, bot.id), "hi"));
+  expect(streamedText(chunks)).toBe("complete");
+});
+
+it("keeps a provider credential out of an upstream error and chat history", async () => {
+  const fixtureKey = "placeholder-for-redaction";
+  const http = mockHttp(() => Response.json({ error: { message: `Invalid API key: ${fixtureKey}` } }, { status: 401 }));
+  h = await startHarness({ fetch: http.fetch });
+  await h.addProvider({ id: "prv_x", kind: "openai-compatible", baseUrl: "https://unused.invalid/v1" }, fixtureKey);
+  const bot = await h.addBot("Atlas", { routing: { primary: { provider: "prv_x", model: "m" }, fallbacks: [] } });
+  const id = await direct(h, bot.id);
+  const chunks = await readChunks(await h.send(id, "hi"));
+  expect(chunks.find(c => c.type === "error")).toBeTruthy();
+  expect(JSON.stringify([chunks, await h.messages(id)])).not.toContain(fixtureKey);
+});
+
+it("stores a large partial answer exactly once with the stream's id", async () => {
+  const partial = "界".repeat(90000);
+  h = await startHarness({ resolveModel: scriptedRouter({ m: scripted([{ partial, fail: "connection reset" }]) }) });
+  const bot = await h.addBot("Atlas", { routing: { primary: { provider: "prv_demo", model: "m" }, fallbacks: [] } });
+  const id = await direct(h, bot.id);
+  const chunks = await readChunks(await h.send(id, "hi"));
+  await h.idle();
+  const messages = await h.messages(id);
+  expect(messages).toHaveLength(2);
+  expect(messages[1]!.id).toBe(chunks.find(c => c.type === "start").messageId);
+  expect(messages[1]!.parts.find(p => p.type === "text")?.text === partial).toBe(true);
+  expect(messages[1]!.parts.at(-1)).toMatchObject({ data: { incomplete: true } });
+});
+
+it("reports a partial answer if the provider reaches EOF without a finish chunk", async () => {
+  const model = scripted([{ text: "" }]);
+  model.doStream = async () => ({ stream: new ReadableStream({ start(c) {
+    c.enqueue({ type: "text-start", id: "t" });
+    c.enqueue({ type: "text-delta", id: "t", delta: "partial" });
+    c.close();
+  } }) });
+  h = await startHarness({ resolveModel: scriptedRouter({ m: model }) });
+  const bot = await h.addBot("Atlas", { routing: { primary: { provider: "prv_demo", model: "m" }, fallbacks: [] } });
+  const id = await direct(h, bot.id);
+  const chunks = await readChunks(await h.send(id, "hi"));
+  expect(streamedText(chunks)).toBe("partial");
+  expect((await h.messages(id))[1]!.parts.at(-1)).toMatchObject({ data: { incomplete: true } });
+});
+
+it("redacts SDK errors after a tool step from the stream, history and diagnostic output", async () => {
+  const { inspect } = await import("node:util");
+  const { vi } = await import("vitest");
+  const { fakeCoordinator } = await import("./test-helpers.ts");
+  const { ComputerSpec } = await import("@botyard/core");
+  const fixture = "fixture-second-step-key";
+  const diagnostics: string[] = [];
+  const spy = vi.spyOn(console, "error").mockImplementation((...args) => { diagnostics.push(inspect(args, { depth: 6 })); });
+  try {
+    let calls = 0;
+    const http = mockHttp(() => {
+      if (++calls > 1) return Response.json({ error: { message: `API key ${fixture} expired` } }, { status: 401 });
+      const delta = { tool_calls: [{ index: 0, type: "function", id: "read1", function: { name: "computer_read_file", arguments: '{"path":"notes.txt"}' } }] };
+      const chunk = { id: "c", model: "m", choices: [{ index: 0, delta, finish_reason: "tool_calls" }] };
+      return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+    });
+    h = await startHarness({ fetch: http.fetch });
+    h.ctx.services.coordinator = fakeCoordinator();
+    await h.addProvider({ id: "prv_x", kind: "openai-compatible", baseUrl: "https://unused.invalid/v1" }, fixture);
+    const bot = await h.addBot("Atlas", { computer: ComputerSpec.parse({ enabled: true }), routing: { primary: { provider: "prv_x", model: "m" }, fallbacks: [] } });
+    const id = await direct(h, bot.id);
+    const chunks = await readChunks(await h.send(id, "read notes"));
+    expect(calls).toBeGreaterThanOrEqual(2);
+    expect(chunks.find(c => c.type === "error")).toBeTruthy();
+    expect(JSON.stringify([chunks, await h.messages(id), diagnostics])).not.toContain(fixture);
+  } finally {
+    spy.mockRestore();
+  }
+});

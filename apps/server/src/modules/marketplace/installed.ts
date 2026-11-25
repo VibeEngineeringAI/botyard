@@ -2,10 +2,10 @@
  * What an install keeps in the object store, so it keeps working when the
  * catalog entry changes or its registry disappears:
  *
- *   skills/<itemId>/<version>/<path>           the skill's files
- *   marketplace/<itemId>/<version>/item.json   the item as installed (skill files left out)
+ *   skills/<itemId>/<snapshotId>/<path>           the skill's files
+ *   marketplace/<itemId>/<snapshotId>/item.json   the item as installed (skill files left out)
  *
- * The item.json snapshot is written last and marks the copy as complete. MCP
+ * Older records use their version as the snapshot id. New records own a unique copy. MCP
  * specs and bundle member lists are read from it, so a registry changing a
  * server's URL cannot redirect an installed server (and its secrets) until the
  * user updates the install.
@@ -28,29 +28,21 @@ async function listKeys(objects: ObjectStore, prefix: string): Promise<string[]>
   return out;
 }
 
-/**
- * Copies the item's content into the object store. With `overwrite` false and
- * a complete copy already present, does nothing. Writing never removes a file
- * a reader of the same version could need before its replacement is in place.
- */
-export async function materialize(objects: ObjectStore, item: MarketplaceItem, overwrite: boolean): Promise<void> {
-  if (!overwrite && (await objects.head(snapshotKey(item.id, item.version)))) return;
-  const prefix = skillPrefix(item.id, item.version);
+/** Writes a private copy before the install transaction publishes its prefix. */
+export async function materialize(objects: ObjectStore, item: MarketplaceItem, copy: string): Promise<void> {
+  const prefix = skillPrefix(item.id, copy);
   const files = item.skill?.files ?? [];
-  const wanted = new Set(files.map((file) => prefix + file.path));
-  for (const key of await listKeys(objects, prefix)) if (!wanted.has(key)) await objects.delete(key);
   for (const file of files) {
     await objects.put(prefix + file.path, new TextEncoder().encode(file.content), { contentType: file.path.endsWith(".md") ? "text/markdown; charset=utf-8" : "text/plain; charset=utf-8" });
   }
   const { skill: _files, ...rest } = item;
-  await objects.put(snapshotKey(item.id, item.version), new TextEncoder().encode(JSON.stringify(rest)), { contentType: "application/json" });
+  await objects.put(snapshotKey(item.id, copy), new TextEncoder().encode(JSON.stringify(rest)), { contentType: "application/json" });
 }
 
-/** Removes stored content of an item: every version, or every version except `keepVersion`. */
-export async function removeMaterialized(objects: ObjectStore, itemId: string, keepVersion?: string): Promise<void> {
-  for (const prefix of [skillPrefix(itemId), snapshotPrefix(itemId)]) {
-    const keep = keepVersion === undefined ? null : `${prefix}${keepVersion}/`;
-    for (const key of await listKeys(objects, prefix)) if (!keep || !key.startsWith(keep)) await objects.delete(key);
+/** Only the retired install points to this prefix. */
+export async function removeMaterialized(objects: ObjectStore, itemId: string, copy: string): Promise<void> {
+  for (const prefix of [skillPrefix(itemId, copy), snapshotPrefix(itemId, copy)]) {
+    for (const key of await listKeys(objects, prefix)) await objects.delete(key);
   }
 }
 
