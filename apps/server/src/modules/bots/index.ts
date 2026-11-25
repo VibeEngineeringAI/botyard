@@ -11,6 +11,16 @@ import { changeWorkspace, listBots, palette, providerIds } from "./workspace.ts"
 /** Fields that decide which models a bot uses. Only admins may send or see them. */
 const MODEL_FIELDS = ["routing", "modelPolicyId", "pinnedTier"] as const;
 
+/**
+ * What two bot names are compared by: compatibility-normalised, case-folded and
+ * with spaces collapsed, so "Atlas", "ATLAS", "Ａｔｌａｓ" and "Atlas " are one
+ * name. It does not catch look-alike letters ("AtIas" with a capital I), which
+ * is why the client shows who created a bot.
+ */
+function nameKey(name: string): string {
+  return name.normalize("NFKC").toLowerCase().trim().replace(/\s+/gu, " ");
+}
+
 async function rejectModelFields(c: Context) {
   if (isAdmin(c)) return;
   let raw: unknown;
@@ -80,7 +90,10 @@ async function validate(ctx: AppContext, input: unknown, bots: Bot[], previous: 
     throw new HttpError(400, "invalid_request", `The bot settings are invalid: ${where}${issue?.message ?? "unknown problem"}`);
   }
   const bot = parsed.data;
-  if (bots.some(other => other.id !== bot.id && other.name.toLowerCase() === bot.name.toLowerCase())) {
+  if (bot.name !== bot.name.normalize("NFKC").trim().replace(/\s+/gu, " ")) {
+    throw new HttpError(400, "invalid_request", "name: Remove extra spaces and unusual characters from the name.");
+  }
+  if (bots.some(other => other.id !== bot.id && nameKey(other.name) === nameKey(bot.name))) {
     throw new HttpError(409, "conflict", `A bot named ${bot.name} already exists.`);
   }
   if (changed("routing")) {

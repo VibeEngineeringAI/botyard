@@ -149,4 +149,18 @@ describe("installs", () => {
     });
     expect((await fresh.ctx.services.capabilities!.forBot("bot_a")).mcpServers.map((server) => server.itemId)).not.toContain("host-tool");
   });
+  it("a bundle cannot extend another person's install, and its secrets, to more bots", async () => {
+    const call = await setup();
+    expect((await call("PUT", "installs/github-mcp", { botIds: ["bot_a"], secrets: { GITHUB_PERSONAL_ACCESS_TOKEN: "alice-token" } }, alice)).status).toBe(200);
+    const denied = await call("PUT", "installs/code-review-kit", { botIds: ["bot_b"] }, bob);
+    expect(denied.status).toBe(403);
+    expect(denied.body.error.code).toBe("not_owner");
+    expect((await app!.ctx.services.capabilities!.forBot("bot_b")).mcpServers).toEqual([]);
+    expect((await call("GET", "installs", undefined, bob)).body.items.map((install: { itemId: string }) => install.itemId)).toEqual(["github-mcp"]);
+    // The owner, or an admin, can still install the bundle; and the owner can then remove what is theirs.
+    expect((await call("PUT", "installs/code-review-kit", { botIds: ["bot_b"] }, alice)).status).toBe(200);
+    expect((await app!.ctx.services.capabilities!.forBot("bot_b")).mcpServers.map((server) => server.itemId)).toContain("github-mcp");
+    expect((await call("DELETE", "installs/code-review-kit", undefined, alice)).status).toBe(200);
+    expect((await call("DELETE", "installs/github-mcp", undefined, alice)).status).toBe(200);
+  });
 });

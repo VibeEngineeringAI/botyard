@@ -72,8 +72,24 @@ async function checkMembers(ctx: AppContext, ids: string[], ownerId: string): Pr
  * answer, so the response tells a caller no more than whether they could add
  * that person: a working colleague's address resolves, nothing else does.
  */
-async function idsForEmails(ctx: AppContext, emails: string[]): Promise<string[]> {
+const emailLookups = new Map<string, { count: number; resetAt: number }>();
+const EMAIL_LOOKUPS_PER_HOUR = 40;
+
+/** Adding people by address answers "is this a colleague?", so each person gets a modest hourly allowance of lookups. */
+function allowEmailLookups(ctx: AppContext, userId: string, count: number): void {
+  const now = ctx.now();
+  let entry = emailLookups.get(userId);
+  if (!entry || entry.resetAt <= now) emailLookups.set(userId, (entry = { count: 0, resetAt: now + 3_600_000 }));
+  if (entry.count + count > EMAIL_LOOKUPS_PER_HOUR) {
+    throw new HttpError(429, "too_many_lookups", "You have added people by email too many times in the last hour. Try again later.");
+  }
+  entry.count += count;
+  if (emailLookups.size > 5000) for (const [key, value] of emailLookups) if (value.resetAt <= now) emailLookups.delete(key);
+}
+
+async function idsForEmails(ctx: AppContext, emails: string[], viewer: Viewer): Promise<string[]> {
   const unique = [...new Set(emails.map((email) => email.trim().toLowerCase()))];
+  if (viewer.role !== "admin") allowEmailLookups(ctx, viewer.userId, unique.length);
   const ids = await Promise.all(unique.map(async (email) => {
     const index = await ctx.docs.get<{ userId: string }>(keys.workspace, emailKey(email));
     if (!index) return null;
@@ -87,9 +103,9 @@ async function idsForEmails(ctx: AppContext, emails: string[]): Promise<string[]
 }
 
 /** `memberIds` and `memberEmails` together, or undefined when the request names neither. */
-async function requestedMembers(ctx: AppContext, input: { memberIds?: string[] | undefined; memberEmails?: string[] | undefined }): Promise<string[] | undefined> {
+async function requestedMembers(ctx: AppContext, viewer: Viewer, input: { memberIds?: string[] | undefined; memberEmails?: string[] | undefined }): Promise<string[] | undefined> {
   if (input.memberIds === undefined && input.memberEmails === undefined) return undefined;
-  return [...(input.memberIds ?? []), ...(input.memberEmails?.length ? await idsForEmails(ctx, input.memberEmails) : [])];
+  return [...(input.memberIds ?? []), ...(input.memberEmails?.length ? await idsForEmails(ctx, input.memberEmails, viewer) : [])];
 }
 
 /** A big enough cap for any image the size limit allows; keeps the check cheap. */
@@ -236,7 +252,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           return c.json(shapeConversation(viewer, conversation), created ? 201 : 200);
         }
         if (botIds.length < 2) throw new HttpError(400, "invalid_request", "A group conversation needs at least two different bots.");
-        const memberIds = await checkMembers(ctx, (await requestedMembers(ctx, input)) ?? [], viewer.userId);
+        const memberIds = await checkMembers(ctx, (await requestedMembers(ctx, viewer, input)) ?? [], viewer.userId);
         const conversation = await createConversation(ctx, {
           kind: "group",
           botIds,
@@ -275,7 +291,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         if (patch.memberIds !== undefined || patch.memberEmails !== undefined) {
           if (existing.kind !== "group" || !existing.ownerId) throw new HttpError(400, "invalid_request", "Only a group chat someone started can include other people.");
           if (existing.ownerId !== viewer.userId) throw new HttpError(403, "forbidden", "Only the person who started this group chat can change who is in it.");
-          memberIds = await checkMembers(ctx, (await requestedMembers(ctx, patch)) ?? [], existing.ownerId);
+          memberIds = await checkMembers(ctx, (await requestedMembers(ctx, viewerOf(c), patch)) ?? [], existing.ownerId);
         }
         let botIds: string[] | undefined;
         if (patch.botIds) {

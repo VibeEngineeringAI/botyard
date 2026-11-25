@@ -140,6 +140,14 @@ export class InstallService {
       if (viewer.role !== "admin" && [item, ...members.values()].some((entry) => entry.mcp?.transport === "stdio" && entry.mcp.runsOn === "host")) {
         throw new HttpError(403, "forbidden", "Only an admin can install items that run on the server itself.");
       }
+      // A bundle extends its members to the bundle's bots. If a member is someone else's install, that would hand
+      // their stored credentials to bots they did not choose, with no way for them to take it back. Refuse.
+      for (const [id, member] of members) {
+        const current = installs.get(id)?.data;
+        if (current && !mayManage(viewer, current.installedBy)) {
+          throw new HttpError(403, "not_owner", `${item.name} includes ${member.name}, which someone else installed. Ask them or an admin to install ${item.name}.`);
+        }
+      }
       const declared = new Set([item, ...members.values()].flatMap(entry => entry.secrets.map(secret => secret.name)));
       for (const name of Object.keys(input.secrets ?? {})) {
         if (!declared.has(name)) throw new HttpError(400, "invalid_request", `${item.name} has no secret named ${name}.`);
