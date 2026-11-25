@@ -268,12 +268,12 @@ function ThreadHeader({
   const isGroup = conversation.kind === "group";
   const state = computer?.state ?? "stopped";
   return (
-    <header className="flex min-h-14 shrink-0 items-center gap-3 border-b border-line bg-surface py-2 pl-1 pr-3 shell:px-6">
+    <header className="flex min-h-14 shrink-0 items-center gap-3 border-b border-line bg-surface py-2 pl-1 pr-3 shell:h-14 shell:px-6">
       <BackLink />
-      {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} /> : isGroup ? null : <GroupAvatar />}
+      {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} /> : isGroup ? <GroupAvatar /> : null}
       <div className="flex min-w-0 flex-1 flex-col">
         <h1 className="m-0 truncate font-display text-[17px] font-semibold leading-tight shell:text-[18px]">{title}</h1>
-        <span className="truncate text-[12px] text-subtle">
+        <span className="truncate text-[12px] leading-4 text-subtle">
           {isGroup ? (
             <>
               You, {members.map((b) => b.name).join(", ")} · max {conversation.maxBotTurns} bot turns per message

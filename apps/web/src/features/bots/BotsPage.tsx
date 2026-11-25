@@ -5,7 +5,7 @@ import type { Bot, Computer, PublicProvider } from "@botyard/core";
 import { api } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { BotAvatar, EmptyState, Icon, Input, QueryState, computerStateView, toneText } from "../../ui/index.ts";
+import { BotAvatar, ColumnHeader, EmptyState, Icon, Input, QueryState, computerStateView, toneText } from "../../ui/index.ts";
 
 /**
  * /bots: the 280px roster column + the selected bot's editor (or the new-bot
@@ -55,16 +55,18 @@ function BotRoster() {
 
   return (
     <aside aria-label="Bot roster" className="flex min-w-0 flex-1 flex-col bg-surface">
-      <div className="flex min-h-14 items-center justify-between gap-2 border-b border-line px-4 max-shell:min-h-0 max-shell:border-b-0 max-shell:pb-2 max-shell:pt-3">
-        <h2 className="m-0 font-display text-[18px] font-semibold max-shell:text-[26px] max-shell:leading-[1.15]">Bots</h2>
-        <Link
+      <ColumnHeader
+        title="Bots"
+        action={
+          <Link
           to="/bots/new"
           className="inline-flex h-8 items-center gap-1.5 rounded-control border border-line bg-surface px-2.5 text-[13px] font-medium text-ink hover:bg-sunken hover:no-underline max-shell:h-11 max-shell:px-3.5"
         >
           <Icon.Plus size={14} />
           New bot
         </Link>
-      </div>
+        }
+      />
       {(bots.data?.items.length ?? 0) > 5 && (
         <div className="px-4 pb-1 pt-3 max-shell:border-b max-shell:border-line max-shell:pb-3 max-shell:pt-1">
           <label htmlFor="bot-search" className="sr-only">

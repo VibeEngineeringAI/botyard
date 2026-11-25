@@ -22,6 +22,7 @@ describe("shutdownCountdown", () => {
   it("counts down in m:ss and flags the last minute", () => {
     expect(shutdownCountdown(undefined, 0)).toBeNull();
     expect(shutdownCountdown(548_000, 0)).toEqual({ text: "9:08", soon: false });
+    expect(shutdownCountdown(6_759_000, 0)).toEqual({ text: "1:52:39", soon: false });
     expect(shutdownCountdown(59_500, 0)).toEqual({ text: "1:00", soon: true });
     expect(shutdownCountdown(5_000, 0)).toEqual({ text: "0:05", soon: true });
     expect(shutdownCountdown(1_000, 1_000)).toEqual({ text: "due now", soon: true });

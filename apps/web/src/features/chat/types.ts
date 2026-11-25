@@ -14,6 +14,8 @@ export interface ChatMeta {
   fellBack?: boolean;
   createdAt?: number;
   trigger?: string;
+  /** The answer stopped early (stored `meta.incomplete`, or the stream's `finish` metadata). */
+  incomplete?: boolean;
 }
 
 export type ChatMessage = UIMessage<ChatMeta>;
@@ -30,6 +32,7 @@ export function toChatMessage(m: Message): ChatMessage {
       model: m.meta?.model,
       fellBack: m.meta?.fellBack,
       trigger: m.meta?.trigger,
+      incomplete: m.meta?.incomplete,
       createdAt: m.createdAt,
     },
   };

@@ -24,8 +24,9 @@ src/
   styles.css            theme tokens (CSS variables) + Tailwind theme mapping
   app/
     router.tsx          every route (code-based). Add pages here.
-    Shell.tsx           64px rail on desktop, bottom tab bar under 900px; mounts the live event stream
-    nav.ts              the section list used by the rail, the tab bar and the More page
+    Shell.tsx           64px rail on desktop, bottom tab bar under 900px; mounts the live event stream, sizes
+                        itself to the visual viewport and pads safe-area insets
+    nav.ts              the section list for rail, tab bar and More, and which item is active for a path
     PlaceholderPage.tsx stand-in for sections not built yet
   lib/
     api.ts              typed client for every route in packages/core/src/api.ts, plus ApiError
@@ -33,6 +34,8 @@ src/
     events.ts           shared /api/events stream -> query invalidation; useWorkingBots()
     connection.ts       API base URL + token (per device)
     theme.ts            light / dark / system, remembered
+    native.ts           Capacitor / installed-app behaviour, feature-detected (no Capacitor import): Android
+                        Back, keyboard-aware --app-height, restart the event stream on resume / back online
     format.ts, media.ts, storage.ts, cn.ts, queryClient.ts
   ui/                   primitives (import from "ui/index.ts")
   features/
@@ -50,7 +53,9 @@ src/
 2. New routes go in `src/app/router.tsx` (`createRoute({ getParentRoute: () => rootRoute, path: "/bots/$botId", component })`,
    then add it to `children`). `<Link to="/bots/$botId" params={{ botId }}>` is type-checked against the tree.
 3. A page is `<main className="flex min-w-0 flex-1 flex-col bg-ground">` with a `<PageHeader>` first. For a list +
-   detail page copy `features/chat/ChatsLayout.tsx`: a 280px column with `shell:` classes and an `<Outlet />`.
+   detail page copy `features/chat/ChatsLayout.tsx`: a 280px column topped by `<ColumnHeader>`, with `shell:`
+   classes and an `<Outlet />`. A new top-level section also needs its entry in `app/nav.ts`.
+   `<Dialog onSubmit>` makes the body a form so Enter submits; give the primary button `type="submit"`.
 4. Data: `useQuery({ queryKey: qk.bots.list, queryFn: api.bots.list })` and render through `<QueryState>`, which
    gives the loading skeleton, the error state with retry, and an optional empty state. After a mutation, invalidate
    the matching `qk.*` key; live events already invalidate most keys for you (see below).
@@ -63,7 +68,8 @@ src/
 `Button` (primary / secondary / ghost / danger, `loading`, `icon`), `IconButton` (needs `label`), `Input`,
 `Textarea`, `Select`, `Field` (label + hint/error wiring), `Switch`, `Checkbox`, `Pill`, `StatusPill` (computer
 states), `StatusDot`, `Card`, `SectionLabel`, `Table`, `Mono`, `CodeBlock`, `DefinitionList`, `Skeleton`,
-`ListSkeleton`, `EmptyState`, `ErrorState`, `QueryState`, `PageHeader`, `Tabs`, `Dialog` and `Drawer` (native
+`ListSkeleton`, `EmptyState`, `ErrorState`, `QueryState`, `PageHeader` (exactly 56px on desktop; large phone title
+on root pages), `ColumnHeader` (list columns), `sideNavItem()` (section-nav rows), `Tabs`, `Dialog` and `Drawer` (native
 `<dialog>`), `Menu`, `Tooltip`, `ToastProvider`/`useToast`, `BotAvatar` (color + glyph tile), `GroupAvatar`,
 `UserAvatar`, and `Icon.*` (inline stroke SVGs).
 

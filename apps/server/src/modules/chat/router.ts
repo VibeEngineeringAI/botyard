@@ -128,7 +128,7 @@ export function describeModelError(error: unknown): string {
   const status = typeof e?.statusCode === "number" ? ` (HTTP ${e.statusCode})` : "";
   // Provider error bodies can echo Authorization. Retain the HTTP status,
   // which distinguishes bad credentials, rate limits and upstream outages.
-  if (e?.name === "AI_APICallError") return `The provider rejected the request${status}.`;
+  if (e?.name === "AI_APICallError") return status ? `The provider rejected the request${status}.` : "The provider could not be reached.";
   const message = (e?.message ?? String(error)).replace(/\s+/g, " ").slice(0, 300);
   return `${message}${status}`;
 }

@@ -31,7 +31,7 @@ export function ItemPage({ itemId, openInstall = false }: { itemId: string; open
   const [sheet, setSheet] = useState(openInstall);
 
   const crumbs = (
-    <nav aria-label="Breadcrumb" className="flex min-h-14 shrink-0 items-center gap-2 border-b border-line bg-surface px-2 text-[13px] shell:px-6">
+    <nav aria-label="Breadcrumb" className="flex min-h-14 shrink-0 items-center gap-2 shell:h-14 border-b border-line bg-surface px-2 text-[13px] shell:px-6">
       <Link to="/marketplace" search={{}} aria-label="Back to Browse" className="inline-flex size-11 items-center justify-center rounded-control text-subtle hover:bg-sunken shell:hidden">
         <Icon.Back size={18} />
       </Link>

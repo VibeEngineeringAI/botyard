@@ -4,7 +4,7 @@ import type { MarketplaceItemSummary, PublicInstall } from "@botyard/core";
 import { cn } from "../../lib/cn.ts";
 import { EmptyState, ErrorState, Icon, IconButton, Input, Skeleton } from "../../ui/index.ts";
 import { errorMessage } from "../../lib/api.ts";
-import { useDebounced, useInstalls, useMarketplaceItems } from "./hooks.ts";
+import { useBundleSize, useDebounced, useInstalls, useMarketplaceItems } from "./hooks.ts";
 import { BROWSE_TABS, categoriesOf, categoryLabel, filterForTab, hasUpdate, tabType, type BrowseSearch, type BrowseTab } from "./logic.ts";
 import { InstalledLine, ItemIcon, SourceMarker, TypeBadge } from "./parts.tsx";
 import { RefreshRegistriesButton } from "./RefreshRegistries.tsx";
@@ -147,6 +147,7 @@ function Chip({ pressed, onClick, children }: { pressed: boolean; onClick: () =>
 
 export function ItemCard({ item, install }: { item: MarketplaceItemSummary; install: PublicInstall | undefined }) {
   const update = hasUpdate(item.version, install);
+  const bundleSize = useBundleSize(item);
   return (
     <article className="relative flex min-w-0 flex-1 flex-col gap-3 rounded-panel border border-line bg-surface p-4 focus-within:outline-2 focus-within:outline-accent has-[a:hover]:border-subtle/50">
       <div className="flex items-start gap-3">
@@ -162,7 +163,7 @@ export function ItemCard({ item, install }: { item: MarketplaceItemSummary; inst
           </Link>
           <span className="truncate text-[12px] text-subtle">{item.publisher}</span>
         </div>
-        <TypeBadge type={item.type} />
+        <TypeBadge type={item.type} count={bundleSize} />
       </div>
       <p className="m-0 line-clamp-2 text-[13px] text-subtle">{item.description}</p>
       <div className="mt-auto flex min-h-[30px] flex-wrap items-center gap-2">

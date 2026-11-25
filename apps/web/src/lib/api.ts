@@ -16,6 +16,7 @@ import type {
   ComputerEvent,
   Conversation,
   ConversationInput,
+  ConversationKind,
   ConversationPatch,
   CoordinatorPolicy,
   ExecResult,
@@ -91,6 +92,8 @@ type Query = Record<string, string | number | boolean | undefined>;
 
 export interface RequestOptions {
   query?: Query;
+  /** Send the workspace token (default). Off for public routes such as `/hooks/...`. */
+  auth?: boolean;
   body?: unknown;
   headers?: Record<string, string>;
   signal?: AbortSignal;
@@ -116,7 +119,11 @@ function withQuery(path: string, query?: Query): string {
 const enc = encodeURIComponent;
 
 export async function request<T>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
-  const headers: Record<string, string> = { Accept: "application/json", ...authHeaders(), ...opts.headers };
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    ...(opts.auth === false ? {} : authHeaders()),
+    ...opts.headers,
+  };
   let body: BodyInit | undefined;
   if (opts.body !== undefined) {
     headers["Content-Type"] ??= "application/json";
@@ -188,7 +195,7 @@ export const api = {
   },
 
   conversations: {
-    list: (q?: { kind?: "run" }) => get<List<Conversation>>("/api/conversations", q),
+    list: (q?: { kind?: ConversationKind }) => get<List<Conversation>>("/api/conversations", q),
     get: (id: string) => get<Conversation>(`/api/conversations/${enc(id)}`),
     create: (input: ConversationInput) => post<Conversation>("/api/conversations", input),
     update: (id: string, input: ConversationPatch) => patch<Conversation>(`/api/conversations/${enc(id)}`, input),
@@ -246,7 +253,11 @@ export const api = {
   /** Public webhook ingest (no API token needed). Handy for a "Send test event" button. */
   hooks: {
     send: (endpointId: string, body: string, headers: Record<string, string> = {}) =>
-      request<WebhookAck>("POST", `/hooks/${enc(endpointId)}`, { body, headers: { "Content-Type": "application/json", ...headers } }),
+      request<WebhookAck>("POST", `/hooks/${enc(endpointId)}`, {
+        body,
+        auth: false,
+        headers: { "Content-Type": "application/json", ...headers },
+      }),
   },
 
   marketplace: {

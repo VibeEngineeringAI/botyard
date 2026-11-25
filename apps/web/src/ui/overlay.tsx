@@ -25,6 +25,11 @@ interface ModalProps {
   children: ReactNode;
   footer?: ReactNode;
   className?: string;
+  /**
+   * Makes the body and footer one form, so Enter in a field submits it. Give
+   * the footer's primary button `type="submit"`.
+   */
+  onSubmit?: () => void;
 }
 
 function useNativeDialog(open: boolean) {
@@ -43,7 +48,7 @@ function useNativeDialog(open: boolean) {
   return ref;
 }
 
-export function Dialog({ open, onClose, title, description, children, footer, className }: ModalProps) {
+export function Dialog({ open, onClose, title, description, children, footer, className, onSubmit }: ModalProps) {
   const ref = useNativeDialog(open);
   const titleId = useId();
   const descId = useId();
@@ -82,11 +87,29 @@ export function Dialog({ open, onClose, title, description, children, footer, cl
               <Icon.Close size={16} />
             </IconButton>
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">{children}</div>
-          {footer && <div className="flex flex-wrap justify-end gap-2 border-t border-line px-5 py-3">{footer}</div>}
+          <DialogBody onSubmit={onSubmit}>
+            <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">{children}</div>
+            {footer && <div className="flex flex-wrap justify-end gap-2 border-t border-line px-5 py-3">{footer}</div>}
+          </DialogBody>
         </div>
       )}
     </dialog>
+  );
+}
+
+function DialogBody({ onSubmit, children }: { onSubmit?: () => void; children: ReactNode }) {
+  if (!onSubmit) return <>{children}</>;
+  return (
+    <form
+      noValidate
+      className="flex min-h-0 flex-1 flex-col"
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSubmit();
+      }}
+    >
+      {children}
+    </form>
   );
 }
 
@@ -108,8 +131,8 @@ export function Drawer({ open, onClose, title, children, className, side = "righ
       className={cn(
         "m-0 max-h-none max-w-none border-line bg-surface p-0 text-ink backdrop:bg-scrim",
         side === "right"
-          ? "ml-auto h-dvh w-[min(360px,100vw)] border-l"
-          : "mt-auto h-auto max-h-[85dvh] w-screen rounded-t-panel border-t",
+          ? "ml-auto h-dvh w-[min(360px,100vw)] border-l pr-[env(safe-area-inset-right)] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]"
+          : "mt-auto h-auto max-h-[85dvh] w-screen rounded-t-panel border-t px-[env(safe-area-inset-left)] pb-[env(safe-area-inset-bottom)]",
         className,
       )}
     >

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { keys, type ModelRef } from "@botyard/core";
 import { lastUserText, readChunks, scripted, startHarness, streamedText, type Harness, type Step } from "./test-helpers.ts";
 import type { LanguageModelV4 } from "./router.ts";
@@ -121,7 +121,7 @@ describe("model routing", () => {
     const answer = (await h.messages(id))[1]!;
     expect(answer.parts.find((p) => p.type === "text")).toMatchObject({ text: "Half an answ" });
     expect(answer.parts.at(-1)).toMatchObject({ type: "data-botyard-status", data: { incomplete: true, reason: "error", error: expect.stringContaining("connection reset") } });
-    expect(answer.meta).toMatchObject({ model: "a", fellBack: false });
+    expect(answer.meta).toMatchObject({ model: "a", fellBack: false, incomplete: true });
   });
 
   it("fails over when the primary gives no first chunk in time", async () => {
@@ -200,6 +200,46 @@ describe("model routing", () => {
     await h.idle();
     expect((await h.call("GET", `conversations/${id}`)).title).toBe("Kiwi Planning");
     expect(h.events).toContainEqual({ type: "conversation.changed", conversationId: id });
+  });
+});
+
+describe("titles", () => {
+  it("releases the conversation before the title model answers", async () => {
+    const { isLocked } = await import("./store.ts");
+    let answer!: () => void;
+    const gate = new Promise<void>((resolve) => { answer = resolve; });
+    const cheap = scripted([{ text: "unused" }]);
+    cheap.doGenerate = async () => {
+      await gate;
+      return {
+        content: [{ type: "text", text: "Kiwi Planning" }],
+        finishReason: { unified: "stop", raw: "stop" },
+        usage: { inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 1, text: 1, reasoning: undefined } },
+        warnings: [],
+      };
+    };
+    h = await startHarness({ resolveModel: scriptedRouter({ cheap, main: scripted([{ text: "ok" }, { text: "again" }]) }) });
+    await h.addProvider({ id: "prv_x", kind: "openai-compatible", baseUrl: "http://unused.invalid/v1" });
+    const bot = await h.addBot("Atlas", { routing: { primary: { provider: "prv_x", model: "main" }, cheap: { provider: "prv_x", model: "cheap" }, fallbacks: [] } });
+    const id = await direct(h, bot.id);
+    await readChunks(await h.send(id, "let's plan the kiwi harvest"));
+    await vi.waitFor(async () => expect(await isLocked(h!.ctx, id)).toBe(false));
+    expect((await h.call("GET", `conversations/${id}`)).title).toBe("");
+    expect((await h.send(id, "and the apples")).status).toBe(200);
+    answer();
+    await h.idle();
+    expect((await h.call("GET", `conversations/${id}`)).title).toBe("Kiwi Planning");
+  });
+});
+
+describe("model errors", () => {
+  it("tells an unreachable provider apart from one that rejected the request", async () => {
+    const { APICallError } = await import("ai");
+    const { describeModelError } = await import("./router.ts");
+    const unreachable = new APICallError({ message: "Cannot connect to API: connect ECONNREFUSED", url: "http://127.0.0.1:9/v1", requestBodyValues: {}, isRetryable: true });
+    expect(describeModelError(unreachable)).toBe("The provider could not be reached.");
+    const rejected = new APICallError({ message: "Unauthorized: Bearer sk-secret", url: "http://x/v1", requestBodyValues: {}, statusCode: 401 });
+    expect(describeModelError(rejected)).toBe("The provider rejected the request (HTTP 401).");
   });
 });
 

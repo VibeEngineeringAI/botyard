@@ -29,6 +29,7 @@ export default {
     s3: async env => new S3ObjectStore({
       bucket: required(env, "BOTYARD_S3_BUCKET"), region: env.AWS_REGION, prefix: env.BOTYARD_S3_PREFIX,
       endpoint: env.BOTYARD_S3_ENDPOINT, forcePathStyle: env.BOTYARD_S3_FORCE_PATH_STYLE === "1",
+      createBucket: env.BOTYARD_S3_CREATE_BUCKET === "1",
     }),
   },
   env: {
@@ -41,7 +42,8 @@ export default {
       variable("BOTYARD_S3_BUCKET", "Object bucket name.", true),
       variable("BOTYARD_S3_PREFIX", "Directory prefix within the bucket."),
       variable("BOTYARD_S3_ENDPOINT", "S3 endpoint override."),
-      variable("BOTYARD_S3_FORCE_PATH_STYLE", "Set to 1 for path-style bucket addressing."), ...shared,
+      variable("BOTYARD_S3_FORCE_PATH_STYLE", "Set to 1 for path-style bucket addressing."),
+      variable("BOTYARD_S3_CREATE_BUCKET", "Set to 1 to create the bucket if it does not exist."), ...shared,
     ],
   },
 } satisfies StoragePlugin;

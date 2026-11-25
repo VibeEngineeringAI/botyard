@@ -44,6 +44,7 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
       void client.invalidateQueries({ queryKey: qk.conversations.detail(e.conversationId) });
       return;
     case "message.created":
+    case "message.updated":
       void client.invalidateQueries({ queryKey: qk.conversations.messages(e.conversationId) });
       void client.invalidateQueries({ queryKey: qk.conversations.list });
       return;
@@ -147,27 +148,39 @@ export async function readEventStream(body: ReadableStream<Uint8Array>, onData: 
   const decoder = new TextDecoder();
   let buf = "";
   let data: string[] = [];
+  const takeLine = (line: string) => {
+    if (line === "") {
+      if (data.length) onData(data.join("\n"));
+      data = [];
+    } else if (line.startsWith("data:")) {
+      data.push(line.slice(5).replace(/^ /, ""));
+    }
+    // `event:`, `id:`, `retry:` and `:` comments are not used by this server.
+  };
   for (;;) {
     const { value, done } = await reader.read();
-    if (done) break;
+    if (done) {
+      buf += decoder.decode();
+      // A final "\r" can no longer be the first half of "\r\n".
+      if (buf.endsWith("\r")) takeLine(buf.slice(0, -1));
+      return;
+    }
     buf += decoder.decode(value, { stream: true });
     let nl: number;
     while ((nl = buf.search(/\r\n|\n|\r/)) >= 0) {
+      // A trailing "\r" may be followed by "\n" in the next chunk: wait for it.
+      if (nl === buf.length - 1 && buf[nl] === "\r") break;
       const line = buf.slice(0, nl);
       buf = buf.slice(nl + (buf.startsWith("\r\n", nl) ? 2 : 1));
-      if (line === "") {
-        if (data.length) onData(data.join("\n"));
-        data = [];
-      } else if (line.startsWith("data:")) {
-        data.push(line.slice(5).replace(/^ /, ""));
-      }
-      // `event:`, `id:`, `retry:` and `:` comments are not used by this server.
+      takeLine(line);
     }
   }
 }
 
 let refCount = 0;
 let abort: AbortController | null = null;
+/** Ends the current attempt (or backoff wait) and reconnects at once. Set while the stream runs. */
+let kick: (() => void) | null = null;
 
 function start(onOpen: () => void) {
   const ac = new AbortController();
@@ -175,11 +188,21 @@ function start(onOpen: () => void) {
   let attempt = 0;
   void (async () => {
     while (!ac.signal.aborted) {
+      // One controller per attempt so a restart can drop a suspended reader without stopping the loop.
+      const attemptAc = new AbortController();
+      const stop = () => attemptAc.abort();
+      ac.signal.addEventListener("abort", stop, { once: true });
+      let woken = false;
+      kick = () => {
+        woken = true;
+        attempt = 0;
+        attemptAc.abort();
+      };
       setStatus("connecting");
       try {
         const res = await getFetch()(apiUrl("/api/events"), {
           headers: { Accept: "text/event-stream", ...authHeaders() },
-          signal: ac.signal,
+          signal: attemptAc.signal,
         });
         if (!res.ok || !res.body) throw new Error(`events: HTTP ${res.status}`);
         attempt = 0;
@@ -197,16 +220,32 @@ function start(onOpen: () => void) {
       } catch {
         // Fall through to the reconnect below.
       }
+      ac.signal.removeEventListener("abort", stop);
       if (ac.signal.aborted) return;
+      if (woken) continue;
       setStatus("offline");
       // 1s, 2s, 4s … capped at 30s, with jitter so tabs don't reconnect in lockstep.
       const delay = Math.min(30_000, 1000 * 2 ** attempt++) * (0.75 + Math.random() * 0.5);
       await new Promise<void>((r) => {
         const t = setTimeout(r, delay);
-        ac.signal.addEventListener("abort", () => (clearTimeout(t), r()), { once: true });
+        const done = () => (clearTimeout(t), r());
+        ac.signal.addEventListener("abort", done, { once: true });
+        kick = () => {
+          attempt = 0;
+          done();
+        };
       });
     }
   })();
+}
+
+/**
+ * Drops the current connection (which may be a reader the OS suspended while
+ * the app was in the background) and reconnects now instead of after backoff.
+ * The reconnect refetches every query. No-op while the stream isn't mounted.
+ */
+export function restartEventStream(): void {
+  kick?.();
 }
 
 /** Mount once near the root. Keeps the stream open while mounted. */
@@ -228,6 +267,7 @@ export function useWorkspaceEvents(enabled = true): void {
       if (--refCount === 0) {
         abort?.abort();
         abort = null;
+        kick = null;
       }
     };
   }, [client, enabled]);

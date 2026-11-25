@@ -27,7 +27,7 @@ const components: Components = {
 
 export function Readme({ markdown }: { markdown: string }) {
   return (
-    <div className="md text-[14px] leading-[1.55] [&>div>*:not(:first-child)]:mt-3!">
+    <div className="md text-[14px] leading-[1.55]">
       <Streamdown
         mode="static"
         skipHtml

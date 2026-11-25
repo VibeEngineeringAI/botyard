@@ -128,6 +128,9 @@ function BotMessage({ message, bot, bots, computerName, streaming, turnLabel, sh
           <PartView key={partKey(p, i)} part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} />
         ))}
         {streaming && message.parts.length === 0 && <Thinking />}
+        {message.metadata?.incomplete && !streaming && !message.parts.some((p) => p.type === "data-botyard-status") && (
+          <IncompleteMarker reason="error" />
+        )}
       </div>
     </article>
   );
@@ -198,12 +201,7 @@ function PartView({
             {d.text}
           </p>
         );
-      return (
-        <p className="m-0 flex items-center gap-2 text-[12px] text-subtle">
-          <Icon.Alert size={14} className={d.reason === "aborted" ? "" : "text-danger"} />
-          {d.reason === "aborted" ? "Stopped before finishing" : `Didn't finish${d.error ? `: ${d.error}` : ""}`}
-        </p>
-      );
+      return <IncompleteMarker reason={d.reason} error={d.error} />;
     }
     default: {
       const view = toToolView(part);
@@ -221,6 +219,19 @@ function PartView({
       return <ToolCall view={view} ctx={ctx} />;
     }
   }
+}
+
+/**
+ * An answer that stopped early. Older servers mark it with a `data-botyard-status`
+ * part (which carries the reason); newer ones set `meta.incomplete`.
+ */
+function IncompleteMarker({ reason, error }: { reason: string; error?: string }) {
+  return (
+    <p className="m-0 flex items-center gap-2 text-[12px] text-subtle">
+      <Icon.Alert size={14} className={reason === "aborted" ? "" : "text-danger"} />
+      {reason === "aborted" ? "Stopped before finishing" : `Didn't finish${error ? `: ${error}` : ""}`}
+    </p>
+  );
 }
 
 export function Reasoning({ text, streaming }: { text: string; streaming?: boolean }) {

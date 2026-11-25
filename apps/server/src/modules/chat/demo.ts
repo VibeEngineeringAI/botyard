@@ -165,7 +165,7 @@ export class DemoModel implements LanguageModelV4 {
     let text = topic ? `${botName} here. You said: "${topic}". ${voiceLine(role, seed)}` : `${botName} here. ${voiceLine(role, seed)}`;
     text += ` I'm running on Botyard's built-in demo model, so this is a canned reply. Set a real model in ${botName}'s routing to get real answers.`;
     const hints: string[] = [];
-    if (tools.has("computer_exec")) hints.push("put a command in backticks, like `uname -a`, to use my computer");
+    if (tools.has("computer_exec")) hints.push("put a shell command between backticks to use my computer");
     if (tools.has("message_bot") && bots.length) hints.push(`say "ask ${bots[0]!.name} ..." to message a teammate`);
     if (tools.has("load_skill") && skills.length) hints.push(`say "use the ${skills[0]} skill"`);
     if (hints.length) text += ` Meanwhile you can ${hints.join(", or ")}.`;

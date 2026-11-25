@@ -51,8 +51,8 @@ apps/desktop, apps/mobile   native shells around the web client
 ## Shared machine etiquette
 
 - Use only the ports your task assigns. Name any Docker container you start `botyard-<your task>-...`, and stop and remove it before you finish. Do not stop, restart or remove containers or processes you did not start.
-- `/tmp` on this machine is almost out of inodes. Run your commands with `TMPDIR=<repo>/.tmp` (gitignored; create it if missing), put browser profiles and scratch files there too, and delete what you created when you finish. Do not delete anything in `/tmp` that you did not create.
-- Screenshots: `scripts/screenshot.sh <url> <out.png> [width] [height]` (headless Chromium, profile kept in `.tmp`).
+- Keep scratch files in the repo's gitignored `.tmp/` (create it if missing) or in `/tmp`, and delete what you created when you finish. `/tmp` filled up once during this project: do not leave large trees there, and do not delete anything in `/tmp` that you did not create.
+- Screenshots: `scripts/screenshot.sh <url> <out.png> [width] [height] [--dark]` (headless Chromium).
 
 ## Final report (under 350 words)
 

@@ -122,6 +122,17 @@ describe("MessageView", () => {
     expect(screen.getByText("Stopped before finishing")).toBeTruthy();
   });
 
+  it("marks an answer stored with meta.incomplete, once", async () => {
+    show(botMessage([{ type: "text", text: "Half an answer" }], { incomplete: true }));
+    expect(await screen.findByText("Didn't finish")).toBeTruthy();
+  });
+
+  it("prefers the status part's reason over meta.incomplete", async () => {
+    show(botMessage([{ type: "text", text: "Half" }, { type: "data-botyard-status", data: { incomplete: true, reason: "aborted" } }], { incomplete: true }));
+    expect(await screen.findByText("Stopped before finishing")).toBeTruthy();
+    expect(screen.queryByText("Didn't finish")).toBeNull();
+  });
+
   it("renders system messages as notes, and the turn-limit notice as a status", async () => {
     const sys = (t: string): ChatMessage => ({ id: t, role: "system", parts: [{ type: "text", text: t }], metadata: { author: { type: "system" } } });
     show(sys("The bots are waiting for you before they continue."));

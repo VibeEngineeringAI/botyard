@@ -348,7 +348,7 @@ describe("approvals", () => {
     expect(h!.events).toEqual(
       expect.arrayContaining([
         { type: "bot.working", conversationId: id, botId: bot.id, active: true },
-        { type: "message.created", conversationId: id, messageId: done!.id },
+        { type: "message.updated", conversationId: id, messageId: done!.id },
         { type: "bot.working", conversationId: id, botId: bot.id, active: false },
       ]),
     );

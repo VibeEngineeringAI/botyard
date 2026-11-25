@@ -1,5 +1,6 @@
 /** Pure helpers for the fleet view (tested in model.test.ts). */
 import type { Computer, ComputerEventType, ComputerState } from "@botyard/core";
+import { countdown } from "../../lib/format.ts";
 import type { Tone } from "../../ui/index.ts";
 
 /** States that hold a slot on the host. */
@@ -63,14 +64,12 @@ export function humanSpan(ms: number): string {
   return `${Math.floor(h / 24)}d ${h % 24}h`;
 }
 
-/** "9:41" until shutdown, or "due" once the time has passed (the coordinator acts on its next sweep). */
+/** "9:41" (or "1:52:39" past an hour, the same format as the chat panel) until shutdown, or "due" once the time has passed (the coordinator acts on its next sweep). */
 export function shutdownCountdown(shutdownAt: number | undefined, now: number): { text: string; soon: boolean } | null {
   if (shutdownAt === undefined) return null;
   const left = shutdownAt - now;
   if (left <= 0) return { text: "due now", soon: true };
-  const s = Math.ceil(left / 1000);
-  const text = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
-  return { text, soon: left < 60_000 };
+  return { text: countdown(left), soon: left < 60_000 };
 }
 
 export const eventTone: Record<ComputerEventType, Tone> = {

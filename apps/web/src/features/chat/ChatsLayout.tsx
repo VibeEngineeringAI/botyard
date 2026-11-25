@@ -3,7 +3,7 @@ import { useMemo, useState } from "react";
 import type { Bot, Computer, Conversation } from "@botyard/core";
 import { cn } from "../../lib/cn.ts";
 import { shortWhen } from "../../lib/format.ts";
-import { BotAvatar, EmptyState, GroupAvatar, Icon, IconButton, Input, QueryState, computerStateView, toneText } from "../../ui/index.ts";
+import { BotAvatar, ColumnHeader, EmptyState, GroupAvatar, Icon, IconButton, Input, QueryState, computerStateView, toneText } from "../../ui/index.ts";
 import { useBots, useComputersByBot, useConversations } from "./hooks.ts";
 import { NewChatDialog } from "./NewChatDialog.tsx";
 
@@ -46,12 +46,14 @@ function ChatList() {
 
   return (
     <aside aria-label="Chats" className="flex min-w-0 flex-1 flex-col bg-surface">
-      <div className="flex min-h-14 items-center justify-between gap-2 border-b border-line px-4 max-shell:min-h-0 max-shell:border-b-0 max-shell:pb-2 max-shell:pt-3">
-        <h2 className="m-0 font-display text-[18px] font-semibold max-shell:text-[26px] max-shell:leading-[1.15]">Chats</h2>
-        <IconButton label="New chat" variant="secondary" className="max-shell:size-11" onClick={() => setNewOpen(true)}>
+      <ColumnHeader
+        title="Chats"
+        action={
+          <IconButton label="New chat" variant="secondary" className="max-shell:size-11" onClick={() => setNewOpen(true)}>
           <Icon.Plus size={16} />
         </IconButton>
-      </div>
+        }
+      />
       <div className="px-4 pb-1 pt-3 max-shell:border-b max-shell:border-line max-shell:pb-3 max-shell:pt-1">
         <label htmlFor="chat-search" className="sr-only">
           Search chats

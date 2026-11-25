@@ -19,3 +19,22 @@ export const moreSections = [
   { to: "/marketplace", label: "Marketplace", icon: Icon.Marketplace },
   { to: "/settings", label: "Settings", icon: Icon.Settings },
 ] as const;
+
+export type RailSection = (typeof sections)[number]["to"] | typeof settingsSection.to;
+export type TabSection = "/chats" | "/bots" | "/computers" | "/more";
+
+const prefixed = (pathname: string, to: string) => pathname === to || pathname.startsWith(`${to}/`);
+
+/** The rail item to highlight for a path. Webhooks live under Routines (the rail has no Webhooks slot). */
+export function railSectionFor(pathname: string): RailSection | null {
+  if (prefixed(pathname, "/webhooks")) return "/routines";
+  if (prefixed(pathname, settingsSection.to)) return settingsSection.to;
+  return sections.find((s) => prefixed(pathname, s.to))?.to ?? null;
+}
+
+/** The phone tab to highlight: the tab bar's own sections, else "More" for anything reached from More. */
+export function tabSectionFor(pathname: string): TabSection | null {
+  for (const s of sections) if (s.tab && prefixed(pathname, s.to)) return s.to;
+  if (prefixed(pathname, "/more") || moreSections.some((s) => prefixed(pathname, s.to))) return "/more";
+  return null;
+}

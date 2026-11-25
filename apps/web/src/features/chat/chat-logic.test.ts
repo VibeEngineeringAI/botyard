@@ -103,3 +103,11 @@ it("uses the current API address when sending from an existing transport", async
     setApiBaseUrl(null);
   }
 });
+
+describe("approvalDecision", () => {
+  it("sends the approval id when the request carries one, and omits it otherwise", async () => {
+    const { approvalDecision } = await import("./useConversationChat.ts");
+    expect(approvalDecision({ toolCallId: "t1", approval: { id: "ap1" } }, true)).toEqual({ toolCallId: "t1", approvalId: "ap1", approved: true });
+    expect(approvalDecision({ toolCallId: "t2", approval: undefined }, false)).toEqual({ toolCallId: "t2", approved: false });
+  });
+});

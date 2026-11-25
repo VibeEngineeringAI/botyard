@@ -170,6 +170,15 @@ describe("bots", () => {
     expect(await call("PATCH", "bots/bot_atlas", { canMessage: ["bot_juno"] })).toMatchObject({ canMessage: ["bot_juno"] });
   });
 
+  it("names the field and the problem when the merged bot is invalid", async () => {
+    const { call, ctx } = await start({});
+    const stored = await ctx.docs.get<Bot>(keys.workspace, keys.bot("bot_atlas"));
+    // A record written by an older version, with a value the current schema rejects.
+    await ctx.docs.put(keys.workspace, keys.bot("bot_atlas"), { ...stored!.data, color: "teal" });
+    const { error } = await call("PATCH", "bots/bot_atlas", { role: "Analyst" }, 400);
+    expect(error.message).toMatch(/^The bot settings are invalid: color: .+/);
+  });
+
   it("preserves concurrent edits from two servers and enforces unique names across records", async () => {
     const docs = new MemoryDocumentStore();
     const a = await start({}, docs);

@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { keys, Message } from "@botyard/core";
 
 it("preserves incomplete in the stored message schema", () => {
@@ -27,7 +27,8 @@ it("delivers a committed chat event to a second server sharing the stores", asyn
     await readChunks(await one.send(id, "hi"));
     await one.idle();
     expect((await two.ctx.docs.query(keys.messages(id), { prefix: "msg#" })).items).toHaveLength(2);
-    expect(events).toContain("message.created");
+    // Another process sees the event once its poller reads the shared partition.
+    await vi.waitFor(() => expect(events).toContain("message.created"), { timeout: 2000, interval: 20 });
   } finally {
     await one.close();
     await two.close();

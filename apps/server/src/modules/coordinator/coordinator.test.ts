@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -24,12 +24,15 @@ function cluster() {
     const server = await createTestApp({ modules: [useEnv ? coordinator : coordinatorModule(mock)], docs, objects, now: () => now,
       config: { dataDir, hostId, env: { BOTYARD_COMPUTERS: "mock" } } });
     apps.push(server);
+    contexts.set(server.ctx.services.coordinator!, server.ctx);
     return { ...server, service: server.ctx.services.coordinator!, mock, dataDir };
   }
   async function bot(id: string, spec: Partial<ComputerSpec> = {}) {
     await docs.put(keys.workspace, keys.bot(id), { id, name: id, computer: ComputerSpec.parse(spec) });
   }
-  return { docs, objects, host, bot, now: () => now, advance: (ms: number) => { now += ms; } };
+  const contexts = new Map<object, BotyardApp["ctx"]>();
+  const ctxOf = (service: object) => contexts.get(service)!;
+  return { docs, objects, host, bot, ctxOf, now: () => now, advance: (ms: number) => { now += ms; } };
 }
 const holder = { holder: "test" };
 
@@ -155,13 +158,15 @@ it("records failed boot and unexpected exit, and permits a subsequent boot", asy
   await f.bot("a");
   const { service, mock } = await f.host("one");
   mock.failBoots = 1;
+  const log = vi.spyOn(f.ctxOf(service), "log");
   const attempts = await Promise.allSettled([service.start("a"), service.acquire("a", holder)]);
   expect(attempts).toMatchObject([
     { status: "rejected", reason: { code: "boot_failed" } },
     { status: "rejected", reason: { code: "boot_failed" } },
   ]);
   expect(mock.boots).toBe(1);
-  expect((await service.getForBot("a"))?.state).toBe("failed");
+  expect(await service.getForBot("a")).toMatchObject({ state: "failed", error: "The computer failed to boot: Mock boot failed." });
+  expect(log).toHaveBeenCalledWith("coordinator", "computer failed to boot", { computerId: "cmp_a", error: expect.stringContaining("Mock boot failed.") });
   const lease = await service.acquire("a", holder);
   await expect(lease.exec("poweroff")).rejects.toMatchObject({ code: "not_running" });
   await service.tick();
@@ -302,4 +307,58 @@ it("keeps an interactive computer usable after a snapshot upload failure", async
   await expect(service.stop(lease.computerId, { force: true })).rejects.toThrow("Upload failed.");
   expect(Buffer.from(await lease.readFile("file")).toString()).toBe("recoverable");
   expect((await service.stop(lease.computerId, { force: true })).state).toBe("stopped");
+});
+
+it("boots the mock on a data folder that holds a real VM disk and foreign mock data", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const { service, dataDir } = await f.host("one");
+  const folder = join(dataDir, "computers", "cmp_a");
+  await mkdir(folder, { recursive: true });
+  const ext4 = Buffer.alloc(4096);
+  ext4.writeUInt16LE(0xef53, 1024 + 56);
+  await writeFile(join(folder, "data.img"), ext4);
+  await writeFile(join(folder, "mock-disk.json"), ext4);
+  const lease = await service.acquire("a", holder);
+  await lease.writeFile("note", "kept");
+  await service.stop(lease.computerId, { force: true, snapshot: false });
+  // The unkernel image is untouched; the mock's own file now holds its data.
+  expect((await stat(join(folder, "data.img"))).size).toBe(4096);
+  const again = await service.acquire("a", holder);
+  expect(Buffer.from(await again.readFile("note")).toString()).toBe("kept");
+});
+
+it("removes a stopped computer's record, snapshot and local disk folder", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const { service, dataDir } = await f.host("one");
+  const lease = await service.acquire("a", holder);
+  await service.remove!(lease.computerId);
+  expect(await service.get(lease.computerId)).toMatchObject({ state: "busy" });
+  await service.stop(lease.computerId, { force: true, snapshot: true });
+  expect(await readdir(join(dataDir, "computers"))).toEqual(["cmp_a"]);
+  await service.remove!(lease.computerId);
+  expect(await service.get(lease.computerId)).toBeNull();
+  expect(await f.objects.head("computers/cmp_a/disk.img")).toBeNull();
+  expect(await readdir(join(dataDir, "computers"))).toEqual([]);
+});
+
+it("deletes the bot's local computer folder when the bot is deleted", async () => {
+  const { default: botsModule } = await import("../bots/index.ts");
+  const dataDir = await mkdtemp(join(tmpdir(), "botyard-coordinator-"));
+  dirs.push(dataDir);
+  const server = await createTestApp({ modules: [botsModule, coordinatorModule(new MockProvider())], config: { dataDir, env: { BOTYARD_SEED: "off" } } });
+  apps.push(server);
+  await server.ctx.docs.put(keys.workspace, keys.provider("prv_demo"), { id: "prv_demo", name: "Demo", kind: "mock", headers: {}, createdAt: 0, updatedAt: 0 });
+  const call = async (path: string, method = "GET", body?: unknown) => {
+    const res = await server.app.request("/api/" + path, { method, ...(body ? { body: JSON.stringify(body), headers: { "content-type": "application/json" } } : {}) });
+    expect(res.status, await res.clone().text()).toBeLessThan(300);
+    return res.json();
+  };
+  const bot = await call("bots", "POST", { name: "Pike", routing: { primary: { provider: "prv_demo", model: "demo" } }, computer: { enabled: true } });
+  await call(`bots/${bot.id}/computer/start`, "POST");
+  expect(await readdir(join(dataDir, "computers"))).toEqual([`cmp_${bot.id}`]);
+  await call(`bots/${bot.id}`, "DELETE");
+  expect(await readdir(join(dataDir, "computers"))).toEqual([]);
+  expect(await server.ctx.services.coordinator!.getForBot(bot.id)).toBeNull();
 });

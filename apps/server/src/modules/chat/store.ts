@@ -1,11 +1,12 @@
 /**
  * Persistence for conversations and messages, including oversized message parts.
  *
- * Besides the records in keys.ts this module writes a few documents of its own:
- *   ws#default        chatidx#direct#<botId>        -> { conversationId }   the direct chat with a bot
- *   ws#default        chatidx#botdm#<botA>#<botB>   -> { conversationId }   bot-to-bot chat (ids sorted)
- *   ws#default        spend#<botId>#<yyyy-mm-dd>    -> { usd }              provider-reported spend per UTC day
- *   conv#<id>         lock#turn                     -> { owner, at }        one running turn per conversation (expires)
+ * Keys are in keys.ts. Besides conversations and messages this module writes:
+ *   keys.directIndex(botId)          -> { conversationId }   the direct chat with a bot
+ *   keys.botDmIndex(a, b)            -> { conversationId }   bot-to-bot chat
+ *   keys.spendKey(botId, day)        -> { usd }              provider-reported spend per UTC day
+ *   keys.turnLock, keys.turnHolder   -> { owner, at }        one running turn per conversation (expires)
+ *   keys.messageParts(conv, id)      (object store)          parts of a message too large for a document
  */
 import {
   ConditionFailedError,
@@ -21,10 +22,7 @@ import { HttpError, notFound, type AppContext } from "../../context.ts";
 import { queryAll, update } from "../../lib/http.ts";
 
 export const MESSAGE_PREFIX = "msg#";
-const LOCK_SK = "lock#turn";
-const directIndex = (botId: string) => `chatidx#direct#${botId}`;
-const botDmIndex = (a: string, b: string) => `chatidx#botdm#${[a, b].sort().join("#")}`;
-const spendKey = (botId: string, day: string) => `spend#${botId}#${day}`;
+const { directIndex, botDmIndex, spendKey, turnLock: LOCK_SK } = keys;
 
 export async function getBot(ctx: AppContext, id: string): Promise<Bot | null> {
   return (await ctx.docs.get<Bot>(keys.workspace, keys.bot(id)))?.data ?? null;
@@ -146,7 +144,7 @@ export async function deleteConversation(ctx: AppContext, conversation: Conversa
     await ctx.docs.transact(pk, page.items.map((doc) => ({ type: "delete" as const, sk: doc.sk })));
   }
   for (;;) {
-    const { items } = await ctx.objects.list(partsPrefix(conversation.id), { limit: 100 });
+    const { items } = await ctx.objects.list(keys.messagePartsPrefix(conversation.id), { limit: 100 });
     if (!items.length) break;
     await Promise.all(items.map(item => ctx.objects.delete(item.key)));
   }
@@ -170,12 +168,11 @@ export async function deleteConversation(ctx: AppContext, conversation: Conversa
 // --- Messages -----------------------------------------------------------------
 
 type StoredMessage = Message & { partsObject?: string };
-const partsPrefix = (id: string) => `chat/${id}/parts/`;
 
 export async function putMessage(ctx: AppContext, message: Message, options: { lock?: TurnLock; version?: number } = {}): Promise<void> {
   let stored: StoredMessage = message;
   if (Buffer.byteLength(JSON.stringify(message)) > MAX_DOC_BYTES) {
-    const partsObject = partsPrefix(message.conversationId) + newId("parts", ctx.now());
+    const partsObject = keys.messageParts(message.conversationId, newId("parts", ctx.now()));
     await ctx.objects.put(partsObject, Buffer.from(JSON.stringify(message.parts)), { contentType: "application/json" });
     stored = { ...message, parts: [], partsObject };
   }
@@ -239,8 +236,11 @@ export function preview(text: string): string {
   return flat.length > 200 ? `${flat.slice(0, 199)}…` : flat;
 }
 
-/** Stores a message, moves the conversation's activity marker, and publishes the events. */
-export async function recordMessage(ctx: AppContext, message: Message, options: { touch?: boolean; lock?: TurnLock } = {}): Promise<void> {
+/**
+ * Stores a message, moves the conversation's activity marker, and publishes the events:
+ * `message.created` for a new message, `message.updated` when `updated` says it replaces a stored one.
+ */
+export async function recordMessage(ctx: AppContext, message: Message, options: { touch?: boolean; lock?: TurnLock; updated?: boolean } = {}): Promise<void> {
   await putMessage(ctx, message, options);
   if (options.touch !== false) {
     const text = messageText(message);
@@ -254,7 +254,7 @@ export async function recordMessage(ctx: AppContext, message: Message, options: 
       if (!(error instanceof HttpError && error.status === 404)) throw error;
     });
   }
-  ctx.events.publish({ type: "message.created", conversationId: message.conversationId, messageId: message.id });
+  ctx.events.publish({ type: options.updated ? "message.updated" : "message.created", conversationId: message.conversationId, messageId: message.id });
   ctx.events.publish({ type: "conversation.changed", conversationId: message.conversationId });
 }
 
@@ -282,7 +282,7 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
   const pk = keys.messages(conversationId);
   // Document versions restart at one after expiry. A unique companion key
   // fences renewal and release even when the next holder has the same version.
-  const holder = `holder#${newId("turn", ctx.now())}`;
+  const holder = keys.turnHolder(newId("turn", ctx.now()));
   const write = (initial: boolean) => {
     const at = ctx.now();
     const condition = initial ? "absent" : "exists";

@@ -131,9 +131,14 @@ export class Coordinator implements ComputerCoordinator {
     if (!bot) throw new CoordinatorError("not_found", "Bot not found.");
     return bot.data;
   }
-  private path(id: string) {
+  private folder(id: string) {
     if (!/^[\w.:-]+$/.test(id)) throw new Error("Invalid computer id.");
-    return join(this.ctx.config.dataDir, "computers", id, "data.img");
+    return join(this.ctx.config.dataDir, "computers", id);
+  }
+  // Each provider keeps its own local disk file, so switching BOTYARD_COMPUTERS
+  // on one data folder never hands one provider the other's image.
+  private path(id: string) {
+    return join(this.folder(id), this.provider.name === "unkernel" ? "data.img" : `${this.provider.name}-disk.json`);
   }
   async list() { return (await this.records()).map(d => d.data); }
   async get(id: string) { return (await this.record(id))?.data ?? null; }
@@ -285,7 +290,9 @@ export class Coordinator implements ComputerCoordinator {
     } catch (error) {
       await guest?.kill();
       this.guests.delete(id);
-      const message = "The computer failed to boot.";
+      const cause = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim().slice(0, 500);
+      const message = cause ? `The computer failed to boot: ${cause}` : "The computer failed to boot.";
+      this.ctx.log("coordinator", "computer failed to boot", { computerId: id, error: error instanceof Error ? (error.stack ?? error.message) : String(error) });
       await this.save(doc, { ...offline, state: "failed", error: message }, "failed");
       throw new CoordinatorError("boot_failed", message, { cause: error });
     }
@@ -441,6 +448,22 @@ export class Coordinator implements ComputerCoordinator {
     const guest = this.guests.get(doc.data.id);
     if (!guest || doc.data.hostId !== this.ctx.config.hostId) throw unavailable();
     return guest;
+  }
+  /**
+   * Forgets a stopped (or failed) computer: its record, its saved snapshot and
+   * this host's local disk folder. Does nothing while it runs or boots.
+   */
+  remove(id: string) {
+    return this.serial(id, async () => {
+      if (this.guests.has(id) || this.booting.has(id)) return;
+      const doc = await this.record(id);
+      if (doc) {
+        if (doc.data.state !== "stopped" && doc.data.state !== "failed") return;
+        await this.ctx.docs.delete(doc.pk, doc.sk, { condition: { version: doc.version } });
+        if (doc.data.lastSnapshot) await this.ctx.objects.delete(doc.data.lastSnapshot.key);
+      }
+      await rm(this.folder(id), { recursive: true, force: true });
+    });
   }
   stop(id: string, options?: StopOptions) { return this.serial(id, () => this.halt(id, options)); }
   private async halt(id: string, options: StopOptions = {}) {

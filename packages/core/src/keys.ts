@@ -15,6 +15,7 @@
  * conv#<conversationId>      lock#turn, holder#<id>      one-turn-at-a-time lock
  * ws#default                 computer#<id>               Computer (id = `cmp_<botId>`: one per bot)
  * computer-events            evt#<eventId>               ComputerEvent (ids sort by time)
+ * workspace-events           evt#<eventId>               WorkspaceEvent fan-out between server processes (expires within minutes)
  * ws#default                 policy#coordinator          CoordinatorPolicy
  * ws#default                 routine#<id>                Routine
  * routine#<routineId>        run#<runId>                 RoutineRun (ids sort by time)
@@ -22,6 +23,7 @@
  * ws#default                 hook#<id>                   WebhookEndpoint
  * hook#<endpointId>          idem#<sha256 of key>        idempotency record -> delivery id (with expiry)
  * hook#<endpointId>          dlv#<deliveryId>            WebhookDelivery (ids sort by time)
+ * hook#<endpointId>          pending#<deliveryId>        marker: acknowledged delivery not yet enqueued
  * catalog                    item#<itemId>               MarketplaceItem
  * ws#default                 install#<itemId>            Install
  * queue#<name>               job#<jobId>                 Job
@@ -60,6 +62,9 @@ export const keys = {
   computerEvents: "computer-events",
   computerEvent: (id: string) => `evt#${id}`,
   coordinatorPolicy: "policy#coordinator",
+  /** Live events published by each server process, tailed by the others. */
+  workspaceEvents: "workspace-events",
+  workspaceEvent: (id: string) => `evt#${id}`,
   routine: (id: string) => `routine#${id}`,
   routineRuns: (routineId: string) => `routine#${routineId}`,
   routineRun: (id: string) => `run#${id}`,
@@ -68,6 +73,8 @@ export const keys = {
   hookPartition: (endpointId: string) => `hook#${endpointId}`,
   idempotency: (keyHash: string) => `idem#${keyHash}`,
   delivery: (id: string) => `dlv#${id}`,
+  /** A delivery that was acknowledged but whose job may not be enqueued yet (endpoint partition). */
+  deliveryPending: (deliveryId: string) => `pending#${deliveryId}`,
   catalog: "catalog",
   catalogItem: (id: string) => `item#${id}`,
   install: (itemId: string) => `install#${itemId}`,
@@ -84,6 +91,25 @@ export function computerIdForBot(botId: string): string {
 const CROCKFORD = "0123456789abcdefghjkmnpqrstvwxyz";
 let lastTime = 0;
 let lastRandom: number[] = [];
+
+/** Encodes epoch milliseconds the way `newId` does, so `<prefix>_<timePart(t)>` sorts before every id made at or after `t`. */
+export function idTimePart(time: number): string {
+  let timePart = "";
+  let rest = Math.max(0, Math.floor(time));
+  for (let i = 0; i < 10; i++) {
+    timePart = CROCKFORD[rest % 32]! + timePart;
+    rest = Math.floor(rest / 32);
+  }
+  return timePart;
+}
+
+/** The epoch milliseconds encoded in an id made by `newId`. */
+export function idTime(id: string): number {
+  const timePart = id.slice(id.lastIndexOf("_") + 1, id.lastIndexOf("_") + 11);
+  let time = 0;
+  for (const char of timePart) time = time * 32 + CROCKFORD.indexOf(char);
+  return time;
+}
 
 /**
  * A time-sortable id: `<prefix>_<10 chars of time><16 chars of randomness>`,
@@ -104,11 +130,5 @@ export function newId(prefix: string, now: number = Date.now()): string {
     globalThis.crypto.getRandomValues(bytes);
     lastRandom = [...bytes].map((byte) => byte & 31);
   }
-  let timePart = "";
-  let rest = time;
-  for (let i = 0; i < 10; i++) {
-    timePart = CROCKFORD[rest % 32]! + timePart;
-    rest = Math.floor(rest / 32);
-  }
-  return `${prefix}_${timePart}${lastRandom.map((value) => CROCKFORD[value]).join("")}`;
+  return `${prefix}_${idTimePart(time)}${lastRandom.map((value) => CROCKFORD[value]).join("")}`;
 }

@@ -5,7 +5,7 @@ import { renderWithProviders } from "../../test/render.tsx";
 import { BrowsePage } from "./BrowsePage.tsx";
 import type { BrowseSearch } from "./logic.ts";
 import { RegistryReports } from "./RefreshRegistries.tsx";
-import { fakeServer, install, on, summary } from "./testkit.ts";
+import { detail, fakeServer, install, on, summary } from "./testkit.ts";
 
 const catalog = [
   summary({ id: "github-mcp", name: "GitHub", type: "mcp", categories: ["engineering"], installedOn: "all" }),
@@ -28,6 +28,9 @@ function serve(items = catalog) {
         },
       };
     }),
+    on("GET", "/api/marketplace/items/kit", () => ({
+      body: detail({ id: "kit", name: "Code review kit", type: "bundle", bundle: { items: ["pr-review", "release-notes", "github-mcp"] } }),
+    })),
     on("GET", "/api/installs", () => ({
       body: { items: [install({ itemId: "github-mcp", version: "0.9.0" }), install({ itemId: "pr-review", botIds: ["bot_atlas", "bot_juno"] })] },
     })),
@@ -53,6 +56,8 @@ describe("BrowsePage", () => {
     expect(within(card("Code review kit")).getByRole("link", { name: "Install Code review kit" }).textContent).toBe("Install bundle");
     expect(within(card("Remote thing")).getByText("registry.example.com")).toBeTruthy();
     expect(within(card("GitHub")).queryByText(/^from/)).toBeNull();
+    // The list summary has no member count, so a bundle card reads it from the item's detail.
+    expect(await within(card("Code review kit")).findByText("Bundle · 3")).toBeTruthy();
   });
 
   it("builds category chips from the items and puts the choice in the URL", async () => {

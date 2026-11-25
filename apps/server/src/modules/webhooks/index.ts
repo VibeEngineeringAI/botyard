@@ -20,8 +20,10 @@ import {
   publish,
   type Reference,
   retention,
+  pendingMarker,
   stage,
   sweepBodies,
+  sweepPending,
 } from "./deliveries.ts";
 import { deliveryKey, hash, rawBody, redacted, verify } from "./requests.ts";
 import { backoff, processDelivery } from "./worker.ts";
@@ -68,10 +70,21 @@ export default {
           sweeping = undefined;
         });
     }, 3_600_000).unref();
+    let recovering: Promise<unknown> | undefined;
+    const recovery = setInterval(() => {
+      if (!ctx.services.queue) return;
+      start();
+      recovering ??= sweepPending(ctx)
+        .catch((error) => ctx.log("webhooks", "Could not enqueue pending webhook deliveries.", { error: String(error) }))
+        .finally(() => {
+          recovering = undefined;
+        });
+    }, 30_000).unref();
     ctx.onShutdown(async () => {
       clearImmediate(startup);
       clearInterval(sweeper);
-      await Promise.all([worker?.stop(), sweeping]);
+      clearInterval(recovery);
+      await Promise.all([worker?.stop(), sweeping, recovering]);
     });
 
     function view({ secretEnc, defaultKeySource: _defaultKeySource, ...endpoint }: Endpoint): PublicWebhookEndpoint {
@@ -191,6 +204,13 @@ export default {
     app.post(`${detail}/retry`, async (c) => {
       const endpointId = (await endpoint(c.req.param("id"))).data.id;
       const deliveryId = c.req.param("deliveryId");
+      const existing = await ctx.docs.get<Delivery>(keys.hookPartition(endpointId), keys.delivery(deliveryId));
+      if (!existing) throw notFound("Webhook delivery");
+      // Written first so a crash between the status change and the enqueue is recovered by the sweep.
+      if (existing.data.status === "failed" || existing.data.status === "received") {
+        const marker = pendingMarker(existing.data, ctx.now());
+        await ctx.docs.put(keys.hookPartition(endpointId), marker.sk, marker.data, { expiresAt: marker.expiresAt });
+      }
       const d = await change(ctx, { endpointId, deliveryId }, (current) => {
         const jobId = deliveryId + "." + current.attempts;
         if (current.status === "received" && current.jobId === jobId) return null;
@@ -261,6 +281,7 @@ export default {
               data: { deliveryId: id },
             },
             { type: "put", sk: keys.delivery(id), condition: "absent", expiresAt, data },
+            pendingMarker(data, time),
             ...stage(id, body, expiresAt),
           ]);
           publish(ctx, data);

@@ -27,6 +27,8 @@ import {
   toneText,
   useToast,
   type MenuItem,
+  ColumnHeader,
+  sideNavItem,
 } from "../../ui/index.ts";
 import { EventLog } from "./EventLog.tsx";
 import { ExecDrawer } from "./ExecDrawer.tsx";
@@ -192,12 +194,10 @@ function Capacity({ running, max, evict }: { running: number; max: number; evict
 function FilterColumn({ computers, bots, filter, onChange }: { computers: Computer[]; bots: ReadonlyMap<string, Bot>; filter: Filter; onChange: (f: Filter) => void }) {
   const count = (states: ComputerState[]) => computers.filter((c) => states.length === 0 || states.includes(c.state)).length;
   const botIds = [...new Set(computers.map((c) => c.botId))];
-  const row = "flex min-h-10 items-center gap-2.5 rounded-control px-2.5 text-left text-[13px] text-ink hover:bg-sunken touch-target";
+  const row = sideNavItem(false);
   return (
     <aside aria-label="Filter computers" className="hidden w-[280px] shrink-0 flex-col overflow-y-auto border-r border-line bg-surface min-[1600px]:flex">
-      <div className="flex min-h-14 items-center border-b border-line px-4">
-        <h2 className="m-0 font-display text-[18px] font-semibold">Computers</h2>
-      </div>
+      <ColumnHeader title="Computers" />
       <div className="flex flex-col gap-0.5 p-2">
         <p className="m-0 px-2.5 pb-1 pt-2 label-caps">By state</p>
         {STATE_FILTERS.map((f) => {

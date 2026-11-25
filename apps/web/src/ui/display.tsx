@@ -178,18 +178,58 @@ export interface PageHeaderProps {
   level?: 1 | 2;
 }
 
-/** The 56 px bar at the top of every column and page. */
+/**
+ * The 56 px bar at the top of every page (exactly 56 px from the shell
+ * breakpoint up, so it lines up with the list column's header beside it).
+ * A root page (no `leading` back button) gets the large phone title that the
+ * list screens use; detail pages keep the compact one.
+ */
 export function PageHeader({ title, subtitle, leading, actions, className, level = 1 }: PageHeaderProps) {
   const H = level === 1 ? "h1" : "h2";
+  const root = !leading;
   return (
-    <header className={cn("flex min-h-14 shrink-0 items-center gap-3 border-b border-line bg-surface px-4 py-2 shell:px-6", className)}>
+    <header
+      className={cn(
+        "flex min-h-14 shrink-0 items-center gap-3 border-b border-line bg-surface px-4 py-2 shell:h-14 shell:px-6",
+        root && "max-shell:pt-3",
+        className,
+      )}
+    >
       {leading}
       <div className="flex min-w-0 flex-1 flex-col">
-        <H className="m-0 truncate font-display text-[18px] font-semibold leading-tight">{title}</H>
-        {subtitle && <div className="truncate text-[12px] text-subtle">{subtitle}</div>}
+        <H className={cn("m-0 truncate font-display text-[18px] font-semibold leading-tight", root && "max-shell:text-[26px] max-shell:leading-[1.15]")}>{title}</H>
+        {subtitle && <div className="truncate text-[12px] leading-4 text-subtle">{subtitle}</div>}
       </div>
       {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
     </header>
+  );
+}
+
+/**
+ * The header of a list column (Chats, Bots, Routines, Marketplace, Settings…):
+ * 56 px on desktop to line up with the page header; on phones, where the
+ * column is the whole screen, a large title without the rule.
+ */
+export function ColumnHeader({ title, action, className }: { title: ReactNode; action?: ReactNode; className?: string }) {
+  return (
+    <div
+      className={cn(
+        "flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-line px-4 shell:h-14",
+        "max-shell:min-h-0 max-shell:border-b-0 max-shell:pb-2 max-shell:pt-3",
+        className,
+      )}
+    >
+      <h2 className="m-0 truncate font-display text-[18px] font-semibold max-shell:text-[26px] max-shell:leading-[1.15]">{title}</h2>
+      {action}
+    </div>
+  );
+}
+
+/** Rows of a column's section nav (Marketplace, Settings, computer filters). */
+export function sideNavItem(active: boolean): string {
+  return cn(
+    "flex min-h-10 items-center gap-2.5 rounded-control px-2.5 text-left text-[13px] text-ink hover:bg-sunken hover:no-underline touch-target",
+    active && "bg-sunken font-medium",
   );
 }
 

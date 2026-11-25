@@ -454,3 +454,34 @@ it("sweeps bodies whose delivery expired or finished without cleanup", async () 
   await sweepBodies(ctx);
   expect(await ctx.objects.head(`webhooks/${e.id}/${ack.deliveryId}/body`)).toBeNull();
 });
+
+it("enqueues an acknowledged delivery whose job was lost, once, after the grace period", async () => {
+  const { sweepPending } = await import("./deliveries.ts");
+  const { create, ctx, send, delivery, drain, run, advance } = await setup();
+  const endpoint = await create();
+  const queue = ctx.services.queue!;
+  // The claim commits, then the process "crashes" before the job is enqueued.
+  vi.spyOn(queue, "enqueue").mockRejectedValueOnce(new Error("crashed"));
+  expect((await send(endpoint.id)).status).toBe(500);
+  const [lost] = (await ctx.docs.query<WebhookDelivery>(keys.hookPartition(endpoint.id), { prefix: "dlv#" })).items;
+  expect(lost!.data.status).toBe("received");
+  expect(await queue.get("webhooks", lost!.data.id)).toBeNull();
+
+  expect(await sweepPending(ctx, { graceMs: 60_000 })).toBe(0);
+  advance(60_001);
+  const [first, second] = await Promise.all([sweepPending(ctx, { graceMs: 60_000 }), sweepPending(ctx, { graceMs: 60_000 })]);
+  expect(first + second).toBeGreaterThanOrEqual(1);
+  expect(await queue.get("webhooks", lost!.data.id)).toMatchObject({ id: lost!.data.id });
+  expect((await ctx.docs.query(keys.hookPartition(endpoint.id), { prefix: "pending#" })).items).toEqual([]);
+  await drain();
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(await delivery(endpoint.id, lost!.data.id)).toMatchObject({ status: "processed" });
+  expect(await sweepPending(ctx, { graceMs: 0 })).toBe(0);
+});
+
+it("leaves no pending marker once a delivery is enqueued normally", async () => {
+  const { create, ctx, send } = await setup();
+  const endpoint = await create();
+  expect((await send(endpoint.id)).status).toBe(202);
+  expect((await ctx.docs.query(keys.hookPartition(endpoint.id), { prefix: "pending#" })).items).toEqual([]);
+});

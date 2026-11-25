@@ -26,8 +26,10 @@ export async function retireBot(ctx: AppContext, botId: string) {
   }
 }
 
-/** Removes a stopped computer's record and saved disk once its bot is gone. */
+/** Removes a stopped computer's record, saved disk and local disk folder once its bot is gone. */
 export async function removeComputerRecord(ctx: AppContext, botId: string) {
+  const coordinator = ctx.services.coordinator;
+  if (coordinator?.remove) return coordinator.remove(computerIdForBot(botId));
   const doc = await ctx.docs.get<Computer>(keys.workspace, keys.computer(computerIdForBot(botId)));
   if (!doc || (doc.data.state !== "stopped" && doc.data.state !== "failed")) return;
   await ctx.docs.delete(doc.pk, doc.sk, { condition: { version: doc.version } });

@@ -1,8 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import { MemoryDocumentStore, MemoryObjectStore, type DocumentStore, type EventBus, type ObjectStore, type StoragePlugin, type WorkspaceEvent } from "@botyard/core";
+import { MemoryDocumentStore, MemoryObjectStore, type DocumentStore, type ObjectStore, type StoragePlugin } from "@botyard/core";
 import { HttpError, type AppContext, type Config, type ServerModule } from "./context.ts";
+import { createSharedEventBus } from "./lib/events.ts";
 import { errorResponse } from "./lib/http.ts";
 import { createSecrets } from "./lib/secrets.ts";
 import { openStorage } from "./storage.ts";
@@ -35,24 +36,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   return config;
 }
 
-export function createEventBus(): EventBus {
-  const listeners = new Set<(event: WorkspaceEvent) => void>();
-  return {
-    publish(event) {
-      for (const listener of listeners) {
-        try {
-          listener(event);
-        } catch {
-          // A broken listener must not stop the others.
-        }
-      }
-    },
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-  };
-}
+export { createEventBus } from "./lib/events.ts";
 
 export interface CreateAppOptions {
   config?: Partial<Config>;
@@ -109,14 +93,19 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
     await docs.close();
     await objects.close();
   });
+  const now = options.now ?? Date.now;
+  // Shuts down before the stores (shutdown runs in reverse), so pending event writes land.
+  const events = createSharedEventBus({ docs, hostId: config.hostId, now, log });
+  shutdown.push(() => events.stop());
+  events.start();
 
   const ctx: AppContext = {
     config,
     docs,
     objects,
     storagePlugins,
-    now: options.now ?? Date.now,
-    events: createEventBus(),
+    now,
+    events,
     secrets: createSecrets(config.secretKey),
     services: {},
     modules: [],

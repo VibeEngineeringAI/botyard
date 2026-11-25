@@ -1,7 +1,7 @@
 import { Link, Outlet, useRouterState } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { cn } from "../../lib/cn.ts";
-import { Icon } from "../../ui/index.ts";
+import { ColumnHeader, Icon } from "../../ui/index.ts";
 
 /**
  * Routines and Webhooks share one rail section: a 280px column whose top
@@ -24,10 +24,7 @@ export function AutomationLayout({ base, list }: { base: "/routines" | "/webhook
 export function AutomationColumn({ title, label, action, children }: { title: string; label: string; action: ReactNode; children: ReactNode }) {
   return (
     <aside aria-label={label} className="flex min-w-0 flex-1 flex-col bg-surface">
-      <div className="flex min-h-14 items-center justify-between gap-2 border-b border-line px-4 max-shell:min-h-0 max-shell:border-b-0 max-shell:pb-2 max-shell:pt-3">
-        <h2 className="m-0 font-display text-[18px] font-semibold max-shell:text-[26px] max-shell:leading-[1.15]">{title}</h2>
-        {action}
-      </div>
+      <ColumnHeader title={title} action={action} />
       <nav aria-label="Automation" className="flex gap-1 border-b border-line px-3">
         <TabLink to="/routines" icon={<Icon.Routines size={16} />}>
           Routines

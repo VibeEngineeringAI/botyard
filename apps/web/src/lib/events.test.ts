@@ -21,6 +21,12 @@ describe("readEventStream", () => {
     await readEventStream(streamOf(': keep-alive\n\ndata: {"type":"a"', '}\n\nda', 'ta: line1\ndata: line2\n\n', "event: x\ndata: last\r\n\r\n"), (d) => got.push(d));
     expect(got).toEqual(['{"type":"a"}', "line1\nline2", "last"]);
   });
+
+  it("treats a lone CR as a line end, including at the end of the stream", async () => {
+    const got: string[] = [];
+    await readEventStream(streamOf("data: a\r\rdata: b\r", "\r"), (d) => got.push(d));
+    expect(got).toEqual(["a", "b"]);
+  });
 });
 
 describe("applyEventToCache", () => {
@@ -34,6 +40,12 @@ describe("applyEventToCache", () => {
   it("message.created refetches that conversation's messages and the list", () => {
     const { client, keys } = setup();
     applyEventToCache(client, { type: "message.created", conversationId: "c1", messageId: "m1" });
+    expect(keys()).toEqual([qk.conversations.messages("c1"), qk.conversations.list]);
+  });
+
+  it("message.updated (an extended message) refetches like message.created", () => {
+    const { client, keys } = setup();
+    applyEventToCache(client, { type: "message.updated", conversationId: "c1", messageId: "m1" });
     expect(keys()).toEqual([qk.conversations.messages("c1"), qk.conversations.list]);
   });
 
@@ -81,5 +93,45 @@ describe("useWorkingBots", () => {
     expect([...result.current]).toEqual(["b_wren"]);
     act(() => dispatchWorkspaceEvent({ type: "bot.working", conversationId: "c1", botId: "b_wren", active: false }));
     expect([...result.current]).toEqual([]);
+  });
+});
+
+describe("restartEventStream", () => {
+  it("drops a suspended connection and reconnects at once, refetching everything", async () => {
+    const { setFetch, getFetch } = await import("./api.ts");
+    const { QueryClientProvider } = await import("@tanstack/react-query");
+    const { createElement } = await import("react");
+    const { restartEventStream, useWorkspaceEvents } = await import("./events.ts");
+    const original = getFetch();
+    const signals: AbortSignal[] = [];
+    setFetch(async (_input, init) => {
+      const signal = init!.signal!;
+      signals.push(signal);
+      // A stream that never sends anything, like one the OS froze in the background.
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          signal.addEventListener("abort", () => c.error(new DOMException("aborted", "AbortError")));
+        },
+      });
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    });
+    const client = new QueryClient();
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    const { unmount } = renderHook(() => useWorkspaceEvents(), {
+      wrapper: ({ children }) => createElement(QueryClientProvider, { client }, children),
+    });
+    try {
+      await vi.waitFor(() => expect(signals).toHaveLength(1));
+      const before = invalidate.mock.calls.filter((c) => c.length === 0).length;
+      restartEventStream();
+      await vi.waitFor(() => expect(signals).toHaveLength(2));
+      expect(signals[0]!.aborted).toBe(true);
+      expect(signals[1]!.aborted).toBe(false);
+      await vi.waitFor(() => expect(invalidate.mock.calls.filter((c) => c.length === 0).length).toBe(before + 1));
+    } finally {
+      unmount();
+      setFetch(original);
+    }
+    expect(signals[1]!.aborted).toBe(true);
   });
 });

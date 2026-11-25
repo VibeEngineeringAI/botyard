@@ -1,7 +1,7 @@
 import { Link, Outlet, useRouterState } from "@tanstack/react-router";
 import { useMemo } from "react";
 import { cn } from "../../lib/cn.ts";
-import { Button, Icon, SectionLabel } from "../../ui/index.ts";
+import { Button, ColumnHeader, Icon, SectionLabel, sideNavItem } from "../../ui/index.ts";
 import { useInstalls, useMarketplaceItems } from "./hooks.ts";
 import { BUILTIN_SOURCE, filterForTab, type BrowseTab } from "./logic.ts";
 import { RefreshRegistriesButton } from "./RefreshRegistries.tsx";
@@ -34,13 +34,11 @@ function SectionsColumn() {
   const updatesCount = filterForTab(items, "updates", installs.byItem).length;
   const sources = useMemo(() => [...new Set(items.map((i) => i.source).filter((s) => s !== BUILTIN_SOURCE))].sort(), [items]);
 
-  const row = "flex min-h-10 items-center gap-2.5 rounded-control px-2.5 text-[13px] text-ink hover:bg-sunken touch-target";
+  const row = sideNavItem(false);
   const current = "bg-sunken font-medium";
   return (
     <aside aria-label="Marketplace sections" className="flex min-w-0 flex-1 flex-col bg-surface">
-      <div className="flex min-h-14 items-center border-b border-line px-4">
-        <h2 className="m-0 font-display text-[18px] font-semibold">Marketplace</h2>
-      </div>
+      <ColumnHeader title="Marketplace" />
       <nav aria-label="Marketplace" className="flex flex-col gap-0.5 p-2">
         <Link to="/marketplace" search={{}} className={cn(row, onBrowse && tab !== "installed" && tab !== "updates" && current)} aria-current={onBrowse && tab !== "installed" && tab !== "updates" ? "page" : undefined}>
           Browse

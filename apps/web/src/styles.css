@@ -138,15 +138,27 @@
   }
 }
 
-/* Bot markdown. Streamdown supplies structure; spacing and type live here. */
+/*
+ * Markdown (bot messages, readmes). Streamdown supplies structure; spacing and
+ * type live here. These rules are unlayered on purpose so they beat the
+ * utilities Streamdown puts on its own elements (`space-y-4` on its wrapper
+ * div, `my-4` on code blocks): every block's margins are reset, then blocks
+ * are spaced evenly. The reset must come before the spacing rule (same
+ * specificity, so order decides).
+ */
 .md {
   overflow-wrap: anywhere;
 }
-.md > * + * {
-  margin-top: 0.6em;
-}
-.md :where(p, ul, ol, pre, blockquote, table) {
+.md > *,
+.md > div > * {
   margin-block: 0;
+}
+.md > * + *,
+.md > div > * + * {
+  margin-top: 0.75em;
+}
+.md :where(li) > :where(p, ul, ol) {
+  margin-block: 0.25em 0;
 }
 .md :where(ul, ol) {
   padding-left: 1.3em;
@@ -171,7 +183,7 @@
 }
 /* Streamdown code blocks, flattened to match tool output blocks. Unlayered, so it wins over utilities. */
 .md [data-streamdown="code-block"] {
-  margin: 0;
+  margin-inline: 0;
   padding: 0;
   gap: 0;
   border: 1px solid var(--line);

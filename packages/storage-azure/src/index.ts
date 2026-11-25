@@ -26,6 +26,7 @@ export default {
       new AzureBlobObjectStore({
         container: required(env.BOTYARD_AZURE_BLOB_CONTAINER, "BOTYARD_AZURE_BLOB_CONTAINER"),
         prefix: env.BOTYARD_AZURE_BLOB_PREFIX,
+        createIfMissing: env.BOTYARD_AZURE_BLOB_CREATE === "1",
         ...(env.BOTYARD_AZURE_STORAGE_CONNECTION_STRING
           ? { connectionString: env.BOTYARD_AZURE_STORAGE_CONNECTION_STRING }
           : {
@@ -57,6 +58,7 @@ export default {
       ),
       field("BOTYARD_AZURE_BLOB_CONTAINER", "Blob container name.", true),
       field("BOTYARD_AZURE_BLOB_PREFIX", "Literal prefix prepended to each object key."),
+      field("BOTYARD_AZURE_BLOB_CREATE", "Set to 1 to create a missing blob container."),
     ],
   },
 } satisfies StoragePlugin;

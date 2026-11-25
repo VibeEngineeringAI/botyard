@@ -310,6 +310,8 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
             </div>
           </Panel>
 
+          {/* Deliveries sit right under the endpoint (as in the design): they are what you come back to check. */}
+          {endpoint && <Deliveries endpointId={endpoint.id} />}
           <Panel title="Idempotency">
             <p className="m-0 max-w-[80ch] text-[13px]">
               Senders retry when they don't hear back in time, so the same event can arrive more than once. Each request carries a key that
@@ -372,7 +374,6 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
             <CurlExample url={endpoint.url} signature={endpoint.signature} idempotency={endpoint.idempotency} secret={secret} />
           </Panel>
         )}
-        {endpoint && <Deliveries endpointId={endpoint.id} />}
         {endpoint && (
           <div className="flex justify-end">
             <Button variant="danger" onClick={() => setConfirm("delete")}>

@@ -2,7 +2,7 @@ import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import { useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { useCallback, useMemo } from "react";
-import type { Message } from "@botyard/core";
+import type { ApprovalInput, Message } from "@botyard/core";
 import { api, getFetch, type List } from "../../lib/api.ts";
 import { apiUrl, authHeaders } from "../../lib/connection.ts";
 import { qk } from "../../lib/queryKeys.ts";
@@ -76,8 +76,8 @@ export function useConversationChat(conversationId: string) {
    */
   const respondToApproval = useCallback(
     async (view: ToolView, approved: boolean) => {
-      const approvalId = view.approval?.id;
-      const decision = { toolCallId: view.toolCallId, approvalId, approved };
+      const decision = approvalDecision(view, approved);
+      const approvalId = decision.approvalId;
       await api.conversations.answerApproval(conversationId, decision);
       if (approvalId && chat.messages.some((m) => m.parts.some((p) => (p as { toolCallId?: string }).toolCallId === view.toolCallId))) {
         void chat.addToolApprovalResponse({ id: approvalId, approved });
@@ -92,6 +92,12 @@ export function useConversationChat(conversationId: string) {
   );
 
   return { chat, historyQuery, messages, send, respondToApproval };
+}
+
+/** The body for the approvals route; `approvalId` binds the answer to the request on screen when the server gave one. */
+export function approvalDecision(view: Pick<ToolView, "toolCallId" | "approval">, approved: boolean): ApprovalInput {
+  const approvalId = view.approval?.id;
+  return approvalId ? { toolCallId: view.toolCallId, approvalId, approved } : { toolCallId: view.toolCallId, approved };
 }
 
 function markAnswered(m: Message, toolCallId: string, approved: boolean): Message {

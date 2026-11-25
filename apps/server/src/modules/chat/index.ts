@@ -2,7 +2,6 @@
  * The chat runtime: conversations, the streaming chat endpoint, tool approvals,
  * group-chat follow-ups and the BotRunner service. Wire contract: PROTOCOL.md.
  */
-import { z } from "zod";
 import { createUIMessageStreamResponse } from "ai";
 import { ApprovalInput, ChatRequest, ConversationInput, ConversationPatch, newId, type Bot, type Conversation, type Message } from "@botyard/core";
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
@@ -29,7 +28,6 @@ import {
 
 export type { ChatOptions } from "./engine.ts";
 
-const ApprovalDecision = ApprovalInput.extend({ approvalId: z.string().optional() });
 const MAX_USER_MESSAGE_CHARS = 200_000;
 export const WAITING_NOTICE = "The bots are waiting for you before they continue.";
 
@@ -54,7 +52,7 @@ async function expirePendingApprovals(ctx: AppContext, conversationId: string, l
         ? { ...part, state: "output-denied", approval: { ...(part.approval as object), approved: false, reason: EXPIRED_DENIAL } }
         : part,
     );
-    await recordMessage(ctx, { ...message, parts }, { touch: false, lock });
+    await recordMessage(ctx, { ...message, parts }, { touch: false, lock, updated: true });
   }
 }
 
@@ -245,11 +243,12 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           engine.track(async () => {
             try {
               const outcome = await turn.done;
-              await engine.titleIfNeeded(conversation.id, first, text);
               if (conversation.kind === "group" && !outcome.aborted) await followUps(conversation.id, queue, 1, useComputer, lock, { bot: first, outcome });
             } finally {
               await lock.release();
             }
+            // Titling is a model call and needs no lock; holding it here would refuse the user's next message.
+            await engine.titleIfNeeded(conversation.id, first, text);
           });
           return createUIMessageStreamResponse({ stream: turn.stream });
         } finally {
@@ -258,7 +257,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
       });
 
       app.post("/api/conversations/:id/approvals", async (c) => {
-        const input = await readJson(c, ApprovalDecision);
+        const input = await readJson(c, ApprovalInput);
         const conversation = await requireConversation(ctx, c.req.param("id"));
         const lock = await engine.lock(conversation.id, "approval");
         if (!lock) throw new TurnInProgressError();
@@ -270,12 +269,15 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           const found = await getMessage(ctx, conversation.id, recent[index]!.id);
           if (!found) throw new HttpError(404, "not_found", "There is no tool call with that id in this conversation.");
           const { message, version } = found;
-          const part = message.parts.find((p) => p.toolCallId === input.toolCallId)!;
+          const approvalOf = (p: Message["parts"][number]) => (p.approval as { id?: string } | undefined)?.id;
+          // With an approval id the decision is bound to that exact request, even if the provider reused the call id.
+          const part = input.approvalId !== undefined
+            ? message.parts.find((p) => p.toolCallId === input.toolCallId && approvalOf(p) === input.approvalId)
+            : message.parts.find((p) => p.toolCallId === input.toolCallId);
+          if (!part) throw new HttpError(409, "already_answered", "This approval belongs to a different tool call.");
           if (part.state !== "approval-requested") throw new HttpError(409, "already_answered", "This tool call is not waiting for approval.");
           if (message.author.type !== "bot") throw new HttpError(409, "already_answered", "This tool call is not waiting for approval.");
-          if (input.approvalId !== undefined) {
-            if ((part.approval as { id?: string })?.id !== input.approvalId) throw new HttpError(409, "already_answered", "This approval belongs to a different tool call.");
-          } else {
+          if (input.approvalId === undefined) {
             // Older clients send only the provider's call id. Refuse an ambiguous decision.
             let cursor: string | undefined;
             do {
@@ -286,7 +288,8 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
               cursor = page.cursor;
             } while (cursor);
           }
-          if (message.parts.filter(p => p.toolCallId === input.toolCallId).length !== 1 || index !== recent.length - 1) {
+          const candidates = message.parts.filter(p => p.toolCallId === input.toolCallId && (input.approvalId === undefined || approvalOf(p) === input.approvalId));
+          if (candidates.length !== 1 || index !== recent.length - 1) {
             throw new HttpError(409, "ambiguous_approval", "This decision cannot be matched to a unique current tool call.");
           }
           const answered = {
@@ -296,7 +299,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           };
           const updated: Message = { ...message, parts: message.parts.map((p) => (p === part ? answered : p)) };
           await putMessage(ctx, updated, { lock, version });
-          ctx.events.publish({ type: "message.created", conversationId: conversation.id, messageId: message.id });
+          ctx.events.publish({ type: "message.updated", conversationId: conversation.id, messageId: message.id });
           if (updated.parts.some((p) => p.state === "approval-requested")) return c.json({ ok: true });
 
           const bot = await getBot(ctx, message.author.botId);
@@ -335,8 +338,8 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
               if (continued) throw error;
               // Leave the decision recorded but say the continuation failed, so the user is not left waiting.
               const status = { type: "data-botyard-status", data: { incomplete: true, reason: "error", error: error instanceof Error ? error.message : String(error) } };
-              await putMessage(ctx, { ...updated, parts: [...updated.parts, status] }, { lock });
-              ctx.events.publish({ type: "message.created", conversationId: conversation.id, messageId: message.id });
+              await putMessage(ctx, { ...updated, parts: [...updated.parts, status], meta: { ...updated.meta, incomplete: true } }, { lock });
+              ctx.events.publish({ type: "message.updated", conversationId: conversation.id, messageId: message.id });
               throw error;
             } finally {
               ctx.events.publish({ type: "bot.working", conversationId: conversation.id, botId: bot.id, active: false });

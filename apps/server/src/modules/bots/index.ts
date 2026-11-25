@@ -8,7 +8,11 @@ import { changeWorkspace, listBots, palette, providerIds, readPatch } from "./wo
 
 async function validate(ctx: AppContext, input: unknown, bots: Bot[], previous?: Bot) {
   const parsed = Bot.safeParse(input);
-  if (!parsed.success) throw new HttpError(400, "invalid_request", "The bot settings are invalid.");
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const where = issue?.path.length ? `${issue.path.join(".")}: ` : "";
+    throw new HttpError(400, "invalid_request", `The bot settings are invalid: ${where}${issue?.message ?? "unknown problem"}`);
+  }
   const bot = parsed.data;
   if (bots.some(other => other.id !== bot.id && other.name.toLowerCase() === bot.name.toLowerCase())) {
     throw new HttpError(409, "conflict", `A bot named ${bot.name} already exists.`);

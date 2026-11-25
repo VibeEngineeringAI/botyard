@@ -17,6 +17,8 @@ export {
   EmptyState,
   ErrorState,
   PageHeader,
+  ColumnHeader,
+  sideNavItem,
   DefinitionList,
   type Tone,
 } from "./display.tsx";

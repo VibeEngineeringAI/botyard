@@ -5,7 +5,7 @@ import type { SettingsView } from "@botyard/core";
 import { api } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { Card, DefinitionList, ListSkeleton, Mono, PageHeader, Pill, QueryState } from "../../ui/index.ts";
+import { Card, ColumnHeader, DefinitionList, ListSkeleton, Mono, PageHeader, Pill, QueryState, sideNavItem } from "../../ui/index.ts";
 import { DeviceSettings } from "./DeviceSettings.tsx";
 import { ProvidersSection } from "./ProvidersSection.tsx";
 import { SettingsSection } from "./SettingsSection.tsx";
@@ -31,9 +31,7 @@ export function SettingsPage() {
   return (
     <div className="flex min-w-0 flex-1">
       <aside aria-label="Settings sections" className="hidden w-[280px] shrink-0 flex-col border-r border-line bg-surface shell:flex">
-        <div className="flex min-h-14 items-center border-b border-line px-4">
-          <h2 className="m-0 font-display text-[18px] font-semibold">Settings</h2>
-        </div>
+        <ColumnHeader title="Settings" />
         <nav className="flex flex-col gap-0.5 p-2">
           {sections.map((s) => (
             <a
@@ -45,7 +43,7 @@ export function SettingsPage() {
                 e.preventDefault();
                 document.getElementById(s.id)?.scrollIntoView({ behavior: "smooth", block: "start" });
               }}
-              className={cn("flex h-9 items-center rounded-control px-2.5 text-[14px] text-ink hover:bg-sunken hover:no-underline", hash === s.id && "bg-sunken font-medium")}
+              className={sideNavItem(hash === s.id)}
             >
               {s.label}
             </a>

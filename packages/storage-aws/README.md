@@ -11,6 +11,7 @@ Select `BOTYARD_DOCUMENTS=dynamodb` and `BOTYARD_OBJECTS=s3`. Install `@botyard/
 | `BOTYARD_S3_PREFIX` | Optional directory within the bucket. Dedicate this prefix to Botyard objects. |
 | `BOTYARD_S3_ENDPOINT` | Optional S3 endpoint override. |
 | `BOTYARD_S3_FORCE_PATH_STYLE` | Set to `1` for MinIO or path-style addressing. |
+| `BOTYARD_S3_CREATE_BUCKET` | Set to `1` to create the bucket if it does not exist (needs `s3:CreateBucket`). |
 | `AWS_REGION`, `AWS_PROFILE` | AWS region and optional profile. The SDK can also resolve the region from shared configuration. |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | Optional process environment credentials. The SDK uses its default credential chain, including workload roles and shared profiles. |
 

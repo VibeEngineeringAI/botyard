@@ -413,11 +413,12 @@ export class ChatEngine {
             inputTokens: metadata.inputTokens + (continued?.meta.inputTokens ?? 0),
             outputTokens: metadata.outputTokens + (continued?.meta.outputTokens ?? 0),
             ...(request.trigger ? { trigger: request.trigger } : (continued?.meta.trigger ? { trigger: continued.meta.trigger } : {})),
+            ...(incomplete ? { incomplete: true } : {}),
           },
           createdAt,
         };
         try {
-          await recordMessage(ctx, message, { lock: request.lock });
+          await recordMessage(ctx, message, { lock: request.lock, updated: continued !== undefined });
           if (model.costUsd) await addSpend(ctx, bot.id, model.costUsd);
         } finally {
           if (!readerGone) {

@@ -174,6 +174,7 @@ describe("BotRunner", () => {
     expect(prompt).toMatchObject({ role: "user", author: { type: "system" }, meta: { trigger: "routine:rt_1" }, parts: [{ type: "text", text: "Summarise today's tickets" }] });
     expect(answer).toMatchObject({ id: result.messageId, author: { type: "bot", botId: bot.id }, meta: { trigger: "routine:rt_1", provider: "prv_demo" } });
     expect(String(JSON.stringify(answer!.parts))).not.toContain("data-botyard-status");
+    expect(answer!.meta).not.toHaveProperty("incomplete");
     expect((await h.call("GET", "conversations")).items).toEqual([]);
     expect((await h.call("GET", "conversations?kind=run")).items.map((c: Conversation) => c.id)).toEqual([result.conversationId]);
     expect(h.events).toContainEqual({ type: "bot.working", conversationId: result.conversationId, botId: bot.id, active: true });
@@ -200,6 +201,7 @@ describe("BotRunner", () => {
     const runs = (await h.call("GET", "conversations?kind=run")).items;
     const [, answer] = await h.messages(runs[0].id);
     expect(answer!.parts.at(-1)).toMatchObject({ type: "data-botyard-status", data: { incomplete: true, reason: "aborted" } });
+    expect(answer!.meta.incomplete).toBe(true);
   });
 
   it("rejects unknown bots", async () => {

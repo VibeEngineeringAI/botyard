@@ -59,10 +59,11 @@ export function NewChatDialog({ open, onClose }: { open: boolean; onClose: () =>
       open={open}
       onClose={close}
       title="New chat"
+      onSubmit={submit}
       footer={
         <>
           <Button onClick={close}>Cancel</Button>
-          <Button variant="primary" disabled={!valid} loading={create.isPending} onClick={submit}>
+          <Button type="submit" variant="primary" disabled={!valid} loading={create.isPending}>
             {mode === "direct" ? "Start chat" : "Create group"}
           </Button>
         </>

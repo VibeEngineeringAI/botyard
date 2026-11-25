@@ -11,7 +11,8 @@ Select `BOTYARD_DOCUMENTS=cosmos` and `BOTYARD_OBJECTS=azure-blob`. The server n
 | `BOTYARD_COSMOS_CREATE` | Set to `1` for lazy key-authenticated creation of missing resources. |
 | `BOTYARD_AZURE_STORAGE_ACCOUNT_URL` | Blob service URL for DefaultAzureCredential. Required when the connection string is omitted. |
 | `BOTYARD_AZURE_STORAGE_CONNECTION_STRING` | Secret alternative to the account URL. Takes precedence when set. |
-| `BOTYARD_AZURE_BLOB_CONTAINER` | Required name of an existing private blob container. |
+| `BOTYARD_AZURE_BLOB_CONTAINER` | Required name of a private blob container. It must exist unless `BOTYARD_AZURE_BLOB_CREATE=1`. |
+| `BOTYARD_AZURE_BLOB_CREATE` | Set to `1` to create a missing container (needs permission to create containers). |
 | `BOTYARD_AZURE_BLOB_PREFIX` | Optional literal prefix. Include a trailing slash for a directory-style prefix. |
 
 ## Provision with Azure CLI

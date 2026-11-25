@@ -41,11 +41,15 @@ node apps/mobile/check-manifest.mjs
 
 For Play distribution configure a private upload keystore in the release build environment, set the version code and version name, then build a signed Android App Bundle. For App Store distribution assign the Apple Developer team and provisioning profile in Xcode, set the marketing version and build number, then Archive and distribute through App Store Connect.
 
-## WebView integration for the web maintainer
+## WebView integration
 
-- `apps/web/src/app/Shell.tsx` already reserves the bottom inset in the tab bar. Reserve the top and horizontal safe areas at the outer shell for edge-to-edge layouts. Capacitor SystemBars supplies Android insets and the document uses viewport-fit=cover.
-- `apps/web/src/features/chat/Composer.tsx` already pads its bottom inset. Verify on-screen keyboard open/close in a thread. If the keyboard covers the composer, size the flex shell in `Shell.tsx` to the visual viewport on resize and remove listeners on unmount. Android requests adjustResize.
-- `apps/web/src/app/router.tsx` uses browser history on Android's local HTTP(S) origin and hashes on iOS. Wire Android hardware Back to router history (dismiss an open dialog first, return to the system at the root). The mobile copy sets a root base URL for nested Android history entries.
-- `apps/web/src/lib/events.ts` retries a failed stream. On resume or visible-again, abort any suspended reader, start exactly one replacement stream and invalidate queries on reconnect.
+Handled in the web client (`apps/web/src/lib/native.ts`, wired in `Shell.tsx`), feature-detecting `window.Capacitor`:
+
+- Safe areas: the shell pads the top and side insets, the tab bar and composer the bottom one, drawers their edges.
+- Keyboard: the shell is sized to the visual viewport (`--app-height`), so the composer stays above the keyboard.
+- Android Back (needs `@capacitor/app`, a dependency of this package): closes the topmost dialog or drawer, else goes back in router history, else leaves the app.
+- Resume / network back: the live event stream is restarted at once (dropping a reader the OS suspended) and every query is refetched.
+
+Not yet verified on a device: keyboard resizing on iOS and Android, inset values on notched devices, and Back on Android hardware. Run `pnpm --filter @botyard/mobile sync` after installing so the App plugin is registered natively.
 
 The hosted PWA uses the manifest and install icons without a service worker. Offline startup would require a versioned asset list so each cached index and its lazy chunks update together. The native packages include their shell on disk.

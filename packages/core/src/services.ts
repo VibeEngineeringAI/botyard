@@ -56,6 +56,12 @@ export interface ComputerCoordinator {
   stop(computerId: string, options?: { force?: boolean; snapshot?: boolean; reason?: string }): Promise<Computer>;
   /** Saves the data disk to object storage now. */
   snapshot(computerId: string): Promise<Computer>;
+  /**
+   * Deletes a stopped or failed computer: its record, saved snapshot and local
+   * disk on this host. Does nothing while it is running. Optional: callers fall
+   * back to deleting the record and snapshot themselves.
+   */
+  remove?(computerId: string): Promise<void>;
   events(options?: { limit?: number; computerId?: string }): Promise<ComputerEvent[]>;
   getPolicy(): Promise<CoordinatorPolicy>;
   setPolicy(policy: CoordinatorPolicy): Promise<CoordinatorPolicy>;

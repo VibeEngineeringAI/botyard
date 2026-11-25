@@ -1,5 +1,6 @@
 import { ConditionFailedError, KEY_PATTERN, keys, type WebhookDelivery, type WebhookTarget } from "@botyard/core";
 import { type AppContext, need, notFound } from "../../context.ts";
+import { queryAll } from "../../lib/http.ts";
 
 export type Delivery = WebhookDelivery & {
   target: WebhookTarget;
@@ -57,9 +58,32 @@ export function stage(id: string, bytes: Buffer, expiresAt: number) {
   return chunksInRange(id, bytes, expiresAt, 0, firstBytes);
 }
 
+export class BodyUnavailableError extends Error {
+  constructor() {
+    super("The webhook body is unavailable.");
+    this.name = "BodyUnavailableError";
+  }
+}
+
+/**
+ * The marker written in the claim transaction (and before a manual retry), so
+ * a crash between acknowledging a delivery and enqueuing its job is found by
+ * `sweepPending` without scanning deliveries.
+ */
+export function pendingMarker(d: Pick<Delivery, "id" | "receivedAt">, at: number) {
+  return { type: "put" as const, sk: keys.deliveryPending(d.id), data: { deliveryId: d.id, at }, expiresAt: d.receivedAt + retention };
+}
+
+async function clearPending(ctx: AppContext, d: Delivery) {
+  await ctx.docs.delete(keys.hookPartition(d.endpointId), keys.deliveryPending(d.id));
+}
+
 export async function enqueueDelivery(ctx: AppContext, d: Delivery, replay?: { body: Buffer; digest: string }) {
   const queue = need(ctx, "queue");
-  if (await queue.get("webhooks", d.jobId)) return;
+  if (await queue.get("webhooks", d.jobId)) {
+    await clearPending(ctx, d);
+    return;
+  }
   const key = d.request.bodyKey!;
   const pk = keys.hookPartition(d.endpointId);
   const chunks = [];
@@ -78,7 +102,7 @@ export async function enqueueDelivery(ctx: AppContext, d: Delivery, replay?: { b
         // A different payload reused the key before the first uploader staged its
         // suffix. Acknowledge that original delivery; its matching replay repairs it.
         if (replay) return;
-        throw new Error("The webhook body is unavailable.");
+        throw new BodyUnavailableError();
       }
     }
     if (bytes) await ctx.objects.put(key, bytes, { contentType: d.request.contentType });
@@ -88,6 +112,46 @@ export async function enqueueDelivery(ctx: AppContext, d: Delivery, replay?: { b
     id: d.jobId,
     maxAttempts: d.maxAttempts,
   });
+  await clearPending(ctx, d);
+}
+
+/**
+ * Enqueues deliveries that were acknowledged but never enqueued (the process
+ * stopped between the two), once they are older than `graceMs`. It reads the
+ * endpoint list and, per endpoint, at most `limit` pending markers: a prefix
+ * query that normally returns nothing, never a scan of the deliveries. The job
+ * id is the delivery's job id, so a delivery enqueued twice runs once.
+ */
+export async function sweepPending(ctx: AppContext, options: { graceMs?: number; limit?: number } = {}) {
+  const graceMs = options.graceMs ?? 60_000;
+  const limit = options.limit ?? 25;
+  const endpoints = await queryAll<{ id: string }>(ctx.docs, keys.workspace, { prefix: keys.hook("") });
+  let enqueued = 0;
+  for (const { data: endpoint } of endpoints) {
+    const pk = keys.hookPartition(endpoint.id);
+    const { items } = await ctx.docs.query<{ deliveryId: string; at: number }>(pk, { prefix: keys.deliveryPending(""), limit });
+    for (const marker of items) {
+      if (marker.data.at > ctx.now() - graceMs) continue;
+      const doc = await ctx.docs.get<Delivery>(pk, keys.delivery(marker.data.deliveryId));
+      if (!doc || doc.data.status !== "received" || await ctx.docs.get(pk, "deleted")) {
+        await ctx.docs.delete(pk, marker.sk, { condition: { version: marker.version } }).catch((error) => {
+          if (!(error instanceof ConditionFailedError)) throw error;
+        });
+        continue;
+      }
+      try {
+        await enqueueDelivery(ctx, doc.data);
+        enqueued++;
+        ctx.log("webhooks", "enqueued a delivery that was acknowledged but not queued", { endpointId: endpoint.id, deliveryId: doc.data.id });
+      } catch (error) {
+        if (!(error instanceof BodyUnavailableError)) throw error;
+        // Only the sender's matching replay can supply the rest of this body; that path enqueues it.
+        ctx.log("webhooks", "a pending delivery's body is incomplete; waiting for the sender to replay it", { endpointId: endpoint.id, deliveryId: doc.data.id });
+        await clearPending(ctx, doc.data);
+      }
+    }
+  }
+  return enqueued;
 }
 
 /**

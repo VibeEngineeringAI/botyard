@@ -22,7 +22,7 @@ const toUI = (m: Message): BotyardUIMessage => ({
     botId: m.author.type === "bot" ? m.author.botId : undefined,
     author: m.author,                           // { type: "user" } | { type: "bot", botId } | { type: "system" }
     createdAt: m.createdAt,
-    ...m.meta,                                  // provider, model, fellBack, inputTokens, outputTokens, trigger
+    ...m.meta,                                  // provider, model, fellBack, inputTokens, outputTokens, trigger, incomplete
   },
 });
 ```
@@ -100,14 +100,14 @@ replaces the streamed one rather than duplicating it.
 If the model fails **before** producing anything, the server silently tries the bot's fallback models first.
 If every model fails, or a model fails **after** text was streamed, the stream carries an
 `{"type":"error","errorText":"..."}` chunk (a plain sentence, e.g. `No model could answer. The model provider "prv_x" does not exist. Pick another model in the bot's routing.`),
-then a `message-metadata` chunk `{ incomplete: true }`, then `finish`. The stored message keeps what was produced and
-ends with a `data-botyard-status` part (see §3). `useChat` exposes the error as `error`.
+then a `message-metadata` chunk `{ incomplete: true }`, then `finish`. The stored message keeps what was produced,
+has `meta.incomplete: true`, and ends with a `data-botyard-status` part (see §3). `useChat` exposes the error as `error`.
 
 ### Stop button
 
 `useChat().stop()` aborts the fetch. The server notices the disconnect, aborts the model call, releases the
-computer, and stores whatever was produced, with a status part `{ type: "data-botyard-status", data: { incomplete: true, reason: "aborted" } }`
-appended. Refetch the messages after stopping to get the stored version.
+computer, and stores whatever was produced with `meta.incomplete: true` and a status part
+`{ type: "data-botyard-status", data: { incomplete: true, reason: "aborted" } }` appended. Refetch the messages after stopping to get the stored version.
 
 ## 3. Parts you will see in assistant messages
 
@@ -136,7 +136,8 @@ Tool failures appear as `state: "output-error"` with a plain-sentence `errorText
 Data parts the server adds (render or ignore; they are never sent to the model):
 
 - `data-botyard-status`: `{ incomplete: true, reason: "aborted" | "error", error?: string }` — appended to a stored message
-  that did not finish. Show a small "stopped" / "failed" marker.
+  that did not finish. Show a small "stopped" / "failed" marker. New messages also carry `meta.incomplete: true`; the
+  status part is still written for older clients and is the only marker on messages stored before `meta.incomplete` existed.
 - `data-botyard-note`: `{ text: string }` — e.g. "The GitHub MCP server could not be reached; its tools were unavailable for this answer."
 
 ## 4. Tool approvals
@@ -159,16 +160,18 @@ native approval states, but the **answer goes to a Botyard route**, not back thr
    the same assistant message **on the server**: it publishes `bot.working {active:true}`; when there are several
    pending approvals in one message it waits until all are answered. Approved tools run; a denial becomes an
    `output-denied` tool part (the model is told "The user denied this tool call: <reason>") and the model reacts.
-5. When done it publishes `message.created` with the **same `messageId`** (the existing message was extended),
+   Recording the decision publishes `message.updated` for that message.
+5. When done it publishes `message.updated` with the **same `messageId`** (the existing message was extended),
    `conversation.changed`, and `bot.working {active:false}`. Refetch the messages and replace by id.
 
 Unattended runs (routines, webhooks, bot-to-bot) deny approval-gated tools automatically: the part goes straight to
 `output-denied` with `approval.isAutomatic: true` and reason "No one was present to approve this tool call.".
 
 If the user sends a new message instead of answering, pending approvals in the latest messages are closed as
-`output-denied` with reason "The user sent a new message instead of answering." (a `message.created` is published
+`output-denied` with reason "The user sent a new message instead of answering." (a `message.updated` is published
 for that message), and answering them afterwards returns `409 already_answered`.
-If continuing after an approval fails outright, the message gets a `data-botyard-status` part with `reason: "error"`.
+If continuing after an approval fails outright, the message gets `meta.incomplete: true` and a `data-botyard-status` part with
+`reason: "error"` (published as `message.updated`).
 `requireApprovalFor` matches exact tool names, including namespaced MCP names (`mcp_github__create_issue`).
 
 ## 5. Group chats (`kind: "group"`)
@@ -196,12 +199,16 @@ Emitted by the chat module:
 
 | event | when | client action |
 |---|---|---|
-| `message.created {conversationId, messageId}` | any message stored or extended (user, assistant, system; follow-ups; approval continuations; runs; bot-dm) | refetch that conversation's messages (upsert by id) |
+| `message.created {conversationId, messageId}` | a new message stored (user, assistant, system; follow-ups; runs; bot-dm) | refetch that conversation's messages (upsert by id) |
+| `message.updated {conversationId, messageId}` | a stored message changed: an approval decision, an approval continuation, a pending approval closed by a new message | refetch and replace that message by id |
 | `conversation.changed {conversationId}` | created, renamed/titled, `lastMessageAt`/preview changed, deleted | refetch the conversation list / header; a 404 on refetch means it was deleted |
 | `bot.working {conversationId, botId, active}` | a bot starts/stops answering **outside** the request stream (group follow-ups, approval continuations, routine/webhook runs, bot-to-bot) | typing indicator |
 
 The streamed first answer in `/api/chat` does not emit `bot.working` (the stream itself shows progress), but it
 does emit `message.created` for the user message and for the assistant message once stored.
+
+Events reach clients connected to any server process that shares the stores: each process also writes its events
+to the `workspace-events` partition and tails the others' (typically within 0.1–1 s).
 
 ## 7. Conversations
 
@@ -229,37 +236,3 @@ The server loads the newest 200 messages, shows each bot its own answers as assi
 results) and everyone else's as user turns (`Name: text`), shortens tool outputs older than the last 6 messages to
 2,000 characters, and then drops whole messages from the oldest end until about 96,000 characters (~24k tokens)
 remain, telling the model how many were left out. Data parts (`data-botyard-*`) are never sent to the model.
-
-## Requested core contract additions
-
-In `domain.ts`, add this field to the object inside `Message.meta`.
-
-```ts
-incomplete: z.boolean().optional(),
-```
-
-Add this member to the `WorkspaceEvent` union.
-
-```ts
-| { type: "message.updated"; conversationId: string; messageId: string }
-```
-
-In `api.ts`, add this field to `ApprovalInput` so typed clients can bind a decision to the approval shown on screen.
-
-```ts
-approvalId: z.string().optional(),
-```
-
-In `keys.ts`, add these members to `keys`. Direct chat indexes, bot DM indexes and spend records live in `keys.workspace`. The turn lock and its expiring holder record live in `keys.messages(conversationId)`. The last two helpers address immutable message parts in the object store.
-
-```ts
-directIndex: (botId: string) => `chatidx#direct#${botId}`,
-botDmIndex: (a: string, b: string) => `chatidx#botdm#${[a, b].sort().join("#")}`,
-spendKey: (botId: string, day: string) => `spend#${botId}#${day}`,
-turnLock: "lock#turn",
-turnHolder: (id: string) => `holder#${id}`,
-messagePartsPrefix: (conversationId: string) => `chat/${conversationId}/parts/`,
-messageParts: (conversationId: string, id: string) => `chat/${conversationId}/parts/${id}`,
-```
-
-After the schema change, set `meta.incomplete` when an answer stops early. Subscribe clients to `message.updated` before switching edit notifications from `message.created`. Old clients and stored messages use the status part documented above.
