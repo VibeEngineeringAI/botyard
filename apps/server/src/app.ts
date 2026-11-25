@@ -1,15 +1,19 @@
 import { randomBytes } from "node:crypto";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import { MemoryDocumentStore, MemoryObjectStore, type DocumentStore, type ObjectStore, type StoragePlugin } from "@botyard/core";
+import { MemoryDocumentStore, MemoryObjectStore, type DocumentStore, type ObjectStore, type StoragePlugin, type Viewer } from "@botyard/core";
 import { HttpError, type AppContext, type Config, type ServerModule } from "./context.ts";
 import { createSharedEventBus } from "./lib/events.ts";
+import { SERVICE_VIEWER, setViewer, TEST_VIEWER_HEADER } from "./lib/auth.ts";
 import { errorResponse } from "./lib/http.ts";
 import { createSecrets } from "./lib/secrets.ts";
 import { openStorage } from "./storage.ts";
 
 import settings from "./modules/settings/index.ts";
 import queue from "./modules/queue/index.ts";
+import auth from "./modules/auth/index.ts";
+import models from "./modules/models/index.ts";
+import compaction from "./modules/compaction/index.ts";
 import bots from "./modules/bots/index.ts";
 import coordinator from "./modules/coordinator/index.ts";
 import marketplace from "./modules/marketplace/index.ts";
@@ -18,7 +22,7 @@ import routines from "./modules/routines/index.ts";
 import webhooks from "./modules/webhooks/index.ts";
 
 /** Setup order. Modules must not rely on it: services are read lazily with `need()`. */
-export const MODULES: ServerModule[] = [settings, queue, bots, coordinator, marketplace, chat, routines, webhooks];
+export const MODULES: ServerModule[] = [settings, queue, auth, models, bots, coordinator, marketplace, chat, compaction, routines, webhooks];
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
   const port = Number(env.BOTYARD_PORT ?? 8787);
@@ -47,6 +51,8 @@ export interface CreateAppOptions {
   /** Which modules to set up. Default: all. */
   modules?: ServerModule[];
   silent?: boolean;
+  /** Tests only: let a request act as any viewer by sending the `x-botyard-test-viewer` header (JSON `Viewer`). */
+  testViewers?: boolean;
 }
 
 export interface BotyardApp {
@@ -115,12 +121,23 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
 
   const app = new Hono();
   app.use("/api/*", cors({ origin: (origin) => origin || "*", allowHeaders: ["authorization", "content-type"], exposeHeaders: ["x-vercel-ai-ui-message-stream"] }));
+  // Skeleton auth: the server token (when set) is required, and every caller is the service admin.
+  // The auth module replaces this with sessions, roles and the route rules in @botyard/core (management.ts).
   app.use("/api/*", async (c, next) => {
-    if (config.apiToken && c.req.method !== "OPTIONS") {
+    if (c.req.method === "OPTIONS") return next();
+    if (options.testViewers) {
+      const header = c.req.header(TEST_VIEWER_HEADER);
+      if (header) {
+        setViewer(c, JSON.parse(header) as Viewer);
+        return next();
+      }
+    }
+    if (config.apiToken) {
       const header = c.req.header("authorization") ?? "";
       const token = header.startsWith("Bearer ") ? header.slice(7) : c.req.query("token");
       if (token !== config.apiToken) throw new HttpError(401, "unauthorized", "Missing or wrong API token");
     }
+    setViewer(c, SERVICE_VIEWER);
     await next();
   });
   app.onError((error, c) => {

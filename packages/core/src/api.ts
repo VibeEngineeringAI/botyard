@@ -5,23 +5,65 @@
  * - JSON in, JSON out. Timestamps are epoch milliseconds.
  * - Lists return `{ items: T[], cursor?: string }`; pass `?cursor=` for the next page.
  * - Errors return a non-2xx status and `{ error: { code: string, message: string } }`.
- * - If the server has BOTYARD_API_TOKEN set, every /api request needs `Authorization: Bearer <token>`.
+ * - Every /api route needs a signed-in user: a session cookie (browsers) or `Authorization: Bearer <session token>`
+ *   (desktop and mobile apps). The server's BOTYARD_API_TOKEN, when set, is also accepted as a bearer and acts as an admin
+ *   (for scripts). Public exceptions: /api/health, /api/auth/config, /api/auth/login, /api/auth/setup,
+ *   /api/auth/oidc/*, /api/auth/exchange, and /hooks/*.
+ * - Two roles (see management.ts). Routes marked [admin] answer 403 `forbidden` to members. Members also get reduced
+ *   shapes wherever models could show: bots as `MemberBot`, messages and the chat stream without model, provider, token
+ *   or routing metadata, and no admin-only live events.
+ * - Conversations belong to the person who started them. People see their own conversations and the group chats they
+ *   are members of; anything else answers 404. Admins get no extra access to conversation text.
  *
  * Routes (owner module in brackets)
  *
  * [settings]
  *   GET    /api/health                               -> Health
- *   GET    /api/settings                             -> SettingsView
- *   POST   /api/settings/storage/test                -> StorageTestResult
+ *   GET    /api/settings                             -> SettingsView                      [admin]
+ *   POST   /api/settings/storage/test                -> StorageTestResult                 [admin]
  *   GET    /api/events                               -> text/event-stream of WorkspaceEvent (`data: <json>`)
  *
+ * [auth]  (types in management.ts)
+ *   GET    /api/auth/config                          -> AuthConfig                        (public)
+ *   POST   /api/auth/setup           SetupInput      -> LoginResult                       (public; only while no user exists)
+ *   POST   /api/auth/login           LoginInput      -> LoginResult                       (public; throttled)
+ *   POST   /api/auth/logout                          -> { ok: true }
+ *   GET    /api/auth/me                              -> PublicUser
+ *   PATCH  /api/auth/me              AccountPatch    -> PublicUser
+ *   GET    /api/auth/oidc/start                      -> 302 to the identity provider      (public; ?redirect=<path or app deep link>)
+ *   GET    /api/auth/oidc/callback                   -> 302 back to the app               (public; sets the cookie, or passes a one-time code to a deep link)
+ *   POST   /api/auth/exchange        { code }        -> LoginResult                       (public; trades the one-time code)
+ *   GET    /api/users                                -> { items: PublicUser[] }           [admin]
+ *   POST   /api/users                UserInput       -> PublicUser                        [admin]
+ *   PATCH  /api/users/:id            UserPatch       -> PublicUser                        [admin]
+ *   DELETE /api/users/:id                            -> { ok: true }                      [admin]
+ *
+ * [models]  (types in management.ts; every route is [admin])
+ *   GET    /api/models/profiles                      -> { items: ModelProfile[] }
+ *   POST   /api/models/profiles      ModelProfileInput -> ModelProfile
+ *   PATCH  /api/models/profiles/:id  ModelProfilePatch -> ModelProfile
+ *   DELETE /api/models/profiles/:id                  -> { ok: true }                      (409 while a policy lists it)
+ *   GET    /api/models/policies                      -> { items: ModelPolicy[] }
+ *   POST   /api/models/policies      ModelPolicyInput -> ModelPolicy
+ *   GET    /api/models/policies/:id                  -> ModelPolicy
+ *   PATCH  /api/models/policies/:id  ModelPolicyPatch -> ModelPolicy
+ *   DELETE /api/models/policies/:id                  -> { ok: true }                      (409 for the default, or while a bot uses it)
+ *   POST   /api/models/policies/:id/default          -> ModelPolicy                       (makes it the workspace default)
+ *   POST   /api/models/policies/:id/preview PolicyPreviewInput -> PolicyPreview
+ *   GET    /api/routing/decisions                    -> { items: RoutingDecision[], cursor? }   (newest first; ?botId, ?tier, ?profileId, ?task, ?conversationId)
+ *   GET    /api/routing/decisions/:id                -> RoutingDecision
+ *   GET    /api/routing/summary                      -> RoutingSummary                    (?days=7)
+ *   PUT    /api/conversations/:id/tier { tier: ComplexityTier | null } -> { ok: true }    (pin or unpin; metadata only, works on any conversation)
+ *
  * [bots]
- *   GET    /api/providers                            -> { items: PublicProvider[] }
+ *   GET    /api/providers                            -> { items: PublicProvider[] }       (all /api/providers routes are [admin])
  *   POST   /api/providers            ProviderInput   -> PublicProvider
  *   PATCH  /api/providers/:id        ProviderPatch   -> PublicProvider
  *   DELETE /api/providers/:id                        -> { ok: true }
  *   POST   /api/providers/:id/test                   -> { ok: boolean, message: string, latencyMs?: number }
  *   GET    /api/providers/:id/models                 -> { items: { id: string, name?: string, contextLength?: number }[] }
+ *   (Bots: admins get `Bot`; members get `MemberBot`. A member's POST or PATCH that carries `routing`,
+ *    `modelPolicyId` or `pinnedTier` answers 403 `forbidden_field`; a bot they create uses the default policy.)
  *   GET    /api/bots                                 -> { items: Bot[] }
  *   POST   /api/bots                 BotInput        -> Bot
  *   GET    /api/bots/:id                             -> Bot
@@ -37,6 +79,9 @@
  *   GET    /api/conversations/:id/messages           -> { items: Message[], cursor? }  (oldest first; ?limit, ?cursor)
  *   POST   /api/chat                 ChatRequest     -> AI SDK UI message stream (what `useChat` + DefaultChatTransport consume)
  *   POST   /api/conversations/:id/approvals ApprovalInput -> { ok: true }   (answers a pending tool approval)
+ *   GET    /api/conversations/:id/checkpoints        -> { items: Checkpoint[] }           (participants; newest first)
+ *   POST   /api/conversations/:id/compact            -> Checkpoint                        (participants; compacts now, 409 if there is nothing to compact)
+ *   PUT    /api/conversations/:id/messages/:messageId/pin { pinned: boolean } -> Message  (participants)
  *
  * [coordinator]
  *   GET    /api/computers                            -> { items: Computer[] }
@@ -47,7 +92,7 @@
  *   POST   /api/computers/:id/exec   { command: string, timeoutMs?: number } -> ExecResult   (takes a short lease)
  *   GET    /api/computers/events                     -> { items: ComputerEvent[] }   (newest first; ?limit, ?computerId)
  *   GET    /api/coordinator/policy                   -> CoordinatorPolicy
- *   PUT    /api/coordinator/policy   CoordinatorPolicy -> CoordinatorPolicy
+ *   PUT    /api/coordinator/policy   CoordinatorPolicy -> CoordinatorPolicy             [admin]
  *
  * [routines]
  *   GET    /api/routines                             -> { items: Routine[] }
@@ -74,7 +119,7 @@
  * [marketplace]
  *   GET    /api/marketplace/items                    -> { items: MarketplaceItemSummary[] }   (?type, ?q, ?category)
  *   GET    /api/marketplace/items/:id                -> MarketplaceItem & { install?: PublicInstall }
- *   POST   /api/marketplace/refresh                  -> { registries: RegistryReport[] }   (re-fetches BOTYARD_REGISTRIES)
+ *   POST   /api/marketplace/refresh                  -> { registries: RegistryReport[] }   [admin] (re-fetches BOTYARD_REGISTRIES)
  *   GET    /api/installs                             -> { items: PublicInstall[] }
  *   PUT    /api/installs/:itemId     InstallInput    -> PublicInstall   (idempotent: installs or updates)
  *   DELETE /api/installs/:itemId                     -> { ok: true }

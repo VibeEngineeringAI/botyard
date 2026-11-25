@@ -424,6 +424,39 @@ export function forMemberStreamMetadata(metadata: Record<string, unknown>): Reco
   return safe;
 }
 
+// --- Who may call what --------------------------------------------------------
+
+/** Routes that need no sign-in. Matched against the request path. */
+export const PUBLIC_ROUTES: readonly RegExp[] = [
+  /^\/api\/health$/,
+  /^\/api\/auth\/(config|login|setup|exchange)$/,
+  /^\/api\/auth\/oidc\/(start|callback)$/,
+  /^\/hooks\//,
+];
+
+/** Routes only an admin may call. `methods: "*"` means every method. Everything else needs any signed-in user. */
+export const ADMIN_ROUTES: readonly { methods: "*" | readonly string[]; pattern: RegExp }[] = [
+  { methods: "*", pattern: /^\/api\/providers(\/|$)/ },
+  { methods: "*", pattern: /^\/api\/models(\/|$)/ },
+  { methods: "*", pattern: /^\/api\/routing(\/|$)/ },
+  { methods: "*", pattern: /^\/api\/users(\/|$)/ },
+  { methods: "*", pattern: /^\/api\/settings(\/|$)/ },
+  { methods: ["PUT"], pattern: /^\/api\/coordinator\/policy$/ },
+  { methods: ["POST"], pattern: /^\/api\/marketplace\/refresh$/ },
+  { methods: ["PUT"], pattern: /^\/api\/conversations\/[^/]+\/tier$/ },
+];
+
+export function isPublicRoute(path: string): boolean {
+  return PUBLIC_ROUTES.some((pattern) => pattern.test(path));
+}
+
+export function isAdminRoute(method: string, path: string): boolean {
+  return ADMIN_ROUTES.some((rule) => rule.pattern.test(path) && (rule.methods === "*" || rule.methods.includes(method.toUpperCase())));
+}
+
+/** Live events a member must not receive. */
+export const ADMIN_EVENT_TYPES: readonly string[] = ["routing.decision", "models.changed"];
+
 // --- Service other modules use (implemented by the `models` module) ----------
 
 export interface ResolvedModels {

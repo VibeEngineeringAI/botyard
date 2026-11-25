@@ -5,6 +5,7 @@
  * service; they never leave the server (see the `Public*` types).
  */
 import { z } from "zod";
+import { ComplexityTier } from "./management.ts";
 
 export const WORKSPACE_ID = "default";
 
@@ -84,7 +85,16 @@ export const Bot = z.object({
   instructions: z.string().max(20_000).default(""),
   color: z.string().regex(/^#[0-9a-fA-F]{6}$/),
   glyph: BotGlyph,
-  routing: ModelRouting,
+  /**
+   * A pinned model with fallbacks. Optional: a bot without it uses a model
+   * policy (`modelPolicyId`, else the workspace default policy). When both are
+   * set the policy decides and this is the last resort.
+   */
+  routing: ModelRouting.optional(),
+  /** The admin-managed policy that picks this bot's models per task and complexity. */
+  modelPolicyId: z.string().optional(),
+  /** Admin override: always treat this bot's turns as this complexity tier. */
+  pinnedTier: ComplexityTier.optional(),
   computer: ComputerSpec,
   /** Which bots this bot may message: all of them, or a list of bot ids. */
   canMessage: z.union([z.literal("all"), z.array(z.string())]).default("all"),
@@ -112,6 +122,16 @@ export const Conversation = z.object({
   botIds: z.array(z.string()).min(1),
   /** Group chats: how many bot turns may follow one user message before the bots must wait. */
   maxBotTurns: z.number().int().min(1).max(12).default(3),
+  /** The person who started it. Absent for bot-to-bot and unattended conversations, and for data from before accounts existed. */
+  ownerId: z.string().optional(),
+  /** Other people in a group chat. The owner is always a participant. */
+  memberIds: z.array(z.string()).default([]),
+  /** Admin override: always treat this conversation's turns as this complexity tier. */
+  pinnedTier: ComplexityTier.optional(),
+  /** Where the complexity router stands: the tier in force and how many lower assessments in a row it has seen. */
+  complexity: z.object({ tier: ComplexityTier, lowerStreak: z.number().int().default(0) }).optional(),
+  /** The newest compaction checkpoint, if any (see `Checkpoint`). */
+  latestCheckpointId: z.string().optional(),
   lastMessageAt: z.number().optional(),
   lastMessagePreview: z.string().max(200).optional(),
   createdAt: z.number(),
@@ -133,6 +153,10 @@ export const Message = z.object({
   role: z.enum(["user", "assistant", "system"]),
   /** AI SDK UIMessage parts, stored as produced (text, reasoning, tool-*, data-*, file ...). */
   parts: z.array(z.record(z.string(), z.unknown())),
+  /** Always sent to the model verbatim, even after compaction. */
+  pinned: z.boolean().optional(),
+  /** The person who wrote it (user messages). */
+  userId: z.string().optional(),
   meta: z
     .object({
       provider: z.string().optional(),
@@ -142,6 +166,8 @@ export const Message = z.object({
       inputTokens: z.number().optional(),
       outputTokens: z.number().optional(),
       trigger: z.string().optional(),
+      /** Id of the `RoutingDecision` behind this answer. Admin-only, like the model fields above. */
+      routingId: z.string().optional(),
       /** True when the answer stopped early (stopped by the user, an error, or a dropped connection). */
       incomplete: z.boolean().optional(),
     })
@@ -449,4 +475,8 @@ export type WorkspaceEvent =
   | { type: "routine.changed"; routineId: string }
   | { type: "routine.run"; routineId: string; runId: string; status: RoutineRun["status"] }
   | { type: "webhook.delivery"; endpointId: string; deliveryId: string; status: WebhookDelivery["status"] | "duplicate" }
-  | { type: "install.changed"; itemId: string };
+  | { type: "install.changed"; itemId: string }
+  | { type: "checkpoint.created"; conversationId: string; checkpointId: string }
+  /** Admin-only events: never delivered to members. */
+  | { type: "routing.decision"; decisionId: string }
+  | { type: "models.changed" };

@@ -2,14 +2,17 @@ import type { Hono } from "hono";
 import type {
   BotCapabilities,
   BotRunner,
+  Compactor,
   ComputerCoordinator,
   DocumentStore,
   EventBus,
   JobQueue,
+  ModelDirectory,
   ObjectStore,
   RoutineRunner,
   Secrets,
   StoragePlugin,
+  TextModel,
 } from "@botyard/core";
 
 export interface Config {
@@ -38,6 +41,9 @@ export interface Services {
   capabilities?: BotCapabilities;
   queue?: JobQueue;
   routines?: RoutineRunner;
+  models?: ModelDirectory;
+  text?: TextModel;
+  compactor?: Compactor;
 }
 
 export interface AppContext {

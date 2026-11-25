@@ -24,6 +24,16 @@
  * hook#<endpointId>          idem#<sha256 of key>        idempotency record -> delivery id (with expiry)
  * hook#<endpointId>          dlv#<deliveryId>            WebhookDelivery (ids sort by time)
  * hook#<endpointId>          pending#<deliveryId>        marker: acknowledged delivery not yet enqueued
+ * ws#default                 user#<id>                   User
+ * ws#default                 useremail#<sha256>          -> user id (unique email)
+ * ws#default                 useroidc#<sha256>           -> user id (identity provider subject)
+ * session#<sha256 of token>  session                     Session (expires)
+ * usersessions#<userId>      sess#<sha256 of token>      index of a user's sessions
+ * ws#default                 mprofile#<id>               ModelProfile
+ * ws#default                 mpolicy#<id>                ModelPolicy; mpolicy-default -> the default policy's id
+ * routing#<YYYY-MM-DD>       dec#<decisionId>            RoutingDecision (expires)
+ * ws#default                 cxh#<userId>#<botId>        recent complexity history
+ * conv#<conversationId>      ckpt#<checkpointId>         Checkpoint
  * catalog                    item#<itemId>               MarketplaceItem
  * ws#default                 install#<itemId>            Install
  * queue#<name>               job#<jobId>                 Job
@@ -75,6 +85,30 @@ export const keys = {
   delivery: (id: string) => `dlv#${id}`,
   /** A delivery that was acknowledged but whose job may not be enqueued yet (endpoint partition). */
   deliveryPending: (deliveryId: string) => `pending#${deliveryId}`,
+  // Accounts (see management.ts). Emails and identity-provider subjects are hashed: they contain characters keys may not.
+  user: (id: string) => `user#${id}`,
+  userByEmail: (emailSha256: string) => `useremail#${emailSha256}`,
+  userByOidc: (issuerAndSubjectSha256: string) => `useroidc#${issuerAndSubjectSha256}`,
+  /** One partition per session, read by key on every request. */
+  sessionPartition: (tokenSha256: string) => `session#${tokenSha256}`,
+  session: "session",
+  /** A user's sessions, for sign-out everywhere (partition `usersessions#<userId>`). */
+  userSessions: (userId: string) => `usersessions#${userId}`,
+  userSession: (tokenSha256: string) => `sess#${tokenSha256}`,
+  authSetup: "auth#setup",
+  authThrottle: "auth-throttle",
+  oidcState: (state: string) => `oidc-state#${state}`,
+  // Models and routing
+  modelProfile: (id: string) => `mprofile#${id}`,
+  modelPolicy: (id: string) => `mpolicy#${id}`,
+  defaultModelPolicy: "mpolicy-default",
+  /** Routing decisions, one partition per UTC day (`day` as YYYY-MM-DD) so no partition grows without bound. */
+  routingDay: (day: string) => `routing#${day}`,
+  routingDecision: (id: string) => `dec#${id}`,
+  /** Recent complexity history of one person with one bot (workspace partition). */
+  complexityHistory: (userId: string, botId: string) => `cxh#${userId}#${botId}`,
+  /** Compaction checkpoints live in the conversation's partition. */
+  checkpoint: (id: string) => `ckpt#${id}`,
   catalog: "catalog",
   catalogItem: (id: string) => `item#${id}`,
   install: (itemId: string) => `install#${itemId}`,

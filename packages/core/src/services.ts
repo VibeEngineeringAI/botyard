@@ -3,7 +3,8 @@
  * one of these and puts it on the app context; other modules depend only on
  * the interface, never on another module's files.
  */
-import type { Computer, ComputerEvent, CoordinatorPolicy, McpSpec, RoutineRun, WorkspaceEvent } from "./domain.ts";
+import type { Computer, ComputerEvent, CoordinatorPolicy, McpSpec, Message, RoutineRun, WorkspaceEvent } from "./domain.ts";
+import type { Checkpoint, CompactionSettings, ModelChoice, TaskKind } from "./management.ts";
 
 // --- Computers (implemented by the coordinator module) -----------------------
 
@@ -196,6 +197,61 @@ export interface JobQueue {
   process<T>(queue: string, handler: (job: Job<T>) => Promise<void>, options?: ProcessOptions): { stop(): Promise<void> };
   /** Claims and runs due jobs once, then returns how many ran. For tests. */
   drain(queue: string): Promise<number>;
+}
+
+// --- Internal model calls (implemented by the chat module) -------------------
+
+export interface TextModel {
+  /**
+   * One-shot text generation for an internal task (summaries, titles, the
+   * complexity judge), routed through the bot's model policy like any other
+   * call and recorded as a RoutingDecision.
+   */
+  generate(request: {
+    botId: string;
+    conversationId: string;
+    task: TaskKind;
+    system?: string;
+    prompt: string;
+    maxOutputTokens?: number;
+    signal?: AbortSignal;
+  }): Promise<{ text: string; choice: ModelChoice; inputTokens?: number; outputTokens?: number }>;
+  /** The one token estimator every module budgets with (roughly 4 characters per token; no network). */
+  estimateTokens(text: string): number;
+}
+
+// --- Compaction (implemented by the compaction module) -----------------------
+
+/** What a bot is shown of a conversation: the newest checkpoint's summary, then everything after it. */
+export interface ConversationContext {
+  checkpoint?: Checkpoint;
+  /** Messages newer than the checkpoint (all messages when there is none), oldest first. */
+  messages: Message[];
+  /** Pinned messages the checkpoint covers, oldest first. They are sent verbatim as well. */
+  pinned: Message[];
+}
+
+export interface CompactOptions {
+  /** Whose model policy writes the summary. */
+  botId: string;
+  /** Tokens the context may use (the trigger ratio already applied). */
+  budgetTokens: number;
+  settings: CompactionSettings;
+}
+
+/**
+ * Compaction never edits or deletes messages: it adds Checkpoint records.
+ * At most one compaction runs per conversation at a time, across processes.
+ */
+export interface Compactor {
+  contextFor(conversationId: string): Promise<ConversationContext>;
+  /**
+   * Writes a new checkpoint if the context is over budget (or always, with
+   * `force`). Resolves the checkpoint, or null when there was nothing to do.
+   */
+  compact(conversationId: string, options: CompactOptions & { reason: Checkpoint["reason"]; force?: boolean }): Promise<Checkpoint | null>;
+  /** Queues a background check after a turn. Calls for the same conversation collapse into one job. */
+  schedule(conversationId: string, options: CompactOptions): Promise<void>;
 }
 
 // --- Events and secrets (provided by the server skeleton) --------------------
