@@ -25,7 +25,7 @@ function exchangeOnce(code: string): Promise<{ result: LoginResult; redirect: st
     p = flow
       ? api.auth.exchange({ code, verifier: flow.verifier }).then((result) => ({ result, redirect: flow.redirect }))
       : Promise.reject(new Error(NOT_STARTED_HERE));
-    // Kept for the page's life: the screen can remount after signing in, while the code is still in the address.
+    // Kept until sign-in completes: the screen can remount while the code is still in the address.
     exchanges.set(code, p);
   }
   return p;
@@ -85,6 +85,9 @@ export function AuthCallbackPage() {
       .then(({ result, redirect }) => {
         completeSignIn(client, result);
         router.history.replace(redirect);
+        // The code has left the address, so its outcome is not needed again. Keeping it would let the
+        // same link, delivered a second time, sign this account in without the "switch accounts" question.
+        exchanges.delete(code);
       })
       .catch((err: unknown) =>
         setStep({ kind: "error", message: signInError(err, "This sign-in link has expired or was already used. Sign in again.") }),

@@ -80,13 +80,13 @@ Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-r
 The server sends only the API. Wherever the web build (`apps/web/dist`) is served, a deployment should add:
 
 ```
-Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; media-src 'self' blob:; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'
+Content-Security-Policy: frame-ancestors 'none'
 Strict-Transport-Security: max-age=63072000; includeSubDomains
 X-Content-Type-Options: nosniff
 Referrer-Policy: no-referrer
 ```
 
-If the API is on another origin than the pages, add it to `connect-src` (and to `img-src` for images served by the API). `img-src` without remote hosts also stops message attachments from making viewers' browsers fetch arbitrary addresses. Send HSTS only over https, and add `preload` only once every subdomain is on https. CORS answers trusted origins with credentials, app origins without, and nobody else. `GET /api/health` stays public but answers anonymous callers and members with `{ ok, version }` only.
+The web build already carries its full policy in a meta tag, written by the build with the hash of its one inline script; a meta tag cannot set `frame-ancestors`, which is why the header adds only that. Do not repeat `script-src` in the header without that hash: both policies must pass, and the page's theme script would be blocked. `docs/security/client-headers.md` has the details, including how to allow an API on another origin (`VITE_API_URL`, `BOTYARD_CSP_CONNECT_SRC`). Send HSTS only over https, and add `preload` only once every subdomain is on https. CORS answers trusted origins with credentials, app origins without, and nobody else. `GET /api/health` stays public but answers anonymous callers and members with `{ ok, version }` only.
 
 ### Single sign-on (OpenID Connect)
 

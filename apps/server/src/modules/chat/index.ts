@@ -287,6 +287,11 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         const patch = await readJson(c, ConversationPatch);
         const id = c.req.param("id");
         const existing = await readableConversation(ctx, viewer, id);
+        // A conversation's settings (title, bots, turn limit, people) belong to whoever started it.
+        // Other participants take part; they do not reconfigure it. Conversations with no owner (older data) stay open.
+        if (existing.ownerId && existing.ownerId !== viewer.userId) {
+          throw new HttpError(403, "not_owner", "Only the person who started this chat can change its settings.");
+        }
         let memberIds: string[] | undefined;
         if (patch.memberIds !== undefined || patch.memberEmails !== undefined) {
           if (existing.kind !== "group" || !existing.ownerId) throw new HttpError(400, "invalid_request", "Only a group chat someone started can include other people.");

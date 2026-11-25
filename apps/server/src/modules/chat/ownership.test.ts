@@ -166,6 +166,22 @@ describe("people in a conversation", () => {
     expect(await anonymous(h, `conversations/${group.id}/people`)).toBe(401);
   });
 
+  it("lets only the person who started a group change its title, bots, turn limit or people", async () => {
+    h = await startHarness();
+    const { alice, bob } = await people(h);
+    const atlas = await h.addBot("Atlas");
+    const mira = await h.addBot("Mira");
+    const juno = await h.addBot("Juno");
+    const group = await h.call("POST", "conversations", { kind: "group", botIds: [atlas.id, mira.id], memberIds: ["bob"] }, 201, alice);
+    for (const patch of [{ title: "Bob's now" }, { botIds: [atlas.id, juno.id] }, { maxBotTurns: 12 }, { memberIds: [] }]) {
+      const refused = await h.call("PATCH", `conversations/${group.id}`, patch, 403, bob);
+      expect(refused.error.code, JSON.stringify(patch)).toBe("not_owner");
+    }
+    const unchanged = await h.call("GET", `conversations/${group.id}`, undefined, 200, bob);
+    expect(unchanged).toMatchObject({ botIds: [atlas.id, mira.id], memberIds: ["bob"] });
+    expect((await h.call("PATCH", `conversations/${group.id}`, { title: "Launch" }, 200, alice)).title).toBe("Launch");
+  });
+
   it("adds people by email, rejecting unknown and disabled addresses alike", async () => {
     h = await startHarness();
     const { alice, bob } = await people(h);

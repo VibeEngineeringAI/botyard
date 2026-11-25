@@ -234,6 +234,19 @@ describe("single sign-on return (desktop and mobile)", () => {
     expect(getSessionToken()).toBe("tok_secret");
   });
 
+  it("does not replay a finished sign-in when the same link arrives again", async () => {
+    setApiBaseUrl("https://botyard.example.com");
+    await beginSsoFlow("/chats");
+    const api = mockApi({ "POST /api/auth/exchange": () => login(), "GET /api/auth/me": () => signedOut() });
+    const first = renderApp("/auth?code=replay1234567");
+    expect(await screen.findByText("Signed in as Mo Member")).toBeTruthy();
+    first.unmount();
+    // The same link again, with no flow pending: refused, and nothing is sent.
+    renderApp("/auth?code=replay1234567");
+    expect((await screen.findByRole("alert")).textContent).toBe("This sign-in link was not started from this device.");
+    expect(api.writes()).toHaveLength(1);
+  });
+
   it("uses a verifier once: a second link afterwards is not traded", async () => {
     setApiBaseUrl("https://botyard.example.com");
     await beginSsoFlow("/chats");

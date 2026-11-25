@@ -15,7 +15,7 @@ two policies must satisfy both.
 | `font-src` | `'self' data:` | same |
 | `connect-src` | `'self'`, the origin of `VITE_API_URL`, and each origin in `BOTYARD_CSP_CONNECT_SRC` | `'self' https: http:`; the mobile copy step drops `http:` unless built with `BOTYARD_LAN_HTTP=1` |
 | `object-src`, `frame-src` | `'none'` | same |
-| `base-uri`, `form-action` | `'self'` | same |
+| `base-uri`, `form-action` | `'self'` | same (the desktop shell's own header policy sends `'none'` for both) |
 
 **The server address is chosen per device.** In the web build the client refuses an address the policy does not
 list, with a plain sentence, so the token never goes to an origin the browser would block anyway. To let a hosted web
@@ -38,8 +38,8 @@ blocks. Keep the system WebView updated.
 
 ## Headers a web deployment must send
 
-A meta tag cannot set these. Send them from whatever serves the built files (the Botyard server, a reverse proxy or a
-static host):
+A meta tag cannot set these. Send them from whatever serves the built files (a reverse proxy or a static host; the Botyard
+server serves only the API):
 
 ```
 Content-Security-Policy: frame-ancestors 'none'
