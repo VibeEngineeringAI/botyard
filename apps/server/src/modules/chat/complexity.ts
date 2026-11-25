@@ -167,8 +167,8 @@ export function extractSignals(input: SignalInput): ComplexitySignals & { basedO
     for (const part of message.parts) {
       if (!isToolPart(part)) continue;
       recentToolCalls++;
-      const output = part.output as { exitCode?: unknown; isError?: unknown } | undefined;
-      if (part.state === "output-error" || (typeof output?.exitCode === "number" && output.exitCode !== 0) || output?.isError === true) recentToolFailures++;
+      const output = part.output as { exitCode?: unknown; isError?: unknown; timedOut?: unknown } | undefined;
+      if (part.state === "output-error" || (typeof output?.exitCode === "number" && output.exitCode !== 0) || output?.isError === true || output?.timedOut === true) recentToolFailures++;
     }
   }
   const earlierRequests = recent.filter((m) => m.role === "user").map(text).filter(Boolean);

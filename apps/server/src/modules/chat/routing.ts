@@ -140,7 +140,7 @@ export function decisionFrom(record: CallRecord, context: DecisionContext): Rout
 export const RECORD_TIMEOUT_MS = 5_000;
 
 /**
- * Stores a decision in the background and then publishes `routing.decision`.
+ * Stores a decision in the background. The directory publishes the event after persistence.
  * Returns the work so the caller can track it; it never rejects.
  */
 export function recordDecision(ctx: AppContext, decision: RoutingDecision): Promise<void> {
@@ -153,8 +153,7 @@ export function recordDecision(ctx: AppContext, decision: RoutingDecision): Prom
   });
   return Promise.race([Promise.resolve().then(() => models.record(decision)).then(() => true as const), timeout])
     .then((stored) => {
-      if (stored) ctx.events.publish({ type: "routing.decision", decisionId: decision.id });
-      else ctx.log("chat", "storing a routing decision timed out", { decisionId: decision.id });
+      if (!stored) ctx.log("chat", "storing a routing decision timed out", { decisionId: decision.id });
     })
     .catch((error) => ctx.log("chat", "could not store a routing decision", { decisionId: decision.id, error: String(error) }))
     .finally(() => clearTimeout(timer));

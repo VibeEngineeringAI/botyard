@@ -102,17 +102,24 @@ function openRouterPreferences(routing: NonNullable<Bot["routing"]>["openrouter"
 }
 
 export interface ResolvedModel {
-  ref: ModelRef;
+  ref: Candidate;
   kind: Provider["kind"];
   model: LanguageModelV4;
 }
 
 export async function resolveModel(
   ctx: AppContext,
-  ref: ModelRef,
+  ref: Candidate,
   options: RouterOptions,
   extra: { bot: Bot; demo: DemoContext },
 ): Promise<ResolvedModel> {
+  if (ref.profileId) {
+    const profile = (await ctx.docs.get<ModelProfile>(keys.workspace, keys.modelProfile(ref.profileId)))?.data;
+    if (!profile?.enabled || profile.provider !== ref.provider || profile.model !== ref.model) {
+      throw new ModelUnavailableError("The model profile is no longer available.", { category: "not_configured" });
+    }
+    ref = { ...ref, supports: profile.supports, contextTokens: profile.contextTokens, maxOutputTokens: profile.maxOutputTokens };
+  }
   const provider = await loadProvider(ctx, ref.provider);
   const override = options.resolveModel?.(provider, ref);
   if (override) return { ref, kind: provider.kind, model: override };
@@ -162,6 +169,8 @@ export async function providerKind(ctx: AppContext, ref: ModelRef): Promise<Prov
 /** A model the router may use, with what is known about it. */
 export interface Candidate extends ModelChoice {
   contextTokens?: number;
+  maxOutputTokens?: number;
+  supports?: ModelProfile["supports"];
   price?: ModelProfile["price"];
   /** The complexity tier whose list it came from (policies only). */
   tier?: ComplexityTier;
@@ -199,7 +208,7 @@ export interface Answered {
   fellBack: boolean;
 }
 
-const NOT_CONTENT = new Set<StreamPart["type"]>(["stream-start", "response-metadata", "raw", "ping", "text-start", "reasoning-start"]);
+const NOT_CONTENT = new Set<StreamPart["type"]>(["stream-start", "response-metadata", "raw", "ping", "text-start", "reasoning-start", "text-end", "reasoning-end"]);
 
 export function describeModelError(error: unknown): string {
   if (error instanceof ModelUnavailableError) return error.message;
@@ -216,9 +225,51 @@ function abortError(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 }
 
-/** Rough prompt size: the shared ~4 characters per token estimate. */
+/** Prose averages about four characters per token. Dense syntax, encoded data and non-ASCII text need more room. */
 export function estimateTokens(text: string): number {
-  return Math.ceil(text.length / 4);
+  let tokens = text.length / 4;
+  for (const match of text.matchAll(/[^\x00-\x7f]+|[A-Za-z0-9+/=]{24,}|[\d\p{P}\p{S}]+/gu)) {
+    const run = match[0];
+    tokens += Buffer.byteLength(run) - run.length / 4;
+  }
+  return Math.ceil(tokens);
+}
+
+/** Reserve one eighth of a known window for an answer when the profile has no explicit output cap. */
+export function defaultOutputBudget(window: number): number {
+  return Math.min(4096, Math.ceil(window / 8));
+}
+
+function optionsFor(candidate: Candidate, options: CallOptions, inputTokens: number): CallOptions {
+  if (candidate.supports?.tools === false && (options.tools?.length || options.prompt.some(m =>
+    m.role === "tool" || (m.role === "assistant" && m.content.some(p => p.type === "tool-call" || p.type === "tool-result"))))) {
+    throw new ModelUnavailableError("This model does not support the tools in this request.", { category: "bad_request" });
+  }
+  if (candidate.supports?.images === false && options.prompt.some(m => m.role !== "system" &&
+    m.content.some(p => p.type === "file" && p.mediaType.startsWith("image/")))) {
+    throw new ModelUnavailableError("This model does not support the image in this request.", { category: "bad_request" });
+  }
+  if (!candidate.contextTokens) return options;
+  const remaining = Math.floor(candidate.contextTokens * 0.9) - inputTokens;
+  if (remaining < 1) throw new ModelUnavailableError("The request exceeds the model's context window.", { category: "bad_request" });
+  const requested = options.maxOutputTokens ?? candidate.maxOutputTokens ?? defaultOutputBudget(candidate.contextTokens);
+  return { ...options, maxOutputTokens: Math.min(remaining, requested, candidate.maxOutputTokens ?? requested) };
+}
+
+async function generateOnce(model: LanguageModelV4, options: CallOptions): Promise<GenerateResult> {
+  const signal = options.abortSignal;
+  if (!signal) return model.doGenerate(options);
+  signal.throwIfAborted();
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(abortError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([model.doGenerate(options), aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
 }
 
 export interface FailoverOptions {
@@ -260,7 +311,7 @@ export class FailoverModel implements LanguageModelV4 {
   /** One line per failed candidate, for logs and for admins' error text. */
   readonly failures: string[] = [];
   readonly calls: CallRecord[] = [];
-  private locked?: { resolved: ResolvedModel; candidate: Candidate; task: TaskKind };
+  private locked?: { candidate: Candidate; task: TaskKind };
   private readonly options: FailoverOptions;
   private readonly plans = new Map<TaskKind, Promise<Candidate[]>>();
 
@@ -301,8 +352,8 @@ export class FailoverModel implements LanguageModelV4 {
     return plan;
   }
 
-  private begin(task: TaskKind, prompt: CallOptions["prompt"]): CallRecord {
-    const record: CallRecord = { id: this.options.newCallId(), task, attempts: [], inputTokens: 0, outputTokens: 0, contextTokens: estimateTokens(JSON.stringify(prompt)) };
+  private begin(task: TaskKind, options: CallOptions): CallRecord {
+    const record: CallRecord = { id: this.options.newCallId(), task, attempts: [], inputTokens: 0, outputTokens: 0, contextTokens: estimateTokens(JSON.stringify(options.prompt)) + (options.tools?.length ? estimateTokens(JSON.stringify(options.tools)) : 0) };
     this.calls.push(record);
     return record;
   }
@@ -315,8 +366,8 @@ export class FailoverModel implements LanguageModelV4 {
     }
   }
 
-  private lock(resolved: ResolvedModel, candidate: Candidate, task: TaskKind, index: number, record: CallRecord) {
-    this.locked = { resolved, candidate, task };
+  private lock(candidate: Candidate, task: TaskKind, index: number, record: CallRecord) {
+    this.locked = { candidate, task };
     record.chosen = candidate;
     record.chosenIndex = index;
     this.answered = { provider: candidate.provider, model: candidate.model, fellBack: index > 0 };
@@ -360,12 +411,13 @@ export class FailoverModel implements LanguageModelV4 {
 
   async doGenerate(options: CallOptions): Promise<GenerateResult> {
     const task = this.taskFor(options.prompt);
-    const record = this.begin(task, options.prompt);
+    const record = this.begin(task, options);
     if (await this.keepLocked(task)) {
-      const { resolved, candidate } = this.locked!;
+      const { candidate } = this.locked!;
       const started = performance.now();
       try {
-        const result = await resolved.model.doGenerate(options);
+        const resolved = await this.options.resolve(candidate);
+        const result = await generateOnce(resolved.model, optionsFor(resolved.ref, options, record.contextTokens));
         record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
         record.chosen = candidate;
         record.chosenIndex = 0;
@@ -387,9 +439,9 @@ export class FailoverModel implements LanguageModelV4 {
       const started = performance.now();
       try {
         const resolved = await this.options.resolve(candidate);
-        const result = await resolved.model.doGenerate(options);
+        const result = await generateOnce(resolved.model, optionsFor(resolved.ref, options, record.contextTokens));
         record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
-        this.lock(resolved, candidate, task, index, record);
+        this.lock(candidate, task, index, record);
         this.observe(record, { type: "finish", usage: result.usage, ...(result.providerMetadata ? { providerMetadata: result.providerMetadata } : {}) });
         this.finish(record);
         return result;
@@ -407,12 +459,13 @@ export class FailoverModel implements LanguageModelV4 {
 
   async doStream(options: CallOptions): Promise<StreamResult> {
     const task = this.taskFor(options.prompt);
-    const record = this.begin(task, options.prompt);
+    const record = this.begin(task, options);
     if (await this.keepLocked(task)) {
-      const { resolved, candidate } = this.locked!;
+      const { candidate } = this.locked!;
       const started = performance.now();
       try {
-        const result = await resolved.model.doStream(options);
+        const resolved = await this.options.resolve(candidate);
+        const result = await resolved.model.doStream(optionsFor(resolved.ref, options, record.contextTokens));
         record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
         record.chosen = candidate;
         record.chosenIndex = 0;
@@ -446,19 +499,21 @@ export class FailoverModel implements LanguageModelV4 {
       let reader: ReadableStreamDefaultReader<StreamPart> | undefined;
       try {
         const resolved = await this.options.resolve(candidate);
-        const result = await Promise.race([resolved.model.doStream({ ...options, abortSignal: attempt.signal }), timedOut]);
+        const result = await Promise.race([resolved.model.doStream({ ...optionsFor(resolved.ref, options, record.contextTokens), abortSignal: attempt.signal }), timedOut]);
         reader = result.stream.getReader();
         const buffered: StreamPart[] = [];
         for (;;) {
           const next = await Promise.race([reader.read(), timedOut]);
           if (next.done) throw new ModelUnavailableError("The provider closed the stream before answering.", { category: "empty" });
           if (next.value.type === "error") throw next.value.error;
+          if (next.value.type === "finish") throw new ModelUnavailableError("The provider finished without answering.", { category: "empty" });
           buffered.push(next.value);
+          if ((next.value.type === "text-delta" || next.value.type === "reasoning-delta") && !next.value.delta) continue;
           if (!NOT_CONTENT.has(next.value.type)) break;
         }
         clearTimeout(timer);
         record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
-        this.lock(resolved, candidate, task, index, record);
+        this.lock(candidate, task, index, record);
         return this.passThrough(record, { ...result, stream: undefined as never }, buffered, reader, () =>
           options.abortSignal?.removeEventListener("abort", onAbort),
         );
@@ -524,13 +579,13 @@ export class FailoverModel implements LanguageModelV4 {
           observe(next.value);
           controller.enqueue(next.value);
         } catch (error) {
-          record.failedAfterContent ??= errorCategory(error);
+          observe({ type: "error", error });
           report();
           controller.error(error);
         }
       },
       cancel(reason) {
-        record.failedAfterContent ??= "aborted";
+        if (!finished) observe({ type: "error", error: new DOMException("The answer was stopped.", "AbortError") });
         report();
         return reader.cancel(reason);
       },

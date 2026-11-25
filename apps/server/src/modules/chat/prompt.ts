@@ -104,9 +104,9 @@ function cutOutput(part: Part, limit = OLD_TOOL_OUTPUT_CHARS): Part {
 }
 
 /** Shortens tool outputs in all but the newest `keep` messages, in what the model sees only. */
-export function shortenOldToolOutputs(messages: UIMessage[], keep: number, chars: number): UIMessage[] {
+export function shortenOldToolOutputs(messages: UIMessage[], keep: number, chars: number, pinned?: ReadonlySet<string>): UIMessage[] {
   return messages.map((message, index) =>
-    index >= messages.length - keep ? message : { ...message, parts: (message.parts as Part[]).map((part) => cutOutput(part, chars)) as UIMessage["parts"] },
+    index >= messages.length - keep || pinned?.has(message.id) ? message : { ...message, parts: (message.parts as Part[]).map((part) => cutOutput(part, chars)) as UIMessage["parts"] },
   );
 }
 

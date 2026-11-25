@@ -164,3 +164,9 @@ describe("history document", () => {
     expect(history.conversations[0]).toEqual({ conversationId: "c24", tier: "complex", turns: 2, escalations: 1, updatedAt: 100 });
   });
 });
+
+it("counts computer timeouts with no exit code as failed tool calls", () => {
+  const recent = [answer("", { parts: [{ type: "tool-computer_exec", state: "output-available",
+    output: { exitCode: null, timedOut: true } }] })];
+  expect(extractSignals({ request: user("Next"), recent, conversationId: "c", settings }).recentToolFailures).toBe(1);
+});

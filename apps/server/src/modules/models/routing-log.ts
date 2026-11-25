@@ -1,6 +1,7 @@
 import { COMPLEXITY_ORDER, idTime, keys, RoutingDecision, type RoutingSummary } from "@botyard/core";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
 
+const attemptErrors = new Set(["rate_limited", "auth", "timeout", "unavailable", "bad_request", "empty", "not_configured", "aborted", "error"]);
 const DAY = 86_400_000;
 const PAGE_READS = 500;
 const SUMMARY_READS = 10_000;
@@ -36,6 +37,9 @@ export function routingLog(ctx: AppContext) {
         return;
       }
       const decision = parsed.data;
+      for (const attempt of decision.attempts) {
+        if (attempt.error !== undefined && !attemptErrors.has(attempt.error)) attempt.error = "error";
+      }
       await ctx.docs.put(partition(dayOf(idTime(decision.id))), keys.routingDecision(decision.id), decision,
         { condition: "absent", expiresAt: decision.at + retention * DAY });
       ctx.events.publish({ type: "routing.decision", decisionId: decision.id });
@@ -92,6 +96,7 @@ export function routingLog(ctx: AppContext) {
     const cached = summaries.get(days);
     if (cached && cached.day === today && cached.expires > now) return cached.result;
     const result: RoutingSummary = { days, decisions: 0, byTier: { simple: 0, standard: 0, complex: 0 }, byModel: [], fallbacks: 0, escalations: 0 };
+    const escalatedTurns = new Set<string>();
     const models = new Map<string, RoutingSummary["byModel"][number]>();
     const next = await scan({ day: today }, today - days + 1, SUMMARY_READS, d => {
       result.decisions++;
@@ -99,7 +104,7 @@ export function routingLog(ctx: AppContext) {
       if (d.assessment) {
         const { tier, previousTier } = d.assessment;
         result.byTier[tier]++;
-        if (previousTier && COMPLEXITY_ORDER.indexOf(tier) > COMPLEXITY_ORDER.indexOf(previousTier)) result.escalations++;
+        if (previousTier && COMPLEXITY_ORDER.indexOf(tier) > COMPLEXITY_ORDER.indexOf(previousTier)) escalatedTurns.add(JSON.stringify([d.conversationId, d.botId, d.messageId ?? d.id]));
       }
       const key = JSON.stringify([d.chosen.provider, d.chosen.model]);
       const row = models.get(key) ?? { ...d.chosen, decisions: 0, inputTokens: 0, outputTokens: 0, costUsd: 0 };
@@ -111,6 +116,7 @@ export function routingLog(ctx: AppContext) {
       models.set(key, row);
       return false;
     });
+    result.escalations = escalatedTurns.size;
     result.byModel = [...models.values()];
     const summary = { totals: result, limited: next !== undefined };
     summaries.set(days, { day: today, expires: now + 5000, result: summary });

@@ -261,3 +261,26 @@ it("keeps profile references valid when policy creation races deletion", async (
     expect((await docs.query(keys.workspace, { prefix: keys.modelPolicy("") })).items).toHaveLength(0);
   }
 });
+
+it("the directory and preview agree on task inheritance, enabled profiles, and tier order", async () => {
+  const { policyCandidates } = await import("../chat/routing.ts");
+  const a = await setup();
+  await provider(a.ctx.docs);
+  const small = await a.profile("small");
+  const large = await a.profile("large");
+  const off = await a.profile("off", { enabled: false });
+  const pol = await a.policy("Sparse", {
+    chat: { simple: [off.id, small.id], standard: [off.id], complex: [large.id, small.id] },
+    "tool-use": { standard: [off.id] },
+    title: { standard: [small.id, large.id] },
+  });
+  const profiles = new Map([small, large, off].map(p => [p.id, p]));
+  for (const [task, tier, expected] of [
+    ["chat", "standard", [large.id, small.id]], ["unattended", "simple", [small.id]],
+    ["tool-use", "complex", []], ["summarize", "simple", []], ["title", "complex", [small.id, large.id]],
+  ] as const) {
+    const live = (await a.service.resolve("bot", task, tier)).candidates;
+    expect(live.flatMap(c => c.profileId ? [c.profileId] : [])).toEqual(expected);
+    expect(policyCandidates(pol, task, tier, profiles).map(c => c.profileId)).toEqual(expected);
+  }
+});

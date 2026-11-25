@@ -47,6 +47,8 @@ export default {
       worker = ctx.services.queue.process<Payload>("compaction", async ({ payload }) => {
         // A worker can crash after linking the checkpoint but before acknowledging.
         // Check the scheduled pointer under the lease so redelivery cannot roll it again.
+        const policy = await ctx.services.models?.policyForBot(payload.options.botId);
+        if (!payload.options.settings.enabled || policy?.compaction.enabled === false) return;
         await compact(ctx, payload.conversationId, { ...payload.options, reason: "threshold" }, {
           expectedPointer: payload.expectedPointer,
         });
@@ -67,7 +69,7 @@ export default {
     });
     app.post("/api/conversations/:id/checkpoints/rebuild", async c => {
       const conversation = await conversationFor(ctx, c, c.req.param("id"));
-      return c.json(requireResult(await rebuildCheckpoint(ctx, conversation.id, await manualOptions(ctx, conversation))));
+      return c.json(requireResult(await rebuildCheckpoint(ctx, conversation.id, await manualOptions(ctx, conversation), c.req.raw.signal)));
     });
     app.put("/api/conversations/:id/messages/:messageId/pin", async c => {
       const id = c.req.param("id");

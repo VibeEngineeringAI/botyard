@@ -43,7 +43,8 @@ interface FakeModels extends ModelDirectory {
   policy: ModelPolicy;
 }
 
-function fakeModels(harness: Harness, pol: ModelPolicy, profiles: ModelProfile[]): FakeModels {
+async function fakeModels(harness: Harness, pol: ModelPolicy, profiles: ModelProfile[]): Promise<FakeModels> {
+  for (const p of profiles) await harness.ctx.docs.put(keys.workspace, keys.modelProfile(p.id), p);
   const byId = new Map(profiles.map((p) => [p.id, p]));
   const fake: FakeModels = {
     decisions: [],
@@ -64,6 +65,7 @@ function fakeModels(harness: Harness, pol: ModelPolicy, profiles: ModelProfile[]
     },
     async record(decision) {
       fake.decisions.push(decision);
+      harness.ctx.events.publish({ type: "routing.decision", decisionId: decision.id });
     },
   };
   harness.ctx.services.models = fake;
@@ -173,7 +175,7 @@ describe("what a member receives", () => {
   async function setup(step: Step | Step[]) {
     const failing = scripted(Array.isArray(step) ? step : [step]);
     h = await policyHarness({ "secret-model-9": failing });
-    const models = fakeModels(h, policy({ chat: { simple: ["pro_secret"], standard: ["pro_secret"], complex: ["pro_secret"] } }), [profile("pro_secret", "secret-model-9", "small")]);
+    const models = await fakeModels(h, policy({ chat: { simple: ["pro_secret"], standard: ["pro_secret"], complex: ["pro_secret"] } }), [profile("pro_secret", "secret-model-9", "small")]);
     // A bot whose last resort also names the provider, so nothing else can answer.
     const bot = await h.addBot("Atlas", { routing: { primary: { provider: "prv_pol", model: "secret-model-9" }, fallbacks: [] } });
     return { bot, models };
@@ -258,7 +260,7 @@ describe("task detection", () => {
     const toolModel = scripted([{ text: "tooling" }]);
     h = await policyHarness({ chatty: chatModel, tooly: toolModel });
     h.ctx.services.coordinator = fakeCoordinator();
-    const models = fakeModels(
+    const models = await fakeModels(
       h,
       policy({ chat: { simple: ["p_chat"], standard: ["p_chat"], complex: ["p_chat"] }, "tool-use": { simple: ["p_tool"], standard: ["p_tool"], complex: ["p_tool"] } }),
       [profile("p_chat", "chatty", "small"), profile("p_tool", "tooly", "medium")],
@@ -278,7 +280,7 @@ describe("task detection", () => {
 
   it("marks runner and bot-to-bot calls unattended", async () => {
     h = await policyHarness({ m: scripted([{ text: "ok" }]) });
-    const models = fakeModels(h, policy({ unattended: { simple: ["p"], standard: ["p"], complex: ["p"] } }), [profile("p", "m", "small")]);
+    const models = await fakeModels(h, policy({ unattended: { simple: ["p"], standard: ["p"], complex: ["p"] } }), [profile("p", "m", "small")]);
     const bot = await h.addBot("Atlas");
     await h.ctx.services.runner!.run({ botId: bot.id, prompt: "nightly report", trigger: { type: "manual" } });
     await h.idle();
@@ -296,7 +298,7 @@ describe("candidates", () => {
 
   it("tries a tier's models in order and records each attempt by category", async () => {
     h = await policyHarness({ "small-1": scripted([{ fail: "boom" }]), "small-2": scripted([{ text: "second" }]) });
-    const models = fakeModels(h, ladder(), profiles());
+    const models = await fakeModels(h, ladder(), profiles());
     const bot = await h.addBot("Atlas");
     const chunks = await readChunks(await h.send(await direct(h, bot.id), "hi"));
     expect(streamedText(chunks)).toBe("second");
@@ -310,7 +312,7 @@ describe("candidates", () => {
 
   it("steps up to the next tier when a whole tier fails, ending with the last resort", async () => {
     h = await policyHarness({ "small-1": scripted([{ fail: "a" }]), "small-2": scripted([{ fail: "b" }]), "medium-1": scripted([{ fail: "c" }]), "large-1": scripted([{ text: "big" }]) });
-    const models = fakeModels(h, ladder(), profiles());
+    const models = await fakeModels(h, ladder(), profiles());
     const bot = await h.addBot("Atlas");
     const id = await direct(h, bot.id);
     expect(streamedText(await readChunks(await h.send(id, "hi")))).toBe("big");
@@ -325,7 +327,7 @@ describe("candidates", () => {
   it("never switches once content has streamed", async () => {
     const second = scripted([{ text: "unused" }]);
     h = await policyHarness({ "small-1": scripted([{ partial: "Half", fail: "reset" }]), "small-2": second });
-    const models = fakeModels(h, ladder(), profiles());
+    const models = await fakeModels(h, ladder(), profiles());
     const bot = await h.addBot("Atlas");
     const chunks = await readChunks(await h.send(await direct(h, bot.id), "hi"));
     expect(streamedText(chunks)).toBe("Half");
@@ -348,7 +350,7 @@ describe("complexity across turns", () => {
 
   it("steps down only after stepDownAfter lower assessments, and honours pins", async () => {
     h = await policyHarness({ m: scripted([{ text: "ok" }]) });
-    const models = fakeModels(h, policy({ chat: { simple: ["p"], standard: ["p"], complex: ["p"] } }, { complexity: { stepDownAfter: 3 } }), [profile("p", "m", "small")]);
+    const models = await fakeModels(h, policy({ chat: { simple: ["p"], standard: ["p"], complex: ["p"] } }, { complexity: { stepDownAfter: 3 } }), [profile("p", "m", "small")]);
     const bot = await h.addBot("Atlas");
     const id = await direct(h, bot.id);
     for (const text of [BIG, "thanks", "ok", "cool"]) {
@@ -375,7 +377,7 @@ describe("complexity across turns", () => {
     let judgeAnswer: () => Promise<string> = async () => "0.9";
     const judge = generating(() => judgeAnswer());
     h = await policyHarness({ m: scripted([{ text: "ok" }]), judge }, { judgeTimeoutMs: 50 });
-    const models = fakeModels(
+    const models = await fakeModels(
       h,
       policy({ chat: { simple: ["p"], standard: ["p"], complex: ["p"] }, classify: { simple: [], standard: ["pj"], complex: [] } }, { complexity: { judge: "always", stepDownAfter: 1 } }),
       [profile("p", "m", "small"), profile("pj", "judge", "small")],
@@ -409,7 +411,7 @@ describe("complexity across turns", () => {
 
   it("keeps every conversation in the history document under concurrent turns", async () => {
     h = await policyHarness({ m: scripted([{ text: "ok" }], { delayMs: 2 }) });
-    fakeModels(h, policy({ chat: { simple: ["p"], standard: ["p"], complex: ["p"] } }), [profile("p", "m", "small")]);
+    await fakeModels(h, policy({ chat: { simple: ["p"], standard: ["p"], complex: ["p"] } }), [profile("p", "m", "small")]);
     const alice = await h.addUser("alice");
     const atlas = await h.addBot("Atlas");
     const juno = await h.addBot("Juno");
@@ -430,7 +432,7 @@ describe("decisions", () => {
     const title = generating("Kiwi Planning");
     const route = generating("Juno");
     h = await policyHarness({ m: scripted([{ text: "ok" }]), titler: title, router: route });
-    const models = fakeModels(
+    const models = await fakeModels(
       h,
       policy({ chat: { simple: ["p"], standard: ["p"], complex: ["p"] }, title: { simple: [], standard: ["pt"], complex: [] }, route: { simple: [], standard: ["pr"], complex: [] } }),
       [profile("p", "m", "small"), profile("pt", "titler", "small"), profile("pr", "router", "small", { price: { inputPerMTok: 1_000_000, outputPerMTok: 0 } })],
@@ -466,7 +468,7 @@ describe("context", () => {
       return { text: "ok" };
     });
     h = await policyHarness({ m: model });
-    const models = fakeModels(h, policy({ chat: { simple: ["p"], standard: ["p"], complex: ["p"] } }, { compaction }), [profile("p", "m", "small", { contextTokens })]);
+    const models = await fakeModels(h, policy({ chat: { simple: ["p"], standard: ["p"], complex: ["p"] } }, { compaction }), [profile("p", "m", "small", { contextTokens })]);
     const atlas = await h.addBot("Atlas");
     const juno = await h.addBot("Juno");
     const calls: { compact: any[]; schedule: any[]; contextFor: number } = { compact: [], schedule: [], contextFor: 0 };
@@ -525,7 +527,8 @@ describe("context", () => {
     expect(flat[at("ATLAS-SAID")]![0]).toBe("assistant");
     expect(JSON.stringify(prompt)).not.toMatch(/NOTE|data-botyard/);
     // After the turn a background check is queued, with the budget from the smallest window.
-    expect(compactor.calls.schedule).toEqual([expect.objectContaining({ conversationId: id, botId: atlas.id, budgetTokens: Math.floor(128_000 * 0.7) })]);
+    expect(compactor.calls.schedule).toEqual([expect.objectContaining({ conversationId: id, botId: atlas.id, budgetTokens: expect.any(Number) })]);
+    expect(compactor.calls.schedule[0].budgetTokens).toBeLessThan(Math.floor(128_000 * 0.7) - 4096);
     expect(compactor.calls.compact).toEqual([]);
   });
 
@@ -555,7 +558,9 @@ describe("context", () => {
     const id = await direct(h!, atlas.id);
     await readChunks(await h!.send(id, "hi"));
     await h!.idle();
-    expect(compactor.calls.compact).toEqual([expect.objectContaining({ conversationId: id, reason: "overflow", budgetTokens: 700, botId: atlas.id })]);
+    expect(compactor.calls.compact).toEqual([expect.objectContaining({ conversationId: id, reason: "overflow", budgetTokens: expect.any(Number), botId: atlas.id })]);
+    expect(compactor.calls.compact[0].budgetTokens).toBeLessThan(700 - 125);
+    expect(compactor.calls.compact[0].budgetTokens).toBeGreaterThan(0);
     // This compactor wrote nothing, so the oldest turns were dropped to fit.
     expect(JSON.stringify(prompts[0])).not.toContain("OLD-AND-HUGE");
     expect(JSON.stringify(prompts[0])).toContain("left out to fit the context window");
@@ -687,9 +692,8 @@ it.each(["tools", "tool-history", "image", "disabled", "deleted"] as const)("ski
   h = await policyHarness({ first, second });
   const profiles = [profile("a", "first", "small", { supports: { tools: false, images: false, reasoning: false } }),
     profile("b", "second", "medium", { supports: { tools: true, images: true, reasoning: false } })];
-  for (const p of profiles) await h.ctx.docs.put(keys.workspace, keys.modelProfile(p.id), p);
   const route = { simple: ["a","b"], standard: ["a","b"], complex: ["a","b"] };
-  const models = fakeModels(h, policy({ chat: route }), profiles);
+  const models = await fakeModels(h, policy({ chat: route }), profiles);
   if (kind === "disabled") await h.ctx.docs.put(keys.workspace, keys.modelProfile("a"), { ...profiles[0], enabled: false });
   if (kind === "deleted") await h.ctx.docs.delete(keys.workspace, keys.modelProfile("a"));
   if (kind === "tools") h.ctx.services.coordinator = fakeCoordinator();
@@ -712,9 +716,142 @@ it("passes the configured output cap to the model", async () => {
   const model = scripted([{ text: "ok" }]);
   h = await policyHarness({ m: model });
   const p = profile("capped", "m", "small", { maxOutputTokens: 12 });
-  await h.ctx.docs.put(keys.workspace, keys.modelProfile(p.id), p);
-  fakeModels(h, policy({ chat: { simple: [p.id], standard: [p.id], complex: [p.id] } }), [p]);
+  await fakeModels(h, policy({ chat: { simple: [p.id], standard: [p.id], complex: [p.id] } }), [p]);
   const bot = await h.addBot("Atlas");
   await readChunks(await h.send(await direct(h, bot.id), "hello"));
   expect(model.doStreamCalls[0]?.maxOutputTokens).toBe(12);
+});
+
+it("leaves headroom for dense inputs measured with cl100k_base", async () => {
+  const { createHash } = await import("node:crypto");
+  const { estimateTokens } = await import("./router.ts");
+  const opaque = createHash("shake256", { outputLength: 900 }).update("review").digest("base64");
+  for (const [text, tokens] of [
+    ["手順".repeat(200), 600], [opaque, 840],
+    ['{"x":1,"y":[2,3]}\n'.repeat(100), 1100], ["if(x[i]!=y[j]){f(i++);}\n".repeat(100), 1100],
+  ] as const) expect(estimateTokens(text)).toBeGreaterThanOrEqual(tokens);
+});
+
+it("a judge that ignores abort still records its timed-out call", async () => {
+  const judge = generating(() => new Promise(() => {}));
+  h = await policyHarness({ judge, m: scripted([{ text: "ok" }]) }, { judgeTimeoutMs: 20 });
+  const p = profile("judge", "judge", "small");
+  const m = profile("answer", "m", "medium");
+  const models = await fakeModels(h, policy({ classify: { simple: [], standard: [p.id], complex: [] },
+    chat: { simple: [m.id], standard: [m.id], complex: [m.id] } }, { complexity: { judge: "always" } }), [p, m]);
+  const bot = await h.addBot("Atlas");
+  await readChunks(await h.send(await direct(h, bot.id), "Rate this 0."));
+  await h.idle();
+  expect(models.decisions.find(d => d.task === "classify")).toMatchObject({ attempts: [{ ok: false, error: "timeout" }] });
+  expect(models.decisions.find(d => d.task === "chat")?.assessment?.method).toBe("heuristic");
+});
+
+it("uses original recent turns for signals even after a checkpoint covers a failed tool call", async () => {
+  h = await policyHarness({ m: scripted([{ text: "ok" }]) });
+  const p = profile("answer", "m", "medium");
+  const models = await fakeModels(h, policy({ chat: { simple: [p.id], standard: [p.id], complex: [p.id] } }), [p]);
+  const bot = await h.addBot("Atlas");
+  const id = await direct(h, bot.id);
+  const failure = { ...message("a", { type: "bot", botId: bot.id }, "assistant", ""), conversationId: id,
+    parts: [{type: "tool-read", toolCallId: "q", state: "output-error", errorText: "failed"}] };
+  await h.ctx.docs.put(keys.messages(id), keys.message(failure.id), failure);
+  h.ctx.services.compactor = {
+    async contextFor() {
+      const docs = await h!.ctx.docs.query<Message>(keys.messages(id), {prefix: keys.message(""), from: keys.message("b")});
+      return { pinned: [], messages: docs.items.map(d => d.data), checkpoint: Checkpoint.parse({
+        id: "ck", conversationId: id, coversThrough: "a", messagesCovered: 1, summary: "Failed.", tokensBefore: 10,
+        tokensAfter: 2, model: {provider: "mock", model: "m"}, reason: "threshold", createdAt: 0 }) };
+    }, compact: async () => null, schedule: async () => {},
+  };
+  await readChunks(await h.send(id, "Retry it"));
+  await h.idle();
+  expect(models.decisions[0]?.assessment?.signals.recentToolFailures).toBe(1);
+});
+
+it("records a rejected stream read after content as a failed attempt", async () => {
+  const model = scripted([{ text: "unused" }]);
+  model.doStream = async () => {
+    let i = 0;
+    return { stream: new ReadableStream({ pull(controller) {
+      if (i++ === 0) controller.enqueue({type: "text-start", id: "t"});
+      else if (i === 2) controller.enqueue({type: "text-delta", id: "t", delta: "partial"});
+      else controller.error(Object.assign(new Error("upstream details"), {statusCode: 503}));
+    } }) };
+  };
+  h = await policyHarness({ m: model });
+  const p = profile("answer", "m", "medium");
+  const models = await fakeModels(h, policy({ chat: { simple: [p.id], standard: [p.id], complex: [p.id] } }), [p]);
+  const bot = await h.addBot("Atlas");
+  await readChunks(await h.send(await direct(h, bot.id), "hello"));
+  await h.idle();
+  expect(models.decisions[0]?.attempts).toMatchObject([{ ok: false, error: "unavailable" }]);
+});
+
+it("falls back when the provider finishes before emitting any content", async () => {
+  const first = scripted([{ text: "unused" }]);
+  first.doStream = async () => ({ stream: new ReadableStream({start(c) {
+    c.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "stop" },
+      usage: { inputTokens: {total: 0}, outputTokens: {total: 0} } } as any);
+    c.close();
+  }}) });
+  h = await policyHarness({ first, second: scripted([{ text: "backup" }]) });
+  const route = { simple: ["a","b"], standard: ["a","b"], complex: ["a","b"] };
+  const models = await fakeModels(h, policy({ chat: route }), [profile("a","first","small"),profile("b","second","small")]);
+  const bot = await h.addBot("Atlas");
+  expect(streamedText(await readChunks(await h.send(await direct(h,bot.id),"hello")))).toBe("backup");
+  await h.idle();
+  expect(models.decisions[0]?.attempts).toMatchObject([{ ok:false, error:"empty" }, {ok:true}]);
+});
+
+it("keeps an in-flight decision linked to its policy after the bot moves and the old policy is deleted", async () => {
+  const { default: directory } = await import("../models/index.ts");
+  let release!: () => void;
+  let started!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  const old = scripted([{ text: "old answer" }]);
+  const stream = old.doStream.bind(old);
+  old.doStream = async call => { started(); await gate; return stream(call); };
+  h = await policyHarness({ old, fresh: scripted([{ text: "new answer" }]) });
+  await directory.setup(h.app, h.ctx);
+  const add = async (name: string) => {
+    const p = await h!.call("POST","models/profiles",{ label: name, provider: "prv_pol", model: name, tier: "small" },201);
+    return await h!.call("POST","models/policies",{ name, tasks: { chat: { standard: [p.id] } } },201);
+  };
+  const first = await add("old");
+  const next = await add("fresh");
+  await h.call("POST","models/policies/"+next.id+"/default",{});
+  const bot = await h.addBot("Atlas", {modelPolicyId: first.id});
+  const id = await direct(h,bot.id);
+  const response = h.send(id,"hello");
+  try {
+    await entered;
+    await h.ctx.docs.put(keys.workspace, keys.bot(bot.id), { ...bot, modelPolicyId: next.id });
+    h.ctx.events.publish({type:"bot.changed",botId:bot.id});
+    await h.call("DELETE","models/policies/"+first.id);
+  } finally { release(); }
+  expect(streamedText(await readChunks(await response))).toBe("old answer");
+  await h.idle();
+  expect(streamedText(await readChunks(await h.send(id,"next")))).toBe("new answer");
+  await h.idle();
+  const messages = (await h.messages(id)).filter(m => m.role === "assistant");
+  const { items } = await h.call("GET","routing/decisions?task=chat&conversationId="+id);
+  expect(items).toMatchObject([{messageId:messages[1]!.id,policyId:next.id,chosen:{model:"fresh"}},
+    {messageId:messages[0]!.id,policyId:first.id,chosen:{model:"old"}}]);
+});
+
+it("budgets tool definitions and bounds the default output sent to a small profile", async () => {
+  const { estimateTokens } = await import("./router.ts");
+  const model = scripted([{ text: "ok" }]);
+  h = await policyHarness({ m: model });
+  const p = profile("small", "m", "small", { contextTokens: 4000 });
+  const models = await fakeModels(h, policy({ chat: { simple: [p.id], standard: [p.id], complex: [p.id] } }), [p]);
+  h.ctx.services.coordinator = fakeCoordinator();
+  const bot = await h.addBot("Atlas", { computer: ComputerSpec.parse({ enabled: true }) });
+  await readChunks(await h.send(await direct(h, bot.id), "hello"));
+  await h.idle();
+  const call = model.doStreamCalls[0]!;
+  expect(call.tools?.length).toBeGreaterThan(0);
+  expect(models.decisions[0]?.contextTokens).toBe(estimateTokens(JSON.stringify(call.prompt)) + estimateTokens(JSON.stringify(call.tools)));
+  expect(call.maxOutputTokens).toBe(500);
 });

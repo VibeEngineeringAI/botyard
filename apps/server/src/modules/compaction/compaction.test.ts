@@ -397,8 +397,12 @@ it("a chat continuation keeps a pin set after it read the message", async () => 
   const stale = await write(1, {}, true);
   const lock = (await tryLock(h.ctx, id, 60_000, "continuation"))!;
   try {
-    const pin = await request(root + "/messages/" + stale.id + "/pin", "PUT", "owner", "member", { pinned: true });
-    expect(pin.status).toBe(200);
+    const transact = h.ctx.docs.transact.bind(h.ctx.docs);
+    vi.spyOn(h.ctx.docs, "transact").mockImplementationOnce(async (partition, ops) => {
+      const pin = await request(root + "/messages/" + stale.id + "/pin", "PUT", "owner", "member", { pinned: true });
+      expect(pin.status).toBe(200);
+      await transact(partition, ops);
+    });
     await putMessage(h.ctx, { ...stale, parts: [{ type: "text", text: "Finished answer" }] }, { lock });
     await series(2, 5);
     await force();
@@ -424,4 +428,107 @@ it("a new turn appended while summarizing stays visible after a retry", async ()
   expect(await force()).toBeNull();
   expect((await force())?.coversThrough).toBe(mid(4));
   expect((await service().contextFor(id)).messages.at(-1)).toEqual(newest);
+});
+
+it("a turn from a slower server sorts after the cut, with its answer at the streamed id", async () => {
+  const { idTimePart, Bot } = await import("@botyard/core");
+  const { createChatModule } = await import("../chat/index.ts");
+  const { readChunks } = await import("../chat/test-helpers.ts");
+  const chat = createChatModule({ demoDelayMs: 0 });
+  await chat.setup(h.app, h.ctx);
+  h.ctx.services.text = { generate, estimateTokens: text => Math.ceil(text.length / 4) };
+  const bot = Bot.parse({ id: "writer", name: "Writer", role: "", color: "#000000", glyph: "circle", computer: {}, createdAt: now, updatedAt: now });
+  await h.ctx.docs.put(keys.workspace, keys.bot(bot.id), bot);
+  await h.ctx.docs.put(keys.workspace, keys.provider("prv_demo"), { id: "prv_demo", name: "Demo", kind: "mock" });
+  // Simulate a previous server independently allocating IDs a minute ahead.
+  for (let i = 1; i <= 5; i++) await write(i, { id: "msg_" + idTimePart(now + 60_000 + i) + "0".repeat(16) });
+  const initial = await force();
+  const chunks = await readChunks(await request("/api/chat", "POST", "owner", "admin", {
+    id, message: { id: "client", role: "user", parts: [{ type: "text", text: "Late arriving request" }] },
+  }));
+  await chat.idle();
+  const visible = (await service().contextFor(id)).messages;
+  const user = visible.find(m => m.parts.some(p => p.text === "Late arriving request"));
+  expect(user).toBeDefined();
+  expect(user!.id > initial!.coversThrough).toBe(true);
+  expect(visible.at(-1)?.id).toBe(chunks.find(c => c.type === "start").messageId);
+  expect(visible.at(-1)!.id > user!.id).toBe(true);
+});
+
+it("default summary cap leaves input room on a 1000-token summary profile", async () => {
+  h.ctx.services.models!.resolve = async () => ({ candidates: [
+    { ...choice, contextTokens: 1000, supports: { tools: true, images: false, reasoning: false } },
+  ] });
+  await series(1, 14);
+  const item = await service().compact(id, { ...options, settings: CompactionSettings.parse({}), force: true });
+  expect(item?.messagesCovered).toBe(2);
+  const call = generate.mock.calls[0]![0];
+  expect(call.maxOutputTokens! + h.ctx.services.text!.estimateTokens(call.system! + call.prompt)).toBeLessThan(1000);
+});
+
+it("another bot's result cannot resolve a pending call with the same provider-local ID", async () => {
+  await series(1, 7);
+  for (const [index, botId, state] of [[2, "writer", "input-available"], [3, "reviewer", "output-available"]] as const) {
+    await write(index, { role: "assistant", author: {type: "bot", botId}, parts: [{ type: "tool-read", state, toolCallId: "1" }] });
+  }
+  expect((await force())?.coversThrough).toBe(mid(1));
+});
+
+it("assembles the identical post-cut transcript for both bots in a group", async () => {
+  const { Bot } = await import("@botyard/core");
+  const { transcriptFor } = await import("../chat/prompt.ts");
+  const names = new Map([["writer", "Writer"], ["reviewer", "Reviewer"]]);
+  const bots = [...names].map(([id, name]) => Bot.parse({ id, name, color: "#000000", glyph: "circle", computer: {}, createdAt: 0, updatedAt: 0 }));
+  for (const bot of bots) await h.ctx.docs.put(keys.workspace, keys.bot(bot.id), bot);
+  await series(1, 6);
+  const pin = await write(1, { pinned: true }, true);
+  for (const [n, bot] of [[2, bots[0]!], [3, bots[1]!], [5, bots[0]!], [6, bots[1]!]] as const) {
+    await write(n, { role: "assistant", author: { type: "bot", botId: bot.id }, parts: [
+      { type: "text", text: "Speaker " + n }, {type: "tool-read", toolCallId: String(n), state: "output-available", output: "result " + n},
+    ] });
+  }
+  const before = await service().contextFor(id);
+  const ck = await force();
+  const after = await service().contextFor(id);
+  expect(ck?.coversThrough).toBe(mid(4));
+  const prompt = generate.mock.calls[0]![0].prompt;
+  expect(prompt).toContain("Writer writer");
+  expect(prompt).toContain("Reviewer reviewer");
+  for (const bot of bots) {
+    const expected = transcriptFor(bot, before.messages, names).filter(m => m.id === pin.id || m.id > ck!.coversThrough);
+    expect(transcriptFor(bot, [...after.pinned, ...after.messages], names)).toEqual(expected);
+  }
+});
+
+it("rebuilds the accumulated coverage when the original transcript exceeds one roll's call limit", async () => {
+  h.ctx.services.models!.resolve = async () => ({ candidates: [
+    { ...choice, contextTokens: 1000, supports: { tools: true, images: false, reasoning: false } },
+  ] });
+  let previous: Checkpoint | null = null;
+  for (let start = 1; start < 60; start += 5) {
+    for (let n = start; n < start + 5; n++) await write(n, { parts: [{type: "text", text: "Round " + n + " " + "x".repeat(1600)}] });
+    previous = await force();
+  }
+  const before = await raw();
+  generate.mockClear();
+  const rebuilt = await rebuildCheckpoint(h.ctx, id, options);
+  expect(rebuilt).toMatchObject({ previousId: previous!.id, coversThrough: previous!.coversThrough, messagesCovered: previous!.messagesCovered });
+  expect(generate.mock.calls.length).toBeGreaterThan(16);
+  expect(await raw()).toBe(before);
+});
+
+it("rejects summaries whose reported token count exceeds the cap even if the estimator undercounts", async () => {
+  await series(1, 5);
+  generate.mockResolvedValueOnce({ text: "Dense.", choice, outputTokens: settings.summaryMaxTokens + 1 });
+  await expect(force()).rejects.toThrow(/oversized/);
+  expect((await conversation())!.data.latestCheckpointId).toBeUndefined();
+});
+
+it("a queued check respects an admin disabling compaction before the worker runs", async () => {
+  await series(1, 5);
+  policyForBot.mockResolvedValue({ ...policy, compaction: { ...settings, enabled: false } });
+  await service().schedule(id, options);
+  await h.ctx.services.queue!.drain("compaction");
+  expect(generate).not.toHaveBeenCalled();
+  expect((await conversation())!.data.latestCheckpointId).toBeUndefined();
 });

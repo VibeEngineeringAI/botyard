@@ -6,6 +6,7 @@
  * fails or is aborted. Also the `TextModel` service for one-shot internal calls.
  */
 import {
+  asSchema,
   convertToModelMessages,
   generateText,
   isStepCount,
@@ -58,6 +59,7 @@ import { fitHistory, shortenOldToolOutputs, systemPrompt, transcriptFor, type Pr
 import {
   choiceOf,
   describeModelError,
+  defaultOutputBudget,
   errorCategory,
   estimateTokens,
   FailoverModel,
@@ -82,6 +84,7 @@ import {
   getMessage,
   listBots,
   messageText,
+  nextMessageId,
   recentMessages,
   recordMessage,
   spentToday,
@@ -321,16 +324,16 @@ export class ChatEngine {
     bot: Bot;
     conversationId: string;
     policy: ModelPolicy;
-    history: Message[];
     requestMessage: Message | undefined;
     userId: string | undefined;
   }): Promise<ComplexityAssessment | undefined> {
     const { ctx } = this;
-    const { bot, conversationId, policy, history, requestMessage, userId } = input;
+    const { bot, conversationId, policy, requestMessage, userId } = input;
     try {
       const settings = policy.complexity;
       const current = await getConversation(ctx, conversationId);
-      const at = requestMessage ? history.lastIndexOf(requestMessage) : -1;
+      const history = await recentMessages(ctx, conversationId, settings.recentTurns + 1);
+      const at = history.findIndex(m => m.id === requestMessage?.id);
       const recent = at >= 0 ? history.slice(0, at) : history;
       const historyDoc = userId && settings.recentConversations > 0 ? await this.readHistory(userId, bot.id) : undefined;
       const signals = extractSignals({ request: requestMessage ?? { parts: [] }, recent, ...(historyDoc ? { history: historyDoc } : {}), conversationId, settings });
@@ -431,7 +434,7 @@ export class ChatEngine {
     if (messageable.length) {
       Object.assign(
         tools,
-        withPlainErrors(messageBotTool({ bot, allBots, chain: request.chain, send: (target, text, signal) => this.messageBot(bot, target, text, request.chain, signal) })),
+        withPlainErrors(messageBotTool({ bot, allBots, chain: request.chain, send: (target, text, signal) => this.messageBot(bot, target, text, request.chain, signal, request.conversation) })),
       );
     }
     if (skills.length) Object.assign(tools, withPlainErrors(skillTools(skills)));
@@ -460,7 +463,7 @@ export class ChatEngine {
       const firstTask: TaskKind = toolUse ? "tool-use" : baseTask;
       const userId = request.viewer?.userId;
       const assessment = policy
-        ? await this.assessTurn({ bot, conversationId: conversation.id, policy, history: source.messages, requestMessage, userId })
+        ? await this.assessTurn({ bot, conversationId: conversation.id, policy, requestMessage, userId })
         : undefined;
       const tier: ComplexityTier = assessment?.tier ?? "standard";
       const plans = new Map<TaskKind, Promise<Plan>>();
@@ -475,8 +478,7 @@ export class ChatEngine {
       const first = await planOf(firstTask);
       const turnCandidates: Candidate[] = [...first.candidates, ...(firstTask === "chat" && hasTools ? (await planOf("tool-use")).candidates : [])];
       const window = smallestWindow(turnCandidates);
-      const budgetTokens = Math.floor(window * compaction.triggerRatio);
-      const compactOptions: CompactOptions = { botId: bot.id, budgetTokens, settings: compaction };
+
 
       const demo: DemoContext = {
         botName: bot.name,
@@ -508,18 +510,28 @@ export class ChatEngine {
       }
 
       // --- What the model sees ----------------------------------------------------------
+      const definitions = await Promise.all(Object.entries(tools).map(async ([name, tool]) => ({
+        name, description: tool.description, inputSchema: await asSchema(tool.inputSchema).jsonSchema,
+      })));
+      const toolTokens = definitions.length ? estimateTokens(JSON.stringify(definitions)) : 0;
+      const outputReserve = defaultOutputBudget(window);
+      const inputLimit = Math.floor(window * 0.9) - outputReserve;
+      const fixedTokens = toolTokens + estimateTokens(systemPrompt(promptInput));
+      const budgetTokens = Math.max(0, Math.min(inputLimit, Math.floor(window * compaction.triggerRatio) - outputReserve) - fixedTokens);
+      const compactOptions: CompactOptions = { botId: bot.id, budgetTokens, settings: compaction };
       const build = (from: HistorySource) => {
         const messages = continued ? from.messages.map((m) => (m.id === continued!.id ? continued! : m)) : from.messages;
         const transcript = transcriptFor(bot, messages, names);
-        const view = from.viaCompactor ? shortenOldToolOutputs(transcript, compaction.keepRecentMessages, compaction.toolOutputChars) : fitHistory(transcript);
+        const pins = new Set(messages.filter(m => m.pinned).map(m => m.id));
+        const view = from.viaCompactor ? shortenOldToolOutputs(transcript, compaction.keepRecentMessages, compaction.toolOutputChars, pins) : fitHistory(transcript);
         const system = systemPrompt({
           ...promptInput,
           ...(from.checkpoint ? { summary: { text: from.checkpoint.summary, messagesCovered: from.checkpoint.messagesCovered } } : {}),
         });
-        return { view, system, tokens: estimateTokens(system) + estimateTokens(JSON.stringify(view)) };
+        return { view, system, pins, tokens: toolTokens + estimateTokens(system) + estimateTokens(JSON.stringify(view)) };
       };
       let built = build(source);
-      if (source.viaCompactor && compactor && built.tokens > window) {
+      if (source.viaCompactor && compactor && ctx.services.text && built.tokens > inputLimit) {
         try {
           await compactor.compact(conversation.id, { ...compactOptions, reason: "overflow" });
           source = await this.loadHistory(conversation.id, compactor);
@@ -528,16 +540,34 @@ export class ChatEngine {
         } catch (error) {
           ctx.log("chat", "overflow compaction failed", { conversationId: conversation.id, error: String(error) });
         }
-        if (built.tokens > window) {
-          // Still too big (or compaction failed): fall back to dropping the oldest turns.
-          const room = Math.max(4_000, (budgetTokens - estimateTokens(built.system)) * 4);
-          built = { ...built, view: fitHistory(built.view, room) };
+      }
+      if (built.tokens > inputLimit) {
+        // Keep pins and the newest request verbatim. Drop an oldest prefix of the optional history.
+        const mandatory = new Set(built.pins);
+        if (requestMessage) mandatory.add(requestMessage.id);
+        if (built.view.length) mandatory.add(built.view.at(-1)!.id);
+        const note: UIMessage = { id: "history-note", role: "user", parts: [{ type: "text", text: "[Botyard] Earlier messages were left out to fit the context window." }] };
+        const required = built.view.filter(m => mandatory.has(m.id));
+        const overhead = toolTokens + estimateTokens(built.system);
+        let room = inputLimit - overhead - estimateTokens(JSON.stringify([note, ...required]));
+        const kept = new Set(mandatory);
+        for (let i = built.view.length - 1; i >= 0; i--) {
+          const message = built.view[i]!;
+          if (mandatory.has(message.id)) continue;
+          room -= estimateTokens(JSON.stringify(message) + ",");
+          if (room < 0) break;
+          kept.add(message.id);
+        }
+        const retained = built.view.filter(m => kept.has(m.id));
+        built.view = retained.length < built.view.length ? [note, ...retained] : retained;
+        if (overhead + estimateTokens(JSON.stringify(built.view)) > inputLimit) {
+          throw new HttpError(413, "context_too_large", "The request and pinned messages exceed the available context. Shorten the request or unpin some messages.");
         }
       }
       const { view, system } = built;
       const messages = await convertToModelMessages(view, { tools, ignoreIncompleteToolCalls: true });
 
-      const messageId = continued?.id ?? newId("msg", ctx.now());
+      const messageId = continued?.id ?? await nextMessageId(ctx, request.lock);
       const createdAt = continued?.createdAt ?? ctx.now();
       let routingId: string | undefined;
       const decisionContext = (): DecisionContext => ({
@@ -720,7 +750,7 @@ export class ChatEngine {
         }
         if (model.failures.length) ctx.log("chat", "model failover", { botId: bot.id, failures: model.failures, answered: model.answered });
         if (assessment && userId) this.rememberTurn(userId, bot.id, conversation.id, assessment, model.current?.tier);
-        if (compactor && source.viaCompactor) {
+        if (compactor && ctx.services.text && source.viaCompactor) {
           this.track(() => compactor.schedule(conversation.id, compactOptions));
         }
         return {
@@ -811,7 +841,7 @@ export class ChatEngine {
       prompt: request.prompt,
       maxOutputTokens: request.maxOutputTokens ?? 256,
       maxRetries: 0,
-      abortSignal: request.signal ?? AbortSignal.timeout(20_000),
+      abortSignal: AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(20_000), ...(request.signal ? [request.signal] : [])]),
     });
     return {
       text: result.text.trim(),
@@ -898,8 +928,8 @@ export class ChatEngine {
     }
   }
 
-  private async messageBot(from: Bot, to: Bot, text: string, chain: string[], signal: AbortSignal | undefined): Promise<MessageBotResult> {
-    const { conversation } = await findOrCreateBotDm(this.ctx, from, to);
+  private async messageBot(from: Bot, to: Bot, text: string, chain: string[], signal: AbortSignal | undefined, source: Conversation): Promise<MessageBotResult> {
+    const { conversation } = await findOrCreateBotDm(this.ctx, from, to, source);
     try {
       const result = await this.run(
         { botId: to.id, conversationId: conversation.id, prompt: text, trigger: { type: "bot", ref: from.id }, ...(signal ? { signal } : {}) },

@@ -6,19 +6,21 @@ export function safeCuts(messages: Message[], keep: number) {
   // A UI tool part usually contains both halves. Also handle transcripts in
   // which later messages carry the result for the same call.
   const last = new Map<string, { index: number; pending: boolean }>();
+  const callKey = (message: Message, id: string) =>
+    JSON.stringify([message.author.type === "bot" ? message.author.botId : message.author.type, id]);
   function pending(part: Message["parts"][number]) {
     return part.type === "tool-call" || ["approval-requested", "approval-responded", "input-streaming", "input-available"].includes(String(part.state));
   }
   messages.forEach((message, index) => {
     for (const part of message.parts) {
-      if (typeof part.toolCallId === "string") last.set(part.toolCallId, { index, pending: pending(part) });
+      if (typeof part.toolCallId === "string") last.set(callKey(message, part.toolCallId), { index, pending: pending(part) });
     }
   });
   let end = -1;
   const cuts: number[] = [];
   for (let i = 0; i < messages.length - keep; i++) {
     for (const part of messages[i]!.parts) {
-      const final = typeof part.toolCallId === "string" ? last.get(part.toolCallId) : undefined;
+      const final = typeof part.toolCallId === "string" ? last.get(callKey(messages[i]!, part.toolCallId)) : undefined;
       if (part.state === "approval-requested" || (final ? final.pending : pending(part))) return cuts;
       end = Math.max(end, final?.index ?? i);
     }
@@ -92,10 +94,14 @@ function line(entry: Entry) {
   return JSON.stringify(entry).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
 }
 
-export async function inputAllowance(ctx: AppContext, options: CompactOptions) {
+export async function summaryBudget(ctx: AppContext, options: CompactOptions) {
   const routing = await ctx.services.models?.resolve(options.botId, "summarize", "standard");
   const window = routing?.candidates.length ? Math.min(...routing.candidates.map(c => c.contextTokens)) : 32_768;
-  return window - options.settings.summaryMaxTokens - need(ctx, "text").estimateTokens(SYSTEM) - 64;
+  const available = Math.floor(window * 0.9) - need(ctx, "text").estimateTokens(SYSTEM) - 64;
+  // A rolling call needs space for its previous summary, new source and the answer.
+  const maxOutputTokens = Math.min(options.settings.summaryMaxTokens, Math.floor(available / 3));
+  if (maxOutputTokens < 1) throw invalid("The summary model has too little context for the material.");
+  return { maxOutputTokens, allowance: available - maxOutputTokens };
 }
 
 // Leave room for a running summary and for partially filled calls at message
@@ -115,14 +121,18 @@ export function chooseCut(model: TextModel, cuts: number[], material: Entry[], p
 }
 
 export async function summarize(ctx: AppContext, conversationId: string, options: CompactOptions,
-  original: Entry[], allowance: number, signal: AbortSignal) {
+  original: Entry[], allowance: number, maxOutputTokens: number, signal: AbortSignal, rebuilding: boolean) {
   const model = need(ctx, "text");
-  const maxOutputTokens = options.settings.summaryMaxTokens;
   const wrap = (body: string) => "<material>\n" + body + "</material>";
   const material = original.slice();
+  // A requested rebuild can span many rolls. Bound its calls by the original input
+  // size, allowing two partially filled chunks per window at message boundaries.
+  const callLimit = rebuilding ? MAX_CALLS + 2 * Math.ceil(
+    original.reduce((sum, entry) => sum + model.estimateTokens(line(entry) + "\n"), 0) / Math.max(1, allowance - maxOutputTokens)
+  ) : MAX_CALLS;
   let index = 0;
   let result: Awaited<ReturnType<TextModel["generate"]>> | undefined;
-  for (let call = 0; index < material.length && call < MAX_CALLS; call++) {
+  for (let call = 0; index < material.length && call < callLimit; call++) {
     signal.throwIfAborted();
     let body = result ? line({ speaker: "Previous summary", text: result.text }) + "\n" : "";
     let inputLength = result?.text.length ?? 0;
@@ -165,7 +175,7 @@ export async function summarize(ctx: AppContext, conversationId: string, options
       throw invalid("The model could not generate a conversation summary.");
     }
     const text = result.text.trim();
-    if (!text || text.length > inputLength || model.estimateTokens(text) > maxOutputTokens) {
+    if (!text || text.length > inputLength || (result.outputTokens ?? 0) > maxOutputTokens || model.estimateTokens(text) > maxOutputTokens) {
       throw invalid("The model returned an empty or oversized conversation summary.");
     }
     result = { ...result, text };

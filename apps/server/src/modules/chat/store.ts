@@ -12,6 +12,8 @@
 import {
   ConditionFailedError,
   MAX_DOC_BYTES,
+  idTime,
+  idTimePart,
   keys,
   newId,
   type Bot,
@@ -134,11 +136,27 @@ export function findOrCreateDirect(ctx: AppContext, viewer: Viewer, botId: strin
   );
 }
 
-export function findOrCreateBotDm(ctx: AppContext, from: Bot, to: Bot) {
+/**
+ * The chat between two bots. When the exchange starts in a conversation that
+ * people own, it gets its own bot-to-bot chat that belongs to those same
+ * people, so one person's words never reach another person (or another
+ * person's turns of the same bots). Exchanges from ownerless conversations
+ * (unattended runs) share the workspace-wide chat, as before.
+ */
+export function findOrCreateBotDm(ctx: AppContext, from: Bot, to: Bot, source?: Pick<Conversation, "id" | "ownerId" | "memberIds">) {
+  if (source?.ownerId) {
+    const people = { ownerId: source.ownerId, memberIds: source.memberIds ?? [] };
+    return findOrCreate(
+      ctx,
+      `${botDmIndex(from.id, to.id)}#from#${source.id}`,
+      () => false, // no such chats predate the index
+      () => newConversation(ctx, { kind: "bot-dm", botIds: [from.id, to.id], title: `${from.name} ↔ ${to.name}`, ...people }),
+    );
+  }
   return findOrCreate(
     ctx,
     botDmIndex(from.id, to.id),
-    (c) => c.kind === "bot-dm" && c.botIds.length === 2 && c.botIds.includes(from.id) && c.botIds.includes(to.id),
+    (c) => c.kind === "bot-dm" && !c.ownerId && c.botIds.length === 2 && c.botIds.includes(from.id) && c.botIds.includes(to.id),
     () => newConversation(ctx, { kind: "bot-dm", botIds: [from.id, to.id], title: `${from.name} ↔ ${to.name}` }),
   );
 }
@@ -264,11 +282,23 @@ export function preview(text: string): string {
   return flat.length > 200 ? `${flat.slice(0, 199)}…` : flat;
 }
 
+/** Under the turn lock, keep appends ordered even if the previous writer's clock was ahead. */
+export async function nextMessageId(ctx: AppContext, lock: TurnLock, proposed = newId("msg", ctx.now())): Promise<string> {
+  const page = await ctx.docs.query(keys.messages(lock.conversationId), { prefix: MESSAGE_PREFIX, reverse: true, limit: 1 });
+  const last = page.items[0]?.sk.slice(MESSAGE_PREFIX.length);
+  if (!last || proposed > last || !/^msg_[0-9a-hjkmnp-tv-z]{26}$/.test(last)) return proposed;
+  return "msg_" + idTimePart(idTime(last) + 1) + proposed.slice(-16);
+}
+
 /**
  * Stores a message, moves the conversation's activity marker, and publishes the events:
  * `message.created` for a new message, `message.updated` when `updated` says it replaces a stored one.
  */
 export async function recordMessage(ctx: AppContext, message: Message, options: { touch?: boolean; lock?: TurnLock; updated?: boolean } = {}): Promise<void> {
+  // Assistant IDs are allocated before streaming so the client sees the same ID.
+  if (options.lock && !options.updated && message.role !== "assistant") {
+    message = { ...message, id: await nextMessageId(ctx, options.lock, message.id) };
+  }
   await putMessage(ctx, message, options);
   if (options.touch !== false) {
     const text = messageText(message);

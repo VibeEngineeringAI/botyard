@@ -155,3 +155,13 @@ it("counts one escalated turn when two model calls produced the same answer", as
   await service.record(second);
   expect(await (await app.app.request("/api/routing/summary")).json()).toMatchObject({ decisions: 2, escalations: 1 });
 });
+
+it("a recorded chat call publishes one stored-decision event", async () => {
+  const { recordDecision } = await import("../chat/routing.ts");
+  await setup();
+  const events: string[] = [];
+  app.ctx.events.subscribe(event => { if (event.type === "routing.decision") events.push(event.decisionId); });
+  const d = decision(now);
+  await recordDecision(app.ctx, d);
+  expect(events).toEqual([d.id]);
+});

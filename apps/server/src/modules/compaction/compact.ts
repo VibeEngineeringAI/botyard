@@ -2,9 +2,9 @@ import { ConditionFailedError, keys, newId, type Checkpoint, type CompactOptions
 import { HttpError, need, type AppContext } from "../../context.ts";
 import { acquire } from "./lease.ts";
 import { context, conversationDoc, messages } from "./store.ts";
-import { chooseCut, contextTokens, entryFor, inputAllowance, safeCuts, speakerNames, summarize } from "./summary.ts";
+import { chooseCut, contextTokens, entryFor, summaryBudget, safeCuts, speakerNames, summarize } from "./summary.ts";
 
-type Options = CompactOptions & { reason: Checkpoint["reason"]; force?: boolean };
+type Options = CompactOptions & { reason: Checkpoint["reason"]; force?: boolean; signal?: AbortSignal };
 
 export async function compact(ctx: AppContext, id: string, options: Options, invocation?: "manual" | "rebuild" | { expectedPointer: string | null }) {
   const lease = await acquire(ctx, id);
@@ -27,18 +27,19 @@ export async function compact(ctx: AppContext, id: string, options: Options, inv
     if (!options.force && before <= options.budgetTokens) return null;
     const cuts = rebuilding ? [] : safeCuts(history.messages, options.settings.keepRecentMessages);
     if (!rebuilding && !cuts.length) return null;
-    const allowance = await inputAllowance(ctx, options);
+    const { allowance, maxOutputTokens } = await summaryBudget(ctx, options);
     const eligible = rebuilding ? await messages(ctx, id, undefined, previous!.coversThrough) : history.messages.slice(0, cuts.at(-1));
     if (rebuilding && (eligible.length !== previous!.messagesCovered || eligible.at(-1)?.id !== previous!.coversThrough)) {
       throw new HttpError(409, "incomplete_transcript", "The original transcript is incomplete.");
     }
     const source = eligible.map(m => entryFor(m, names, options.settings.toolOutputChars));
-    const count = rebuilding ? eligible.length : chooseCut(model, cuts, source, previous?.summary ?? "", allowance, options.settings.summaryMaxTokens);
+    const count = rebuilding ? eligible.length : chooseCut(model, cuts, source, previous?.summary ?? "", allowance, maxOutputTokens);
     const covered = eligible.slice(0, count);
     const material = source.slice(0, count);
     if (previous && !rebuilding) material.unshift({ speaker: "Previous summary", text: previous.summary });
-    const generated = await summarize(ctx, id, options, material, allowance, lease.signal);
-    lease.signal.throwIfAborted();
+    const signal = options.signal ? AbortSignal.any([lease.signal, options.signal]) : lease.signal;
+    const generated = await summarize(ctx, id, options, material, allowance, maxOutputTokens, signal, rebuilding);
+    signal.throwIfAborted();
     const pinned = rebuilding ? history.pinned : [...history.pinned, ...covered.filter(m => m.pinned)];
     const item: Checkpoint = {
       id: newId("ckpt", ctx.now()), conversationId: id, reason: options.reason, createdAt: ctx.now(),
@@ -73,6 +74,6 @@ export async function compact(ctx: AppContext, id: string, options: Options, inv
   }
 }
 
-export function rebuildCheckpoint(ctx: AppContext, id: string, options: CompactOptions) {
-  return compact(ctx, id, { ...options, reason: "manual", force: true }, "rebuild");
+export function rebuildCheckpoint(ctx: AppContext, id: string, options: CompactOptions, signal?: AbortSignal) {
+  return compact(ctx, id, { ...options, reason: "manual", force: true, signal }, "rebuild");
 }
