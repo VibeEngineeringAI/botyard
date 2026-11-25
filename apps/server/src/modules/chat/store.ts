@@ -197,14 +197,23 @@ export async function putMessage(ctx: AppContext, message: Message, options: { l
   }
   const pk = keys.messages(message.conversationId);
   const sk = keys.message(message.id);
-  const condition = options.version === undefined ? {} : { condition: { version: options.version } };
-  if (options.lock) {
-    await ctx.docs.transact(pk, [
-      { type: "check", sk: options.lock.holder, condition: "exists" },
-      { type: "put", sk, data: stored, ...condition },
-    ]);
-  } else {
-    await ctx.docs.put(pk, sk, stored, condition);
+  for (let attempt = 0; ; attempt++) {
+    const current = await ctx.docs.get<StoredMessage>(pk, sk);
+    const version = options.version ?? current?.version;
+    const data = current ? { ...stored, pinned: current.data.pinned } : stored;
+    const write = { type: "put" as const, sk, data, condition: version === undefined ? "absent" as const : { version }, expiresAt: current?.expiresAt };
+    try {
+      if (options.lock) {
+        await ctx.docs.transact(pk, [{ type: "check", sk: options.lock.holder, condition: "exists" }, write]);
+      } else {
+        await ctx.docs.put(pk, sk, data, write);
+      }
+      return;
+    } catch (error) {
+      if (!(error instanceof ConditionFailedError) || options.version !== undefined || attempt >= 7) throw error;
+      // The lock check also uses ConditionFailedError. Retry only a message race.
+      if ((await ctx.docs.get(pk, sk))?.version === version) throw error;
+    }
   }
 }
 

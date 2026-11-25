@@ -191,7 +191,12 @@ export const BotInput = Bot.omit({ id: true, createdAt: true, updatedAt: true })
   requireApprovalFor: true,
 });
 export type BotInput = z.input<typeof BotInput>;
-export const BotPatch = BotInput.partial();
+/** `null` on a model field clears it (the bot then falls back to its policy, or to the workspace default). */
+export const BotPatch = BotInput.partial().extend({
+  routing: BotInput.shape.routing.nullable().optional(),
+  modelPolicyId: z.string().nullable().optional(),
+  pinnedTier: BotInput.shape.pinnedTier.nullable().optional(),
+});
 export type BotPatch = z.input<typeof BotPatch>;
 
 export const ConversationInput = z.object({

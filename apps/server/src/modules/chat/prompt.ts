@@ -155,7 +155,7 @@ export function transcriptFor(bot: Bot, messages: Message[], names: Map<string, 
  */
 export function fitHistory(messages: UIMessage[], budget = HISTORY_CHAR_BUDGET): UIMessage[] {
   const trimmed = messages.map((message, index) =>
-    index >= messages.length - RECENT_UNTRIMMED ? message : { ...message, parts: (message.parts as Part[]).map(cutOutput) as UIMessage["parts"] },
+    index >= messages.length - RECENT_UNTRIMMED ? message : { ...message, parts: (message.parts as Part[]).map((part) => cutOutput(part)) as UIMessage["parts"] },
   );
   let total = 0;
   let start = trimmed.length;

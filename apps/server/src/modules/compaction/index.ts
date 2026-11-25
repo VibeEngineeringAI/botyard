@@ -10,7 +10,7 @@ export { rebuildCheckpoint } from "./compact.ts";
 
 async function manualOptions(ctx: AppContext, conversation: Conversation) {
   const botId = conversation.botIds[0]!;
-  const policy = await need(ctx, "models").policyForBot(botId);
+  const policy = await ctx.services.models?.policyForBot(botId);
   return { botId, settings: policy?.compaction ?? CompactionSettings.parse({}), budgetTokens: 0 };
 }
 

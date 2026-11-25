@@ -139,3 +139,19 @@ it("returns a marked, cached summary when the scan hits 10,000 decisions", async
     expect(count).toBe(10_000);
   }
 });
+
+it("normalizes unexpected short provider text before persisting an attempt", async () => {
+  const service = await setup();
+  const d = decision(now);
+  await service.record({ ...d, attempts: [{ ...d.chosen, ok: false, error: "upstream response details" }] });
+  expect(await (await app.app.request("/api/routing/decisions/" + d.id)).json()).toMatchObject({ attempts: [{ error: "error" }] });
+});
+
+it("counts one escalated turn when two model calls produced the same answer", async () => {
+  const service = await setup();
+  const first = { ...decision(now, 1), messageId: "answer" };
+  const second = { ...first, id: decision(now - 1).id, task: "tool-use" as const };
+  await service.record(first);
+  await service.record(second);
+  expect(await (await app.app.request("/api/routing/summary")).json()).toMatchObject({ decisions: 2, escalations: 1 });
+});

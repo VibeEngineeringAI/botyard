@@ -321,10 +321,10 @@ export function recordTurn(
   const existing = entries.find((entry) => entry.conversationId === turn.conversationId);
   const updated: ConversationHistoryEntry = {
     conversationId: turn.conversationId,
-    tier: turn.tier,
+    tier: existing && existing.updatedAt > turn.at ? existing.tier : turn.tier,
     turns: (existing?.turns ?? 0) + 1,
     escalations: (existing?.escalations ?? 0) + (turn.escalated ? 1 : 0),
-    updatedAt: turn.at,
+    updatedAt: Math.max(existing?.updatedAt ?? turn.at, turn.at),
   };
   const rest = entries.filter((entry) => entry.conversationId !== turn.conversationId);
   return { conversations: [updated, ...rest].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, HISTORY_LIMIT) };

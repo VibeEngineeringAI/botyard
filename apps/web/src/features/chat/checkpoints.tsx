@@ -114,7 +114,7 @@ export function SummaryViewer({ checkpoints }: { checkpoints: Checkpoint[] }) {
       <section className="flex flex-col gap-2">
         <h3 className="m-0 label-caps">Summary</h3>
         {typeof newest.summary === "string" && newest.summary ? (
-          <div className="whitespace-pre-wrap rounded-panel border border-line bg-sunken px-3.5 py-3 text-[13.5px] leading-relaxed">{newest.summary}</div>
+          <div className="whitespace-pre-wrap rounded-panel border border-line bg-sunken px-3.5 py-3 text-[13.5px] leading-relaxed [overflow-wrap:anywhere]">{newest.summary}</div>
         ) : (
           <p className="m-0 text-[13px] text-subtle">The summary text is visible only to people in this chat.</p>
         )}

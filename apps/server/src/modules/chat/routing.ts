@@ -172,7 +172,7 @@ function nearestTiers(tier: ComplexityTier): ComplexityTier[] {
 export function policyCandidates(policy: ModelPolicy, task: TaskKind, tier: ComplexityTier, profiles: Map<string, ModelProfile>): Candidate[] {
   const route = policy.tasks[task] ?? policy.tasks.chat;
   if (!route) return [];
-  for (const t of nearestTiers(isTiered(task) ? tier : "standard")) {
+  for (const t of isTiered(task) ? nearestTiers(tier) : ["standard"] as const) {
     const enabled = route[t].map((id) => profiles.get(id)).filter((profile): profile is ModelProfile => Boolean(profile?.enabled));
     if (enabled.length) {
       return enabled.map((profile) => ({

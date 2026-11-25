@@ -10,7 +10,7 @@ export function AuthLayout({ title, subtitle, children, footer }: { title: strin
             B
           </div>
           <h1 className="m-0 font-display text-[24px] font-semibold">{title}</h1>
-          {subtitle && <p className="m-0 max-w-[36ch] text-[14px] text-subtle">{subtitle}</p>}
+          {subtitle && <p className="m-0 max-w-[44ch] text-[14px] text-subtle">{subtitle}</p>}
         </div>
         <div className="flex flex-col gap-5 rounded-panel border border-line bg-surface p-5 shell:p-6">{children}</div>
         {footer && <div className="flex flex-col items-center gap-2 text-center text-[13px] text-subtle">{footer}</div>}

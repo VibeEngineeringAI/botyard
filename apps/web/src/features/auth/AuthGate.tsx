@@ -10,6 +10,7 @@ import { ViewerProvider } from "../../lib/viewer.tsx";
 import { ErrorState, ListSkeleton } from "../../ui/index.ts";
 import { AuthLayout } from "./AuthLayout.tsx";
 import { ServerAddress } from "./ServerAddress.tsx";
+import { dropSessionData } from "./session.ts";
 
 /** Screens that work without a session. Everything else is behind the gate. */
 export function isPublicPath(pathname: string): boolean {
@@ -40,8 +41,8 @@ function useSessionEnd() {
         const hadUser = client.getQueryData<PublicUser>(qk.auth.me) !== undefined;
         const search =
           reason === "signed-out" ? { reason } : { redirect: location.href, reason: hadUser ? ("expired" as const) : undefined };
-        // Leave first so nothing still mounted refetches with no session, then drop every cached answer.
-        void router.navigate({ to: "/sign-in", search, replace: true }).then(() => client.clear());
+        // Leave first so nothing still mounted refetches with no session, then drop the session's cached answers.
+        void router.navigate({ to: "/sign-in", search, replace: true }).then(() => dropSessionData(client));
       }),
     [client, router],
   );

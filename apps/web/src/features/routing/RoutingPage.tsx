@@ -89,7 +89,7 @@ function Stat({ label, value, hint }: { label: string; value: string; hint?: str
   );
 }
 
-const tierBar: Record<ComplexityTier, string> = { simple: "bg-line", standard: "bg-accent/50", complex: "bg-accent" };
+const tierBar: Record<ComplexityTier, string> = { simple: "bg-idle/40", standard: "bg-accent/55", complex: "bg-accent" };
 const share = (n: number, total: number) => (total ? Math.round((n / total) * 100) : 0);
 
 export function SummaryView({ summary, profiles }: { summary: RoutingSummary; profiles: ReadonlyMap<string, ModelProfile> }) {
@@ -135,8 +135,8 @@ export function SummaryView({ summary, profiles }: { summary: RoutingSummary; pr
             <tr>
               <th>Model</th>
               <th className="!text-right">Decisions</th>
-              <th className="!text-right">Share</th>
-              <th className="!text-right">Tokens in / out</th>
+              <th className="!text-right max-shell:hidden">Share</th>
+              <th className="!text-right max-shell:hidden">Tokens in / out</th>
               <th className="!text-right">Cost</th>
             </tr>
           </thead>
@@ -145,13 +145,13 @@ export function SummaryView({ summary, profiles }: { summary: RoutingSummary; pr
               <tr key={`${m.provider}/${m.model}`}>
                 <td>
                   <div className="flex min-w-0 flex-col">
-                    <span className="font-medium">{choiceLabel(m, profiles)}</span>
+                    <span className="font-medium whitespace-nowrap">{choiceLabel(m, profiles)}</span>
                     <Mono className="truncate text-[12px] text-subtle">{m.model}</Mono>
                   </div>
                 </td>
                 <td className="text-right font-mono">{m.decisions.toLocaleString()}</td>
-                <td className="text-right font-mono">{share(m.decisions, summary.decisions)}%</td>
-                <td className="whitespace-nowrap text-right font-mono">
+                <td className="text-right font-mono max-shell:hidden">{share(m.decisions, summary.decisions)}%</td>
+                <td className="whitespace-nowrap text-right font-mono max-shell:hidden">
                   {tokens(m.inputTokens)} / {tokens(m.outputTokens)}
                 </td>
                 <td className="text-right font-mono">{usd(m.costUsd)}</td>

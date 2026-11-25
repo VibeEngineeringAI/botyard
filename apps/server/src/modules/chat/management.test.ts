@@ -562,6 +562,38 @@ describe("context", () => {
     expect(models.decisions[0]).not.toHaveProperty("usedCheckpointId");
   });
 
+  it("rejects an oversized verbatim request before calling the provider", async () => {
+    const { prompts, compactor, atlas } = await withCompactor(1000);
+    compactor.set({ pinned: [], messages: [] });
+    const id = await direct(h!, atlas.id);
+    const text = "手順".repeat(3000);
+    const response = await h!.send(id, text);
+    await response.text();
+    expect(prompts).toEqual([]);
+    expect(response.status).toBe(413);
+    expect((await h!.messages(id))[0]!.parts[0]!.text).toBe(text);
+  });
+
+  it("keeps covered pinned tool outputs verbatim", async () => {
+    const { prompts, compactor, atlas } = await withCompactor(128_000, { keepRecentMessages: 2, toolOutputChars: 200 });
+    const output = "unique output ".repeat(80);
+    compactor.set({ pinned: [{ ...message("old", { type: "bot", botId: atlas.id }, "assistant", "", { pinned: true }),
+      parts: [{ type: "tool-read", toolCallId: "k", state: "output-available", input: {}, output }] }],
+      messages: [message("m6", { type: "user" }, "user", "Next"), message("m7", { type: "bot", botId: atlas.id }, "assistant", "Yes")] });
+    const id = await direct(h!, atlas.id);
+    await readChunks(await h!.send(id, "Continue"));
+    expect(JSON.stringify(prompts[0])).toContain(output);
+  });
+
+  it("avoids scheduling a summary when the text service is missing", async () => {
+    const { compactor, atlas } = await withCompactor();
+    delete h!.ctx.services.text;
+    const id = await direct(h!, atlas.id);
+    await readChunks(await h!.send(id, "hello"));
+    await h!.idle();
+    expect(compactor.calls.schedule).toEqual([]);
+  });
+
   it("records the checkpoint used, and skips the compactor when compaction is off", async () => {
     const { compactor, atlas, models } = await withCompactor();
     const id = await direct(h!, atlas.id);
@@ -621,4 +653,68 @@ describe("admin routes", () => {
     expect((await h.ctx.docs.get<Conversation>(keys.workspace, keys.conversation(id)))!.data).not.toHaveProperty("pinnedTier");
     vi.restoreAllMocks();
   });
+});
+
+it.each([
+  ["chat", "standard", ["l"]], ["unattended", "complex", ["l"]], ["route", "simple", []],
+  ["title", "complex", []], ["summarize", "standard", []], ["classify", "standard", []],
+] as const)("policy preview resolves %s at %s with an empty standard list", async (task, tier, expected) => {
+  const { policyCandidates } = await import("./routing.ts");
+  const pol = policy({ chat: { simple: ["s"], standard: ["disabled"], complex: ["l"] } });
+  const profiles = [profile("s", "s", "small"), profile("l", "l", "large"), profile("disabled", "d", "medium", { enabled: false })];
+  expect(policyCandidates(pol, task, tier, new Map(profiles.map(p => [p.id, p]))).map(c => c.profileId)).toEqual(expected);
+});
+
+it("a delayed history update counts the turn without replacing the newest tier", async () => {
+  const { recordTurn } = await import("./complexity.ts");
+  const recent = recordTurn(null, { conversationId: "c", at: 20, tier: "complex", escalated: true });
+  expect(recordTurn(recent, { conversationId: "c", at: 10, tier: "simple", escalated: false }).conversations[0])
+    .toEqual({ conversationId: "c", updatedAt: 20, tier: "complex", turns: 2, escalations: 1 });
+});
+
+it("uses the legacy 2000-character preview for an older tool result", async () => {
+  const { fitHistory } = await import("./prompt.ts");
+  const messages = Array.from({ length: 8 }, (_, i) => ({
+    id: String(i), role: "assistant" as const,
+    parts: [{ type: "tool-read" as const, toolCallId: "call"+i, state: "output-available" as const, input: {}, output: "x".repeat(2500) }],
+  }));
+  expect(fitHistory(messages)[0]!.parts[0]).toMatchObject({ output: { preview: JSON.stringify("x".repeat(2500)).slice(0, 2000) } });
+});
+
+it.each(["tools", "tool-history", "image", "disabled", "deleted"] as const)("skips an incompatible or stale candidate (%s)", async kind => {
+  const first = scripted([{ text: "wrong" }]);
+  const second = scripted([{ text: "right" }]);
+  h = await policyHarness({ first, second });
+  const profiles = [profile("a", "first", "small", { supports: { tools: false, images: false, reasoning: false } }),
+    profile("b", "second", "medium", { supports: { tools: true, images: true, reasoning: false } })];
+  for (const p of profiles) await h.ctx.docs.put(keys.workspace, keys.modelProfile(p.id), p);
+  const route = { simple: ["a","b"], standard: ["a","b"], complex: ["a","b"] };
+  const models = fakeModels(h, policy({ chat: route }), profiles);
+  if (kind === "disabled") await h.ctx.docs.put(keys.workspace, keys.modelProfile("a"), { ...profiles[0], enabled: false });
+  if (kind === "deleted") await h.ctx.docs.delete(keys.workspace, keys.modelProfile("a"));
+  if (kind === "tools") h.ctx.services.coordinator = fakeCoordinator();
+  const bot = await h.addBot("Atlas", { computer: ComputerSpec.parse({ enabled: kind === "tools" }) });
+  const id = await direct(h, bot.id);
+  if (kind === "tool-history") {
+    const prior = { ...message("a", { type: "bot", botId: bot.id }, "assistant", ""), conversationId: id,
+      parts: [{ type: "tool-read", toolCallId: "x", input: {}, state: "output-available", output: "result" }] };
+    await h.ctx.docs.put(keys.messages(id), keys.message(prior.id), prior);
+  }
+  const extra = kind === "image" ? { message: { id: "image", role: "user", parts: [{ type: "text", text: "Describe" },
+    { type: "file", mediaType: "image/png", url: "data:image/png;base64,iVBORw0KGgo=" }] } } : {};
+  expect(streamedText(await readChunks(await h.send(id, "Please answer", extra)))).toBe("right");
+  await h.idle();
+  expect(first.doStreamCalls).toHaveLength(0);
+  expect(models.decisions[0]?.attempts).toMatchObject([{ ok: false, error: expect.any(String) }, { ok: true }]);
+});
+
+it("passes the configured output cap to the model", async () => {
+  const model = scripted([{ text: "ok" }]);
+  h = await policyHarness({ m: model });
+  const p = profile("capped", "m", "small", { maxOutputTokens: 12 });
+  await h.ctx.docs.put(keys.workspace, keys.modelProfile(p.id), p);
+  fakeModels(h, policy({ chat: { simple: [p.id], standard: [p.id], complex: [p.id] } }), [p]);
+  const bot = await h.addBot("Atlas");
+  await readChunks(await h.send(await direct(h, bot.id), "hello"));
+  expect(model.doStreamCalls[0]?.maxOutputTokens).toBe(12);
 });

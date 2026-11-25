@@ -12,9 +12,25 @@ pnpm --filter @botyard/web build        # static dist/, absolute asset paths (we
 pnpm --filter @botyard/web build:native # relative asset paths for file:// / capacitor:// shells
 ```
 
-**Where the API is.** `VITE_API_URL` at build time (default: same origin). Each device can override it, and store an
-API token, under Settings → This device (`src/lib/connection.ts`, kept in localStorage). On `http(s)` the router
-uses browser history; anywhere else (Electron `file://`, Capacitor) it switches to hash history.
+**Where the API is.** `VITE_API_URL` at build time (default: same origin). Each device can override it under
+Settings → This device or on the sign-in screen (`src/lib/connection.ts`, kept in localStorage). On `http(s)` the
+router uses browser history; anywhere else (Electron `app://`, Capacitor) it switches to hash history.
+
+**Signing in.** Served from the server's own origin (or the Vite proxy) the client uses the server's HttpOnly session
+cookie: every request goes out with `credentials: "include"` and no token is stored. Anywhere else (desktop, mobile,
+another API address) the token from sign-in is kept in localStorage (`botyard.sessionToken`) and sent as
+`Authorization: Bearer`, never in a URL. Changing the server address forgets it. A 401 from any authenticated
+request (including the chat and event streams) ends the session and lands on `/sign-in?redirect=<where you were>`.
+Screens: `/sign-in`, `/setup` (first admin, with the code from the server log), `/auth?code=` (single sign-on
+return in the native apps: they open `/api/auth/oidc/start?redirect=botyard://auth` in the system browser and the
+`botyard://auth?code=…` link brings the code back). The old per-device "API token" field is gone: the server's
+`BOTYARD_API_TOKEN` is for scripts. Behind the Vite proxy the server must trust the dev origin
+(`BOTYARD_TRUSTED_ORIGINS=http://localhost:5181`) or it refuses sign-in.
+
+**Roles.** `useViewer()` (`src/lib/viewer.tsx`) gives `{ user, isAdmin }`. Nav entries with `adminOnly: true`
+(`src/app/nav.ts`) are hidden from members in the rail, tab bar and More; wrap admin pages in `<RequireAdmin>`,
+which sends members to Chats. Members get reduced data from the server (no models, providers, tokens or routing);
+show those only when present (`features/chat/modelInfo.ts`), never a placeholder.
 
 ## Layout
 
@@ -32,17 +48,21 @@ src/
     api.ts              typed client for every route in packages/core/src/api.ts, plus ApiError
     queryKeys.ts        every TanStack Query key
     events.ts           shared /api/events stream -> query invalidation; useWorkingBots()
-    connection.ts       API base URL + token (per device)
+    connection.ts       API base URL, credential mode (cookie or bearer) and the per-device session token
+    session.ts          session end (401) events, safe post-sign-in redirects
+    viewer.tsx          useViewer(), <ViewerProvider>, <RequireAdmin>
     theme.ts            light / dark / system, remembered
     native.ts           Capacitor / installed-app behaviour, feature-detected (no Capacitor import): Android
                         Back, keyboard-aware --app-height, restart the event stream on resume / back online
     format.ts, media.ts, storage.ts, cn.ts, queryClient.ts
   ui/                   primitives (import from "ui/index.ts")
   features/
+    auth/               AuthGate (root: public screens bare, the rest behind sign-in), sign-in, setup, SSO return
     chat/               chat list, thread, composer, tool blocks, approvals, side panels
     bots/ computers/ routines/ webhooks/ marketplace/ settings/ more/
   dev/                  DEV-ONLY fixtures (never in production builds)
-  test/                 test setup + renderWithProviders()
+  test/                 setup, renderWithProviders() (signed in as testAdmin; pass { viewer: testMember }), renderApp()
+                        (real auth gate), mockApi()
 ```
 
 ## Adding a page
@@ -104,5 +124,6 @@ Tool parts are classified in `features/chat/tools.ts` (`computer_exec`, `compute
 ## Dev fixtures
 
 `pnpm dev`, then open `/dev/fixtures?to=/chats/c_atlas&theme=dark` (also `to=/chats/g_launch`,
-`working=b_juno` to fake a typing row). The tab then runs against a fake API (`src/dev/fixtures.ts`) until closed.
+`working=b_juno` to fake a typing row, `as=member` for member-shaped data, `auth=signed-out` / `auth=setup` for the
+sign-in and first-run screens, `sso=1` to offer single sign-on). The tab then runs against a fake API (`src/dev/fixtures.ts`) until closed.
 The fixtures route and data are imported only under `import.meta.env.DEV`, so they are not in `dist/`.

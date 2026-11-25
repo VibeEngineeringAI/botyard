@@ -391,3 +391,37 @@ it("retries a pin against a concurrent chat edit and preserves the winning messa
   expect(await response.json()).toMatchObject({ parts: edit.parts, pinned: true });
   expect((await h.ctx.docs.get(pk, doc.sk))!.data).toEqual({ ...edit, pinned: true });
 });
+
+it("a chat continuation keeps a pin set after it read the message", async () => {
+  const { putMessage, tryLock } = await import("../chat/store.ts");
+  const stale = await write(1, {}, true);
+  const lock = (await tryLock(h.ctx, id, 60_000, "continuation"))!;
+  try {
+    const pin = await request(root + "/messages/" + stale.id + "/pin", "PUT", "owner", "member", { pinned: true });
+    expect(pin.status).toBe(200);
+    await putMessage(h.ctx, { ...stale, parts: [{ type: "text", text: "Finished answer" }] }, { lock });
+    await series(2, 5);
+    await force();
+    expect((await service().contextFor(id)).pinned).toMatchObject([{ id: stale.id, pinned: true, parts: [{ text: "Finished answer" }] }]);
+  } finally { await lock.release(); }
+});
+
+it("manual compaction uses default settings when the model directory is absent", async () => {
+  delete h.ctx.services.models;
+  await series(1, 14);
+  expect((await request(root + "/compact", "POST")).status).toBe(200);
+});
+
+it("a new turn appended while summarizing stays visible after a retry", async () => {
+  const { recordMessage } = await import("../chat/store.ts");
+  await series(1, 5);
+  const newest = Message.parse({ id: mid(6), conversationId: id, role: "user", author: { type: "user" },
+    parts: [{type: "text", text: "Concurrent request"}], createdAt: 6 });
+  generate.mockImplementationOnce(async () => {
+    await recordMessage(h.ctx, newest);
+    return { text: "Brief.", choice };
+  });
+  expect(await force()).toBeNull();
+  expect((await force())?.coversThrough).toBe(mid(4));
+  expect((await service().contextFor(id)).messages.at(-1)).toEqual(newest);
+});

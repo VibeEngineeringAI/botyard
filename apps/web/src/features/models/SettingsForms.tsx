@@ -66,13 +66,14 @@ function NumberField({
   return (
     <div className="flex flex-col items-start gap-1 @[640px]:items-end">
       <span className="flex items-center gap-2">
+        <span className="w-24 shrink-0">
         <Input
           id={id}
           aria-label={label}
           aria-invalid={!valid || undefined}
           aria-describedby={!valid ? `${id}-err` : undefined}
           inputMode={integer ? "numeric" : "decimal"}
-          className="w-24 text-right font-mono"
+          className="text-right font-mono"
           value={text}
           onFocus={() => setFocused(true)}
           onBlur={() => setFocused(false)}
@@ -82,7 +83,9 @@ function NumberField({
             if (e.target.value.trim() !== "" && Number.isFinite(n) && n >= min && n <= max && (!integer || Number.isInteger(n))) onChange(n / scale);
           }}
         />
-        {suffix && <span className="text-[13px] text-subtle">{suffix}</span>}
+        </span>
+        {/* Always reserve the unit's width so the inputs line up. */}
+        <span className="w-16 text-[13px] text-subtle">{suffix}</span>
       </span>
       {!valid && (
         <span id={`${id}-err`} className="text-[12px] text-danger">

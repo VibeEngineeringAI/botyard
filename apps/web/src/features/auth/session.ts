@@ -4,10 +4,20 @@ import { ApiError, errorMessage, SESSION_ENDED_MESSAGE } from "../../lib/api.ts"
 import { rememberSession } from "../../lib/connection.ts";
 import { qk } from "../../lib/queryKeys.ts";
 
+/**
+ * Drops every cached answer that belonged to a session. The server's sign-in
+ * options are kept: the sign-in screen may be reading them at this moment,
+ * and removing a query out from under a mounted observer leaves it pending.
+ */
+export function dropSessionData(client: QueryClient): void {
+  const isConfig = (key: readonly unknown[]) => key[0] === qk.auth.config[0] && key[1] === qk.auth.config[1];
+  client.removeQueries({ predicate: (q) => !isConfig(q.queryKey) });
+}
+
 /** Starts a fresh session in this tab: nothing cached from before survives. */
 export function completeSignIn(client: QueryClient, result: LoginResult): void {
   rememberSession(result.token);
-  client.clear();
+  dropSessionData(client);
   client.setQueryData(qk.auth.me, result.user);
 }
 
