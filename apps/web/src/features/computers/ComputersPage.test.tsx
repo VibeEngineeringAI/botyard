@@ -127,6 +127,8 @@ describe("ComputersPage", () => {
       expect(within(atlas).getByText("In use")).toBeTruthy();
       expect(within(atlas).queryByRole("link")).toBeNull();
       expect(within(atlas).queryByText(/in-use/)).toBeNull();
+      // The fleet policy can only be changed by an admin, so it isn't offered.
+      expect(screen.queryByRole("button", { name: "Save policy" })).toBeNull();
     });
 
     it("does not offer a forced stop on a bot they did not create", async () => {

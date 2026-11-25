@@ -57,6 +57,7 @@ interface Filter {
 
 /** /computers: the coordinator's fleet. Filter column, table (cards on phones), event log, policy panel. */
 export function ComputersPage() {
+  const { isAdmin } = useViewer();
   const computers = useQuery({ queryKey: qk.computers.list, queryFn: api.computers.list });
   const policy = useQuery({ queryKey: qk.computers.policy, queryFn: api.coordinator.policy });
   const { byId: bots, bots: botList } = useBotMap();
@@ -151,14 +152,19 @@ export function ComputersPage() {
             }
           </QueryState>
           <EventLog computers={items} />
-          <Card className="p-4 wide:hidden">
-            <PolicyPanel />
-          </Card>
+          {/* Changing the policy is admin-only (PUT /api/coordinator/policy). */}
+          {isAdmin && (
+            <Card className="p-4 wide:hidden">
+              <PolicyPanel />
+            </Card>
+          )}
         </div>
       </main>
-      <aside aria-label="Fleet policy" className="hidden w-[320px] shrink-0 overflow-y-auto border-l border-line bg-surface p-4 wide:block">
-        <PolicyPanel />
-      </aside>
+      {isAdmin && (
+        <aside aria-label="Fleet policy" className="hidden w-[320px] shrink-0 overflow-y-auto border-l border-line bg-surface p-4 wide:block">
+          <PolicyPanel />
+        </aside>
+      )}
       <StartDialog open={startOpen} onClose={() => setStartOpen(false)} bots={botList} computers={items} />
       <StopIdleDialog open={stopIdleOpen} onClose={() => setStopIdleOpen(false)} idle={idle} snapshot={policy.data?.snapshotOnShutdown ?? true} />
     </div>

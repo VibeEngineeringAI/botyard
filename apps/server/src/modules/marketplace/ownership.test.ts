@@ -113,4 +113,40 @@ describe("installs", () => {
     expect((await call("PUT", "installs/time-mcp", { botIds: "all" }, alice)).status).toBe(200);
     expect((await call("PUT", "installs/host-tool", { botIds: "all" }, admin)).status).toBe(200);
   });
+  it("a host-run tool server reaches bots only while an admin's install stands behind it", async () => {
+    const call = await setup({ BOTYARD_ALLOW_HOST_MCP: "1" });
+    const users = app!.ctx.docs;
+    await users.put(keys.workspace, keys.user("boss"), { id: "boss", role: "admin" });
+    await users.put(keys.workspace, keys.user("alice"), { id: "alice", role: "member" });
+    expect((await call("PUT", "installs/host-tool", { botIds: "all" }, admin)).status).toBe(200);
+    const names = async () => (await app!.ctx.services.capabilities!.forBot("bot_a")).mcpServers.map((server) => server.itemId);
+    expect(await names()).toContain("host-tool");
+
+    // An install made before installs had an owner, or by someone who is not an admin, is not handed to bots.
+    for (const installedBy of [undefined, "alice", "nobody"]) {
+      const doc = await users.get<Record<string, unknown>>(keys.workspace, keys.install("host-tool"));
+      const { installedBy: _old, ...rest } = doc!.data;
+      await users.put(keys.workspace, keys.install("host-tool"), installedBy ? { ...rest, installedBy } : rest);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const fresh = await createTestApp({
+        modules: [createMarketplaceModule({ catalogDir: dir, refreshOnStartup: false })],
+        docs: app!.ctx.docs,
+        objects: app!.ctx.objects,
+        config: { env: { NODE_ENV: "test", BOTYARD_ALLOW_HOST_MCP: "1" } },
+      });
+      expect((await fresh.ctx.services.capabilities!.forBot("bot_a")).mcpServers.map((server) => server.itemId), String(installedBy)).not.toContain("host-tool");
+    }
+
+    // A demoted admin's install stops being trusted too.
+    const doc = await users.get<Record<string, unknown>>(keys.workspace, keys.install("host-tool"));
+    await users.put(keys.workspace, keys.install("host-tool"), { ...doc!.data, installedBy: "boss" });
+    await users.put(keys.workspace, keys.user("boss"), { id: "boss", role: "member" });
+    const fresh = await createTestApp({
+      modules: [createMarketplaceModule({ catalogDir: dir, refreshOnStartup: false })],
+      docs: app!.ctx.docs,
+      objects: app!.ctx.objects,
+      config: { env: { NODE_ENV: "test", BOTYARD_ALLOW_HOST_MCP: "1" } },
+    });
+    expect((await fresh.ctx.services.capabilities!.forBot("bot_a")).mcpServers.map((server) => server.itemId)).not.toContain("host-tool");
+  });
 });

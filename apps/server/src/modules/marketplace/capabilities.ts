@@ -7,7 +7,7 @@
  * revalidation (at most every `revalidateMs`) finds the records changed. In
  * the steady state a call does no I/O at all.
  */
-import type { BotCapabilities, InstalledMcpServer, InstalledSkill, MarketplaceItem } from "@botyard/core";
+import { KEY_PATTERN, keys, type BotCapabilities, type InstalledMcpServer, type InstalledSkill, type MarketplaceItem } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { readSkill, readSnapshot } from "./installed.ts";
 import { contentId, effectiveBots, type BotList, type InstallService, type Installs } from "./installs.ts";
@@ -97,6 +97,14 @@ export class CapabilityCache implements BotCapabilities {
     return entry;
   }
 
+  private async installedByAdmin(userId: string | undefined): Promise<boolean> {
+    if (!userId) return false;
+    if (userId === "service") return true;
+    if (!KEY_PATTERN.test(keys.user(userId))) return false;
+    const user = await this.ctx.docs.get<{ role?: string; disabled?: boolean }>(keys.workspace, keys.user(userId));
+    return Boolean(user && user.data.role === "admin" && !user.data.disabled);
+  }
+
   private async compute(view: View, botId: string): Promise<Result> {
     const skills: InstalledSkill[] = [];
     const mcpServers: InstalledMcpServer[] = [];
@@ -129,6 +137,12 @@ export class CapabilityCache implements BotCapabilities {
           this.ctx.log("marketplace", "an install secret could not be decrypted; skipping the MCP server until it is saved again", { itemId, secret: name });
           readable = false;
         }
+      }
+      // A tool server that runs on the server HOST is only handed to bots when an admin installed it.
+      // Installs made before installs had an owner, or by someone who is not (or no longer) an admin, are skipped.
+      if (readable && snapshot.mcp.transport === "stdio" && snapshot.mcp.runsOn === "host" && !(await this.installedByAdmin(install.installedBy))) {
+        this.ctx.log("marketplace", "a host-run MCP server was not installed by an admin; skipping it until an admin installs it again", { itemId });
+        readable = false;
       }
       if (readable) mcpServers.push({ itemId, name: snapshot.name, spec: expandSpec(snapshot.mcp, secrets) });
     }
