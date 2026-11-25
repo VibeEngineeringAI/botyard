@@ -19,11 +19,11 @@ import {
   type RoutingDecision,
   type TaskKind,
 } from "@botyard/core";
-import type { AppContext } from "../../context.ts";
+import { HttpError, type AppContext } from "../../context.ts";
 import { tierIndex } from "./complexity.ts";
-import { choiceOf, sameModel, type CallRecord, type Candidate } from "./router.ts";
+import { demo as DEMO_CANDIDATE, providerAvailability } from "../models/directory.ts";
+import { choiceOf, memberErrorSentence, type CallRecord, type Candidate } from "./router.ts";
 
-export const DEMO_CANDIDATE: Candidate = { provider: "prv_demo", model: "demo" };
 /** Context window assumed for a model whose size is not known (pinned routing without the models service). */
 export const DEFAULT_CONTEXT_TOKENS = 128_000;
 
@@ -35,16 +35,18 @@ export interface Plan {
 }
 
 /** Today's routing: primary and fallbacks for answers, `cheap` (else primary) for light work. */
-export function pinnedCandidates(bot: Bot, task: TaskKind): Candidate[] {
-  const routing = bot.routing;
-  if (!routing) return [DEMO_CANDIDATE];
-  if (!isTiered(task)) return [routing.cheap ?? routing.primary];
-  return [routing.primary, ...routing.fallbacks];
+export async function pinnedCandidates(ctx: AppContext, bot: Bot | null, task: TaskKind, includeFallbacks = false): Promise<Candidate[]> {
+  const routing = bot?.routing;
+  let refs = routing ? [routing.primary, ...routing.fallbacks] : [];
+  if (routing && !isTiered(task)) refs = includeFallbacks ? [...(routing.cheap ? [routing.cheap] : []), ...refs] : [routing.cheap ?? routing.primary];
+  if ((!routing || includeFallbacks) && !refs.some(ref => ref.provider === DEMO_CANDIDATE.provider && ref.model === DEMO_CANDIDATE.model)) refs.push(DEMO_CANDIDATE);
+  if (refs.some(ref => ref.model === DEMO_CANDIDATE.model)) refs = refs.filter((await providerAvailability(ctx)).permitsPin);
+  return refs;
 }
 
 function dedupe(candidates: Candidate[]): Candidate[] {
   const out: Candidate[] = [];
-  for (const candidate of candidates) if (!out.some((seen) => sameModel(seen, candidate))) out.push(candidate);
+  for (const candidate of candidates) if (!out.some((seen) => seen.provider === candidate.provider && seen.model === candidate.model)) out.push(candidate);
   return out;
 }
 
@@ -58,22 +60,35 @@ export function stepUpOrder(lists: { tier: ComplexityTier; candidates: Candidate
   return dedupe([...preferred, ...lastResort]);
 }
 
+function noCandidates() {
+  return new HttpError(503, "not_configured", memberErrorSentence("not_configured"));
+}
+
 export async function planFor(ctx: AppContext, bot: Bot, task: TaskKind, tier: ComplexityTier): Promise<Plan> {
   const models = ctx.services.models;
-  if (!models) return { candidates: pinnedCandidates(bot, task) };
+  const fallback = async (): Promise<Plan> => {
+    const candidates = await pinnedCandidates(ctx, bot, task);
+    if (!candidates.length) throw noCandidates();
+    return { candidates };
+  };
+  if (!models) return fallback();
   const tiers = isTiered(task) ? COMPLEXITY_ORDER.slice(tierIndex(tier)) : (["standard"] as ComplexityTier[]);
   let resolved;
   try {
     resolved = await Promise.all(tiers.map(async (t) => ({ tier: t, result: await models.resolve(bot.id, task, t) })));
   } catch (error) {
     ctx.log("chat", "could not resolve models; using the bot's pinned routing", { botId: bot.id, task, error: String(error) });
-    return { candidates: pinnedCandidates(bot, task) };
+    return fallback();
   }
   const policy = resolved[0]?.result.policy;
   let candidates = stepUpOrder(resolved.map(({ tier: t, result }) => ({ tier: t, candidates: result.candidates })));
   // Light work on a bot without a policy keeps using its cheap model first.
-  if (!policy && !isTiered(task) && bot.routing?.cheap) candidates = dedupe([bot.routing.cheap, ...candidates]);
-  if (candidates.length === 0) candidates = pinnedCandidates(bot, task);
+  const cheap = bot.routing?.cheap;
+  if (!policy && !isTiered(task) && cheap) {
+    const preferred = candidates.find(candidate => candidate.provider === cheap.provider && candidate.model === cheap.model);
+    if (preferred) candidates = dedupe([preferred, ...candidates]);
+  }
+  if (!candidates.length) candidates = (await fallback()).candidates;
   return policy ? { policy, candidates } : { candidates };
 }
 
@@ -93,13 +108,6 @@ export function smallestWindow(candidates: Candidate[]): number {
   return Math.min(...candidates.map((candidate) => candidate.contextTokens ?? DEFAULT_CONTEXT_TOKENS));
 }
 
-export function estimateCost(record: Pick<CallRecord, "costUsd" | "inputTokens" | "outputTokens" | "chosen">): number | undefined {
-  if (record.costUsd !== undefined) return record.costUsd;
-  const price = record.chosen?.price;
-  if (!price) return undefined;
-  return (record.inputTokens * price.inputPerMTok + record.outputTokens * price.outputPerMTok) / 1_000_000;
-}
-
 export interface DecisionContext {
   at: number;
   botId: string;
@@ -115,7 +123,7 @@ export interface DecisionContext {
 export function decisionFrom(record: CallRecord, context: DecisionContext): RoutingDecision | null {
   const chosen = record.chosen ?? record.attempts.at(-1);
   if (!chosen) return null;
-  const cost = estimateCost(record);
+  const cost = record.costUsd;
   return {
     id: record.id,
     at: context.at,

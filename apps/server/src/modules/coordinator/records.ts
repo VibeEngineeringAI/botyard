@@ -54,3 +54,13 @@ export async function transition(ctx: AppContext, session: string, doc: Doc<Comp
   }
   return { ...doc, data, version: doc.version + 1, updatedAt: now };
 }
+
+/**
+ * A computer event as a member sees it. Details are server-written sentences
+ * (stop reasons, recovery notes) or ids; only plain sentences are kept, so no
+ * lease id, holder or conversation id reaches someone it does not belong to.
+ */
+export function forMemberComputerEvent(event: ComputerEvent): ComputerEvent {
+  const { detail, ...rest } = event;
+  return detail !== undefined && /^[A-Za-z][A-Za-z .,'-]*$/.test(detail) ? { ...rest, detail } : rest;
+}

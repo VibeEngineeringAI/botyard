@@ -4,6 +4,7 @@ import type { Bot, MarketplaceItemDetail } from "@botyard/core";
 import { errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { BotAvatar, Button, Dialog, Field, Icon, Input, SectionLabel, useToast } from "../../ui/index.ts";
+import { useViewer } from "../../lib/viewer.tsx";
 import { useInstallMutation, useUninstallMutation } from "./hooks.ts";
 import {
   hasUpdate,
@@ -11,6 +12,7 @@ import {
   joinNames,
   membersManagedByBundle,
   missingSecrets,
+  runsOnHost,
   secretRows,
   toInstallInput,
   type InstallFormState,
@@ -36,6 +38,12 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
   const [confirmUninstall, setConfirmUninstall] = useState(false);
   const save = useInstallMutation(item.id);
   const remove = useUninstallMutation(item.id);
+  const { isAdmin, mayManage } = useViewer();
+  // Anyone may install; changing an install (bots, secrets, version) or removing it needs whoever installed it or an admin.
+  const lockedInstall = !!install && !mayManage(install.installedBy);
+  // Items that start a process on the server host are admin installs.
+  const adminOnly = !install && !isAdmin && runsOnHost(item, members);
+  const readOnly = lockedInstall || adminOnly;
 
   // When the install changes elsewhere (another tab, a bundle), start again from the stored state.
   const installStamp = install ? `${install.updatedAt}` : "none";
@@ -69,6 +77,7 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
 
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
     setSubmitted(true);
     if (noBots || missing.length) return;
     save.mutate(toInstallInput(form), {
@@ -123,6 +132,20 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
         </div>
       )}
 
+      {adminOnly && (
+        <p role="note" className="m-0 flex flex-col gap-1 rounded-panel border border-line bg-sunken px-3 py-2.5 text-[13px]">
+          <strong className="font-semibold">Admin install only</strong>
+          <span className="text-subtle">It runs on the Botyard server itself, not on a bot's computer, so only an admin can install it. Ask your workspace admin.</span>
+        </p>
+      )}
+      {lockedInstall && (
+        <p role="note" className="m-0 rounded-panel border border-line bg-sunken px-3 py-2.5 text-[13px] text-subtle">
+          Someone else installed this. Only they or an admin can change its bots or secrets, update it or uninstall it.
+        </p>
+      )}
+
+      {/* Disabled as a whole when this person may not change the install. */}
+      <fieldset disabled={readOnly} className="m-0 flex min-w-0 flex-col gap-5 border-0 p-0">
       <fieldset className="m-0 flex flex-col gap-2 border-0 p-0">
         <legend className="mb-2 p-0 label-caps">Bots</legend>
         <div role="radiogroup" aria-label="Which bots" className="grid grid-cols-2 gap-1 rounded-control bg-sunken p-1">
@@ -248,6 +271,8 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
         </section>
       )}
 
+      </fieldset>
+
       {(clientError || serverError) && (
         <div role="alert" className="flex items-start gap-2 rounded-panel border border-danger/40 bg-sunken px-3 py-2.5 text-[13px] text-danger">
           <Icon.Alert size={16} className="mt-px shrink-0" />
@@ -256,10 +281,18 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
       )}
 
       <div className="flex flex-col gap-2">
-        <Button type="submit" variant="primary" className="h-11" loading={save.isPending} disabled={remove.isPending}>
-          {primaryLabel}
-        </Button>
-        {install && (
+        {adminOnly ? (
+          <Button variant="primary" className="h-11" disabled>
+            Admin install only
+          </Button>
+        ) : (
+          !lockedInstall && (
+            <Button type="submit" variant="primary" className="h-11" loading={save.isPending} disabled={remove.isPending}>
+              {primaryLabel}
+            </Button>
+          )
+        )}
+        {install && !lockedInstall && (
           <Button variant="danger" onClick={() => setConfirmUninstall(true)} disabled={save.isPending} loading={remove.isPending}>
             Uninstall
           </Button>

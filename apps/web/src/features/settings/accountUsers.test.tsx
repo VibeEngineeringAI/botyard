@@ -2,7 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PublicUser } from "@botyard/core";
-import { onSignedOut } from "../../lib/session.ts";
+import { endSession, onSignedOut } from "../../lib/session.ts";
 import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
 import { renderWithProviders, testAdmin, testMember } from "../../test/render.tsx";
 import { AccountSection } from "./AccountSection.tsx";
@@ -76,6 +76,23 @@ describe("Account", () => {
       { method: "PATCH", path: "/api/auth/me", body: { currentPassword: "old password!", newPassword: "brand new password" } },
       { method: "POST", path: "/api/auth/logout", body: {} },
     ]);
+  });
+
+  it("signs out everywhere, and reads a signed-out notice that races the response as signing out", async () => {
+    let release!: () => void;
+    const api = mockApi({
+      "POST /api/auth/logout-all": () => new Promise<Response>((r) => (release = () => r(Response.json({ ok: true })))),
+    });
+    renderWithProviders(<AccountSection />, undefined, { viewer: testMember });
+    const reasons: string[] = [];
+    const off = onSignedOut((r) => reasons.push(r));
+    await userEvent.click(await screen.findByRole("button", { name: "Sign out everywhere" }));
+    // The event stream hears the session end before the response arrives.
+    endSession("expired");
+    release();
+    await waitFor(() => expect(reasons).toEqual(["signed-out", "signed-out"]));
+    off();
+    expect(api.writes()).toEqual([{ method: "POST", path: "/api/auth/logout-all", body: {} }]);
   });
 
   it("shows the server's reason when the current password is wrong", async () => {

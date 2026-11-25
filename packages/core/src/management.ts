@@ -350,6 +350,8 @@ export const RoutingDecision = z.object({
   outputTokens: z.number().optional(),
   /** Reported by the provider, or estimated from the profile's price. */
   costUsd: z.number().optional(),
+  /** True when `costUsd` was estimated from the profile's price because the provider reported none. */
+  costEstimated: z.boolean().optional(),
   /** Context tokens sent, and whether a checkpoint summary stood in for older messages. */
   contextTokens: z.number().optional(),
   usedCheckpointId: z.string().optional(),
@@ -359,6 +361,8 @@ export type RoutingDecision = z.infer<typeof RoutingDecision>;
 export interface RoutingSummary {
   days: number;
   decisions: number;
+  /** Distinct bot answers. A turn that uses tools makes several model calls, so this is at most `decisions`. */
+  turns?: number;
   byTier: Record<ComplexityTier, number>;
   byModel: { provider: string; model: string; profileId?: string; decisions: number; inputTokens: number; outputTokens: number; costUsd: number }[];
   /** Calls that needed a second model. */
@@ -421,10 +425,10 @@ export function forMemberBot<B extends Bot>(bot: B): MemberBot {
 }
 
 /** A conversation as a member sees it: without the routing state an admin may have pinned. */
-export type MemberConversation = Omit<Conversation, "pinnedTier" | "complexity">;
+export type MemberConversation = Omit<Conversation, "pinnedTier" | "complexity" | "complexityByBot">;
 
 export function forMemberConversation<C extends Conversation>(conversation: C): MemberConversation {
-  const { pinnedTier: _pinned, complexity: _complexity, ...rest } = conversation;
+  const { pinnedTier: _pinned, complexity: _complexity, complexityByBot: _byBot, ...rest } = conversation;
   return rest as unknown as MemberConversation;
 }
 

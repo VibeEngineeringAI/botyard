@@ -3,7 +3,6 @@
  * group-chat follow-ups and the BotRunner service. Wire contract: PROTOCOL.md.
  */
 import type { Context } from "hono";
-import { z } from "zod";
 import { createUIMessageStreamResponse } from "ai";
 import {
   ApprovalInput,
@@ -15,10 +14,14 @@ import {
   type Bot,
   type Conversation,
   type Message,
+  type PersonSummary,
+  type User,
   type Viewer,
+  KEY_PATTERN,
 } from "@botyard/core";
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
-import { conversationFor, isParticipant, viewerOf } from "../../lib/auth.ts";
+import { viewerOf } from "../../lib/auth.ts";
+import { emailKey } from "../auth/users.ts";
 import { readJson } from "../../lib/http.ts";
 import { adminRoutes } from "./admin.ts";
 import { ChatEngine, EXPIRED_DENIAL, type ChatOptions, type TurnOutcome } from "./engine.ts";
@@ -30,8 +33,12 @@ import {
   deleteConversation,
   findOrCreateDirect,
   getBot,
+  getConversation,
   getMessage,
   listConversations,
+  mayRead,
+  ownerOf,
+  readableConversation,
   messageText,
   pageMessages,
   putMessage,
@@ -43,25 +50,69 @@ import {
 } from "./store.ts";
 
 export type { ChatOptions } from "./engine.ts";
+/** For the event stream (settings module): the same read rule as every conversation route. */
+import { conversationVisibleTo } from "./store.ts";
+export { conversationVisibleTo };
 
 const MAX_USER_MESSAGE_CHARS = 200_000;
 const MAX_MEMBERS = 50;
 
-/**
- * Other people in a group chat. Not in `ConversationInput`/`ConversationPatch`
- * yet (contract request), so it is read here as an optional extra field.
- */
-const MemberIds = z.object({ memberIds: z.array(z.string().min(1)).max(MAX_MEMBERS).optional() });
-const CreateInput = ConversationInput.and(MemberIds);
-const PatchInput = ConversationPatch.and(MemberIds);
-
 /** Validates people for a group chat: each must exist; the owner is a participant anyway and is left out. */
 async function checkMembers(ctx: AppContext, ids: string[], ownerId: string): Promise<string[]> {
   const unique = [...new Set(ids)].filter((id) => id !== ownerId);
-  const found = await Promise.all(unique.map((id) => ctx.docs.get(keys.workspace, keys.user(id))));
+  const found = await Promise.all(unique.map((id) => KEY_PATTERN.test(keys.user(id)) ? ctx.docs.get(keys.workspace, keys.user(id)) : null));
   const missing = unique.filter((_, i) => !found[i]);
   if (missing.length) throw new HttpError(400, "invalid_request", `Unknown person: ${missing.join(", ")}`);
+  if (unique.length > MAX_MEMBERS) throw new HttpError(400, "invalid_request", `A group chat can include at most ${MAX_MEMBERS} other people.`);
   return unique;
+}
+
+/**
+ * Resolves addresses to user ids. Unknown and disabled accounts get the same
+ * answer, so the response tells a caller no more than whether they could add
+ * that person: a working colleague's address resolves, nothing else does.
+ */
+async function idsForEmails(ctx: AppContext, emails: string[]): Promise<string[]> {
+  const unique = [...new Set(emails.map((email) => email.trim().toLowerCase()))];
+  const ids = await Promise.all(unique.map(async (email) => {
+    const index = await ctx.docs.get<{ userId: string }>(keys.workspace, emailKey(email));
+    if (!index) return null;
+    const user = await ctx.docs.get<User>(keys.workspace, keys.user(index.data.userId));
+    return user && !user.data.disabled ? user.data.id : null;
+  }));
+  const missing = unique.filter((_, i) => !ids[i]);
+  if (missing.length === 1) throw new HttpError(400, "unknown_email", `No one in this workspace has the address ${missing[0]}.`);
+  if (missing.length) throw new HttpError(400, "unknown_email", `No one in this workspace has these addresses: ${missing.join(", ")}.`);
+  return ids as string[];
+}
+
+/** `memberIds` and `memberEmails` together, or undefined when the request names neither. */
+async function requestedMembers(ctx: AppContext, input: { memberIds?: string[] | undefined; memberEmails?: string[] | undefined }): Promise<string[] | undefined> {
+  if (input.memberIds === undefined && input.memberEmails === undefined) return undefined;
+  return [...(input.memberIds ?? []), ...(input.memberEmails?.length ? await idsForEmails(ctx, input.memberEmails) : [])];
+}
+
+/** A big enough cap for any image the size limit allows; keeps the check cheap. */
+const MAX_URL_CHARS = MAX_USER_MESSAGE_CHARS;
+
+/**
+ * Attachments may be inline (`data:`) or on a public https address. Anything
+ * else (http, file, javascript, relative or protocol-relative addresses) would
+ * make every reader's client fetch something the sender chose.
+ */
+function checkAttachments(parts: Record<string, unknown>[]): void {
+  for (const part of parts) {
+    if (part.type !== "file") continue;
+    const url = part.url;
+    if (typeof url !== "string" || url.length > MAX_URL_CHARS) throw new HttpError(400, "invalid_attachment", "An attachment needs a data: or https: address.");
+    let protocol: string;
+    try {
+      protocol = new URL(url).protocol;
+    } catch {
+      throw new HttpError(400, "invalid_attachment", "An attachment needs a data: or https: address.");
+    }
+    if (protocol !== "data:" && protocol !== "https:") throw new HttpError(400, "invalid_attachment", "An attachment needs a data: or https: address.");
+  }
 }
 
 /** A conversation as this viewer may see it (members get no routing state). */
@@ -110,6 +161,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
       const engine = new ChatEngine(ctx, options);
       chat.engine = engine;
       ctx.services.runner = engine.runner();
+      ctx.services.conversationAccess = { visibleTo: (viewer, conversationId) => conversationVisibleTo(ctx, viewer, conversationId) };
       ctx.services.text = engine.text;
       ctx.onShutdown(async () => {
         engine.shutdown.abort(new DOMException("The server is shutting down.", "AbortError"));
@@ -159,9 +211,13 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
       app.get("/api/conversations", async (c) => {
         const viewer = viewerOf(c);
         const kind = c.req.query("kind");
-        const items = (await listConversations(ctx))
-          .filter((conversation) => isParticipant(conversation, viewer))
-          .filter((conversation) => (kind ? conversation.kind === kind : conversation.kind === "direct" || conversation.kind === "group"))
+        const all = await listConversations(ctx);
+        const byId = new Map(all.map((conversation) => [conversation.id, conversation]));
+        const load = async (id: string) => byId.get(id) ?? null;
+        const wanted = all.filter((conversation) => (kind ? conversation.kind === kind : conversation.kind === "direct" || conversation.kind === "group"));
+        const readable = await Promise.all(wanted.map((conversation) => mayRead(conversation, viewer, load)));
+        const items = wanted
+          .filter((_, i) => readable[i])
           .sort((a, b) => (b.lastMessageAt ?? b.createdAt) - (a.lastMessageAt ?? a.createdAt) || (b.id < a.id ? -1 : 1))
           .map((conversation) => shapeConversation(viewer, conversation));
         return c.json({ items });
@@ -169,18 +225,18 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
 
       app.post("/api/conversations", async (c) => {
         const viewer = viewerOf(c);
-        const input = await readJson(c, CreateInput);
+        const input = await readJson(c, ConversationInput);
         const botIds = [...new Set(input.botIds)];
         await requireBots(ctx, botIds);
         if (input.kind === "direct") {
           if (botIds.length !== 1) throw new HttpError(400, "invalid_request", "A direct conversation has exactly one bot.");
-          if (input.memberIds?.length) throw new HttpError(400, "invalid_request", "Only a group chat can include other people.");
+          if (input.memberIds?.length || input.memberEmails?.length) throw new HttpError(400, "invalid_request", "Only a group chat can include other people.");
           const { conversation, created } = await findOrCreateDirect(ctx, viewer, botIds[0]!, input.title);
           if (created) ctx.events.publish({ type: "conversation.changed", conversationId: conversation.id });
           return c.json(shapeConversation(viewer, conversation), created ? 201 : 200);
         }
         if (botIds.length < 2) throw new HttpError(400, "invalid_request", "A group conversation needs at least two different bots.");
-        const memberIds = await checkMembers(ctx, input.memberIds ?? [], viewer.userId);
+        const memberIds = await checkMembers(ctx, (await requestedMembers(ctx, input)) ?? [], viewer.userId);
         const conversation = await createConversation(ctx, {
           kind: "group",
           botIds,
@@ -193,18 +249,33 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         return c.json(shapeConversation(viewer, conversation), 201);
       });
 
-      app.get("/api/conversations/:id", async (c) => c.json(shapeConversation(viewerOf(c), await conversationFor(ctx, c, c.req.param("id")))));
+      app.get("/api/conversations/:id", async (c) => c.json(shapeConversation(viewerOf(c), await readableConversation(ctx, viewerOf(c), c.req.param("id")))));
+
+      app.get("/api/conversations/:id/people", async (c) => {
+        const conversation = await readableConversation(ctx, viewerOf(c), c.req.param("id"));
+        // A bot-to-bot chat's people are those of the conversation it came from.
+        let root = conversation;
+        for (let depth = 0; root.kind === "bot-dm" && root.sourceConversationId && depth < 8; depth++) {
+          const source = await getConversation(ctx, root.sourceConversationId);
+          if (!source) break;
+          root = source;
+        }
+        const ids = [...new Set([...(root.ownerId ? [root.ownerId] : []), ...(root.kind === "run" ? [] : root.memberIds ?? [])])];
+        const users = await Promise.all(ids.map((id) => ctx.docs.get<User>(keys.workspace, keys.user(id))));
+        const items: PersonSummary[] = ids.map((id, i) => ({ id, name: users[i]?.data.name ?? "Deleted account" }));
+        return c.json({ items });
+      });
 
       app.patch("/api/conversations/:id", async (c) => {
         const viewer = viewerOf(c);
-        const patch = await readJson(c, PatchInput);
+        const patch = await readJson(c, ConversationPatch);
         const id = c.req.param("id");
-        const existing = await conversationFor(ctx, c, id);
+        const existing = await readableConversation(ctx, viewer, id);
         let memberIds: string[] | undefined;
-        if (patch.memberIds) {
+        if (patch.memberIds !== undefined || patch.memberEmails !== undefined) {
           if (existing.kind !== "group" || !existing.ownerId) throw new HttpError(400, "invalid_request", "Only a group chat someone started can include other people.");
           if (existing.ownerId !== viewer.userId) throw new HttpError(403, "forbidden", "Only the person who started this group chat can change who is in it.");
-          memberIds = await checkMembers(ctx, patch.memberIds, existing.ownerId);
+          memberIds = await checkMembers(ctx, (await requestedMembers(ctx, patch)) ?? [], existing.ownerId);
         }
         let botIds: string[] | undefined;
         if (patch.botIds) {
@@ -227,8 +298,12 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
 
       app.delete("/api/conversations/:id", async (c) => {
         const id = c.req.param("id");
-        const conversation = await conversationFor(ctx, c, id);
-        if (conversation.ownerId && conversation.ownerId !== viewerOf(c).userId) {
+        const viewer = viewerOf(c);
+        const conversation = await readableConversation(ctx, viewer, id);
+        const owner = await ownerOf(conversation, (sourceId) => getConversation(ctx, sourceId));
+        // Ownerless direct and group chats (older data) stay deletable by anyone who can read them, as before.
+        const allowed = owner ? owner === viewer.userId : conversation.kind === "direct" || conversation.kind === "group" || viewer.via === "service";
+        if (!allowed) {
           throw new HttpError(403, "forbidden", "Only the person who started this conversation can delete it.");
         }
         const lock = await engine.lock(id, "delete");
@@ -244,7 +319,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
 
       app.get("/api/conversations/:id/messages", async (c) => {
         const id = c.req.param("id");
-        await conversationFor(ctx, c, id);
+        await readableConversation(ctx, viewerOf(c), id);
         const member = isMemberViewer(viewerOf(c));
         const rawLimit = c.req.query("limit");
         const limit = rawLimit === undefined ? 100 : Number(rawLimit);
@@ -260,11 +335,12 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
       app.post("/api/chat", async (c) => {
         const viewer = viewerOf(c);
         const body = await readJson(c, ChatRequest);
-        const conversation = await conversationFor(ctx, c, body.id);
+        const conversation = await readableConversation(ctx, viewer, body.id);
         if (conversation.kind !== "direct" && conversation.kind !== "group") {
           throw new HttpError(400, "read_only", "This conversation is between bots or from a run; it cannot be replied to.");
         }
         const parts = body.message.parts.filter((part) => part.type === "text" || part.type === "file");
+        checkAttachments(parts);
         const text = messageText({ parts });
         if (!text) throw new HttpError(400, "invalid_request", "The message has no text.");
         if (Buffer.byteLength(JSON.stringify(parts)) + Buffer.byteLength(JSON.stringify(body.message.id)) > MAX_USER_MESSAGE_CHARS) throw new HttpError(413, "too_large", "The message is too large. Attachments over about 150 KB are not supported yet.");
@@ -277,7 +353,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         try {
           const responders = conversation.kind === "group" ? await chooseResponders(engine, members, text, body.mentions, { conversationId: conversation.id, userId: viewer.userId }) : [members[0]!];
           const first = responders[0]!;
-          await engine.checkBudget(first);
+          await engine.checkBudget(first, viewer);
           await expirePendingApprovals(ctx, conversation.id, lock);
           const queue = responders.slice(1).map(bot => bot.id);
           const useComputer = body.useComputer ?? true;
@@ -324,7 +400,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
       app.post("/api/conversations/:id/approvals", async (c) => {
         const viewer = viewerOf(c);
         const input = await readJson(c, ApprovalInput);
-        const conversation = await conversationFor(ctx, c, c.req.param("id"));
+        const conversation = await readableConversation(ctx, viewer, c.req.param("id"));
         const lock = await engine.lock(conversation.id, "approval");
         if (!lock) throw new TurnInProgressError();
         let handedOff = false;

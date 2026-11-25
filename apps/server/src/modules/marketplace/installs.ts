@@ -16,7 +16,7 @@
  * versions are removed after it; a crash in between leaves only unreferenced
  * objects in the interrupted operation's private prefix.
  */
-import { ConditionFailedError, MAX_TRANSACT_OPS, keys, newId, type Doc, type Install, type MarketplaceItem, type PublicInstall, type TransactOp } from "@botyard/core";
+import { ConditionFailedError, MAX_TRANSACT_OPS, keys, mayManage, newId, type Doc, type Install, type MarketplaceItem, type PublicInstall, type TransactOp, type Viewer } from "@botyard/core";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
 import type { Catalog } from "./catalog.ts";
@@ -112,9 +112,11 @@ export class InstallService {
     return index;
   }
 
-  async put(itemId: string, input: { botIds: BotList; secrets?: Record<string, string> | undefined }): Promise<Install> {
+  async put(itemId: string, input: { botIds: BotList; secrets?: Record<string, string> | undefined }, viewer: Viewer): Promise<Install> {
     const listed = await this.catalog.get(itemId);
     if (!listed) throw notFound("Marketplace item");
+    const notOwner = (name: string) =>
+      new HttpError(403, "not_owner", `Only the person who installed ${name} or an admin can change it.`);
     const botIds = await this.validateBots(input.botIds);
     const changes = await this.commit(async (installs, bundles, now) => {
       const pinned = async (entry: MarketplaceItem): Promise<MarketplaceItem> => {
@@ -125,6 +127,8 @@ export class InstallService {
         return snapshot;
       };
       const item = await pinned(listed);
+      const existing = installs.get(item.id)?.data;
+      if (existing && !mayManage(viewer, existing.installedBy)) throw notOwner(item.name);
       const members = new Map<string, MarketplaceItem>();
       for (const id of item.bundle?.items ?? []) {
         const member = await this.catalog.get(id);
@@ -133,12 +137,15 @@ export class InstallService {
         if (entry.type === "bundle") throw new HttpError(409, "bundle_incomplete", `${item.name} includes another bundle, which is not supported.`);
         members.set(id, entry);
       }
+      if (viewer.role !== "admin" && [item, ...members.values()].some((entry) => entry.mcp?.transport === "stdio" && entry.mcp.runsOn === "host")) {
+        throw new HttpError(403, "forbidden", "Only an admin can install items that run on the server itself.");
+      }
       const declared = new Set([item, ...members.values()].flatMap(entry => entry.secrets.map(secret => secret.name)));
       for (const name of Object.keys(input.secrets ?? {})) {
         if (!declared.has(name)) throw new HttpError(400, "invalid_request", `${item.name} has no secret named ${name}.`);
       }
       const plan: Plan = { changes: new Map(), materialize: [item], reads: new Set() };
-      plan.changes.set(item.id, this.buildRecord(item, installs.get(item.id)?.data, botIds, input.secrets, undefined, now));
+      plan.changes.set(item.id, this.buildRecord(item, existing, botIds, input.secrets, undefined, now, viewer.userId));
       if (item.bundle) {
         bundles.set(item.id, item.bundle.items);
         for (const [id, member] of members) {
@@ -147,8 +154,10 @@ export class InstallService {
             plan.reads.add(id);
             continue;
           }
+          // Another person's member keeps its stored secrets: a bundle install must not overwrite them.
+          const supplied = current && !mayManage(viewer, current.installedBy) ? undefined : input.secrets;
           // Bot list is a placeholder; normalisation sets the union over the bundles containing it.
-          plan.changes.set(id, this.buildRecord(member, current, botIds, input.secrets, current?.viaBundle ?? item.id, now));
+          plan.changes.set(id, this.buildRecord(member, current, botIds, supplied, current?.viaBundle ?? item.id, now, viewer.userId));
           plan.materialize.push(member);
         }
       }
@@ -157,10 +166,14 @@ export class InstallService {
     return changes.get(itemId)!;
   }
 
-  async remove(itemId: string): Promise<void> {
+  async remove(itemId: string, viewer: Viewer): Promise<void> {
     await this.commit(async (installs, bundles, now) => {
       const current = installs.get(itemId)?.data;
       if (!current) throw notFound("Install");
+      if (!mayManage(viewer, current.installedBy)) {
+        const name = (await this.catalog.get(itemId))?.name ?? itemId;
+        throw new HttpError(403, "not_owner", `Only the person who installed ${name} or an admin can remove it.`);
+      }
       const plan: Plan = { changes: new Map([[itemId, null]]), materialize: [], reads: new Set() };
       if (current.type !== "bundle") {
         const containing = [...bundles].filter(([, members]) => members.includes(itemId)).map(([bundleId]) => bundleId);
@@ -193,6 +206,7 @@ export class InstallService {
     supplied: Record<string, string> | undefined,
     viaBundle: string | undefined,
     now: number,
+    installer: string,
   ): StoredInstall {
     const declared = new Set(item.secrets.map((secret) => secret.name));
     const secretsEnc: Record<string, string> = {};
@@ -225,6 +239,8 @@ export class InstallService {
       version: item.version,
       botIds,
       secretsEnc,
+      // Kept from the first install (records from before this field stay admin-only).
+      ...(current ? (current.installedBy ? { installedBy: current.installedBy } : {}) : { installedBy: installer }),
       installedAt: current?.installedAt ?? now,
       updatedAt: now,
     };

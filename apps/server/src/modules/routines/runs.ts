@@ -6,6 +6,7 @@ import {
 } from "@botyard/core";
 import { HttpError, need, notFound, type AppContext } from "../../context.ts";
 import { update } from "../../lib/http.ts";
+import { creatorGone } from "../webhooks/owners.ts";
 
 const retention = 90 * 86_400_000;
 type StoredRun = RoutineRun & { name: string; prompt: string; payload?: unknown; payloadKey?: string; summaryPending?: boolean };
@@ -191,8 +192,13 @@ async function execute(ctx: AppContext, job: Job<RunJob>) {
   }, { condition: { version: doc.version }, expiresAt: doc.expiresAt });
   const run = active.data;
   publish(ctx, run);
-  if (!await ctx.docs.get(keys.workspace, keys.routine(run.routineId))) {
+  const routine = (await ctx.docs.get<Routine>(keys.workspace, keys.routine(run.routineId)))?.data;
+  if (!routine) {
     return finish(ctx, active, { status: "failed", error: "The routine was deleted before it ran." });
+  }
+  // The run belongs to the routine's creator; it never runs for someone who has no account.
+  if (await creatorGone(ctx, routine.createdBy)) {
+    return finish(ctx, active, { status: "failed", error: "The person who created this routine no longer has an account." });
   }
   let result;
   try {
@@ -205,6 +211,7 @@ async function execute(ctx: AppContext, job: Job<RunJob>) {
     result = await need(ctx, "runner").run({
       botId: run.botId, prompt: expandTemplate(run.prompt, payload),
       trigger: { type: "routine", ref: run.id }, title: `${run.name} — ${new Date(run.queuedAt).toISOString().slice(0, 10)}`,
+      ...(routine.createdBy ? { ownerId: routine.createdBy } : {}),
     });
   } catch (error) {
     if (job.attempts >= job.maxAttempts) {

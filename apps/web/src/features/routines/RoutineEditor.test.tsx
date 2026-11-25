@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Routine, RoutineRun } from "@botyard/core";
 import { setFetch } from "../../lib/api.ts";
-import { renderWithProviders } from "../../test/render.tsx";
+import { renderWithProviders, testAdmin } from "../../test/render.tsx";
 import { fakeApi } from "../computers/testApi.ts";
 import { RoutineEditor, draftFrom, toInput } from "./RoutineEditor.tsx";
 
@@ -12,7 +12,7 @@ afterEach(() => setFetch((...a) => globalThis.fetch(...a)));
 const bots = { items: [{ id: "b_atlas", name: "Atlas", role: "Research", color: "#3867C8", glyph: "circle", computer: { enabled: true } }] };
 const describe5 = { valid: true, description: "Every weekday at 09:00", next: [1, 2, 3, 4, 5].map((i) => Date.UTC(2026, 10, 25 + i, 9)) };
 const routine: Routine = {
-  id: "rtn_1", name: "Morning brief", botId: "b_atlas", prompt: "Summarize.", enabled: true, createdAt: 0, updatedAt: 0,
+  id: "rtn_1", name: "Morning brief", botId: "b_atlas", prompt: "Summarize.", enabled: true, createdAt: 0, updatedAt: 0, createdBy: testAdmin.id,
   trigger: { type: "schedule", cron: "0 9 * * 1-5", timezone: "UTC" },
 };
 const run = (i: number, over: Partial<RoutineRun> = {}): RoutineRun => ({

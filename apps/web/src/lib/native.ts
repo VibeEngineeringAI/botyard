@@ -174,12 +174,25 @@ export function openInSystemBrowser(url: string): void {
 /** The deep link single sign-on returns to in the desktop and mobile apps. */
 export const AUTH_DEEP_LINK = "botyard://auth";
 
-/** The one-time code in `botyard://auth?code=…`, or null for any other link. */
-export function authCodeFromDeepLink(url: string): string | null {
+export type AuthDeepLink = { code: string } | { authError: string };
+
+/**
+ * What a single sign-on return link carries: the one-time code in
+ * `botyard://auth?code=…`, or the failure in `botyard://auth?authError=…`.
+ * Null for any other link. A code is only traded if this device started the
+ * flow (see lib/sso.ts), so a link from anywhere else does nothing.
+ */
+export function parseAuthDeepLink(url: string): AuthDeepLink | null {
   const parsed = URL.parse(url);
-  if (!parsed || parsed.protocol !== "botyard:" || parsed.host !== "auth" || (parsed.pathname && parsed.pathname !== "/")) return null;
+  if (!parsed || parsed.protocol !== "botyard:" || parsed.host !== "auth" || parsed.username || parsed.password) return null;
+  if (parsed.pathname && parsed.pathname !== "/") return null;
+  const keys = [...parsed.searchParams.keys()];
+  if (keys.length !== 1) return null;
   const code = parsed.searchParams.get("code");
-  return code && /^[A-Za-z0-9_-]{8,512}$/.test(code) ? code : null;
+  if (code !== null) return /^[A-Za-z0-9_-]{8,512}$/.test(code) ? { code } : null;
+  const authError = parsed.searchParams.get("authError");
+  if (authError !== null) return /^[a-z0-9_]{1,64}$/.test(authError) ? { authError } : null;
+  return null;
 }
 
 /**

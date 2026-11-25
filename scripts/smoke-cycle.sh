@@ -24,6 +24,13 @@ if [[ -z ${BOTYARD_ADMIN_PASSWORD:-} ]]; then
   BOTYARD_ADMIN_PASSWORD=$(cat "$password_file")
 fi
 export BOTYARD_ADMIN_PASSWORD
+# The server refuses to start on a persistent store without a secret key; keep one next to the data too.
+if [[ -z ${BOTYARD_SECRET_KEY:-} ]]; then
+  key_file="$data/$label-secret-key"
+  [[ -s $key_file ]] || (umask 077 && openssl rand -hex 32 >"$key_file")
+  BOTYARD_SECRET_KEY=$(cat "$key_file")
+fi
+export BOTYARD_SECRET_KEY
 url=http://127.0.0.1:$port
 pid=""
 

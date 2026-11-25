@@ -35,6 +35,7 @@ export const qk = {
     detail: (id: string) => ["conversations", "detail", id] as const,
     messages: (id: string) => ["conversations", "messages", id] as const,
     checkpoints: (id: string) => ["conversations", "checkpoints", id] as const,
+    people: (id: string) => ["conversations", "people", id] as const,
   },
 
   computers: {
@@ -66,7 +67,7 @@ export const qk = {
     installs: ["marketplace", "installs"] as const,
   },
 
-  /** Admin only. The `models.changed` live event refreshes `qk.models.all`. */
+  /** Admin only. The `models.changed` live event refreshes `qk.models.all` (lib/events.ts). */
   models: {
     all: ["models"] as const,
     profiles: ["models", "profiles"] as const,
@@ -74,7 +75,7 @@ export const qk = {
     policy: (id: string) => ["models", "policies", id] as const,
   },
 
-  /** Admin only. The `routing.decision` live event refreshes `qk.routing.all`. */
+  /** Admin only. The `routing.decision` live event refreshes `qk.routing.all` (lib/events.ts). */
   routing: {
     all: ["routing"] as const,
     decisions: (filters: { botId?: string; tier?: string; task?: string; profileId?: string } = {}) => ["routing", "decisions", filters] as const,

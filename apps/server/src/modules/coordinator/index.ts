@@ -1,14 +1,38 @@
-import { CoordinatorPolicy } from "@botyard/core";
+import { lookup } from "node:dns/promises";
+import { CoordinatorPolicy, forMemberComputer, keys, mayManage, type Bot, type Computer, type Viewer } from "@botyard/core";
+import type { Context } from "hono";
 import { z } from "zod";
-import { HttpError, notFound, type ServerModule } from "../../context.ts";
+import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
+import { viewerOf } from "../../lib/auth.ts";
 import { readJson } from "../../lib/http.ts";
-import { Coordinator } from "./coordinator.ts";
+import { Coordinator, maxExecMs } from "./coordinator.ts";
 import { MockProvider } from "./mock.ts";
+import { localAddresses, parseNetAllow, type NetPolicySpec } from "./netfilter.ts";
 import type { ComputerProvider } from "./provider.ts";
+import { forMemberComputerEvent } from "./records.ts";
 import { UnkernelProvider } from "./unkernel.ts";
 
 const stopBody = z.object({ force: z.boolean().optional(), snapshot: z.boolean().optional() });
-const commandBody = z.object({ command: z.string().min(1), timeoutMs: z.number().int().positive().max(2_147_480_000).optional() });
+const commandBody = z.object({
+  command: z.string().min(1),
+  timeoutMs: z.number().int().positive().max(maxExecMs, "A command may run for at most 10 minutes (600000 ms).").optional(),
+});
+
+/** What a guest may reach, worked out at each boot: the admin's allow-list, and this server's current addresses to refuse. */
+export function networkPolicy(ctx: AppContext): () => Promise<NetPolicySpec> {
+  const allow = parseNetAllow(ctx.config.env.BOTYARD_COMPUTER_NET_ALLOW);
+  return async () => {
+    const self = localAddresses();
+    const host = URL.parse(ctx.config.publicUrl)?.hostname.replace(/^\[|\]$/g, "");
+    if (host) {
+      try { self.push(...(await lookup(host, { all: true })).map(a => a.address)); }
+      catch { ctx.log("coordinator", "Could not resolve the public URL's host; only this machine's own addresses are refused as the server."); }
+    }
+    return { ...allow, selfAddresses: self };
+  };
+}
+
+const forViewer = (viewer: Viewer, computer: Computer) => viewer.role === "admin" ? computer : forMemberComputer(computer);
 
 export function coordinatorModule(provider?: ComputerProvider): ServerModule {
   return {
@@ -16,7 +40,7 @@ export function coordinatorModule(provider?: ComputerProvider): ServerModule {
     async setup(app, ctx) {
       const kind = ctx.config.env.BOTYARD_COMPUTERS ?? "unkernel";
       if (kind !== "mock" && kind !== "unkernel") throw new Error("BOTYARD_COMPUTERS must be unkernel or mock.");
-      const service = new Coordinator(ctx, provider ?? (kind === "mock" ? new MockProvider() : new UnkernelProvider()));
+      const service = new Coordinator(ctx, provider ?? (kind === "mock" ? new MockProvider() : new UnkernelProvider(networkPolicy(ctx))));
       await service.initialize();
       ctx.services.coordinator = service;
       ctx.onShutdown(() => service.shutdown());
@@ -25,25 +49,46 @@ export function coordinatorModule(provider?: ComputerProvider): ServerModule {
         if (!value) throw notFound("Computer");
         return value;
       };
-      app.get("/api/computers", async c => c.json({ items: await service.list() }));
+      const shaped = (c: Context, value: Computer) => c.json(forViewer(viewerOf(c), value));
+      app.get("/api/computers", async c => {
+        const viewer = viewerOf(c);
+        return c.json({ items: (await service.list()).map(item => forViewer(viewer, item)) });
+      });
       app.get("/api/computers/events", async c => {
         const query = z.object({ limit: z.coerce.number().int().min(1).max(1000).optional(), computerId: z.string().optional() }).safeParse(c.req.query());
         if (!query.success) throw new HttpError(400, "invalid_request", "Event limit must be between 1 and 1000.");
-        return c.json({ items: await service.events(query.data) });
+        const items = await service.events(query.data);
+        return c.json({ items: viewerOf(c).role === "admin" ? items : items.map(forMemberComputerEvent) });
       });
-      app.get("/api/computers/:id", async c => c.json(await computer(c.req.param("id"))));
-      app.post("/api/bots/:id/computer/start", async c => c.json(await service.start(c.req.param("id"))));
+      app.get("/api/computers/:id", async c => shaped(c, await computer(c.req.param("id"))));
+      app.post("/api/bots/:id/computer/start", async c => shaped(c, await service.start(c.req.param("id"))));
       app.post("/api/computers/:id/stop", async c => {
         const body = c.req.raw.body ? await readJson(c, stopBody) : {};
-        return c.json(await service.stop(c.req.param("id"), body));
+        if (body.force) {
+          // Force-stopping ends other people's work on the computer: the bot's creator or an admin only.
+          const doc = await computer(c.req.param("id"));
+          const bot = await ctx.docs.get<Bot>(keys.workspace, keys.bot(doc.botId));
+          if (!mayManage(viewerOf(c), bot?.data.createdBy)) {
+            throw new HttpError(403, "not_owner", "Only the bot's creator or an admin can force a computer to stop.");
+          }
+        }
+        return shaped(c, await service.stop(c.req.param("id"), body));
       });
-      app.post("/api/computers/:id/snapshot", async c => c.json(await service.snapshot(c.req.param("id"))));
+      app.post("/api/computers/:id/snapshot", async c => shaped(c, await service.snapshot(c.req.param("id"))));
       app.post("/api/computers/:id/exec", async c => {
         const { command, timeoutMs = 60_000 } = await readJson(c, commandBody);
         const doc = await computer(c.req.param("id"));
-        const handle = await service.acquire(doc.botId, { holder: "api:exec", ttlSeconds: Math.ceil(timeoutMs / 1000) + 10 });
+        // The lease is the policy's and is renewed while the command runs, so it ends soon after the request does.
+        const handle = await service.acquire(doc.botId, { holder: "api:exec" });
+        const { leaseTtlSeconds } = await service.getPolicy();
+        const renew = setInterval(() => {
+          handle.heartbeat().catch(error => ctx.log("coordinator", "exec lease heartbeat failed", { computerId: doc.id, error: String(error) }));
+        }, Math.max(1000, leaseTtlSeconds * 1000 / 3));
         try { return c.json(await handle.exec(command, { timeoutMs })); }
-        finally { await handle.release(); }
+        finally {
+          clearInterval(renew);
+          await handle.release();
+        }
       });
       app.get("/api/coordinator/policy", async c => c.json(await service.getPolicy()));
       app.put("/api/coordinator/policy", async c => c.json(await service.setPolicy(await readJson(c, CoordinatorPolicy))));

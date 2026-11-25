@@ -1,7 +1,7 @@
 import type { Context } from "hono";
-import { Bot, BotGlyph, BotInput, BotPatch, forMemberBot, KEY_PATTERN, keys, newId, type TransactOp } from "@botyard/core";
+import { Bot, BotGlyph, BotInput, BotPatch, forMemberBot, KEY_PATTERN, keys, mayManage, newId, type TransactOp, type Viewer } from "@botyard/core";
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
-import { isAdmin } from "../../lib/auth.ts";
+import { isAdmin, viewerOf } from "../../lib/auth.ts";
 import { readJson, update } from "../../lib/http.ts";
 import { registerProviders } from "./providers.ts";
 import { removeComputerRecord, retireBot } from "./retire.ts";
@@ -55,7 +55,13 @@ async function readBotPatch(c: Context) {
   // Zod fills defaults for omitted keys; a patch must only carry what was sent.
   const patch = parsed.data as Record<string, unknown>;
   for (const key of Object.keys(patch)) if (!Object.hasOwn(raw as object, key)) delete patch[key];
+  delete patch.createdBy; // set once, on create
   return { patch: patch as Partial<Bot>, clear };
+}
+
+/** Changing or deleting a bot needs its creator or an admin; seeded bots (no creator) are admin-only. */
+function requireManager(viewer: Viewer, bot: Bot) {
+  if (!mayManage(viewer, bot.createdBy)) throw new HttpError(403, "not_owner", "Only the person who created this bot or an admin can change it.");
 }
 
 const view = (c: Context, bot: Bot) => (isAdmin(c) ? bot : forMemberBot(bot));
@@ -126,13 +132,14 @@ const botsModule: ServerModule = {
     });
     app.post("/api/bots", async c => {
       await rejectModelFields(c);
-      const input = await readJson(c, BotInput);
+      const { createdBy: _ignored, ...input } = await readJson(c, BotInput);
+      const createdBy = viewerOf(c).userId;
       const now = ctx.now();
       const id = newId("bot", now);
       const bot = await changeWorkspace(ctx, async () => {
         const bots = await listBots(ctx);
         const { bot: result, checks } = await validate(ctx, {
-          ...input, id, createdAt: now, updatedAt: now, computer: input.computer ?? {},
+          ...input, id, createdBy, createdAt: now, updatedAt: now, computer: input.computer ?? {},
           color: input.color ?? nextValue(palette, bots.map(b => b.color.toUpperCase())),
           glyph: input.glyph ?? nextValue(BotGlyph.options, bots.map(b => b.glyph)),
         }, bots, undefined, () => true);
@@ -148,7 +155,9 @@ const botsModule: ServerModule = {
       const id = c.req.param("id");
       const sk = keys.bot(id);
       if (!KEY_PATTERN.test(sk)) throw notFound("Bot");
+      const viewer = viewerOf(c);
       const merge = async (current: Bot) => {
+        requireManager(viewer, current);
         const next: Record<string, unknown> = { ...current, ...patch, updatedAt: ctx.now() };
         for (const key of clear) delete next[key];
         return validate(ctx, next, await listBots(ctx), current, key => Object.hasOwn(patch, key));
@@ -170,7 +179,9 @@ const botsModule: ServerModule = {
     });
     app.delete("/api/bots/:id", async c => {
       const id = c.req.param("id");
-      if (!KEY_PATTERN.test(keys.bot(id)) || !(await ctx.docs.get(keys.workspace, keys.bot(id)))) throw notFound("Bot");
+      const existing = KEY_PATTERN.test(keys.bot(id)) ? await ctx.docs.get<Bot>(keys.workspace, keys.bot(id)) : null;
+      if (!existing) throw notFound("Bot");
+      requireManager(viewerOf(c), existing.data);
       // Before the bot record goes, so a failed cleanup can be finished by deleting again.
       await retireBot(ctx, id);
       await changeWorkspace(ctx, async () => {

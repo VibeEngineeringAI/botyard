@@ -118,7 +118,7 @@ export async function resolveModel(
     if (!profile?.enabled || profile.provider !== ref.provider || profile.model !== ref.model) {
       throw new ModelUnavailableError("The model profile is no longer available.", { category: "not_configured" });
     }
-    ref = { ...ref, supports: profile.supports, contextTokens: profile.contextTokens, maxOutputTokens: profile.maxOutputTokens };
+    ref = { ...ref, supports: profile.supports, price: profile.price, contextTokens: profile.contextTokens, maxOutputTokens: profile.maxOutputTokens };
   }
   const provider = await loadProvider(ctx, ref.provider);
   const override = options.resolveModel?.(provider, ref);
@@ -194,7 +194,7 @@ export interface CallRecord {
   chosenIndex?: number;
   inputTokens: number;
   outputTokens: number;
-  /** Reported by the provider. */
+  /** Provider charge, or estimated from profile rates and token usage. */
   costUsd?: number;
   /** Estimated tokens of the prompt sent. */
   contextTokens: number;
@@ -225,12 +225,17 @@ function abortError(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 }
 
-/** Prose averages about four characters per token. Dense syntax, encoded data and non-ASCII text need more room. */
+/** Approximate tokenizer headroom for serialized prompts without a model-specific vocabulary. */
 export function estimateTokens(text: string): number {
-  let tokens = text.length / 4;
-  for (const match of text.matchAll(/[^\x00-\x7f]+|[A-Za-z0-9+/=]{24,}|[\d\p{P}\p{S}]+/gu)) {
+  let tokens = 0;
+  for (const match of text.matchAll(/[A-Za-z0-9+/=_-]+|\s+|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+|[^]/gu)) {
     const run = match[0];
-    tokens += Buffer.byteLength(run) - run.length / 4;
+    if (/^\s/u.test(run)) tokens += Math.max(Buffer.byteLength(run) / 6, (run.match(/[\n\t]/g)?.length ?? 0) / 2);
+    else if (/^[A-Za-z0-9+/=_-]/.test(run)) {
+      const opaque = run.length >= 24 && /[\d+/=_-]|[a-z][A-Z]/.test(run);
+      tokens += opaque ? run.length * 0.9 : Math.ceil(run.length / 4);
+    } else if (/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(run)) tokens += 2 * [...run].length;
+    else tokens += Math.max(1, Buffer.byteLength(run) * 0.8);
   }
   return Math.ceil(tokens);
 }
@@ -306,7 +311,7 @@ export class FailoverModel implements LanguageModelV4 {
   answered?: Answered;
   /** Totals over every call of the turn. */
   readonly usage = { inputTokens: 0, outputTokens: 0 };
-  /** Sum of the costs providers reported, in USD. Undefined when none did. */
+  /** Total reported or estimated cost in USD. */
   costUsd?: number;
   /** One line per failed candidate, for logs and for admins' error text. */
   readonly failures: string[] = [];
@@ -373,18 +378,21 @@ export class FailoverModel implements LanguageModelV4 {
     this.answered = { provider: candidate.provider, model: candidate.model, fellBack: index > 0 };
   }
 
-  private observe(record: CallRecord, part: StreamPart | { type: "finish"; usage: GenerateResult["usage"]; providerMetadata?: GenerateResult["providerMetadata"] }) {
+  private observe(record: CallRecord, part: StreamPart | { type: "finish"; usage: GenerateResult["usage"]; providerMetadata?: GenerateResult["providerMetadata"] }, outputEstimate = 0) {
     if (part.type !== "finish") return;
-    const input = part.usage.inputTokens.total ?? 0;
-    const output = part.usage.outputTokens.total ?? 0;
+    const input = part.usage.inputTokens.total ?? (record.chosen?.price ? record.contextTokens : 0);
+    const output = part.usage.outputTokens.total ?? outputEstimate;
     record.inputTokens += input;
     record.outputTokens += output;
     this.usage.inputTokens += input;
     this.usage.outputTokens += output;
     const cost = (part.providerMetadata?.openrouter as { usage?: { cost?: unknown } } | undefined)?.usage?.cost;
-    if (typeof cost === "number") {
-      record.costUsd = (record.costUsd ?? 0) + cost;
-      this.costUsd = (this.costUsd ?? 0) + cost;
+    const price = record.chosen?.price;
+    const charge = typeof cost === "number" ? cost : price
+      ? (input * price.inputPerMTok + output * price.outputPerMTok) / 1_000_000 : undefined;
+    if (charge !== undefined) {
+      record.costUsd = (record.costUsd ?? 0) + charge;
+      this.costUsd = (this.costUsd ?? 0) + charge;
     }
   }
 
@@ -419,9 +427,10 @@ export class FailoverModel implements LanguageModelV4 {
         const resolved = await this.options.resolve(candidate);
         const result = await generateOnce(resolved.model, optionsFor(resolved.ref, options, record.contextTokens));
         record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
-        record.chosen = candidate;
+        record.chosen = resolved.ref;
         record.chosenIndex = 0;
-        this.observe(record, { type: "finish", usage: result.usage, ...(result.providerMetadata ? { providerMetadata: result.providerMetadata } : {}) });
+        this.observe(record, { type: "finish", usage: result.usage, ...(result.providerMetadata ? { providerMetadata: result.providerMetadata } : {}) },
+          record.chosen?.price && result.usage.outputTokens.total === undefined ? estimateTokens(JSON.stringify(result.content)) : 0);
         return result;
       } catch (error) {
         this.failed(record, candidate, error, started);
@@ -441,8 +450,9 @@ export class FailoverModel implements LanguageModelV4 {
         const resolved = await this.options.resolve(candidate);
         const result = await generateOnce(resolved.model, optionsFor(resolved.ref, options, record.contextTokens));
         record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
-        this.lock(candidate, task, index, record);
-        this.observe(record, { type: "finish", usage: result.usage, ...(result.providerMetadata ? { providerMetadata: result.providerMetadata } : {}) });
+        this.lock(resolved.ref, task, index, record);
+        this.observe(record, { type: "finish", usage: result.usage, ...(result.providerMetadata ? { providerMetadata: result.providerMetadata } : {}) },
+          record.chosen?.price && result.usage.outputTokens.total === undefined ? estimateTokens(JSON.stringify(result.content)) : 0);
         this.finish(record);
         return result;
       } catch (error) {
@@ -467,7 +477,7 @@ export class FailoverModel implements LanguageModelV4 {
         const resolved = await this.options.resolve(candidate);
         const result = await resolved.model.doStream(optionsFor(resolved.ref, options, record.contextTokens));
         record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
-        record.chosen = candidate;
+        record.chosen = resolved.ref;
         record.chosenIndex = 0;
         return this.passThrough(record, result, []);
       } catch (error) {
@@ -513,7 +523,7 @@ export class FailoverModel implements LanguageModelV4 {
         }
         clearTimeout(timer);
         record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
-        this.lock(candidate, task, index, record);
+        this.lock(resolved.ref, task, index, record);
         return this.passThrough(record, { ...result, stream: undefined as never }, buffered, reader, () =>
           options.abortSignal?.removeEventListener("abort", onAbort),
         );
@@ -547,14 +557,19 @@ export class FailoverModel implements LanguageModelV4 {
       cleanup();
       this.finish(record);
     };
+    let outputEstimate = 0;
     const observe = (part: StreamPart) => {
+      if (record.chosen?.price) {
+        if (part.type === "text-delta" || part.type === "reasoning-delta") outputEstimate += estimateTokens(part.delta);
+        if (part.type === "tool-call") outputEstimate += estimateTokens(part.toolName + part.input);
+      }
       if (part.type === "finish" || part.type === "error") finished = true;
       if (part.type === "error") {
         record.failedAfterContent = errorCategory(part.error);
         const last = record.attempts.at(-1);
         if (last) Object.assign(last, { ok: false, error: record.failedAfterContent });
       }
-      this.observe(record, part);
+      this.observe(record, part, outputEstimate);
     };
     const stream = new ReadableStream<StreamPart>({
       start(controller) {

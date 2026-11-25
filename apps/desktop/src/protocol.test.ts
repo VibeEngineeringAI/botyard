@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, writeFile, rm, symlink, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -21,6 +22,19 @@ it("serves the shell with a hash for the inline theme script and explicit fetch 
   expect(await res.text()).toBe("<script>test()</script>");
   expect(res.headers.get("Content-Security-Policy")).toMatch(/script-src 'self' 'sha256-[^']+'/);
   expect(res.headers.get("Content-Security-Policy")).toContain("connect-src 'self' http: https:");
+  // Vite inlines the smallest font files as data: URLs.
+  expect(res.headers.get("Content-Security-Policy")).toContain("font-src 'self' data:");
+});
+it("authorizes the exact theme script the web build ships, whose own meta policy names the same hash", async () => {
+  const theme = "\n      try { document.documentElement.dataset.theme = 'dark'; } catch (e) {}\n    ";
+  const hash = "'sha256-" + createHash("sha256").update(theme).digest("base64") + "'";
+  await writeFile(path.join(root, "index.html"), `<meta http-equiv="Content-Security-Policy" content="script-src 'self' ${hash}" /><script>${theme}</script><script type="module" src="./assets/app.js"></script>`);
+  try {
+    const res = await serve(root, new Request(appUrl));
+    expect(res.headers.get("Content-Security-Policy")).toContain(`script-src 'self' ${hash}`);
+  } finally {
+    await writeFile(path.join(root, "index.html"), "<script>test()</script>");
+  }
 });
 it("serves ES modules with a JavaScript MIME type", async () => {
   const res = await serve(root, new Request(appUrl + "assets/app.js?v=1"));
@@ -49,6 +63,12 @@ it.each(["botyard://chats/../settings", "botyard://chats/%2f", "botyard://user@s
 it("turns the single sign-on return link into the app's auth route", () => {
   expect(deepLink("botyard://auth?code=abcDEF123_-xyz")).toBe("/auth?code=abcDEF123_-xyz");
   for (const link of ["botyard://auth", "botyard://auth?code=short", "botyard://auth?code=abc12345&next=//evil", "botyard://auth?code=abc%2012345", "botyard://auth/x?code=abc12345"]) {
+    expect(deepLink(link)).toBeUndefined();
+  }
+});
+it("shows a failed single sign-on on the sign-in screen", () => {
+  expect(deepLink("botyard://auth?authError=sso_cancelled")).toBe("/sign-in?authError=sso_cancelled");
+  for (const link of ["botyard://auth?authError=", "botyard://auth?authError=Bad%20code", "botyard://auth?authError=x&code=abc12345", "botyard://auth?code=abc12345&authError=x"]) {
     expect(deepLink(link)).toBeUndefined();
   }
 });

@@ -3,29 +3,31 @@ import {
   ConditionFailedError,
   KEY_PATTERN,
   keys,
+  mayManage,
   newId,
   type PublicWebhookEndpoint,
-  type WebhookAck,
+  type Routine,
+  type Viewer,
   WebhookDelivery,
   WebhookEndpoint,
   WebhookInput,
   WebhookPatch,
 } from "@botyard/core";
+import type { Context } from "hono";
 import { HttpError, need, notFound, type ServerModule } from "../../context.ts";
+import { viewerOf } from "../../lib/auth.ts";
 import { queryAll, readJson } from "../../lib/http.ts";
 import {
   change,
   type Delivery,
   enqueueDelivery,
-  publish,
   type Reference,
-  retention,
   pendingMarker,
-  stage,
   sweepBodies,
   sweepPending,
 } from "./deliveries.ts";
-import { deliveryKey, hash, rawBody, redacted, verify } from "./requests.ts";
+import { createIngest } from "./ingest.ts";
+import { deliveryView, mayTarget } from "./owners.ts";
 import { backoff, processDelivery } from "./worker.ts";
 
 type Endpoint = WebhookEndpoint & { defaultKeySource?: boolean };
@@ -96,11 +98,29 @@ export default {
       if (!doc) throw notFound("Webhook endpoint");
       return doc;
     }
-    async function modify(id: string, edit: (e: Endpoint) => Endpoint) {
+    /** An endpoint the caller may see: its creator's, or any for an admin (no creator: admins only). Others get 404. */
+    async function owned(c: Context, id: string) {
       const doc = await endpoint(id);
+      if (!mayManage(viewerOf(c), doc.data.createdBy)) throw notFound("Webhook endpoint");
+      return doc;
+    }
+    async function modify(c: Context, id: string, edit: (e: Endpoint) => Endpoint) {
+      const doc = await owned(c, id);
       const data = edit(doc.data);
       await ctx.docs.put(doc.pk, doc.sk, data, { condition: { version: doc.version } });
       return data;
+    }
+    function requireSigned(viewer: Viewer, scheme: string) {
+      if (scheme === "none" && viewer.role !== "admin") {
+        throw new HttpError(403, "forbidden_field", "Only an admin can set up a webhook that accepts requests without a signature.");
+      }
+    }
+    /** A routine target must be one the caller may see (and so run). */
+    async function validateTarget(viewer: Viewer, target: Endpoint["target"] | undefined) {
+      // Admins may point at any routine id; the worker reports a missing one.
+      if (target?.type !== "routine" || viewer.role === "admin") return;
+      const routine = KEY_PATTERN.test(keys.routine(target.routineId)) ? await ctx.docs.get<Routine>(keys.workspace, keys.routine(target.routineId)) : null;
+      if (!routine || !mayTarget(viewer, routine.data)) throw new HttpError(400, "invalid_routine", "The selected routine does not exist.");
     }
     function validateHeader(name?: string) {
       if (name !== undefined && !/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(name)) {
@@ -109,15 +129,22 @@ export default {
     }
     app.get(
       base,
-      async (c) =>
-        c.json({
-          items: (await queryAll<Endpoint>(ctx.docs, keys.workspace, { prefix: "hook#" })).map((d) => view(d.data)),
-        }),
+      async (c) => {
+        const viewer = viewerOf(c);
+        return c.json({
+          items: (await queryAll<Endpoint>(ctx.docs, keys.workspace, { prefix: "hook#" }))
+            .filter((d) => mayManage(viewer, d.data.createdBy))
+            .map((d) => view(d.data)),
+        });
+      },
     );
     app.post(base, async (c) => {
+      const viewer = viewerOf(c);
       const { secret: supplied, ...input } = await readJson(c, WebhookInput);
       validateHeader(input.signature?.header);
       validateHeader(input.idempotency?.header);
+      requireSigned(viewer, input.signature?.scheme ?? "none");
+      await validateTarget(viewer, input.target);
       const plain = supplied ?? secret();
       const time = ctx.now();
       const raw = await c.req.json<WebhookInput>();
@@ -125,6 +152,7 @@ export default {
       const data = WebhookEndpoint.parse({
         ...input,
         id: newId("hook", time),
+        createdBy: viewer.userId,
         createdAt: time,
         updatedAt: time,
         secretEnc: ctx.secrets.encrypt(plain),
@@ -139,17 +167,21 @@ export default {
       await ctx.docs.put(keys.workspace, keys.hook(data.id), { ...data, defaultKeySource }, { condition: "absent" });
       return c.json({ ...view(data), secret: plain }, 201);
     });
-    app.get(route, async (c) => c.json(view((await endpoint(c.req.param("id"))).data)));
+    app.get(route, async (c) => c.json(view((await owned(c, c.req.param("id"))).data)));
     app.patch(route, async (c) => {
+      const viewer = viewerOf(c);
       const { secret: plain, ...patch } = await readJson(c, WebhookPatch);
       validateHeader(patch.signature?.header);
       validateHeader(patch.idempotency?.header);
+      const current = (await owned(c, c.req.param("id"))).data;
+      if (patch.signature && current.signature.scheme !== "none") requireSigned(viewer, patch.signature.scheme);
+      await validateTarget(viewer, patch.target);
       const raw = await c.req.json<WebhookPatch>();
       // Zod applies field defaults even inside the partial schema.
       if (!Object.hasOwn(raw, "enabled")) delete patch.enabled;
       if (!Object.hasOwn(raw, "maxAttempts")) delete patch.maxAttempts;
       return c.json(view(
-        await modify(c.req.param("id"), (d) => {
+        await modify(c, c.req.param("id"), (d) => {
           const scheme = patch.signature?.scheme ?? d.signature.scheme;
           const defaultKeySource = patch.idempotency ? raw.idempotency?.source === undefined : d.defaultKeySource;
           const config = patch.idempotency ?? d.idempotency;
@@ -168,7 +200,7 @@ export default {
       ));
     });
     app.delete(route, async (c) => {
-      const doc = await endpoint(c.req.param("id"));
+      const doc = await owned(c, c.req.param("id"));
       // Fence in-flight ingests in their own partition before removing the directory entry.
       try {
         await ctx.docs.put(keys.hookPartition(doc.data.id), "deleted", {}, { condition: "absent" });
@@ -182,27 +214,29 @@ export default {
     });
     app.post(`${route}/rotate-secret`, async (c) => {
       const plain = secret();
-      await modify(c.req.param("id"), (d) => ({ ...d, updatedAt: ctx.now(), secretEnc: ctx.secrets.encrypt(plain) }));
+      await modify(c, c.req.param("id"), (d) => ({ ...d, updatedAt: ctx.now(), secretEnc: ctx.secrets.encrypt(plain) }));
       return c.json({ secret: plain });
     });
     app.get(deliveries, async (c) => {
-      const pk = keys.hookPartition((await endpoint(c.req.param("id"))).data.id);
+      const hook = (await owned(c, c.req.param("id"))).data;
+      const pk = keys.hookPartition(hook.id);
       const page = await ctx.docs.query<Delivery>(pk, {
         prefix: "dlv#",
         reverse: true,
         cursor: c.req.query("cursor"),
         limit: Number(c.req.query("limit") ?? 100),
       });
-      return c.json({ items: page.items.map((d) => WebhookDelivery.parse(d.data)), cursor: page.cursor });
+      return c.json({ items: page.items.map((d) => deliveryView(viewerOf(c), hook, WebhookDelivery.parse(d.data))), cursor: page.cursor });
     });
     app.get(detail, async (c) => {
-      const pk = keys.hookPartition((await endpoint(c.req.param("id"))).data.id);
-      const d = await ctx.docs.get<Delivery>(pk, keys.delivery(c.req.param("deliveryId")));
+      const hook = (await owned(c, c.req.param("id"))).data;
+      const d = await ctx.docs.get<Delivery>(keys.hookPartition(hook.id), keys.delivery(c.req.param("deliveryId")));
       if (!d) throw notFound("Webhook delivery");
-      return c.json(WebhookDelivery.parse(d.data));
+      return c.json(deliveryView(viewerOf(c), hook, WebhookDelivery.parse(d.data)));
     });
     app.post(`${detail}/retry`, async (c) => {
-      const endpointId = (await endpoint(c.req.param("id"))).data.id;
+      const hook = (await owned(c, c.req.param("id"))).data;
+      const endpointId = hook.id;
       const deliveryId = c.req.param("deliveryId");
       const existing = await ctx.docs.get<Delivery>(keys.hookPartition(endpointId), keys.delivery(deliveryId));
       if (!existing) throw notFound("Webhook delivery");
@@ -227,95 +261,9 @@ export default {
       });
       start();
       await enqueueDelivery(ctx, d);
-      return c.json(WebhookDelivery.parse(d));
+      return c.json(deliveryView(viewerOf(c), hook, WebhookDelivery.parse(d)));
     });
 
-    app.post("/hooks/:endpointId", async (c) => {
-      const endpointId = c.req.param("endpointId");
-      const req = c.req.raw;
-      const body = await rawBody(req);
-      const e = (await endpoint(endpointId)).data;
-      if (!e.enabled) throw notFound("Webhook endpoint");
-      verify(ctx, e, req.headers, body);
-      const digest = hash(body);
-      const { display: key, keyHash } = deliveryKey(e, req.headers, body, digest);
-      const idem = keys.idempotency(keyHash);
-      const pk = keys.hookPartition(endpointId);
-      const time = ctx.now();
-      const id = newId("dlv", time);
-      const headers = Object.fromEntries(Array.from(req.headers, ([k, v]) => [k, redacted(k, e) ? "[redacted]" : v]));
-      const data: Delivery = {
-        id,
-        endpointId,
-        idempotencyKey: key,
-        receivedAt: time,
-        attempts: 0,
-        maxAttempts: e.maxAttempts,
-        duplicateCount: 0,
-        status: "received",
-        jobId: id,
-        jobAttempt: 0,
-        title: e.name,
-        target: e.target,
-        request: {
-          headers,
-          contentType: req.headers.get("content-type") ?? undefined,
-          bodyBytes: body.length,
-          bodySha256: digest,
-          bodyPreview: body.toString().slice(0, 2000),
-          bodyKey: `webhooks/${endpointId}/${id}/body`,
-        },
-      };
-      const expiresAt = time + retention;
-      let current = data;
-      let duplicate = false;
-      for (;;) {
-        try {
-          await ctx.docs.transact(pk, [
-            { type: "check", sk: "deleted", condition: "absent" },
-            {
-              type: "put",
-              sk: idem,
-              condition: "absent",
-              expiresAt: time + e.idempotency.ttlSeconds * 1000,
-              data: { deliveryId: id },
-            },
-            { type: "put", sk: keys.delivery(id), condition: "absent", expiresAt, data },
-            pendingMarker(data, time),
-            ...stage(id, body, expiresAt),
-          ]);
-          publish(ctx, data);
-          break;
-        } catch (error) {
-          if (!(error instanceof ConditionFailedError)) throw error;
-          if (await ctx.docs.get(pk, "deleted")) throw notFound("Webhook endpoint");
-          const marker = await ctx.docs.get<{ deliveryId: string }>(pk, idem);
-          if (!marker) continue; // The old key expired between the transaction and this read.
-          current = await change(ctx, { endpointId, deliveryId: marker.data.deliveryId }, (d) => ({
-            ...d,
-            duplicateCount: d.duplicateCount + 1,
-            lastDuplicateAt: ctx.now(),
-          }));
-          duplicate = true;
-          publish(ctx, current, "duplicate");
-          c.header("Idempotent-Replayed", "true");
-          break;
-        }
-      }
-      start();
-      if (current.status === "received") await enqueueDelivery(ctx, current, { body, digest });
-      const ack: WebhookAck = {
-        status: duplicate ? "duplicate" : "accepted",
-        deliveryId: current.id,
-        idempotencyKey: key,
-        delivery: {
-          status: current.status,
-          receivedAt: current.receivedAt,
-          processedAt: current.processedAt,
-          attempts: current.attempts,
-        },
-      };
-      return c.json(ack, duplicate ? 200 : 202);
-    });
+    app.post("/hooks/:endpointId", createIngest(ctx, start));
   },
 } satisfies ServerModule;

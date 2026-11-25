@@ -169,3 +169,12 @@ export function secretRows(item: DetailLike, members: DetailLike[] = []): Secret
   }
   return [...rows.values()];
 }
+
+/**
+ * Does installing this run a process on the Botyard server itself? Such items
+ * (`mcp.runsOn: "host"`, or a bundle containing one) can only be installed by an admin.
+ */
+export function runsOnHost(item: Pick<MarketplaceItemDetail, "mcp">, members?: Pick<MarketplaceItemDetail, "mcp">[]): boolean {
+  const onHost = (i: Pick<MarketplaceItemDetail, "mcp">) => i.mcp?.transport === "stdio" && i.mcp.runsOn === "host";
+  return onHost(item) || (members ?? []).some(onHost);
+}

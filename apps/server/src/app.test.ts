@@ -50,3 +50,33 @@ describe("api token", async () => {
     expect(await admin.json()).toMatchObject({ storage: { documents: "memory" } });
   });
 });
+
+describe("hardening", () => {
+  it("sends security headers on every API answer, errors included", async () => {
+    const { app, close } = await createTestApp({ config: { apiToken: "t" } });
+    try {
+      for (const [path, status] of [["/api/health", 200], ["/api/nope", 401], ["/api/auth/config", 200], ["/hooks/missing", 404]] as const) {
+        const response = await app.request(path, path.startsWith("/hooks") ? { method: "POST" } : {});
+        expect(response.status, path).toBe(status);
+        expect(response.headers.get("x-content-type-options"), path).toBe("nosniff");
+        expect(response.headers.get("referrer-policy"), path).toBe("no-referrer");
+        expect(response.headers.get("cache-control"), path).toBe("no-store");
+      }
+    } finally {
+      await close();
+    }
+  });
+
+  it("refuses to start with a persistent store and no secret key, and says how to make one", async () => {
+    const { createApp } = await import("./app.ts");
+    const { MemoryDocumentStore, MemoryObjectStore } = await import("@botyard/core");
+    const stores = () => ({ docs: new MemoryDocumentStore(), objects: new MemoryObjectStore(), silent: true, modules: [] });
+    for (const secretKey of ["", "botyard-development-secret-key-do-not-use-in-production"]) {
+      await expect(createApp({ ...stores(), config: { documents: "sqlite", secretKey, env: {} } }))
+        .rejects.toThrow(/BOTYARD_SECRET_KEY is not set[\s\S]*openssl rand -hex 32/);
+    }
+    const memory = await createApp({ ...stores(), config: { documents: "memory", secretKey: "", env: {} } });
+    expect(memory.ctx.config.secretKey).toBe("botyard-development-secret-key-do-not-use-in-production");
+    await memory.close();
+  });
+});

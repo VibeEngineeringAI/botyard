@@ -1,5 +1,15 @@
 apply plugin: 'com.android.application'
 
+// The plain-HTTP opt-in for LAN servers (BOTYARD_LAN_HTTP=1 when syncing) is read from the synced Capacitor
+// config, so the network security config always matches the page's scheme and content security policy.
+// Without a synced config, or without the opt-in, the build is HTTPS only.
+def botyardLanHttp = {
+    def synced = file('src/main/assets/capacitor.config.json')
+    if (!synced.exists()) return false
+    def config = new groovy.json.JsonSlurper().parse(synced)
+    return config?.server?.cleartext == true
+}()
+
 android {
     namespace = "dev.botyard.app"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -10,6 +20,7 @@ android {
         versionCode 1
         versionName "1.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        manifestPlaceholders = [botyardNetworkSecurityConfig: botyardLanHttp ? "@xml/network_security_config_lan" : "@xml/network_security_config"]
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
              // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61

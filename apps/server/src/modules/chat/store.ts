@@ -11,6 +11,7 @@
  */
 import {
   ConditionFailedError,
+  KEY_PATTERN,
   MAX_DOC_BYTES,
   idTime,
   idTimePart,
@@ -137,28 +138,85 @@ export function findOrCreateDirect(ctx: AppContext, viewer: Viewer, botId: strin
 }
 
 /**
- * The chat between two bots. When the exchange starts in a conversation that
- * people own, it gets its own bot-to-bot chat that belongs to those same
- * people, so one person's words never reach another person (or another
- * person's turns of the same bots). Exchanges from ownerless conversations
- * (unattended runs) share the workspace-wide chat, as before.
+ * The chat between two bots, one per source conversation: one person's words
+ * never reach another person (or another person's turns of the same bots).
+ * It records `sourceConversationId` instead of copying people, so whoever
+ * takes part in the source at read time takes part in it (see `mayRead`).
  */
-export function findOrCreateBotDm(ctx: AppContext, from: Bot, to: Bot, source?: Pick<Conversation, "id" | "ownerId" | "memberIds">) {
-  if (source?.ownerId) {
-    const people = { ownerId: source.ownerId, memberIds: source.memberIds ?? [] };
-    return findOrCreate(
-      ctx,
-      `${botDmIndex(from.id, to.id)}#from#${source.id}`,
-      () => false, // no such chats predate the index
-      () => newConversation(ctx, { kind: "bot-dm", botIds: [from.id, to.id], title: `${from.name} ↔ ${to.name}`, ...people }),
-    );
-  }
+export async function findOrCreateBotDm(ctx: AppContext, from: Bot, to: Bot, source: Conversation) {
+  // `ownerId` copies the source's owner (who never changes) only so that code still
+  // using the older owner-or-member check (lib/auth `isParticipant`) is never more
+  // open than `mayRead`; access itself follows `sourceConversationId`.
+  const ownerId = await ownerOf(source, (id) => getConversation(ctx, id));
   return findOrCreate(
     ctx,
-    botDmIndex(from.id, to.id),
-    (c) => c.kind === "bot-dm" && !c.ownerId && c.botIds.length === 2 && c.botIds.includes(from.id) && c.botIds.includes(to.id),
-    () => newConversation(ctx, { kind: "bot-dm", botIds: [from.id, to.id], title: `${from.name} ↔ ${to.name}` }),
+    botDmIndexFor(from.id, to.id, source.id),
+    () => false, // no such chats predate the index
+    () => newConversation(ctx, {
+      kind: "bot-dm", botIds: [from.id, to.id], title: `${from.name} ↔ ${to.name}`, sourceConversationId: source.id, ...(ownerId ? { ownerId } : {}),
+    }),
   );
+}
+
+const botDmIndexFor = (from: string, to: string, sourceId: string) => `${botDmIndex(from, to)}#from#${sourceId}`;
+
+// --- Who may read a conversation -------------------------------------------------
+
+/** How deep a chain of bot-to-bot chats is followed back to the conversation people take part in. */
+const MAX_SOURCE_DEPTH = 8;
+
+const takesPart = (conversation: Pick<Conversation, "ownerId" | "memberIds">, viewer: Viewer) =>
+  conversation.ownerId === viewer.userId || (conversation.memberIds ?? []).includes(viewer.userId);
+
+/**
+ * Whether `viewer` may read `conversation`. Being an admin grants nothing.
+ * - direct, group: the owner and members. Ownerless ones (from before accounts, the seed) are open to everyone, as before.
+ * - run: its owner (the creator of the routine or webhook) only.
+ * - bot-dm: whoever may read its source conversation now (looked up through `load`).
+ *   Bot-to-bot chats with an owner but no source (made by an earlier version) follow the owner only.
+ * - Ownerless runs and source-less ownerless bot-to-bot chats: nobody but the service token.
+ */
+export async function mayRead(
+  conversation: Conversation,
+  viewer: Viewer,
+  load: (id: string) => Promise<Conversation | null>,
+  depth = 0,
+): Promise<boolean> {
+  switch (conversation.kind) {
+    case "direct":
+    case "group":
+      return !conversation.ownerId || takesPart(conversation, viewer);
+    case "run":
+      return conversation.ownerId ? conversation.ownerId === viewer.userId : viewer.via === "service";
+    case "bot-dm": {
+      if (conversation.sourceConversationId) {
+        if (depth >= MAX_SOURCE_DEPTH) return false;
+        const source = await load(conversation.sourceConversationId);
+        return Boolean(source && (await mayRead(source, viewer, load, depth + 1)));
+      }
+      return conversation.ownerId ? conversation.ownerId === viewer.userId : viewer.via === "service";
+    }
+  }
+}
+
+/** The person who may delete a conversation: its owner, or for a bot-to-bot chat the owner of the conversation it came from. */
+export async function ownerOf(conversation: Conversation, load: (id: string) => Promise<Conversation | null>, depth = 0): Promise<string | undefined> {
+  if (conversation.kind !== "bot-dm" || !conversation.sourceConversationId || depth >= MAX_SOURCE_DEPTH) return conversation.ownerId;
+  const source = await load(conversation.sourceConversationId);
+  return source ? ownerOf(source, load, depth + 1) : undefined;
+}
+
+/** Live events and anything else that needs the same rule by id. Missing conversations are visible to nobody. */
+export async function conversationVisibleTo(ctx: AppContext, viewer: Viewer, conversationId: string): Promise<boolean> {
+  const conversation = await getConversation(ctx, conversationId);
+  return Boolean(conversation && (await mayRead(conversation, viewer, (id) => getConversation(ctx, id))));
+}
+
+/** Loads a conversation the viewer may read, or answers 404 (never 403, so ids cannot be probed). */
+export async function readableConversation(ctx: AppContext, viewer: Viewer, conversationId: string): Promise<Conversation> {
+  const conversation = KEY_PATTERN.test(keys.conversation(conversationId)) ? await getConversation(ctx, conversationId) : null;
+  if (!conversation || !(await mayRead(conversation, viewer, (id) => getConversation(ctx, id)))) throw notFound("Conversation");
+  return conversation;
 }
 
 export async function createConversation(ctx: AppContext, input: Pick<Conversation, "kind" | "botIds"> & Partial<Conversation>): Promise<Conversation> {
@@ -190,7 +248,8 @@ export async function deleteConversation(ctx: AppContext, conversation: Conversa
     if (conversation.ownerId) indexKeys.push(directIndexFor(conversation.ownerId, botId));
     else indexKeys.push(directIndex(botId), directIndexFor("service", botId));
   } else if (conversation.kind === "bot-dm" && conversation.botIds.length === 2) {
-    indexKeys.push(botDmIndex(conversation.botIds[0]!, conversation.botIds[1]!));
+    const [from, to] = conversation.botIds as [string, string];
+    indexKeys.push(conversation.sourceConversationId ? botDmIndexFor(from, to, conversation.sourceConversationId) : botDmIndex(from, to));
   }
   for (const indexSk of indexKeys) {
     const index = await ctx.docs.get<{ conversationId: string }>(keys.workspace, indexSk);

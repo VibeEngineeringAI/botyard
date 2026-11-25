@@ -146,11 +146,53 @@ describe("MessageView", () => {
   });
 });
 
-it("suppresses the referrer on remote markdown and attachment images", async () => {
-  show(botMessage([{ type: "text", text: "![Chart](https://media.example/chart.png)" }, { type: "file", mediaType: "image/png", filename: "Plot", url: "https://media.example/plot.png" }]));
-  for (const name of ["Plot", "Chart"]) {
-    expect((await screen.findByRole("img", { name })).getAttribute("referrerpolicy")).toBe("no-referrer");
-  }
+const PIXEL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+describe("images in messages", () => {
+  it("shows remote markdown and attachment images as links naming the host, without loading them", async () => {
+    const view = show(
+      botMessage([
+        { type: "text", text: "![Chart](https://media.example/chart.png)" },
+        { type: "file", mediaType: "image/png", filename: "Plot", url: "http://192.168.1.1/router.png" },
+      ]),
+    );
+    const chart = await screen.findByRole("link", { name: /Chart — image on media\.example/ });
+    expect(chart.getAttribute("href")).toBe("https://media.example/chart.png");
+    expect(chart.getAttribute("rel")).toContain("noreferrer");
+    expect(screen.getByRole("link", { name: /Plot — image on 192\.168\.1\.1/ })).toBeTruthy();
+    expect(view.container.querySelector("img")).toBeNull();
+  });
+
+  it("shows images carried in the message, and ones from this app's own origin, inline", async () => {
+    show(
+      botMessage([
+        { type: "file", mediaType: "image/png", filename: "Inline", url: PIXEL },
+        { type: "file", mediaType: "image/png", filename: "Ours", url: `${location.origin}/files/ours.png` },
+      ]),
+    );
+    for (const name of ["Inline", "Ours"]) {
+      expect((await screen.findByRole("img", { name })).getAttribute("referrerpolicy")).toBe("no-referrer");
+    }
+  });
+
+  it("applies the same rule to images in people's messages", async () => {
+    const m: ChatMessage = {
+      id: "u",
+      role: "user",
+      parts: [{ type: "file", mediaType: "image/gif", filename: "track.gif", url: "https://tracker.example/p.gif" }],
+      metadata: { author: { type: "user", id: "u_other" } },
+    } as ChatMessage;
+    const view = show(m, { personName: "Pat" });
+    expect(await screen.findByRole("link", { name: /track\.gif — image on tracker\.example/ })).toBeTruthy();
+    expect(view.container.querySelector("img")).toBeNull();
+  });
+
+  it("never makes a javascript: attachment clickable", async () => {
+    const view = show(botMessage([{ type: "file", mediaType: "text/plain", filename: "x.txt", url: "javascript:alert(1)" }, { type: "file", mediaType: "image/png", filename: "y", url: "javascript:alert(1)" }]));
+    await screen.findByText("x.txt");
+    expect(view.container.querySelector('a[href^="javascript:" i]')).toBeNull();
+    expect(screen.getByText("y (not shown)")).toBeTruthy();
+  });
 });
 
 it("renders inert markdown without script elements or javascript links", async () => {

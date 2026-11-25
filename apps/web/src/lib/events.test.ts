@@ -135,3 +135,49 @@ describe("restartEventStream", () => {
     expect(signals[1]!.aborted).toBe(true);
   });
 });
+
+describe("admin-only events and the end of a session", () => {
+  it("handles models.changed and routing.decision centrally", () => {
+    const client = new QueryClient();
+    const spy = vi.spyOn(client, "invalidateQueries");
+    applyEventToCache(client, { type: "models.changed" });
+    applyEventToCache(client, { type: "routing.decision", decisionId: "d1" });
+    expect(spy.mock.calls.map((c) => c[0]?.queryKey)).toEqual([qk.models.all, qk.routing.all]);
+  });
+
+  it("passes the event name along", async () => {
+    const got: [string, string][] = [];
+    await readEventStream(streamOf("event: ready\ndata: {}\n\ndata: {\"type\":\"a\"}\n\nevent: signed-out\ndata: {}\n\n"), (d, e) => got.push([d, e]));
+    expect(got).toEqual([["{}", "ready"], ['{"type":"a"}', ""], ["{}", "signed-out"]]);
+  });
+
+  it("goes to sign-in on `signed-out` and does not reconnect", async () => {
+    const { setFetch, getFetch } = await import("./api.ts");
+    const { onSignedOut } = await import("./session.ts");
+    const { QueryClientProvider } = await import("@tanstack/react-query");
+    const { createElement } = await import("react");
+    const { useWorkspaceEvents } = await import("./events.ts");
+    const original = getFetch();
+    let connects = 0;
+    setFetch(async () => {
+      connects++;
+      return new Response(streamOf("event: ready\ndata: {}\n\n", "event: signed-out\ndata: {}\n\n"), { headers: { "content-type": "text/event-stream" } });
+    });
+    const reasons: string[] = [];
+    const off = onSignedOut((r) => reasons.push(r));
+    const client = new QueryClient();
+    const { unmount } = renderHook(() => useWorkspaceEvents(), {
+      wrapper: ({ children }) => createElement(QueryClientProvider, { client }, children),
+    });
+    try {
+      await vi.waitFor(() => expect(reasons).toEqual(["expired"]));
+      // A normal end of stream would reconnect after about a second; a signed-out one never does.
+      await new Promise((r) => setTimeout(r, 1500));
+      expect(connects).toBe(1);
+    } finally {
+      off();
+      unmount();
+      setFetch(original);
+    }
+  });
+});

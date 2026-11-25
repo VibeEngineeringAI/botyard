@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
-import { CompactionSettings, forMemberMessage, keys, type CompactOptions, type Compactor, type Conversation } from "@botyard/core";
+import { CompactionSettings, forMemberCheckpoint, forMemberMessage, keys, type Checkpoint, type CompactOptions, type Compactor, type Conversation } from "@botyard/core";
+import type { Context } from "hono";
 import { z } from "zod";
 import { HttpError, need, type AppContext, type ServerModule } from "../../context.ts";
-import { conversationFor, isAdmin, requireAdmin } from "../../lib/auth.ts";
+import { isAdmin, requireAdmin, viewerOf } from "../../lib/auth.ts";
+import { readableConversation } from "../chat/store.ts";
 import { readJson } from "../../lib/http.ts";
 import { compact, rebuildCheckpoint } from "./compact.ts";
 import { chain, context, conversationDoc, setPin } from "./store.ts";
@@ -18,6 +20,12 @@ function requireResult<T>(result: T | null) {
   if (!result) throw new HttpError(409, "nothing_to_compact", "There is nothing to compact.");
   return result;
 }
+
+/** The conversation if the caller may read it (the chat module's rule), else 404. */
+const readable = (ctx: AppContext, c: Context, id: string) => readableConversation(ctx, viewerOf(c), id);
+
+/** Members never see which model wrote a summary or the token counts; admins (who take part) get the full record. */
+const shape = (c: Context, checkpoint: Checkpoint) => (isAdmin(c) ? checkpoint : forMemberCheckpoint(checkpoint));
 
 interface Payload { conversationId: string; options: CompactOptions; expectedPointer: string | null }
 
@@ -61,19 +69,19 @@ export default {
     });
 
     app.get("/api/conversations/:id/checkpoints", async c =>
-      c.json({ items: await chain(ctx, await conversationFor(ctx, c, c.req.param("id"))) }));
+      c.json({ items: (await chain(ctx, await readable(ctx, c, c.req.param("id")))).map(checkpoint => shape(c, checkpoint)) }));
     app.post("/api/conversations/:id/compact", async c => {
-      const conversation = await conversationFor(ctx, c, c.req.param("id"));
+      const conversation = await readable(ctx, c, c.req.param("id"));
       const options = await manualOptions(ctx, conversation);
-      return c.json(requireResult(await compact(ctx, conversation.id, { ...options, reason: "manual", force: true }, "manual")));
+      return c.json(shape(c, requireResult(await compact(ctx, conversation.id, { ...options, reason: "manual", force: true }, "manual"))));
     });
     app.post("/api/conversations/:id/checkpoints/rebuild", async c => {
-      const conversation = await conversationFor(ctx, c, c.req.param("id"));
-      return c.json(requireResult(await rebuildCheckpoint(ctx, conversation.id, await manualOptions(ctx, conversation), c.req.raw.signal)));
+      const conversation = await readable(ctx, c, c.req.param("id"));
+      return c.json(shape(c, requireResult(await rebuildCheckpoint(ctx, conversation.id, await manualOptions(ctx, conversation), c.req.raw.signal))));
     });
     app.put("/api/conversations/:id/messages/:messageId/pin", async c => {
       const id = c.req.param("id");
-      await conversationFor(ctx, c, id);
+      await readable(ctx, c, id);
       const { pinned } = await readJson(c, z.object({ pinned: z.boolean() }));
       const message = await setPin(ctx, id, c.req.param("messageId"), pinned);
       return c.json(isAdmin(c) ? message : forMemberMessage(message));

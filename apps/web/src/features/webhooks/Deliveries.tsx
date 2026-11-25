@@ -21,7 +21,8 @@ type StatusFilter = "all" | WebhookDelivery["status"] | "duplicates";
  * invalidate `qk.webhooks.deliveries(id)`, so new arrivals, retries and
  * duplicate counts show up without a reload.
  */
-export function Deliveries({ endpointId }: { endpointId: string }) {
+/** `othersItem`: an admin viewing someone else's endpoint. Bodies, results and conversations belong to its creator. */
+export function Deliveries({ endpointId, othersItem = false }: { endpointId: string; othersItem?: boolean }) {
   const [filter, setFilter] = useState<StatusFilter>("all");
   const query = useInfiniteQuery({
     queryKey: qk.webhooks.deliveries(endpointId),
@@ -78,7 +79,7 @@ export function Deliveries({ endpointId }: { endpointId: string }) {
                   </thead>
                   <tbody>
                     {shown.map((d) => (
-                      <DeliveryRow key={d.id} endpointId={endpointId} d={d} />
+                      <DeliveryRow key={d.id} endpointId={endpointId} d={d} othersItem={othersItem} />
                     ))}
                   </tbody>
                 </Table>
@@ -135,7 +136,7 @@ function Attempts({ d }: { d: WebhookDelivery }) {
   );
 }
 
-export function DeliveryRow({ endpointId, d }: { endpointId: string; d: WebhookDelivery }) {
+export function DeliveryRow({ endpointId, d, othersItem = false }: { endpointId: string; d: WebhookDelivery; othersItem?: boolean }) {
   const [open, setOpen] = useState(false);
   const detailsId = `dlv-${d.id}`;
   return (
@@ -166,7 +167,7 @@ export function DeliveryRow({ endpointId, d }: { endpointId: string; d: WebhookD
       {open && (
         <tr id={detailsId} className="bg-sunken">
           <td colSpan={5} className="!pt-1 !pb-4">
-            <DeliveryDetails endpointId={endpointId} d={d} />
+            <DeliveryDetails endpointId={endpointId} d={d} othersItem={othersItem} />
           </td>
         </tr>
       )}
@@ -174,7 +175,7 @@ export function DeliveryRow({ endpointId, d }: { endpointId: string; d: WebhookD
   );
 }
 
-export function DeliveryDetails({ endpointId, d }: { endpointId: string; d: WebhookDelivery }) {
+export function DeliveryDetails({ endpointId, d, othersItem = false }: { endpointId: string; d: WebhookDelivery; othersItem?: boolean }) {
   const client = useQueryClient();
   const toast = useToast();
   const retry = useMutation({
@@ -188,8 +189,10 @@ export function DeliveryDetails({ endpointId, d }: { endpointId: string; d: Webh
   const headers = Object.entries(d.request.headers)
     .map(([k, v]) => `${k}: ${v}`)
     .join("\n");
-  const body = prettyBody(d.request.bodyPreview, d.request.contentType);
-  const truncated = d.request.bodyBytes > d.request.bodyPreview.length;
+  // Someone else's delivery reaches an admin without its body.
+  const preview = typeof d.request.bodyPreview === "string" ? d.request.bodyPreview : null;
+  const body = preview === null ? null : prettyBody(preview, d.request.contentType);
+  const truncated = preview !== null && d.request.bodyBytes > preview.length;
   return (
     <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
       <div className="flex min-w-0 flex-col gap-1.5">
@@ -199,8 +202,8 @@ export function DeliveryDetails({ endpointId, d }: { endpointId: string; d: Webh
         <CodeBlock label="Request headers and body" className="max-h-[320px] overflow-y-auto rounded-control border border-line !bg-surface">
           {headers}
           {"\n\n"}
-          {body}
-          {truncated && <span className="text-subtle">{"\n"}… first {d.request.bodyPreview.length} characters shown</span>}
+          {body ?? <span className="text-subtle">The body is visible only to the person who created this endpoint.</span>}
+          {truncated && <span className="text-subtle">{"\n"}… first {preview!.length} characters shown</span>}
         </CodeBlock>
         <span className="text-[12px] text-subtle">Signature, authorization and cookie headers are redacted before storage.</span>
       </div>
@@ -217,7 +220,7 @@ export function DeliveryDetails({ endpointId, d }: { endpointId: string; d: Webh
                     Run <span className="font-mono">{d.result.runId}</span>
                   </span>
                 )}
-                {d.result.conversationId && (
+                {d.result.conversationId && !othersItem && (
                   <Link to="/chats/$conversationId" params={{ conversationId: d.result.conversationId }}>
                     Open conversation
                   </Link>

@@ -2,6 +2,7 @@ import { streamSSE } from "hono/streaming";
 import {
   ADMIN_EVENT_TYPES,
   keys,
+  mayManage,
   type Conversation,
   type Health,
   type SettingsView,
@@ -14,6 +15,7 @@ import {
 import type { AppContext, ServerModule } from "../../context.ts";
 import { isParticipant, optionalViewer, sessionIdOf, viewerOf } from "../../lib/auth.ts";
 import { DRIVERS, loadPlugin, type DriverInfo } from "../../storage.ts";
+import { forMemberComputerEvent } from "../coordinator/records.ts";
 
 const VERSION = "0.0.1";
 
@@ -46,23 +48,49 @@ export interface SettingsOptions {
 export function eventFilter(ctx: AppContext, viewer: Viewer): (event: WorkspaceEvent) => Promise<boolean> {
   if (viewer.via === "service") return async () => true;
   const cache = new Map<string, { ok: boolean; at: number }>();
-  return async (event) => {
-    if (viewer.role !== "admin" && ADMIN_EVENT_TYPES.includes(event.type)) return false;
-    if (!CONVERSATION_EVENTS.has(event.type)) return true;
-    const conversationId = (event as { conversationId: string }).conversationId;
-    const cached = cache.get(conversationId);
-    if (cached && event.type !== "conversation.changed" && ctx.now() - cached.at < PARTICIPATION_CACHE_MS) return cached.ok;
+  const cached = async (key: string, fresh: boolean, check: () => Promise<boolean>): Promise<boolean> => {
+    const hit = cache.get(key);
+    if (hit && !fresh && ctx.now() - hit.at < PARTICIPATION_CACHE_MS) return hit.ok;
     let ok = false;
     try {
-      const doc = await ctx.docs.get<Conversation>(keys.workspace, keys.conversation(conversationId));
-      ok = Boolean(doc && isParticipant(doc.data, viewer));
+      ok = await check();
     } catch (error) {
-      ctx.log("events", "Could not check a conversation for the event stream; the event was dropped.", { error: String(error) });
+      ctx.log("events", "Could not check who may see an event; it was dropped.", { error: String(error) });
     }
     if (cache.size > 1000) cache.clear();
-    cache.set(conversationId, { ok, at: ctx.now() });
+    cache.set(key, { ok, at: ctx.now() });
     return ok;
   };
+  /** Routines and webhooks belong to their creator: only they and admins hear about them. */
+  const ownedBy = async (sk: string): Promise<boolean> => {
+    if (viewer.role === "admin") return true;
+    const doc = await ctx.docs.get<{ createdBy?: string }>(keys.workspace, sk);
+    return Boolean(doc && mayManage(viewer, doc.data.createdBy));
+  };
+  return async (event) => {
+    if (viewer.role !== "admin" && ADMIN_EVENT_TYPES.includes(event.type)) return false;
+    if (event.type === "routine.changed" || event.type === "routine.run") {
+      return cached(`routine:${event.routineId}`, event.type === "routine.changed", () => ownedBy(keys.routine(event.routineId)));
+    }
+    if (event.type === "webhook.delivery") {
+      return cached(`hook:${event.endpointId}`, false, () => ownedBy(keys.hook(event.endpointId)));
+    }
+    if (!CONVERSATION_EVENTS.has(event.type)) return true;
+    const conversationId = (event as { conversationId: string }).conversationId;
+    return cached(`conv:${conversationId}`, event.type === "conversation.changed", async () => {
+      // The chat module owns the read rule (owners, members, runs, bot-to-bot chats). Without it, fall back to plain participation.
+      const access = ctx.services.conversationAccess;
+      if (access) return access.visibleTo(viewer, conversationId);
+      const doc = await ctx.docs.get<Conversation>(keys.workspace, keys.conversation(conversationId));
+      return Boolean(doc && isParticipant(doc.data, viewer));
+    });
+  };
+}
+
+/** Shapes an event for its viewer: members get computer events without ids that may belong to others. */
+function forViewer(viewer: Viewer, event: WorkspaceEvent): WorkspaceEvent {
+  if (viewer.role === "admin" || event.type !== "computer.event") return event;
+  return { ...event, event: forMemberComputerEvent(event.event) };
 }
 
 export function createSettingsModule(options: SettingsOptions = {}): ServerModule {
@@ -140,7 +168,7 @@ export function createSettingsModule(options: SettingsOptions = {}): ServerModul
         const unsubscribe = ctx.events.subscribe((event) => {
           queue = queue.then(async () => {
             if (!open || !(await allowed(event))) return;
-            await stream.writeSSE({ data: JSON.stringify(event) }).catch(close);
+            await stream.writeSSE({ data: JSON.stringify(forViewer(viewer, event)) }).catch(close);
           });
         });
         let signedOut = false;

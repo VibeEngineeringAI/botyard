@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   AccountPatch,
   ConditionFailedError,
+  ExchangeInput,
   LoginInput,
   newId,
   SetupInput,
@@ -22,9 +23,10 @@ import { readJson, update } from "../../lib/http.ts";
 import { clearCookie, cookieValue, sessionCookie } from "../../lib/cookies.ts";
 import { clientAddress, loadAuthSettings, type AuthSettings } from "../../lib/security.ts";
 import { createOidc, OidcError, type Identity, type Oidc } from "./oidc.ts";
-import { DEFAULT_COST, hashPassword, randomToken, secretEquals, sha256, verifyPassword } from "./passwords.ts";
+import { createHash } from "node:crypto";
+import { DEFAULT_COST, hashPassword, needsRehash, randomToken, secretEquals, sha256, verifyPassword } from "./passwords.ts";
 import { createSessionStore, type SessionStore } from "./sessions.ts";
-import { countAttempt, resetAttempts } from "./throttle.ts";
+import { countAttempt, countPasswordAttempt, resetPasswordAttempts } from "./throttle.ts";
 import {
   anyUserExists,
   changeUsers,
@@ -49,16 +51,18 @@ export interface AuthOptions {
   onSetupCode?: (code: string) => void;
 }
 
-const LOGIN_EMAIL_LIMIT = 10;
-const LOGIN_ADDRESS_LIMIT = 100;
 const SETUP_ADDRESS_LIMIT = 20;
+/** Single sign-on starts per client address per 15 minutes. Each start stores a short-lived record. */
+const OIDC_START_ADDRESS_LIMIT = 30;
 const STATE_TTL_MS = 10 * 60_000;
 const EXCHANGE_TTL_MS = 60_000;
 const SETUP_CODES_KEPT = 5;
 
 type SetupDoc = { state: "pending"; codes: { hash: string; createdAt: number }[] } | { state: "done" };
-type StateDoc = { nonce: string; verifier: string; browser: string; redirect: Redirect };
-type ExchangeDoc = { userId: string };
+type StateDoc = { nonce: string; verifier: string; browser: string; redirect: Redirect; challenge?: string };
+/** `challenge`: base64url SHA-256 of the verifier the app must show to trade the code. */
+type ExchangeDoc = { userId: string; challenge: string };
+const CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
 type Redirect = { kind: "path" | "app"; value: string };
 
 const generic = () => new HttpError(401, "invalid_credentials", "The email or password is wrong.");
@@ -162,17 +166,36 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         if (!settings.localLogin) throw new HttpError(403, "local_login_disabled", `Sign in with ${settings.oidc?.name ?? "single sign-on"}.`);
         const input = await readJson(c, LoginInput);
         const email = normalizeEmail(input.email);
-        await countAttempt(ctx, [
-          { kind: "login-email", value: email, max: LOGIN_EMAIL_LIMIT },
-          { kind: "login-ip", value: clientAddress(c, settings), max: LOGIN_ADDRESS_LIMIT },
-        ]);
+        const address = clientAddress(c, settings);
+        await countPasswordAttempt(ctx, email, address);
         const doc = await findByEmail(ctx, email);
-        const user = doc?.data;
+        let user = doc?.data;
         const ok = await verifyPassword(input.password, user?.passwordHash ?? dummyHash);
         if (!user || !user.passwordHash || !ok) throw generic();
         if (user.disabled) throw new HttpError(403, "account_disabled", "This account is disabled. Ask an admin to enable it.");
-        await resetAttempts(ctx, { kind: "login-email", value: email });
+        await resetPasswordAttempts(ctx, email, address);
+        if (needsRehash(user.passwordHash, cost)) user = await rehash(user, input.password);
         return c.json(await signIn(c, user, "password"));
+      });
+
+      /** Replaces a hash made with weaker parameters, unless the password changed meanwhile. */
+      async function rehash(user: User, password: string): Promise<User> {
+        const old = user.passwordHash;
+        const passwordHash = await hashPassword(password, cost);
+        const next = await update<User>(ctx.docs, keys.workspace, keys.user(user.id), (current) =>
+          current && current.passwordHash === old ? { ...current, passwordHash } : null,
+        );
+        // When the password changed meanwhile, `update` hands back the newer record; keep the one
+        // that was verified, so signIn notices the change and refuses.
+        return next?.passwordHash === passwordHash ? next : user;
+      }
+
+      app.post("/api/auth/logout-all", async (c) => {
+        const viewer = viewerOf(c);
+        if (viewer.via !== "session") throw new HttpError(400, "invalid_request", "The service token has no sessions to end.");
+        await sessions.endAllFor(viewer.userId);
+        c.header("Set-Cookie", clearCookie(settings.cookieName, settings), { append: true });
+        return c.json({ ok: true });
       });
 
       app.post("/api/auth/logout", async (c) => {
@@ -201,7 +224,7 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
           if (!current.data.passwordHash) {
             throw new HttpError(400, "no_password", "Your account signs in through single sign-on. Ask an admin to set a password.");
           }
-          await countAttempt(ctx, [{ kind: "login-email", value: current.data.email, max: LOGIN_EMAIL_LIMIT }]);
+          await countPasswordAttempt(ctx, current.data.email, clientAddress(c, settings));
           if (!patch.currentPassword || !(await verifyPassword(patch.currentPassword, current.data.passwordHash))) {
             throw new HttpError(403, "wrong_password", "Your current password is wrong.");
           }
@@ -259,6 +282,12 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         const provider = needOidc();
         const redirect = parseRedirect(c.req.query("redirect"));
         if (!redirect) throw new HttpError(400, "invalid_redirect", "The address to return to after signing in is not allowed.");
+        // An app proves at the exchange that it started this flow (see ExchangeInput).
+        const challenge = c.req.query("challenge");
+        if (redirect.kind === "app" && (challenge === undefined || !CHALLENGE.test(challenge))) {
+          throw new HttpError(400, "challenge_required", "App sign-in needs a challenge: the base64url SHA-256 of a random verifier.");
+        }
+        await countAttempt(ctx, [{ kind: "oidc-start-ip", value: clientAddress(c, settings), max: OIDC_START_ADDRESS_LIMIT }]);
         let request;
         try {
           request = await provider.begin(callbackUrl);
@@ -272,7 +301,7 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         await ctx.docs.put(
           keys.oidcState(request.state),
           "state",
-          { nonce: request.nonce, verifier: request.verifier, browser: sha256(browser), redirect } satisfies StateDoc,
+          { nonce: request.nonce, verifier: request.verifier, browser: sha256(browser), redirect, ...(redirect.kind === "app" ? { challenge } : {}) } satisfies StateDoc,
           { condition: "absent", expiresAt: ctx.now() + STATE_TTL_MS },
         );
         c.header("Set-Cookie", oidcCookie(settings, browser, STATE_TTL_MS), { append: true });
@@ -317,8 +346,9 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         }
         c.header("Cache-Control", "no-store");
         if (redirect.kind === "app") {
+          if (!stored.data.challenge) return failTo(c, redirect, "invalid_state");
           const exchange = randomToken(32);
-          await ctx.docs.put(keys.oidcState(`x.${sha256(exchange)}`), "exchange", { userId: user.id } satisfies ExchangeDoc, {
+          await ctx.docs.put(keys.oidcState(`x.${sha256(exchange)}`), "exchange", { userId: user.id, challenge: stored.data.challenge } satisfies ExchangeDoc, {
             condition: "absent",
             expiresAt: ctx.now() + EXCHANGE_TTL_MS,
           });
@@ -329,17 +359,21 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
       });
 
       app.post("/api/auth/exchange", async (c) => {
-        const { code } = await readJson(c, z.object({ code: z.string().min(20).max(100).regex(/^[A-Za-z0-9_-]+$/) }));
+        const { code, verifier } = await readJson(c, ExchangeInput);
+        const invalid = () => new HttpError(400, "invalid_code", "This sign-in link has expired or was already used. Sign in again.");
+        if (!/^[A-Za-z0-9_-]{20,100}$/.test(code)) throw invalid();
         const pk = keys.oidcState(`x.${sha256(code)}`);
         const doc = await ctx.docs.get<ExchangeDoc>(pk, "exchange");
-        const invalid = () => new HttpError(400, "invalid_code", "This sign-in link has expired or was already used. Sign in again.");
         if (!doc) throw invalid();
+        // Used up by any attempt, right or wrong, so a stolen code cannot be tried twice.
         try {
           await ctx.docs.delete(pk, "exchange", { condition: { version: doc.version } });
         } catch (error) {
           if (error instanceof ConditionFailedError) throw invalid();
           throw error;
         }
+        const shown = createHash("sha256").update(verifier).digest("base64url");
+        if (!doc.data.challenge || !secretEquals(shown, doc.data.challenge)) throw invalid();
         const user = await getUser(ctx, doc.data.userId);
         if (!user || user.data.disabled) throw invalid();
         return c.json(await signIn(c, user.data, "oidc"));
@@ -348,15 +382,27 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
       /** Finds or creates the account for a verified identity. Links by identity first, then by verified email. */
       async function userForIdentity(identity: Identity, provider: Oidc): Promise<User> {
         const admin = provider.isAdmin(identity);
+        // With an admin mapping, the identity provider decides the role at every sign-in, both
+        // ways. Without one, roles are managed here and sign-in leaves them alone.
+        const mapped = Boolean(settings.oidc && (settings.oidc.adminEmails.size || (settings.oidc.adminClaim && settings.oidc.adminValue !== undefined)));
         const promote = async (user: User): Promise<User> => {
-          if (!admin || user.role === "admin") return user;
-          const next = await changeUsers(ctx, async () => {
-            const doc = await getUser(ctx, user.id);
+          const role = admin ? "admin" : "member";
+          if (!mapped || user.role === role) return user;
+          const next = await changeUsers(ctx, async (users) => {
+            const doc = users.find((other) => other.data.id === user.id);
             if (!doc) throw new HttpError(403, "account_missing", "Your account was removed.");
-            const data: User = { ...doc.data, role: "admin", updatedAt: ctx.now() };
+            if (doc.data.role === role) return { ops: [], result: doc.data };
+            const data: User = { ...doc.data, role, updatedAt: ctx.now() };
+            if (enabledAdmins(users.map((other) => (other.data.id === user.id ? data : other.data))).length === 0) {
+              ctx.log("auth", "Single sign-on no longer names the last admin as one; the role was kept.", { userId: user.id });
+              return { ops: [], result: doc.data };
+            }
             return { ops: [{ type: "put", sk: doc.sk, data, condition: { version: doc.version } }], result: data };
           });
-          await sessions.endAllFor(user.id);
+          if (next.role !== user.role) {
+            ctx.log("auth", "Single sign-on changed a role.", { userId: user.id, role: next.role });
+            await sessions.endAllFor(user.id);
+          }
           return next;
         };
         const linked = await findByOidc(ctx, identity.issuer, identity.subject);
@@ -470,6 +516,13 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         });
         // Their conversations stay (owner id kept); only the ability to sign in goes.
         await sessions.endAllFor(id);
+        for (const hook of ctx.userDeletedHooks) {
+          try {
+            await hook(id);
+          } catch (error) {
+            ctx.log("auth", "Cleanup after deleting a user failed; their routines or webhooks may still be enabled.", { error: String(error) });
+          }
+        }
         return c.json({ ok: true });
       });
     },

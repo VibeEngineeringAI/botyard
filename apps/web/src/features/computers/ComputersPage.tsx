@@ -6,6 +6,7 @@ import { api, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { bytes, duration, shortWhen } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useViewer } from "../../lib/viewer.tsx";
 import {
   BotAvatar,
   Button,
@@ -33,7 +34,7 @@ import {
 import { EventLog } from "./EventLog.tsx";
 import { ExecDrawer } from "./ExecDrawer.tsx";
 import { useBotMap, useConversationRefs } from "./hooks.ts";
-import { canOperate, holderView, humanSpan, isRunning, shutdownCountdown, type ConversationRef } from "./model.ts";
+import { canOperate, holderView, humanSpan, isRunning, SHARED_COMPUTER_NOTE, shutdownCountdown, type ConversationRef } from "./model.ts";
 import { PolicyPanel } from "./PolicyPanel.tsx";
 import { StopDialog } from "./StopDialog.tsx";
 import { useNow } from "./time.ts";
@@ -92,6 +93,10 @@ export function ComputersPage() {
           }
         />
         <div className="flex flex-col gap-5 p-4 shell:p-6">
+          <p role="note" className="m-0 flex items-start gap-2 text-[13px] text-subtle">
+            <Icon.Info size={16} className="mt-0.5 shrink-0" />
+            {SHARED_COMPUTER_NOTE}
+          </p>
           {max !== undefined && <Capacity running={running} max={max} evict={policy.data?.evictLruWhenFull ?? true} />}
           <div className="flex gap-2 min-[1600px]:hidden">
             <label htmlFor="state-filter" className="sr-only">
@@ -233,6 +238,7 @@ function FilterColumn({ computers, bots, filter, onChange }: { computers: Comput
 type Overlay = { kind: "stop" | "exec"; computer: Computer } | null;
 
 function ComputerList({ computers, bots, snapshotOnShutdown }: { computers: Computer[]; bots: ReadonlyMap<string, Bot>; snapshotOnShutdown: boolean }) {
+  const { mayManage } = useViewer();
   const now = useNow();
   const conversations = useConversationRefs();
   const [overlay, setOverlay] = useState<Overlay>(null);
@@ -276,6 +282,7 @@ function ComputerList({ computers, bots, snapshotOnShutdown }: { computers: Comp
         <StopDialog
           key={current.id}
           computer={current}
+          mayForce={mayManage(bots.get(current.botId)?.createdBy)}
           conversations={conversations}
           defaultSnapshot={snapshotOnShutdown}
           open={overlay.kind === "stop"}

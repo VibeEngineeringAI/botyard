@@ -66,7 +66,7 @@ it("shares one boot, publishes each transition, renews and expires leases at the
   await service.tick();
   expect((await service.get(one.computerId))?.state).toBe("stopped");
   const history = await service.events({ computerId: one.computerId });
-  expect(history.map(e => e.type).reverse()).toEqual(["booting", "booted", "leased", "leased", "released", "lease-expired", "idle", "snapshot", "stopping", "stopped"]);
+  expect(history.map(e => e.type).reverse()).toEqual(["booting", "booted", "leased", "leased", "released", "lease-expired", "idle", "stopping", "snapshot", "stopped"]);
   expect(events.filter(e => e.type === "computer.event")).toHaveLength(history.length);
   const states = events.filter(e => e.type === "computer.changed").map(e => e.state);
   expect([...new Set(states)]).toEqual(["booting", "ready", "busy", "idle", "stopping", "stopped"]);
@@ -297,16 +297,18 @@ it("prevents a reclaimed host from changing its successor's computer", async () 
 });
 
 
-it("keeps an interactive computer usable after a snapshot upload failure", async () => {
+it("keeps the local disk when the snapshot after poweroff fails, and boots from it again", async () => {
   const f = cluster();
   await f.bot("a");
   const { service } = await f.host("one");
   const lease = await service.acquire("a", holder);
   await lease.writeFile("file", "recoverable");
   vi.spyOn(f.objects, "put").mockRejectedValueOnce(new Error("Upload failed."));
-  await expect(service.stop(lease.computerId, { force: true })).rejects.toThrow("Upload failed.");
-  expect(Buffer.from(await lease.readFile("file")).toString()).toBe("recoverable");
-  expect((await service.stop(lease.computerId, { force: true })).state).toBe("stopped");
+  await expect(service.stop(lease.computerId, { force: true })).rejects.toThrow("snapshot failed");
+  expect(await service.get(lease.computerId)).toMatchObject({ state: "failed", error: "The computer powered off but its snapshot failed." });
+  const again = await service.acquire("a", holder);
+  expect(Buffer.from(await again.readFile("file")).toString()).toBe("recoverable");
+  expect((await service.stop(again.computerId, { force: true })).state).toBe("stopped");
 });
 
 it("boots the mock on a data folder that holds a real VM disk and foreign mock data", async () => {

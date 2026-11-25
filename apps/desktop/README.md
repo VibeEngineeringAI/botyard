@@ -50,3 +50,8 @@ pnpm --filter @botyard/desktop smoke --ozone-platform=x11 --disable-gpu
 ```
 
 The last command worked on this Linux display. Other platforms can use `pnpm --filter @botyard/desktop smoke`. The screenshot is written to `docs/screenshots/desktop-chat.png`.
+
+## Security notes
+
+- Deep links: `botyard://auth?code=…` opens the web client's `/auth` screen, which trades the code only for a single sign-on flow this window started (the verifier is in its session storage; see `apps/web/src/lib/sso.ts`). `botyard://auth?authError=…` shows the failure on the sign-in screen. Nothing else under `auth` is accepted (`src/urls.ts`).
+- Content security policy: `src/protocol.ts` sends one as a header with the hash of the bundled theme script; the web build also carries its own meta policy. Both apply. `connect-src` allows any `http:`/`https:` server because the address is chosen per device. The `app://` scheme is not registered as secure (so plain-HTTP LAN servers stay reachable), which means WebCrypto's digest is unavailable; the client computes the sign-on challenge with its own SHA-256.

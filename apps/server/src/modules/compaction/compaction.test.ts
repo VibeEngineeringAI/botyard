@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { Checkpoint, CompactionSettings, Conversation, Message, ModelPolicy, keys, type TextModel } from "@botyard/core";
+import { Checkpoint, CompactionSettings, Conversation, Message, ModelPolicy, forMemberCheckpoint, keys, type TextModel } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import queue from "../queue/index.ts";
@@ -137,7 +137,9 @@ it("rolls and rebuilds from originals at the same boundary with every transcript
   for (let n = 1; n <= 6; n++) expect(prompt).toContain("Original request " + n);
   expect(prompt).not.toMatch(/First handoff|Brief\.|Original request 7/);
   const list = await (await request(root + "/checkpoints")).json() as { items: Checkpoint[] };
-  expect(list.items).toEqual([rebuilt, b, a]);
+  expect(list.items).toEqual([rebuilt, b, a].map(forMemberCheckpoint));
+  const full = await (await request(root + "/checkpoints", "GET", "owner", "admin")).json() as { items: Checkpoint[] };
+  expect(full.items).toEqual([rebuilt, b, a]);
   expect(await raw()).toBe(complete);
   expect(await object()).toEqual(originalParts);
 });
@@ -254,8 +256,10 @@ it("limits transcript routes to participants and exposes summary-free metadata t
   }
   const response = await request(root + "/compact", "POST", "guest");
   expect(response.status).toBe(200);
-  const first = Checkpoint.parse(await response.json());
-  expect(first.reason).toBe("manual");
+  const shown = await response.json() as Checkpoint;
+  expect(shown).not.toHaveProperty("model");
+  expect(shown.reason).toBe("manual");
+  const first = Checkpoint.parse((await h.ctx.docs.get(keys.messages(id), keys.checkpoint(shown.id)))!.data);
   expect(policyForBot).toHaveBeenCalledWith("writer");
   const empty = await request(root + "/compact", "POST");
   expect(empty.status).toBe(409);

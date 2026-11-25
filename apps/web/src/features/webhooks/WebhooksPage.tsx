@@ -7,7 +7,14 @@ import { qk } from "../../lib/queryKeys.ts";
 import { EmptyState, Icon, QueryState, StatusDot, toneText } from "../../ui/index.ts";
 import { useBotMap } from "../computers/hooks.ts";
 import { AutomationColumn, AutomationLayout, PickOne } from "../routines/AutomationColumn.tsx";
+import { OwnedList, useOwnership } from "../routines/ownership.tsx";
 import { schemeLabel } from "./model.ts";
+
+/** Admins: who created someone else's endpoint. */
+function CreatorLine({ createdBy }: { createdBy?: string }) {
+  const owner = useOwnership(createdBy);
+  return owner.othersItem ? <span className="truncate text-[12px] text-subtle">Created by {owner.creator}</span> : null;
+}
 
 /** /webhooks: the endpoint list column + the selected endpoint. Reached from the Routines column's tabs and from More. */
 export function WebhooksPage() {
@@ -56,10 +63,10 @@ function EndpointList() {
         }
       >
         {(d) => (
-          <ul className="m-0 flex list-none flex-col gap-0.5 p-2 max-shell:p-0">
-            {[...d.items]
-              .sort((a, b) => a.name.localeCompare(b.name))
-              .map((e) => (
+          <OwnedList
+            label="Endpoints"
+            items={[...d.items].sort((a, b) => a.name.localeCompare(b.name))}
+            render={(e) => (
                 <li key={e.id}>
                   <Link
                     to="/webhooks/$endpointId"
@@ -78,10 +85,11 @@ function EndpointList() {
                     <span className="truncate text-[12px] text-subtle">
                       {schemeLabel(e.signature.scheme)} · {targetSummary(e, bots, routineMap)}
                     </span>
+                    <CreatorLine createdBy={e.createdBy} />
                   </Link>
                 </li>
-              ))}
-          </ul>
+            )}
+          />
         )}
       </QueryState>
     </AutomationColumn>

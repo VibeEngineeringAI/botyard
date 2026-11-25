@@ -46,6 +46,8 @@ import {
   extractSignals,
   higherTier,
   JUDGE_SYSTEM,
+  judgePrompt,
+  conversationState,
   parseJudge,
   recordTurn,
   scoreSignals,
@@ -276,12 +278,18 @@ export class ChatEngine {
     };
   }
 
-  /** Throws when the bot has spent its daily budget. Only providers that report cost (OpenRouter) count. */
-  async checkBudget(bot: Bot): Promise<void> {
+  /**
+   * Throws when the bot has spent its daily budget. Includes charges estimated from priced profiles.
+   * Only an admin is told the amount and where to change it; everyone else (members, and unattended
+   * runs whose errors their owners read) gets a plain sentence.
+   */
+  async checkBudget(bot: Bot, viewer?: Viewer): Promise<void> {
     const max = bot.routing?.maxDailyUsd;
     if (max === undefined) return;
     const spent = await spentToday(this.ctx, bot.id);
-    if (spent >= max) throw new HttpError(429, "budget_exceeded", `${bot.name} has reached its daily budget of $${max.toFixed(2)}. It can answer again tomorrow (UTC), or raise the budget in its routing.`);
+    if (spent < max) return;
+    if (viewer?.role === "admin") throw new HttpError(429, "budget_exceeded", `${bot.name} has reached its daily budget of $${max.toFixed(2)}. It can answer again tomorrow (UTC), or raise the budget in its routing.`);
+    throw new HttpError(429, "budget_exceeded", `${bot.name} cannot answer more today.`);
   }
 
   /** Messages the model will see: the compactor's view when it runs (and compaction is on), else the newest 200. */
@@ -341,14 +349,15 @@ export class ChatEngine {
       let judgeScore: number | undefined;
       const requestText = requestMessage ? messageText(requestMessage) : "";
       if (!pinned && settings.enabled && requestText) {
-        const { basedOn: _basedOn, ...plain } = signals;
-        if (wantsJudge(scoreSignals(plain).score, settings)) judgeScore = await this.judge(bot, conversationId, requestText, userId, true);
+        if (wantsJudge(scoreSignals(signals).score, settings, requestText)) judgeScore = await this.judge(bot, conversationId, requestText, userId, true);
       }
-      const state = current?.complexity ? { tier: current.complexity.tier, lowerStreak: current.complexity.lowerStreak ?? 0 } : undefined;
+      const state = conversationState(current, bot.id);
       const result = assess({ signals, settings, ...(state ? { state } : {}), ...(pinned ? { pinned } : {}), ...(judgeScore !== undefined ? { judgeScore } : {}) });
       const next = result.state;
       if (next && (state?.tier !== next.tier || state?.lowerStreak !== next.lowerStreak)) {
-        await changeConversation(ctx, conversationId, (c) => ({ ...c, complexity: next })).catch((error) => {
+        await changeConversation(ctx, conversationId, (c) => c.kind === "group"
+          ? { ...c, complexityByBot: { ...c.complexityByBot, [bot.id]: next } }
+          : { ...c, complexity: next }).catch((error) => {
           if (!(error instanceof HttpError && error.status === 404)) throw error;
         });
       }
@@ -363,14 +372,14 @@ export class ChatEngine {
    * Asks the `classify` model for a 0..1 score. Any failure, a timeout or an
    * answer that is not a bare number yields undefined (the heuristic stands).
    */
-  async judge(bot: Bot, conversationId: string, text: string, userId: string | undefined, record: boolean): Promise<number | undefined> {
+  async judge(bot: Bot, conversationId: string, text: string, userId: string | undefined, record: boolean, previewPlan?: Plan): Promise<number | undefined> {
     try {
-      const plan = await planFor(this.ctx, bot, "classify", "standard");
+      const plan = previewPlan ?? await planFor(this.ctx, bot, "classify", "standard");
       if (await this.isDemo(plan)) return undefined;
       const timeoutMs = this.options.judgeTimeoutMs;
       const result = await withTimeout(
         this.generate(
-          { botId: bot.id, conversationId, task: "classify", system: JUDGE_SYSTEM, prompt: text.slice(0, 4_000), maxOutputTokens: 8, signal: AbortSignal.timeout(timeoutMs) },
+          { botId: bot.id, conversationId, task: "classify", system: JUDGE_SYSTEM, prompt: judgePrompt(text), maxOutputTokens: 8, signal: AbortSignal.timeout(timeoutMs) },
           { userId, record, plan, bot },
         ),
         timeoutMs,
@@ -384,7 +393,7 @@ export class ChatEngine {
   async startTurn(request: TurnRequest): Promise<Turn> {
     const { ctx } = this;
     const { conversation, bot } = request;
-    await this.checkBudget(bot);
+    await this.checkBudget(bot, request.viewer);
 
     const controller = new AbortController();
     const abort = (reason?: unknown) => controller.abort(reason);
@@ -814,6 +823,7 @@ export class ChatEngine {
     const plan = internal.plan ?? (await planFor(ctx, bot, request.task, "standard"));
     const demo: DemoContext = { botName: bot.name, role: bot.role, bots: [], skills: [] };
     const record = internal.record !== false;
+    if (record) await this.checkBudget(bot);
     const model = new FailoverModel({
       task: request.task,
       initial: plan.candidates,
@@ -843,6 +853,7 @@ export class ChatEngine {
       maxRetries: 0,
       abortSignal: AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(20_000), ...(request.signal ? [request.signal] : [])]),
     });
+    if (record && model.costUsd) await addSpend(ctx, bot.id, model.costUsd);
     return {
       text: result.text.trim(),
       choice: choiceOf(model.current ?? plan.candidates[0]!),
@@ -889,7 +900,8 @@ export class ChatEngine {
     if (request.conversationId && !conversation) throw new Error(`The conversation "${request.conversationId}" does not exist.`);
     if (!conversation) {
       const title = request.title ?? `${bot.name}: ${request.prompt.replace(/\s+/g, " ").trim().slice(0, 60)}`;
-      conversation = await createConversation(ctx, { kind: "run", botIds: [bot.id], title: title.slice(0, 120) });
+      // Without an owner the run is readable by nobody but the service token (see `mayRead`).
+      conversation = await createConversation(ctx, { kind: "run", botIds: [bot.id], title: title.slice(0, 120), ...(request.ownerId ? { ownerId: request.ownerId } : {}) });
       ctx.events.publish({ type: "conversation.changed", conversationId: conversation.id });
     }
     const trigger = `${request.trigger.type}${request.trigger.ref ? `:${request.trigger.ref}` : ""}`;

@@ -32,7 +32,7 @@ describe("Readme (untrusted markdown)", () => {
 
   it("shows images as links instead of loading them", async () => {
     const { container } = render(<Readme markdown={"![diagram](https://tracker.example/pixel.png)"} />);
-    const link = await screen.findByRole("link", { name: "Image: diagram" });
+    const link = await screen.findByRole("link", { name: /diagram — image on tracker\.example/ });
     expect(link.getAttribute("rel")).toContain("noopener");
     expect(container.querySelector("img")).toBeNull();
   });

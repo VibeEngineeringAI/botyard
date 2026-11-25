@@ -10,6 +10,7 @@ import { useBotMap } from "../computers/hooks.ts";
 import { BackToList } from "./AutomationColumn.tsx";
 import { CronField, type CronValidity } from "./CronField.tsx";
 import { browserTimeZone } from "./model.ts";
+import { OthersItemNote, useOwnership } from "./ownership.tsx";
 import { RunHistory } from "./RunHistory.tsx";
 
 type TriggerType = RoutineTrigger["type"];
@@ -51,12 +52,15 @@ export function toInput(d: RoutineDraft): RoutineInput {
 
 const same = (a: RoutineDraft, b: RoutineDraft) => JSON.stringify(a) === JSON.stringify(b);
 
-export function validateDraft(d: RoutineDraft, cron: CronValidity): Partial<Record<keyof RoutineDraft, string>> {
+/** `promptHidden`: an admin editing someone else's routine whose instructions the server did not send. */
+export function validateDraft(d: RoutineDraft, cron: CronValidity, promptHidden = false): Partial<Record<keyof RoutineDraft, string>> {
   const e: Partial<Record<keyof RoutineDraft, string>> = {};
   if (!d.name.trim()) e.name = "Give the routine a name.";
   else if (d.name.trim().length > 80) e.name = "Keep the name to 80 characters.";
   if (!d.botId) e.botId = "Pick the bot that runs it.";
-  if (!d.prompt.trim()) e.prompt = "Tell the bot what to do.";
+  if (promptHidden) {
+    // Left as it is on the server.
+  } else if (!d.prompt.trim()) e.prompt = "Tell the bot what to do.";
   else if (d.prompt.length > 20_000) e.prompt = "Keep the prompt under 20,000 characters.";
   if (d.triggerType === "schedule" && cron !== "valid") e.cron = cron === "pending" ? "Still checking the schedule." : "Fix the schedule.";
   if (d.triggerType === "webhook" && !d.endpointId) e.endpointId = "Pick a webhook endpoint.";
@@ -103,6 +107,9 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
   const [showErrors, setShowErrors] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const onValidity = useCallback((v: CronValidity) => setCronValidity(v), []);
+  const owner = useOwnership(routine?.createdBy, !!routine);
+  // An admin may get someone else's routine without its instructions; then they are left untouched.
+  const promptHidden = !!routine && owner.othersItem && !routine.prompt;
 
   // A new routine defaults to the first bot once bots have loaded.
   useEffect(() => {
@@ -118,13 +125,17 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
     }
   }, [routine, base]);
 
-  const errors = validateDraft(draft, cronValidity);
+  const errors = validateDraft(draft, cronValidity, promptHidden);
   const dirty = !routine || !same(draft, base);
   const set = <K extends keyof RoutineDraft>(k: K, v: RoutineDraft[K]) => setDraft((d) => ({ ...d, [k]: v }));
   const err = (k: keyof RoutineDraft) => (showErrors ? errors[k] : undefined);
 
   const save = useMutation({
-    mutationFn: (input: RoutineInput) => (routine ? api.routines.update(routine.id, input) : api.routines.create(input)),
+    mutationFn: (input: RoutineInput) => {
+      if (!routine) return api.routines.create(input);
+      const { prompt, ...rest } = input;
+      return api.routines.update(routine.id, promptHidden ? rest : { ...rest, prompt });
+    },
     onSuccess: (saved) => {
       client.setQueryData(qk.routines.detail(saved.id), saved);
       void client.invalidateQueries({ queryKey: qk.routines.list });
@@ -199,6 +210,11 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
         }}
         className="grid w-full max-w-[1120px] grid-cols-1 items-start gap-5 p-4 shell:p-6 min-[1100px]:grid-cols-2"
       >
+        {routine && owner.othersItem && (
+          <div className="min-[1100px]:col-span-2">
+            <OthersItemNote creator={owner.creator} kind="routine" />
+          </div>
+        )}
         <Panel title="Prompt">
           <Field label="Name" error={err("name")}>
             {({ id, describedBy, invalid }) => (
@@ -229,9 +245,15 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
               </>
             }
           >
-            {({ id, describedBy, invalid }) => (
-              <Textarea id={id} rows={9} aria-describedby={describedBy} aria-invalid={invalid || undefined} value={draft.prompt} onChange={(e) => set("prompt", e.target.value)} />
-            )}
+            {({ id, describedBy, invalid }) =>
+              promptHidden ? (
+                <p id={id} className="m-0 rounded-control border border-line bg-sunken px-3 py-2.5 text-[13px] text-subtle">
+                  Only {owner.creator} can read what this routine tells the bot. Saving here leaves it unchanged.
+                </p>
+              ) : (
+                <Textarea id={id} rows={9} aria-describedby={describedBy} aria-invalid={invalid || undefined} value={draft.prompt} onChange={(e) => set("prompt", e.target.value)} />
+              )
+            }
           </Field>
         </Panel>
 
@@ -308,7 +330,7 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
         {routine && (
           <>
             <div className="min-[1100px]:col-span-2">
-              <RunHistory routineId={routine.id} />
+              <RunHistory routineId={routine.id} othersItem={owner.othersItem} />
             </div>
             <div className="flex justify-end min-[1100px]:col-span-2">
               <Button variant="danger" onClick={() => setConfirmDelete(true)}>

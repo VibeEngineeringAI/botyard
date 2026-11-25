@@ -12,16 +12,17 @@ import {
   ModelPolicy,
   PolicyPreviewInput,
   keys,
+  type TaskKind,
   type Conversation,
   type PolicyPreview,
 } from "@botyard/core";
 import { notFound, type AppContext } from "../../context.ts";
 import { requireAdmin } from "../../lib/auth.ts";
 import { readJson } from "../../lib/http.ts";
-import { assess, extractSignals, scoreSignals, tierIndex, wantsJudge, type ComplexityHistory } from "./complexity.ts";
+import { assess, conversationState, extractSignals, scoreSignals, tierIndex, wantsJudge, type ComplexityHistory } from "./complexity.ts";
 import type { ChatEngine } from "./engine.ts";
 import { choiceOf } from "./router.ts";
-import { isTiered, loadProfiles, pinnedCandidates, policyCandidates, stepUpOrder, DEMO_CANDIDATE } from "./routing.ts";
+import { isTiered, loadProfiles, pinnedCandidates, policyCandidates, stepUpOrder } from "./routing.ts";
 import { changeConversation, getBot, getConversation, recentMessages } from "./store.ts";
 
 const TierInput = z.object({ tier: ComplexityTier.nullable() });
@@ -39,6 +40,15 @@ export function adminRoutes(app: Hono, ctx: AppContext, engine: ChatEngine): voi
     const conversation: Conversation | null = input.conversationId ? await getConversation(ctx, input.conversationId) : null;
     if (input.conversationId && !conversation) throw notFound("Conversation");
 
+    const profileIds = Object.values(policy.tasks).flatMap(route => [...route.simple, ...route.standard, ...route.complex]);
+    const profiles = await loadProfiles(ctx, profileIds);
+    async function candidatesFor(task: TaskKind, tier: ComplexityTier) {
+      const tiers = isTiered(task) ? COMPLEXITY_ORDER.slice(tierIndex(tier)) : (["standard"] as const);
+      const lists = tiers.map(level => ({ tier: level, candidates: policyCandidates(policy, task, level, profiles) }));
+      lists.push({ tier, candidates: await pinnedCandidates(ctx, bot, task, true) });
+      return stepUpOrder(lists);
+    }
+
     const settings = policy.complexity;
     const recent = conversation ? await recentMessages(ctx, conversation.id, Math.max(settings.recentTurns, 1)) : [];
     const ownerId = conversation?.ownerId;
@@ -50,19 +60,16 @@ export function adminRoutes(app: Hono, ctx: AppContext, engine: ChatEngine): voi
     const pinned = conversation?.pinnedTier ?? bot?.pinnedTier;
     let judgeScore: number | undefined;
     if (bot && !pinned && settings.enabled && input.text.trim()) {
-      const { basedOn: _basedOn, ...plain } = signals;
       // Asked without recording a decision: a preview stores nothing.
-      if (wantsJudge(scoreSignals(plain).score, settings)) judgeScore = await engine.judge(bot, conversation?.id ?? "preview", input.text, undefined, false);
+      if (wantsJudge(scoreSignals(signals).score, settings, input.text)) {
+        const candidates = await candidatesFor("classify", "standard");
+        if (candidates.length) judgeScore = await engine.judge(bot, conversation?.id ?? "preview", input.text, undefined, false, { policy, candidates });
+      }
     }
-    const state = conversation?.complexity ? { tier: conversation.complexity.tier, lowerStreak: conversation.complexity.lowerStreak ?? 0 } : undefined;
+    const state = conversationState(conversation, bot?.id);
     const { assessment } = assess({ signals, settings, ...(state ? { state } : {}), ...(pinned ? { pinned } : {}), ...(judgeScore !== undefined ? { judgeScore } : {}) });
 
-    const profileIds = Object.values(policy.tasks).flatMap((route) => (route ? [...route.simple, ...route.standard, ...route.complex] : []));
-    const profiles = await loadProfiles(ctx, profileIds);
-    const tiers = isTiered(input.task) ? COMPLEXITY_ORDER.slice(tierIndex(assessment.tier)) : (["standard"] as const);
-    const ordered = stepUpOrder(tiers.map((tier) => ({ tier, candidates: policyCandidates(policy, input.task, tier, profiles) })));
-    const lastResort = bot ? pinnedCandidates(bot, input.task) : [DEMO_CANDIDATE];
-    const candidates = stepUpOrder([{ tier: assessment.tier, candidates: [...ordered, ...lastResort] }]).map(choiceOf);
+    const candidates = (await candidatesFor(input.task, assessment.tier)).map(choiceOf);
     const preview: PolicyPreview = { assessment, candidates };
     return c.json(preview);
   });

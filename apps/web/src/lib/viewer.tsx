@@ -9,19 +9,31 @@
  * Hiding things from members here is presentation only: the server already
  * sends members reduced data and answers 403 on admin routes.
  */
-import type { PublicUser } from "@botyard/core";
+import { mayManage, type PublicUser } from "@botyard/core";
 import { Navigate } from "@tanstack/react-router";
 import { createContext, useContext, type ReactNode } from "react";
 
 export interface ViewerState {
   user: PublicUser;
   isAdmin: boolean;
+  /**
+   * May this person change or delete something with this creator (a bot, a
+   * routine, a webhook, an install)? Its creator or an admin; things with no
+   * creator are admin-only. The server's rule (`mayManage` in core), used to
+   * avoid offering what it would refuse.
+   */
+  mayManage: (createdBy: string | undefined) => boolean;
 }
 
 const ViewerContext = createContext<ViewerState | null>(null);
 
 export function ViewerProvider({ user, children }: { user: PublicUser; children: ReactNode }) {
-  return <ViewerContext.Provider value={{ user, isAdmin: user.role === "admin" }}>{children}</ViewerContext.Provider>;
+  const value: ViewerState = {
+    user,
+    isAdmin: user.role === "admin",
+    mayManage: (createdBy) => mayManage({ userId: user.id, role: user.role }, createdBy),
+  };
+  return <ViewerContext.Provider value={value}>{children}</ViewerContext.Provider>;
 }
 
 export function useViewer(): ViewerState {

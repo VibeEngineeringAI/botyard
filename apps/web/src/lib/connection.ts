@@ -17,14 +17,49 @@ const SESSION_KEY = "botyard.sessionToken";
 const LEGACY_TOKEN_KEY = "botyard.apiToken";
 
 export function getApiBaseUrl(): string {
-  const override = readLocal(BASE_KEY);
+  const stored = readLocal(BASE_KEY);
+  // A value saved before addresses were checked (or edited by hand) is ignored rather than trusted with the token.
+  const override = stored && "url" in checkApiBaseUrl(stored) ? stored : null;
   const fromEnv = import.meta.env.VITE_API_URL as string | undefined;
   return (override || fromEnv || "").replace(/\/+$/, "");
 }
 
-/** Changing the server signs this device out: a session belongs to one server. */
+/**
+ * Origins the web build's content security policy lets it connect to, set by
+ * the build (see apps/web/csp.ts). Absent in the native builds, in dev and in
+ * tests, where any http(s) server may be chosen.
+ */
+const CONNECT_ORIGINS = import.meta.env.BOTYARD_CSP_CONNECT as readonly string[] | undefined;
+
+/**
+ * Checks a server address someone typed. Only an absolute `http:` or `https:`
+ * URL with no user name or password is accepted (a bare `//host` or a relative
+ * path would quietly send the session token somewhere else). Returns the
+ * normalised address ("" for "use the address this app was loaded from").
+ */
+export function checkApiBaseUrl(input: string): { url: string } | { error: string } {
+  const value = input.trim();
+  if (!value) return { url: "" };
+  if (!/^https?:\/\/[^/\\]/i.test(value)) return { error: "Enter the full address, starting with https:// (or http:// for a server on your own network)." };
+  const url = URL.parse(value);
+  if (!url || !url.hostname) return { error: "That isn't a valid web address." };
+  if (url.username || url.password) return { error: "Leave the user name and password out of the address. You sign in after connecting." };
+  if (url.search || url.hash) return { error: "Enter just the server's address, without anything after ? or #." };
+  if (CONNECT_ORIGINS && !CONNECT_ORIGINS.includes(url.origin) && url.origin !== globalThis.location?.origin) {
+    return { error: "This copy of Botyard can only connect to the server it came from. To use another server, open that server's own address in your browser." };
+  }
+  return { url: (url.origin + url.pathname).replace(/\/+$/, "") };
+}
+
+/**
+ * Saves the server address (null or "" for the default). Throws with a plain
+ * sentence when the address is not acceptable (see `checkApiBaseUrl`).
+ * Changing the server signs this device out: a session belongs to one server.
+ */
 export function setApiBaseUrl(url: string | null): void {
-  const next = url ? url.trim().replace(/\/+$/, "") : null;
+  const checked = checkApiBaseUrl(url ?? "");
+  if ("error" in checked) throw new Error(checked.error);
+  const next = checked.url || null;
   if ((next || "") !== (readLocal(BASE_KEY) || "")) setSessionToken(null);
   writeLocal(BASE_KEY, next);
 }

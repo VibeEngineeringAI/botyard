@@ -12,8 +12,11 @@ Everything below was run on Linux (Node 26.8.1, pnpm 12) on 2026-11-25.
 
 ```bash
 pnpm install
-BOTYARD_SECRET_KEY=$(openssl rand -hex 32) pnpm --filter @botyard/server start   # or: pnpm dev:server
+export BOTYARD_SECRET_KEY=$(openssl rand -hex 32)   # required; keep the same value across restarts
+pnpm --filter @botyard/server start   # or: pnpm dev:server
 ```
+
+The server refuses to start without `BOTYARD_SECRET_KEY` unless `BOTYARD_DOCUMENTS=memory`. Store the key with your other secrets: a new key makes the stored provider keys and webhook secrets unreadable. With the Vite dev server (`pnpm dev`), also set `BOTYARD_TRUSTED_ORIGINS=http://localhost:5181` so the browser can sign in.
 
 It listens on `http://localhost:8787`, stores documents in SQLite and objects on disk under `apps/server/.data`, seeds four demo bots on the key-less demo model and runs real computers. `SIGTERM`/`SIGINT` stops it cleanly: running computers are snapshotted to the object store first.
 
@@ -33,7 +36,7 @@ Each process that starts before setup prints its own code; any of them works unt
 |---|---|---|
 | `BOTYARD_PORT` | `8787` | HTTP port. |
 | `BOTYARD_PUBLIC_URL` | `http://localhost:<port>` | Base URL shown for webhook endpoints. |
-| `BOTYARD_SECRET_KEY` | built-in dev key (logged warning) | Encrypts provider keys and webhook secrets at rest. Keep it stable: changing it makes stored secrets unreadable. |
+| `BOTYARD_SECRET_KEY` | required (built-in dev key only with `BOTYARD_DOCUMENTS=memory`) | Encrypts provider keys, webhook secrets and install secrets at rest. The server refuses to start on any persistent store without it. Generate one with `openssl rand -hex 32`. Keep it stable: changing it makes stored secrets unreadable. |
 | `BOTYARD_API_TOKEN` | unset | A service token for scripts: `Authorization: Bearer <token>` acts as an admin. Tokens in the query string are never accepted. |
 | `BOTYARD_DATA_DIR` | `.data` (relative to the working directory) | SQLite file, local objects and computer disks. |
 | `BOTYARD_HOST_ID` | random per process | Identifies this process as a computer host and as the sender of live events. Must be unique per running process. |
@@ -52,15 +55,38 @@ Browsers sign in with an `HttpOnly`, `SameSite=Lax` session cookie (`Secure` and
 | `BOTYARD_SESSION_IDLE_HOURS` | `168` (7 days) | A session ends after this long without use. Each use extends it. |
 | `BOTYARD_SESSION_MAX_HOURS` | `720` (30 days) | A session ends this long after sign-in, however active. |
 | `BOTYARD_PUBLIC_URL` | `http://localhost:<port>` | Also the origin whose pages may use the session cookie, and the base of the single sign-on callback. Set it to the URL people open. |
-| `BOTYARD_TRUSTED_ORIGINS` | unset | More origins whose pages may use the cookie (comma-separated), for browsers that send no `Sec-Fetch-Site` header. Not needed for the Vite dev server, whose proxy makes requests same-origin. |
-| `BOTYARD_APP_ORIGINS` | `app://botyard,capacitor://localhost,https://localhost,http://localhost` | Origins allowed to call the API cross-origin with a bearer token (desktop shell, iOS and Android WebViews). They never get cookies. Set it to an empty value to allow none. |
+| `BOTYARD_TRUSTED_ORIGINS` | unset | More origins whose pages may use the cookie and sign in (comma-separated). **The Vite dev server needs it for sign-in:** `BOTYARD_TRUSTED_ORIGINS=http://localhost:5181` (see below). |
+| `BOTYARD_APP_ORIGINS` | `app://botyard,capacitor://localhost,https://localhost` | Origins allowed to call the API cross-origin with a bearer token (desktop shell, iOS and Android WebViews). They never get cookies. Set it to an empty value to allow none. `http://localhost` is not in the default (any program on the visitor's machine can serve a page there); add it only for an Android build for plain-http servers (`androidScheme: "http"`). |
 | `BOTYARD_APP_REDIRECTS` | `botyard://auth` | Exact deep links single sign-on may return to (desktop and mobile apps). |
-| `BOTYARD_TRUST_PROXY` | unset | `1` takes the client address for sign-in throttling from the last `X-Forwarded-For` entry. Set it only behind a reverse proxy you run. |
+| `BOTYARD_TRUST_PROXY` | unset | `1` takes the client address for sign-in throttling and webhook rate limits from the last `X-Forwarded-For` entry. Set it only behind a reverse proxy you run. |
 | `BOTYARD_LOCAL_LOGIN` | on | `0` turns off email + password sign-in. Honoured only when single sign-on is configured. |
 
-Sign-in is throttled per email (10 attempts per 15 minutes) and per client address (100 per 15 minutes) in expiring documents shared by every process; past the limit the server answers `429 too_many_attempts` with `Retry-After`. Changing a password, changing someone's role, disabling or deleting them ends their sessions (a person changing their own password stays signed in on that device). The last enabled admin cannot be demoted, disabled or deleted.
+Sign-in limits live in expiring documents shared by every process; past a limit the server answers `429 too_many_attempts` with `Retry-After`. Per 15-minute window:
 
-State-changing requests authenticated by the cookie must be same-origin by the browser's own `Sec-Fetch-Site` header, or carry an `Origin` that is `BOTYARD_PUBLIC_URL` or a trusted origin; bearer requests are exempt. CORS answers trusted origins with credentials, app origins without, and nobody else. `GET /api/health` stays public but answers anonymous callers and members with `{ ok, version }` only.
+- **One email from one client address: 10 attempts**, then that pair is locked for the rest of the window. Locking the pair, not the email, means someone hammering an account cannot lock its owner out from elsewhere. A successful sign-in clears the pair's count.
+- **One client address: 100 attempts** across all emails (offices behind one NAT).
+- **One email from everywhere: past 50 attempts** the account is treated as under attack. Nothing is locked; addresses that have already tried it without success get one attempt per minute, while an address that has not been failing (the owner) signs in normally.
+
+Starting single sign-on is limited to 30 per client address per 15 minutes. Passwords are hashed with scrypt N = 2^17, r = 8 (128 MiB each); older, weaker hashes are replaced at the next successful sign-in. At most 4 hashes are computed at once and up to 200 more wait (then `503 busy`), so a burst of sign-ins cannot exhaust memory.
+
+`POST /api/auth/logout-all` ends every session of the caller. Changing a password, changing someone's role, disabling or deleting them ends their sessions (a person changing their own password stays signed in on that device). The last enabled admin cannot be demoted, disabled or deleted.
+
+State-changing requests authenticated by the cookie must be same-origin by the browser's own `Sec-Fetch-Site` header, or carry an `Origin` that is `BOTYARD_PUBLIC_URL` or a trusted origin; bearer requests are exempt. Sign-in, setup and the code exchange (public, no cookie yet) accept only an `Origin` that is the public URL, a trusted origin or an app origin, not `Sec-Fetch-Site: same-origin` alone: a DNS-rebinding page (another site whose name has been pointed at this server) is "same-origin" with the server in the browser's eyes, and would otherwise be able to guess passwords or race the setup code from the visitor's browser against a server that is only reachable locally. Its `Origin` names the other site, so it is refused. The Vite dev server's proxy keeps the page's `Origin` (`http://localhost:5181`), so in development start the server with `BOTYARD_TRUSTED_ORIGINS=http://localhost:5181`.
+
+Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and, unless a route chose otherwise, `Cache-Control: no-store`.
+
+#### Headers for the web build
+
+The server sends only the API. Wherever the web build (`apps/web/dist`) is served, a deployment should add:
+
+```
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; media-src 'self' blob:; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'
+Strict-Transport-Security: max-age=63072000; includeSubDomains
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+```
+
+If the API is on another origin than the pages, add it to `connect-src` (and to `img-src` for images served by the API). `img-src` without remote hosts also stops message attachments from making viewers' browsers fetch arbitrary addresses. Send HSTS only over https, and add `preload` only once every subdomain is on https. CORS answers trusted origins with credentials, app origins without, and nobody else. `GET /api/health` stays public but answers anonymous callers and members with `{ ok, version }` only.
 
 ### Single sign-on (OpenID Connect)
 
@@ -72,12 +98,13 @@ State-changing requests authenticated by the cookie must be same-origin by the b
 | `BOTYARD_OIDC_SCOPES` | Default `openid email profile`. `openid` is always added. |
 | `BOTYARD_OIDC_ADMIN_CLAIM`, `BOTYARD_OIDC_ADMIN_VALUE` | People whose ID token (or userinfo) claim contains this value become admins, e.g. `groups` + `botyard-admins`. Dotted paths work (`realm_access.roles`). |
 | `BOTYARD_ADMIN_EMAILS` | Comma-separated verified emails that become admins on single sign-on. |
+| | With either mapping configured, the role follows it at every single sign-on, both ways: someone the provider no longer names becomes a member (their sessions end), unless they are the last enabled admin. Without a mapping, roles are managed in Botyard and sign-in never changes them. |
 | `BOTYARD_OIDC_AUTO_CREATE` | Default on: unknown people get a member account. `0` admits only people an admin has added (matched by verified email). |
 | `BOTYARD_OIDC_TRUST_EMAIL` | `1` accepts the provider's email without `email_verified: true` (only for providers that verify every address themselves). |
 
 The flow is the authorization-code flow with PKCE (S256), a random `state` bound to the browser by a short-lived cookie and used once, and a `nonce`. The ID token's signature is checked against the provider's JWKS (RS*, PS*, ES*, EdDSA; `none` and HMAC are refused), along with issuer, audience, `azp`, expiry and nonce. A person is matched by provider identity first, then by verified email (linking it to the existing account); otherwise a member is created. Admin rules only promote: demoting someone is done in Botyard.
 
-Register the redirect URI `<BOTYARD_PUBLIC_URL>/api/auth/oidc/callback` at the provider. Browsers start at `/api/auth/oidc/start?redirect=/chats` (any path on this server); apps start at `/api/auth/oidc/start?redirect=botyard://auth` in the system browser, receive `botyard://auth?code=…` and trade the code once, within a minute, at `POST /api/auth/exchange` for a bearer token. On failure the browser lands on `/?authError=<code>` (or the deep link with `?authError=<code>`).
+Register the redirect URI `<BOTYARD_PUBLIC_URL>/api/auth/oidc/callback` at the provider. Browsers start at `/api/auth/oidc/start?redirect=/chats` (any path on this server); apps make a random verifier, start at `/api/auth/oidc/start?redirect=botyard://auth&challenge=<base64url SHA-256 of the verifier>` in the system browser, receive `botyard://auth?code=…` and trade the code once, within a minute, at `POST /api/auth/exchange` with `{ code, verifier }` for a bearer token. A code is used up by the first exchange attempt, right or wrong, so a code that reaches another app is worthless without the verifier. On failure the browser lands on `/?authError=<code>` (or the deep link with `?authError=<code>`).
 
 Worked example with [Pocket ID](https://pocket-id.org) at `https://id.example.org`, Botyard at `https://botyard.example.org`: in Pocket ID create an OIDC client "Botyard" with callback URL `https://botyard.example.org/api/auth/oidc/callback`, create a group `botyard-admins` and add yourself, then start Botyard with
 
@@ -108,8 +135,19 @@ The demo model (`prv_demo`, model `demo`) needs no key. With `OPENROUTER_API_KEY
 | Variable | Default | Meaning |
 |---|---|---|
 | `BOTYARD_COMPUTERS` | `unkernel` | `unkernel` for real VMs, `mock` for an in-process fake (tests, demos). Each keeps its own local disk file, so switching on one data dir is safe. |
+| `BOTYARD_COMPUTER_NET_ALLOW` | unset | Hosts, addresses or CIDR ranges (comma-separated) a computer may reach although they are private, e.g. a self-hosted model server: `192.168.1.50,10.20.0.0/16,models.lan`. A host name opens the addresses it resolves to when a guest looks it up. |
+| `BOTYARD_COMPUTER_MAX_MEMORY_MIB` | `1024` | Most memory a bot's computer may boot with. A bot asking for more fails to start with a message saying so. |
+| `BOTYARD_COMPUTER_MAX_RECORDS` | `50` | Most computers (one per bot that has used one) the workspace may hold. Each keeps a 64 MiB disk; deleting the bot frees its slot. |
 
 Disks live in `<data dir>/computers/<computerId>/`; snapshots in the object store at `computers/<computerId>/disk.img`. A computer whose local disk is missing is restored from its snapshot on the next boot.
+
+**Network.** A bot with `computer.network: true` may reach the public internet and nothing else. Its connections leave through the server's own sockets, and every one is checked against the address it actually goes to: loopback, link-local (including the cloud metadata address 169.254.169.254 and fe80::/10), private (10/8, 172.16/12, 192.168/16), carrier-grade NAT (100.64/10), unique-local (fc00::/7), unspecified, multicast, reserved and documentation ranges are refused, for IPv4, IPv6 and IPv4 inside IPv6 (mapped, compatible, NAT64, 6to4), and so are this server's own addresses (its interfaces and what `BOTYARD_PUBLIC_URL` resolves to). The guest's DNS answers leave such addresses out, and the address that was checked is the one connected to, so a name pointing inside (or rebinding) does not get around it. The guest has no IPv6 and no UDP beyond DNS.
+
+**Host process.** Each VM runs in its own Node process that gets only `PATH`, `HOME`, `TMPDIR`, `UNKERNEL_CACHE_DIR` and `XDG_CACHE_HOME` from the server's environment, never its secrets.
+
+**Leases and commands.** A lease never lasts longer than the policy's `leaseTtlSeconds` without a heartbeat, whatever a caller asks for, and one command runs for at most 10 minutes (`POST /api/computers/:id/exec` refuses a longer `timeoutMs`; that route renews its lease while the command runs). Members see computers without lease holders or host details; force-stopping a computer needs the bot's creator or an admin.
+
+**Snapshots.** Each snapshot records the SHA-256 of the image in the object's metadata; a restore refuses an image that does not match it, is larger than recorded or larger than 256 MiB, and the computer ends `failed` with the reason. A snapshot taken when a computer stops (forced stops included) is copied after the guest has powered off, so it holds a cleanly unmounted file system. A snapshot of a running computer (`POST /api/computers/:id/snapshot`) flushes the guest's disks and copies the image in one step of guest time (the VM runs on the thread doing the copy): a crash-consistent image, like after a power cut. The journal makes the file system consistent on the next boot, but a file being written at that moment may be partial; the guest image has no `fsfreeze`, so the server cannot quiesce applications. Snapshots from before checksums existed restore with a size check only.
 
 ### Marketplace
 
@@ -117,6 +155,16 @@ Disks live in `<data dir>/computers/<computerId>/`; snapshots in the object stor
 |---|---|
 | `BOTYARD_REGISTRIES` | Comma-separated https URLs of extra registries (`{ "items": MarketplaceItem[] }`). Built-in items are always available. |
 | `BOTYARD_ALLOW_HOST_MCP` | `1` lets installed MCP servers with a local command run on the server host. |
+
+### Webhooks
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BOTYARD_WEBHOOK_RATE_PER_MINUTE` | `120` | Requests per minute one endpoint accepts from everyone together. |
+| `BOTYARD_WEBHOOK_RATE_PER_ADDRESS_PER_MINUTE` | `60` | Requests per minute one endpoint accepts from one client address. |
+| `BOTYARD_WEBHOOK_MAX_BACKLOG` | `100` | Deliveries of one endpoint that may wait to be processed; beyond it new ones get `429 backlog_full`. |
+
+Limits are counted in expiring documents, so they hold across processes; past one, `POST /hooks/:endpointId` answers `429` with `Retry-After`. Only `accept`, `content-*`, `user-agent` and a few event headers (GitHub, GitLab, `x-event-type`, `x-request-id`) are stored with a delivery; headers whose names look like credentials (containing authorization, cookie, key, token, secret, signature, password, credential, session or auth) are stored as `[redacted]`, everything else is dropped. A repeat with the same idempotency key and the same body is answered as a duplicate; the same key with a different body gets `409 idempotency_key_conflict` with only the first delivery's id, and nothing is processed. Endpoints without a signature ignore caller-supplied keys (header or JSON path) and deduplicate by the body's SHA-256.
 
 ### Storage
 
@@ -191,7 +239,7 @@ node scripts/smoke.mjs http://localhost:8787 --check state.json     # after a re
 node scripts/smoke.mjs http://localhost:8787 --auth-only            # only sign-in and member checks, on the seeded bots
 ```
 
-It signs in as that admin (or uses `--token $BOTYARD_API_TOKEN` when no admin credentials are set) and also checks the account rules: anonymous callers get 401 and a terse health; a new member can list bots and chat, but no bot, message or stream chunk they receive carries `routing`, `modelPolicyId`, `pinnedTier`, `provider`, `model`, token counts or routing ids; the member gets 403 on providers, model profiles and policies, routing decisions, users and settings, and 404 on the admin's conversation.
+It signs in as that admin (or uses `--token $BOTYARD_API_TOKEN` when no admin credentials are set) and also checks the account rules: anonymous callers get 401 and a terse health; a new member can list bots and chat, but no bot, message or stream chunk they receive carries `routing`, `modelPolicyId`, `pinnedTier`, `provider`, `model`, token counts or routing ids; the member gets 403 on providers, model profiles and policies, routing decisions, users and settings, and 404 on the admin's conversation; the member sees computers without lease holders or hosts and gets `403 not_owner` force-stopping the admin's bot's computer; `logout-all` ends both of two sessions. It also checks the security headers, that a command longer than 10 minutes is refused, that a webhook with a reused delivery id and another body gets `409 idempotency_key_conflict` and stored headers are redacted, and (with real VMs) that the computer cannot reach the metadata address, the host gateway or the server's LAN address.
 
 `scripts/smoke-cycle.sh <label> [--wipe-disks]` starts the server with the current environment (`BOTYARD_DATA_DIR` required, `BOTYARD_PORT` default 8811, admin credentials default to `smoke-admin@botyard.test` with a password kept in `<data dir>/<label>-admin-password`), runs the smoke test, stops it with SIGTERM, optionally deletes the local computer disks, starts it again and runs the persistence check. Example against the AWS emulators:
 

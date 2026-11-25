@@ -1,7 +1,10 @@
-import { ConditionFailedError, RoutineInput, RoutinePatch, RoutineRun, keys, newId, type Routine } from "@botyard/core";
+import { ConditionFailedError, RoutineInput, RoutinePatch, RoutineRun, keys, mayManage, newId, type Routine, type Viewer } from "@botyard/core";
+import type { Context } from "hono";
 import { z } from "zod";
-import { HttpError, type AppContext, type ServerModule } from "../../context.ts";
-import { queryAll, readJson } from "../../lib/http.ts";
+import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
+import { viewerOf } from "../../lib/auth.ts";
+import { queryAll, readJson, update } from "../../lib/http.ts";
+import { disableWebhooksOwnedBy } from "../webhooks/owners.ts";
 import { describeCron, nextTime, schedule } from "./cron.ts";
 import { createRuns, getRoutine } from "./runs.ts";
 
@@ -20,6 +23,53 @@ async function validate(ctx: AppContext, routine: Routine) {
 
 function list(ctx: AppContext) {
   return queryAll<Routine>(ctx.docs, keys.workspace, { prefix: keys.routine("") });
+}
+
+/**
+ * A routine the caller may see: its creator's, or any for an admin (routines
+ * with no creator, from older data, are admin-only). Others get 404.
+ */
+async function ownedRoutine(ctx: AppContext, c: Context, id: string) {
+  const doc = await getRoutine(ctx, id);
+  if (!mayManage(viewerOf(c), doc.data.createdBy)) throw notFound("Routine");
+  return doc;
+}
+
+/**
+ * A run as this viewer may see it. Admins looking at someone else's routine get
+ * metadata only: the answer preview and the conversation (which they cannot
+ * open) are left out.
+ */
+function runView(viewer: Viewer, routine: Routine, run: RoutineRun): RoutineRun {
+  if (routine.createdBy === viewer.userId) return run;
+  const { resultPreview: _preview, conversationId: _conversation, ...metadata } = run;
+  return metadata;
+}
+
+/**
+ * Called when a person's account is deleted: their routines and webhook
+ * endpoints stop (routines are disabled, endpoints answer 404) and stay
+ * visible to admins, who can delete them or take them over by re-creating
+ * them. Queued runs then fail because the creator no longer has an account.
+ */
+export async function disableOwnedBy(ctx: AppContext, userId: string): Promise<{ routines: number; webhooks: number }> {
+  let routines = 0;
+  for (const doc of await list(ctx)) {
+    if (doc.data.createdBy !== userId || !doc.data.enabled) continue;
+    let changed = false;
+    await update<Routine>(ctx.docs, keys.workspace, doc.sk, (current) => {
+      changed = false;
+      if (!current || current.createdBy !== userId || !current.enabled) return null;
+      changed = true;
+      const { nextRunAt: _next, ...rest } = current;
+      return { ...rest, enabled: false, updatedAt: ctx.now() };
+    });
+    if (changed) {
+      routines++;
+      ctx.events.publish({ type: "routine.changed", routineId: doc.data.id });
+    }
+  }
+  return { routines, webhooks: await disableWebhooksOwnedBy(ctx, userId) };
 }
 
 async function tick(ctx: AppContext, runs: ReturnType<typeof createRuns>) {
@@ -48,6 +98,8 @@ const routines: ServerModule = {
   setup(app, ctx) {
     const runs = createRuns(ctx);
     ctx.services.routines = { trigger: runs.trigger, waitFor: runs.waitFor };
+    // When a person's account is deleted, their routines and webhooks stop running (admins can still see them).
+    ctx.userDeletedHooks.push(async (userId) => void (await disableOwnedBy(ctx, userId)));
     let active: Promise<void> | undefined;
     const timer = setInterval(() => {
       active ??= tick(ctx, runs).catch(() => ctx.log("routines", "Could not poll scheduled routines.")).finally(() => { active = undefined; });
@@ -59,7 +111,10 @@ const routines: ServerModule = {
     });
 
     const changed = (id: string) => ctx.events.publish({ type: "routine.changed", routineId: id });
-    app.get("/api/routines", async (c) => c.json({ items: (await list(ctx)).map((doc) => doc.data) }));
+    app.get("/api/routines", async (c) => {
+      const viewer = viewerOf(c);
+      return c.json({ items: (await list(ctx)).map((doc) => doc.data).filter((routine) => mayManage(viewer, routine.createdBy)) });
+    });
     app.post("/api/routines/describe-cron", async (c) => {
       const input = await readJson(c, z.object({ cron: z.string(), timezone: z.string().default("UTC") }));
       return c.json(describeCron(input.cron, input.timezone, ctx.now()));
@@ -67,39 +122,40 @@ const routines: ServerModule = {
     app.post("/api/routines", async (c) => {
       const input = await readJson(c, RoutineInput);
       const now = ctx.now();
-      const routine = await validate(ctx, { ...input, enabled: input.enabled ?? true, id: newId("rtn", now), createdAt: now, updatedAt: now });
+      const routine = await validate(ctx, { ...input, enabled: input.enabled ?? true, id: newId("rtn", now), createdBy: viewerOf(c).userId, createdAt: now, updatedAt: now });
       await ctx.docs.put(keys.workspace, keys.routine(routine.id), routine, { condition: "absent" });
       changed(routine.id);
       return c.json(routine, 201);
     });
-    app.get("/api/routines/:id", async (c) => c.json((await getRoutine(ctx, c.req.param("id"))).data));
+    app.get("/api/routines/:id", async (c) => c.json((await ownedRoutine(ctx, c, c.req.param("id"))).data));
     app.patch("/api/routines/:id", async (c) => {
       // The create schema defaults enabled to true. PATCH must preserve an omitted value.
       const patch = await readJson(c, RoutinePatch.extend({ enabled: z.boolean().optional() }));
-      const doc = await getRoutine(ctx, c.req.param("id"));
+      const doc = await ownedRoutine(ctx, c, c.req.param("id"));
       const routine = await validate(ctx, { ...doc.data, ...patch, updatedAt: ctx.now() });
       await ctx.docs.put(doc.pk, doc.sk, routine, { condition: { version: doc.version } });
       changed(routine.id);
       return c.json(routine);
     });
     app.delete("/api/routines/:id", async (c) => {
-      const doc = await getRoutine(ctx, c.req.param("id"));
+      const doc = await ownedRoutine(ctx, c, c.req.param("id"));
       await ctx.docs.delete(doc.pk, doc.sk, { condition: { version: doc.version } });
       changed(doc.data.id);
       return c.json({ ok: true });
     });
     app.post("/api/routines/:id/run", async (c) => {
-      const { data } = await getRoutine(ctx, c.req.param("id"));
+      const { data } = await ownedRoutine(ctx, c, c.req.param("id"));
       const { run } = await runs.submit(data, { trigger: "manual", dedupeKey: newId("manual", ctx.now()) });
       return c.json(run, 202);
     });
     app.get("/api/routines/:id/runs", async (c) => {
-      const { data } = await getRoutine(ctx, c.req.param("id"));
+      const viewer = viewerOf(c);
+      const { data } = await ownedRoutine(ctx, c, c.req.param("id"));
       const limit = c.req.query("limit");
       const page = await ctx.docs.query(keys.routineRuns(data.id), {
         prefix: keys.routineRun(""), reverse: true, cursor: c.req.query("cursor"), limit: limit === undefined ? 100 : Number(limit),
       });
-      return c.json({ items: page.items.map((doc) => RoutineRun.parse(doc.data)), cursor: page.cursor });
+      return c.json({ items: page.items.map((doc) => runView(viewer, data, RoutineRun.parse(doc.data))), cursor: page.cursor });
     });
   },
 };

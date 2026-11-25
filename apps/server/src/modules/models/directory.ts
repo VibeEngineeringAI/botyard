@@ -1,23 +1,36 @@
 import {
   keys, TIERED_TASKS, type Bot, type ComplexityTier, type ModelDirectory, type ModelPolicy,
-  type ModelProfile, type ModelRef, type ResolvedModels, type TaskKind,
+  type ModelProfile, type Provider, type ModelRef, type ResolvedModels, type TaskKind,
 } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
+import { queryAll } from "../../lib/http.ts";
 import type { Catalog } from "./catalog.ts";
 
 const tiers: Record<ComplexityTier, ComplexityTier[]> = {
   simple: ["simple", "standard", "complex"], standard: ["standard", "complex", "simple"], complex: ["complex", "standard", "simple"],
 };
 const supports = { tools: true, images: false, reasoning: false };
-const demo = { provider: "prv_demo", model: "demo" };
+export const demo = { provider: "prv_demo", model: "demo" };
 type BotRouting = Pick<Bot, "modelPolicyId" | "routing">;
 type Candidate = ResolvedModels["candidates"][number];
 type Snapshot = { profiles: Map<string, ModelProfile>; policies: Map<string, ModelPolicy>; defaultId?: string; version: number };
 
-function candidates(snapshot: Snapshot, policy: ModelPolicy | undefined, bot: BotRouting | undefined, task: TaskKind, tier: ComplexityTier) {
+export async function providerAvailability(ctx: AppContext) {
+  const providers = await queryAll<Pick<Provider, "id" | "kind">>(ctx.docs, keys.workspace, { prefix: keys.provider("") });
+  const real = new Set(providers.filter(p => p.data.kind !== "mock").map(p => p.data.id));
+  return {
+    demoOnly: real.size === 0,
+    permitsPin(ref: ModelRef) {
+      return real.size === 0 || ref.model !== demo.model || real.has(ref.provider);
+    },
+  };
+}
+
+function candidates(snapshot: Snapshot, policy: ModelPolicy | undefined, bot: BotRouting | undefined, task: TaskKind, tier: ComplexityTier, availability: Awaited<ReturnType<typeof providerAvailability>>) {
   const result: Candidate[] = [];
   const seen = new Set<string>();
   function append(ref: ModelRef, profile?: ModelProfile) {
+    if (!profile && !availability.permitsPin(ref)) return;
     const key = JSON.stringify([ref.provider, ref.model]);
     if (seen.has(key)) return;
     seen.add(key);
@@ -47,7 +60,7 @@ function candidates(snapshot: Snapshot, policy: ModelPolicy | undefined, bot: Bo
     append(bot.routing.primary);
     for (const ref of bot.routing.fallbacks ?? []) append(ref);
   }
-  append(demo);
+  if (availability.demoOnly) append(demo);
   return result;
 }
 
@@ -55,6 +68,7 @@ export function directory(ctx: AppContext, catalog: Catalog, record: ModelDirect
   let cached: Snapshot | undefined;
   let refresh: Promise<Snapshot> | undefined;
   let until = 0;
+  let demoEligibility: { until: number; value: ReturnType<typeof providerAvailability> } | undefined;
   const bots = new Map<string, { until: number; value: Promise<BotRouting | undefined> }>();
   ctx.onShutdown(ctx.events.subscribe(event => {
     if (event.type === "models.changed") {
@@ -117,7 +131,15 @@ export function directory(ctx: AppContext, catalog: Catalog, record: ModelDirect
     async policyForBot(id) { return structuredClone((await context(id)).policy); },
     async resolve(id, task, tier) {
       const { data, policy, bot } = await context(id);
-      return structuredClone({ policy, candidates: candidates(data, policy, bot, task, tier) });
+      if (!demoEligibility || ctx.now() >= demoEligibility.until) {
+        const value = providerAvailability(ctx);
+        demoEligibility = { value, until: ctx.now() + 2000 };
+        // Provider creation does not invalidate the model catalog. Recheck a
+        // demo-only workspace on the next call so adding a provider takes effect immediately.
+        const clear = () => { if (demoEligibility?.value === value) demoEligibility = undefined; };
+        void value.then(availability => { if (availability.demoOnly) clear(); }, clear);
+      }
+      return structuredClone({ policy, candidates: candidates(data, policy, bot, task, tier, await demoEligibility.value) });
     },
     record,
   };

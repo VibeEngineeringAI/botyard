@@ -1,11 +1,27 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { CoordinatorError, type ComputerSpec, type ExecResult } from "@botyard/core";
 import type { Request } from "./kernel-child.ts";
+import type { NetPolicySpec } from "./netfilter.ts";
 import { deadline, type ComputerProvider, type Guest } from "./provider.ts";
+
+/**
+ * The only variables the VM host process gets: enough to find mkfs.ext4 and
+ * the unkernel distro cache. Never the server's secrets or cloud credentials,
+ * so a guest escape into that process finds nothing to steal in its environment.
+ */
+const CHILD_ENV = ["PATH", "HOME", "TMPDIR", "UNKERNEL_CACHE_DIR", "XDG_CACHE_HOME"];
+export function childEnvironment(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  return Object.fromEntries(CHILD_ENV.flatMap(name => env[name] ? [[name, env[name]]] : []));
+}
 
 export class UnkernelProvider implements ComputerProvider {
   readonly name = "unkernel";
   private readonly children = new Set<ChildProcess>();
+  private readonly network: () => Promise<NetPolicySpec>;
+  /** `network` is asked at each boot, so the server's current addresses are refused. */
+  constructor(network: () => Promise<NetPolicySpec>) {
+    this.network = network;
+  }
   renewHostLease(remainingMs: number) {
     for (const child of this.children) {
       if (child.connected) child.send({ op: "watchdog", remainingMs });
@@ -13,8 +29,10 @@ export class UnkernelProvider implements ComputerProvider {
   }
   async boot(spec: ComputerSpec, disk: string, signal: AbortSignal): Promise<Guest> {
     signal.throwIfAborted();
+    const net = await this.network();
+    signal.throwIfAborted();
     const child = fork(new URL("./kernel-child.ts", import.meta.url), {
-      execArgv: [], stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "advanced",
+      execArgv: [], env: childEnvironment(), stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "advanced",
     });
     this.children.add(child);
     const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
@@ -60,7 +78,7 @@ export class UnkernelProvider implements ComputerProvider {
     }
     const cancelBoot = () => child.kill("SIGKILL");
     signal.addEventListener("abort", cancelBoot, { once: true });
-    try { await rpc({ op: "boot", spec, disk }, 90_000); }
+    try { await rpc({ op: "boot", spec, disk, net }, 90_000); }
     catch (error) { await kill(); throw error; }
     finally { signal.removeEventListener("abort", cancelBoot); }
     return {

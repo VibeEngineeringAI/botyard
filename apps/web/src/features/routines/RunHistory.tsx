@@ -17,7 +17,8 @@ export const RUN_PAGE_SIZE = 20;
  * `qk.routines.runs(id)`, which every `routine.run` event invalidates, so
  * statuses move from queued to running to done on their own.
  */
-export function RunHistory({ routineId }: { routineId: string }) {
+/** `othersItem`: an admin viewing someone else's routine. Results and run conversations belong to its creator. */
+export function RunHistory({ routineId, othersItem = false }: { routineId: string; othersItem?: boolean }) {
   const query = useInfiniteQuery({
     queryKey: qk.routines.runs(routineId),
     queryFn: ({ pageParam }) => api.routines.runs(routineId, { cursor: pageParam, limit: RUN_PAGE_SIZE }),
@@ -56,14 +57,14 @@ export function RunHistory({ routineId }: { routineId: string }) {
                 </thead>
                 <tbody>
                   {runs.map((r) => (
-                    <RunRow key={r.id} run={r} />
+                    <RunRow key={r.id} run={r} othersItem={othersItem} />
                   ))}
                 </tbody>
               </Table>
             </div>
             <ul aria-label="Runs" className="m-0 flex list-none flex-col p-0 shell:hidden">
               {runs.map((r) => (
-                <RunCard key={r.id} run={r} />
+                <RunCard key={r.id} run={r} othersItem={othersItem} />
               ))}
             </ul>
             {query.hasNextPage && (
@@ -97,10 +98,13 @@ function RunDuration({ run }: { run: RoutineRun }) {
   return <span>{shortDuration(end - run.startedAt)}</span>;
 }
 
-function RunResult({ run }: { run: RoutineRun }) {
+function RunResult({ run, othersItem }: { run: RoutineRun; othersItem: boolean }) {
   const [open, setOpen] = useState(false);
   const text = run.error ?? run.resultPreview;
-  if (!text) return <span className="text-subtle">{run.status === "queued" || run.status === "running" ? "…" : "—"}</span>;
+  if (!text) {
+    if (run.status === "queued" || run.status === "running") return <span className="text-subtle">…</span>;
+    return <span className="text-subtle">{othersItem && run.status === "succeeded" ? "Visible to its creator only" : "—"}</span>;
+  }
   const long = text.length > 140;
   return (
     <div className="flex max-w-[52ch] flex-col items-start gap-1">
@@ -114,8 +118,9 @@ function RunResult({ run }: { run: RoutineRun }) {
   );
 }
 
-function OpenLink({ run }: { run: RoutineRun }) {
-  if (!run.conversationId) return null;
+function OpenLink({ run, othersItem }: { run: RoutineRun; othersItem: boolean }) {
+  // Someone else's run conversation is theirs: the link would only answer "not found".
+  if (!run.conversationId || othersItem) return null;
   return (
     <Link to="/chats/$conversationId" params={{ conversationId: run.conversationId }} className="whitespace-nowrap text-[13px]">
       Open conversation
@@ -123,7 +128,7 @@ function OpenLink({ run }: { run: RoutineRun }) {
   );
 }
 
-function RunRow({ run }: { run: RoutineRun }) {
+function RunRow({ run, othersItem }: { run: RoutineRun; othersItem: boolean }) {
   return (
     <tr>
       <td>
@@ -136,16 +141,16 @@ function RunRow({ run }: { run: RoutineRun }) {
         <RunDuration run={run} />
       </td>
       <td>
-        <RunResult run={run} />
+        <RunResult run={run} othersItem={othersItem} />
       </td>
       <td>
-        <OpenLink run={run} />
+        <OpenLink run={run} othersItem={othersItem} />
       </td>
     </tr>
   );
 }
 
-function RunCard({ run }: { run: RoutineRun }) {
+function RunCard({ run, othersItem }: { run: RoutineRun; othersItem: boolean }) {
   return (
     <li className="flex flex-col gap-2 border-b border-line px-4 py-3 last:border-b-0">
       <div className="flex flex-wrap items-center gap-2">
@@ -155,8 +160,8 @@ function RunCard({ run }: { run: RoutineRun }) {
           {formatRunTime(run.startedAt ?? run.queuedAt)} · <RunDuration run={run} />
         </span>
       </div>
-      <RunResult run={run} />
-      <OpenLink run={run} />
+      <RunResult run={run} othersItem={othersItem} />
+      <OpenLink run={run} othersItem={othersItem} />
     </li>
   );
 }

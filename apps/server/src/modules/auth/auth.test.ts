@@ -380,3 +380,94 @@ describe("health", () => {
     expect((await admin.request("GET", "/api/health")).status).toBe(200);
   });
 });
+
+describe("sign-in hardening", () => {
+  const from = (address: string) => ({ "x-forwarded-for": address });
+  const attempt = (h: AuthHarness, address: string, password: string, email = ADMIN.email) =>
+    h.client().request("POST", "/api/auth/login", { email, password }, from(address));
+
+  it("locks only the address that keeps failing, never the account's owner elsewhere", async () => {
+    const h = await start({ env: { BOTYARD_TRUST_PROXY: "1" } });
+    for (let i = 0; i < 10; i++) expect((await attempt(h, "203.0.113.66", `wrong-${i}-password`)).status).toBe(401);
+    const locked = await attempt(h, "203.0.113.66", ADMIN.password);
+    expect(locked.status).toBe(429);
+    expect(locked.json.error.message).toMatch(/Try again in \d+ minutes?/);
+    // The owner, from their own address, signs in while the attacker is locked out.
+    expect((await attempt(h, "198.51.100.10", ADMIN.password)).status).toBe(200);
+    for (let i = 0; i < 20; i++) await attempt(h, "203.0.113.66", `more-${i}-guesses`);
+    expect((await attempt(h, "198.51.100.10", ADMIN.password)).status).toBe(200);
+  });
+
+  it("slows addresses that keep failing on an account under a distributed attack, but not a fresh one", async () => {
+    const h = await start({ env: { BOTYARD_TRUST_PROXY: "1" } });
+    // 50 attempts from 10 addresses: the account's ceiling is reached; no address is locked yet (5 each).
+    for (let i = 0; i < 50; i++) expect((await attempt(h, `203.0.113.${i % 10}`, `guess-${i}-password`)).status).toBe(401);
+    // A failing address gets one more attempt this minute, then has to wait.
+    expect((await attempt(h, "203.0.113.1", "guess-a-password")).status).toBe(401);
+    const slowed = await attempt(h, "203.0.113.1", "guess-b-password");
+    expect(slowed.status).toBe(429);
+    expect(slowed.json.error.message).toMatch(/Try again in \d+ seconds?/);
+    expect(Number(slowed.headers.get("retry-after"))).toBeLessThanOrEqual(60);
+    // The owner from an address that has not been failing gets straight in, even now.
+    expect((await attempt(h, "198.51.100.10", ADMIN.password)).status).toBe(200);
+    // After the cool-off the failing address may try again.
+    h.clock.time += 60_000;
+    expect((await attempt(h, "203.0.113.1", "guess-c-password")).status).toBe(401);
+  });
+
+  it("hashes with N = 2^17 by default and upgrades weaker hashes at the next sign-in", async () => {
+    const { DEFAULT_COST } = await import("./passwords.ts");
+    expect(DEFAULT_COST).toBe(2 ** 17);
+    expect(await hashPassword("pw", DEFAULT_COST)).toMatch(/^scrypt\$N=131072,r=8,p=1\$/);
+    const { createAuthModule } = await import("./index.ts");
+    const h = await start({ modules: [createAuthModule({ passwordCost: 2 ** 12 })] });
+    const user = (await h.docs.query<User>(keys.workspace, { prefix: keys.user("") })).items[0]!;
+    await h.docs.put(user.pk, user.sk, { ...user.data, passwordHash: await hashPassword(ADMIN.password, 2 ** 10) });
+    expect((await h.client().request("POST", "/api/auth/login", ADMIN)).status).toBe(200);
+    const upgraded = (await h.docs.get<User>(user.pk, user.sk))!.data.passwordHash!;
+    expect(upgraded).toMatch(/^scrypt\$N=4096,r=8,p=1\$/);
+    expect(await verifyPassword(ADMIN.password, upgraded)).toBe(true);
+    expect((await h.client().request("POST", "/api/auth/login", ADMIN)).status).toBe(200);
+    expect((await h.docs.get<User>(user.pk, user.sk))!.data.passwordHash).toBe(upgraded);
+  });
+
+  it("computes at most four hashes at once", async () => {
+    const { hashesRunning, MAX_CONCURRENT_HASHES } = await import("./passwords.ts");
+    let peak = 0;
+    const watch = setInterval(() => { peak = Math.max(peak, hashesRunning()); }, 1);
+    const hashes = await Promise.all(Array.from({ length: 12 }, (_, i) => hashPassword(`password ${i}`, 2 ** 14)));
+    clearInterval(watch);
+    expect(hashes).toHaveLength(12);
+    expect(MAX_CONCURRENT_HASHES).toBe(4);
+    expect(peak).toBeGreaterThan(0);
+    expect(peak).toBeLessThanOrEqual(4);
+    expect(hashesRunning()).toBe(0);
+  });
+
+  it("ends every session of the caller with logout-all", async () => {
+    const h = await start();
+    const laptop = await h.login(ADMIN.email, ADMIN.password);
+    const phone = await h.bearer(ADMIN.email, ADMIN.password);
+    const other = await h.createUser(laptop, { email: "o@example.org", password: "other password 1" });
+    const bystander = await h.bearer("o@example.org", "other password 1");
+    const res = await phone.request("POST", "/api/auth/logout-all");
+    expect(res.status).toBe(200);
+    expect(res.json).toEqual({ ok: true });
+    expect((await phone.request("GET", "/api/auth/me")).status).toBe(401);
+    expect((await laptop.request("GET", "/api/auth/me")).status).toBe(401);
+    expect((await bystander.request("GET", "/api/auth/me")).json.id).toBe(other.id);
+    expect((await h.client({ origin: null }).request("POST", "/api/auth/logout-all")).status).toBe(401);
+  });
+
+  it("does not accept sign-in from http://localhost unless it is the public URL", async () => {
+    const h = await start();
+    const res = await h.client({ origin: "http://localhost" }).request("POST", "/api/auth/login", ADMIN);
+    expect(res.status).toBe(403);
+    expect(res.json.error.code).toBe("forbidden_origin");
+    expect(loadAuthSettings({ publicUrl: "http://localhost", env: {} }).trustedOrigins.has("http://localhost")).toBe(true);
+    expect(loadAuthSettings({ publicUrl: "http://localhost", env: {} }).appOrigins.has("http://localhost")).toBe(false);
+    // The Vite dev server's origin must be listed for sign-in; its same-origin statement is not enough here.
+    const dev = await h.client({ origin: "http://localhost:5181" }).request("POST", "/api/auth/login", ADMIN, { "sec-fetch-site": "same-origin" });
+    expect(dev.status).toBe(403);
+  });
+});

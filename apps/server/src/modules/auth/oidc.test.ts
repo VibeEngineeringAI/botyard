@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { exportJWK, generateKeyPair, SignJWT, type JWTPayload } from "jose";
 import { keys, type User } from "@botyard/core";
@@ -96,9 +97,9 @@ async function start(env: Record<string, string> = {}) {
 const person = (sub: string, email: string, extra: JWTPayload = {}): JWTPayload => ({ sub, email, email_verified: true, name: `Person ${sub}`, ...extra });
 
 /** Runs the browser flow up to the callback and returns the callback's answer. */
-async function flow(h: AuthHarness, provider: Awaited<ReturnType<typeof fakeProvider>>, claims: JWTPayload, redirect = "/chats") {
+async function flow(h: AuthHarness, provider: Awaited<ReturnType<typeof fakeProvider>>, claims: JWTPayload, redirect = "/chats", challenge?: string) {
   const browser = h.client();
-  const started = await browser.request("GET", `/api/auth/oidc/start?redirect=${encodeURIComponent(redirect)}`);
+  const started = await browser.request("GET", `/api/auth/oidc/start?redirect=${encodeURIComponent(redirect)}${challenge ? `&challenge=${challenge}` : ""}`);
   expect(started.status).toBe(302);
   const { code, state } = provider.authorize(started.headers.get("location")!, claims);
   const callback = await browser.request("GET", `/api/auth/oidc/callback?code=${encodeURIComponent(code)}&state=${state}`);
@@ -221,26 +222,83 @@ describe("single sign-on", () => {
     expect(authError(await h.client().request("GET", "/api/auth/oidc/callback?code=x&state=bad"))).toBe("invalid_state");
   });
 
-  it("hands apps a single-use code through an allow-listed deep link", async () => {
+  it("hands apps a single-use code through an allow-listed deep link, tradable only with its verifier", async () => {
     const { h, provider } = await start();
-    const { browser, callback } = await flow(h, provider, person("m", "m@example.org"), "botyard://auth");
+    const verifier = "v".repeat(20) + "-app-made-this-verifier-at-random";
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    // An app deep link without a challenge is refused before anything is stored.
+    const bare = await h.client().request("GET", `/api/auth/oidc/start?redirect=${encodeURIComponent("botyard://auth")}`);
+    expect(bare.status).toBe(400);
+    expect(bare.json.error.code).toBe("challenge_required");
+
+    const { browser, callback } = await flow(h, provider, person("m", "m@example.org"), "botyard://auth", challenge);
     expect(browser.cookies.has("botyard_session")).toBe(false);
     const target = callback.headers.get("location")!;
     expect(target).toMatch(/^botyard:\/\/auth\?code=[A-Za-z0-9_-]{43}$/);
     const code = new URL(target).searchParams.get("code")!;
     const app = h.client({ origin: "app://botyard" });
-    const exchanged = await app.request("POST", "/api/auth/exchange", { code });
+    expect((await app.request("POST", "/api/auth/exchange", { code })).status).toBe(400);
+    const exchanged = await app.request("POST", "/api/auth/exchange", { code, verifier });
     expect(exchanged.status).toBe(200);
     expect(exchanged.json).toMatchObject({ token: expect.any(String), user: { email: "m@example.org", role: "member" } });
     expect((await h.client({ bearer: exchanged.json.token, origin: null }).request("GET", "/api/auth/me")).status).toBe(200);
-    const reused = await app.request("POST", "/api/auth/exchange", { code });
+    const reused = await app.request("POST", "/api/auth/exchange", { code, verifier });
     expect(reused.status).toBe(400);
     expect(reused.json.error.code).toBe("invalid_code");
 
+    // A code sent to someone else's app is useless without the verifier, and a wrong one uses it up.
+    const stolen = await flow(h, provider, person("m", "m@example.org"), "botyard://auth", challenge);
+    const stolenCode = new URL(stolen.callback.headers.get("location")!).searchParams.get("code")!;
+    const wrong = await app.request("POST", "/api/auth/exchange", { code: stolenCode, verifier: "w".repeat(43) });
+    expect(wrong.status).toBe(400);
+    expect(wrong.json.error.code).toBe("invalid_code");
+    expect((await app.request("POST", "/api/auth/exchange", { code: stolenCode, verifier })).status).toBe(400);
+
     // Codes expire within a minute.
-    const late = await flow(h, provider, person("m", "m@example.org"), "botyard://auth");
+    const late = await flow(h, provider, person("m", "m@example.org"), "botyard://auth", challenge);
     h.clock.time += 61_000;
-    expect((await app.request("POST", "/api/auth/exchange", { code: new URL(late.callback.headers.get("location")!).searchParams.get("code") })).status).toBe(400);
+    expect((await app.request("POST", "/api/auth/exchange", { code: new URL(late.callback.headers.get("location")!).searchParams.get("code"), verifier })).status).toBe(400);
+  });
+
+  it("throttles single sign-on starts per client address", async () => {
+    const { h } = await start({ BOTYARD_TRUST_PROXY: "1" });
+    const from = (address: string) => h.client().request("GET", "/api/auth/oidc/start?redirect=/", undefined, { "x-forwarded-for": address });
+    for (let i = 0; i < 30; i++) expect((await from("198.51.100.1")).status).toBe(302);
+    const limited = await from("198.51.100.1");
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect((await from("198.51.100.2")).status).toBe(302);
+  });
+
+  it("sets the role from the identity provider at every sign-in, keeping the last admin", async () => {
+    const { h, provider } = await start();
+    const admins = ["staff", "botyard-admins"];
+    const signIn = async (groups: string[]) => {
+      const { browser } = await flow(h, provider, person("ann", "ann@example.org", { groups }));
+      return { browser, me: (await browser.request("GET", "/api/auth/me")).json };
+    };
+    expect((await signIn(admins)).me.role).toBe("admin");
+    // Losing the claim demotes (the local admin is still there), and regaining it promotes.
+    expect((await signIn(["staff"])).me.role).toBe("member");
+    const ann = await signIn(admins);
+    expect(ann.me.role).toBe("admin");
+
+    // Ann makes the local admin a member, so she is the last admin.
+    const local = (await ann.browser.request("GET", "/api/users")).json.items.find((u: { email: string }) => u.email === ADMIN.email);
+    expect((await ann.browser.request("PATCH", `/api/users/${local.id}`, { role: "member" })).status).toBe(200);
+    // The provider no longer names her, but demoting her would leave nobody to manage the workspace.
+    expect((await signIn(["staff"])).me.role).toBe("admin");
+  });
+
+  it("leaves roles alone when no admin mapping is configured", async () => {
+    const { h, provider } = await start({ BOTYARD_OIDC_ADMIN_CLAIM: "", BOTYARD_OIDC_ADMIN_VALUE: "", BOTYARD_ADMIN_EMAILS: "" });
+    const first = await flow(h, provider, person("lee", "lee@example.org"));
+    const lee = (await first.browser.request("GET", "/api/auth/me")).json;
+    expect(lee.role).toBe("member");
+    const admin = await h.bearer(ADMIN.email, ADMIN.password);
+    expect((await admin.request("PATCH", `/api/users/${lee.id}`, { role: "admin" })).status).toBe(200);
+    const again = await flow(h, provider, person("lee", "lee@example.org", { groups: [] }));
+    expect((await again.browser.request("GET", "/api/auth/me")).json.role).toBe("admin");
   });
 
   it("refuses redirects that leave the app", async () => {

@@ -1,6 +1,10 @@
-import { expandTemplate, type Job, keys, type WebhookDelivery } from "@botyard/core";
+import { expandTemplate, type Job, keys, type Routine, type WebhookDelivery, type WebhookEndpoint } from "@botyard/core";
 import { type AppContext, need } from "../../context.ts";
 import { change, type Delivery, type Reference } from "./deliveries.ts";
+import { CREATOR_GONE, creatorGone, mayTriggerRoutine, ROUTINE_NOT_ALLOWED } from "./owners.ts";
+
+/** A delivery that must not run at all (who may run what): it fails at once instead of being retried. */
+class Refused extends Error {}
 
 export const backoff = (attempt: number) => Math.min(300_000, 2000 * 2 ** (attempt - 1));
 
@@ -25,7 +29,12 @@ export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
     const mime = delivery.request.contentType?.split(";")[0]?.trim().toLowerCase() ?? "";
     const payload: unknown = mime.endsWith("/json") || mime.endsWith("+json") ? JSON.parse(text) : text;
     const target = delivery.target;
+    // Read at processing time, so a deleted account or a changed role counts.
+    const creatorId = (await ctx.docs.get<WebhookEndpoint>(keys.workspace, keys.hook(ref.endpointId)))?.data.createdBy;
+    if (await creatorGone(ctx, creatorId)) throw new Refused(CREATOR_GONE);
     if (target.type === "routine") {
+      const routine = (await ctx.docs.get<Routine>(keys.workspace, keys.routine(target.routineId)))?.data;
+      if (routine && !(await mayTriggerRoutine(ctx, creatorId, routine))) throw new Refused(ROUTINE_NOT_ALLOWED);
       const routines = need(ctx, "routines");
       const { run } = await routines.trigger(target.routineId, {
         trigger: "webhook",
@@ -55,6 +64,8 @@ export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
           prompt,
           trigger: { type: "webhook", ref: delivery.id },
           title: delivery.title,
+          // The run conversation belongs to the endpoint's creator.
+          ...(creatorId ? { ownerId: creatorId } : {}),
         });
         result = { ok: true, conversationId: run.conversationId, summary: run.text.slice(0, 500) };
       } catch (error) {
@@ -64,7 +75,8 @@ export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
     }
   } catch (error) {
     const message = (error instanceof Error ? error.message : String(error)).slice(0, 2000);
-    const failed = job.attempts >= job.maxAttempts;
+    const refused = error instanceof Refused;
+    const failed = refused || job.attempts >= job.maxAttempts;
     await change(ctx, ref, (d) =>
       owns(d)
         ? {
@@ -76,6 +88,7 @@ export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
           ...(failed && { processedAt: ctx.now(), result: { ok: false } }),
         }
         : null);
+    if (refused) return;
     throw new Error(message);
   }
   const done = await change(ctx, ref, (d) =>

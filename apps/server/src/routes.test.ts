@@ -123,7 +123,7 @@ describe("every registered route", () => {
   it("answers 403 to members exactly on admin routes", async () => {
     for (const route of routes) {
       const path = concrete(route.path);
-      if (route.method === "POST" && path === "/api/auth/logout") continue; // would end the member's session
+      if (route.method === "POST" && (path === "/api/auth/logout" || path === "/api/auth/logout-all")) continue; // would end the member's session
       const { status, code } = await call(member, route.method, path);
       const label = `${route.method} ${route.path} -> ${status} ${code}`;
       if (isAdminRoute(route.method, path)) {
@@ -139,7 +139,7 @@ describe("every registered route", () => {
   it("lets admins through everywhere", async () => {
     for (const route of routes) {
       const path = concrete(route.path);
-      if (route.method === "POST" && path === "/api/auth/logout") continue;
+      if (route.method === "POST" && (path === "/api/auth/logout" || path === "/api/auth/logout-all")) continue;
       const { status, code } = await call(admin, route.method, path);
       expect(status, `${route.method} ${route.path} -> ${status} ${code}`).not.toBe(401);
       expect(code, `${route.method} ${route.path}`).not.toBe("forbidden");

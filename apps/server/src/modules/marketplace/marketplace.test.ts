@@ -270,6 +270,7 @@ describe("skill installs", () => {
       type: "skill",
       version: "1.0.0",
       botIds: ["bot_a"],
+      installedBy: "service",
       installedAt: T0,
       updatedAt: T0,
       secretNames: [],

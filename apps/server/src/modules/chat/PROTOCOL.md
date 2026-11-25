@@ -6,8 +6,8 @@ All routes are under `/api` and need a signed-in user: the session cookie (brows
 Types referenced here live in `packages/core/src/domain.ts`, `packages/core/src/api.ts` and `packages/core/src/management.ts`.
 
 Two roles: **admins** receive the full shapes below; **members** receive reduced shapes with no model, provider,
-token or routing details (exact list in §10). Every conversation route answers `404 not_found` to anyone who is
-not a participant — being an admin grants no access to someone else's conversation.
+token or routing details (exact list in §10). Every conversation route answers `404 not_found` to anyone who may
+not read the conversation (§7) — being an admin grants no access to someone else's conversation.
 
 ## 1. Loading a conversation
 
@@ -66,7 +66,9 @@ const transport = new DefaultChatTransport<BotyardUIMessage>({
 Body (`ChatRequest`): `{ id: string, message: { id, role: "user", parts }, mentions?: string[], useComputer?: boolean }`.
 User message `parts` may contain `{ type: "text", text }` (required: at least one non-empty text part)
 and `{ type: "file", mediaType, url, filename? }` parts (whole message ≤ ~150 KB for now, else `413 too_large`;
-other part types are dropped). **The server stores the user message under its own time-ordered id**. Each stored user message includes a server-generated
+other part types are dropped). A file part's `url` must be a `data:` URL or an `https:` address; anything else
+(`http:`, `file:`, `blob:`, `javascript:`, relative or `//host` addresses) answers `400 invalid_attachment`.
+Clients should still not load remote (`https:`) attachments automatically: show a link or ask first. **The server stores the user message under its own time-ordered id**. Each stored user message includes a server-generated
 `{ type: "data-botyard-client-id", data: <submitted id> }` part for matching the optimistic message. After the stream ends, refetch the messages and replace your
 local list (`setMessages(items.map(toUI))`); the assistant message keeps the id it had in the stream.
 
@@ -75,7 +77,8 @@ local list (`setMessages(items.map(toUI))`); the assistant message keeps the id 
 - `200` — an AI SDK **UI message stream** (`content-type: text/event-stream`, header `x-vercel-ai-ui-message-stream: v1`),
   exactly what `DefaultChatTransport` consumes. One assistant message per response.
 - `400 invalid_request` (bad body / empty text), `400 read_only` (a `bot-dm` or `run` conversation: watch only),
-  `404 not_found` (conversation, or every bot in it, is gone), `429 budget_exceeded` (the bot hit `maxDailyUsd` today),
+  `404 not_found` (conversation, or every bot in it, is gone), `429 budget_exceeded` (the bot hit `maxDailyUsd` today;
+  members read "<Bot> cannot answer more today.", admins the amount and where to change it), `400 invalid_attachment` (above),
   `409 turn_in_progress` — a bot is already answering in this conversation (another tab, a group follow-up,
   an approval continuation). Show "A bot is still answering" and let the user retry; listen for `bot.working`
   `active:false` / `conversation.changed` to know when it is free.
@@ -196,7 +199,8 @@ If continuing after an approval fails outright, the message gets `meta.incomplet
   (`@Atlas`, case-insensitive, by bot name), else one bot picked by the conversation's first bot's `route` model
   (its policy's `route` task; without a policy its `routing.cheap`; demo model: keyword match on bot name/role/instructions), else the first bot.
 - People: the person who created the group (`ownerId`) and the people in `memberIds` can all read and send. Only the owner
-  changes `memberIds` or deletes the group (`403 forbidden` for other members).
+  changes `memberIds` or `memberEmails` or deletes the group (`403 forbidden` for other members).
+  `GET /api/conversations/:id/people` shows who they are (§7).
 - The **first** responder streams in the `/api/chat` response (its `metadata.botId` tells you who it is).
 - After that stream ends, further turns run **on the server**:
   - other bots named in `mentions`/@Names of the user message, in order;
@@ -223,6 +227,10 @@ Emitted by the chat module:
 | `bot.working {conversationId, botId, active}` | a bot starts/stops answering **outside** the request stream (group follow-ups, approval continuations, routine/webhook runs, bot-to-bot) | typing indicator |
 | `routing.decision {decisionId}` | **admins only**: a model call's routing decision was stored (one per model call: each step of a turn, titles, group routing, the complexity judge) | refresh routing views |
 
+Conversation events (`message.*`, `conversation.changed`, `bot.working`, `checkpoint.created`) reach only people who may
+read that conversation (§7) at the time of the event; someone removed from a group stops receiving them, and so stops
+receiving the events of the group's bot-to-bot chats.
+
 The streamed first answer in `/api/chat` does not emit `bot.working` (the stream itself shows progress), but it
 does emit `message.created` for the user message and for the assistant message once stored.
 
@@ -231,19 +239,35 @@ to the `workspace-events` partition and tails the others' (typically within 0.1�
 
 ## 7. Conversations
 
-- `GET /api/conversations` → `{ items }`, newest activity first (`lastMessageAt ?? createdAt`): the caller's own
-  conversations, group chats they are a member of, and conversations with no owner (bot-to-bot, runs, data from before
-  accounts). Default: `direct` and `group` only. `?kind=run` / `?kind=bot-dm` / `?kind=direct` / `?kind=group` returns only that kind.
-- `POST /api/conversations` `{ kind: "direct" | "group", botIds, title?, maxBotTurns?, memberIds? }` → `Conversation`
+- Who may read a conversation (every route with a conversation id, the list, and live events use this one rule; admins get nothing extra):
+
+  | kind | readable by |
+  |---|---|
+  | `direct`, `group` | its owner and `memberIds`; with no owner (data from before accounts, the seeded chats): everyone |
+  | `run` | its `ownerId`: the person who created the routine or webhook that started it |
+  | `bot-dm` with `sourceConversationId` | whoever may read the source conversation **now** (removing someone from a group removes their access) |
+  | `run` with no owner, `bot-dm` with neither source nor owner | nobody but the service token (`BOTYARD_API_TOKEN`); left out of lists |
+
+  A `bot-dm` has no `ownerId` of its own: one is created per source conversation and pair of bots, with
+  `sourceConversationId` set (link to it as "started from …" when the viewer can read the source).
+- `GET /api/conversations` → `{ items }`, newest activity first (`lastMessageAt ?? createdAt`): the conversations the caller
+  may read. Default: `direct` and `group` only. `?kind=run` / `?kind=bot-dm` / `?kind=direct` / `?kind=group` returns only that kind.
+- `POST /api/conversations` `{ kind: "direct" | "group", botIds, title?, maxBotTurns?, memberIds?, memberEmails? }` → `Conversation`
   with `ownerId` = the caller. `direct` needs exactly one bot and **returns the caller's existing direct conversation
   with that bot** if there is one (`200` when reused, `201` when created); each person has their own. `group` answers
-  `201`, needs ≥ 2 distinct bots, and may list other people in `memberIds` (user ids; unknown ids → 400; the owner is
-  dropped from the list). Unknown bot ids → 400. `memberIds` on a direct conversation → 400.
-- `PATCH /api/conversations/:id` `{ title?, botIds?, maxBotTurns?, memberIds? }` (botIds only for groups, ≥ 2;
-  memberIds only for groups, only by the owner, replaces the list).
+  `201`, needs ≥ 2 distinct bots, and may list other people in `memberIds` (user ids; unknown ids → 400) and/or
+  `memberEmails` (addresses, case-insensitive; the owner is dropped from the list). An address that does not belong to
+  an active account answers `400 unknown_email` "No one in this workspace has the address x." — the same for unknown
+  and disabled accounts. Unknown bot ids → 400. `memberIds`/`memberEmails` on a direct conversation → 400.
+- `PATCH /api/conversations/:id` `{ title?, botIds?, maxBotTurns?, memberIds?, memberEmails? }`: **only fields present
+  in the body change** (renaming a group keeps its members). botIds only for groups, ≥ 2; `memberIds`/`memberEmails`
+  only for groups, only by the owner; when either is present the two together replace the member list (`[]` empties it).
+- `GET /api/conversations/:id/people` → `{ items: PersonSummary[] }` (`{ id, name }`): the owner first, then the members
+  (for a `bot-dm`, the people of its source; for a `run`, its owner). A deleted account shows as "Deleted account".
+  Readers only (404 otherwise). Use it to show names in group chats; members cannot list users.
 - `DELETE /api/conversations/:id` → `{ ok: true }` (deletes its messages too). 409 while a bot is answering in it;
-  403 for a group member who is not the owner.
-- Every route with a conversation id (get, patch, delete, messages, chat, approvals) answers 404 to non-participants.
+  403 for anyone but the owner (for a `bot-dm`, the owner of its source; ownerless direct and group chats: anyone who can read them).
+- Every route with a conversation id (get, patch, delete, people, messages, chat, approvals, checkpoints, compact, pins) answers 404 to anyone who may not read it.
 - New conversations have `title: ""` until the first exchange, after which the server titles them (the bot's `title` model; demo: first words of the message) and publishes `conversation.changed`.
 - `PUT /api/conversations/:id/tier` `{ tier: "simple" | "standard" | "complex" | null }` → `{ ok: true }` — **admins only**
   (403 for members), works on any conversation and returns no content. Pins (or with `null` unpins) the complexity tier.
@@ -285,6 +309,8 @@ Members (`role: "member"`) get the same routes and stream with these fields **ab
 | `Message.parts[*]` | `providerMetadata`, `callProviderMetadata` and any other `*ProviderMetadata` key |
 | `data-botyard-status` part | `category`; `error` is the category sentence |
 | `Conversation` (list, get, create, patch) | `pinnedTier`, `complexity` |
+| `Checkpoint` (checkpoints list, compact, rebuild) | `model`, `tokensBefore`, `tokensAfter` (`MemberCheckpoint`) |
+| `429 budget_exceeded` message | the amount and any mention of routing: "<Bot> cannot answer more today." |
 | live events | `routing.decision`, `models.changed` |
 | routes | `PUT /api/conversations/:id/tier` and `POST /api/models/policies/:id/preview` answer 403 |
 
@@ -309,3 +335,28 @@ The model's own text is not filtered: a model may still describe itself in its a
   message's `meta.routingId` is the decision of its last call.
 - `POST /api/models/policies/:id/preview` `{ task?, text, botId?, conversationId? }` → `{ assessment, candidates }` —
   admins only; stores nothing (the judge, when the policy asks for it and a `botId` is given, is called without recording a decision).
+
+## 12. Routines, webhooks, bots and installs: who owns what
+
+- **Routines** (`/api/routines*`) and **webhook endpoints** (`/api/webhooks*`) carry `createdBy`. Lists return only the
+  caller's own (admins: everyone's, including older ones with no creator, which only admins see). Every other route on
+  someone else's routine or endpoint answers `404 not_found`.
+- Their runs happen in `run` conversations owned by the creator (a webhook that targets a bot: the endpoint's creator;
+  a webhook that targets a routine: the routine's creator). `RoutineRun.conversationId` and `WebhookDelivery.result.conversationId`
+  link to them.
+- An **admin looking at someone else's** routine sees the routine itself, and runs **without** `resultPreview` and
+  `conversationId`. For someone else's endpoint: the endpoint, and deliveries with `request.headers` = `{}`,
+  `request.bodyPreview` = `""`, and `result` without `summary` and `conversationId`. Show "Only the creator can see the content".
+- Webhook endpoints with `signature.scheme: "none"` (also the default when `signature` is omitted) can only be created,
+  or switched to, by an admin: members get `403 forbidden_field`. Members must choose a signing scheme.
+- An endpoint may target only a routine its creator may see (`400 invalid_routine` "The selected routine does not exist."
+  otherwise; admins may target any). At delivery time the routine must belong to the endpoint's creator, or the creator
+  must be an admin; otherwise the delivery fails at once with "This webhook cannot run a routine that belongs to someone else."
+- When a person's account is deleted their routines are disabled and their endpoints stop accepting requests (404);
+  admins still see both. Runs still queued fail with "The person who created this routine no longer has an account."
+- **Bots** carry `createdBy`. Everyone lists, reads, chats with and uses every bot and its computer; `PATCH` and `DELETE`
+  need the creator or an admin (`403 not_owner`). Seeded bots have no creator: admin only. `createdBy` cannot be set by a request.
+- **Installs** carry `installedBy`. Anyone may install a new item; changing an existing install (bots or secrets) or removing
+  it needs whoever installed it or an admin (`403 not_owner`; older installs with no installer: admin only). Items that
+  run on the server host (an MCP server with `runsOn: "host"`, or a bundle containing one) can only be installed by an
+  admin (`403 forbidden`), whatever `BOTYARD_ALLOW_HOST_MCP` says.

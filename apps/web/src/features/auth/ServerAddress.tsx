@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { errorMessage } from "../../lib/api.ts";
 import { credentialMode, getApiBaseUrl, setApiBaseUrl } from "../../lib/connection.ts";
 import { nativeShell } from "../../lib/native.ts";
 import { Button, Field, Input } from "../../ui/index.ts";
@@ -12,6 +13,7 @@ export function ServerAddress() {
   const current = getApiBaseUrl();
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(current);
+  const [error, setError] = useState<string | null>(null);
   if (!nativeShell() && !current && credentialMode() === "cookie" && !editing) return null;
   if (!editing) {
     return (
@@ -34,13 +36,18 @@ export function ServerAddress() {
       className="flex w-full flex-col gap-3 text-left"
       onSubmit={(e) => {
         e.preventDefault();
-        setApiBaseUrl(value || null);
+        try {
+          setApiBaseUrl(value || null);
+        } catch (err) {
+          setError(errorMessage(err));
+          return;
+        }
         location.reload();
       }}
     >
-      <Field label="Server address" hint="The address of your Botyard server, for example https://botyard.example.com.">
+      <Field label="Server address" hint="The address of your Botyard server, for example https://botyard.example.com." error={error ?? undefined}>
         {({ id, describedBy }) => (
-          <Input id={id} aria-describedby={describedBy} className="font-mono" inputMode="url" placeholder="https://botyard.example.com" value={value} onChange={(e) => setValue(e.target.value)} />
+          <Input id={id} aria-describedby={describedBy} className="font-mono" inputMode="url" placeholder="https://botyard.example.com" value={value} onChange={(e) => (setValue(e.target.value), setError(null))} />
         )}
       </Field>
       <div className="flex gap-2">

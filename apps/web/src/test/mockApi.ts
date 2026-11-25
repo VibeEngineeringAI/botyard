@@ -2,7 +2,7 @@
 import { vi } from "vitest";
 import { setFetch } from "../lib/api.ts";
 
-export type Handler = (body: unknown, url: URL, init?: RequestInit) => Response | unknown;
+export type Handler = (body: unknown, url: URL, init?: RequestInit) => Response | unknown | Promise<Response | unknown>;
 
 export interface Call {
   method: string;
@@ -29,7 +29,7 @@ export function mockApi(routes: Record<string, Handler>) {
     calls.push({ method, path: url.pathname, body });
     const route = table.find((r) => r.method === method && r.re.test(url.pathname));
     if (!route) return Response.json({ error: { code: "not_found", message: `No mock for ${method} ${url.pathname}` } }, { status: 404 });
-    const out = route.handler(body, url, init);
+    const out = await route.handler(body, url, init);
     return out instanceof Response ? out : Response.json(out);
   });
   setFetch(f as unknown as typeof fetch);

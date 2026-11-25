@@ -3,13 +3,15 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AuthConfig, LoginResult } from "@botyard/core";
 import { getSessionToken, setApiBaseUrl, setSessionToken } from "../../lib/connection.ts";
-import { endSession, setPendingRedirect } from "../../lib/session.ts";
+import { endSession } from "../../lib/session.ts";
+import { beginSsoFlow, challengeFor, hasPendingSsoFlow } from "../../lib/sso.ts";
 import { renderApp } from "../../test/app.tsx";
 import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
 import { testAdmin, testMember } from "../../test/viewers.ts";
 
 afterEach(() => {
   resetFetch();
+  sessionStorage.clear();
   setApiBaseUrl(null);
   setSessionToken(null);
   delete (globalThis as { botyardDesktop?: unknown }).botyardDesktop;
@@ -112,8 +114,19 @@ describe("sign-in", () => {
     mockApi({ "GET /api/auth/config": () => config({ oidc: { enabled: true, name: "Pocket ID" } }) });
     renderApp("/sign-in");
     await userEvent.click(await screen.findByRole("button", { name: "Continue with Pocket ID" }));
-    expect(openExternal).toHaveBeenCalledWith(`${location.origin}/api/auth/oidc/start?redirect=botyard%3A%2F%2Fauth`);
+    await waitFor(() => expect(openExternal).toHaveBeenCalledTimes(1));
+    const opened = new URL((openExternal.mock.calls[0] as unknown as [string])[0]);
+    expect(opened.origin + opened.pathname).toBe(`${location.origin}/api/auth/oidc/start`);
+    expect(opened.searchParams.get("redirect")).toBe("botyard://auth");
+    // The challenge is the SHA-256 of the verifier this device kept; the verifier itself never leaves.
+    const flow = JSON.parse(sessionStorage.getItem("botyard.ssoFlow")!) as { verifier: string };
+    expect(flow.verifier.length).toBeGreaterThanOrEqual(43);
+    expect(opened.searchParams.get("challenge")).toBe(await challengeFor(flow.verifier));
+    expect(opened.href).not.toContain(flow.verifier);
     expect(screen.getByRole("status").textContent).toMatch(/Finish signing in in your browser/);
+    // Cancelling forgets the flow, so a code arriving later is not traded.
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(hasPendingSsoFlow()).toBe(false);
   });
 
   it("goes to first-run setup when the server has no users", async () => {
@@ -196,21 +209,204 @@ describe("session end", () => {
 });
 
 describe("single sign-on return (desktop and mobile)", () => {
-  it("trades the one-time code for a session and goes back where the person was", async () => {
+  const verifierOf = () => (JSON.parse(sessionStorage.getItem("botyard.ssoFlow")!) as { verifier: string }).verifier;
+
+  it("ignores a code when no sign-in was started on this device", async () => {
     setApiBaseUrl("https://botyard.example.com");
-    setPendingRedirect("/chats?from=sso");
-    const api = mockApi({ "POST /api/auth/exchange": () => login(), "GET /api/auth/me": () => testMember });
+    const api = mockApi({ "POST /api/auth/exchange": () => login(), "GET /api/auth/me": () => signedOut() });
+    const { router } = renderApp("/auth?code=attacker1234567");
+    expect((await screen.findByRole("alert")).textContent).toBe("This sign-in link was not started from this device.");
+    expect(api.calls).toEqual([]);
+    expect(getSessionToken()).toBeNull();
+    // The code is dropped from the address, so a reload does not try it either.
+    await waitFor(() => expect(router.state.location.href).toBe("/auth"));
+  });
+
+  it("trades the code with this device's verifier and goes back where the person was", async () => {
+    setApiBaseUrl("https://botyard.example.com");
+    await beginSsoFlow("/chats?from=sso");
+    const verifier = verifierOf();
+    const api = mockApi({ "POST /api/auth/exchange": () => login(), "GET /api/auth/me": () => signedOut() });
     const { router } = renderApp("/auth?code=abc123def456");
     expect(await screen.findByText("Signed in as Mo Member")).toBeTruthy();
     expect(router.state.location.href).toBe("/chats?from=sso");
-    expect(api.writes()).toEqual([{ method: "POST", path: "/api/auth/exchange", body: { code: "abc123def456" } }]);
+    expect(api.writes()).toEqual([{ method: "POST", path: "/api/auth/exchange", body: { code: "abc123def456", verifier } }]);
     expect(getSessionToken()).toBe("tok_secret");
   });
 
+  it("uses a verifier once: a second link afterwards is not traded", async () => {
+    setApiBaseUrl("https://botyard.example.com");
+    await beginSsoFlow("/chats");
+    const api = mockApi({ "POST /api/auth/exchange": () => apiError(400, "invalid_code", "This sign-in link has expired or was already used. Sign in again.") });
+    const first = renderApp("/auth?code=first12345678");
+    expect((await screen.findByRole("alert")).textContent).toMatch(/expired or was already used/);
+    expect(hasPendingSsoFlow()).toBe(false);
+    first.unmount();
+    renderApp("/auth?code=second1234567");
+    expect((await screen.findByRole("alert")).textContent).toBe("This sign-in link was not started from this device.");
+    expect(api.writes()).toHaveLength(1);
+  });
+
+  it("asks before replacing a signed-in account, and signs out first", async () => {
+    setApiBaseUrl("https://botyard.example.com");
+    setSessionToken("tok_current");
+    await beginSsoFlow("/chats");
+    const verifier = verifierOf();
+    const api = mockApi({
+      "GET /api/auth/me": () => testAdmin,
+      "POST /api/auth/logout": () => ({ ok: true }),
+      "POST /api/auth/exchange": () => login(),
+    });
+    renderApp("/auth?code=switch1234567");
+    expect(await screen.findByText(/You are signed in as/)).toBeTruthy();
+    expect(screen.getByText("admin@example.com")).toBeTruthy();
+    expect(screen.getByText(/Sign out and continue\?/)).toBeTruthy();
+    expect(api.writes()).toEqual([]);
+    await userEvent.click(screen.getByRole("button", { name: "Sign out and continue" }));
+    expect(await screen.findByText("Signed in as Mo Member")).toBeTruthy();
+    expect(api.writes().map((c) => c.path)).toEqual(["/api/auth/logout", "/api/auth/exchange"]);
+    expect(api.writes()[1]!.body).toEqual({ code: "switch1234567", verifier });
+    expect(getSessionToken()).toBe("tok_secret");
+  });
+
+  it("stays signed in when the person declines, and forgets the flow", async () => {
+    setApiBaseUrl("https://botyard.example.com");
+    setSessionToken("tok_current");
+    await beginSsoFlow("/chats");
+    const api = mockApi({ "GET /api/auth/me": () => testAdmin, "POST /api/auth/exchange": () => login() });
+    renderApp("/auth?code=decline1234567");
+    await userEvent.click(await screen.findByRole("button", { name: "Stay signed in" }));
+    expect(await screen.findByText("Signed in as Ada Admin")).toBeTruthy();
+    expect(api.writes()).toEqual([]);
+    expect(hasPendingSsoFlow()).toBe(false);
+    expect(getSessionToken()).toBe("tok_current");
+  });
+
   it("explains a used or expired code", async () => {
-    mockApi({ "POST /api/auth/exchange": () => apiError(401, "invalid_code", "This sign-in link has expired.") });
+    await beginSsoFlow("/chats");
+    mockApi({ "GET /api/auth/me": () => signedOut(), "POST /api/auth/exchange": () => apiError(401, "invalid_code", "This sign-in link has expired.") });
     renderApp("/auth?code=zzz123def456");
     expect((await screen.findByRole("alert")).textContent).toBe("This sign-in link has expired.");
     await waitFor(() => expect(screen.getByRole("link", { name: "Back to sign in" })).toBeTruthy());
+  });
+});
+
+describe("single sign-on failures (authError)", () => {
+  it("shows the reason on the sign-in screen", async () => {
+    await beginSsoFlow("/chats");
+    mockApi({ "GET /api/auth/config": () => config({ oidc: { enabled: true, name: "Pocket ID" } }) });
+    renderApp("/sign-in?authError=no_account");
+    expect((await screen.findByRole("alert")).textContent).toBe("There's no Botyard account for you yet. Ask your workspace admin to add you.");
+    expect(hasPendingSsoFlow()).toBe(false);
+  });
+
+  it("sends an app link's failure to the sign-in screen", async () => {
+    mockApi({ "GET /api/auth/config": () => config({ oidc: { enabled: true, name: "Pocket ID" } }) });
+    const { router } = renderApp("/auth?authError=sso_cancelled");
+    expect((await screen.findByRole("alert")).textContent).toBe("Single sign-on was cancelled. Try again when you're ready.");
+    expect(router.state.location.pathname).toBe("/sign-in");
+  });
+
+  it("lifts a browser flow's failure out of the page it returned to", async () => {
+    mockApi({ "GET /api/auth/config": () => config({ oidc: { enabled: true, name: "Pocket ID" } }), "GET /api/auth/me": () => signedOut() });
+    const { router } = renderApp("/chats/c1?authError=invalid_state");
+    expect((await screen.findByRole("alert")).textContent).toMatch(/expired or was started somewhere else/);
+    expect(router.state.location.search).toMatchObject({ redirect: "/chats/c1" });
+  });
+
+  it("gives a generic sentence for an unknown or malformed code", async () => {
+    mockApi({ "GET /api/auth/config": () => config() });
+    renderApp("/sign-in?authError=%3Cscript%3E");
+    expect((await screen.findByRole("alert")).textContent).toBe("Single sign-on didn't finish. Try again, or ask your workspace admin if it keeps happening.");
+  });
+});
+
+describe("single sign-on on mobile (appUrlOpen)", () => {
+  function fakeCapacitor() {
+    const listeners: Record<string, (e: { url: string }) => void> = {};
+    (globalThis as { Capacitor?: unknown }).Capacitor = {
+      isNativePlatform: () => true,
+      Plugins: {
+        App: {
+          addListener: (event: string, cb: (e: { url: string }) => void) => {
+            listeners[event] = cb;
+            return { remove: () => delete listeners[event] };
+          },
+          exitApp: () => {},
+        },
+      },
+    };
+    return { open: (url: string) => act(() => listeners.appUrlOpen?.({ url })) };
+  }
+  afterEach(() => delete (globalThis as { Capacitor?: unknown }).Capacitor);
+
+  it("ignores a link that this app did not start", async () => {
+    setApiBaseUrl("https://botyard.example.com");
+    setSessionToken("tok_current");
+    const cap = fakeCapacitor();
+    const api = mockApi({ "GET /api/auth/me": () => testMember, "POST /api/auth/exchange": () => login(testAdmin) });
+    renderApp("/chats");
+    expect(await screen.findByText("Signed in as Mo Member")).toBeTruthy();
+    cap.open("botyard://auth?code=attacker1234567");
+    expect((await screen.findByRole("alert")).textContent).toBe("This sign-in link was not started from this device.");
+    expect(api.writes()).toEqual([]);
+    expect(getSessionToken()).toBe("tok_current");
+  });
+
+  it("finishes a sign-in the app started, and shows a failed one", async () => {
+    setApiBaseUrl("https://botyard.example.com");
+    const cap = fakeCapacitor();
+    const api = mockApi({
+      "GET /api/auth/config": () => config({ local: { enabled: false }, oidc: { enabled: true, name: "Pocket ID" } }),
+      "GET /api/auth/me": () => signedOut(),
+      "POST /api/auth/exchange": () => login(),
+    });
+    const assign = vi.fn();
+    vi.spyOn(window, "location", "get").mockReturnValue({ ...window.location, assign, protocol: "http:", origin: window.location.origin, href: window.location.href });
+    renderApp("/sign-in");
+    await userEvent.click(await screen.findByRole("button", { name: "Continue with Pocket ID" }));
+    await waitFor(() => expect(assign).toHaveBeenCalledTimes(1));
+    expect(new URL(assign.mock.calls[0]![0] as string).searchParams.get("challenge")).toMatch(/^[A-Za-z0-9_-]{43}$/);
+
+    cap.open("botyard://auth?authError=sso_cancelled");
+    expect((await screen.findByRole("alert")).textContent).toMatch(/cancelled/);
+    expect(hasPendingSsoFlow()).toBe(false);
+
+    await userEvent.click(screen.getByRole("button", { name: "Continue with Pocket ID" }));
+    await waitFor(() => expect(hasPendingSsoFlow()).toBe(true));
+    cap.open("botyard://auth?code=good12345678");
+    expect(await screen.findByText("Signed in as Mo Member")).toBeTruthy();
+    expect(api.writes()).toHaveLength(1);
+  });
+});
+
+describe("server address on the sign-in screen", () => {
+  it("refuses an address that would send the token elsewhere", async () => {
+    setApiBaseUrl("https://botyard.example.com");
+    mockApi({ "GET /api/auth/config": () => config() });
+    renderApp("/sign-in");
+    await userEvent.click(await screen.findByRole("button", { name: "Change" }));
+    const field = screen.getByLabelText("Server address");
+    await userEvent.clear(field);
+    await userEvent.type(field, "//evil.example.com");
+    await userEvent.click(screen.getByRole("button", { name: "Connect" }));
+    expect(await screen.findByText(/Enter the full address, starting with https:\/\//)).toBeTruthy();
+    expect(localStorage.getItem("botyard.apiBaseUrl")).toBe("https://botyard.example.com");
+  });
+});
+
+describe("the gate during a redirect", () => {
+  it("never renders a protected page outside the gate while sending a signed-out visitor to sign-in", async () => {
+    const { useViewer } = await import("../../lib/viewer.tsx");
+    function Protected() {
+      useViewer();
+      return <p>Protected page</p>;
+    }
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    mockApi({ "GET /api/auth/config": () => config(), "GET /api/auth/me": () => signedOut() });
+    const { router } = renderApp("/bots", { "/bots": Protected });
+    expect(await screen.findByLabelText("Email")).toBeTruthy();
+    expect(router.state.location.pathname).toBe("/sign-in");
+    expect(errors.mock.calls.flat().map(String).join("\n")).not.toMatch(/useViewer\(\) needs a <ViewerProvider>/);
   });
 });

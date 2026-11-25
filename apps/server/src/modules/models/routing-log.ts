@@ -95,12 +95,14 @@ export function routingLog(ctx: AppContext) {
     const today = dayOf(now);
     const cached = summaries.get(days);
     if (cached && cached.day === today && cached.expires > now) return cached.result;
-    const result: RoutingSummary = { days, decisions: 0, byTier: { simple: 0, standard: 0, complex: 0 }, byModel: [], fallbacks: 0, escalations: 0 };
+    const result: RoutingSummary & { turns: number } = { days, turns: 0, decisions: 0, byTier: { simple: 0, standard: 0, complex: 0 }, byModel: [], fallbacks: 0, escalations: 0 };
+    const turns = new Set<string>();
     const escalatedTurns = new Set<string>();
     const models = new Map<string, RoutingSummary["byModel"][number]>();
     const next = await scan({ day: today }, today - days + 1, SUMMARY_READS, d => {
       result.decisions++;
       if (d.attempts.length > 1) result.fallbacks++;
+      if (d.messageId) turns.add(JSON.stringify([d.conversationId, d.botId, d.messageId]));
       if (d.assessment) {
         const { tier, previousTier } = d.assessment;
         result.byTier[tier]++;
@@ -116,6 +118,7 @@ export function routingLog(ctx: AppContext) {
       models.set(key, row);
       return false;
     });
+    result.turns = turns.size;
     result.escalations = escalatedTurns.size;
     result.byModel = [...models.values()];
     const summary = { totals: result, limited: next !== undefined };

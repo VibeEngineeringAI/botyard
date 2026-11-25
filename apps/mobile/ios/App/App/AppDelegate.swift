@@ -7,8 +7,26 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        // Override point for customization after application launch.
+        excludeWebViewStorageFromBackup()
         return true
+    }
+
+    /// The WebView's storage (Library/WebKit) holds the session token. iOS has no Info.plist switch for
+    /// backups, so the folder is marked as excluded from iCloud and computer backups at every launch
+    /// (the folder may be created after the first launch, and restores clear the flag).
+    private func excludeWebViewStorageFromBackup() {
+        guard let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first else { return }
+        for name in ["WebKit", "Cookies"] {
+            var url = library.appendingPathComponent(name, isDirectory: true)
+            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            do {
+                try url.setResourceValues(values)
+            } catch {
+                NSLog("Botyard: could not exclude %@ from backups: %@", name, error.localizedDescription)
+            }
+        }
     }
 
     func applicationWillResignActive(_ application: UIApplication) {

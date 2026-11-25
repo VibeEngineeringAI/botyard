@@ -14,6 +14,8 @@ import { CurlExample } from "./CurlExample.tsx";
 import { Deliveries } from "./Deliveries.tsx";
 import { SCHEMES, draftFrom, forgetSecret, peekSecret, stashSecret, toInput, validateEndpoint, type EndpointDraft, type KeySource, type Scheme } from "./model.ts";
 import { idempotencyHeader, signatureHeaders } from "./signing.ts";
+import { useViewer } from "../../lib/viewer.tsx";
+import { OthersItemNote, useOwnership } from "../routines/ownership.tsx";
 
 /** /webhooks/$endpointId */
 export function WebhookDetailPage() {
@@ -50,6 +52,8 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
   const [secret, setSecret] = useState<string | undefined>(() => (endpoint ? peekSecret(endpoint.id) : undefined));
   const [confirm, setConfirm] = useState<"rotate" | "delete" | null>(null);
   const [keyTouched, setKeyTouched] = useState(false);
+  const { isAdmin } = useViewer();
+  const owner = useOwnership(endpoint?.createdBy, !!endpoint);
   useEffect(() => {
     if (endpoint) forgetSecret(endpoint.id);
   }, [endpoint]);
@@ -133,6 +137,8 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
       ...(creating && !keyTouched ? (s === "stripe" ? { keySource: "json-path" as const, jsonPath: "id" } : { keySource: "header" as const, jsonPath: "" }) : {}),
     }));
   const canTest = !!endpoint && endpoint.enabled && (endpoint.signature.scheme === "none" || !!secret);
+  // Unsigned endpoints are admin-only (403 `forbidden_field`); a member keeps seeing "None" only on one an admin set up.
+  const schemes = SCHEMES.filter((x) => x.key !== "none" || isAdmin || endpoint?.signature.scheme === "none");
   const routineList = routines.data?.items ?? [];
 
   return (
@@ -166,6 +172,7 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
         }
       />
       <div className="flex w-full max-w-[1120px] flex-col gap-5 p-4 shell:p-6">
+        {endpoint && owner.othersItem && <OthersItemNote creator={owner.creator} kind="endpoint" />}
         {secret && <SecretOnce secret={secret} onDismiss={() => setSecret(undefined)} />}
         <form
           noValidate
@@ -201,8 +208,18 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
 
               <fieldset className="m-0 flex min-w-0 flex-col gap-2 border-0 p-0">
                 <legend className="mb-1.5 p-0 text-[13px] font-medium">Signature scheme</legend>
-                <Segmented name="scheme" value={draft.scheme} onChange={chooseScheme} options={SCHEMES.map((s) => [s.key, s.label])} />
+                <Segmented name="scheme" value={draft.scheme} onChange={chooseScheme} options={schemes.map((s) => [s.key, s.label])} />
                 <span className="text-[12px] text-subtle">{SCHEMES.find((s) => s.key === draft.scheme)?.help}</span>
+                {draft.scheme === "none" && (
+                  <p role="alert" className="m-0 flex items-start gap-2 rounded-control border border-danger bg-surface px-3 py-2.5 text-[13px]">
+                    <Icon.Alert size={16} className="mt-0.5 shrink-0 text-danger" />
+                    <span>
+                      <strong className="font-semibold">Anyone who knows the URL can make the bot act.</strong> The request body goes straight into the bot's prompt, and
+                      the bot runs with its tools and computer. Use a signature unless the sender cannot sign.
+                    </span>
+                  </p>
+                )}
+                {!isAdmin && <span className="text-[12px] text-subtle">Endpoints without a signature can only be set up by an admin.</span>}
                 {draft.scheme === "hmac-sha256" && (
                   <Field label="Signature header" error={err("sigHeader")} hint="Leave empty for X-Signature.">
                     {({ id, describedBy, invalid }) => (
@@ -311,7 +328,7 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
           </Panel>
 
           {/* Deliveries sit right under the endpoint (as in the design): they are what you come back to check. */}
-          {endpoint && <Deliveries endpointId={endpoint.id} />}
+          {endpoint && <Deliveries endpointId={endpoint.id} othersItem={owner.othersItem} />}
           <Panel title="Idempotency">
             <p className="m-0 max-w-[80ch] text-[13px]">
               Senders retry when they don't hear back in time, so the same event can arrive more than once. Each request carries a key that

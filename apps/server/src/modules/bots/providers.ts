@@ -3,10 +3,13 @@ import { Provider, ProviderInput, ProviderPatch, keys, newId, type PublicProvide
 import type { Hono } from "hono";
 import { z } from "zod";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
+import { readCapped, ResponseTooLarge } from "../../lib/fetch.ts";
 import { queryAll, readJson, update } from "../../lib/http.ts";
 import { changeWorkspace, listBots, providerIds, readPatch } from "./workspace.ts";
 
 export const openRouterUrl = "https://openrouter.ai/api/v1";
+/** OpenRouter's full list is a few MiB; anything far past it is not a model list. */
+export const MODEL_LIST_MAX_BYTES = 8 * 1024 * 1024;
 
 function publicProvider({ apiKeyEnc, ...rest }: Provider): PublicProvider {
   return { ...rest, hasApiKey: Boolean(apiKeyEnc) };
@@ -49,7 +52,14 @@ async function fetchModels(ctx: AppContext, provider: Provider): Promise<Model[]
       await response.body?.cancel();
       throw new HttpError(502, "provider_error", `Provider returned HTTP ${response.status} (${STATUS_CODES[response.status] ?? "request failed"}).`);
     }
-    const parsed = catalog.safeParse(await response.json());
+    let raw: unknown;
+    try {
+      raw = JSON.parse(await readCapped(response, MODEL_LIST_MAX_BYTES, signal));
+    } catch (error) {
+      if (error instanceof ResponseTooLarge) throw new HttpError(502, "provider_error", "The provider's model list is too large.");
+      throw error;
+    }
+    const parsed = catalog.safeParse(raw);
     if (!parsed.success) throw new HttpError(502, "provider_error", "The provider returned an invalid model list.");
     return parsed.data.data.map(({ id, name, context_length }) => {
       if (key && (id.includes(key) || name?.includes(key))) {

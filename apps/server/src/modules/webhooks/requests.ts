@@ -59,28 +59,47 @@ export function verify(ctx: AppContext, endpoint: WebhookEndpoint, headers: Head
   }
 }
 
-export function redacted(name: string, endpoint: WebhookEndpoint) {
-  return [
-    "authorization",
-    "cookie",
-    "proxy-authorization",
-    "x-signature",
-    "stripe-signature",
-    "x-hub-signature",
-    "x-hub-signature-256",
-    endpoint.signature.header?.toLowerCase(),
-  ].includes(name);
+/** Names that suggest a credential: their values are never stored. */
+const CREDENTIAL = /authorization|cookie|key|token|secret|signature|password|passwd|credential|session|auth/;
+
+/** The only headers stored with a delivery (besides credential-like ones, stored as "[redacted]" so their presence shows). */
+const STORED = new Set([
+  "accept", "content-encoding", "content-length", "content-type", "user-agent",
+  "x-github-delivery", "x-github-event", "x-github-hook-id", "x-github-hook-installation-target-id", "x-github-hook-installation-target-type",
+  "x-gitlab-event", "x-gitlab-event-uuid", "x-event-type", "x-webhook-event", "x-request-id", "x-correlation-id",
+]);
+
+export function isCredentialHeader(name: string, endpoint: WebhookEndpoint) {
+  const lower = name.toLowerCase();
+  return CREDENTIAL.test(lower) || lower === endpoint.signature.header?.toLowerCase();
 }
 
+/** The request headers as a delivery keeps them: allow-listed values, credentials redacted, everything else dropped. */
+export function storedHeaders(headers: Headers, endpoint: WebhookEndpoint): Record<string, string> {
+  const kept: Record<string, string> = {};
+  for (const [name, value] of headers) {
+    if (isCredentialHeader(name, endpoint)) kept[name] = "[redacted]";
+    else if (STORED.has(name)) kept[name] = value;
+  }
+  return kept;
+}
+
+/**
+ * The key a delivery is deduplicated by. Endpoints without a signature ignore
+ * any key the caller supplies and use the body's hash: anyone who knows the URL
+ * could otherwise claim a key first and have the real event dropped.
+ */
 export function deliveryKey(endpoint: WebhookEndpoint, headers: Headers, body: Buffer, digest: string) {
   const config = endpoint.idempotency;
   let value: unknown;
   let sensitive = false;
-  if (config.source === "header") {
+  if (endpoint.signature.scheme === "none") {
+    value = undefined;
+  } else if (config.source === "header") {
     const header = (config.header ?? (endpoint.signature.scheme === "github" ? "x-github-delivery" : "idempotency-key"))
       .toLowerCase();
     value = headers.get(header);
-    sensitive = redacted(header, endpoint);
+    sensitive = header !== "idempotency-key" && isCredentialHeader(header, endpoint);
   } else if (config.source === "json-path") {
     try {
       value = JSON.parse(body.toString());

@@ -17,6 +17,7 @@
 // Prints one line per step; exits 1 with the reason on the first failure.
 import { createHmac, randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
+import { networkInterfaces } from "node:os";
 
 const args = process.argv.slice(2);
 const flag = (name) => {
@@ -184,7 +185,7 @@ async function signInAdmin() {
 }
 
 /** A member account uses the product and never sees which models answer. */
-async function memberSteps(run, botId, adminConversationId, state) {
+async function memberSteps(run, botId, adminConversationId, state, computerId) {
   const email = `member-${run}@smoke.botyard.test`;
   const password = `smoke-${randomUUID()}`;
   let member;
@@ -228,6 +229,19 @@ async function memberSteps(run, botId, adminConversationId, state) {
     }
     return "6 routes refused";
   });
+  if (computerId) {
+    await step("member sees computers without lease holders or hosts, and cannot force-stop another's bot", async () => {
+      const { items } = await api.get("/api/computers", { as });
+      const mine = items.find((c) => c.id === computerId);
+      check(mine, "The member does not see the bot's computer.");
+      check(items.every((c) => !("hostId" in c) && c.leases.every((l) => l.holder === "in-use")), `The member sees lease holders or hosts: ${brief(items)}`);
+      const { items: events } = await api.get(`/api/computers/events?computerId=${computerId}&limit=50`, { as });
+      check(!JSON.stringify(events).includes("chat:"), `Computer events carry conversation ids for a member: ${brief(events)}`);
+      const forced = await request("POST", `/api/computers/${computerId}/stop`, { force: true }, { as, expect: [403] });
+      check(forced.json?.error?.code === "not_owner", `Force-stop answered ${brief(forced.json)}`);
+      return `${items.length} computers, force-stop refused`;
+    });
+  }
   if (adminConversationId) {
     await step("member cannot open the admin's conversation", async () => {
       await request("GET", `/api/conversations/${adminConversationId}/messages`, undefined, { as, expect: [404] });
@@ -238,6 +252,14 @@ async function memberSteps(run, botId, adminConversationId, state) {
     await api.post("/api/auth/logout", {}, { as });
     await request("GET", "/api/auth/me", undefined, { as, expect: [401] });
     return "session ended";
+  });
+  await step("member signs out everywhere", async () => {
+    const one = (await signIn(email, password)).token;
+    const two = (await signIn(email, password)).token;
+    await api.post("/api/auth/logout-all", {}, { as: one });
+    await request("GET", "/api/auth/me", undefined, { as: one, expect: [401] });
+    await request("GET", "/api/auth/me", undefined, { as: two, expect: [401] });
+    return "both sessions ended";
   });
 }
 
@@ -263,8 +285,12 @@ async function smoke() {
   const state = { base, run };
   await signInAdmin();
 
-  await step("health", async () => {
-    const health = await api.get("/api/health");
+  await step("health, with security headers", async () => {
+    const res = await request("GET", "/api/health");
+    for (const [name, value] of [["x-content-type-options", "nosniff"], ["referrer-policy", "no-referrer"], ["cache-control", "no-store"]]) {
+      check(res.headers.get(name) === value, `${name} is ${res.headers.get(name)}, expected ${value}.`);
+    }
+    const health = res.json;
     check(health.ok === true, `Health is not ok: ${brief(health)}`);
     for (const module of ["bots", "chat", "coordinator", "routines", "webhooks", "marketplace", "queue"]) {
       check(health.modules.includes(module), `The ${module} module is not running: ${brief(health.modules)}`);
@@ -336,8 +362,28 @@ async function smoke() {
       return { done: Boolean(found && ["idle", "ready"].includes(found.state) && found.leases.length === 0), value: found };
     }, { timeoutMs: 20_000 });
     state.computerId = computer.id;
+    state.computerProvider = computer.provider;
     return `${computer.id} ${computer.state} on ${computer.provider}, ${computer.leases.length} leases`;
   });
+
+  await step("a command may run for at most 10 minutes", async () => {
+    const res = await request("POST", `/api/computers/${state.computerId}/exec`, { command: "true", timeoutMs: 2_000_000_000 }, { expect: [400] });
+    check(/10 minutes/.test(res.json?.error?.message ?? ""), `Unexpected answer: ${brief(res.json)}`);
+    return "400";
+  });
+
+  if (state.computerProvider === "unkernel") {
+    await step("the computer cannot reach the server, the host's network or the metadata address", async () => {
+      const port = new URL(base).port || (base.startsWith("https:") ? "443" : "80");
+      const lan = Object.values(networkInterfaces()).flat().find((i) => i && i.family === "IPv4" && !i.internal)?.address;
+      const targets = [`http://169.254.169.254/latest/meta-data/`, `http://10.0.2.2:${port}/api/health`, ...(lan ? [`http://${lan}:${port}/api/health`] : [])];
+      for (const url of targets) {
+        const result = await api.post(`/api/computers/${state.computerId}/exec`, { command: `wget -q -T 5 -O - '${url}'`, timeoutMs: 30_000 });
+        check(result.exitCode !== 0 && !result.stdout.includes("version"), `The computer reached ${url}: ${brief(result)}`);
+      }
+      return `${targets.length} addresses refused`;
+    });
+  }
 
   let routine;
   await step("create a routine and run it by hand", async () => {
@@ -371,11 +417,20 @@ async function smoke() {
     check(second.json.deliveryId === first.json.deliveryId, "The replay points at a different delivery.");
     const bad = await request("POST", `/hooks/${endpoint.id}`, body, { headers: { ...headers, "x-hub-signature-256": "sha256=" + "0".repeat(64) }, expect: [401] });
     check(bad.status === 401, "A bad signature was accepted.");
+    // The same delivery id with another (validly signed) body is a conflict, not a duplicate.
+    const other = JSON.stringify({ id: `evt-${run}-other`, action: "closed" });
+    const conflict = await request("POST", `/hooks/${endpoint.id}`, other, {
+      headers: { ...headers, "x-hub-signature-256": "sha256=" + createHmac("sha256", secret).update(other).digest("hex") }, expect: [409],
+    });
+    check(conflict.json.error?.code === "idempotency_key_conflict" && conflict.json.deliveryId === first.json.deliveryId && !("delivery" in conflict.json),
+      `The conflicting delivery answered ${brief(conflict.json)}`);
     const delivery = await until("the webhook delivery to be processed", async () => {
       const d = await api.get(`/api/webhooks/${endpoint.id}/deliveries/${first.json.deliveryId}`);
       if (d.status === "failed") fail(`The delivery failed: ${d.error}`);
       return { done: d.status === "processed", value: d };
     });
+    check(delivery.request.headers["x-hub-signature-256"] === "[redacted]" && delivery.request.headers["x-github-event"] === "issues",
+      `Stored headers are wrong: ${brief(delivery.request.headers)}`);
     const runs = (await api.get(`/api/routines/${routine.id}/runs`)).items;
     check(runs.length === before + 1, `Expected exactly one new routine run, got ${runs.length - before}.`);
     check(runs[0].trigger === "webhook" && runs[0].status === "succeeded", `The webhook run is wrong: ${brief(runs[0])}`);
@@ -401,7 +456,7 @@ async function smoke() {
     return `documents ${result.documents.latencyMs} ms, objects ${result.objects.latencyMs} ms`;
   });
 
-  if (adminEmail && adminPassword) await memberSteps(run, bot.id, conversation.id, state);
+  if (adminEmail && adminPassword) await memberSteps(run, bot.id, conversation.id, state, state.computerId);
 
   if (stateFile) await writeFile(stateFile, JSON.stringify(state, null, 2));
   console.log(`\nSmoke test passed against ${base}${stateFile ? ` (state in ${stateFile})` : ""}.`);

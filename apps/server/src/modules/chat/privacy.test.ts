@@ -21,7 +21,7 @@ describe("bot-to-bot chats started by a person", () => {
     await readChunks(await h.send(mine, "ask Juno whether ALICE-PRIVATE is serious", {}, alice));
     const [dm, ...rest] = (await h.call("GET", "conversations?kind=bot-dm", undefined, 200, alice)).items;
     expect(rest).toHaveLength(0);
-    expect(dm).toMatchObject({ kind: "bot-dm", ownerId: "alice" });
+    expect(dm).toMatchObject({ kind: "bot-dm", sourceConversationId: mine });
     expect(JSON.stringify(await h.messages(dm.id, alice))).toContain("ALICE-PRIVATE");
 
     for (const other of [bob, admin]) {
@@ -36,7 +36,7 @@ describe("bot-to-bot chats started by a person", () => {
     expect(JSON.stringify(await h.messages(bobs.id, bob))).not.toContain("ALICE-PRIVATE");
   });
 
-  it("from an unattended run stay shared and never reuse a person's chat", async () => {
+  it("from an unattended run with no owner are readable by nobody but the service token", async () => {
     h = await startHarness();
     const alice = await h.addUser("alice");
     const atlas = await h.addBot("Atlas");
@@ -44,11 +44,13 @@ describe("bot-to-bot chats started by a person", () => {
     const mine = (await h.call("POST", "conversations", { kind: "direct", botIds: [atlas.id] }, 201, alice)).id;
     await readChunks(await h.send(mine, "ask Juno whether ALICE-PRIVATE is serious", {}, alice));
     await h.ctx.services.runner!.run({ botId: atlas.id, prompt: "ask Juno for status", trigger: { type: "manual" } });
-    // The service token takes part in ownerless chats only: it sees the run's shared chat, not Alice's.
-    const dms = (await h.call("GET", "conversations?kind=bot-dm")).items as { id: string; ownerId?: string }[];
+    // The service token sees the run's chat (and not Alice's); Alice sees only her own.
+    const dms = (await h.call("GET", "conversations?kind=bot-dm")).items as { id: string; ownerId?: string; sourceConversationId?: string }[];
     expect(dms).toHaveLength(1);
     expect(dms[0]!.ownerId).toBeUndefined();
     expect(JSON.stringify(await h.messages(dms[0]!.id))).not.toContain("ALICE-PRIVATE");
-    expect((await h.call("GET", "conversations?kind=bot-dm", undefined, 200, alice)).items).toHaveLength(2);
+    const hers = (await h.call("GET", "conversations?kind=bot-dm", undefined, 200, alice)).items as { id: string }[];
+    expect(hers.map((c) => c.id)).not.toContain(dms[0]!.id);
+    expect(hers).toHaveLength(1);
   });
 });

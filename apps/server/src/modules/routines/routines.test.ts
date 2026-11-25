@@ -139,7 +139,7 @@ it("deduplicates concurrent requests, expands the first payload, publishes trans
   expect(await waiting).toMatchObject({ status: "succeeded", startedAt: 1, finishedAt: 1, conversationId: "chat", resultPreview: "X".repeat(500) });
   await f.replay(run.id);
   expect(f.runner).toHaveBeenCalledExactlyOnceWith({
-    botId: "bot", prompt: "Review Ada", title: "Daily — 1970-01-01", trigger: { type: "routine", ref: run.id },
+    botId: "bot", prompt: "Review Ada", title: "Daily — 1970-01-01", trigger: { type: "routine", ref: run.id }, ownerId: "service",
   });
   expect(f.events.filter(e => e.type === "routine.run").map(e => e.status)).toEqual(["queued", "running", "succeeded"]);
   expect(await (await f.req("GET", "/" + id)).json()).toMatchObject({ lastRunStatus: "succeeded", lastRunAt: 1 });

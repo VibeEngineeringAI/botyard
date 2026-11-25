@@ -26,3 +26,4 @@ export { Dialog, Drawer, Menu, Tooltip, type MenuItem } from "./overlay.tsx";
 export { Tabs, ToastProvider, useToast, type TabItem } from "./feedback.tsx";
 export { BotAvatar, GroupAvatar, UserAvatar, glyphPaths } from "./Avatar.tsx";
 export { QueryState } from "./QueryState.tsx";
+export { SafeImage } from "./SafeImage.tsx";

@@ -89,3 +89,72 @@ it.skipIf(process.env.BOTYARD_TEST_VM !== "1")("hard-kills an unresponsive VM an
     await rm(dataDir, { recursive: true, force: true });
   }
 }, 30_000);
+
+it.skipIf(process.env.BOTYARD_TEST_VM !== "1")("keeps a guest off the host's network and the server, and its host process free of secrets", async () => {
+  const { createServer } = await import("node:net");
+  const { networkInterfaces } = await import("node:os");
+  const { serve } = await import("@hono/node-server");
+  const lan = Object.values(networkInterfaces()).flat().find(i => i && i.family === "IPv4" && !i.internal)?.address;
+  if (!lan) throw new Error("This test needs a non-loopback IPv4 address on the host.");
+  const dataDir = await mkdtemp(join(tmpdir(), "botyard-coordinator-net-"));
+  process.env.BOTYARD_TEST_CANARY_SECRET = "canary-value-that-must-not-leak";
+  const listener = createServer(socket => socket.end("HTTP/1.0 200 OK\r\n\r\nlan-listener\n"));
+  await new Promise<void>(resolve => listener.listen(0, "0.0.0.0", resolve));
+  const lanPort = (listener.address() as { port: number }).port;
+  const { default: settings } = await import("../settings/index.ts");
+  const server = await createTestApp({ modules: [settings, coordinator], config: { dataDir, publicUrl: "http://localhost:8851", env: { BOTYARD_COMPUTERS: "unkernel" } } });
+  const http = serve({ fetch: server.app.fetch, port: 8851, hostname: "0.0.0.0" });
+  const service = server.ctx.services.coordinator!;
+  try {
+    await server.ctx.docs.put(keys.workspace, keys.bot("net"), { id: "net", name: "Net", computer: ComputerSpec.parse({}) });
+    const lease = await service.acquire("net", { holder: "test" });
+    // The host process got only the variables it needs.
+    const environ = (await readFile(`/proc/${await childPid()}/environ`, "utf8")).split("\0").filter(Boolean);
+    const names = environ.map(entry => entry.slice(0, entry.indexOf("=")));
+    console.info({ childEnvironment: names });
+    // NODE_CHANNEL_* are the IPC channel Node adds for a forked child.
+    expect(names.filter(name => !["PATH", "HOME", "TMPDIR", "UNKERNEL_CACHE_DIR", "XDG_CACHE_HOME", "NODE_CHANNEL_FD", "NODE_CHANNEL_SERIALIZATION_MODE"].includes(name))).toEqual([]);
+    expect(environ.join("\n")).not.toContain("canary-value-that-must-not-leak");
+
+    const get = (url: string) => lease.exec(`wget -q -O - -T 8 '${url}'`, { timeoutMs: 20_000 });
+    // Sanity: the host can reach its own listeners, so a refusal below is the filter.
+    expect(await (await fetch(`http://${lan}:8851/api/health`)).json()).toMatchObject({ ok: true });
+    for (const url of [`http://${lan}:${lanPort}/`, `http://${lan}:8851/api/health`, "http://10.0.2.2:8851/api/health", "http://169.254.169.254/latest/meta-data/"]) {
+      const result = await get(url);
+      console.info({ url, exitCode: result.exitCode, stderr: result.stderr.trim() });
+      expect(result.exitCode, url).not.toBe(0);
+      expect(result.stdout).not.toContain("lan-listener");
+      expect(result.stdout).not.toContain("version");
+    }
+    const online = await fetch("http://example.com/", { signal: AbortSignal.timeout(5000) }).then(r => r.ok, () => false);
+    if (online) {
+      const result = await get("http://example.com/");
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.stdout).toContain("Example Domain");
+      console.info("The guest reached a public address.");
+    } else {
+      console.info("The host is offline; skipped the public address check.");
+    }
+    await lease.release();
+    await service.stop(lease.computerId, { snapshot: false });
+
+    // Control: with the admin's allow-list, the same guest reaches the same listener.
+    const allowed = await createTestApp({ modules: [coordinator], config: { dataDir: dataDir + "-allow", env: { BOTYARD_COMPUTERS: "unkernel", BOTYARD_COMPUTER_NET_ALLOW: lan } } });
+    try {
+      await allowed.ctx.docs.put(keys.workspace, keys.bot("net"), { id: "net", name: "Net", computer: ComputerSpec.parse({}) });
+      const open = await allowed.ctx.services.coordinator!.acquire("net", { holder: "test" });
+      const result = await open.exec(`wget -q -O - -T 8 'http://${lan}:${lanPort}/'`, { timeoutMs: 20_000 });
+      expect(result.stdout).toContain("lan-listener");
+      await open.release();
+    } finally {
+      await allowed.close();
+      await rm(dataDir + "-allow", { recursive: true, force: true });
+    }
+  } finally {
+    delete process.env.BOTYARD_TEST_CANARY_SECRET;
+    await server.close();
+    http.close();
+    listener.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+}, 120_000);

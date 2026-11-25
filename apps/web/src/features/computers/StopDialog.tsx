@@ -8,18 +8,22 @@ import { holderView, type ConversationRef } from "./model.ts";
 
 /**
  * Confirms a stop. The first attempt never forces; if the server answers that
- * the computer is leased, the dialog explains who holds it and offers a forced stop.
+ * the computer is leased, the dialog explains who holds it and offers a forced
+ * stop to those who may force it (the bot's creator or an admin).
  */
 export function StopDialog({
   computer,
   defaultSnapshot,
   conversations,
+  mayForce,
   open,
   onClose,
 }: {
   computer: Computer;
   defaultSnapshot: boolean;
   conversations: ReadonlyMap<string, ConversationRef>;
+  /** Force-stopping needs the bot's creator or an admin (403 `not_owner` otherwise). */
+  mayForce: boolean;
   open: boolean;
   onClose: () => void;
 }) {
@@ -57,9 +61,11 @@ export function StopDialog({
             Cancel
           </Button>
           {leased ? (
-            <Button variant="danger" loading={stop.isPending} onClick={() => stop.mutate(true)}>
-              Force stop
-            </Button>
+            mayForce && (
+              <Button variant="danger" loading={stop.isPending} onClick={() => stop.mutate(true)}>
+                Force stop
+              </Button>
+            )
           ) : (
             <Button variant="primary" loading={stop.isPending} onClick={() => stop.mutate(false)}>
               Stop
@@ -79,10 +85,12 @@ export function StopDialog({
           <div role="alert" className="flex flex-col gap-1 rounded-control border border-line bg-sunken px-3 py-2.5 text-[13px]">
             <strong className="font-semibold text-danger">It is in use.</strong>
             <span>
-              {holders.length
+              {holders.length && !holders.every((h) => h.kind === "In use")
                 ? `Held by ${holders.map((h) => (h.detail ? `${h.kind.toLowerCase()} “${h.detail}”` : h.kind.toLowerCase())).join(", ")}.`
-                : leased}{" "}
-              A forced stop ends those leases; the work in them fails.
+                : "Someone is using it right now."}{" "}
+              {mayForce
+                ? "A forced stop ends those leases; the work in them fails."
+                : "Try again when it's free. Only the bot's creator or an admin can force it to stop."}
             </span>
           </div>
         )}

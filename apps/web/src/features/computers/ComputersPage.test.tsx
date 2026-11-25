@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Bot, Computer, CoordinatorPolicy } from "@botyard/core";
 import { setFetch } from "../../lib/api.ts";
-import { renderWithProviders } from "../../test/render.tsx";
+import { renderWithProviders, testMember } from "../../test/render.tsx";
 import { ComputersPage } from "./ComputersPage.tsx";
 import { apiError, fakeApi } from "./testApi.ts";
 
@@ -113,5 +113,52 @@ describe("ComputersPage", () => {
       { force: false, snapshot: false },
       { force: true, snapshot: false },
     ]);
+  });
+
+  describe("as a member", () => {
+    const asMember = computers.map((c) => ({ ...c, leases: c.leases.map((l) => ({ ...l, holder: "in-use" })) }));
+
+    it("says the computer is shared, and shows lease holders only as in use", async () => {
+      serve({ "GET /api/computers": { items: asMember } });
+      renderWithProviders(<ComputersPage />, undefined, { viewer: testMember });
+      const table = await screen.findByRole("table", { name: "Computers" });
+      expect(screen.getByRole("note").textContent).toMatch(/shared by everyone who uses that bot\. Files you or the bot put on it are visible to them/);
+      const atlas = within(table).getByText("atlas-01").closest("tr")!;
+      expect(within(atlas).getByText("In use")).toBeTruthy();
+      expect(within(atlas).queryByRole("link")).toBeNull();
+      expect(within(atlas).queryByText(/in-use/)).toBeNull();
+    });
+
+    it("does not offer a forced stop on a bot they did not create", async () => {
+      const api = serve({
+        "GET /api/computers": { items: asMember },
+        "GET /api/bots": { items: [bot("b_pike", "Pike"), { ...bot("b_atlas", "Atlas"), createdBy: "u_other" }, bot("b_wren", "Wren")] },
+        "POST /api/computers/cmp_atlas/stop": () => apiError(409, "leased", "The computer has active leases."),
+      });
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      renderWithProviders(<ComputersPage />, undefined, { viewer: testMember });
+      const table = await screen.findByRole("table", { name: "Computers" });
+      await user.click(within(within(table).getByText("atlas-01").closest("tr")!).getByRole("button", { name: "Stop" }));
+      const dialog = await screen.findByRole("dialog", { name: "Stop atlas-01?" });
+      await user.click(within(dialog).getByRole("button", { name: "Stop" }));
+      expect(await within(dialog).findByText(/Someone is using it right now\. Try again when it's free\. Only the bot's creator or an admin can force it to stop\./)).toBeTruthy();
+      expect(within(dialog).queryByRole("button", { name: "Force stop" })).toBeNull();
+      expect(api.calls.filter((c) => c.path.endsWith("/stop")).map((c) => c.body)).toEqual([{ force: false, snapshot: true }]);
+    });
+
+    it("offers a forced stop on their own bot's computer", async () => {
+      serve({
+        "GET /api/computers": { items: asMember },
+        "GET /api/bots": { items: [bot("b_pike", "Pike"), { ...bot("b_atlas", "Atlas"), createdBy: testMember.id }, bot("b_wren", "Wren")] },
+        "POST /api/computers/cmp_atlas/stop": () => apiError(409, "leased", "The computer has active leases."),
+      });
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      renderWithProviders(<ComputersPage />, undefined, { viewer: testMember });
+      const table = await screen.findByRole("table", { name: "Computers" });
+      await user.click(within(within(table).getByText("atlas-01").closest("tr")!).getByRole("button", { name: "Stop" }));
+      const dialog = await screen.findByRole("dialog", { name: "Stop atlas-01?" });
+      await user.click(within(dialog).getByRole("button", { name: "Stop" }));
+      expect(await within(dialog).findByRole("button", { name: "Force stop" })).toBeTruthy();
+    });
   });
 });

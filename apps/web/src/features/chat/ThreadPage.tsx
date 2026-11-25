@@ -21,7 +21,7 @@ import {
 import { useViewer } from "../../lib/viewer.tsx";
 import { CheckpointMarker, markerPlacement, useCheckpoints, useCompactNow, usePinMessage } from "./checkpoints.tsx";
 import { botSubtitle } from "./modelInfo.ts";
-import { conversationPeople, peopleLabel, useDirectory } from "./people.ts";
+import { conversationPeople, peopleLabel, useDirectory, usePeopleNames } from "./people.ts";
 import { Composer } from "./Composer.tsx";
 import { useBots, useComputersByBot, useConversation } from "./hooks.ts";
 import { MessageView, Thinking } from "./MessageView.tsx";
@@ -93,11 +93,13 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const storedIds = useMemo(() => new Set(historyQuery.history.map((m) => m.id)), [historyQuery.history]);
   const { user: me } = useViewer();
   const directory = useDirectory();
-  /** Another person's name for their messages in a group; undefined for yours. Members can't look names up (no directory). */
+  const names = usePeopleNames(conversation);
+  /** Another person's name for their messages in a group; undefined for yours. */
   const personName = (m: ChatMessage) => {
     const id = m.metadata?.userId;
     if (!id || id === me.id) return undefined;
-    return directory?.get(id)?.name ?? "Someone else";
+    // Someone who has left the group is no longer listed by the people route.
+    return names.get(id) ?? directory?.get(id)?.name ?? (names.loaded ? "A former member" : "…");
   };
 
   const isGroup = conversation.kind === "group";
@@ -293,8 +295,9 @@ function ThreadHeader({
   const state = computer?.state ?? "stopped";
   const { user } = useViewer();
   const directory = useDirectory();
+  const names = usePeopleNames(conversation);
   const compact = useCompactNow(conversation.id);
-  const people = peopleLabel(conversationPeople(conversation, user.id, directory));
+  const people = peopleLabel(conversationPeople(conversation, user.id, directory, names));
   return (
     <header className="flex min-h-14 shrink-0 items-center gap-3 border-b border-line bg-surface py-2 pl-1 pr-3 shell:h-14 shell:px-6">
       <BackLink />

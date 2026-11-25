@@ -16,7 +16,7 @@ import { createSharedEventBus } from "./lib/events.ts";
 import { SERVICE_VIEWER, setSessionId, setViewer, TEST_VIEWER_HEADER } from "./lib/auth.ts";
 import { clearCookie, cookieValue, sessionCookie } from "./lib/cookies.ts";
 import { errorResponse } from "./lib/http.ts";
-import { corsMiddleware, isUnsafeMethod, knownOriginOrNone, loadAuthSettings, sameOriginRequest, secretEquals } from "./lib/security.ts";
+import { corsMiddleware, isUnsafeMethod, knownOriginOrNone, loadAuthSettings, sameOriginRequest, secretEquals, securityHeaders } from "./lib/security.ts";
 import { createSecrets } from "./lib/secrets.ts";
 import { openStorage } from "./storage.ts";
 
@@ -52,6 +52,27 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 }
 
 export { createEventBus } from "./lib/events.ts";
+
+const DEVELOPMENT_KEY = "botyard-development-secret-key-do-not-use-in-production";
+
+/**
+ * Stored secrets (provider keys, webhook secrets, install secrets) are
+ * encrypted under BOTYARD_SECRET_KEY. Without one, only the in-memory store
+ * may start, on a built-in key; anything that persists refuses to, because
+ * the built-in key is public.
+ */
+export function checkSecretKey(config: Config, log: AppContext["log"]): void {
+  if (config.secretKey && config.secretKey !== DEVELOPMENT_KEY) return;
+  if (config.documents !== "memory") {
+    throw new Error(
+      "BOTYARD_SECRET_KEY is not set. It encrypts provider keys and webhook secrets at rest, so the server will not start without it. " +
+      "Generate one with `openssl rand -hex 32` (or `node -e \"console.log(require('crypto').randomBytes(32).toString('hex'))\"`), " +
+      "store it with your other secrets and keep it stable: changing it makes stored secrets unreadable.",
+    );
+  }
+  config.secretKey = DEVELOPMENT_KEY;
+  log("server", "BOTYARD_SECRET_KEY is not set; using a built-in development key because the document store is in memory. Set it before storing real secrets.");
+}
 
 function parseTestViewer(header: string): Viewer {
   const raw = JSON.parse(header) as Partial<Viewer>;
@@ -109,10 +130,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
     console.log(`[${scope}] ${message}${extra ? ` ${JSON.stringify(extra)}` : ""}`);
   };
 
-  if (!config.secretKey) {
-    config.secretKey = "botyard-development-secret-key-do-not-use-in-production";
-    log("server", "BOTYARD_SECRET_KEY is not set; using a built-in development key. Set it before storing real secrets.");
-  }
+  checkSecretKey(config, log);
 
   let docs = options.docs;
   let objects = options.objects;
@@ -142,6 +160,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
     events,
     secrets: createSecrets(config.secretKey),
     services: {},
+    userDeletedHooks: [],
     modules: [],
     onShutdown: (fn) => void shutdown.push(fn),
     log,
@@ -149,6 +168,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
 
   const app = new Hono();
   const auth = loadAuthSettings(config);
+  app.use("*", securityHeaders());
   app.use("/api/*", corsMiddleware(auth));
   app.use("*", async (c, next) => {
     if (c.req.method === "OPTIONS") return next();

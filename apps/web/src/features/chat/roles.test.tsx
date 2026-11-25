@@ -7,7 +7,7 @@ import { createMemoryHistory, createRootRoute, createRoute, createRouter, Router
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
-import { forMemberBot, forMemberMessage, type Bot, type Checkpoint, type Conversation, type Message, type PublicUser } from "@botyard/core";
+import { forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage, type Bot, type Checkpoint, type Conversation, type Message, type PublicUser } from "@botyard/core";
 import { fixtureBots, fixtureComputers, fixtureConversations, fixtureMessages } from "../../dev/fixtures.ts";
 import { ViewerProvider } from "../../lib/viewer.tsx";
 import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
@@ -59,8 +59,8 @@ const checkpoints: Checkpoint[] = [
     createdAt: Date.UTC(2026, 10, 25, 10, 43),
   },
 ];
-/** What a member would get: the server's member shape leaves the model out (it is conversation metadata). */
-const memberCheckpoints = checkpoints.map(({ model: _m, ...rest }) => rest);
+/** What a member gets: `MemberCheckpoint`, without the model or token counts. */
+const memberCheckpoints = checkpoints.map(forMemberCheckpoint);
 
 function serve(viewer: PublicUser, over: Record<string, (b: unknown) => unknown> = {}) {
   const member = viewer.role === "member";
@@ -69,7 +69,7 @@ function serve(viewer: PublicUser, over: Record<string, (b: unknown) => unknown>
   const conv = (id: string): Conversation | undefined => fixtureConversations.find((c) => c.id === id);
   return mockApi({
     "GET /api/bots": () => ({ items: bots }),
-    "GET /api/computers": () => ({ items: fixtureComputers() }),
+    "GET /api/computers": () => ({ items: member ? fixtureComputers().map(forMemberComputer) : fixtureComputers() }),
     "GET /api/routines": () => ({ items: [] }),
     "GET /api/users": () => (member ? apiError(403, "forbidden", "Only an admin can do this.") : { items: [testAdmin, testMember] }),
     "GET /api/conversations/c_atlas": () => conv("c_atlas"),
@@ -79,6 +79,7 @@ function serve(viewer: PublicUser, over: Record<string, (b: unknown) => unknown>
     "GET /api/conversations/g_launch/messages": () => ({ items: messages("g_launch").map((m) => (m.id === "g1" ? { ...m, userId: testMember.id } : m)) }),
     "GET /api/conversations/c_atlas/checkpoints": () => ({ items: member ? memberCheckpoints : checkpoints }),
     "GET /api/conversations/g_launch/checkpoints": () => ({ items: [] }),
+    "GET /api/conversations/g_launch/people": () => ({ items: [{ id: testAdmin.id, name: testAdmin.name }, { id: testMember.id, name: testMember.name }, { id: "u_sam", name: "Sam Reyes" }] }),
     "GET /api/bots/:id/capabilities": () => ({ skills: [], mcpServers: [] }),
     ...over,
   });
@@ -156,6 +157,29 @@ describe("a direct chat", () => {
     expect(drawer.textContent).not.toMatch(/gpt|p_or/);
   });
 
+  it("shows a member's checkpoints (no model, no token counts) without gaps", async () => {
+    serve(testMember);
+    renderThread("c_atlas", testMember);
+    const marker = await screen.findByRole("note", { name: "Summary checkpoint" });
+    await userEvent.click(within(marker).getByRole("button", { name: "View summary" }));
+    const drawer = await screen.findByRole("dialog", { name: "What the bot remembers" });
+    const rows = within(within(drawer).getByRole("list", { name: /Summary checkpoints/ })).getAllByRole("listitem").map((li) => li.textContent ?? "");
+    expect(rows[0]).toMatch(/In use.*Covers 2 messages · The chat grew long/);
+    expect(rows[1]).toMatch(/Earlier.*Covers 1 message · Asked for in this chat/);
+    for (const row of rows) expect(row).not.toMatch(/tokens|undefined|NaN|→/);
+  });
+
+  it("tells a member the bot's computer is shared, and shows its lease as in use", async () => {
+    serve(testMember);
+    renderThread("c_atlas", testMember);
+    await screen.findAllByRole("article", { name: "Atlas said" });
+    await userEvent.click(within(screen.getByRole("banner")).getByRole("button", { name: "Show details" }));
+    const panels = await screen.findAllByRole("region", { name: "Computer" });
+    const text = panels.map((p) => p.textContent).join(" ");
+    expect(text).toMatch(/shared by everyone who uses that bot/);
+    expect(text).not.toMatch(/chat:|in-use/);
+  });
+
   it("pins and unpins a message from its menu", async () => {
     const api = serve(testMember, {
       "PUT /api/conversations/c_atlas/messages/:id/pin": (body) => ({ ...forMemberMessage(fixtureMessages.c_atlas![1]!), pinned: (body as { pinned: boolean }).pinned }),
@@ -206,12 +230,17 @@ describe("a group chat", () => {
     renderThread("g_launch", testMember);
     const header = await screen.findByRole("banner");
     await waitFor(() => expect(header.textContent).toContain("You and 2 others, Atlas, Juno, Wren"));
+    // Messages by other people carry their name, not "Someone else".
+    expect(pageText()).not.toContain("Someone else");
     for (const word of MODEL_WORDS) expect(pageText().toLowerCase()).not.toContain(word.toLowerCase());
     await userEvent.click(within(header).getByRole("button", { name: "Members" }));
     const drawer = await screen.findByRole("dialog", { name: "Members" });
     const people = within(drawer).getByRole("list", { name: "People" });
     expect(people.textContent).toContain("You");
-    expect(people.textContent).toContain("2 other people in this chat");
+    // Names come from the participants' own route, so a member sees them too.
+    await waitFor(() => expect(people.textContent).toContain("Sam Reyes"));
+    expect(people.textContent).toContain("Ada Admin");
+    expect(people.textContent).not.toMatch(/other (person|people) in this chat/);
     const bots = within(drawer).getByRole("list", { name: "Bots" });
     expect(bots.textContent).toContain("Research");
     expect(bots.textContent).not.toMatch(/anthropic|openai|gemini|openrouter/);
@@ -239,7 +268,8 @@ describe("a group chat", () => {
     const people = within(drawer).getByRole("list", { name: "People" });
     await waitFor(() => expect(people.textContent).toContain("Mo Member"));
     expect(people.textContent).toContain("Started this chat");
-    expect(people.textContent).toContain("1 other person in this chat"); // u_sam isn't in the directory
+    // u_sam isn't in the admin directory; the people route names them.
+    await waitFor(() => expect(people.textContent).toContain("Sam Reyes"));
     expect(within(drawer).getByRole("list", { name: "Bots" }).textContent).toContain("anthropic/claude-sonnet-5.5");
   });
 });
@@ -272,8 +302,8 @@ describe("new chat dialog", () => {
     await userEvent.click(screen.getByRole("button", { name: "Create group" }));
     await waitFor(() => expect(api.writes()).toHaveLength(1));
     expect(api.writes()[0]!.body).toEqual({ kind: "group", botIds: ["b_atlas", "b_juno"], maxBotTurns: 3, memberEmails: ["sam@example.com", "kit@example.com"] });
-    // This server ignored them: say so rather than pretend.
-    expect(await screen.findByText(/didn't add the people you listed/)).toBeTruthy();
+    // A server that added fewer people than asked: say so rather than pretend.
+    expect(await screen.findByText(/not everyone you listed was added/)).toBeTruthy();
     expect(api.calls.some((c) => c.path === "/api/users")).toBe(false);
   });
 
@@ -288,6 +318,53 @@ describe("new chat dialog", () => {
     await userEvent.click(screen.getByRole("button", { name: "Create group" }));
     await waitFor(() => expect(api.writes()).toHaveLength(1));
     expect(api.writes()[0]!.body).toMatchObject({ memberIds: ["u_member"] });
-    expect(screen.queryByText(/didn't add the people/)).toBeNull();
+    expect(screen.queryByText(/not everyone you listed/)).toBeNull();
+  });
+
+  it("names each address the server could not find", async () => {
+    serve(testMember, { "POST /api/conversations": () => apiError(400, "unknown_member", "No account uses kit@example.com.") });
+    renderDialog(testMember);
+    await userEvent.click(await screen.findByRole("radio", { name: "Group" }));
+    await userEvent.click(screen.getByRole("checkbox", { name: /Atlas/ }));
+    await userEvent.click(screen.getByRole("checkbox", { name: /Juno/ }));
+    await userEvent.type(screen.getByLabelText("Add people by email"), "sam@example.com, kit@example.com");
+    await userEvent.click(screen.getByRole("button", { name: "Create group" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("No account uses kit@example.com.");
+    const listed = within(within(alert).getByRole("list", { name: "Addresses not found" })).getAllByRole("listitem");
+    expect(listed.map((li) => li.textContent)).toEqual(["kit@example.com· no account uses this address"]);
+  });
+});
+
+describe("adding people to a group", () => {
+  it("lets the group's owner add people by email and shows unknown addresses", async () => {
+    let attempt = 0;
+    const api = serve(testAdmin, {
+      "PATCH /api/conversations/g_launch": (b) =>
+        attempt++ === 0 ? apiError(400, "unknown_member", "No account uses nobody@example.com.") : { ...fixtureConversations.find((c) => c.id === "g_launch")!, ownerId: testAdmin.id, memberIds: [testMember.id, "u_sam", "u_kit"], ...(b as object) },
+    });
+    renderThread("g_launch", testAdmin);
+    const header = await screen.findByRole("banner");
+    await userEvent.click(within(header).getByRole("button", { name: "Members" }));
+    const drawer = await screen.findByRole("dialog", { name: "Members" });
+    await userEvent.type(within(drawer).getByLabelText("Add people by email"), "nobody@example.com");
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    expect(await within(drawer).findByText("nobody@example.com")).toBeTruthy();
+    expect(within(drawer).getByText("· no account uses this address")).toBeTruthy();
+    const field = within(drawer).getByLabelText("Add people by email");
+    await userEvent.clear(field);
+    await userEvent.type(field, "kit@example.com");
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    expect(await screen.findByText("Added kit@example.com.")).toBeTruthy();
+    expect(api.writes().map((w) => w.body)).toEqual([{ memberEmails: ["nobody@example.com"] }, { memberEmails: ["kit@example.com"] }]);
+  });
+
+  it("is not offered to someone who did not start the group", async () => {
+    serve(testMember);
+    renderThread("g_launch", testMember);
+    const header = await screen.findByRole("banner");
+    await userEvent.click(within(header).getByRole("button", { name: "Members" }));
+    const drawer = await screen.findByRole("dialog", { name: "Members" });
+    expect(within(drawer).queryByLabelText("Add people by email")).toBeNull();
   });
 });

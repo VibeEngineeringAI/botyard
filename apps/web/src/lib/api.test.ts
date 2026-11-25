@@ -185,8 +185,10 @@ describe("auth, users, compaction routes", () => {
   it("calls each route with the right method and body", async () => {
     const f = mockFetch(() => Response.json({ ok: true }));
     await api.auth.setup({ code: "123456", email: "a@b.co", name: "A", password: "0123456789" });
-    await api.auth.exchange("code_1234");
+    await api.auth.exchange({ code: "code_1234", verifier: "v".repeat(43) });
     await api.auth.logout();
+    await api.auth.logoutAll();
+    await api.conversations.people("c 1");
     await api.auth.me();
     await api.auth.updateMe({ name: "B" });
     await api.users.list();
@@ -199,6 +201,8 @@ describe("auth, users, compaction routes", () => {
       "POST /api/auth/setup",
       "POST /api/auth/exchange",
       "POST /api/auth/logout",
+      "POST /api/auth/logout-all",
+      "GET /api/conversations/c%201/people",
       "GET /api/auth/me",
       "PATCH /api/auth/me",
       "GET /api/users",
@@ -208,13 +212,13 @@ describe("auth, users, compaction routes", () => {
       "POST /api/conversations/c1/compact",
       "PUT /api/conversations/c1/messages/m1/pin",
     ]);
-    expect(JSON.parse(f.mock.calls[1]![1]!.body as string)).toEqual({ code: "code_1234" });
-    expect(JSON.parse(f.mock.calls[10]![1]!.body as string)).toEqual({ pinned: true });
+    expect(JSON.parse(f.mock.calls[1]![1]!.body as string)).toEqual({ code: "code_1234", verifier: "v".repeat(43) });
+    expect(JSON.parse(f.mock.calls[12]![1]!.body as string)).toEqual({ pinned: true });
   });
 
   it("builds the single sign-on start URL with the redirect", () => {
     expect(api.auth.oidcStartUrl("/chats/c1?x=1")).toBe("/api/auth/oidc/start?redirect=%2Fchats%2Fc1%3Fx%3D1");
-    expect(api.auth.oidcStartUrl("botyard://auth")).toBe("/api/auth/oidc/start?redirect=botyard%3A%2F%2Fauth");
+    expect(api.auth.oidcStartUrl("botyard://auth", "abc_-123")).toBe("/api/auth/oidc/start?redirect=botyard%3A%2F%2Fauth&challenge=abc_-123");
   });
 
   it("only redirects within the app after sign-in", () => {

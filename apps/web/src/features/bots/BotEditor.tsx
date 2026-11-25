@@ -86,7 +86,9 @@ export interface BotEditorProps {
 }
 
 export function BotEditor({ bot, providers, policies, bots, computer }: BotEditorProps) {
-  const { isAdmin } = useViewer();
+  const { isAdmin, mayManage } = useViewer();
+  // Everyone may chat with any bot; changing or deleting it needs its creator or an admin (403 `not_owner` otherwise).
+  const readOnly = !!bot && !mayManage(bot.createdBy);
   const scope = { models: isAdmin };
   const client = useQueryClient();
   const navigate = useNavigate();
@@ -210,7 +212,7 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
             <BotAvatar color={draft.color} glyph={draft.glyph} />
           </>
         }
-        title={baseline ? `Edit ${name}` : "New bot"}
+        title={baseline ? (readOnly ? name : `Edit ${name}`) : "New bot"}
         subtitle={baseline ? <Mono>{baseline.id}</Mono> : "Not saved yet"}
         actions={
           <>
@@ -225,14 +227,16 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
                 Message
               </Button>
             )}
-            {dirty && baseline && (
+            {dirty && baseline && !readOnly && (
               <Button onClick={discard} className="max-shell:hidden">
                 Discard
               </Button>
             )}
-            <Button type="submit" form={formId} variant="primary" loading={save.isPending} disabled={!!baseline && !dirty}>
-              {baseline ? "Save" : "Create bot"}
-            </Button>
+            {!readOnly && (
+              <Button type="submit" form={formId} variant="primary" loading={save.isPending} disabled={!!baseline && !dirty}>
+                {baseline ? "Save" : "Create bot"}
+              </Button>
+            )}
           </>
         }
       />
@@ -241,14 +245,28 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
           id={formId}
           ref={formRef}
           noValidate
-          aria-label={baseline ? `Edit ${name}` : "New bot"}
+          aria-label={baseline ? (readOnly ? name : `Edit ${name}`) : "New bot"}
           onSubmit={(e) => {
             e.preventDefault();
             submit();
           }}
           className="mx-auto flex w-full max-w-[1120px] flex-col gap-4 p-4 shell:gap-5 shell:p-6"
         >
-          {dirty && baseline && (
+          {readOnly && (
+            <p role="note" className="m-0 flex items-start gap-2 rounded-panel border border-line bg-surface px-4 py-3 text-[13px]">
+              <Icon.Info size={16} className="mt-0.5 shrink-0 text-accent" />
+              <span>
+                You can chat with {name} and use its computer.{" "}
+                {baseline?.createdBy
+                  ? "Only the person who created it, or an admin, can change or delete it."
+                  : "Only an admin can change or delete it."}
+              </span>
+            </p>
+          )}
+          {!baseline && !isAdmin && (
+            <p className="m-0 text-[13px] text-subtle">You'll be this bot's creator: you and admins can change or delete it. Everyone in the workspace can chat with it.</p>
+          )}
+          {dirty && baseline && !readOnly && (
             <div className="flex items-center justify-between gap-3 rounded-panel border border-line bg-surface px-4 py-2.5 text-[13px] shell:hidden">
               <span className="text-subtle">Unsaved changes</span>
               <Button size="sm" onClick={discard}>
@@ -256,7 +274,7 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
               </Button>
             </div>
           )}
-          {changedElsewhere && (
+          {changedElsewhere && !readOnly && (
             <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-panel border border-line bg-surface px-4 py-3 text-[13px]">
               <span className="flex items-center gap-2">
                 <Icon.Info size={16} className="text-accent" />
@@ -286,7 +304,8 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
             </div>
           )}
           {/* Two independent columns when wide (no row gaps under short cards); one column in reading order when narrow. */}
-          <div className="@container">
+          {/* A disabled fieldset turns every control inside read-only for people who may not change this bot. */}
+          <fieldset disabled={readOnly} className="m-0 min-w-0 border-0 p-0 @container">
             <div className="flex flex-col gap-4 shell:gap-5 @[900px]:grid @[900px]:grid-cols-2 @[900px]:items-start">
               <div className="contents @[900px]:flex @[900px]:flex-col @[900px]:gap-5">
                 <div className="order-1">
@@ -315,7 +334,7 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
                 <div className="order-4">
                   <MessagingSection draft={draft} update={update} errors={errors} others={others} botName={draft.name.trim() || "this bot"} />
                 </div>
-                {baseline && (
+                {baseline && !readOnly && (
                   <section aria-labelledby={`${formId}-danger`} className="order-6 flex flex-col gap-3 rounded-panel border border-line bg-surface p-4 shell:p-5">
                     <h2 id={`${formId}-danger`} className="m-0 label-caps">
                       Delete
@@ -330,7 +349,7 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
                 )}
               </div>
             </div>
-          </div>
+          </fieldset>
         </form>
       </div>
 

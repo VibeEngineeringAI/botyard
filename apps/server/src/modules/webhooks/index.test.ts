@@ -8,11 +8,16 @@ import {
   type WebhookInput,
 } from "@botyard/core";
 import { afterEach, expect, it, vi } from "vitest";
+import { MemoryDocumentStore, type DocumentStore } from "@botyard/core";
 import { createTestApp } from "../../app.ts";
 import queueModule from "../queue/index.ts";
 import webhooksModule from "./index.ts";
 
 const initial = 1_700_000_000_000;
+/** What an endpoint's partition holds, leaving out the rate-limit counters every request writes. */
+async function stored(ctx: { docs: DocumentStore }, endpointId: string) {
+  return (await ctx.docs.query(keys.hookPartition(endpointId))).items.filter((item) => !item.sk.startsWith("rate#"));
+}
 const signingKey = "test-signing-key";
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -20,12 +25,13 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function setup() {
+async function setup(env: Record<string, string> = {}, docs?: MemoryDocumentStore) {
   let time = initial;
   const { app, ctx, close } = await createTestApp({
     modules: [queueModule, webhooksModule],
     now: () => time,
-    config: { apiToken: "admin" },
+    ...(docs ? { docs } : {}),
+    config: { apiToken: "admin", env },
   });
   cleanup.push(close);
   function api(path = "", method = "GET", data?: unknown) {
@@ -51,6 +57,11 @@ async function setup() {
       body,
     });
   }
+  /** An endpoint with an HMAC signature, so caller-chosen idempotency keys count. */
+  const signed = (input: Partial<WebhookInput> = {}) => create({ signature: { scheme: "hmac-sha256" }, secret: signingKey, ...input });
+  function sendSigned(id: string, body = '{"id":"first"}', headers: Record<string, string> = {}) {
+    return send(id, body, { "x-signature": createHmac("sha256", signingKey).update(body).digest("hex"), ...headers });
+  }
   async function delivery(endpoint: string, id: string) {
     return await (await api(`/${endpoint}/deliveries/${id}`)).json() as WebhookDelivery;
   }
@@ -62,6 +73,8 @@ async function setup() {
     send,
     api,
     create,
+    signed,
+    sendSigned,
     delivery,
     run,
     advance: (ms: number) => {
@@ -102,7 +115,7 @@ it.each(["hmac-sha256", "github", "stripe"] as const)(
     }
     const signed = signature(initial / 1000);
     expect((await send(endpoint.id, body.trim(), { [header]: signed })).status).toBe(401);
-    expect((await ctx.docs.query(keys.hookPartition(endpoint.id))).items).toHaveLength(0);
+    expect(await stored(ctx, endpoint.id)).toHaveLength(0);
     expect((await ctx.objects.list("webhooks/")).items).toHaveLength(0);
     const valid = await send(endpoint.id, body, {
       [header]: signed,
@@ -154,6 +167,7 @@ it("atomically accepts one of 50 identical requests and returns the stored outco
     prompt: "Value first",
     trigger: { type: "webhook", ref: id },
     title: "Deploy",
+    ownerId: "service",
   });
   expect(await (await post()).json()).toMatchObject({
     status: "duplicate",
@@ -165,7 +179,7 @@ it("atomically accepts one of 50 identical requests and returns the stored outco
 });
 
 it("extracts configured keys and falls back to a hash for missing sources", async () => {
-  const { create, send } = await setup();
+  const { signed: create, sendSigned: send } = await setup();
   const body = '{"a":{"b":[123]}}';
   const digest = createHash("sha256").update(body).digest("hex");
   const cases = [
@@ -200,14 +214,16 @@ it("isolates keys by endpoint and permits reuse at TTL expiry", async () => {
 });
 
 it.each(["object", "enqueue"])("repairs a crash during %s using the first request's full body", async (phase) => {
-  const { create, ctx, send, drain, run } = await setup();
+  const { signed: create, ctx, sendSigned: send, drain, run } = await setup();
   const e = await create();
   const bytes = "é".repeat(524288);
   const headers = { "content-type": "text/plain", "idempotency-key": "key" };
   if (phase === "object") vi.spyOn(ctx.objects, "put").mockRejectedValueOnce(Error("offline"));
   else vi.spyOn(ctx.services.queue!, "enqueue").mockRejectedValueOnce(Error("offline"));
   expect((await send(e.id, bytes, headers)).status).toBe(500);
-  const replay = await send(e.id, "changed", headers);
+  // Another body under the same key is refused; only the sender's own replay repairs it.
+  expect((await send(e.id, "changed", headers)).status).toBe(409);
+  const replay = await send(e.id, bytes, headers);
   expect(replay.status).toBe(200);
   const ack = await replay.json() as WebhookAck;
   const object = await ctx.objects.get(`webhooks/${e.id}/${ack.deliveryId}/body`);
@@ -270,12 +286,19 @@ it.each(["bot", "routine"] as const)(
       waitFor: vi.fn(async () => completed),
     };
     const put = ctx.docs.put.bind(ctx.docs);
+    const transact = ctx.docs.transact.bind(ctx.docs);
     const fault = vi.spyOn(ctx.docs, "put").mockImplementation(async (pk, sk, data, options) => {
       if ((data as WebhookDelivery).status === "processed") throw Error("Lost result write");
       return put(pk, sk, data, options);
     });
+    // Finishing a delivery also moves the endpoint's backlog, in one transaction.
+    const faultTx = vi.spyOn(ctx.docs, "transact").mockImplementation(async (pk, ops) => {
+      if (ops.some((op) => op.type === "put" && (op.data as WebhookDelivery).status === "processed")) throw Error("Lost result write");
+      return transact(pk, ops);
+    });
     await drain();
     fault.mockRestore();
+    faultTx.mockRestore();
     advance(2000);
     await drain();
     if (target === "bot") {
@@ -343,7 +366,7 @@ it("enforces the byte limit while streaming before storing a delivery", async ()
   const res = await send(e.id, "é".repeat(524289));
   expect(res.status).toBe(413);
   expect(await res.json()).toMatchObject({ error: { code: "body_too_large" } });
-  expect((await ctx.docs.query(keys.hookPartition(e.id))).items).toHaveLength(0);
+  expect(await stored(ctx, e.id)).toHaveLength(0);
 });
 
 it("fences a request that already read the endpoint when deletion commits", async () => {
@@ -371,7 +394,7 @@ it("fences a request that already read the endpoint when deletion commits", asyn
 });
 
 it("repairs a maximum-size upload interrupted between its two staging transactions", async () => {
-  const { create, send, ctx, drain, run } = await setup();
+  const { signed: create, sendSigned: send, ctx, drain, run } = await setup();
   const e = await create();
   const bytes = "x".repeat(1024 * 1024);
   const headers = { "content-type": "text/plain", "idempotency-key": "interrupted" };
@@ -383,8 +406,7 @@ it("repairs a maximum-size upload interrupted between its two staging transactio
   expect((await send(e.id, bytes, headers)).status).toBe(500);
   failure.mockRestore();
   const changed = await send(e.id, "different", headers);
-  expect(changed.status).toBe(200);
-  expect(await changed.json()).toMatchObject({ delivery: { status: "received" } });
+  expect(changed.status).toBe(409);
   expect(await drain()).toBe(0);
   const restored = await send(e.id, bytes, headers);
   expect(restored.status).toBe(200);
@@ -484,4 +506,110 @@ it("leaves no pending marker once a delivery is enqueued normally", async () => 
   const endpoint = await create();
   expect((await send(endpoint.id)).status).toBe(202);
   expect((await ctx.docs.query(keys.hookPartition(endpoint.id), { prefix: "pending#" })).items).toEqual([]);
+});
+
+it("rate limits each client address and each endpoint, across processes, with Retry-After", async () => {
+  const docs = new MemoryDocumentStore({ now: () => initial });
+  const env = { BOTYARD_TRUST_PROXY: "1", BOTYARD_WEBHOOK_RATE_PER_ADDRESS_PER_MINUTE: "3", BOTYARD_WEBHOOK_RATE_PER_MINUTE: "5" };
+  const one = await setup(env, docs);
+  const two = await setup(env, docs);
+  const e = await one.create();
+  const from = (address: string, n: number) => ({ "x-forwarded-for": address, "x-n": String(n) });
+  // Three from one address, spread over two server processes, then refused.
+  for (const [i, server] of [one, two, one].entries()) {
+    expect((await server.send(e.id, `{"id":"a${i}"}`, from("203.0.113.1", i))).status).toBe(202);
+  }
+  const limited = await two.send(e.id, '{"id":"a3"}', from("203.0.113.1", 3));
+  expect(limited.status).toBe(429);
+  // The minute windows are aligned to the clock: 40 s are left of this one.
+  expect(limited.headers.get("retry-after")).toBe("40");
+  expect(await limited.json()).toMatchObject({ error: { code: "rate_limited" } });
+  // Another address still gets in until the endpoint's own limit (5 counted requests) is reached.
+  expect((await one.send(e.id, '{"id":"b0"}', from("203.0.113.2", 0))).status).toBe(202);
+  expect((await one.send(e.id, '{"id":"b1"}', from("203.0.113.3", 1))).status).toBe(429);
+  expect((await stored(one.ctx, e.id)).filter((item) => item.sk.startsWith("dlv#"))).toHaveLength(4);
+  // The next minute is a new window.
+  one.advance(60_000);
+  expect((await one.send(e.id, '{"id":"c0"}', from("203.0.113.1", 9))).status).toBe(202);
+});
+
+it("refuses new deliveries while an endpoint's backlog is full, and accepts again once it drains", async () => {
+  const { create, send, drain, ctx } = await setup({ BOTYARD_WEBHOOK_MAX_BACKLOG: "2" });
+  const e = await create();
+  expect((await send(e.id, '{"id":"1"}')).status).toBe(202);
+  expect((await send(e.id, '{"id":"2"}')).status).toBe(202);
+  const full = await send(e.id, '{"id":"3"}');
+  expect(full.status).toBe(429);
+  expect(full.headers.get("retry-after")).toBe("60");
+  expect(await full.json()).toMatchObject({ error: { code: "backlog_full" } });
+  // A duplicate of a waiting delivery is still answered as one.
+  expect((await send(e.id, '{"id":"2"}')).status).toBe(200);
+  expect(await drain()).toBe(2);
+  expect((await ctx.docs.get(keys.hookPartition(e.id), "backlog"))?.data).toEqual({ count: 0 });
+  expect((await send(e.id, '{"id":"3"}')).status).toBe(202);
+});
+
+it("answers 409 for a reused idempotency key with a different body, and reveals only the delivery id", async () => {
+  const { signed, sendSigned, drain, run, ctx } = await setup();
+  const e = await signed();
+  const headers = { "idempotency-key": "order-7" };
+  const first = await (await sendSigned(e.id, '{"id":"real"}', headers)).json() as WebhookAck;
+  const conflict = await sendSigned(e.id, '{"id":"forged"}', headers);
+  expect(conflict.status).toBe(409);
+  expect(await conflict.json()).toEqual({
+    error: { code: "idempotency_key_conflict", message: "This idempotency key was already used with a different request body." },
+    deliveryId: first.deliveryId,
+  });
+  const replay = await sendSigned(e.id, '{"id":"real"}', headers);
+  expect(replay.status).toBe(200);
+  expect((await stored(ctx, e.id)).filter((item) => item.sk.startsWith("dlv#"))).toHaveLength(1);
+  expect(await drain()).toBe(1);
+  expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt: "Value real" }));
+});
+
+it("ignores caller-supplied keys on endpoints with no signature and keys on the body instead", async () => {
+  const { create, send, drain, run } = await setup();
+  const e = await create({ idempotency: { source: "header", header: "x-event-id" } });
+  const json = await create({ idempotency: { source: "json-path", jsonPath: "id" } });
+  // Someone who knows only the URL cannot claim the real sender's key first.
+  const squat = await (await send(e.id, '{"id":"squat"}', { "x-event-id": "evt_1" })).json() as WebhookAck;
+  const real = await send(e.id, '{"id":"real"}', { "x-event-id": "evt_1" });
+  expect(real.status).toBe(202);
+  expect((await real.json() as WebhookAck).idempotencyKey).toBe(createHash("sha256").update('{"id":"real"}').digest("hex"));
+  expect(squat.idempotencyKey).not.toBe("evt_1");
+  expect((await send(json.id, '{"id":"same","n":1}')).status).toBe(202);
+  expect((await send(json.id, '{"id":"same","n":2}')).status).toBe(202);
+  // The identical body is still a duplicate.
+  expect((await send(e.id, '{"id":"real"}', { "x-event-id": "other" })).status).toBe(200);
+  expect(await drain()).toBe(4);
+  expect(run).toHaveBeenCalledTimes(4);
+});
+
+it("stores only allow-listed headers and redacts anything that looks like a credential", async () => {
+  const { create, send, delivery } = await setup();
+  const e = await create();
+  const ack = await (await send(e.id, '{"id":"h"}', {
+    "user-agent": "GitHub-Hookshot/1",
+    "x-github-event": "push",
+    "x-api-key": "k-secret-1",
+    "x-auth-token": "k-secret-2",
+    "x-session-id": "k-secret-3",
+    "x-db-password": "k-secret-4",
+    "x-client-credential": "k-secret-5",
+    "x-custom-trace": "k-dropped",
+    "x-forwarded-for": "198.51.100.7",
+  })).json() as WebhookAck;
+  const { request } = await delivery(e.id, ack.deliveryId);
+  expect(request.headers).toEqual({
+    "content-type": "application/json",
+    "user-agent": "GitHub-Hookshot/1",
+    "x-github-event": "push",
+    "x-api-key": "[redacted]",
+    "x-auth-token": "[redacted]",
+    "x-session-id": "[redacted]",
+    "x-db-password": "[redacted]",
+    "x-client-credential": "[redacted]",
+  });
+  expect(JSON.stringify(request)).not.toContain("k-secret");
+  expect(JSON.stringify(request)).not.toContain("k-dropped");
 });

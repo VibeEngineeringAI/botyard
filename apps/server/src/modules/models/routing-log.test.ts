@@ -107,7 +107,7 @@ it("summarizes calls by tier and model and reuses the cached totals", async () =
   for (let i = 0; i < 7; i++) await service.record(decision(now - i * DAY, i));
   const summary = async () => await (await app.app.request("/api/routing/summary?days=6")).json() as RoutingSummary;
   const totals = await summary();
-  expect(totals).toEqual({ days: 6, decisions: 6, byTier: { simple: 2, complex: 2, standard: 0 }, fallbacks: 3, escalations: 2,
+  expect(totals).toEqual({ days: 6, turns: 0, decisions: 6, byTier: { simple: 2, complex: 2, standard: 0 }, fallbacks: 3, escalations: 2,
     byModel: ["two", "one"].map((model, i) => ({ model, provider: "p", profileId: i ? "pr1" : "pr2",
       decisions: 3, inputTokens: 30, outputTokens: 60, costUsd: 0.75 })) });
   const query = vi.spyOn(app.ctx.docs, "query");
@@ -153,7 +153,7 @@ it("counts one escalated turn when two model calls produced the same answer", as
   const second = { ...first, id: decision(now - 1).id, task: "tool-use" as const };
   await service.record(first);
   await service.record(second);
-  expect(await (await app.app.request("/api/routing/summary")).json()).toMatchObject({ decisions: 2, escalations: 1 });
+  expect(await (await app.app.request("/api/routing/summary")).json()).toMatchObject({ decisions: 2, turns: 1, escalations: 1 });
 });
 
 it("a recorded chat call publishes one stored-decision event", async () => {
@@ -162,6 +162,6 @@ it("a recorded chat call publishes one stored-decision event", async () => {
   const events: string[] = [];
   app.ctx.events.subscribe(event => { if (event.type === "routing.decision") events.push(event.decisionId); });
   const d = decision(now);
-  await recordDecision(app.ctx, d);
+  await Promise.all([recordDecision(app.ctx, d), recordDecision(app.ctx, d)]);
   expect(events).toEqual([d.id]);
 });

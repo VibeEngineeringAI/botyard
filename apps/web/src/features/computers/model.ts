@@ -31,8 +31,13 @@ export interface HolderView {
 /**
  * Lease holders are strings like `chat:<conversationId>`, `routine:<runId>` or
  * `api:exec`. `conversations` maps conversation ids to what is known about them.
+ * Members get every holder as the plain marker `in-use` (holders embed other
+ * people's conversation ids; see `forMemberComputer`).
  */
+export const IN_USE_HOLDER = "in-use";
+
 export function holderView(holder: string, conversations: ReadonlyMap<string, ConversationRef> = new Map()): HolderView {
+  if (holder === IN_USE_HOLDER) return { kind: "In use" };
   const i = holder.indexOf(":");
   const prefix = i < 0 ? holder : holder.slice(0, i);
   const rest = i < 0 ? "" : holder.slice(i + 1);
@@ -107,3 +112,7 @@ export function clockSeconds(ts: number): string {
   const d = new Date(ts);
   return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":");
 }
+
+/** The note shown wherever a bot's computer is: it is one machine for everyone who uses that bot. */
+export const SHARED_COMPUTER_NOTE =
+  "A bot's computer is shared by everyone who uses that bot. Files you or the bot put on it are visible to them, and they can run commands on it.";

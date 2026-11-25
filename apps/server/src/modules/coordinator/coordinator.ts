@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, readFile, readlink, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -18,6 +19,40 @@ type Admission = (doc: ComputerDoc, policy: CoordinatorPolicy) => Promise<void>;
 type StopOptions = Parameters<ComputerCoordinator["stop"]>[1];
 const ws = keys.workspace;
 const hostTimeout = 30_000;
+/** Longest a single command may run. Longer work runs in the background inside the guest. */
+export const maxExecMs = 10 * 60_000;
+/** Largest disk image accepted back from object storage. Data disks are created at 64 MiB. */
+export const maxDiskBytes = 256 * 1024 ** 2;
+/** Bumped by each new computer record, so the record cap holds when several processes create at once. */
+const recordsRevision = "meta#computers-revision";
+
+export interface CoordinatorLimits {
+  /** Most memory a bot's computer may be booted with (BOTYARD_COMPUTER_MAX_MEMORY_MIB). */
+  maxMemoryMiB: number;
+  /** Most computer records the workspace may hold (BOTYARD_COMPUTER_MAX_RECORDS). */
+  maxRecords: number;
+}
+
+function positiveInt(env: Record<string, string | undefined>, name: string, fallback: number) {
+  const raw = env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1) throw new Error(`${name} must be a positive whole number.`);
+  return value;
+}
+
+export function coordinatorLimits(env: Record<string, string | undefined>): CoordinatorLimits {
+  return {
+    maxMemoryMiB: positiveInt(env, "BOTYARD_COMPUTER_MAX_MEMORY_MIB", 1024),
+    maxRecords: positiveInt(env, "BOTYARD_COMPUTER_MAX_RECORDS", 50),
+  };
+}
+
+async function fileSha256(path: string) {
+  const digest = createHash("sha256");
+  for await (const chunk of createReadStream(path)) digest.update(chunk as Buffer);
+  return digest.digest("hex");
+}
 const offline = { hostId: undefined, startedAt: undefined, idleSince: undefined, shutdownAt: undefined, leases: [] };
 const unavailable = () => new CoordinatorError("not_running", "The computer is not running on this server.");
 const foreign = (c: Computer) => new CoordinatorError("not_running", `The computer is hosted elsewhere (${c.hostId}).`);
@@ -32,6 +67,7 @@ function previousProcessExited(host: Host, namespace?: string) {
 export class Coordinator implements ComputerCoordinator {
   private readonly ctx: AppContext;
   private readonly provider: ComputerProvider;
+  private readonly limits: CoordinatorLimits;
   private readonly guests = new Map<string, Guest>();
   private readonly session: string;
   private namespace?: string;
@@ -47,9 +83,10 @@ export class Coordinator implements ComputerCoordinator {
   private cycling = false;
   private pulse?: Promise<void>;
   private shutdownWork?: Promise<void>;
-  constructor(ctx: AppContext, provider: ComputerProvider) {
+  constructor(ctx: AppContext, provider: ComputerProvider, limits: CoordinatorLimits = coordinatorLimits(ctx.config.env)) {
     this.ctx = ctx;
     this.provider = provider;
+    this.limits = limits;
     this.session = newId("host", ctx.now());
   }
   // Serialize each computer's state changes. Guest I/O runs outside its queue.
@@ -194,13 +231,27 @@ export class Coordinator implements ComputerCoordinator {
     const id = computerIdForBot(bot.id);
     const current = await this.record(id);
     if (current) return current;
-    const now = this.ctx.now();
-    const data: Computer = { id, botId: bot.id, name: bot.name + "-01", provider: this.provider.name,
-      state: "stopped", leases: [], distro: bot.computer.distro, memoryMiB: bot.computer.memoryMiB, createdAt: now, updatedAt: now };
-    try { return await this.ctx.docs.put(ws, keys.computer(id), data, { condition: "absent" }); }
-    catch (error) {
-      if (!(error instanceof ConditionFailedError)) throw error;
-      return this.required(id);
+    for (let attempt = 0; ; attempt++) {
+      const revision = await this.ctx.docs.get(ws, recordsRevision);
+      const count = (await this.records()).length;
+      const existing = await this.record(id);
+      if (existing) return existing;
+      if (count >= this.limits.maxRecords) {
+        throw new CoordinatorError("capacity", `This workspace already has ${count} computers, the most this server allows. Delete a bot you no longer use first.`);
+      }
+      const now = this.ctx.now();
+      const data: Computer = { id, botId: bot.id, name: bot.name + "-01", provider: this.provider.name,
+        state: "stopped", leases: [], distro: bot.computer.distro, memoryMiB: bot.computer.memoryMiB, createdAt: now, updatedAt: now };
+      try {
+        await this.ctx.docs.transact(ws, [
+          { type: "put", sk: recordsRevision, data: {}, condition: revision ? { version: revision.version } : "absent" },
+          { type: "put", sk: keys.computer(id), data, condition: "absent" },
+        ]);
+        return this.required(id);
+      } catch (error) {
+        if (!(error instanceof ConditionFailedError) || attempt >= 9) throw error;
+        await new Promise(resolve => setTimeout(resolve, Math.random() * 5 * 2 ** attempt));
+      }
     }
   }
   private async room(policy: CoordinatorPolicy) {
@@ -228,12 +279,31 @@ export class Coordinator implements ComputerCoordinator {
       const info = await this.ctx.objects.head(doc.data.lastSnapshot.key);
       if (!info || await readFile(stamp, "utf8") === info.etag) return doc;
     }
+    const { bytes } = doc.data.lastSnapshot;
     const saved = await this.ctx.objects.get(doc.data.lastSnapshot.key);
     if (!saved) throw new Error("The saved disk was not found.");
     const tmp = disk + "." + this.session;
     try {
-      await pipeline(saved.body, createWriteStream(tmp, { mode: 0o600 }), { signal: AbortSignal.any([this.cancelBoots.signal, AbortSignal.timeout(60_000)]) });
-      if ((await stat(tmp)).size !== doc.data.lastSnapshot.bytes) throw new Error("The saved disk is incomplete.");
+      if (saved.size > maxDiskBytes || bytes > maxDiskBytes) {
+        await saved.body.cancel();
+        throw new Error(`The saved disk is larger than ${maxDiskBytes / 1024 ** 2} MiB, so it was not restored.`);
+      }
+      const digest = createHash("sha256");
+      let received = 0;
+      const counted = saved.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, out) {
+          received += chunk.byteLength;
+          if (received > bytes) throw new Error("The saved disk is larger than recorded, so it was not restored.");
+          digest.update(chunk);
+          out.enqueue(chunk);
+        },
+      }));
+      await pipeline(Readable.fromWeb(counted as never), createWriteStream(tmp, { mode: 0o600 }), { signal: AbortSignal.any([this.cancelBoots.signal, AbortSignal.timeout(60_000)]) });
+      if ((await stat(tmp)).size !== bytes) throw new Error("The saved disk is incomplete.");
+      const expected = saved.metadata.sha256;
+      // Snapshots from before checksums were recorded have none; their size was checked above.
+      if (expected === undefined) this.ctx.log("coordinator", "restoring a snapshot that has no checksum", { computerId: doc.data.id });
+      else if (digest.digest("hex") !== expected) throw new Error("The saved disk does not match its checksum, so it was not restored.");
       await rename(tmp, disk);
       await writeFile(disk + ".etag", saved.etag, { mode: 0o600 });
     } finally { await rm(tmp, { force: true }); }
@@ -243,6 +313,10 @@ export class Coordinator implements ComputerCoordinator {
     if (this.closing) throw unavailable();
     const bot = await this.bot(botId);
     if (!bot.computer.enabled) throw new CoordinatorError("disabled", "This bot's computer is disabled.");
+    if (bot.computer.memoryMiB > this.limits.maxMemoryMiB) {
+      throw new CoordinatorError("boot_failed",
+        `This bot's computer asks for ${bot.computer.memoryMiB} MiB of memory, but this server allows at most ${this.limits.maxMemoryMiB} MiB. Lower the bot's computer memory.`);
+    }
     const doc = await this.reconcile(await this.seed(bot));
     const id = doc.data.id;
     if (doc.data.hostId && doc.data.hostId !== this.ctx.config.hostId) throw foreign(doc.data);
@@ -349,7 +423,8 @@ export class Coordinator implements ComputerCoordinator {
       throw new Error("Lease duration must be positive.");
     }
     return this.admit(botId, async (doc, policy) => {
-      const ttl = (options.ttlSeconds ?? policy.leaseTtlSeconds) * 1000;
+      // A holder may ask for less than the policy's lease, never more: longer work renews with heartbeats.
+      const ttl = Math.min(options.ttlSeconds ?? policy.leaseTtlSeconds, policy.leaseTtlSeconds) * 1000;
       const at = this.ctx.now();
       const lease: Lease = { id: newId("lease", at), holder: options.holder, acquiredAt: at, expiresAt: at + ttl };
       await this.save(doc, { state: "busy", leases: [...doc.data.leases, lease], idleSince: undefined, shutdownAt: undefined, lastActivityAt: at }, "leased");
@@ -382,7 +457,7 @@ export class Coordinator implements ComputerCoordinator {
     };
     return {
       computerId: id, leaseId,
-      exec: (command, options = {}) => activity(vm => vm.exec(command, options)),
+      exec: (command, options = {}) => activity(vm => vm.exec(command, { ...options, timeoutMs: Math.min(options.timeoutMs ?? 60_000, maxExecMs) })),
       readFile: path => activity(vm => vm.readFile(path)),
       writeFile: (path, content) => activity(vm => vm.writeFile(path, content)),
       heartbeat: () => this.serial(id, async () => {
@@ -420,17 +495,24 @@ export class Coordinator implements ComputerCoordinator {
     }
     return doc;
   }
-  private async upload(doc: ComputerDoc, guest: Guest) {
+  /**
+   * Uploads the data disk. With a running guest, its disks are flushed and the
+   * image copied in one step of guest time (crash-consistent). Without one (the
+   * guest powered off), the local image is a cleanly unmounted file system.
+   */
+  private async upload(doc: ComputerDoc, guest?: Guest) {
     const tmp = this.path(doc.data.id) + "." + newId("snap", this.ctx.now());
     const key = `computers/${doc.data.id}/disk.img`;
     try {
-      await guest.sync(tmp);
-      const source = createReadStream(tmp);
+      const image = guest ? tmp : this.path(doc.data.id);
+      if (guest) await guest.sync(tmp);
+      const sha256 = await fileSha256(image);
+      const source = createReadStream(image);
       try {
         const body = Readable.toWeb(source, {
           strategy: { highWaterMark: 64 * 1024, size: chunk => chunk.byteLength },
         }) as ReadableStream<Uint8Array>;
-        const info = await deadline(this.ctx.objects.put(key, body), 30_000, "Disk upload timed out.");
+        const info = await deadline(this.ctx.objects.put(key, body, { metadata: { sha256 } }), 30_000, "Disk upload timed out.");
         await writeFile(this.path(doc.data.id) + ".etag", info.etag, { mode: 0o600 });
         return await this.save(doc, { lastSnapshot: { key, bytes: info.size, at: this.ctx.now() } }, "snapshot");
       } finally { source.destroy(); }
@@ -473,16 +555,8 @@ export class Coordinator implements ComputerCoordinator {
     const policy = await this.getPolicy();
     doc = await this.expire(doc, policy);
     if (doc.data.leases.length && !options.force) throw new CoordinatorError("leased", "The computer has active leases.");
-    let snapshotFailed = false;
-    if (options.snapshot ?? policy.snapshotOnShutdown) {
-      try { doc = await this.upload(doc, guest); }
-      catch (error) {
-        // Keep an interactive guest available for retry. During server shutdown
-        // preserve the local disk with a clean poweroff even if the upload failed.
-        if (!this.closing) throw error;
-        snapshotFailed = true;
-      }
-    }
+    // The snapshot is taken after a clean poweroff, forced stops included, so it
+    // holds an unmounted file system rather than a copy of a live one.
     doc = await transition(this.ctx, this.session, doc, { state: "stopping", leases: [], idleSince: undefined, shutdownAt: undefined }, [
       { type: "stopping", detail: options.reason }, ...(options.reason === "evicted" ? [{ type: "evicted" as const }] : []),
     ]);
@@ -493,10 +567,15 @@ export class Coordinator implements ComputerCoordinator {
       await this.save(doc, { ...offline, state: "failed", error: "The computer could not shut down cleanly." }, "failed");
       throw error;
     } finally { this.guests.delete(id); }
-    if (snapshotFailed) {
-      const error = "The computer powered off but its snapshot failed.";
-      await this.save(doc, { ...offline, state: "failed", error }, "failed");
-      throw new Error(error);
+    if (options.snapshot ?? policy.snapshotOnShutdown) {
+      try { doc = await this.upload(doc); }
+      catch (cause) {
+        // The local disk is kept and is used again by the next boot on this host.
+        const error = "The computer powered off but its snapshot failed.";
+        this.ctx.log("coordinator", "snapshot after poweroff failed", { computerId: id, error: cause instanceof Error ? cause.message : String(cause) });
+        await this.save(doc, { ...offline, state: "failed", error }, "failed");
+        throw new Error(error, { cause });
+      }
     }
     return (await this.save(doc, { ...offline, state: "stopped" }, "stopped")).data;
   }

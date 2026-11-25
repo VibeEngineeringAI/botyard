@@ -8,8 +8,12 @@ import type { Config } from "../context.ts";
 
 const DAY = 86_400_000;
 
-/** Native shells. They authenticate with bearer tokens, so they get CORS but never cookies. */
-const DEFAULT_APP_ORIGINS = ["app://botyard", "capacitor://localhost", "https://localhost", "http://localhost"];
+/**
+ * Native shells. They authenticate with bearer tokens, so they get CORS but never cookies.
+ * Not `http://localhost`: any program on the visitor's machine can serve a page there.
+ * An Android build for plain-http servers (androidScheme "http") needs it in BOTYARD_APP_ORIGINS.
+ */
+const DEFAULT_APP_ORIGINS = ["app://botyard", "capacitor://localhost", "https://localhost"];
 const DEFAULT_APP_REDIRECTS = ["botyard://auth"];
 
 export interface OidcSettings {
@@ -195,6 +199,24 @@ export function clientAddress(c: Context, settings: AuthSettings): string {
   }
   const incoming = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming;
   return incoming?.socket?.remoteAddress ?? "unknown";
+}
+
+/**
+ * Headers on every response this server sends (the API, webhook ingest and
+ * error answers). Set before the handler runs so they survive thrown errors.
+ * API answers carry sessions and personal data, so no cache may keep them; a
+ * handler that chose its own Cache-Control keeps it.
+ */
+export function securityHeaders(): MiddlewareHandler {
+  return async (c, next) => {
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("Referrer-Policy", "no-referrer");
+    c.header("Cache-Control", "no-store");
+    await next();
+    if (!c.res.headers.has("Cache-Control")) c.res.headers.set("Cache-Control", "no-store");
+    c.res.headers.set("X-Content-Type-Options", "nosniff");
+    c.res.headers.set("Referrer-Policy", "no-referrer");
+  };
 }
 
 /** Compares two secrets without leaking where they differ or how long the expected one is. */

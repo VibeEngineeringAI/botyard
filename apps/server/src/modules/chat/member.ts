@@ -12,9 +12,9 @@ type Part = Record<string, unknown>;
 
 export const isMemberViewer = (viewer: Viewer | undefined) => viewer?.role === "member";
 
-/** A conversation without its routing state (`pinnedTier`, `complexity`). */
-export function memberConversation(conversation: Conversation): Omit<Conversation, "pinnedTier" | "complexity"> {
-  const { pinnedTier: _pinned, complexity: _complexity, ...rest } = conversation;
+/** A conversation without its routing state (pins and per-conversation or per-bot tiers). */
+export function memberConversation(conversation: Conversation): Omit<Conversation, "pinnedTier" | "complexity" | "complexityByBot"> {
+  const { pinnedTier: _pinned, complexity: _complexity, complexityByBot: _byBot, ...rest } = conversation;
   return rest;
 }
 

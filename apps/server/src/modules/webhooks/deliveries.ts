@@ -1,4 +1,4 @@
-import { ConditionFailedError, KEY_PATTERN, keys, type WebhookDelivery, type WebhookTarget } from "@botyard/core";
+import { ConditionFailedError, KEY_PATTERN, keys, type Doc, type TransactOp, type WebhookDelivery, type WebhookTarget } from "@botyard/core";
 import { type AppContext, need, notFound } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
 
@@ -16,6 +16,23 @@ export function publish(ctx: AppContext, d: Delivery, status: WebhookDelivery["s
   ctx.events.publish({ type: "webhook.delivery", endpointId: d.endpointId, deliveryId: d.id, status });
 }
 
+/**
+ * How many of an endpoint's deliveries wait to be processed, kept in the
+ * endpoint's partition and changed in the same transaction as each status
+ * change, so ingest can refuse new deliveries when the backlog is full.
+ */
+export const backlogKey = "backlog";
+export type Backlog = { count: number };
+export const isWaiting = (status: WebhookDelivery["status"]) => status === "received" || status === "processing" || status === "retrying";
+
+/** The write that moves the backlog by `delta` (conditional on the version read). */
+export function backlogOp(backlog: Doc<Backlog> | null, delta: number): TransactOp {
+  return {
+    type: "put", sk: backlogKey, data: { count: Math.max(0, (backlog?.data.count ?? 0) + delta) } satisfies Backlog,
+    condition: backlog ? { version: backlog.version } : "absent",
+  };
+}
+
 export async function change(ctx: AppContext, ref: Reference, edit: (d: Delivery) => Delivery | null) {
   const pk = keys.hookPartition(ref.endpointId);
   for (;;) {
@@ -23,8 +40,11 @@ export async function change(ctx: AppContext, ref: Reference, edit: (d: Delivery
     if (!doc) throw notFound("Webhook delivery");
     const next = edit(doc.data);
     if (!next) return doc.data;
+    const delta = Number(isWaiting(next.status)) - Number(isWaiting(doc.data.status));
     try {
-      await ctx.docs.put(pk, doc.sk, next, { condition: { version: doc.version }, expiresAt: doc.expiresAt });
+      const write: TransactOp = { type: "put", sk: doc.sk, data: next, condition: { version: doc.version }, ...(doc.expiresAt ? { expiresAt: doc.expiresAt } : {}) };
+      if (delta) await ctx.docs.transact(pk, [write, backlogOp(await ctx.docs.get<Backlog>(pk, backlogKey), delta)]);
+      else await ctx.docs.put(pk, doc.sk, next, { condition: { version: doc.version }, expiresAt: doc.expiresAt });
       if (next.status !== doc.data.status) publish(ctx, next);
       return next;
     } catch (error) {

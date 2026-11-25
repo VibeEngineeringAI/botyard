@@ -3,7 +3,7 @@ import { Navigate, Outlet, useRouter, useRouterState } from "@tanstack/react-rou
 import { useEffect, type ReactNode } from "react";
 import type { PublicUser } from "@botyard/core";
 import { api, ApiError, errorMessage } from "../../lib/api.ts";
-import { authCodeFromDeepLink, onDeepLink } from "../../lib/native.ts";
+import { onDeepLink, parseAuthDeepLink } from "../../lib/native.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { onSignedOut } from "../../lib/session.ts";
 import { ViewerProvider } from "../../lib/viewer.tsx";
@@ -23,7 +23,9 @@ export function isPublicPath(pathname: string): boolean {
  * A 401 from anywhere ends the session and lands on sign-in, keeping the path.
  */
 export function AppRoot({ shell }: { shell: ReactNode }) {
-  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  // Decide by what the outlet is rendering, not the location: while a redirect to /sign-in loads, the location
+  // already says /sign-in but the outlet still shows the protected page, which must stay inside the gate.
+  const pathname = useRouterState({ select: (s) => s.matches.at(-1)?.pathname ?? s.location.pathname });
   useSessionEnd();
   useAuthDeepLinks();
   if (isPublicPath(pathname)) return <Outlet />;
@@ -48,14 +50,20 @@ function useSessionEnd() {
   );
 }
 
-/** Mobile: single sign-on comes back as an app link; hand its code to the /auth screen. */
+/**
+ * Mobile: single sign-on comes back as an app link. A code goes to the /auth
+ * screen (which trades it only for a flow this device started); a failure is
+ * shown on the sign-in screen.
+ */
 function useAuthDeepLinks() {
   const router = useRouter();
   useEffect(
     () =>
       onDeepLink((url) => {
-        const code = authCodeFromDeepLink(url);
-        if (code) void router.navigate({ to: "/auth", search: { code }, replace: true });
+        const link = parseAuthDeepLink(url);
+        if (!link) return;
+        if ("code" in link) void router.navigate({ to: "/auth", search: { code: link.code }, replace: true });
+        else void router.navigate({ to: "/sign-in", search: { authError: link.authError }, replace: true });
       }),
     [router],
   );

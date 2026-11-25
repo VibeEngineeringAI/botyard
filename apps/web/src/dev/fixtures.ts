@@ -11,7 +11,7 @@
  *   auth=setup       a server with no users yet: the app shows first-run setup
  *   sso=1            the server also offers single sign-on ("Pocket ID")
  */
-import { forMemberBot, forMemberMessage, forMemberStreamMetadata, type Bot, type Checkpoint, type Computer, type Conversation, type Message, type PublicUser, type Routine } from "@botyard/core";
+import { forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage, forMemberStreamMetadata, type Bot, type Checkpoint, type Computer, type Conversation, type Message, type PublicUser, type PublicWebhookEndpoint, type Routine, type RoutineRun } from "@botyard/core";
 import { setFetch } from "../lib/api.ts";
 import { setThemePreference } from "../lib/theme.ts";
 
@@ -52,8 +52,8 @@ const bot = (id: string, name: string, role: string, color: string, glyph: Bot["
 });
 
 export const fixtureBots: Bot[] = [
-  bot("b_atlas", "Atlas", "Research", "#6D4AD9", "circle", "anthropic/claude-sonnet-5.5"),
-  bot("b_juno", "Juno", "Ops", "#2E6F9E", "triangle", "openai/gpt-6-mini"),
+  { ...bot("b_atlas", "Atlas", "Research", "#6D4AD9", "circle", "anthropic/claude-sonnet-5.5"), createdBy: "u_ada" },
+  { ...bot("b_juno", "Juno", "Ops", "#2E6F9E", "triangle", "openai/gpt-6-mini"), createdBy: "u_mo" },
   bot("b_pike", "Pike", "Support triage", "#9C3D78", "hex", "google/gemini-3-flash"),
   bot("b_wren", "Wren", "Release notes", "#6B7A1E", "bars", "openrouter/auto"),
 ];
@@ -231,6 +231,16 @@ export const fixtureMessages: Record<string, Message[]> = {
     ),
   ],
   g_launch: [
+    {
+      ...msg(
+        "g0",
+        "g_launch",
+        user,
+        [text("Here's the tracker screenshot from the old dashboard."), { type: "file", mediaType: "image/png", filename: "tracker.png", url: "http://10.255.255.1/probe.png" }],
+        at(199),
+      ),
+      userId: "u_sam",
+    },
     msg("g1", "g_launch", user, [text("@Wren draft the v2.4 release notes. @Atlas give Wren the list of merged PRs since v2.3. @Juno confirm what actually shipped to production.")], at(200)),
     msg(
       "g2",
@@ -261,8 +271,28 @@ export const fixtureMessages: Record<string, Message[]> = {
 };
 
 const routines: Routine[] = [
-  { id: "r1", name: "Morning brief", botId: "b_atlas", prompt: "Summarise overnight activity.", trigger: { type: "schedule", cron: "0 8 * * 1-5", timezone: "UTC" }, enabled: true, createdAt: 0, updatedAt: 0 },
-  { id: "r2", name: "Competitor watch", botId: "b_atlas", prompt: "Read {{payload}}", trigger: { type: "webhook", endpointId: "rss-watch" }, enabled: true, createdAt: 0, updatedAt: 0 },
+  { id: "r1", name: "Morning brief", botId: "b_atlas", prompt: "Summarise overnight activity.", trigger: { type: "schedule", cron: "0 8 * * 1-5", timezone: "UTC" }, enabled: true, createdAt: 0, updatedAt: 0, createdBy: "u_ada", lastRunAt: at(-160), lastRunStatus: "succeeded" },
+  { id: "r2", name: "Competitor watch", botId: "b_atlas", prompt: "Read {{payload}}", trigger: { type: "webhook", endpointId: "rss-watch" }, enabled: true, createdAt: 0, updatedAt: 0, createdBy: "u_ada" },
+  { id: "r3", name: "Mo's standup notes", botId: "b_juno", prompt: "Collect what I did yesterday.", trigger: { type: "schedule", cron: "30 8 * * 1-5", timezone: "UTC" }, enabled: true, createdAt: 0, updatedAt: 0, createdBy: "u_mo", lastRunAt: at(-130), lastRunStatus: "succeeded" },
+  { id: "r4", name: "Sam's weekly report", botId: "b_wren", prompt: "", trigger: { type: "manual" }, enabled: false, createdAt: 0, updatedAt: 0, createdBy: "u_sam", lastRunAt: at(-3000), lastRunStatus: "failed" },
+];
+/** Routines and endpoints are their creator's: members get only their own (admins everyone's). */
+const ownedFor = <T extends { createdBy?: string }>(items: T[]) => (isMember() ? items.filter((i) => i.createdBy === viewer().id) : items);
+const runsFor = (routine: Routine): RoutineRun[] => {
+  const others = !isMember() && routine.createdBy !== viewer().id;
+  return [0, 1, 2].map((i) => ({
+    id: `run_${routine.id}_${i}`, routineId: routine.id, botId: routine.botId, status: i === 2 ? "failed" : "succeeded", trigger: "schedule", dedupeKey: `k${i}`,
+    queuedAt: at(-160 - i * 1440), startedAt: at(-160 - i * 1440), finishedAt: at(-158 - i * 1440),
+    // An admin gets someone else's runs as metadata only.
+    ...(others ? {} : { conversationId: `run_conv_${i}`, resultPreview: i === 2 ? undefined : "Three items need attention today." }),
+    ...(i === 2 ? { error: "The bot's computer did not start in time." } : {}),
+  }));
+};
+const endpoints: PublicWebhookEndpoint[] = [
+  {
+    id: "rss-watch", name: "Competitor RSS", url: `${location.origin}/hooks/rss-watch`, hasSecret: true, enabled: true, maxAttempts: 5, createdAt: at(-9000), updatedAt: at(-9000), createdBy: "u_ada",
+    signature: { scheme: "hmac-sha256", toleranceSeconds: 300 }, idempotency: { source: "header", ttlSeconds: 86_400 }, target: { type: "routine", routineId: "r2" },
+  },
 ];
 
 function json(body: unknown, status = 200): Response {
@@ -302,7 +332,7 @@ const streamMeta = (meta: Record<string, unknown>) => (isMember() ? forMemberStr
 const botsFor = () => (isMember() ? fixtureBots.map((b) => forMemberBot(b) as Bot) : fixtureBots);
 const messagesFor = (id: string) => (fixtureMessages[id] ?? []).map((m) => (isMember() ? forMemberMessage(m) : m));
 const checkpointsFor = (id: string) =>
-  (fixtureCheckpoints[id] ?? []).map((cp) => (isMember() ? ({ ...cp, model: undefined } as unknown as Checkpoint) : cp));
+  (fixtureCheckpoints[id] ?? []).map((cp) => (isMember() ? forMemberCheckpoint(cp) : cp));
 const forbidden = () => json({ error: { code: "forbidden", message: "Only an admin can do this." } }, 403);
 
 export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
@@ -328,9 +358,41 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
   if (p === "/api/events") return new Response(new ReadableStream({ start() {} }), { headers: { "Content-Type": "text/event-stream" } });
   if (p === "/api/chat" && method === "POST") return chatStream();
   if (p === "/api/bots") return json({ items: botsFor() });
-  if (p === "/api/computers") return json({ items: fixtureComputers() });
+  if ((m = p.match(/^\/api\/bots\/([^/]+)$/))) {
+    const b = botsFor().find((x) => x.id === m![1]);
+    return b ? json(b) : json({ error: { code: "not_found", message: "That bot doesn't exist." } }, 404);
+  }
+  if (p === "/api/computers") return json({ items: isMember() ? fixtureComputers().map(forMemberComputer) : fixtureComputers() });
+  if (p === "/api/computers/events") return json({ items: [] });
+  if ((m = p.match(/^\/api\/computers\/([^/]+)\/stop$/))) {
+    const c = fixtureComputers().find((x) => x.id === m![1]);
+    const force = (JSON.parse(String(init?.body ?? "{}")) as { force?: boolean }).force === true;
+    if (c && c.leases.length && !force) return json({ error: { code: "leased", message: "The computer is in use." } }, 409);
+    return c ? json({ ...c, state: "stopped", leases: [] }) : json({ error: { code: "not_found", message: "No such computer." } }, 404);
+  }
+  if (p === "/api/coordinator/policy") return json({ maxConcurrent: 4, idleTimeoutSeconds: 600, evictLruWhenFull: true, snapshotOnShutdown: true, maxLifetimeSeconds: 0, leaseTtlSeconds: 120 });
   if (p === "/api/conversations") return json({ items: fixtureConversations });
-  if (p === "/api/routines") return json({ items: routines });
+  if (p === "/api/routines") return json({ items: ownedFor(routines) });
+  if (p === "/api/routines/describe-cron") return json({ valid: true, description: "Every weekday at 08:00", next: [at(1440), at(2880)] });
+  if ((m = p.match(/^\/api\/routines\/([^/]+)\/runs$/))) {
+    const r = ownedFor(routines).find((x) => x.id === m![1]);
+    return r ? json({ items: runsFor(r) }) : json({ error: { code: "not_found", message: "That routine doesn't exist." } }, 404);
+  }
+  if ((m = p.match(/^\/api\/routines\/([^/]+)$/))) {
+    const r = ownedFor(routines).find((x) => x.id === m![1]);
+    return r ? json(r) : json({ error: { code: "not_found", message: "That routine doesn't exist." } }, 404);
+  }
+  if (p === "/api/webhooks") return json({ items: ownedFor(endpoints) });
+  if ((m = p.match(/^\/api\/webhooks\/([^/]+)\/deliveries$/))) return json({ items: [] });
+  if ((m = p.match(/^\/api\/webhooks\/([^/]+)$/))) {
+    const e = ownedFor(endpoints).find((x) => x.id === m![1]);
+    return e ? json(e) : json({ error: { code: "not_found", message: "That endpoint doesn't exist." } }, 404);
+  }
+  if ((m = p.match(/^\/api\/conversations\/([^/]+)\/people$/))) {
+    const c = fixtureConversations.find((x) => x.id === m![1]);
+    const ids = c ? [c.ownerId, ...(c.memberIds ?? [])] : [];
+    return json({ items: fixtureUsers.filter((u) => ids.includes(u.id)).map((u) => ({ id: u.id, name: u.name })) });
+  }
   if ((m = p.match(/^\/api\/conversations\/([^/]+)$/))) {
     const c = fixtureConversations.find((x) => x.id === m![1]);
     return c ? json(c) : json({ error: { code: "not_found", message: "That chat doesn't exist." } }, 404);

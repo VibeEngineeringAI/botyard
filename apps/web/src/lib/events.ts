@@ -16,6 +16,7 @@ import type { Computer, WorkspaceEvent } from "@botyard/core";
 import { authedFetch, type List } from "./api.ts";
 import { apiUrl } from "./connection.ts";
 import { qk } from "./queryKeys.ts";
+import { endSession } from "./session.ts";
 
 type Listener = (e: WorkspaceEvent) => void;
 const listeners = new Set<Listener>();
@@ -78,9 +79,12 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
       void client.invalidateQueries({ queryKey: qk.conversations.checkpoints(e.conversationId) });
       void client.invalidateQueries({ queryKey: qk.conversations.detail(e.conversationId) });
       return;
-    case "routing.decision":
+    // Admin-only events (the server never sends them to members).
     case "models.changed":
-      // Admin-only; the models and routing pages subscribe themselves.
+      void client.invalidateQueries({ queryKey: qk.models.all });
+      return;
+    case "routing.decision":
+      void client.invalidateQueries({ queryKey: qk.routing.all });
       return;
     case "install.changed":
       void client.invalidateQueries({ queryKey: qk.marketplace.all });
@@ -149,21 +153,26 @@ export function useEventStreamStatus(): StreamStatus {
 
 /**
  * Parses a text/event-stream body. Calls `onData` with each event's data
- * (multi-line `data:` fields joined with "\n"). Exported for tests.
+ * (multi-line `data:` fields joined with "\n") and its `event:` name ("" for
+ * an unnamed event). Exported for tests.
  */
-export async function readEventStream(body: ReadableStream<Uint8Array>, onData: (data: string) => void): Promise<void> {
+export async function readEventStream(body: ReadableStream<Uint8Array>, onData: (data: string, event: string) => void): Promise<void> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
   let data: string[] = [];
+  let event = "";
   const takeLine = (line: string) => {
     if (line === "") {
-      if (data.length) onData(data.join("\n"));
+      if (data.length) onData(data.join("\n"), event);
       data = [];
+      event = "";
     } else if (line.startsWith("data:")) {
       data.push(line.slice(5).replace(/^ /, ""));
+    } else if (line.startsWith("event:")) {
+      event = line.slice(6).trim();
     }
-    // `event:`, `id:`, `retry:` and `:` comments are not used by this server.
+    // `id:`, `retry:` and `:` comments are not used by this server.
   };
   for (;;) {
     const { value, done } = await reader.read();
@@ -216,7 +225,14 @@ function start(onOpen: () => void) {
         attempt = 0;
         setStatus("open");
         onOpen();
-        await readEventStream(res.body, (raw) => {
+        let signedOut = false;
+        await readEventStream(res.body, (raw, name) => {
+          // The session ended (signed out elsewhere, password or role changed): sign in again, never reconnect.
+          if (name === "signed-out") {
+            signedOut = true;
+            return;
+          }
+          if (name && name !== "message") return; // `ready`, `ping`
           let e: WorkspaceEvent;
           try {
             e = JSON.parse(raw) as WorkspaceEvent;
@@ -225,6 +241,12 @@ function start(onOpen: () => void) {
           }
           if (e && typeof e.type === "string") dispatchWorkspaceEvent(e);
         });
+        if (signedOut) {
+          ac.abort();
+          setStatus("offline");
+          endSession("expired");
+          return;
+        }
       } catch {
         // Fall through to the reconnect below.
       }

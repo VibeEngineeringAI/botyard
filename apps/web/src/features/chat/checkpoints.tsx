@@ -6,7 +6,10 @@
  */
 import { useMutation, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { useState } from "react";
-import type { Checkpoint, Message } from "@botyard/core";
+import type { Checkpoint, MemberCheckpoint, Message } from "@botyard/core";
+
+/** What the server sends: admins get the full checkpoint, members `MemberCheckpoint` (no model, no token counts). */
+export type ViewCheckpoint = Checkpoint | MemberCheckpoint;
 import { api, ApiError, errorMessage, type List } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
@@ -16,7 +19,7 @@ import { Button, Drawer, Icon, useToast } from "../../ui/index.ts";
 export function useCheckpoints(conversationId: string) {
   return useQuery({
     queryKey: qk.conversations.checkpoints(conversationId),
-    queryFn: async (): Promise<Checkpoint[]> => {
+    queryFn: async (): Promise<ViewCheckpoint[]> => {
       try {
         return (await api.conversations.checkpoints(conversationId)).items;
       } catch (err) {
@@ -68,13 +71,13 @@ export function usePinMessage(conversationId: string) {
  * Where the marker goes: after `coversThrough` when that message is loaded,
  * otherwise at the top (every loaded message is newer than the covered ones).
  */
-export function markerPlacement(checkpoint: Checkpoint | undefined, messageIds: readonly string[]): { afterId?: string; atTop: boolean } | null {
+export function markerPlacement(checkpoint: ViewCheckpoint | undefined, messageIds: readonly string[]): { afterId?: string; atTop: boolean } | null {
   if (!checkpoint) return null;
   if (messageIds.includes(checkpoint.coversThrough)) return { afterId: checkpoint.coversThrough, atTop: false };
   return { atTop: true };
 }
 
-export function CheckpointMarker({ checkpoints }: { checkpoints: Checkpoint[] }) {
+export function CheckpointMarker({ checkpoints }: { checkpoints: ViewCheckpoint[] }) {
   const [open, setOpen] = useState(false);
   const newest = checkpoints[0];
   if (!newest) return null;
@@ -102,7 +105,7 @@ const reasonText: Record<Checkpoint["reason"], string> = {
   manual: "Asked for in this chat",
 };
 
-export function SummaryViewer({ checkpoints }: { checkpoints: Checkpoint[] }) {
+export function SummaryViewer({ checkpoints }: { checkpoints: ViewCheckpoint[] }) {
   const [newest, ...older] = checkpoints;
   if (!newest) return null;
   return (
@@ -131,10 +134,12 @@ export function SummaryViewer({ checkpoints }: { checkpoints: Checkpoint[] }) {
   );
 }
 
-function CheckpointRow({ checkpoint: cp, current }: { checkpoint: Checkpoint; current: boolean }) {
-  // Members should get checkpoints without the model; don't rely on that alone.
+function CheckpointRow({ checkpoint: cp, current }: { checkpoint: ViewCheckpoint; current: boolean }) {
+  // Members get checkpoints without the model or token counts; don't rely on that alone for the model.
   const { isAdmin } = useViewer();
-  const model = isAdmin ? cp.model?.model : undefined;
+  const full = "model" in cp && cp.model ? (cp as Checkpoint) : null;
+  const model = isAdmin ? full?.model.model : undefined;
+  const tokens = "tokensBefore" in cp && typeof cp.tokensBefore === "number" && typeof cp.tokensAfter === "number" ? cp : null;
   return (
     <li className="flex flex-col gap-1 rounded-panel border border-line px-3.5 py-2.5 text-[13px]">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -146,12 +151,14 @@ function CheckpointRow({ checkpoint: cp, current }: { checkpoint: Checkpoint; cu
       <span>
         Covers {cp.messagesCovered} {cp.messagesCovered === 1 ? "message" : "messages"} · {reasonText[cp.reason] ?? cp.reason}
       </span>
-      <span className="font-mono text-[12px] text-subtle">
-        {cp.tokensBefore.toLocaleString("en-US")} → {cp.tokensAfter.toLocaleString("en-US")} tokens
-      </span>
-      {model && (
+      {tokens && (
+        <span className="font-mono text-[12px] text-subtle">
+          {tokens.tokensBefore.toLocaleString("en-US")} → {tokens.tokensAfter.toLocaleString("en-US")} tokens
+        </span>
+      )}
+      {model && full && (
         <span className="truncate font-mono text-[12px] text-subtle">
-          {cp.model.provider ? `${cp.model.provider} · ` : ""}
+          {full.model.provider ? `${full.model.provider} · ` : ""}
           {model}
         </span>
       )}

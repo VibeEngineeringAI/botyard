@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Used only when the app was synced with BOTYARD_LAN_HTTP=1 (server.cleartext in capacitor.config.json),
+  so the app can reach a Botyard server on a trusted home network over plain HTTP. Android cannot limit
+  cleartext to private address ranges, so this allows plain HTTP to any host: the session token and
+  conversations then travel unencrypted. Never ship this variant to a store.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

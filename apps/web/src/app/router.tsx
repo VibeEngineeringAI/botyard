@@ -39,7 +39,10 @@ const authCallbackRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/auth",
   component: AuthCallbackPage,
-  validateSearch: (search: Record<string, unknown>): { code?: string } => (typeof search.code === "string" ? { code: search.code } : {}),
+  validateSearch: (search: Record<string, unknown>): { code?: string; authError?: string } => ({
+    ...(typeof search.code === "string" ? { code: search.code } : {}),
+    ...(typeof search.authError === "string" ? { authError: search.authError } : {}),
+  }),
 });
 
 const indexRoute = createRoute({

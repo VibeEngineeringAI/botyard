@@ -153,8 +153,10 @@ export function catalog(ctx: AppContext) {
     const after = eligible.length > batch.length ? batch.at(-1)!.sk : null;
     if (seedAfter) return { ops, seedAfter: after, result: Boolean(after) };
     if (!models.length) return { ops: [], result: false };
-    const ids = models.slice(0, 8).map(p => p.id);
-    const tasks = Object.fromEntries(TaskKind.options.map(task => [task, TIERED_TASKS.includes(task)
+    // Keep the demo profile available for deliberate selection. Empty tasks
+    // use the directory fallback until a real provider is configured.
+    const ids = models.filter(p => p.provider !== "prv_demo").slice(0, 8).map(p => p.id);
+    const tasks = Object.fromEntries((ids.length ? TaskKind.options : []).map(task => [task, TIERED_TASKS.includes(task)
       ? { simple: ids, standard: ids, complex: ids } : { standard: ids.slice(0, 1) }]));
     const policy = ModelPolicy.parse({
       ...stamps, id: newId("mpl", now), name: "Standard", tasks, compaction: {}, complexity: {}, isDefault: !defaultId,

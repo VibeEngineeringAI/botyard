@@ -5,7 +5,7 @@ import { cn } from "../../lib/cn.ts";
 import { ColumnHeader, EmptyState, Icon, IconButton, Pill, QueryState, SectionLabel, sideNavItem } from "../../ui/index.ts";
 import { ModelsIcon, RoutingIcon } from "../../ui/modelIcons.tsx";
 import { NewPolicyDialog } from "./NewPolicyDialog.tsx";
-import { useModelsLiveEvents, usePolicies, useProfiles } from "./hooks.ts";
+import { usePolicies, useProfiles } from "./hooks.ts";
 
 /**
  * /models and /routing (admin only): a 280px column with Profiles, the
@@ -13,7 +13,6 @@ import { useModelsLiveEvents, usePolicies, useProfiles } from "./hooks.ts";
  * phones the column is its own screen and each entry opens full screen.
  */
 export function ModelsLayout({ children }: { children?: ReactNode }) {
-  useModelsLiveEvents();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   // /models and /models/policies are the column itself on phones; everything else is a detail screen.
   const inDetail = !/^\/models\/?$/.test(pathname) && !/^\/models\/policies\/?$/.test(pathname);

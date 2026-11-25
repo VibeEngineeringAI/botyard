@@ -28,7 +28,7 @@ async function setup(options: CreateAppOptions = {}) {
   return { ...a, request, profile, policy, service: a.ctx.services.models! };
 }
 
-async function provider(docs: BotyardApp["ctx"]["docs"], id = "p", kind: Provider["kind"] = "mock") {
+async function provider(docs: BotyardApp["ctx"]["docs"], id = "p", kind: Provider["kind"] = id === "prv_demo" ? "mock" : "openai-compatible") {
   await docs.put(keys.workspace, keys.provider(id), Provider.parse({ id, name: id, kind, createdAt: 0, updatedAt: 0 }));
 }
 
@@ -120,10 +120,11 @@ it.each([false, true])("seeds once across two apps after providers appear, OpenR
   expect(demo).toMatchObject({ label: "Built-in demo model", model: "demo" });
   if (router) expect(profiles).toContainEqual(expect.objectContaining({ tier: "medium", model: "openrouter/auto" }));
   expect(policy).toMatchObject({ name: "Standard", isDefault: true, complexity: ComplexitySettings.parse({}), compaction: CompactionSettings.parse({}) });
+  const ids = profiles.filter(p => p.provider !== "prv_demo").map(p => p.id);
   for (const task of ["chat", "unattended", "tool-use"] as const) {
-    for (const tier of ["simple", "standard", "complex"] as const) expect(policy!.tasks[task]![tier]).toEqual(expect.arrayContaining(profiles.map(p => p.id)));
+    for (const tier of ["simple", "standard", "complex"] as const) expect(policy!.tasks[task]?.[tier] ?? []).toEqual(ids);
   }
-  for (const task of ["title", "classify", "route", "summarize"] as const) expect(policy!.tasks[task]?.standard).toEqual([demo.id]);
+  for (const task of ["title", "classify", "route", "summarize"] as const) expect(policy!.tasks[task]?.standard ?? []).toEqual(ids);
   await setup(options);
   expect((await docs.query(keys.workspace, { prefix: keys.modelPolicy("") })).items).toHaveLength(1);
 });
@@ -165,7 +166,7 @@ it("resolves enabled profiles by tier, fills absent tasks, and deduplicates pinn
     } })).status).toBe(200);
     const { candidates } = await a.service.resolve("b", task satisfies TaskKind, tier satisfies ComplexityTier);
     const light = ["title", "route", "classify", "summarize"].includes(task);
-    expect(candidates.map(c => c.model)).toEqual([...new Set([expected, light && "cheap", "m", "backup", "demo"].filter(Boolean))]);
+    expect(candidates.map(c => c.model)).toEqual([...new Set([expected, light && "cheap", "m", "backup"].filter(Boolean))]);
     if (expected) expect(candidates[0]).toMatchObject({ profileId: ids.get(expected), contextTokens: 12345, supports: { tools: false }, price: { inputPerMTok: 1 } });
   }
 });
@@ -177,6 +178,8 @@ it("uses no storage on warm calls, invalidates local writes and revalidates remo
   const p = await a.policy("first");
   const q = await a.policy("second");
   expect((await a.service.policyForBot("b"))?.id).toBe(p.id);
+  await provider(options.docs);
+  await a.service.resolve("b", "chat", "complex");
   const get = vi.spyOn(options.docs, "get");
   const query = vi.spyOn(options.docs, "query");
   await a.service.resolve("b", "chat", "complex");
@@ -224,9 +227,9 @@ it("preserves profile order within a tier, with pins and with no policy", async 
   const one = await a.profile("one");
   const two = await a.profile("two");
   await a.policy("P", { chat: { simple: [two.id, one.id] } });
-  expect(await names("chat")).toEqual(["two", "one", "demo"]);
+  expect(await names("chat")).toEqual(["two", "one"]);
   await a.request("PATCH", "profiles/" + two.id, { enabled: false });
-  expect(await names("chat")).toEqual(["one", "two", "demo"]);
+  expect(await names("chat")).toEqual(["one", "two"]);
 });
 
 it("seeds a profile per eligible provider across transaction limits at concurrent startup", async () => {
@@ -240,7 +243,7 @@ it("seeds a profile per eligible provider across transaction limits at concurren
   expect(profiles).toHaveLength(29);
   const policy = await a.service.policyForBot("b");
   expect(policy?.tasks.chat?.standard).toHaveLength(8);
-  expect(policy?.tasks.title?.standard).toEqual([profiles.find(p => p.data.model === "demo")!.data.id]);
+  expect(policy?.tasks.title?.standard).toEqual(policy!.tasks.chat!.standard.slice(0, 1));
 });
 
 it("keeps profile references valid when policy creation races deletion", async () => {

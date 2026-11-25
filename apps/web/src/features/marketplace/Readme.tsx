@@ -1,4 +1,5 @@
 import { Streamdown, defaultRehypePlugins, type Components } from "streamdown";
+import { SafeImage } from "../../ui/index.ts";
 
 /**
  * Item readmes come from the catalog or from third-party registries, so they
@@ -17,12 +18,7 @@ const components: Components = {
       {children}
     </a>
   ),
-  img: ({ src, alt }) =>
-    typeof src === "string" && src ? (
-      <a href={src} target="_blank" rel="noopener noreferrer nofollow" className="text-accent underline-offset-2 hover:underline">
-        Image: {alt || src}
-      </a>
-    ) : null,
+  img: ({ src, alt }) => (typeof src === "string" && src ? <SafeImage src={src} alt={alt} className="max-w-full rounded-panel" /> : null),
 };
 
 export function Readme({ markdown }: { markdown: string }) {

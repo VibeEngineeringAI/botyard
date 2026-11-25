@@ -244,4 +244,42 @@ describe("BotEditor", () => {
     expect(router.state.location.pathname).toBe("/");
     expect((screen.getByRole("textbox", { name: "Role" }) as HTMLInputElement).value).toBe("Research lead");
   });
+
+  describe("ownership", () => {
+    const memberAtlas: Bot = { ...atlas, routing: undefined, createdBy: "u_someone_else" };
+
+    it("shows a member someone else's bot read-only, with who can change it, and still lets them message it", async () => {
+      const server = mockApi({ "POST /api/conversations": () => ({ id: "conv_atlas", kind: "direct", title: "Atlas", botIds: ["bot_atlas"], maxBotTurns: 3, createdAt: 0, updatedAt: 0 }) });
+      renderWithProviders(<BotEditor bot={memberAtlas} providers={[]} bots={[memberAtlas]} />, undefined, { viewer: testMember });
+      expect(await screen.findByText(/Only the person who created it, or an admin, can change or delete it\./)).toBeTruthy();
+      // Disabled through the surrounding fieldset (the input's own property stays false, as in browsers).
+      for (const name of ["Name", "Role"]) expect(screen.getByRole("textbox", { name }).closest("fieldset")?.disabled).toBe(true);
+      expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+      expect(screen.queryByRole("button", { name: /Delete/ })).toBeNull();
+      await userEvent.click(screen.getByRole("button", { name: "Message" }));
+      await waitFor(() => expect(server.writes().map((w) => w.path)).toEqual(["/api/conversations"]));
+    });
+
+    it("says only an admin can change a bot with no creator", async () => {
+      mockApi({});
+      renderWithProviders(<BotEditor bot={{ ...memberAtlas, createdBy: undefined }} providers={[]} bots={[memberAtlas]} />, undefined, { viewer: testMember });
+      expect(await screen.findByText(/Only an admin can change or delete it\./)).toBeTruthy();
+    });
+
+    it("lets a member change and delete a bot they created", async () => {
+      mockApi({});
+      renderWithProviders(<BotEditor bot={{ ...memberAtlas, createdBy: testMember.id }} providers={[]} bots={[memberAtlas]} />, undefined, { viewer: testMember });
+      expect((await screen.findByRole("textbox", { name: "Name" })).closest("fieldset")?.disabled).toBe(false);
+      expect(screen.getByRole("button", { name: "Save" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Delete Atlas" })).toBeTruthy();
+      expect(screen.queryByText(/can change or delete it/)).toBeNull();
+    });
+
+    it("lets an admin change anyone's bot", async () => {
+      mockApi({});
+      renderEditor({ ...atlas, createdBy: "u_someone_else" });
+      expect((await screen.findByRole("textbox", { name: "Name" })).closest("fieldset")?.disabled).toBe(false);
+      expect(screen.getByRole("button", { name: "Delete Atlas" })).toBeTruthy();
+    });
+  });
 });

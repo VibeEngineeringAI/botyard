@@ -115,6 +115,24 @@ describe("live events", () => {
     await adminStream.close();
   });
 
+  it("removes lease and conversation ids from computer event details for members", async () => {
+    const { h, admin, member } = await setup();
+    const memberStream = await open(h, member);
+    const adminStream = await open(h, admin);
+    const base = { computerId: "cmp_x", botId: "bot_x", at: h.clock.time };
+    h.ctx.events.publish({ type: "computer.event", event: { ...base, id: "evt_1", type: "lease-expired", detail: "chat:conv_admin" } });
+    h.ctx.events.publish({ type: "computer.event", event: { ...base, id: "evt_2", type: "stopping", detail: "evicted" } });
+    await memberStream.until(() => memberStream.events().length === 2);
+    await adminStream.until(() => adminStream.events().length === 2);
+    expect(memberStream.events()).toEqual([
+      { type: "computer.event", event: { ...base, id: "evt_1", type: "lease-expired" } },
+      { type: "computer.event", event: { ...base, id: "evt_2", type: "stopping", detail: "evicted" } },
+    ]);
+    expect(JSON.stringify(adminStream.events())).toContain("chat:conv_admin");
+    await memberStream.close();
+    await adminStream.close();
+  });
+
   it("notices at once when a member is added to a group", async () => {
     const { h, member, memberId } = await setup();
     const stream = await open(h, member);

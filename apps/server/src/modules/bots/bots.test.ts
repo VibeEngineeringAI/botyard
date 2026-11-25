@@ -384,14 +384,16 @@ describe("members and model fields", () => {
     expect(stored.routing).toBeUndefined();
     expect(stored.modelPolicyId).toBeUndefined();
 
-    // Editing a bot whose pinned provider is gone neither fails nor names it.
-    const admin = await app.call("POST", "bots", botInput("Wren"), 201);
-    const doc = (await app.ctx.docs.get<Bot>(keys.workspace, keys.bot(admin.id)))!;
+    // Editing their bot after an admin pinned it to a provider that is now gone neither fails nor names it.
+    const doc = (await app.ctx.docs.get<Bot>(keys.workspace, keys.bot(created.json.id)))!;
     await app.ctx.docs.put(keys.workspace, doc.sk, { ...doc.data, routing: { primary: { provider: "prv_gone", model: "secret-model" }, fallbacks: [] } });
-    const edited = await as(app, member, "PATCH", `bots/${admin.id}`, { role: "Notes" });
+    const edited = await as(app, member, "PATCH", `bots/${created.json.id}`, { role: "Notes" });
     expect(edited.status, edited.text).toBe(200);
     expect(leaks(edited.text)).toBe(false);
-    expect((await app.ctx.docs.get<Bot>(keys.workspace, keys.bot(admin.id)))!.data.routing?.primary.model).toBe("secret-model");
+    expect((await app.ctx.docs.get<Bot>(keys.workspace, keys.bot(created.json.id)))!.data.routing?.primary.model).toBe("secret-model");
+    // Someone else's bot (here an admin's) is not theirs to change.
+    const admin = await app.call("POST", "bots", botInput("Wren"), 201);
+    expect((await as(app, member, "PATCH", `bots/${admin.id}`, { role: "Notes" })).status).toBe(403);
   });
 
   it("keeps providers and model profiles admin-only", async () => {

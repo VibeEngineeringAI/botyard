@@ -3,7 +3,7 @@ import { useState, type FormEvent } from "react";
 import type { PublicUser } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { endSession } from "../../lib/session.ts";
+import { beginSignOut, endSession } from "../../lib/session.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { Button, Card, Field, Input, Pill, SectionLabel, useToast } from "../../ui/index.ts";
 import { SettingsSection } from "./SettingsSection.tsx";
@@ -132,16 +132,32 @@ function PasswordCard({ user }: { user: PublicUser }) {
 function SignOutCard() {
   const toast = useToast();
   const signOut = useMutation({
-    mutationFn: api.auth.logout,
-    onSuccess: () => endSession("signed-out"),
+    mutationFn: async (everywhere: boolean) => {
+      const done = beginSignOut();
+      try {
+        await (everywhere ? api.auth.logoutAll() : api.auth.logout());
+        endSession("signed-out");
+      } finally {
+        done();
+      }
+    },
     onError: (err) => toast.error(`Couldn't sign out: ${errorMessage(err)}`),
   });
+  const pending = signOut.isPending ? signOut.variables : undefined;
   return (
-    <Card className="flex flex-wrap items-center justify-between gap-3 p-4">
-      <p className="m-0 text-[13px] text-subtle">Signing out ends your session on this device.</p>
-      <Button variant="danger" loading={signOut.isPending} onClick={() => signOut.mutate()}>
-        Sign out
-      </Button>
+    <Card className="flex flex-col gap-3 p-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="m-0 text-[13px] text-subtle">Signing out ends your session on this device.</p>
+        <Button variant="danger" loading={pending === false} disabled={signOut.isPending} onClick={() => signOut.mutate(false)}>
+          Sign out
+        </Button>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-3">
+        <p className="m-0 text-[13px] text-subtle">Lost a phone or signed in somewhere you shouldn't have? This ends every session of your account, on every device, including this one.</p>
+        <Button variant="secondary" loading={pending === true} disabled={signOut.isPending} onClick={() => signOut.mutate(true)}>
+          Sign out everywhere
+        </Button>
+      </div>
     </Card>
   );
 }

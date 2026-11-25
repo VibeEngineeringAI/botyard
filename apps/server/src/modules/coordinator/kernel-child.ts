@@ -3,12 +3,13 @@ import { constants, copyFileSync, existsSync } from "node:fs";
 import { open, rename, rm } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { createKernel, directBackend, fetchDistro, openDisk, type KernelHandle, type Subprocess } from "unkernel/node";
+import { createKernel, fetchDistro, openDisk, type KernelHandle, type Subprocess } from "unkernel/node";
 import type { ComputerSpec, ExecOptions, ExecResult } from "@botyard/core";
+import { createNetPolicy, filteredBackend, type NetPolicySpec } from "./netfilter.ts";
 import { outputLimit, truncated } from "./provider.ts";
 
 export type Request =
-  | { op: "boot"; spec: ComputerSpec; disk: string }
+  | { op: "boot"; spec: ComputerSpec; disk: string; net: NetPolicySpec }
   | { op: "exec"; command: string; options: ExecOptions }
   | { op: "read"; path: string }
   | { op: "write"; path: string; content: Uint8Array | string }
@@ -79,7 +80,7 @@ async function handle(request: Request) {
       const { distro, network, memoryMiB } = request.spec;
       vm = await createKernel({
         distro: distro === "none" ? undefined : await fetchDistro(distro),
-        disks: [await openDisk(disk)], memoryMiB, net: network ? directBackend() : undefined,
+        disks: [await openDisk(disk)], memoryMiB, net: network ? filteredBackend(createNetPolicy(request.net)) : undefined,
       });
       void vm.exited.then(exit => process.exit(exit.code));
       const mounts = await vm.exec("cat", ["/proc/mounts"]);
@@ -87,6 +88,8 @@ async function handle(request: Request) {
       return;
     }
     case "sync":
+      // The kernel runs on this thread, so the synchronous copy right after the
+      // flush is one point in the guest's time: a crash-consistent image.
       if (!await vm.sync()) throw new Error("The guest disk did not flush.");
       copyFileSync(disk, request.path, constants.COPYFILE_FICLONE);
       return;

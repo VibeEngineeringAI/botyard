@@ -7,23 +7,19 @@ import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { BotAvatar, Button, Checkbox, Dialog, EmptyState, Field, Icon, Input, QueryState, useToast } from "../../ui/index.ts";
-import { useDirectory } from "./people.ts";
+import { parseEmails, unknownAddresses, useDirectory } from "./people.ts";
 import { useBots } from "./hooks.ts";
 import { BotSubtitleLine } from "./BotSubtitle.tsx";
 
 type Mode = "direct" | "group";
 
 /**
- * ConversationInput plus people by email. Admins pick people from the user
- * list and send `memberIds`. Members cannot list users, so they type email
- * addresses (`memberEmails`, not in the contract yet: see the report); a
- * server that ignores them returns a group without them, which the dialog says.
+ * Admins pick people from the user list and send `memberIds`. Members cannot
+ * list users, so they type email addresses (`memberEmails`); the server
+ * rejects unknown addresses by name, and each one is shown under the field.
  */
-export type NewConversation = ConversationInput & { memberEmails?: string[] };
-
-export function parseEmails(text: string): string[] {
-  return [...new Set(text.split(/[\s,;]+/).map((s) => s.trim().toLowerCase()).filter((s) => /^[^@\s]+@[^@\s]+$/.test(s)))];
-}
+export type NewConversation = ConversationInput;
+export { parseEmails };
 
 /** Start a direct chat with one bot, or a group with several. */
 export function NewChatDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
@@ -60,7 +56,7 @@ export function NewChatDialog({ open, onClose }: { open: boolean; onClose: () =>
     onSuccess: (c, input) => {
       const asked = (input.memberIds?.length ?? 0) + (input.memberEmails?.length ?? 0);
       if (asked > 0 && (c.memberIds?.length ?? 0) < asked) {
-        toast.error("The group was created, but this server didn't add the people you listed. Adding people to a group isn't available on it yet.");
+        toast.error("The group was created, but not everyone you listed was added. Add them from the group's side panel.");
       }
       void client.invalidateQueries({ queryKey: qk.conversations.list });
       close();
@@ -198,13 +194,30 @@ export function NewChatDialog({ open, onClose }: { open: boolean; onClose: () =>
           </fieldset>
         )}
 
-        {create.error && (
-          <p role="alert" className="m-0 text-[13px] text-danger">
-            {errorMessage(create.error)}
-          </p>
-        )}
+        {create.error && <AddressErrors error={create.error} emails={create.variables?.memberEmails ?? []} />}
       </div>
     </Dialog>
+  );
+}
+
+/** The server's answer, with each address it could not find listed on its own line. */
+export function AddressErrors({ error, emails }: { error: unknown; emails: string[] }) {
+  const unknown = unknownAddresses(error, emails);
+  return (
+    <div role="alert" className="flex flex-col gap-1 text-[13px] text-danger">
+      <p className="m-0">{errorMessage(error)}</p>
+      {unknown.length > 0 && (
+        <ul aria-label="Addresses not found" className="m-0 flex list-none flex-col gap-0.5 p-0">
+          {unknown.map((e) => (
+            <li key={e} className="flex items-center gap-1.5">
+              <Icon.Alert size={14} className="shrink-0" />
+              <span className="font-mono">{e}</span>
+              <span className="text-subtle">· no account uses this address</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
 

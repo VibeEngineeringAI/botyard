@@ -9,6 +9,7 @@ import { BotAvatar, EmptyState, Icon, QueryState, StatusDot, Switch, toneText, u
 import { useBotMap } from "../computers/hooks.ts";
 import { AutomationColumn, AutomationLayout, PickOne } from "./AutomationColumn.tsx";
 import { useCronDescription } from "./model.ts";
+import { OwnedList, useOwnership } from "./ownership.tsx";
 
 /** /routines: the routine list column + the selected routine. */
 export function RoutinesPage() {
@@ -48,13 +49,11 @@ function RoutineList() {
         }
       >
         {(d) => (
-          <ul className="m-0 flex list-none flex-col gap-0.5 p-2 max-shell:p-0">
-            {[...d.items]
-              .sort((a, b) => a.name.localeCompare(b.name))
-              .map((r) => (
-                <RoutineRow key={r.id} r={r} bot={bots.get(r.botId)} endpoint={r.trigger.type === "webhook" ? endpoints.get(r.trigger.endpointId) : undefined} />
-              ))}
-          </ul>
+          <OwnedList
+            label="Routines"
+            items={[...d.items].sort((a, b) => a.name.localeCompare(b.name))}
+            render={(r) => <RoutineRow key={r.id} r={r} bot={bots.get(r.botId)} endpoint={r.trigger.type === "webhook" ? endpoints.get(r.trigger.endpointId) : undefined} />}
+          />
         )}
       </QueryState>
     </AutomationColumn>
@@ -72,6 +71,7 @@ export function useTriggerText(r: Pick<Routine, "trigger">, endpoint?: PublicWeb
 
 function RoutineRow({ r, bot, endpoint }: { r: Routine; bot?: Bot; endpoint?: PublicWebhookEndpoint }) {
   const trigger = useTriggerText(r, endpoint);
+  const owner = useOwnership(r.createdBy);
   return (
     <li className="relative flex items-start gap-2.5 rounded-control px-2.5 py-2 hover:bg-sunken has-[a[aria-current=page]]:bg-sunken max-shell:rounded-none max-shell:border-b max-shell:border-line max-shell:px-4 max-shell:py-3">
       {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} size="sm" className="mt-0.5" /> : <span className="mt-0.5 size-7 shrink-0 rounded-[7px] bg-sunken" />}
@@ -88,6 +88,7 @@ function RoutineRow({ r, bot, endpoint }: { r: Routine; bot?: Bot; endpoint?: Pu
           {bot?.name ?? "Deleted bot"} · {trigger.words}
         </span>
         {trigger.raw && <span className="truncate font-mono text-[12px] text-subtle">{trigger.raw}</span>}
+        {owner.othersItem && <span className="truncate text-[12px] text-subtle">Created by {owner.creator}</span>}
         <span className="flex flex-wrap gap-x-3 text-[12px] text-subtle">
           {r.enabled && r.nextRunAt ? <span>Next {shortWhen(r.nextRunAt)}</span> : !r.enabled ? <span>Paused</span> : null}
           {r.lastRunAt && (

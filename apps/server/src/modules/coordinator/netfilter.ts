@@ -1,0 +1,296 @@
+/**
+ * Outbound network policy for bot computers.
+ *
+ * A guest with `network: true` may reach the public internet and nothing
+ * else: loopback, link-local (including the cloud metadata address), private,
+ * carrier-grade NAT, unique-local, unspecified, multicast, reserved and
+ * documentation ranges are refused, for IPv4, IPv6 and IPv4 embedded in IPv6
+ * (mapped, compatible, NAT64, 6to4), and so are this server's own interface
+ * addresses. An admin can open specific hosts or ranges with
+ * BOTYARD_COMPUTER_NET_ALLOW.
+ *
+ * The guest's TCP stack connects to IP addresses it resolved through
+ * `lookup`, so the check runs on the address the connection actually goes
+ * to. If a backend is ever asked to connect to a name, it resolves the name
+ * once, checks the result and connects to that same address, so a name that
+ * points inside (or rebinds between two lookups) cannot get around it.
+ */
+import { lookup as dnsLookup } from "node:dns";
+import { isIP, connect as netConnect, type Socket } from "node:net";
+import { networkInterfaces } from "node:os";
+import type { NetBackend, NetConnection, NetConnectionEvents } from "unkernel/node";
+
+type Bytes = Uint8Array;
+interface Range { bytes: Bytes; prefix: number }
+
+/** What the parent process sends the VM host: plain data, so it crosses the IPC channel. */
+export interface NetPolicySpec {
+  /** CIDR ranges or single addresses the admin allowed (BOTYARD_COMPUTER_NET_ALLOW). */
+  allowRanges: string[];
+  /** Host names the admin allowed. Addresses they resolve to through the guest's lookups become reachable. */
+  allowHosts: string[];
+  /** This server's own addresses, refused even when public. */
+  selfAddresses: string[];
+}
+
+const BLOCKED_V4 = [
+  "0.0.0.0/8", // "this network", the unspecified address
+  "10.0.0.0/8",
+  "100.64.0.0/10", // carrier-grade NAT
+  "127.0.0.0/8",
+  "169.254.0.0/16", // link-local, cloud metadata (169.254.169.254)
+  "172.16.0.0/12",
+  "192.0.0.0/24", // IETF protocol assignments
+  "192.0.2.0/24", // documentation
+  "192.88.99.0/24", // 6to4 relay anycast
+  "192.168.0.0/16",
+  "198.18.0.0/15", // benchmarking
+  "198.51.100.0/24",
+  "203.0.113.0/24",
+  "224.0.0.0/4", // multicast
+  "240.0.0.0/4", // reserved, broadcast
+];
+const BLOCKED_V6 = [
+  "::/128", // unspecified
+  "::1/128", // loopback
+  "100::/64", // discard
+  "2001:db8::/32", // documentation
+  "fc00::/7", // unique-local
+  "fe80::/10", // link-local
+  "fec0::/10", // old site-local
+  "ff00::/8", // multicast
+];
+
+function parseV4(text: string): Bytes | null {
+  const parts = text.split(".");
+  if (parts.length !== 4) return null;
+  const out = new Uint8Array(4);
+  for (let i = 0; i < 4; i++) {
+    const part = parts[i]!;
+    if (!/^\d{1,3}$/.test(part) || (part.length > 1 && part.startsWith("0"))) return null;
+    const value = Number(part);
+    if (value > 255) return null;
+    out[i] = value;
+  }
+  return out;
+}
+
+function parseV6(text: string): Bytes | null {
+  let input = text.startsWith("[") && text.endsWith("]") ? text.slice(1, -1) : text;
+  const zone = input.indexOf("%");
+  if (zone !== -1) input = input.slice(0, zone);
+  if (isIP(input) !== 6) return null;
+  // A trailing dotted quad (::ffff:1.2.3.4) becomes two groups.
+  const dotted = /(\d+\.\d+\.\d+\.\d+)$/.exec(input);
+  if (dotted) {
+    const v4 = parseV4(dotted[1]!);
+    if (!v4) return null;
+    input = input.slice(0, -dotted[1]!.length) + ((v4[0]! << 8) | v4[1]!).toString(16) + ":" + ((v4[2]! << 8) | v4[3]!).toString(16);
+  }
+  const [head, tail] = input.split("::") as [string, string | undefined];
+  const groups = (s: string | undefined) => (s ? s.split(":") : []);
+  const left = groups(head);
+  const right = groups(tail);
+  const fill = tail === undefined ? 0 : 8 - left.length - right.length;
+  const all = [...left, ...Array<string>(fill).fill("0"), ...right];
+  if (all.length !== 8) return null;
+  const out = new Uint8Array(16);
+  all.forEach((group, i) => {
+    const value = parseInt(group, 16);
+    out[i * 2] = value >> 8;
+    out[i * 2 + 1] = value & 0xff;
+  });
+  return out;
+}
+
+/** The address as bytes (4 for IPv4, 16 for IPv6), or null when it is not an IP address. */
+export function parseAddress(text: string): Bytes | null {
+  return parseV4(text) ?? parseV6(text);
+}
+
+function parseRange(text: string): Range | null {
+  const [address, bits, extra] = text.trim().split("/");
+  if (extra !== undefined || !address) return null;
+  const bytes = parseAddress(address);
+  if (!bytes) return null;
+  const max = bytes.length * 8;
+  if (bits !== undefined && !/^\d{1,3}$/.test(bits)) return null;
+  const prefix = bits === undefined ? max : Number(bits);
+  if (prefix > max) return null;
+  return { bytes, prefix };
+}
+
+function inRange(bytes: Bytes, range: Range): boolean {
+  if (bytes.length !== range.bytes.length) return false;
+  const full = Math.floor(range.prefix / 8);
+  for (let i = 0; i < full; i++) if (bytes[i] !== range.bytes[i]) return false;
+  const rest = range.prefix % 8;
+  if (!rest) return true;
+  const mask = (0xff << (8 - rest)) & 0xff;
+  return (bytes[full]! & mask) === (range.bytes[full]! & mask);
+}
+
+const v4Blocked = BLOCKED_V4.map((r) => parseRange(r)!);
+const v6Blocked = BLOCKED_V6.map((r) => parseRange(r)!);
+
+/** The IPv4 address an IPv6 address carries (mapped, compatible, NAT64, 6to4), or null. */
+function embeddedV4(bytes: Bytes): Bytes | null {
+  if (bytes.length !== 16) return null;
+  const zeros = (from: number, to: number) => bytes.slice(from, to).every((b) => b === 0);
+  if (zeros(0, 10) && bytes[10] === 0xff && bytes[11] === 0xff) return bytes.slice(12); // ::ffff:a.b.c.d
+  if (zeros(0, 12) && !zeros(12, 16)) return bytes.slice(12); // ::a.b.c.d (deprecated)
+  if (bytes[0] === 0x00 && bytes[1] === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b && zeros(4, 12)) return bytes.slice(12); // 64:ff9b::/96
+  if (bytes[0] === 0x20 && bytes[1] === 0x02) return bytes.slice(2, 6); // 2002::/16
+  return null;
+}
+
+export interface NetPolicy {
+  /** Why the address may not be reached, or null when it may. */
+  check(address: string): string | null;
+  /** Records the addresses an allowed host name resolved to. */
+  noteResolved(name: string, addresses: string[]): void;
+}
+
+export function createNetPolicy(spec: NetPolicySpec): NetPolicy {
+  const allow = spec.allowRanges.map((text) => {
+    const range = parseRange(text);
+    if (!range) throw new Error(`BOTYARD_COMPUTER_NET_ALLOW has an entry that is not an address or CIDR range: ${text}`);
+    return range;
+  });
+  const self = spec.selfAddresses.map(parseAddress).filter((b): b is Bytes => b !== null);
+  const hosts = new Set(spec.allowHosts.map((h) => h.toLowerCase().replace(/\.$/, "")));
+  const resolved: Range[] = [];
+  const allowed = (bytes: Bytes) => allow.some((r) => inRange(bytes, r)) || resolved.some((r) => inRange(bytes, r));
+
+  function classify(bytes: Bytes): string | null {
+    if (allowed(bytes)) return null;
+    if (self.some((s) => s.length === bytes.length && s.every((b, i) => b === bytes[i]))) return "this server";
+    if (bytes.length === 4) return v4Blocked.some((r) => inRange(bytes, r)) ? "a private or reserved address" : null;
+    const inner = embeddedV4(bytes);
+    if (inner) return classify(inner);
+    return v6Blocked.some((r) => inRange(bytes, r)) ? "a private or reserved address" : null;
+  }
+
+  return {
+    check(address) {
+      const bytes = parseAddress(address);
+      if (!bytes) return "not an IP address";
+      return classify(bytes);
+    },
+    noteResolved(name, addresses) {
+      if (!hosts.has(name.toLowerCase().replace(/\.$/, ""))) return;
+      for (const address of addresses) {
+        const bytes = parseAddress(address);
+        if (bytes && !resolved.some((r) => r.bytes.every((b, i) => b === bytes[i]))) resolved.push({ bytes, prefix: bytes.length * 8 });
+      }
+    },
+  };
+}
+
+/** Splits BOTYARD_COMPUTER_NET_ALLOW into ranges and host names, rejecting anything else. */
+export function parseNetAllow(value: string | undefined): Pick<NetPolicySpec, "allowRanges" | "allowHosts"> {
+  const allowRanges: string[] = [];
+  const allowHosts: string[] = [];
+  for (const raw of (value ?? "").split(",")) {
+    const entry = raw.trim();
+    if (!entry) continue;
+    if (parseRange(entry)) allowRanges.push(entry);
+    else if (/^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.?$/i.test(entry)) allowHosts.push(entry);
+    else throw new Error(`BOTYARD_COMPUTER_NET_ALLOW must list host names, addresses or CIDR ranges (got ${entry}).`);
+  }
+  return { allowRanges, allowHosts };
+}
+
+/** Every address on this machine's interfaces. */
+export function localAddresses(): string[] {
+  return Object.values(networkInterfaces()).flatMap((list) => (list ?? []).map((i) => i.address));
+}
+
+const CONNECT_TIMEOUT_MS = 20_000;
+
+function refused(ev: NetConnectionEvents, reason: string): NetConnection {
+  let live = true;
+  queueMicrotask(() => {
+    if (live) ev.onClose(Object.assign(new Error(`Connection refused: ${reason}.`), { code: "ECONNREFUSED" }));
+  });
+  return { write() {}, end() {}, destroy() { live = false; }, pause() {}, resume() {}, buffered: 0 };
+}
+
+type Lookup = (name: string) => Promise<string[]>;
+const systemLookup: Lookup = (name) => new Promise((resolve, reject) => {
+  dnsLookup(name, { all: true, family: 4 }, (error, addresses) => (error ? reject(error) : resolve(addresses.map((a) => a.address))));
+});
+
+/**
+ * A network backend for the guest that enforces `policy` on every connection.
+ * Host sockets carry the traffic, as unkernel's `directBackend()` does.
+ */
+export function filteredBackend(policy: NetPolicy, options: { lookup?: Lookup } = {}): NetBackend {
+  const resolve = options.lookup ?? systemLookup;
+  const sockets = new Set<Socket>();
+  function open({ host, port }: { host: string; port: number }, ev: NetConnectionEvents): NetConnection {
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) return refused(ev, "invalid port");
+    if (!isIP(host)) {
+      // Resolve once, check, and connect to exactly the address that was checked.
+      let inner: NetConnection | undefined;
+      let destroyed = false;
+      const queued: (() => void)[] = [];
+      void resolve(host).then((addresses) => {
+        if (destroyed) return;
+        const address = addresses.find((a) => policy.check(a) === null);
+        inner = address ? open({ host: address, port }, ev) : refused(ev, "the name has no public address");
+        for (const run of queued.splice(0)) run();
+      }, () => { if (!destroyed) ev.onClose(Object.assign(new Error("Name not found."), { code: "ENOTFOUND" })); });
+      const later = (run: (c: NetConnection) => void) => () => (inner ? run(inner) : queued.push(() => run(inner!)));
+      return {
+        write: (data) => later((c) => c.write(data))(),
+        end: later((c) => c.end()),
+        destroy: () => { destroyed = true; inner?.destroy(); },
+        pause: later((c) => c.pause()),
+        resume: later((c) => c.resume()),
+        get buffered() { return inner?.buffered ?? 0; },
+      };
+    }
+    const reason = policy.check(host);
+    if (reason) return refused(ev, reason);
+    const socket = netConnect({ host, port, allowHalfOpen: true, noDelay: true });
+    sockets.add(socket);
+    let closed = false;
+    const timer = setTimeout(() => socket.destroy(new Error("connect timeout")), CONNECT_TIMEOUT_MS);
+    socket.on("connect", () => { clearTimeout(timer); ev.onConnect(); });
+    socket.on("data", (b: Buffer) => ev.onData(new Uint8Array(b.buffer, b.byteOffset, b.byteLength)));
+    socket.on("end", () => ev.onEnd());
+    socket.on("drain", () => ev.onDrain());
+    socket.on("error", () => {});
+    socket.on("close", () => {
+      clearTimeout(timer);
+      sockets.delete(socket);
+      if (closed) return;
+      closed = true;
+      ev.onClose(socket.errored ?? null);
+    });
+    return {
+      write: (data) => { socket.write(data); },
+      end: () => { socket.end(); },
+      destroy: () => { closed = true; socket.destroy(); },
+      pause: () => { socket.pause(); },
+      resume: () => { socket.resume(); },
+      get buffered() { return socket.writableLength; },
+    };
+  }
+  return {
+    connect: open,
+    async lookup(name) {
+      const addresses = await resolve(name);
+      policy.noteResolved(name, addresses);
+      // Names that only point inside answer "not found", so the guest fails fast instead of timing out.
+      const reachable = addresses.filter((a) => policy.check(a) === null);
+      if (!reachable.length) throw Object.assign(new Error("Name not found."), { code: "ENOTFOUND" });
+      return reachable;
+    },
+    close() {
+      for (const socket of sockets) socket.destroy();
+      sockets.clear();
+    },
+  };
+}

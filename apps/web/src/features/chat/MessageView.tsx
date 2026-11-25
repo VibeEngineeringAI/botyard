@@ -1,8 +1,9 @@
 import { memo, type ReactNode } from "react";
-import { Streamdown, defaultComponents, type Components } from "streamdown";
+import { Streamdown, type Components } from "streamdown";
 import type { Bot } from "@botyard/core";
 import { clockTime } from "../../lib/format.ts";
-import { BotAvatar, Icon, IconButton, Menu, Spinner, UserAvatar } from "../../ui/index.ts";
+import { clickableUrl } from "../../lib/remoteMedia.ts";
+import { BotAvatar, Icon, IconButton, Menu, SafeImage, Spinner, UserAvatar } from "../../ui/index.ts";
 import { ApprovalCard } from "./ApprovalCard.tsx";
 import { answerModel } from "./modelInfo.ts";
 import { ToolCall, type ToolContext } from "./ToolCall.tsx";
@@ -228,8 +229,9 @@ export function Thinking({ label = "Thinking" }: { label?: string }) {
   );
 }
 
+/** Markdown images follow the same rule as attachments: only carried or same-server images load by themselves. */
 const markdownComponents: Components = {
-  img: props => <defaultComponents.img {...props} referrerPolicy="no-referrer" />,
+  img: ({ src, alt }) => <SafeImage src={src} alt={alt} className="max-h-[320px] max-w-full rounded-panel border border-line" />,
 };
 
 function PartView({
@@ -259,13 +261,16 @@ function PartView({
       return <Reasoning text={part.text} streaming={streaming || part.state === "streaming"} />;
     case "file":
       return <FileCard part={part} />;
-    case "source-url":
+    case "source-url": {
+      const link = clickableUrl(part.url);
+      if (!link) return null;
       return (
-        <a href={part.url} target="_blank" rel="noreferrer" className="inline-flex max-w-full items-center gap-1.5 self-start truncate text-[13px]">
+        <a href={link.href} target="_blank" rel="noopener noreferrer nofollow" className="inline-flex max-w-full items-center gap-1.5 self-start truncate text-[13px]">
           <Icon.File size={14} />
-          {part.title ?? part.url}
+          {part.title ?? link.href}
         </a>
       );
+    }
     case "step-start":
       return null;
     case "data-botyard-status":
@@ -327,18 +332,26 @@ export function Reasoning({ text, streaming }: { text: string; streaming?: boole
 
 function FileCard({ part }: { part: Extract<ChatPart, { type: "file" }> }) {
   if (part.mediaType.startsWith("image/")) {
-    return <img referrerPolicy="no-referrer" src={part.url} alt={part.filename ?? "Image"} className="max-h-[320px] max-w-full self-start rounded-panel border border-line" />;
+    return <SafeImage src={part.url} alt={part.filename ?? "Image"} className="max-h-[320px] max-w-full self-start rounded-panel border border-line" />;
   }
+  // Carried in the message: offered as a download. Anywhere else: a link that names its host.
+  const carried = part.url.startsWith("data:") || part.url.startsWith("blob:");
+  const link = carried ? { href: part.url, host: "" } : clickableUrl(part.url);
   return (
     <div className="flex items-center gap-3 rounded-panel border border-line bg-surface px-3.5 py-3">
       <Icon.File size={20} className="shrink-0 text-subtle" />
       <div className="flex min-w-0 flex-1 flex-col">
         <strong className="truncate font-semibold">{part.filename ?? "File"}</strong>
-        <span className="font-mono text-[12px] text-subtle">{part.mediaType}</span>
+        <span className="truncate font-mono text-[12px] text-subtle">
+          {part.mediaType}
+          {link?.host ? ` · on ${link.host}` : ""}
+        </span>
       </div>
-      <a href={part.url} target="_blank" rel="noreferrer" download={part.filename} className="inline-flex h-9 items-center rounded-control border border-line px-3.5 text-[13px] font-medium text-ink hover:bg-sunken hover:no-underline">
-        Open
-      </a>
+      {link && (
+        <a href={link.href} target="_blank" rel="noopener noreferrer nofollow" download={part.filename} className="inline-flex h-9 items-center rounded-control border border-line px-3.5 text-[13px] font-medium text-ink hover:bg-sunken hover:no-underline">
+          Open
+        </a>
+      )}
     </div>
   );
 }

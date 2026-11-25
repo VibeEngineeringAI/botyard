@@ -22,15 +22,48 @@ another API address) the token from sign-in is kept in localStorage (`botyard.se
 `Authorization: Bearer`, never in a URL. Changing the server address forgets it. A 401 from any authenticated
 request (including the chat and event streams) ends the session and lands on `/sign-in?redirect=<where you were>`.
 Screens: `/sign-in`, `/setup` (first admin, with the code from the server log), `/auth?code=` (single sign-on
-return in the native apps: they open `/api/auth/oidc/start?redirect=botyard://auth` in the system browser and the
-`botyard://auth?code=…` link brings the code back). The old per-device "API token" field is gone: the server's
-`BOTYARD_API_TOKEN` is for scripts. Behind the Vite proxy the server must trust the dev origin
-(`BOTYARD_TRUSTED_ORIGINS=http://localhost:5181`) or it refuses sign-in.
+return in the native apps). The old per-device "API token" field is gone: the server's `BOTYARD_API_TOKEN` is for
+scripts. Behind the Vite proxy the server must trust the dev origin (`BOTYARD_TRUSTED_ORIGINS=http://localhost:5181`)
+or it refuses sign-in. "Sign out everywhere" (Settings → Account) calls `POST /api/auth/logout-all`; the event stream's
+`signed-out` event sends every open tab to sign-in without reconnecting.
 
-**Roles.** `useViewer()` (`src/lib/viewer.tsx`) gives `{ user, isAdmin }`. Nav entries with `adminOnly: true`
+**Single sign-on in the apps** (`src/lib/sso.ts`). Starting it makes a random verifier, keeps it in this tab's
+sessionStorage (with the page to return to), and opens
+`/api/auth/oidc/start?redirect=botyard://auth&challenge=<base64url SHA-256 of it>` in the system browser. The
+`botyard://auth?code=…` link (desktop: `apps/desktop/src/urls.ts`; mobile: `appUrlOpen` in `AuthGate.tsx`) lands on
+`/auth`, which trades the code only together with that verifier, used once. A code that arrives when this device
+started no flow is ignored ("This sign-in link was not started from this device."), and when someone is already signed
+in the page asks "You are signed in as <email>. Sign out and continue?" before trading it. A failed sign-on comes back
+as `?authError=<code>` (or `botyard://auth?authError=…`) and is shown as a sentence on the sign-in screen.
+
+**Server address** (`checkApiBaseUrl` in `src/lib/connection.ts`): only an absolute `http:`/`https:` URL with no user
+name or password; `//host`, relative paths and other schemes are refused (and ignored if found in storage). The web
+build also refuses origins its content security policy would block.
+
+**Content from other people.** Images in messages, tool results and readmes load by themselves only when they are
+carried in the content (`data:`/`blob:`) or come from the app's own origin (`src/lib/remoteMedia.ts`,
+`<SafeImage>`); anything else is a link that names its host. The build adds a CSP meta tag (`csp.ts`; see
+`docs/security/client-headers.md` for what it allows and the headers a deployment must add).
+
+**Roles.** `useViewer()` (`src/lib/viewer.tsx`) gives `{ user, isAdmin, mayManage(createdBy) }`. Nav entries with `adminOnly: true`
 (`src/app/nav.ts`) are hidden from members in the rail, tab bar and More; wrap admin pages in `<RequireAdmin>`,
 which sends members to Chats. Members get reduced data from the server (no models, providers, tokens or routing);
 show those only when present (`features/chat/modelInfo.ts`), never a placeholder.
+
+**Ownership** (the server answers 403 `not_owner` or 404; the UI does not offer what it would refuse).
+`mayManage(createdBy)` is the server's rule: the creator or an admin; nothing with no creator is a member's.
+- Bots: everyone chats with every bot. The editor is read-only (a disabled fieldset and a line saying who can change
+  it) unless `mayManage(bot.createdBy)`; Delete likewise. Force stop on a computer needs the same.
+- Computers: members get lease holders as `in-use` and see "In use". The Computers page and the chat side panel say a
+  bot's computer is shared by everyone who uses the bot.
+- Routines and webhooks: members get their own; admins get everyone's and see them split into "Yours" and "Other
+  people's" with the creator named (`features/routines/ownership.tsx`). On someone else's item an admin gets metadata
+  only: missing run results, request bodies and prompts are said so, and run conversation links are not offered. The
+  unsigned ("None") webhook signature is offered to admins only, with a warning.
+- Marketplace: changing an install (bots, secrets, version) or uninstalling needs `mayManage(install.installedBy)`.
+  Items that run on the server host (`mcp.runsOn: "host"`, or a bundle with one) say "Admin install only" to members.
+- Group chats: names come from `GET /api/conversations/:id/people`; the group's owner adds people by email
+  (`memberEmails`), and each address the server could not find is listed.
 
 ## Layout
 
@@ -125,5 +158,7 @@ Tool parts are classified in `features/chat/tools.ts` (`computer_exec`, `compute
 
 `pnpm dev`, then open `/dev/fixtures?to=/chats/c_atlas&theme=dark` (also `to=/chats/g_launch`,
 `working=b_juno` to fake a typing row, `as=member` for member-shaped data, `auth=signed-out` / `auth=setup` for the
-sign-in and first-run screens, `sso=1` to offer single sign-on). The tab then runs against a fake API (`src/dev/fixtures.ts`) until closed.
+sign-in and first-run screens, `sso=1` to offer single sign-on). The fixtures carry the ownership shapes: Atlas was
+created by the admin and Juno by the member, routines belong to three people, computers reach members with `in-use`
+holders, and the Launch room has a message from Sam with a remote image. The tab then runs against a fake API (`src/dev/fixtures.ts`) until closed.
 The fixtures route and data are imported only under `import.meta.env.DEV`, so they are not in `dist/`.

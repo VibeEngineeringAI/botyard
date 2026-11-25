@@ -27,7 +27,15 @@ BOTYARD_LAN_HTTP=1 pnpm --filter @botyard/mobile sync
 pnpm --filter @botyard/mobile open:ios
 ```
 
-The opt-in permits HTTP fetch in the bundled page. Android also enables cleartext transport and serves its local assets under HTTP. The scheme change creates a separate localStorage origin, so re-enter device settings when switching modes. iOS enables the scoped ATS local-network exception. Use a local hostname such as `botyard.local`. Run sync with the variable unset and rebuild for the HTTPS-only configuration.
+The opt-in keeps `http:` in the bundled page's content security policy (`page.mjs`; otherwise it is removed). On Android, `app/build.gradle` reads the synced `capacitor.config.json` and picks `res/xml/network_security_config_lan.xml` (plain HTTP allowed) instead of `network_security_config.xml` (HTTPS only), and Capacitor serves the local assets under HTTP. Android cannot limit plain HTTP to private addresses, so a LAN build allows it to any host: never ship one to a store. The scheme change creates a separate localStorage origin, so re-enter device settings when switching modes. iOS enables the scoped ATS local-network exception. Use a local hostname such as `botyard.local`. Run sync with the variable unset and rebuild for the HTTPS-only configuration.
+
+## Backups and the session token
+
+The session token lives in the WebView's storage. Android: `allowBackup="false"`, and `data_extraction_rules.xml` / `backup_rules.xml` exclude every domain from cloud backup and device-to-device transfer. iOS has no setting for this, so `AppDelegate.swift` marks `Library/WebKit` and `Library/Cookies` as excluded from backup at each launch. After a restore or a new phone, sign in again.
+
+## Single sign-on
+
+The app opens the identity provider in the system browser with a `challenge` and keeps the verifier in the WebView's session storage; the `botyard://auth?code=…` link is traded only with that verifier. If the OS ends the app while the browser is open, the session storage is gone and the link is refused ("This sign-in link was not started from this device."): start again from the sign-in screen.
 
 ## Assets and release
 

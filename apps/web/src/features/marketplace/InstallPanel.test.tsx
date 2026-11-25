@@ -4,7 +4,7 @@ import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
 import type { MarketplaceItemDetail } from "@botyard/core";
 import { qk } from "../../lib/queryKeys.ts";
-import { renderWithProviders } from "../../test/render.tsx";
+import { renderWithProviders, testMember } from "../../test/render.tsx";
 import { InstallPanel } from "./InstallPanel.tsx";
 import { bots, detail, fakeServer, install, on } from "./testkit.ts";
 
@@ -142,5 +142,51 @@ describe("InstallPanel", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Install on all bots" }));
     await waitFor(() => expect(client.getQueryState(qk.marketplace.items({}))?.isInvalidated).toBe(true));
     expect(client.getQueryState(qk.bots.capabilities("bot_atlas"))?.isInvalidated).toBe(true);
+  });
+
+  describe("ownership", () => {
+    const asMember = (item: MarketplaceItemDetail) => renderWithProviders(<InstallPanel item={item} bots={bots} />, undefined, { viewer: testMember });
+
+    it("lets a member see but not change someone else's install", async () => {
+      const server = fakeServer(okPut());
+      asMember({ ...github, install: install({ itemId: "github-mcp", type: "mcp", installedBy: "u_other", secretNames: ["GITHUB_TOKEN"] }) });
+      expect(await screen.findByText(/Someone else installed this\. Only they or an admin can change its bots or secrets, update it or uninstall it\./)).toBeTruthy();
+      expect(screen.getByLabelText(/GitHub token/).closest("fieldset[disabled]")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /Save changes|Update/ })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Uninstall" })).toBeNull();
+      expect(server.calls.filter((c) => c.method !== "GET")).toEqual([]);
+    });
+
+    it("lets whoever installed it change and remove it", async () => {
+      fakeServer(okPut());
+      asMember({ ...github, install: install({ itemId: "github-mcp", type: "mcp", installedBy: testMember.id }) });
+      expect(await screen.findByRole("button", { name: "Uninstall" })).toBeTruthy();
+      expect(screen.getByLabelText(/GitHub token/).closest("fieldset[disabled]")).toBeNull();
+    });
+
+    it("lets an admin manage anyone's install", async () => {
+      fakeServer(okPut());
+      renderPanel({ ...github, install: install({ itemId: "github-mcp", type: "mcp", installedBy: "u_other" }) });
+      expect(await screen.findByRole("button", { name: "Uninstall" })).toBeTruthy();
+    });
+
+    it("marks items that run on the server host as admin installs for members", async () => {
+      const hostItem = detail({ id: "fs-mcp", name: "Files", type: "mcp", mcp: { transport: "stdio", command: "fs-mcp", args: [], env: {}, runsOn: "host" } });
+      const server = fakeServer(okPut());
+      asMember(hostItem);
+      expect(await screen.findByRole("note")).toBeTruthy();
+      expect(screen.getAllByText("Admin install only").length).toBeGreaterThan(0);
+      const button = screen.getByRole("button", { name: "Admin install only" }) as HTMLButtonElement;
+      expect(button.disabled).toBe(true);
+      expect(server.calls.filter((c) => c.method !== "GET")).toEqual([]);
+    });
+
+    it("lets an admin install a host item", async () => {
+      const hostItem = detail({ id: "fs-mcp", name: "Files", type: "mcp", mcp: { transport: "stdio", command: "fs-mcp", args: [], env: {}, runsOn: "host" } });
+      fakeServer(okPut());
+      renderPanel(hostItem);
+      expect(await screen.findByRole("button", { name: "Install on all bots" })).toBeTruthy();
+      expect(screen.queryByText("Admin install only")).toBeNull();
+    });
   });
 });

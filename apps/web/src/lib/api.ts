@@ -12,7 +12,10 @@ import type {
   ApprovalInput,
   AuthConfig,
   Checkpoint,
+  ExchangeInput,
   LoginInput,
+  MemberCheckpoint,
+  PersonSummary,
   LoginResult,
   PublicUser,
   SetupInput,
@@ -236,16 +239,19 @@ export const api = {
     config: () => request<AuthConfig>("GET", "/api/auth/config", { signIn: true }),
     setup: (input: SetupInput) => publicPost<LoginResult>("/api/auth/setup", input),
     login: (input: LoginInput) => publicPost<LoginResult>("/api/auth/login", input),
-    /** Trades the one-time code from a single sign-on deep link for a session. */
-    exchange: (code: string) => publicPost<LoginResult>("/api/auth/exchange", { code }),
+    /** Trades the one-time code from a single sign-on deep link, with the verifier of the flow this device started. */
+    exchange: (input: ExchangeInput) => publicPost<LoginResult>("/api/auth/exchange", input),
     logout: () => post<Ok>("/api/auth/logout"),
+    /** Ends every session of the signed-in person, on every device (this one included). */
+    logoutAll: () => post<Ok>("/api/auth/logout-all"),
     me: () => get<PublicUser>("/api/auth/me"),
     updateMe: (input: AccountPatch) => patch<PublicUser>("/api/auth/me", input),
     /**
      * Where single sign-on starts. `redirect` is an app path (web) or the
-     * `botyard://auth` deep link (desktop, mobile). Opened by navigation, not fetch.
+     * `botyard://auth` deep link (desktop, mobile), which also needs the
+     * `challenge` of the flow this device started (see lib/sso.ts). Opened by navigation, not fetch.
      */
-    oidcStartUrl: (redirect: string) => apiUrl(withQuery("/api/auth/oidc/start", { redirect })),
+    oidcStartUrl: (redirect: string, challenge?: string) => apiUrl(withQuery("/api/auth/oidc/start", { redirect, challenge })),
   },
 
   /** [admin] */
@@ -292,10 +298,12 @@ export const api = {
     messages: (id: string, q?: { limit?: number; cursor?: string; latest?: boolean }, signal?: AbortSignal) =>
       get<List<Message>>(`/api/conversations/${enc(id)}/messages`, q && { ...q, latest: q.latest ? 1 : undefined }, signal),
     answerApproval: (id: string, input: ApprovalInput) => post<Ok>(`/api/conversations/${enc(id)}/approvals`, input),
-    /** Newest first. */
-    checkpoints: (id: string) => get<List<Checkpoint>>(`/api/conversations/${enc(id)}/checkpoints`),
+    /** The people taking part (the owner and members), by name. */
+    people: (id: string) => get<List<PersonSummary>>(`/api/conversations/${enc(id)}/people`),
+    /** Newest first. Members get `MemberCheckpoint` (no model, no token counts). */
+    checkpoints: (id: string) => get<List<Checkpoint | MemberCheckpoint>>(`/api/conversations/${enc(id)}/checkpoints`),
     /** Summarises older messages now. 409 when there is nothing to summarise yet. */
-    compact: (id: string) => post<Checkpoint>(`/api/conversations/${enc(id)}/compact`),
+    compact: (id: string) => post<Checkpoint | MemberCheckpoint>(`/api/conversations/${enc(id)}/compact`),
     pin: (id: string, messageId: string, pinned: boolean) =>
       put<Message>(`/api/conversations/${enc(id)}/messages/${enc(messageId)}/pin`, { pinned }),
   },

@@ -8,6 +8,7 @@
  */
 import { InstallInput, MarketplaceItemType, keys, type Bot, type Install, type MarketplaceItem, type MarketplaceItemDetail, type MarketplaceItemSummary } from "@botyard/core";
 import { HttpError, notFound, type ServerModule } from "../../context.ts";
+import { viewerOf } from "../../lib/auth.ts";
 import { readJson } from "../../lib/http.ts";
 import { CapabilityCache } from "./capabilities.ts";
 import { Catalog, DEFAULT_CATALOG_DIR, loadBuiltinCatalog } from "./catalog.ts";
@@ -143,12 +144,12 @@ export function createMarketplaceModule(options: MarketplaceOptions = {}): Serve
 
       app.put("/api/installs/:itemId", async (c) => {
         const input = await readJson(c, InstallInput);
-        const install = await installs.put(c.req.param("itemId"), input);
+        const install = await installs.put(c.req.param("itemId"), input, viewerOf(c));
         return c.json(toPublic(install));
       });
 
       app.delete("/api/installs/:itemId", async (c) => {
-        await installs.remove(c.req.param("itemId"));
+        await installs.remove(c.req.param("itemId"), viewerOf(c));
         return c.json({ ok: true });
       });
 

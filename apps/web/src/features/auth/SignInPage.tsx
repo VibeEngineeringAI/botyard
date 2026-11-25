@@ -1,11 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Navigate, useRouter, useSearch } from "@tanstack/react-router";
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import type { AuthConfig } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { AUTH_DEEP_LINK, nativeShell, openInSystemBrowser } from "../../lib/native.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { safeRedirect, setPendingRedirect } from "../../lib/session.ts";
+import { safeRedirect } from "../../lib/session.ts";
+import { authErrorMessage, beginSsoFlow, clearSsoFlow, parseAuthError } from "../../lib/sso.ts";
 import { Button, ErrorState, Field, Input, ListSkeleton } from "../../ui/index.ts";
 import { AuthLayout, FormNotice } from "./AuthLayout.tsx";
 import { ServerAddress } from "./ServerAddress.tsx";
@@ -14,12 +15,30 @@ import { completeSignIn, signInError } from "./session.ts";
 export interface SignInSearch {
   redirect?: string;
   reason?: "expired" | "signed-out";
+  /** Why single sign-on failed, as the server's code (`?authError=`). */
+  authError?: string;
 }
 
+/**
+ * A failed single sign-on in the browser comes back to the page it was
+ * started for with `?authError=` (e.g. `/chats?authError=sso_cancelled`); the
+ * auth gate then sends the signed-out visitor here with that page as
+ * `redirect`. The code is lifted out of the redirect so it shows here once.
+ */
 export function parseSignInSearch(search: Record<string, unknown>): SignInSearch {
   const out: SignInSearch = {};
-  if (typeof search.redirect === "string") out.redirect = search.redirect;
+  let authError = parseAuthError(search.authError);
+  if (typeof search.redirect === "string") {
+    const url = URL.parse(search.redirect, "http://app.invalid");
+    const nested = url?.searchParams.get("authError");
+    if (url && nested !== null && nested !== undefined) {
+      authError ??= parseAuthError(nested);
+      url.searchParams.delete("authError");
+      out.redirect = url.pathname + url.search + url.hash;
+    } else out.redirect = search.redirect;
+  }
   if (search.reason === "expired" || search.reason === "signed-out") out.reason = search.reason;
+  if (authError) out.authError = authError;
   return out;
 }
 
@@ -48,14 +67,22 @@ export function SignInPage() {
     );
   }
   if (config.data.setupRequired) return <Navigate to="/setup" replace />;
-  return <SignInForms config={config.data} redirect={redirect} reason={search.reason} />;
+  return <SignInForms config={config.data} redirect={redirect} reason={search.reason} authError={search.authError} />;
 }
 
-function SignInForms({ config, redirect, reason }: { config: AuthConfig; redirect: string; reason?: SignInSearch["reason"] }) {
+function SignInForms({ config, redirect, reason, authError }: { config: AuthConfig; redirect: string; reason?: SignInSearch["reason"]; authError?: string }) {
   const client = useQueryClient();
   const router = useRouter();
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(() => (authError ? authErrorMessage(authError) : null));
   const [waitingForBrowser, setWaitingForBrowser] = useState(false);
+  // Whatever flow was pending has failed: its code will not come. (The app may
+  // still be on this screen, waiting for the browser, when the failure arrives.)
+  useEffect(() => {
+    if (!authError) return;
+    clearSsoFlow();
+    setWaitingForBrowser(false);
+    setError(authErrorMessage(authError));
+  }, [authError]);
   const login = useMutation({
     mutationFn: api.auth.login,
     onSuccess: (result) => {
@@ -77,16 +104,26 @@ function SignInForms({ config, redirect, reason }: { config: AuthConfig; redirec
     login.mutate({ email, password }, { onSettled: () => passwordInput && (passwordInput.value = "") });
   };
 
-  const startSso = () => {
+  const startSso = async () => {
+    setError(null);
     const shell = nativeShell();
     if (shell) {
       // Leave the WebView: the identity provider runs in the system browser and returns with botyard://auth?code=…
-      setPendingRedirect(redirect);
-      setWaitingForBrowser(true);
-      openInSystemBrowser(api.auth.oidcStartUrl(AUTH_DEEP_LINK));
+      // The code can only be traded with the verifier kept here (lib/sso.ts).
+      try {
+        const { challenge } = await beginSsoFlow(redirect);
+        setWaitingForBrowser(true);
+        openInSystemBrowser(api.auth.oidcStartUrl(AUTH_DEEP_LINK, challenge));
+      } catch (err) {
+        setError(errorMessage(err));
+      }
     } else {
       window.location.assign(api.auth.oidcStartUrl(redirect));
     }
+  };
+  const cancelSso = () => {
+    clearSsoFlow();
+    setWaitingForBrowser(false);
   };
 
   const nothingEnabled = !config.local.enabled && !config.oidc.enabled;
@@ -103,13 +140,13 @@ function SignInForms({ config, redirect, reason }: { config: AuthConfig; redirec
 
       {config.oidc.enabled && (
         <div className="flex flex-col gap-2">
-          <Button variant={config.local.enabled ? "secondary" : "primary"} className="w-full" onClick={startSso} disabled={waitingForBrowser}>
+          <Button variant={config.local.enabled ? "secondary" : "primary"} className="w-full" onClick={() => void startSso()} disabled={waitingForBrowser}>
             Continue with {config.oidc.name || "single sign-on"}
           </Button>
           {waitingForBrowser && (
             <p role="status" className="m-0 text-center text-[13px] text-subtle">
               Finish signing in in your browser. The app continues when you're done.{" "}
-              <button type="button" className="cursor-pointer border-0 bg-transparent p-0 text-accent underline" onClick={() => setWaitingForBrowser(false)}>
+              <button type="button" className="cursor-pointer border-0 bg-transparent p-0 text-accent underline" onClick={cancelSso}>
                 Cancel
               </button>
             </p>

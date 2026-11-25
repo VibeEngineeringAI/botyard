@@ -45,6 +45,8 @@ export interface Services {
   models?: ModelDirectory;
   text?: TextModel;
   compactor?: Compactor;
+  /** Who may see a conversation (published by the chat module; used to filter live events). */
+  conversationAccess?: { visibleTo(viewer: Viewer, conversationId: string): Promise<boolean> };
   auth?: AuthService;
 }
 
@@ -80,6 +82,8 @@ export interface AppContext {
   modules: string[];
   /** Registers cleanup to run when the server stops, in reverse order of registration. */
   onShutdown(fn: () => Promise<void> | void): void;
+  /** Modules that keep things owned by a person register cleanup here; the auth module runs them after deleting a user. */
+  userDeletedHooks: ((userId: string) => Promise<void>)[];
   log(scope: string, message: string, extra?: Record<string, unknown>): void;
 }
 

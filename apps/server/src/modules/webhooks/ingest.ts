@@ -1,0 +1,168 @@
+/**
+ * POST /hooks/:endpointId, the public webhook URL.
+ *
+ * Order matters: the endpoint must exist and be enabled, then the caller is
+ * rate limited (per endpoint and per client address, before the body is
+ * read), then the signature is checked, and only then is anything stored.
+ */
+import type { Context } from "hono";
+import { ConditionFailedError, KEY_PATTERN, keys, newId, type WebhookAck, type WebhookEndpoint } from "@botyard/core";
+import { HttpError, notFound, type AppContext } from "../../context.ts";
+import { limitRate, tooMany } from "../../lib/ratelimit.ts";
+import { clientAddress, loadAuthSettings } from "../../lib/security.ts";
+import { backlogKey, backlogOp, change, enqueueDelivery, pendingMarker, publish, retention, stage, type Backlog, type Delivery } from "./deliveries.ts";
+import { deliveryKey, hash, rawBody, storedHeaders, verify } from "./requests.ts";
+
+/** The idempotency record: which delivery a key belongs to, and the body it was first sent with. */
+type IdempotencyRecord = { deliveryId: string; bodySha256?: string };
+
+export interface IngestLimits {
+  /** Requests per minute to one endpoint, from everyone together. */
+  perEndpoint: number;
+  /** Requests per minute to one endpoint from one client address. */
+  perAddress: number;
+  /** Deliveries of one endpoint that may wait to be processed at once. */
+  backlog: number;
+}
+
+function limit(env: Record<string, string | undefined>, name: string, fallback: number) {
+  const raw = env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1) throw new Error(`${name} must be a positive whole number.`);
+  return value;
+}
+
+export function ingestLimits(env: Record<string, string | undefined>): IngestLimits {
+  return {
+    perEndpoint: limit(env, "BOTYARD_WEBHOOK_RATE_PER_MINUTE", 120),
+    perAddress: limit(env, "BOTYARD_WEBHOOK_RATE_PER_ADDRESS_PER_MINUTE", 60),
+    backlog: limit(env, "BOTYARD_WEBHOOK_MAX_BACKLOG", 100),
+  };
+}
+
+const MINUTE = 60_000;
+
+export function createIngest(ctx: AppContext, start: () => void) {
+  const limits = ingestLimits(ctx.config.env);
+  const settings = loadAuthSettings(ctx.config);
+  return async (c: Context) => {
+    const endpointId = c.req.param("endpointId")!;
+    const pk = keys.hookPartition(endpointId);
+    if (!KEY_PATTERN.test(keys.hook(endpointId))) throw notFound("Webhook endpoint");
+    const e = (await ctx.docs.get<WebhookEndpoint>(keys.workspace, keys.hook(endpointId)))?.data;
+    if (!e || !e.enabled) throw notFound("Webhook endpoint");
+    await limitRate(ctx, pk, [
+      { key: "rate#endpoint", max: limits.perEndpoint },
+      { key: `rate#address#${hash(clientAddress(c, settings))}`, max: limits.perAddress },
+    ], MINUTE, (seconds) => tooMany("rate_limited", `Too many requests to this webhook. Try again in ${Math.ceil(seconds)} seconds.`, seconds));
+    const req = c.req.raw;
+    const body = await rawBody(req);
+    verify(ctx, e, req.headers, body);
+    const digest = hash(body);
+    const { display: key, keyHash } = deliveryKey(e, req.headers, body, digest);
+    const idem = keys.idempotency(keyHash);
+    const time = ctx.now();
+    const id = newId("dlv", time);
+    const data: Delivery = {
+      id,
+      endpointId,
+      idempotencyKey: key,
+      receivedAt: time,
+      attempts: 0,
+      maxAttempts: e.maxAttempts,
+      duplicateCount: 0,
+      status: "received",
+      jobId: id,
+      jobAttempt: 0,
+      title: e.name,
+      target: e.target,
+      request: {
+        headers: storedHeaders(req.headers, e),
+        contentType: req.headers.get("content-type") ?? undefined,
+        bodyBytes: body.length,
+        bodySha256: digest,
+        bodyPreview: body.toString().slice(0, 2000),
+        bodyKey: `webhooks/${endpointId}/${id}/body`,
+      },
+    };
+    const expiresAt = time + retention;
+    let current: Delivery | undefined;
+    let duplicate = false;
+    for (let attempt = 0; !current; attempt++) {
+      if (attempt >= 20) throw new HttpError(503, "busy", "The webhook is busy. Try again.");
+      const marker = await ctx.docs.get<IdempotencyRecord>(pk, idem);
+      if (marker) {
+        // Records from before body hashes were stored: compare with the delivery's own.
+        const original = marker.data.bodySha256
+          ?? (await ctx.docs.get<Delivery>(pk, keys.delivery(marker.data.deliveryId)))?.data.request.bodySha256;
+        if (original !== digest) {
+          // The same key with another body is a client error, not a duplicate. Nothing about
+          // the first delivery beyond its id is revealed, and nothing is processed.
+          return c.json({
+            error: { code: "idempotency_key_conflict", message: "This idempotency key was already used with a different request body." },
+            deliveryId: marker.data.deliveryId,
+          }, 409);
+        }
+        try {
+          current = await change(ctx, { endpointId, deliveryId: marker.data.deliveryId }, (d) => ({
+            ...d,
+            duplicateCount: d.duplicateCount + 1,
+            lastDuplicateAt: ctx.now(),
+          }));
+        } catch (error) {
+          if (!(error instanceof HttpError && error.status === 404)) throw error;
+          // The delivery expired before its key did: free the key and take it for this request.
+          await ctx.docs.delete(pk, idem, { condition: { version: marker.version } }).catch((reason) => {
+            if (!(reason instanceof ConditionFailedError)) throw reason;
+          });
+          continue;
+        }
+        duplicate = true;
+        publish(ctx, current, "duplicate");
+        c.header("Idempotent-Replayed", "true");
+        break;
+      }
+      const backlog = await ctx.docs.get<Backlog>(pk, backlogKey);
+      if ((backlog?.data.count ?? 0) >= limits.backlog) {
+        throw tooMany("backlog_full", "This webhook has too many deliveries waiting to be processed. Try again later.", 60);
+      }
+      try {
+        await ctx.docs.transact(pk, [
+          { type: "check", sk: "deleted", condition: "absent" },
+          {
+            type: "put",
+            sk: idem,
+            condition: "absent",
+            expiresAt: time + e.idempotency.ttlSeconds * 1000,
+            data: { deliveryId: id, bodySha256: digest } satisfies IdempotencyRecord,
+          },
+          { type: "put", sk: keys.delivery(id), condition: "absent", expiresAt, data },
+          pendingMarker(data, time),
+          backlogOp(backlog, 1),
+          ...stage(id, body, expiresAt),
+        ]);
+        current = data;
+        publish(ctx, data);
+      } catch (error) {
+        if (!(error instanceof ConditionFailedError)) throw error;
+        if (await ctx.docs.get(pk, "deleted")) throw notFound("Webhook endpoint");
+        // Another request claimed the key or changed the backlog first: look again.
+      }
+    }
+    start();
+    if (current.status === "received") await enqueueDelivery(ctx, current, { body, digest });
+    const ack: WebhookAck = {
+      status: duplicate ? "duplicate" : "accepted",
+      deliveryId: current.id,
+      idempotencyKey: key,
+      delivery: {
+        status: current.status,
+        receivedAt: current.receivedAt,
+        processedAt: current.processedAt,
+        attempts: current.attempts,
+      },
+    };
+    return c.json(ack, duplicate ? 200 : 202);
+  };
+}

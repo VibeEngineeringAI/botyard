@@ -14,10 +14,24 @@ export function onSignedOut(listener: Listener): () => void {
   return () => listeners.delete(listener);
 }
 
+/**
+ * Set while this device is signing itself out, so the event stream's
+ * `signed-out` notice (which can arrive before the logout response) reads as
+ * "you're signed out" rather than "your session ended".
+ */
+let signingOut = false;
+export function beginSignOut(): () => void {
+  signingOut = true;
+  return () => {
+    signingOut = false;
+  };
+}
+
 /** Forgets this device's session and tells the app. */
 export function endSession(reason: SignedOutReason): void {
   setSessionToken(null);
-  for (const l of listeners) l(reason);
+  const why = signingOut ? "signed-out" : reason;
+  for (const l of listeners) l(why);
 }
 
 /**
@@ -28,25 +42,4 @@ export function safeRedirect(value: unknown): string {
   if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//") || value.startsWith("/\\")) return "/chats";
   if (/^\/(sign-in|setup|auth)(\/|\?|$)/.test(value)) return "/chats";
   return value;
-}
-
-/** Remembered across the trip to the identity provider in the desktop and mobile apps. */
-const PENDING_REDIRECT_KEY = "botyard.pendingRedirect";
-export function setPendingRedirect(path: string | null): void {
-  try {
-    if (path === null) sessionStorage.removeItem(PENDING_REDIRECT_KEY);
-    else sessionStorage.setItem(PENDING_REDIRECT_KEY, path);
-  } catch {
-    // Storage unavailable: the app opens Chats after signing in.
-  }
-}
-export function takePendingRedirect(): string {
-  let value: string | null = null;
-  try {
-    value = sessionStorage.getItem(PENDING_REDIRECT_KEY);
-    sessionStorage.removeItem(PENDING_REDIRECT_KEY);
-  } catch {
-    // As above.
-  }
-  return safeRedirect(value);
 }

@@ -69,7 +69,7 @@ describe("group chats", () => {
     h = await startHarness({ resolveModel: (_p: unknown, ref: ModelRef) => (ref.model === "cheap" ? cheap : undefined) as LanguageModelV4 | undefined });
     await h.addProvider({ id: "prv_x", kind: "openai-compatible", baseUrl: "http://unused.invalid/v1" });
     const atlas = await h.addBot("Atlas", { routing: { primary: { provider: "prv_demo", model: "demo" }, cheap: { provider: "prv_x", model: "cheap" }, fallbacks: [] } });
-    const juno = await h.addBot("Juno");
+    const juno = await h.addBot("Juno", { routing: { primary: { provider: "prv_x", model: "cheap" }, fallbacks: [] } });
     const id = await group(h, [atlas.id, juno.id]);
     expect(answeredBy(await readChunks(await h.send(id, "who wants this?")))).toBe(juno.id);
     expect(JSON.stringify(cheapPrompts[0])).toContain("- Juno");

@@ -2,7 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RoutingDecision, RoutingSummary } from "@botyard/core";
-import { dispatchWorkspaceEvent } from "../../lib/events.ts";
+import { applyEventToCache } from "../../lib/events.ts";
 import { renderWithProviders } from "../../test/render.tsx";
 import { mockApi, resetFetch, type Handler } from "../bots/testApi.ts";
 import { ModelsLayout } from "../models/ModelsLayout.tsx";
@@ -103,10 +103,11 @@ describe("RoutingPage", () => {
 
   it("refreshes when a routing decision arrives live", async () => {
     const api = server();
-    render();
+    const { client } = render();
     await screen.findByRole("table", { name: "Routing decisions" });
     api.setFirst([decision("rd_3", { at: Date.UTC(2026, 10, 25, 13), chosen: { provider: "prv_demo", model: "demo" }, attempts: [] }), failed]);
-    dispatchWorkspaceEvent({ type: "routing.decision", decisionId: "rd_3" });
+    // What the shell's event stream does with it (lib/events.ts); the page no longer subscribes itself.
+    applyEventToCache(client, { type: "routing.decision", decisionId: "rd_3" });
     await waitFor(() => expect(within(screen.getByRole("table", { name: "Routing decisions" })).getAllByRole("row")).toHaveLength(3));
     expect(within(screen.getByRole("table", { name: "Routing decisions" })).getByText("Built-in demo model")).toBeTruthy();
   });

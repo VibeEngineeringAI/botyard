@@ -1,15 +1,18 @@
 /** Right panel: the bot's computer, capabilities and routines (direct), or members (group). */
 import { BotSubtitleLine } from "./BotSubtitle.tsx";
 import { Link } from "@tanstack/react-router";
+import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { Bot, Computer, Conversation, Routine } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { countdown, duration } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
-import { BotAvatar, Button, DefinitionList, Icon, Skeleton, StatusPill, UserAvatar, useToast } from "../../ui/index.ts";
-import { conversationPeople, useDirectory } from "./people.ts";
+import { BotAvatar, Button, DefinitionList, Icon, Input, Skeleton, StatusPill, UserAvatar, useToast } from "../../ui/index.ts";
+import { conversationPeople, parseEmails, useDirectory, usePeopleNames } from "./people.ts";
+import { AddressErrors } from "./NewChatDialog.tsx";
 import { useBotCapabilities, useNow, useRoutines } from "./hooks.ts";
+import { holderView, SHARED_COMPUTER_NOTE } from "../computers/model.ts";
 
 const RUNNING = new Set(["booting", "ready", "busy", "idle"]);
 
@@ -72,13 +75,14 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
   const state = computer?.state ?? "stopped";
   const running = RUNNING.has(state);
   const lease = computer?.leases[0];
-  const leaseLabel = !lease ? "None" : lease.holder === `chat:${conversationId}` ? "This chat" : lease.holder;
+  // Members get every holder as `in-use`; admins see the real holder.
+  const leaseLabel = !lease ? "None" : lease.holder === `chat:${conversationId}` ? "This chat" : holderView(lease.holder).kind === "In use" ? "In use" : lease.holder;
   const idleRule = bot.computer.idleShutdownSeconds ? `Stops after ${Math.round(bot.computer.idleShutdownSeconds / 60)}m idle` : "Workspace idle policy";
   const rows: [React.ReactNode, React.ReactNode][] = [
     ["Size", `${computer?.memoryMiB ?? bot.computer.memoryMiB} MiB · ${cap(computer?.distro ?? bot.computer.distro)}`],
   ];
   if (running && computer?.startedAt) rows.push(["Uptime", <span className="font-mono">{duration(now - computer.startedAt)}</span>]);
-  if (running) rows.push(["Lease", <span className={lease && leaseLabel !== "This chat" ? "font-mono" : undefined}>{leaseLabel}</span>]);
+  if (running) rows.push(["Lease", <span className={lease && leaseLabel !== "This chat" && leaseLabel !== "In use" ? "font-mono" : undefined}>{leaseLabel}</span>]);
   rows.push(
     computer?.shutdownAt && running
       ? ["Idle stop", <span className="font-mono">in {countdown(computer.shutdownAt - now)}</span>]
@@ -113,6 +117,7 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
           </Button>
         )}
       </div>
+      <p className="m-0 text-[12.5px] text-subtle">{SHARED_COMPUTER_NOTE}</p>
       <Link to="/computers" className="text-[13px]">
         Open computers
       </Link>
@@ -198,8 +203,9 @@ function BotRoutines({ botId }: { botId: string }) {
 export function GroupPanel({ conversation, bots, computersByBot }: { conversation: Conversation; bots: ReadonlyMap<string, Bot>; computersByBot: ReadonlyMap<string, Computer> }) {
   const { user } = useViewer();
   const directory = useDirectory();
+  const names = usePeopleNames(conversation);
   const members = conversation.botIds.map((id) => ({ id, bot: bots.get(id) }));
-  const people = conversationPeople(conversation, user.id, directory);
+  const people = conversationPeople(conversation, user.id, directory, names);
   const unnamed = people.filter((p) => !p.name).length;
   return (
     <div className="flex flex-col gap-5 p-4">
@@ -227,6 +233,7 @@ export function GroupPanel({ conversation, bots, computersByBot }: { conversatio
             </li>
           )}
         </ul>
+        {conversation.ownerId === user.id && <AddPeople conversationId={conversation.id} />}
       </PanelSection>
       <PanelSection title={`Bots · ${members.length}`}>
         <ul className="m-0 flex list-none flex-col p-0" aria-label="Bots">
@@ -256,6 +263,52 @@ export function GroupPanel({ conversation, bots, computersByBot }: { conversatio
         </dl>
       </PanelSection>
     </div>
+  );
+}
+
+/** The group's owner adds people by email (`memberEmails`); unknown addresses come back named. */
+function AddPeople({ conversationId }: { conversationId: string }) {
+  const client = useQueryClient();
+  const toast = useToast();
+  const [text, setText] = useState("");
+  const add = useMutation({
+    mutationFn: (memberEmails: string[]) => api.conversations.update(conversationId, { memberEmails }),
+    onSuccess: (c, emails) => {
+      client.setQueryData(qk.conversations.detail(c.id), c);
+      void client.invalidateQueries({ queryKey: qk.conversations.people(c.id) });
+      void client.invalidateQueries({ queryKey: qk.conversations.list });
+      setText("");
+      toast.success(emails.length === 1 ? `Added ${emails[0]}.` : `Added ${emails.length} people.`);
+    },
+  });
+  const emails = parseEmails(text);
+  return (
+    <form
+      className="mt-2 flex flex-col gap-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (emails.length) add.mutate(emails);
+      }}
+    >
+      <label htmlFor={`add-people-${conversationId}`} className="text-[13px] font-medium">
+        Add people by email
+      </label>
+      <div className="flex gap-2">
+        <Input
+          id={`add-people-${conversationId}`}
+          type="text"
+          inputMode="email"
+          autoComplete="off"
+          placeholder="sam@example.com"
+          value={text}
+          onChange={(e) => (setText(e.target.value), add.reset())}
+        />
+        <Button type="submit" disabled={emails.length === 0} loading={add.isPending}>
+          Add
+        </Button>
+      </div>
+      {add.error && <AddressErrors error={add.error} emails={add.variables ?? []} />}
+    </form>
   );
 }
 
