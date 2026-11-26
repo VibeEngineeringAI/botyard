@@ -155,9 +155,21 @@ dropped (the server stores user messages under its own ids, so those are matched
 Tool parts are classified in `features/chat/tools.ts` (`computer_exec`, `computer_read_file`/`write_file`,
 `message_bot`, `load_skill`/`read_skill_file`, `mcp_<server>__<tool>`, anything else generic).
 
+## Sending while a bot answers
+
+The composer is never locked by a bot that is answering (`features/chat/steer.ts`, PROTOCOL.md §15). While
+`useConversationChat().answering` is true (this tab's stream, or `bot.working` events for turns on the server),
+`send` posts the message with `detached: true` instead of going through `useChat`; the server answers `202` and the
+bot reads the message at its next step. The composer says so above the box, and its "After this answer" switch
+holds one message until the bot has finished its current answer (`whenBusy: "queue"`). Stop stays next to Send.
+Messages no bot has read yet (`pending`: this tab's outbox plus `waiting` from the messages route) are listed under
+the newest message with a line saying when they will be read. When the streaming answer takes one, `splitSteered`
+shows the answer in stretches with the message between them, which is also how the server stores it. A `202` to a
+request `useChat` made itself (another tab's turn was running) ends that request without an answer or an error.
+
 ## Dev fixtures
 
-`pnpm dev`, then open `/dev/fixtures?to=/chats/c_atlas&theme=dark` (also `to=/chats/g_launch`,
+`pnpm dev`, then open `/dev/fixtures?to=/chats/c_atlas&theme=dark` (also `to=/chats/g_launch`, `working=<botId>` for a bot that is answering, `waiting=1` for a message it has not read yet,
 `working=b_juno` to fake a typing row, `as=member` for member-shaped data, `auth=signed-out` / `auth=setup` for the
 sign-in and first-run screens, `sso=1` to offer single sign-on). The fixtures carry the ownership shapes: Atlas was
 created by the admin and Juno by the member, routines belong to three people, computers reach members with `in-use`

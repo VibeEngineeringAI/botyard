@@ -249,12 +249,11 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
       }
 
       /**
-       * Answers messages that waited: stores them where the conversation now ends and runs the
-       * bots on them, as if they had just been sent. Resolves true when that round was stopped.
+       * Runs the bots on messages that waited and have just been stored, as if they had just been sent.
        */
-      async function answerWaiting(conversation: Conversation, waiting: WaitingMessage[], lock: TurnLock): Promise<boolean> {
+      async function answerWaiting(conversation: Conversation, waiting: WaitingMessage[], lock: TurnLock): Promise<void> {
         const members = await membersOf(ctx, conversation);
-        if (members.length === 0) return false;
+        if (members.length === 0) return;
         const newest = waiting.at(-1)!;
         const viewer = newest.viewer;
         const text = waiting.map((message) => messageText(message)).join("\n\n");
@@ -281,12 +280,11 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             id: newId("msg", ctx.now()), conversationId: conversation.id, author: { type: "system" }, role: "system",
             parts: [{ type: "text", text: notice }], meta: {}, createdAt: ctx.now(),
           }, { lock });
-          return false;
+          return;
         } finally {
           ctx.events.publish({ type: "bot.working", conversationId: conversation.id, botId: first.id, active: false });
         }
         if (group && !outcome.aborted) await followUps(conversation.id, queue, 1, newest.useComputer, lock, { bot: first, outcome }, viewer);
-        return outcome.aborted;
       }
 
       /**
