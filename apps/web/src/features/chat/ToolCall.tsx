@@ -28,6 +28,8 @@ export function ToolCall({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
       return <FileBlock view={view} ctx={ctx} />;
     case "message-bot":
       return <HandoffLine view={view} ctx={ctx} />;
+    case "creation":
+      return <CreationResult view={view} />;
     case "skill":
       return <SkillLine view={view} />;
     case "choices":
@@ -243,6 +245,23 @@ function HandoffLine({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
   ) : (
     <div role="note" aria-label={`Hand-off: ${from} to ${to}`} className={cls}>
       {content}
+    </div>
+  );
+}
+
+function CreationResult({ view }: { view: ToolView }) {
+  const result = view.output as { id?: string; name?: string; created?: boolean } | undefined;
+  if (toolStatus(view) !== "done" || !result?.id) return <GenericBlock view={view} />;
+  const { id, name } = result;
+  const label = name ?? str(view.input.name) ?? id;
+  const kind = view.name.slice("create_".length);
+  return (
+    <div role="note" className="text-[13px] text-subtle">
+      {result.created ? "Created" : "Already saved"} {kind} · {" "}
+      {kind === "skill" ? <Link to="/marketplace/$itemId" params={{ itemId: id }} search={{}}>{label}</Link> :
+        kind === "routine" ? <Link to="/routines/$routineId" params={{ routineId: id }}>{label}</Link> :
+        <Link to="/webhooks/$endpointId" params={{ endpointId: id }}>{label}</Link>}
+      {kind === "webhook" && result.created && <span> · Open the endpoint and choose Rotate secret to connect a sender.</span>}
     </div>
   );
 }

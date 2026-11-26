@@ -94,6 +94,10 @@ function summariseResult(toolName: string, input: unknown, output: { type: strin
     if (stderr) text += `\n\nIt also wrote to stderr: ${clip(stderr, 200)}`;
     return text;
   }
+  if (["create_skill", "create_routine", "create_webhook"].includes(toolName) && value && typeof value === "object") {
+    const kind = toolName.slice("create_".length);
+    return value.created ? `I created the ${value.name} ${kind}.` : `The ${value.name} ${kind} is already saved.`;
+  }
   if (toolName === "message_bot" && value && typeof value === "object") {
     return `${String(value.botName ?? args.bot)} replied: "${clip(String(value.reply ?? ""), 400)}"`;
   }
@@ -141,6 +145,16 @@ export class DemoModel implements LanguageModelV4 {
       return { kind: "text", text: (text || "Done.") + suffix };
     }
 
+    const creation = /^(?:please\s+)?create (?:a |an )?(skill|routine|webhook) (?:called |named )?"([^"\n]+)"\s*:\s*(\S[\s\S]*)$/i.exec(message);
+    if (creation) {
+      const kind = creation[1]!.toLowerCase();
+      const name = creation[2]!;
+      const content = creation[3]!.trim();
+      if (tools.has(`create_${kind}`)) {
+        const input = kind === "skill" ? { name, description: `Use for ${name}.`, instructions: content } : { name, prompt: content };
+        return { kind: "tool", toolName: `create_${kind}`, input };
+      }
+    }
     const command = /`([^`\n]+)`/.exec(message)?.[1] ?? /^\s*(?:please\s+)?run\s+(.+)$/im.exec(message)?.[1];
     if (command) {
       if (tools.has("computer_exec")) return { kind: "tool", toolName: "computer_exec", input: { command: command.trim() } };

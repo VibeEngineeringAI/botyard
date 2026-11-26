@@ -15,6 +15,11 @@ const hiddenKeys = new Set([...bodyKeys, "command"]);
 
 function describe(view: ToolView, botName: string, computerName?: string): { icon: ReactNode; title: string } {
   if (view.kind === "image") return { icon: <Icon.File size={18} />, title: `${botName} wants to show an image in this chat` };
+  if (view.name === "create_skill") return { icon: <Icon.Skill size={18} />, title: `${botName} wants to publish a skill everyone in this workspace can read` };
+  if (view.name === "create_routine") {
+    const action = view.input.cron ? "start a scheduled routine" : "create a manual routine";
+    return { icon: <Icon.Routines size={18} />, title: `${botName} wants to ${action}` };
+  }
   if (view.kind === "command") return { icon: <Icon.Terminal size={18} />, title: `${botName} wants to run a command${computerName ? ` on ${computerName}` : ""}` };
   if (view.kind === "message-bot") return { icon: <Icon.Handoff size={18} />, title: `${botName} wants to message another bot` };
   if (/mail|email/i.test(view.name)) return { icon: <Icon.Mail size={18} />, title: `${botName} wants to send an email` };
@@ -38,12 +43,13 @@ export function ApprovalCard({ view, botName, computerName, onRespond }: Approva
   const approved = view.approval?.approved;
 
   const fields = Object.entries(view.input)
-    .filter(([k]) => !hiddenKeys.has(k))
-    .map(([k, v]) => [k, scalar(v)] as const)
+    .filter(([k]) => !hiddenKeys.has(k) && !(view.name === "create_skill" && k === "instructions"))
+    .map(([k, v]) => [k, view.name === "create_skill" ? str(v) : scalar(v)] as const)
     .filter((e): e is readonly [string, string] => e[1] !== undefined)
     .slice(0, 5);
+  if (view.name === "create_routine" && view.input.cron && !view.input.timezone) fields.push(["timezone", "UTC"]);
   const command = str(view.input.command);
-  const body = bodyKeys.map((k) => str(view.input[k])).find(Boolean);
+  const body = view.name === "create_skill" ? str(view.input.instructions) : bodyKeys.map((k) => str(view.input[k])).find(Boolean);
   const { server, tool } = splitMcpName(view.name);
 
   const respond = async (ok: boolean) => {
@@ -96,7 +102,13 @@ export function ApprovalCard({ view, botName, computerName, onRespond }: Approva
         </dl>
       )}
       {command && <pre className="m-0 overflow-x-auto whitespace-pre-wrap rounded-control bg-sunken px-3 py-2.5 font-mono text-[12.5px]">$ {command}</pre>}
-      {body && <div className="whitespace-pre-wrap rounded-control bg-sunken px-3 py-2.5 text-[13px]">{body}</div>}
+      {view.name === "create_skill" && <p className="m-0 text-[13px] text-subtle">Approval also installs the skill on {botName}.</p>}
+      {body && (
+        <div>
+          {view.kind === "creation" && <div className="mb-1 text-[13px] font-medium">{view.name === "create_skill" ? "Skill instructions" : "Prompt"}</div>}
+          <div className="max-h-[32dvh] overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere] rounded-control bg-sunken px-3 py-2.5 text-[13px]" tabIndex={0} role="region" aria-label={view.name === "create_skill" ? "Skill instructions" : "Tool request text"}>{body}</div>
+        </div>
+      )}
       {error && (
         <p role="alert" className="m-0 text-[13px] text-danger">
           {error}

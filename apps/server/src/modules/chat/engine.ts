@@ -43,6 +43,7 @@ import {
   type MessageAuthor,
 } from "@botyard/core";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
+import { creationTools, routineApproval } from "./creation.ts";
 import { update } from "../../lib/http.ts";
 import {
   assess,
@@ -258,6 +259,8 @@ interface Tally {
 
 /** The request plainly asks for the bot's computer, a skill or an MCP tool. */
 export function asksForTools(text: string, toolNames: string[], skillNames: string[]): boolean {
+  if (toolNames.includes("create_routine") && /\b(schedule|routine)\b/i.test(text)) return true;
+  if (/\b(create|make|save|set up|publish)\b/i.test(text) && ["skill", "webhook"].some(kind => toolNames.includes(`create_${kind}`) && text.toLowerCase().includes(kind))) return true;
   if (/`[^`\n]+`|^\s*run\s+\S/m.test(text)) return toolNames.some((name) => name.startsWith("computer_"));
   if (/\b(on|in|with|use|using) (your|the) (computer|terminal|shell|vm|machine|sandbox)\b/i.test(text)) return toolNames.some((name) => name.startsWith("computer_"));
   const lower = text.toLowerCase();
@@ -560,6 +563,9 @@ export class ChatEngine {
     }
 
     const tools: ToolSet = {};
+    if (attended && conversation.kind === "direct" && request.viewer && mayManage(request.viewer, bot.createdBy)) {
+      Object.assign(tools, withPlainErrors(creationTools(ctx, bot, request.viewer)));
+    }
     const coordinator = ctx.services.coordinator;
     const computerOn = Boolean(coordinator && bot.computer.enabled && request.useComputer);
     const lease = computerOn ? new LeaseManager(ctx, coordinator!, bot.id, `chat:${conversation.id}`, this.options.heartbeatMs) : null;
@@ -594,10 +600,13 @@ export class ChatEngine {
     };
 
     try {
-      const approvalTools = bot.requireApprovalFor.filter((name) => name in tools);
-      const toolApproval = Object.fromEntries(
+      const approvalTools = [...new Set([...bot.requireApprovalFor, "create_skill"])].filter((name) => name in tools);
+      const configuredApprovals = Object.fromEntries(
         approvalTools.map((name) => [name, request.mode === "unattended" ? ({ type: "denied", reason: UNATTENDED_DENIAL } as const) : ("user-approval" as const)]),
       );
+      const toolApproval = tools.create_routine && attended
+        ? { ...configuredApprovals, create_routine: (input: unknown) => routineApproval(input, ctx.now(), approvalTools.includes("create_routine")) }
+        : configuredApprovals;
       const toolNames = Object.keys(tools);
       const hasTools = toolNames.length > 0;
 

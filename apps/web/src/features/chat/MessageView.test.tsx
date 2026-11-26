@@ -28,6 +28,45 @@ describe("MessageView", () => {
     expect(within(article).getByText("three").getAttribute("data-streamdown")).toBe("strong");
   });
 
+  it("links bot-created items to their management pages", async () => {
+    const resources = [
+      { kind: "skill", path: "/marketplace/skill-id" },
+      { kind: "routine", path: "/routines/routine-id" },
+      { kind: "webhook", path: "/webhooks/webhook-id" },
+    ];
+    show(botMessage(resources.map(({ kind }) => ({
+      type: `tool-create_${kind}`, toolCallId: kind, state: "output-available",
+      input: { name: kind }, output: { id: `${kind}-id`, name: `My ${kind}`, created: true },
+    }))));
+    for (const { kind, path } of resources) {
+      expect((await screen.findByRole("link", { name: `My ${kind}` })).getAttribute("href")).toBe(path);
+    }
+  });
+
+  it("shows the full skill instructions and workspace audience before approval", async () => {
+    const instructions = "A".repeat(200) + "END";
+    show(botMessage([{
+      type: "tool-create_skill", toolCallId: "skill", state: "approval-requested",
+      input: { name: "Weekly digest", instructions }, approval: { id: "approval" },
+    }]));
+    expect(await screen.findByText(/everyone in this workspace can read/)).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Skill instructions" }).textContent).toBe(instructions);
+    expect(screen.getByText(/installs the skill on Atlas/)).toBeTruthy();
+  });
+
+  it("shows the prompt, schedule, timezone and first run before a routine starts", async () => {
+    show(botMessage([{
+      type: "tool-create_routine", toolCallId: "schedule", state: "approval-requested",
+      input: { name: "Daily digest", cron: "0 9 * * *", prompt: "Summarize yesterday's tickets." },
+      approval: { id: "approval", requestReason: "If approved now, the first scheduled run is Wednesday at 9:00 AM (UTC)." },
+    }]));
+    expect(await screen.findByText("Atlas wants to start a scheduled routine")).toBeTruthy();
+    expect(screen.getByText("UTC")).toBeTruthy();
+    expect(screen.getByText("0 9 * * *")).toBeTruthy();
+    expect(screen.getByText("Summarize yesterday's tickets.")).toBeTruthy();
+    expect(screen.getByText(/first scheduled run is Wednesday/)).toBeTruthy();
+  });
+
   it("renders user text with @mentions highlighted", async () => {
     const m: ChatMessage = { id: "u", role: "user", parts: [{ type: "text", text: "@Wren draft it, @atlas help" }], metadata: { author: { type: "user" } } };
     show(m, { mentionNames: ["Wren", "Atlas"] });

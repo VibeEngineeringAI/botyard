@@ -85,7 +85,7 @@ function RoutineRow({ r, bot, endpoint }: { r: Routine; bot?: Bot; endpoint?: Pu
           {r.name}
         </Link>
         <span className="text-[13px] text-subtle">
-          {bot?.name ?? "Deleted bot"} · {trigger.words}
+          {r.id.startsWith("rtn_bot_") && "Bot-created · "}{bot?.name ?? "Deleted bot"} · {trigger.words}
         </span>
         {trigger.raw && <span className="truncate font-mono text-[12px] text-subtle">{trigger.raw}</span>}
         {owner.othersItem && <span className="truncate text-[12px] text-subtle">Created by {owner.creator}</span>}

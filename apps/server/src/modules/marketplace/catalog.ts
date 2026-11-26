@@ -9,7 +9,8 @@ import { fileURLToPath } from "node:url";
 import { keys, type MarketplaceItem } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
-import { bundleProblems, parseItem } from "./validate.ts";
+import { readAuthored, type AuthoredInstall } from "./authored.ts";
+import { bundleProblems, isBotSkillId, parseItem } from "./validate.ts";
 
 export const BUILTIN_SOURCE = "builtin";
 export const DEFAULT_CATALOG_DIR = fileURLToPath(new URL("./catalog/", import.meta.url));
@@ -107,11 +108,18 @@ export class Catalog {
     return items;
   }
 
-  async all(): Promise<MarketplaceItem[]> {
-    return [...this.builtin.values(), ...(await this.remote())];
+  /** `authored`: bot-created skills already read with `readAuthored`. */
+  async all(authored: MarketplaceItem[] = []): Promise<MarketplaceItem[]> {
+    const items = new Map([...this.builtin.values(), ...(await this.remote()), ...authored].map(item => [item.id, item]));
+    return [...items.values()];
   }
 
   async get(id: string): Promise<MarketplaceItem | null> {
+    if (isBotSkillId(id)) {
+      // Published only while its record exists; built-ins and registries cannot use the prefix.
+      const install = await this.ctx.docs.get<AuthoredInstall>(keys.workspace, keys.install(id));
+      return install ? readAuthored(install.data) : null;
+    }
     const builtin = this.builtin.get(id);
     if (builtin) return builtin;
     const hosts = this.registryHosts();

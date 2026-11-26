@@ -17,6 +17,7 @@ import {
   type Viewer,
   type WorkspaceEvent,
 } from "@botyard/core";
+import type { ServerModule } from "../../context.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import { createChatModule, type ChatModule, type ChatOptions } from "./index.ts";
@@ -44,11 +45,11 @@ export interface Harness extends BotyardApp {
  * `shared`: another harness whose stores and clock this one uses, as a second
  * server process on the same database would.
  */
-export async function startHarness(options: ChatOptions = {}, env: Record<string, string> = {}, shared?: Harness): Promise<Harness> {
+export async function startHarness(options: ChatOptions = {}, env: Record<string, string> = {}, shared?: Harness, modules: ServerModule[] = []): Promise<Harness> {
   const chat = createChatModule({ demoDelayMs: 0, ...options });
   const clock = shared?.clock ?? { time: T0 };
   const app = await createTestApp({
-    modules: [chat], now: () => clock.time, testViewers: true,
+    modules: [chat, ...modules], now: () => clock.time, testViewers: true,
     config: { env, ...(shared ? { hostId: "second-process" } : {}) },
     ...(shared ? { docs: shared.ctx.docs, objects: shared.ctx.objects } : {}),
   });
