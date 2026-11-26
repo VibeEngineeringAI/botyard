@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { keys, type MarketplaceItem } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
+import type { AuthoredInstall } from "./authored.ts";
 import { bundleProblems, parseItem } from "./validate.ts";
 
 export const BUILTIN_SOURCE = "builtin";
@@ -107,11 +108,16 @@ export class Catalog {
     return items;
   }
 
-  async all(): Promise<MarketplaceItem[]> {
-    return [...this.builtin.values(), ...(await this.remote())];
+  async all(authored: MarketplaceItem[] = []): Promise<MarketplaceItem[]> {
+    const items = new Map([...this.builtin.values(), ...(await this.remote()), ...authored].map(item => [item.id, item]));
+    return [...items.values()];
   }
 
   async get(id: string): Promise<MarketplaceItem | null> {
+    if (/^bot-skill-[a-z0-9]+$/.test(id) && id.length <= 63) {
+      const install = await this.ctx.docs.get<AuthoredInstall>(keys.workspace, keys.install(id));
+      if (install?.data.authoredItem) return install.data.authoredItem;
+    }
     const builtin = this.builtin.get(id);
     if (builtin) return builtin;
     const hosts = this.registryHosts();

@@ -1,4 +1,4 @@
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import type { Bot, MarketplaceItemDetail } from "@botyard/core";
 import { errorMessage } from "../../lib/api.ts";
@@ -7,6 +7,7 @@ import { BotAvatar, Button, Dialog, Field, Icon, Input, SectionLabel, useToast }
 import { useViewer } from "../../lib/viewer.tsx";
 import { useInstallMutation, useUninstallMutation } from "./hooks.ts";
 import {
+  BOT_SOURCE,
   hasUpdate,
   initialForm,
   joinNames,
@@ -32,6 +33,7 @@ export interface InstallPanelProps {
 /** Install / update / uninstall form for one item, bound to PUT and DELETE /api/installs/:itemId. */
 export function InstallPanel({ item, members, bots, viaBundleName, onDone }: InstallPanelProps) {
   const toast = useToast();
+  const navigate = useNavigate();
   const install = item.install;
   const [form, setForm] = useState<InstallFormState>(() => initialForm(install));
   const [submitted, setSubmitted] = useState(false);
@@ -317,6 +319,7 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
                   onSuccess: () => {
                     toast.success(`${item.name} uninstalled.`);
                     onDone?.();
+                    if (item.source === BOT_SOURCE) void navigate({ to: "/marketplace", search: { tab: "skill" } });
                   },
                 });
               }}
@@ -328,6 +331,7 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
       >
         <p className="m-0 text-[14px]">
           {!install || install.botIds === "all" ? "Every bot" : joinNames(install.botIds.map(botName))} will lose it, and its saved secrets are deleted.
+          {item.source === BOT_SOURCE && " This also removes the bot-created skill from Marketplace."}
           {item.type === "bundle" && " Items the bundle installed are removed too, unless you installed them on their own or another bundle still needs them."}
         </p>
       </Dialog>

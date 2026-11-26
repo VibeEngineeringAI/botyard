@@ -6,7 +6,7 @@ import { cn } from "../../lib/cn.ts";
 import { Button, Card, CodeBlock, Drawer, EmptyState, ErrorState, Icon, SectionLabel, Skeleton } from "../../ui/index.ts";
 import { useBotList, useMarketplaceItem, useMarketplaceItemsById, useMediaQuery } from "./hooks.ts";
 import { InstallPanel } from "./InstallPanel.tsx";
-import { hasUpdate, installedLabel, isRemote, typeLabel } from "./logic.ts";
+import { BOT_SOURCE, hasUpdate, installedLabel, isRemote, typeLabel } from "./logic.ts";
 import { InstalledLine, ItemIcon, SourceMarker, TypeBadge } from "./parts.tsx";
 import { Readme } from "./Readme.tsx";
 
@@ -155,7 +155,7 @@ function ItemBody({ item, members, membersError }: { item: MarketplaceItemDetail
             {isRemote(item.source) ? (
               <SourceMarker source={item.source} size="md" />
             ) : (
-              <span className="inline-flex h-[22px] items-center rounded-full border border-line px-2 text-[12px]">Built-in</span>
+              <span className="inline-flex h-[22px] items-center rounded-full border border-line px-2 text-[12px]">{item.source === BOT_SOURCE ? "Bot-created" : "Built-in"}</span>
             )}
           </div>
         </div>

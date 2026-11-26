@@ -58,13 +58,14 @@ export function createMarketplaceModule(options: MarketplaceOptions = {}): Serve
       const hosts = new Set(configured.registries.map((registry) => registry.host));
       const catalog = new Catalog(ctx, builtin, () => hosts);
 
-      let capabilities: CapabilityCache | undefined;
       const installs = new InstallService(ctx, catalog, (itemIds) => {
-        capabilities?.invalidate();
         for (const itemId of itemIds) ctx.events.publish({ type: "install.changed", itemId });
       });
-      capabilities = new CapabilityCache(ctx, installs, options.revalidateMs ?? 2000);
+      const capabilities = new CapabilityCache(ctx, installs, options.revalidateMs ?? 2000);
       ctx.services.capabilities = capabilities;
+      ctx.onShutdown(ctx.events.subscribe(event => {
+        if (event.type === "install.changed") capabilities.invalidate();
+      }));
 
       const shutdown = new AbortController();
       ctx.onShutdown(() => shutdown.abort());
@@ -111,7 +112,8 @@ export function createMarketplaceModule(options: MarketplaceOptions = {}): Serve
         const q = c.req.query("q")?.trim();
         const current = await installs.load();
         const effective = effectiveBots(current, await installs.bundleIndex(current));
-        const items = (await catalog.all())
+        const authored = [...current.values()].flatMap(doc => doc.data.authoredItem ?? []);
+        const items = (await catalog.all(authored))
           .filter((item) => !type || item.type === type)
           .filter((item) => !category || item.categories.some((entry) => entry.toLowerCase() === category))
           .filter((item) => !q || matches(item, q))

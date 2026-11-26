@@ -19,6 +19,7 @@
 import { ConditionFailedError, MAX_TRANSACT_OPS, keys, mayManage, newId, type Doc, type Install, type MarketplaceItem, type PublicInstall, type TransactOp, type Viewer } from "@botyard/core";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
+import type { AuthoredInstall } from "./authored.ts";
 import type { Catalog } from "./catalog.ts";
 import { materialize, readSnapshot, removeMaterialized } from "./installed.ts";
 import { expandSpec } from "./validate.ts";
@@ -38,11 +39,11 @@ function sameBots(a: BotList, b: BotList): boolean {
 
 // Each new installation or version owns a separate object prefix. Records
 // written before this field existed use their original version-only prefix.
-type StoredInstall = Install & { snapshotId?: string };
+type StoredInstall = AuthoredInstall & { snapshotId?: string };
 export const contentId = (install: StoredInstall) => install.snapshotId ?? install.version;
 
 export function toPublic(install: StoredInstall): PublicInstall {
-  const { secretsEnc, snapshotId: _snapshotId, ...rest } = install;
+  const { secretsEnc, snapshotId: _snapshotId, authoredItem: _authoredItem, ...rest } = install;
   return { ...rest, secretNames: Object.keys(secretsEnc).sort() };
 }
 
@@ -119,8 +120,10 @@ export class InstallService {
       new HttpError(403, "not_owner", `Only the person who installed ${name} or an admin can change it.`);
     const botIds = await this.validateBots(input.botIds);
     const changes = await this.commit(async (installs, bundles, now) => {
+      if (listed.source === "workspace:bots" && !installs.get(itemId)?.data.authoredItem) throw notFound("Marketplace item");
       const pinned = async (entry: MarketplaceItem): Promise<MarketplaceItem> => {
         const current = installs.get(entry.id)?.data;
+        if (current?.authoredItem) return current.authoredItem;
         if (!current || current.version !== entry.version) return entry;
         const snapshot = await readSnapshot(this.ctx.objects, entry.id, contentId(current));
         if (!snapshot) throw new HttpError(409, "missing_snapshot", "The installed item snapshot could not be read.");
@@ -252,6 +255,7 @@ export class InstallService {
       installedAt: current?.installedAt ?? now,
       updatedAt: now,
     };
+    if (current?.authoredItem) record.authoredItem = current.authoredItem;
     if (current?.version !== item.version) record.snapshotId = `${item.version}@${newId("copy", now)}`;
     else if (current.snapshotId) record.snapshotId = current.snapshotId;
     if (viaBundle) record.viaBundle = viaBundle;
@@ -329,7 +333,7 @@ export class InstallService {
 
       for (const [id, record] of plan.changes) {
         const before = installs.get(id)?.data;
-        if (!before) continue;
+        if (!before || before.authoredItem) continue;
         if (!record || contentId(record) !== contentId(before)) await removeMaterialized(this.ctx.objects, id, contentId(before));
       }
       this.onChange([...plan.changes.keys()]);

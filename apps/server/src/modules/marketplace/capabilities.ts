@@ -11,7 +11,7 @@ import { KEY_PATTERN, keys, type BotCapabilities, type InstalledMcpServer, type 
 import type { AppContext } from "../../context.ts";
 import { readSkill, readSnapshot } from "./installed.ts";
 import { contentId, effectiveBots, type BotList, type InstallService, type Installs } from "./installs.ts";
-import { expandSpec } from "./validate.ts";
+import { expandSpec, parseSkillMarkdown } from "./validate.ts";
 
 type Result = { skills: InstalledSkill[]; mcpServers: InstalledMcpServer[] };
 
@@ -116,6 +116,14 @@ export class CapabilityCache implements BotCapabilities {
       const contentKey = `${install.type}:${itemId}@${install.version}`;
 
       if (install.type === "skill") {
+        if (install.authoredItem) {
+          const main = install.authoredItem.skill?.files.find(file => file.path === "SKILL.md");
+          const parsed = main && parseSkillMarkdown(main.content);
+          if (!parsed) throw new Error("The bot-created skill has no readable instructions.");
+          const { name, description } = install.authoredItem;
+          skills.push({ itemId, name, description, instructions: parsed.body, files: {} });
+          continue;
+        }
         const skill = await this.cached(view, contentKey, () => readSkill(this.ctx.objects, itemId, contentId(install)));
         if (skill) skills.push(skill);
         else this.ctx.log("marketplace", "installed skill has no readable SKILL.md in the object store; skipping it", { itemId, version: install.version });

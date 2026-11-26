@@ -1,0 +1,110 @@
+import { createHmac } from "node:crypto";
+import { afterEach, expect, it } from "vitest";
+import { keys, type Viewer } from "@botyard/core";
+import queue from "../queue/index.ts";
+import marketplace from "../marketplace/index.ts";
+import routines from "../routines/index.ts";
+import webhooks from "../webhooks/index.ts";
+import { creationTools } from "./creation.ts";
+import { readChunks, startHarness, type Harness } from "./test-helpers.ts";
+
+let h: Harness;
+afterEach(async () => { await h?.close(); });
+async function setup() {
+  h = await startHarness({}, {}, undefined, [queue, marketplace, routines, webhooks]);
+  const alice = await h.addUser("alice");
+  const bot = await h.addBot("Atlas", { createdBy: alice.userId });
+  async function direct(viewer: Viewer) {
+    return (await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201, viewer)).id as string;
+  }
+  return { alice, bot, direct };
+}
+
+it("publishes a skill after approval, loads it on the next turn, and supports uninstall", async () => {
+  const { alice, bot, direct } = await setup();
+  const id = await direct(alice);
+  const chunks = await readChunks(await h.send(id, 'create a skill "Triage": Sort tickets by urgency.', {}, alice));
+  const approval = chunks.find(c => c.type === "tool-approval-request");
+  expect(approval).toBeDefined();
+  const listing = () => h.call("GET", "marketplace/items?q=Triage", undefined, 200, alice);
+  expect((await listing()).items.some((i: { publisher: string }) => i.publisher === bot.name)).toBe(false);
+  await h.call("POST", `conversations/${id}/approvals`, { toolCallId: approval.toolCallId, approved: true }, 200, alice);
+  await h.idle();
+  const item = (await listing()).items.find((i: { publisher: string }) => i.publisher === bot.name);
+  expect(item).toMatchObject({ name: "Triage", installedOn: [bot.id], source: "workspace:bots" });
+  const bob = await h.addUser("bob");
+  const detail = await h.call("GET", `marketplace/items/${item.id}`, undefined, 200, bob);
+  expect(detail.skill.files[0].content).toContain("Sort tickets by urgency.");
+  expect(detail.install.installedBy).toBe(alice.userId);
+  const loaded = await readChunks(await h.send(id, "use the Triage skill", {}, alice));
+  expect(loaded.find(c => c.type === "tool-output-available").output.instructions).toBe("Sort tickets by urgency.");
+  await h.call("PUT", `installs/${item.id}`, { botIds: [bot.id] }, 200, alice);
+  await h.call("DELETE", `installs/${item.id}`, undefined, 403, bob);
+  await h.call("DELETE", `installs/${item.id}`, undefined, 200, alice);
+  await h.call("GET", `marketplace/items/${item.id}`, undefined, 404, alice);
+  expect((await h.ctx.services.capabilities!.forBot(bot.id)).skills).toHaveLength(0);
+});
+
+it("creates visible owner-scoped automations and keeps webhook secrets out of chat", async () => {
+  const { alice, bot, direct } = await setup();
+  const bob = await h.addUser("bob");
+  const id = await direct(alice);
+  for (const kind of ["routine", "webhook"]) {
+    const message = `create a ${kind} "Status": Report status.`;
+    const result = (await readChunks(await h.send(id, message, {}, alice))).find(c => c.type === "tool-output-available").output;
+    expect(result).toEqual({ created: true, id: expect.any(String), name: "Status" });
+    const retry = (await readChunks(await h.send(id, message, {}, alice))).find(c => c.type === "tool-output-available").output;
+    expect(retry).toEqual({ ...result, created: false });
+    const { items } = await h.call("GET", kind + "s", undefined, 200, alice);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ id: result.id, createdBy: alice.userId, enabled: true });
+    expect((await h.call("GET", kind + "s", undefined, 200, bob)).items).toEqual([]);
+    if (kind === "routine") {
+      const run = await h.call("POST", `routines/${result.id}/run`, undefined, 202, alice);
+      await h.ctx.services.queue!.drain("routines");
+      expect((await h.ctx.services.routines!.waitFor(result.id, run.id)).status).toBe("succeeded");
+    } else {
+      expect(items[0]).toMatchObject({ signature: { scheme: "hmac-sha256" }, target: { type: "bot", botId: bot.id }, hasSecret: true });
+      const raw = await h.ctx.docs.get<{ secretEnc: string }>(keys.workspace, keys.hook(result.id));
+      const history = JSON.stringify(await h.messages(id, alice));
+      expect(history).not.toContain(raw!.data.secretEnc);
+      expect(history).not.toContain(h.ctx.secrets.decrypt(raw!.data.secretEnc));
+      expect((await h.app.request("/hooks/" + result.id, { method: "POST", body: "{}" })).status).toBe(401);
+      const { secret } = await h.call("POST", `webhooks/${result.id}/rotate-secret`, undefined, 200, alice);
+      const signature = createHmac("sha256", secret).update("{}").digest("hex");
+      const response = await h.app.request("/hooks/" + result.id, { method: "POST", headers: { "x-signature": signature }, body: "{}" });
+      expect(response.status).toBe(202);
+      await h.ctx.services.queue!.drain("webhooks");
+      const deliveries = await h.call("GET", `webhooks/${result.id}/deliveries`, undefined, 200, alice);
+      expect(deliveries.items[0].status).toBe("processed");
+    }
+  }
+});
+
+it("enforces the cap under concurrent calls, reclaims deleted slots, and validates cadence", async () => {
+  const { alice, bot } = await setup();
+  const tools = creationTools(h.ctx, bot, alice);
+  const call = (name: string, cron: string) => tools.create_routine!.execute!({ name, prompt: "Report status.", cron, timezone: "UTC" } as never, { toolCallId: name, messages: [], context: {} });
+  await expect(call("too frequent", "* * * * *")).rejects.toThrow(/at most hourly/);
+  const concurrent = await Promise.allSettled(Array.from({ length: 8 }, (_, i) => call("Daily " + i, "0 9 * * *")));
+  expect(concurrent.filter(r => r.status === "fulfilled")).toHaveLength(3);
+  for (const result of concurrent) if (result.status === "rejected") expect(result.reason.message).toMatch(/already has 3/);
+  const { items } = await h.call("GET", "routines", undefined, 200, alice);
+  expect(items).toHaveLength(3);
+  expect(items[0].nextRunAt).toBeGreaterThan(h.ctx.now());
+  await h.call("DELETE", "routines/" + items[0].id, undefined, 200, alice);
+  const retries = await Promise.all(Array.from({ length: 5 }, () => call("Replacement", "0 9 * * *"))) as { created: boolean; id: string }[];
+  expect(retries.filter(r => r.created)).toHaveLength(1);
+  expect(new Set(retries.map(r => r.id)).size).toBe(1);
+});
+
+it("withholds creation tools from other users and unattended runs", async () => {
+  const { bot, direct } = await setup();
+  const bob = await h.addUser("bob");
+  const id = await direct(bob);
+  const message = 'create a routine "Again": Make another routine.';
+  const chunks = await readChunks(await h.send(id, message, {}, bob));
+  expect(chunks.some(c => c.toolName === "create_routine")).toBe(false);
+  await h.ctx.services.runner!.run({ botId: bot.id, ownerId: "alice", prompt: message, trigger: { type: "routine", ref: "parent" } });
+  expect((await h.call("GET", "routines")).items).toHaveLength(0);
+});

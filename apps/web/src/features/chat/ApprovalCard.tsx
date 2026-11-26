@@ -14,6 +14,7 @@ const bodyKeys = ["body", "text", "message", "content", "prompt"];
 const hiddenKeys = new Set([...bodyKeys, "command"]);
 
 function describe(view: ToolView, botName: string, computerName?: string): { icon: ReactNode; title: string } {
+  if (view.name === "create_skill") return { icon: <Icon.Skill size={18} />, title: `${botName} wants to publish a skill everyone in this workspace can read` };
   if (view.kind === "command") return { icon: <Icon.Terminal size={18} />, title: `${botName} wants to run a command${computerName ? ` on ${computerName}` : ""}` };
   if (view.kind === "message-bot") return { icon: <Icon.Handoff size={18} />, title: `${botName} wants to message another bot` };
   if (/mail|email/i.test(view.name)) return { icon: <Icon.Mail size={18} />, title: `${botName} wants to send an email` };
@@ -37,12 +38,12 @@ export function ApprovalCard({ view, botName, computerName, onRespond }: Approva
   const approved = view.approval?.approved;
 
   const fields = Object.entries(view.input)
-    .filter(([k]) => !hiddenKeys.has(k))
-    .map(([k, v]) => [k, scalar(v)] as const)
+    .filter(([k]) => !hiddenKeys.has(k) && !(view.name === "create_skill" && k === "instructions"))
+    .map(([k, v]) => [k, view.name === "create_skill" ? str(v) : scalar(v)] as const)
     .filter((e): e is readonly [string, string] => e[1] !== undefined)
     .slice(0, 5);
   const command = str(view.input.command);
-  const body = bodyKeys.map((k) => str(view.input[k])).find(Boolean);
+  const body = view.name === "create_skill" ? str(view.input.instructions) : bodyKeys.map((k) => str(view.input[k])).find(Boolean);
   const { server, tool } = splitMcpName(view.name);
 
   const respond = async (ok: boolean) => {

@@ -39,7 +39,7 @@ export function targetSummary(e: PublicWebhookEndpoint, bots: ReadonlyMap<string
 }
 
 function EndpointList() {
-  const endpoints = useQuery({ queryKey: qk.webhooks.list, queryFn: api.webhooks.list });
+  const endpoints = useQuery({ queryKey: qk.webhooks.list, queryFn: api.webhooks.list, refetchOnMount: "always" });
   const routines = useQuery({ queryKey: qk.routines.list, queryFn: api.routines.list });
   const { byId: bots } = useBotMap();
   const routineMap = new Map((routines.data?.items ?? []).map((r) => [r.id, r]));
@@ -83,7 +83,7 @@ function EndpointList() {
                     </span>
                     <span className="truncate font-mono text-[12px] text-subtle">/hooks/{e.id}</span>
                     <span className="truncate text-[12px] text-subtle">
-                      {schemeLabel(e.signature.scheme)} · {targetSummary(e, bots, routineMap)}
+                      {e.id.startsWith("hook_bot_") && "Bot-created · "}{schemeLabel(e.signature.scheme)} · {targetSummary(e, bots, routineMap)}
                     </span>
                     <CreatorLine createdBy={e.createdBy} />
                   </Link>

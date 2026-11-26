@@ -5,7 +5,7 @@ import type { ChatPart } from "./types.ts";
  * PROTOCOL.md; the patterns below also accept close variants so a renamed
  * tool degrades to the right block rather than the generic one.
  */
-export type ToolKind = "command" | "file" | "message-bot" | "skill" | "mcp" | "choices" | "setup" | "html" | "generic";
+export type ToolKind = "command" | "file" | "message-bot" | "skill" | "mcp" | "creation" | "choices" | "setup" | "html" | "generic";
 
 export interface ToolView {
   kind: ToolKind;
@@ -27,6 +27,7 @@ export function classifyTool(name: string, dynamic: boolean): ToolKind {
   const n = name.toLowerCase();
   if (n === "offer_choices") return "choices";
   if (n === "finish_setup") return "setup";
+  if (["create_skill", "create_routine", "create_webhook"].includes(n)) return "creation";
   if (n === "show_html") return "html";
   if (n.startsWith("mcp_") || n.startsWith("mcp__")) return "mcp";
   if (/^computer_(read|write)_file$/.test(n)) return "file";
