@@ -68,6 +68,10 @@ import type {
   RoutingDecision,
   RoutingSummary,
   TaskKind,
+  UsageBucket,
+  UsageDimension,
+  UsageReport,
+  UsageSubjectMonth,
 } from "@botyard/core";
 import { apiUrl, authHeaders, fetchCredentials } from "./connection.ts";
 import { endSession } from "./session.ts";
@@ -78,6 +82,18 @@ export interface List<T> {
 }
 export interface Ok {
   ok: true;
+}
+/** `from` and `to` are UTC days as YYYY-MM-DD; `userId: "none"` means calls that belong to nobody. */
+export interface UsageQuery {
+  from: string;
+  to: string;
+  bucket: UsageBucket;
+  by?: UsageDimension[];
+  userId?: string;
+  botId?: string;
+  provider?: string;
+  model?: string;
+  task?: TaskKind;
 }
 export interface BotCapabilities {
   skills: { itemId: string; name: string; description: string }[];
@@ -423,12 +439,24 @@ export const api = {
 
   /** Admin only: why each model call went where it did. Metadata, never message text. */
   routing: {
-    decisions: (q?: { cursor?: string; limit?: number; botId?: string; tier?: ComplexityTier; profileId?: string; task?: TaskKind; conversationId?: string }) =>
-      get<List<RoutingDecision>>("/api/routing/decisions", q),
+    decisions: (q?: {
+      cursor?: string; limit?: number; botId?: string; tier?: ComplexityTier; profileId?: string; task?: TaskKind; conversationId?: string;
+      /** The person a call is counted for; `none` for calls that belong to nobody. */
+      userId?: string; provider?: string; model?: string;
+      /** Epoch milliseconds: calls that began at or after `since` and before `until`. */
+      since?: number; until?: number;
+    }) => get<List<RoutingDecision>>("/api/routing/decisions", q),
     decision: (id: string) => get<RoutingDecision>(`/api/routing/decisions/${enc(id)}`),
     summary: (days: number) => get<RoutingSummary>("/api/routing/summary", { days }),
     /** Pins a conversation to a complexity tier, or clears the pin with `null`. */
     pinConversationTier: (conversationId: string, tier: ComplexityTier | null) => put<Ok>(`/api/conversations/${enc(conversationId)}/tier`, { tier }),
+  },
+
+  /** Admin only: what the workspace's model calls added up to. Figures, never message text. */
+  usage: {
+    report: (q: UsageQuery) => get<UsageReport>("/api/usage", { ...q, by: q.by?.join(",") }),
+    /** One person's or one bot's totals for a UTC month (`YYYY-MM`, default the current one). */
+    subject: (kind: "user" | "bot", id: string, month?: string) => get<UsageSubjectMonth>(`/api/usage/subjects/${kind}/${enc(id)}`, { month }),
   },
 } as const;
 

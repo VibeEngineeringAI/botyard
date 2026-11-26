@@ -16,6 +16,7 @@
 import { forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage, forMemberStreamMetadata, type Bot, type Checkpoint, type Computer, type Conversation, type Message, type PublicUser, type PublicWebhookEndpoint, type Routine, type RoutineRun } from "@botyard/core";
 import { setFetch } from "../lib/api.ts";
 import { setThemePreference } from "../lib/theme.ts";
+import { fixtureDecisions, fixtureUsage, fixtureUsageSubject } from "./usageFixtures.ts";
 
 const FLAG = "botyard.fixtures";
 const OPTIONS = "botyard.fixtures.options";
@@ -448,10 +449,20 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
   if (p === "/api/coordinator/policy") return json({ maxConcurrent: 4, idleTimeoutSeconds: 600, evictLruWhenFull: true, snapshotOnShutdown: true, maxLifetimeSeconds: 0, leaseTtlSeconds: 120 });
   if (p === "/api/providers" || p.startsWith("/api/models/")) {
     if (isMember()) return forbidden();
-    if (p === "/api/providers") return json({ items: [{ id: "p_or", name: "OpenRouter", kind: "openrouter", baseUrl: "https://openrouter.ai/api/v1", headers: {}, hasApiKey: true, createdAt: at(-20_000), updatedAt: at(-20_000) }] });
+    if (p === "/api/providers") {
+      const provider = (id: string, name: string, kind: string, baseUrl: string) => ({ id, name, kind, baseUrl, headers: {}, hasApiKey: true, createdAt: at(-20_000), updatedAt: at(-20_000) });
+      return json({ items: [provider("p_or", "OpenRouter", "openrouter", "https://openrouter.ai/api/v1"), provider("p_ant", "Anthropic", "anthropic", "https://api.anthropic.com/v1"), provider("p_oai", "OpenAI", "openai", "https://api.openai.com/v1")] });
+    }
     if (p === "/api/models/policies" || p === "/api/models/profiles") return json({ items: [] });
   }
   if (/^\/api\/providers\/[^/]+\/models$/.test(p)) return json({ items: [] });
+  // Usage and the calls behind it: admins only, like on the server.
+  if (p === "/api/usage" || p.startsWith("/api/usage/") || p.startsWith("/api/routing/")) {
+    if (isMember()) return forbidden();
+    if (p === "/api/usage") return json(fixtureUsage(url.searchParams));
+    if ((m = p.match(/^\/api\/usage\/subjects\/(user|bot)\/([^/]+)$/))) return json(fixtureUsageSubject(m[1] as "user" | "bot", decodeURIComponent(m[2]!), url.searchParams.get("month") ?? undefined));
+    if (p === "/api/routing/decisions") return json(fixtureDecisions(url.searchParams));
+  }
   if (p === "/api/conversations") return json({ items: fixtureConversations });
   if (/^\/api\/conversations\/[^/]+\/kickoff$/.test(p)) return json({ started: false });
   // No turn outlives its stream here: Stop finds none and the client drops the stream it is reading.
