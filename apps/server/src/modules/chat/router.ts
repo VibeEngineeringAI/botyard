@@ -13,6 +13,7 @@ import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { keys, type Bot, type ComplexityTier, type ModelChoice, type ModelProfile, type ModelRef, type Provider, type TaskKind } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { DemoModel, type DemoContext } from "./demo.ts";
+import { promptJson } from "./attachmentCost.ts";
 
 export type LanguageModelV4 = Extract<LanguageModel, { specificationVersion: "v4" }>;
 export type CallOptions = Parameters<LanguageModelV4["doStream"]>[0];
@@ -497,7 +498,7 @@ export class FailoverModel implements LanguageModelV4 {
   }
 
   private begin(task: TaskKind, options: CallOptions): CallRecord {
-    const record: CallRecord = { id: this.options.newCallId(), task, attempts: [], inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, contextTokens: estimateTokens(JSON.stringify(options.prompt)) + (options.tools?.length ? estimateTokens(JSON.stringify(options.tools)) : 0) };
+    const record: CallRecord = { id: this.options.newCallId(), task, attempts: [], inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, contextTokens: estimateTokens(promptJson(options.prompt)) + (options.tools?.length ? estimateTokens(JSON.stringify(options.tools)) : 0) };
     this.calls.push(record);
     return record;
   }

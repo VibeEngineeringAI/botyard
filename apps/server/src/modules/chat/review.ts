@@ -35,6 +35,7 @@ import { choiceOf, estimateTokens, providerKind, resolveDecisionModel, type Cand
 import { planFor, policyFor, recordDecision } from "./routing.ts";
 import { inSetup, saveInstructions, writeInstructions } from "./setup.ts";
 import { addSpend, changeConversation, getBot, messageText, recentMessages } from "./store.ts";
+import { promptJson } from "./attachmentCost.ts";
 
 export const REVIEW_QUEUE = "review";
 /** How much of a conversation the reviewer is shown. */
@@ -213,7 +214,7 @@ export async function runReview(ctx: AppContext, engine: ChatEngine, payload: Pa
   // Instructions belong to the bot, so only its manager can change them, and only in a chat of their own with it.
   const managerSpoke = recent.some((m) => m.role === "user" && m.userId && managers.has(m.userId));
   if (conversation.kind === "direct" && !inSetup(bot) && managerSpoke) asked.push("instructions");
-  const olderTokens = estimateTokens(JSON.stringify(older.map((m) => m.parts)));
+  const olderTokens = estimateTokens(promptJson(older.map((m) => m.parts)));
   if (compactor && olderTokens >= settings.minCompactTokens) asked.push("compaction");
   if (!asked.length) return finish({ acted: [], skipped: "Nothing to ask: no manager spoke and the older part is small." });
 

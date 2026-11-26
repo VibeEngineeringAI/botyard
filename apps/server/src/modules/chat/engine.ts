@@ -62,6 +62,7 @@ import {
 import type { DemoContext } from "./demo.ts";
 import { isMemberViewer, memberChunk } from "./member.ts";
 import { fitHistory, shortenSettledToolOutputs, summaryMessage, systemPrompt, transcriptFor, type PromptInput } from "./prompt.ts";
+import { promptJson } from "./attachmentCost.ts";
 import { htmlTool } from "./html.ts";
 import { scheduleReview } from "./review.ts";
 import { CHOICES_TOOL, choicesTool, finishSetupTool, inSetup } from "./setup.ts";
@@ -684,7 +685,7 @@ export class ChatEngine {
         const summary = checkpoint ? summaryMessage(checkpoint) : undefined;
         const view = summary ? [summary, ...history] : history;
         if (summary) pins.add(summary.id);
-        return { view, pins, tokens: fixedTokens + estimateTokens(JSON.stringify(view)) };
+        return { view, pins, tokens: fixedTokens + estimateTokens(promptJson(view)) };
       };
       let built = build(source);
       if (source.viaCompactor && compactor && ctx.services.text && built.tokens > inputLimit) {
@@ -705,18 +706,18 @@ export class ChatEngine {
         const note: UIMessage = { id: "history-note", role: "user", parts: [{ type: "text", text: "[Botyard] Earlier messages were left out to fit the context window." }] };
         const required = built.view.filter(m => mandatory.has(m.id));
         const overhead = fixedTokens;
-        let room = inputLimit - overhead - estimateTokens(JSON.stringify([note, ...required]));
+        let room = inputLimit - overhead - estimateTokens(promptJson([note, ...required]));
         const kept = new Set(mandatory);
         for (let i = built.view.length - 1; i >= 0; i--) {
           const message = built.view[i]!;
           if (mandatory.has(message.id)) continue;
-          room -= estimateTokens(JSON.stringify(message) + ",");
+          room -= estimateTokens(promptJson(message) + ",");
           if (room < 0) break;
           kept.add(message.id);
         }
         const retained = built.view.filter(m => kept.has(m.id));
         built.view = retained.length < built.view.length ? [note, ...retained] : retained;
-        if (overhead + estimateTokens(JSON.stringify(built.view)) > inputLimit) {
+        if (overhead + estimateTokens(promptJson(built.view)) > inputLimit) {
           throw new HttpError(413, "context_too_large", "The request and pinned messages exceed the available context. Shorten the request or unpin some messages.");
         }
       }
