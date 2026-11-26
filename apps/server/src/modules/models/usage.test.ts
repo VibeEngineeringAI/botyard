@@ -460,6 +460,36 @@ describe("usage totals", () => {
     expect(rows["kept-model"]!.costUsd).toBeCloseTo(0.2 + 0.04, 9);
   });
 
+  it("price a stored call from its profile as the profile is now, and without the provider when the profile settles it", async () => {
+    const app = await setup();
+    await app.ctx.docs.put(keys.workspace, keys.provider("prv_gateway"), { id: "prv_gateway", kind: "openai-compatible", name: "Gateway" });
+    const profile = (model: string) => app.ctx.docs.put(keys.workspace, keys.modelProfile("pf_house"), { id: "pf_house", provider: "prv_gateway", model, price: { inputPerMTok: 2, outputPerMTok: 4 } });
+    const store = usageStore(app.ctx, retentionDays(app.ctx));
+    const call = () => decision(START, { inputTokens: 100_000, outputTokens: 10_000, chosen: { provider: "prv_gateway", model: "house-model", profileId: "pf_house" } });
+    const put = (d: RoutingDecision) => app.ctx.docs.put(keys.routingDay(new Date(idTime(d.id)).toISOString().slice(0, 10)), keys.routingDecision(d.id), d, { expiresAt: d.at + 30 * DAY });
+    const row = async () => (await usage(app, "from=2026-11-25&to=2026-11-25&bucket=all&by=model")).rows.find((r) => r.model === "house-model")!;
+
+    // The profile's price settles it: the provider is not read, so a failing read of it cannot leave the call uncounted.
+    await profile("house-model");
+    await put(call());
+    const get = app.ctx.docs.get.bind(app.ctx.docs);
+    const reads = vi.spyOn(app.ctx.docs, "get").mockImplementation(async (pk: string, sk: string) => {
+      if (sk === keys.provider("prv_gateway")) throw new Error("the provider cannot be read");
+      return get(pk, sk) as never;
+    });
+    expect(await store.checkRecent()).toBe(1);
+    reads.mockRestore();
+    expect((await row()).costUsd).toBeCloseTo(0.2 + 0.04, 9);
+
+    // The profile is pointed at another model, and a second old call is counted in the same moment:
+    // it is not charged at the price the profile had a moment ago.
+    await profile("new-model");
+    await put(call());
+    expect(await store.checkRecent()).toBe(1);
+    expect(await row()).toMatchObject({ requests: 2, unpricedRequests: 1 });
+    expect((await row()).costUsd).toBeCloseTo(0.2 + 0.04, 9);
+  });
+
   it("are for admins only, and say what is wrong with a request", async () => {
     const app = await setup();
     await app.ctx.services.models!.record(decision(START, { costUsd: 1 }));

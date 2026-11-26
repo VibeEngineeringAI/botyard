@@ -190,10 +190,9 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
   });
 
   const providerKind = remembered(ctx, async (providerId) => (await ctx.docs.get<Provider>(keys.workspace, keys.provider(providerId)))?.data.kind);
-  const profileOf = remembered(ctx, async (profileId) => {
-    const profile = (await ctx.docs.get<ModelProfile>(keys.workspace, keys.modelProfile(profileId)))?.data;
-    return profile && { provider: profile.provider, model: profile.model, price: profile.price };
-  });
+  // Read each time, not remembered: a profile can be given another model or price at any moment,
+  // and a call is counted once, at whatever this returns.
+  const profileOf = async (profileId: string) => (await ctx.docs.get<ModelProfile>(keys.workspace, keys.modelProfile(profileId)))?.data;
 
   /**
    * The decision with a cost, where it has none and one can be worked out.
@@ -208,7 +207,9 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
     const output = decision.outputTokens ?? 0;
     if (decision.costUsd !== undefined || input + output <= 0) return decision;
     const { profileId, provider } = decision.chosen;
-    const price = callPrice(decision.chosen, profileId ? await profileOf(profileId) : undefined, await providerKind(provider));
+    const profile = profileId ? await profileOf(profileId) : undefined;
+    // The provider is only read when the profile does not settle the price.
+    const price = callPrice(decision.chosen, profile, undefined) ?? callPrice(decision.chosen, undefined, await providerKind(provider));
     if (!price) return decision;
     const costUsd = tokenCharge(price, { input, cacheRead: decision.cacheReadTokens ?? 0, cacheWrite: decision.cacheWriteTokens ?? 0, output });
     return { ...decision, costUsd, costEstimated: true };
