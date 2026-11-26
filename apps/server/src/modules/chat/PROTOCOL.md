@@ -65,7 +65,7 @@ const transport = new DefaultChatTransport<BotyardUIMessage>({
 // send: sendMessage({ text }, { body: { mentions: ["bot_..."], useComputer: true } })
 ```
 
-Body (`ChatRequest`): `{ id: string, message: { id, role: "user", parts }, mentions?: string[], useComputer?: boolean, whenBusy?: "steer" | "queue" | "refuse" }`.
+Body (`ChatRequest`): `{ id: string, message: { id, role: "user", parts }, mentions?: string[], useComputer?: boolean, whenBusy?: "steer" | "queue" | "refuse", detached?: boolean }`.
 `whenBusy` says what happens when a bot is already answering (default `steer`; §15).
 User message `parts` may contain `{ type: "text", text }` (required: at least one non-empty text part)
 and `{ type: "file", mediaType, url, filename? }` parts (whole message ≤ ~150 KB for now, else `413 too_large`;
@@ -460,6 +460,10 @@ the newest message, as sent but not yet read.
 | `steer` (default) | the bot reads it at its next step |
 | `queue` | the bot reads it after it has finished its current answer (its next reply with no tool call), then continues in the same turn |
 | `refuse` | `409 turn_in_progress`, nothing is stored (for scripts that want one request per turn) |
+
+`detached: true` (request body) asks for the `202` whatever the chat is doing: a client that believes a bot is
+answering (it may have just finished) reads no stream. If the chat is idle the message is taken as if a turn had
+just ended: it starts a turn on the server, or waits for a pending approval.
 
 **When the turn takes it**, the stream carries `{"type":"steering-message","id":"<waiting id>","parts":[…]}` before
 the `start-step` of the step that received it (`parts` are the text and file parts as sent), and `useChat` puts a

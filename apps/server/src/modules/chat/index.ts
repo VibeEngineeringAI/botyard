@@ -147,7 +147,11 @@ export const WAITING_NOTICE = "The bots are waiting for you before they continue
  * `POST /api/chat` with what to do when a bot is already answering (PROTOCOL.md §15).
  * Lives here until `ChatRequest` in core has the field (contract request).
  */
-const ChatBody = ChatRequest.extend({ whenBusy: z.enum(["steer", "queue", "refuse"]).optional() });
+const ChatBody = ChatRequest.extend({
+  whenBusy: z.enum(["steer", "queue", "refuse"]).optional(),
+  /** Never answer with a stream: a turn this message starts runs on the server. */
+  detached: z.boolean().optional(),
+});
 
 /** A waiting message as clients see it: a user message under its waiting id, marked as not stored yet. */
 function waitingView(conversationId: string, waiting: WaitingMessage): Message {
@@ -484,9 +488,8 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         // A bot is answering: leave the message for its turn (§15). The turn may end at any moment,
         // so either the message is accepted while the turn still holds the conversation, or this
         // request takes the conversation and starts a turn itself.
-        for (let attempt = 0; !lock && body.whenBusy !== "refuse" && attempt < 8; attempt++) {
-          if (conversation.kind === "direct") await engine.checkBudget(members[0]!, viewer);
-          const explicit = [...new Set(body.mentions ?? [])].filter((id) => members.some((bot) => bot.id === id));
+        const explicit = [...new Set(body.mentions ?? [])].filter((id) => members.some((bot) => bot.id === id));
+        const leave = async (): Promise<Response | null> => {
           const waiting: WaitingMessage = {
             id: newId("wait", ctx.now()),
             clientId: body.message.id,
@@ -497,15 +500,30 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             useComputer,
             createdAt: ctx.now(),
           };
-          if (await acceptWaiting(ctx, conversation.id, waiting)) {
-            ctx.events.publish({ type: "message.created", conversationId: conversation.id, messageId: waiting.id });
-            return c.json({ waiting: waitingView(conversation.id, waiting) }, 202);
-          }
+          if (!(await acceptWaiting(ctx, conversation.id, waiting))) return null;
+          ctx.events.publish({ type: "message.created", conversationId: conversation.id, messageId: waiting.id });
+          return c.json({ waiting: waitingView(conversation.id, waiting) }, 202);
+        };
+        for (let attempt = 0; !lock && body.whenBusy !== "refuse" && attempt < 8; attempt++) {
+          if (conversation.kind === "direct") await engine.checkBudget(members[0]!, viewer);
+          const accepted = await leave();
+          if (accepted) return accepted;
           lock = await engine.lock(conversation.id, "chat");
         }
         if (!lock) throw new TurnInProgressError();
         let handedOff = false;
         try {
+          if (body.detached) {
+            // The sender thought a bot was answering and reads no stream. Take the message as if the
+            // turn had just ended: it waits for a pending approval, or starts the next turn on the server.
+            if (conversation.kind === "direct") await engine.checkBudget(members[0]!, viewer);
+            const accepted = await leave();
+            if (!accepted) throw new TurnInProgressError();
+            const held = lock;
+            handedOff = true;
+            engine.track(() => settle(conversation.id, held, false));
+            return accepted;
+          }
           const responders = conversation.kind === "group" ? await chooseResponders(engine, members, text, body.mentions, { conversationId: conversation.id, userId: viewer.userId }) : [members[0]!];
           const first = responders[0]!;
           await engine.checkBudget(first, viewer);

@@ -255,6 +255,22 @@ describe("steering a direct chat", () => {
     expect(promptOf(play.model, 1).filter((m) => m.role === "user").map((m) => m.content.at(-1).text)).toEqual(["weather in Paris?", "I meant Paris, Texas", "go on"]);
   });
 
+  it("with detached, never answers with a stream: an idle chat takes the message and answers it on the server", async () => {
+    const play = gated([{ text: "ok" }]);
+    play.openAll();
+    h = await start(play.model);
+    const bot = await h.addBot("Atlas", { routing: ROUTING });
+    const id = await direct(h, bot);
+    const waiting = await steer(h, id, "hello", "client-1", { detached: true });
+    await h.idle();
+    const stored = await h.messages(id);
+    expect(shape(stored)).toEqual(["user:hello", "assistant:ok"]);
+    expect(stored[0]!.parts).toContainEqual({ type: "data-botyard-client-id", data: "client-1" });
+    expect(stored[0]!.createdAt).toBe(waiting.createdAt);
+    expect(h.events).toContainEqual({ type: "bot.working", conversationId: id, botId: bot.id, active: true });
+    expect((await post(h, id, "again", "client-2", { whenBusy: "refuse" })).status).toBe(200);
+  });
+
   it("answers a waiting message whose server went away before the next one", async () => {
     const play = gated([{ text: "ok" }]);
     play.openAll();
