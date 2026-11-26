@@ -137,6 +137,8 @@ export function decisionFrom(record: CallRecord, context: DecisionContext): Rout
     chosen: choiceOf(chosen),
     attempts: record.attempts.map((attempt) => ({ ...choiceOf(attempt), ok: attempt.ok, ...(attempt.error ? { error: attempt.error } : {}), ...(attempt.ms !== undefined ? { ms: attempt.ms } : {}) })),
     inputTokens: record.inputTokens,
+    ...(record.cacheReadTokens ? { cacheReadTokens: record.cacheReadTokens } : {}),
+    ...(record.cacheWriteTokens ? { cacheWriteTokens: record.cacheWriteTokens } : {}),
     outputTokens: record.outputTokens,
     ...(cost !== undefined ? { costUsd: cost } : {}),
     contextTokens: record.contextTokens,

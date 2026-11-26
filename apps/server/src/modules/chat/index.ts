@@ -25,6 +25,7 @@ import { emailKey } from "../auth/users.ts";
 import { readJson } from "../../lib/http.ts";
 import { adminRoutes } from "./admin.ts";
 import { ChatEngine, EXPIRED_DENIAL, type ChatOptions, type TurnOutcome } from "./engine.ts";
+import { startReviewer } from "./review.ts";
 import { chooseResponders, mentionedBots } from "./group.ts";
 import { isMemberViewer, memberConversation, memberMessage } from "./member.ts";
 import {
@@ -179,8 +180,10 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
       ctx.services.runner = engine.runner();
       ctx.services.conversationAccess = { visibleTo: (viewer, conversationId) => conversationVisibleTo(ctx, viewer, conversationId) };
       ctx.services.text = engine.text;
+      const reviewer = startReviewer(ctx, engine);
       ctx.onShutdown(async () => {
         engine.shutdown.abort(new DOMException("The server is shutting down.", "AbortError"));
+        await reviewer.stop();
         await engine.idle();
       });
 

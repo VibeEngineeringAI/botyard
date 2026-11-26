@@ -79,6 +79,7 @@
  *   GET    /api/bots/:id                             -> Bot
  *   PATCH  /api/bots/:id             BotPatch        -> Bot
  *   DELETE /api/bots/:id                             -> { ok: true }
+ *   POST   /api/bots/:id/setup/restart               -> Bot                               (creator or admin: back to the first-run instructions)
  *
  * [chat]
  *   GET    /api/conversations                        -> { items: Conversation[] }   (newest activity first; excludes kind "run" unless ?kind=run)
@@ -197,7 +198,11 @@ export type ProviderInput = z.infer<typeof ProviderInput>;
 export const ProviderPatch = ProviderInput.partial().extend({ apiKey: z.string().min(1).nullable().optional() });
 export type ProviderPatch = z.infer<typeof ProviderPatch>;
 
-export const BotInput = Bot.omit({ id: true, createdAt: true, updatedAt: true }).partial({
+/**
+ * `instructions` is accepted from admins only (scripts and seeding); a member who sends it gets 403
+ * `forbidden_field`. A bot created without instructions starts in setup (`setup.state: "pending"`).
+ */
+export const BotInput = Bot.omit({ id: true, createdAt: true, updatedAt: true, setup: true }).partial({
   role: true,
   instructions: true,
   color: true,

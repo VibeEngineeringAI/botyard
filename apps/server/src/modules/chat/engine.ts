@@ -9,6 +9,7 @@ import {
   asSchema,
   convertToModelMessages,
   generateText,
+  hasToolCall,
   isStepCount,
   streamText,
   toUIMessageStream,
@@ -19,6 +20,7 @@ import {
 import {
   CompactionSettings,
   keys,
+  mayManage,
   newId,
   type Bot,
   type CompactOptions,
@@ -57,7 +59,9 @@ import {
 } from "./complexity.ts";
 import type { DemoContext } from "./demo.ts";
 import { isMemberViewer, memberChunk } from "./member.ts";
-import { fitHistory, shortenOldToolOutputs, systemPrompt, transcriptFor, type PromptInput } from "./prompt.ts";
+import { fitHistory, shortenSettledToolOutputs, summaryMessage, systemPrompt, transcriptFor, type PromptInput } from "./prompt.ts";
+import { scheduleReview } from "./review.ts";
+import { CHOICES_TOOL, choicesTool, finishSetupTool, inSetup } from "./setup.ts";
 import {
   choiceOf,
   describeModelError,
@@ -73,6 +77,7 @@ import {
   type Candidate,
   type ErrorCategory,
   type LanguageModelV4,
+  type RouterOptions,
 } from "./router.ts";
 import { decisionFrom, planFor, policyFor, recordDecision, smallestWindow, type DecisionContext, type Plan } from "./routing.ts";
 import type { ModelRef, Provider } from "@botyard/core";
@@ -106,6 +111,8 @@ export interface ChatOptions {
   maxSteps?: number;
   /** Test hook: use this model instead of the provider's. */
   resolveModel?: (provider: Provider, ref: ModelRef) => LanguageModelV4 | undefined;
+  /** Test hook: a decision model for the periodic review, instead of the real provider's. */
+  resolveDecision?: RouterOptions["resolveDecision"];
   /** How long the complexity judge may take before the heuristic is used alone. */
   judgeTimeoutMs?: number;
 }
@@ -213,7 +220,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 
 export class ChatEngine {
   readonly ctx: AppContext;
-  readonly options: Required<Omit<ChatOptions, "fetch" | "resolveModel">> & Pick<ChatOptions, "fetch" | "resolveModel">;
+  readonly options: Required<Omit<ChatOptions, "fetch" | "resolveModel" | "resolveDecision">> & Pick<ChatOptions, "fetch" | "resolveModel" | "resolveDecision">;
   /** The `TextModel` service published at `ctx.services.text`. */
   readonly text: TextModel;
   private readonly inflight = new Set<Promise<unknown>>();
@@ -232,6 +239,7 @@ export class ChatEngine {
       judgeTimeoutMs: options.judgeTimeoutMs ?? 4_000,
       ...(options.fetch ? { fetch: options.fetch } : {}),
       ...(options.resolveModel ? { resolveModel: options.resolveModel } : {}),
+      ...(options.resolveDecision ? { resolveDecision: options.resolveDecision } : {}),
     };
     this.text = { generate: (request) => this.generate(request), estimateTokens };
   }
@@ -269,12 +277,13 @@ export class ChatEngine {
     });
   }
 
-  private routerOptions() {
+  routerOptions(): RouterOptions {
     return {
       demoDelayMs: this.options.demoDelayMs,
       firstChunkTimeoutMs: this.options.firstChunkTimeoutMs,
       ...(this.options.fetch ? { fetch: this.options.fetch } : {}),
       ...(this.options.resolveModel ? { resolveModel: this.options.resolveModel } : {}),
+      ...(this.options.resolveDecision ? { resolveDecision: this.options.resolveDecision } : {}),
     };
   }
 
@@ -447,6 +456,13 @@ export class ChatEngine {
       );
     }
     if (skills.length) Object.assign(tools, withPlainErrors(skillTools(skills)));
+    // Someone is reading along: the bot may ask them a question with answers to pick from.
+    const attended = request.mode === "interactive" && Boolean(request.viewer) && (conversation.kind === "direct" || conversation.kind === "group");
+    if (attended) Object.assign(tools, choicesTool());
+    // A bot in setup asks what it is for, but only the person who may manage it can tell it.
+    const firstRun = !inSetup(bot) ? undefined
+      : attended && conversation.kind === "direct" && mayManage(request.viewer!, bot.createdBy) ? "guided" as const : "waiting" as const;
+    if (firstRun === "guided") Object.assign(tools, withPlainErrors(finishSetupTool(ctx, this.text, bot, conversation.id)));
     const mcp = await connectMcp(ctx, mcpServers, { ...(this.options.fetch ? { fetch: this.options.fetch } : {}), signal });
     Object.assign(tools, withPlainErrors(mcp.tools));
     notes.push(...mcp.notes);
@@ -506,7 +522,7 @@ export class ChatEngine {
         notes,
         unattended: request.mode === "unattended",
         computer: lease ? bot.computer : null,
-        now: ctx.now(),
+        ...(firstRun ? { firstRun } : {}),
       };
       if (continued) {
         continued.parts = continued.parts.map(part => {
@@ -525,19 +541,22 @@ export class ChatEngine {
       const toolTokens = definitions.length ? estimateTokens(JSON.stringify(definitions)) : 0;
       const outputReserve = defaultOutputBudget(window);
       const inputLimit = Math.floor(window * 0.9) - outputReserve;
-      const fixedTokens = toolTokens + estimateTokens(systemPrompt(promptInput));
+      const system = systemPrompt(promptInput);
+      const fixedTokens = toolTokens + estimateTokens(system);
       const budgetTokens = Math.max(0, Math.min(inputLimit, Math.floor(window * compaction.triggerRatio) - outputReserve) - fixedTokens);
       const compactOptions: CompactOptions = { botId: bot.id, budgetTokens, settings: compaction };
       const build = (from: HistorySource) => {
         const messages = continued ? from.messages.map((m) => (m.id === continued!.id ? continued! : m)) : from.messages;
         const transcript = transcriptFor(bot, messages, names);
         const pins = new Set(messages.filter(m => m.pinned).map(m => m.id));
-        const view = from.viaCompactor ? shortenOldToolOutputs(transcript, compaction.keepRecentMessages, compaction.toolOutputChars, pins) : fitHistory(transcript);
-        const system = systemPrompt({
-          ...promptInput,
-          ...(from.checkpoint ? { summary: { text: from.checkpoint.summary, messagesCovered: from.checkpoint.messagesCovered } } : {}),
-        });
-        return { view, system, pins, tokens: toolTokens + estimateTokens(system) + estimateTokens(JSON.stringify(view)) };
+        // Only messages a checkpoint kept are shortened, so nothing sent earlier changes between checkpoints.
+        const checkpoint = from.checkpoint;
+        const settled = new Set(checkpoint ? messages.filter((m) => m.createdAt <= checkpoint.createdAt).map((m) => m.id) : []);
+        const history = from.viaCompactor ? shortenSettledToolOutputs(transcript, settled, compaction.toolOutputChars, pins) : fitHistory(transcript);
+        const summary = checkpoint ? summaryMessage(checkpoint) : undefined;
+        const view = summary ? [summary, ...history] : history;
+        if (summary) pins.add(summary.id);
+        return { view, pins, tokens: fixedTokens + estimateTokens(JSON.stringify(view)) };
       };
       let built = build(source);
       if (source.viaCompactor && compactor && ctx.services.text && built.tokens > inputLimit) {
@@ -557,7 +576,7 @@ export class ChatEngine {
         if (built.view.length) mandatory.add(built.view.at(-1)!.id);
         const note: UIMessage = { id: "history-note", role: "user", parts: [{ type: "text", text: "[Botyard] Earlier messages were left out to fit the context window." }] };
         const required = built.view.filter(m => mandatory.has(m.id));
-        const overhead = toolTokens + estimateTokens(built.system);
+        const overhead = fixedTokens;
         let room = inputLimit - overhead - estimateTokens(JSON.stringify([note, ...required]));
         const kept = new Set(mandatory);
         for (let i = built.view.length - 1; i >= 0; i--) {
@@ -573,7 +592,7 @@ export class ChatEngine {
           throw new HttpError(413, "context_too_large", "The request and pinned messages exceed the available context. Shorten the request or unpin some messages.");
         }
       }
-      const { view, system } = built;
+      const { view } = built;
       const messages = await convertToModelMessages(view, { tools, ignoreIncompleteToolCalls: true });
 
       const messageId = continued?.id ?? await nextMessageId(ctx, request.lock);
@@ -606,7 +625,8 @@ export class ChatEngine {
         instructions: system,
         messages,
         ...(hasTools ? { tools, toolApproval } : {}),
-        stopWhen: isStepCount(this.options.maxSteps),
+        // Offering choices hands the turn to the user.
+        stopWhen: [isStepCount(this.options.maxSteps), hasToolCall(CHOICES_TOOL)],
         // Failover replaces the SDK's retries: a failing model is skipped, not retried.
         maxRetries: 0,
         // The SDK default logs the raw provider error, including its response body.
@@ -624,6 +644,7 @@ export class ChatEngine {
         model: model.answered?.model ?? primary.model,
         fellBack: model.answered?.fellBack ?? false,
         inputTokens: model.usage.inputTokens,
+        ...(model.usage.cacheReadTokens ? { cacheReadTokens: model.usage.cacheReadTokens } : {}),
         outputTokens: model.usage.outputTokens,
         ...(routingId ? { routingId } : {}),
         routing: routingMeta(),
@@ -738,6 +759,7 @@ export class ChatEngine {
             model: metadata.model,
             fellBack: metadata.fellBack,
             inputTokens: metadata.inputTokens + (continued?.meta.inputTokens ?? 0),
+            ...((metadata.cacheReadTokens ?? 0) + (continued?.meta.cacheReadTokens ?? 0) ? { cacheReadTokens: (metadata.cacheReadTokens ?? 0) + (continued?.meta.cacheReadTokens ?? 0) } : {}),
             outputTokens: metadata.outputTokens + (continued?.meta.outputTokens ?? 0),
             ...(request.trigger ? { trigger: request.trigger } : (continued?.meta.trigger ? { trigger: continued.meta.trigger } : {})),
             ...(routingId ?? continued?.meta.routingId ? { routingId: routingId ?? continued?.meta.routingId } : {}),
@@ -762,6 +784,7 @@ export class ChatEngine {
         if (compactor && ctx.services.text && source.viaCompactor) {
           this.track(() => compactor.schedule(conversation.id, compactOptions));
         }
+        if (attended) this.track(() => scheduleReview(ctx, conversation.id, bot.id));
         return {
           message,
           text: messageText(message),
@@ -851,7 +874,7 @@ export class ChatEngine {
       prompt: request.prompt,
       maxOutputTokens: request.maxOutputTokens ?? 256,
       maxRetries: 0,
-      abortSignal: AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(20_000), ...(request.signal ? [request.signal] : [])]),
+      abortSignal: AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(request.timeoutMs ?? 20_000), ...(request.signal ? [request.signal] : [])]),
     });
     if (record && model.costUsd) await addSpend(ctx, bot.id, model.costUsd);
     return {

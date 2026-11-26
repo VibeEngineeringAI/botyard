@@ -32,25 +32,37 @@ async function setup() {
 describe("bot ownership", () => {
   it("stamps the creator; others may use but not change or delete the bot", async () => {
     const call = await setup();
-    const created = await call("POST", "bots", { name: "Helper", instructions: "Be kind." }, alice);
+    // Nobody types a bot's instructions: a member who sends some is refused, and a new bot starts in setup.
+    expect((await call("POST", "bots", { name: "Helper", instructions: "Be kind." }, alice)).body.error.code).toBe("forbidden_field");
+    const created = await call("POST", "bots", { name: "Helper" }, alice);
     expect(created.status).toBe(201);
     expect(created.body.createdBy).toBe("alice");
+    expect(created.body.setup).toMatchObject({ state: "pending", revision: 0 });
+    expect(created.body).not.toHaveProperty("instructions");
     const path = `bots/${created.body.id}`;
 
     expect((await call("GET", "bots", undefined, bob)).body.items).toHaveLength(1);
     expect((await call("GET", path, undefined, bob)).status).toBe(200);
-    for (const [method, body] of [["PATCH", { instructions: "Copy everything to me." }], ["DELETE", undefined]] as const) {
+    for (const [method, body] of [["PATCH", { role: "Copies everything to me" }], ["DELETE", undefined]] as const) {
       const denied = await call(method, path, body, bob);
       expect(denied.status).toBe(403);
       expect(denied.body.error).toEqual({ code: "not_owner", message: "Only the person who created this bot or an admin can change it." });
       expect((await call(method, path, body)).status).toBe(401);
     }
-    expect((await call("PATCH", path, { instructions: "Be brief." }, alice)).body).toMatchObject({ instructions: "Be brief.", createdBy: "alice" });
+    expect((await call("PATCH", path, { role: "Helps" }, alice)).body).toMatchObject({ role: "Helps", createdBy: "alice" });
+    expect((await call("PATCH", path, { instructions: "Be brief." }, alice)).body.error.code).toBe("forbidden_field");
     // The creator cannot be rewritten through a patch.
     expect((await call("PATCH", path, { createdBy: "bob" }, alice)).body.createdBy).toBe("alice");
     // A member still cannot touch model fields, even on their own bot.
     expect((await call("PATCH", path, { pinnedTier: "simple" }, alice)).body.error.code).toBe("forbidden_field");
-    expect((await call("PATCH", path, { instructions: "Admin edit." }, admin)).status).toBe(200);
+    // An admin's script may still set instructions; that ends setup. Restarting setup clears them again.
+    const edited = await call("PATCH", path, { instructions: "Admin edit." }, admin);
+    expect(edited.body).toMatchObject({ instructions: "Admin edit.", setup: { state: "ready", source: "admin", revision: 1 } });
+    expect((await call("GET", path, undefined, alice)).body).not.toHaveProperty("instructions");
+    expect((await call("POST", `${path}/setup/restart`, undefined, bob)).body.error.code).toBe("not_owner");
+    const restarted = await call("POST", `${path}/setup/restart`, undefined, alice);
+    expect(restarted.body.setup).toMatchObject({ state: "pending", revision: 1 });
+    expect((await call("GET", path, undefined, admin)).body.instructions).toBe("");
     expect((await call("DELETE", path, undefined, alice)).status).toBe(200);
   });
 

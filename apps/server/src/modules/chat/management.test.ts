@@ -516,9 +516,14 @@ describe("context", () => {
     await readChunks(await h!.send(id, "next?"));
     await h!.idle();
     const prompt = prompts[0]!;
-    expect(prompt[0]).toMatchObject({ role: "system", content: expect.stringContaining("Earlier in this conversation (summary written by Botyard)") });
-    expect(prompt[0].content).toContain("SUMMARY-XYZ");
+    // The summary is the first message, not part of the system prompt: the system prompt stays the same across checkpoints.
+    expect(prompt[0].role).toBe("system");
+    expect(prompt[0].content).not.toContain("SUMMARY-XYZ");
+    expect(prompt[1].role).toBe("user");
+    expect(JSON.stringify(prompt[1].content)).toContain("Summary of the start of this conversation. The 40 earliest messages are not shown");
+    expect(JSON.stringify(prompt[1].content)).toContain("SUMMARY-XYZ");
     const flat = prompt.slice(1).map((m: any) => [m.role, JSON.stringify(m.content)]);
+    expect(flat.findIndex(([, c]: any) => c.includes("SUMMARY-XYZ"))).toBe(0);
     const at = (needle: string) => flat.findIndex(([, c]: any) => c.includes(needle));
     expect(at("PINNED-RULE")).toBeLessThan(at("JUNO-SAID"));
     expect(at("JUNO-SAID")).toBeLessThan(at("ATLAS-SAID"));
@@ -534,32 +539,50 @@ describe("context", () => {
 
   const toolPart = { type: "tool-computer_exec", toolCallId: "t1", state: "output-available", input: { command: "ls" }, output: { stdout: "Y".repeat(5000) } };
 
-  it("shortens tool output older than the kept messages in what the model sees", async () => {
+  it("shortens the tool output of messages a checkpoint kept, and leaves newer ones whole", async () => {
     const { prompts, compactor, atlas } = await withCompactor(128_000, { keepRecentMessages: 2, toolOutputChars: 200 });
-    compactor.set({ pinned: [], messages: [
-      { ...message("m5", { type: "bot", botId: atlas.id }, "assistant", "x"), parts: [toolPart] },
+    const newer = { ...toolPart, toolCallId: "t2", output: { stdout: "N".repeat(5000) } };
+    const checkpoint = (await compactor.contextFor("none")).checkpoint!;
+    compactor.set({ checkpoint, pinned: [], messages: [
+      // Written before the checkpoint, and kept by it: already old, so its output is cut.
+      { ...message("m5", { type: "bot", botId: atlas.id }, "assistant", "x"), createdAt: checkpoint.createdAt - 1, parts: [toolPart] },
       message("m6", { type: "user" }, "user", "and then?"),
-      message("m7", { type: "bot", botId: atlas.id }, "assistant", "fine"),
+      // Written after it: sent whole until the next checkpoint, however many turns pass.
+      { ...message("m7", { type: "bot", botId: atlas.id }, "assistant", "y"), createdAt: checkpoint.createdAt + 1, parts: [newer] },
+      ...Array.from({ length: 6 }, (_, i) => ({ ...message(`m${8 + i}`, { type: "user" }, "user", `later ${i}`), createdAt: checkpoint.createdAt + 2 + i })),
     ] });
     const id = await direct(h!, atlas.id);
     await readChunks(await h!.send(id, "hi"));
     await h!.idle();
     expect(JSON.stringify(prompts[0])).not.toContain("Y".repeat(300));
     expect(JSON.stringify(prompts[0])).toContain("Output shortened for the context window.");
+    expect(JSON.stringify(prompts[0])).toContain("N".repeat(5000));
     expect(compactor.calls.compact).toEqual([]);
   });
 
-  it("compacts when the context overflows the smallest window, and trims as a last resort", async () => {
-    const { prompts, compactor, atlas, models } = await withCompactor(1000);
+  it("without a checkpoint, sends every earlier tool output whole so the prompt only grows at the end", async () => {
+    const { prompts, compactor, atlas } = await withCompactor(128_000, { keepRecentMessages: 2, toolOutputChars: 200 });
     compactor.set({ pinned: [], messages: [
-      message("m6", { type: "user" }, "user", "OLD-AND-HUGE " + "Z".repeat(6000)),
+      { ...message("m5", { type: "bot", botId: atlas.id }, "assistant", "x"), parts: [toolPart] },
+      ...Array.from({ length: 5 }, (_, i) => message(`m${6 + i}`, { type: "user" }, "user", `later ${i}`)),
+    ] });
+    const id = await direct(h!, atlas.id);
+    await readChunks(await h!.send(id, "hi"));
+    await h!.idle();
+    expect(JSON.stringify(prompts[0])).toContain("Y".repeat(5000));
+  });
+
+  it("compacts when the context overflows the smallest window, and trims as a last resort", async () => {
+    const { prompts, compactor, atlas, models } = await withCompactor(1600);
+    compactor.set({ pinned: [], messages: [
+      message("m6", { type: "user" }, "user", "OLD-AND-HUGE " + "Z".repeat(9000)),
       message("m7", { type: "bot", botId: atlas.id }, "assistant", "fine"),
     ] });
     const id = await direct(h!, atlas.id);
     await readChunks(await h!.send(id, "hi"));
     await h!.idle();
     expect(compactor.calls.compact).toEqual([expect.objectContaining({ conversationId: id, reason: "overflow", budgetTokens: expect.any(Number), botId: atlas.id })]);
-    expect(compactor.calls.compact[0].budgetTokens).toBeLessThan(700 - 125);
+    expect(compactor.calls.compact[0].budgetTokens).toBeLessThan(1120 - 200);
     expect(compactor.calls.compact[0].budgetTokens).toBeGreaterThan(0);
     // This compactor wrote nothing, so the oldest turns were dropped to fit.
     expect(JSON.stringify(prompts[0])).not.toContain("OLD-AND-HUGE");

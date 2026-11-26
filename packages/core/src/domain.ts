@@ -80,13 +80,37 @@ export const ComputerSpec = z.object({
 });
 export type ComputerSpec = z.infer<typeof ComputerSpec>;
 
+/**
+ * How a bot's instructions came to be. Nobody writes them by hand in the apps:
+ * a new bot starts `pending` on generic first-run instructions, asks the
+ * person who made it what it is for, and its instructions are then written
+ * from the answers. A periodic review may rewrite them later.
+ */
+export const BotSetup = z.object({
+  /** `pending`: still on the first-run instructions, asking what it is for. */
+  state: z.enum(["pending", "ready"]),
+  /** What the bot is set up to do, in a sentence or two. Everyone who sees the bot may read it. */
+  purpose: z.string().max(400).default(""),
+  /** Counts every change of the instructions. */
+  revision: z.number().int().min(0).default(0),
+  /** What wrote the instructions last. */
+  source: z.enum(["seed", "setup", "review", "admin"]).optional(),
+  updatedAt: z.number().optional(),
+});
+export type BotSetup = z.infer<typeof BotSetup>;
+
 export const Bot = z.object({
   id: z.string(),
   name: z.string().min(1).max(40),
   /** One line under the name, e.g. "Research". */
   role: z.string().max(80).default(""),
-  /** System prompt. */
+  /**
+   * System prompt. Written by Botyard (see `setup`), not by people: members never
+   * read or set it, and admins can read it and set it through the API only.
+   */
   instructions: z.string().max(20_000).default(""),
+  /** Absent on bots from before setup existed; they count as `ready`. */
+  setup: BotSetup.optional(),
   color: z.string().regex(/^#[0-9a-fA-F]{6}$/),
   glyph: BotGlyph,
   /**
@@ -147,6 +171,26 @@ export const Conversation = z.object({
   sourceConversationId: z.string().optional(),
   /** The newest compaction checkpoint, if any (see `Checkpoint`). */
   latestCheckpointId: z.string().optional(),
+  /** Bookkeeping for the periodic review (see `ReviewSettings`). Admins only. */
+  review: z
+    .object({
+      /** Messages stored since the last review ran. */
+      pending: z.number().int().min(0).default(0),
+      /** When the count first reached the policy's `everyMessages`; cleared by a review. */
+      dueSince: z.number().optional(),
+      lastAt: z.number().optional(),
+      /** What the last review concluded. Probabilities only; no conversation text. */
+      last: z
+        .object({
+          instructions: z.number().optional(),
+          compaction: z.number().optional(),
+          /** What it did about it. */
+          acted: z.array(z.enum(["instructions", "compaction"])).default([]),
+          skipped: z.string().max(200).optional(),
+        })
+        .optional(),
+    })
+    .optional(),
   lastMessageAt: z.number().optional(),
   lastMessagePreview: z.string().max(200).optional(),
   createdAt: z.number(),
@@ -179,6 +223,8 @@ export const Message = z.object({
       /** True when a fallback model answered. */
       fellBack: z.boolean().optional(),
       inputTokens: z.number().optional(),
+      /** Of `inputTokens`, how many the provider read from its prompt cache. */
+      cacheReadTokens: z.number().optional(),
       outputTokens: z.number().optional(),
       trigger: z.string().optional(),
       /** Id of the `RoutingDecision` behind this answer. Admin-only, like the model fields above. */

@@ -168,7 +168,15 @@ export const ModelProfile = z.object({
     .object({ tools: z.boolean().default(true), images: z.boolean().default(false), reasoning: z.boolean().default(false) })
     .default({ tools: true, images: false, reasoning: false }),
   /** USD per million tokens. Used for cost estimates when the provider reports no cost. */
-  price: z.object({ inputPerMTok: z.number().nonnegative(), outputPerMTok: z.number().nonnegative() }).optional(),
+  price: z
+    .object({
+      inputPerMTok: z.number().nonnegative(),
+      outputPerMTok: z.number().nonnegative(),
+      /** Input the provider read from its prompt cache, and input it wrote to it. Each defaults to the input price. */
+      cacheReadPerMTok: z.number().nonnegative().optional(),
+      cacheWritePerMTok: z.number().nonnegative().optional(),
+    })
+    .optional(),
   enabled: z.boolean().default(true),
   notes: z.string().max(500).default(""),
   createdAt: z.number(),
@@ -185,6 +193,8 @@ export const TaskKind = z.enum([
   "title", // naming a conversation
   "classify", // the complexity judge
   "route", // choosing which bot answers in a group
+  "review", // the periodic check: do the bot's instructions or the conversation's history need rewriting?
+  "instruct", // writing a bot's instructions
 ]);
 export type TaskKind = z.infer<typeof TaskKind>;
 
@@ -238,6 +248,33 @@ export const CompactionSettings = z.object({
 });
 export type CompactionSettings = z.infer<typeof CompactionSettings>;
 
+/**
+ * The periodic review of a conversation. Every so many messages a small model
+ * is asked two yes/no questions: have the bot's instructions fallen behind what
+ * its manager wants, and would older messages be served as well by a summary?
+ * Both answers rewrite the start of the prompt, which throws away what the
+ * model provider has cached. So a due review waits for a quiet moment, when
+ * that cache has expired anyway, and acts only on a clear yes.
+ */
+export const ReviewSettings = z.object({
+  enabled: z.boolean().default(true),
+  /** A review becomes due after this many new messages in a conversation. */
+  everyMessages: z.number().int().min(2).max(200).default(8),
+  /** A due review waits until the conversation has been quiet this long (provider caches live about five minutes). */
+  quietSeconds: z.number().int().min(0).max(86_400).default(330),
+  /** ...unless this many messages have piled up since the last review; then it runs at once. */
+  forceAfterMessages: z.number().int().min(2).max(2000).default(48),
+  /** The reviewer's probability of "yes" at or above which the bot's instructions are rewritten. */
+  instructionsThreshold: z.number().min(0).max(1).default(0.75),
+  /** ...and at or above which older messages are compacted. */
+  compactionThreshold: z.number().min(0).max(1).default(0.65),
+  /** Compaction is not even asked about while fewer tokens than this would be replaced. */
+  minCompactTokens: z.number().int().min(0).max(1_000_000).default(6000),
+});
+export type ReviewSettings = z.infer<typeof ReviewSettings>;
+/** A policy's review settings, with the defaults for policies saved before reviews existed. */
+export const reviewSettings = (policy: { review?: ReviewSettings | undefined } | undefined): ReviewSettings => policy?.review ?? ReviewSettings.parse({});
+
 export const ModelPolicy = z.object({
   id: z.string(),
   name: z.string().min(1).max(80),
@@ -251,6 +288,8 @@ export const ModelPolicy = z.object({
   tasks: z.partialRecord(TaskKind, TaskRoute),
   complexity: ComplexitySettings,
   compaction: CompactionSettings,
+  /** Policies saved before reviews existed have none stored; read them with `reviewSettings()`. */
+  review: ReviewSettings.optional(),
   /** Exactly one policy is the workspace default: bots with no policy and no pinned routing use it. */
   isDefault: z.boolean().default(false),
   createdAt: z.number(),
@@ -366,6 +405,9 @@ export const RoutingDecision = z.object({
     ModelChoice.extend({ ok: z.boolean(), /** A short category, e.g. "rate_limited", never provider response text. */ error: z.string().max(80).optional(), ms: z.number().optional() }),
   ),
   inputTokens: z.number().optional(),
+  /** Of `inputTokens`: read from the provider's prompt cache, and newly written to it. */
+  cacheReadTokens: z.number().optional(),
+  cacheWriteTokens: z.number().optional(),
   outputTokens: z.number().optional(),
   /** Reported by the provider, or estimated from the profile's price. */
   costUsd: z.number().optional(),
@@ -383,7 +425,7 @@ export interface RoutingSummary {
   /** Distinct bot answers. A turn that uses tools makes several model calls, so this is at most `decisions`. */
   turns?: number;
   byTier: Record<ComplexityTier, number>;
-  byModel: { provider: string; model: string; profileId?: string; decisions: number; inputTokens: number; outputTokens: number; costUsd: number }[];
+  byModel: { provider: string; model: string; profileId?: string; decisions: number; inputTokens: number; cacheReadTokens?: number; outputTokens: number; costUsd: number }[];
   /** Calls that needed a second model. */
   fallbacks: number;
   /** Turns that stepped up a tier compared with the turn before. */
@@ -423,7 +465,7 @@ export const Checkpoint = z.object({
   tokensBefore: z.number().int(),
   tokensAfter: z.number().int(),
   model: ModelChoice,
-  reason: z.enum(["threshold", "overflow", "manual"]),
+  reason: z.enum(["threshold", "overflow", "manual", "review"]),
   createdAt: z.number(),
 });
 export type Checkpoint = z.infer<typeof Checkpoint>;
@@ -433,21 +475,21 @@ export type CheckpointInfo = Omit<Checkpoint, "summary">;
 // --- Member-safe shapes -----------------------------------------------------
 
 /** A bot as a member sees it: no routing, no policy. */
-export type MemberBot = Omit<Bot, "routing" | "modelPolicyId" | "pinnedTier">;
+export type MemberBot = Omit<Bot, "routing" | "modelPolicyId" | "pinnedTier" | "instructions">;
 
-const MEMBER_HIDDEN_META = ["provider", "model", "fellBack", "inputTokens", "outputTokens", "routingId"] as const;
+const MEMBER_HIDDEN_META = ["provider", "model", "fellBack", "inputTokens", "cacheReadTokens", "outputTokens", "routingId"] as const;
 
-/** Removes everything a member must not learn about models from a bot. */
+/** Removes everything a member must not learn about models from a bot, and its instructions (nobody edits those by hand). */
 export function forMemberBot<B extends Bot>(bot: B): MemberBot {
-  const { routing: _routing, modelPolicyId: _policy, pinnedTier: _tier, ...rest } = bot as B & { modelPolicyId?: unknown; pinnedTier?: unknown };
+  const { routing: _routing, modelPolicyId: _policy, pinnedTier: _tier, instructions: _instructions, ...rest } = bot as B & { modelPolicyId?: unknown; pinnedTier?: unknown };
   return rest as unknown as MemberBot;
 }
 
 /** A conversation as a member sees it: without the routing state an admin may have pinned. */
-export type MemberConversation = Omit<Conversation, "pinnedTier" | "complexity" | "complexityByBot">;
+export type MemberConversation = Omit<Conversation, "pinnedTier" | "complexity" | "complexityByBot" | "review">;
 
 export function forMemberConversation<C extends Conversation>(conversation: C): MemberConversation {
-  const { pinnedTier: _pinned, complexity: _complexity, complexityByBot: _byBot, ...rest } = conversation;
+  const { pinnedTier: _pinned, complexity: _complexity, complexityByBot: _byBot, review: _review, ...rest } = conversation;
   return rest as unknown as MemberConversation;
 }
 

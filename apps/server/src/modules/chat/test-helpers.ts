@@ -267,12 +267,15 @@ export function scripted(steps: Step[] | ((prompt: unknown[]) => Step), options:
   });
 }
 
-/** Text of the last user turn in a model prompt. */
+/** The time stamp that leads every message from a person or from Botyard in a model prompt. */
+export const STAMP = /^\[[A-Z][a-z]{2} \d{4}-\d\d-\d\d \d\d:\d\d UTC\]$/;
+
+/** Text of the last user turn in a model prompt, without its time stamp. */
 export function lastUserText(prompt: unknown[]): string {
   const users = (prompt as { role: string; content: unknown }[]).filter((m) => m.role === "user");
   const last = users[users.length - 1];
   if (!last || !Array.isArray(last.content)) return "";
-  return last.content.map((p: any) => p.text ?? "").join("");
+  return last.content.map((p: any) => p.text ?? "").filter((text: string) => !STAMP.test(text)).join("");
 }
 
 export const lastRole = (prompt: unknown[]) => (prompt as { role: string }[])[prompt.length - 1]?.role;

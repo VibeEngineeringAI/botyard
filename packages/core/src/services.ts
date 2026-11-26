@@ -216,6 +216,8 @@ export interface TextModel {
     system?: string;
     prompt: string;
     maxOutputTokens?: number;
+    /** How long the call may take. Default 20 seconds. */
+    timeoutMs?: number;
     signal?: AbortSignal;
   }): Promise<{ text: string; choice: ModelChoice; inputTokens?: number; outputTokens?: number }>;
   /** The one token estimator every module budgets with (roughly 4 characters per token; no network). */

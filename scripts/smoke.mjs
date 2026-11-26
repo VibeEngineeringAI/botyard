@@ -80,7 +80,7 @@ const api = {
 };
 
 /** Keys a member must never see anywhere in a bot, message or stream chunk. */
-const MODEL_KEYS = new Set(["routing", "modelPolicyId", "pinnedTier", "provider", "model", "fellBack", "inputTokens", "outputTokens", "routingId", "usage"]);
+const MODEL_KEYS = new Set(["routing", "modelPolicyId", "pinnedTier", "provider", "model", "fellBack", "inputTokens", "cacheReadTokens", "outputTokens", "routingId", "usage", "instructions"]);
 function modelKeysIn(value, path = "$", found = []) {
   if (Array.isArray(value)) value.forEach((item, i) => modelKeysIn(item, `${path}[${i}]`, found));
   else if (value && typeof value === "object") {

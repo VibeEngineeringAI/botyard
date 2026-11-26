@@ -113,6 +113,7 @@ export function routingLog(ctx: AppContext) {
       if (row.profileId !== d.chosen.profileId) delete row.profileId;
       row.decisions++;
       row.inputTokens += d.inputTokens ?? 0;
+      if (d.cacheReadTokens) row.cacheReadTokens = (row.cacheReadTokens ?? 0) + d.cacheReadTokens;
       row.outputTokens += d.outputTokens ?? 0;
       row.costUsd += d.costUsd ?? 0;
       models.set(key, row);

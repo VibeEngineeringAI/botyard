@@ -3,6 +3,7 @@ import { Bot, BotGlyph, BotInput, BotPatch, forMemberBot, KEY_PATTERN, keys, may
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { isAdmin, viewerOf } from "../../lib/auth.ts";
 import { readJson, update } from "../../lib/http.ts";
+import { initialSetup } from "../chat/setup.ts";
 import { registerProviders } from "./providers.ts";
 import { removeComputerRecord, retireBot } from "./retire.ts";
 import { seed } from "./seed.ts";
@@ -31,6 +32,10 @@ async function rejectModelFields(c: Context) {
   }
   if (raw && typeof raw === "object" && MODEL_FIELDS.some((key) => Object.hasOwn(raw, key))) {
     throw new HttpError(403, "forbidden_field", "Only an admin can change how a bot chooses its model.");
+  }
+  // A bot's instructions are written from what its manager tells it in chat, never typed in.
+  if (raw && typeof raw === "object" && Object.hasOwn(raw, "instructions")) {
+    throw new HttpError(403, "forbidden_field", "A bot's instructions are not edited by hand. Tell the bot what you want in a chat with it.");
   }
 }
 
@@ -153,6 +158,7 @@ const botsModule: ServerModule = {
         const bots = await listBots(ctx);
         const { bot: result, checks } = await validate(ctx, {
           ...input, id, createdBy, createdAt: now, updatedAt: now, computer: input.computer ?? {},
+          setup: initialSetup(input.instructions, now),
           color: input.color ?? nextValue(palette, bots.map(b => b.color.toUpperCase())),
           glyph: input.glyph ?? nextValue(BotGlyph.options, bots.map(b => b.glyph)),
         }, bots, undefined, () => true);
@@ -173,6 +179,12 @@ const botsModule: ServerModule = {
         requireManager(viewer, current);
         const next: Record<string, unknown> = { ...current, ...patch, updatedAt: ctx.now() };
         for (const key of clear) delete next[key];
+        // Only an admin's script reaches here with instructions (see rejectModelFields).
+        if (patch.instructions !== undefined && patch.instructions !== current.instructions) {
+          next.setup = patch.instructions.trim()
+            ? { state: "ready", purpose: current.setup?.purpose ?? "", revision: (current.setup?.revision ?? 0) + 1, source: "admin", updatedAt: ctx.now() }
+            : { state: "pending", purpose: "", revision: current.setup?.revision ?? 0, updatedAt: ctx.now() };
+        }
         return validate(ctx, next, await listBots(ctx), current, key => Object.hasOwn(patch, key));
       };
       // Changes visible to other bots' validation/default selection must also
@@ -186,6 +198,21 @@ const botsModule: ServerModule = {
       }) : await update<Bot>(ctx.docs, keys.workspace, sk, async current => {
         if (!current) throw notFound("Bot");
         return (await merge(current)).bot;
+      });
+      changed(id);
+      return c.json(view(c, bot!));
+    });
+    // Back to the first-run instructions: the bot asks again what it is for.
+    app.post("/api/bots/:id/setup/restart", async c => {
+      const id = c.req.param("id");
+      const sk = keys.bot(id);
+      if (!KEY_PATTERN.test(sk)) throw notFound("Bot");
+      const viewer = viewerOf(c);
+      const bot = await update<Bot>(ctx.docs, keys.workspace, sk, current => {
+        if (!current) throw notFound("Bot");
+        requireManager(viewer, current);
+        const now = ctx.now();
+        return { ...current, instructions: "", setup: { state: "pending", purpose: "", revision: current.setup?.revision ?? 0, updatedAt: now }, updatedAt: now };
       });
       changed(id);
       return c.json(view(c, bot!));

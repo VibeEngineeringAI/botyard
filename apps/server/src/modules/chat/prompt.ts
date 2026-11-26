@@ -8,6 +8,15 @@ export const HISTORY_CHAR_BUDGET = 96_000;
 const OLD_TOOL_OUTPUT_CHARS = 2_000;
 const RECENT_UNTRIMMED = 6;
 
+/**
+ * Everything here is written so that a conversation's prompt only ever grows
+ * at the end. Model providers cache a prompt by its exact beginning, so one
+ * changed character near the top makes them read (and bill) the whole
+ * conversation again. Hence: no clock in the system prompt (each message
+ * carries its own time instead), the compaction summary as the first message
+ * rather than inside the system prompt, and old tool output shortened only at
+ * a checkpoint, never on a window that slides with every turn.
+ */
 export interface PromptInput {
   bot: Bot;
   conversation: Conversation;
@@ -21,9 +30,38 @@ export interface PromptInput {
   notes: string[];
   unattended: boolean;
   computer: Bot["computer"] | null;
-  now: number;
-  /** The newest compaction checkpoint's summary, standing in for the messages it covers. */
-  summary?: { text: string; messagesCovered: number };
+  /**
+   * Set while the bot is still in setup. `guided`: the person talking may manage
+   * the bot, so it asks what it is for. Otherwise it only knows it is unfinished.
+   */
+  firstRun?: "guided" | "waiting";
+}
+
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+/** "Thu 2026-11-26 02:40 UTC": to the minute, from the message's own stored time, so it never changes. */
+export function timeStamp(ms: number): string {
+  const date = new Date(ms);
+  return `${WEEKDAYS[date.getUTCDay()]} ${date.toISOString().slice(0, 10)} ${date.toISOString().slice(11, 16)} UTC`;
+}
+
+/** What a bot runs on until it knows what it is for. It sees only its name and role. */
+function firstRunInstructions(bot: Bot, mode: NonNullable<PromptInput["firstRun"]>): string[] {
+  if (mode === "waiting") {
+    return [
+      "## You are not set up yet",
+      "The person who created you has not told you what you are for. Until they do, help with what you are asked as well as you can, guided by your name. If it matters, say that you are still being set up.",
+    ];
+  }
+  return [
+    "## Getting set up",
+    `The user has just created you and named you "${bot.name}"${bot.role ? ` (${bot.role})` : ""}. That is all you know about what they want. Find out, briefly:`,
+    "- Start from your best guess. Work out the most likely job from your name, and say in one line what you assume you are for.",
+    "- Then ask what you still need to do that job well: one question at a time, three at most. Useful things to learn: what exactly to work on, for whom, how often, which sources or tools to use, and how they like answers (length, tone, format).",
+    "- Whenever the answers can be listed, ask with offer_choices and give two to five short options, your best guess first. The user can pick one or type their own answer.",
+    "- If the user asks for something straight away, do it under your best guess first. Ask afterwards, or not at all if their request already told you enough.",
+    "- As soon as you know enough, or the user wants to get going, call finish_setup with what you learned. Do not wait to be asked, and do not announce it first. Afterwards, tell the user in a sentence or two what you are now set up to do.",
+    "Never tell the user to write or edit instructions or a system prompt: there is no such screen. They set you up by talking to you.",
+  ];
 }
 
 export function systemPrompt(input: PromptInput): string {
@@ -31,7 +69,8 @@ export function systemPrompt(input: PromptInput): string {
   const lines: string[] = [];
   lines.push(`You are ${bot.name}, a bot in Botyard, a workspace where a person works with a team of AI bots.`);
   if (bot.role) lines.push(`Your role: ${bot.role}.`);
-  if (bot.instructions.trim()) lines.push("", bot.instructions.trim());
+  if (input.firstRun) lines.push("", ...firstRunInstructions(bot, input.firstRun));
+  else if (bot.instructions.trim()) lines.push("", bot.instructions.trim());
 
   lines.push("", "## This conversation");
   const others = members.filter((member) => member.id !== bot.id);
@@ -55,6 +94,10 @@ export function systemPrompt(input: PromptInput): string {
   }
   if (input.unattended) lines.push("Nobody is watching this run live. Do the task with the tools you have, then reply with the result. Do not ask questions.");
 
+  lines.push(
+    "Each message from the user or from Botyard starts with the time it was sent, in square brackets; the newest one is the current time. Do not put such stamps in your answers.",
+  );
+
   lines.push("", "## Tools");
   if (input.toolNames.length === 0) lines.push("You have no tools in this conversation. Answer from what you know.");
   if (input.computer) {
@@ -69,6 +112,11 @@ export function systemPrompt(input: PromptInput): string {
     lines.push("- Skills: instructions for specific tasks. When one applies, call load_skill with its name before you start, then follow it. read_skill_file reads its other files.");
     for (const skill of input.skills) lines.push(`  - ${skill.name}: ${skill.description}`);
   }
+  if (input.toolNames.includes("offer_choices")) {
+    lines.push(
+      "- offer_choices: ask the user one question with two to five short answers they can pick with a click. Use it when a question has a few likely answers; ask in plain text when it is open-ended. It ends your turn, so say anything else first. The user's pick, or whatever they type instead, arrives as their next message.",
+    );
+  }
   const mcp = input.toolNames.filter((name) => name.startsWith("mcp_"));
   if (mcp.length) lines.push(`- Tools from connected services: ${mcp.join(", ")}.`);
   if (input.approvalTools.length) {
@@ -77,17 +125,22 @@ export function systemPrompt(input: PromptInput): string {
     );
   }
   for (const note of input.notes) lines.push(`- Note: ${note}`);
-  if (input.summary) {
-    lines.push(
-      "",
-      "## Earlier in this conversation (summary written by Botyard)",
-      `The ${input.summary.messagesCovered} earliest message${input.summary.messagesCovered === 1 ? " is" : "s are"} not shown; this summary stands in for ${input.summary.messagesCovered === 1 ? "it" : "them"}. Pinned messages and everything after the summary follow as usual.`,
-      "",
-      input.summary.text.trim(),
-    );
-  }
-  lines.push("", `Current time: ${new Date(input.now).toISOString()}.`);
   return lines.join("\n");
+}
+
+/**
+ * A compaction checkpoint as the first message of the conversation. It stays
+ * byte-identical until the next checkpoint, and the system prompt before it
+ * stays identical across checkpoints.
+ */
+export function summaryMessage(checkpoint: { id: string; summary: string; messagesCovered: number }): UIMessage {
+  const n = checkpoint.messagesCovered;
+  const text = [
+    `[Botyard] Summary of the start of this conversation. The ${n} earliest message${n === 1 ? " is" : "s are"} not shown; this summary, written by Botyard, stands in for ${n === 1 ? "it" : "them"}. Pinned messages and everything after the summary follow as usual.`,
+    "",
+    checkpoint.summary.trim(),
+  ].join("\n");
+  return { id: `checkpoint-${checkpoint.id}`, role: "user", parts: [{ type: "text", text }] };
 }
 
 type Part = Record<string, unknown>;
@@ -103,10 +156,15 @@ function cutOutput(part: Part, limit = OLD_TOOL_OUTPUT_CHARS): Part {
   return { ...part, output: { note: "Output shortened for the context window.", preview: json.slice(0, limit) } };
 }
 
-/** Shortens tool outputs in all but the newest `keep` messages, in what the model sees only. */
-export function shortenOldToolOutputs(messages: UIMessage[], keep: number, chars: number, pinned?: ReadonlySet<string>): UIMessage[] {
-  return messages.map((message, index) =>
-    index >= messages.length - keep || pinned?.has(message.id) ? message : { ...message, parts: (message.parts as Part[]).map((part) => cutOutput(part, chars)) as UIMessage["parts"] },
+/**
+ * Shortens the tool outputs of the messages in `settled`, in what the model
+ * sees only. `settled` holds the messages a checkpoint kept: they were already
+ * old when it was written. Which messages are in it changes only when a new
+ * checkpoint is written, so between checkpoints nothing sent earlier changes.
+ */
+export function shortenSettledToolOutputs(messages: UIMessage[], settled: ReadonlySet<string>, chars: number, pinned?: ReadonlySet<string>): UIMessage[] {
+  return messages.map((message) =>
+    !settled.has(message.id) || pinned?.has(message.id) ? message : { ...message, parts: (message.parts as Part[]).map((part) => cutOutput(part, chars)) as UIMessage["parts"] },
   );
 }
 
@@ -131,9 +189,10 @@ export function transcriptFor(bot: Bot, messages: Message[], names: Map<string, 
       if (parts.length) out.push({ id: message.id, role: "assistant", parts: parts as UIMessage["parts"] });
       continue;
     }
+    const stamp = `[${timeStamp(message.createdAt)}]`;
     if (message.role === "system") {
       const text = messageText(message);
-      if (text) out.push({ id: message.id, role: "user", parts: [{ type: "text", text: `[Botyard] ${text}` }] });
+      if (text) out.push({ id: message.id, role: "user", parts: [{ type: "text", text: `${stamp} [Botyard] ${text}` }] });
       continue;
     }
     if (author.type === "bot") {
@@ -142,7 +201,7 @@ export function transcriptFor(bot: Bot, messages: Message[], names: Map<string, 
       continue;
     }
     const parts = message.parts.filter((part) => part.type === "text" || part.type === "file");
-    if (parts.length) out.push({ id: message.id, role: "user", parts: parts as UIMessage["parts"] });
+    if (parts.length) out.push({ id: message.id, role: "user", parts: [{ type: "text", text: stamp }, ...parts] as UIMessage["parts"] });
   }
   return out;
 }

@@ -27,7 +27,7 @@ const json = (body: object) => new Response(JSON.stringify(body), { status: 200,
 /** An Anthropic Messages answer, streamed and whole. */
 function anthropicStream(text: string): Response {
   return eventStream([
-    { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: "m", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 9, output_tokens: 1 } } },
+    { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: "m", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 9, cache_read_input_tokens: 800, cache_creation_input_tokens: 100, output_tokens: 1 } } },
     { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
     { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
     { type: "content_block_stop", index: 0 },
@@ -196,7 +196,8 @@ describe("model routing", () => {
     const chunks = await readChunks(await h.send(id, "hi"));
     expect(chunks.some((c) => c.type === "error")).toBe(false);
     expect(streamedText(chunks)).toBe("hello from Claude");
-    expect(chunks.find((c) => c.type === "finish").messageMetadata).toMatchObject({ provider: "prv_ant", model: "claude-haiku-5-5", inputTokens: 9, outputTokens: 4 });
+    // 9 fresh input tokens, 800 read from the cache and 100 written to it.
+    expect(chunks.find((c) => c.type === "finish").messageMetadata).toMatchObject({ provider: "prv_ant", model: "claude-haiku-5-5", inputTokens: 909, cacheReadTokens: 800, outputTokens: 4 });
     await h.idle();
     const turn = http.seen.find((s) => s.body.stream)!;
     expect(turn.url).toBe("https://api.anthropic.com/v1/messages");

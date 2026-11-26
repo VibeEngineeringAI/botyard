@@ -365,6 +365,8 @@ export async function recordMessage(ctx: AppContext, message: Message, options: 
       ...current,
       lastMessageAt: Math.max(current.lastMessageAt ?? 0, message.createdAt),
       ...(text ? { lastMessagePreview: preview(text) } : {}),
+      // New messages count toward the next periodic review (see review.ts).
+      ...(options.updated ? {} : { review: { ...current.review, pending: (current.review?.pending ?? 0) + 1 } }),
       updatedAt: ctx.now(),
     })).catch((error) => {
       // The conversation was deleted while the bot was answering; the message is orphaned but harmless.

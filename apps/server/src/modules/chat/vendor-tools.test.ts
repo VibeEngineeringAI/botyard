@@ -80,6 +80,9 @@ it("OpenAI: sends the call, its result and the model's reasoning back inline, si
   expect(second.input).toContainEqual(expect.objectContaining({ type: "function_call", call_id: "call_1", name: "computer_exec" }));
   expect(second.input).toContainEqual(expect.objectContaining({ type: "function_call_output", call_id: "call_1" }));
   expect(second.previous_response_id).toBeUndefined();
+  // Both calls of the conversation go to the same prompt cache.
+  expect(first.prompt_cache_key).toMatch(/^[0-9a-f]{32}$/);
+  expect(second.prompt_cache_key).toBe(first.prompt_cache_key);
 });
 
 it("Anthropic: sends the tool use and its result back in the next request", async () => {
@@ -110,4 +113,13 @@ it("Anthropic: sends the tool use and its result back in the next request", asyn
   expect(second.messages.map((m: { role: string }) => m.role)).toEqual(["user", "assistant", "user"]);
   expect(second.messages[1].content).toContainEqual(expect.objectContaining({ type: "tool_use", id: "toolu_1", name: "computer_exec", input: { command: "uname -s" } }));
   expect(second.messages[2].content).toContainEqual(expect.objectContaining({ type: "tool_result", tool_use_id: "toolu_1" }));
+  // Two cache marks per call: the end of the system prompt, and the end of the prompt.
+  for (const call of [first, second]) {
+    expect(call.system.at(-1).cache_control).toEqual({ type: "ephemeral" });
+    expect(call.messages.at(-1).content.at(-1).cache_control).toEqual({ type: "ephemeral" });
+    expect(JSON.stringify(call).match(/"cache_control"/g)).toHaveLength(2);
+  }
+  // What the second call adds comes after everything the first one sent, so the first is read from the cache.
+  expect(JSON.stringify(second.system).replaceAll(',"cache_control":{"type":"ephemeral"}', "")).toBe(JSON.stringify(first.system).replaceAll(',"cache_control":{"type":"ephemeral"}', ""));
+  expect(JSON.stringify(second.messages[0]).replaceAll(',"cache_control":{"type":"ephemeral"}', "")).toBe(JSON.stringify(first.messages[0]).replaceAll(',"cache_control":{"type":"ephemeral"}', ""));
 });

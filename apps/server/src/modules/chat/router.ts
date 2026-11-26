@@ -3,7 +3,8 @@
  * and wraps an ordered candidate list into one language model that fails over
  * before content and records every attempt of every call.
  */
-import type { LanguageModel } from "ai";
+import { createHash } from "node:crypto";
+import type { Experimental_DecisionModel, LanguageModel } from "ai";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAI } from "@ai-sdk/openai";
@@ -26,6 +27,8 @@ export interface RouterOptions {
   firstChunkTimeoutMs: number;
   /** Test hook: return a model to use instead of the real provider. */
   resolveModel?: (provider: Provider, ref: ModelRef) => LanguageModelV4 | undefined;
+  /** Test hook: return a decision model to use instead of the real provider's. */
+  resolveDecision?: (provider: Provider, ref: ModelRef) => Experimental_DecisionModel | undefined;
 }
 
 /** Short, fixed error categories. They go into routing decisions; provider text never does. */
@@ -185,6 +188,23 @@ export async function resolveModel(
   }
 }
 
+/**
+ * A model that answers yes/no, choice and score questions with probabilities
+ * (OpenAI's Decisions API; on Anthropic, the SDK's adapter over structured
+ * output). Undefined for providers that have no such thing.
+ */
+export async function resolveDecisionModel(ctx: AppContext, ref: ModelRef, options: Pick<RouterOptions, "fetch" | "resolveDecision">): Promise<Experimental_DecisionModel | undefined> {
+  const provider = (await ctx.docs.get<Provider>(keys.workspace, keys.provider(ref.provider)))?.data;
+  const override = provider && options.resolveDecision?.(provider, ref);
+  if (override) return override;
+  const key = provider && apiKey(ctx, provider);
+  if (!provider || !key) return undefined;
+  const settings = { apiKey: key, ...(provider.baseUrl ? { baseURL: provider.baseUrl } : {}), headers: provider.headers, ...(options.fetch ? { fetch: options.fetch } : {}) };
+  if (provider.kind === "openai") return createOpenAI(settings).decisionModel(ref.model);
+  if (provider.kind === "anthropic") return createAnthropic(settings).decisionModel(ref.model);
+  return undefined;
+}
+
 /** The kind of provider a ref points at, or undefined when it does not exist. */
 export async function providerKind(ctx: AppContext, ref: ModelRef): Promise<Provider["kind"] | undefined> {
   const doc = await ctx.docs.get<Provider>(keys.workspace, keys.provider(ref.provider));
@@ -218,6 +238,9 @@ export interface CallRecord {
   /** Index of `chosen` in the call's candidate list. */
   chosenIndex?: number;
   inputTokens: number;
+  /** Of `inputTokens`: read from the provider's prompt cache, and newly written to it. */
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
   outputTokens: number;
   /** Provider charge, or estimated from profile rates and token usage. */
   costUsd?: number;
@@ -276,15 +299,47 @@ export function defaultOutputBudget(window: number): number {
  */
 export const REASONING_OUTPUT_FLOOR = 1024;
 
+type PromptMessage = CallOptions["prompt"][number];
+
+/**
+ * Anthropic caches a prompt up to each marked block. Two marks: the end of the
+ * system prompt (tools and instructions, the same for every conversation of a
+ * bot) and the end of the prompt (so the next call, which only appends, reads
+ * everything sent so far from the cache).
+ */
+function markAnthropicCache(prompt: CallOptions["prompt"]): CallOptions["prompt"] {
+  const lastSystem = prompt.findLastIndex((message) => message.role === "system");
+  const last = prompt.length - 1;
+  const mark = (message: PromptMessage): PromptMessage => ({
+    ...message,
+    providerOptions: { ...message.providerOptions, anthropic: { ...message.providerOptions?.anthropic, cacheControl: { type: "ephemeral" } } },
+  });
+  return prompt.map((message, index) => (index === lastSystem || index === last ? mark(message) : message));
+}
+
+/**
+ * OpenAI caches prompt prefixes on its own and uses this key to send calls
+ * with the same start to the same cache. Every conversation of a bot starts
+ * with the same system prompt, so the key also takes the first message, which
+ * tells conversations apart and stays put until a compaction rewrites it.
+ */
+function openaiCacheKey(prompt: CallOptions["prompt"]): string {
+  const firstTurn = prompt.findIndex((message) => message.role !== "system");
+  return createHash("sha256").update(JSON.stringify(prompt.slice(0, firstTurn < 0 ? prompt.length : firstTurn + 1))).digest("hex").slice(0, 32);
+}
+
 /** Adjusts a call for the vendor it goes to. */
 function vendorOptions(kind: Provider["kind"], options: CallOptions): CallOptions {
   if (kind !== "openai" && kind !== "anthropic") return options;
   const adjusted = options.maxOutputTokens !== undefined && options.maxOutputTokens < REASONING_OUTPUT_FLOOR
     ? { ...options, maxOutputTokens: REASONING_OUTPUT_FLOOR }
     : options;
-  if (kind !== "openai") return adjusted;
+  if (kind === "anthropic") return { ...adjusted, prompt: markAnthropicCache(adjusted.prompt) };
   // Stateless: OpenAI keeps no copy of the exchange to continue from later. The history is sent each time.
-  return { ...adjusted, providerOptions: { ...adjusted.providerOptions, openai: { store: false, ...adjusted.providerOptions?.openai } } };
+  return {
+    ...adjusted,
+    providerOptions: { ...adjusted.providerOptions, openai: { store: false, promptCacheKey: openaiCacheKey(adjusted.prompt), ...adjusted.providerOptions?.openai } },
+  };
 }
 
 function optionsFor({ ref: candidate, kind }: ResolvedModel, call: CallOptions, inputTokens: number): CallOptions {
@@ -353,7 +408,7 @@ export class FailoverModel implements LanguageModelV4 {
   readonly supportedUrls: Record<string, RegExp[]> = {};
   answered?: Answered;
   /** Totals over every call of the turn. */
-  readonly usage = { inputTokens: 0, outputTokens: 0 };
+  readonly usage = { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 };
   /** Total reported or estimated cost in USD. */
   costUsd?: number;
   /** One line per failed candidate, for logs and for admins' error text. */
@@ -401,7 +456,7 @@ export class FailoverModel implements LanguageModelV4 {
   }
 
   private begin(task: TaskKind, options: CallOptions): CallRecord {
-    const record: CallRecord = { id: this.options.newCallId(), task, attempts: [], inputTokens: 0, outputTokens: 0, contextTokens: estimateTokens(JSON.stringify(options.prompt)) + (options.tools?.length ? estimateTokens(JSON.stringify(options.tools)) : 0) };
+    const record: CallRecord = { id: this.options.newCallId(), task, attempts: [], inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, contextTokens: estimateTokens(JSON.stringify(options.prompt)) + (options.tools?.length ? estimateTokens(JSON.stringify(options.tools)) : 0) };
     this.calls.push(record);
     return record;
   }
@@ -425,14 +480,22 @@ export class FailoverModel implements LanguageModelV4 {
     if (part.type !== "finish") return;
     const input = part.usage.inputTokens.total ?? (record.chosen?.price ? record.contextTokens : 0);
     const output = part.usage.outputTokens.total ?? outputEstimate;
+    const cacheRead = part.usage.inputTokens.cacheRead ?? 0;
+    const cacheWrite = part.usage.inputTokens.cacheWrite ?? 0;
     record.inputTokens += input;
+    record.cacheReadTokens += cacheRead;
+    record.cacheWriteTokens += cacheWrite;
     record.outputTokens += output;
     this.usage.inputTokens += input;
+    this.usage.cacheReadTokens += cacheRead;
+    this.usage.cacheWriteTokens += cacheWrite;
     this.usage.outputTokens += output;
     const cost = (part.providerMetadata?.openrouter as { usage?: { cost?: unknown } } | undefined)?.usage?.cost;
     const price = record.chosen?.price;
+    const uncached = Math.max(0, input - cacheRead - cacheWrite);
     const charge = typeof cost === "number" ? cost : price
-      ? (input * price.inputPerMTok + output * price.outputPerMTok) / 1_000_000 : undefined;
+      ? (uncached * price.inputPerMTok + cacheRead * (price.cacheReadPerMTok ?? price.inputPerMTok)
+        + cacheWrite * (price.cacheWritePerMTok ?? price.inputPerMTok) + output * price.outputPerMTok) / 1_000_000 : undefined;
     if (charge !== undefined) {
       record.costUsd = (record.costUsd ?? 0) + charge;
       this.costUsd = (this.costUsd ?? 0) + charge;
