@@ -59,9 +59,13 @@
  *   DELETE /api/models/policies/:id                  -> { ok: true }                      (409 for the default, or while a bot uses it)
  *   POST   /api/models/policies/:id/default          -> ModelPolicy                       (makes it the workspace default)
  *   POST   /api/models/policies/:id/preview PolicyPreviewInput -> PolicyPreview
- *   GET    /api/routing/decisions                    -> { items: RoutingDecision[], cursor? }   (newest first; ?botId, ?tier, ?profileId, ?task, ?conversationId)
+ *   GET    /api/routing/decisions                    -> { items: RoutingDecision[], cursor? }   (newest first; ?botId, ?tier, ?profileId, ?task, ?conversationId,
+ *                                                       ?userId (the person a call is counted for; `none` for nobody), ?provider, ?model, ?since and ?until in epoch ms)
  *   GET    /api/routing/decisions/:id                -> RoutingDecision
  *   GET    /api/routing/summary                      -> RoutingSummary                    (?days=7)
+ *   GET    /api/usage                                -> UsageReport                       (types in usage.ts; ?from and ?to as YYYY-MM-DD in UTC, ?bucket=hour|day|month|all,
+ *                                                       ?by=user,bot,model,provider,task; filters ?userId (`none` for nobody), ?botId, ?provider, ?model, ?task)
+ *   GET    /api/usage/subjects/:kind/:id             -> UsageSubjectMonth                 (kind `user` or `bot`; ?month=YYYY-MM, default the current one)
  *   GET    /api/routing/checkpoints                  -> { items: CheckpointInfo[] }       (?conversationId=; sizes and model only, never the summary text)
  *   PUT    /api/conversations/:id/tier { tier: ComplexityTier | null } -> { ok: true }    (pin or unpin; metadata only, works on any conversation)
  *

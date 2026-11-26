@@ -32,6 +32,12 @@
  * ws#default                 mprofile#<id>               ModelProfile
  * ws#default                 mpolicy#<id>                ModelPolicy; mpolicy-default -> the default policy's id
  * routing#<YYYY-MM-DD>       dec#<decisionId>            RoutingDecision (expires)
+ * usage#<YYYY-MM>            seen#<DD>#<decisionId>      marker: this decision is in the totals below (expires with the decision)
+ * usage#<YYYY-MM>            h#<DD>#<userId>#<botId>     one person's calls to one bot that day, per hour, task and model (expires after a week)
+ * usage#<YYYY-MM>            d#<DD>#<userId>#<botId>     the same per task and model for the day
+ * usage#<YYYY-MM>            m#<userId>#<botId>          the same for the month
+ * usage#<YYYY-MM>            u#<userId>, b#<botId>       one person's or one bot's totals for the month, with each day's share
+ * ws#default                 usage#state                 since when usage is counted, and how far it has been checked against the decisions
  * ws#default                 cxh#<userId>#<botId>        recent complexity history
  * conv#<conversationId>      ckpt#<checkpointId>         Checkpoint
  * catalog                    item#<itemId>               MarketplaceItem
@@ -111,6 +117,21 @@ export const keys = {
   /** Routing decisions, one partition per UTC day (`day` as YYYY-MM-DD) so no partition grows without bound. */
   routingDay: (day: string) => `routing#${day}`,
   routingDecision: (id: string) => `dec#${id}`,
+  /**
+   * Usage totals, one partition per UTC month (`month` as YYYY-MM, `day` as DD). A call is added to every
+   * record below in one transaction together with its `usageCounted` marker, so it is counted once.
+   * `userId` is absent for calls that belong to nobody.
+   */
+  usageMonth: (month: string) => `usage#${month}`,
+  usageCounted: (day: string, decisionId: string) => `seen#${day}#${decisionId}`,
+  usageHours: (day: string, userId: string | undefined, botId: string) => `h#${day}#${userId ?? "-"}#${botId}`,
+  usageDay: (day: string, userId: string | undefined, botId: string) => `d#${day}#${userId ?? "-"}#${botId}`,
+  usagePair: (userId: string | undefined, botId: string) => `m#${userId ?? "-"}#${botId}`,
+  usageUser: (userId: string) => `u#${userId}`,
+  usageBot: (botId: string) => `b#${botId}`,
+  /** Workspace partition: since when usage is counted, and the lease of the pass that checks it against the decisions. */
+  usageState: "usage#state",
+  usageCheckLease: "usage#check",
   /** Recent complexity history of one person with one bot (workspace partition). */
   complexityHistory: (userId: string, botId: string) => `cxh#${userId}#${botId}`,
   /** Compaction checkpoints live in the conversation's partition. */

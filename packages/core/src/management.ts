@@ -396,6 +396,11 @@ export const RoutingDecision = z.object({
   messageId: z.string().optional(),
   /** Who asked. Absent for unattended runs. */
   userId: z.string().optional(),
+  /**
+   * When nobody asked: the person the conversation belongs to (for a routine or webhook run, whoever created the
+   * routine or webhook; for a bot-to-bot chat, the person whose conversation started it). Set when the decision is stored.
+   */
+  ownerId: z.string().optional(),
   /** Absent when the bot used pinned routing. */
   policyId: z.string().optional(),
   assessment: ComplexityAssessment.optional(),
@@ -564,6 +569,7 @@ export const ADMIN_ROUTES: readonly { methods: "*" | readonly string[]; pattern:
   { methods: "*", pattern: /^\/api\/providers(\/|$)/ },
   { methods: "*", pattern: /^\/api\/models(\/|$)/ },
   { methods: "*", pattern: /^\/api\/routing(\/|$)/ },
+  { methods: "*", pattern: /^\/api\/usage(\/|$)/ },
   { methods: "*", pattern: /^\/api\/users(\/|$)/ },
   { methods: "*", pattern: /^\/api\/settings(\/|$)/ },
   { methods: ["PUT"], pattern: /^\/api\/coordinator\/policy$/ },
