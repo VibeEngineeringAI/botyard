@@ -81,7 +81,7 @@ export function frameDocument(html: string, theme: FrameTheme): string {
 }
 
 /** Messages the frame's script sends. Anything else a frame posts is ignored. */
-export type FrameMessage = { kind: "size"; height: number } | { kind: "link"; href: string };
+export type FrameMessage = { kind: "size"; height: number } | { kind: "link"; href: string } | { kind: "expand" };
 
 export const FRAME_MIN_HEIGHT = 40;
 export const FRAME_MAX_HEIGHT = 2000;
@@ -90,6 +90,7 @@ export const FRAME_MAX_HEIGHT = 2000;
 export function readFrameMessage(data: unknown): FrameMessage | null {
   if (typeof data !== "object" || data === null) return null;
   const message = data as { botyardFrame?: unknown; height?: unknown; href?: unknown };
+  if (message.botyardFrame === "expand") return { kind: "expand" };
   if (message.botyardFrame === "size" && typeof message.height === "number" && Number.isFinite(message.height)) {
     return { kind: "size", height: Math.min(FRAME_MAX_HEIGHT, Math.max(FRAME_MIN_HEIGHT, Math.ceil(message.height))) };
   }
