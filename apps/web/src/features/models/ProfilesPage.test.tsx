@@ -5,7 +5,7 @@ import type { ModelProfile } from "@botyard/core";
 import { renderWithProviders } from "../../test/render.tsx";
 import { apiError, mockApi, resetFetch } from "../bots/testApi.ts";
 import { ProfilesPage } from "./ProfilesPage.tsx";
-import { balanced, haiku, providers, sonnet, tiny } from "./testkit.ts";
+import { balanced, haiku, profile, providers, sonnet, tiny } from "./testkit.ts";
 
 afterEach(resetFetch);
 
@@ -101,6 +101,72 @@ describe("ProfilesPage", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(api.writes()).toHaveLength(2));
     expect(api.writes()[1]!.body).toMatchObject({ label: "Haiku fast", model: "anthropic/claude-haiku-5.5", price: { inputPerMTok: 1, outputPerMTok: 5 } });
+  });
+
+  it("prices a model at the provider's published price unless the profile sets its own, which can be taken away again", async () => {
+    const openai = { ...providers[0]!, id: "prv_oai", name: "OpenAI", kind: "openai" as const };
+    const mini = profile("pf_mini", "Mini", { provider: "prv_oai", model: "gpt-5.4-mini" });
+    const astra = profile("pf_astra", "Astra", { provider: "prv_oai", model: "gpt-6.2-astra", price: { inputPerMTok: 6, outputPerMTok: 30, cacheWritePerMTok: 7 } });
+    const api = server({
+      "GET /api/models/profiles": () => ({ items: [mini, astra, tiny] }),
+      "GET /api/providers": () => ({ items: [...providers, openai] }),
+      "PATCH /api/models/profiles/pf_mini": (body) => ({ ...mini, ...(body as object) }),
+      "PATCH /api/models/profiles/pf_astra": (body) => ({ ...astra, ...(body as object) }),
+    });
+    renderWithProviders(<ProfilesPage />);
+    const t = await table();
+    const price = (name: string) => within(t.getByRole("row", { name: new RegExp(`^${name}`) })).getAllByRole("cell")[5]!.textContent;
+    expect(price("Mini")).toBe("$0.75 / $4.5Published");
+    expect(price("Astra")).toBe("$6 / $30Your price");
+    // A model nobody publishes a price for, at a provider that reports its own costs.
+    expect(price("Tiny")).toBe("Unknown");
+
+    // Without a price of its own the editor says what will be charged, and takes an override.
+    await userEvent.click(t.getByRole("button", { name: "Actions for Mini" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Edit" }));
+    let dialog = within(await screen.findByRole("dialog", { name: "Edit Mini" }));
+    expect(dialog.getByLabelText("How calls to this model are priced").textContent).toBe(
+      "Leave these empty to use OpenAI's published price: $0.75 in, $0.075 cached, $4.5 out, as checked on 26 Nov 2026. Enter your own if you pay something else.",
+    );
+    expect(dialog.getByRole("textbox", { name: "Input price" }).getAttribute("placeholder")).toBe("0.75");
+    expect(dialog.getByRole("textbox", { name: "Cached input price" }).getAttribute("placeholder")).toBe("0.075");
+    // With a price of your own, an empty cached price means your input price, not the published cached one.
+    await userEvent.type(dialog.getByRole("textbox", { name: "Input price" }), "0.5");
+    expect(dialog.getByRole("textbox", { name: "Cached input price" }).getAttribute("placeholder")).toBe("Same as input");
+    await userEvent.clear(dialog.getByRole("textbox", { name: "Input price" }));
+    expect(dialog.getByRole("textbox", { name: "Cached input price" }).getAttribute("placeholder")).toBe("0.075");
+    await userEvent.type(dialog.getByRole("textbox", { name: "Cached input price" }), "0.05");
+    await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+    expect(dialog.getByText("Enter the input and output prices too, or leave all three empty.")).toBeTruthy();
+    await userEvent.type(dialog.getByRole("textbox", { name: "Input price" }), "0.5");
+    await userEvent.type(dialog.getByRole("textbox", { name: "Output price" }), "3");
+    expect(dialog.getByLabelText("How calls to this model are priced").textContent).toContain("Your price is used instead of OpenAI's published one ($0.75 in, $0.075 cached, $4.5 out).");
+    await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.writes()).toHaveLength(1));
+    expect(api.writes()[0]!.body).toMatchObject({ price: { inputPerMTok: 0.5, outputPerMTok: 3, cacheReadPerMTok: 0.05 } });
+
+    // Emptying the fields of a profile with its own price sends price: null, which goes back to the published one.
+    await userEvent.click(t.getByRole("button", { name: "Actions for Astra" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Edit" }));
+    dialog = within(await screen.findByRole("dialog", { name: "Edit Astra" }));
+    expect(dialog.getByLabelText("How calls to this model are priced").textContent).toContain("published one ($8 in, $0.4 cached, $40 out (more for prompts over 272k tokens))");
+    // Its own price has no cached rate, so cached input is charged at its $6, not the published $0.40.
+    expect(dialog.getByRole("textbox", { name: "Cached input price" }).getAttribute("placeholder")).toBe("Same as input");
+    // A price field the editor does not show is kept when the others change.
+    await userEvent.clear(dialog.getByRole("textbox", { name: "Output price" }));
+    await userEvent.type(dialog.getByRole("textbox", { name: "Output price" }), "31");
+    await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.writes()).toHaveLength(2));
+    expect((api.writes()[1]!.body as { price: unknown }).price).toEqual({ inputPerMTok: 6, outputPerMTok: 31, cacheWritePerMTok: 7 });
+
+    await userEvent.click(t.getByRole("button", { name: "Actions for Astra" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Edit" }));
+    dialog = within(await screen.findByRole("dialog", { name: "Edit Astra" }));
+    await userEvent.clear(dialog.getByRole("textbox", { name: "Input price" }));
+    await userEvent.clear(dialog.getByRole("textbox", { name: "Output price" }));
+    await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.writes()).toHaveLength(3));
+    expect((api.writes()[2]!.body as { price: unknown }).price).toBeNull();
   });
 
   it("shows the server's refusal plainly when a policy still uses the profile", async () => {

@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
-import type { ModelPolicy, ModelProfile, PublicProvider } from "@botyard/core";
+import { listPrice, type ModelPolicy, type ModelProfile, type PublicProvider } from "@botyard/core";
 import { api, errorMessage, type List } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, Card, Dialog, EmptyState, Icon, IconButton, Menu, Mono, PageHeader, Pill, QueryState, Switch, Table, useToast } from "../../ui/index.ts";
@@ -77,6 +77,12 @@ interface TableProps {
 
 function ProfileTable({ profiles, policies, providers, onEdit, onDelete }: TableProps) {
   const providerName = (id: string) => providers.find((p) => p.id === id)?.name ?? id;
+  /** The price calls are charged at: the profile's own, else the provider's published one, else none. */
+  const priceOf = (p: ModelProfile) => {
+    const published = p.price ? undefined : listPrice(providers.find((x) => x.id === p.provider)?.kind, p.model);
+    const price = p.price ?? published;
+    return price ? { text: `${perMTok(price.inputPerMTok)} / ${perMTok(price.outputPerMTok)}`, source: published ? "Published" : "Your price" } : undefined;
+  };
   const sorted = [...profiles].sort((a, b) => tierRank(a) - tierRank(b) || a.label.localeCompare(b.label));
   return (
     <>
@@ -116,7 +122,18 @@ function ProfileTable({ profiles, policies, providers, onEdit, onDelete }: Table
                 <td className="min-w-[200px]">
                   <Supports profile={p} />
                 </td>
-                <td className="whitespace-nowrap text-right font-mono">{p.price ? `${perMTok(p.price.inputPerMTok)} / ${perMTok(p.price.outputPerMTok)}` : <span className="text-subtle">—</span>}</td>
+                <td className="whitespace-nowrap text-right">
+                  {priceOf(p) ? (
+                    <span className="flex flex-col items-end">
+                      <span className="font-mono">{priceOf(p)!.text}</span>
+                      <span className="text-[11.5px] text-subtle">{priceOf(p)!.source}</span>
+                    </span>
+                  ) : (
+                    <span className="text-subtle" title="No price is known for this model, so its cost is not counted">
+                      Unknown
+                    </span>
+                  )}
+                </td>
                 <td>
                   <UsedBy profile={p} policies={policies} />
                 </td>
@@ -130,7 +147,7 @@ function ProfileTable({ profiles, policies, providers, onEdit, onDelete }: Table
             ))}
           </tbody>
         </Table>
-        <p className="m-0 mt-2 text-[12px] text-subtle">Prices are US dollars per million tokens, used for cost estimates when the provider reports none.</p>
+        <p className="m-0 mt-2 text-[12px] text-subtle">Prices are US dollars per million tokens, used to estimate a cost when the provider reports none. "Published" is the provider's public API price; edit a profile to set your own.</p>
       </div>
       <ul aria-label="Model profiles" className="m-0 flex list-none flex-col gap-2 p-0 shell:hidden">
         {sorted.map((p) => (
@@ -148,7 +165,7 @@ function ProfileTable({ profiles, policies, providers, onEdit, onDelete }: Table
                 <span>{providerName(p.provider)}</span>
                 <span>{MODEL_TIER_LABEL[p.tier]}</span>
                 <span className="font-mono">{tokens(p.contextTokens)} ctx</span>
-                {p.price && <span className="font-mono">{`${perMTok(p.price.inputPerMTok)} / ${perMTok(p.price.outputPerMTok)} per M`}</span>}
+                {priceOf(p) ? <span className="font-mono">{`${priceOf(p)!.text} per M`}</span> : <span>No price</span>}
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <Supports profile={p} />

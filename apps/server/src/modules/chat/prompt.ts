@@ -1,6 +1,7 @@
 import type { UIMessage } from "ai";
 import type { Bot, Conversation, InstalledSkill, Message } from "@botyard/core";
 import { messageText } from "./store.ts";
+import { promptJson } from "./attachmentCost.ts";
 
 /** Roughly 4 characters per token: ~24k tokens of history, leaving room for the system prompt, tools and the answer. */
 export const HISTORY_CHAR_BUDGET = 96_000;
@@ -194,6 +195,25 @@ function ownParts(parts: Part[]): Part[] {
 }
 
 /**
+ * An attached text file (code, notes, CSV) as a text part the model reads. Most
+ * providers take only images and PDFs as files, and every model reads text.
+ * Anything that is not an inline text file is passed on unchanged.
+ */
+export function textFileAsText(part: Part): Part {
+  if (part.type !== "file" || typeof part.url !== "string" || typeof part.mediaType !== "string" || !part.mediaType.startsWith("text/")) return part;
+  const match = /^data:[^,]*?(;base64)?,(.*)$/s.exec(part.url);
+  if (!match) return part;
+  let content: string;
+  try {
+    content = match[1] ? new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(match[2]!, "base64")) : decodeURIComponent(match[2]!);
+  } catch {
+    return { type: "text", text: `[Attached file ${JSON.stringify(part.filename ?? "file")} could not be read as text.]` };
+  }
+  const name = typeof part.filename === "string" && part.filename ? part.filename : "file";
+  return { type: "text", text: `<attached_file name=${JSON.stringify(name)}>\n${content}\n</attached_file>` };
+}
+
+/**
  * The conversation as `bot` sees it: its own answers as assistant turns (with
  * their tool calls), the user's messages as user turns, and other bots'
  * messages as user turns prefixed with the bot's name.
@@ -218,10 +238,19 @@ export function transcriptFor(bot: Bot, messages: Message[], names: Map<string, 
       if (text) out.push({ id: message.id, role: "user", parts: [{ type: "text", text: `${names.get(author.botId) ?? "Another bot"}: ${text}` }] });
       continue;
     }
-    const parts = message.parts.filter((part) => part.type === "text" || part.type === "file");
+    const parts = message.parts.filter((part) => part.type === "text" || part.type === "file").map(textFileAsText);
     if (parts.length) out.push({ id: message.id, role: "user", parts: [{ type: "text", text: stamp }, ...parts] as UIMessage["parts"] });
   }
   return out;
+}
+
+/**
+ * A message's share of the history budget: its JSON length, with inline images
+ * and PDFs counted for what the model reads rather than their base64. Otherwise
+ * a photo would fill the budget and be dropped on the very next turn.
+ */
+function historySize(parts: Part[]): number {
+  return promptJson(parts).length;
 }
 
 /**
@@ -237,7 +266,7 @@ export function fitHistory(messages: UIMessage[], budget = HISTORY_CHAR_BUDGET):
   let total = 0;
   let start = trimmed.length;
   while (start > 0) {
-    const size = JSON.stringify(trimmed[start - 1]!.parts).length;
+    const size = historySize(trimmed[start - 1]!.parts as Part[]);
     if (total + size > budget && start < trimmed.length) break;
     total += size;
     start--;

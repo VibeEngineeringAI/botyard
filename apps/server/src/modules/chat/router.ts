@@ -10,9 +10,10 @@ import { createAnthropic } from "@ai-sdk/anthropic";
 import { getModelCapabilities as anthropicCapabilities } from "@ai-sdk/anthropic/internal";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import { keys, type Bot, type ComplexityTier, type ModelChoice, type ModelProfile, type ModelRef, type Provider, type TaskKind } from "@botyard/core";
+import { keys, listPrice, tokenCharge, type Bot, type ComplexityTier, type ModelChoice, type ModelProfile, type ModelRef, type Provider, type TaskKind } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { DemoModel, type DemoContext } from "./demo.ts";
+import { promptJson } from "./attachmentCost.ts";
 
 export type LanguageModelV4 = Extract<LanguageModel, { specificationVersion: "v4" }>;
 export type CallOptions = Parameters<LanguageModelV4["doStream"]>[0];
@@ -127,6 +128,11 @@ export async function resolveModel(
     ref = { ...ref, supports: profile.supports, price: profile.price, contextTokens: profile.contextTokens, maxOutputTokens: profile.maxOutputTokens };
   }
   const provider = await loadProvider(ctx, ref.provider);
+  // A model without a price of its own is charged at the provider's published price, where one is known.
+  if (!ref.price) {
+    const published = listPrice(provider.kind, ref.model);
+    if (published) ref = { ...ref, price: published };
+  }
   const override = options.resolveModel?.(provider, ref);
   if (override) return { ref, kind: provider.kind, model: override };
   const fetchOption = options.fetch ? { fetch: options.fetch } : {};
@@ -303,16 +309,11 @@ export function defaultOutputBudget(window: number): number {
 export const REASONING_OUTPUT_FLOOR = 1024;
 
 /**
- * What a call costs at a profile's rates. Input read from the provider's cache
- * and input written to it have their own rates; each falls back to the plain
- * input rate when the profile has none.
+ * What a call costs at a candidate's price: the profile's own, or the
+ * provider's published one (which may charge more for a long prompt).
  */
 export function estimateCharge(price: NonNullable<ModelProfile["price"]>, tokens: { input: number; cacheRead: number; cacheWrite: number; output: number }): number {
-  const fresh = Math.max(0, tokens.input - tokens.cacheRead - tokens.cacheWrite);
-  return (fresh * price.inputPerMTok
-    + tokens.cacheRead * (price.cacheReadPerMTok ?? price.inputPerMTok)
-    + tokens.cacheWrite * (price.cacheWritePerMTok ?? price.inputPerMTok)
-    + tokens.output * price.outputPerMTok) / 1_000_000;
+  return tokenCharge(price, tokens);
 }
 
 type PromptMessage = CallOptions["prompt"][number];
@@ -497,7 +498,7 @@ export class FailoverModel implements LanguageModelV4 {
   }
 
   private begin(task: TaskKind, options: CallOptions): CallRecord {
-    const record: CallRecord = { id: this.options.newCallId(), task, attempts: [], inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, contextTokens: estimateTokens(JSON.stringify(options.prompt)) + (options.tools?.length ? estimateTokens(JSON.stringify(options.tools)) : 0) };
+    const record: CallRecord = { id: this.options.newCallId(), task, attempts: [], inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, contextTokens: estimateTokens(promptJson(options.prompt)) + (options.tools?.length ? estimateTokens(JSON.stringify(options.tools)) : 0) };
     this.calls.push(record);
     return record;
   }

@@ -189,7 +189,13 @@ month so far, and the single calls that are still stored (each opens the routing
 the open row are the address's search (`/usage?range=7d&by=bot&botId=…&open=…`).
 - One request drives the charts and the table: `api.usage.report({ from, to, bucket, by: [dimension], …filters })`;
   `logic.ts` folds the rows (`fold`), picks the periods (`spanOf`) and words every cost (`spend`): "≈" for an amount
-  estimated from a price list, "No price" for a model whose cost is unknown. Never print `costUsd` without it.
+  estimated from a price per token, "No price" for a model whose cost is unknown. Never print `costUsd` without it.
+- Prices: a profile's own, else the provider's published one (`listPrice(kind, model)` from `@botyard/core`). The
+  profile editor shows the published price as the placeholder of its three price fields and sends `price: null` when
+  an existing profile's fields are emptied; the profiles list says "Published", "Your price" or "Unknown". Once an
+  input or output price is typed, the cached field's placeholder is "Same as input", because that is what an own
+  price without a cached rate charges. The usage drawer prices a call that has no cost with `callPrice`, the rule the
+  server counts with: a profile's price only while the profile still names the call's model.
 - Charts are plain flex columns (`UsageChart.tsx`), no charting library. Series colours are the seven `--series-n`
   variables in `usage.css`, a fixed order checked for colour-blind separation on both surfaces; an eighth series folds
   into "Other". `assignSlots` keeps a series' colour while it stays on screen.
@@ -203,5 +209,6 @@ sign-in and first-run screens, `sso=1` to offer single sign-on). The fixtures ca
 created by the admin and Juno by the member, routines belong to three people, computers reach members with `in-use`
 holders, and the Launch room has a message from Sam with a remote image. The tab then runs against a fake API (`src/dev/fixtures.ts`) until closed.
 `to=/usage%3Fby%3Dbot%26range%3D7d%26open%3Db_atlas` opens the Usage page on a made-up year of calls
-(`src/dev/usageFixtures.ts`: one model with reported costs, one estimated, one with no price).
+(`src/dev/usageFixtures.ts`: one model with reported costs, two estimated from published prices, one with no price);
+`to=/models/profiles` lists profiles at a published price, at the admin's own and with none.
 The fixtures route and data are imported only under `import.meta.env.DEV`, so they are not in `dist/`.

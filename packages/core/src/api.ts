@@ -50,7 +50,7 @@
  * [models]  (types in management.ts; every route is [admin])
  *   GET    /api/models/profiles                      -> { items: ModelProfile[] }
  *   POST   /api/models/profiles      ModelProfileInput -> ModelProfile
- *   PATCH  /api/models/profiles/:id  ModelProfilePatch -> ModelProfile
+ *   PATCH  /api/models/profiles/:id  ModelProfilePatch -> ModelProfile                (`price: null` goes back to the provider's published price)
  *   DELETE /api/models/profiles/:id                  -> { ok: true }                      (409 while a policy lists it)
  *   GET    /api/models/policies                      -> { items: ModelPolicy[] }
  *   POST   /api/models/policies      ModelPolicyInput -> ModelPolicy

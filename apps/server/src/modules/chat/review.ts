@@ -19,6 +19,7 @@ import { experimental_decide, type Experimental_DecisionQuestion } from "ai";
 import {
   CompactionSettings,
   keys,
+  listPrice,
   mayManage,
   newId,
   reviewSettings,
@@ -31,10 +32,11 @@ import {
 } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import type { ChatEngine } from "./engine.ts";
-import { choiceOf, estimateTokens, providerKind, resolveDecisionModel, type Candidate } from "./router.ts";
+import { choiceOf, estimateCharge, estimateTokens, providerKind, resolveDecisionModel, type Candidate } from "./router.ts";
 import { planFor, policyFor, recordDecision } from "./routing.ts";
 import { inSetup, saveInstructions, writeInstructions } from "./setup.ts";
 import { addSpend, changeConversation, getBot, messageText, recentMessages } from "./store.ts";
+import { promptJson } from "./attachmentCost.ts";
 
 export const REVIEW_QUEUE = "review";
 /** How much of a conversation the reviewer is shown. */
@@ -160,8 +162,11 @@ async function decide(ctx: AppContext, engine: ChatEngine, bot: Bot, conversatio
         if (answer?.type === "boolean") answers[id] = answer.probability;
       }
       const usage = (result as { usage?: { inputTokens?: number; outputTokens?: number } }).usage ?? {};
-      const price = candidate.price;
-      const cost = price ? ((usage.inputTokens ?? 0) * price.inputPerMTok + (usage.outputTokens ?? 0) * price.outputPerMTok) / 1_000_000 : undefined;
+      // Charged like any other call: at the candidate's price, else the provider's published one
+      // (a candidate from the bot's pinned routing carries none), long-prompt tier included. A decision
+      // reports only its totals: input read from or written to a cache is charged as plain input.
+      const price = candidate.price ?? listPrice(kind, candidate.model);
+      const cost = price ? estimateCharge(price, { input: usage.inputTokens ?? 0, cacheRead: 0, cacheWrite: 0, output: usage.outputTokens ?? 0 }) : undefined;
       attempts.push({ ...choiceOf(candidate), ok: true, ms: ms() });
       await recordDecision(ctx, {
         id: newId("dec", ctx.now()), at: ctx.now(), task: "review", botId: bot.id, conversationId,
@@ -213,7 +218,7 @@ export async function runReview(ctx: AppContext, engine: ChatEngine, payload: Pa
   // Instructions belong to the bot, so only its manager can change them, and only in a chat of their own with it.
   const managerSpoke = recent.some((m) => m.role === "user" && m.userId && managers.has(m.userId));
   if (conversation.kind === "direct" && !inSetup(bot) && managerSpoke) asked.push("instructions");
-  const olderTokens = estimateTokens(JSON.stringify(older.map((m) => m.parts)));
+  const olderTokens = estimateTokens(promptJson(older.map((m) => m.parts)));
   if (compactor && olderTokens >= settings.minCompactTokens) asked.push("compaction");
   if (!asked.length) return finish({ acted: [], skipped: "Nothing to ask: no manager spoke and the older part is small." });
 

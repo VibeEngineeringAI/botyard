@@ -20,14 +20,17 @@
  * grain, so a year is twelve small queries rather than every day of it.
  */
 import {
+  callPrice,
   ConditionFailedError,
   idTime,
   keys,
   TaskKind,
+  tokenCharge,
   USAGE_BUCKETS,
   USAGE_DIMENSIONS,
   type Conversation,
   type Doc,
+  type ModelProfile,
   type Provider,
   type RoutingDecision,
   type TransactOp,
@@ -186,8 +189,31 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
     return undefined;
   });
 
-  /** OpenRouter reports what a call cost. Every other kind of provider is charged from the profile's price list. */
-  const reportsCost = remembered(ctx, async (providerId) => (await ctx.docs.get<Provider>(keys.workspace, keys.provider(providerId)))?.data.kind === "openrouter");
+  const providerKind = remembered(ctx, async (providerId) => (await ctx.docs.get<Provider>(keys.workspace, keys.provider(providerId)))?.data.kind);
+  // Read each time, not remembered: a profile can be given another model or price at any moment,
+  // and a call is counted once, at whatever this returns.
+  const profileOf = async (profileId: string) => (await ctx.docs.get<ModelProfile>(keys.workspace, keys.modelProfile(profileId)))?.data;
+
+  /**
+   * The decision with a cost, where it has none and one can be worked out.
+   * New calls are priced when they are made. This is for the decisions stored
+   * before models without a price of their own were charged at the provider's
+   * published price: they are counted at today's price for the model (its
+   * profile's, else the published one) instead of as "no price". A profile
+   * that has since been pointed at another model does not price them.
+   */
+  async function priced(decision: RoutingDecision): Promise<RoutingDecision> {
+    const input = decision.inputTokens ?? 0;
+    const output = decision.outputTokens ?? 0;
+    if (decision.costUsd !== undefined || input + output <= 0) return decision;
+    const { profileId, provider } = decision.chosen;
+    const profile = profileId ? await profileOf(profileId) : undefined;
+    // The provider is only read when the profile does not settle the price.
+    const price = callPrice(decision.chosen, profile, undefined) ?? callPrice(decision.chosen, undefined, await providerKind(provider));
+    if (!price) return decision;
+    const costUsd = tokenCharge(price, { input, cacheRead: decision.cacheReadTokens ?? 0, cacheWrite: decision.cacheWriteTokens ?? 0, output });
+    return { ...decision, costUsd, costEstimated: true };
+  }
 
   /** The decision with the person it is counted for filled in, when nobody asked for the call directly. */
   async function attributed(decision: RoutingDecision): Promise<RoutingDecision> {
@@ -200,7 +226,8 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
    * Adds a stored decision to the totals. Resolves false when it was already
    * counted. Safe to call for the same decision from any number of processes.
    */
-  async function count(decision: RoutingDecision): Promise<boolean> {
+  async function count(stored: RoutingDecision): Promise<boolean> {
+    const decision = await priced(stored);
     const at = idTime(decision.id);
     const iso = new Date(at).toISOString();
     const day = iso.slice(8, 10);
@@ -208,8 +235,9 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
     const userId = decision.userId ?? decision.ownerId;
     const owner = { ...(userId ? { userId } : {}), botId: decision.botId };
     const key: CellKey = { task: decision.task, provider: decision.chosen.provider, model: decision.chosen.model };
-    // Decisions written before the flag existed carry a cost without saying where it came from.
-    const estimated = decision.costUsd !== undefined && (decision.costEstimated ?? !(await reportsCost(decision.chosen.provider)));
+    // Decisions written before the flag existed carry a cost without saying where it came from:
+    // OpenRouter reports what a call cost, every other kind of provider is charged from a price list.
+    const estimated = decision.costUsd !== undefined && (decision.costEstimated ?? (await providerKind(decision.chosen.provider)) !== "openrouter");
     const delta = tallyOf(decision, estimated);
     const marker = keys.usageCounted(day, decision.id);
     const hoursExpire = (dayOf(at) + 1 + HOURLY_DAYS) * DAY;
@@ -415,5 +443,5 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
     };
   }
 
-  return { attributed, count, check, checkRecent, start, report, subject };
+  return { attributed, priced, count, check, checkRecent, start, report, subject };
 }

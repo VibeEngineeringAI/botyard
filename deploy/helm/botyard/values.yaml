@@ -116,6 +116,9 @@ computers:
   # only what is written to it, on the data volume; with objects.driver fs its compressed
   # snapshot is there too. Size the volume for the disks you expect to be filled.
   maxDiskMiB: 5120
+  # No computer starts while the data volume has less free space than this. Where the volume
+  # is the node's own disk (k3s local-path), set it to what the node must keep free.
+  minFreeMiB: 1024
   maxRecords: 50
   # Private hosts or CIDR ranges computers MAY reach. By default they can reach the public
   # internet only: loopback, link-local (cloud metadata) and private ranges, which include
@@ -136,9 +139,11 @@ server:
       cpu: 250m
       memory: 512Mi
     limits:
-      # About 300 MiB for the server plus roughly 200 MiB per running computer
-      # (the coordinator runs four at once by default).
-      memory: 2Gi
+      # About 300 MiB for the server, plus for each running computer about 190 MiB and
+      # whatever of its memory it has used (measured: 716 MiB for a 512 MiB computer running
+      # Chromium, 1.2 GiB for a 1024 MiB one). The coordinator runs four at once by default, so
+      # this covers four of the largest. Over the limit the whole server pod is killed.
+      memory: 6Gi
   # Time to snapshot running computers on shutdown. The server gives up after 30 s by itself.
   terminationGracePeriodSeconds: 60
   extraEnv: []

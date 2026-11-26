@@ -1,8 +1,9 @@
 /** The periodic review: when it runs, what it asks, and what it does with the answers. */
 import { afterEach, describe, expect, it } from "vitest";
-import { keys, type Bot, type Checkpoint, type Compactor, type Conversation, type Message } from "@botyard/core";
+import { keys, listPrice, type Bot, type Checkpoint, type Compactor, type Conversation, type Message, type ModelDirectory, type Provider, type RoutingDecision } from "@botyard/core";
 import type { LanguageModelV4 } from "./router.ts";
 import { REVIEW_QUEUE, runReview } from "./review.ts";
+import { spentToday } from "./store.ts";
 import { lastUserText, readChunks, scripted, startHarness, type Harness } from "./test-helpers.ts";
 
 let h: Harness | undefined;
@@ -32,7 +33,7 @@ function botModel(oneShot: (system: string) => string = () => "A title") {
 }
 
 /** A decision model that answers every yes/no question it is asked with the given probability. */
-function decider(probabilities: Record<string, number>) {
+function decider(probabilities: Record<string, number>, usage = { inputTokens: 900, outputTokens: 4 }) {
   const calls: { state: any; questions: Record<string, any> }[] = [];
   const model = {
     specificationVersion: "v4" as const,
@@ -46,7 +47,7 @@ function decider(probabilities: Record<string, number>) {
       const asked = Array.isArray(options.questions) ? options.questions.map((q: any) => q.id) : Object.keys(options.questions);
       return {
         answers: Object.fromEntries(asked.map((id: string) => [id, { type: "boolean" as const, probability: probabilities[id] ?? 0 }])),
-        usage: { inputTokens: 900, outputTokens: 4 },
+        usage,
         warnings: [],
       };
     },
@@ -90,16 +91,26 @@ function fakeCompactor(harness: Harness, earlier: Message[] = []) {
 const conversationOf = async (id: string) => (await h!.ctx.docs.get<Conversation>(keys.workspace, keys.conversation(id)))!.data;
 const botOf = async (id: string) => (await h!.ctx.docs.get<Bot>(keys.workspace, keys.bot(id)))!.data;
 
-async function setup(options: { decide?: Record<string, number>; oneShot?: (system: string) => string; hook?: boolean } = {}) {
+interface SetupOptions {
+  decide?: Record<string, number>;
+  oneShot?: (system: string) => string;
+  hook?: boolean;
+  /** The bot's provider and model, and what a review call reports it used. */
+  kind?: Provider["kind"];
+  modelName?: string;
+  usage?: { inputTokens: number; outputTokens: number };
+}
+
+async function setup(options: SetupOptions = {}) {
   const model = botModel(options.oneShot);
-  const { model: decisionModel, calls } = decider(options.decide ?? {});
+  const { model: decisionModel, calls } = decider(options.decide ?? {}, options.usage);
   h = await startHarness({ resolveModel: () => model as LanguageModelV4, ...(options.hook === false ? {} : { resolveDecision: () => decisionModel as never }) });
-  await h.addProvider({ id: "prv_x", kind: "openai-compatible", baseUrl: "http://unused.invalid/v1" });
+  await h.addProvider({ id: "prv_x", kind: options.kind ?? "openai-compatible", baseUrl: "http://unused.invalid/v1" });
   const ada = await h.addUser("ada");
   const bob = await h.addUser("bob");
   const bot = await h.addBot("Atlas", {
     createdBy: "ada", instructions: "You help with the launch plan.", setup: { state: "ready", purpose: "Helps with the launch.", revision: 1, source: "setup" },
-    routing: { primary: { provider: "prv_x", model: "m" }, fallbacks: [] },
+    routing: { primary: { provider: "prv_x", model: options.modelName ?? "m" }, fallbacks: [] },
   });
   const open = async (viewer = ada) => (await h!.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201, viewer)).id as string;
   const talk = async (id: string, texts: string[], viewer = ada) => {
@@ -153,6 +164,60 @@ describe("when a review runs", () => {
     await h!.ctx.docs.put(keys.workspace, keys.conversation(id), { ...doc, review: { pending: 60 } });
     await talk(id, ["and another"]);
     expect(jobs.at(-1)).toMatchObject({ delayMs: 0, payload: { force: true } });
+  });
+});
+
+describe("what a review costs", () => {
+  /**
+   * The models service as the directory answers for a bot whose model has no price of its own:
+   * the candidate carries the provider's published price, long-prompt prices included.
+   */
+  function publishedPrices(harness: Harness, model: string) {
+    const decisions: RoutingDecision[] = [];
+    const models: ModelDirectory = {
+      policyForBot: async () => undefined,
+      resolve: async () => ({ candidates: [{ provider: "prv_x", model, contextTokens: 200_000, supports: { tools: true, images: false, reasoning: false }, price: listPrice("anthropic", model)! }] }),
+      record: async (decision) => void decisions.push(decision),
+    };
+    harness.ctx.services.models = models;
+    return decisions;
+  }
+
+  // claude-haiku-5-5 is published at $0.10 in and $0.50 out, and at $0.50 and $2.50 for a prompt over 100,000 tokens.
+  it("is charged like any other call, at a published price's long-prompt prices when the prompt is that long", async () => {
+    const { open, talk, review, bot } = await setup({ decide: { instructions: 0.1 }, kind: "anthropic", modelName: "claude-haiku-5-5", usage: { inputTokens: 150_000, outputTokens: 4 } });
+    const decisions = publishedPrices(h!, "claude-haiku-5-5");
+    const id = await open();
+    await talk(id, ["one", "two", "three", "four"]);
+    const before = await spentToday(h!.ctx, bot.id);
+    await review(id);
+    await h!.idle();
+    const decision = decisions.find((d) => d.task === "review")!;
+    expect(decision).toMatchObject({ inputTokens: 150_000, outputTokens: 4, costEstimated: true });
+    expect(decision.costUsd).toBeCloseTo(0.075 + 0.00001, 10);
+    // The same amount counts against the bot's daily budget.
+    expect((await spentToday(h!.ctx, bot.id)) - before).toBeCloseTo(0.075 + 0.00001, 10);
+  });
+
+  it("is charged at the published price when the models service is not there to say so", async () => {
+    // Without the service a review runs on the bot's pinned routing, whose candidates carry no price.
+    const { open, talk, review, bot } = await setup({ decide: { instructions: 0.1 }, kind: "anthropic", modelName: "claude-haiku-5-5", usage: { inputTokens: 150_000, outputTokens: 4 } });
+    const id = await open();
+    await talk(id, ["one", "two", "three", "four"]);
+    const before = await spentToday(h!.ctx, bot.id);
+    await review(id);
+    await h!.idle();
+    expect((await spentToday(h!.ctx, bot.id)) - before).toBeCloseTo(0.075 + 0.00001, 10);
+  });
+
+  it("is charged at the ordinary prices below that size", async () => {
+    const { open, talk, review } = await setup({ decide: { instructions: 0.1 }, kind: "anthropic", modelName: "claude-haiku-5-5", usage: { inputTokens: 100_000, outputTokens: 4 } });
+    const decisions = publishedPrices(h!, "claude-haiku-5-5");
+    const id = await open();
+    await talk(id, ["one", "two", "three", "four"]);
+    await review(id);
+    await h!.idle();
+    expect(decisions.find((d) => d.task === "review")!.costUsd).toBeCloseTo(0.01 + 0.000002, 10);
   });
 });
 

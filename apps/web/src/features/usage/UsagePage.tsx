@@ -119,8 +119,9 @@ export function UsagePage({ search, onSearch }: { search: UsageSearch; onSearch:
                 )}
                 <Breakdown folded={folded} slots={slots} dimension={dimension} named={named} onOpen={setOpenKey} />
                 <p className="m-0 max-w-[80ch] text-[12.5px] text-subtle">
-                  ≈ marks an amount worked out from the prices on your <Link to="/models/profiles">model profiles</Link> rather than reported by the provider. A model whose profile has no price shows
-                  "No price": its tokens are counted, its cost is not known and is left out of every total. Requests count every model call, so one answer that uses tools is several.
+                  ≈ marks an amount worked out from a price per token rather than reported by the provider: the provider's published API price, or your own where a{" "}
+                  <Link to="/models/profiles">model profile</Link> sets one. It knows nothing of discounts or other billing tiers. A model with neither shows "No price": its tokens are counted, its cost
+                  is not known and is left out of every total. Requests count every model call, so one answer that uses tools is several.
                 </p>
               </div>
             )}
@@ -250,7 +251,7 @@ function Charts({ folded, slots, periods, dimension, each, named }: ChartsProps)
             // Nothing to draw: an empty chart would read as "nothing was spent".
             <p className="m-0 flex h-[120px] items-center rounded-control bg-sunken px-4 text-[12.5px] text-subtle">
               <span>
-                Nothing in this view has a known cost. Give these models a price on their <Link to="/models/profiles">profiles</Link> and later calls are estimated.
+                Nothing in this view has a known cost: these models have no published price here. Give them one on their <Link to="/models/profiles">profiles</Link> and later calls are estimated.
               </span>
             </p>
           ) : (
