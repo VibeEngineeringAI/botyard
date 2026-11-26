@@ -2,7 +2,6 @@ import { Link, useParams } from "@tanstack/react-router";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type { Bot, Computer, Conversation } from "@botyard/core";
 import { api, errorMessage, ApiError } from "../../lib/api.ts";
-import { useWorkingBots } from "../../lib/events.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import {
   BotAvatar,
@@ -27,6 +26,7 @@ import { Composer } from "./Composer.tsx";
 import { useBots, useComputersByBot, useConversation } from "./hooks.ts";
 import { MessageView, Thinking } from "./MessageView.tsx";
 import { DirectPanel, GroupPanel } from "./SidePanel.tsx";
+import { pendingLabel, streamingRowId, type PendingMessage } from "./steer.ts";
 import { ThreadScroller } from "./Thread.tsx";
 import { resolveAuthor, type ChatMessage } from "./types.ts";
 import { useConversationChat } from "./useConversationChat.ts";
@@ -87,8 +87,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const wide = useMediaQuery(BREAKPOINTS.wide);
   const [panelOpen, setPanelOpen] = useState(false);
   const computers = useComputersByBot();
-  const working = useWorkingBots(conversation.id);
-  const { chat, historyQuery, messages, send, respondToApproval } = useConversationChat(conversation.id);
+  const { chat, historyQuery, messages, pending, working, answering, send, retrySend, discardSend, respondToApproval } = useConversationChat(conversation.id);
   const checkpoints = useCheckpoints(conversation.id);
   const pin = usePinMessage(conversation.id);
   const storedIds = useMemo(() => new Set(historyQuery.history.map((m) => m.id)), [historyQuery.history]);
@@ -118,8 +117,15 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   ) : null;
 
   const lastLive = chat.messages[chat.messages.length - 1];
-  const streamingId = chat.status === "streaming" && lastLive?.role === "assistant" ? lastLive.id : undefined;
-  const contentKey = `${messages.length}:${lastLive ? JSON.stringify(lastLive.parts).length : 0}:${working.size}:${chat.status}`;
+  // An answer the person steered is shown in stretches; the last one is the part still streaming.
+  const streamingId = streamingRowId(messages, chat.status === "streaming" && lastLive?.role === "assistant" ? lastLive.id : undefined);
+  const contentKey = `${messages.length}:${lastLive ? JSON.stringify(lastLive.parts).length : 0}:${working.size}:${chat.status}:${pending.map((p) => p.state).join()}`;
+  // Who is answering now: the bot of the streaming answer, and bots working on the server.
+  const streamingBotId = busy ? (lastLive?.role === "assistant" ? lastLive.metadata?.botId : undefined) ?? directBot?.id : undefined;
+  const answeringBots = useMemo(
+    () => (answering ? [...new Set([...(streamingBotId ? [streamingBotId] : []), ...working])].map((id) => bots.get(id)).filter((b): b is Bot => !!b) : []),
+    [answering, streamingBotId, working, bots],
+  );
 
   const rows = buildRows(messages, conversation, bots, directBot?.id);
   const checkpointList = checkpoints.data ?? [];
@@ -130,6 +136,9 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   // A question with answers to pick stays open only while it is the newest thing in an idle chat.
   const lastMessage = messages[messages.length - 1];
   const offered = !busy && !readOnly && lastMessage ? choicesIn(lastMessage) : null;
+  const approvalOpen = !answering && !!lastMessage?.parts.some((p) => (p as { state?: string }).state === "approval-requested");
+  const pendingNote = (p: PendingMessage) =>
+    pendingLabel(p, { group: isGroup, answering: answeringBots, botName: directBot?.name, nameOf: (id) => bots.get(id)?.name, approvalOpen });
   const [highlighted, setHighlighted] = useState<number | null>(null);
   const answers = useMemo(() => choiceAnswers(messages), [messages]);
   const choiceState = useMemo<ChoiceState>(
@@ -218,6 +227,18 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
               {marker?.afterId === message.id && markerView}
               </Fragment>
             ))}
+            {pending.map((p) => (
+              <PendingRow
+                key={p.key}
+                pending={p}
+                note={pendingNote(p)}
+                bots={bots}
+                mentionNames={members.map((b) => b.name)}
+                personName={personName(p.message)}
+                onRetry={p.clientId ? () => retrySend(p.clientId!) : undefined}
+                onDiscard={p.clientId ? () => discardSend(p.clientId!) : undefined}
+              />
+            ))}
             {chat.status === "submitted" && lastIsUser && <WorkingRow bot={directBot} label={directBot ? undefined : "The bots are reading"} />}
             {starting && !busy && directBot && !working.has(directBot.id) && <WorkingRow bot={directBot} />}
             {[...working]
@@ -252,6 +273,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
               bot={directBot}
               computerName={directComputer?.name}
               busy={busy}
+              answering={answeringBots.length ? answeringBots : answering && directBot ? [directBot] : undefined}
               onSend={send}
               onStop={() => void chat.stop()}
               choices={offered?.options}
@@ -305,6 +327,50 @@ function buildRows(messages: ChatMessage[], conversation: Conversation, bots: Re
     turns++;
     return { message, author, turnLabel: `bot turn ${turns} of ${conversation.maxBotTurns}` };
   });
+}
+
+/** A message no bot has read yet: the message as sent, and a line saying when it will be read. */
+function PendingRow({
+  pending,
+  note,
+  bots,
+  mentionNames,
+  personName,
+  onRetry,
+  onDiscard,
+}: {
+  pending: PendingMessage;
+  note: string;
+  bots: ReadonlyMap<string, Bot>;
+  mentionNames: string[];
+  personName: string | undefined;
+  onRetry: (() => void) | undefined;
+  onDiscard: (() => void) | undefined;
+}) {
+  const failed = pending.state === "failed";
+  return (
+    <div className="flex flex-col gap-1" data-pending={pending.state}>
+      <div className={failed ? undefined : "opacity-70"}>
+        <MessageView message={pending.message} author={{ type: "user" }} bots={bots} mentionNames={mentionNames} personName={personName} />
+      </div>
+      <div className={`flex flex-wrap items-center gap-2 text-[12px] leading-4 text-subtle ${personName ? "pl-11" : "justify-end"}`}>
+        <span role={failed ? "alert" : "status"} className="inline-flex items-center gap-1.5">
+          {failed ? <Icon.Alert size={12} className="text-danger" /> : <Icon.Pause size={12} />}
+          {note}
+        </span>
+        {failed && onRetry && (
+          <Button size="sm" icon={<Icon.Retry size={14} />} onClick={onRetry}>
+            Send again
+          </Button>
+        )}
+        {failed && onDiscard && (
+          <Button size="sm" variant="ghost" onClick={onDiscard}>
+            Remove
+          </Button>
+        )}
+      </div>
+    </div>
+  );
 }
 
 function WorkingRow({ bot, label }: { bot?: Bot; label?: string }) {

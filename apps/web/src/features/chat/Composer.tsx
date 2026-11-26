@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { matchChoice, type ChoiceOption } from "./choices.tsx";
 import { botModel } from "./modelInfo.ts";
+import { steersInGroup, type WhenBusy } from "./steer.ts";
 import type { Bot } from "@botyard/core";
 import { cn } from "../../lib/cn.ts";
 import { BotAvatar, Button, Icon, IconButton, Switch } from "../../ui/index.ts";
@@ -9,6 +10,8 @@ export interface ComposerSend {
   text: string;
   mentions: string[];
   useComputer?: boolean;
+  /** Set when the person asked for the message to wait for the bot's current answer. */
+  whenBusy?: WhenBusy;
 }
 
 export interface ComposerProps {
@@ -19,7 +22,13 @@ export interface ComposerProps {
   /** The answering bot in a direct chat: shows its model and computer toggle. */
   bot?: Bot;
   computerName?: string;
+  /** This tab is reading an answer as it streams: Stop is offered. */
   busy: boolean;
+  /**
+   * Bots answering right now, here or on the server. While there are any, a
+   * message does not wait for them to finish: it reaches the bot at its next step.
+   */
+  answering?: readonly Bot[] | undefined;
   onSend: (msg: ComposerSend) => void;
   onStop: () => void;
   disabled?: boolean;
@@ -40,9 +49,21 @@ export function findMentions(text: string, bots: Bot[]): string[] {
 
 const MENTION_QUERY = /(^|\s)@([\w-]*)$/;
 
-export function Composer({ targetName, mentionable, bot, computerName, busy, onSend, onStop, disabled, choices, onChoiceMatch }: ComposerProps) {
+/** What happens to a message sent now, while bots are answering. Shown above the box. */
+export function steeringHint(answering: readonly Bot[], group: boolean, mentions: readonly string[], afterAnswer: boolean): string {
+  const first = answering[0]?.name ?? "The bot";
+  if (!group) return afterAnswer ? `${first} is working. It reads your message after its current answer.` : `${first} is working. It reads your message at its next step.`;
+  if (steersInGroup(mentions, answering)) {
+    const name = answering.find((b) => b.id === mentions[0])!.name;
+    return `${name} reads this at its next step.`;
+  }
+  return `The bots read your message when they have finished answering. Mention only @${first} to reach it now.`;
+}
+
+export function Composer({ targetName, mentionable, bot, computerName, busy, answering, onSend, onStop, disabled, choices, onChoiceMatch }: ComposerProps) {
   const [text, setText] = useState("");
   const [useComputer, setUseComputer] = useState(true);
+  const [afterAnswer, setAfterAnswer] = useState(false);
   const [caret, setCaret] = useState(0);
   const [active, setActive] = useState(0);
   const [dismissed, setDismissed] = useState<string | null>(null);
@@ -83,7 +104,10 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, onS
   };
 
   const hasComputer = !!bot?.computer.enabled;
-  const canSend = text.trim().length > 0 && !disabled && !busy;
+  const steering = (answering?.length ?? 0) > 0;
+  // A bot that is answering takes the message into its turn, so sending is never held back for it.
+  const canSend = text.trim().length > 0 && !disabled && (steering || !busy);
+  const mentionsNow = useMemo(() => (steering && mentionable.length ? findMentions(text, mentionable) : []), [steering, text, mentionable]);
   const matched = choices?.length ? matchChoice(text, choices) : null;
   useEffect(() => {
     onChoiceMatch?.(matched);
@@ -97,9 +121,11 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, onS
       text: matched !== null ? choices![matched]!.label : text.trim(),
       mentions: findMentions(text, mentionable),
       useComputer: hasComputer ? useComputer : undefined,
+      ...(steering && afterAnswer ? { whenBusy: "queue" as const } : {}),
     });
     setText("");
     setCaret(0);
+    setAfterAnswer(false);
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -177,6 +203,12 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, onS
           )}
         </p>
       ) : null}
+      {steering && (
+        <p role="status" className="m-0 flex items-start gap-1.5 text-[12px] leading-4 text-subtle">
+          <Icon.Send size={12} className="mt-0.5 shrink-0" />
+          <span>{steeringHint(answering!, mentionable.length > 0, mentionsNow, afterAnswer)}</span>
+        </p>
+      )}
       <label htmlFor={inputId} className="sr-only">
         Message {targetName}
       </label>
@@ -201,19 +233,20 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, onS
           onKeyDown={onKeyDown}
           className="max-h-[200px] min-h-11 flex-1 resize-none border-0 bg-transparent py-1 leading-[1.45] outline-offset-4 placeholder:text-subtle max-shell:rounded-panel max-shell:border max-shell:border-line max-shell:bg-sunken max-shell:px-3 max-shell:py-[11px]"
         />
-        <span className="shell:hidden">
-          {busy ? (
+        <span className="flex gap-2 shell:hidden">
+          {busy && (
             <IconButton label="Stop" variant="secondary" size="lg" onClick={onStop}>
               <Icon.Stop size={18} />
             </IconButton>
-          ) : (
+          )}
+          {(steering || !busy) && (
             <IconButton label="Send" type="submit" variant="primary" size="lg" disabled={!canSend}>
               <Icon.Send size={18} />
             </IconButton>
           )}
         </span>
       </div>
-      <div className={cn("flex flex-wrap items-center gap-2 max-shell:order-first", !model && !hasComputer && "max-shell:hidden")}>
+      <div className={cn("flex flex-wrap items-center gap-2 max-shell:order-first", !model && !hasComputer && !(steering && bot) && "max-shell:hidden")}>
         {model && (
           <span title="Model this bot answers with" className="inline-flex h-[30px] max-w-[260px] items-center truncate rounded-full border border-line bg-surface px-2.5 font-mono text-[12px] font-medium">
             {model}
@@ -233,13 +266,15 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, onS
             }
           />
         )}
+        {steering && bot && <Switch pill checked={afterAnswer} onChange={setAfterAnswer} label={<span className="truncate">After this answer</span>} />}
         {!bot && mentionable.length > 0 && <span className="text-[12px] text-subtle max-shell:hidden">Replies from: {mentionable.map((b) => b.name).join(", ")}</span>}
-        <span className="ml-auto max-shell:hidden">
-          {busy ? (
+        <span className="ml-auto flex gap-2 max-shell:hidden">
+          {busy && (
             <Button icon={<Icon.Stop size={14} />} onClick={onStop}>
               Stop
             </Button>
-          ) : (
+          )}
+          {(steering || !busy) && (
             <Button type="submit" variant="primary" disabled={!canSend}>
               Send
             </Button>

@@ -57,6 +57,43 @@ describe("Composer", () => {
     await userEvent.click(screen.getAllByRole("button", { name: "Stop" })[0]!);
     expect(onStop).toHaveBeenCalled();
   });
+
+  it("stays usable while the bot answers: Enter sends to the running turn, Stop still stops", async () => {
+    const onSend = vi.fn();
+    const onStop = vi.fn();
+    render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy answering={[atlas]} onSend={onSend} onStop={onStop} />);
+    expect(screen.getByRole("status").textContent).toBe("Atlas is working. It reads your message at its next step.");
+    const box = screen.getByLabelText("Message Atlas");
+    await userEvent.type(box, "I meant Paris, Texas{Enter}");
+    expect(onSend).toHaveBeenCalledWith({ text: "I meant Paris, Texas", mentions: [], useComputer: true });
+    expect((box as HTMLTextAreaElement).value).toBe("");
+    await userEvent.click(screen.getAllByRole("button", { name: "Stop" })[0]!);
+    expect(onStop).toHaveBeenCalled();
+  });
+
+  it("can hold a message until the bot has finished its answer, for one message", async () => {
+    const onSend = vi.fn();
+    render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy answering={[atlas]} onSend={onSend} onStop={vi.fn()} />);
+    await userEvent.click(screen.getByRole("switch", { name: "After this answer" }));
+    expect(screen.getByRole("status").textContent).toBe("Atlas is working. It reads your message after its current answer.");
+    await userEvent.type(screen.getByLabelText("Message Atlas"), "then add tests{Enter}");
+    expect(onSend).toHaveBeenCalledWith({ text: "then add tests", mentions: [], useComputer: true, whenBusy: "queue" });
+    await userEvent.type(screen.getByLabelText("Message Atlas"), "and docs{Enter}");
+    expect(onSend).toHaveBeenLastCalledWith({ text: "and docs", mentions: [], useComputer: true });
+  });
+
+  it("offers neither the hint nor the switch when no bot is answering", () => {
+    render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByRole("switch", { name: "After this answer" })).toBeNull();
+  });
+
+  it("in a group, says who reads the message and when", async () => {
+    render(<Composer targetName="Launch room" mentionable={[atlas, juno, wren]} busy={false} answering={[atlas]} onSend={vi.fn()} onStop={vi.fn()} />);
+    expect(screen.getByRole("status").textContent).toBe("The bots read your message when they have finished answering. Mention only @Atlas to reach it now.");
+    await userEvent.type(screen.getByLabelText("Message Launch room"), "@Atlas use the EU numbers");
+    expect(screen.getByRole("status").textContent).toBe("Atlas reads this at its next step.");
+  });
 });
 
 describe("findMentions", () => {
