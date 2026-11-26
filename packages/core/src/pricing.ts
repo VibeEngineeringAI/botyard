@@ -17,6 +17,7 @@
  * LIST_PRICES_AS_OF.
  *   Anthropic: https://platform.claude.com/docs/en/about-claude/pricing
  *   OpenAI:    https://developers.openai.com/api/docs/pricing
+ *              https://developers.openai.com/api/docs/guides/prompt-caching (what a cache write costs)
  */
 import type { ProviderKind } from "./domain.ts";
 import type { ModelProfile } from "./management.ts";
@@ -75,17 +76,30 @@ const gpt = (input: number, cached: number | undefined, output: number, long?: [
   ...(long ? { long: { aboveInputTokens: 272_000, inputPerMTok: long[0], cacheReadPerMTok: long[1], outputPerMTok: long[2] } } : {}),
 });
 
+/**
+ * GPT-5.6 and later charge for input they write to the prompt cache: 1.25 times
+ * the input price at the 30-minute lifetime, which is the default and what
+ * Botyard's calls get (they set no lifetime; the 12-hour one is 2.5 times). It
+ * is the "30m write" column of the price table, and the same factor in the
+ * long-context prices. Earlier models have no charge for writing.
+ */
+const writes = (price: ListPrice): ListPrice => ({
+  ...price,
+  cacheWritePerMTok: price.inputPerMTok * 1.25,
+  ...(price.long ? { long: { ...price.long, cacheWritePerMTok: price.long.inputPerMTok * 1.25 } } : {}),
+});
+
 const OPENAI: Record<string, ListPrice> = {
-  "gpt-6.2-astra": gpt(8, 0.4, 40, [16, 0.8, 60]),
-  "gpt-6.2-sol": gpt(2, 0.1, 10, [4, 0.2, 15]),
-  "gpt-6.1-sol": gpt(2, 0.1, 10, [4, 0.2, 15]),
-  "gpt-6.1-terra": gpt(1, 0.05, 5, [2, 0.1, 7.5]),
-  "gpt-6-astra": gpt(10, 1, 50, [20, 2, 75]),
-  "gpt-6-sol": gpt(2, 0.2, 10, [4, 0.4, 15]),
-  "gpt-6-luna": gpt(0.1, 0.01, 0.5, [0.2, 0.02, 0.75]),
-  "gpt-5.6-sol": gpt(4, 0.4, 20, [8, 0.8, 30]),
-  "gpt-5.6-terra": gpt(2, 0.2, 12, [4, 0.4, 18]),
-  "gpt-5.6-luna": gpt(0.2, 0.02, 1.2, [0.4, 0.04, 1.8]),
+  "gpt-6.2-astra": writes(gpt(8, 0.4, 40, [16, 0.8, 60])),
+  "gpt-6.2-sol": writes(gpt(2, 0.1, 10, [4, 0.2, 15])),
+  "gpt-6.1-sol": writes(gpt(2, 0.1, 10, [4, 0.2, 15])),
+  "gpt-6.1-terra": writes(gpt(1, 0.05, 5, [2, 0.1, 7.5])),
+  "gpt-6-astra": writes(gpt(10, 1, 50, [20, 2, 75])),
+  "gpt-6-sol": writes(gpt(2, 0.2, 10, [4, 0.4, 15])),
+  "gpt-6-luna": writes(gpt(0.1, 0.01, 0.5, [0.2, 0.02, 0.75])),
+  "gpt-5.6-sol": writes(gpt(4, 0.4, 20, [8, 0.8, 30])),
+  "gpt-5.6-terra": writes(gpt(2, 0.2, 12, [4, 0.4, 18])),
+  "gpt-5.6-luna": writes(gpt(0.2, 0.02, 1.2, [0.4, 0.04, 1.8])),
   "gpt-5.5": gpt(5, 0.5, 30, [10, 1, 45]),
   "gpt-5.5-pro": { ...gpt(30, undefined, 180), long: { aboveInputTokens: 272_000, inputPerMTok: 60, outputPerMTok: 270 } },
   "gpt-5.4": gpt(2.5, 0.25, 15, [5, 0.5, 22.5]),
@@ -122,6 +136,22 @@ export function listPrice(kind: ProviderKind | undefined, model: string): ListPr
   const name = model.trim().toLowerCase();
   const plain = name.replace(/-latest$/, "").replace(/-(\d{8}|\d{4}-\d{2}-\d{2})$/, "");
   return Object.hasOwn(table, name) ? table[name] : Object.hasOwn(table, plain) ? table[plain] : undefined;
+}
+
+/**
+ * The price a call is charged at when it comes without a cost: its profile's
+ * own price, else the provider's published one, else none. A profile can be
+ * edited to name another model after a call was made, and its price is then
+ * not that call's, so the profile only counts while it still names the model
+ * the call went to.
+ */
+export function callPrice(
+  chosen: { provider: string; model: string },
+  profile: Pick<ModelProfile, "provider" | "model" | "price"> | undefined,
+  kind: ProviderKind | undefined,
+): ListPrice | undefined {
+  const own = profile && profile.provider === chosen.provider && profile.model === chosen.model ? profile.price : undefined;
+  return own ?? listPrice(kind, chosen.model);
 }
 
 export interface TokenCounts {

@@ -20,10 +20,10 @@
  * grain, so a year is twelve small queries rather than every day of it.
  */
 import {
+  callPrice,
   ConditionFailedError,
   idTime,
   keys,
-  listPrice,
   TaskKind,
   tokenCharge,
   USAGE_BUCKETS,
@@ -190,21 +190,25 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
   });
 
   const providerKind = remembered(ctx, async (providerId) => (await ctx.docs.get<Provider>(keys.workspace, keys.provider(providerId)))?.data.kind);
-  const profilePrice = remembered(ctx, async (profileId) => (await ctx.docs.get<ModelProfile>(keys.workspace, keys.modelProfile(profileId)))?.data.price);
+  const profileOf = remembered(ctx, async (profileId) => {
+    const profile = (await ctx.docs.get<ModelProfile>(keys.workspace, keys.modelProfile(profileId)))?.data;
+    return profile && { provider: profile.provider, model: profile.model, price: profile.price };
+  });
 
   /**
    * The decision with a cost, where it has none and one can be worked out.
    * New calls are priced when they are made. This is for the decisions stored
    * before models without a price of their own were charged at the provider's
    * published price: they are counted at today's price for the model (its
-   * profile's, else the published one) instead of as "no price".
+   * profile's, else the published one) instead of as "no price". A profile
+   * that has since been pointed at another model does not price them.
    */
   async function priced(decision: RoutingDecision): Promise<RoutingDecision> {
     const input = decision.inputTokens ?? 0;
     const output = decision.outputTokens ?? 0;
     if (decision.costUsd !== undefined || input + output <= 0) return decision;
-    const { profileId, provider, model } = decision.chosen;
-    const price = (profileId ? await profilePrice(profileId) : undefined) ?? listPrice(await providerKind(provider), model);
+    const { profileId, provider } = decision.chosen;
+    const price = callPrice(decision.chosen, profileId ? await profileOf(profileId) : undefined, await providerKind(provider));
     if (!price) return decision;
     const costUsd = tokenCharge(price, { input, cacheRead: decision.cacheReadTokens ?? 0, cacheWrite: decision.cacheWriteTokens ?? 0, output });
     return { ...decision, costUsd, costEstimated: true };
