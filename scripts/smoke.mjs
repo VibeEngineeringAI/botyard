@@ -156,6 +156,39 @@ async function chat(conversationId, text, as = token) {
 }
 
 let stepNo = 0;
+/**
+ * The usage totals of yesterday and today (UTC) equal the sum of the stored
+ * routing decisions of those days. Calls are recorded in the background, so
+ * this waits for the two to agree.
+ */
+async function usageMatchesCalls() {
+  const DAY = 86_400_000;
+  const since = (Math.floor(Date.now() / DAY) - 1) * DAY;
+  const day = (ms) => new Date(ms).toISOString().slice(0, 10);
+  const fields = ["requests", "inputTokens", "cacheReadTokens", "outputTokens", "costUsd"];
+  return until("usage totals to equal the stored calls", async () => {
+    const calls = { requests: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, costUsd: 0 };
+    const people = new Set();
+    for (let cursor; ; ) {
+      const page = await api.get(`/api/routing/decisions?limit=100&since=${since}${cursor ? `&cursor=${cursor}` : ""}`);
+      for (const d of page.items) {
+        calls.requests++;
+        for (const field of fields.slice(1)) calls[field] += d[field] ?? 0;
+        people.add(d.userId ?? d.ownerId ?? null);
+      }
+      if (!(cursor = page.cursor)) break;
+    }
+    const report = await api.get(`/api/usage?from=${day(since)}&to=${day(since + DAY)}&bucket=all&by=user`);
+    const usage = Object.fromEntries(fields.map((field) => [field, report.rows.reduce((sum, row) => sum + row[field], 0)]));
+    const same = fields.every((field) => Math.abs(usage[field] - calls[field]) < 1e-6) && report.rows.length === people.size && report.rows.every((row) => people.has(row.userId));
+    return {
+      done: same && calls.requests > 0,
+      value: `${calls.requests} calls counted for ${people.size} people (or nobody), ${calls.inputTokens} tokens in, ${calls.outputTokens} out, $${calls.costUsd.toFixed(6)}`,
+      seen: { usage, calls, people: [...people] },
+    };
+  }, { timeoutMs: 30_000 });
+}
+
 async function step(name, fn) {
   stepNo++;
   const started = Date.now();
@@ -253,11 +286,12 @@ async function memberSteps(run, botId, adminConversationId, state, computerId) {
     return `${items.length} messages`;
   });
   await step("member gets 403 on providers, model profiles, users and settings", async () => {
-    for (const path of ["/api/providers", "/api/models/profiles", "/api/models/policies", "/api/routing/decisions", "/api/users", "/api/settings"]) {
+    const paths = ["/api/providers", "/api/models/profiles", "/api/models/policies", "/api/routing/decisions", "/api/users", "/api/settings", "/api/usage", `/api/usage/subjects/bot/${botId}`];
+    for (const path of paths) {
       const { json } = await request("GET", path, undefined, { as, expect: [403] });
       check(json?.error?.code === "forbidden", `${path} answered ${brief(json)}`);
     }
-    return "6 routes refused";
+    return `${paths.length} routes refused`;
   });
   if (computerId) {
     await step("member sees computers without lease holders or hosts, and cannot force-stop another's bot", async () => {
@@ -503,6 +537,8 @@ async function smoke() {
 
   if (adminEmail && adminPassword) await memberSteps(run, bot.id, conversation.id, state, state.computerId);
 
+  await step("usage totals equal the sum of the stored model calls", usageMatchesCalls);
+
   if (stateFile) await writeFile(stateFile, JSON.stringify(state, null, 2));
   console.log(`\nSmoke test passed against ${base}${stateFile ? ` (state in ${stateFile})` : ""}.`);
 }
@@ -517,6 +553,7 @@ async function persistence(file) {
       const { items } = await api.get("/api/bots", { as: member.token });
       check(modelKeysIn(items).length === 0, "The member's bot list carries model fields after the restart.");
       await request("GET", "/api/providers", undefined, { as: member.token, expect: [403] });
+      await request("GET", "/api/usage", undefined, { as: member.token, expect: [403] });
       const picture = await pictureAt("/api/auth/me/picture", member.token);
       check(picture.status === 200 && picture.bytes.equals(PICTURE), `The member's profile picture did not survive: ${picture.status}, ${picture.bytes.length} bytes.`);
       return `${state.memberEmail}, picture intact`;
@@ -527,6 +564,7 @@ async function persistence(file) {
     check(health.ok === true, `Health is not ok: ${brief(health)}`);
     return `${health.storage.documents} + ${health.storage.objects}`;
   });
+  await step("usage totals survived and still equal the stored model calls", usageMatchesCalls);
   await step("bot and provider survived", async () => {
     const bot = await api.get(`/api/bots/${state.botId}`);
     check(bot.routing.primary.provider === state.providerId, "The bot's routing changed.");
