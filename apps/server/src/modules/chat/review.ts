@@ -19,6 +19,7 @@ import { experimental_decide, type Experimental_DecisionQuestion } from "ai";
 import {
   CompactionSettings,
   keys,
+  listPrice,
   mayManage,
   newId,
   reviewSettings,
@@ -160,9 +161,10 @@ async function decide(ctx: AppContext, engine: ChatEngine, bot: Bot, conversatio
         if (answer?.type === "boolean") answers[id] = answer.probability;
       }
       const usage = (result as { usage?: { inputTokens?: number; outputTokens?: number } }).usage ?? {};
-      // Charged like any other call, so a published price's long-prompt tier applies. A decision
+      // Charged like any other call: at the candidate's price, else the provider's published one
+      // (a candidate from the bot's pinned routing carries none), long-prompt tier included. A decision
       // reports only its totals: input read from or written to a cache is charged as plain input.
-      const price = candidate.price;
+      const price = candidate.price ?? listPrice(kind, candidate.model);
       const cost = price ? estimateCharge(price, { input: usage.inputTokens ?? 0, cacheRead: 0, cacheWrite: 0, output: usage.outputTokens ?? 0 }) : undefined;
       attempts.push({ ...choiceOf(candidate), ok: true, ms: ms() });
       await recordDecision(ctx, {

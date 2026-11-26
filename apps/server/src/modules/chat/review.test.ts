@@ -199,6 +199,17 @@ describe("what a review costs", () => {
     expect((await spentToday(h!.ctx, bot.id)) - before).toBeCloseTo(0.075 + 0.00001, 10);
   });
 
+  it("is charged at the published price when the models service is not there to say so", async () => {
+    // Without the service a review runs on the bot's pinned routing, whose candidates carry no price.
+    const { open, talk, review, bot } = await setup({ decide: { instructions: 0.1 }, kind: "anthropic", modelName: "claude-haiku-5-5", usage: { inputTokens: 150_000, outputTokens: 4 } });
+    const id = await open();
+    await talk(id, ["one", "two", "three", "four"]);
+    const before = await spentToday(h!.ctx, bot.id);
+    await review(id);
+    await h!.idle();
+    expect((await spentToday(h!.ctx, bot.id)) - before).toBeCloseTo(0.075 + 0.00001, 10);
+  });
+
   it("is charged at the ordinary prices below that size", async () => {
     const { open, talk, review } = await setup({ decide: { instructions: 0.1 }, kind: "anthropic", modelName: "claude-haiku-5-5", usage: { inputTokens: 100_000, outputTokens: 4 } });
     const decisions = publishedPrices(h!, "claude-haiku-5-5");
