@@ -147,7 +147,7 @@ function ProfileTable({ profiles, policies, providers, onEdit, onDelete }: Table
             ))}
           </tbody>
         </Table>
-        <p className="m-0 mt-2 text-[12px] text-subtle">Prices are US dollars per million tokens, used for cost estimates when the provider reports none.</p>
+        <p className="m-0 mt-2 text-[12px] text-subtle">Prices are US dollars per million tokens, used to estimate a cost when the provider reports none. "Published" is the provider's public API price; edit a profile to set your own.</p>
       </div>
       <ul aria-label="Model profiles" className="m-0 flex list-none flex-col gap-2 p-0 shell:hidden">
         {sorted.map((p) => (
