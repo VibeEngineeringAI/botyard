@@ -125,3 +125,6 @@ process.on("message", async (message: (Request & { id: number }) | { op: "watchd
     process.send?.({ id: message.id, error: safe });
   }
 });
+
+// A protected launch reaches Node only after the native launcher enrolled and probed the guard.
+if (process.env.BOTYARD_WORKER_DIRECTORY) process.send?.({ id: 0 });

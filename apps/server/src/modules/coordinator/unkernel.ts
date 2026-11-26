@@ -1,4 +1,5 @@
 import { fork, type ChildProcess } from "node:child_process";
+import { dirname, resolve } from "node:path";
 import { CoordinatorError, type ComputerSpec, type ExecResult } from "@botyard/core";
 import type { Request } from "./kernel-child.ts";
 import type { NetPolicySpec } from "./netfilter.ts";
@@ -17,14 +18,24 @@ export function childEnvironment(env: NodeJS.ProcessEnv = process.env): Record<s
 
 /** Covers growing a disk first: a copy of its data where the host has no copy-on-write, a check and a resize. */
 const bootTimeout = 180_000;
+const guardFailure = "The Shirudo disk guard could not enroll the worker. Check the node shield, data mount and launcher.";
+
+/** The launcher enrolls a single-threaded process before exec starts Node or its thread pool. */
+export function shirudoLauncher(mode: string | undefined) {
+  if (mode === undefined || mode === "off") return undefined;
+  if (mode === "required") return "/usr/local/libexec/botyard-shirudo-worker";
+  throw new Error("BOTYARD_SHIRUDO_DISK_GUARD must be off or required.");
+}
 
 export class UnkernelProvider implements ComputerProvider {
   readonly name = "unkernel";
   private readonly children = new Set<ChildProcess>();
   private readonly network: () => Promise<NetPolicySpec>;
+  private readonly launcher?: string;
   /** `network` is asked at each boot, so the server's current addresses are refused. */
-  constructor(network: () => Promise<NetPolicySpec>) {
+  constructor(network: () => Promise<NetPolicySpec>, launcher?: string) {
     this.network = network;
+    this.launcher = launcher;
   }
   renewHostLease(remainingMs: number) {
     for (const child of this.children) {
@@ -35,27 +46,40 @@ export class UnkernelProvider implements ComputerProvider {
     signal.throwIfAborted();
     const net = await this.network();
     signal.throwIfAborted();
+    const env = childEnvironment();
+    if (this.launcher) {
+      env.BOTYARD_WORKER_DIRECTORY = dirname(resolve(disk));
+      env.BOTYARD_WORKER_NODE = process.execPath;
+    }
     const child = fork(new URL("./kernel-child.ts", import.meta.url), {
-      execArgv: [], env: childEnvironment(), stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "advanced",
+      execPath: this.launcher ?? process.execPath, execArgv: [], env, stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "advanced",
     });
     this.children.add(child);
     const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
+    // RPC ids start at one. Zero is the protected worker's startup acknowledgement.
+    const ready = this.launcher ? new Promise<void>((resolve, reject) => {
+      pending.set(0, { resolve: () => resolve(), reject });
+    }) : undefined;
     let sequence = 0;
     const exited = new Promise<void>(resolve => {
-      child.once("close", () => {
+      child.once("close", code => {
         this.children.delete(child);
-        for (const waiter of pending.values()) waiter.reject(new CoordinatorError("not_running", "The computer has stopped."));
+        const message = pending.has(0) && code === 78 ? guardFailure : "The computer has stopped.";
+        const error = new CoordinatorError("not_running", message);
+        for (const waiter of pending.values()) waiter.reject(error);
         pending.clear();
         resolve();
       });
     });
     child.on("error", () => {
-      for (const waiter of pending.values()) waiter.reject(new CoordinatorError("not_running", "The computer process is unavailable."));
+      const error = new CoordinatorError("not_running", pending.has(0) ? guardFailure : "The computer process is unavailable.");
+      for (const waiter of pending.values()) waiter.reject(error);
     });
     child.on("message", (reply: { id: number; value?: unknown; error?: string }) => {
       const waiter = pending.get(reply.id);
       if (reply.error) waiter?.reject(new Error(reply.error));
       else waiter?.resolve(reply.value);
+      pending.delete(reply.id);
     });
     async function kill() {
       child.kill("SIGKILL");
@@ -83,8 +107,10 @@ export class UnkernelProvider implements ComputerProvider {
     const cancelBoot = () => child.kill("SIGKILL");
     signal.addEventListener("abort", cancelBoot, { once: true });
     let prepared: PreparedDisk;
-    try { prepared = await rpc<PreparedDisk>({ op: "boot", spec, disk, net }, bootTimeout); }
-    catch (error) { await kill(); throw error; }
+    try {
+      if (ready) await deadline(ready, bootTimeout, guardFailure);
+      prepared = await rpc<PreparedDisk>({ op: "boot", spec, disk, net }, bootTimeout);
+    } catch (error) { await kill(); throw error; }
     finally { signal.removeEventListener("abort", cancelBoot); }
     return {
       disk: prepared, exited, kill,

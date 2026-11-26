@@ -10,7 +10,7 @@ import { MockProvider } from "./mock.ts";
 import { localAddresses, parseNetAllow, type NetPolicySpec } from "./netfilter.ts";
 import type { ComputerProvider } from "./provider.ts";
 import { forMemberComputerEvent } from "./records.ts";
-import { UnkernelProvider } from "./unkernel.ts";
+import { shirudoLauncher, UnkernelProvider } from "./unkernel.ts";
 
 const stopBody = z.object({ force: z.boolean().optional(), snapshot: z.boolean().optional() });
 const commandBody = z.object({
@@ -40,7 +40,9 @@ export function coordinatorModule(provider?: ComputerProvider): ServerModule {
     async setup(app, ctx) {
       const kind = ctx.config.env.BOTYARD_COMPUTERS ?? "unkernel";
       if (kind !== "mock" && kind !== "unkernel") throw new Error("BOTYARD_COMPUTERS must be unkernel or mock.");
-      const service = new Coordinator(ctx, provider ?? (kind === "mock" ? new MockProvider() : new UnkernelProvider(networkPolicy(ctx))));
+      const launcher = shirudoLauncher(ctx.config.env.BOTYARD_SHIRUDO_DISK_GUARD);
+      if (launcher && kind === "mock") throw new Error("The Shirudo disk guard requires the unkernel provider.");
+      const service = new Coordinator(ctx, provider ?? (kind === "mock" ? new MockProvider() : new UnkernelProvider(networkPolicy(ctx), launcher)));
       await service.initialize();
       ctx.services.coordinator = service;
       ctx.onShutdown(() => service.shutdown());

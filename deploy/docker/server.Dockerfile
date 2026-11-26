@@ -1,6 +1,11 @@
 # syntax=docker/dockerfile:1
 # The Botyard API server. Build from the repository root:
 #   docker build -f deploy/docker/server.Dockerfile -t botyard-server .
+FROM debian:bookworm-slim AS worker-launcher
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev
+COPY deploy/shirudo/worker.c deploy/shirudo/protocol.h /src/
+RUN cc -std=c11 -Os -Wall -Wextra -Werror -o /botyard-shirudo-worker /src/worker.c
+
 FROM node:26.8.1-bookworm-slim AS deps
 RUN npm install -g pnpm@12.18.0
 WORKDIR /app
@@ -22,6 +27,7 @@ ENV NODE_ENV=production \
     UNKERNEL_CACHE_DIR=/opt/unkernel \
     BOTYARD_DATA_DIR=/data \
     BOTYARD_PORT=8787
+COPY --from=worker-launcher /botyard-shirudo-worker /usr/local/libexec/botyard-shirudo-worker
 COPY --from=deps /app /app
 COPY --from=deps /opt/unkernel /opt/unkernel
 RUN mkdir -p /data && chown node:node /data
