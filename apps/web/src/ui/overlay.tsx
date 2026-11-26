@@ -7,6 +7,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type KeyboardEvent,
@@ -160,15 +161,83 @@ export interface MenuItem {
   disabled?: boolean;
 }
 
+interface Box {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+/**
+ * How to move a popover so it stays inside `bounds`: a sideways shift in
+ * pixels, and whether to open above its trigger instead of below. It opens
+ * above only when it does not fit below and does fit above.
+ */
+export function fitWithin(popover: Box, trigger: Box, bounds: Box, margin = 8): { shiftX: number; above: boolean } {
+  let shiftX = 0;
+  if (popover.right > bounds.right - margin) shiftX = bounds.right - margin - popover.right;
+  // The left edge wins on a screen too narrow for both: text starts there.
+  if (popover.left + shiftX < bounds.left + margin) shiftX = bounds.left + margin - popover.left;
+  const height = popover.bottom - popover.top;
+  const gap = popover.top - trigger.bottom;
+  const above = popover.bottom > bounds.bottom - margin && trigger.top - gap - height >= bounds.top + margin;
+  return { shiftX, above };
+}
+
+/** The part of the viewport an element can show in: clipped by every scrolling or hidden-overflow ancestor. */
+function visibleBounds(element: HTMLElement): Box {
+  const bounds: Box = { left: 0, top: 0, right: document.documentElement.clientWidth, bottom: window.innerHeight };
+  for (let node = element.parentElement; node && node !== document.body; node = node.parentElement) {
+    const style = getComputedStyle(node);
+    if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+    const rect = node.getBoundingClientRect();
+    if (style.overflowX !== "visible") {
+      bounds.left = Math.max(bounds.left, rect.left);
+      bounds.right = Math.min(bounds.right, rect.right);
+    }
+    if (style.overflowY !== "visible") {
+      bounds.top = Math.max(bounds.top, rect.top);
+      bounds.bottom = Math.min(bounds.bottom, rect.bottom);
+    }
+  }
+  return bounds;
+}
+
 /**
  * A dropdown menu. `trigger` must be a button element; it gets the aria wiring.
- * Arrow keys move, Enter/Space selects, Esc closes and returns focus.
+ * Arrow keys move, Enter/Space selects, Esc closes and returns focus. The menu
+ * opens below its trigger, aligned to one of its edges, and then moves itself
+ * to stay on screen: a trigger near the left edge of a phone would otherwise
+ * push an end-aligned menu off it.
  */
 export function Menu({ trigger, items, align = "end" }: { trigger: ReactElement<Record<string, unknown>>; items: MenuItem[]; align?: "start" | "end" }) {
   const [open, setOpen] = useState(false);
   const menuId = useId();
   const wrap = useRef<HTMLDivElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const [above, setAbove] = useState(false);
+
+  // Before the browser paints the open menu, and again if the window changes, move it into view.
+  useLayoutEffect(() => {
+    if (!open) {
+      setAbove(false);
+      return;
+    }
+    const place = () => {
+      const el = menu.current;
+      const trigger = wrap.current;
+      if (!el || !trigger) return;
+      el.style.transform = "";
+      const fit = fitWithin(el.getBoundingClientRect(), trigger.getBoundingClientRect(), visibleBounds(el));
+      el.style.transform = fit.shiftX ? `translateX(${fit.shiftX}px)` : "";
+      // Once above, stay above: measuring from there would flip it back and forth.
+      if (fit.above) setAbove(true);
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [open, above]);
 
   const close = useCallback((refocus: boolean) => {
     setOpen(false);
@@ -212,11 +281,14 @@ export function Menu({ trigger, items, align = "end" }: { trigger: ReactElement<
       })}
       {open && (
         <div
+          ref={menu}
           id={menuId}
           role="menu"
           onKeyDown={onKeyDown}
           className={cn(
-            "absolute top-full z-30 mt-1 flex min-w-[180px] flex-col rounded-panel border border-line bg-surface p-1",
+            // As wide as its longest item, but never wider than the screen.
+            "absolute z-30 flex w-max min-w-[180px] max-w-[calc(100vw-16px)] flex-col rounded-panel border border-line bg-surface p-1",
+            above ? "bottom-full mb-1" : "top-full mt-1",
             align === "end" ? "right-0" : "left-0",
           )}
         >
@@ -234,7 +306,7 @@ export function Menu({ trigger, items, align = "end" }: { trigger: ReactElement<
                 item.onSelect();
               }}
               className={cn(
-                "flex h-9 items-center rounded-control px-2.5 text-left text-[13px] hover:bg-sunken focus-visible:bg-sunken focus-visible:outline-none disabled:opacity-50 touch-target",
+                "flex min-h-9 items-center rounded-control px-2.5 py-1.5 text-left text-[13px] hover:bg-sunken focus-visible:bg-sunken focus-visible:outline-none disabled:opacity-50 touch-target",
                 item.danger ? "text-danger" : "text-ink",
               )}
             >
