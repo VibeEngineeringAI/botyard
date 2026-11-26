@@ -36,6 +36,22 @@ it("authorizes the exact theme script the web build ships, whose own meta policy
     await writeFile(path.join(root, "index.html"), "<script>test()</script>");
   }
 });
+it("also allows the other script the page's own policy names: the one in the frame that shows a bot's HTML", async () => {
+  const theme = "theme()";
+  const themeHash = "'sha256-" + createHash("sha256").update(theme).digest("base64") + "'";
+  // Not an inline script of the page: it runs inside a srcdoc frame, which inherits this response's policy.
+  const frameHash = "'sha256-" + createHash("sha256").update("frame()").digest("base64") + "'";
+  await writeFile(path.join(root, "index.html"), `<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' ${themeHash} ${frameHash}; frame-src 'none'" /><script>${theme}</script>`);
+  try {
+    const policy = (await serve(root, new Request(appUrl))).headers.get("Content-Security-Policy")!;
+    expect(policy).toContain(`script-src 'self' ${themeHash} ${frameHash};`);
+    // Nothing else is taken from the page's policy, and frames still have no address to load.
+    expect(policy).toContain("default-src 'none'");
+    expect(policy).not.toMatch(/frame-src|unsafe-inline'[^;]*script|script-src[^;]*unsafe/);
+  } finally {
+    await writeFile(path.join(root, "index.html"), "<script>test()</script>");
+  }
+});
 it("serves ES modules with a JavaScript MIME type", async () => {
   const res = await serve(root, new Request(appUrl + "assets/app.js?v=1"));
   expect(res.headers.get("Content-Type")).toBe("text/javascript");

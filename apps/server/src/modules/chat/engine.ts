@@ -60,6 +60,7 @@ import {
 import type { DemoContext } from "./demo.ts";
 import { isMemberViewer, memberChunk } from "./member.ts";
 import { fitHistory, shortenSettledToolOutputs, summaryMessage, systemPrompt, transcriptFor, type PromptInput } from "./prompt.ts";
+import { htmlTool } from "./html.ts";
 import { scheduleReview } from "./review.ts";
 import { CHOICES_TOOL, choicesTool, finishSetupTool, inSetup } from "./setup.ts";
 import {
@@ -459,6 +460,8 @@ export class ChatEngine {
     // Someone is reading along: the bot may ask them a question with answers to pick from.
     const attended = request.mode === "interactive" && Boolean(request.viewer) && (conversation.kind === "direct" || conversation.kind === "group");
     if (attended) Object.assign(tools, choicesTool());
+    // Wherever a person will read the conversation, now or later, the bot may show a page it drew.
+    if (conversation.kind !== "bot-dm") Object.assign(tools, htmlTool());
     // A bot in setup asks what it is for, but only the person who may manage it can tell it.
     const firstRun = !inSetup(bot) ? undefined
       : attended && conversation.kind === "direct" && mayManage(request.viewer!, bot.createdBy) ? "guided" as const : "waiting" as const;

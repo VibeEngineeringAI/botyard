@@ -117,6 +117,9 @@ export function systemPrompt(input: PromptInput): string {
       "- offer_choices: ask the user one question with two to five short answers they can pick with a click. Use it when a question has a few likely answers; ask in plain text when it is open-ended. It ends your turn, so say anything else first. The user's pick, or whatever they type instead, arrives as their next message.",
     );
   }
+  if (input.toolNames.includes("show_html")) {
+    lines.push("- show_html: show a chart, table, diagram or mockup as a page in the chat. Static HTML, CSS and inline SVG only: scripts and network requests do not work in it.");
+  }
   const mcp = input.toolNames.filter((name) => name.startsWith("mcp_"));
   if (mcp.length) lines.push(`- Tools from connected services: ${mcp.join(", ")}.`);
   if (input.approvalTools.length) {

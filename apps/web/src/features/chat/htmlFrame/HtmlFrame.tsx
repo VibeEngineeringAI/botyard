@@ -1,0 +1,124 @@
+/**
+ * A page of HTML a bot wrote (the `show_html` tool), shown inline in the chat.
+ * Everything about keeping that page harmless is in document.ts, policy.ts
+ * and sanitize.ts. This component only places the frame and listens to the
+ * two things the frame's script may say: how tall the page is, and that a
+ * link was clicked.
+ */
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useTheme } from "../../../lib/theme.ts";
+import { Icon } from "../../../ui/index.ts";
+import { str, type ToolView } from "../tools.ts";
+import { buildFrame, FRAME_MIN_HEIGHT, FRAME_SANDBOX, openableLink, readFrameMessage } from "./document.ts";
+
+/** How tall the frame is before its page has reported a height. */
+const STARTING_HEIGHT = 120;
+/**
+ * How many messages a frame is listened to. Its script sends a few as the page
+ * lays out. A page that somehow sent a flood would only make the chat jump
+ * around, so after this many the frame keeps its last height and is ignored.
+ */
+const MESSAGE_BUDGET = 400;
+
+export function HtmlFrame({ view }: { view: ToolView }) {
+  const { resolved: theme } = useTheme();
+  const title = str(view.input.title) ?? "Page";
+  const html = typeof view.input.html === "string" ? view.input.html : "";
+  const ready = view.state === "output-available";
+  const failed = view.state === "output-error" || view.state === "output-denied";
+  // Sanitised and wrapped once per page and theme; null when it cannot be made safe here.
+  const doc = useMemo(() => (ready && html ? buildFrame(html, theme) : null), [ready, html, theme]);
+
+  const frame = useRef<HTMLIFrameElement>(null);
+  const budget = useRef(MESSAGE_BUDGET);
+  const [height, setHeight] = useState(STARTING_HEIGHT);
+  const [link, setLink] = useState<string | null>(null);
+  const [showSource, setShowSource] = useState(false);
+
+  useEffect(() => {
+    if (!doc) return;
+    budget.current = MESSAGE_BUDGET;
+    const onMessage = (event: MessageEvent) => {
+      // Only this frame's own window, whatever else is posting on the page.
+      if (!frame.current || event.source !== frame.current.contentWindow) return;
+      if (budget.current <= 0) return;
+      budget.current--;
+      const message = readFrameMessage(event.data);
+      if (!message) return;
+      if (message.kind === "size") setHeight(message.height);
+      // The link is only ever shown; a person opens it, with the address in front of them.
+      else setLink(openableLink(message.href));
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [doc]);
+
+  if (failed) {
+    return (
+      <p role="note" className="m-0 flex items-start gap-2 text-[13px] text-subtle">
+        <Icon.Alert size={15} className="mt-0.5 shrink-0 text-danger" />
+        Couldn&rsquo;t show &ldquo;{title}&rdquo;.{view.errorText ? ` ${view.errorText}` : ""}
+      </p>
+    );
+  }
+  if (!ready) {
+    return (
+      <p role="status" className="m-0 flex items-center gap-2 text-[13px] text-subtle">
+        <Icon.File size={15} className="shrink-0" />
+        Drawing &ldquo;{title}&rdquo;&hellip;
+      </p>
+    );
+  }
+
+  const target = link ? URL.parse(link) : null;
+  return (
+    <figure className="m-0 flex min-w-0 flex-col overflow-hidden rounded-panel border border-line bg-ground">
+      <figcaption className="flex items-center gap-2 border-b border-line bg-surface px-3 py-1.5 text-[12px] text-subtle">
+        <Icon.File size={14} className="shrink-0" />
+        <span className="min-w-0 flex-1 truncate font-medium text-ink">{title}</span>
+        <span className="hidden shrink-0 items-center gap-1 sm:inline-flex" title="This page was written by the bot. It is shown in a sandbox: it cannot run scripts, load anything from the internet, or reach your account.">
+          <Icon.Shield size={13} />
+          Sandboxed
+        </span>
+        <button type="button" aria-expanded={showSource} onClick={() => setShowSource((open) => !open)} className="shrink-0 cursor-pointer rounded-control px-1.5 py-0.5 font-medium text-ink hover:bg-sunken">
+          {showSource ? "Hide source" : "Source"}
+        </button>
+      </figcaption>
+      {doc ? (
+        <iframe
+          ref={frame}
+          title={title}
+          // Scripts only: never allow-same-origin (see policy.ts). The document's own policy admits a single script, ours.
+          sandbox={FRAME_SANDBOX}
+          srcDoc={doc}
+          // No browser feature is handed to the frame: no camera, microphone, location, clipboard, fullscreen.
+          allow=""
+          referrerPolicy="no-referrer"
+          loading="lazy"
+          className="block w-full border-0"
+          style={{ height: Math.max(FRAME_MIN_HEIGHT, height) }}
+        />
+      ) : (
+        <p role="note" className="m-0 px-3 py-2.5 text-[13px] text-subtle">
+          This page can&rsquo;t be shown safely in this browser, so it isn&rsquo;t shown. Its source is below.
+        </p>
+      )}
+      {target && (
+        <p role="status" className="m-0 flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-line bg-surface px-3 py-2 text-[13px]">
+          <span className="text-subtle">The page links to</span>
+          <strong className="min-w-0 break-all font-semibold">{target.host}</strong>
+          <a href={target.href} target="_blank" rel="noopener noreferrer nofollow" className="font-medium" title={target.href}>
+            Open link
+          </a>
+          <button type="button" onClick={() => setLink(null)} className="ml-auto cursor-pointer rounded-control px-1.5 py-0.5 text-[12px] text-subtle hover:bg-sunken">
+            Dismiss
+          </button>
+          <span className="basis-full truncate font-mono text-[12px] text-subtle">{target.href}</span>
+        </p>
+      )}
+      {(showSource || !doc) && (
+        <pre className="m-0 max-h-80 overflow-auto whitespace-pre-wrap break-words border-t border-line bg-surface px-3 py-2.5 font-mono text-[12px] leading-relaxed">{html}</pre>
+      )}
+    </figure>
+  );
+}

@@ -573,16 +573,16 @@ describe("context", () => {
   });
 
   it("compacts when the context overflows the smallest window, and trims as a last resort", async () => {
-    const { prompts, compactor, atlas, models } = await withCompactor(1600);
+    const { prompts, compactor, atlas, models } = await withCompactor(2600);
     compactor.set({ pinned: [], messages: [
-      message("m6", { type: "user" }, "user", "OLD-AND-HUGE " + "Z".repeat(9000)),
+      message("m6", { type: "user" }, "user", "OLD-AND-HUGE " + "Z".repeat(14_000)),
       message("m7", { type: "bot", botId: atlas.id }, "assistant", "fine"),
     ] });
     const id = await direct(h!, atlas.id);
     await readChunks(await h!.send(id, "hi"));
     await h!.idle();
     expect(compactor.calls.compact).toEqual([expect.objectContaining({ conversationId: id, reason: "overflow", budgetTokens: expect.any(Number), botId: atlas.id })]);
-    expect(compactor.calls.compact[0].budgetTokens).toBeLessThan(1120 - 200);
+    expect(compactor.calls.compact[0].budgetTokens).toBeLessThan(1820 - 325);
     expect(compactor.calls.compact[0].budgetTokens).toBeGreaterThan(0);
     // This compactor wrote nothing, so the oldest turns were dropped to fit.
     expect(JSON.stringify(prompts[0])).not.toContain("OLD-AND-HUGE");

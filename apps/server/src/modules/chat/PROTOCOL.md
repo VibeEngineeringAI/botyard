@@ -410,3 +410,27 @@ Nobody writes a bot's instructions. `Bot.instructions` is not sent to members an
   chat), and whether a summary would serve as well as the older messages (asked only above `review.minCompactTokens`).
   At or above the thresholds the instructions are rewritten (`setup.source: "review"`) or a checkpoint is written
   (`reason: "review"`). The outcome is kept in `conversation.review.last` as probabilities, never text.
+
+## 14. Pages a bot draws (`show_html`)
+
+In any conversation a person can read (not bot-to-bot), a bot may call **`show_html({ title, html })`** to show a
+chart, table, diagram or mockup inline. The server only carries the HTML: it arrives as a `tool-show_html` part
+(`state: "output-available"`, `input.html` up to 120,000 characters) and is stored like any other part.
+
+**Treat `input.html` as hostile.** A bot can be steered by anything it read. Never put it into the app's own
+document (`innerHTML`, a markdown renderer, a template). The web client shows it through three layers, and any
+other client must do the equivalent or show the source as text:
+
+1. **Sanitise to an allowlist** (`apps/web/src/features/chat/htmlFrame/sanitize.ts`). No element or attribute that
+   can name a host survives, because browsers act on some of them outside any content policy (`<link rel=prerender>`
+   is fetched; a navigation attempt opens a connection before it is refused). Links become plain data.
+2. **A sandboxed frame with its own origin** (`sandbox="allow-scripts"`, never `allow-same-origin`), given the page
+   as `srcdoc`, whose own policy is `default-src 'none'` with exactly one script allowed by hash: the few lines that
+   report the page's height and hand link clicks to the app. No script the bot wrote runs; nothing loads from the
+   network; images and fonts must be `data:` URLs.
+3. **The app's policy keeps `frame-src 'none'`**, so the frame cannot be navigated anywhere.
+
+The frame talks to the app with two messages only (`{ botyardFrame: "size", height }` and
+`{ botyardFrame: "link", href }`); the app accepts them from that frame's window alone, clamps the height, and
+shows a link's address for the person to open rather than opening it. `docs/security/html-frame.md` has the threat
+model and how to run the attack suite.

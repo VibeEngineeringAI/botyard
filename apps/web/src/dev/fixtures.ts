@@ -180,7 +180,17 @@ const testOutput = `Switched to branch 'fix/webhook-retry'
 Test Files  5 passed (5)
      Tests  77 passed (77)`;
 
+/** A page a bot drew with show_html: a chart and a table, static, using the theme's colours. */
+const DEPLOY_CHART = '<style>\n  h3{margin:0 0 4px;font-size:15px} p{margin:0 0 12px;color:var(--muted);font-size:13px}\n  .bar{fill:var(--chart-1)} .bar.fail{fill:var(--chart-5)} text{fill:var(--muted);font-size:11px}\n  table{width:100%;margin-top:14px;font-size:13px} th,td{padding:6px 8px;border-bottom:1px solid var(--border);text-align:left}\n  th{color:var(--muted);font-weight:500} td.n{text-align:right;font-family:var(--font-mono)}\n</style>\n<h3>Deploys last week</h3><p>31 deploys, 2 rolled back. Busiest day: Thursday.</p>\n<svg viewBox="0 0 420 170" width="100%" role="img" aria-label="Deploys per day">\n  <line x1="30" y1="140" x2="410" y2="140" stroke="var(--border)"/>\n  <g><rect class="bar" x="44" y="92" width="34" height="48" rx="3"/><text x="61" y="156" text-anchor="middle">Mon</text><text x="61" y="86" text-anchor="middle">4</text></g>\n  <g><rect class="bar" x="98" y="68" width="34" height="72" rx="3"/><text x="115" y="156" text-anchor="middle">Tue</text><text x="115" y="62" text-anchor="middle">6</text></g>\n  <g><rect class="bar" x="152" y="80" width="34" height="60" rx="3"/><text x="169" y="156" text-anchor="middle">Wed</text><text x="169" y="74" text-anchor="middle">5</text></g>\n  <g><rect class="bar" x="206" y="20" width="34" height="120" rx="3"/><text x="223" y="156" text-anchor="middle">Thu</text><text x="223" y="14" text-anchor="middle">10</text></g>\n  <g><rect class="bar" x="260" y="92" width="34" height="48" rx="3"/><rect class="bar fail" x="260" y="68" width="34" height="24" rx="3"/><text x="277" y="156" text-anchor="middle">Fri</text><text x="277" y="62" text-anchor="middle">6</text></g>\n  <g><rect class="bar fail" x="330" y="24" width="10" height="10" rx="2"/><text x="346" y="33">rolled back</text></g>\n</svg>\n<table><tr><th>Service</th><th>Deploys</th><th>Rolled back</th></tr>\n<tr><td>harbor-api</td><td class="n">14</td><td class="n">1</td></tr><tr><td>harbor-web</td><td class="n">11</td><td class="n">0</td></tr><tr><td>billing-worker</td><td class="n">6</td><td class="n">1</td></tr></table>\n<p style="margin-top:12px"><a href="https://ci.example.com/deploys?week=47" style="color:var(--accent)">Open the deploy log</a></p>';
+
 export const fixtureMessages: Record<string, Message[]> = {
+  c_juno: [
+    msg("j1", "c_juno", user, [text("How did last week's deploys go? A chart would help.")], at(2)),
+    msg("j2", "c_juno", { type: "bot", botId: "b_juno" }, [
+      { type: "tool-show_html", toolCallId: "html1", state: "output-available", input: { title: "Deploys last week", html: DEPLOY_CHART }, output: { shown: true } },
+      text("Thursday carried a third of the week's deploys. Both rollbacks were on Friday, one each in harbor-api and billing-worker."),
+    ], at(4), "openai/gpt-6-mini"),
+  ],
   c_digest: [
     msg("d0", "c_digest", { type: "system" }, [text("Hacker News Bot was just created. It starts by asking what it is for.")], at(6)),
     msg("d1", "c_digest", { type: "bot", botId: "b_digest" }, [

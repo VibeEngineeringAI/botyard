@@ -21,8 +21,15 @@ export async function serve(root: string, request: Request): Promise<Response> {
     if (!file.startsWith(root + path.sep)) return new Response(null, { status: 403 });
     const data = await readFile(file);
     // Vite preserves the theme bootstrap in index.html. Authorize its exact bytes.
-    const hashes = name === "index.html" ? [...data.toString().matchAll(/<script>([\s\S]*?)<\/script>/g)]
-      .map(m => "'sha256-" + createHash("sha256").update(m[1]!).digest("base64") + "'") : [];
+    const page = name === "index.html" ? data.toString() : "";
+    const hashes = [...page.matchAll(/<script>([\s\S]*?)<\/script>/g)]
+      .map(m => "'sha256-" + createHash("sha256").update(m[1]!).digest("base64") + "'");
+    // The page's own policy also names the script of the frame that shows a bot's HTML (apps/web/csp.ts).
+    // That frame inherits this response's policy too, so the same hash must be allowed here or the frame stays empty.
+    const pagePolicy = /<meta http-equiv="Content-Security-Policy" content="([^"]*)"/.exec(page)?.[1] ?? "";
+    for (const hash of /script-src ([^;]*)/.exec(pagePolicy)?.[1]?.match(/'sha256-[A-Za-z0-9+/=]+'/g) ?? []) {
+      if (!hashes.includes(hash)) hashes.push(hash);
+    }
     const csp = [
       "default-src 'none'", "script-src 'self' " + hashes.join(" "), "style-src 'self' 'unsafe-inline'",
       "img-src 'self' data: blob:", "font-src 'self' data:", "connect-src 'self' http: https:",

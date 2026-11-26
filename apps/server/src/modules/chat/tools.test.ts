@@ -305,7 +305,7 @@ describe("MCP servers", () => {
     expect(server.calls.filter((m) => m !== "server/discover")).toEqual(["initialize", "notifications/initialized", "tools/list", "tools/call"]);
     expect(server.closed).toBe(1);
     const toolNames = model.doStreamCalls[0]!.tools!.map((t) => t.name);
-    expect(toolNames).toEqual(["offer_choices", "mcp_weather__get_weather"]);
+    expect(toolNames).toEqual(["offer_choices", "show_html", "mcp_weather__get_weather"]);
     const system = String(model.doStreamCalls[0]!.prompt[0]!.content);
     expect(system).toContain("The Down Service tools are not available right now: the server could not be reached.");
     expect(system).toContain("The VM Tool tools are not available: MCP servers that run inside the bot's computer are not supported yet.");

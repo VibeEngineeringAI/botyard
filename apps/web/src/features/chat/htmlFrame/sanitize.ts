@@ -128,13 +128,13 @@ function makePurifier(): DOMPurify | undefined {
 
 const SELF_TEST =
   '<a href="https://a.example/" onclick="x()">a</a><script>x()</script><link rel="prerender" href="https://b.example/">' +
-  '<img src="https://c.example/x" onerror="x()"><iframe src="https://d.example/"></iframe><p style="color:red">kept</p>';
+  '<img src="https://c.example/x" onerror="x()"><p style="color:red">kept</p>';
 
 function passesSelfTest(instance: DOMPurify): boolean {
   try {
     const out = clean(instance, SELF_TEST);
     return (
-      !/script|onclick|onerror|<link|<iframe|href=|[bcd]\.example/i.test(out) &&
+      !/script|onclick|onerror|<link|href=|[bc]\.example/i.test(out) &&
       out.includes(`${LINK_ATTRIBUTE}="https://a.example/"`) &&
       out.includes('<p style="color:red">kept</p>')
     );

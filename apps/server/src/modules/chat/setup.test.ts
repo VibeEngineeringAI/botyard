@@ -63,7 +63,7 @@ describe("a new bot", () => {
     const first = model.doStreamCalls[0]!;
     expect(systemOf(first.prompt)).toContain('The user has just created you and named you "Hacker News Bot".');
     expect(systemOf(first.prompt)).toContain("Work out the most likely job from your name");
-    expect(toolNames(first)).toEqual(["offer_choices", "finish_setup"]);
+    expect(toolNames(first)).toEqual(["offer_choices", "show_html", "finish_setup"]);
     // Offering choices hands the turn to the user: the model is not called again.
     expect(model.doStreamCalls).toHaveLength(1);
     expect(chunks.find((c) => c.type === "tool-input-available")).toMatchObject({ toolName: "offer_choices", input: { question: "What should I send you?" } });
@@ -112,7 +112,7 @@ describe("a new bot", () => {
     const next = model.doStreamCalls.at(-1)!;
     expect(systemOf(next.prompt)).toContain("You collect the day's top Hacker News stories");
     expect(systemOf(next.prompt)).not.toContain("Getting set up");
-    expect(toolNames(next)).toEqual(["offer_choices"]);
+    expect(toolNames(next)).toEqual(["offer_choices", "show_html"]);
   });
 
   it("falls back to its own notes when no model can write the instructions", async () => {
@@ -138,7 +138,7 @@ describe("a new bot", () => {
     const call = model.doStreamCalls.at(-1)!;
     expect(systemOf(call.prompt)).toContain("## You are not set up yet");
     expect(systemOf(call.prompt)).not.toContain("Getting set up");
-    expect(toolNames(call)).toEqual(["offer_choices"]);
+    expect(toolNames(call)).toEqual(["offer_choices", "show_html"]);
   });
 });
 
