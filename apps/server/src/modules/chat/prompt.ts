@@ -1,6 +1,7 @@
 import type { UIMessage } from "ai";
 import type { Bot, Conversation, InstalledSkill, Message } from "@botyard/core";
 import { messageText } from "./store.ts";
+import { promptJson } from "./attachmentCost.ts";
 
 /** Roughly 4 characters per token: ~24k tokens of history, leaving room for the system prompt, tools and the answer. */
 export const HISTORY_CHAR_BUDGET = 96_000;
@@ -240,25 +241,13 @@ export function transcriptFor(bot: Bot, messages: Message[], names: Map<string, 
   return out;
 }
 
-/** What an attached image costs a model, in history characters (about 1,500 tokens). */
-const IMAGE_HISTORY_CHARS = 6_000;
-
 /**
- * A message's share of the history budget. Its JSON length, except that an inline
- * image or PDF counts for what the model reads rather than its base64: otherwise a
- * photo would fill the budget and be dropped on the very next turn.
+ * A message's share of the history budget: its JSON length, with inline images
+ * and PDFs counted for what the model reads rather than their base64. Otherwise
+ * a photo would fill the budget and be dropped on the very next turn.
  */
 function historySize(parts: Part[]): number {
-  let size = 0;
-  for (const part of parts) {
-    if (part.type === "file" && typeof part.url === "string" && part.url.startsWith("data:")) {
-      const image = typeof part.mediaType === "string" && part.mediaType.startsWith("image/");
-      size += image ? IMAGE_HISTORY_CHARS : Math.ceil(part.url.length / 3);
-    } else {
-      size += JSON.stringify(part).length;
-    }
-  }
-  return size;
+  return promptJson(parts).length;
 }
 
 /**

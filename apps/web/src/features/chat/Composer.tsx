@@ -3,7 +3,7 @@ import type { FileUIPart } from "ai";
 import { matchChoice, type ChoiceOption } from "./choices.tsx";
 import { botModel } from "./modelInfo.ts";
 import { steersInGroup, type WhenBusy } from "./steer.ts";
-import { ATTACHMENT_ACCEPT, ATTACHMENT_BUDGET, AttachmentError, budgetUsed, readAttachment, sizeLabel, type Attachment } from "./attachments.ts";
+import { ATTACHMENT_ACCEPT, ATTACHMENT_BUDGET, AttachmentError, budgetUsed, MESSAGE_LIMIT_BYTES, messageBytes, readAttachment, sizeLabel, type Attachment } from "./attachments.ts";
 import type { Bot } from "@botyard/core";
 import { cn } from "../../lib/cn.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
@@ -89,6 +89,8 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
   const nextId = useRef(0);
+  // Files are read one at a time, across picks, pastes and drops, so each is measured against what the earlier ones left.
+  const readQueue = useRef<Promise<void>>(Promise.resolve());
   const inputId = useId();
   const listId = useId();
   const errorId = useId();
@@ -125,25 +127,28 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
     });
   };
 
-  const addFiles = async (files: readonly File[]) => {
+  const addFiles = (files: readonly File[]) => {
     if (!files.length || disabled) return;
     setAttachError(null);
     setReading((n) => n + files.length);
     for (const file of files) {
-      try {
-        const added = await readAttachment(file, ATTACHMENT_BUDGET - budgetUsed(attachmentsRef.current), `a${nextId.current++}`);
-        attachmentsRef.current = [...attachmentsRef.current, added];
-        setAttachments(attachmentsRef.current);
-      } catch (error) {
-        setAttachError(error instanceof AttachmentError ? error.message : `${file.name} could not be read.`);
-      } finally {
-        setReading((n) => n - 1);
-      }
+      readQueue.current = readQueue.current.then(async () => {
+        try {
+          const added = await readAttachment(file, ATTACHMENT_BUDGET - budgetUsed(attachmentsRef.current), `a${nextId.current++}`);
+          attachmentsRef.current = [...attachmentsRef.current, added];
+          setAttachments(attachmentsRef.current);
+        } catch (error) {
+          setAttachError(error instanceof AttachmentError ? error.message : `${file.name} could not be read.`);
+        } finally {
+          setReading((n) => n - 1);
+        }
+      });
     }
   };
   const removeAttachment = (id: string) => {
     setAttachError(null);
-    setAttachments((all) => all.filter((a) => a.id !== id));
+    attachmentsRef.current = attachmentsRef.current.filter((a) => a.id !== id);
+    setAttachments(attachmentsRef.current);
     ref.current?.focus();
   };
 
@@ -161,9 +166,14 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
 
   const submit = () => {
     if (!canSend) return;
+    // A letter, a number or the start of an option stands for the whole option.
+    const outgoing = matched !== null ? choices![matched]!.label : text.trim();
+    if (messageBytes(outgoing, attachments.map((a) => a.part)) > MESSAGE_LIMIT_BYTES) {
+      setAttachError(attachments.length ? "This message is too long to send with these attachments. Shorten it or remove one." : "This message is too long to send. Shorten it or split it in two.");
+      return;
+    }
     onSend({
-      // A letter, a number or the start of an option stands for the whole option.
-      text: matched !== null ? choices![matched]!.label : text.trim(),
+      text: outgoing,
       mentions: findMentions(text, mentionable),
       useComputer: hasComputer ? useComputer : undefined,
       ...(steering && afterAnswer ? { whenBusy: "queue" as const } : {}),
@@ -172,6 +182,7 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
     setText("");
     setCaret(0);
     setAfterAnswer(false);
+    attachmentsRef.current = [];
     setAttachments([]);
     setAttachError(null);
   };
@@ -206,7 +217,7 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
     const files = [...e.clipboardData.files];
     if (!files.length) return;
     e.preventDefault();
-    void addFiles(files);
+    addFiles(files);
   };
   const hasFiles = (e: DragEvent) => [...e.dataTransfer.types].includes("Files");
   const onDragOver = (e: DragEvent<HTMLDivElement>) => {
@@ -219,7 +230,7 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
     setDragging(false);
     if (!hasFiles(e) || disabled) return;
     e.preventDefault();
-    void addFiles([...e.dataTransfer.files]);
+    addFiles([...e.dataTransfer.files]);
   };
 
   const model = botModel(bot);
@@ -354,10 +365,10 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
               const files = [...(e.target.files ?? [])];
               // Picking the same file again after removing it should still fire a change.
               e.target.value = "";
-              void addFiles(files);
+              addFiles(files);
             }}
           />
-          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
             {model && (
               <span
                 title={`Model this bot answers with: ${model}`}

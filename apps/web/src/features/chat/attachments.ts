@@ -6,6 +6,17 @@ import type { FileUIPart } from "ai";
  * attachments in one message share this budget and leave room for the text.
  */
 export const ATTACHMENT_BUDGET = 150_000;
+/** The server refuses a message whose parts, as JSON, are over this many bytes (MAX_USER_MESSAGE_CHARS). */
+export const MESSAGE_LIMIT_BYTES = 200_000;
+
+/**
+ * Bytes the server counts for a message: its text and attachment parts as JSON,
+ * plus room for the message id. Text in other scripts takes several bytes a character.
+ */
+export function messageBytes(text: string, files: readonly FileUIPart[]): number {
+  return new TextEncoder().encode(JSON.stringify([{ type: "text", text }, ...files])).length + 64;
+}
+
 /** Longest side of an image after it is made smaller to fit. Enough for a model to read a screenshot. */
 const IMAGE_MAX_SIDE = 1600;
 
@@ -117,22 +128,26 @@ export async function readAttachment(file: File, room: number, id: string): Prom
   if (room < 4_000) throw new AttachmentError("This message has no room for another attachment. Send it first, then attach more.");
   const tooBig = () => new AttachmentError(`${filename} is too big to attach (${sizeLabel((file.size * 4) / 3)}). Messages can carry about ${sizeLabel(room)} more.`);
 
+  // Base64 takes four characters for every three bytes: a file that cannot fit is refused before it is read.
+  const encoded = Math.ceil(file.size / 3) * 4 + 40;
   if (kind === "image") {
-    let url = await readAsDataUrl(file);
+    let url: string | null = null;
     let mediaType = file.type;
+    if (encoded <= room) url = await readAsDataUrl(file);
     // GIFs would lose their animation when redrawn; everything else is shrunk to fit.
-    if (url.length > room && file.type !== "image/gif") {
+    if ((url === null || url.length > room) && file.type !== "image/gif") {
       const smaller = await shrinkImage(file, room).catch(() => null);
       if (smaller) {
         url = smaller;
         mediaType = "image/jpeg";
       }
     }
-    if (url.length > room) throw tooBig();
+    if (url === null || url.length > room) throw tooBig();
     // Named for what it now is, so a download opens as a JPEG.
     const name = mediaType === file.type ? filename : filename.replace(/\.[^.]*$/, "") + ".jpg";
     return { id, kind, part: { type: "file", mediaType, filename: name, url } };
   }
+  if (encoded > room) throw tooBig();
   if (kind === "pdf") {
     const url = await readAsDataUrl(file);
     if (url.length > room) throw tooBig();

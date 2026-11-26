@@ -1,6 +1,7 @@
 import type { CompactOptions, Message, TextModel } from "@botyard/core";
 import { HttpError, need, type AppContext } from "../../context.ts";
 import { getBot, messageText } from "../chat/store.ts";
+import { attachmentTokens } from "../chat/attachmentCost.ts";
 
 export function safeCuts(messages: Message[], keep: number) {
   // A UI tool part usually contains both halves. Also handle transcripts in
@@ -42,7 +43,11 @@ export async function speakerNames(ctx: AppContext, ids: string[]) {
 
 function partText(part: Message["parts"][number], outputChars: number) {
   if (part.type === "text" || part.type === "reasoning") return String(part.text ?? "");
-  if (part.type === "file") return JSON.stringify({ type: part.type, filename: part.filename, mediaType: part.mediaType, url: part.url });
+  // An inline file's base64 means nothing to the summarizer; a linked file keeps its address.
+  if (part.type === "file") {
+    const url = typeof part.url === "string" && !part.url.startsWith("data:") ? part.url : undefined;
+    return JSON.stringify({ type: part.type, filename: part.filename, mediaType: part.mediaType, ...(url ? { url } : {}) });
+  }
   if (part.type === "dynamic-tool" || String(part.type).startsWith("tool-")) {
     const { type, toolName, toolCallId, state, input, approval } = part;
     const value = part.output ?? part.result ?? part.errorText;
@@ -75,7 +80,21 @@ export function contextTokens(model: TextModel, summary: string, messages: Messa
       }
     }
   }
-  return model.estimateTokens(visible.filter(Boolean).join("\n\n"));
+  return model.estimateTokens(visible.filter(Boolean).join("\n\n")) + inlineFileTokens(messages, botId);
+}
+
+/** What the inline files the bot sees cost its model; partText leaves their content out. */
+function inlineFileTokens(messages: Message[], botId: string): number {
+  let tokens = 0;
+  for (const message of messages) {
+    const own = message.author.type === "bot" && message.author.botId === botId && message.role === "assistant";
+    // Other bots' messages reach this bot as their text only.
+    if (!own && (message.role === "system" || message.author.type === "bot")) continue;
+    for (const part of message.parts) {
+      if (part.type === "file" && typeof part.url === "string" && part.url.startsWith("data:")) tokens += attachmentTokens(String(part.mediaType ?? ""), part.url.length);
+    }
+  }
+  return tokens;
 }
 
 const SYSTEM = "Write a compact factual handoff for the next conversation turn. Output only the summary. " +

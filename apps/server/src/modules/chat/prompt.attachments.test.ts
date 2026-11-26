@@ -1,6 +1,10 @@
 import type { UIMessage } from "ai";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import type { ModelRef } from "@botyard/core";
+import { promptJson } from "./attachmentCost.ts";
 import { fitHistory, textFileAsText } from "./prompt.ts";
+import { estimateTokens, type LanguageModelV4 } from "./router.ts";
+import { readChunks, scripted, startHarness, streamedText, type Harness } from "./test-helpers.ts";
 
 const base64 = (text: string) => Buffer.from(text, "utf8").toString("base64");
 
@@ -37,5 +41,46 @@ describe("attachments in the prompt", () => {
     const answer: UIMessage = { id: "m2", role: "assistant", parts: [{ type: "text", text: "A heron." }] };
     const follow: UIMessage = { id: "m3", role: "user", parts: [{ type: "text", text: "and its wingspan?" }] };
     expect(fitHistory([photo, answer, follow]).map((m) => m.id)).toEqual(["m1", "m2", "m3"]);
+  });
+});
+
+describe("a chat with attachments", () => {
+  let h: Harness | undefined;
+  afterEach(async () => {
+    await h?.close();
+    h = undefined;
+  });
+
+  it("sends a full-size photo and a text file to the model, and keeps the photo for the next turn", async () => {
+    const eye = scripted([{ text: "A heron." }, { text: "About 1.8 m." }]);
+    h = await startHarness({ resolveModel: (_p: unknown, ref: ModelRef) => (ref.model === "eye" ? eye : undefined) as LanguageModelV4 | undefined });
+    const bot = await h.addBot("Atlas", { routing: { primary: { provider: "prv_demo", model: "eye" }, fallbacks: [] } });
+    const { id } = await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201);
+    // As big as the composer allows: its base64 alone would estimate at ~130,000 tokens.
+    const photo = { type: "file", mediaType: "image/jpeg", filename: "bird.jpg", url: `data:image/jpeg;base64,${"/9j/4AAQSkZJRg".repeat(10_000)}` };
+    const notes = { type: "file", mediaType: "text/plain", filename: "notes.txt", url: `data:text/plain;base64,${base64("seen at dawn")}` };
+    const res = await h.send(id, "what is this?", { message: { id: "m1", role: "user", parts: [{ type: "text", text: "what is this?" }, photo, notes] } });
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(streamedText(await readChunks(res))).toBe("A heron.");
+    const parts = (eye.doStreamCalls[0]!.prompt.at(-1)!.content as { type: string; text?: string; mediaType?: string }[]);
+    expect(parts.map((p) => p.type)).toEqual(["text", "text", "file", "text"]);
+    expect(parts[3]!.text).toBe('<attached_file name="notes.txt">\nseen at dawn\n</attached_file>');
+
+    expect(streamedText(await readChunks(await h.send(id, "and its wingspan?")))).toBe("About 1.8 m.");
+    const second = eye.doStreamCalls[1]!.prompt;
+    expect(second.some((m) => Array.isArray(m.content) && m.content.some((p) => p.type === "file"))).toBe(true);
+    expect(JSON.stringify(second)).not.toContain("left out to fit");
+  });
+});
+
+describe("promptJson", () => {
+  it("counts an inline photo at about 1,500 tokens whatever its size", () => {
+    const big = { type: "file", mediaType: "image/png", url: `data:image/png;base64,${"A".repeat(140_000)}` };
+    expect(estimateTokens(promptJson([big]))).toBeLessThan(1_600);
+    // The model prompt's own shape: bytes wrapped in { type: "data" }.
+    const bytes = { type: "file", mediaType: "application/pdf", data: { type: "data", data: new Uint8Array(90_000) } };
+    // 90,000 bytes are 120,000 base64 characters: about 10,000 tokens, not 108,000.
+    expect(estimateTokens(promptJson([bytes]))).toBeGreaterThanOrEqual(10_000);
+    expect(estimateTokens(promptJson([bytes]))).toBeLessThan(10_100);
   });
 });

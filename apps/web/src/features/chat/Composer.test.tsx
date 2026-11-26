@@ -145,6 +145,31 @@ describe("Composer attachments", () => {
     expect((await screen.findByRole("alert")).textContent).toMatch(/^big\.pdf is too big to attach \(\d+ KB\)\. Messages can carry about \d+ KB more\.$/);
   });
 
+  it("measures files added at the same time against one budget", async () => {
+    render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
+    const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+    // Two picks before either file is read: 90 KB each fits alone, not together.
+    await Promise.all([userEvent.upload(input, textFile("a.txt", "a".repeat(90_000))), userEvent.upload(input, textFile("b.txt", "b".repeat(90_000)))]);
+    expect((await screen.findByRole("alert")).textContent).toMatch(/^b\.txt is too big to attach/);
+    expect(screen.getByText("a.txt")).toBeTruthy();
+    expect(screen.queryByText("b.txt")).toBeNull();
+  });
+
+  it("keeps a message the server would refuse as too large, and says why", async () => {
+    const onSend = vi.fn();
+    render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={onSend} onStop={vi.fn()} />);
+    await userEvent.upload(document.querySelector<HTMLInputElement>('input[type="file"]')!, textFile("a.txt", "a".repeat(110_000)));
+    await screen.findByText("a.txt");
+    const box = screen.getByLabelText("Message Atlas") as HTMLTextAreaElement;
+    // 20,000 characters of three bytes each: under the attachment budget, over the server's byte limit.
+    await userEvent.click(box);
+    await userEvent.paste("界".repeat(20_000));
+    await userEvent.keyboard("{Enter}");
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert").textContent).toBe("This message is too long to send with these attachments. Shorten it or remove one.");
+    expect(box.value).toHaveLength(20_000);
+  });
+
   it("turns a pasted file into an attachment", async () => {
     render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
     const box = screen.getByLabelText("Message Atlas");
