@@ -188,7 +188,7 @@ describe("BotEditor", () => {
       routing: { primary: { provider: "prv_or", model: "openai/gpt-6-mini" }, fallbacks: [] },
       canMessage: ["bot_juno"],
       requireApprovalFor: ["computer_exec"],
-      computer: { enabled: true, memoryMiB: 256 },
+      computer: { enabled: true, memoryMiB: 512 },
     });
   });
 
