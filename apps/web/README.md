@@ -192,7 +192,10 @@ the open row are the address's search (`/usage?range=7d&by=bot&botId=â€¦&open=â€
   estimated from a price per token, "No price" for a model whose cost is unknown. Never print `costUsd` without it.
 - Prices: a profile's own, else the provider's published one (`listPrice(kind, model)` from `@botyard/core`). The
   profile editor shows the published price as the placeholder of its three price fields and sends `price: null` when
-  an existing profile's fields are emptied; the profiles list says "Published", "Your price" or "Unknown".
+  an existing profile's fields are emptied; the profiles list says "Published", "Your price" or "Unknown". Once an
+  input or output price is typed, the cached field's placeholder is "Same as input", because that is what an own
+  price without a cached rate charges. The usage drawer prices a call that has no cost with `callPrice`, the rule the
+  server counts with: a profile's price only while the profile still names the call's model.
 - Charts are plain flex columns (`UsageChart.tsx`), no charting library. Series colours are the seven `--series-n`
   variables in `usage.css`, a fixed order checked for colour-blind separation on both surfaces; an eighth series folds
   into "Other". `assignSlots` keeps a series' colour while it stays on screen.
