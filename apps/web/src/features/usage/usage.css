@@ -1,0 +1,30 @@
+/*
+ * Series colours for the Usage charts. They are data colours, so they live
+ * here rather than among the app's theme tokens. Seven hues in a fixed order
+ * that stays distinguishable for colour-blind readers when neighbours touch
+ * (checked for both surfaces: adjacent pairs differ by at least 10 in OKLab
+ * under simulated protanopia, deuteranopia and tritanopia), plus a neutral for
+ * everything past the seventh series. The dark values are the same hues
+ * stepped for the dark surface.
+ */
+.usage-viz {
+  --series-0: #257de0;
+  --series-1: #f47230;
+  --series-2: #00b894;
+  --series-3: #f2a600;
+  --series-4: #ee7fac;
+  --series-5: #008a17;
+  --series-6: #6a4ce2;
+  --series-other: #a3abb8;
+}
+
+:root[data-theme="dark"] .usage-viz {
+  --series-0: #338ced;
+  --series-1: #e76624;
+  --series-2: #00a888;
+  --series-3: #d28e05;
+  --series-4: #e24d8b;
+  --series-5: #0aac23;
+  --series-6: #9887ef;
+  --series-other: #5b6370;
+}

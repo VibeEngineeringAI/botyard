@@ -1,6 +1,6 @@
 import type { ComponentType } from "react";
 import { Icon } from "../ui/index.ts";
-import { ModelsIcon } from "../ui/modelIcons.tsx";
+import { ModelsIcon, UsageIcon } from "../ui/modelIcons.tsx";
 
 /**
  * One navigation entry. `adminOnly` entries are hidden from members in the
@@ -24,6 +24,7 @@ export const sections = [
   { to: "/routines", label: "Routines", icon: Icon.Routines, tab: false },
   { to: "/marketplace", label: "Marketplace", icon: Icon.Marketplace, tab: false },
   { to: "/models", label: "Models", icon: ModelsIcon, tab: false, adminOnly: true },
+  { to: "/usage", label: "Usage", icon: UsageIcon, tab: false, adminOnly: true },
 ] as const satisfies readonly NavItem[];
 
 /** Pinned to the bottom of the rail. */
@@ -38,6 +39,7 @@ export const moreSections = [
   { to: "/webhooks", label: "Webhooks", icon: Icon.Webhooks },
   { to: "/marketplace", label: "Marketplace", icon: Icon.Marketplace },
   { to: "/models", label: "Models", icon: ModelsIcon, adminOnly: true },
+  { to: "/usage", label: "Usage", icon: UsageIcon, adminOnly: true },
   { to: "/settings", label: "Settings", icon: Icon.Settings },
 ] as const satisfies readonly NavItem[];
 

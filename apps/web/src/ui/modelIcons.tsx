@@ -32,6 +32,16 @@ export function ModelsIcon(props: IconProps) {
   );
 }
 
+/** Columns of different heights: what the workspace used over time. */
+export function UsageIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M4 20h16" />
+      <path d="M7 20v-6M12 20V6M17 20v-9" />
+    </Svg>
+  );
+}
+
 /** A path splitting in two: where a turn was routed. */
 export function RoutingIcon(props: IconProps) {
   return (

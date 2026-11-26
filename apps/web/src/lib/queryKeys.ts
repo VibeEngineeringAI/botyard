@@ -85,4 +85,12 @@ export const qk = {
     decision: (id: string) => ["routing", "decision", id] as const,
     summary: (days: number) => ["routing", "summary", days] as const,
   },
+
+  /** Admin only. Refreshed by the `routing.decision` live event too: every decision is a counted call. */
+  usage: {
+    all: ["usage"] as const,
+    report: (query: object) => ["usage", "report", query] as const,
+    subject: (kind: string, id: string, month?: string) => ["usage", "subject", kind, id, month ?? "current"] as const,
+    calls: (filters: object) => ["usage", "calls", filters] as const,
+  },
 } as const;

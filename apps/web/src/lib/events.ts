@@ -85,6 +85,7 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
       return;
     case "routing.decision":
       void client.invalidateQueries({ queryKey: qk.routing.all });
+      void client.invalidateQueries({ queryKey: qk.usage.all });
       return;
     case "install.changed":
       void client.invalidateQueries({ queryKey: qk.marketplace.all });

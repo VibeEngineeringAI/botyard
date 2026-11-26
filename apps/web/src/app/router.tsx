@@ -20,6 +20,7 @@ import { SettingsPage } from "../features/settings/SettingsPage.tsx";
 import { AccountPage } from "../features/account/AccountPage.tsx";
 import { MorePage } from "../features/more/MorePage.tsx";
 import { ModelsRoute, PoliciesIndex, PolicyRoute, ProfilesPage, RoutingRoute } from "../features/models/routes.tsx";
+import { parseUsageSearch, UsageRoute } from "../features/usage/routes.tsx";
 import { AppRoot } from "../features/auth/AuthGate.tsx";
 import { AuthCallbackPage } from "../features/auth/AuthCallbackPage.tsx";
 import { SetupPage } from "../features/auth/SetupPage.tsx";
@@ -83,6 +84,7 @@ const profilesRoute = createRoute({ getParentRoute: () => modelsRoute, path: "pr
 const policiesRoute = createRoute({ getParentRoute: () => modelsRoute, path: "policies", component: PoliciesIndex });
 const policyRoute = createRoute({ getParentRoute: () => modelsRoute, path: "policies/$policyId", component: PolicyRoute });
 const routingRoute = createRoute({ getParentRoute: () => rootRoute, path: "/routing", component: RoutingRoute });
+const usageRoute = createRoute({ getParentRoute: () => rootRoute, path: "/usage", component: UsageRoute, validateSearch: parseUsageSearch });
 
 const children = [
   indexRoute,
@@ -100,6 +102,7 @@ const children = [
   moreRoute,
   modelsRoute.addChildren([modelsIndexRoute, profilesRoute, policiesRoute, policyRoute]),
   routingRoute,
+  usageRoute,
 ];
 
 const routeTree = rootRoute.addChildren(children);

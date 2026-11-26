@@ -180,6 +180,21 @@ answered with one, or when a message never reached it. Stop is `useConversationC
 `POST /api/conversations/:id/stop` and is offered whenever a bot is answering in the conversation, whichever device
 started the turn. Closing the connection (`chat.stop()`) stops nothing on the server.
 
+## Usage (admins)
+
+`/usage` (`features/usage/`, rail and More, `adminOnly`) shows what the workspace's model calls added up to: spend,
+tokens and requests over a range (24 hours by hour, 7/30/90 days by day, 12 months by month; all UTC), split by person,
+bot, model, task or provider, with the same figures in a sortable table. A row opens a drawer with its breakdowns, its
+month so far, and the single calls that are still stored (each opens the routing decision). Range, split, filters and
+the open row are the address's search (`/usage?range=7d&by=bot&botId=…&open=…`).
+- One request drives the charts and the table: `api.usage.report({ from, to, bucket, by: [dimension], …filters })`;
+  `logic.ts` folds the rows (`fold`), picks the periods (`spanOf`) and words every cost (`spend`): "≈" for an amount
+  estimated from a price list, "No price" for a model whose cost is unknown. Never print `costUsd` without it.
+- Charts are plain flex columns (`UsageChart.tsx`), no charting library. Series colours are the seven `--series-n`
+  variables in `usage.css`, a fixed order checked for colour-blind separation on both surfaces; an eighth series folds
+  into "Other". `assignSlots` keeps a series' colour while it stays on screen.
+- `qk.usage.*`; the `routing.decision` live event refreshes it.
+
 ## Dev fixtures
 
 `pnpm dev`, then open `/dev/fixtures?to=/chats/c_atlas&theme=dark` (also `to=/chats/g_launch`, `working=<botId>` for a bot that is answering, `waiting=1` for a message it has not read yet,
@@ -187,4 +202,6 @@ started the turn. Closing the connection (`chat.stop()`) stops nothing on the se
 sign-in and first-run screens, `sso=1` to offer single sign-on). The fixtures carry the ownership shapes: Atlas was
 created by the admin and Juno by the member, routines belong to three people, computers reach members with `in-use`
 holders, and the Launch room has a message from Sam with a remote image. The tab then runs against a fake API (`src/dev/fixtures.ts`) until closed.
+`to=/usage%3Fby%3Dbot%26range%3D7d%26open%3Db_atlas` opens the Usage page on a made-up year of calls
+(`src/dev/usageFixtures.ts`: one model with reported costs, one estimated, one with no price).
 The fixtures route and data are imported only under `import.meta.env.DEV`, so they are not in `dist/`.
