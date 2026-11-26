@@ -1,11 +1,12 @@
 // How a disk image travels to and from the object store: compressed, so the
 // empty part of a disk costs nothing to store or send, with the SHA-256 of the
-// stored bytes beside it.
+// image beside it.
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
+import { createReadStream } from "node:fs";
 import { open } from "node:fs/promises";
 import { Readable, Transform, Writable } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { pipeline } from "node:stream";
+import { pipeline as piped } from "node:stream/promises";
 import { constants, createZstdCompress, createZstdDecompress } from "node:zlib";
 import { MiB, SparseWriter } from "./disk.ts";
 
@@ -14,27 +15,30 @@ export const snapshotEncoding = "zstd";
 /** A transfer is given up when nothing has moved for this long, however large it is. */
 export const transferStallMs = 30_000;
 
-export interface PackedImage {
-  imageBytes: number;
-  storedBytes: number;
-  /** Of the packed file. */
-  sha256: string;
+/** Size and SHA-256 of an image file. Hashing runs at a gigabyte or more a second, holes included. */
+export async function imageChecksum(image: string): Promise<{ bytes: number; sha256: string }> {
+  const digest = createHash("sha256");
+  let bytes = 0;
+  for await (const chunk of createReadStream(image, { highWaterMark: MiB })) {
+    bytes += (chunk as Buffer).length;
+    digest.update(chunk as Buffer);
+  }
+  return { bytes, sha256: digest.digest("hex") };
 }
 
-/** Compresses the image at `image` into a new file at `packed`. Takes about a second per GiB of empty disk. */
-export async function packImage(image: string, packed: string): Promise<PackedImage> {
-  const digest = createHash("sha256");
-  let imageBytes = 0;
-  let storedBytes = 0;
-  await pipeline(
-    createReadStream(image, { highWaterMark: MiB }),
-    new Transform({ transform(chunk: Buffer, _encoding, done) { imageBytes += chunk.length; done(null, chunk); } }),
-    // Level 1: on a disk of installed software the default level (3) stores a tenth less and takes half as long again.
-    createZstdCompress({ params: { [constants.ZSTD_c_compressionLevel]: 1 } }),
-    new Transform({ transform(chunk: Buffer, _encoding, done) { storedBytes += chunk.length; digest.update(chunk); done(null, chunk); } }),
-    createWriteStream(packed, { flags: "wx", mode: 0o600 }),
-  );
-  return { imageBytes, storedBytes, sha256: digest.digest("hex") };
+/**
+ * The image at `image`, compressed as it is read: nothing is written to the host
+ * on the way to the store. An empty gigabyte takes well under a second and packs
+ * to a few kilobytes. `destroy` stops reading, which fails whoever consumes `body`.
+ */
+export function packImage(image: string): { body: ReadableStream<Uint8Array>; destroy(): void } {
+  const source = createReadStream(image, { highWaterMark: MiB });
+  // Level 1: on a disk of installed software the default level (3) stores a tenth less and takes half as long again.
+  const packer = createZstdCompress({ chunkSize: MiB, params: { [constants.ZSTD_c_compressionLevel]: 1 } });
+  // The callback form hands an error of either stream to the other; the consumer of `body` sees it.
+  pipeline(source, packer, () => {});
+  const body = Readable.toWeb(packer, { strategy: { highWaterMark: MiB, size: chunk => chunk.byteLength } }) as ReadableStream<Uint8Array>;
+  return { body, destroy: () => { source.destroy(); packer.destroy(); } };
 }
 
 export interface UnpackOptions {
@@ -49,8 +53,8 @@ export interface UnpackOptions {
 
 /**
  * Writes the image held by a stored object to a new file at `target`, sparsely,
- * and resolves with the SHA-256 of what was read from the store. Refuses an
- * image that turns out larger or smaller than `imageBytes` without writing past it.
+ * and resolves with the image's SHA-256. Refuses an image that turns out larger
+ * or smaller than `imageBytes` without writing past it.
  */
 export async function unpackImage(body: ReadableStream<Uint8Array>, target: string, options: UnpackOptions): Promise<{ sha256: string }> {
   if (options.encoding !== undefined && options.encoding !== snapshotEncoding) {
@@ -63,10 +67,11 @@ export async function unpackImage(body: ReadableStream<Uint8Array>, target: stri
     const writer = new SparseWriter(file);
     const stages: (Readable | Transform | Writable)[] = [
       Readable.fromWeb(body as never),
-      new Transform({ transform(chunk: Buffer, _encoding, done) { options.onProgress(); digest.update(chunk); done(null, chunk); } }),
+      new Transform({ transform(chunk: Buffer, _encoding, done) { options.onProgress(); done(null, chunk); } }),
     ];
     if (options.encoding === snapshotEncoding) {
-      stages.push(createZstdDecompress());
+      // The default 16 KiB of output at a time makes 130,000 small writes of a 2 GiB image.
+      stages.push(createZstdDecompress({ chunkSize: MiB }));
     }
     stages.push(new Writable({
       highWaterMark: MiB,
@@ -75,10 +80,11 @@ export async function unpackImage(body: ReadableStream<Uint8Array>, target: stri
           done(new Error("The saved disk is larger than recorded, so it was not restored."));
           return;
         }
+        digest.update(chunk);
         writer.write(chunk).then(() => done(), done);
       },
     }));
-    await pipeline(stages as never, { signal: options.signal }).catch(error => {
+    await piped(stages as never, { signal: options.signal }).catch(error => {
       // zlib's own messages name its internals; say what it means for the computer instead.
       if (/^(ZSTD_|Z_)/.test(String((error as { code?: unknown }).code))) throw new Error("The saved disk could not be unpacked, so it was not restored.");
       throw error;

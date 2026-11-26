@@ -1,7 +1,5 @@
-import { createReadStream } from "node:fs";
-import { mkdir, readdir, readFile, readlink, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, readlink, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { Readable } from "node:stream";
 import {
   ConditionFailedError, CoordinatorError, CoordinatorPolicy, DEFAULT_COMPUTER_DISK_MIB, computerIdForBot, keys, newId,
   type Bot, type Computer, type ComputerCoordinator, type ComputerEvent, type ComputerHandle,
@@ -12,7 +10,7 @@ import { queryAll, update } from "../../lib/http.ts";
 import { retryEvents, sessionKey, transition } from "./records.ts";
 import { MiB } from "./disk.ts";
 import { deadline, type ComputerProvider, type Guest } from "./provider.ts";
-import { packImage, snapshotEncoding, stallTimer, transferStallMs, unpackImage } from "./snapshot.ts";
+import { imageChecksum, packImage, snapshotEncoding, stallTimer, transferStallMs, unpackImage } from "./snapshot.ts";
 
 type ComputerDoc = Doc<Computer>;
 type Admission = (doc: ComputerDoc, policy: CoordinatorPolicy) => Promise<void>;
@@ -21,6 +19,12 @@ const ws = keys.workspace;
 const hostTimeout = 30_000;
 /** Longest a single command may run. Longer work runs in the background inside the guest. */
 export const maxExecMs = 10 * 60_000;
+/**
+ * How long a guest gets to power off before it is killed. Unmounting writes out what the
+ * guest still holds in memory, which with disks of gigabytes can be hundreds of megabytes
+ * and takes more than a few seconds on a busy host.
+ */
+const poweroffMs = 20_000;
 /** Bumped by each new computer record, so the record cap holds when several processes create at once. */
 const recordsRevision = "meta#computers-revision";
 
@@ -32,22 +36,30 @@ export interface CoordinatorLimits {
    * accepted back from object storage (BOTYARD_COMPUTER_MAX_DISK_MIB).
    */
   maxDiskMiB: number;
+  /**
+   * No real computer starts while the data folder's volume has less free space than
+   * this (BOTYARD_COMPUTER_MIN_FREE_MIB, 0 to turn off). Disks are sparse files that
+   * grow as guests write, on the volume the database may share.
+   */
+  minFreeMiB: number;
   /** Most computer records the workspace may hold (BOTYARD_COMPUTER_MAX_RECORDS). */
   maxRecords: number;
 }
 
-function positiveInt(env: Record<string, string | undefined>, name: string, fallback: number) {
+function wholeNumber(env: Record<string, string | undefined>, name: string, fallback: number, least: 0 | 1) {
   const raw = env[name];
   if (raw === undefined || raw === "") return fallback;
   const value = Number(raw);
-  if (!Number.isInteger(value) || value < 1) throw new Error(`${name} must be a positive whole number.`);
+  if (!Number.isInteger(value) || value < least) throw new Error(`${name} must be ${least ? "a positive whole number" : "a whole number, 0 or more"}.`);
   return value;
 }
+const positiveInt = (env: Record<string, string | undefined>, name: string, fallback: number) => wholeNumber(env, name, fallback, 1);
 
 export function coordinatorLimits(env: Record<string, string | undefined>): CoordinatorLimits {
   return {
     maxMemoryMiB: positiveInt(env, "BOTYARD_COMPUTER_MAX_MEMORY_MIB", 1024),
     maxDiskMiB: positiveInt(env, "BOTYARD_COMPUTER_MAX_DISK_MIB", 4096),
+    minFreeMiB: wholeNumber(env, "BOTYARD_COMPUTER_MIN_FREE_MIB", 1024, 0),
     maxRecords: positiveInt(env, "BOTYARD_COMPUTER_MAX_RECORDS", 50),
   };
 }
@@ -270,6 +282,17 @@ export class Coordinator implements ComputerCoordinator {
       await this.stop(victim.data.id, { reason: "evicted", snapshot: policy.snapshotOnShutdown });
     }
   }
+  // Only a floor: a guest that is already running can still write its disk full. See docs/RUNNING.md.
+  private async requireFreeSpace() {
+    if (this.provider.name !== "unkernel" || !this.limits.minFreeMiB) return;
+    await mkdir(this.ctx.config.dataDir, { recursive: true });
+    const volume = await statfs(this.ctx.config.dataDir);
+    const free = Math.floor(volume.bavail * volume.bsize / MiB);
+    if (free < this.limits.minFreeMiB) {
+      throw new CoordinatorError("capacity",
+        `The server has ${free} MiB of disk space left and starts no computer below ${this.limits.minFreeMiB} MiB. An admin needs to free space or enlarge the data volume.`);
+    }
+  }
   private async restore(doc: ComputerDoc, disk: string) {
     await mkdir(dirname(disk), { recursive: true, mode: 0o700 });
     // A process killed during a snapshot, a restore or a disk resize leaves its working
@@ -336,6 +359,7 @@ export class Coordinator implements ComputerCoordinator {
       this.local(doc);
       return this.expire(doc, policy);
     }
+    await this.requireFreeSpace();
     await this.serial(this.capacityLock, async () => {
       await this.room(policy);
       this.booting.add(id);
@@ -516,39 +540,34 @@ export class Coordinator implements ComputerCoordinator {
    * Uploads the data disk. With a running guest, its disks are flushed and the
    * image copied in one step of guest time (crash-consistent). Without one (the
    * guest powered off), the local image is a cleanly unmounted file system.
-   * The image is compressed into a file next to it first, so the upload carries
-   * the checksum of exactly what is stored and its deadline covers only the transfer.
+   * The image is read twice: once for its checksum, which the store wants up
+   * front, and once compressed straight into the upload, so a snapshot writes
+   * nothing to the host but the stored object.
    */
   private async upload(doc: ComputerDoc, guest?: Guest) {
     const disk = this.path(doc.data.id);
     const copy = disk + "." + newId("snap", this.ctx.now());
-    const packed = copy + ".zst";
     const key = `computers/${doc.data.id}/disk.img`;
     try {
       if (guest) await guest.sync(copy);
-      const { imageBytes, storedBytes, sha256 } = await packImage(guest ? copy : disk, packed);
-      await rm(copy, { force: true });
-      const source = createReadStream(packed);
+      const image = guest ? copy : disk;
+      const { bytes, sha256 } = await imageChecksum(image);
+      const packed = packImage(image);
       const stall = stallTimer(transferStallMs, "Disk upload timed out.");
       try {
-        const body = (Readable.toWeb(source, {
-          strategy: { highWaterMark: 64 * 1024, size: chunk => chunk.byteLength },
-        }) as ReadableStream<Uint8Array>).pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        const body = packed.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
           transform(chunk, out) { stall.touch(); out.enqueue(chunk); },
         }));
         const info = await Promise.race([
           this.ctx.objects.put(key, body, { metadata: { sha256, encoding: snapshotEncoding } }), stall.expired,
         ]);
         await writeFile(disk + ".etag", info.etag, { mode: 0o600 });
-        return await this.save(doc, { lastSnapshot: { key, bytes: imageBytes, storedBytes, at: this.ctx.now() } }, "snapshot");
+        return await this.save(doc, { lastSnapshot: { key, bytes, storedBytes: info.size, at: this.ctx.now() } }, "snapshot");
       } finally {
         stall.stop();
-        source.destroy();
+        packed.destroy();
       }
-    } finally {
-      await rm(copy, { force: true });
-      await rm(packed, { force: true });
-    }
+    } finally { await rm(copy, { force: true }); }
   }
   snapshot(id: string) {
     return this.serial(id, async () => {
@@ -593,7 +612,7 @@ export class Coordinator implements ComputerCoordinator {
       { type: "stopping", detail: options.reason }, ...(options.reason === "evicted" ? [{ type: "evicted" as const }] : []),
     ]);
     try {
-      await deadline(guest.stop(), 5000, "Guest poweroff timed out.");
+      await deadline(guest.stop(), poweroffMs, "Guest poweroff timed out.");
     } catch (error) {
       await guest.kill();
       await this.save(doc, { ...offline, state: "failed", error: "The computer could not shut down cleanly." }, "failed");

@@ -100,8 +100,9 @@ it("stores snapshots compressed with a checksum and refuses a tampered, oversize
   const key = stopped.lastSnapshot!.key;
   const saved = (await objects.head(key))!;
   const original = Buffer.from(await (await objects.get(key))!.bytes());
-  expect(saved.metadata).toEqual({ encoding: "zstd", sha256: sha256(original) });
   const image = zstdDecompressSync(original);
+  // The checksum is the image's, whatever way it is stored.
+  expect(saved.metadata).toEqual({ encoding: "zstd", sha256: sha256(image) });
   expect(stopped.lastSnapshot).toMatchObject({ bytes: image.length, storedBytes: original.length });
   const folder = join(t.server.ctx.config.dataDir, "computers", lease.computerId);
   const refused = async (message: string) => {
@@ -110,12 +111,12 @@ it("stores snapshots compressed with a checksum and refuses a tampered, oversize
     // Nothing of a refused image is left on the host.
     expect((await readdir(folder)).filter(name => name !== "mock-disk.json.etag")).toEqual([]);
   };
-  const put = (body: Buffer, metadata: Record<string, string> = { encoding: "zstd", sha256: sha256(body) }) => objects.put(key, body, { metadata });
+  const put = (body: Buffer, metadata: Record<string, string> = saved.metadata) => objects.put(key, body, { metadata });
 
-  // Different stored bytes: the checksum catches it.
-  const tampered = Buffer.from(original);
+  // A different image of the same size: the checksum catches it.
+  const tampered = Buffer.from(image);
   tampered[tampered.length - 2] = tampered[tampered.length - 2]! ^ 1;
-  await put(tampered, saved.metadata);
+  await put(zstdCompressSync(tampered));
   await refused("does not match its checksum");
   expect(await t.service.get(lease.computerId)).toMatchObject({ state: "failed", error: expect.stringContaining("checksum") });
 
@@ -128,7 +129,7 @@ it("stores snapshots compressed with a checksum and refuses a tampered, oversize
   await refused("could not be unpacked");
   await put(original.subarray(0, original.length - 3));
   await refused("could not be unpacked");
-  await put(original, { encoding: "lz9", sha256: sha256(original) });
+  await put(original, { encoding: "lz9", sha256: sha256(image) });
   await refused("in a way this server does not know");
 
   // The genuine object restores, and so does a plain image from before snapshots were compressed.
@@ -164,6 +165,26 @@ it("refuses to boot a computer with a larger disk than the server allows, or to 
   await t.server.ctx.docs.put(keys.workspace, doc.sk, { ...doc.data, lastSnapshot: { ...stopped.lastSnapshot!, bytes: 1025 * 1024 ** 2 } });
   await rm(join(t.server.ctx.config.dataDir, "computers", lease.computerId), { recursive: true });
   await expect(t.service.acquire("fits", { holder: "test" })).rejects.toMatchObject({ message: expect.stringContaining("larger than the 1024 MiB this server allows") });
+});
+
+it("starts no real computer while the data volume is nearly full", async () => {
+  // The mock stands in for a provider with real disks; only those are held to the floor.
+  const real = Object.assign(new MockProvider(), { name: "unkernel" as const });
+  const boot = async (env: Record<string, string>, provider = real) => {
+    const dataDir = await mkdtemp(join(tmpdir(), "botyard-hardening-"));
+    dirs.push(dataDir);
+    const server = await createTestApp({ modules: [coordinatorModule(provider)], config: { dataDir, hostId: "one", env: { BOTYARD_COMPUTERS: "mock", ...env } } });
+    apps.push(server);
+    await server.ctx.docs.put(keys.workspace, keys.bot("a"), { id: "a", name: "a", computer: ComputerSpec.parse({}) });
+    return server.ctx.services.coordinator!.acquire("a", { holder: "test" });
+  };
+  // More than any volume has free.
+  await expect(boot({ BOTYARD_COMPUTER_MIN_FREE_MIB: String(2 ** 40) })).rejects.toMatchObject({
+    code: "capacity", message: expect.stringMatching(/^The server has \d+ MiB of disk space left and starts no computer below 1099511627776 MiB\. An admin needs to free space or enlarge the data volume\.$/),
+  });
+  await (await boot({ BOTYARD_COMPUTER_MIN_FREE_MIB: "0" })).release();
+  await (await boot({ BOTYARD_COMPUTER_MIN_FREE_MIB: String(2 ** 40) }, new MockProvider() as never)).release();
+  await expect(boot({ BOTYARD_COMPUTER_MIN_FREE_MIB: "-1" })).rejects.toThrow("BOTYARD_COMPUTER_MIN_FREE_MIB must be a whole number, 0 or more.");
 });
 
 it("clears the working files a killed process left in a computer's folder before it boots", async () => {

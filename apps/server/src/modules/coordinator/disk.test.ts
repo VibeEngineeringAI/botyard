@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { copyImage, copyImageSync, dataRuns, DiskError, isZero, MiB, prepareDisk } from "./disk.ts";
-import { packImage, stallTimer, unpackImage } from "./snapshot.ts";
+import { imageChecksum, packImage, stallTimer, unpackImage } from "./snapshot.ts";
 
 let dir: string;
 beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), "botyard-disk-")); });
@@ -60,25 +60,25 @@ it("copies an image byte for byte without filling in its holes", async () => {
   }
 });
 
-it("packs an image to a fraction of its size and unpacks it sparse and identical", async () => {
+it("packs an image to a fraction of its size as it is read, and unpacks it sparse and identical", async () => {
   const image = join(dir, "data.img");
   await sparseImage(image);
-  const packed = await packImage(image, join(dir, "packed.zst"));
-  expect(packed.imageBytes).toBe(40 * MiB);
-  expect(packed.storedBytes).toBe((await stat(join(dir, "packed.zst"))).size);
-  expect(packed.storedBytes).toBeLessThan(2.1 * MiB);
-  expect(packed.sha256).toBe(await sha256(join(dir, "packed.zst")));
+  const checksum = await imageChecksum(image);
+  expect(checksum).toEqual({ bytes: 40 * MiB, sha256: await sha256(image) });
+  const stored = Buffer.from(await new Response(packImage(image).body).arrayBuffer());
+  expect(stored.length).toBeLessThan(2.1 * MiB);
+  // Nothing was written next to the image on the way.
+  expect(await readdir(dir)).toEqual(["data.img"]);
 
-  const stored = await readFile(join(dir, "packed.zst"));
   const unpack = (target: string, bytes: number, encoding: string | undefined, source: Uint8Array = stored) =>
     unpackImage(new Blob([source as BlobPart]).stream(), join(dir, target), { encoding, imageBytes: bytes, signal: new AbortController().signal, onProgress() {} });
-  expect((await unpack("back.img", 40 * MiB, "zstd")).sha256).toBe(packed.sha256);
-  expect(await sha256(join(dir, "back.img"))).toBe(await sha256(image));
+  expect((await unpack("back.img", 40 * MiB, "zstd")).sha256).toBe(checksum.sha256);
+  expect(await sha256(join(dir, "back.img"))).toBe(checksum.sha256);
   expect(await allocated(join(dir, "back.img"))).toBeLessThan(4 * MiB);
 
   // A plain image, as stored before snapshots were compressed, comes back sparse too.
   const plain = await readFile(image);
-  await unpack("plain.img", 40 * MiB, undefined, plain);
+  expect((await unpack("plain.img", 40 * MiB, undefined, plain)).sha256).toBe(checksum.sha256);
   expect(await sha256(join(dir, "plain.img"))).toBe(await sha256(image));
   expect(await allocated(join(dir, "plain.img"))).toBeLessThan(4 * MiB);
 
@@ -132,6 +132,7 @@ it("boots a disk at its old size when it cannot be grown, without touching it", 
 it.skipIf(!hasE2fsprogs)("creates a sparse ext4 disk and grows it in place with its files intact", async () => {
   const disk = join(dir, "data.img");
   expect(await prepareDisk(disk, 64)).toEqual({ bytes: 64 * MiB, change: "created" });
+  expect(await allocated(disk)).toBeLessThan(4 * MiB);
   const label = () => execFileSync("e2label", [disk]).toString().trim();
   expect(label()).toBe("kwdata");
   // debugfs writes a file into the image without mounting it.
@@ -152,4 +153,15 @@ it.skipIf(!hasE2fsprogs)("creates a sparse ext4 disk and grows it in place with 
   // The grown file system is clean.
   execFileSync("e2fsck", ["-f", "-n", disk], { stdio: "ignore" });
   expect((await readdir(dir)).sort()).toEqual(["data.img", "out", "payload"]);
+});
+
+it("fails the reader of a packed image when the image cannot be read or the transfer is given up", async () => {
+  await expect(new Response(packImage(join(dir, "missing.img")).body).arrayBuffer()).rejects.toThrow();
+  const image = join(dir, "data.img");
+  await writeFile(image, randomBytes(8 * MiB));
+  const packed = packImage(image);
+  const reader = packed.body.getReader();
+  await reader.read();
+  packed.destroy();
+  await expect((async () => { for (;;) if ((await reader.read()).done) return "ended"; })()).rejects.toThrow();
 });

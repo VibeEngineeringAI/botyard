@@ -146,7 +146,9 @@ export async function prepareDisk(disk: string, sizeMiB: number, env?: NodeJS.Pr
     if (!current) {
       const file = await open(tmp, "wx", 0o600);
       try { await file.truncate(wanted); } finally { await file.close(); }
-      await run("mkfs.ext4", ["-q", "-L", "kwdata", tmp], { env });
+      // mkfs would write the journal out as zeros (64 MiB on a 2 GiB disk). The new file reads
+      // as zeros already, so leaving that out is safe and a disk starts at under 2 MiB on the host.
+      await run("mkfs.ext4", ["-q", "-L", "kwdata", "-E", "lazy_journal_init=1", tmp], { env });
       await rename(tmp, disk);
       return { bytes: wanted, change: "created" };
     }
