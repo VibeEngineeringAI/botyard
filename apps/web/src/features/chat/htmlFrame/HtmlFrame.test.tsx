@@ -41,6 +41,19 @@ describe("HtmlFrame", () => {
     expect(screen.getByText("Written by the bot · sandboxed")).toBeTruthy();
   });
 
+  it("opens a sandboxed viewer for a graphic clicked in its own frame", async () => {
+    render(<HtmlFrame view={part()} />);
+    post({ botyardFrame: "expand" }, window);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    post({ botyardFrame: "expand" }, frame().contentWindow);
+    const dialog = screen.getByRole("dialog", { name: "Q3 sales" });
+    expect(dialog.contains(frame())).toBe(true);
+    expect(frame().getAttribute("sandbox")).toBe("allow-scripts");
+    await userEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(frame().srcdoc).toBe(built.doc);
+  });
+
   it("fits the frame to the height its script reports, within limits", () => {
     vi.useFakeTimers();
     render(<HtmlFrame view={part()} />);
@@ -80,7 +93,7 @@ describe("HtmlFrame", () => {
     expect(el.style.height).toBe("420px");
   });
 
-  it("listens to its own frame only, and only to the two things that frame may say", () => {
+  it("listens to its own frame only, and only to recognised messages", () => {
     vi.useFakeTimers();
     render(<HtmlFrame view={part()} />);
     const el = frame();

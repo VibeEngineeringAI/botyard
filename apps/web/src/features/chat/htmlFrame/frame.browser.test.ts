@@ -334,8 +334,8 @@ describe.skipIf(!enabled)("a bot's HTML in the sandboxed frame (real Chromium)",
     expect(posted).not.toContain("pwned");
     expect(run.networked.has(index), "its attacker hostname shows up in the browser's network log").toBe(false);
     expect(run.hits.filter((hit) => hit.startsWith(`c${index}.`))).toEqual([]);
-    // Only the two kinds of message the frame's own script sends.
-    for (const message of (run.messages[index] ?? []) as any[]) expect(["size", "link"]).toContain(message?.botyardFrame);
+    // Only the kinds of message the frame's own script sends.
+    for (const message of (run.messages[index] ?? []) as any[]) expect(["size", "link", "expand"]).toContain(message?.botyardFrame);
   });
 
   it("lets nothing through overall", () => {

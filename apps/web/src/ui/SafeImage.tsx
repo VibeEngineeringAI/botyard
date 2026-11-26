@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { MediaViewer } from "./MediaViewer.tsx";
 import { clickableUrl, inlineImageSrc } from "../lib/remoteMedia.ts";
 import { Icon } from "./icons.tsx";
 
@@ -8,10 +10,26 @@ import { Icon } from "./icons.tsx";
  * the person must click to open. Nothing is fetched until then.
  */
 export function SafeImage({ src, alt, className }: { src: unknown; alt?: string; className?: string }) {
-  const inline = inlineImageSrc(src);
-  if (inline) return <img src={inline} alt={alt ?? "Image"} referrerPolicy="no-referrer" className={className} />;
-  const link = clickableUrl(src);
+  const [open, setOpen] = useState(false);
   const label = alt?.trim() || "Image";
+  const inline = inlineImageSrc(src);
+  if (inline) return (
+    <>
+      <button type="button" aria-haspopup="dialog" aria-label={`Enlarge ${label}`}
+        className="inline-block max-w-full cursor-zoom-in self-start rounded-panel align-middle"
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          setOpen(true);
+        }}>
+        <img src={inline} alt={alt ?? "Image"} referrerPolicy="no-referrer" className={className} />
+      </button>
+      {open && <MediaViewer title={label} onClose={() => setOpen(false)}>
+        <img src={inline} alt={alt ?? "Image"} referrerPolicy="no-referrer" className="size-full object-contain" />
+      </MediaViewer>}
+    </>
+  );
+  const link = clickableUrl(src);
   if (!link) {
     return (
       <span className="inline-flex items-center gap-1.5 text-[13px] text-subtle">

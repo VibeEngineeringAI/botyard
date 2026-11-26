@@ -226,6 +226,26 @@ describe("images in messages", () => {
     }
   });
 
+  it("enlarges an image attachment, zooms and fits it, and reopens at the fitted size", async () => {
+    show(botMessage([{ type: "file", mediaType: "image/png", filename: "Plot", url: PIXEL }]));
+    const trigger = await screen.findByRole("button", { name: "Enlarge Plot" });
+    await userEvent.click(trigger);
+    const dialog = within(screen.getByRole("dialog", { name: "Plot" }));
+    expect(dialog.getByAltText("Plot").getAttribute("src")).toBe(PIXEL);
+    const plus = dialog.getByRole("button", { name: "Zoom in" });
+    for (let step = 0; step < 4; step++) await userEvent.click(plus);
+    expect(dialog.getByLabelText("Zoom level").textContent).toBe("400%");
+    expect((plus as HTMLButtonElement).disabled).toBe(true);
+    await userEvent.click(dialog.getByRole("button", { name: "Zoom out" }));
+    expect(dialog.getByLabelText("Zoom level").textContent).toBe("300%");
+    await userEvent.click(dialog.getByRole("button", { name: "Fit" }));
+    expect(dialog.getByLabelText("Zoom level").textContent).toBe("100%");
+    await userEvent.click(plus);
+    await userEvent.click(dialog.getByRole("button", { name: "Close" }));
+    await userEvent.click(trigger);
+    expect(screen.getByLabelText("Zoom level").textContent).toBe("100%");
+  });
+
   it("applies the same rule to images in people's messages", async () => {
     const m: ChatMessage = {
       id: "u",

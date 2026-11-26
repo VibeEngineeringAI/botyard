@@ -2,11 +2,11 @@
  * A page of HTML a bot wrote (the `show_html` tool), shown inline in the chat.
  * Everything about keeping that page harmless is in document.ts, policy.ts
  * and sanitize.ts. This component only places the frame and listens to the
- * two things the frame's script may say: how tall the page is, and that a
- * link was clicked.
+ * frame’s size reports and clicks on links or graphics.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "../../../lib/theme.ts";
+import { MediaViewer } from "../../../ui/MediaViewer.tsx";
 import { Icon } from "../../../ui/index.ts";
 import { str, type ToolView } from "../tools.ts";
 import { buildFrame, FRAME_MIN_HEIGHT, FRAME_SANDBOX, openableLink, readFrameMessage } from "./document.ts";
@@ -37,6 +37,8 @@ export function HtmlFrame({ view }: { view: ToolView }) {
   // Sanitised and wrapped once per page and theme; null when it cannot be made safe here.
   const doc = useMemo(() => (ready && html ? buildFrame(html, theme) : null), [ready, html, theme]);
 
+  const [expanded, setExpanded] = useState(false);
+  const expandButton = useRef<HTMLButtonElement>(null);
   const frame = useRef<HTMLIFrameElement>(null);
   const budget = useRef(MESSAGE_BUDGET);
   const [height, setHeight] = useState(STARTING_HEIGHT);
@@ -64,11 +66,14 @@ export function HtmlFrame({ view }: { view: ToolView }) {
       const message = readFrameMessage(event.data);
       if (!message) return;
       if (message.kind === "size") {
+        if (expanded) return;
         heard = true;
         pending = message.height;
         const wait = RESIZE_EVERY_MS - (Date.now() - lastApplied);
         if (wait <= 0) apply();
         else timer ??= setTimeout(apply, wait);
+      } else if (message.kind === "expand") {
+        setExpanded(true);
       } else {
         // The link is only ever shown; a person opens it, with the address in front of them.
         setLink(openableLink(message.href));
@@ -76,14 +81,14 @@ export function HtmlFrame({ view }: { view: ToolView }) {
     };
     window.addEventListener("message", onMessage);
     const silent = setTimeout(() => {
-      if (!heard) setHeight(SILENT_HEIGHT);
+      if (!expanded && !heard) setHeight(SILENT_HEIGHT);
     }, SILENT_AFTER_MS);
     return () => {
       window.removeEventListener("message", onMessage);
       clearTimeout(silent);
       clearTimeout(timer);
     };
-  }, [doc]);
+  }, [doc, expanded]);
 
   if (failed) {
     return (
@@ -103,6 +108,34 @@ export function HtmlFrame({ view }: { view: ToolView }) {
   }
 
   const target = link ? URL.parse(link) : null;
+  const linkNotice = target && (
+    <p role="status" className="m-0 flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-line bg-surface px-3 py-2 text-[13px]">
+      <span className="text-subtle">The page links to</span>
+      <strong className="min-w-0 break-all font-semibold">{target.host}</strong>
+      <a href={target.href} target="_blank" rel="noopener noreferrer nofollow" className="font-medium" title={target.href}>
+        Open link
+      </a>
+      <button type="button" onClick={() => setLink(null)} className="ml-auto cursor-pointer rounded-control px-1.5 py-0.5 text-[12px] text-subtle hover:bg-sunken">
+        Dismiss
+      </button>
+      <span className="basis-full truncate font-mono text-[12px] text-subtle">{target.href}</span>
+    </p>
+  );
+  const page = doc && (
+    <iframe
+      ref={frame}
+      title={title}
+      // Scripts only: never allow-same-origin (see policy.ts). The document's own policy admits a single script, ours.
+      sandbox={FRAME_SANDBOX}
+      srcDoc={doc}
+      // No browser feature is handed to the frame: no camera, microphone, location, clipboard, fullscreen.
+      allow=""
+      referrerPolicy="no-referrer"
+      loading={expanded ? "eager" : "lazy"}
+      className="block w-full border-0"
+      style={{ height: expanded ? "100%" : Math.max(FRAME_MIN_HEIGHT, height) }}
+    />
+  );
   return (
     <figure className="m-0 flex min-w-0 flex-col overflow-hidden rounded-panel border border-line bg-ground">
       <figcaption className="flex items-center gap-2 border-b border-line bg-surface px-3 py-1.5 text-[12px] text-subtle">
@@ -112,42 +145,32 @@ export function HtmlFrame({ view }: { view: ToolView }) {
           <Icon.Shield size={13} />
           <span className="max-sm:sr-only">Written by the bot · sandboxed</span>
         </span>
+        {doc && <button ref={expandButton} type="button" aria-haspopup="dialog" onClick={() => setExpanded(true)}
+          className="shrink-0 cursor-zoom-in rounded-control px-1.5 py-0.5 font-medium text-ink hover:bg-sunken">
+          Expand
+        </button>}
         <button type="button" aria-expanded={showSource} onClick={() => setShowSource((open) => !open)} className="shrink-0 cursor-pointer rounded-control px-1.5 py-0.5 font-medium text-ink hover:bg-sunken">
           {showSource ? "Hide source" : "Source"}
         </button>
       </figcaption>
-      {doc ? (
-        <iframe
-          ref={frame}
-          title={title}
-          // Scripts only: never allow-same-origin (see policy.ts). The document's own policy admits a single script, ours.
-          sandbox={FRAME_SANDBOX}
-          srcDoc={doc}
-          // No browser feature is handed to the frame: no camera, microphone, location, clipboard, fullscreen.
-          allow=""
-          referrerPolicy="no-referrer"
-          loading="lazy"
-          className="block w-full border-0"
-          style={{ height: Math.max(FRAME_MIN_HEIGHT, height) }}
-        />
-      ) : (
+      {doc && expanded && (
+        <>
+          <div aria-hidden="true" style={{ height }} />
+          <MediaViewer title={title} onClose={() => {
+            setExpanded(false);
+            expandButton.current?.focus();
+          }} notice={linkNotice}>
+            {page}
+          </MediaViewer>
+        </>
+      )}
+      {doc && !expanded && page}
+      {!doc && (
         <p role="note" className="m-0 px-3 py-2.5 text-[13px] text-subtle">
           This page can&rsquo;t be shown safely in this browser, so it isn&rsquo;t shown. Its source is below.
         </p>
       )}
-      {target && (
-        <p role="status" className="m-0 flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-line bg-surface px-3 py-2 text-[13px]">
-          <span className="text-subtle">The page links to</span>
-          <strong className="min-w-0 break-all font-semibold">{target.host}</strong>
-          <a href={target.href} target="_blank" rel="noopener noreferrer nofollow" className="font-medium" title={target.href}>
-            Open link
-          </a>
-          <button type="button" onClick={() => setLink(null)} className="ml-auto cursor-pointer rounded-control px-1.5 py-0.5 text-[12px] text-subtle hover:bg-sunken">
-            Dismiss
-          </button>
-          <span className="basis-full truncate font-mono text-[12px] text-subtle">{target.href}</span>
-        </p>
-      )}
+      {!expanded && linkNotice}
       {(showSource || !doc) && (
         <pre className="m-0 max-h-80 overflow-auto whitespace-pre-wrap break-words border-t border-line bg-surface px-3 py-2.5 font-mono text-[12px] leading-relaxed">{html}</pre>
       )}
