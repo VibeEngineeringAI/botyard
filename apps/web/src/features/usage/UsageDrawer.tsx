@@ -1,8 +1,9 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import type { RoutingDecision, UsageCounters, UsageDimension } from "@botyard/core";
+import { listPrice, tokenCharge, type ListPrice, type RoutingDecision, type UsageCounters, type UsageDimension } from "@botyard/core";
 import { api, type UsageQuery } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, DefinitionList, Drawer, Icon, QueryState, SectionLabel } from "../../ui/index.ts";
+import { useProfileMap } from "../models/hooks.ts";
 import { tokens } from "../models/logic.ts";
 import { DIMENSIONS, count, filterOf, fold, money, periodLabel, sortValue, spend, type Group, type Span, type UsageFilters } from "./logic.ts";
 import type { Named } from "./names.ts";
@@ -55,6 +56,7 @@ export function UsageDrawer({ group, dimension, span, rangeLabel, filters, named
     getNextPageParam: (last) => last.cursor,
   });
   const items = calls.data?.pages.flatMap((page) => page.items) ?? [];
+  const priceOf = usePriceOf();
   const t = group.total;
 
   return (
@@ -145,7 +147,7 @@ export function UsageDrawer({ group, dimension, span, rangeLabel, filters, named
                         </span>
                       </span>
                       <span className="flex shrink-0 flex-col items-end font-mono text-[12px]">
-                        <span>{callCost(d)}</span>
+                        <span>{callCost(d, priceOf(d))}</span>
                         <span className="text-subtle">
                           {tokens(d.inputTokens ?? 0)} / {tokens(d.outputTokens ?? 0)}
                         </span>
@@ -168,8 +170,22 @@ export function UsageDrawer({ group, dimension, span, rangeLabel, filters, named
   );
 }
 
-/** One call's cost in the same words as the totals: "≈" for an estimate, "No price" when unknown. */
-export function callCost(d: RoutingDecision): string {
-  if (d.costUsd === undefined) return (d.inputTokens ?? 0) + (d.outputTokens ?? 0) > 0 ? "No price" : "$0";
-  return `${d.costEstimated ? "≈ " : ""}${money(d.costUsd)}`;
+/**
+ * One call's cost in the same words as the totals: "≈" for an estimate, "No
+ * price" when unknown. A call stored without a cost (from before models had a
+ * default price) is estimated at `price`, as the totals count it.
+ */
+export function callCost(d: RoutingDecision, price?: ListPrice): string {
+  const input = d.inputTokens ?? 0;
+  const output = d.outputTokens ?? 0;
+  if (d.costUsd !== undefined) return `${d.costEstimated ? "≈ " : ""}${money(d.costUsd)}`;
+  if (input + output <= 0) return "$0";
+  return price ? `≈ ${money(tokenCharge(price, { input, cacheRead: d.cacheReadTokens ?? 0, cacheWrite: d.cacheWriteTokens ?? 0, output }))}` : "No price";
+}
+
+/** The price a call to a model is charged at when it carries no cost: its profile's own, else the provider's published one. */
+function usePriceOf(): (d: RoutingDecision) => ListPrice | undefined {
+  const providers = useQuery({ queryKey: qk.providers.all, queryFn: api.providers.list });
+  const profiles = useProfileMap();
+  return (d) => (d.chosen.profileId ? profiles.get(d.chosen.profileId)?.price : undefined) ?? listPrice(providers.data?.items.find((p) => p.id === d.chosen.provider)?.kind, d.chosen.model);
 }

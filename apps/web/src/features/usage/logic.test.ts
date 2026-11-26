@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { UsageCounters, UsageRow } from "@botyard/core";
+import { decision } from "../models/testkit.ts";
+import { callCost } from "./UsageDrawer.tsx";
 import { SERIES_SLOTS, ZERO, assignSlots, filterOf, fold, money, niceCeiling, parseUsageSearch, periodLabel, spanOf, spend, spendNotes, weight } from "./logic.ts";
 
 const counters = (over: Partial<UsageCounters>): UsageCounters => ({ ...ZERO, ...over });
@@ -92,16 +94,27 @@ describe("the words for a cost", () => {
   });
   it("say where a total comes from and what it leaves out", () => {
     expect(spendNotes(counters({ costUsd: 3, estimatedUsd: 1, unpricedRequests: 4, unpricedTokens: 2_000_000 }))).toEqual([
-      "$1.00 estimated from your price lists, $2.00 reported by the provider.",
+      "$1.00 estimated from published or your own prices, $2.00 reported by the provider.",
       "Not included: 4 calls (2M tokens) to models with no price.",
     ]);
-    expect(spendNotes(counters({ costUsd: 3, estimatedUsd: 3 }))).toEqual(["Estimated from the prices on your model profiles."]);
+    expect(spendNotes(counters({ costUsd: 3, estimatedUsd: 3 }))).toEqual(["Estimated from published API prices, or your own where a profile sets one."]);
     expect(spendNotes(counters({ costUsd: 3 }))).toEqual(["As reported by the provider."]);
     expect(spendNotes(counters({ unpricedRequests: 2, unpricedTokens: 900 }))).toEqual(["2 calls (900 tokens) to models with no price, so the cost is not known."]);
     expect(spendNotes(ZERO)).toEqual([]);
   });
   it("format amounts of any size", () => {
     expect([money(0), money(0.00421), money(3.2), money(1240.4)]).toEqual(["$0", "$0.0042", "$3.20", "$1,240"]);
+  });
+});
+
+describe("one call's cost", () => {
+  it("is the stored cost, an estimate at the model's price when the call was stored without one, or unknown", () => {
+    const tokens = { inputTokens: 100_000, cacheReadTokens: 40_000, outputTokens: 10_000 };
+    expect(callCost(decision("a", { costUsd: 0.2, costEstimated: false }))).toBe("$0.20");
+    expect(callCost(decision("b", { costUsd: 0.2, costEstimated: true }))).toBe("≈ $0.20");
+    expect(callCost(decision("c", { ...tokens, costUsd: undefined }), { inputPerMTok: 0.75, outputPerMTok: 4.5, cacheReadPerMTok: 0.075 })).toBe("≈ $0.09");
+    expect(callCost(decision("d", { ...tokens, costUsd: undefined }))).toBe("No price");
+    expect(callCost(decision("e", { inputTokens: 0, outputTokens: 0, costUsd: undefined }))).toBe("$0");
   });
 });
 

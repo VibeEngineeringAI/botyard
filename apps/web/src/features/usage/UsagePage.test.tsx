@@ -100,7 +100,7 @@ describe("UsagePage", () => {
 
     const charts = screen.getByRole("region", { name: "Usage over time" });
     expect(within(charts).getByText("≈ $3.25")).toBeTruthy();
-    expect(within(charts).getByText("$0.50 estimated from your price lists, $2.75 reported by the provider.")).toBeTruthy();
+    expect(within(charts).getByText("$0.50 estimated from published or your own prices, $2.75 reported by the provider.")).toBeTruthy();
     expect(within(charts).getByText("Not included: 3 calls (10k tokens) to models with no price.")).toBeTruthy();
     expect(within(charts).getByText("78.5k")).toBeTruthy();
     expect(within(charts).getByText("72k in, 6.5k out. 12k of the input was read from a provider's cache.")).toBeTruthy();

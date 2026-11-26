@@ -451,9 +451,19 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     if (isMember()) return forbidden();
     if (p === "/api/providers") {
       const provider = (id: string, name: string, kind: string, baseUrl: string) => ({ id, name, kind, baseUrl, headers: {}, hasApiKey: true, createdAt: at(-20_000), updatedAt: at(-20_000) });
-      return json({ items: [provider("p_or", "OpenRouter", "openrouter", "https://openrouter.ai/api/v1"), provider("p_ant", "Anthropic", "anthropic", "https://api.anthropic.com/v1"), provider("p_oai", "OpenAI", "openai", "https://api.openai.com/v1")] });
+      return json({ items: [provider("p_or", "OpenRouter", "openrouter", "https://openrouter.ai/api/v1"), provider("p_ant", "Anthropic", "anthropic", "https://api.anthropic.com/v1"), provider("p_oai", "OpenAI", "openai", "https://api.openai.com/v1"), provider("p_local", "Workshop server", "openai-compatible", "http://workshop.internal:11434/v1")] });
     }
-    if (p === "/api/models/policies" || p === "/api/models/profiles") return json({ items: [] });
+    if (p === "/api/models/policies") return json({ items: [] });
+    if (p === "/api/models/profiles") {
+      // One priced by the admin, two at the provider's published price, one nobody publishes a price for.
+      const profile = (id: string, label: string, provider: string, model: string, tier: string, price?: object) => ({ id, label, provider, model, tier, contextTokens: 1_000_000, supports: { tools: true, images: true, reasoning: true }, ...(price ? { price } : {}), enabled: true, notes: "", createdAt: at(-20_000), updatedAt: at(-20_000) });
+      return json({ items: [
+        profile("pf_opus", "Claude Opus 5.5", "p_ant", "claude-opus-5-5", "large"),
+        profile("pf_mini", "GPT-5.4 mini", "p_oai", "gpt-5.4-mini", "small"),
+        profile("pf_astra", "GPT-6.2 Astra", "p_oai", "gpt-6.2-astra", "large", { inputPerMTok: 6, outputPerMTok: 30, cacheReadPerMTok: 0.3 }),
+        profile("pf_local", "Qwen (workshop)", "p_local", "qwen3-coder:30b", "small"),
+      ] });
+    }
   }
   if (/^\/api\/providers\/[^/]+\/models$/.test(p)) return json({ items: [] });
   // Usage and the calls behind it: admins only, like on the server.

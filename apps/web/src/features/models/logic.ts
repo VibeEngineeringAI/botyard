@@ -9,6 +9,7 @@ import {
   type ComplexityReason,
   type ComplexitySignals,
   type ComplexityTier,
+  type ListPrice,
   type ModelPolicy,
   type ModelProfile,
   type ModelTier,
@@ -245,6 +246,13 @@ export function usd(n: number | undefined): string {
 /** Price per million tokens as typed by an admin: "3", "0.25". */
 export function perMTok(n: number): string {
   return `$${String(Math.round(n * 1000) / 1000)}`;
+}
+
+/** A published price in words: "$8 in, $0.40 cached, $40 out (more for prompts over 272k tokens)". */
+export function priceText(price: ListPrice): string {
+  const cached = price.cacheReadPerMTok !== undefined ? `, ${perMTok(price.cacheReadPerMTok)} cached` : "";
+  const long = price.long ? ` (more for prompts over ${tokens(price.long.aboveInputTokens)} tokens)` : "";
+  return `${perMTok(price.inputPerMTok)} in${cached}, ${perMTok(price.outputPerMTok)} out${long}`;
 }
 
 /** Which policies list a profile anywhere. */
