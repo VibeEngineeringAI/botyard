@@ -5,12 +5,13 @@
  * records; it is dropped when this process changes an install (`invalidate`)
  * and, for changes made by other server processes sharing the store, when a
  * revalidation (at most every `revalidateMs`) finds the records changed. In
- * the steady state a call does no I/O at all.
+ * the steady state only bot-created skill permissions need fresh reads.
  */
 import { KEY_PATTERN, keys, type BotCapabilities, type InstalledMcpServer, type InstalledSkill, type MarketplaceItem } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { readSkill, readSnapshot } from "./installed.ts";
 import { contentId, effectiveBots, type BotList, type InstallService, type Installs } from "./installs.ts";
+import { AuthoredAssignments, isAuthored, readAuthored } from "./authored.ts";
 import { expandSpec, parseSkillMarkdown } from "./validate.ts";
 
 type Result = { skills: InstalledSkill[]; mcpServers: InstalledMcpServer[] };
@@ -54,7 +55,13 @@ export class CapabilityCache implements BotCapabilities {
       view.perBot.set(botId, result);
       result.catch(() => view.perBot.delete(botId));
     }
-    return structuredClone(await result);
+    const candidates = await result;
+    const assignments = new AuthoredAssignments(this.ctx.docs);
+    const allowed = await Promise.all(candidates.skills.map(skill => {
+      const install = view.installs.get(skill.itemId)!.data;
+      return !isAuthored(install) || assignments.allows(install, botId);
+    }));
+    return structuredClone({ skills: candidates.skills.filter((_, i) => allowed[i]), mcpServers: candidates.mcpServers });
   }
 
   private async current(): Promise<View> {
@@ -116,12 +123,15 @@ export class CapabilityCache implements BotCapabilities {
       const contentKey = `${install.type}:${itemId}@${install.version}`;
 
       if (install.type === "skill") {
-        if (install.authoredItem) {
-          const main = install.authoredItem.skill?.files.find(file => file.path === "SKILL.md");
+        if (install.authoredItem !== undefined) {
+          const item = readAuthored(install);
+          const main = item?.skill?.files.find((file) => file.path === "SKILL.md");
           const parsed = main && parseSkillMarkdown(main.content);
-          if (!parsed) throw new Error("The bot-created skill has no readable instructions.");
-          const { name, description } = install.authoredItem;
-          skills.push({ itemId, name, description, instructions: parsed.body, files: {} });
+          if (!item || !parsed) {
+            this.ctx.log("marketplace", "a bot-created skill record is malformed; skipping it", { itemId });
+            continue;
+          }
+          skills.push({ itemId, name: item.name, description: item.description, instructions: parsed.body, files: {} });
           continue;
         }
         const skill = await this.cached(view, contentKey, () => readSkill(this.ctx.objects, itemId, contentId(install)));

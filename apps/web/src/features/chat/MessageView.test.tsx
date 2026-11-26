@@ -50,7 +50,21 @@ describe("MessageView", () => {
       input: { name: "Weekly digest", instructions }, approval: { id: "approval" },
     }]));
     expect(await screen.findByText(/everyone in this workspace can read/)).toBeTruthy();
-    expect(screen.getByText(instructions)).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Skill instructions" }).textContent).toBe(instructions);
+    expect(screen.getByText(/installs the skill on Atlas/)).toBeTruthy();
+  });
+
+  it("shows the prompt, schedule, timezone and first run before a routine starts", async () => {
+    show(botMessage([{
+      type: "tool-create_routine", toolCallId: "schedule", state: "approval-requested",
+      input: { name: "Daily digest", cron: "0 9 * * *", prompt: "Summarize yesterday's tickets." },
+      approval: { id: "approval", requestReason: "If approved now, the first scheduled run is Wednesday at 9:00 AM (UTC)." },
+    }]));
+    expect(await screen.findByText("Atlas wants to start a scheduled routine")).toBeTruthy();
+    expect(screen.getByText("UTC")).toBeTruthy();
+    expect(screen.getByText("0 9 * * *")).toBeTruthy();
+    expect(screen.getByText("Summarize yesterday's tickets.")).toBeTruthy();
+    expect(screen.getByText(/first scheduled run is Wednesday/)).toBeTruthy();
   });
 
   it("renders user text with @mentions highlighted", async () => {

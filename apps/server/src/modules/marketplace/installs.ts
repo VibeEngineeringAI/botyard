@@ -16,10 +16,10 @@
  * versions are removed after it; a crash in between leaves only unreferenced
  * objects in the interrupted operation's private prefix.
  */
-import { ConditionFailedError, MAX_TRANSACT_OPS, keys, mayManage, newId, type Doc, type Install, type MarketplaceItem, type PublicInstall, type TransactOp, type Viewer } from "@botyard/core";
+import { ConditionFailedError, MAX_TRANSACT_OPS, keys, mayManage, newId, type Bot, type Doc, type Install, type MarketplaceItem, type PublicInstall, type TransactOp, type Viewer } from "@botyard/core";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
-import type { AuthoredInstall } from "./authored.ts";
+import { AuthoredAssignments, assignerOf, BOT_SKILL_SOURCE, isAuthored, REVISION_KEY, type AuthoredInstall } from "./authored.ts";
 import type { Catalog } from "./catalog.ts";
 import { materialize, readSnapshot, removeMaterialized } from "./installed.ts";
 import { expandSpec } from "./validate.ts";
@@ -43,7 +43,7 @@ type StoredInstall = AuthoredInstall & { snapshotId?: string };
 export const contentId = (install: StoredInstall) => install.snapshotId ?? install.version;
 
 export function toPublic(install: StoredInstall): PublicInstall {
-  const { secretsEnc, snapshotId: _snapshotId, authoredItem: _authoredItem, ...rest } = install;
+  const { secretsEnc, snapshotId: _snapshotId, authoredItem: _authoredItem, assignedBy: _assignedBy, allAssignedBy: _allAssignedBy, ...rest } = install;
   return { ...rest, secretNames: Object.keys(secretsEnc).sort() };
 }
 
@@ -57,6 +57,11 @@ export function effectiveBots(installs: Installs, bundles: BundleIndex): Map<str
   for (const [id, doc] of installs) {
     if (doc.data.type === "bundle") continue;
     const lists: BotList[] = [doc.data.botIds];
+    // A bundle never extends a bot-created skill: that would put it on bots their managers did not choose.
+    if (isAuthored(doc.data)) {
+      out.set(id, doc.data.botIds);
+      continue;
+    }
     for (const [bundleId, members] of bundles) {
       const bundle = installs.get(bundleId);
       if (bundle && members.includes(id)) lists.push(bundle.data.botIds);
@@ -73,6 +78,8 @@ interface Plan {
   materialize: MarketplaceItem[];
   /** Records the decision depended on without changing them; checked in the transaction. */
   reads: Set<string>;
+  /** Other workspace documents (bots) the decision depended on, at the version read. */
+  checks?: Map<string, number>;
 }
 
 export class InstallService {
@@ -116,14 +123,13 @@ export class InstallService {
   async put(itemId: string, input: { botIds: BotList; secrets?: Record<string, string> | undefined }, viewer: Viewer): Promise<Install> {
     const listed = await this.catalog.get(itemId);
     if (!listed) throw notFound("Marketplace item");
+    if (listed.source === BOT_SKILL_SOURCE) return this.putAuthored(itemId, listed.name, input, viewer);
     const notOwner = (name: string) =>
       new HttpError(403, "not_owner", `Only the person who installed ${name} or an admin can change it.`);
     const botIds = await this.validateBots(input.botIds);
     const changes = await this.commit(async (installs, bundles, now) => {
-      if (listed.source === "workspace:bots" && !installs.get(itemId)?.data.authoredItem) throw notFound("Marketplace item");
       const pinned = async (entry: MarketplaceItem): Promise<MarketplaceItem> => {
         const current = installs.get(entry.id)?.data;
-        if (current?.authoredItem) return current.authoredItem;
         if (!current || current.version !== entry.version) return entry;
         const snapshot = await readSnapshot(this.ctx.objects, entry.id, contentId(current));
         if (!snapshot) throw new HttpError(409, "missing_snapshot", "The installed item snapshot could not be read.");
@@ -136,6 +142,9 @@ export class InstallService {
       for (const id of item.bundle?.items ?? []) {
         const member = await this.catalog.get(id);
         if (!member) throw new HttpError(409, "bundle_incomplete", `${item.name} includes "${id}", which is not in the catalog.`);
+        if (member.source === BOT_SKILL_SOURCE || isAuthored(installs.get(id)?.data)) {
+          throw new HttpError(409, "bundle_incomplete", `${item.name} includes a skill created by a workspace bot, which bundles cannot install.`);
+        }
         const entry = await pinned(member);
         if (entry.type === "bundle") throw new HttpError(409, "bundle_incomplete", `${item.name} includes another bundle, which is not supported.`);
         members.set(id, entry);
@@ -173,6 +182,64 @@ export class InstallService {
         }
       }
       return plan;
+    });
+    return changes.get(itemId)!;
+  }
+
+  /**
+   * Bot lists of a bot-created skill. Anyone may add it to or remove it from
+   * the bots they manage; only an admin may change other people's bots or
+   * choose "all". Who made each assignment is recorded (see authored.ts).
+   */
+  private async putAuthored(itemId: string, name: string, input: { botIds: BotList; secrets?: Record<string, string> | undefined }, viewer: Viewer): Promise<Install> {
+    if (Object.keys(input.secrets ?? {}).length) throw new HttpError(400, "invalid_request", `${name} has no secrets.`);
+    const admin = viewer.role === "admin";
+    if (input.botIds === "all" && !admin) {
+      throw new HttpError(403, "forbidden", `Only an admin can put ${name} on every bot. Choose the bots you manage instead.`);
+    }
+    const requested: BotList = input.botIds === "all" ? "all" : [...new Set(input.botIds)].sort();
+    if (requested !== "all" && requested.length > MAX_BOTS_PER_INSTALL) {
+      throw new HttpError(400, "invalid_request", `An install can name at most ${MAX_BOTS_PER_INSTALL} bots.`);
+    }
+    const changes = await this.commit(async (installs, _bundles, now) => {
+      const current = installs.get(itemId)?.data;
+      if (!current || !isAuthored(current)) throw notFound("Marketplace item");
+      const assignments = new AuthoredAssignments(this.ctx.docs);
+      const targets = await assignments.targets(current);
+      if (targets === "all" && !admin) {
+        throw new HttpError(403, "not_owner", `An admin put ${name} on every bot. Only an admin can change that.`);
+      }
+      const before = new Set(targets === "all" ? [] : targets);
+      const after = new Set(requested === "all" ? [] : requested);
+      const added = [...after].filter((id) => !before.has(id));
+      const removed = [...before].filter((id) => !after.has(id));
+      const checks = new Map<string, number>();
+      for (const id of [...added, ...removed]) {
+        const bot = await assignments.bot(id);
+        if (!bot) {
+          // Removing a bot that no longer exists is harmless cleanup.
+          if (after.has(id)) throw new HttpError(400, "invalid_request", `Bot ${id} does not exist.`);
+          continue;
+        }
+        if (admin) continue;
+        if (!mayManage(viewer, bot.data.createdBy)) {
+          throw new HttpError(403, "not_owner", `You can only add ${name} to bots you manage, or remove it from them.`);
+        }
+        checks.set(bot.sk, bot.version);
+      }
+      if (checks.size > MAX_TRANSACT_OPS - 2) {
+        throw new HttpError(400, "too_many_changes", `Change at most ${MAX_TRANSACT_OPS - 2} bots per save.`);
+      }
+      const assignedBy: Record<string, string> = {};
+      // Kept bots keep their recorded assigner: saving the list must not lend this person's authority to someone else's choice.
+      for (const id of after) {
+        const assigner = before.has(id) ? assignerOf(current, id) : viewer.userId;
+        if (assigner) assignedBy[id] = assigner;
+      }
+      const { allAssignedBy: _all, assignedBy: _assigned, ...rest } = current;
+      const record: StoredInstall = { ...rest, botIds: requested, assignedBy, updatedAt: now };
+      if (requested === "all") record.allAssignedBy = viewer.userId;
+      return { changes: new Map([[itemId, record]]), materialize: [], reads: new Set(), checks };
     });
     return changes.get(itemId)!;
   }
@@ -255,7 +322,6 @@ export class InstallService {
       installedAt: current?.installedAt ?? now,
       updatedAt: now,
     };
-    if (current?.authoredItem) record.authoredItem = current.authoredItem;
     if (current?.version !== item.version) record.snapshotId = `${item.version}@${newId("copy", now)}`;
     else if (current.snapshotId) record.snapshotId = current.snapshotId;
     if (viaBundle) record.viaBundle = viaBundle;
@@ -286,7 +352,7 @@ export class InstallService {
   private async commit(build: (installs: Installs, bundles: BundleIndex, now: number) => Promise<Plan>): Promise<Map<string, StoredInstall | null>> {
     for (let attempt = 0; attempt < 8; attempt++) {
       // Version conditions on individual records cannot distinguish delete/recreate.
-      const revision = await this.ctx.docs.get(keys.workspace, "marketplace#revision");
+      const revision = await this.ctx.docs.get(keys.workspace, REVISION_KEY);
       const installs = await this.load();
       const bundles = await this.bundleIndex(installs);
       const now = this.ctx.now();
@@ -307,7 +373,8 @@ export class InstallService {
         if (doc && !plan.changes.has(id)) ops.push({ type: "check", sk: keys.install(id), condition: { version: doc.version } });
       }
       if (ops.length === 0) return plan.changes;
-      ops.push({ type: "put", sk: "marketplace#revision", data: {}, condition: revision ? { version: revision.version } : "absent" });
+      for (const [sk, version] of plan.checks ?? []) ops.push({ type: "check", sk, condition: { version } });
+      ops.push({ type: "put", sk: REVISION_KEY, data: {}, condition: revision ? { version: revision.version } : "absent" });
       if (ops.length > MAX_TRANSACT_OPS) throw new HttpError(400, "too_many_changes", "This change touches too many installs at once. Uninstall some bundles first.");
       const staged: StoredInstall[] = [];
 

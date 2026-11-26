@@ -6,12 +6,13 @@ import marketplace from "../marketplace/index.ts";
 import routines from "../routines/index.ts";
 import webhooks from "../webhooks/index.ts";
 import { creationTools } from "./creation.ts";
-import { readChunks, startHarness, type Harness } from "./test-helpers.ts";
+import type { ChatOptions } from "./engine.ts";
+import { readChunks, scripted, startHarness, type Harness } from "./test-helpers.ts";
 
 let h: Harness;
 afterEach(async () => { await h?.close(); });
-async function setup() {
-  h = await startHarness({}, {}, undefined, [queue, marketplace, routines, webhooks]);
+async function setup(options: ChatOptions = {}) {
+  h = await startHarness(options, {}, undefined, [queue, marketplace, routines, webhooks]);
   const alice = await h.addUser("alice");
   const bot = await h.addBot("Atlas", { createdBy: alice.userId });
   async function direct(viewer: Viewer) {
@@ -107,4 +108,50 @@ it("withholds creation tools from other users and unattended runs", async () => 
   expect(chunks.some(c => c.toolName === "create_routine")).toBe(false);
   await h.ctx.services.runner!.run({ botId: bot.id, ownerId: "alice", prompt: message, trigger: { type: "routine", ref: "parent" } });
   expect((await h.call("GET", "routines")).items).toHaveLength(0);
+});
+
+it.each([false, true])("waits for the decision on scheduled work (approve=%s)", async approved => {
+  const input = { name: "Standup", prompt: "Summarize incidents.", cron: "0 9 * * 1-5", timezone: "America/Chicago" };
+  const model = scripted([{ tool: "create_routine", input }, { text: "Done." }]);
+  const { alice, direct } = await setup({ resolveModel: () => model });
+  const id = await direct(alice);
+  const chunks = await readChunks(await h.send(id, "Schedule weekday incident reports", {}, alice));
+  const request = chunks.find(chunk => chunk.type === "tool-approval-request");
+  expect(request?.reason).toContain("America/Chicago");
+  expect(request?.reason).toContain("9:00 AM");
+  const list = () => h.call("GET", "routines", undefined, 200, alice);
+  expect((await list()).items).toHaveLength(0);
+  const stored = (await h.messages(id, alice)).flatMap(m => m.parts).find(part => part.state === "approval-requested");
+  expect(stored).toMatchObject({ input, approval: { requestReason: request.reason } });
+  h.clock.time += 7 * 86_400_000;
+  await h.call("POST", `conversations/${id}/approvals`, { toolCallId: request.toolCallId, approved }, 200, alice);
+  await h.idle();
+  const { items } = await list();
+  expect(items).toHaveLength(approved ? 1 : 0);
+  if (approved) {
+    expect(items[0]).toMatchObject({ enabled: true, prompt: input.prompt, trigger: { type: "schedule", cron: input.cron, timezone: input.timezone } });
+    expect(items[0].nextRunAt).toBeGreaterThan(h.ctx.now());
+  }
+});
+
+it.each(["routine", "webhook"] as const)("compares %s retries with the current resource after edits", async kind => {
+  const { alice, bot, direct } = await setup();
+  const conversation = await direct(alice);
+  const send = async (name: string, prompt: string) => readChunks(await h.send(conversation, `create a ${kind} "${name}": ${prompt}`, {}, alice));
+  const result = (chunks: Awaited<ReturnType<typeof readChunks>>) => chunks.find(chunk => chunk.type === "tool-output-available")?.output;
+  const original = result(await send("Review", "Original prompt."));
+  const path = `${kind}s/${original.id}`;
+  const newPrompt = "Check production errors.";
+  const patch = kind === "routine" ? { prompt: newPrompt } : { target: { type: "bot", botId: bot.id, promptTemplate: newPrompt } };
+  await h.call("PATCH", path, patch, 200, alice);
+  expect((await send("Review", "Original prompt.")).find(c => c.type === "tool-output-error")?.errorText).toContain("different settings");
+  expect(result(await send("Review", newPrompt))).toMatchObject({ id: original.id, created: false });
+  await h.call("PATCH", path, { name: "Production review" }, 200, alice);
+  expect(result(await send("Production review", newPrompt))).toMatchObject({ id: original.id, name: "Production review", created: false });
+  const replacement = result(await send("Review", "Original prompt."));
+  expect(replacement.created).toBe(true);
+  expect(replacement.id).not.toBe(original.id);
+  await h.call("PATCH", path, { enabled: false }, 200, alice);
+  expect((await send("Production review", newPrompt)).find(c => c.type === "tool-output-error")?.errorText).toContain("different settings");
+  expect((await h.call("GET", path, undefined, 200, alice)).enabled).toBe(false);
 });

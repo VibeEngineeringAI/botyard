@@ -43,7 +43,7 @@ import {
   type MessageAuthor,
 } from "@botyard/core";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
-import { creationTools } from "./creation.ts";
+import { creationTools, routineApproval } from "./creation.ts";
 import { update } from "../../lib/http.ts";
 import {
   assess,
@@ -599,9 +599,12 @@ export class ChatEngine {
 
     try {
       const approvalTools = [...new Set([...bot.requireApprovalFor, "create_skill"])].filter((name) => name in tools);
-      const toolApproval = Object.fromEntries(
+      const configuredApprovals = Object.fromEntries(
         approvalTools.map((name) => [name, request.mode === "unattended" ? ({ type: "denied", reason: UNATTENDED_DENIAL } as const) : ("user-approval" as const)]),
       );
+      const toolApproval = tools.create_routine && attended
+        ? { ...configuredApprovals, create_routine: (input: unknown) => routineApproval(input, ctx.now(), approvalTools.includes("create_routine")) }
+        : configuredApprovals;
       const toolNames = Object.keys(tools);
       const hasTools = toolNames.length > 0;
 

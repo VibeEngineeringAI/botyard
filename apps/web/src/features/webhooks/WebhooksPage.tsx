@@ -39,7 +39,8 @@ export function targetSummary(e: PublicWebhookEndpoint, bots: ReadonlyMap<string
 }
 
 function EndpointList() {
-  const endpoints = useQuery({ queryKey: qk.webhooks.list, queryFn: api.webhooks.list, refetchOnMount: "always" });
+  // Chat can create an endpoint in another tab. The workspace event stream has no endpoint-change event.
+  const endpoints = useQuery({ queryKey: qk.webhooks.list, queryFn: api.webhooks.list, refetchOnMount: "always", refetchInterval: 30_000 });
   const routines = useQuery({ queryKey: qk.routines.list, queryFn: api.routines.list });
   const { byId: bots } = useBotMap();
   const routineMap = new Map((routines.data?.items ?? []).map((r) => [r.id, r]));

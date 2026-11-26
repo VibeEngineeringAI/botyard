@@ -121,8 +121,8 @@ export function systemPrompt(input: PromptInput): string {
     lines.push(`- message_bot: send a message to another bot and get its reply. You may message: ${input.messageable.map((m) => `${m.name}${m.role ? ` (${m.role})` : ""}`).join(", ")}.`);
   }
   if (input.skills.length) {
-    lines.push("- Skills: instructions for specific tasks. When one applies, call load_skill with its name before you start, then follow it. read_skill_file reads its other files.");
-    for (const skill of input.skills) lines.push(`  - ${skill.name}: ${skill.description}`);
+    lines.push("- Skills: instructions for specific tasks. When one applies, call load_skill with its item ID before you start, then follow it. read_skill_file reads its other files.");
+    for (const skill of input.skills) lines.push(`  - ${skill.name}: ${skill.description} (item ID: ${skill.itemId})`);
   }
   if (input.toolNames.includes("offer_choices")) {
     lines.push(
