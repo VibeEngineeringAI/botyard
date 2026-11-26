@@ -10,6 +10,8 @@
  *   auth=signed-out  no session: the app shows sign-in
  *   auth=setup       a server with no users yet: the app shows first-run setup
  *   sso=1            the server also offers single sign-on ("Pocket ID")
+ *   waiting=1        every chat has a message that was sent while a bot was answering and is not read yet
+ *                    (add working=<botId> so a bot is answering)
  */
 import { forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage, forMemberStreamMetadata, type Bot, type Checkpoint, type Computer, type Conversation, type Message, type PublicUser, type PublicWebhookEndpoint, type Routine, type RoutineRun } from "@botyard/core";
 import { setFetch } from "../lib/api.ts";
@@ -22,6 +24,7 @@ interface FixtureOptions {
   as: "admin" | "member";
   auth: "signed-in" | "signed-out" | "setup";
   sso: boolean;
+  waiting?: boolean;
 }
 function options(): FixtureOptions {
   try {
@@ -375,6 +378,12 @@ function chatStream(): Response {
 const isMember = () => options().as === "member";
 const streamMeta = (meta: Record<string, unknown>) => (isMember() ? forMemberStreamMetadata(meta) : meta);
 const botsFor = () => (isMember() ? fixtureBots.map((b) => forMemberBot(b) as Bot) : fixtureBots);
+/** A message sent while a bot was answering (PROTOCOL.md §15), as the messages route lists it. */
+const waitingFor = (id: string, textOf = "Use the staging numbers, not production."): Message => ({
+  ...msg(`wait_${id}`, id, user, [text(textOf)], Date.now()),
+  userId: viewer().id,
+  parts: [text(textOf), { type: "data-botyard-client-id", data: `c_${id}` }, { type: "data-botyard-waiting", data: { mode: "steer", addressed: [] } }],
+});
 const messagesFor = (id: string) => (fixtureMessages[id] ?? []).map((m) => (isMember() ? forMemberMessage(m) : m));
 const checkpointsFor = (id: string) =>
   (fixtureCheckpoints[id] ?? []).map((cp) => (isMember() ? forMemberCheckpoint(cp) : cp));
@@ -418,7 +427,11 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
   }
   if (p === "/api/users") return isMember() ? forbidden() : json({ items: fixtureUsers });
   if (p === "/api/events") return new Response(new ReadableStream({ start() {} }), { headers: { "Content-Type": "text/event-stream" } });
-  if (p === "/api/chat" && method === "POST") return chatStream();
+  if (p === "/api/chat" && method === "POST") {
+    const sent = JSON.parse(String(init?.body ?? "{}")) as { id?: string; detached?: boolean; message?: { parts?: { text?: string }[] } };
+    if (sent.detached) return json({ waiting: waitingFor(sent.id ?? "c_atlas", sent.message?.parts?.[0]?.text) }, 202);
+    return chatStream();
+  }
   if (p === "/api/bots") return json({ items: botsFor() });
   if ((m = p.match(/^\/api\/bots\/([^/]+)$/))) {
     const b = botsFor().find((x) => x.id === m![1]);
@@ -472,7 +485,7 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     const c = fixtureConversations.find((x) => x.id === m![1]);
     return c ? json(c) : json({ error: { code: "not_found", message: "That chat doesn't exist." } }, 404);
   }
-  if ((m = p.match(/^\/api\/conversations\/([^/]+)\/messages$/))) return json({ items: messagesFor(m[1]!) });
+  if ((m = p.match(/^\/api\/conversations\/([^/]+)\/messages$/))) return json({ items: messagesFor(m[1]!), ...(opts.waiting ? { waiting: [waitingFor(m[1]!)] } : {}) });
   if ((m = p.match(/^\/api\/conversations\/([^/]+)\/checkpoints$/))) return json({ items: checkpointsFor(m[1]!) });
   if ((m = p.match(/^\/api\/conversations\/([^/]+)\/compact$/)))
     return json({ error: { code: "nothing_to_compact", message: "There is nothing to summarise yet." } }, 409);
@@ -514,6 +527,7 @@ export function maybeInstallFixtures(): void {
         as: params.get("as") === "member" ? "member" : "admin",
         auth: auth === "signed-out" || auth === "setup" ? auth : "signed-in",
         sso: params.get("sso") === "1",
+        waiting: params.get("waiting") === "1",
       } satisfies FixtureOptions),
     );
   }
