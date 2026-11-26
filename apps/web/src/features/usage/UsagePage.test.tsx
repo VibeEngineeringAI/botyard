@@ -187,6 +187,19 @@ describe("UsagePage", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("opens a usage chart and reads the series in the enlarged view", async () => {
+    server();
+    renderWithProviders(<Harness initial={{ range: "7d", by: "bot" }} />);
+    const label = "Requests per day by bot";
+    await userEvent.click(await screen.findByRole("img", { name: label }));
+    const dialog = within(screen.getByRole("dialog", { name: label }));
+    await userEvent.click(dialog.getByRole("button", { name: "Zoom in" }));
+    dialog.getByRole("img", { name: label }).focus();
+    await userEvent.keyboard("{ArrowLeft}");
+    expect(dialog.getByRole("img").getAttribute("aria-describedby")).toBeTruthy();
+    expect(dialog.getByLabelText("Zoom level").textContent).toBe("150%");
+  });
+
   it("reads out one column of a chart with the arrow keys", async () => {
     server();
     renderWithProviders(<Harness initial={{ range: "7d", by: "bot" }} />);

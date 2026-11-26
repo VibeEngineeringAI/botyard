@@ -1,4 +1,5 @@
-import { useId, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useId, useMemo, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { MediaViewer } from "../../ui/MediaViewer.tsx";
 import { cn } from "../../lib/cn.ts";
 import { niceCeiling, periodLabel } from "./logic.ts";
 
@@ -23,18 +24,35 @@ export interface UsageChartProps {
   className?: string;
 }
 
+export function UsageChart(props: UsageChartProps) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="flex flex-col gap-1">
+      {open && <div aria-hidden="true" className="h-[140px]" />}
+      <MediaViewer expanded={open} title={props.label} onClose={() => setOpen(false)}>
+        <ChartPlot {...props} className={open ? "h-full grid-rows-[1fr_auto] p-4" : props.className}
+          onExpand={open ? undefined : () => setOpen(true)} />
+      </MediaViewer>
+      <button type="button" aria-haspopup="dialog" aria-label={`Enlarge ${props.label}`} onClick={() => setOpen(true)}
+        className="touch-target self-end cursor-zoom-in rounded-control px-1.5 py-0.5 text-[12px] text-subtle hover:bg-sunken hover:text-ink">
+        Enlarge
+      </button>
+    </div>
+  );
+}
+
 /**
  * Stacked columns over time. One scale, a 2px gap between touching marks, and
  * a readout of every series for the column under the pointer (or reached with
  * the arrow keys). The table below the charts has the same figures.
  */
-export function UsageChart({ label, periods, series, value, format, className }: UsageChartProps) {
+function ChartPlot({ label, periods, series, value, format, className, onExpand }: UsageChartProps & { onExpand?: () => void }) {
   const [active, setActive] = useState<number | null>(null);
   const readoutId = useId();
-  const columns = periods.map((period) => {
+  const columns = useMemo(() => periods.map((period) => {
     const values = series.map((s) => value(s.key, period));
     return { period, values, total: values.reduce((sum, v) => sum + v, 0) };
-  });
+  }), [periods, series, value]);
   const max = niceCeiling(Math.max(0, ...columns.map((c) => c.total)));
   const empty = columns.every((c) => c.total === 0);
   const dense = columns.length > 45;
@@ -46,6 +64,11 @@ export function UsageChart({ label, periods, series, value, format, className }:
     setActive(Math.min(columns.length - 1, Math.max(0, Math.floor(((e.clientX - box.left) / box.width) * columns.length))));
   };
   const step = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (onExpand && (e.key === "Enter" || e.key === " ")) {
+      e.preventDefault();
+      onExpand();
+      return;
+    }
     const move = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
     if (e.key === "Escape") setActive(null);
     if (!move) return;
@@ -62,7 +85,7 @@ export function UsageChart({ label, periods, series, value, format, className }:
         <span>{format(max / 2)}</span>
         <span>0</span>
       </div>
-      <div className="relative h-[120px]">
+      <div className={cn("relative", onExpand && "h-[120px]")}>
         <div aria-hidden="true" className="pointer-events-none absolute inset-0 flex flex-col justify-between">
           <span className="border-t border-line" />
           <span className="border-t border-line" />
@@ -70,6 +93,9 @@ export function UsageChart({ label, periods, series, value, format, className }:
         </div>
         <div
           role="img"
+          aria-keyshortcuts={onExpand ? "Enter Space" : undefined}
+          onClick={onExpand}
+          title={onExpand ? "Enlarge chart" : undefined}
           tabIndex={0}
           aria-label={label}
           aria-describedby={shown ? readoutId : undefined}
@@ -78,7 +104,7 @@ export function UsageChart({ label, periods, series, value, format, className }:
           onPointerLeave={() => setActive(null)}
           onBlur={() => setActive(null)}
           onKeyDown={step}
-          className="absolute inset-0 flex items-end rounded-[2px] outline-offset-4"
+          className={cn("absolute inset-0 flex items-end rounded-[2px] outline-offset-4", onExpand && "cursor-zoom-in")}
         >
           {columns.map((column, index) => (
             <div key={column.period} className={cn("flex h-full min-w-0 flex-1 items-end justify-center", dense ? "px-[0.5px]" : "px-px", index === active && "bg-sunken")}>
