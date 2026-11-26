@@ -57,7 +57,9 @@ function baseStyles(theme: FrameTheme): string {
     `:root{color-scheme:${theme};${tokens};--radius:10px;--font-sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;` +
     "--font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}" +
     // An 8px gutter so focus rings and shadows are not cut off at the frame's edge. The page itself has no background.
-    "html{margin:0;padding:8px;background:transparent;color:var(--foreground);font:14px/1.5 var(--font-sans);-webkit-text-size-adjust:100%}" +
+    // The scrollbar's space is kept whether or not one is drawn. Otherwise a drawing that scales with the width
+    // overflows the height it reported the moment the scrollbar goes away, and the scrollbar stays for good.
+    "html{margin:0;padding:8px;scrollbar-gutter:stable both-edges;background:transparent;color:var(--foreground);font:14px/1.5 var(--font-sans);-webkit-text-size-adjust:100%}" +
     "body{margin:0}*,*::before,*::after{box-sizing:border-box}img,svg,canvas{max-width:100%}table{border-collapse:collapse}"
   );
 }
