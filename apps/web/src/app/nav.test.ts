@@ -13,6 +13,7 @@ describe("active navigation section", () => {
     ["/webhooks", "/routines", "/more"],
     ["/webhooks/wh_1", "/routines", "/more"],
     ["/marketplace/skill-x", "/marketplace", "/more"],
+    ["/usage", "/usage", "/more"],
     ["/settings", "/settings", "/more"],
     ["/account", "/account", "/more"],
     ["/more", null, "/more"],

@@ -1,0 +1,214 @@
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { useState } from "react";
+import { afterEach, describe, expect, it } from "vitest";
+import type { TaskKind, UsageCounters, UsageDimension, UsageReport, UsageRow, UsageSubjectMonth } from "@botyard/core";
+import { applyEventToCache } from "../../lib/events.ts";
+import { renderWithProviders } from "../../test/render.tsx";
+import { mockApi, resetFetch } from "../../test/mockApi.ts";
+import { atlas, decision, haiku, providers } from "../models/testkit.ts";
+import { ZERO, type UsageSearch } from "./logic.ts";
+import { UsagePage } from "./UsagePage.tsx";
+
+afterEach(resetFetch);
+
+const today = new Date().toISOString().slice(0, 10);
+const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+
+interface Entry extends UsageCounters {
+  period: string;
+  userId: string | null;
+  botId: string;
+  provider: string;
+  model: string;
+  task: TaskKind;
+}
+const entry = (over: Partial<Entry>): Entry => ({ ...ZERO, period: today, userId: "u_admin", botId: "bot_atlas", provider: "prv_or", model: haiku.model, task: "chat", requests: 1, ...over });
+
+/** Ada chats with Atlas on a priced model (partly estimated); Mo uses a model with no price; a routine belongs to nobody. */
+const entries: Entry[] = [
+  entry({ requests: 10, inputTokens: 40_000, cacheReadTokens: 12_000, outputTokens: 4_000, costUsd: 2, estimatedUsd: 0.5 }),
+  entry({ period: yesterday, requests: 5, inputTokens: 20_000, outputTokens: 1_000, costUsd: 1, task: "tool-use" }),
+  entry({ userId: "u_member", botId: "bot_juno", provider: "prv_local", model: "local/tiny", requests: 4, failed: 1, inputTokens: 9_000, outputTokens: 1_000, unpricedRequests: 3, unpricedTokens: 10_000 }),
+  entry({ userId: null, botId: "bot_juno", task: "unattended", requests: 2, inputTokens: 3_000, outputTokens: 500, costUsd: 0.25 }),
+];
+
+function server(data: Entry[] = entries) {
+  const reports: URLSearchParams[] = [];
+  const callQueries: URLSearchParams[] = [];
+  let current = data;
+  const report = (query: URLSearchParams): UsageReport => {
+    const by = (query.get("by") ?? "").split(",").filter(Boolean) as UsageDimension[];
+    const bucket = query.get("bucket") as UsageReport["bucket"];
+    const groups = new Map<string, UsageRow>();
+    for (const e of current) {
+      if (query.has("userId") && (query.get("userId") === "none" ? e.userId !== null : e.userId !== query.get("userId"))) continue;
+      if ((query.get("botId") ?? e.botId) !== e.botId || (query.get("model") ?? e.model) !== e.model || (query.get("task") ?? e.task) !== e.task) continue;
+      const group = {
+        ...(bucket === "all" ? {} : { period: e.period }),
+        ...(by.includes("user") ? { userId: e.userId } : {}),
+        ...(by.includes("bot") ? { botId: e.botId } : {}),
+        ...(by.includes("model") || by.includes("provider") ? { provider: e.provider } : {}),
+        ...(by.includes("model") ? { model: e.model } : {}),
+        ...(by.includes("task") ? { task: e.task } : {}),
+      };
+      const key = JSON.stringify(Object.values(group));
+      const row = groups.get(key) ?? { ...group, ...ZERO };
+      for (const field of Object.keys(ZERO) as (keyof UsageCounters)[]) row[field] += e[field];
+      groups.set(key, row);
+    }
+    return { from: query.get("from")!, to: query.get("to")!, bucket, by, rows: [...groups.values()], hourlyDays: 7 };
+  };
+  const api = mockApi({
+    "GET /api/usage": (_b, url) => (reports.push(url.searchParams), report(url.searchParams)),
+    "GET /api/usage/subjects/:kind/:id": (_b, url): UsageSubjectMonth => ({
+      kind: "user", id: url.pathname.split("/").at(-1)!, month: today.slice(0, 7),
+      total: { ...ZERO, requests: 40, costUsd: 7.5, estimatedUsd: 1 }, days: { [today.slice(8)]: { ...ZERO, requests: 10, costUsd: 2 } },
+    }),
+    "GET /api/routing/decisions": (_b, url) => {
+      callQueries.push(url.searchParams);
+      return { items: [decision("rd_1", { at: Date.now() - 60_000, costUsd: 0.2, costEstimated: true }), decision("rd_2", { at: Date.now() - 120_000, task: "title", costUsd: undefined, inputTokens: 900, outputTokens: 12 })] };
+    },
+    "GET /api/users": () => ({ items: [{ id: "u_admin", name: "Ada Admin" }, { id: "u_member", name: "Mo Member" }] }),
+    "GET /api/bots": () => ({ items: [atlas, { ...atlas, id: "bot_juno", name: "Juno" }] }),
+    "GET /api/providers": () => ({ items: providers }),
+    "GET /api/models/profiles": () => ({ items: [haiku] }),
+    "GET /api/models/policies": () => ({ items: [] }),
+  });
+  return { ...api, reports, callQueries, set: (next: Entry[]) => (current = next), main: () => reports.filter((q) => q.get("bucket") !== "all").at(-1)! };
+}
+
+/** The page with its address state held here, as the route holds it in the URL. */
+function Harness({ initial = { range: "30d", by: "user" } }: { initial?: UsageSearch }) {
+  const [search, setSearch] = useState<UsageSearch>(initial);
+  return (
+    <>
+      <output data-testid="search">{JSON.stringify(search)}</output>
+      <UsagePage search={search} onSearch={setSearch} />
+    </>
+  );
+}
+const search = () => JSON.parse(screen.getByTestId("search").textContent!) as UsageSearch;
+const rowsOf = (table: HTMLElement) => within(table).getAllByRole("row").slice(1).map((r) => within(r).getAllByRole("cell").map((cell) => cell.textContent));
+
+describe("UsagePage", () => {
+  it("shows spend, tokens and requests for the range, with estimates and unknown costs said as such", async () => {
+    const api = server();
+    renderWithProviders(<Harness />);
+    const table = await screen.findByRole("table", { name: "Usage by person" });
+    expect(Object.fromEntries(api.main())).toMatchObject({ bucket: "day", by: "user", to: today });
+
+    const charts = screen.getByRole("region", { name: "Usage over time" });
+    expect(within(charts).getByText("≈ $3.25")).toBeTruthy();
+    expect(within(charts).getByText("$0.50 estimated from your price lists, $2.75 reported by the provider.")).toBeTruthy();
+    expect(within(charts).getByText("Not included: 3 calls (10k tokens) to models with no price.")).toBeTruthy();
+    expect(within(charts).getByText("78.5k")).toBeTruthy();
+    expect(within(charts).getByText("72k in, 6.5k out. 12k of the input was read from a provider's cache.")).toBeTruthy();
+    expect(within(charts).getByText("21")).toBeTruthy();
+    expect(within(charts).getByText("1 got no answer from any model.")).toBeTruthy();
+    expect(within(charts).getAllByRole("img").map((chart) => chart.getAttribute("aria-label"))).toEqual(["Spend per day by person", "Tokens per day by person", "Requests per day by person"]);
+    expect(within(screen.getByRole("list", { name: "Colours by person" })).getAllByRole("listitem").map((li) => li.textContent)).toEqual(["Ada Admin", "Mo Member", "No person"]);
+
+    // Highest spend first; a model with no price is "No price", never $0.
+    expect(rowsOf(table)).toEqual([
+      ["Ada Admin", "1565k tok", "60k", "12k", "5k", "≈ $3.00"],
+      ["No personWork in conversations that belong to nobody", "23.5k tok", "3k", "—", "500", "$0.25"],
+      ["Mo Member", "410k tok", "9k", "—", "1k", "No price3 calls, 10k tokens"],
+      ["Total", "21", "72k", "12k", "6.5k", "≈ $3.25+ 3 calls with no price"],
+    ]);
+  });
+
+  it("splits by another dimension, narrows with the filters, and sorts and searches the table", async () => {
+    const api = server();
+    renderWithProviders(<Harness />);
+    await screen.findByRole("table", { name: "Usage by person" });
+
+    await userEvent.click(screen.getByRole("radio", { name: "Model" }));
+    const models = await screen.findByRole("table", { name: "Usage by model" });
+    expect(api.main().get("by")).toBe("model");
+    expect(rowsOf(models).map((cells) => cells[0])).toEqual(["HaikuOpenRouter · anthropic/claude-haiku-5.5", "local/tinyRemoved provider", "Total"]);
+
+    await userEvent.click(within(models).getByRole("button", { name: "Requests" }));
+    await userEvent.click(within(models).getByRole("button", { name: "Requests" }));
+    expect(rowsOf(models).map((cells) => cells[1])).toEqual(["410k tok", "1768.5k tok", "21"]);
+    expect(within(models).getByRole("columnheader", { name: /Requests/ }).getAttribute("aria-sort")).toBe("ascending");
+
+    await userEvent.type(screen.getByRole("textbox", { name: "Find a model" }), "tiny");
+    expect(rowsOf(models)).toHaveLength(1);
+    await userEvent.clear(screen.getByRole("textbox", { name: "Find a model" }));
+
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Filter by bot" }), "bot_juno");
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Filter by person" }), "none");
+    await waitFor(() => expect(Object.fromEntries(api.main())).toMatchObject({ by: "model", botId: "bot_juno", userId: "none" }));
+    await waitFor(() => expect(rowsOf(screen.getByRole("table", { name: "Usage by model" }))).toHaveLength(1));
+    expect(search()).toEqual({ range: "30d", by: "model", botId: "bot_juno", userId: "none" });
+
+    await userEvent.click(screen.getByRole("radio", { name: "12 months" }));
+    await waitFor(() => expect(api.main().get("bucket")).toBe("month"));
+    expect(api.main().get("from")!.endsWith("-01")).toBe(true);
+    await userEvent.click(screen.getByRole("button", { name: /Clear filters/ }));
+    expect(search()).toEqual({ range: "12m", by: "model" });
+  });
+
+  it("opens a row: its figures, this month, what it is made of and the calls behind it", async () => {
+    const api = server();
+    renderWithProviders(<Harness />);
+    const table = await screen.findByRole("table", { name: "Usage by person" });
+    await userEvent.click(within(table).getByRole("button", { name: "Details for Ada Admin" }));
+    const drawer = within(await screen.findByRole("dialog", { name: "Ada Admin" }));
+    expect(search().open).toBe("u_admin");
+
+    expect(within(drawer.getByRole("region", { name: "Totals" })).getByText("≈ $3.00")).toBeTruthy();
+    const month = await drawer.findByRole("region", { name: "This month" });
+    await waitFor(() => expect(month.textContent).toContain("≈ $7.50 · 40 requests"));
+    expect(month.textContent).toContain("$2.00 · 10 requests");
+    expect(api.calls.some((c) => c.path === "/api/usage/subjects/user/u_admin")).toBe(true);
+
+    const byTask = await drawer.findByRole("region", { name: "By task" });
+    expect(within(byTask).getAllByRole("listitem").map((li) => li.textContent)).toEqual(["Chat10 · 44k tok≈ $2.00", "Tool use5 · 21k tok$1.00"]);
+    expect(Object.fromEntries(api.reports.find((q) => q.get("by") === "bot,model,task")!)).toMatchObject({ bucket: "all", userId: "u_admin" });
+
+    // The calls are asked for with the row's own filter and the page's range.
+    const calls = await drawer.findByRole("list", { name: "Calls" });
+    const asked = Object.fromEntries(api.callQueries.at(-1)!);
+    expect(asked).toMatchObject({ userId: "u_admin", limit: "20" });
+    expect(Number(asked.until) - Number(asked.since)).toBe(30 * 86_400_000);
+    expect(within(calls).getAllByRole("button").map((b) => b.textContent)).toEqual([expect.stringContaining("≈ $0.20"), expect.stringContaining("No price")]);
+
+    await userEvent.click(within(calls).getAllByRole("button")[0]!);
+    const one = await screen.findByRole("dialog", { name: "Routing decision" });
+    expect(within(one).getByText(/Message text is not available here by design/)).toBeTruthy();
+    await userEvent.click(within(one).getByRole("button", { name: "Close" }));
+
+    // Back on the row; narrowing the page to it filters by the person and splits by bot.
+    await userEvent.click(within(await screen.findByRole("dialog", { name: "Ada Admin" })).getByRole("button", { name: "Show only this on the page" }));
+    expect(search()).toEqual({ range: "30d", by: "bot", userId: "u_admin" });
+    expect(await screen.findByRole("table", { name: "Usage by bot" })).toBeTruthy();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("reads out one column of a chart with the arrow keys", async () => {
+    server();
+    renderWithProviders(<Harness initial={{ range: "7d", by: "bot" }} />);
+    const chart = await screen.findByRole("img", { name: "Requests per day by bot" });
+    chart.focus();
+    await userEvent.keyboard("{ArrowLeft}");
+    const plot = within(chart.parentElement!);
+    expect((await plot.findByRole("status")).textContent).toMatch(/Juno6Atlas10Total16$/);
+    await userEvent.keyboard("{ArrowLeft}");
+    expect(plot.getByRole("status").textContent).toMatch(/Atlas5$/);
+    await userEvent.keyboard("{Escape}");
+    expect(plot.queryByRole("status")).toBeNull();
+  });
+
+  it("says so when there is nothing in the range, and refreshes when a call is recorded", async () => {
+    const api = server([]);
+    const { client } = renderWithProviders(<Harness />);
+    // Each chart and the table say it.
+    expect(await screen.findAllByText("No calls in this period")).toHaveLength(4);
+    expect(within(screen.getByRole("region", { name: "Usage over time" })).getByText("$0")).toBeTruthy();
+    api.set(entries);
+    applyEventToCache(client, { type: "routing.decision", decisionId: "rd_9" });
+    expect(await screen.findByRole("table", { name: "Usage by person" })).toBeTruthy();
+  });
+});

@@ -142,7 +142,7 @@ describe("admin-only events and the end of a session", () => {
     const spy = vi.spyOn(client, "invalidateQueries");
     applyEventToCache(client, { type: "models.changed" });
     applyEventToCache(client, { type: "routing.decision", decisionId: "d1" });
-    expect(spy.mock.calls.map((c) => c[0]?.queryKey)).toEqual([qk.models.all, qk.routing.all]);
+    expect(spy.mock.calls.map((c) => c[0]?.queryKey)).toEqual([qk.models.all, qk.routing.all, qk.usage.all]);
   });
 
   it("passes the event name along", async () => {
