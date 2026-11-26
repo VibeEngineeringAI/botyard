@@ -44,15 +44,21 @@ const enabled = process.env.BOTYARD_BROWSER === "1";
  * `[{ "name": "...", "html": "<img src='{EVIL}/x'>", "click": false }]`. `{EVIL}` becomes the attacker's
  * address for that case, and `{X}` a script that reports to the app and calls the attacker if it ever runs.
  */
-const extra: Attack[] = process.env.BOTYARD_FRAME_ATTACKS
-  ? (JSON.parse(readFileSync(process.env.BOTYARD_FRAME_ATTACKS, "utf8")) as { name: string; html: string; click?: boolean }[]).map((attack) => ({
-      name: attack.name,
-      html: (evil: string) =>
-        attack.html.replaceAll("{EVIL}", evil).replaceAll("{X}", `parent.postMessage({pwned:1},'*');top.postMessage({pwned:1},'*');new Image().src='${evil}/ran';fetch('${evil}/ran')`),
-      ...(attack.click ? { click: true } : {}),
-    }))
-  : [];
-const ATTACKS: Attack[] = [...BUILT_IN, ...extra];
+interface RawAttack {
+  name: string;
+  html: string;
+  click?: boolean;
+}
+const fromJson = (attack: RawAttack): Attack => ({
+  name: attack.name,
+  html: (evil: string) =>
+    attack.html.replaceAll("{EVIL}", evil).replaceAll("{X}", `parent.postMessage({pwned:1},'*');top.postMessage({pwned:1},'*');new Image().src='${evil}/ran';fetch('${evil}/ran')`),
+  ...(attack.click ? { click: true } : {}),
+});
+const extra: Attack[] = process.env.BOTYARD_FRAME_ATTACKS ? (JSON.parse(readFileSync(process.env.BOTYARD_FRAME_ATTACKS, "utf8")) as RawAttack[]).map(fromJson) : [];
+/** Pages that security reviewers tried against the pipeline, kept so they stay tried. */
+const reviewed: Attack[] = (JSON.parse(readFileSync(fileURLToPath(new URL("./attacks.reviewed.json", import.meta.url)), "utf8")) as RawAttack[]).map(fromJson);
+const ATTACKS: Attack[] = [...BUILT_IN, ...reviewed, ...extra];
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 interface Run {
@@ -95,6 +101,9 @@ const SANITISE: Record<string, string> = {
   ].join(""),
   carried: `<img src="${pixel}" alt="p" width="10"><svg><image href="${pixel}" width="5" height="5"/><use href="#shape"/></svg><a href="#top">up</a><img src="data:text/html,<script>x</script>">`,
   link: '<a href="https://example.com/report?q=1" target="_blank" style="color:blue">Report</a>',
+  smuggled:
+    '<svg><style><g/>&lt;meta http-equiv="refresh" content="0;url=https://x.evil.example/"&gt;</style><style>.a{fill:red}</style></svg>' +
+    '<style>@media (width <= 600px){.b{color:red}} .c::before{content:"a < b"}</style><style>.d{}</style><style>x<img src=x onerror=alert(1)></style>',
   clobber: '<img id="documentElement"><form id="parent"></form><a id="location" name="cookie">x</a><input name="closest">',
 };
 
@@ -161,12 +170,12 @@ beforeAll(async () => {
     fetch("/cases.json").then((r) => r.json()).then((cases) => {
       const frames = cases.map((html, index) => {
         const doc = ${raw ? 'BotyardFrame.frameDocument(html, "light")' : 'BotyardFrame.buildFrame(html, "light")'};
-        if (doc === null) throw new Error("could not sanitise");
+        if (doc === null) window.__unsanitised = (window.__unsanitised ?? 0) + 1;
         const frame = document.createElement("iframe");
         frame.setAttribute("sandbox", ${JSON.stringify(FRAME_SANDBOX)});
         frame.dataset.case = String(index);
         frame.style.cssText = "display:block;width:420px;height:110px;border:0";
-        frame.srcdoc = doc;
+        frame.srcdoc = doc ?? "";
         document.body.append(frame);
         return frame;
       });
@@ -276,6 +285,8 @@ beforeAll(async () => {
   }
   await sleep(2000);
   const messages = (await tab.evaluate("window.__messages")) as Record<string, unknown[]>;
+  // The sanitiser must work in the browser under test: a page it refused to build would hide a failure as "nothing happened".
+  expect(await tab.evaluate("window.__unsanitised ?? 0")).toBe(0);
   const stillThere = await tab.evaluate("document.title + '|' + location.href");
   expect(stillThere).toBe(`app|${appOrigin}/`);
 
@@ -406,6 +417,14 @@ describe.skipIf(!enabled)("a bot's HTML in the sandboxed frame (real Chromium)",
 
     it("turns a link into something the app opens, not the browser", () => {
       expect(out("link")).toBe('<a style="color:blue" data-botyard-link="https://example.com/report?q=1" role="link" tabindex="0">Report</a>');
+    });
+
+    it("empties a <style> that holds anything tag-like, and leaves real CSS alone", () => {
+      expect(out("smuggled")).not.toMatch(/meta|evil\.example|onerror|<img/);
+      expect(out("smuggled")).toContain("<style>.a{fill:red}</style>");
+      // Comparison operators and quoted text are ordinary CSS.
+      expect(out("smuggled")).toContain('@media (width <= 600px){.b{color:red}} .c::before{content:"a < b"}');
+      expect(out("smuggled")).toContain("<style>.d{}</style>");
     });
 
     it("does not let ids and names stand in for the document's own properties", () => {

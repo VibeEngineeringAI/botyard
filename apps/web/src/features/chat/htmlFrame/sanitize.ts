@@ -77,6 +77,8 @@ const FRAGMENT = /^#[\w.:-]*$/;
 export function openableLink(value: string): string | null {
   const text = value.trim();
   if (!text || text.length > MAX_LINK_LENGTH || !/^https?:\/\//i.test(text)) return null;
+  // No sign-in part, not even an empty one ("https://:@host/"): a link shown to a person names a host and nothing else.
+  if (/^https?:\/\/[^/?#]*@/i.test(text)) return null;
   const url = URL.parse(text);
   if (!url || (url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) return null;
   return url.href.length <= MAX_LINK_LENGTH ? url.href : null;
@@ -109,6 +111,14 @@ function makePurifier(): DOMPurify | undefined {
     const link = openableLink(node.getAttribute("href") ?? node.getAttribute("xlink:href") ?? "");
     if (link) links.set(node, link);
   });
+  instance.addHook("uponSanitizeElement", (node, data) => {
+    // A <style> holds CSS and nothing else. Markup inside one is how a page tries to survive being
+    // written out and read back in (a <style> inside <svg> can hold child elements, and text that
+    // looks like tags). No browser we tested reads such text back as tags, but nothing here should
+    // depend on that, so a <style> with children or tag-like text is emptied.
+    if (data.tagName !== "style" || !(node instanceof Element)) return;
+    if (node.firstElementChild || /<[a-z!/?]/i.test(node.textContent ?? "")) node.textContent = "";
+  });
   instance.addHook("uponSanitizeAttribute", (node, data) => {
     if (ADDRESS_ATTRIBUTES.has(data.attrName) && !addressAllowed(node.nodeName.toLowerCase(), data.attrName, data.attrValue)) data.keepAttr = false;
   });
@@ -128,13 +138,17 @@ function makePurifier(): DOMPurify | undefined {
 
 const SELF_TEST =
   '<a href="https://a.example/" onclick="x()">a</a><script>x()</script><link rel="prerender" href="https://b.example/">' +
-  '<img src="https://c.example/x" onerror="x()"><p style="color:red">kept</p>';
+  '<img src="https://c.example/x" onerror="x()"><p style="color:red">kept</p>' +
+  // Text that would become tags if this DOM wrote it out unescaped (found in review; see the <style> hook).
+  '<svg><style><g/>&lt;meta http-equiv="refresh" content="0;url=https://d.example/"&gt;</style><title>&lt;link rel="prerender"&gt;</title></svg>';
 
 function passesSelfTest(instance: DOMPurify): boolean {
   try {
     const out = clean(instance, SELF_TEST);
     return (
-      !/script|onclick|onerror|<link|href=|[bc]\.example/i.test(out) &&
+      !/script|onclick|onerror|<link|<meta|href=|[bcd]\.example/i.test(out) &&
+      // The title's text must come back escaped, as text.
+      out.includes("&lt;link") &&
       out.includes(`${LINK_ATTRIBUTE}="https://a.example/"`) &&
       out.includes('<p style="color:red">kept</p>')
     );

@@ -62,7 +62,7 @@ describe("the frame document", () => {
 
 describe("links a person may open", () => {
   it("are absolute http or https addresses without credentials", () => {
-    for (const bad of ["javascript:alert(1)", "data:text/html,x", "//evil.example/x", "/relative", "ftp://x/y", "https://user:pw@example.com/", " ", `https://e.example/${"a".repeat(3000)}`]) {
+    for (const bad of ["javascript:alert(1)", "data:text/html,x", "//evil.example/x", "/relative", "ftp://x/y", "https://user:pw@example.com/", "https://:@example.com/", "https://@example.com/", " ", `https://e.example/${"a".repeat(3000)}`]) {
       expect(openableLink(bad), bad).toBeNull();
     }
     expect(openableLink(" https://Example.com/a b ")).toBe("https://example.com/a%20b");
