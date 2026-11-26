@@ -1,5 +1,5 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { callPrice, tokenCharge, type ListPrice, type RoutingDecision, type UsageCounters, type UsageDimension } from "@botyard/core";
+import { callPrice, tokenCharge, type ListPrice, type ModelProfile, type PublicProvider, type RoutingDecision, type UsageCounters, type UsageDimension } from "@botyard/core";
 import { api, type UsageQuery } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, DefinitionList, Drawer, Icon, QueryState, SectionLabel } from "../../ui/index.ts";
@@ -184,8 +184,16 @@ export function callCost(d: RoutingDecision, price?: ListPrice): string {
 }
 
 /** The price a call is charged at when it carries no cost, by the rule the totals are counted with (`callPrice`). */
+export function priceOfCall(
+  d: RoutingDecision,
+  profiles: ReadonlyMap<string, Pick<ModelProfile, "provider" | "model" | "price">>,
+  providers: readonly Pick<PublicProvider, "id" | "kind">[] = [],
+): ListPrice | undefined {
+  return callPrice(d.chosen, d.chosen.profileId ? profiles.get(d.chosen.profileId) : undefined, providers.find((p) => p.id === d.chosen.provider)?.kind);
+}
+
 function usePriceOf(): (d: RoutingDecision) => ListPrice | undefined {
   const providers = useQuery({ queryKey: qk.providers.all, queryFn: api.providers.list });
   const profiles = useProfileMap();
-  return (d) => callPrice(d.chosen, d.chosen.profileId ? profiles.get(d.chosen.profileId) : undefined, providers.data?.items.find((p) => p.id === d.chosen.provider)?.kind);
+  return (d) => priceOfCall(d, profiles, providers.data?.items);
 }
