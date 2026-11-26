@@ -230,6 +230,9 @@ describe("model routing", () => {
     const title = http.seen.find((s) => !s.body.stream)!;
     expect(title.body).toMatchObject({ store: false, max_output_tokens: REASONING_OUTPUT_FLOOR });
     expect(await h.call("GET", `conversations/${id}`)).toMatchObject({ title: "A short title" });
+    // No price was set anywhere: both calls are charged at OpenAI's published price for the model
+    // ($8 in, $40 out per million), so the bot's daily budget counts them. 7 + 5 tokens in, 3 + 3 out.
+    expect((await h.ctx.docs.get<{ usd: number }>(keys.workspace, `spend#${bot.id}#${new Date(h.clock.time).toISOString().slice(0, 10)}`))?.data.usd).toBeCloseTo((12 * 8 + 6 * 40) / 1_000_000, 10);
   });
 
   it("calls OpenRouter with the bot's routing preferences, records the reported cost and enforces maxDailyUsd", async () => {

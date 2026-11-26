@@ -289,3 +289,26 @@ it("the directory and preview agree on task inheritance, enabled profiles, and t
     expect(policyCandidates(pol, task, tier, profiles).map(c => c.profileId)).toEqual(expected);
   }
 });
+
+it("prices a candidate at the provider's published price unless its profile sets one", async () => {
+  const a = await setup();
+  await provider(a.ctx.docs, "p", "openai");
+  await provider(a.ctx.docs, "gateway", "openai-compatible");
+  const listed = await a.profile("gpt-5.4-mini");
+  const custom = await a.profile("gpt-6.2-astra", { price: { inputPerMTok: 6, outputPerMTok: 30 } });
+  const unknown = await a.profile("house-model");
+  const elsewhere = await a.profile("gpt-5.4-mini", { provider: "gateway" });
+  const chosen = await a.policy("Priced", { chat: { standard: [listed.id, custom.id, unknown.id, elsewhere.id] } });
+  expect((await a.request("POST", `policies/${chosen.id}/default`)).status).toBe(200);
+  await a.ctx.docs.put(keys.workspace, keys.bot("b"), bot());
+  const prices = Object.fromEntries((await a.service.resolve("b", "chat", "standard")).candidates.map(c => [`${c.provider}/${c.model}`, c.price]));
+  expect(prices).toEqual({
+    "p/gpt-5.4-mini": { inputPerMTok: 0.75, outputPerMTok: 4.5, cacheReadPerMTok: 0.075 },
+    // The profile's own price wins, as written.
+    "p/gpt-6.2-astra": { inputPerMTok: 6, outputPerMTok: 30 },
+    // Not a published model, and not a first-party endpoint: no price, so the cost stays unknown.
+    "p/house-model": undefined,
+    "gateway/gpt-5.4-mini": undefined,
+  });
+});
+

@@ -1,5 +1,5 @@
 import {
-  keys, TIERED_TASKS, type Bot, type ComplexityTier, type ModelDirectory, type ModelPolicy,
+  keys, listPrice, TIERED_TASKS, type Bot, type ComplexityTier, type ModelDirectory, type ModelPolicy,
   type ModelProfile, type Provider, type ModelRef, type ResolvedModels, type TaskKind,
 } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
@@ -18,8 +18,10 @@ type Snapshot = { profiles: Map<string, ModelProfile>; policies: Map<string, Mod
 export async function providerAvailability(ctx: AppContext) {
   const providers = await queryAll<Pick<Provider, "id" | "kind">>(ctx.docs, keys.workspace, { prefix: keys.provider("") });
   const real = new Set(providers.filter(p => p.data.kind !== "mock").map(p => p.data.id));
+  const kinds = new Map(providers.map(p => [p.data.id, p.data.kind]));
   return {
     demoOnly: real.size === 0,
+    kindOf: (providerId: string) => kinds.get(providerId),
     permitsPin(ref: ModelRef) {
       return real.size === 0 || ref.model !== demo.model || real.has(ref.provider);
     },
@@ -40,7 +42,8 @@ function candidates(snapshot: Snapshot, policy: ModelPolicy | undefined, bot: Bo
       ...(profile && { profileId: profile.id }),
       contextTokens: profile?.contextTokens ?? 128_000,
       supports: profile?.supports ?? supports,
-      price: profile?.price ?? (isDemo ? { inputPerMTok: 0, outputPerMTok: 0 } : undefined),
+      // The profile's own price, else the provider's published one, else none: the cost is then unknown.
+      price: profile?.price ?? (isDemo ? { inputPerMTok: 0, outputPerMTok: 0 } : listPrice(availability.kindOf(ref.provider), ref.model)),
     });
   }
   const route = policy?.tasks[task] ?? policy?.tasks.chat;
