@@ -1,6 +1,6 @@
 import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toToolView } from "../tools.ts";
 import type { ChatPart } from "../types.ts";
 import { FRAME_MAX_HEIGHT } from "./document.ts";
@@ -23,6 +23,9 @@ const post = (data: unknown, source: unknown) => act(() => void window.dispatchE
 beforeEach(() => {
   built.doc = "<!doctype html><body>SAFE</body>";
 });
+afterEach(() => vi.useRealTimers());
+/** Lets a pending height change be applied (they are applied at most every 200 ms). */
+const settle = () => act(() => void vi.advanceTimersByTime(250));
 
 describe("HtmlFrame", () => {
   it("shows the page in a frame that may run scripts but is never given the app's origin or any browser feature", () => {
@@ -35,21 +38,50 @@ describe("HtmlFrame", () => {
     expect(el.hasAttribute("src")).toBe(false);
     expect(el.getAttribute("allow")).toBe("");
     expect(el.getAttribute("referrerpolicy")).toBe("no-referrer");
-    expect(screen.getByText("Sandboxed")).toBeTruthy();
+    expect(screen.getByText("Written by the bot · sandboxed")).toBeTruthy();
   });
 
   it("fits the frame to the height its script reports, within limits", () => {
+    vi.useFakeTimers();
     render(<HtmlFrame view={part()} />);
     const el = frame();
     post({ botyardFrame: "size", height: 312 }, el.contentWindow);
     expect(el.style.height).toBe("312px");
     post({ botyardFrame: "size", height: 9_000_000 }, el.contentWindow);
+    settle();
     expect(el.style.height).toBe(`${FRAME_MAX_HEIGHT}px`);
     post({ botyardFrame: "size", height: -40 }, el.contentWindow);
+    settle();
     expect(el.style.height).toBe("40px");
   });
 
+  it("applies a page's resizing a few times a second at most, ending on the last height it reported", () => {
+    vi.useFakeTimers();
+    render(<HtmlFrame view={part()} />);
+    const el = frame();
+    const seen = new Set<string>();
+    // A page animating its own height: 60 reports in one second.
+    for (let i = 0; i < 60; i++) {
+      post({ botyardFrame: "size", height: 100 + i }, el.contentWindow);
+      act(() => void vi.advanceTimersByTime(16));
+      seen.add(el.style.height);
+    }
+    settle();
+    expect(seen.size).toBeLessThanOrEqual(7);
+    expect(el.style.height).toBe("159px");
+  });
+
+  it("gives the page room to scroll when its script never reports a height", () => {
+    vi.useFakeTimers();
+    render(<HtmlFrame view={part()} />);
+    const el = frame();
+    expect(el.style.height).toBe("120px");
+    act(() => void vi.advanceTimersByTime(1600));
+    expect(el.style.height).toBe("420px");
+  });
+
   it("listens to its own frame only, and only to the two things that frame may say", () => {
+    vi.useFakeTimers();
     render(<HtmlFrame view={part()} />);
     const el = frame();
     post({ botyardFrame: "size", height: 200 }, el.contentWindow);
@@ -59,6 +91,7 @@ describe("HtmlFrame", () => {
     post({ botyardFrame: "navigate", href: "https://evil.example/" }, el.contentWindow);
     post("size:900", el.contentWindow);
     post({ botyardFrame: "size", height: "900" }, el.contentWindow);
+    settle();
     expect(el.style.height).toBe("200px");
     expect(screen.queryByText(/links to/)).toBeNull();
   });
@@ -85,11 +118,12 @@ describe("HtmlFrame", () => {
     open.mockRestore();
   });
 
-  it("stops listening to a frame that floods it", () => {
+  it("stops listening to a frame that floods it", async () => {
     render(<HtmlFrame view={part()} />);
     const el = frame();
     for (let i = 0; i < 400; i++) post({ botyardFrame: "size", height: 100 + (i % 2) }, el.contentWindow);
     post({ botyardFrame: "size", height: 777 }, el.contentWindow);
+    await new Promise((resolve) => setTimeout(resolve, 300));
     expect(el.style.height).not.toBe("777px");
   });
 

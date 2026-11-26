@@ -1,7 +1,7 @@
 import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-import { contentSecurityPolicy } from "./csp.ts";
+import { contentSecurityPolicy, devFramePolicy } from "./csp.ts";
 
 // The dev server proxies the API so the client can use same-origin URLs.
 // Set BOTYARD_API_TARGET to point the proxy at another server.
@@ -10,7 +10,7 @@ const port = Number(process.env.PORT ?? 5181);
 
 export default defineConfig({
   // The CSP meta tag is added to built pages only (dev needs Vite's inline scripts); see csp.ts.
-  plugins: [react(), tailwindcss(), contentSecurityPolicy({ apiUrl: process.env.VITE_API_URL, extraConnect: process.env.BOTYARD_CSP_CONNECT_SRC })],
+  plugins: [react(), tailwindcss(), devFramePolicy(), contentSecurityPolicy({ apiUrl: process.env.VITE_API_URL, extraConnect: process.env.BOTYARD_CSP_CONNECT_SRC })],
   // Absolute asset paths so deep links like /chats/abc load on a web server.
   // Native shells build with `pnpm build:native` (base "./") and use hash routing.
   base: "/",

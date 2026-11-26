@@ -68,6 +68,7 @@ const SVG_ATTRIBUTES = [
 
 /** Attributes whose value is an address. Each is checked by `addressAllowed`; an attribute not listed above never gets this far. */
 const ADDRESS_ATTRIBUTES = new Set(["href", "xlink:href", "src"]);
+const INPUT_TYPES = new Set(["text", "search", "number", "range", "checkbox", "radio", "date", "time", "color"]);
 /** A picture carried in the page itself. SVG pictures are fine here: as an image, an SVG runs nothing and loads nothing. */
 const DATA_IMAGE = /^data:image\/(?:png|jpeg|gif|webp|svg\+xml)[;,]/i;
 /** Something inside the page: `#id`. */
@@ -120,7 +121,10 @@ function makePurifier(): DOMPurify | undefined {
     if (node.firstElementChild || /<[a-z!/?]/i.test(node.textContent ?? "")) node.textContent = "";
   });
   instance.addHook("uponSanitizeAttribute", (node, data) => {
-    if (ADDRESS_ATTRIBUTES.has(data.attrName) && !addressAllowed(node.nodeName.toLowerCase(), data.attrName, data.attrValue)) data.keepAttr = false;
+    const tag = node.nodeName.toLowerCase();
+    if (ADDRESS_ATTRIBUTES.has(data.attrName) && !addressAllowed(tag, data.attrName, data.attrValue)) data.keepAttr = false;
+    // Inputs are for mockups. Not the kinds that open a file picker, look like a password box or act as a submit button.
+    if (tag === "input" && data.attrName === "type" && !INPUT_TYPES.has(data.attrValue.trim().toLowerCase())) data.keepAttr = false;
   });
   instance.addHook("afterSanitizeAttributes", (node) => {
     const link = links.get(node);

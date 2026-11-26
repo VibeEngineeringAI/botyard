@@ -14,6 +14,14 @@ import { buildFrame, FRAME_MIN_HEIGHT, FRAME_SANDBOX, openableLink, readFrameMes
 /** How tall the frame is before its page has reported a height. */
 const STARTING_HEIGHT = 120;
 /**
+ * The height used when the page never reports one (a browser that will not run the frame's
+ * script). The page then scrolls inside the frame instead of being cut off at the starting height.
+ */
+const SILENT_HEIGHT = 420;
+const SILENT_AFTER_MS = 1500;
+/** Height changes are applied at most this often, so a page that keeps resizing cannot make the chat jitter. */
+const RESIZE_EVERY_MS = 200;
+/**
  * How many messages a frame is listened to. Its script sends a few as the page
  * lays out. A page that somehow sent a flood would only make the chat jump
  * around, so after this many the frame keeps its last height and is ignored.
@@ -38,19 +46,43 @@ export function HtmlFrame({ view }: { view: ToolView }) {
   useEffect(() => {
     if (!doc) return;
     budget.current = MESSAGE_BUDGET;
+    let heard = false;
+    let pending: number | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let lastApplied = 0;
+    const apply = () => {
+      timer = undefined;
+      lastApplied = Date.now();
+      if (pending !== undefined) setHeight(pending);
+      pending = undefined;
+    };
     const onMessage = (event: MessageEvent) => {
-      // Only this frame's own window, whatever else is posting on the page.
+      // Only this frame's own window, whatever else is posting on the page. (Its origin says nothing: every sandboxed frame's is "null".)
       if (!frame.current || event.source !== frame.current.contentWindow) return;
       if (budget.current <= 0) return;
       budget.current--;
       const message = readFrameMessage(event.data);
       if (!message) return;
-      if (message.kind === "size") setHeight(message.height);
-      // The link is only ever shown; a person opens it, with the address in front of them.
-      else setLink(openableLink(message.href));
+      if (message.kind === "size") {
+        heard = true;
+        pending = message.height;
+        const wait = RESIZE_EVERY_MS - (Date.now() - lastApplied);
+        if (wait <= 0) apply();
+        else timer ??= setTimeout(apply, wait);
+      } else {
+        // The link is only ever shown; a person opens it, with the address in front of them.
+        setLink(openableLink(message.href));
+      }
     };
     window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
+    const silent = setTimeout(() => {
+      if (!heard) setHeight(SILENT_HEIGHT);
+    }, SILENT_AFTER_MS);
+    return () => {
+      window.removeEventListener("message", onMessage);
+      clearTimeout(silent);
+      clearTimeout(timer);
+    };
   }, [doc]);
 
   if (failed) {
@@ -76,9 +108,9 @@ export function HtmlFrame({ view }: { view: ToolView }) {
       <figcaption className="flex items-center gap-2 border-b border-line bg-surface px-3 py-1.5 text-[12px] text-subtle">
         <Icon.File size={14} className="shrink-0" />
         <span className="min-w-0 flex-1 truncate font-medium text-ink">{title}</span>
-        <span className="hidden shrink-0 items-center gap-1 sm:inline-flex" title="This page was written by the bot. It is shown in a sandbox: it cannot run scripts, load anything from the internet, or reach your account.">
+        <span className="inline-flex shrink-0 items-center gap-1" title="This page was written by the bot. It is shown in a sandbox: it cannot run scripts, load anything from the internet, or reach your account.">
           <Icon.Shield size={13} />
-          Sandboxed
+          <span className="max-sm:sr-only">Written by the bot · sandboxed</span>
         </span>
         <button type="button" aria-expanded={showSource} onClick={() => setShowSource((open) => !open)} className="shrink-0 cursor-pointer rounded-control px-1.5 py-0.5 font-medium text-ink hover:bg-sunken">
           {showSource ? "Hide source" : "Source"}

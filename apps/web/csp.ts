@@ -89,6 +89,19 @@ export function connectOrigins(apiUrl: string | undefined, extra: string | undef
   return [...out];
 }
 
+/**
+ * The dev server cannot carry the full policy (Vite's own inline scripts would be refused), but it
+ * can carry the one directive that keeps the bot-HTML frame from being navigated: without it a page
+ * that got a link or a redirect past the sanitiser would load another site inside the chat.
+ */
+export function devFramePolicy(): Plugin {
+  return {
+    name: "botyard-dev-frame-policy",
+    apply: "serve",
+    transformIndexHtml: (html) => html.replace(/<head>/i, `<head>\n    <meta http-equiv="Content-Security-Policy" content="frame-src 'none'" />`),
+  };
+}
+
 export function contentSecurityPolicy(env: { apiUrl?: string; extraConnect?: string } = {}): Plugin {
   let native = false;
   let connect: string[] = [];

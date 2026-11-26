@@ -25,7 +25,7 @@
  * the app's policy must allow the same script hash (see csp.ts).
  */
 
-import { sanitizeFrameHtml } from "./sanitize.ts";
+import { openableLink, sanitizeFrameHtml } from "./sanitize.ts";
 
 import { FRAME_POLICY, FRAME_SCRIPT } from "./policy.ts";
 
@@ -91,7 +91,11 @@ export function readFrameMessage(data: unknown): FrameMessage | null {
   if (message.botyardFrame === "size" && typeof message.height === "number" && Number.isFinite(message.height)) {
     return { kind: "size", height: Math.min(FRAME_MAX_HEIGHT, Math.max(FRAME_MIN_HEIGHT, Math.ceil(message.height))) };
   }
-  if (message.botyardFrame === "link" && typeof message.href === "string" && message.href.length <= 2048) return { kind: "link", href: message.href };
+  if (message.botyardFrame === "link" && typeof message.href === "string") {
+    // The sanitiser only ever writes plain web addresses, but a frame's word is not taken for it.
+    const href = openableLink(message.href);
+    return href ? { kind: "link", href } : null;
+  }
   return null;
 }
 

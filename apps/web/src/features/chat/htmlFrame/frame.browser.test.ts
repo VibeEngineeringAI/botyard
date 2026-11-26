@@ -104,6 +104,7 @@ const SANITISE: Record<string, string> = {
   smuggled:
     '<svg><style><g/>&lt;meta http-equiv="refresh" content="0;url=https://x.evil.example/"&gt;</style><style>.a{fill:red}</style></svg>' +
     '<style>@media (width <= 600px){.b{color:red}} .c::before{content:"a < b"}</style><style>.d{}</style><style>x<img src=x onerror=alert(1)></style>',
+  inputs: '<input type="file"><input type="password" value="x"><input type="submit" value="Go"><input type="image" alt="i"><input type="hidden" value="h"><input type="range" min="0" max="5"><input type="checkbox" checked>',
   clobber: '<img id="documentElement"><form id="parent"></form><a id="location" name="cookie">x</a><input name="closest">',
 };
 
@@ -425,6 +426,12 @@ describe.skipIf(!enabled)("a bot's HTML in the sandboxed frame (real Chromium)",
       // Comparison operators and quoted text are ordinary CSS.
       expect(out("smuggled")).toContain('@media (width <= 600px){.b{color:red}} .c::before{content:"a < b"}');
       expect(out("smuggled")).toContain("<style>.d{}</style>");
+    });
+
+    it("keeps the harmless kinds of input and turns the rest into plain text boxes", () => {
+      expect(out("inputs")).not.toMatch(/type="(file|password|submit|image|hidden)"/);
+      expect(out("inputs")).toContain('<input type="range" min="0" max="5">');
+      expect(out("inputs")).toContain('<input type="checkbox" checked="">');
     });
 
     it("does not let ids and names stand in for the document's own properties", () => {

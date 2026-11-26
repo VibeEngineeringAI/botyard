@@ -19,6 +19,11 @@ export const FRAME_SANDBOX = "allow-scripts";
  *
  * Its bytes are hashed into two policies. Change it and FRAME_SCRIPT_HASH
  * must change with it; document.test.ts fails until it does.
+ *
+ * Because a srcdoc frame inherits the app's policy, the app's policy names this
+ * hash too, which means these exact bytes would also be allowed to run in the
+ * app's own page. Keep the script harmless there: it only measures, listens
+ * and posts to its parent, and it must never read or change anything else.
  */
 export const FRAME_SCRIPT =
   '(()=>{"use strict";const w=window,post=w.parent.postMessage.bind(w.parent),root=document.documentElement,' +
@@ -47,6 +52,7 @@ export const FRAME_POLICY = [
   "object-src 'none'",
   "base-uri 'none'",
   "form-action 'none'",
-  // No peer connections either: they can reach a server the other directives do not cover.
-  "webrtc 'block'",
 ].join("; ");
+// Not in the policy: `webrtc 'block'`. Chromium does not recognise the directive (it logs a warning
+// and ignores it), so it would only look like protection. Peer connections need a script, and no
+// script but FRAME_SCRIPT runs.

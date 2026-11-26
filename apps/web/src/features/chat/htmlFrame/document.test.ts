@@ -19,6 +19,8 @@ describe("the frame's policy", () => {
     expect(directives["img-src"]).toBe("data:");
     expect(directives["base-uri"]).toBe("'none'");
     expect(directives["form-action"]).toBe("'none'");
+    // Only directives the browser understands: an unknown one would look like protection and be ignored.
+    expect(Object.keys(directives)).toEqual(["default-src", "script-src", "script-src-attr", "style-src", "img-src", "font-src", "connect-src", "frame-src", "object-src", "base-uri", "form-action"]);
     // Nothing anywhere allows a remote host, eval or every inline script.
     expect(FRAME_POLICY).not.toMatch(/https?:|\*|unsafe-eval|script-src[^;]*unsafe-inline/);
   });
@@ -75,6 +77,11 @@ describe("messages from a frame", () => {
     expect(readFrameMessage({ botyardFrame: "size", height: 9e9 })).toEqual({ kind: "size", height: FRAME_MAX_HEIGHT });
     expect(readFrameMessage({ botyardFrame: "size", height: -5 })).toEqual({ kind: "size", height: FRAME_MIN_HEIGHT });
     expect(readFrameMessage({ botyardFrame: "link", href: "https://example.com/" })).toEqual({ kind: "link", href: "https://example.com/" });
+    // A link is a plain web address or it is nothing, whatever the frame says.
+    for (const href of ["javascript:alert(1)", "data:text/html,<script>x</script>", "//evil.example/x", "/api/auth/logout", "https://user:pw@evil.example/", "https://e.example/\n\0", `https://e.example/${"a".repeat(3000)}`]) {
+      const read = readFrameMessage({ botyardFrame: "link", href });
+      expect(read === null || (read.kind === "link" && /^https:\/\/e\.example\/(%00)?$/.test(read.href)), href).toBe(true);
+    }
     for (const junk of [null, "size", 7, {}, { botyardFrame: "size", height: "9" }, { botyardFrame: "size", height: NaN }, { botyardFrame: "link", href: 5 },
       { botyardFrame: "link", href: "x".repeat(3000) }, { botyardFrame: "navigate", href: "x" }, { pwned: 1 }]) {
       expect(readFrameMessage(junk)).toBeNull();
