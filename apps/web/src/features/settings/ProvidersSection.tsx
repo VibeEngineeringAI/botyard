@@ -6,7 +6,7 @@ import { clockTime } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, Card, Dialog, EmptyState, Icon, ListSkeleton, Mono, Pill, QueryState, useToast } from "../../ui/index.ts";
 import { ProviderDialog } from "./ProviderDialog.tsx";
-import { kindLabel, OPENROUTER_URL } from "./providerForm.ts";
+import { DEFAULT_URL, kindLabel } from "./providerForm.ts";
 import { SettingsSection } from "./SettingsSection.tsx";
 
 export function ProvidersSection() {
@@ -53,11 +53,18 @@ export function ProvidersSection() {
   );
 }
 
+const kindHint: Record<PublicProvider["kind"], string> = {
+  openrouter: "Hosted router · many vendors",
+  openai: "OpenAI's own API",
+  anthropic: "Anthropic's own API",
+  "openai-compatible": "Self-hosted server or gateway",
+  mock: "Canned replies · no key needed",
+};
+
 function ProviderCard({ provider: p, onEdit, onDelete }: { provider: PublicProvider; onEdit: () => void; onDelete: () => void }) {
   const test = useMutation({ mutationFn: () => api.providers.test(p.id) });
   const headerCount = Object.keys(p.headers).length;
-  const hint =
-    p.kind === "openrouter" ? "Hosted router · many vendors" : p.kind === "mock" ? "Canned replies · no key needed" : "Self-hosted server or gateway";
+  const hint = kindHint[p.kind];
   return (
     <Card className="flex flex-col gap-3 p-4 shell:p-5">
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
@@ -79,7 +86,7 @@ function ProviderCard({ provider: p, onEdit, onDelete }: { provider: PublicProvi
         <dl className="m-0 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-[13px]">
           <dt className="text-subtle">Base URL</dt>
           <dd className="m-0 min-w-0 truncate">
-            <Mono>{p.baseUrl ?? OPENROUTER_URL}</Mono>
+            <Mono>{p.baseUrl ?? DEFAULT_URL[p.kind]}</Mono>
           </dd>
           <dt className="text-subtle">Headers</dt>
           <dd className="m-0 min-w-0 truncate">{headerCount ? <Mono>{Object.keys(p.headers).join(", ")}</Mono> : "None"}</dd>

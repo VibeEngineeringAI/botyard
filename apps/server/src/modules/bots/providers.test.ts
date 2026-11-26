@@ -35,3 +35,55 @@ it("stops reading a provider's model list past its size cap, when listing models
     await close();
   }
 });
+
+it("reads Anthropic's model list with the key in x-api-key, and OpenAI's with a bearer token", async () => {
+  const { app, close } = await createTestApp({ modules: [bots], config: { env: { BOTYARD_SEED: "off" } } });
+  try {
+    const seen: { url: string; headers: Headers }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      seen.push({ url, headers: new Headers(init?.headers) });
+      return Response.json(url.includes("anthropic")
+        ? { data: [{ type: "model", id: "claude-haiku-5-5", display_name: "Claude Haiku 5.5", max_input_tokens: 1_000_000 }], has_more: false }
+        : { object: "list", data: [{ id: "gpt-6.2-astra", object: "model", owned_by: "openai" }] });
+    });
+    const create = (body: object) => app.request("/api/providers", { method: "POST", body: JSON.stringify(body), headers: { "Content-Type": "application/json" } });
+
+    const anthropic = await (await create({ name: "Anthropic", kind: "anthropic", apiKey: "sk-ant-fixture" })).json();
+    expect(anthropic).toMatchObject({ kind: "anthropic", baseUrl: "https://api.anthropic.com/v1", hasApiKey: true });
+    expect(await (await app.request(`/api/providers/${anthropic.id}/models`)).json()).toEqual({
+      items: [{ id: "claude-haiku-5-5", name: "Claude Haiku 5.5", contextLength: 1_000_000 }],
+    });
+    expect(seen[0]!.url).toBe("https://api.anthropic.com/v1/models?limit=1000");
+    expect(seen[0]!.headers.get("x-api-key")).toBe("sk-ant-fixture");
+    expect(seen[0]!.headers.get("anthropic-version")).toBe("2023-06-01");
+    expect(seen[0]!.headers.has("authorization")).toBe(false);
+
+    const openai = await (await create({ name: "OpenAI", kind: "openai", apiKey: "sk-openai-fixture" })).json();
+    expect(openai).toMatchObject({ kind: "openai", baseUrl: "https://api.openai.com/v1" });
+    expect(await (await app.request(`/api/providers/${openai.id}/models`)).json()).toEqual({ items: [{ id: "gpt-6.2-astra" }] });
+    expect(seen[1]!.url).toBe("https://api.openai.com/v1/models");
+    expect(seen[1]!.headers.get("authorization")).toBe("Bearer sk-openai-fixture");
+  } finally {
+    await close();
+  }
+});
+
+it("does not carry one kind's address over when only the kind is changed", async () => {
+  const { app, close } = await createTestApp({ modules: [bots], config: { env: { BOTYARD_SEED: "off" } } });
+  try {
+    const send = (method: string, path: string, body: object) =>
+      app.request(path, { method, body: JSON.stringify(body), headers: { "Content-Type": "application/json" } });
+    const created = await (await send("POST", "/api/providers", { name: "Models", kind: "openrouter", apiKey: "sk-fixture" })).json();
+    expect(created.baseUrl).toBe("https://openrouter.ai/api/v1");
+    expect(await (await send("PATCH", `/api/providers/${created.id}`, { kind: "openai" })).json()).toMatchObject({ kind: "openai", baseUrl: "https://api.openai.com/v1" });
+    // A gateway address given with the change is kept.
+    expect(await (await send("PATCH", `/api/providers/${created.id}`, { kind: "anthropic", baseUrl: "https://gateway.example.test/v1" })).json())
+      .toMatchObject({ kind: "anthropic", baseUrl: "https://gateway.example.test/v1" });
+    const bare = await send("PATCH", `/api/providers/${created.id}`, { kind: "openai-compatible" });
+    expect(bare.status).toBe(400);
+    expect((await bare.json()).error.message).toBe("An OpenAI-compatible provider needs a base URL.");
+  } finally {
+    await close();
+  }
+});

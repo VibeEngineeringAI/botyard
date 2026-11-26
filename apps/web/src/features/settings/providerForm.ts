@@ -2,9 +2,17 @@
 import type { ProviderInput, ProviderKind, ProviderPatch, PublicProvider } from "@botyard/core";
 
 export const OPENROUTER_URL = "https://openrouter.ai/api/v1";
+/** Kinds with an address of their own; for these the base URL is optional. */
+export const DEFAULT_URL: Partial<Record<ProviderKind, string>> = {
+  openrouter: OPENROUTER_URL,
+  openai: "https://api.openai.com/v1",
+  anthropic: "https://api.anthropic.com/v1",
+};
 
 export const kindLabel: Record<ProviderKind, string> = {
   openrouter: "OpenRouter",
+  openai: "OpenAI",
+  anthropic: "Anthropic",
   "openai-compatible": "OpenAI-compatible",
   mock: "Built-in demo",
 };
@@ -36,8 +44,8 @@ export function providerToDraft(p: PublicProvider): ProviderDraft {
   return {
     name: p.name,
     kind: p.kind,
-    // The server fills in OpenRouter's default; show it as empty so "default" stays the default.
-    baseUrl: p.kind === "openrouter" && p.baseUrl === OPENROUTER_URL ? "" : (p.baseUrl ?? ""),
+    // The server fills in the kind's own address; show it as empty so "default" stays the default.
+    baseUrl: p.baseUrl === DEFAULT_URL[p.kind] ? "" : (p.baseUrl ?? ""),
     headers: Object.entries(p.headers).map(([name, value]) => ({ key: headerKey(), name, value })),
     keyAction: "keep",
     apiKey: "",
@@ -53,7 +61,7 @@ function headersObject(rows: HeaderRow[]): Record<string, string> {
 function baseUrlFor(d: ProviderDraft): string | undefined {
   const url = d.baseUrl.trim();
   if (url) return url;
-  return d.kind === "openrouter" ? OPENROUTER_URL : undefined;
+  return DEFAULT_URL[d.kind];
 }
 
 export function toProviderInput(d: ProviderDraft): ProviderInput {

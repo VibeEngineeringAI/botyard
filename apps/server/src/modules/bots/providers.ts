@@ -8,6 +8,14 @@ import { queryAll, readJson, update } from "../../lib/http.ts";
 import { changeWorkspace, listBots, providerIds, readPatch } from "./workspace.ts";
 
 export const openRouterUrl = "https://openrouter.ai/api/v1";
+/** Where each vendor's API lives when the provider has no base URL of its own. */
+export const defaultBaseUrl: Partial<Record<Provider["kind"], string>> = {
+  openrouter: openRouterUrl,
+  openai: "https://api.openai.com/v1",
+  anthropic: "https://api.anthropic.com/v1",
+};
+/** The Anthropic API version the model list is read with. */
+const ANTHROPIC_VERSION = "2023-06-01";
 /** OpenRouter's full list is a few MiB; anything far past it is not a model list. */
 export const MODEL_LIST_MAX_BYTES = 8 * 1024 * 1024;
 
@@ -18,7 +26,10 @@ function publicProvider({ apiKeyEnc, ...rest }: Provider): PublicProvider {
 function configure(ctx: AppContext, current: Provider, patch: ProviderPatch) {
   const { apiKey, ...fields } = patch;
   const provider = { ...current, ...fields, updatedAt: ctx.now() };
-  if (provider.kind === "openrouter") provider.baseUrl ??= openRouterUrl;
+  // A base URL belongs to the kind it was entered for: changing the kind alone falls back to the new kind's own.
+  if (fields.kind && fields.kind !== current.kind && fields.baseUrl === undefined) delete provider.baseUrl;
+  const vendorUrl = defaultBaseUrl[provider.kind];
+  if (!provider.baseUrl && vendorUrl) provider.baseUrl = vendorUrl;
   if (provider.kind === "openai-compatible" && !provider.baseUrl) {
     throw new HttpError(400, "invalid_request", "An OpenAI-compatible provider needs a base URL.");
   }
@@ -33,8 +44,12 @@ function configure(ctx: AppContext, current: Provider, patch: ProviderPatch) {
   return provider;
 }
 
+// `display_name` and `max_input_tokens` are Anthropic's names for a model's label and context window.
 const catalog = z.object({
-  data: z.array(z.object({ id: z.string(), name: z.string().nullish(), context_length: z.number().nullish() })),
+  data: z.array(z.object({
+    id: z.string(), name: z.string().nullish(), display_name: z.string().nullish(),
+    context_length: z.number().nullish(), max_input_tokens: z.number().nullish(),
+  })),
 });
 type Model = { id: string; name?: string; contextLength?: number };
 
@@ -42,11 +57,16 @@ async function fetchModels(ctx: AppContext, provider: Provider): Promise<Model[]
   if (provider.kind === "mock") return [{ id: "demo" }];
   const signal = AbortSignal.timeout(10_000);
   try {
-    const url = new URL(provider.baseUrl ?? openRouterUrl);
+    const url = new URL(provider.baseUrl ?? defaultBaseUrl[provider.kind] ?? openRouterUrl);
     url.pathname = url.pathname.replace(/\/+$/, "") + "/models";
     const headers = new Headers(provider.headers);
     const key = provider.apiKeyEnc && ctx.secrets.decrypt(provider.apiKeyEnc);
-    if (key) headers.set("Authorization", `Bearer ${key}`);
+    if (provider.kind === "anthropic") {
+      // One page holds every model Anthropic lists today; the default page size does not.
+      url.searchParams.set("limit", "1000");
+      headers.set("anthropic-version", ANTHROPIC_VERSION);
+      if (key) headers.set("x-api-key", key);
+    } else if (key) headers.set("Authorization", `Bearer ${key}`);
     const response = await fetch(url, { method: "GET", headers, signal, redirect: "manual" });
     if (!response.ok) {
       await response.body?.cancel();
@@ -61,11 +81,14 @@ async function fetchModels(ctx: AppContext, provider: Provider): Promise<Model[]
     }
     const parsed = catalog.safeParse(raw);
     if (!parsed.success) throw new HttpError(502, "provider_error", "The provider returned an invalid model list.");
-    return parsed.data.data.map(({ id, name, context_length }) => {
+    return parsed.data.data.map(model => {
+      const { id } = model;
+      const name = model.name ?? model.display_name;
+      const contextLength = model.context_length ?? model.max_input_tokens;
       if (key && (id.includes(key) || name?.includes(key))) {
         throw new HttpError(502, "provider_error", "The provider returned an invalid model list.");
       }
-      return { id, ...(name != null && { name }), ...(context_length != null && { contextLength: context_length }) };
+      return { id, ...(name != null && { name }), ...(contextLength != null && { contextLength }) };
     });
   } catch (error) {
     if (error instanceof HttpError) throw error;

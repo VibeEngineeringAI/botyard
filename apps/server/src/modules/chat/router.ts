@@ -5,6 +5,8 @@
  */
 import type { LanguageModel } from "ai";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
+import { createAnthropic } from "@ai-sdk/anthropic";
+import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { keys, type Bot, type ComplexityTier, type ModelChoice, type ModelProfile, type ModelRef, type Provider, type TaskKind } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
@@ -144,6 +146,29 @@ export async function resolveModel(
       const model = openrouter.chat(ref.model, { usage: { include: true }, ...(prefs ? { provider: prefs } : {}) } as Parameters<typeof openrouter.chat>[1]);
       return { ref, kind: provider.kind, model: model as LanguageModelV4 };
     }
+    case "openai": {
+      const key = apiKey(ctx, provider);
+      if (!key) throw new ModelUnavailableError(`The provider "${provider.name}" has no API key. Add one in Settings.`, { category: "auth" });
+      const openai = createOpenAI({
+        apiKey: key,
+        ...(provider.baseUrl ? { baseURL: provider.baseUrl } : {}),
+        headers: provider.headers,
+        ...fetchOption,
+      });
+      // The Responses API: OpenAI's current models keep their reasoning between tool calls only there.
+      return { ref, kind: provider.kind, model: openai.responses(ref.model) };
+    }
+    case "anthropic": {
+      const key = apiKey(ctx, provider);
+      if (!key) throw new ModelUnavailableError(`The provider "${provider.name}" has no API key. Add one in Settings.`, { category: "auth" });
+      const anthropic = createAnthropic({
+        apiKey: key,
+        ...(provider.baseUrl ? { baseURL: provider.baseUrl } : {}),
+        headers: provider.headers,
+        ...fetchOption,
+      });
+      return { ref, kind: provider.kind, model: anthropic.languageModel(ref.model) };
+    }
     case "openai-compatible": {
       if (!provider.baseUrl) throw new ModelUnavailableError(`The provider "${provider.name}" has no base URL.`, { category: "not_configured" });
       const key = apiKey(ctx, provider);
@@ -245,7 +270,25 @@ export function defaultOutputBudget(window: number): number {
   return Math.min(4096, Math.ceil(window / 8));
 }
 
-function optionsFor(candidate: Candidate, options: CallOptions, inputTokens: number): CallOptions {
+/**
+ * On OpenAI and Anthropic the output limit also pays for the model's reasoning, and their current
+ * models reason by default. A limit sized for a one-word answer would be spent before any text.
+ */
+export const REASONING_OUTPUT_FLOOR = 1024;
+
+/** Adjusts a call for the vendor it goes to. */
+function vendorOptions(kind: Provider["kind"], options: CallOptions): CallOptions {
+  if (kind !== "openai" && kind !== "anthropic") return options;
+  const adjusted = options.maxOutputTokens !== undefined && options.maxOutputTokens < REASONING_OUTPUT_FLOOR
+    ? { ...options, maxOutputTokens: REASONING_OUTPUT_FLOOR }
+    : options;
+  if (kind !== "openai") return adjusted;
+  // Stateless: OpenAI keeps no copy of the exchange to continue from later. The history is sent each time.
+  return { ...adjusted, providerOptions: { ...adjusted.providerOptions, openai: { store: false, ...adjusted.providerOptions?.openai } } };
+}
+
+function optionsFor({ ref: candidate, kind }: ResolvedModel, call: CallOptions, inputTokens: number): CallOptions {
+  const options = vendorOptions(kind, call);
   if (candidate.supports?.tools === false && (options.tools?.length || options.prompt.some(m =>
     m.role === "tool" || (m.role === "assistant" && m.content.some(p => p.type === "tool-call" || p.type === "tool-result"))))) {
     throw new ModelUnavailableError("This model does not support the tools in this request.", { category: "bad_request" });
@@ -425,7 +468,7 @@ export class FailoverModel implements LanguageModelV4 {
       const started = performance.now();
       try {
         const resolved = await this.options.resolve(candidate);
-        const result = await generateOnce(resolved.model, optionsFor(resolved.ref, options, record.contextTokens));
+        const result = await generateOnce(resolved.model, optionsFor(resolved, options, record.contextTokens));
         record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
         record.chosen = resolved.ref;
         record.chosenIndex = 0;
@@ -448,7 +491,7 @@ export class FailoverModel implements LanguageModelV4 {
       const started = performance.now();
       try {
         const resolved = await this.options.resolve(candidate);
-        const result = await generateOnce(resolved.model, optionsFor(resolved.ref, options, record.contextTokens));
+        const result = await generateOnce(resolved.model, optionsFor(resolved, options, record.contextTokens));
         record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
         this.lock(resolved.ref, task, index, record);
         this.observe(record, { type: "finish", usage: result.usage, ...(result.providerMetadata ? { providerMetadata: result.providerMetadata } : {}) },
@@ -475,7 +518,7 @@ export class FailoverModel implements LanguageModelV4 {
       const started = performance.now();
       try {
         const resolved = await this.options.resolve(candidate);
-        const result = await resolved.model.doStream(optionsFor(resolved.ref, options, record.contextTokens));
+        const result = await resolved.model.doStream(optionsFor(resolved, options, record.contextTokens));
         record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
         record.chosen = resolved.ref;
         record.chosenIndex = 0;
@@ -509,7 +552,7 @@ export class FailoverModel implements LanguageModelV4 {
       let reader: ReadableStreamDefaultReader<StreamPart> | undefined;
       try {
         const resolved = await this.options.resolve(candidate);
-        const result = await Promise.race([resolved.model.doStream({ ...optionsFor(resolved.ref, options, record.contextTokens), abortSignal: attempt.signal }), timedOut]);
+        const result = await Promise.race([resolved.model.doStream({ ...optionsFor(resolved, options, record.contextTokens), abortSignal: attempt.signal }), timedOut]);
         reader = result.stream.getReader();
         const buffered: StreamPart[] = [];
         for (;;) {

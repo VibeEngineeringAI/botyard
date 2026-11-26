@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { PublicProvider, SettingsView, StorageDriverView } from "@botyard/core";
 import { renderWithProviders } from "../../test/render.tsx";
 import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
-import { providerToDraft, toProviderPatch, validateProvider } from "./providerForm.ts";
+import { emptyProviderDraft, providerToDraft, toProviderInput, toProviderPatch, validateProvider } from "./providerForm.ts";
 import { ProvidersSection } from "./ProvidersSection.tsx";
 import { SettingsPage } from "./SettingsPage.tsx";
 import { groupByCloud } from "./StorageSection.tsx";
@@ -58,6 +58,17 @@ describe("provider form", () => {
     expect(toProviderPatch(or, o)).toEqual({ name: "OpenRouter", kind: "openrouter", headers: { "HTTP-Referer": "https://botyard.local" }, baseUrl: "https://openrouter.ai/api/v1" });
     expect(toProviderPatch(or, { ...o, keyAction: "remove" }).apiKey).toBeNull();
     expect(toProviderPatch(or, { ...o, keyAction: "replace", apiKey: " sk-new " }).apiKey).toBe("sk-new");
+  });
+
+  it("needs no base URL for OpenAI or Anthropic and sends each one's own address", () => {
+    const openai = { ...emptyProviderDraft(), name: "OpenAI", kind: "openai" as const, apiKey: "sk-new" };
+    expect(validateProvider(openai)).toEqual({});
+    expect(toProviderInput(openai)).toEqual({ name: "OpenAI", kind: "openai", baseUrl: "https://api.openai.com/v1", headers: {}, apiKey: "sk-new" });
+    // Switching an OpenRouter provider to Anthropic must not keep pointing at OpenRouter.
+    const switched = { ...providerToDraft(or), kind: "anthropic" as const };
+    expect(toProviderPatch(or, switched)).toMatchObject({ kind: "anthropic", baseUrl: "https://api.anthropic.com/v1" });
+    const saved = { ...or, kind: "anthropic" as const, baseUrl: "https://api.anthropic.com/v1" };
+    expect(providerToDraft(saved).baseUrl).toBe("");
   });
 
   it("validates base URLs and headers", () => {

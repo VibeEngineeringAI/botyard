@@ -11,14 +11,18 @@ export const WORKSPACE_ID = "default";
 
 // --- Models and providers ---------------------------------------------------
 
-export const ProviderKind = z.enum(["openrouter", "openai-compatible", "mock"]);
+/**
+ * `openai` and `anthropic` talk to those vendors' own APIs (OpenAI Responses, Anthropic Messages).
+ * `openai-compatible` is for any other server that speaks OpenAI chat completions.
+ */
+export const ProviderKind = z.enum(["openrouter", "openai", "anthropic", "openai-compatible", "mock"]);
 export type ProviderKind = z.infer<typeof ProviderKind>;
 
 export const Provider = z.object({
   id: z.string(),
   name: z.string().min(1).max(80),
   kind: ProviderKind,
-  /** Required for openai-compatible (e.g. a vLLM, Ollama or LiteLLM endpoint). Optional override for openrouter. */
+  /** Required for openai-compatible (e.g. a vLLM, Ollama or LiteLLM endpoint). Optional override for the others (a gateway or proxy). */
   baseUrl: z.string().url().optional(),
   apiKeyEnc: z.string().optional(),
   /** Extra request headers (non-secret). */

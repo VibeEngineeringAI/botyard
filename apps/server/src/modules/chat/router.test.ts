@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { keys, type ModelRef } from "@botyard/core";
 import { lastUserText, readChunks, scripted, startHarness, streamedText, type Harness, type Step } from "./test-helpers.ts";
-import type { LanguageModelV4 } from "./router.ts";
+import { REASONING_OUTPUT_FLOOR, type LanguageModelV4 } from "./router.ts";
 
 let h: Harness | undefined;
 afterEach(async () => {
@@ -18,6 +18,44 @@ function sse(text: string, extraUsage: Record<string, unknown> = {}): Response {
   ];
   const body = lines.map((line) => `data: ${JSON.stringify(line)}\n\n`).join("") + "data: [DONE]\n\n";
   return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+const eventStream = (events: object[]) =>
+  new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+const json = (body: object) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+
+/** An Anthropic Messages answer, streamed and whole. */
+function anthropicStream(text: string): Response {
+  return eventStream([
+    { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: "m", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 9, output_tokens: 1 } } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+    { type: "content_block_stop", index: 0 },
+    { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 4 } },
+    { type: "message_stop" },
+  ]);
+}
+function anthropicMessage(text: string): Response {
+  return json({ id: "msg_2", type: "message", role: "assistant", model: "m", content: [{ type: "text", text }], stop_reason: "end_turn", stop_sequence: null, usage: { input_tokens: 5, output_tokens: 3 } });
+}
+
+/** An OpenAI Responses answer, streamed and whole. */
+function openaiStream(text: string): Response {
+  const usage = { input_tokens: 7, output_tokens: 3, total_tokens: 10 };
+  return eventStream([
+    { type: "response.created", response: { id: "resp_1", created_at: 1, model: "m" } },
+    { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "item_1" } },
+    { type: "response.output_text.delta", item_id: "item_1", output_index: 0, delta: text },
+    { type: "response.output_item.done", output_index: 0, item: { type: "message", id: "item_1", role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] } },
+    { type: "response.completed", response: { id: "resp_1", created_at: 1, model: "m", status: "completed", usage } },
+  ]);
+}
+function openaiResponse(text: string): Response {
+  return json({
+    id: "resp_2", object: "response", created_at: 1, model: "m", status: "completed",
+    output: [{ type: "message", id: "item_2", role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] }],
+    usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 },
+  });
 }
 
 interface Seen {
@@ -147,6 +185,50 @@ describe("model routing", () => {
     const ok = await readChunks(await h.send(await direct(h, covered.id), "hi"));
     expect(ok.some((c) => c.type === "error")).toBe(false);
     expect(ok.find((c) => c.type === "finish").messageMetadata).toMatchObject({ provider: "prv_demo", fellBack: true });
+  });
+
+  it("calls Anthropic's own API with the key in x-api-key, and gives short utility calls room to reason", async () => {
+    const http = mockHttp((req) => (req.body.stream ? anthropicStream("hello from Claude") : anthropicMessage("A short title")));
+    h = await startHarness({ fetch: http.fetch });
+    await h.addProvider({ id: "prv_ant", kind: "anthropic", baseUrl: "https://api.anthropic.com/v1" }, "sk-ant-secret");
+    const bot = await h.addBot("Atlas", { routing: { primary: { provider: "prv_ant", model: "claude-haiku-5-5" }, fallbacks: [] } });
+    const id = await direct(h, bot.id);
+    const chunks = await readChunks(await h.send(id, "hi"));
+    expect(chunks.some((c) => c.type === "error")).toBe(false);
+    expect(streamedText(chunks)).toBe("hello from Claude");
+    expect(chunks.find((c) => c.type === "finish").messageMetadata).toMatchObject({ provider: "prv_ant", model: "claude-haiku-5-5", inputTokens: 9, outputTokens: 4 });
+    await h.idle();
+    const turn = http.seen.find((s) => s.body.stream)!;
+    expect(turn.url).toBe("https://api.anthropic.com/v1/messages");
+    expect(turn.headers).toMatchObject({ "x-api-key": "sk-ant-secret", "anthropic-version": expect.any(String) });
+    expect(turn.headers.authorization).toBeUndefined();
+    expect(turn.body).toMatchObject({ model: "claude-haiku-5-5", messages: [{ role: "user" }] });
+    expect(JSON.stringify(turn.body.system)).toContain("You are Atlas");
+    // The title is asked for with a 40-token limit; on a model that reasons, that would leave no room for the title.
+    const title = http.seen.find((s) => !s.body.stream)!;
+    expect(title.body.max_tokens).toBe(REASONING_OUTPUT_FLOOR);
+    expect(await h.call("GET", `conversations/${id}`)).toMatchObject({ title: "A short title" });
+  });
+
+  it("calls OpenAI's Responses API without asking OpenAI to keep the exchange", async () => {
+    const http = mockHttp((req) => (req.body.stream ? openaiStream("hello from OpenAI") : openaiResponse("A short title")));
+    h = await startHarness({ fetch: http.fetch });
+    await h.addProvider({ id: "prv_oai", kind: "openai", baseUrl: "https://api.openai.com/v1" }, "sk-openai-secret");
+    const bot = await h.addBot("Atlas", { routing: { primary: { provider: "prv_oai", model: "gpt-6.2-astra" }, fallbacks: [] } });
+    const id = await direct(h, bot.id);
+    const chunks = await readChunks(await h.send(id, "hi"));
+    expect(chunks.some((c) => c.type === "error")).toBe(false);
+    expect(streamedText(chunks)).toBe("hello from OpenAI");
+    expect(chunks.find((c) => c.type === "finish").messageMetadata).toMatchObject({ provider: "prv_oai", model: "gpt-6.2-astra", inputTokens: 7, outputTokens: 3 });
+    await h.idle();
+    const turn = http.seen.find((s) => s.body.stream)!;
+    expect(turn.url).toBe("https://api.openai.com/v1/responses");
+    expect(turn.headers.authorization).toBe("Bearer sk-openai-secret");
+    expect(turn.body).toMatchObject({ model: "gpt-6.2-astra", store: false });
+    expect(JSON.stringify(turn.body)).toContain("You are Atlas");
+    const title = http.seen.find((s) => !s.body.stream)!;
+    expect(title.body).toMatchObject({ store: false, max_output_tokens: REASONING_OUTPUT_FLOOR });
+    expect(await h.call("GET", `conversations/${id}`)).toMatchObject({ title: "A short title" });
   });
 
   it("calls OpenRouter with the bot's routing preferences, records the reported cost and enforces maxDailyUsd", async () => {

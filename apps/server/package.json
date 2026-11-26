@@ -13,7 +13,9 @@
     "typecheck": "tsc --noEmit -p ."
   },
   "dependencies": {
+    "@ai-sdk/anthropic": "4.0.108",
     "@ai-sdk/mcp": "2.0.104",
+    "@ai-sdk/openai": "4.0.123",
     "@ai-sdk/openai-compatible": "3.0.94",
     "@botyard/core": "workspace:*",
     "@botyard/queue": "workspace:*",

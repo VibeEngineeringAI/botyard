@@ -9,7 +9,7 @@ import {
   emptyProviderDraft,
   headerKey,
   kindLabel,
-  OPENROUTER_URL,
+  DEFAULT_URL,
   providerToDraft,
   toProviderInput,
   toProviderPatch,
@@ -19,7 +19,9 @@ import {
 
 const kinds: { value: ProviderKind; label: string; hint: string }[] = [
   { value: "openrouter", label: "OpenRouter", hint: "One key, hundreds of models from many vendors." },
-  { value: "openai-compatible", label: "OpenAI-compatible", hint: "vLLM, Ollama, LiteLLM, a gateway, or OpenAI itself." },
+  { value: "openai", label: "OpenAI", hint: "OpenAI's own API, with an OpenAI key." },
+  { value: "anthropic", label: "Anthropic", hint: "Claude models, with an Anthropic key." },
+  { value: "openai-compatible", label: "OpenAI-compatible", hint: "vLLM, Ollama, LiteLLM or another gateway." },
 ];
 
 /** Add a provider (`provider` undefined) or edit one. Render it only while open so each opening starts fresh. */
@@ -33,6 +35,7 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
   const shown = submitted ? errors : {};
   const set = (patch: Partial<ProviderDraft>) => setDraft((d) => ({ ...d, ...patch }));
   const readOnly = provider?.kind === "mock";
+  const defaultUrl = DEFAULT_URL[draft.kind];
 
   const save = useMutation({
     mutationFn: () => (provider ? api.providers.update(provider.id, toProviderPatch(provider, draft)) : api.providers.create(toProviderInput(draft))),
@@ -83,7 +86,7 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
         )}
         <Field label="Name" hint="Shown in each bot's provider list." error={shown.name}>
           {({ id, describedBy, invalid }) => (
-            <Input id={id} aria-describedby={describedBy} aria-invalid={invalid || undefined} maxLength={80} placeholder={draft.kind === "openrouter" ? "OpenRouter" : "vLLM · gpu-box-1"} value={draft.name} onChange={(e) => set({ name: e.target.value })} />
+            <Input id={id} aria-describedby={describedBy} aria-invalid={invalid || undefined} maxLength={80} placeholder={draft.kind === "openai-compatible" ? "vLLM · gpu-box-1" : kindLabel[draft.kind]} value={draft.name} onChange={(e) => set({ name: e.target.value })} />
           )}
         </Field>
 
@@ -116,8 +119,8 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
             </fieldset>
 
             <Field
-              label={draft.kind === "openrouter" ? "Base URL (optional)" : "Base URL"}
-              hint={draft.kind === "openrouter" ? `Leave empty for ${OPENROUTER_URL}.` : "The address that ends in /v1, where /models and /chat/completions live."}
+              label={defaultUrl ? "Base URL (optional)" : "Base URL"}
+              hint={defaultUrl ? `Leave empty for ${defaultUrl}.` : "The address that ends in /v1, where /models and /chat/completions live."}
               error={shown.baseUrl}
             >
               {({ id, describedBy, invalid }) => (
@@ -129,7 +132,7 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
                   autoComplete="off"
                   spellCheck={false}
                   className="font-mono text-[13px]"
-                  placeholder={draft.kind === "openrouter" ? OPENROUTER_URL : "http://10.0.4.12:8000/v1"}
+                  placeholder={defaultUrl ?? "http://10.0.4.12:8000/v1"}
                   value={draft.baseUrl}
                   onChange={(e) => set({ baseUrl: e.target.value })}
                 />
@@ -145,10 +148,16 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
   );
 }
 
+const keySource: Partial<Record<ProviderKind, string>> = {
+  openrouter: "From openrouter.ai/keys.",
+  openai: "From platform.openai.com/api-keys.",
+  anthropic: "From platform.claude.com/settings/keys.",
+};
+const keyPlaceholder: Partial<Record<ProviderKind, string>> = { openrouter: "sk-or-v1-…", anthropic: "sk-ant-…" };
+
 function ApiKeyField({ provider, draft, set }: { provider?: PublicProvider; draft: ProviderDraft; set: (p: Partial<ProviderDraft>) => void }) {
   const id = useId();
-  const hint =
-    draft.kind === "openrouter" ? "From openrouter.ai/keys. Stored encrypted; it is never shown again." : "Leave empty if the server needs no key. Stored encrypted; it is never shown again.";
+  const hint = `${keySource[draft.kind] ?? "Leave empty if the server needs no key."} Stored encrypted; it is never shown again.`;
   if (provider?.hasApiKey && draft.keyAction !== "replace") {
     return (
       <div className="flex flex-col gap-1.5">
@@ -192,7 +201,7 @@ function ApiKeyField({ provider, draft, set }: { provider?: PublicProvider; draf
           autoComplete="off"
           spellCheck={false}
           className="font-mono text-[13px]"
-          placeholder={draft.kind === "openrouter" ? "sk-or-v1-…" : "sk-…"}
+          placeholder={keyPlaceholder[draft.kind] ?? "sk-…"}
           value={draft.apiKey}
           onChange={(e) => set({ apiKey: e.target.value })}
         />
