@@ -299,6 +299,19 @@ export function defaultOutputBudget(window: number): number {
  */
 export const REASONING_OUTPUT_FLOOR = 1024;
 
+/**
+ * What a call costs at a profile's rates. Input read from the provider's cache
+ * and input written to it have their own rates; each falls back to the plain
+ * input rate when the profile has none.
+ */
+export function estimateCharge(price: NonNullable<ModelProfile["price"]>, tokens: { input: number; cacheRead: number; cacheWrite: number; output: number }): number {
+  const fresh = Math.max(0, tokens.input - tokens.cacheRead - tokens.cacheWrite);
+  return (fresh * price.inputPerMTok
+    + tokens.cacheRead * (price.cacheReadPerMTok ?? price.inputPerMTok)
+    + tokens.cacheWrite * (price.cacheWritePerMTok ?? price.inputPerMTok)
+    + tokens.output * price.outputPerMTok) / 1_000_000;
+}
+
 type PromptMessage = CallOptions["prompt"][number];
 
 /**
@@ -492,10 +505,7 @@ export class FailoverModel implements LanguageModelV4 {
     this.usage.outputTokens += output;
     const cost = (part.providerMetadata?.openrouter as { usage?: { cost?: unknown } } | undefined)?.usage?.cost;
     const price = record.chosen?.price;
-    const uncached = Math.max(0, input - cacheRead - cacheWrite);
-    const charge = typeof cost === "number" ? cost : price
-      ? (uncached * price.inputPerMTok + cacheRead * (price.cacheReadPerMTok ?? price.inputPerMTok)
-        + cacheWrite * (price.cacheWritePerMTok ?? price.inputPerMTok) + output * price.outputPerMTok) / 1_000_000 : undefined;
+    const charge = typeof cost === "number" ? cost : price ? estimateCharge(price, { input, cacheRead, cacheWrite, output }) : undefined;
     if (charge !== undefined) {
       record.costUsd = (record.costUsd ?? 0) + charge;
       this.costUsd = (this.costUsd ?? 0) + charge;

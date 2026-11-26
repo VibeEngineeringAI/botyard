@@ -283,12 +283,19 @@ triggers that bot in a group chat). Streaming speed: `BOTYARD_DEMO_DELAY_MS` (de
 ## 9. How history reaches the model
 
 - With the compaction service running and the bot's policy allowing compaction (`compaction.enabled`, default on):
-  the system prompt ends with a section **"Earlier in this conversation (summary written by Botyard)"** holding the
-  newest checkpoint's summary; then the pinned messages the checkpoint covers; then every message after the checkpoint.
-  Tool outputs in all but the newest `compaction.keepRecentMessages` messages are shortened to `compaction.toolOutputChars`
-  characters in what the model sees (stored messages keep them whole). If the result is larger than the smallest
-  context window among the models the turn may use, the server compacts first (`reason: "overflow"`) and rebuilds;
-  if it is still too large, the oldest turns are dropped as below. After every turn a background compaction check is queued.
+  the first message is a user turn **"[Botyard] Summary of the start of this conversation…"** holding the newest
+  checkpoint's summary; then the pinned messages the checkpoint covers; then every message after the checkpoint.
+  Tool outputs are shortened to `compaction.toolOutputChars` characters only in the messages a checkpoint kept (those
+  written before it), in what the model sees (stored messages keep them whole). If the result is larger than the
+  smallest context window among the models the turn may use, the server compacts first (`reason: "overflow"`) and
+  rebuilds; if it is still too large, the oldest turns are dropped as below. After every turn a background compaction
+  check is queued.
+- **The prompt only grows at the end.** Providers cache a prompt by its exact beginning, so between two checkpoints
+  nothing already sent may change: the system prompt carries no clock (each message from a person or from Botyard
+  starts with its own stored time, `[Thu 2026-11-26 02:40 UTC]`), the summary is a message rather than part of the
+  system prompt, and old tool output is cut at a checkpoint, not on a sliding window. Anthropic calls mark the end of
+  the system prompt and the end of the prompt for caching; OpenAI calls carry a `prompt_cache_key` derived from the
+  system prompt and first message. Each `RoutingDecision` records `cacheReadTokens` and `cacheWriteTokens`.
 - Otherwise: the newest 200 messages; tool outputs older than the last 6 messages are shortened to 2,000 characters, and
   whole messages are dropped from the oldest end until about 96,000 characters (~24k tokens) remain, with a note telling
   the model how many were left out.
@@ -360,3 +367,32 @@ The model's own text is not filtered: a model may still describe itself in its a
   it needs whoever installed it or an admin (`403 not_owner`; older installs with no installer: admin only). Items that
   run on the server host (an MCP server with `runsOn: "host"`, or a bundle containing one) can only be installed by an
   admin (`403 forbidden`), whatever `BOTYARD_ALLOW_HOST_MCP` says.
+
+## 13. Bot setup, choices and the periodic review
+
+Nobody writes a bot's instructions. `Bot.instructions` is not sent to members and a member who sends it gets 403
+`forbidden_field`; admins can read it and set it through the API only.
+
+- **Setup.** A bot created without instructions has `setup.state: "pending"`. In a direct chat with someone who may
+  manage it, it runs on generic first-run instructions that know only its name and role: it says what it assumes it
+  is for, asks up to three questions, and calls **`finish_setup({ purpose, brief })`** when it knows enough. The
+  `instruct` task's model then writes the instructions from the brief (if that model fails, the brief itself becomes
+  the instructions); they apply from the next message. Anyone else talking to a pending bot gets a bot that says it
+  is not set up yet. `POST /api/bots/:id/setup/restart` (creator or admin) clears the instructions and starts over.
+- **The bot speaks first.** `POST /api/conversations/:id/kickoff` on an empty direct chat with a pending bot, called
+  by someone who may manage it, stores a system notice and runs the bot's opening turn in the background; the answer
+  arrives through live events. It returns `{ started: false }` in every other case. The web client calls it when such
+  a chat is opened.
+- **Choices.** In any attended chat a bot may call **`offer_choices({ question, options: [{ label, detail? }] })`**
+  with two to five options. The call ends the turn. It is stored as a `tool-offer_choices` part
+  (`state: "output-available"`); render it as buttons while it is the newest message of an idle chat. A pick is sent
+  as an ordinary user message whose text is the option's `label`. The web composer also resolves a typed letter
+  (`b`, `B.`), number (`2`), the option's text, or the start of exactly one option to that label.
+- **Review.** Each stored message increments `conversation.review.pending` (admin-only field). When it reaches the
+  policy's `review.everyMessages`, a job is queued to run after `review.quietSeconds` without a new message (or at
+  once past `review.forceAfterMessages`). The `review` task's model answers two yes/no questions with a probability,
+  through the provider's decisions endpoint when it has one (OpenAI, Anthropic) and in plain text otherwise:
+  whether the bot's manager asked for a lasting change its instructions lack (asked only in the manager's own direct
+  chat), and whether a summary would serve as well as the older messages (asked only above `review.minCompactTokens`).
+  At or above the thresholds the instructions are rewritten (`setup.source: "review"`) or a checkpoint is written
+  (`reason: "review"`). The outcome is kept in `conversation.review.last` as probabilities, never text.

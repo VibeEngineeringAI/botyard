@@ -132,6 +132,14 @@ Several processes can share one document store and object store. Live events (`G
 
 The demo model (`prv_demo`, model `demo`) needs no key. With `OPENROUTER_API_KEY` set on first start, the seed also creates an OpenRouter provider and routes the demo bots to `openrouter/auto` with the demo model as fallback. Other providers are created through `POST /api/providers` or the web client (Settings → Model providers): `openrouter`, `openai` (OpenAI's Responses API; requests are sent with `store: false`, so OpenAI keeps no copy to continue from), `anthropic` (Anthropic's Messages API) or any `openai-compatible` endpoint. The first three need only a key; a base URL is for a gateway in front of them. Each bot routes through `routing.primary`, then `routing.fallbacks` in order.
 
+### Bot setup, reviews and prompt caching
+
+Nobody writes a bot's system prompt. A new bot knows only its name: it opens the conversation by saying what it assumes it is for, asks a few questions (offering up to five answers to click), and its instructions are then written from the answers by the model assigned to the **Write instructions** task. The bot's page shows what it is set up to do and lets its manager start setup again; admins can also read the instructions that were written.
+
+Every few messages a conversation is reviewed by the model assigned to the **Review** task (a small model with a decisions endpoint, such as `gpt-6-luna`, suits it). It decides whether the bot's instructions need a lasting change the manager asked for, and whether older messages can be replaced by a summary. Both rewrite the start of the prompt, which the model provider would otherwise serve from its cache at a fraction of the price, so a review waits until the conversation has been quiet for longer than the cache lives and acts only when the reviewer is clearly sure. The settings are on each policy's **Reviews** tab.
+
+Prompts are built so that a conversation only ever appends to what was sent before; Anthropic and OpenAI calls are marked for caching. The routing log shows how much of each call was read from the cache. To have cost estimates reflect that, give a model profile's price a `cacheReadPerMTok` and `cacheWritePerMTok`; without them cached input is counted at the full input price.
+
 ### Computers
 
 | Variable | Default | Meaning |

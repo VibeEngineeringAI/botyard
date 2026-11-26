@@ -92,7 +92,7 @@ src/
   features/
     account/            /account: the signed-in person's page (picture, role and what it allows, name, password, sign out); PersonAvatar
     auth/               AuthGate (root: public screens bare, the rest behind sign-in), sign-in, setup, SSO return
-    chat/               chat list, thread, composer, tool blocks, approvals, side panels
+    chat/               chat list, thread, composer, tool blocks, approvals, side panels; choices.tsx (a bot's question with answers to pick)
     bots/ computers/ routines/ webhooks/ marketplace/ settings/ more/
   dev/                  DEV-ONLY fixtures (never in production builds)
   test/                 setup, renderWithProviders() (signed in as testAdmin; pass { viewer: testMember }), renderApp()

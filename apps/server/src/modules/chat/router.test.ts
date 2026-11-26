@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { keys, type ModelRef } from "@botyard/core";
 import { lastUserText, readChunks, scripted, startHarness, streamedText, type Harness, type Step } from "./test-helpers.ts";
-import { REASONING_OUTPUT_FLOOR, type LanguageModelV4 } from "./router.ts";
+import { estimateCharge, REASONING_OUTPUT_FLOOR, type LanguageModelV4 } from "./router.ts";
 
 let h: Harness | undefined;
 afterEach(async () => {
@@ -426,4 +426,12 @@ it("redacts SDK errors after a tool step from the stream, history and diagnostic
   } finally {
     spy.mockRestore();
   }
+});
+
+it("prices input read from the provider's cache at the cache rate", () => {
+  const usage = { input: 10_000, cacheRead: 9000, cacheWrite: 500, output: 1000 };
+  // Without cache rates on the profile, everything counts as plain input: an overestimate, never an underestimate.
+  expect(estimateCharge({ inputPerMTok: 2, outputPerMTok: 10 }, usage)).toBeCloseTo(0.03);
+  // 500 fresh at $2, 9000 read at $0.10, 500 written at $2.50, 1000 out at $10.
+  expect(estimateCharge({ inputPerMTok: 2, outputPerMTok: 10, cacheReadPerMTok: 0.1, cacheWritePerMTok: 2.5 }, usage)).toBeCloseTo(0.001 + 0.0009 + 0.00125 + 0.01);
 });

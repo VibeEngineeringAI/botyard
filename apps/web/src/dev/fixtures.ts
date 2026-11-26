@@ -56,7 +56,11 @@ export const fixtureBots: Bot[] = [
   { ...bot("b_juno", "Juno", "Ops", "#2E6F9E", "triangle", "openai/gpt-6-mini"), createdBy: "u_mo" },
   bot("b_pike", "Pike", "Support triage", "#9C3D78", "hex", "google/gemini-3-flash"),
   bot("b_wren", "Wren", "Release notes", "#6B7A1E", "bars", "openrouter/auto"),
+  // Just created: still asking what it is for.
+  { ...bot("b_digest", "Hacker News Bot", "", "#B45309", "diamond", "anthropic/claude-haiku-5.5"), createdBy: "u_ada", setup: { state: "pending", purpose: "", revision: 0 } },
 ];
+fixtureBots[0]!.instructions = "You research questions for the product team and cite the sources behind every conclusion.\n\n- Say how sure you are, and what would settle an open question.\n- Keep answers under 200 words unless asked for depth.";
+fixtureBots[0]!.setup = { state: "ready", purpose: "Researches questions for the product team, cites its sources and says how sure it is.", revision: 3, source: "review", updatedAt: Date.now() - 3 * 86_400_000 };
 
 const comp = (id: string, botId: string, name: string, state: Computer["state"], extra: Partial<Computer> = {}): Computer => ({
   id,
@@ -115,6 +119,7 @@ export const fixtureConversations: Conversation[] = [
   conv("c_juno", "direct", "Juno", ["b_juno"], "Staging deploy check passed.", at(4)),
   conv("c_pike", "direct", "Pike", ["b_pike"], "Tagged 6 new tickets as billing.", at(-42)),
   conv("c_wren", "direct", "Wren", ["b_wren"], "Draft for v2.4 is ready to review.", at(-1500)),
+  conv("c_digest", "direct", "Hacker News Bot", ["b_digest"], "What should I send you?", at(7)),
   conv("g_launch", "group", "Launch room", ["b_atlas", "b_juno", "b_wren"], "3 of 3 bot turns used — waiting for you", at(205), 3, ["u_mo", "u_sam"]),
   conv("g_support", "group", "Support rota", ["b_pike", "b_juno"], "Pike: Escalated one to Juno.", at(-2900)),
 ];
@@ -174,6 +179,25 @@ Test Files  5 passed (5)
      Tests  77 passed (77)`;
 
 export const fixtureMessages: Record<string, Message[]> = {
+  c_digest: [
+    msg("d0", "c_digest", { type: "system" }, [text("Hacker News Bot was just created. It starts by asking what it is for.")], at(6)),
+    msg("d1", "c_digest", { type: "bot", botId: "b_digest" }, [
+      text("Hi! Going by my name, I'd guess you want me to keep an eye on Hacker News for you. Tell me which of these is closest and I'll take it from there."),
+      {
+        type: "tool-offer_choices", toolCallId: "ch1", state: "output-available",
+        input: {
+          question: "What should I send you?",
+          options: [
+            { label: "A digest of the top stories each morning", detail: "Five to ten links with a line on each" },
+            { label: "Alerts when a topic comes up", detail: "You tell me the topics; I only write when something matches" },
+            { label: "A weekly summary", detail: "The week's biggest threads, on Fridays" },
+            { label: "Answers on demand", detail: "I look things up when you ask" },
+          ],
+        },
+        output: { shown: true },
+      },
+    ], at(7), "anthropic/claude-haiku-5.5"),
+  ],
   c_atlas: [
     { ...msg("m1", "c_atlas", user, [text("Can you check whether the retry fix on `harbor-api` actually passes the flaky webhook tests? If it does, send Dana a short note.")], at(2)), pinned: true },
     msg(
@@ -393,7 +417,20 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     return c ? json({ ...c, state: "stopped", leases: [] }) : json({ error: { code: "not_found", message: "No such computer." } }, 404);
   }
   if (p === "/api/coordinator/policy") return json({ maxConcurrent: 4, idleTimeoutSeconds: 600, evictLruWhenFull: true, snapshotOnShutdown: true, maxLifetimeSeconds: 0, leaseTtlSeconds: 120 });
+  if (p === "/api/providers" || p.startsWith("/api/models/")) {
+    if (isMember()) return forbidden();
+    if (p === "/api/providers") return json({ items: [{ id: "p_or", name: "OpenRouter", kind: "openrouter", baseUrl: "https://openrouter.ai/api/v1", headers: {}, hasApiKey: true, createdAt: at(-20_000), updatedAt: at(-20_000) }] });
+    if (p === "/api/models/policies" || p === "/api/models/profiles") return json({ items: [] });
+  }
+  if (/^\/api\/providers\/[^/]+\/models$/.test(p)) return json({ items: [] });
   if (p === "/api/conversations") return json({ items: fixtureConversations });
+  if (/^\/api\/conversations\/[^/]+\/kickoff$/.test(p)) return json({ started: false });
+  if ((m = p.match(/^\/api\/bots\/([^/]+)\/setup\/restart$/))) {
+    const b = fixtureBots.find((x) => x.id === m![1]);
+    if (!b) return json({ error: { code: "not_found", message: "That bot doesn't exist." } }, 404);
+    Object.assign(b, { instructions: "", setup: { state: "pending", purpose: "", revision: b.setup?.revision ?? 0 }, updatedAt: Date.now() });
+    return json(b);
+  }
   if (p === "/api/routines") return json({ items: ownedFor(routines) });
   if (p === "/api/routines/describe-cron") return json({ valid: true, description: "Every weekday at 08:00", next: [at(1440), at(2880)] });
   if ((m = p.match(/^\/api\/routines\/([^/]+)\/runs$/))) {
