@@ -8,6 +8,7 @@
  * the answer that is streaming, and as an ordinary stored message afterwards.
  */
 import type { Bot, Message } from "@botyard/core";
+import type { FileUIPart } from "ai";
 import { ApiError, authedFetch } from "../../lib/api.ts";
 import { apiUrl } from "../../lib/connection.ts";
 import { toChatMessage, type ChatMessage, type ChatPart } from "./types.ts";
@@ -19,6 +20,8 @@ export type WhenBusy = "steer" | "queue";
 export interface Outgoing {
   clientId: string;
   text: string;
+  /** Attachments, sent after the text as the composer orders them. */
+  files?: FileUIPart[];
   mentions: string[];
   useComputer?: boolean | undefined;
   whenBusy: WhenBusy;
@@ -146,7 +149,7 @@ export function pendingMessages(waiting: Message[], outbox: Outgoing[], live: Ch
     out.push({
       key: entry.clientId,
       clientId: entry.clientId,
-      message: { id: entry.clientId, role: "user", parts: [{ type: "text", text: entry.text }], metadata: { author: { type: "user" }, createdAt: entry.createdAt } },
+      message: { id: entry.clientId, role: "user", parts: outgoingParts(entry), metadata: { author: { type: "user" }, createdAt: entry.createdAt } },
       state: entry.state === "failed" ? "failed" : "sending",
       whenBusy: entry.whenBusy,
       addressed: [],
@@ -168,7 +171,12 @@ export function pruneOutbox(outbox: Outgoing[], history: ChatMessage[]): Outgoin
  * answer 202 even if the turn has just ended (it then starts one itself), so
  * this never has a stream to read.
  */
-export async function sendWhileBusy(conversationId: string, entry: Pick<Outgoing, "clientId" | "text" | "mentions" | "useComputer" | "whenBusy">): Promise<Message> {
+/** The parts of a message as the composer sends it: the text, then any attachments. */
+export function outgoingParts(entry: Pick<Outgoing, "text" | "files">): ChatMessage["parts"] {
+  return [{ type: "text", text: entry.text }, ...(entry.files ?? [])];
+}
+
+export async function sendWhileBusy(conversationId: string, entry: Pick<Outgoing, "clientId" | "text" | "files" | "mentions" | "useComputer" | "whenBusy">): Promise<Message> {
   let res: Response;
   try {
     res = await authedFetch(apiUrl("/api/chat"), {
@@ -176,7 +184,7 @@ export async function sendWhileBusy(conversationId: string, entry: Pick<Outgoing
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         id: conversationId,
-        message: { id: entry.clientId, role: "user", parts: [{ type: "text", text: entry.text }] },
+        message: { id: entry.clientId, role: "user", parts: outgoingParts(entry) },
         ...(entry.mentions.length ? { mentions: entry.mentions } : {}),
         ...(entry.useComputer !== undefined ? { useComputer: entry.useComputer } : {}),
         whenBusy: entry.whenBusy,

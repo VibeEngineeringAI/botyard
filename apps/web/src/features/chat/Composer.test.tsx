@@ -101,3 +101,56 @@ describe("findMentions", () => {
     expect(findMentions("@juno then @Atlas, not @Wrenly or email@wren", [atlas, juno, wren])).toEqual([juno.id, atlas.id]);
   });
 });
+
+describe("Composer attachments", () => {
+  const textFile = (name: string, body: string, type = "text/plain") => new File([body], name, { type });
+
+  it("attaches a file from the + button and sends it with the text", async () => {
+    const onSend = vi.fn();
+    render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={onSend} onStop={vi.fn()} />);
+    const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+    expect(screen.getByRole("button", { name: "Attach files" })).toBeTruthy();
+    await userEvent.upload(input, textFile("notes.md", "# Plan", ""));
+    expect(await screen.findByText("notes.md")).toBeTruthy();
+    expect((screen.getByLabelText("Message Atlas") as HTMLTextAreaElement).placeholder).toBe("Add a message to send with it");
+    // Words are required: the server refuses a message with only a file.
+    await userEvent.type(screen.getByLabelText("Message Atlas"), "{Enter}");
+    expect(onSend).not.toHaveBeenCalled();
+    await userEvent.type(screen.getByLabelText("Message Atlas"), "read this{Enter}");
+    expect(onSend).toHaveBeenCalledWith({
+      text: "read this",
+      mentions: [],
+      useComputer: true,
+      files: [{ type: "file", mediaType: "text/plain", filename: "notes.md", url: `data:text/plain;base64,${btoa("# Plan")}` }],
+    });
+    expect(screen.queryByText("notes.md")).toBeNull();
+  });
+
+  it("removes an attachment before sending", async () => {
+    const onSend = vi.fn();
+    render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={onSend} onStop={vi.fn()} />);
+    await userEvent.upload(document.querySelector<HTMLInputElement>('input[type="file"]')!, textFile("a.txt", "hello"));
+    await userEvent.click(await screen.findByRole("button", { name: "Remove a.txt" }));
+    expect(screen.queryByText("a.txt")).toBeNull();
+    await userEvent.type(screen.getByLabelText("Message Atlas"), "hi{Enter}");
+    expect(onSend).toHaveBeenCalledWith({ text: "hi", mentions: [], useComputer: true });
+  });
+
+  it("says why a file cannot be attached", async () => {
+    render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
+    const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+    await userEvent.upload(input, new File(["x"], "song.mp3", { type: "audio/mpeg" }), { applyAccept: false });
+    expect((await screen.findByRole("alert")).textContent).toBe("song.mp3 can't be attached. Images, PDFs and text files can.");
+    await userEvent.upload(input, new File(["%PDF-" + "x".repeat(200_000)], "big.pdf", { type: "application/pdf" }));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/^big\.pdf is too big to attach \(\d+ KB\)\. Messages can carry about \d+ KB more\.$/);
+  });
+
+  it("turns a pasted file into an attachment", async () => {
+    render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
+    const box = screen.getByLabelText("Message Atlas");
+    box.focus();
+    await userEvent.paste({ files: [textFile("log.txt", "boom")], getData: () => "" } as unknown as DataTransfer);
+    expect(await screen.findByText("log.txt")).toBeTruthy();
+    expect((box as HTMLTextAreaElement).value).toBe("");
+  });
+});

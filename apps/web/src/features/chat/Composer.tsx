@@ -1,10 +1,13 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
+import type { FileUIPart } from "ai";
 import { matchChoice, type ChoiceOption } from "./choices.tsx";
 import { botModel } from "./modelInfo.ts";
 import { steersInGroup, type WhenBusy } from "./steer.ts";
+import { ATTACHMENT_ACCEPT, ATTACHMENT_BUDGET, AttachmentError, budgetUsed, readAttachment, sizeLabel, type Attachment } from "./attachments.ts";
 import type { Bot } from "@botyard/core";
 import { cn } from "../../lib/cn.ts";
-import { BotAvatar, Button, Icon, IconButton, Switch } from "../../ui/index.ts";
+import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
+import { BotAvatar, Icon, Spinner, Switch } from "../../ui/index.ts";
 
 export interface ComposerSend {
   text: string;
@@ -12,6 +15,8 @@ export interface ComposerSend {
   useComputer?: boolean;
   /** Set when the person asked for the message to wait for the bot's current answer. */
   whenBusy?: WhenBusy;
+  /** Images, PDFs and text files sent with the message, as `data:` URLs. Absent when there are none. */
+  files?: FileUIPart[];
 }
 
 export interface ComposerProps {
@@ -63,6 +68,10 @@ export function steeringHint(answering: readonly Bot[], group: boolean, mentions
   return `The bots read your message when they have finished answering. Mention only @${first} to reach it now.`;
 }
 
+/** Round icon buttons in the composer's toolbar. Their own class list, so nothing fights over the radius. */
+const roundButton =
+  "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border p-0 transition-colors touch-target disabled:cursor-not-allowed disabled:opacity-40";
+
 export function Composer({ targetName, mentionable, bot, computerName, busy, answering, onSend, onStop, disabled, choices, onChoiceMatch }: ComposerProps) {
   const [text, setText] = useState("");
   const [useComputer, setUseComputer] = useState(true);
@@ -70,9 +79,19 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
   const [caret, setCaret] = useState(0);
   const [active, setActive] = useState(0);
   const [dismissed, setDismissed] = useState<string | null>(null);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [reading, setReading] = useState(0);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [dragging, setDragging] = useState(false);
   const ref = useRef<HTMLTextAreaElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  // Files are read one after another, each against what is left of the budget, so the latest list is needed between awaits.
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+  const nextId = useRef(0);
   const inputId = useId();
   const listId = useId();
+  const errorId = useId();
 
   // Grow with content up to ~8 lines.
   useLayoutEffect(() => {
@@ -106,10 +125,33 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
     });
   };
 
+  const addFiles = async (files: readonly File[]) => {
+    if (!files.length || disabled) return;
+    setAttachError(null);
+    setReading((n) => n + files.length);
+    for (const file of files) {
+      try {
+        const added = await readAttachment(file, ATTACHMENT_BUDGET - budgetUsed(attachmentsRef.current), `a${nextId.current++}`);
+        attachmentsRef.current = [...attachmentsRef.current, added];
+        setAttachments(attachmentsRef.current);
+      } catch (error) {
+        setAttachError(error instanceof AttachmentError ? error.message : `${file.name} could not be read.`);
+      } finally {
+        setReading((n) => n - 1);
+      }
+    }
+  };
+  const removeAttachment = (id: string) => {
+    setAttachError(null);
+    setAttachments((all) => all.filter((a) => a.id !== id));
+    ref.current?.focus();
+  };
+
   const hasComputer = !!bot?.computer.enabled;
   const steering = (answering?.length ?? 0) > 0;
   // A bot that is answering takes the message into its turn, so sending is never held back for it.
-  const canSend = text.trim().length > 0 && !disabled && (steering || !busy);
+  // The server needs words with every message, attachments or not.
+  const canSend = text.trim().length > 0 && reading === 0 && !disabled && (steering || !busy);
   const mentionsNow = useMemo(() => (steering && mentionable.length ? findMentions(text, mentionable) : []), [steering, text, mentionable]);
   const matched = choices?.length ? matchChoice(text, choices) : null;
   useEffect(() => {
@@ -125,10 +167,13 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
       mentions: findMentions(text, mentionable),
       useComputer: hasComputer ? useComputer : undefined,
       ...(steering && afterAnswer ? { whenBusy: "queue" as const } : {}),
+      ...(attachments.length ? { files: attachments.map((a) => a.part) } : {}),
     });
     setText("");
     setCaret(0);
     setAfterAnswer(false);
+    setAttachments([]);
+    setAttachError(null);
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -156,7 +201,35 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
     }
   };
 
+  // A pasted screenshot or file becomes an attachment; pasted text stays text.
+  const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = [...e.clipboardData.files];
+    if (!files.length) return;
+    e.preventDefault();
+    void addFiles(files);
+  };
+  const hasFiles = (e: DragEvent) => [...e.dataTransfer.types].includes("Files");
+  const onDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasFiles(e) || disabled) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    setDragging(true);
+  };
+  const onDrop = (e: DragEvent<HTMLDivElement>) => {
+    setDragging(false);
+    if (!hasFiles(e) || disabled) return;
+    e.preventDefault();
+    void addFiles([...e.dataTransfer.files]);
+  };
+
   const model = botModel(bot);
+  // The @ hint does not fit on one line on a phone.
+  const roomy = useMediaQuery(BREAKPOINTS.shell);
+  const placeholder = attachments.length
+    ? "Add a message to send with it"
+    : mentionable.length && roomy
+      ? `Message ${targetName} — type @ to mention a bot`
+      : `Message ${targetName}`;
 
   return (
     <form
@@ -164,14 +237,14 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
         e.preventDefault();
         submit();
       }}
-      className="relative flex flex-col gap-2.5 rounded-panel border border-line bg-surface p-3 max-shell:rounded-none max-shell:border-x-0 max-shell:border-b-0 max-shell:px-3 max-shell:pb-[max(12px,env(safe-area-inset-bottom))] max-shell:pt-2"
+      className="relative flex flex-col gap-1.5 max-shell:px-2.5 max-shell:pb-[max(10px,env(safe-area-inset-bottom))] max-shell:pt-1.5"
     >
       {open && (
         <ul
           id={listId}
           role="listbox"
           aria-label="Mention a bot"
-          className="absolute bottom-full left-3 z-20 mb-1 flex max-h-60 w-64 flex-col overflow-y-auto rounded-panel border border-line bg-surface p-1"
+          className="absolute bottom-full left-3 z-20 mb-1 flex max-h-60 w-64 flex-col overflow-y-auto rounded-[14px] border border-line bg-surface p-1 shadow-lg"
         >
           {options.map((b, i) => (
             <li
@@ -184,7 +257,7 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
                 pick(b);
               }}
               onMouseEnter={() => setActive(i)}
-              className={cn("flex cursor-pointer items-center gap-2.5 rounded-control px-2 py-1.5 touch-target", i === activeIndex && "bg-sunken")}
+              className={cn("flex cursor-pointer items-center gap-2.5 rounded-[10px] px-2 py-1.5 touch-target", i === activeIndex && "bg-sunken")}
             >
               <BotAvatar color={b.color} glyph={b.glyph} size="sm" />
               <span className="flex min-w-0 flex-col">
@@ -196,7 +269,7 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
         </ul>
       )}
       {choices?.length ? (
-        <p aria-live="polite" className="m-0 truncate text-[12px] text-subtle">
+        <p aria-live="polite" className="m-0 truncate px-3 text-[12px] text-subtle">
           {matched !== null ? (
             <>
               Enter sends <strong className="font-semibold text-ink">{choices[matched]!.label}</strong>
@@ -207,83 +280,160 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
         </p>
       ) : null}
       {steering && (
-        <p role="status" className="m-0 flex items-start gap-1.5 text-[12px] leading-4 text-subtle">
+        <p role="status" className="m-0 flex items-start gap-1.5 px-3 text-[12px] leading-4 text-subtle">
           <Icon.Send size={12} className="mt-0.5 shrink-0" />
           <span>{steeringHint(answering!, mentionable.length > 0, mentionsNow, afterAnswer)}</span>
         </p>
       )}
-      <label htmlFor={inputId} className="sr-only">
-        Message {targetName}
-      </label>
-      <div className="flex items-end gap-2">
+      <div
+        onDragOver={onDragOver}
+        onDragLeave={() => setDragging(false)}
+        onDrop={onDrop}
+        className={cn(
+          "flex flex-col rounded-[22px] border bg-surface shadow-[0_1px_2px_rgb(0_0_0/0.04),0_4px_16px_-8px_rgb(0_0_0/0.12)] transition-colors focus-within:border-[color-mix(in_srgb,var(--accent)_45%,var(--line))]",
+          dragging ? "border-accent border-dashed" : "border-line",
+        )}
+      >
+        {(attachments.length > 0 || reading > 0) && (
+          <ul aria-label="Attachments" className="m-0 flex list-none gap-2 overflow-x-auto px-3 pt-3 shell:flex-wrap">
+            {attachments.map((a) => (
+              <AttachmentChip key={a.id} attachment={a} onRemove={() => removeAttachment(a.id)} />
+            ))}
+            {reading > 0 && (
+              <li className="flex h-14 shrink-0 items-center gap-2 rounded-[14px] border border-line bg-sunken px-3 text-[12px] text-subtle">
+                <Spinner size={14} /> Reading…
+              </li>
+            )}
+          </ul>
+        )}
+        <label htmlFor={inputId} className="sr-only">
+          Message {targetName}
+        </label>
         <textarea
           ref={ref}
           id={inputId}
-          rows={2}
+          rows={1}
           value={text}
           disabled={disabled}
-          placeholder={mentionable.length ? `Message ${targetName} — type @ to mention a bot` : `Message ${targetName}`}
+          placeholder={placeholder}
           role={mentionable.length ? "combobox" : undefined}
           aria-expanded={mentionable.length ? open : undefined}
           aria-controls={open ? listId : undefined}
           aria-autocomplete={mentionable.length ? "list" : undefined}
           aria-activedescendant={open ? `${listId}-${options[activeIndex]!.id}` : undefined}
+          aria-describedby={attachError ? errorId : undefined}
           onChange={(e) => {
             setText(e.target.value);
             setCaret(e.target.selectionStart);
           }}
           onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
           onKeyDown={onKeyDown}
-          className="max-h-[200px] min-h-11 flex-1 resize-none border-0 bg-transparent py-1 leading-[1.45] outline-offset-4 placeholder:text-subtle max-shell:rounded-panel max-shell:border max-shell:border-line max-shell:bg-sunken max-shell:px-3 max-shell:py-[11px]"
+          onPaste={onPaste}
+          className="block max-h-[200px] min-h-[52px] w-full resize-none border-0 bg-transparent px-4 pb-1 pt-3.5 leading-[1.45] outline-none placeholder:text-subtle max-shell:min-h-11 max-shell:pt-3 max-shell:text-[16px]"
         />
-        <span className="flex gap-2 shell:hidden">
-          {busy && (
-            <IconButton label="Stop" variant="secondary" size="lg" onClick={onStop}>
-              <Icon.Stop size={18} />
-            </IconButton>
-          )}
-          {(steering || !busy) && (
-            <IconButton label="Send" type="submit" variant="primary" size="lg" disabled={!canSend}>
-              <Icon.Send size={18} />
-            </IconButton>
-          )}
-        </span>
-      </div>
-      <div className={cn("flex flex-wrap items-center gap-2 max-shell:order-first", !model && !hasComputer && !(steering && bot) && "max-shell:hidden")}>
-        {model && (
-          <span title="Model this bot answers with" className="inline-flex h-[30px] max-w-[260px] items-center truncate rounded-full border border-line bg-surface px-2.5 font-mono text-[12px] font-medium">
-            {model}
-          </span>
-        )}
-        {hasComputer && (
-          <Switch
-            pill
-            checked={useComputer}
-            onChange={setUseComputer}
-            label={
-              <span className="truncate">
-                <span className="max-shell:hidden">Use computer</span>
-                <span className="shell:hidden">Computer</span>
-                {computerName && <span className="font-mono max-shell:hidden"> {computerName}</span>}
-              </span>
-            }
+        <div className="flex min-w-0 items-center gap-1.5 px-2 pb-2 pt-1">
+          <button
+            type="button"
+            aria-label="Attach files"
+            title="Attach images, PDFs or text files"
+            disabled={disabled}
+            onClick={() => fileInput.current?.click()}
+            className={cn(roundButton, "border-transparent bg-transparent text-subtle hover:bg-sunken hover:text-ink")}
+          >
+            <Icon.Plus size={18} />
+          </button>
+          <input
+            ref={fileInput}
+            type="file"
+            multiple
+            accept={ATTACHMENT_ACCEPT}
+            tabIndex={-1}
+            aria-hidden="true"
+            className="hidden"
+            onChange={(e) => {
+              const files = [...(e.target.files ?? [])];
+              // Picking the same file again after removing it should still fire a change.
+              e.target.value = "";
+              void addFiles(files);
+            }}
           />
-        )}
-        {steering && bot && <Switch pill checked={afterAnswer} onChange={setAfterAnswer} label={<span className="truncate">After this answer</span>} />}
-        {!bot && mentionable.length > 0 && <span className="text-[12px] text-subtle max-shell:hidden">Replies from: {mentionable.map((b) => b.name).join(", ")}</span>}
-        <span className="ml-auto flex gap-2 max-shell:hidden">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+            {model && (
+              <span
+                title={`Model this bot answers with: ${model}`}
+                className="inline-flex h-[30px] min-w-0 max-w-[260px] shrink items-center truncate rounded-full border border-line px-2.5 font-mono text-[12px] font-medium text-subtle max-shell:max-w-[140px]"
+              >
+                <span className="truncate">{model}</span>
+              </span>
+            )}
+            {hasComputer && (
+              <Switch
+                pill
+                className="shrink-0"
+                checked={useComputer}
+                onChange={setUseComputer}
+                label={
+                  <span className="truncate">
+                    <span className="max-shell:hidden">Use computer</span>
+                    <span className="shell:hidden">Computer</span>
+                    {computerName && <span className="font-mono max-shell:hidden"> {computerName}</span>}
+                  </span>
+                }
+              />
+            )}
+            {steering && bot && <Switch pill className="shrink-0" checked={afterAnswer} onChange={setAfterAnswer} label={<span className="truncate">After this answer</span>} />}
+            {!bot && mentionable.length > 0 && <span className="truncate text-[12px] text-subtle max-shell:hidden">Replies from: {mentionable.map((b) => b.name).join(", ")}</span>}
+          </div>
           {busy && (
-            <Button icon={<Icon.Stop size={14} />} onClick={onStop}>
-              Stop
-            </Button>
+            <button type="button" aria-label="Stop" title="Stop" onClick={onStop} className={cn(roundButton, "border-line bg-surface text-ink hover:bg-sunken")}>
+              <Icon.Stop size={16} />
+            </button>
           )}
           {(steering || !busy) && (
-            <Button type="submit" variant="primary" disabled={!canSend}>
-              Send
-            </Button>
+            <button type="submit" aria-label="Send" title="Send" disabled={!canSend} className={cn(roundButton, "border-accent bg-accent text-on-accent hover:opacity-90")}>
+              <Icon.Send size={17} className="-rotate-90" />
+            </button>
           )}
-        </span>
+        </div>
       </div>
+      {attachError && (
+        <p id={errorId} role="alert" className="m-0 flex items-start gap-1.5 px-3 text-[12px] leading-4 text-danger">
+          <Icon.Alert size={12} className="mt-0.5 shrink-0" />
+          <span>{attachError}</span>
+        </p>
+      )}
     </form>
+  );
+}
+
+function AttachmentChip({ attachment, onRemove }: { attachment: Attachment; onRemove: () => void }) {
+  const { part, kind } = attachment;
+  const name = part.filename ?? "File";
+  return (
+    <li className="group relative flex h-14 max-w-[220px] shrink-0 items-center gap-2.5 rounded-[14px] border border-line bg-sunken pr-8 text-[12px]">
+      {kind === "image" ? (
+        // A data: URL made on this device from the person's own file: safe to show as is.
+        <img src={part.url} alt="" className="size-14 shrink-0 rounded-l-[13px] object-cover" />
+      ) : (
+        <span className="ml-2.5 flex size-9 shrink-0 items-center justify-center rounded-[10px] bg-surface text-subtle">
+          <Icon.File size={18} />
+        </span>
+      )}
+      <span className="flex min-w-0 flex-col">
+        <span className="truncate font-medium text-ink">{name}</span>
+        <span className="text-subtle">
+          {kind === "pdf" ? "PDF" : kind === "text" ? "Text" : "Image"} · {sizeLabel(part.url.length)}
+        </span>
+      </span>
+      <button
+        type="button"
+        aria-label={`Remove ${name}`}
+        title="Remove"
+        onClick={onRemove}
+        className="absolute right-1.5 top-1.5 inline-flex size-6 cursor-pointer items-center justify-center rounded-full border border-line bg-surface p-0 text-subtle hover:text-ink pointer-coarse:size-8"
+      >
+        <Icon.Close size={12} />
+      </button>
+    </li>
   );
 }

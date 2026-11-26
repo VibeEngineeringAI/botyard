@@ -248,9 +248,9 @@ export function useConversationChat(conversationId: string) {
   );
 
   const send = useCallback(
-    ({ text, mentions, useComputer, whenBusy }: ComposerSend) => {
+    ({ text, mentions, useComputer, whenBusy, files }: ComposerSend) => {
       if (answering) {
-        const entry: Outgoing = { clientId: `c_${generateId()}`, text, mentions, useComputer, whenBusy: whenBusy ?? "steer", createdAt: Date.now(), state: "sending" };
+        const entry: Outgoing = { clientId: `c_${generateId()}`, text, ...(files?.length ? { files } : {}), mentions, useComputer, whenBusy: whenBusy ?? "steer", createdAt: Date.now(), state: "sending" };
         setOutbox((all) => [...all, entry]);
         void deliver(entry);
         return;
@@ -258,7 +258,7 @@ export function useConversationChat(conversationId: string) {
       const body: Record<string, unknown> = {};
       if (mentions.length) body.mentions = mentions;
       if (useComputer !== undefined) body.useComputer = useComputer;
-      void chat.sendMessage({ text, metadata: { author: { type: "user" }, createdAt: Date.now() } }, { body });
+      void chat.sendMessage({ text, ...(files?.length ? { files } : {}), metadata: { author: { type: "user" }, createdAt: Date.now() } }, { body });
     },
     [chat, answering, deliver],
   );
