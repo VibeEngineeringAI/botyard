@@ -1,5 +1,6 @@
 import { COMPLEXITY_ORDER, idTime, keys, RoutingDecision, type RoutingSummary } from "@botyard/core";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
+import { usageStore, type UsageStore } from "./usage.ts";
 
 const attemptErrors = new Set(["rate_limited", "auth", "timeout", "unavailable", "bad_request", "empty", "not_configured", "aborted", "error"]);
 const DAY = 86_400_000;
@@ -21,9 +22,14 @@ function start(raw: string | undefined, today: number): Position {
   throw bad("Invalid routing cursor.");
 }
 
-export function routingLog(ctx: AppContext) {
+/** How many days a routing decision is kept. */
+export function retentionDays(ctx: AppContext): number {
   const configured = Number(ctx.config.env.BOTYARD_ROUTING_RETENTION_DAYS);
-  const retention = Number.isSafeInteger(configured) && configured > 0 ? configured : 30;
+  return Number.isSafeInteger(configured) && configured > 0 ? configured : 30;
+}
+
+export function routingLog(ctx: AppContext, usage: UsageStore = usageStore(ctx, retentionDays(ctx))) {
+  const retention = retentionDays(ctx);
   const summaries = new Map<number, { expires: number; day: number; result: { totals: RoutingSummary; limited: boolean } }>();
   ctx.onShutdown(ctx.events.subscribe(e => { if (e.type === "routing.decision") summaries.clear(); }));
 
@@ -36,12 +42,23 @@ export function routingLog(ctx: AppContext) {
           ? "Dropped a routing decision with an invalid attempt error." : "Dropped an invalid routing decision.");
         return;
       }
-      const decision = parsed.data;
+      let decision = parsed.data;
       for (const attempt of decision.attempts) {
         if (attempt.error !== undefined && !attemptErrors.has(attempt.error)) attempt.error = "error";
       }
+      try {
+        decision = await usage.attributed(decision);
+      } catch {
+        ctx.log("models", "Could not look up whose conversation a call belongs to; it is counted for nobody.");
+      }
       await ctx.docs.put(partition(dayOf(idTime(decision.id))), keys.routingDecision(decision.id), decision,
         { condition: "absent", expiresAt: decision.at + retention * DAY });
+      try {
+        await usage.count(decision);
+      } catch {
+        // The decision is stored, so the periodic check will find it and count it.
+        ctx.log("models", "Could not add a call to the usage totals yet.");
+      }
       ctx.events.publish({ type: "routing.decision", decisionId: decision.id });
     } catch {
       ctx.log("models", "Could not store the routing decision.");
@@ -72,11 +89,26 @@ export function routingLog(ctx: AppContext) {
     const limit = Number(query.limit ?? 50);
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw bad("Page size must be between 1 and 100.");
     const today = dayOf(ctx.now());
+    const time = (raw: string | undefined, what: string) => {
+      if (raw === undefined) return undefined;
+      const ms = Number(raw);
+      if (!Number.isSafeInteger(ms) || ms < 0) throw bad(`${what} must be a time in epoch milliseconds.`);
+      return ms;
+    };
+    // A decision is filed under the time its call began, which its id carries.
+    const since = time(query.since, "since");
+    const until = time(query.until, "until");
+    const first = query.cursor !== undefined || until === undefined || dayOf(until) > today ? start(query.cursor, today) : { day: dayOf(until) };
+    const oldest = Math.max(dayOf(ctx.now() - retention * DAY), since === undefined ? 0 : dayOf(since));
+    const person = query.userId === "none" ? undefined : query.userId;
     const items: RoutingDecision[] = [];
-    const next = await scan(start(query.cursor, today), dayOf(ctx.now() - retention * DAY), PAGE_READS, d => {
+    const next = await scan(first, oldest, PAGE_READS, d => {
       if ((!query.botId || d.botId === query.botId) && (!query.tier || d.assessment?.tier === query.tier) &&
           (!query.profileId || d.chosen.profileId === query.profileId) && (!query.task || d.task === query.task) &&
-          (!query.conversationId || d.conversationId === query.conversationId)) items.push(d);
+          (!query.conversationId || d.conversationId === query.conversationId) &&
+          (query.userId === undefined || (d.userId ?? d.ownerId) === person) &&
+          (!query.provider || d.chosen.provider === query.provider) && (!query.model || d.chosen.model === query.model) &&
+          (since === undefined || idTime(d.id) >= since) && (until === undefined || idTime(d.id) < until)) items.push(d);
       return items.length === limit;
     });
     return { items, ...(next && { cursor: Buffer.from(JSON.stringify(next)).toString("base64url") }) };

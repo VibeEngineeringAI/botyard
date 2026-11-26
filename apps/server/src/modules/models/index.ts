@@ -5,13 +5,15 @@ import { readJson } from "../../lib/http.ts";
 import { readPatch } from "../bots/workspace.ts";
 import { catalog } from "./catalog.ts";
 import { directory } from "./directory.ts";
-import { routingLog } from "./routing-log.ts";
+import { retentionDays, routingLog } from "./routing-log.ts";
+import { usageStore } from "./usage.ts";
 
 const models: ServerModule = {
   name: "models",
   async setup(app, ctx) {
     const store = catalog(ctx);
-    const log = routingLog(ctx);
+    const usage = usageStore(ctx, retentionDays(ctx));
+    const log = routingLog(ctx, usage);
     ctx.services.models = directory(ctx, store, log.record);
     await store.seed();
 
@@ -24,6 +26,13 @@ const models: ServerModule = {
       requireAdmin(c);
       await next();
     });
+    // Usage is figures about people: admins only, like routing. Both the bare path and what is under it.
+    for (const path of ["/api/usage", "/api/usage/*"]) {
+      app.use(path, async (c, next) => {
+        requireAdmin(c);
+        await next();
+      });
+    }
     app.get("/api/models/profiles", async c => c.json({ items: (await store.profiles()).map(doc => doc.data) }));
     app.post("/api/models/profiles", async c => c.json(await store.saveProfile(await readJson(c, ModelProfileInput)), 201));
     app.patch("/api/models/profiles/:id", async c => c.json(await store.saveProfile(await readPatch(c, ModelProfilePatch), c.req.param("id"))));
@@ -41,6 +50,9 @@ const models: ServerModule = {
       if (limited) c.header("X-Botyard-Summary-Limited", "true");
       return c.json(totals);
     });
+    app.get("/api/usage", async c => c.json(await usage.report(c.req.query())));
+    app.get("/api/usage/subjects/:kind/:id", async c => c.json(await usage.subject(c.req.param("kind"), c.req.param("id"), c.req.query("month"))));
+    usage.start();
   },
 };
 export default models;

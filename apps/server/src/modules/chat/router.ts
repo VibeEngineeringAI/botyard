@@ -245,6 +245,8 @@ export interface CallRecord {
   outputTokens: number;
   /** Provider charge, or estimated from profile rates and token usage. */
   costUsd?: number;
+  /** True when any of `costUsd` came from profile rates rather than from the provider. */
+  costEstimated?: boolean;
   /** Estimated tokens of the prompt sent. */
   contextTokens: number;
   /** Category of a failure after content had streamed. */
@@ -533,6 +535,7 @@ export class FailoverModel implements LanguageModelV4 {
     const price = record.chosen?.price;
     const charge = typeof cost === "number" ? cost : price ? estimateCharge(price, { input, cacheRead, cacheWrite, output }) : undefined;
     if (charge !== undefined) {
+      record.costEstimated = record.costEstimated === true || typeof cost !== "number";
       record.costUsd = (record.costUsd ?? 0) + charge;
       this.costUsd = (this.costUsd ?? 0) + charge;
     }

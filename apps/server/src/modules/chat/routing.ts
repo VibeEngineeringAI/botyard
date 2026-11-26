@@ -140,7 +140,7 @@ export function decisionFrom(record: CallRecord, context: DecisionContext): Rout
     ...(record.cacheReadTokens ? { cacheReadTokens: record.cacheReadTokens } : {}),
     ...(record.cacheWriteTokens ? { cacheWriteTokens: record.cacheWriteTokens } : {}),
     outputTokens: record.outputTokens,
-    ...(cost !== undefined ? { costUsd: cost } : {}),
+    ...(cost !== undefined ? { costUsd: cost, costEstimated: record.costEstimated === true } : {}),
     contextTokens: record.contextTokens,
     ...(context.usedCheckpointId ? { usedCheckpointId: context.usedCheckpointId } : {}),
   };
