@@ -1,10 +1,11 @@
-import { screen, within } from "@testing-library/react";
+import { fireEvent, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { Bot } from "@botyard/core";
 import { fixtureBots } from "../../dev/fixtures.ts";
 import { renderWithProviders } from "../../test/render.tsx";
 import { MessageView } from "./MessageView.tsx";
+import { splitSteered } from "./steer.ts";
 import { resolveAuthor, type ChatMessage, type ChatPart } from "./types.ts";
 
 const bots = new Map<string, Bot>(fixtureBots.map((b) => [b.id, b]));
@@ -38,6 +39,53 @@ describe("MessageView", () => {
     show(botMessage([{ type: "reasoning", text: "Thinking about retries", state: "done" }]));
     const details = (await screen.findByText("Reasoning")).closest("details")!;
     expect(details.open).toBe(false);
+  });
+
+  it("restores manual disclosure choices after remounting the same message", async () => {
+    const message = { ...botMessage([
+      { type: "reasoning", text: "Checking assumptions", state: "done" },
+      { type: "tool-computer_exec", toolCallId: "exec", state: "output-available", input: { command: "pwd" }, output: { stdout: "/tmp" } },
+      { type: "tool-show_html", toolCallId: "page", state: "output-available", input: { html: "<p>Result</p>" }, output: {} },
+    ]), id: "remember-details" };
+    const first = show(message);
+    await userEvent.click(await screen.findByText("Reasoning"));
+    await userEvent.click(screen.getByRole("button", { name: "Collapse" }));
+    await userEvent.click(screen.getByRole("button", { name: "Source" }));
+    first.unmount();
+
+    const restored = show(message);
+    const summary = await screen.findByText("Reasoning");
+    expect(summary.closest("details")!.open).toBe(true);
+    expect(screen.getByRole("button", { name: "Hide source" })).toBeTruthy();
+    expect(screen.queryByText(/\$ pwd/)).toBeNull();
+    await userEvent.click(summary);
+    restored.unmount();
+
+    const closed = show(message);
+    expect((await screen.findByText("Reasoning")).closest("details")!.open).toBe(false);
+    closed.unmount();
+    show({ ...message, id: "another-message" });
+    expect(await screen.findByText(/\$ pwd/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Source" })).toBeTruthy();
+  });
+
+  it("keeps the disclosures from a streamed stretch when history gives it a new id", async () => {
+    const stream = botMessage([
+      { type: "text", text: "Starting." },
+      { type: "steering-message", id: "wait", parts: [{ type: "text", text: "Check this too" }] },
+      { type: "reasoning", text: "Inspect the file" },
+      { type: "tool-computer_read_file", toolCallId: "call_0", state: "output-available", input: { path: "a" }, output: { content: "contents" } },
+    ]);
+    const stretch = splitSteered([stream]).at(-1)!;
+    const live = show(stretch);
+    const detail = (await screen.findByText("Reasoning")).closest("details")!;
+    detail.open = true;
+    fireEvent(detail, new Event("toggle"));
+    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
+    live.unmount();
+    show({ ...stretch, id: "stored-id", parts: [...stretch.parts, { type: "data-botyard-stream-row", data: stretch.id }] });
+    expect((await screen.findByText("Reasoning")).closest("details")!.open).toBe(true);
+    expect(screen.getByText("contents")).toBeTruthy();
   });
 
   // What a model that keeps its reasoning to itself stores: the part and the provider's signature, no text.

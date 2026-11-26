@@ -6,4 +6,5 @@ afterEach(() => {
   if (typeof document === "undefined") return;
   cleanup();
   localStorage.clear();
+  sessionStorage.clear();
 });

@@ -1,10 +1,11 @@
 /** Tool call blocks: computer command, bot hand-off, skill load, MCP and generic tools. */
 import { Link } from "@tanstack/react-router";
-import { useId, useState, type ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 import type { Bot } from "@botyard/core";
 import { bytes, shortDuration } from "../../lib/format.ts";
 import { cn } from "../../lib/cn.ts";
 import { BotAvatar, Button, Icon, Pill, Spinner } from "../../ui/index.ts";
+import { useDetailOpen } from "./detailState.ts";
 import { ChoiceCard, SetupLine } from "./choices.tsx";
 import { HtmlFrame } from "./htmlFrame/HtmlFrame.tsx";
 import { num, splitMcpName, str, toolStatus, type ToolStatus, type ToolView } from "./tools.ts";
@@ -77,7 +78,7 @@ function ToolBlock({
   defaultOpen: boolean;
   children?: ReactNode;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
+  const [open, setOpen] = useDetailOpen(defaultOpen);
   const bodyId = useId();
   return (
     <section aria-label={label} className="overflow-hidden rounded-panel border border-line bg-surface">
@@ -87,7 +88,7 @@ function ToolBlock({
         {status}
         {meta && <span className="font-mono text-[12px] text-subtle">{meta}</span>}
         {children && (
-          <Button size="sm" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen((o) => !o)}>
+          <Button size="sm" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen(!open)}>
             {open ? "Collapse" : "Expand"}
           </Button>
         )}
