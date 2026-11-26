@@ -25,6 +25,7 @@ const sizes = {
   sm: { box: "size-7 rounded-[7px]", icon: 16, stroke: 2 },
   md: { box: "size-8 rounded-control", icon: 18, stroke: 2 },
   lg: { box: "size-10 rounded-panel", icon: 22, stroke: 2 },
+  xl: { box: "size-[72px] rounded-[18px]", icon: 36, stroke: 2 },
 } as const;
 
 export type AvatarSize = keyof typeof sizes;
@@ -66,11 +67,21 @@ export function GroupAvatar({ size = "md", className }: { size?: AvatarSize; cla
   );
 }
 
-/** Initials tile for the human ("You"). */
-export function UserAvatar({ initials = "You", size = "md", className }: { initials?: string; size?: AvatarSize; className?: string }) {
+/** Up to two initials: the first letters of the first and last word of a name. */
+export function initialsOf(name: string): string {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  const letters = words.length > 1 ? [words[0]!, words.at(-1)!] : words;
+  return letters.map((word) => [...word][0] ?? "").join("").toUpperCase() || "?";
+}
+
+const initialsText: Record<AvatarSize, string> = { xs: "text-[9px]", sm: "text-[11px]", md: "text-[12px]", lg: "text-[14px]", xl: "text-[24px]" };
+
+/** A person: their picture when `src` is given, otherwise an initials tile. Decorative; name the person next to it. */
+export function UserAvatar({ initials = "You", size = "md", src, className }: { initials?: string; size?: AvatarSize; src?: string | undefined; className?: string }) {
   const s = sizes[size];
+  if (src) return <img src={src} alt="" aria-hidden="true" className={cn("shrink-0 bg-sunken object-cover", s.box, className)} />;
   return (
-    <span aria-hidden="true" className={cn("inline-flex shrink-0 items-center justify-center bg-ink text-[12px] font-semibold text-surface", s.box, className)}>
+    <span aria-hidden="true" className={cn("inline-flex shrink-0 items-center justify-center bg-ink font-semibold text-surface", initialsText[size], s.box, className)}>
       {initials.slice(0, 2).toUpperCase()}
     </span>
   );

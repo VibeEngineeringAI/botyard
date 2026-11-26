@@ -89,6 +89,11 @@ export const fixtureUsers: PublicUser[] = [
   { id: "u_sam", email: "sam@example.com", name: "Sam Reyes", role: "member", disabled: false, hasPassword: false, createdAt: at(-9_000), updatedAt: at(-9_000) },
   { id: "u_kit", email: "kit@example.com", name: "Kit Ward", role: "member", disabled: true, hasPassword: true, lastLoginAt: at(-30_000), createdAt: at(-40_000), updatedAt: at(-1_000) },
 ];
+/** A drawn placeholder portrait (256x256 WebP), so screens with a profile picture can be looked at. */
+const FIXTURE_PICTURE = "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";
+const pictures = new Map<string, Blob>([["u_ada", new Blob([Uint8Array.from(atob(FIXTURE_PICTURE), (ch) => ch.charCodeAt(0))], { type: "image/webp" })]]);
+const pictureOf = (blob: Blob, id: string): NonNullable<PublicUser["picture"]> => ({ id, contentType: "image/webp", bytes: blob.size, width: 256, height: 256, updatedAt: at(-60) });
+fixtureUsers[0]!.picture = pictureOf(pictures.get("u_ada")!, "pic_fixture");
 const viewer = (): PublicUser => (options().as === "member" ? fixtureUsers[1]! : fixtureUsers[0]!);
 
 const conv = (id: string, kind: Conversation["kind"], title: string, botIds: string[], preview: string, last: number, maxBotTurns = 3, memberIds: string[] = []): Conversation => ({
@@ -350,6 +355,23 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
   }
   if (opts.auth !== "signed-in" && p.startsWith("/api/")) return json({ error: { code: "unauthorized", message: "Sign in to continue." } }, 401);
   if (p === "/api/auth/me") return json(viewer());
+  if ((m = p.match(/^\/api\/(?:auth\/me|users\/([^/]+))\/picture$/))) {
+    const user = m[1] ? fixtureUsers.find((u) => u.id === m![1]) : viewer();
+    if (m[1] && isMember()) return forbidden();
+    if (!user) return json({ error: { code: "not_found", message: "User not found" } }, 404);
+    if (method === "PUT" && init?.body instanceof Blob) {
+      pictures.set(user.id, init.body);
+      user.picture = pictureOf(init.body, `pic_${Date.now()}`);
+      return json(user);
+    }
+    if (method === "DELETE") {
+      pictures.delete(user.id);
+      delete user.picture;
+      return json(user);
+    }
+    const blob = pictures.get(user.id);
+    return blob ? new Response(blob, { headers: { "Content-Type": blob.type } }) : json({ error: { code: "not_found", message: "Picture not found" } }, 404);
+  }
   if (p === "/api/auth/logout") {
     sessionStorage.setItem(OPTIONS, JSON.stringify({ ...opts, auth: "signed-out" }));
     return json({ ok: true });

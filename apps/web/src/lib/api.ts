@@ -161,7 +161,10 @@ export async function request<T>(method: string, path: string, opts: RequestOpti
     ...opts.headers,
   };
   let body: BodyInit | undefined;
-  if (opts.body !== undefined) {
+  if (opts.body instanceof Blob) {
+    headers["Content-Type"] ??= opts.body.type || "application/octet-stream";
+    body = opts.body;
+  } else if (opts.body !== undefined) {
     headers["Content-Type"] ??= "application/json";
     body = typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body);
   }
@@ -206,6 +209,24 @@ export async function authedFetch(input: RequestInfo | URL, init: RequestInit = 
   return res;
 }
 
+/**
+ * A picture behind the API as a `data:` URL an <img> can show. The apps sign
+ * in with a bearer token, which an <img> cannot send, so the bytes are fetched
+ * here. Null when there is no picture.
+ */
+async function pictureDataUrl(path: string): Promise<string | null> {
+  const res = await authedFetch(apiUrl(path));
+  if (res.status === 404) return null;
+  if (!res.ok) throw toApiError(res.status, await res.json().catch(() => undefined));
+  const blob = await res.blob();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new ApiError(0, "bad_response", "The picture could not be read."));
+    reader.readAsDataURL(blob);
+  });
+}
+
 /** The sentence for a 401 the server gave no reason for. */
 export const SESSION_ENDED_MESSAGE = "Your session has ended. Sign in again.";
 
@@ -246,6 +267,10 @@ export const api = {
     logoutAll: () => post<Ok>("/api/auth/logout-all"),
     me: () => get<PublicUser>("/api/auth/me"),
     updateMe: (input: AccountPatch) => patch<PublicUser>("/api/auth/me", input),
+    /** Your own picture as a `data:` URL, or null. `version` is the picture's id, so a new upload is fetched afresh. */
+    picture: (version: string) => pictureDataUrl(withQuery("/api/auth/me/picture", { v: version })),
+    setPicture: (image: Blob) => request<PublicUser>("PUT", "/api/auth/me/picture", { body: image }),
+    removePicture: () => request<PublicUser>("DELETE", "/api/auth/me/picture"),
     /**
      * Where single sign-on starts. `redirect` is an app path (web) or the
      * `botyard://auth` deep link (desktop, mobile), which also needs the
@@ -257,6 +282,8 @@ export const api = {
   /** [admin] */
   users: {
     list: () => get<List<PublicUser>>("/api/users"),
+    picture: (id: string, version: string) => pictureDataUrl(withQuery(`/api/users/${enc(id)}/picture`, { v: version })),
+    removePicture: (id: string) => request<PublicUser>("DELETE", `/api/users/${enc(id)}/picture`),
     create: (input: UserInput) => post<PublicUser>("/api/users", input),
     update: (id: string, input: UserPatch) => patch<PublicUser>(`/api/users/${enc(id)}`, input),
     remove: (id: string) => del(`/api/users/${enc(id)}`),

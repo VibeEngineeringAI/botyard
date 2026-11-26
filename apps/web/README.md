@@ -90,6 +90,7 @@ src/
     format.ts, media.ts, storage.ts, cn.ts, queryClient.ts
   ui/                   primitives (import from "ui/index.ts")
   features/
+    account/            /account: the signed-in person's page (picture, role and what it allows, name, password, sign out); PersonAvatar
     auth/               AuthGate (root: public screens bare, the rest behind sign-in), sign-in, setup, SSO return
     chat/               chat list, thread, composer, tool blocks, approvals, side panels
     bots/ computers/ routines/ webhooks/ marketplace/ settings/ more/

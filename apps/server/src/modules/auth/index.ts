@@ -16,6 +16,7 @@ import {
   type Session,
   type TransactOp,
   type User,
+  type UserPicture,
 } from "@botyard/core";
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { requireAdmin, sessionIdOf, viewerOf } from "../../lib/auth.ts";
@@ -24,6 +25,7 @@ import { clearCookie, cookieValue, sessionCookie } from "../../lib/cookies.ts";
 import { clientAddress, loadAuthSettings, type AuthSettings } from "../../lib/security.ts";
 import { createOidc, OidcError, type Identity, type Oidc } from "./oidc.ts";
 import { createHash } from "node:crypto";
+import { readPicture } from "./pictures.ts";
 import { DEFAULT_COST, hashPassword, needsRehash, randomToken, secretEquals, sha256, verifyPassword } from "./passwords.ts";
 import { createSessionStore, type SessionStore } from "./sessions.ts";
 import { countAttempt, countPasswordAttempt, resetPasswordAttempts } from "./throttle.ts";
@@ -243,6 +245,68 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         if (passwordHash) await sessions.endAllFor(viewer.userId, sessionIdOf(c));
         return c.json(publicUser(next!));
       });
+
+      // --- Profile pictures -------------------------------------------------
+
+      /** Each upload is a new object, so a picture's address never changes what it shows. */
+      async function dropPicture(userId: string, picture: UserPicture | undefined) {
+        if (!picture) return;
+        await ctx.objects.delete(keys.picture(userId, picture.id)).catch((error) => {
+          ctx.log("auth", "Could not delete a replaced profile picture; it stays in the object store.", { userId, error: String(error) });
+        });
+      }
+
+      /** Sets or clears a person's picture and removes the one it replaces. */
+      async function setPicture(userId: string, picture: UserPicture | undefined): Promise<PublicUser> {
+        let previous: UserPicture | undefined;
+        const next = await update<User>(ctx.docs, keys.workspace, keys.user(userId), (user) => {
+          if (!user) throw notFound("Account");
+          previous = user.picture;
+          const { picture: _old, ...rest } = user;
+          return { ...rest, ...(picture ? { picture } : {}), updatedAt: ctx.now() };
+        });
+        await dropPicture(userId, previous);
+        return publicUser(next!);
+      }
+
+      async function sendPicture(userId: string): Promise<Response> {
+        const user = await getUser(ctx, userId);
+        const picture = user?.data.picture;
+        const object = picture && (await ctx.objects.get(keys.picture(userId, picture.id)));
+        if (!picture || !object) throw notFound("Picture");
+        return new Response(object.body, {
+          headers: {
+            "Content-Type": picture.contentType,
+            "Content-Length": String(picture.bytes),
+            // Private to the signed-in person; a new upload has a new id, which clients put in the address.
+            "Cache-Control": "private, max-age=86400",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+          },
+        });
+      }
+
+      const ownAccount = (c: Context) => {
+        const viewer = viewerOf(c);
+        if (viewer.via !== "session") throw new HttpError(400, "invalid_request", "The service token has no account.");
+        return viewer.userId;
+      };
+
+      app.get("/api/auth/me/picture", (c) => sendPicture(ownAccount(c)));
+
+      app.put("/api/auth/me/picture", async (c) => {
+        const userId = ownAccount(c);
+        const { bytes, facts } = await readPicture(c.req.raw);
+        const picture: UserPicture = { id: newId("pic", ctx.now()), ...facts, bytes: bytes.length, updatedAt: ctx.now() };
+        await ctx.objects.put(keys.picture(userId, picture.id), bytes, { contentType: picture.contentType });
+        try {
+          return c.json(await setPicture(userId, picture));
+        } catch (error) {
+          await dropPicture(userId, picture);
+          throw error;
+        }
+      });
+
+      app.delete("/api/auth/me/picture", async (c) => c.json(await setPicture(ownAccount(c), undefined)));
 
       // --- Single sign-on ---------------------------------------------------
 
@@ -499,11 +563,21 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         return c.json(publicUser(after));
       });
 
+      app.get("/api/users/:id/picture", (c) => {
+        requireAdmin(c);
+        return sendPicture(c.req.param("id"));
+      });
+
+      app.delete("/api/users/:id/picture", async (c) => {
+        requireAdmin(c);
+        return c.json(await setPicture(c.req.param("id"), undefined));
+      });
+
       app.delete("/api/users/:id", async (c) => {
         const admin = requireAdmin(c);
         const id = c.req.param("id");
         if (id === admin.userId) throw new HttpError(409, "cannot_delete_self", "You cannot delete your own account.");
-        await changeUsers(ctx, (users) => {
+        const removed = await changeUsers(ctx, (users) => {
           const doc = users.find((other) => other.data.id === id);
           if (!doc) throw notFound("User");
           lastAdminGuard(users.filter((other) => other.data.id !== id).map((other) => other.data));
@@ -512,10 +586,11 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
             { type: "delete", sk: emailKey(doc.data.email) },
           ];
           if (doc.data.oidc) ops.push({ type: "delete", sk: oidcKey(doc.data.oidc.issuer, doc.data.oidc.subject) });
-          return { ops, result: true };
+          return { ops, result: doc.data };
         });
         // Their conversations stay (owner id kept); only the ability to sign in goes.
         await sessions.endAllFor(id);
+        await dropPicture(id, removed.picture);
         for (const hook of ctx.userDeletedHooks) {
           try {
             await hook(id);

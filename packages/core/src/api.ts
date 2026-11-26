@@ -32,6 +32,10 @@
  *   POST   /api/auth/logout-all                      -> { ok: true }                      (ends every session of the caller)
  *   GET    /api/auth/me                              -> PublicUser
  *   PATCH  /api/auth/me              AccountPatch    -> PublicUser
+ *   GET    /api/auth/me/picture                      -> the caller's profile picture       (404 when there is none)
+ *   PUT    /api/auth/me/picture      image bytes     -> PublicUser                        (PNG, JPEG or WebP; at most MAX_PICTURE_BYTES and
+ *                                                                                          MAX_PICTURE_PIXELS a side; the type is read from the bytes)
+ *   DELETE /api/auth/me/picture                      -> PublicUser
  *   GET    /api/auth/oidc/start                      -> 302 to the identity provider      (public, throttled; ?redirect=<path or app deep link>;
  *                                                       an app deep link also needs ?challenge=<base64url SHA-256 of its verifier>)
  *   GET    /api/auth/oidc/callback                   -> 302 back to the app               (public; sets the cookie, or passes a one-time code to a deep link)
@@ -40,6 +44,8 @@
  *   POST   /api/users                UserInput       -> PublicUser                        [admin]
  *   PATCH  /api/users/:id            UserPatch       -> PublicUser                        [admin]
  *   DELETE /api/users/:id                            -> { ok: true }                      [admin]
+ *   GET    /api/users/:id/picture                    -> that person's profile picture      [admin]
+ *   DELETE /api/users/:id/picture                    -> PublicUser                        [admin]
  *
  * [models]  (types in management.ts; every route is [admin])
  *   GET    /api/models/profiles                      -> { items: ModelProfile[] }

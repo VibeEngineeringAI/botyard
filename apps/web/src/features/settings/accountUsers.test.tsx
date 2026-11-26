@@ -5,7 +5,7 @@ import type { PublicUser } from "@botyard/core";
 import { endSession, onSignedOut } from "../../lib/session.ts";
 import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
 import { renderWithProviders, testAdmin, testMember } from "../../test/render.tsx";
-import { AccountSection } from "./AccountSection.tsx";
+import { AccountPage } from "../account/AccountPage.tsx";
 import { SettingsPage } from "./SettingsPage.tsx";
 import { UsersSection } from "./UsersSection.tsx";
 
@@ -48,7 +48,7 @@ describe("Account", () => {
       "PATCH /api/auth/me": (body) => ({ ...testMember, ...(body as object) }),
       "POST /api/auth/logout": () => ({ ok: true }),
     });
-    renderWithProviders(<AccountSection />, undefined, { viewer: testMember });
+    renderWithProviders(<AccountPage />, undefined, { viewer: testMember });
     const name = await screen.findByLabelText("Name");
     await userEvent.clear(name);
     await userEvent.type(name, "Mo L.");
@@ -83,7 +83,7 @@ describe("Account", () => {
     const api = mockApi({
       "POST /api/auth/logout-all": () => new Promise<Response>((r) => (release = () => r(Response.json({ ok: true })))),
     });
-    renderWithProviders(<AccountSection />, undefined, { viewer: testMember });
+    renderWithProviders(<AccountPage />, undefined, { viewer: testMember });
     const reasons: string[] = [];
     const off = onSignedOut((r) => reasons.push(r));
     await userEvent.click(await screen.findByRole("button", { name: "Sign out everywhere" }));
@@ -97,7 +97,7 @@ describe("Account", () => {
 
   it("shows the server's reason when the current password is wrong", async () => {
     mockApi({ "PATCH /api/auth/me": () => apiError(400, "wrong_password", "Your current password isn't right.") });
-    renderWithProviders(<AccountSection />, undefined, { viewer: testMember });
+    renderWithProviders(<AccountPage />, undefined, { viewer: testMember });
     await userEvent.type(await screen.findByLabelText("Current password"), "nope");
     await userEvent.type(screen.getByLabelText("New password"), "brand new password");
     await userEvent.type(screen.getByLabelText("Repeat new password"), "brand new password");
@@ -107,7 +107,7 @@ describe("Account", () => {
 
   it("lets a single sign-on account set a first password without a current one", async () => {
     const api = mockApi({ "PATCH /api/auth/me": () => ({ ...sam, hasPassword: true }) });
-    renderWithProviders(<AccountSection />, undefined, { viewer: sam });
+    renderWithProviders(<AccountPage />, undefined, { viewer: sam });
     expect(await screen.findByText(/You sign in with single sign-on/)).toBeTruthy();
     expect(screen.queryByLabelText("Current password")).toBeNull();
     await userEvent.type(screen.getByLabelText("New password"), "brand new password");

@@ -6,6 +6,7 @@ import { shortWhen } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { Button, Card, Dialog, Field, Icon, IconButton, Input, ListSkeleton, Menu, Pill, QueryState, Select, useToast, type MenuItem } from "../../ui/index.ts";
+import { PersonAvatar } from "../account/PersonAvatar.tsx";
 import { SettingsSection } from "./SettingsSection.tsx";
 
 const MIN_PASSWORD = 10;
@@ -81,6 +82,7 @@ function UserRow({ user, onReset, onRemove }: { user: PublicUser; onReset: () =>
   ];
   return (
     <li className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line px-4 py-3 last:border-b-0">
+      <PersonAvatar user={user} own={isMe} />
       <div className="flex min-w-0 flex-1 flex-col">
         <span className="flex items-center gap-2">
           <strong className="truncate font-semibold">{user.name}</strong>

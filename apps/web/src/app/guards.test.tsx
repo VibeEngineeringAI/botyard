@@ -50,7 +50,7 @@ describe("shell navigation by role", () => {
     const rails = await screen.findAllByRole("navigation", { name: "Primary" });
     const isAdmin = viewer.role === "admin";
     const railLabels = within(rails[0]!).getAllByRole("link").map((a) => a.getAttribute("aria-label"));
-    expect(railLabels).toEqual([...visibleNav(sections, isAdmin).map((s) => s.label), "Settings"]);
+    expect(railLabels).toEqual([...visibleNav(sections, isAdmin).map((s) => s.label), "Settings", `Account: ${viewer.name}`]);
     const tabs = within(rails[1]!).getAllByRole("link").map((a) => a.textContent);
     expect(tabs).toEqual([...visibleNav(sections, isAdmin).filter((s) => s.tab).map((s) => s.label), "More"]);
     await waitFor(() => expect(screen.getAllByRole("listitem").length).toBe(visibleNav(moreSections, isAdmin).length));

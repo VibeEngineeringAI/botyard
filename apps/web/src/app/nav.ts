@@ -29,6 +29,9 @@ export const sections = [
 /** Pinned to the bottom of the rail. */
 export const settingsSection = { to: "/settings", label: "Settings", icon: Icon.Settings } as const satisfies NavItem;
 
+/** The signed-in person's own page. Reached from their picture at the foot of the rail and the top of "More". */
+export const accountSection = { to: "/account", label: "Account", icon: Icon.User } as const satisfies NavItem;
+
 /** Listed on the phone "More" page. Webhooks has no rail slot; it is reached from Routines and More. */
 export const moreSections = [
   { to: "/routines", label: "Routines", icon: Icon.Routines },
@@ -43,7 +46,7 @@ export function visibleNav<T extends NavItem>(items: readonly T[], isAdmin: bool
   return items.filter((item: NavItem) => isAdmin || item.adminOnly !== true);
 }
 
-export type RailSection = (typeof sections)[number]["to"] | typeof settingsSection.to;
+export type RailSection = (typeof sections)[number]["to"] | typeof settingsSection.to | typeof accountSection.to;
 export type TabSection = "/chats" | "/bots" | "/computers" | "/more";
 
 const prefixed = (pathname: string, to: string) => pathname === to || pathname.startsWith(`${to}/`);
@@ -54,12 +57,13 @@ export function railSectionFor(pathname: string): RailSection | null {
   // The routing log is part of the Models section.
   if (prefixed(pathname, "/routing")) return "/models";
   if (prefixed(pathname, settingsSection.to)) return settingsSection.to;
+  if (prefixed(pathname, accountSection.to)) return accountSection.to;
   return sections.find((s) => prefixed(pathname, s.to))?.to ?? null;
 }
 
 /** The phone tab to highlight: the tab bar's own sections, else "More" for anything reached from More. */
 export function tabSectionFor(pathname: string): TabSection | null {
   for (const s of sections) if (s.tab && prefixed(pathname, s.to)) return s.to;
-  if (prefixed(pathname, "/more") || prefixed(pathname, "/routing") || moreSections.some((s) => prefixed(pathname, s.to))) return "/more";
+  if (prefixed(pathname, "/more") || prefixed(pathname, "/routing") || prefixed(pathname, accountSection.to) || moreSections.some((s) => prefixed(pathname, s.to))) return "/more";
   return null;
 }

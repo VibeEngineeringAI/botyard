@@ -47,6 +47,8 @@ Each process that starts before setup prints its own code; any of them works unt
 
 Two roles: **admins** manage the workspace (users, providers, model profiles and policies, settings) and see routing metadata; **members** use every section of the product but never see which models, providers or policies are configured or how a turn was routed. Neither role can read conversations it does not take part in.
 
+Everyone has an **Account** page (their picture at the foot of the navigation rail, or the top of More on a phone): their name, email, role and what it allows, how they sign in, their password and sign-out. A profile picture is a PNG, JPEG or WebP of at most 512 KiB and 1024 pixels a side (the apps scale a picked photo down to 256 pixels first); the server reads the type from the bytes and keeps the file in the object store under `pictures/`. A person's picture is readable by that person and by admins.
+
 Browsers sign in with an `HttpOnly`, `SameSite=Lax` session cookie (`Secure` and `__Host-` prefixed when `BOTYARD_PUBLIC_URL` is https). The desktop and mobile apps use the `token` from the sign-in answer as `Authorization: Bearer`. Only a SHA-256 of each session token is stored.
 
 | Variable | Default | Meaning |

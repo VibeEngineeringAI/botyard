@@ -17,6 +17,7 @@ import { NewWebhookPage, WebhookDetailPage } from "../features/webhooks/WebhookE
 import { MarketplacePage } from "../features/marketplace/MarketplacePage.tsx";
 import { MarketplaceBrowseRoute, MarketplaceItemRoute, parseBrowseSearch, parseItemSearch } from "../features/marketplace/routes.tsx";
 import { SettingsPage } from "../features/settings/SettingsPage.tsx";
+import { AccountPage } from "../features/account/AccountPage.tsx";
 import { MorePage } from "../features/more/MorePage.tsx";
 import { ModelsRoute, PoliciesIndex, PolicyRoute, ProfilesPage, RoutingRoute } from "../features/models/routes.tsx";
 import { AppRoot } from "../features/auth/AuthGate.tsx";
@@ -74,6 +75,7 @@ const marketplaceRoute = createRoute({ getParentRoute: () => rootRoute, path: "/
 const marketplaceIndexRoute = createRoute({ getParentRoute: () => marketplaceRoute, path: "/", component: MarketplaceBrowseRoute, validateSearch: parseBrowseSearch });
 const marketplaceItemRoute = createRoute({ getParentRoute: () => marketplaceRoute, path: "$itemId", component: MarketplaceItemRoute, validateSearch: parseItemSearch });
 const settingsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings", component: SettingsPage });
+const accountRoute = createRoute({ getParentRoute: () => rootRoute, path: "/account", component: AccountPage });
 const moreRoute = createRoute({ getParentRoute: () => rootRoute, path: "/more", component: MorePage });
 const modelsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/models", component: ModelsRoute });
 const modelsIndexRoute = createRoute({ getParentRoute: () => modelsRoute, path: "/", component: ProfilesPage });
@@ -94,6 +96,7 @@ const children = [
   webhooksRoute.addChildren([webhooksIndexRoute, webhookNewRoute, webhookRoute]),
   marketplaceRoute.addChildren([marketplaceIndexRoute, marketplaceItemRoute]),
   settingsRoute,
+  accountRoute,
   moreRoute,
   modelsRoute.addChildren([modelsIndexRoute, profilesRoute, policiesRoute, policyRoute]),
   routingRoute,

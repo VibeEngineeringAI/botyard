@@ -21,6 +21,24 @@ import type { Bot, Computer, Conversation, Message } from "./domain.ts";
 export const Role = z.enum(["admin", "member"]);
 export type Role = z.infer<typeof Role>;
 
+/** The image types a profile picture may be. The server reads the type from the bytes, not from the upload's header. */
+export const PICTURE_TYPES = ["image/png", "image/jpeg", "image/webp"] as const;
+/** Clients scale a picture down before sending it, so these are generous. */
+export const MAX_PICTURE_BYTES = 512 * 1024;
+export const MAX_PICTURE_PIXELS = 1024;
+
+/** A profile picture the person uploaded. The bytes are in the object store under `pictures/<userId>/<id>`. */
+export const UserPicture = z.object({
+  /** New with every upload, so a changed picture has a new address. */
+  id: z.string(),
+  contentType: z.enum(PICTURE_TYPES),
+  bytes: z.number().int().positive(),
+  width: z.number().int().positive(),
+  height: z.number().int().positive(),
+  updatedAt: z.number(),
+});
+export type UserPicture = z.infer<typeof UserPicture>;
+
 export const User = z.object({
   id: z.string(),
   /** Lowercased. Unique in the workspace. */
@@ -32,6 +50,7 @@ export const User = z.object({
   /** Set once the person has signed in through the identity provider. */
   oidc: z.object({ issuer: z.string(), subject: z.string() }).optional(),
   disabled: z.boolean().default(false),
+  picture: UserPicture.optional(),
   lastLoginAt: z.number().optional(),
   createdAt: z.number(),
   updatedAt: z.number(),

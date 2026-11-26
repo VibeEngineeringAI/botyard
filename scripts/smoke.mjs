@@ -92,6 +92,13 @@ function modelKeysIn(value, path = "$", found = []) {
   return found;
 }
 
+/** A real 48x32 PNG, for the profile picture checks. */
+const PICTURE = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAADAAAAAgAQMAAABuGmlfAAAAA1BMVEW0PCgja7oTAAAADElEQVQI12NgGN4AAADgAAGGIOGuAAAAAElFTkSuQmCC", "base64");
+async function pictureAt(path, as) {
+  const res = await fetch(base + path, { headers: { authorization: `Bearer ${as}` }, signal: AbortSignal.timeout(30_000) });
+  return { status: res.status, type: res.headers.get("content-type"), bytes: Buffer.from(await res.arrayBuffer()) };
+}
+
 async function signIn(email, password) {
   const { json } = await request("POST", "/api/auth/login", { email, password }, { as: null });
   check(json?.token && json.user?.email === email.toLowerCase(), `Sign-in returned no token: ${brief(json)}`);
@@ -248,6 +255,21 @@ async function memberSteps(run, botId, adminConversationId, state, computerId) {
       return "404";
     });
   }
+  await step("member sets a profile picture that only they and admins can read", async () => {
+    const put = await fetch(base + "/api/auth/me/picture", {
+      method: "PUT", headers: { authorization: `Bearer ${as}`, "content-type": "application/octet-stream" }, body: PICTURE, signal: AbortSignal.timeout(30_000),
+    });
+    const saved = await put.json();
+    check(put.status === 200 && saved.picture?.contentType === "image/png" && saved.picture.width === 48, `PUT /api/auth/me/picture answered ${put.status}: ${brief(saved)}`);
+    const own = await pictureAt("/api/auth/me/picture", as);
+    check(own.status === 200 && own.type === "image/png" && own.bytes.equals(PICTURE), `The member read back something else: ${own.status} ${own.type}, ${own.bytes.length} bytes.`);
+    const admin = await pictureAt(`/api/users/${saved.id}/picture`, token);
+    check(admin.status === 200 && admin.bytes.equals(PICTURE), `The admin could not read the member's picture: ${admin.status}.`);
+    check((await pictureAt(`/api/users/${saved.id}/picture`, as)).status === 403, "A member could use the admin route for pictures.");
+    const html = await fetch(base + "/api/auth/me/picture", { method: "PUT", headers: { authorization: `Bearer ${as}`, "content-type": "image/png" }, body: "<svg/>" });
+    check(html.status === 400, `A file that is not a picture was accepted (${html.status}).`);
+    return `${PICTURE.length} bytes, ${saved.picture.width}x${saved.picture.height}`;
+  });
   await step("member signs out", async () => {
     await api.post("/api/auth/logout", {}, { as });
     await request("GET", "/api/auth/me", undefined, { as, expect: [401] });
@@ -472,7 +494,9 @@ async function persistence(file) {
       const { items } = await api.get("/api/bots", { as: member.token });
       check(modelKeysIn(items).length === 0, "The member's bot list carries model fields after the restart.");
       await request("GET", "/api/providers", undefined, { as: member.token, expect: [403] });
-      return state.memberEmail;
+      const picture = await pictureAt("/api/auth/me/picture", member.token);
+      check(picture.status === 200 && picture.bytes.equals(PICTURE), `The member's profile picture did not survive: ${picture.status}, ${picture.bytes.length} bytes.`);
+      return `${state.memberEmail}, picture intact`;
     });
   }
   await step("health after restart", async () => {

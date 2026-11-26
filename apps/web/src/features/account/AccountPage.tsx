@@ -1,0 +1,297 @@
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useRef, useState, type FormEvent } from "react";
+import type { PublicUser } from "@botyard/core";
+import { api, errorMessage } from "../../lib/api.ts";
+import { qk } from "../../lib/queryKeys.ts";
+import { beginSignOut, endSession } from "../../lib/session.ts";
+import { useViewer } from "../../lib/viewer.tsx";
+import { Button, Card, Field, Icon, Input, PageHeader, Pill, SectionLabel, useToast } from "../../ui/index.ts";
+import { PersonAvatar } from "./PersonAvatar.tsx";
+import { PICTURE_ACCEPT, preparePicture } from "./picture.ts";
+
+const MIN_PASSWORD = 10;
+
+/** What each role may do, as the server enforces it. */
+const ROLES: Record<PublicUser["role"], { label: string; summary: string; can: string[]; cannot?: string }> = {
+  admin: {
+    label: "Admin",
+    summary: "You manage this workspace.",
+    can: [
+      "Add and remove people and change their roles.",
+      "Set up model providers, models and the rules that pick a model for each task.",
+      "See how every turn was routed and what it cost, but not the text of other people's chats.",
+      "Change, stop or remove any bot, routine, webhook or install.",
+    ],
+  },
+  member: {
+    label: "Member",
+    summary: "You can use everything in Botyard. Admins manage the workspace.",
+    can: [
+      "Chat with every bot, on your own or in group chats.",
+      "Create bots, routines, webhooks and installs, and manage the ones you created.",
+      "Use the bots' computers.",
+    ],
+    cannot: "Only admins choose the models bots use, manage people, and turn on unsigned webhooks or tools that run on the server.",
+  },
+};
+
+const longDate = (ts: number) => new Date(ts).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
+const dateAndTime = (ts: number) => new Date(ts).toLocaleString(undefined, { year: "numeric", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit" });
+
+/** /account. The signed-in person's own page: who they are, what their role allows, their name, password and sessions. */
+export function AccountPage() {
+  const { user } = useViewer();
+  return (
+    <main className="flex min-w-0 flex-1 flex-col bg-ground">
+      <PageHeader title="Account" subtitle="Only you and admins see this." />
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto flex w-full max-w-[880px] flex-col gap-4 p-4 pb-10 shell:p-6">
+          <ProfileCard user={user} />
+          <AccessCard user={user} />
+          <div className="grid gap-4 wide:grid-cols-2">
+            <NameCard user={user} />
+            <PasswordCard user={user} />
+          </div>
+          <SignOutCard />
+        </div>
+      </div>
+    </main>
+  );
+}
+
+function RolePill({ role }: { role: PublicUser["role"] }) {
+  return <Pill tone={role === "admin" ? "accent" : "neutral"}>{ROLES[role].label}</Pill>;
+}
+
+function ProfileCard({ user }: { user: PublicUser }) {
+  const toast = useToast();
+  const setMe = useSetMe();
+  const input = useRef<HTMLInputElement>(null);
+  const upload = useMutation({
+    mutationFn: async (file: File) => api.auth.setPicture(await preparePicture(file)),
+    onSuccess: (u) => {
+      setMe(u);
+      toast.success("Picture saved.");
+    },
+    onError: (err) => toast.error(errorMessage(err)),
+  });
+  const remove = useMutation({
+    mutationFn: () => api.auth.removePicture(),
+    onSuccess: (u) => {
+      setMe(u);
+      toast.success("Picture removed.");
+    },
+    onError: (err) => toast.error(errorMessage(err)),
+  });
+  return (
+    <Card className="flex flex-wrap items-center gap-4 p-4 shell:p-5">
+      <PersonAvatar user={user} own size="xl" />
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="m-0 truncate font-display text-[20px] font-semibold leading-tight">{user.name}</h2>
+          <RolePill role={user.role} />
+        </div>
+        <span className="truncate text-[13px] text-subtle">{user.email}</span>
+      </div>
+      <div className="flex basis-full flex-wrap items-center gap-2 sm:basis-auto">
+        <input
+          ref={input}
+          type="file"
+          accept={PICTURE_ACCEPT}
+          aria-label="Picture file"
+          className="sr-only"
+          tabIndex={-1}
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            // Clear the field so picking the same file again still counts as a change.
+            e.target.value = "";
+            if (file) upload.mutate(file);
+          }}
+        />
+        <Button loading={upload.isPending} disabled={remove.isPending} onClick={() => input.current?.click()}>
+          {user.picture ? "Change picture" : "Add a picture"}
+        </Button>
+        {user.picture && (
+          <Button variant="ghost" loading={remove.isPending} disabled={upload.isPending} onClick={() => remove.mutate()}>
+            Remove
+          </Button>
+        )}
+      </div>
+    </Card>
+  );
+}
+
+function AccessCard({ user }: { user: PublicUser }) {
+  const role = ROLES[user.role];
+  const signIn = [user.hasPassword ? "Password" : null, user.oidc ? "Single sign-on" : null].filter(Boolean).join(" and ") || "Not set up yet";
+  const facts: [string, string][] = [
+    ["Signs in with", signIn],
+    ["Joined", longDate(user.createdAt)],
+    ["Last signed in", user.lastLoginAt ? dateAndTime(user.lastLoginAt) : "Never"],
+  ];
+  return (
+    <Card className="grid gap-5 p-4 shell:p-5 wide:grid-cols-[minmax(0,1fr)_260px]">
+      <section aria-labelledby="account-role" className="flex flex-col gap-3">
+        <SectionLabel as="h3">
+          <span id="account-role">Your role</span>
+        </SectionLabel>
+        <p className="m-0 text-[14px]">
+          <strong className="font-semibold">{role.label}.</strong> {role.summary}
+        </p>
+        <ul className="m-0 flex list-none flex-col gap-1.5 p-0 text-[13px]">
+          {role.can.map((line) => (
+            <li key={line} className="flex items-start gap-2">
+              <Icon.Check size={14} className="mt-[3px] shrink-0 text-subtle" />
+              <span>{line}</span>
+            </li>
+          ))}
+        </ul>
+        {role.cannot && <p className="m-0 text-[13px] text-subtle">{role.cannot}</p>}
+        <p className="m-0 text-[12px] text-subtle">{user.role === "admin" ? "Roles are changed in Settings, under Users." : "An admin can change your role."}</p>
+      </section>
+      <dl className="m-0 flex flex-col gap-3 border-t border-line pt-4 text-[13px] wide:border-l wide:border-t-0 wide:pl-5 wide:pt-0">
+        {facts.map(([label, value]) => (
+          <div key={label} className="flex flex-col gap-0.5">
+            <dt className="text-subtle">{label}</dt>
+            <dd className="m-0">{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </Card>
+  );
+}
+
+function useSetMe() {
+  const client = useQueryClient();
+  return (user: PublicUser) => client.setQueryData(qk.auth.me, user);
+}
+
+function NameCard({ user }: { user: PublicUser }) {
+  const toast = useToast();
+  const setMe = useSetMe();
+  const [name, setName] = useState(user.name);
+  const save = useMutation({
+    mutationFn: (value: string) => api.auth.updateMe({ name: value }),
+    onSuccess: (u) => {
+      setMe(u);
+      toast.success("Name saved.");
+    },
+    onError: (err) => toast.error(errorMessage(err)),
+  });
+  const trimmed = name.trim();
+  return (
+    <Card className="flex flex-col gap-4 p-4">
+      <SectionLabel as="h3">Name</SectionLabel>
+      <form
+        className="flex flex-col gap-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (trimmed) save.mutate(trimmed);
+        }}
+      >
+        <Field label="Name" hint="How you appear to bots and other people in group chats.">
+          {({ id, describedBy }) => <Input id={id} aria-describedby={describedBy} value={name} maxLength={80} autoComplete="name" onChange={(e) => setName(e.target.value)} />}
+        </Field>
+        <Field label="Email" hint="Ask an admin to change it.">
+          {({ id, describedBy }) => <Input id={id} aria-describedby={describedBy} value={user.email} readOnly className="text-subtle" />}
+        </Field>
+        <div>
+          <Button type="submit" variant="primary" loading={save.isPending} disabled={!trimmed || trimmed === user.name}>
+            Save name
+          </Button>
+        </div>
+      </form>
+    </Card>
+  );
+}
+
+function PasswordCard({ user }: { user: PublicUser }) {
+  const toast = useToast();
+  const setMe = useSetMe();
+  const [error, setError] = useState<string | null>(null);
+  const change = useMutation({
+    mutationFn: (input: { currentPassword?: string; newPassword: string }) => api.auth.updateMe(input),
+    onSuccess: (u) => {
+      setMe(u);
+      toast.success(user.hasPassword ? "Password changed." : "Password set.");
+    },
+    onError: (err) => setError(errorMessage(err)),
+  });
+
+  const onSubmit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const data = new FormData(form);
+    const currentPassword = String(data.get("currentPassword") ?? "");
+    const newPassword = String(data.get("newPassword") ?? "");
+    const confirm = String(data.get("confirmPassword") ?? "");
+    setError(null);
+    if (newPassword.length < MIN_PASSWORD) return setError(`Use at least ${MIN_PASSWORD} characters for the new password.`);
+    if (newPassword !== confirm) return setError("The new passwords don't match.");
+    // Passwords stay in the fields and this one request, never in React state.
+    change.mutate(user.hasPassword ? { currentPassword, newPassword } : { newPassword }, { onSuccess: () => form.reset() });
+  };
+
+  return (
+    <Card className="flex flex-col gap-4 p-4">
+      <SectionLabel as="h3">Password</SectionLabel>
+      {!user.hasPassword && <p className="m-0 text-[13px] text-subtle">You sign in with single sign-on. You can also set a password here.</p>}
+      <form className="flex flex-col gap-4" onSubmit={onSubmit} aria-label={user.hasPassword ? "Change password" : "Set a password"}>
+        {error && (
+          <p role="alert" className="m-0 text-[13px] text-danger">
+            {error}
+          </p>
+        )}
+        {user.hasPassword && (
+          <Field label="Current password">
+            {({ id, describedBy }) => <Input id={id} aria-describedby={describedBy} name="currentPassword" type="password" autoComplete="current-password" required />}
+          </Field>
+        )}
+        <Field label="New password" hint={`At least ${MIN_PASSWORD} characters.`}>
+          {({ id, describedBy }) => <Input id={id} aria-describedby={describedBy} name="newPassword" type="password" autoComplete="new-password" required />}
+        </Field>
+        <Field label="Repeat new password">
+          {({ id, describedBy }) => <Input id={id} aria-describedby={describedBy} name="confirmPassword" type="password" autoComplete="new-password" required />}
+        </Field>
+        <div>
+          <Button type="submit" variant="primary" loading={change.isPending}>
+            {user.hasPassword ? "Change password" : "Set password"}
+          </Button>
+        </div>
+      </form>
+    </Card>
+  );
+}
+
+function SignOutCard() {
+  const toast = useToast();
+  const signOut = useMutation({
+    mutationFn: async (everywhere: boolean) => {
+      const done = beginSignOut();
+      try {
+        await (everywhere ? api.auth.logoutAll() : api.auth.logout());
+        endSession("signed-out");
+      } finally {
+        done();
+      }
+    },
+    onError: (err) => toast.error(`Couldn't sign out: ${errorMessage(err)}`),
+  });
+  const pending = signOut.isPending ? signOut.variables : undefined;
+  return (
+    <Card className="flex flex-col gap-3 p-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="m-0 text-[13px] text-subtle">Signing out ends your session on this device.</p>
+        <Button variant="danger" loading={pending === false} disabled={signOut.isPending} onClick={() => signOut.mutate(false)}>
+          Sign out
+        </Button>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-3">
+        <p className="m-0 text-[13px] text-subtle">Lost a phone or signed in somewhere you shouldn't have? This ends every session of your account, on every device, including this one.</p>
+        <Button variant="secondary" loading={pending === true} disabled={signOut.isPending} onClick={() => signOut.mutate(true)}>
+          Sign out everywhere
+        </Button>
+      </div>
+    </Card>
+  );
+}

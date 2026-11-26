@@ -46,6 +46,7 @@
  * skills/<itemId>/<version>/<path>                 installed skill files
  * marketplace/<itemId>/<version>/item.json         snapshot of an installed item
  * chat/<conversationId>/parts/<id>                 message parts too large for a document
+ * pictures/<userId>/<pictureId>                    a person's profile picture
  */
 import { WORKSPACE_ID } from "./domain.ts";
 
@@ -72,6 +73,7 @@ export const keys = {
   /** Object store: message parts too large for a document. */
   messagePartsPrefix: (conversationId: string) => `chat/${conversationId}/parts/`,
   messageParts: (conversationId: string, id: string) => `chat/${conversationId}/parts/${id}`,
+  picture: (userId: string, pictureId: string) => `pictures/${userId}/${pictureId}`,
   computer: (id: string) => `computer#${id}`,
   computerEvents: "computer-events",
   computerEvent: (id: string) => `evt#${id}`,

@@ -10,6 +10,8 @@ export const qk = {
   auth: {
     config: ["auth", "config"] as const,
     me: ["auth", "me"] as const,
+    /** A person's picture, by the picture's own id. */
+    picture: (userId: string, pictureId: string) => ["auth", "picture", userId, pictureId] as const,
   },
   users: {
     all: ["users"] as const,

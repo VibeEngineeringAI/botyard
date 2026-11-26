@@ -5,7 +5,8 @@ import { cn } from "../lib/cn.ts";
 import { onAppWake, trackVisualViewport, useHardwareBack } from "../lib/native.ts";
 import { Icon } from "../ui/index.ts";
 import { useViewer } from "../lib/viewer.tsx";
-import { railSectionFor, sections, settingsSection, tabSectionFor, visibleNav } from "./nav.ts";
+import { PersonAvatar } from "../features/account/PersonAvatar.tsx";
+import { accountSection, railSectionFor, sections, settingsSection, tabSectionFor, visibleNav } from "./nav.ts";
 
 /**
  * Desktop (≥900px): 64px icon rail + the page. The page decides its own
@@ -50,7 +51,7 @@ function useNativeIntegration() {
 }
 
 function Rail({ active }: { active: string | null }) {
-  const { isAdmin } = useViewer();
+  const { isAdmin, user } = useViewer();
   return (
     <nav aria-label="Primary" className="hidden w-16 shrink-0 flex-col items-center gap-1 border-r border-line bg-surface px-2.5 py-3 shell:flex">
       <div
@@ -65,6 +66,12 @@ function Rail({ active }: { active: string | null }) {
       ))}
       <div className="flex-1" />
       <RailLink to={settingsSection.to} label={settingsSection.label} icon={<settingsSection.icon />} active={active === settingsSection.to} />
+      <RailLink
+        to={accountSection.to}
+        label={`${accountSection.label}: ${user.name}`}
+        icon={<PersonAvatar user={user} own size="sm" />}
+        active={active === accountSection.to}
+      />
     </nav>
   );
 }
