@@ -149,8 +149,11 @@ describe("BotEditor", () => {
   });
 
   it("creates a new bot", async () => {
-    const server = mockApi({ "POST /api/bots": (body) => ({ ...atlas, ...(body as object), id: "bot_new" }) });
+    const server = mockApi({ "POST /api/bots": (body) => ({ ...atlas, ...(body as object), id: "bot_new" }) , "POST /api/conversations": () => ({ id: "conv_new", kind: "direct", title: "", botIds: ["bot_new"], maxBotTurns: 3, memberIds: [], createdAt: 0, updatedAt: 0 }) });
     renderEditor(null);
+    // Nobody writes a prompt: the form has no instructions field and says the bot will ask.
+    expect(await screen.findByText(/it opens a chat and asks what you need/)).toBeTruthy();
+    expect(screen.queryByRole("textbox", { name: /instructions|prompt/i })).toBeNull();
     await userEvent.type(await screen.findByRole("textbox", { name: "Name" }), "Pike");
     await userEvent.click(screen.getByRole("radio", { name: /Pin a specific model/ }));
     await userEvent.type(screen.getByRole("combobox", { name: "Primary model" }), "openai/gpt-6-mini");
@@ -159,7 +162,9 @@ describe("BotEditor", () => {
     await userEvent.click(screen.getByRole("checkbox", { name: /Juno/ }));
     await userEvent.click(screen.getByRole("checkbox", { name: /computer_exec/ }));
     await userEvent.click(screen.getByRole("button", { name: "Create bot" }));
-    await waitFor(() => expect(server.writes()).toHaveLength(1));
+    // The bot is created, then its chat is opened so it can ask what it is for.
+    await waitFor(() => expect(server.writes().map((w) => w.path)).toEqual(["/api/bots", "/api/conversations"]));
+    expect(server.writes()[1]!.body).toEqual({ kind: "direct", botIds: ["bot_new"] });
     const body = server.writes()[0]!.body as Record<string, unknown>;
     expect(body).toMatchObject({
       name: "Pike",
@@ -172,7 +177,7 @@ describe("BotEditor", () => {
   });
 
   it("creates a bot on a chosen policy with a pinned tier", async () => {
-    const server = mockApi({ "POST /api/bots": (body) => ({ ...atlas, routing: undefined, ...(body as object), id: "bot_new" }) });
+    const server = mockApi({ "POST /api/bots": (body) => ({ ...atlas, routing: undefined, ...(body as object), id: "bot_new" }) , "POST /api/conversations": () => ({ id: "conv_new", kind: "direct", title: "", botIds: ["bot_new"], maxBotTurns: 3, memberIds: [], createdAt: 0, updatedAt: 0 }) });
     renderEditor(null);
     await userEvent.type(await screen.findByRole("textbox", { name: "Name" }), "Pike");
     // New bots start on the workspace default policy.
@@ -183,7 +188,9 @@ describe("BotEditor", () => {
     expect(screen.getByRole("link", { name: "Open Fast and cheap" }).getAttribute("href")).toBe("/models/policies/pol_fast");
     await userEvent.selectOptions(screen.getByRole("combobox", { name: "Complexity tier" }), "simple");
     await userEvent.click(screen.getByRole("button", { name: "Create bot" }));
-    await waitFor(() => expect(server.writes()).toHaveLength(1));
+    // The bot is created, then its chat is opened so it can ask what it is for.
+    await waitFor(() => expect(server.writes().map((w) => w.path)).toEqual(["/api/bots", "/api/conversations"]));
+    expect(server.writes()[1]!.body).toEqual({ kind: "direct", botIds: ["bot_new"] });
     const body = server.writes()[0]!.body as Record<string, unknown>;
     expect(body).toMatchObject({ name: "Pike", modelPolicyId: "pol_fast", pinnedTier: "simple" });
     expect(body).not.toHaveProperty("routing");
@@ -202,7 +209,7 @@ describe("BotEditor", () => {
   });
 
   it("shows members no model section and sends no model fields", async () => {
-    const server = mockApi({ "POST /api/bots": (body) => ({ ...(body as object), id: "bot_new", createdAt: 0, updatedAt: 0 }) });
+    const server = mockApi({ "POST /api/bots": (body) => ({ ...(body as object), id: "bot_new", createdAt: 0, updatedAt: 0 }) , "POST /api/conversations": () => ({ id: "conv_new", kind: "direct", title: "", botIds: ["bot_new"], maxBotTurns: 3, memberIds: [], createdAt: 0, updatedAt: 0 }) });
     const memberBot: Bot = { ...juno, routing: undefined };
     const { container } = renderWithProviders(<BotEditor providers={[]} bots={[memberBot]} />, undefined, { viewer: testMember });
     await userEvent.type(await screen.findByRole("textbox", { name: "Name" }), "Pike");
@@ -211,12 +218,42 @@ describe("BotEditor", () => {
     for (const word of ["Model routing", "Primary model", "Provider", "Policy", "Fallback", "OpenRouter", "Complexity tier"]) expect(text).not.toContain(word);
     expect(screen.queryByRole("combobox", { name: /model/i })).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Create bot" }));
-    await waitFor(() => expect(server.writes()).toHaveLength(1));
+    // The bot is created, then its chat is opened so it can ask what it is for.
+    await waitFor(() => expect(server.writes().map((w) => w.path)).toEqual(["/api/bots", "/api/conversations"]));
+    expect(server.writes()[1]!.body).toEqual({ kind: "direct", botIds: ["bot_new"] });
     const body = server.writes()[0]!.body as Record<string, unknown>;
     expect(body).toMatchObject({ name: "Pike", role: "Helper" });
     for (const key of ["routing", "modelPolicyId", "pinnedTier"]) expect(body).not.toHaveProperty(key);
     // A member's editor never asks for providers or policies.
     expect(server.calls.some((c) => c.path.startsWith("/api/providers") || c.path.startsWith("/api/models"))).toBe(false);
+  });
+
+  it("shows what a bot is for instead of a prompt, and lets its manager start setup again", async () => {
+    const ready: Bot = { ...atlas, instructions: "You research things carefully.", setup: { state: "ready", purpose: "Researches questions and cites sources.", revision: 2, source: "setup", updatedAt: 1_700_000_000_000 } };
+    const server = mockApi({ "POST /api/bots/bot_atlas/setup/restart": () => ({ ...ready, instructions: "", setup: { state: "pending", purpose: "", revision: 2 }, updatedAt: 9 }) });
+    renderEditor(ready);
+    const card = await screen.findByRole("region", { name: "What it does" });
+    expect(within(card).getByText("Researches questions and cites sources.")).toBeTruthy();
+    expect(within(card).getByText(/Nobody writes a bot.s instructions by hand/)).toBeTruthy();
+    // Admins can read what Botyard wrote; there is nothing to type into.
+    expect(within(card).getByText("You research things carefully.")).toBeTruthy();
+    expect(screen.queryByRole("textbox", { name: /instructions|prompt/i })).toBeNull();
+    await userEvent.click(within(card).getByRole("button", { name: "Start setup again" }));
+    expect(server.writes()).toEqual([]);
+    await userEvent.click(within(card).getByRole("button", { name: "Start again" }));
+    await waitFor(() => expect(server.writes().map((w) => w.path)).toEqual(["/api/bots/bot_atlas/setup/restart"]));
+    expect(await within(card).findByText("Setting up")).toBeTruthy();
+    expect(within(card).getByText(/hasn.t been told what it.s for yet/)).toBeTruthy();
+  });
+
+  it("does not show members the instructions, and offers no restart to someone who cannot manage the bot", async () => {
+    mockApi({});
+    const theirs: Bot = { ...juno, routing: undefined, createdBy: "someone_else", setup: { state: "ready", purpose: "Writes release notes.", revision: 1 } };
+    renderWithProviders(<BotEditor bot={{ ...theirs, instructions: "SECRET-PROMPT" }} providers={[]} bots={[theirs]} />, undefined, { viewer: testMember });
+    const card = await screen.findByRole("region", { name: "What it does" });
+    expect(within(card).getByText("Writes release notes.")).toBeTruthy();
+    expect(screen.queryByText("SECRET-PROMPT")).toBeNull();
+    expect(within(card).queryByRole("button", { name: "Start setup again" })).toBeNull();
   });
 
   it("deletes after confirmation and opens the direct chat", async () => {

@@ -103,6 +103,7 @@ const reasonText: Record<Checkpoint["reason"], string> = {
   threshold: "The chat grew long",
   overflow: "The chat no longer fit",
   manual: "Asked for in this chat",
+  review: "A review found the older part could be summarised",
 };
 
 export function SummaryViewer({ checkpoints }: { checkpoints: ViewCheckpoint[] }) {

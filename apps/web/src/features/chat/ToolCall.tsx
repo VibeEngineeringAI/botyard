@@ -5,6 +5,7 @@ import type { Bot } from "@botyard/core";
 import { bytes, shortDuration } from "../../lib/format.ts";
 import { cn } from "../../lib/cn.ts";
 import { BotAvatar, Button, Icon, Pill, Spinner } from "../../ui/index.ts";
+import { ChoiceCard, SetupLine } from "./choices.tsx";
 import { num, splitMcpName, str, toolStatus, type ToolStatus, type ToolView } from "./tools.ts";
 
 export interface ToolContext {
@@ -25,6 +26,10 @@ export function ToolCall({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
       return <HandoffLine view={view} ctx={ctx} />;
     case "skill":
       return <SkillLine view={view} />;
+    case "choices":
+      return <ChoiceCard view={view} />;
+    case "setup":
+      return <SetupLine view={view} />;
     default:
       return <GenericBlock view={view} />;
   }

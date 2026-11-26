@@ -177,3 +177,27 @@ describe("prompts only grow at the end", () => {
     expect(JSON.stringify(prompts[2]!.at(-1))).toMatch(/\[[A-Z][a-z]{2} \d{4}-\d\d-\d\d \d\d:\d\d UTC\]/);
   });
 });
+
+describe("the first message", () => {
+  it("is the bot's: opening an empty chat with a new bot starts it asking, once, and only for its manager", async () => {
+    const model = botModel([{ text: "Hi! I guess I should track Hacker News for you. What would you like?" }], () => "A title");
+    h = await startHarness({ resolveModel: () => model as LanguageModelV4 });
+    const ada = await h.addUser("ada");
+    const bob = await h.addUser("bob");
+    const { bot, id } = await newBot(h, ada);
+    const bobs = (await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201, bob)).id as string;
+    expect(await h.call("POST", `conversations/${bobs}/kickoff`, undefined, 200, bob)).toEqual({ started: false });
+
+    expect(await h.call("POST", `conversations/${id}/kickoff`, undefined, 200, ada)).toEqual({ started: true });
+    await h.idle();
+    const prompt = model.doStreamCalls[0]!.prompt;
+    expect(prompt.map((m) => m.role)).toEqual(["system", "user"]);
+    expect(JSON.stringify(prompt[1])).toContain("[Botyard] Hacker News Bot was just created. It starts by asking what it is for.");
+    const stored = await h.messages(id, ada);
+    expect(stored.map((m) => m.role)).toEqual(["system", "assistant"]);
+    expect(stored[1]!.parts.find((p) => p.type === "text")).toMatchObject({ text: "Hi! I guess I should track Hacker News for you. What would you like?" });
+    // Not twice, and not for a bot that is already set up.
+    expect(await h.call("POST", `conversations/${id}/kickoff`, undefined, 200, ada)).toEqual({ started: false });
+    expect(model.doStreamCalls).toHaveLength(1);
+  });
+});

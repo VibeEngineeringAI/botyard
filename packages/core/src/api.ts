@@ -90,6 +90,8 @@
  *   GET    /api/conversations/:id/messages           -> { items: Message[], cursor? }  (oldest first; ?limit, ?cursor)
  *   POST   /api/chat                 ChatRequest     -> AI SDK UI message stream (what `useChat` + DefaultChatTransport consume)
  *   POST   /api/conversations/:id/approvals ApprovalInput -> { ok: true }   (answers a pending tool approval)
+ *   POST   /api/conversations/:id/kickoff            -> { started: boolean }              (an empty direct chat with a bot in setup, opened by
+ *                                                                                          someone who may manage it: the bot speaks first)
  *   GET    /api/conversations/:id/people             -> { items: PersonSummary[] }        (participants; the owner and members, by name)
  *   GET    /api/conversations/:id/checkpoints        -> { items: Checkpoint[] }           (participants; newest first; members get `MemberCheckpoint`, here and below)
  *   POST   /api/conversations/:id/compact            -> Checkpoint                        (participants; compacts now, 409 if there is nothing to compact)

@@ -47,7 +47,6 @@ export type ModelMode = "policy" | "pinned";
 export interface BotDraft {
   name: string;
   role: string;
-  instructions: string;
   color: string;
   glyph: BotGlyph;
   modelMode: ModelMode;
@@ -98,7 +97,6 @@ export function toDraft(bot: Bot | MemberBot): BotDraft {
   return {
     name: bot.name,
     role: bot.role,
-    instructions: bot.instructions,
     color: bot.color,
     glyph: bot.glyph,
     // A bot with its own policy, or with no pinned model at all, is routed by a policy.
@@ -152,7 +150,6 @@ export function newDraft(providers: PublicProvider[], existing: (Bot | MemberBot
   return {
     name: "",
     role: "",
-    instructions: "",
     color: BOT_COLORS.find((c) => !usedColors.has(c)) ?? BOT_COLORS[existing.length % BOT_COLORS.length]!,
     glyph: BOT_GLYPHS.find((g) => !usedGlyphs.has(g)) ?? BOT_GLYPHS[existing.length % BOT_GLYPHS.length]!,
     modelMode: "policy",
@@ -215,7 +212,6 @@ export function toInput(draft: BotDraft, providers: PublicProvider[], scope: For
   return {
     name: draft.name.trim(),
     role: draft.role.trim(),
-    instructions: draft.instructions,
     color: draft.color.toUpperCase(),
     glyph: draft.glyph,
     ...(scope.models && modelFields(draft, providers)),
@@ -262,7 +258,7 @@ export function isDirty(baseline: BotDraft, draft: BotDraft, providers: PublicPr
   return JSON.stringify(toInput(baseline, providers, scope)) !== JSON.stringify(toInput(draft, providers, scope));
 }
 
-/** Field key -> message. Keys: name, role, instructions, color, primary, fallbacks.N, cheap, maxDailyUsd, idle, memory. */
+/** Field key -> message. Keys: name, role, color, primary, fallbacks.N, cheap, maxDailyUsd, idle, memory. */
 export type FormErrors = Partial<Record<string, string>>;
 
 export function validate(draft: BotDraft, providers: PublicProvider[], scope: FormScope = ADMIN): FormErrors {
@@ -272,7 +268,6 @@ export function validate(draft: BotDraft, providers: PublicProvider[], scope: Fo
   if (!name) errors.name = "Give the bot a name.";
   else if (name.length > 40) errors.name = "Keep the name to 40 characters or fewer.";
   if (draft.role.trim().length > 80) errors.role = "Keep the role to 80 characters or fewer.";
-  if (draft.instructions.length > 20_000) errors.instructions = `Instructions are limited to 20,000 characters (now ${draft.instructions.length.toLocaleString()}).`;
   if (!/^#[0-9a-fA-F]{6}$/.test(draft.color)) errors.color = "Pick a colour.";
   const checkModel = (m: ModelDraft, what: string) => {
     if (!m.provider) return `Choose a provider for the ${what}.`;
@@ -308,7 +303,6 @@ export function validate(draft: BotDraft, providers: PublicProvider[], scope: Fo
 const serverPaths: [RegExp, string][] = [
   [/^name\b/, "name"],
   [/^role\b/, "role"],
-  [/^instructions\b/, "instructions"],
   [/^color\b/, "color"],
   [/^routing\.primary\b/, "primary"],
   [/^routing\.fallbacks\.(\d+)/, "fallbacks.$1"],

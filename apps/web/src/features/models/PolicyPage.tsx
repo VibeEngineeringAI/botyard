@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useBlocker, useNavigate, useParams } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ModelPolicy, ModelPolicyPatch } from "@botyard/core";
+import { reviewSettings, type ModelPolicy, type ModelPolicyPatch, type ReviewSettings } from "@botyard/core";
 import { api, ApiError, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, Dialog, ErrorState, Field, Icon, IconButton, Input, ListSkeleton, Menu, PageHeader, Pill, Tabs, Textarea, useToast } from "../../ui/index.ts";
@@ -10,7 +10,7 @@ import { normalizeTasks } from "./logic.ts";
 import { BackToModels } from "./ModelsLayout.tsx";
 import { PolicyMatrix } from "./PolicyMatrix.tsx";
 import { PreviewPanel } from "./PreviewPanel.tsx";
-import { CompactionForm, ComplexityForm } from "./SettingsForms.tsx";
+import { CompactionForm, ComplexityForm, ReviewForm } from "./SettingsForms.tsx";
 
 export function PolicyRoute() {
   const { policyId } = useParams({ from: "/models/policies/$policyId" });
@@ -45,9 +45,15 @@ function PolicyLoader({ id }: { id: string }) {
   return <PolicyEditor policy={policy.data} />;
 }
 
-type Draft = Pick<ModelPolicy, "tasks" | "complexity" | "compaction">;
-const toDraft = (p: ModelPolicy): Draft => ({ tasks: normalizeTasks(p.tasks), complexity: structuredClone(p.complexity), compaction: structuredClone(p.compaction) });
-type TabKey = "models" | "complexity" | "compaction" | "try";
+type Draft = Pick<ModelPolicy, "tasks" | "complexity" | "compaction"> & { review: ReviewSettings };
+const toDraft = (p: ModelPolicy): Draft => ({
+  tasks: normalizeTasks(p.tasks),
+  complexity: structuredClone(p.complexity),
+  compaction: structuredClone(p.compaction),
+  // Policies saved before reviews existed have none stored; they run on the defaults.
+  review: structuredClone(reviewSettings(p)),
+});
+type TabKey = "models" | "complexity" | "compaction" | "review" | "try";
 
 /** Only the parts of the draft that differ from the stored policy. */
 export function policyPatch(base: ModelPolicy, draft: Draft): ModelPolicyPatch {
@@ -56,6 +62,7 @@ export function policyPatch(base: ModelPolicy, draft: Draft): ModelPolicyPatch {
   if (JSON.stringify(b.tasks) !== JSON.stringify(draft.tasks)) out.tasks = draft.tasks;
   if (JSON.stringify(b.complexity) !== JSON.stringify(draft.complexity)) out.complexity = draft.complexity;
   if (JSON.stringify(b.compaction) !== JSON.stringify(draft.compaction)) out.compaction = draft.compaction;
+  if (JSON.stringify(b.review) !== JSON.stringify(draft.review)) out.review = draft.review;
   return out;
 }
 
@@ -254,6 +261,11 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
                     profiles={profileMap}
                   />
                 ),
+              },
+              {
+                key: "review",
+                label: "Reviews",
+                panel: <ReviewForm value={draft.review} onChange={(review) => setDraft((d) => ({ ...d, review }))} onInvalid={onInvalid} />,
               },
               { key: "try", label: "Try it", panel: <PreviewPanel policy={baseline} profiles={profileMap} unsaved={dirty} /> },
             ]}

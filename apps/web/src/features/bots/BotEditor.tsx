@@ -8,7 +8,7 @@ import { useViewer } from "../../lib/viewer.tsx";
 import { BotAvatar, Button, Dialog, ErrorState, Icon, IconButton, ListSkeleton, Mono, PageHeader, useToast } from "../../ui/index.ts";
 import { isDirty, newDraft, serverError, toDraft, toInput, toPatch, validate, type BotDraft } from "./botForm.ts";
 import { ModelSection } from "./ModelSection.tsx";
-import { ApprovalsSection, ComputerSection, IdentitySection, MessagingSection } from "./Sections.tsx";
+import { ApprovalsSection, ComputerSection, IdentitySection, MessagingSection, PurposeSection } from "./Sections.tsx";
 
 /**
  * Loads what the editor needs, then renders it. `botId` undefined means a new bot.
@@ -140,7 +140,7 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
         ? // `null` clears a model field; see BotPatchBody.
           api.bots.update(baseline.id, toPatch(baseline, draft, providers, scope) as BotPatch)
         : api.bots.create(toInput(draft, providers, scope)),
-    onSuccess: (saved) => {
+    onSuccess: async (saved) => {
       client.setQueryData(qk.bots.detail(saved.id), saved);
       void client.invalidateQueries({ queryKey: qk.bots.list });
       setSubmitted(false);
@@ -148,7 +148,14 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
       if (!baseline) {
         toast.success(`${saved.name} created.`);
         leaving.current = true;
-        void navigate({ to: "/bots/$botId", params: { botId: saved.id } });
+        // A new bot's first job is to ask what it is for: go straight to its chat, where it speaks first.
+        try {
+          const chat = await api.conversations.create({ kind: "direct", botIds: [saved.id] });
+          void client.invalidateQueries({ queryKey: qk.conversations.list });
+          void navigate({ to: "/chats/$conversationId", params: { conversationId: chat.id } });
+        } catch {
+          void navigate({ to: "/bots/$botId", params: { botId: saved.id } });
+        }
         return;
       }
       setBaseline(saved);
@@ -168,6 +175,17 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
       leaving.current = true;
       void navigate({ to: "/bots" });
     },
+  });
+
+  const restart = useMutation({
+    mutationFn: () => api.bots.restartSetup(baseline!.id),
+    onSuccess: (saved) => {
+      client.setQueryData(qk.bots.detail(saved.id), saved);
+      void client.invalidateQueries({ queryKey: qk.bots.list });
+      setBaseline(saved);
+      toast.success(`${saved.name} will ask what it is for the next time you message it.`);
+    },
+    onError: (err) => toast.error(errorMessage(err)),
   });
 
   const message = useMutation({
@@ -305,6 +323,15 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
           )}
           {/* Two independent columns when wide (no row gaps under short cards); one column in reading order when narrow. */}
           {/* A disabled fieldset turns every control inside read-only for people who may not change this bot. */}
+          {baseline ? (
+            <div className="mb-4 shell:mb-5">
+              <PurposeSection bot={baseline} canManage={!readOnly} showInstructions={isAdmin} onRestart={() => restart.mutate()} restarting={restart.isPending} />
+            </div>
+          ) : (
+            <p className="m-0 mb-4 rounded-panel border border-line bg-surface px-4 py-3 text-[13px] text-subtle shell:mb-5">
+              Give it a name. When you create it, it opens a chat and asks what you need; you don&rsquo;t write a prompt.
+            </p>
+          )}
           <fieldset disabled={readOnly} className="m-0 min-w-0 border-0 p-0 @container">
             <div className="flex flex-col gap-4 shell:gap-5 @[900px]:grid @[900px]:grid-cols-2 @[900px]:items-start">
               <div className="contents @[900px]:flex @[900px]:flex-col @[900px]:gap-5">

@@ -35,7 +35,8 @@ const atlas: Bot = {
 describe("bot form model", () => {
   it("round-trips a bot without changing it", () => {
     const input = toInput(toDraft(atlas), providers);
-    const { id: _id, createdAt: _c, updatedAt: _u, ...rest } = atlas;
+    // Instructions are not part of the form: nobody types them.
+    const { id: _id, createdAt: _c, updatedAt: _u, instructions: _i, ...rest } = atlas;
     expect(input).toEqual(rest);
     expect(toDraft(atlas).computer.idleMinutes).toBe("1.5");
   });

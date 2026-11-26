@@ -41,7 +41,7 @@ export function BotsIndex() {
           </Link>
         }
       >
-        {isAdmin ? "Choose a bot on the left to change its instructions, models and computer." : "Choose a bot on the left to change its instructions and computer."}
+        {isAdmin ? "Choose a bot on the left to change its name, models and computer." : "Choose a bot on the left to change its name and computer."}
       </EmptyState>
     </main>
   );
@@ -95,7 +95,7 @@ function BotRoster() {
                 </Link>
               }
             >
-              {isAdmin ? "A bot is a named assistant with its own model, instructions and computer." : "A bot is a named assistant with its own instructions and computer."}
+              {isAdmin ? "A bot is a named assistant with its own model, purpose and computer. Name one and it asks what you need." : "A bot is a named assistant with its own purpose and computer. Name one and it asks what you need."}
             </EmptyState>
           }
         >

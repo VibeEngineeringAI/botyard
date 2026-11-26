@@ -16,6 +16,9 @@ export const FINISH_SETUP_TOOL = "finish_setup";
 /** Instructions are part of every prompt of a bot, so they stay short. */
 export const MAX_INSTRUCTION_CHARS = 6000;
 
+/** The first message of a new bot's first chat. People read it as a notice; the bot reads it as its cue to start asking. */
+export const setupNotice = (botName: string) => `${botName} was just created. It starts by asking what it is for.`;
+
 /** Whether the bot is still on its first-run instructions. Bots from before setup existed are not. */
 export const inSetup = (bot: Pick<Bot, "setup">) => bot.setup?.state === "pending";
 

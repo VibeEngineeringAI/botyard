@@ -1,4 +1,5 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { matchChoice, type ChoiceOption } from "./choices.tsx";
 import { botModel } from "./modelInfo.ts";
 import type { Bot } from "@botyard/core";
 import { cn } from "../../lib/cn.ts";
@@ -22,6 +23,10 @@ export interface ComposerProps {
   onSend: (msg: ComposerSend) => void;
   onStop: () => void;
   disabled?: boolean;
+  /** Answers the bot is offering right now. Typing a letter, a number or the start of one picks it. */
+  choices?: readonly ChoiceOption[] | undefined;
+  /** Tells the thread which option the text would pick, so it can light it up. */
+  onChoiceMatch?: ((index: number | null) => void) | undefined;
 }
 
 /** Bot ids whose `@Name` appears in the text, in the order they first appear. */
@@ -35,7 +40,7 @@ export function findMentions(text: string, bots: Bot[]): string[] {
 
 const MENTION_QUERY = /(^|\s)@([\w-]*)$/;
 
-export function Composer({ targetName, mentionable, bot, computerName, busy, onSend, onStop, disabled }: ComposerProps) {
+export function Composer({ targetName, mentionable, bot, computerName, busy, onSend, onStop, disabled, choices, onChoiceMatch }: ComposerProps) {
   const [text, setText] = useState("");
   const [useComputer, setUseComputer] = useState(true);
   const [caret, setCaret] = useState(0);
@@ -79,11 +84,17 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, onS
 
   const hasComputer = !!bot?.computer.enabled;
   const canSend = text.trim().length > 0 && !disabled && !busy;
+  const matched = choices?.length ? matchChoice(text, choices) : null;
+  useEffect(() => {
+    onChoiceMatch?.(matched);
+    // The thread only needs to hear when the pick changes.
+  }, [matched]);
 
   const submit = () => {
     if (!canSend) return;
     onSend({
-      text: text.trim(),
+      // A letter, a number or the start of an option stands for the whole option.
+      text: matched !== null ? choices![matched]!.label : text.trim(),
       mentions: findMentions(text, mentionable),
       useComputer: hasComputer ? useComputer : undefined,
     });
@@ -155,6 +166,17 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, onS
           ))}
         </ul>
       )}
+      {choices?.length ? (
+        <p aria-live="polite" className="m-0 truncate text-[12px] text-subtle">
+          {matched !== null ? (
+            <>
+              Enter sends <strong className="font-semibold text-ink">{choices[matched]!.label}</strong>
+            </>
+          ) : (
+            `Type ${choices.length === 2 ? "A or B" : `A to ${"ABCDE"[choices.length - 1]}`} to pick an answer, or write your own.`
+          )}
+        </p>
+      ) : null}
       <label htmlFor={inputId} className="sr-only">
         Message {targetName}
       </label>

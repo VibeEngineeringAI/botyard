@@ -1,8 +1,75 @@
+import { useState } from "react";
 import type { Bot, BotGlyph, Computer } from "@botyard/core";
 import { cn } from "../../lib/cn.ts";
-import { BotAvatar, Checkbox, Field, Input, Mono, Select, StatusPill, Switch, Textarea, glyphPaths } from "../../ui/index.ts";
+import { BotAvatar, Button, Checkbox, Field, Input, Mono, Pill, Select, StatusPill, Switch, glyphPaths } from "../../ui/index.ts";
 import { BOT_COLORS, BOT_GLYPHS, KNOWN_TOOLS, MEMORY_CHOICES } from "./botForm.ts";
 import { ChipsInput, FormCard, Pair, ToggleRow, type SectionProps } from "./parts.tsx";
+
+/**
+ * What the bot is for. Nobody types a bot's instructions: it asks its manager
+ * what they need in chat, and Botyard writes the instructions from the answers.
+ */
+export function PurposeSection({ bot, canManage, showInstructions, onRestart, restarting }: {
+  bot: Bot;
+  canManage: boolean;
+  /** Admins may read the instructions Botyard wrote. */
+  showInstructions: boolean;
+  onRestart: () => void;
+  restarting: boolean;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const setup = bot.setup;
+  const pending = setup?.state === "pending";
+  const instructions = showInstructions ? (bot as Partial<Pick<Bot, "instructions">>).instructions?.trim() : undefined;
+  return (
+    <FormCard title="What it does" aside={pending ? <Pill tone="busy">Setting up</Pill> : undefined}>
+      {pending ? (
+        <p className="m-0 text-[14px]">
+          {bot.name} hasn&rsquo;t been told what it&rsquo;s for yet. {canManage ? "Message it and it will ask what you need." : "The person who created it has to tell it, in a chat with it."}
+        </p>
+      ) : (
+        <p className="m-0 text-[14px]">{setup?.purpose || bot.role || "No description yet."}</p>
+      )}
+      <p className="m-0 text-[12px] text-subtle">
+        Nobody writes a bot&rsquo;s instructions by hand. It asks what you need, and its instructions are written from your answers. Tell it about a lasting change in chat and they are updated.
+        {setup?.updatedAt && !pending ? ` Last written ${new Date(setup.updatedAt).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })}.` : ""}
+      </p>
+      {canManage && !pending && (
+        <div className="flex flex-wrap items-center gap-2">
+          {confirming ? (
+            <>
+              <span className="text-[13px]">It forgets what it is for and asks again. Its chats and files stay.</span>
+              <Button
+                variant="danger"
+                size="sm"
+                loading={restarting}
+                onClick={() => {
+                  setConfirming(false);
+                  onRestart();
+                }}
+              >
+                Start again
+              </Button>
+              <Button variant="ghost" size="sm" onClick={() => setConfirming(false)}>
+                Cancel
+              </Button>
+            </>
+          ) : (
+            <Button size="sm" loading={restarting} onClick={() => setConfirming(true)}>
+              Start setup again
+            </Button>
+          )}
+        </div>
+      )}
+      {instructions && (
+        <details className="rounded-control border border-line">
+          <summary className="cursor-pointer px-3 py-2 text-[13px] font-medium">Instructions Botyard wrote (admins only)</summary>
+          <pre className="m-0 max-h-80 overflow-auto whitespace-pre-wrap break-words border-t border-line px-3 py-2.5 font-mono text-[12px] leading-relaxed">{instructions}</pre>
+        </details>
+      )}
+    </FormCard>
+  );
+}
 
 export function IdentitySection({ draft, update, errors }: SectionProps) {
   return (
@@ -41,20 +108,6 @@ export function IdentitySection({ draft, update, errors }: SectionProps) {
           )}
         </Field>
       </Pair>
-      <Field label="Instructions" hint="Sent as the system prompt on every turn." error={errors.instructions}>
-        {({ id, describedBy, invalid }) => (
-          <Textarea
-            id={id}
-            aria-describedby={describedBy}
-            aria-invalid={invalid || undefined}
-            rows={8}
-            className="min-h-[180px]"
-            placeholder="What this bot is for, how it should work, who it hands off to."
-            value={draft.instructions}
-            onChange={(e) => update((d) => ({ ...d, instructions: e.target.value }))}
-          />
-        )}
-      </Field>
       <fieldset className="m-0 flex flex-col gap-1.5 border-0 p-0">
         <legend className="mb-1.5 p-0 text-[13px] font-medium">Colour</legend>
         <div className="flex flex-wrap items-center gap-1.5">

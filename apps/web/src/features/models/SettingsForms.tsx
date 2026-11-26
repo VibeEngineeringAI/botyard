@@ -1,5 +1,5 @@
 import { useEffect, useId, useState, type ReactNode } from "react";
-import type { CompactionSettings, ComplexitySettings, ModelPolicy, ModelProfile } from "@botyard/core";
+import type { CompactionSettings, ComplexitySettings, ModelPolicy, ModelProfile, ReviewSettings } from "@botyard/core";
 import { cn } from "../../lib/cn.ts";
 import { Card, Input, Switch } from "../../ui/index.ts";
 import { enabledProfiles, tokens } from "./logic.ts";
@@ -186,6 +186,49 @@ function smallestChatWindow(tasks: ModelPolicy["tasks"], profiles: ReadonlyMap<s
   return all.length ? Math.min(...all.map((p) => p.contextTokens)) : undefined;
 }
 
+/**
+ * The periodic review: how often a conversation is looked at, how long it
+ * waits for a quiet moment, and how sure the reviewer must be before anything
+ * is rewritten.
+ */
+export function ReviewForm({ value, onChange, onInvalid }: { value: ReviewSettings; onChange: (v: ReviewSettings) => void; onInvalid: InvalidReporter }) {
+  const set = <K extends keyof ReviewSettings>(k: K, v: ReviewSettings[K]) => onChange({ ...value, [k]: v });
+  return (
+    <div className="flex flex-col gap-3">
+      <p className="m-0 rounded-panel border border-line bg-surface px-4 py-3 text-[13px]">
+        Every so often the Review task&rsquo;s model is asked two yes-or-no questions about a conversation: has the bot&rsquo;s manager asked for a lasting change
+        its instructions lack, and would a summary serve as well as the older messages? A yes rewrites the start of the prompt, which the model provider then has
+        to read in full again instead of from its cache. So a review waits for a quiet moment, when that cache has expired anyway, and acts only on a clear yes.
+      </p>
+      <Card className="@container px-4 shell:px-5">
+        <Row label="Review conversations" hint="Off: instructions change only at setup, and conversations are compacted only when they grow too long.">
+          <Switch aria-label="Review conversations" checked={value.enabled} onChange={(v) => set("enabled", v)} />
+        </Row>
+        <div className={cn(!value.enabled && "opacity-60")}>
+          <Row label="Review after" hint="New messages in a conversation before a review is due.">
+            <NumberField label="Review after" fieldKey="everyMessages" onInvalid={onInvalid} min={2} max={200} value={value.everyMessages} onChange={(v) => set("everyMessages", v)} suffix="messages" />
+          </Row>
+          <Row label="Wait for a pause of" hint="A due review runs once the conversation has been quiet this long. Provider caches last about five minutes.">
+            <NumberField label="Wait for a pause of" fieldKey="quietSeconds" onInvalid={onInvalid} min={0} max={86_400} value={value.quietSeconds} onChange={(v) => set("quietSeconds", v)} suffix="seconds" />
+          </Row>
+          <Row label="Stop waiting after" hint="In a conversation that never pauses, review anyway once this many messages have gathered.">
+            <NumberField label="Stop waiting after" fieldKey="forceAfterMessages" onInvalid={onInvalid} min={2} max={2000} value={value.forceAfterMessages} onChange={(v) => set("forceAfterMessages", v)} suffix="messages" />
+          </Row>
+          <Row label="Rewrite instructions when" hint="How sure the reviewer must be that the manager asked for a lasting change.">
+            <NumberField label="Rewrite instructions when" fieldKey="instructionsThreshold" onInvalid={onInvalid} min={0} max={100} scale={100} value={value.instructionsThreshold} onChange={(v) => set("instructionsThreshold", v)} suffix="% sure" />
+          </Row>
+          <Row label="Compact when" hint="How sure the reviewer must be that a summary of the older messages is enough.">
+            <NumberField label="Compact when" fieldKey="compactionThreshold" onInvalid={onInvalid} min={0} max={100} scale={100} value={value.compactionThreshold} onChange={(v) => set("compactionThreshold", v)} suffix="% sure" />
+          </Row>
+          <Row label="Only consider compacting above" hint="Below this many older tokens the saving is not worth the rewrite, so the question is not asked.">
+            <NumberField label="Only consider compacting above" fieldKey="minCompactTokens" onInvalid={onInvalid} min={0} max={1_000_000} value={value.minCompactTokens} onChange={(v) => set("minCompactTokens", v)} suffix="tokens" />
+          </Row>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
 export function CompactionForm({
   value,
   onChange,
@@ -226,7 +269,7 @@ export function CompactionForm({
           <Row label="Always keep verbatim" hint="The latest messages are never summarised.">
             <NumberField label="Always keep verbatim" fieldKey="keepRecentMessages" onInvalid={onInvalid} min={2} max={100} value={value.keepRecentMessages} onChange={(v) => set("keepRecentMessages", v)} suffix="messages" />
           </Row>
-          <Row label="Shorten older tool output to" hint="What the model sees of tool results older than the kept messages. The stored result is untouched.">
+          <Row label="Shorten older tool output to" hint="What the model sees of tool results in the messages a summary kept. Applied when a summary is written, never in between. The stored result is untouched.">
             <NumberField label="Shorten older tool output to" fieldKey="toolOutputChars" onInvalid={onInvalid} min={200} max={100_000} value={value.toolOutputChars} onChange={(v) => set("toolOutputChars", v)} suffix="chars" />
           </Row>
           <Row label="Summary size" hint="Upper bound on one summary, written by the Summarize task's model.">

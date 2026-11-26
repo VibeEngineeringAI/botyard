@@ -309,6 +309,8 @@ export const api = {
     create: (input: BotInput) => post<Bot>("/api/bots", input),
     update: (id: string, input: BotPatch) => patch<Bot>(`/api/bots/${enc(id)}`, input),
     remove: (id: string) => del(`/api/bots/${enc(id)}`),
+    /** Back to the first-run instructions: the bot asks again what it is for. */
+    restartSetup: (id: string) => post<Bot>(`/api/bots/${enc(id)}/setup/restart`),
     capabilities: (id: string) => get<BotCapabilities>(`/api/bots/${enc(id)}/capabilities`),
   },
 
@@ -324,6 +326,8 @@ export const api = {
      */
     messages: (id: string, q?: { limit?: number; cursor?: string; latest?: boolean }, signal?: AbortSignal) =>
       get<List<Message>>(`/api/conversations/${enc(id)}/messages`, q && { ...q, latest: q.latest ? 1 : undefined }, signal),
+    /** An empty chat with a bot in setup: the bot speaks first. Does nothing otherwise. */
+    kickoff: (id: string) => post<{ started: boolean }>(`/api/conversations/${enc(id)}/kickoff`),
     answerApproval: (id: string, input: ApprovalInput) => post<Ok>(`/api/conversations/${enc(id)}/approvals`, input),
     /** The people taking part (the owner and members), by name. */
     people: (id: string) => get<List<PersonSummary>>(`/api/conversations/${enc(id)}/people`),

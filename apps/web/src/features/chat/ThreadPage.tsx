@@ -1,7 +1,7 @@
 import { Link, useParams } from "@tanstack/react-router";
-import { Fragment, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type { Bot, Computer, Conversation } from "@botyard/core";
-import { errorMessage, ApiError } from "../../lib/api.ts";
+import { api, errorMessage, ApiError } from "../../lib/api.ts";
 import { useWorkingBots } from "../../lib/events.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import {
@@ -22,6 +22,7 @@ import { useViewer } from "../../lib/viewer.tsx";
 import { CheckpointMarker, markerPlacement, useCheckpoints, useCompactNow, usePinMessage } from "./checkpoints.tsx";
 import { botSubtitle } from "./modelInfo.ts";
 import { conversationPeople, peopleLabel, useDirectory, usePeopleNames } from "./people.ts";
+import { ChoiceContext, choiceAnswers, choicesIn, type ChoiceState } from "./choices.tsx";
 import { Composer } from "./Composer.tsx";
 import { useBots, useComputersByBot, useConversation } from "./hooks.ts";
 import { MessageView, Thinking } from "./MessageView.tsx";
@@ -91,7 +92,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const checkpoints = useCheckpoints(conversation.id);
   const pin = usePinMessage(conversation.id);
   const storedIds = useMemo(() => new Set(historyQuery.history.map((m) => m.id)), [historyQuery.history]);
-  const { user: me } = useViewer();
+  const { user: me, mayManage } = useViewer();
   const directory = useDirectory();
   const names = usePeopleNames(conversation);
   /** Another person's name for their messages in a group; undefined for yours. */
@@ -126,6 +127,41 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const markerView = <CheckpointMarker checkpoints={checkpointList} />;
   const lastIsUser = messages[messages.length - 1]?.role === "user";
 
+  // A question with answers to pick stays open only while it is the newest thing in an idle chat.
+  const lastMessage = messages[messages.length - 1];
+  const offered = !busy && !readOnly && lastMessage ? choicesIn(lastMessage) : null;
+  const [highlighted, setHighlighted] = useState<number | null>(null);
+  const answers = useMemo(() => choiceAnswers(messages), [messages]);
+  const choiceState = useMemo<ChoiceState>(
+    () => ({
+      activeToolCallId: offered?.toolCallId,
+      highlighted,
+      answers,
+      choose: (label) => send({ text: label, mentions: [] }),
+    }),
+    [offered?.toolCallId, highlighted, answers, send],
+  );
+
+  // A bot that was just created speaks first: opening its empty chat starts it asking what it is for.
+  const inSetup = directBot?.setup?.state === "pending" && mayManage(directBot.createdBy);
+  const kickedOff = useRef(false);
+  const [starting, setStarting] = useState(false);
+  const empty = !historyQuery.isPending && !historyQuery.error && messages.length === 0;
+  useEffect(() => {
+    if (!inSetup || !empty || kickedOff.current) return;
+    kickedOff.current = true;
+    setStarting(true);
+    api.conversations
+      .kickoff(conversation.id)
+      .then(({ started }) => {
+        if (!started) setStarting(false);
+      })
+      .catch(() => setStarting(false));
+  }, [inSetup, empty, conversation.id]);
+  useEffect(() => {
+    if (messages.length > 1) setStarting(false);
+  }, [messages.length]);
+
   return (
     <>
       <main className="flex min-w-0 flex-1 flex-col bg-ground">
@@ -141,6 +177,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
         {historyQuery.isPending ? (
           <ListSkeleton rows={4} label="Loading messages" />
         ) : (
+          <ChoiceContext.Provider value={choiceState}>
           <ThreadScroller
             contentKey={contentKey}
             hasOlder={!!historyQuery.hasNextPage}
@@ -156,7 +193,9 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
                 title={directBot ? `Start a chat with ${directBot.name}` : `Start ${title}`}
               >
                 {directBot
-                  ? directBot.role || "Ask anything. It can use its computer, skills and other bots."
+                  ? inSetup
+                    ? `${directBot.name} is new. It will ask what you need in a moment; you can also just tell it.`
+                    : directBot.role || "Ask anything. It can use its computer, skills and other bots."
                   : "Mention a bot with @ to have it answer first, or just write and the right bot picks it up."}
               </EmptyState>
             )}
@@ -180,6 +219,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
               </Fragment>
             ))}
             {chat.status === "submitted" && lastIsUser && <WorkingRow bot={directBot} label={directBot ? undefined : "The bots are reading"} />}
+            {starting && !busy && directBot && !working.has(directBot.id) && <WorkingRow bot={directBot} />}
             {[...working]
               .filter((id) => !(busy && id === directBot?.id))
               .map((id) => (
@@ -198,6 +238,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
               </div>
             )}
           </ThreadScroller>
+          </ChoiceContext.Provider>
         )}
         <div className="mx-auto w-full max-w-[840px] shell:px-6 shell:pb-6">
           {readOnly ? (
@@ -213,6 +254,8 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
               busy={busy}
               onSend={send}
               onStop={() => void chat.stop()}
+              choices={offered?.options}
+              onChoiceMatch={setHighlighted}
             />
           )}
         </div>

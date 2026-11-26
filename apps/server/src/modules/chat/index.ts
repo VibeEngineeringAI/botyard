@@ -18,6 +18,7 @@ import {
   type User,
   type Viewer,
   KEY_PATTERN,
+  mayManage,
 } from "@botyard/core";
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { viewerOf } from "../../lib/auth.ts";
@@ -26,6 +27,7 @@ import { readJson } from "../../lib/http.ts";
 import { adminRoutes } from "./admin.ts";
 import { ChatEngine, EXPIRED_DENIAL, type ChatOptions, type TurnOutcome } from "./engine.ts";
 import { startReviewer } from "./review.ts";
+import { inSetup, setupNotice } from "./setup.ts";
 import { chooseResponders, mentionedBots } from "./group.ts";
 import { isMemberViewer, memberConversation, memberMessage } from "./member.ts";
 import {
@@ -416,6 +418,37 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             await engine.titleIfNeeded(conversation.id, first, text, viewer.userId);
           });
           return createUIMessageStreamResponse({ stream: turn.stream });
+        } finally {
+          if (!handedOff) await lock.release();
+        }
+      });
+
+      // A bot in setup speaks first: its manager opens an empty chat with it and it asks what it is for.
+      app.post("/api/conversations/:id/kickoff", async (c) => {
+        const viewer = viewerOf(c);
+        const conversation = await readableConversation(ctx, viewer, c.req.param("id"));
+        const bot = conversation.kind === "direct" ? (await membersOf(ctx, conversation))[0] : undefined;
+        if (!bot || !inSetup(bot) || !mayManage(viewer, bot.createdBy)) return c.json({ started: false });
+        const lock = await engine.lock(conversation.id, "chat");
+        if (!lock) return c.json({ started: false });
+        let handedOff = false;
+        try {
+          if ((await recentMessages(ctx, conversation.id, 1)).length) return c.json({ started: false });
+          await engine.checkBudget(bot, viewer);
+          await recordMessage(ctx, {
+            id: newId("msg", ctx.now()), conversationId: conversation.id, author: { type: "system" }, role: "system",
+            parts: [{ type: "text", text: setupNotice(bot.name) }], meta: {}, createdAt: ctx.now(),
+          }, { lock });
+          const turn = await engine.startTurn({ conversation, bot, mode: "interactive", attached: false, useComputer: true, lock, chain: [bot.id], viewer });
+          handedOff = true;
+          engine.track(async () => {
+            try {
+              await turn.done;
+            } finally {
+              await lock.release();
+            }
+          });
+          return c.json({ started: true });
         } finally {
           if (!handedOff) await lock.release();
         }

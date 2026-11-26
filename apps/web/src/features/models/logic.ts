@@ -16,7 +16,7 @@ import {
   type TaskRoute,
 } from "@botyard/core";
 
-export const TASKS: readonly TaskKind[] = ["chat", "tool-use", "unattended", "summarize", "title", "classify", "route"];
+export const TASKS: readonly TaskKind[] = ["chat", "tool-use", "unattended", "summarize", "title", "classify", "route", "review", "instruct"];
 
 export const TASK_INFO: Record<TaskKind, { label: string; description: string }> = {
   chat: { label: "Chat", description: "Answering a person in a direct or group chat." },
@@ -26,6 +26,8 @@ export const TASK_INFO: Record<TaskKind, { label: string; description: string }>
   title: { label: "Title", description: "Naming a new conversation." },
   classify: { label: "Classify", description: "The judge that rates how hard a turn is, when the settings below ask for it." },
   route: { label: "Route", description: "Choosing which bot answers in a group chat." },
+  review: { label: "Review", description: "The periodic check: do a bot's instructions or a long chat's history need rewriting? Best on a small model with a decisions endpoint." },
+  instruct: { label: "Write instructions", description: "Writing a bot's instructions from what its manager told it." },
 };
 
 export const COMPLEXITY_LABEL: Record<ComplexityTier, string> = { simple: "Simple", standard: "Standard", complex: "Complex" };

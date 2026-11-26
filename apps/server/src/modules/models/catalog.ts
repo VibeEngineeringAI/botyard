@@ -1,5 +1,5 @@
 import {
-  CompactionSettings, ComplexitySettings, COMPLEXITY_ORDER, keys, ModelPolicy, ModelProfile,
+  CompactionSettings, ComplexitySettings, ReviewSettings, COMPLEXITY_ORDER, keys, ModelPolicy, ModelProfile,
   newId, TIERED_TASKS, TaskKind, type Bot, type Doc, type ModelPolicyInput,
   type ModelPolicyPatch, type ModelProfileInput, type ModelProfilePatch, type Provider, type TransactOp,
 } from "@botyard/core";
@@ -73,7 +73,7 @@ export function catalog(ctx: AppContext) {
       const now = ctx.now();
       const policy = ModelPolicy.parse({
         createdAt: now, id: id ?? newId("mpl", now), complexity: ComplexitySettings.parse({}),
-        compaction: CompactionSettings.parse({}), ...old?.data, ...input, updatedAt: now, isDefault: !defaultId || defaultId === id,
+        compaction: CompactionSettings.parse({}), review: ReviewSettings.parse({}), ...old?.data, ...input, updatedAt: now, isDefault: !defaultId || defaultId === id,
       });
       const available = new Set((await profiles()).map(doc => doc.data.id));
       for (const task of TaskKind.options) {
