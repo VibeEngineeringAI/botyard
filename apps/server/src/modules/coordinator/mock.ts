@@ -1,7 +1,7 @@
 import { copyFile, open, readFile, rename, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { CoordinatorError, type ComputerSpec, type ExecResult } from "@botyard/core";
-import { outputLimit, truncated, type ComputerProvider, type Guest } from "./provider.ts";
+import { guestFileLimit, outputLimit, truncated, type ComputerProvider, type Guest } from "./provider.ts";
 
 /**
  * The mock's disk is a JSON list of [path, base64] pairs. Anything else at that
@@ -77,6 +77,7 @@ export class MockProvider implements ComputerProvider {
         check();
         const value = state.get(path);
         if (value === undefined) throw new Error("The file does not exist.");
+        if (Buffer.byteLength(value, "base64") > guestFileLimit) throw new Error("The guest file exceeds 5 MiB.");
         return Buffer.from(value, "base64");
       },
       async writeFile(path, content) { check(); state.set(path, Buffer.from(content).toString("base64")); },

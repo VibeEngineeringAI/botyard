@@ -23,6 +23,7 @@ export const DISK_CHOICES = [256, 512, 1024, 2048, 4096, 5120] as const;
 export const KNOWN_TOOLS: { name: string; description: string }[] = [
   { name: "computer_exec", description: "Run a shell command on its computer" },
   { name: "computer_write_file", description: "Create or overwrite a file on its computer" },
+  { name: "computer_show_image", description: "Show a screenshot or plot from its computer in the chat" },
   { name: "computer_read_file", description: "Read a file from its computer" },
   { name: "message_bot", description: "Send a message to another bot" },
 ];

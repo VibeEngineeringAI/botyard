@@ -41,6 +41,11 @@ it.skipIf(process.env.BOTYARD_TEST_VM !== "1")("powers off a real Alpine child a
     const bytes = Uint8Array.from([0, 42, 255, 10]);
     await lease.writeFile(path, bytes);
     expect([...await lease.readFile(path)]).toEqual([...bytes]);
+    expect((await lease.exec("mkfifo /tmp/read-pipe && truncate -s 5242881 /tmp/large-file")).exitCode).toBe(0);
+    for (const refused of ["/tmp/read-pipe", "/dev/null", "/tmp/large-file"]) {
+      await expect(lease.readFile(refused)).rejects.toThrow("regular guest file");
+    }
+    expect([...await lease.readFile(path)]).toEqual([...bytes]);
     expect(await lease.exec("sleep 5", { timeoutMs: 200 })).toMatchObject({ timedOut: true, exitCode: null });
     const noisy = await lease.exec("head -c 300000 /dev/zero");
     expect(noisy.stdout.length).toBeLessThan(263000);

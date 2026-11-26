@@ -26,10 +26,12 @@
     "croner": "11.0.1",
     "hono": "^4.13.0",
     "jose": "6.2.18",
+    "pngjs": "7.0.0",
     "unkernel": "0.2.0-261124-c08e977",
     "zod": "^4.6.0"
   },
   "devDependencies": {
+    "@types/pngjs": "6.0.5",
     "tsx": "^4.23.0",
     "typescript": "^7.0.2",
     "vitest": "^5.0.0"
