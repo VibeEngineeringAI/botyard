@@ -1,9 +1,11 @@
 import { memo, type ReactNode } from "react";
-import { Streamdown, type Components } from "streamdown";
+import { Streamdown, defaultComponents, type Components } from "streamdown";
 import type { Bot } from "@botyard/core";
 import { clockTime } from "../../lib/format.ts";
 import { clickableUrl } from "../../lib/remoteMedia.ts";
 import { BotAvatar, Icon, IconButton, Menu, SafeImage, Spinner, UserAvatar } from "../../ui/index.ts";
+import { ImageInsideLink } from "../../ui/SafeImage.tsx";
+import { DetailKey, useDetailOpen } from "./detailState.ts";
 import { ApprovalCard } from "./ApprovalCard.tsx";
 import { answerModel } from "./modelInfo.ts";
 import { ToolCall, type ToolContext } from "./ToolCall.tsx";
@@ -147,9 +149,12 @@ function BotMessage({ message, bot, bots, computerName, streaming, turnLabel, sh
   const name = bot?.name ?? "Bot";
   const model = answerModel(message.metadata, bot);
   const at = message.metadata?.createdAt;
+  const origin = message.parts.find((part) => part.type === "data-botyard-stream-row");
+  const detailRow = origin && "data" in origin && typeof origin.data === "string" ? origin.data : message.id;
   const ctx: ToolContext = { bot, computerName, bots };
   const lastIndex = message.parts.length - 1;
   const lastPart = message.parts[lastIndex];
+  let reasoningIndex = 0;
   return (
     <article aria-label={`${name} said`} className="group flex gap-3">
       {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} /> : <span className="size-8 shrink-0 rounded-control bg-sunken" aria-hidden="true" />}
@@ -174,9 +179,15 @@ function BotMessage({ message, bot, bots, computerName, streaming, turnLabel, sh
             {!streaming && <MessageMenu pinned={!!message.metadata?.pinned} onTogglePin={onTogglePin} label={`${name}'s message`} />}
           </span>
         </div>
-        {message.parts.map((p, i) => (
-          <PartView key={partKey(p, i)} part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} />
-        ))}
+        {message.parts.map((p, i) => {
+          const partId = p.type === "reasoning" ? `reasoning-${reasoningIndex++}` : partKey(p, i);
+          const key = `botyard.chat.detail.${JSON.stringify([detailRow, partId])}`;
+          return (
+            <DetailKey key={key} value={key}>
+              <PartView part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} />
+            </DetailKey>
+          );
+        })}
         {streaming && (!lastPart || showsNothing(lastPart)) && <Thinking />}
         {message.metadata?.incomplete && !streaming && !message.parts.some((p) => p.type === "data-botyard-status") && (
           <IncompleteMarker reason="error" />
@@ -243,6 +254,7 @@ export function Thinking({ label = "Thinking" }: { label?: string }) {
 
 /** Markdown images follow the same rule as attachments: only carried or same-server images load by themselves. */
 const markdownComponents: Components = {
+  a: (props) => <ImageInsideLink value={true}><defaultComponents.a {...props} /></ImageInsideLink>,
   img: ({ src, alt }) => <SafeImage src={src} alt={alt} className="max-h-[320px] max-w-full rounded-panel border border-line" />,
 };
 
@@ -331,9 +343,12 @@ function IncompleteMarker({ reason, error }: { reason: string; error?: string })
 
 /** The model's reasoning, collapsed. Nothing at all when there is no text: a disclosure must not open onto nothing. */
 export function Reasoning({ text, streaming }: { text: string; streaming?: boolean }) {
+  const [open, remember] = useDetailOpen(false);
   if (!text.trim()) return null;
   return (
-    <details className="group rounded-panel text-[13px] text-subtle">
+    <details open={open} onToggle={(event) => {
+      if (event.currentTarget.open !== open) remember(event.currentTarget.open);
+    }} className="group rounded-panel text-[13px] text-subtle">
       <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 rounded-control py-0.5 hover:text-ink [&::-webkit-details-marker]:hidden">
         <Icon.ChevronRight size={14} className="transition-transform group-open:rotate-90" />
         <Icon.Brain size={14} />

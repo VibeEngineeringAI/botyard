@@ -31,13 +31,14 @@ export const FRAME_SCRIPT =
   "listen=w.addEventListener.bind(w),ceil=Math.ceil;let last=-1;" +
   'const size=()=>{const h=ceil(rect().height);if(h!==last){last=h;post({botyardFrame:"size",height:h},"*")}};' +
   'new ResizeObserver(size).observe(root);listen("load",size);' +
-  'const link=e=>{const t=e.target;if(!(t instanceof Element))return;const a=closest.call(t,"[data-botyard-link]");if(!a)return;' +
+  'const link=e=>{const t=e.target;if(!(t instanceof Element))return;const a=closest.call(t,"[data-botyard-link]");if(!a){' +
+  'if(e.type==="click"&&e.isTrusted&&closest.call(t,"svg,img"))post({botyardFrame:"expand"},"*");return;}' +
   'const href=attr.call(a,"data-botyard-link");if(typeof href!=="string")return;e.preventDefault();' +
   'post({botyardFrame:"link",href:href.slice(0,2048)},"*")};' +
   'listen("click",link,true);listen("keydown",e=>{if(e.key==="Enter")link(e)},true);size()})();';
 
 /** `'sha256-…'` of FRAME_SCRIPT, as a policy source. */
-export const FRAME_SCRIPT_HASH = "'sha256-ekF0Dprj0Ymn5GUYCR8zg96W32VzgdJUo39q7r612xQ='";
+export const FRAME_SCRIPT_HASH = "'sha256-ffUuNV5/CLv6nTWMeWVc2x4zBe+DbaWF/XvU3qn93tY='";
 
 /** What the frame may do: run the one hashed script, style itself inline, and show `data:` images and fonts. Nothing else. */
 export const FRAME_POLICY = [

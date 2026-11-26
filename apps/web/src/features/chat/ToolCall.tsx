@@ -1,10 +1,11 @@
 /** Tool call blocks: computer command, bot hand-off, skill load, MCP and generic tools. */
 import { Link } from "@tanstack/react-router";
-import { useId, useState, type ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 import type { Bot } from "@botyard/core";
 import { bytes, shortDuration } from "../../lib/format.ts";
 import { cn } from "../../lib/cn.ts";
 import { BotAvatar, Button, Icon, Pill, Spinner } from "../../ui/index.ts";
+import { useDetailOpen } from "./detailState.ts";
 import { ChoiceCard, SetupLine } from "./choices.tsx";
 import { HtmlFrame } from "./htmlFrame/HtmlFrame.tsx";
 import { num, splitMcpName, str, toolStatus, type ToolStatus, type ToolView } from "./tools.ts";
@@ -49,9 +50,10 @@ function StatusBadge({ status, exitCode }: { status: ToolStatus; exitCode?: numb
   if (status === "error") return <Pill tone="danger" dot>Error</Pill>;
   if (status === "denied") return <Pill tone="idle" dot="hollow">Denied</Pill>;
   if (status === "awaiting-approval") return <Pill tone="accent">Needs approval</Pill>;
+  if (exitCode === 0) return null;
   if (exitCode !== undefined && exitCode !== null)
     return (
-      <Pill tone={exitCode === 0 ? "ready" : "danger"} dot mono={false}>
+      <Pill tone="danger" dot mono={false}>
         exit {exitCode}
       </Pill>
     );
@@ -76,7 +78,7 @@ function ToolBlock({
   defaultOpen: boolean;
   children?: ReactNode;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
+  const [open, setOpen] = useDetailOpen(defaultOpen);
   const bodyId = useId();
   return (
     <section aria-label={label} className="overflow-hidden rounded-panel border border-line bg-surface">
@@ -86,7 +88,7 @@ function ToolBlock({
         {status}
         {meta && <span className="font-mono text-[12px] text-subtle">{meta}</span>}
         {children && (
-          <Button size="sm" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen((o) => !o)}>
+          <Button size="sm" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen(!open)}>
             {open ? "Collapse" : "Expand"}
           </Button>
         )}
