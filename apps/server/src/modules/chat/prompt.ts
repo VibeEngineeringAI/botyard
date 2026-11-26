@@ -64,6 +64,18 @@ function firstRunInstructions(bot: Bot, mode: NonNullable<PromptInput["firstRun"
   ];
 }
 
+/**
+ * Commands run as an ordinary user, and a package manager run that way fails with an
+ * error that does not say why. The distro images give that user sudo without a password.
+ */
+function installHint(computer: Bot["computer"]): string {
+  if (computer.distro === "none") return "";
+  const install = computer.distro === "debian"
+    ? "`sudo apt-get install -y <package>`"
+    : "`sudo apk add <package>`; if apk does not know a package, `sudo /etc/kw-apk-enable` adds Alpine's community repository, which has most larger programs";
+  return ` Commands run as the user \`user\`, who has sudo without a password. To install software: ${install}.`;
+}
+
 export function systemPrompt(input: PromptInput): string {
   const { bot, conversation, members } = input;
   const lines: string[] = [];
@@ -102,7 +114,7 @@ export function systemPrompt(input: PromptInput): string {
   if (input.toolNames.length === 0) lines.push("You have no tools in this conversation. Answer from what you know.");
   if (input.computer) {
     lines.push(
-      `- computer_exec, computer_write_file, computer_read_file: your own Linux computer (${input.computer.distro}, ${input.computer.memoryMiB} MiB${input.computer.network ? ", with network" : ", no network"}). Files persist between conversations. Long outputs are cut, so filter them (head, grep, tail).`,
+      `- computer_exec, computer_write_file, computer_read_file: your own Linux computer (${input.computer.distro}, ${input.computer.memoryMiB} MiB${input.computer.network ? ", with network" : ", no network"}). Files persist between conversations. Long outputs are cut, so filter them (head, grep, tail).${installHint(input.computer)}`,
     );
   }
   if (input.toolNames.includes("message_bot")) {
