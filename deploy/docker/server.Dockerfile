@@ -13,7 +13,8 @@ ENV UNKERNEL_CACHE_DIR=/opt/unkernel
 RUN cd apps/server && node --input-type=module -e 'const { fetchDistro } = await import("unkernel"); console.log(await fetchDistro("alpine"));'
 
 FROM node:26.8.1-bookworm-slim
-# e2fsprogs: the coordinator formats each computer's data disk with mkfs.ext4. tini: reaps VM child processes.
+# e2fsprogs: the coordinator formats each computer's data disk with mkfs.ext4 and grows it with e2fsck and
+# resize2fs. tini: reaps VM child processes.
 RUN apt-get update \
   && apt-get install -y --no-install-recommends e2fsprogs tini \
   && rm -rf /var/lib/apt/lists/*

@@ -8,7 +8,7 @@ A Helm chart in `deploy/helm/botyard` and two container images built from `deplo
 |---|---|
 | `botyard-web` Deployment | nginx serving the web client. It also proxies `/api` and `/hooks` to the server, so the browser sees one origin and there is one Service to expose. |
 | `botyard-server` Deployment | The API server, one pod. Bot computers run inside this pod. |
-| Data volume | A claim mounted at `/data`: the SQLite file, local files, and the disks of running computers. |
+| Data volume | A claim mounted at `/data`: the SQLite file, local files (computer snapshots among them), and the computers' disks. |
 | Secret | The key that encrypts stored secrets, the first admin's password, and any storage or sign-in credentials. Kept on uninstall. |
 | Ingress or HTTPRoute | Optional. Points at the web Service. |
 
@@ -23,6 +23,7 @@ What that design costs:
 - **One server pod.** A request for a computer that lives in another pod is refused, not forwarded, so the chart refuses `server.replicas` above 1.
 - **Computers share the pod's memory.** Budget about 300 MiB for the server plus about 200 MiB per running computer (four at once by default).
 - **A pod restart stops every running computer.** They are snapshotted on shutdown and restored on next use.
+- **Computer disks share the data volume.** Each computer has a disk of its bot's size (2 GiB unless changed, at most `computers.maxDiskMiB`, 4096). It is a sparse file, so it takes what the bot has written, and with `storage.objects.driver: fs` its compressed snapshot is on the volume too (about half the data again for installed software, the same again for data that does not compress). Nothing caps the total: on the default 10 GiB volume, three or four bots that fill a 2 GiB disk fill the volume, and the SQLite file is on it. Size `persistence.size` for the disks you expect to fill, lower `computers.maxDiskMiB`, or put files on object storage. The server starts no computer while less than 1 GiB is free (`BOTYARD_COMPUTER_MIN_FREE_MIB`, through `server.extraEnv`).
 
 The step after this, if you outgrow one pod, is a computer provider that starts one pod per computer. The coordinator would create those pods itself through the Kubernetes API; that needs a ServiceAccount with rights to manage pods, and still no custom resources. An operator with its own `Computer` resource only becomes worth it if you want to manage computers with `kubectl` or GitOps.
 
@@ -69,7 +70,7 @@ Putting files on object storage is worth doing even with SQLite: computer snapsh
 ## Operating it
 
 - **Back up the secret key.** `kubectl -n botyard get secret botyard -o jsonpath='{.data.secret-key}' | base64 -d`. Without it, saved provider keys, webhook secrets and install secrets cannot be read. The chart generates it once and keeps it across upgrades.
-- **Upgrades** stop the old server pod before starting the new one (the volume and SQLite allow one writer), so expect a short gap. Running computers are snapshotted first; `server.terminationGracePeriodSeconds` is the time allowed.
+- **Upgrades** stop the old server pod before starting the new one (the volume and SQLite allow one writer), so expect a short gap. Running computers are snapshotted first; `server.terminationGracePeriodSeconds` is the time allowed, and the server itself gives up 30 seconds after the signal. A snapshot of a disk holding 1.5 GiB takes 5–9 seconds on an idle node; one that does not finish in time is not lost while the volume is kept, because the computer boots from its disk on the volume.
 - **Uninstall** keeps the Secret and the data claim. Delete them yourself to remove the data.
 - **Webhooks from the internet** need the address reachable from the sender. Only `/hooks/` has to be public.
 - **Bot computers and the cluster network.** Computers can reach the public internet only. Private ranges, which include the pod and service networks, are refused. Allow specific hosts with `computers.netAllow`, for example a model server inside the cluster.
@@ -80,5 +81,7 @@ Putting files on object storage is worth doing even with SQLite: computer snapsh
 - The two images were run together with the chart's nginx config, locked down as the pods are (non-root, read-only root filesystem, no capabilities), through the full end-to-end script, including a bot running commands on a real VM inside the container.
 - The chart was installed on a three-node k3s cluster with the Tailscale ingress controller and local-path storage: `helm test` passed, sign-in worked at the public address, a bot ran a command on its computer inside the server pod, the server saw real client addresses, and accounts, bots and the computer's snapshot survived a restart of the server pod.
 - With real OpenAI and Anthropic keys on that install: five models (Claude Haiku, Sonnet and Opus 5.5, GPT-5.4 mini, GPT-6.2 Astra) each answered and ran a command on a bot's computer; a policy sent a simple turn to Sonnet, a hard one to Opus and titles and complexity scoring to Haiku; and one conversation moved between the two vendors' models without error.
+
+- Disk sizes (not deployed to a cluster): with the e2fsprogs version in the server image (1.47.0), as a non-root user on a read-only root filesystem with no capabilities, a 64 MiB disk as the earlier server made them was grown to 2 GiB with its file intact. The grow, snapshot and restore paths ran on real VMs from a local server (see `docs/RUNNING.md`, Computers).
 
 Not verified: the cloud storage settings against real cloud accounts, an S3-compatible store in the cluster, single sign-on, the Gateway API route, workload identity, the network policy, and an upgrade between two chart versions.

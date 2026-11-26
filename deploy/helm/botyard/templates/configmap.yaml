@@ -16,6 +16,9 @@ data:
   BOTYARD_OBJECTS: {{ $objs.driver | quote }}
   BOTYARD_COMPUTERS: {{ .Values.computers.provider | quote }}
   BOTYARD_COMPUTER_MAX_MEMORY_MIB: {{ .Values.computers.maxMemoryMiB | quote }}
+  # The default is repeated here so an upgrade with --reuse-values, which has no value for a key
+  # added after the release was installed, still renders a number.
+  BOTYARD_COMPUTER_MAX_DISK_MIB: {{ .Values.computers.maxDiskMiB | default 4096 | quote }}
   BOTYARD_COMPUTER_MAX_RECORDS: {{ .Values.computers.maxRecords | quote }}
   {{- with .Values.computers.netAllow }}
   BOTYARD_COMPUTER_NET_ALLOW: {{ join "," . | quote }}
