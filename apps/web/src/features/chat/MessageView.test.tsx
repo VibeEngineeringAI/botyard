@@ -1,10 +1,11 @@
-import { screen, within } from "@testing-library/react";
+import { fireEvent, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { Bot } from "@botyard/core";
 import { fixtureBots } from "../../dev/fixtures.ts";
 import { renderWithProviders } from "../../test/render.tsx";
 import { MessageView } from "./MessageView.tsx";
+import { splitSteered } from "./steer.ts";
 import { resolveAuthor, type ChatMessage, type ChatPart } from "./types.ts";
 
 const bots = new Map<string, Bot>(fixtureBots.map((b) => [b.id, b]));
@@ -66,6 +67,25 @@ describe("MessageView", () => {
     show({ ...message, id: "another-message" });
     expect(await screen.findByText(/\$ pwd/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Source" })).toBeTruthy();
+  });
+
+  it("keeps the disclosures from a streamed stretch when history gives it a new id", async () => {
+    const stream = botMessage([
+      { type: "text", text: "Starting." },
+      { type: "steering-message", id: "wait", parts: [{ type: "text", text: "Check this too" }] },
+      { type: "reasoning", text: "Inspect the file" },
+      { type: "tool-computer_read_file", toolCallId: "call_0", state: "output-available", input: { path: "a" }, output: { content: "contents" } },
+    ]);
+    const stretch = splitSteered([stream]).at(-1)!;
+    const live = show(stretch);
+    const detail = (await screen.findByText("Reasoning")).closest("details")!;
+    detail.open = true;
+    fireEvent(detail, new Event("toggle"));
+    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
+    live.unmount();
+    show({ ...stretch, id: "stored-id", parts: [...stretch.parts, { type: "data-botyard-stream-row", data: stretch.id }] });
+    expect((await screen.findByText("Reasoning")).closest("details")!.open).toBe(true);
+    expect(screen.getByText("contents")).toBeTruthy();
   });
 
   // What a model that keeps its reasoning to itself stores: the part and the provider's signature, no text.
