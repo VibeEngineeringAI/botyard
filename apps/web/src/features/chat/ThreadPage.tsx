@@ -87,7 +87,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const wide = useMediaQuery(BREAKPOINTS.wide);
   const [panelOpen, setPanelOpen] = useState(false);
   const computers = useComputersByBot();
-  const { chat, historyQuery, messages, pending, working, answering, send, retrySend, discardSend, respondToApproval } = useConversationChat(conversation.id);
+  const { chat, historyQuery, messages, pending, working, answering, assumed, busy, error, send, stop, retrySend, discardSend, respondToApproval } = useConversationChat(conversation.id);
   const checkpoints = useCheckpoints(conversation.id);
   const pin = usePinMessage(conversation.id);
   const storedIds = useMemo(() => new Set(historyQuery.history.map((m) => m.id)), [historyQuery.history]);
@@ -108,8 +108,6 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const directBot = conversation.kind === "direct" ? members[0] : undefined;
   const directComputer = directBot ? computers.byBot.get(directBot.id) : undefined;
   const title = isGroup ? conversation.title || "Group chat" : (directBot?.name ?? conversation.title ?? "Chat");
-  const busy = chat.status === "submitted" || chat.status === "streaming";
-
   const panel = directBot ? (
     <DirectPanel bot={directBot} computer={directComputer} computerLoading={computers.isPending} conversationId={conversation.id} />
   ) : isGroup ? (
@@ -119,7 +117,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const lastLive = chat.messages[chat.messages.length - 1];
   // An answer the person steered is shown in stretches; the last one is the part still streaming.
   const streamingId = streamingRowId(messages, chat.status === "streaming" && lastLive?.role === "assistant" ? lastLive.id : undefined);
-  const contentKey = `${messages.length}:${lastLive ? JSON.stringify(lastLive.parts).length : 0}:${working.size}:${chat.status}:${pending.map((p) => p.state).join()}`;
+  const contentKey = `${messages.length}:${lastLive ? JSON.stringify(lastLive.parts).length : 0}:${working.size}:${assumed}:${chat.status}:${pending.map((p) => p.state).join()}`;
   // Who is answering now: the bot of the streaming answer, and bots working on the server.
   const streamingBotId = busy ? (lastLive?.role === "assistant" ? lastLive.metadata?.botId : undefined) ?? directBot?.id : undefined;
   const answeringBots = useMemo(
@@ -135,7 +133,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
 
   // A question with answers to pick stays open only while it is the newest thing in an idle chat.
   const lastMessage = messages[messages.length - 1];
-  const offered = !busy && !readOnly && lastMessage ? choicesIn(lastMessage) : null;
+  const offered = !answering && !readOnly && lastMessage ? choicesIn(lastMessage) : null;
   const approvalOpen = !answering && !!lastMessage?.parts.some((p) => (p as { state?: string }).state === "approval-requested");
   const pendingNote = (p: PendingMessage) =>
     pendingLabel(p, { group: isGroup, answering: answeringBots, botName: directBot?.name, nameOf: (id) => bots.get(id)?.name, approvalOpen });
@@ -241,15 +239,14 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
             ))}
             {chat.status === "submitted" && lastIsUser && <WorkingRow bot={directBot} label={directBot ? undefined : "The bots are reading"} />}
             {starting && !busy && directBot && !working.has(directBot.id) && <WorkingRow bot={directBot} />}
-            {[...working]
-              .filter((id) => !(busy && id === directBot?.id))
-              .map((id) => (
-                <WorkingRow key={id} bot={bots.get(id)} />
-              ))}
-            {chat.error && (
+            {/* While this client reads the answer, the stream itself shows the bot at work. */}
+            {!busy && [...working].map((id) => <WorkingRow key={id} bot={bots.get(id)} />)}
+            {/* A stream was lost and the server has not said yet who is answering. */}
+            {assumed && working.size === 0 && <WorkingRow bot={directBot} />}
+            {error && (
               <div role="alert" className="flex flex-wrap items-center gap-2.5 rounded-panel border border-line bg-surface px-3.5 py-2.5 text-[13px]">
                 <Icon.Alert size={16} className="text-danger" />
-                <span className="flex-1">{chatErrorText(chat.error)}</span>
+                <span className="flex-1">{chatErrorText(error)}</span>
                 <Button size="sm" icon={<Icon.Retry size={14} />} onClick={() => void chat.regenerate()}>
                   Retry
                 </Button>
@@ -272,10 +269,10 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
               mentionable={isGroup ? members : []}
               bot={directBot}
               computerName={directComputer?.name}
-              busy={busy}
+              busy={answering}
               answering={answeringBots.length ? answeringBots : answering && directBot ? [directBot] : undefined}
               onSend={send}
-              onStop={() => void chat.stop()}
+              onStop={() => void stop()}
               choices={offered?.options}
               onChoiceMatch={setHighlighted}
             />

@@ -454,6 +454,9 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
   if (/^\/api\/providers\/[^/]+\/models$/.test(p)) return json({ items: [] });
   if (p === "/api/conversations") return json({ items: fixtureConversations });
   if (/^\/api\/conversations\/[^/]+\/kickoff$/.test(p)) return json({ started: false });
+  // No turn outlives its stream here: Stop finds none and the client drops the stream it is reading.
+  if (/^\/api\/conversations\/[^/]+\/turn$/.test(p)) return json({ active: false });
+  if (/^\/api\/conversations\/[^/]+\/stop$/.test(p)) return json({ stopped: false });
   if ((m = p.match(/^\/api\/bots\/([^/]+)\/setup\/restart$/))) {
     const b = fixtureBots.find((x) => x.id === m![1]);
     if (!b) return json({ error: { code: "not_found", message: "That bot doesn't exist." } }, 404);

@@ -38,6 +38,7 @@ export const qk = {
     messages: (id: string) => ["conversations", "messages", id] as const,
     checkpoints: (id: string) => ["conversations", "checkpoints", id] as const,
     people: (id: string) => ["conversations", "people", id] as const,
+    turn: (id: string) => ["conversations", "turn", id] as const,
   },
 
   computers: {

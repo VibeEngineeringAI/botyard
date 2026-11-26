@@ -22,7 +22,10 @@ export interface ComposerProps {
   /** The answering bot in a direct chat: shows its model and computer toggle. */
   bot?: Bot;
   computerName?: string;
-  /** This tab is reading an answer as it streams: Stop is offered. */
+  /**
+   * A bot is answering in this conversation, whether or not this tab reads its stream
+   * (another device may have sent the message, or the stream was lost): Stop is offered.
+   */
   busy: boolean;
   /**
    * Bots answering right now, here or on the server. While there are any, a

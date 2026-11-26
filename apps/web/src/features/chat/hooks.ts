@@ -26,6 +26,24 @@ export function useComputersByBot() {
   return { ...query, byBot };
 }
 
+/**
+ * Whether a bot is answering in the conversation, asked of the server. Live
+ * events say the same sooner; this is the truth after they were missed.
+ * `watch` re-asks every so often while something is shown as working, in case
+ * the event that would end it never arrives.
+ */
+export function useTurnState(conversationId: string, watch: boolean) {
+  return useQuery({
+    queryKey: qk.conversations.turn(conversationId),
+    queryFn: async () => {
+      const askedAt = Date.now();
+      return { ...(await api.conversations.turn(conversationId)), askedAt };
+    },
+    staleTime: 0,
+    refetchInterval: watch ? 15_000 : false,
+  });
+}
+
 export const MESSAGE_PAGE_SIZE = 50;
 
 /**

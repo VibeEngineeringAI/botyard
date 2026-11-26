@@ -5,23 +5,27 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ApprovalInput, Message } from "@botyard/core";
 import { api, authedFetch, errorMessage, type List } from "../../lib/api.ts";
 import { apiUrl } from "../../lib/connection.ts";
-import { useWorkingBots } from "../../lib/events.ts";
+import { syncWorkingBots, useWorkingBots } from "../../lib/events.ts";
+import { onAppWake } from "../../lib/native.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useToast } from "../../ui/index.ts";
 import type { ComposerSend } from "./Composer.tsx";
-import { useMessageHistory } from "./hooks.ts";
+import { useMessageHistory, useTurnState } from "./hooks.ts";
 import { acceptedAsEmptyStream, clientIdOf, pendingMessages, pruneOutbox, sendWhileBusy, sentById, splitSteered, waitingIn, type Outgoing } from "./steer.ts";
+import { idleWatch, STREAM_SILENCE_MS, watchFetch, type StreamWatch } from "./streamWatch.ts";
 import type { ToolView } from "./tools.ts";
 import { mergeMessages, type ChatMessage } from "./types.ts";
 
 /**
  * The transport for POST /api/chat. It sends only the newest message; the
  * server loads the history itself (ChatRequest in packages/core/src/api.ts).
+ * `onRequest` receives a description of each request's connection.
  */
-export function createChatTransport(onWaiting: (waiting: Message) => void = () => {}) {
+export function createChatTransport(onWaiting: (waiting: Message) => void = () => {}, onRequest: (watch: StreamWatch) => void = () => {}) {
   return new DefaultChatTransport<ChatMessage>({
     // Same credentials as every other request (cookie or bearer); a 401 ends the session.
     // A 202 means a bot was already answering and the message waits for it: there is no answer to stream.
-    fetch: async (input, init) => acceptedAsEmptyStream(await authedFetch(input, init), onWaiting),
+    fetch: watchFetch(async (input, init) => acceptedAsEmptyStream(await authedFetch(input, init), onWaiting), onRequest),
     prepareSendMessagesRequest: ({ id, messages, body }) => {
       const last = messages[messages.length - 1];
       return {
@@ -36,6 +40,22 @@ export function createChatTransport(onWaiting: (waiting: Message) => void = () =
   });
 }
 
+/** Ids the server knows the stored messages by, and the ids their senders gave them (`data-botyard-client-id`). */
+function storedIds(history: ChatMessage[]): { ids: Set<string>; clientIds: Set<string> } {
+  const ids = new Set<string>();
+  const clientIds = new Set<string>();
+  for (const m of history) {
+    ids.add(m.id);
+    for (const p of m.parts) {
+      if (p.type === "data-botyard-client-id" && "data" in p && typeof p.data === "string") clientIds.add(p.data);
+    }
+  }
+  return { ids, clientIds };
+}
+
+/** How long the server may say "no bot is answering" while a stream here still looks open, before the stream is taken for dead. */
+const DEAD_STREAM_GRACE_MS = 3_000;
+
 /**
  * Stored history merged with the live `useChat` stream for one conversation.
  * When a stream ends, history is refetched and the live copies are dropped
@@ -44,32 +64,74 @@ export function createChatTransport(onWaiting: (waiting: Message) => void = () =
  * While a bot is answering, `send` does not start a request of its own: the
  * message goes to the running turn (steer.ts) and is listed in `pending`
  * until a bot has read it.
+ *
+ * The stream is only a view of the turn. The turn runs on the server until it
+ * finishes or someone stops it (`stop`), so a stream that breaks, goes silent
+ * or was suspended with the tab is dropped quietly: the bot shows as working
+ * from the server's own account (`working`) and the stored answer arrives
+ * through live events or the refetch when the app comes back.
  */
 export function useConversationChat(conversationId: string) {
   const queryClient = useQueryClient();
+  const toast = useToast();
   const historyQuery = useMessageHistory(conversationId);
   const working = useWorkingBots(conversationId);
   const messagesKey = qk.conversations.messages(conversationId);
   const [outbox, setOutbox] = useState<Outgoing[]>([]);
   const outboxRef = useRef(outbox);
   outboxRef.current = outbox;
+  const watch = useRef<StreamWatch>(idleWatch());
   const transport = useMemo(
     () =>
-      createChatTransport((waiting) => {
-        // This tab thought the chat was idle; the message it sent through useChat now waits for the bot.
-        const clientId = clientIdOf(waiting.parts);
-        if (!clientId) return;
-        const text = waiting.parts.map((p) => (p.type === "text" && typeof p.text === "string" ? p.text : "")).join("\n").trim();
-        setOutbox((all) => [...all, { clientId, text, mentions: [], whenBusy: "steer", createdAt: waiting.createdAt, state: "accepted", waiting }]);
-      }),
+      createChatTransport(
+        (waiting) => {
+          // This tab thought the chat was idle; the message it sent through useChat now waits for the bot.
+          const clientId = clientIdOf(waiting.parts);
+          if (!clientId) return;
+          const text = waiting.parts.map((p) => (p.type === "text" && typeof p.text === "string" ? p.text : "")).join("\n").trim();
+          setOutbox((all) => [...all, { clientId, text, mentions: [], whenBusy: "steer", createdAt: waiting.createdAt, state: "accepted", waiting }]);
+        },
+        (w) => {
+          watch.current = w;
+          setLostAt(0);
+        },
+      ),
     [],
+  );
+  /** True while the server is being asked what became of a turn whose stream broke. */
+  const [checking, setChecking] = useState(false);
+  /**
+   * When this client lost a stream whose turn was running, until the server has said since
+   * whether a bot is still answering (0 otherwise). The phone may be offline: until the server
+   * answers, a bot is taken to be working.
+   */
+  const [lostAt, setLostAt] = useState(0);
+
+  /** Asks the server for the messages and for whether a bot is still answering. */
+  const resync = useCallback(
+    () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: qk.conversations.messages(conversationId) }),
+        queryClient.invalidateQueries({ queryKey: qk.conversations.turn(conversationId) }),
+      ]).then(() => undefined),
+    [queryClient, conversationId],
   );
 
   const chat = useChat<ChatMessage>({
     id: conversationId,
     transport,
-    onFinish: async () => {
-      await queryClient.invalidateQueries({ queryKey: messagesKey });
+    onFinish: async ({ isError }) => {
+      // The connection failed, which says nothing about the turn. If the server never started
+      // answering, find out whether it has the message before calling the send failed.
+      const lost = isError && watch.current.state === "broken";
+      const unsure = lost && !watch.current.opened;
+      if (lost && !unsure) setLostAt(Date.now());
+      if (unsure) setChecking(true);
+      try {
+        await (lost ? resync() : queryClient.invalidateQueries({ queryKey: messagesKey }));
+      } finally {
+        if (unsure) setChecking(false);
+      }
       const data = queryClient.getQueryData<InfiniteData<List<Message>>>(messagesKey);
       const stored = new Set(data?.pages.flatMap((p) => p.items.map((m) => m.id)) ?? []);
       const waiting = new Set(outboxRef.current.map((entry) => entry.clientId));
@@ -79,14 +141,98 @@ export function useConversationChat(conversationId: string) {
     },
   });
 
-  /** A bot is answering: in this tab's stream, or on the server (follow-ups, continuations, another tab's turn). */
-  const answering = chat.status === "submitted" || chat.status === "streaming" || working.size > 0;
+  const chatRef = useRef(chat);
+  chatRef.current = chat;
+  const busy = chat.status === "submitted" || chat.status === "streaming";
+  const assumed = lostAt > 0 && !busy;
+  const turn = useTurnState(conversationId, (working.size > 0 || assumed) && !busy);
+  useEffect(() => {
+    if (!turn.data) return;
+    syncWorkingBots(conversationId, turn.data, turn.data.askedAt);
+    // The server has answered since the stream was lost: its account stands from here on.
+    setLostAt((at) => (at && turn.data.askedAt >= at ? 0 : at));
+  }, [conversationId, turn.data]);
+
+  /** A bot is answering: in this tab's stream, or on the server (follow-ups, continuations, another tab's turn, a turn whose stream was lost). */
+  const answering = busy || working.size > 0 || assumed;
   const waiting = useMemo(() => waitingIn(historyQuery.data?.pages[0]), [historyQuery.data]);
   // A message the server took as waiting is shown as pending, not as an optimistic chat message.
   const live = useMemo(() => (outbox.length ? chat.messages.filter((m) => !outbox.some((entry) => entry.clientId === m.id)) : chat.messages), [chat.messages, outbox]);
   const messages = useMemo(() => splitSteered(mergeMessages(historyQuery.history, live), sentById(waiting, outbox)), [historyQuery.history, live, waiting, outbox]);
   const pending = useMemo(() => pendingMessages(waiting, outbox, chat.messages, historyQuery.history), [waiting, outbox, chat.messages, historyQuery.history]);
   useEffect(() => setOutbox((all) => pruneOutbox(all, historyQuery.history)), [historyQuery.history]);
+
+  const stored = useMemo(() => storedIds(historyQuery.history), [historyQuery.history]);
+  const lastSent = useMemo(() => chat.messages.findLast((m) => m.role === "user")?.id, [chat.messages]);
+  /** The server has the message this client sent last, so its turn exists whatever became of the connection. */
+  const accepted = lastSent !== undefined && stored.clientIds.has(lastSent);
+  /** The connection broke after the server took the message: the turn runs on, and that is not an error. */
+  const lostStream = watch.current.state === "broken" && (watch.current.opened || accepted);
+
+  useEffect(() => {
+    if (chat.status !== "error" || !lostStream) return;
+    chatRef.current.clearError();
+    // A stream that broke after it opened was dealt with when it ended (onFinish). This one broke
+    // before any response, and the stored message has just shown that the server took it.
+    if (!watch.current.opened) {
+      setLostAt(Date.now());
+      void resync();
+    }
+  }, [chat.status, lostStream, resync]);
+
+  /**
+   * Stops reading a stream that will deliver nothing more. The turn is untouched: closing a
+   * connection stops nothing. `turnRuns`: nothing says the turn has ended, so a bot is taken to be working.
+   */
+  const giveUp = useCallback(
+    (turnRuns: boolean) => {
+      watch.current.state = "broken";
+      if (turnRuns) setLostAt(Date.now());
+      void chatRef.current.stop();
+      void resync();
+    },
+    [resync],
+  );
+
+  // A stream that has gone silent (no answer, no keep-alive) is dead even if the browser still calls it open.
+  useEffect(() => {
+    if (!busy) return;
+    const check = () => {
+      const w = watch.current;
+      if (w.state === "open" && Date.now() - w.lastActivity > STREAM_SILENCE_MS) giveUp(true);
+    };
+    const timer = setInterval(check, 5_000);
+    // Back from the background: timers did not run meanwhile, and the server may be done.
+    const offWake = onAppWake(() => {
+      check();
+      void resync();
+    });
+    return () => {
+      clearInterval(timer);
+      offWake();
+    };
+  }, [busy, giveUp, resync]);
+
+  // The server says no bot is answering, yet a stream here still looks open: it was suspended with the tab.
+  const turnIdleAt = turn.data && !turn.data.active ? turn.dataUpdatedAt : 0;
+  useEffect(() => {
+    const w = watch.current;
+    if (!busy || !turnIdleAt || turnIdleAt < w.startedAt) return;
+    // Before the response starts, only a message the server has stored proves the request arrived.
+    if (!(w.state === "open" || (w.state === "waiting" && accepted))) return;
+    const timer = setTimeout(() => {
+      if (watch.current === w && (w.state === "open" || w.state === "waiting")) giveUp(false);
+    }, DEAD_STREAM_GRACE_MS);
+    return () => clearTimeout(timer);
+  }, [busy, turnIdleAt, accepted, giveUp]);
+
+  // A turn that finished without this client reading it to the end: once its answer is stored, drop the live copies.
+  useEffect(() => {
+    if (busy || chat.status === "error" || chat.messages.length === 0) return;
+    const answered = chat.messages.some((m) => m.role === "assistant" && stored.ids.has(m.id));
+    const allStored = chat.messages.every((m) => stored.ids.has(m.id) || (m.role === "user" && stored.clientIds.has(m.id)));
+    if (answered || allStored) chatRef.current.setMessages([]);
+  }, [busy, chat.status, chat.messages, stored]);
 
   const deliver = useCallback(
     async (entry: Outgoing) => {
@@ -130,6 +276,22 @@ export function useConversationChat(conversationId: string) {
   const discardSend = useCallback((clientId: string) => setOutbox((all) => all.filter((e) => e.clientId !== clientId)), []);
 
   /**
+   * The Stop button: asks the server to stop the turn, whichever device started it and
+   * whether or not this one still has its stream. The server then ends the stream itself.
+   */
+  const stop = useCallback(async () => {
+    try {
+      const { stopped } = await api.conversations.stop(conversationId);
+      // Nothing is running there, so whatever this tab still reads is a dead stream.
+      if (!stopped) giveUp(false);
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      void resync();
+    }
+  }, [conversationId, giveUp, resync, toast]);
+
+  /**
    * Answers a pending approval through the approvals route, then reflects the
    * answer locally (live message or cached history) until the server's
    * follow-up arrives through live events.
@@ -151,7 +313,26 @@ export function useConversationChat(conversationId: string) {
     [chat, conversationId, messagesKey, queryClient],
   );
 
-  return { chat, historyQuery, messages, pending, working, answering, send, retrySend, discardSend, respondToApproval };
+  return {
+    chat,
+    historyQuery,
+    messages,
+    pending,
+    /** Bots answering in this conversation according to the server, with or without a stream here. */
+    working,
+    answering,
+    /** True while a bot is only taken to be answering: a stream was lost and the server has not answered yet. */
+    assumed,
+    /** True while this client reads the answer as it is written. */
+    busy,
+    /** What to show as the chat's error: nothing while a broken stream is being looked into. */
+    error: checking || lostStream ? undefined : chat.error,
+    send,
+    stop,
+    retrySend,
+    discardSend,
+    respondToApproval,
+  };
 }
 
 /** The body for the approvals route; `approvalId` binds the answer to the request on screen when the server gave one. */

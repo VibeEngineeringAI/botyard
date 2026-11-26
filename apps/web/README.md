@@ -167,6 +167,19 @@ the newest message with a line saying when they will be read. When the streaming
 shows the answer in stretches with the message between them, which is also how the server stores it. A `202` to a
 request `useChat` made itself (another tab's turn was running) ends that request without an answer or an error.
 
+## A lost stream, and Stop
+
+The chat stream is a view of a turn that runs on the server (PROTOCOL.md §2, "The stream is a view of the turn").
+`features/chat/streamWatch.ts` wraps the transport's fetch and records what became of each connection. A stream that
+breaks after the server took the message, stays silent for 45 seconds (the server sends a keep-alive comment every
+15), or still looks open while `GET /api/conversations/:id/turn` says no turn is running, is dropped without an error:
+the partial answer stays, the bot shows as working (`working` from `bot.working` events, re-read from `.../turn`
+after any gap, and `assumed` until the server can be asked), and the stored answer replaces the partial one when
+`message.created` arrives or the app comes back to the foreground (`onAppWake`). An error still shows when the server
+answered with one, or when a message never reached it. Stop is `useConversationChat().stop`: it calls
+`POST /api/conversations/:id/stop` and is offered whenever a bot is answering in the conversation, whichever device
+started the turn. Closing the connection (`chat.stop()`) stops nothing on the server.
+
 ## Dev fixtures
 
 `pnpm dev`, then open `/dev/fixtures?to=/chats/c_atlas&theme=dark` (also `to=/chats/g_launch`, `working=<botId>` for a bot that is answering, `waiting=1` for a message it has not read yet,

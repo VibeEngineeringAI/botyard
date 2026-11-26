@@ -93,13 +93,17 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
   }
 }
 
-// --- Working bots (group follow-ups, routine runs, bot-to-bot) ---------------
+// --- Working bots -------------------------------------------------------------
 
 const working = new Map<string, ReadonlySet<string>>();
 const workingListeners = new Set<() => void>();
 const EMPTY: ReadonlySet<string> = new Set();
 
+/** When the last `bot.working` event for each conversation arrived. */
+const workingEventAt = new Map<string, number>();
+
 function setWorking(conversationId: string, botId: string, active: boolean) {
+  workingEventAt.set(conversationId, Date.now());
   const cur = new Set(working.get(conversationId) ?? []);
   if (active) cur.add(botId);
   else cur.delete(botId);
@@ -111,7 +115,22 @@ subscribeEvents((e) => {
   if (e.type === "bot.working") setWorking(e.conversationId, e.botId, e.active);
 });
 
-/** Ids of the bots currently working in a conversation outside the request stream. */
+/**
+ * Replaces what events said about a conversation with the server's own answer
+ * (`GET /api/conversations/:id/turn`, asked at `askedAt`): events are missed
+ * while a phone is locked or a connection is down. An answer asked for before
+ * the newest event is older news than the event and is ignored.
+ */
+export function syncWorkingBots(conversationId: string, turn: { botId?: string }, askedAt: number): void {
+  if (askedAt < (workingEventAt.get(conversationId) ?? 0)) return;
+  const cur = working.get(conversationId) ?? EMPTY;
+  const next: ReadonlySet<string> = turn.botId ? new Set([turn.botId]) : EMPTY;
+  if (next.size === cur.size && [...next].every((id) => cur.has(id))) return;
+  working.set(conversationId, next);
+  for (const l of workingListeners) l();
+}
+
+/** Ids of the bots currently working in a conversation, whichever device or stream started them. */
 export function useWorkingBots(conversationId: string): ReadonlySet<string> {
   return useSyncExternalStore(
     (cb) => {
@@ -126,6 +145,7 @@ export function useWorkingBots(conversationId: string): ReadonlySet<string> {
 /** Clears working state, for tests. */
 export function resetWorkingBots(): void {
   working.clear();
+  workingEventAt.clear();
   for (const l of workingListeners) l();
 }
 

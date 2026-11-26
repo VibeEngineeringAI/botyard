@@ -329,6 +329,10 @@ export const api = {
     /** An empty chat with a bot in setup: the bot speaks first. Does nothing otherwise. */
     kickoff: (id: string) => post<{ started: boolean }>(`/api/conversations/${enc(id)}/kickoff`),
     answerApproval: (id: string, input: ApprovalInput) => post<Ok>(`/api/conversations/${enc(id)}/approvals`, input),
+    /** Stops the turn running in the conversation, from any device. `stopped: false` when nothing was running. */
+    stop: (id: string) => post<{ stopped: boolean }>(`/api/conversations/${enc(id)}/stop`),
+    /** Whether a bot is answering right now, for a client that lost its stream or its events. */
+    turn: (id: string) => get<TurnState>(`/api/conversations/${enc(id)}/turn`),
     /** The people taking part (the owner and members), by name. */
     people: (id: string) => get<List<PersonSummary>>(`/api/conversations/${enc(id)}/people`),
     /** Newest first. Members get `MemberCheckpoint` (no model, no token counts). */
@@ -427,6 +431,12 @@ export const api = {
     pinConversationTier: (conversationId: string, tier: ComplexityTier | null) => put<Ok>(`/api/conversations/${enc(conversationId)}/tier`, { tier }),
   },
 } as const;
+
+/** `GET /api/conversations/:id/turn`. `botId` is absent while the answering bot is still being chosen. */
+export interface TurnState {
+  active: boolean;
+  botId?: string;
+}
 
 /** A plain sentence for any thrown value, for error states and toasts. */
 export function errorMessage(err: unknown): string {
