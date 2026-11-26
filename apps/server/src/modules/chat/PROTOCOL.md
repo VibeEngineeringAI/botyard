@@ -79,6 +79,10 @@ local list (`setMessages(items.map(toUI))`); the assistant message keeps the id 
 
 - `200` — an AI SDK **UI message stream** (`content-type: text/event-stream`, header `x-vercel-ai-ui-message-stream: v1`),
   exactly what `DefaultChatTransport` consumes. One assistant message per response.
+  **Keep-alive:** the stream opens with the SSE comment `: stream-open` and, whenever it has had nothing to send for
+  15 seconds (a tool is running), sends `: keep-alive`. Comment lines carry nothing about the turn; the AI SDK's stream
+  parser (`eventsource-parser`) skips them, and a hand-written reader must skip lines that start with `:` too. A client
+  may treat a stream that stays silent for 45 seconds as dead.
 - `202` — a bot was already answering, and the message was accepted for it: JSON `{ waiting: Message }`, no stream (§15).
 - `400 invalid_request` (bad body / empty text), `400 read_only` (a `bot-dm` or `run` conversation: watch only),
   `404 not_found` (conversation, or every bot in it, is gone), `429 budget_exceeded` (the bot hit `maxDailyUsd` today;
@@ -125,11 +129,50 @@ If every model fails, or a model fails **after** text was streamed, the stream c
 The stored message keeps what was produced, has `meta.incomplete: true`, and ends with a `data-botyard-status` part (see §3).
 `useChat` exposes the error as `error`.
 
-### Stop button
+### The stream is a view of the turn, not the turn
 
-`useChat().stop()` aborts the fetch. The server notices the disconnect, aborts the model call, releases the
-computer, and stores whatever was produced with `meta.incomplete: true` and a status part
-`{ type: "data-botyard-status", data: { incomplete: true, reason: "aborted" } }` appended. Refetch the messages after stopping to get the stored version.
+A turn belongs to its conversation and runs on the server until it finishes or someone stops it. **Closing the
+connection stops nothing**: when the reader of `/api/chat` goes away (a phone locks, a tab is put in the background, a
+network drops, `useChat().stop()` aborts the fetch), the turn runs on with no reader, exactly like a group follow-up,
+and its answer is stored complete. Approval requests and offered choices wait in the stored message as usual.
+
+A client that loses its stream must not show an error. It should:
+
+1. show the bot as working from `bot.working` events, and after any gap (the stream broke, the events reconnected, the
+   app came back to the foreground) ask `GET /api/conversations/:id/turn` → `{ active: boolean, botId?: string }`:
+   `active` says a turn holds the conversation, `botId` which bot is answering right now (absent while the responder
+   is being chosen or between two bots of a group chat). The server records this before it publishes the matching
+   `bot.working` event, so an answer asked for after an event is never older than the event;
+2. refetch the messages on `message.created` and when it comes back: the stored assistant message has the id the
+   stream gave it, so it replaces the partial copy;
+3. drop a stream that stays silent for 45 seconds, or that still looks open while `turn.active` is false.
+
+What still ends a turn nobody is watching: the step limit (10 model calls, counted from the person's last message
+when they steer the turn, §15), each command's own timeout
+(`computer_exec` `timeoutMs`, at most 10 minutes), the wait for a model to start answering (45 seconds per call), the
+group's `maxBotTurns`, the bot-to-bot chain depth (3), and a ceiling of 2 hours per turn (stored like a stop). The
+bot's daily budget (`maxDailyUsd`) is checked when a turn starts, so it refuses the next turn rather than cutting a
+running one. A server shutdown stops running turns (stored as stopped).
+
+### Stop button — `POST /api/conversations/:id/stop`
+
+→ `{ stopped: boolean }`: `true` when a turn was running and has been asked to stop, `false` when none was. No body.
+
+- **Who may stop:** anyone who may read the conversation (§7): the owner of a direct chat; in a group chat the owner
+  and every person in `memberIds`, whoever sent the message being answered; for a `run` its owner; for a `bot-dm`
+  whoever may read its source. Everyone else gets `404`, admins included.
+- It works from any device and whether or not any stream is attached. The request is written to the conversation's
+  partition (it names the turn it stops, so a late one cannot stop the next turn) and announced on the shared event
+  bus, so it reaches the turn on whichever server process runs it, usually within a second; the process also looks
+  for it each time it renews the conversation lock (every 30 seconds), in case the announcement is lost.
+- The server aborts the model call and any running command, releases the computer, and stores whatever was produced
+  with `meta.incomplete: true` and a status part `{ type: "data-botyard-status", data: { incomplete: true, reason: "aborted" } }`
+  appended. An attached stream ends by itself with an `abort` chunk; everyone else hears `message.created` and
+  `bot.working {active:false}`. In a group chat the bots that were due next do not answer.
+- The web client's Stop button calls this route and never relies on closing the connection.
+- Messages that were waiting for the stopped turn (§15) are stored after it and not answered. A stop that arrives
+  while the server answers waiting messages by itself does the same for what waits at that moment; whatever is sent
+  afterwards is answered normally.
 
 ## 3. Parts you will see in assistant messages
 
@@ -220,7 +263,7 @@ If continuing after an approval fails outright, the message gets `meta.incomplet
   Approvals stored before queue persistence can resume new handoffs within the original cap. The old records lack the explicit mention list.
   Up to `conversation.maxBotTurns` bot answers per user message, counting the first. If more were due when the
   limit is hit, the server stores a `role: "system"` message: "The bots are waiting for you before they continue."
-- For each follow-up turn the server publishes, in order: `bot.working {conversationId, botId, active:true}`,
+- For each turn the server publishes, in order: `bot.working {conversationId, botId, active:true}`,
   `message.created {conversationId, messageId}`, `conversation.changed {conversationId}`,
   `bot.working {..., active:false}`. Show a typing indicator for the bot while `active` and refetch on `message.created`.
 - While bots are answering, `POST /api/chat` on that conversation answers `202`: the message waits until they have
@@ -236,15 +279,16 @@ Emitted by the chat module:
 | `message.created {conversationId, messageId}` | a new message stored (user, assistant, system; follow-ups; runs; bot-dm), or accepted to wait for a running turn (§15; `messageId` is then its waiting id) | refetch that conversation's messages (upsert by id; replace `waiting`) |
 | `message.updated {conversationId, messageId}` | a stored message changed: an approval decision, an approval continuation, a pending approval closed by a new message | refetch and replace that message by id |
 | `conversation.changed {conversationId}` | created, renamed/titled, `lastMessageAt`/preview changed, deleted | refetch the conversation list / header; a 404 on refetch means it was deleted |
-| `bot.working {conversationId, botId, active}` | a bot starts/stops answering **outside** the request stream (group follow-ups, approval continuations, routine/webhook runs, bot-to-bot) | typing indicator |
+| `bot.working {conversationId, botId, active}` | a bot starts/stops answering: every turn, including the one streamed in a `/api/chat` response (other devices, and a client whose stream broke, show the bot at work from this) | typing indicator and Stop button; `GET .../turn` gives the same after a gap |
 | `routing.decision {decisionId}` | **admins only**: a model call's routing decision was stored (one per model call: each step of a turn, titles, group routing, the complexity judge) | refresh routing views |
 
 Conversation events (`message.*`, `conversation.changed`, `bot.working`, `checkpoint.created`) reach only people who may
 read that conversation (§7) at the time of the event; someone removed from a group stops receiving them, and so stops
 receiving the events of the group's bot-to-bot chats.
 
-The streamed first answer in `/api/chat` does not emit `bot.working` (the stream itself shows progress), but it
-does emit `message.created` for the user message and for the assistant message once stored.
+The streamed first answer in `/api/chat` emits `bot.working` like every other turn (`active:false` is published
+just before the stream closes; a client reading the stream can ignore both), and `message.created` for the user
+message and for the assistant message once stored. A stop request publishes `conversation.changed`.
 
 Events reach clients connected to any server process that shares the stores: each process also writes its events
 to the `workspace-events` partition and tails the others' (typically within 0.1–1 s).
@@ -279,7 +323,7 @@ to the `workspace-events` partition and tails the others' (typically within 0.1�
   Readers only (404 otherwise). Use it to show names in group chats; members cannot list users.
 - `DELETE /api/conversations/:id` → `{ ok: true }` (deletes its messages too). 409 while a bot is answering in it;
   403 for anyone but the owner (for a `bot-dm`, the owner of its source; ownerless direct and group chats: anyone who can read them).
-- Every route with a conversation id (get, patch, delete, people, messages, chat, approvals, checkpoints, compact, pins) answers 404 to anyone who may not read it.
+- Every route with a conversation id (get, patch, delete, people, messages, chat, stop, turn, approvals, checkpoints, compact, pins) answers 404 to anyone who may not read it.
 - New conversations have `title: ""` until the first exchange, after which the server titles them (the bot's `title` model; demo: first words of the message) and publishes `conversation.changed`.
 - `PUT /api/conversations/:id/tier` `{ tier: "simple" | "standard" | "complex" | null }` → `{ ok: true }` — **admins only**
   (403 for members), works on any conversation and returns no content. Pins (or with `null` unpins) the complexity tier.

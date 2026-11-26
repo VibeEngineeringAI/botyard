@@ -38,11 +38,14 @@ describe("group chats", () => {
     const followUp = (await h!.messages(id))[2]!;
     const working = events.filter((e) => e.type === "bot.working");
     expect(working).toEqual([
+      // The streamed answer announces itself too: other devices, and a client that lost its stream, show it from this.
+      { type: "bot.working", conversationId: id, botId: wren.id, active: true },
+      { type: "bot.working", conversationId: id, botId: wren.id, active: false },
       { type: "bot.working", conversationId: id, botId: atlas.id, active: true },
       { type: "bot.working", conversationId: id, botId: atlas.id, active: false },
     ]);
-    const start = events.indexOf(working[0]!);
-    const end = events.indexOf(working[1]!);
+    const start = events.indexOf(working[2]!);
+    const end = events.indexOf(working[3]!);
     expect(events.slice(start, end)).toContainEqual({ type: "message.created", conversationId: id, messageId: followUp.id });
   });
 

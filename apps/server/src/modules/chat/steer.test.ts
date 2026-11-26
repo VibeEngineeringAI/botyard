@@ -169,9 +169,11 @@ describe("steering a direct chat", () => {
     expect(shape(stored)).toEqual(["user:weather in Paris?", "assistant:", "user:I meant Paris, Texas", "assistant:Now for Texas."]);
     expect(stored[2]!.createdAt).toBe(waiting.createdAt);
     expect(promptOf(play.model, 1).at(-1)).toEqual(userTurn(waiting.createdAt, "I meant Paris, Texas"));
-    // The turn nobody requested shows through live events, like a group follow-up.
+    // The streamed turn ends (it said it started before the events were cleared); then the turn
+    // nobody requested shows through live events, like a group follow-up.
     const working = h.events.filter((e) => e.type === "bot.working");
     expect(working).toEqual([
+      { type: "bot.working", conversationId: id, botId: bot.id, active: false },
       { type: "bot.working", conversationId: id, botId: bot.id, active: true },
       { type: "bot.working", conversationId: id, botId: bot.id, active: false },
     ]);
@@ -237,11 +239,11 @@ describe("steering a direct chat", () => {
     h = await start(play.model);
     const bot = await h.addBot("Atlas", { routing: ROUTING });
     const id = await direct(h, bot);
-    const stop = new AbortController();
-    const res = await post(h, id, "weather in Paris?", "client-1", {}, { signal: stop.signal });
+    const res = await post(h, id, "weather in Paris?", "client-1");
     await play.reached(0);
     await steer(h, id, "I meant Paris, Texas");
-    stop.abort();
+    // Stop is its own request (PROTOCOL.md §2): closing the connection would leave the turn running.
+    expect(await h.call("POST", `conversations/${id}/stop`)).toEqual({ stopped: true });
     await res.text().catch(() => undefined);
     await h.idle();
     const stopped = await h.messages(id);
@@ -253,6 +255,36 @@ describe("steering a direct chat", () => {
     await readChunks(await h.send(id, "go on"));
     await h.idle();
     expect(promptOf(play.model, 1).filter((m) => m.role === "user").map((m) => m.content.at(-1).text)).toEqual(["weather in Paris?", "I meant Paris, Texas", "go on"]);
+  });
+
+  it("after a stop during a turn the server started by itself, stores what waits, answers nothing, and leaves the chat usable", async () => {
+    // One step per turn: a message that waits always gets a turn of its own, started on the server.
+    const play = gated([PAGE, PAGE, { text: "Third." }]);
+    h = await start(play.model, { maxSteps: 1 });
+    const bot = await h.addBot("Atlas", { routing: ROUTING });
+    const id = await direct(h, bot);
+    const res = await h.send(id, "one");
+    await play.reached(0);
+    await steer(h, id, "two");
+    play.open(0);
+    await readChunks(res);
+    // The server's own turn for "two" is at its model call. A third message arrives, then Stop.
+    await play.reached(1);
+    await steer(h, id, "three");
+    expect(await h.call("POST", `conversations/${id}/stop`)).toEqual({ stopped: true });
+    await h.idle();
+    const stored = await h.messages(id);
+    expect(shape(stored)).toEqual(["user:one", "assistant:", "user:two", "assistant:", "user:three"]);
+    expect(stored[3]!.meta.incomplete).toBe(true);
+    expect(play.model.doStreamCalls).toHaveLength(2);
+    expect((await listed(h, id)).waiting).toBeUndefined();
+    expect(await h.call("GET", `conversations/${id}/turn`)).toEqual({ active: false });
+
+    // The stop request named the turn it stopped: the next one runs.
+    play.openAll();
+    await readChunks(await h.send(id, "four"));
+    await h.idle();
+    expect(shape(await h.messages(id)).slice(-2)).toEqual(["user:four", "assistant:Third."]);
   });
 
   it("with detached, never answers with a stream: an idle chat takes the message and answers it on the server", async () => {

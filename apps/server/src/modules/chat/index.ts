@@ -49,9 +49,11 @@ import {
   putMessage,
   recentMessages,
   recordMessage,
+  requestStop,
   requireConversation,
   storeWaiting,
   TurnInProgressError,
+  turnState,
   waitingAsMessage,
   type TurnLock,
   type WaitingMessage,
@@ -223,6 +225,8 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         if (first.outcome.incomplete || first.outcome.pendingApproval) return;
         enqueueMentions(first.bot, first.outcome, await membersOf(ctx, await requireConversation(ctx, conversationId)));
         while (queue.length) {
+          // Someone asked for the bots to stop (or the lock was lost) between two answers.
+          if (lock.signal.aborted) return;
           const conversation = await requireConversation(ctx, conversationId);
           const id = queue.shift()!;
           const bot = conversation.botIds.includes(id) ? await getBot(ctx, id) : null;
@@ -235,14 +239,8 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             return;
           }
           used++;
-          ctx.events.publish({ type: "bot.working", conversationId, botId: bot.id, active: true });
-          let outcome: TurnOutcome;
-          try {
-            const turn = await engine.startTurn({ conversation, bot, mode: "interactive", attached: false, useComputer, lock, group: { queue, used }, chain: [bot.id], ...(viewer ? { viewer } : {}) });
-            outcome = await turn.done;
-          } finally {
-            ctx.events.publish({ type: "bot.working", conversationId, botId: bot.id, active: false });
-          }
+          const turn = await engine.startTurn({ conversation, bot, mode: "interactive", attached: false, useComputer, lock, group: { queue, used }, chain: [bot.id], ...(viewer ? { viewer } : {}) });
+          const outcome = await turn.done;
           if (outcome.incomplete || outcome.pendingApproval) return;
           enqueueMentions(bot, outcome, await membersOf(ctx, conversation));
         }
@@ -263,7 +261,6 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           : [members[0]!];
         const first = responders[0]!;
         const queue = responders.slice(1).map((bot) => bot.id);
-        ctx.events.publish({ type: "bot.working", conversationId: conversation.id, botId: first.id, active: true });
         let outcome: TurnOutcome;
         try {
           // Everyone in the conversation reads the notice, so it is the sentence without the amount.
@@ -281,8 +278,6 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             parts: [{ type: "text", text: notice }], meta: {}, createdAt: ctx.now(),
           }, { lock });
           return;
-        } finally {
-          ctx.events.publish({ type: "bot.working", conversationId: conversation.id, botId: first.id, active: false });
         }
         if (group && !outcome.aborted) await followUps(conversation.id, queue, 1, newest.useComputer, lock, { bot: first, outcome }, viewer);
       }
@@ -299,6 +294,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         for (;;) {
           let progressed = false;
           let failed = false;
+          const stoppedBefore = lock.signal.aborted;
           try {
             const waiting = await listWaiting(ctx, conversationId);
             const conversation = waiting.length ? await getConversation(ctx, conversationId) : null;
@@ -311,9 +307,12 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             failed = true;
             ctx.log("chat", "could not answer waiting messages", { conversationId, error: error instanceof Error ? (error.stack ?? error.message) : String(error) });
           }
-          // Only what was waiting when the bot was stopped goes unanswered.
-          stopped = false;
-          if (progressed && !failed) continue;
+          // Only what was waiting when the bot was stopped goes unanswered: after this round, that is
+          // what waits now if a stop request (POST .../stop) arrived while this round's bots answered.
+          stopped = !stoppedBefore && lock.signal.aborted;
+          // A lock that was asked to stop starts no more turns (its signal stays aborted). What is
+          // sent from here on is answered under a new one, taken below.
+          if (progressed && !failed && !lock.signal.aborted) continue;
           await lock.release();
           if (failed) return;
           // A message accepted just before the release has nobody to answer it: look once more.
@@ -540,6 +539,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             createdAt: ctx.now(),
           };
           await recordMessage(ctx, userMessage, { lock });
+          // No request signal: the turn outlives this connection. It stops through POST .../stop (the lock's signal).
           const turn = await engine.startTurn({
             conversation,
             bot: first,
@@ -549,7 +549,6 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             lock,
             ...(conversation.kind === "group" ? { group: { queue, used: 1 } } : {}),
             chain: [first.id],
-            signal: c.req.raw.signal,
             viewer,
           });
           handedOff = true;
@@ -565,10 +564,28 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             // Titling is a model call and needs no lock; holding it here would refuse the user's next message.
             await engine.titleIfNeeded(conversation.id, first, text, viewer.userId);
           });
-          return createUIMessageStreamResponse({ stream: turn.stream });
+          // Comment lines keep an idle connection open while a tool runs; the client's stream parser skips them.
+          return createUIMessageStreamResponse({ stream: turn.stream, keepAliveMs: engine.options.keepAliveMs });
         } finally {
           if (!handedOff) await lock.release();
         }
+      });
+
+      /**
+       * Stops the turn running in a conversation. Anyone who may read the conversation may stop it:
+       * its owner, and in a group chat every person in it, whoever sent the message being answered.
+       * The request is written to the store, so it reaches the turn on whichever server process runs it.
+       */
+      app.post("/api/conversations/:id/stop", async (c) => {
+        const viewer = viewerOf(c);
+        const conversation = await readableConversation(ctx, viewer, c.req.param("id"));
+        return c.json({ stopped: await requestStop(ctx, conversation.id, viewer.userId) });
+      });
+
+      /** Whether a bot is answering in a conversation right now: what a client asks after it lost its stream or its events. */
+      app.get("/api/conversations/:id/turn", async (c) => {
+        const conversation = await readableConversation(ctx, viewerOf(c), c.req.param("id"));
+        return c.json(await turnState(ctx, conversation.id));
       });
 
       // A bot in setup speaks first: its manager opens an empty chat with it and it asks what it is for.
@@ -665,7 +682,6 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           }
           handedOff = true;
           engine.track(async () => {
-            ctx.events.publish({ type: "bot.working", conversationId: conversation.id, botId: bot.id, active: true });
             let continued = false;
             let stopped = false;
             try {
@@ -693,7 +709,6 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
               ctx.events.publish({ type: "message.updated", conversationId: conversation.id, messageId: message.id });
               throw error;
             } finally {
-              ctx.events.publish({ type: "bot.working", conversationId: conversation.id, botId: bot.id, active: false });
               await settle(conversation.id, lock, stopped);
             }
           });

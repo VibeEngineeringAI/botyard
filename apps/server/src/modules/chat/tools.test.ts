@@ -73,30 +73,6 @@ describe("computer tools", () => {
     expect(computer.leasesHeld).toBe(0);
   });
 
-  it("aborts the turn when the client disconnects, stores the partial answer and releases the lease", async () => {
-    h = await startHarness();
-    const computer = fakeCoordinator();
-    let finishExec!: () => void;
-    computer.exec = () => new Promise((resolve) => (finishExec = () => resolve({ stdout: "late", stderr: "", exitCode: 0, timedOut: false })));
-    h.ctx.services.coordinator = computer;
-    const bot = await h.addBot("Atlas", withComputer);
-    const id = await direct(h, bot.id);
-    const res = await h.send(id, "`sleep 100`");
-    const reader = res.body!.getReader();
-    let seen = "";
-    while (!seen.includes("tool-input-available")) seen += new TextDecoder().decode((await reader.read()).value);
-    await new Promise((r) => setTimeout(r, 10));
-    await reader.cancel();
-    await h.idle();
-    finishExec();
-    expect(computer.leasesHeld).toBe(0);
-    const answer = (await h.messages(id))[1]!;
-    expect(answer.parts.at(-1)).toMatchObject({ type: "data-botyard-status", data: { incomplete: true, reason: "aborted" } });
-    expect(toolParts(answer.parts)[0]).toMatchObject({ type: "tool-computer_exec", input: { command: "sleep 100" } });
-    // The conversation is free again.
-    expect((await h.send(id, "hello")).status).toBe(200);
-  });
-
   it("gives no computer tools when the request opts out or no coordinator is running", async () => {
     h = await startHarness();
     const bot = await h.addBot("Atlas", withComputer);

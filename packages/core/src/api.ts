@@ -94,6 +94,10 @@
  *   GET    /api/conversations/:id/messages           -> { items: Message[], cursor? }  (oldest first; ?limit, ?cursor)
  *   POST   /api/chat                 ChatRequest     -> AI SDK UI message stream (what `useChat` + DefaultChatTransport consume)
  *   POST   /api/conversations/:id/approvals ApprovalInput -> { ok: true }   (answers a pending tool approval)
+ *   POST   /api/conversations/:id/stop               -> { stopped: boolean }              (participants; stops the turn running in the conversation, from any
+ *                                                                                          device and on whichever server process runs it; false when none is.
+ *                                                                                          Closing the chat stream's connection does not stop a turn.)
+ *   GET    /api/conversations/:id/turn               -> { active: boolean, botId?: string } (participants; whether a turn is running, and the bot answering now)
  *   POST   /api/conversations/:id/kickoff            -> { started: boolean }              (an empty direct chat with a bot in setup, opened by
  *                                                                                          someone who may manage it: the bot speaks first)
  *   GET    /api/conversations/:id/people             -> { items: PersonSummary[] }        (participants; the owner and members, by name)

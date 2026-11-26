@@ -113,8 +113,16 @@ export interface ChatOptions {
   demoDelayMs?: number;
   firstChunkTimeoutMs?: number;
   heartbeatMs?: number;
+  /** How often the chat stream sends a keep-alive comment while it has nothing else to send. */
+  keepAliveMs?: number;
   lockTtlMs?: number;
   maxSteps?: number;
+  /**
+   * The longest one turn may run. Steps and commands have their own limits; this ends a turn
+   * that waits on something with none (a model stream that stalls midway, a tool that never returns)
+   * when nobody is there to stop it.
+   */
+  maxTurnMs?: number;
   /** Test hook: use this model instead of the provider's. */
   resolveModel?: (provider: Provider, ref: ModelRef) => LanguageModelV4 | undefined;
   /** Test hook: a decision model for the periodic review, instead of the real provider's. */
@@ -139,13 +147,20 @@ export interface TurnRequest {
   bot: Bot;
   /** `unattended`: approval-gated tools are denied automatically. */
   mode: "interactive" | "unattended";
-  /** False: the stream has no reader; chunks are dropped and the turn runs to completion. */
+  /**
+   * False: the stream has no reader; chunks are dropped and the turn runs to completion.
+   * A reader that goes away mid-turn (its connection closed) leaves the turn in the same state.
+   */
   attached: boolean;
   useComputer: boolean;
   /** Bot ids already answering higher up a bot-to-bot chain, ending with this bot. */
   chain: string[];
   lock: TurnLock;
   group?: { queue: string[]; used: number };
+  /**
+   * Aborts the turn: the caller's own signal for runs and bot-to-bot messages.
+   * A person's turn has none. It stops when someone asks (the lock's signal), never because a connection closed.
+   */
   signal?: AbortSignal;
   trigger?: string;
   /** Extend this assistant message instead of starting a new one (after approvals). */
@@ -282,8 +297,10 @@ export class ChatEngine {
       demoDelayMs: options.demoDelayMs ?? Number(env.BOTYARD_DEMO_DELAY_MS ?? 25),
       firstChunkTimeoutMs: options.firstChunkTimeoutMs ?? 45_000,
       heartbeatMs: options.heartbeatMs ?? 30_000,
+      keepAliveMs: options.keepAliveMs ?? 15_000,
       lockTtlMs: options.lockTtlMs ?? 90_000,
       maxSteps: options.maxSteps ?? 10,
+      maxTurnMs: options.maxTurnMs ?? 2 * 60 * 60_000,
       judgeTimeoutMs: options.judgeTimeoutMs ?? 4_000,
       busyWaitMs: options.busyWaitMs ?? 300_000,
       busyGraceMs: options.busyGraceMs ?? 150,
@@ -463,14 +480,41 @@ export class ChatEngine {
     }
   }
 
+  /**
+   * Says that a bot started or stopped answering under `lock`: first in the store, which is what
+   * `GET /api/conversations/:id/turn` reads, then as a live event. In that order, so a client that
+   * asks after hearing the event never gets the earlier answer.
+   */
+  private async announce(lock: TurnLock, botId: string, active: boolean): Promise<void> {
+    await lock.answering(active ? botId : null);
+    this.ctx.events.publish({ type: "bot.working", conversationId: lock.conversationId, botId, active });
+  }
+
+  /**
+   * Starts one bot's turn. Every turn announces itself (`bot.working`), streamed or not: other
+   * devices, and the sender's own client if its stream is lost, show the bot at work from that.
+   */
   async startTurn(request: TurnRequest): Promise<Turn> {
+    const { bot, lock } = request;
+    await this.checkBudget(bot, request.viewer);
+    this.shutdown.signal.throwIfAborted();
+    lock.signal.throwIfAborted();
+    await this.announce(lock, bot.id, true);
+    try {
+      return await this.beginTurn(request);
+    } catch (error) {
+      await this.announce(lock, bot.id, false);
+      throw error;
+    }
+  }
+
+  private async beginTurn(request: TurnRequest): Promise<Turn> {
     const { ctx } = this;
     const { conversation, bot } = request;
-    await this.checkBudget(bot, request.viewer);
 
-    const controller = new AbortController();
-    const abort = (reason?: unknown) => controller.abort(reason);
-    const signals = [controller.signal, this.shutdown.signal, request.lock.signal];
+    const deadline = AbortSignal.timeout(this.options.maxTurnMs);
+    deadline.addEventListener("abort", () => ctx.log("chat", "a turn reached its time limit and was stopped", { conversationId: conversation.id, botId: bot.id }), { once: true });
+    const signals = [this.shutdown.signal, request.lock.signal, deadline];
     if (request.signal) signals.push(request.signal);
     const signal = AbortSignal.any(signals);
     signal.throwIfAborted();
@@ -794,9 +838,9 @@ export class ChatEngine {
           out = c;
           if (readerGone) c.close();
         },
-        cancel(reason) {
+        // The reader's connection closed. That is not a request to stop: the turn runs on and its answer is stored.
+        cancel() {
           readerGone = true;
-          abort(reason ?? new DOMException("The client disconnected.", "AbortError"));
         },
       });
       const forward = (chunk: UIMessageChunk) => {
@@ -916,6 +960,8 @@ export class ChatEngine {
           }
           if (model.costUsd) await addSpend(ctx, bot.id, model.costUsd);
         } finally {
+          // Before the stream closes: its reader then sees the bot stop working no later than the answer ends.
+          await this.announce(request.lock, bot.id, false);
           if (!readerGone) {
             try {
               out!.close();
@@ -1077,7 +1123,6 @@ export class ChatEngine {
     // A run never joins a turn that is under way: it waits for its own.
     const lock = await this.lockWhenFree(conversation.id, `run:${trigger}`, this.options.busyWaitMs, request.signal);
     if (!lock) throw new TurnInProgressError();
-    ctx.events.publish({ type: "bot.working", conversationId: conversation.id, botId: bot.id, active: true });
     try {
       await this.checkBudget(bot);
       await recordMessage(ctx, {
@@ -1105,7 +1150,6 @@ export class ChatEngine {
       if (outcome.incomplete) throw new Error(outcome.publicError ?? `${bot.name} was stopped before it finished.`);
       return { conversationId: conversation.id, messageId: outcome.message.id, text: outcome.text };
     } finally {
-      ctx.events.publish({ type: "bot.working", conversationId: conversation.id, botId: bot.id, active: false });
       await lock.release();
     }
   }
