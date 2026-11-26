@@ -4,8 +4,12 @@
  * of the inline theme script is always the hash of the bytes that ship.
  *
  * What it allows
- * - Scripts: the bundle from the app's own origin and the hashed theme script.
- *   No other inline script, no eval.
+ * - Scripts: the bundle from the app's own origin, the hashed theme script,
+ *   and the hashed script of the frame that shows a bot's HTML
+ *   (src/features/chat/htmlFrame). No other inline script, no eval.
+ * - Frames: none by address (`frame-src 'none'`). The bot-HTML frame is a
+ *   `srcdoc` frame, which that does not forbid, and the directive is what
+ *   stops that frame from being navigated anywhere.
  * - Styles: own origin, plus inline styles (React `style` attributes and the
  *   markdown renderer set them; style injection cannot run code).
  * - Fonts: own origin and `data:` (Vite inlines the smallest font files).
@@ -34,6 +38,7 @@
  */
 import { createHash } from "node:crypto";
 import type { Plugin } from "vite";
+import { FRAME_SCRIPT_HASH } from "./src/features/chat/htmlFrame/policy.ts";
 
 export interface PolicyInput {
   /** `'sha256-…'` sources for the inline scripts in index.html. */
@@ -99,7 +104,8 @@ export function contentSecurityPolicy(env: { apiUrl?: string; extraConnect?: str
     transformIndexHtml: {
       order: "post",
       handler(html) {
-        const policy = buildPolicy({ scriptHashes: inlineScriptHashes(html), connect });
+        // The frame that shows a bot's HTML is a srcdoc frame: it inherits this policy, so its one script must be allowed here too.
+        const policy = buildPolicy({ scriptHashes: [...inlineScriptHashes(html), FRAME_SCRIPT_HASH], connect });
         const meta = `<meta http-equiv="Content-Security-Policy" content="${policy}" />`;
         // After the charset (which must come first), before anything the policy governs.
         if (/<meta charset="utf-8" \/>/i.test(html)) return html.replace(/(<meta charset="utf-8" \/>)/i, `$1\n    ${meta}`);
