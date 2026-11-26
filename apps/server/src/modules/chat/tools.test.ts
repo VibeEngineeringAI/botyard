@@ -214,6 +214,23 @@ describe("skills", () => {
     expect(streamedText(chunks)).toContain('I loaded the changelog skill. It starts: "Changelog"');
   });
 
+  it("resolves two skills with the same display name by their item IDs", async () => {
+    const model = scripted([
+      { tool: "load_skill", input: { name: "Digest" } },
+      { tool: "load_skill", input: { name: "second-item" } },
+      { text: "Done." },
+    ]);
+    h = await startHarness({ resolveModel: () => model });
+    h.ctx.services.capabilities = fakeCapabilities(["first-item", "second-item"].map(itemId => ({
+      itemId, name: "Digest", description: "Summarize changes.", instructions: itemId, files: {},
+    })));
+    const bot = await h.addBot("Atlas");
+    const chunks = await readChunks(await h.send(await direct(h, bot.id), "Load the digest skill."));
+    expect(chunks.find(c => c.type === "tool-output-error")?.errorText).toContain("first-item, second-item");
+    expect(chunks.find(c => c.type === "tool-output-available")?.output.instructions).toBe("second-item");
+    expect(String(model.doStreamCalls[0]!.prompt[0]!.content)).toContain("item ID: second-item");
+  });
+
   it("reads a skill file and reports unknown ones", async () => {
     const model = scripted([
       { tool: "read_skill_file", input: { skill: "changelog", path: "template.md" } },

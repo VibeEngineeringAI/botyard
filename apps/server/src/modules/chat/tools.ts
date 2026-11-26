@@ -190,7 +190,11 @@ export function messageableBots(bot: Bot, allBots: Bot[]): Bot[] {
 
 function findSkill(skills: InstalledSkill[], name: string): InstalledSkill {
   const wanted = name.trim().toLowerCase();
-  const skill = skills.find((s) => s.name.toLowerCase() === wanted || s.itemId === name.trim());
+  const byId = skills.find(s => s.itemId === name.trim());
+  if (byId) return byId;
+  const matches = skills.filter(s => s.name.toLowerCase() === wanted);
+  if (matches.length > 1) throw new Error(`Several skills are called "${name}". Choose one by its item ID: ${matches.map(s => s.itemId).join(", ")}.`);
+  const skill = matches[0];
   if (!skill) throw new Error(`There is no skill called "${name}". Installed skills: ${skills.map((s) => s.name).join(", ")}.`);
   return skill;
 }
@@ -199,7 +203,7 @@ export function skillTools(skills: InstalledSkill[]): ToolSet {
   return {
     load_skill: tool({
       description: "Load a skill's instructions. Do this before using a skill.",
-      inputSchema: z.object({ name: z.string().min(1).describe("The skill's name.") }),
+      inputSchema: z.object({ name: z.string().min(1).describe("The skill's item ID or unique name.") }),
       execute: async ({ name }) => {
         const skill = findSkill(skills, name);
         return { name: skill.name, instructions: cap(skill.instructions, FILE_CHARS).text, files: Object.keys(skill.files) };
