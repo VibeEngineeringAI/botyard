@@ -380,7 +380,7 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
             {hasComputer && (
               <Switch
                 pill
-                className="shrink-0"
+                className="min-w-0 max-w-full"
                 checked={useComputer}
                 onChange={setUseComputer}
                 label={
@@ -392,7 +392,21 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
                 }
               />
             )}
-            {steering && bot && <Switch pill className="shrink-0" checked={afterAnswer} onChange={setAfterAnswer} label={<span className="truncate">After this answer</span>} />}
+            {steering && bot && (
+              <Switch
+                pill
+                className="min-w-0 max-w-full"
+                aria-label="After this answer"
+                checked={afterAnswer}
+                onChange={setAfterAnswer}
+                label={
+                  <span className="truncate">
+                    <span className="max-shell:hidden">After this answer</span>
+                    <span className="shell:hidden">After answer</span>
+                  </span>
+                }
+              />
+            )}
             {!bot && mentionable.length > 0 && <span className="truncate text-[12px] text-subtle max-shell:hidden">Replies from: {mentionable.map((b) => b.name).join(", ")}</span>}
           </div>
           {busy && (

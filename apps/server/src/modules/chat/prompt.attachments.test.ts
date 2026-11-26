@@ -84,3 +84,26 @@ describe("promptJson", () => {
     expect(estimateTokens(promptJson([bytes]))).toBeLessThan(10_100);
   });
 });
+
+describe("attachments in compaction", () => {
+  it("gives the summarizer an inline text file's contents, and an image's name only", async () => {
+    const { entryFor } = await import("../compaction/summary.ts");
+    const message = {
+      id: "m1", conversationId: "c", role: "user", author: { type: "user" }, userId: "u", createdAt: 0,
+      parts: [
+        { type: "text", text: "Keep this order number for later" },
+        { type: "file", mediaType: "text/plain", filename: "notes.txt", url: `data:text/plain;base64,${base64("order 88-1234")}` },
+        { type: "file", mediaType: "image/png", filename: "a.png", url: `data:image/png;base64,${"A".repeat(5_000)}` },
+      ],
+    } as unknown as Parameters<typeof entryFor>[0];
+    const { text } = entryFor(message, new Map(), 2_000);
+    expect(text).toContain('<attached_file name="notes.txt">\norder 88-1234\n</attached_file>');
+    expect(text).toContain('"filename":"a.png"');
+    expect(text).not.toContain("AAAA");
+  });
+
+  it("counts a model's own reasoning image like any other image", () => {
+    const part = { type: "reasoning-file", mediaType: "image/png", data: { type: "data", data: "A".repeat(140_000) } };
+    expect(estimateTokens(promptJson([part]))).toBeLessThan(1_600);
+  });
+});

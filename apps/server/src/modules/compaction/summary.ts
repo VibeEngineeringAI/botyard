@@ -2,6 +2,7 @@ import type { CompactOptions, Message, TextModel } from "@botyard/core";
 import { HttpError, need, type AppContext } from "../../context.ts";
 import { getBot, messageText } from "../chat/store.ts";
 import { attachmentTokens } from "../chat/attachmentCost.ts";
+import { textFileAsText } from "../chat/prompt.ts";
 
 export function safeCuts(messages: Message[], keep: number) {
   // A UI tool part usually contains both halves. Also handle transcripts in
@@ -43,8 +44,11 @@ export async function speakerNames(ctx: AppContext, ids: string[]) {
 
 function partText(part: Message["parts"][number], outputChars: number) {
   if (part.type === "text" || part.type === "reasoning") return String(part.text ?? "");
-  // An inline file's base64 means nothing to the summarizer; a linked file keeps its address.
+  // An inline text file is read like the bot reads it; other inline files' base64 means nothing
+  // to the summarizer, and a linked file keeps its address.
   if (part.type === "file") {
+    const asText = textFileAsText(part);
+    if (asText.type === "text") return String(asText.text);
     const url = typeof part.url === "string" && !part.url.startsWith("data:") ? part.url : undefined;
     return JSON.stringify({ type: part.type, filename: part.filename, mediaType: part.mediaType, ...(url ? { url } : {}) });
   }
@@ -91,7 +95,8 @@ function inlineFileTokens(messages: Message[], botId: string): number {
     // Other bots' messages reach this bot as their text only.
     if (!own && (message.role === "system" || message.author.type === "bot")) continue;
     for (const part of message.parts) {
-      if (part.type === "file" && typeof part.url === "string" && part.url.startsWith("data:")) tokens += attachmentTokens(String(part.mediaType ?? ""), part.url.length);
+      // Inline text files are already counted as the text partText gives.
+      if (part.type === "file" && typeof part.url === "string" && part.url.startsWith("data:") && !String(part.mediaType ?? "").startsWith("text/")) tokens += attachmentTokens(String(part.mediaType ?? ""), part.url.length);
     }
   }
   return tokens;

@@ -42,12 +42,14 @@ function inlineChars(part: { url?: unknown; data?: unknown }): number | null {
  */
 export function promptJson(value: unknown): string {
   return JSON.stringify(value, (_key, v: unknown) => {
-    if (!v || typeof v !== "object" || (v as { type?: unknown }).type !== "file") return v;
+    const type = v && typeof v === "object" ? (v as { type?: unknown }).type : undefined;
+    // A model's own files (an image it made while reasoning) cost the same way.
+    if (type !== "file" && type !== "reasoning-file") return v;
     const part = v as { mediaType?: unknown; filename?: unknown; url?: unknown; data?: unknown };
     const chars = inlineChars(part);
     if (chars === null) return v;
     const mediaType = typeof part.mediaType === "string" ? part.mediaType : "";
     // Plain lowercase letters estimate at four characters a token.
-    return { type: "file", mediaType, filename: part.filename, content: "x".repeat(attachmentTokens(mediaType, chars) * 4) };
+    return { type, mediaType, filename: part.filename, content: "x".repeat(attachmentTokens(mediaType, chars) * 4) };
   });
 }
