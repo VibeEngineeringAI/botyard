@@ -91,7 +91,7 @@ describe("MessageView", () => {
     expect(screen.queryByRole("status")).toBeNull();
   });
 
-  it("renders a computer command with its output and exit code", async () => {
+  it("shows successful command output without an exit code", async () => {
     show(
       botMessage([
         { type: "tool-computer_exec", toolCallId: "t1", state: "output-available", input: { command: "pnpm test" }, output: { stdout: "77 passed", stderr: "", exitCode: 0, timedOut: false, truncated: false } },
@@ -99,7 +99,7 @@ describe("MessageView", () => {
     );
     const block = await screen.findByRole("region", { name: "Tool call: run command on atlas-01" });
     expect(within(block).getByText(/Ran command on/)).toBeTruthy();
-    expect(within(block).getByText("exit 0")).toBeTruthy();
+    expect(within(block).queryByText("exit 0")).toBeNull();
     expect(within(block).getByText(/\$ pnpm test\s+77 passed/)).toBeTruthy();
     await userEvent.click(within(block).getByRole("button", { name: "Collapse" }));
     expect(within(block).queryByText(/77 passed/)).toBeNull();
@@ -110,10 +110,12 @@ describe("MessageView", () => {
       botMessage([
         { type: "tool-computer_exec", toolCallId: "t1", state: "input-available", input: { command: "sleep 5" } },
         { type: "tool-computer_exec", toolCallId: "t2", state: "output-error", input: { command: "rm x" }, errorText: "The computer is not running." },
+        { type: "tool-computer_exec", toolCallId: "t3", state: "output-available", input: { command: "false" }, output: { stdout: "", stderr: "", exitCode: 1, timedOut: false } },
       ]),
     );
     expect(await screen.findByText("Running")).toBeTruthy();
     expect(screen.getByText("Error")).toBeTruthy();
+    expect(screen.getByText("exit 1")).toBeTruthy();
     expect(screen.getByText(/The computer is not running\./)).toBeTruthy();
   });
 

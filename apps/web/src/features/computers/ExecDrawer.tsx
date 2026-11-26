@@ -73,13 +73,14 @@ export function ExecForm({ computer }: { computer: Computer }) {
 }
 
 export function ExecOutput({ command, result }: { command: string; result: ExecResult }) {
-  const ok = result.exitCode === 0 && !result.timedOut;
   return (
     <section aria-label="Command output" className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
-        <Pill tone={ok ? "ready" : "danger"} dot mono>
-          {result.exitCode === null ? (result.timedOut ? "no exit code" : "killed by a signal") : `exit ${result.exitCode}`}
-        </Pill>
+        {result.exitCode !== 0 && (
+          <Pill tone="danger" dot mono>
+            {result.exitCode === null ? (result.timedOut ? "no exit code" : "killed by a signal") : `exit ${result.exitCode}`}
+          </Pill>
+        )}
         {result.timedOut && (
           <Pill tone="danger" dot>
             Timed out
