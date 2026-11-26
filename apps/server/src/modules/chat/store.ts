@@ -7,6 +7,7 @@
  *   keys.botDmIndex(a, b)            -> { conversationId }   bot-to-bot chat
  *   keys.spendKey(botId, day)        -> { usd }              provider-reported spend per UTC day
  *   keys.turnLock, keys.turnHolder   -> { owner, at }        one running turn per conversation (expires)
+ *   waitingKey(id)                   -> WaitingMessage       a message sent while a turn was running, until the turn takes it
  *   keys.messageParts(conv, id)      (object store)          parts of a message too large for a document
  */
 import {
@@ -237,6 +238,11 @@ export async function deleteConversation(ctx: AppContext, conversation: Conversa
     await ctx.docs.transact(pk, page.items.map((doc) => ({ type: "delete" as const, sk: doc.sk })));
   }
   for (;;) {
+    const page = await ctx.docs.query(pk, { prefix: WAITING_PREFIX, limit: 25 });
+    if (page.items.length === 0) break;
+    await ctx.docs.transact(pk, page.items.map((doc) => ({ type: "delete" as const, sk: doc.sk })));
+  }
+  for (;;) {
     const { items } = await ctx.objects.list(keys.messagePartsPrefix(conversation.id), { limit: 100 });
     if (!items.length) break;
     await Promise.all(items.map(item => ctx.objects.delete(item.key)));
@@ -265,7 +271,7 @@ export async function deleteConversation(ctx: AppContext, conversation: Conversa
 
 type StoredMessage = Message & { partsObject?: string };
 
-export async function putMessage(ctx: AppContext, message: Message, options: { lock?: TurnLock; version?: number } = {}): Promise<void> {
+export async function putMessage(ctx: AppContext, message: Message, options: { lock?: TurnLock; version?: number; with?: TransactOp[] } = {}): Promise<void> {
   let stored: StoredMessage = message;
   if (Buffer.byteLength(JSON.stringify(message)) > MAX_DOC_BYTES) {
     const partsObject = keys.messageParts(message.conversationId, newId("parts", ctx.now()));
@@ -281,7 +287,9 @@ export async function putMessage(ctx: AppContext, message: Message, options: { l
     const write = { type: "put" as const, sk, data, condition: version === undefined ? "absent" as const : { version }, expiresAt: current?.expiresAt };
     try {
       if (options.lock) {
-        await ctx.docs.transact(pk, [{ type: "check", sk: options.lock.holder, condition: "exists" }, write]);
+        await ctx.docs.transact(pk, [{ type: "check", sk: options.lock.holder, condition: "exists" }, write, ...(options.with ?? [])]);
+      } else if (options.with?.length) {
+        await ctx.docs.transact(pk, [write, ...options.with]);
       } else {
         await ctx.docs.put(pk, sk, data, write);
       }
@@ -353,7 +361,7 @@ export async function nextMessageId(ctx: AppContext, lock: TurnLock, proposed = 
  * Stores a message, moves the conversation's activity marker, and publishes the events:
  * `message.created` for a new message, `message.updated` when `updated` says it replaces a stored one.
  */
-export async function recordMessage(ctx: AppContext, message: Message, options: { touch?: boolean; lock?: TurnLock; updated?: boolean } = {}): Promise<void> {
+export async function recordMessage(ctx: AppContext, message: Message, options: { touch?: boolean; lock?: TurnLock; updated?: boolean; with?: TransactOp[] } = {}): Promise<Message> {
   // Assistant IDs are allocated before streaming so the client sees the same ID.
   if (options.lock && !options.updated && message.role !== "assistant") {
     message = { ...message, id: await nextMessageId(ctx, options.lock, message.id) };
@@ -375,6 +383,93 @@ export async function recordMessage(ctx: AppContext, message: Message, options: 
   }
   ctx.events.publish({ type: options.updated ? "message.updated" : "message.created", conversationId: message.conversationId, messageId: message.id });
   ctx.events.publish({ type: "conversation.changed", conversationId: message.conversationId });
+  return message;
+}
+
+// --- Messages sent while a turn is running -------------------------------------
+
+/**
+ * Sort keys of waiting messages (in the conversation's message partition, next
+ * to the turn lock). Lives here until keys.ts has it (contract request).
+ */
+export const WAITING_PREFIX = "waiting#";
+const waitingKey = (id: string) => `${WAITING_PREFIX}${id}`;
+
+/**
+ * A message a person sent while a bot was answering. It waits here, in the
+ * shared store, so that whichever process runs the turn can take it at its
+ * next step. It becomes a stored `Message` exactly once: at the place in the
+ * conversation where a bot first saw it.
+ */
+export interface WaitingMessage {
+  /** Time-ordered; also the id of the steering part in the turn's stream. */
+  id: string;
+  /** The id the client gave the message, for matching its optimistic copy. */
+  clientId: string;
+  /** Text and file parts, as sent. */
+  parts: Message["parts"];
+  /** Who sent it. Kept whole because a turn the message starts later answers this person. */
+  viewer: Viewer;
+  /**
+   * `steer`: hand it to the running turn at its next step. `queue`: after the
+   * bot has finished its current answer.
+   */
+  mode: "steer" | "queue";
+  /** Bots the message names (`mentions`, else @Names), in order. Group chats only. */
+  addressed: string[];
+  useComputer: boolean;
+  createdAt: number;
+}
+
+/**
+ * Leaves a message for the running turn. False when no turn holds the
+ * conversation any more (the caller then starts a turn itself). The check and
+ * the write are one transaction, so a message is never left behind a turn
+ * that has already released the conversation.
+ */
+export async function acceptWaiting(ctx: AppContext, conversationId: string, waiting: WaitingMessage): Promise<boolean> {
+  try {
+    await ctx.docs.transact(keys.messages(conversationId), [
+      { type: "check", sk: LOCK_SK, condition: "exists" },
+      { type: "put", sk: waitingKey(waiting.id), data: waiting, condition: "absent" },
+    ]);
+    return true;
+  } catch (error) {
+    if (error instanceof ConditionFailedError) return false;
+    throw error;
+  }
+}
+
+/** Waiting messages, oldest first. */
+export async function listWaiting(ctx: AppContext, conversationId: string): Promise<WaitingMessage[]> {
+  return (await queryAll<WaitingMessage>(ctx.docs, keys.messages(conversationId), { prefix: WAITING_PREFIX })).map((doc) => doc.data);
+}
+
+/** A waiting message in the shape of a stored one. `id` is still its waiting id. */
+export function waitingAsMessage(conversationId: string, waiting: WaitingMessage): Message {
+  return {
+    id: waiting.id,
+    conversationId,
+    author: { type: "user" },
+    role: "user",
+    userId: waiting.viewer.userId,
+    parts: [...waiting.parts, { type: "data-botyard-client-id", data: waiting.clientId }],
+    meta: {},
+    createdAt: waiting.createdAt,
+  };
+}
+
+/**
+ * Turns a waiting message into a stored one, at the end of the conversation as
+ * it stands. It keeps the time it was sent; its id is given now, so it sorts
+ * where the bot saw it. Removing it from the waiting list and storing it are
+ * one transaction: it is stored once or not at all.
+ */
+export async function storeWaiting(ctx: AppContext, lock: TurnLock, waiting: WaitingMessage): Promise<Message> {
+  return recordMessage(ctx, { ...waitingAsMessage(lock.conversationId, waiting), id: newId("msg", ctx.now()) }, {
+    lock,
+    with: [{ type: "delete", sk: waitingKey(waiting.id), condition: "exists" }],
+  });
 }
 
 // --- Turn lock -----------------------------------------------------------------

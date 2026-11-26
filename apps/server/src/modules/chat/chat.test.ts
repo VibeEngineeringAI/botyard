@@ -116,30 +116,33 @@ describe("group chats", () => {
     expect(authors(await h!.messages(id)).slice(3)).toEqual(["user", atlas.id, juno.id]);
   });
 
-  it("answers 409 while follow-up turns are still running", async () => {
-    const { atlas, juno } = await team({ demoDelayMs: 5 });
+  it("accepts a message while follow-up turns are still running and answers it after them", async () => {
+    const { atlas, juno } = await team({ demoDelayMs: 5, busyGraceMs: 0 });
     const id = await group(h!, [atlas.id, juno.id]);
     await readChunks(await h!.send(id, "@Atlas hand off to Juno"));
     const busy = await h!.send(id, "are you done?");
-    expect(busy.status).toBe(409);
-    expect(await busy.json()).toEqual({ error: { code: "turn_in_progress", message: expect.any(String) } });
+    expect(busy.status).toBe(202);
+    expect((await busy.json()).waiting).toMatchObject({ role: "user", parts: expect.arrayContaining([{ type: "text", text: "are you done?" }]) });
     await h!.idle();
+    expect(authors(await h!.messages(id))).toEqual(["user", atlas.id, juno.id, "user", atlas.id]);
     expect((await h!.send(id, "now?")).status).toBe(200);
   });
 });
 
 describe("turns", () => {
-  it("allows one turn at a time per conversation", async () => {
-    h = await startHarness({ demoDelayMs: 5 });
+  it("runs one turn at a time per conversation: a second message joins the running turn or is refused on request", async () => {
+    h = await startHarness({ demoDelayMs: 5, busyGraceMs: 0 });
     const bot = await h.addBot("Atlas");
     const id = (await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201)).id;
     const first = await h.send(id, "one");
-    const second = await h.send(id, "two");
-    expect(second.status).toBe(409);
+    expect((await h.send(id, "two", { whenBusy: "refuse" })).status).toBe(409);
+    const second = await h.send(id, "three");
+    expect(second.status).toBe(202);
     await readChunks(first);
     await h.idle();
-    expect(authors(await h.messages(id))).toEqual(["user", bot.id]);
-    expect((await h.send(id, "three")).status).toBe(200);
+    // Never two turns at once: the second message was answered in the first one's turn, after its answer.
+    expect(authors(await h.messages(id))).toEqual(["user", bot.id, "user", bot.id]);
+    expect((await h.send(id, "four")).status).toBe(200);
   });
 
   it("rejects messages without text and replies in conversations between bots", async () => {

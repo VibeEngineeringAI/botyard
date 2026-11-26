@@ -40,10 +40,18 @@ export interface Harness extends BotyardApp {
   idle(): Promise<void>;
 }
 
-export async function startHarness(options: ChatOptions = {}, env: Record<string, string> = {}): Promise<Harness> {
+/**
+ * `shared`: another harness whose stores and clock this one uses, as a second
+ * server process on the same database would.
+ */
+export async function startHarness(options: ChatOptions = {}, env: Record<string, string> = {}, shared?: Harness): Promise<Harness> {
   const chat = createChatModule({ demoDelayMs: 0, ...options });
-  const clock = { time: T0 };
-  const app = await createTestApp({ modules: [chat], now: () => clock.time, config: { env }, testViewers: true });
+  const clock = shared?.clock ?? { time: T0 };
+  const app = await createTestApp({
+    modules: [chat], now: () => clock.time, testViewers: true,
+    config: { env, ...(shared ? { hostId: "second-process" } : {}) },
+    ...(shared ? { docs: shared.ctx.docs, objects: shared.ctx.objects } : {}),
+  });
   const events: WorkspaceEvent[] = [];
   app.ctx.events.subscribe((event) => events.push(event));
   const harness: Harness = {
@@ -111,7 +119,7 @@ export async function startHarness(options: ChatOptions = {}, env: Record<string
     },
     idle: () => chat.idle(),
   };
-  await harness.addProvider({ id: "prv_demo", kind: "mock", name: "Demo" });
+  if (!shared) await harness.addProvider({ id: "prv_demo", kind: "mock", name: "Demo" });
   return harness;
 }
 
@@ -218,6 +226,8 @@ export function fakeCapabilities(skills: InstalledSkill[] = [], mcpServers: Inst
 export type Step =
   | { text: string }
   | { tool: string; input: Record<string, unknown> }
+  /** Several tool calls in one step. */
+  | { tools: { tool: string; input: Record<string, unknown> }[] }
   /** Fails before any content. */
   | { fail: string }
   /** Streams some text, then fails. */
@@ -236,10 +246,15 @@ let callCounter = 0;
  * A model that plays `steps` in order, one per model call (the last one repeats).
  * `step` may also be a function of the call's prompt.
  */
-export function scripted(steps: Step[] | ((prompt: unknown[]) => Step), options: { delayMs?: number; providerMetadata?: Record<string, any> } = {}): MockLanguageModelV4 {
+export function scripted(
+  steps: Step[] | ((prompt: unknown[]) => Step),
+  options: { delayMs?: number; providerMetadata?: Record<string, any>; /** Runs before each model call answers; `call` counts from 0. */ before?: (call: number) => Promise<void> } = {},
+): MockLanguageModelV4 {
   let index = 0;
+  let calls = 0;
   return new MockLanguageModelV4({
     doStream: async (call) => {
+      await options.before?.(calls++);
       const step = typeof steps === "function" ? steps(call.prompt) : steps[Math.min(index++, steps.length - 1)]!;
       const finish = (reason: "stop" | "tool-calls") => ({
         type: "finish" as const,
@@ -256,9 +271,9 @@ export function scripted(steps: Step[] | ((prompt: unknown[]) => Step), options:
           { type: "text-delta", id: "t", delta: step.partial },
           { type: "error", error: new Error(step.fail) },
         ];
-      } else if ("tool" in step) {
-        const id = `call_${++callCounter}`;
-        chunks = [{ type: "tool-call", toolCallId: id, toolName: step.tool, input: JSON.stringify(step.input) }, finish("tool-calls")];
+      } else if ("tool" in step || "tools" in step) {
+        const wanted = "tools" in step ? step.tools : [step];
+        chunks = [...wanted.map((one) => ({ type: "tool-call", toolCallId: `call_${++callCounter}`, toolName: one.tool, input: JSON.stringify(one.input) })), finish("tool-calls")];
       } else {
         chunks = [{ type: "text-start", id: "t" }, { type: "text-delta", id: "t", delta: step.text }, { type: "text-end", id: "t" }, finish("stop")];
       }
@@ -276,6 +291,41 @@ export function lastUserText(prompt: unknown[]): string {
   const last = users[users.length - 1];
   if (!last || !Array.isArray(last.content)) return "";
   return last.content.map((p: any) => p.text ?? "").filter((text: string) => !STAMP.test(text)).join("");
+}
+
+/**
+ * A scripted model whose calls each wait until the test lets them answer, so a
+ * test can act while a step is under way. `reached(n)` resolves when call `n`
+ * has started; `open(n)` lets it answer; `openAll()` stops holding calls.
+ */
+export function gated(steps: Step[] | ((prompt: unknown[]) => Step)) {
+  type Slot = { promise: Promise<void>; resolve: () => void };
+  const started: Slot[] = [];
+  const gates: Slot[] = [];
+  let free = false;
+  const slot = (list: Slot[], n: number): Slot => {
+    if (!list[n]) {
+      let resolve!: () => void;
+      const promise = new Promise<void>((done) => (resolve = done));
+      list[n] = { promise, resolve };
+    }
+    return list[n]!;
+  };
+  const model = scripted(steps, {
+    before: async (call) => {
+      slot(started, call).resolve();
+      if (!free) await slot(gates, call).promise;
+    },
+  });
+  return {
+    model,
+    reached: (call: number) => slot(started, call).promise,
+    open: (call: number) => slot(gates, call).resolve(),
+    openAll: () => {
+      free = true;
+      for (const gate of gates) gate?.resolve();
+    },
+  };
 }
 
 export const lastRole = (prompt: unknown[]) => (prompt as { role: string }[])[prompt.length - 1]?.role;

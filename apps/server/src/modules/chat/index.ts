@@ -2,8 +2,8 @@
  * The chat runtime: conversations, the streaming chat endpoint, tool approvals,
  * group-chat follow-ups and the BotRunner service. Wire contract: PROTOCOL.md.
  */
-import type { Context } from "hono";
 import { createUIMessageStreamResponse } from "ai";
+import { z } from "zod";
 import {
   ApprovalInput,
   ChatRequest,
@@ -31,6 +31,7 @@ import { inSetup, setupNotice } from "./setup.ts";
 import { chooseResponders, mentionedBots } from "./group.ts";
 import { isMemberViewer, memberConversation, memberMessage } from "./member.ts";
 import {
+  acceptWaiting,
   changeConversation,
   createConversation,
   deleteConversation,
@@ -39,6 +40,7 @@ import {
   getConversation,
   getMessage,
   listConversations,
+  listWaiting,
   mayRead,
   ownerOf,
   readableConversation,
@@ -48,8 +50,11 @@ import {
   recentMessages,
   recordMessage,
   requireConversation,
+  storeWaiting,
   TurnInProgressError,
+  waitingAsMessage,
   type TurnLock,
+  type WaitingMessage,
 } from "./store.ts";
 
 export type { ChatOptions } from "./engine.ts";
@@ -138,6 +143,21 @@ function checkAttachments(parts: Record<string, unknown>[]): void {
 const shapeConversation = (viewer: Viewer, conversation: Conversation) => (isMemberViewer(viewer) ? memberConversation(conversation) : conversation);
 export const WAITING_NOTICE = "The bots are waiting for you before they continue.";
 
+/**
+ * `POST /api/chat` with what to do when a bot is already answering (PROTOCOL.md §15).
+ * Lives here until `ChatRequest` in core has the field (contract request).
+ */
+const ChatBody = ChatRequest.extend({ whenBusy: z.enum(["steer", "queue", "refuse"]).optional() });
+
+/** A waiting message as clients see it: a user message under its waiting id, marked as not stored yet. */
+function waitingView(conversationId: string, waiting: WaitingMessage): Message {
+  const message = waitingAsMessage(conversationId, waiting);
+  return { ...message, parts: [...message.parts, { type: "data-botyard-waiting", data: { mode: waiting.mode, addressed: waiting.addressed } }] };
+}
+
+const approvalPending = async (ctx: AppContext, conversationId: string) =>
+  (await recentMessages(ctx, conversationId, 5)).some((message) => message.parts.some((part) => part.state === "approval-requested"));
+
 async function membersOf(ctx: AppContext, conversation: Conversation): Promise<Bot[]> {
   const bots = await Promise.all(conversation.botIds.map((id) => getBot(ctx, id)));
   return bots.filter((bot): bot is Bot => Boolean(bot));
@@ -221,6 +241,89 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           }
           if (outcome.incomplete || outcome.pendingApproval) return;
           enqueueMentions(bot, outcome, await membersOf(ctx, conversation));
+        }
+      }
+
+      /**
+       * Answers messages that waited: stores them where the conversation now ends and runs the
+       * bots on them, as if they had just been sent. Resolves true when that round was stopped.
+       */
+      async function answerWaiting(conversation: Conversation, waiting: WaitingMessage[], lock: TurnLock): Promise<boolean> {
+        const members = await membersOf(ctx, conversation);
+        if (members.length === 0) return false;
+        const newest = waiting.at(-1)!;
+        const viewer = newest.viewer;
+        const text = waiting.map((message) => messageText(message)).join("\n\n");
+        const group = conversation.kind === "group";
+        const responders = group
+          ? await chooseResponders(engine, members, text, waiting.flatMap((message) => message.addressed), { conversationId: conversation.id, userId: viewer.userId })
+          : [members[0]!];
+        const first = responders[0]!;
+        const queue = responders.slice(1).map((bot) => bot.id);
+        ctx.events.publish({ type: "bot.working", conversationId: conversation.id, botId: first.id, active: true });
+        let outcome: TurnOutcome;
+        try {
+          // Everyone in the conversation reads the notice, so it is the sentence without the amount.
+          await engine.checkBudget(first);
+          const turn = await engine.startTurn({
+            conversation, bot: first, mode: "interactive", attached: false, useComputer: newest.useComputer, lock,
+            ...(group ? { group: { queue, used: 1 } } : {}), chain: [first.id], viewer,
+          });
+          outcome = await turn.done;
+        } catch (error) {
+          ctx.log("chat", "could not answer a waiting message", { conversationId: conversation.id, error: error instanceof Error ? error.message : String(error) });
+          const notice = error instanceof HttpError && error.status === 429 ? error.message : `${first.name} could not start answering. Send another message to try again.`;
+          await recordMessage(ctx, {
+            id: newId("msg", ctx.now()), conversationId: conversation.id, author: { type: "system" }, role: "system",
+            parts: [{ type: "text", text: notice }], meta: {}, createdAt: ctx.now(),
+          }, { lock });
+          return false;
+        } finally {
+          ctx.events.publish({ type: "bot.working", conversationId: conversation.id, botId: first.id, active: false });
+        }
+        if (group && !outcome.aborted) await followUps(conversation.id, queue, 1, newest.useComputer, lock, { bot: first, outcome }, viewer);
+        return outcome.aborted;
+      }
+
+      /**
+       * Ends a round of turns. Messages that were sent meanwhile and did not join a turn start
+       * the next round by themselves; when none are left the conversation is released.
+       * `stopped`: the person stopped the bot, so what waited is stored but not answered.
+       * While a tool call waits for approval the messages keep waiting: they join the turn
+       * when it continues.
+       */
+      async function settle(conversationId: string, held: TurnLock, stopped: boolean): Promise<void> {
+        let lock = held;
+        for (;;) {
+          let progressed = false;
+          let failed = false;
+          try {
+            const waiting = await listWaiting(ctx, conversationId);
+            const conversation = waiting.length ? await getConversation(ctx, conversationId) : null;
+            if (conversation && !(await approvalPending(ctx, conversationId))) {
+              for (const message of waiting) await storeWaiting(ctx, lock, message);
+              progressed = true;
+              if (!stopped) await answerWaiting(conversation, waiting, lock);
+            }
+          } catch (error) {
+            failed = true;
+            ctx.log("chat", "could not answer waiting messages", { conversationId, error: error instanceof Error ? (error.stack ?? error.message) : String(error) });
+          }
+          // Only what was waiting when the bot was stopped goes unanswered.
+          stopped = false;
+          if (progressed && !failed) continue;
+          await lock.release();
+          if (failed) return;
+          // A message accepted just before the release has nobody to answer it: look once more.
+          try {
+            if (!(await listWaiting(ctx, conversationId)).length || (await approvalPending(ctx, conversationId))) return;
+            const next = await engine.lock(conversationId, "waiting");
+            if (!next) return; // whoever holds it now settles when done
+            lock = next;
+          } catch (error) {
+            ctx.log("chat", "could not look for waiting messages", { conversationId, error: String(error) });
+            return;
+          }
         }
       }
 
@@ -353,14 +456,16 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         const cursor = c.req.query("cursor");
         const latest = c.req.query("latest") === "1" || c.req.query("latest") === "true";
         const page = await pageMessages(ctx, id, { limit, latest, ...(cursor ? { cursor } : {}) });
-        return c.json(member ? { ...page, items: page.items.map(memberMessage) } : page);
+        // Messages sent while a bot was answering that no turn has taken yet. With the first page only.
+        const waiting = cursor ? [] : (await listWaiting(ctx, id)).map((message) => waitingView(id, message));
+        return c.json({ ...(member ? { ...page, items: page.items.map(memberMessage) } : page), ...(waiting.length ? { waiting } : {}) });
       });
 
       // --- Chat -----------------------------------------------------------------------
 
       app.post("/api/chat", async (c) => {
         const viewer = viewerOf(c);
-        const body = await readJson(c, ChatRequest);
+        const body = await readJson(c, ChatBody);
         const conversation = await readableConversation(ctx, viewer, body.id);
         if (conversation.kind !== "direct" && conversation.kind !== "group") {
           throw new HttpError(400, "read_only", "This conversation is between bots or from a run; it cannot be replied to.");
@@ -373,7 +478,31 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         const members = await membersOf(ctx, conversation);
         if (members.length === 0) throw notFound("Bot");
 
-        const lock = await engine.lock(conversation.id, "chat");
+        const useComputer = body.useComputer ?? true;
+        // A turn that is just finishing frees the conversation within moments: wait that long for it.
+        let lock = body.whenBusy === "refuse" ? await engine.lock(conversation.id, "chat") : await engine.lockWhenFree(conversation.id, "chat", engine.options.busyGraceMs);
+        // A bot is answering: leave the message for its turn (§15). The turn may end at any moment,
+        // so either the message is accepted while the turn still holds the conversation, or this
+        // request takes the conversation and starts a turn itself.
+        for (let attempt = 0; !lock && body.whenBusy !== "refuse" && attempt < 8; attempt++) {
+          if (conversation.kind === "direct") await engine.checkBudget(members[0]!, viewer);
+          const explicit = [...new Set(body.mentions ?? [])].filter((id) => members.some((bot) => bot.id === id));
+          const waiting: WaitingMessage = {
+            id: newId("wait", ctx.now()),
+            clientId: body.message.id,
+            parts,
+            viewer,
+            mode: body.whenBusy === "queue" ? "queue" : "steer",
+            addressed: conversation.kind !== "group" ? [] : explicit.length ? explicit : mentionedBots(text, members).map((bot) => bot.id),
+            useComputer,
+            createdAt: ctx.now(),
+          };
+          if (await acceptWaiting(ctx, conversation.id, waiting)) {
+            ctx.events.publish({ type: "message.created", conversationId: conversation.id, messageId: waiting.id });
+            return c.json({ waiting: waitingView(conversation.id, waiting) }, 202);
+          }
+          lock = await engine.lock(conversation.id, "chat");
+        }
         if (!lock) throw new TurnInProgressError();
         let handedOff = false;
         try {
@@ -381,8 +510,9 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           const first = responders[0]!;
           await engine.checkBudget(first, viewer);
           await expirePendingApprovals(ctx, conversation.id, lock);
+          // Messages still waiting (the bot was stopped, or its server went away) come before this one.
+          for (const waiting of await listWaiting(ctx, conversation.id)) await storeWaiting(ctx, lock, waiting);
           const queue = responders.slice(1).map(bot => bot.id);
-          const useComputer = body.useComputer ?? true;
           const userMessage: Message = {
             id: newId("msg", ctx.now()),
             conversationId: conversation.id,
@@ -408,11 +538,13 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           });
           handedOff = true;
           engine.track(async () => {
+            let stopped = false;
             try {
               const outcome = await turn.done;
+              stopped = outcome.aborted;
               if (conversation.kind === "group" && !outcome.aborted) await followUps(conversation.id, queue, 1, useComputer, lock, { bot: first, outcome }, viewer);
             } finally {
-              await lock.release();
+              await settle(conversation.id, lock, stopped);
             }
             // Titling is a model call and needs no lock; holding it here would refuse the user's next message.
             await engine.titleIfNeeded(conversation.id, first, text, viewer.userId);
@@ -442,10 +574,11 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           const turn = await engine.startTurn({ conversation, bot, mode: "interactive", attached: false, useComputer: true, lock, chain: [bot.id], viewer });
           handedOff = true;
           engine.track(async () => {
+            let stopped = false;
             try {
-              await turn.done;
+              stopped = (await turn.done).aborted;
             } finally {
-              await lock.release();
+              await settle(conversation.id, lock, stopped);
             }
           });
           return c.json({ started: true });
@@ -518,6 +651,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           engine.track(async () => {
             ctx.events.publish({ type: "bot.working", conversationId: conversation.id, botId: bot.id, active: true });
             let continued = false;
+            let stopped = false;
             try {
               const turn = await engine.startTurn({
                 conversation,
@@ -533,6 +667,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
               });
               const outcome = await turn.done;
               continued = true;
+              stopped = outcome.aborted;
               if (group) await followUps(conversation.id, group.queue, group.used, useComputer, lock, { bot, outcome }, viewer);
             } catch (error) {
               if (continued) throw error;
@@ -543,7 +678,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
               throw error;
             } finally {
               ctx.events.publish({ type: "bot.working", conversationId: conversation.id, botId: bot.id, active: false });
-              await lock.release();
+              await settle(conversation.id, lock, stopped);
             }
           });
           return c.json({ ok: true });

@@ -8,11 +8,12 @@
 import {
   asSchema,
   convertToModelMessages,
+  experimental_createSteering,
   generateText,
   hasToolCall,
-  isStepCount,
   streamText,
   toUIMessageStream,
+  type StopCondition,
   type ToolSet,
   type UIMessage,
   type UIMessageChunk,
@@ -91,14 +92,18 @@ import {
   getConversation,
   getMessage,
   listBots,
+  listWaiting,
   messageText,
   nextMessageId,
   recentMessages,
   recordMessage,
   spentToday,
+  storeWaiting,
   TurnInProgressError,
   tryLock,
+  waitingAsMessage,
   type TurnLock,
+  type WaitingMessage,
 } from "./store.ts";
 import { computerTools, connectMcp, LeaseManager, messageableBots, messageBotTool, skillTools, withPlainErrors, type MessageBotResult } from "./tools.ts";
 
@@ -116,6 +121,13 @@ export interface ChatOptions {
   resolveDecision?: RouterOptions["resolveDecision"];
   /** How long the complexity judge may take before the heuristic is used alone. */
   judgeTimeoutMs?: number;
+  /** How long a bot's message to another bot waits for that bot to finish an earlier one. */
+  busyWaitMs?: number;
+  /**
+   * How long a new message waits for a turn that is just finishing before it
+   * is left for the running turn instead (see PROTOCOL.md §15).
+   */
+  busyGraceMs?: number;
 }
 
 export const UNATTENDED_DENIAL = "No one was present to approve this tool call.";
@@ -191,7 +203,42 @@ function mcpName(part: Part): string | undefined {
   return typeof name === "string" && name.startsWith("mcp_") ? name : undefined;
 }
 
-const hasPendingApproval = (parts: Part[]) => parts.some((part) => part.state === "approval-requested");
+export const hasPendingApproval = (parts: Part[]) => parts.some((part) => part.state === "approval-requested");
+
+/** The SDK's part for a user message it added to a running turn; `id` is the waiting message's. */
+const STEERING_PART = "steering-message";
+
+/**
+ * A turn's parts cut where the person's messages came in: the bot's parts up
+ * to a message, the message, the bot's parts after it. Each piece is stored as
+ * its own message, so the conversation reads in the order the model saw it.
+ */
+export function splitAtSteering(parts: Part[]): ({ parts: Part[] } | { steer: string })[] {
+  const pieces: ({ parts: Part[] } | { steer: string })[] = [];
+  let current: Part[] = [];
+  for (const part of parts) {
+    if (part.type !== STEERING_PART) {
+      current.push(part);
+      continue;
+    }
+    if (current.length) pieces.push({ parts: current });
+    current = [];
+    pieces.push({ steer: String(part.id) });
+  }
+  if (current.length) pieces.push({ parts: current });
+  return pieces;
+}
+
+/** Token counts and routing of a turn up to some point. */
+interface Tally {
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  provider: string;
+  model: string;
+  fellBack: boolean;
+  routingId?: string;
+}
 
 /** The request plainly asks for the bot's computer, a skill or an MCP tool. */
 export function asksForTools(text: string, toolNames: string[], skillNames: string[]): boolean {
@@ -238,6 +285,8 @@ export class ChatEngine {
       lockTtlMs: options.lockTtlMs ?? 90_000,
       maxSteps: options.maxSteps ?? 10,
       judgeTimeoutMs: options.judgeTimeoutMs ?? 4_000,
+      busyWaitMs: options.busyWaitMs ?? 300_000,
+      busyGraceMs: options.busyGraceMs ?? 150,
       ...(options.fetch ? { fetch: options.fetch } : {}),
       ...(options.resolveModel ? { resolveModel: options.resolveModel } : {}),
       ...(options.resolveDecision ? { resolveDecision: options.resolveDecision } : {}),
@@ -276,6 +325,20 @@ export class ChatEngine {
       finished();
       throw error;
     });
+  }
+
+  /**
+   * Takes the conversation's lock, waiting up to `waitMs` for whoever holds it
+   * to finish. Null when it is still held after that.
+   */
+  async lockWhenFree(conversationId: string, owner: string, waitMs: number, signal?: AbortSignal): Promise<TurnLock | null> {
+    const deadline = Date.now() + waitMs;
+    for (let pause = 25; ; pause = Math.min(pause * 2, 1_000)) {
+      const lock = await this.lock(conversationId, owner);
+      if (lock || Date.now() + pause > deadline) return lock;
+      signal?.throwIfAborted();
+      await new Promise((resolve) => setTimeout(resolve, pause));
+    }
   }
 
   routerOptions(): RouterOptions {
@@ -417,6 +480,16 @@ export class ChatEngine {
     const members = conversation.botIds.map((id) => byId.get(id)).filter((b): b is Bot => Boolean(b));
     const names = new Map(allBots.map((b) => [b.id, b.name]));
 
+    // Someone is reading along. Only then can a person's message join the turn while it runs.
+    const attended = request.mode === "interactive" && Boolean(request.viewer) && (conversation.kind === "direct" || conversation.kind === "group");
+    /** In a group a waiting message joins a bot's turn only when it names that bot and no other. */
+    const mine = (waiting: WaitingMessage) => conversation.kind === "direct" || (waiting.addressed.length === 1 && waiting.addressed[0] === bot.id);
+    // Messages that waited for this bot come first in a new turn. A turn that continues after an
+    // approval gets them from the steering object instead, after the approved tool's result.
+    if (attended && !request.continueMessageId) {
+      for (const waiting of await listWaiting(ctx, conversation.id)) if (mine(waiting)) await storeWaiting(ctx, request.lock, waiting);
+    }
+
     const policy = await policyFor(ctx, bot.id);
     const compaction = policy?.compaction ?? CompactionSettings.parse({});
     const compactor = compaction.enabled ? ctx.services.compactor : undefined;
@@ -457,8 +530,7 @@ export class ChatEngine {
       );
     }
     if (skills.length) Object.assign(tools, withPlainErrors(skillTools(skills)));
-    // Someone is reading along: the bot may ask them a question with answers to pick from.
-    const attended = request.mode === "interactive" && Boolean(request.viewer) && (conversation.kind === "direct" || conversation.kind === "group");
+    // The bot may ask whoever is reading along a question with answers to pick from.
     if (attended) Object.assign(tools, choicesTool());
     // Wherever a person will read the conversation, now or later, the bot may show a page it drew.
     if (conversation.kind !== "bot-dm") Object.assign(tools, htmlTool());
@@ -623,13 +695,48 @@ export class ChatEngine {
           routingId = this.recordCall(record, decisionContext()) ?? routingId;
         },
       });
+      // --- Messages sent while this turn runs -----------------------------------------
+      // They wait in the store (another server process may have accepted them). The turn looks
+      // for them when a step ends and hands them to the SDK, which adds them as user messages
+      // before the next model call, or keeps the turn going when the model had finished.
+      const steering = attended ? experimental_createSteering() : undefined;
+      const handed = new Map<string, WaitingMessage>();
+      const takeWaiting = async () => {
+        if (!steering) return;
+        try {
+          for (const waiting of await listWaiting(ctx, conversation.id)) {
+            if (handed.has(waiting.id) || !mine(waiting)) continue;
+            // Exactly what a later turn will send for the stored message, so the prompt only grows.
+            const [message] = await convertToModelMessages(transcriptFor(bot, [waitingAsMessage(conversation.id, waiting)], names));
+            if (message?.role !== "user") continue;
+            handed.set(waiting.id, waiting);
+            void (waiting.mode === "queue" ? steering.queue(message, { id: waiting.id }) : steering.steer(message, { id: waiting.id }));
+          }
+        } catch (error) {
+          // The messages stay waiting; whoever ends this turn starts the next one with them.
+          ctx.log("chat", "could not read waiting messages", { conversationId: conversation.id, error: String(error) });
+        }
+      };
+      if (continued) await takeWaiting();
+      // A message from the person is new work: the step limit counts from the last one.
+      const maxSteps = this.options.maxSteps;
+      const outOfSteps: StopCondition<ToolSet> = ({ steps }) => {
+        let since = 0;
+        for (let i = steps.length - 1; i >= 0; i--) {
+          since++;
+          if (steps[i]!.experimental_steeringMessages?.length) break;
+        }
+        return since >= maxSteps;
+      };
+
       const result = streamText({
         model,
         instructions: system,
         messages,
         ...(hasTools ? { tools, toolApproval } : {}),
+        ...(steering ? { experimental_steering: steering, onStepEnd: takeWaiting } : {}),
         // Offering choices hands the turn to the user.
-        stopWhen: [isStepCount(this.options.maxSteps), hasToolCall(CHOICES_TOOL)],
+        stopWhen: [outOfSteps, hasToolCall(CHOICES_TOOL)],
         // Failover replaces the SDK's retries: a failing model is skipped, not retried.
         maxRetries: 0,
         // The SDK default logs the raw provider error, including its response body.
@@ -640,18 +747,21 @@ export class ChatEngine {
       let ended: { responseMessage: UIMessage; isAborted: boolean } | undefined;
       const primary = model.primary;
       const routingMeta = () => ({ task: model.lastCall?.task ?? firstTask, tier, ...(routingId ? { decisionId: routingId } : {}) });
-      const finishMetadata = () => ({
-        botId: bot.id,
-        createdAt,
+      const tally = (): Tally => ({
+        inputTokens: model.usage.inputTokens,
+        cacheReadTokens: model.usage.cacheReadTokens,
+        outputTokens: model.usage.outputTokens,
         provider: model.answered?.provider ?? primary.provider,
         model: model.answered?.model ?? primary.model,
         fellBack: model.answered?.fellBack ?? false,
-        inputTokens: model.usage.inputTokens,
-        ...(model.usage.cacheReadTokens ? { cacheReadTokens: model.usage.cacheReadTokens } : {}),
-        outputTokens: model.usage.outputTokens,
         ...(routingId ? { routingId } : {}),
-        routing: routingMeta(),
       });
+      const finishMetadata = () => {
+        const { cacheReadTokens, ...now } = tally();
+        return { botId: bot.id, createdAt, ...now, ...(cacheReadTokens ? { cacheReadTokens } : {}), routing: routingMeta() };
+      };
+      /** Where each of the person's messages joined the turn: when, and what the turn had used until then. */
+      const joined = new Map<string, { at: number; tally: Tally }>();
       let lastStreamError: unknown;
       const ui = toUIMessageStream({
         stream: result.stream,
@@ -720,6 +830,13 @@ export class ChatEngine {
             }
             if (chunk.type === "abort") sawAbort = true;
             if (chunk.type === "finish" && error) forward({ type: "message-metadata", messageMetadata: { incomplete: true } });
+            if (chunk.type === STEERING_PART) {
+              joined.set(chunk.id, { at: ctx.now(), tally: tally() });
+              // The model got the message with its time stamp in front; the reader gets it as it was written.
+              const sent = handed.get(chunk.id)?.parts;
+              forward(sent ? ({ ...chunk, parts: sent } as UIMessageChunk) : chunk);
+              continue;
+            }
             forward(chunk);
             if (chunk.type === "start") for (const part of noteParts) forward(part as UIMessageChunk);
           }
@@ -750,28 +867,53 @@ export class ChatEngine {
           });
           parts.push({ type: "data-botyard-continuation", data: { useComputer: request.useComputer, group: request.group ?? null } });
         }
-        const metadata = finishMetadata();
-        const message: Message = {
-          id: messageId,
-          conversationId: conversation.id,
-          author: { type: "bot", botId: bot.id },
-          role: "assistant",
-          parts: shorten(parts),
-          meta: {
-            provider: metadata.provider,
-            model: metadata.model,
-            fellBack: metadata.fellBack,
-            inputTokens: metadata.inputTokens + (continued?.meta.inputTokens ?? 0),
-            ...((metadata.cacheReadTokens ?? 0) + (continued?.meta.cacheReadTokens ?? 0) ? { cacheReadTokens: (metadata.cacheReadTokens ?? 0) + (continued?.meta.cacheReadTokens ?? 0) } : {}),
-            outputTokens: metadata.outputTokens + (continued?.meta.outputTokens ?? 0),
-            ...(request.trigger ? { trigger: request.trigger } : (continued?.meta.trigger ? { trigger: continued.meta.trigger } : {})),
-            ...(routingId ?? continued?.meta.routingId ? { routingId: routingId ?? continued?.meta.routingId } : {}),
-            ...(incomplete ? { incomplete: true } : {}),
-          },
-          createdAt,
-        };
+        // One stored message per stretch of the bot's work, with the person's messages between them.
+        const pieces = splitAtSteering(parts);
+        if (!pieces.some((piece) => "parts" in piece)) pieces.push({ parts: [] });
+        const last = pieces.findLastIndex((piece) => "parts" in piece);
+        const base = { conversationId: conversation.id, author: { type: "bot", botId: bot.id }, role: "assistant" } as const;
+        const trigger = request.trigger ?? continued?.meta.trigger;
+        const stored: Message[] = [];
+        let from: Tally | undefined;
+        let startedAt = createdAt;
+        // The id the stream announced was taken before the turn; it cannot follow a message stored during it.
+        let idFree = true;
         try {
-          await recordMessage(ctx, message, { lock: request.lock, updated: continued !== undefined });
+          for (const [index, piece] of pieces.entries()) {
+            if ("steer" in piece) {
+              const waiting = handed.get(piece.steer);
+              if (waiting) await storeWaiting(ctx, request.lock, waiting);
+              idFree = false;
+              continue;
+            }
+            const next = pieces.slice(index + 1).find((p) => "steer" in p) as { steer: string } | undefined;
+            const until = (next && joined.get(next.steer)?.tally) ?? tally();
+            const first = stored.length === 0;
+            const before = first ? continued?.meta : undefined;
+            const cacheRead = until.cacheReadTokens - (from?.cacheReadTokens ?? 0) + (before?.cacheReadTokens ?? 0);
+            const decision = until.routingId !== from?.routingId ? until.routingId : undefined;
+            const message: Message = {
+              ...base,
+              id: first && (idFree || continued) ? messageId : await nextMessageId(ctx, request.lock),
+              parts: shorten(piece.parts),
+              meta: {
+                provider: until.provider,
+                model: until.model,
+                fellBack: until.fellBack,
+                inputTokens: until.inputTokens - (from?.inputTokens ?? 0) + (before?.inputTokens ?? 0),
+                ...(cacheRead ? { cacheReadTokens: cacheRead } : {}),
+                outputTokens: until.outputTokens - (from?.outputTokens ?? 0) + (before?.outputTokens ?? 0),
+                ...(trigger ? { trigger } : {}),
+                ...(decision ?? before?.routingId ? { routingId: decision ?? before?.routingId } : {}),
+                ...(incomplete && index === last ? { incomplete: true } : {}),
+              },
+              createdAt: startedAt,
+            };
+            await recordMessage(ctx, message, { lock: request.lock, updated: first && continued !== undefined });
+            stored.push(message);
+            from = until;
+            if (next) startedAt = joined.get(next.steer)?.at ?? ctx.now();
+          }
           if (model.costUsd) await addSpend(ctx, bot.id, model.costUsd);
         } finally {
           if (!readerGone) {
@@ -782,6 +924,7 @@ export class ChatEngine {
             }
           }
         }
+        const message = stored.at(-1) ?? { ...base, id: messageId, parts: [], meta: {}, createdAt };
         if (model.failures.length) ctx.log("chat", "model failover", { botId: bot.id, failures: model.failures, answered: model.answered });
         if (assessment && userId) this.rememberTurn(userId, bot.id, conversation.id, assessment, model.current?.tier);
         if (compactor && ctx.services.text && source.viaCompactor) {
@@ -790,7 +933,7 @@ export class ChatEngine {
         if (attended) this.track(() => scheduleReview(ctx, conversation.id, bot.id));
         return {
           message,
-          text: messageText(message),
+          text: messageText({ parts }),
           incomplete,
           aborted,
           ...(error ? { error, publicError: memberErrorSentence(category) } : {}),
@@ -931,7 +1074,8 @@ export class ChatEngine {
       ctx.events.publish({ type: "conversation.changed", conversationId: conversation.id });
     }
     const trigger = `${request.trigger.type}${request.trigger.ref ? `:${request.trigger.ref}` : ""}`;
-    const lock = await this.lock(conversation.id, `run:${trigger}`);
+    // A run never joins a turn that is under way: it waits for its own.
+    const lock = await this.lockWhenFree(conversation.id, `run:${trigger}`, this.options.busyWaitMs, request.signal);
     if (!lock) throw new TurnInProgressError();
     ctx.events.publish({ type: "bot.working", conversationId: conversation.id, botId: bot.id, active: true });
     try {

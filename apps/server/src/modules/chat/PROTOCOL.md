@@ -16,6 +16,8 @@ not read the conversation (§7) — being an admin grants no access to someone e
    `limit` 1..200 (default 100). Pass `?cursor=` to get the **next newer page**. To show only the
    newest page first, use `?latest=1&limit=50`: it returns the newest 50 (still oldest-first in
    `items`) and `cursor` then pages **older** messages (pass `?latest=1&cursor=...`).
+   A request without `cursor` may also carry `waiting: Message[]`: messages sent while a bot was answering that no
+   turn has taken yet (§15). They are not part of the conversation yet; show them after the newest message.
 3. Turn each stored `Message` into a `UIMessage` for `useChat({ messages })`:
 
 ```ts
@@ -63,7 +65,8 @@ const transport = new DefaultChatTransport<BotyardUIMessage>({
 // send: sendMessage({ text }, { body: { mentions: ["bot_..."], useComputer: true } })
 ```
 
-Body (`ChatRequest`): `{ id: string, message: { id, role: "user", parts }, mentions?: string[], useComputer?: boolean }`.
+Body (`ChatRequest`): `{ id: string, message: { id, role: "user", parts }, mentions?: string[], useComputer?: boolean, whenBusy?: "steer" | "queue" | "refuse" }`.
+`whenBusy` says what happens when a bot is already answering (default `steer`; §15).
 User message `parts` may contain `{ type: "text", text }` (required: at least one non-empty text part)
 and `{ type: "file", mediaType, url, filename? }` parts (whole message ≤ ~150 KB for now, else `413 too_large`;
 other part types are dropped). A file part's `url` must be a `data:` URL or an `https:` address; anything else
@@ -76,12 +79,12 @@ local list (`setMessages(items.map(toUI))`); the assistant message keeps the id 
 
 - `200` — an AI SDK **UI message stream** (`content-type: text/event-stream`, header `x-vercel-ai-ui-message-stream: v1`),
   exactly what `DefaultChatTransport` consumes. One assistant message per response.
+- `202` — a bot was already answering, and the message was accepted for it: JSON `{ waiting: Message }`, no stream (§15).
 - `400 invalid_request` (bad body / empty text), `400 read_only` (a `bot-dm` or `run` conversation: watch only),
   `404 not_found` (conversation, or every bot in it, is gone), `429 budget_exceeded` (the bot hit `maxDailyUsd` today;
   members read "<Bot> cannot answer more today.", admins the amount and where to change it), `400 invalid_attachment` (above),
-  `409 turn_in_progress` — a bot is already answering in this conversation (another tab, a group follow-up,
-  an approval continuation). Show "A bot is still answering" and let the user retry; listen for `bot.working`
-  `active:false` / `conversation.changed` to know when it is free.
+  `409 turn_in_progress` — only with `whenBusy: "refuse"`: a bot is already answering in this conversation and the
+  message was not taken. Retry when `bot.working` `active:false` / `conversation.changed` says it is free.
   Errors use the standard body `{ error: { code, message } }`; `useChat` surfaces them through `error`.
 
 ### Message metadata (who is answering)
@@ -193,7 +196,8 @@ native approval states, but the **answer goes to a Botyard route**, not back thr
 Unattended runs (routines, webhooks, bot-to-bot) deny approval-gated tools automatically: the part goes straight to
 `output-denied` with `approval.isAutomatic: true` and reason "No one was present to approve this tool call.".
 
-If the user sends a new message instead of answering, pending approvals in the latest messages are closed as
+A message sent **while the turn that asked was still running** waits with the approval and reaches the bot when the
+turn continues (§15). If the user sends a new message afterwards instead of answering, pending approvals in the latest messages are closed as
 `output-denied` with reason "The user sent a new message instead of answering." (a `message.updated` is published
 for that message), and answering them afterwards returns `409 already_answered`.
 If continuing after an approval fails outright, the message gets `meta.incomplete: true` and a `data-botyard-status` part with
@@ -219,7 +223,8 @@ If continuing after an approval fails outright, the message gets `meta.incomplet
 - For each follow-up turn the server publishes, in order: `bot.working {conversationId, botId, active:true}`,
   `message.created {conversationId, messageId}`, `conversation.changed {conversationId}`,
   `bot.working {..., active:false}`. Show a typing indicator for the bot while `active` and refetch on `message.created`.
-- While follow-ups are running, `POST /api/chat` on that conversation returns `409 turn_in_progress`.
+- While bots are answering, `POST /api/chat` on that conversation answers `202`: the message waits until they have
+  finished with the one before, or joins the turn of the bot it names (§15).
 - Each bot sees the transcript with other bots' messages attributed by name ("Nova: ...").
 
 ## 6. Live events (`GET /api/events`, SSE, `data: <WorkspaceEvent json>`)
@@ -228,7 +233,7 @@ Emitted by the chat module:
 
 | event | when | client action |
 |---|---|---|
-| `message.created {conversationId, messageId}` | a new message stored (user, assistant, system; follow-ups; runs; bot-dm) | refetch that conversation's messages (upsert by id) |
+| `message.created {conversationId, messageId}` | a new message stored (user, assistant, system; follow-ups; runs; bot-dm), or accepted to wait for a running turn (§15; `messageId` is then its waiting id) | refetch that conversation's messages (upsert by id; replace `waiting`) |
 | `message.updated {conversationId, messageId}` | a stored message changed: an approval decision, an approval continuation, a pending approval closed by a new message | refetch and replace that message by id |
 | `conversation.changed {conversationId}` | created, renamed/titled, `lastMessageAt`/preview changed, deleted | refetch the conversation list / header; a 404 on refetch means it was deleted |
 | `bot.working {conversationId, botId, active}` | a bot starts/stops answering **outside** the request stream (group follow-ups, approval continuations, routine/webhook runs, bot-to-bot) | typing indicator |
@@ -434,3 +439,62 @@ The frame talks to the app with two messages only (`{ botyardFrame: "size", heig
 `{ botyardFrame: "link", href }`); the app accepts them from that frame's window alone, clamps the height, and
 shows a link's address for the person to open rather than opening it. `docs/security/html-frame.md` has the threat
 model and how to run the attack suite.
+
+## 15. Sending a message while a bot is answering
+
+A conversation runs one turn at a time. A message sent during a turn is not refused: by default it **steers** the
+turn. The bot gets it as a user message at its next step boundary (after the model call and tool calls under way,
+never in the middle of one) and carries on in the same turn and the same stream. If the bot was giving its final
+answer, the turn continues with one more step instead of ending.
+
+`POST /api/chat` answers **`202 { waiting: Message }`** instead of a stream: the message as accepted, under a
+*waiting id* (`wait_…`), with `createdAt` (the time it was sent), the usual `data-botyard-client-id` part and
+`{ type: "data-botyard-waiting", data: { mode: "steer" | "queue", addressed: string[] } }`. `message.created` is
+published with that id, and the messages route lists it under `waiting` until a turn takes it. Show it at once, after
+the newest message, as sent but not yet read.
+
+`whenBusy` (request body) chooses what happens when a bot is answering. It changes nothing when the chat is idle.
+
+| `whenBusy` | |
+|---|---|
+| `steer` (default) | the bot reads it at its next step |
+| `queue` | the bot reads it after it has finished its current answer (its next reply with no tool call), then continues in the same turn |
+| `refuse` | `409 turn_in_progress`, nothing is stored (for scripts that want one request per turn) |
+
+**When the turn takes it**, the stream carries `{"type":"steering-message","id":"<waiting id>","parts":[…]}` before
+the `start-step` of the step that received it (`parts` are the text and file parts as sent), and `useChat` puts a
+`steering-message` part at that place in the assistant message. Render it as the person's message between the bot's
+parts. Clients that hold no stream see nothing until the turn ends.
+
+**What is stored.** A steered turn is stored when it ends as several messages, in the order the model saw them: the
+bot's parts up to the message (`role: "assistant"`, under the id the stream announced), the person's message
+(`role: "user"`, its own `createdAt`, a new id, `userId`, `data-botyard-client-id`), the bot's parts after it (a new
+assistant message, `createdAt` = when the message joined). The waiting entry disappears in the same write. No stored
+message contains a `steering-message` part, and each message's `meta` counts only its own model calls. After the
+stream ends, refetch and replace as usual (§2): the one streamed message becomes those messages.
+
+**Nothing is lost.** A message the running turn could not take is stored after the turn's answer and **starts the
+next turn by itself**, on the server (`bot.working`, `message.created`, like a group follow-up; several waiting
+messages are answered together). That happens when the turn ended first, reached its step limit (the limit counts
+from the person's last message, so a steered turn gets a fresh allowance), ended by offering choices, or failed.
+A waiting message outlives its server: the next turn in the conversation, whoever starts it, stores what waited first.
+
+| situation | what happens to a message sent meanwhile |
+|---|---|
+| direct chat, bot answering (the streamed turn, the bot's opening turn, an approval continuation, a turn started by a waiting message) | steers that turn, as above |
+| **Stop** | Stop still stops. What was waiting and unread is stored after the stopped answer and is **not** answered; the bot reads it with the person's next message. Messages the bot had already read stay where they were read |
+| the turn ends by asking for a **tool approval** | the message keeps waiting (it stays under `waiting`) and does not close the approval. When the last pending approval is answered, the continuing turn reads the tool's result (or the denial), then the message. A message sent *after* the turn ended closes the approval as before (§4) and is preceded by anything still waiting |
+| the turn ends by **offering choices** (§13) | `offer_choices` still ends the turn; the message starts the next one, as the person's answer |
+| **group chat** | steers only when it names the answering bot and no other (`mentions`, else @Names; `data.addressed` shows what the server resolved). A message naming one bot that is still due to answer in this round is read by that bot when its turn starts. Any other message waits until the bots have finished with the message before (the streamed answer and its follow-ups), then is handled like any new message: `mentions`, @Names or the router decide who answers, and `maxBotTurns` counts afresh |
+| **unattended runs** (`run` conversations) | people cannot post there (`400 read_only`), so a run is never steered. A run asked to continue a conversation in use waits for it (up to 5 minutes, then fails with `turn_in_progress`) |
+| **bot-to-bot** (`bot-dm`) | a bot's message is a request for a reply, so it never joins a turn under way: a second `message_bot` to the same bot waits until the first is answered (up to 5 minutes), then gets its own turn. People cannot post there |
+
+**Several server processes.** A waiting message is a document in the conversation's partition, written only if the
+turn's lock is still held (one transaction). The process running the turn reads that partition when each step ends,
+so it does not matter which process accepted the message; the one that ends a turn looks again after releasing the
+lock, so a message that arrived at that moment is answered. A new message first waits up to 150 ms for a turn that
+is just finishing, so that it gets an ordinary streamed answer rather than a turn of its own on the server.
+
+**The prompt still only grows** (§9). The model receives the message as `[<time sent>]` + its parts, exactly what a
+later turn builds from the stored message, and the stored order is the order it was sent in. A steer therefore adds
+to the end of what the provider has cached and changes nothing before it; it costs the tokens of the message itself.
