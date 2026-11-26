@@ -245,8 +245,17 @@ function Charts({ folded, slots, periods, dimension, each, named }: ChartsProps)
         </ul>
       )}
       <div className="grid grid-cols-1 gap-3 wide:grid-cols-3">
-        <MetricCard title="Spend" value={cost.text} notes={[...(cost.text === "No price" && cost.note ? [cost.note] : []), ...spendNotes(total)]}>
-          <UsageChart label={`Spend per ${each} by ${dimensionLabel}`} periods={periods} series={series} value={value("spend")} format={money} />
+        <MetricCard title="Spend" value={cost.text} notes={spendNotes(total)}>
+          {total.costUsd === 0 && total.unpricedRequests > 0 ? (
+            // Nothing to draw: an empty chart would read as "nothing was spent".
+            <p className="m-0 flex h-[120px] items-center rounded-control bg-sunken px-4 text-[12.5px] text-subtle">
+              <span>
+                Nothing in this view has a known cost. Give these models a price on their <Link to="/models/profiles">profiles</Link> and later calls are estimated.
+              </span>
+            </p>
+          ) : (
+            <UsageChart label={`Spend per ${each} by ${dimensionLabel}`} periods={periods} series={series} value={value("spend")} format={money} />
+          )}
         </MetricCard>
         <MetricCard
           title="Tokens"
@@ -295,8 +304,8 @@ function SpendCell({ counters }: { counters: UsageCounters }) {
   const s = spend(counters);
   return (
     <span className="flex flex-col items-end">
-      <span className={cn("font-mono", s.text === "No price" && "font-sans text-subtle")}>{s.text}</span>
-      {s.note && <span className="text-[11.5px] text-subtle">{s.note}</span>}
+      <span className={cn("whitespace-nowrap font-mono", s.text === "No price" && "font-sans text-subtle")}>{s.text}</span>
+      {s.note && <span className="text-[11.5px] text-subtle shell:whitespace-nowrap">{s.note}</span>}
     </span>
   );
 }
@@ -351,7 +360,7 @@ function Breakdown({ folded, slots, dimension, named, onOpen }: { folded: Return
           <tbody>
             {rows.map(({ group, name }) => (
               <tr key={group.key} className="cursor-pointer hover:bg-sunken" onClick={() => onOpen(group.key)}>
-                <td className="max-w-[46vw] shell:max-w-[320px]">
+                <td className="max-w-[38vw] shell:max-w-[320px]">
                   <span className="flex min-w-0 items-center gap-2.5">
                     <span aria-hidden="true" className="size-2.5 shrink-0 rounded-[2px]" style={{ background: seriesColor(slots.get(group.key) ?? "other") }} />
                     <span className="flex min-w-0 flex-col">

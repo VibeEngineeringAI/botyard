@@ -97,6 +97,7 @@ describe("the words for a cost", () => {
     ]);
     expect(spendNotes(counters({ costUsd: 3, estimatedUsd: 3 }))).toEqual(["Estimated from the prices on your model profiles."]);
     expect(spendNotes(counters({ costUsd: 3 }))).toEqual(["As reported by the provider."]);
+    expect(spendNotes(counters({ unpricedRequests: 2, unpricedTokens: 900 }))).toEqual(["2 calls (900 tokens) to models with no price, so the cost is not known."]);
     expect(spendNotes(ZERO)).toEqual([]);
   });
   it("format amounts of any size", () => {

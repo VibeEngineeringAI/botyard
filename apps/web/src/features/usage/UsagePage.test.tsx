@@ -187,6 +187,18 @@ describe("UsagePage", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("draws no spend chart when nothing in the view has a known cost", async () => {
+    server();
+    renderWithProviders(<Harness initial={{ range: "30d", by: "bot", userId: "u_member" }} />);
+    await screen.findByRole("table", { name: "Usage by bot" });
+    const charts = within(screen.getByRole("region", { name: "Usage over time" }));
+    expect(charts.getByText("No price")).toBeTruthy();
+    expect(charts.getByText("3 calls (10k tokens) to models with no price, so the cost is not known.")).toBeTruthy();
+    expect(charts.getByText(/Nothing in this view has a known cost/)).toBeTruthy();
+    // Tokens and requests are still drawn; spend is not, because an empty chart would say "nothing was spent".
+    expect(charts.getAllByRole("img").map((chart) => chart.getAttribute("aria-label"))).toEqual(["Tokens per day by bot", "Requests per day by bot"]);
+  });
+
   it("reads out one column of a chart with the arrow keys", async () => {
     server();
     renderWithProviders(<Harness initial={{ range: "7d", by: "bot" }} />);

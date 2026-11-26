@@ -247,7 +247,7 @@ export function spendNotes(c: UsageCounters): string[] {
   if (c.estimatedUsd > 0 && reported > 1e-9) notes.push(`${money(c.estimatedUsd)} estimated from your price lists, ${money(reported)} reported by the provider.`);
   else if (c.estimatedUsd > 0) notes.push("Estimated from the prices on your model profiles.");
   else if (c.costUsd > 0) notes.push("As reported by the provider.");
-  if (c.unpricedRequests > 0) notes.push(`Not included: ${calls(c.unpricedRequests)} (${tokens(c.unpricedTokens)} tokens) to models with no price.`);
+  if (c.unpricedRequests > 0) notes.push(`${c.costUsd > 0 ? "Not included: " : ""}${calls(c.unpricedRequests)} (${tokens(c.unpricedTokens)} tokens) to models with no price${c.costUsd > 0 ? "" : ", so the cost is not known"}.`);
   return notes;
 }
 
