@@ -3,7 +3,7 @@ import { createKernel, fetchDistro, openDisk, type KernelHandle, type Subprocess
 import type { ComputerSpec, ExecOptions, ExecResult } from "@botyard/core";
 import { copyImageSync, DiskError, prepareDisk } from "./disk.ts";
 import { createNetPolicy, filteredBackend, type NetPolicySpec } from "./netfilter.ts";
-import { outputLimit, truncated } from "./provider.ts";
+import { guestFileLimit, outputLimit, truncated } from "./provider.ts";
 
 export type Request =
   | { op: "boot"; spec: ComputerSpec; disk: string; net: NetPolicySpec }
@@ -61,6 +61,36 @@ async function run(command: string, options: ExecOptions): Promise<ExecResult> {
   }
 }
 
+async function readGuestFile(path: string): Promise<Buffer> {
+  const signal = AbortSignal.timeout(10_000);
+  // An initial check avoids opening a FIFO. Check the opened descriptor again in
+  // case the path changed, and read that descriptor rather than reopening the path.
+  const script = '[ -f "$1" ] && exec 3<"$1" && [ -f /proc/self/fd/3 ] && exec cat <&3';
+  const child = await vm.spawn("sh", ["-c", script, "sh", path], { pty: false, signal });
+  const stop = () => child.kill("SIGKILL");
+  signal.addEventListener("abort", stop, { once: true });
+  try {
+    signal.throwIfAborted();
+    await child.stderr.cancel();
+    // Enforce the byte and time limits on this side of the VM boundary.
+    const buffer = Buffer.allocUnsafe(guestFileLimit);
+    let size = 0;
+    await child.stdout.pipeTo(new WritableStream({
+      write(chunk) {
+        if (chunk.byteLength > guestFileLimit - size) throw new Error("The guest file exceeds 5 MiB.");
+        buffer.set(chunk, size);
+        size += chunk.byteLength;
+      },
+    }), { signal });
+    const end = await child.ended;
+    if (end.type !== "exit" || end.code !== 0) throw new Error("Could not read a regular guest file.");
+    return buffer.subarray(0, size);
+  } finally {
+    signal.removeEventListener("abort", stop);
+    await child.close();
+  }
+}
+
 async function handle(request: Request) {
   switch (request.op) {
     case "boot": {
@@ -87,11 +117,7 @@ async function handle(request: Request) {
       return;
     case "stop": vm.write("poweroff\n"); return;
     case "exec": return run(request.command, request.options);
-    case "read": {
-      const value = await vm.exec("cat", ["--", request.path], { encoding: "buffer" });
-      if (value.exitCode !== 0) throw new Error("Could not read the guest file.");
-      return value.stdout;
-    }
+    case "read": return readGuestFile(request.path);
     case "write": {
       const value = await vm.exec("sh", ["-c", 'cat > "$1"', "sh", request.path], { input: request.content });
       if (value.exitCode !== 0) throw new Error("Could not write the guest file.");
@@ -121,7 +147,9 @@ process.on("message", async (message: (Request & { id: number }) | { op: "watchd
     process.send?.({ id: message.id, value });
   } catch (error) {
     // Guest output, paths, environment and commands may contain secrets. A DiskError holds only sizes.
-    const safe = error instanceof DiskError ? error.message : "The computer could not complete the " + message.op + " operation.";
+    const safe = error instanceof DiskError ? error.message : message.op === "read"
+      ? "Could not read the file. Choose a regular guest file up to 5 MiB that can be read within 10 seconds."
+      : "The computer could not complete the " + message.op + " operation.";
     process.send?.({ id: message.id, error: safe });
   }
 });

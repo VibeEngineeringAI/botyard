@@ -194,6 +194,7 @@ Tools a bot may have (only those that apply to it):
 | `computer_exec` | `{ command, cwd?, timeoutMs? }` | `{ exitCode: number \| null, stdout, stderr, timedOut, truncated: boolean }` |
 | `computer_write_file` | `{ path, content }` | `{ ok: true, path, bytes }` |
 | `computer_read_file` | `{ path }` | `{ path, content, bytes, truncated }` |
+| `computer_show_image` | `{ path, alt }` | `{ imageId, alt, width, height, bytes }` |
 | `message_bot` | `{ bot, message }` (bot name or id) | `{ botId, botName, conversationId, reply }` |
 | `load_skill` | `{ name }` | `{ name, instructions, files: string[] }` |
 | `create_skill` | `{ name, description, instructions }` | `{ id, name, created }` |
@@ -553,3 +554,23 @@ is just finishing, so that it gets an ordinary streamed answer rather than a tur
 **The prompt still only grows** (§9). The model receives the message as `[<time sent>]` + its parts, exactly what a
 later turn builds from the stored message, and the stored order is the order it was sent in. A steer therefore adds
 to the end of what the provider has cached and changes nothing before it; it costs the tokens of the message itself.
+
+## Images from the bot's computer
+
+In a human-readable chat with computer use enabled, `computer_show_image({ path, alt })`
+publishes a PNG from the current bot's leased VM to this conversation. The bot's disk is
+shared across its conversations. Everyone who can read the destination conversation can
+see the published image. The tool result contains `{ imageId, alt, width, height, bytes }`.
+The stored copy remains available after the VM stops and is deleted with the chat.
+
+`GET /api/conversations/:id/images/:imageId` serves the re-encoded PNG to current readers
+with private, no-store caching. A missing image or inaccessible conversation returns 404.
+Clients use their authenticated API fetch and display the resulting blob. No guest URL or
+storage credential is needed. Input and output are limited to 5 MiB. Supported PNGs are
+static and non-interlaced, with up to 4,194,304 pixels and at most 8192 pixels per side.
+The decoder applies EXIF rotation and mirroring to the pixels. It converts profiled colors
+to sRGB and preserves numeric gamma and chromaticity when those define the source colors.
+Chat stores an 8-bit preview. EXIF, embedded profiles and text are removed. Animated PNGs
+require the bot to export one frame. HDR PNGs require an SDR sRGB export.
+If a freshly encoded preview exceeds 5 MiB, the server tries an exact palette of up to
+256 RGBA colors. If that cannot fit, the tool reports the encoded size and dimensions.

@@ -374,6 +374,18 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         return c.json(shapeConversation(viewer, conversation), 201);
       });
 
+      app.get("/api/conversations/:id/images/:imageId", async (c) => {
+        const { id, imageId } = c.req.param();
+        await readableConversation(ctx, viewerOf(c), id);
+        if (!/^img_[0-9a-hjkmnp-tv-z]{26}$/.test(imageId)) throw notFound("Image");
+        const image = await ctx.objects.get(keys.messageParts(id, imageId));
+        if (!image) throw notFound("Image");
+        return c.body(image.body, 200, {
+          "Content-Type": "image/png", "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "private, no-store", "Content-Security-Policy": "default-src 'none'; sandbox",
+        });
+      });
+
       app.get("/api/conversations/:id", async (c) => c.json(shapeConversation(viewerOf(c), await readableConversation(ctx, viewerOf(c), c.req.param("id")))));
 
       app.get("/api/conversations/:id/people", async (c) => {

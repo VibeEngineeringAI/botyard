@@ -7,10 +7,12 @@ import { cn } from "../../lib/cn.ts";
 import { BotAvatar, Button, Icon, Pill, Spinner } from "../../ui/index.ts";
 import { useDetailOpen } from "./detailState.ts";
 import { ChoiceCard, SetupLine } from "./choices.tsx";
+import { ComputerImage } from "./ComputerImage.tsx";
 import { HtmlFrame } from "./htmlFrame/HtmlFrame.tsx";
 import { num, splitMcpName, str, toolStatus, type ToolStatus, type ToolView } from "./tools.ts";
 
 export interface ToolContext {
+  conversationId?: string;
   /** The bot that made the call. */
   bot?: Bot;
   /** Display name of that bot's computer, e.g. `atlas-01`. */
@@ -34,6 +36,13 @@ export function ToolCall({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
       return <ChoiceCard view={view} />;
     case "setup":
       return <SetupLine view={view} />;
+    case "image": {
+      const output = view.output as { imageId?: unknown; alt?: unknown } | null;
+      if (toolStatus(view) !== "done" || !ctx.conversationId || typeof output?.imageId !== "string"
+        || !/^img_[0-9a-hjkmnp-tv-z]{26}$/.test(output.imageId)) return <GenericBlock view={view} />;
+      return <ComputerImage key={`${ctx.conversationId}/${output.imageId}`} conversationId={ctx.conversationId}
+        imageId={output.imageId} alt={str(output.alt) ?? "Computer image"} />;
+    }
     case "html":
       return <HtmlFrame view={view} />;
     default:
