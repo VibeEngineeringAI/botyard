@@ -5,6 +5,7 @@ import { clockTime } from "../../lib/format.ts";
 import { clickableUrl } from "../../lib/remoteMedia.ts";
 import { BotAvatar, Icon, IconButton, Menu, SafeImage, Spinner, UserAvatar } from "../../ui/index.ts";
 import { ImageInsideLink } from "../../ui/SafeImage.tsx";
+import { DetailKey, useDetailOpen } from "./detailState.ts";
 import { ApprovalCard } from "./ApprovalCard.tsx";
 import { answerModel } from "./modelInfo.ts";
 import { ToolCall, type ToolContext } from "./ToolCall.tsx";
@@ -175,9 +176,14 @@ function BotMessage({ message, bot, bots, computerName, streaming, turnLabel, sh
             {!streaming && <MessageMenu pinned={!!message.metadata?.pinned} onTogglePin={onTogglePin} label={`${name}'s message`} />}
           </span>
         </div>
-        {message.parts.map((p, i) => (
-          <PartView key={partKey(p, i)} part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} />
-        ))}
+        {message.parts.map((p, i) => {
+          const key = `botyard.chat.detail.${JSON.stringify([message.id, partKey(p, i)])}`;
+          return (
+            <DetailKey key={key} value={key}>
+              <PartView part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} />
+            </DetailKey>
+          );
+        })}
         {streaming && (!lastPart || showsNothing(lastPart)) && <Thinking />}
         {message.metadata?.incomplete && !streaming && !message.parts.some((p) => p.type === "data-botyard-status") && (
           <IncompleteMarker reason="error" />
@@ -333,10 +339,14 @@ function IncompleteMarker({ reason, error }: { reason: string; error?: string })
 
 /** The model's reasoning, collapsed. Nothing at all when there is no text: a disclosure must not open onto nothing. */
 export function Reasoning({ text, streaming }: { text: string; streaming?: boolean }) {
+  const [open, remember] = useDetailOpen(false);
   if (!text.trim()) return null;
   return (
-    <details className="group rounded-panel text-[13px] text-subtle">
-      <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 rounded-control py-0.5 hover:text-ink [&::-webkit-details-marker]:hidden">
+    <details open={open} className="group rounded-panel text-[13px] text-subtle">
+      <summary onClick={(event) => {
+        event.preventDefault();
+        remember(!open);
+      }} className="inline-flex cursor-pointer list-none items-center gap-1.5 rounded-control py-0.5 hover:text-ink [&::-webkit-details-marker]:hidden">
         <Icon.ChevronRight size={14} className="transition-transform group-open:rotate-90" />
         <Icon.Brain size={14} />
         {streaming ? "Thinking…" : "Reasoning"}

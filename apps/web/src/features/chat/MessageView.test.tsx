@@ -40,6 +40,34 @@ describe("MessageView", () => {
     expect(details.open).toBe(false);
   });
 
+  it("restores manual disclosure choices after remounting the same message", async () => {
+    const message = { ...botMessage([
+      { type: "reasoning", text: "Checking assumptions", state: "done" },
+      { type: "tool-computer_exec", toolCallId: "exec", state: "output-available", input: { command: "pwd" }, output: { stdout: "/tmp" } },
+      { type: "tool-show_html", toolCallId: "page", state: "output-available", input: { html: "<p>Result</p>" }, output: {} },
+    ]), id: "remember-details" };
+    const first = show(message);
+    await userEvent.click(await screen.findByText("Reasoning"));
+    await userEvent.click(screen.getByRole("button", { name: "Collapse" }));
+    await userEvent.click(screen.getByRole("button", { name: "Source" }));
+    first.unmount();
+
+    const restored = show(message);
+    const summary = await screen.findByText("Reasoning");
+    expect(summary.closest("details")!.open).toBe(true);
+    expect(screen.getByRole("button", { name: "Hide source" })).toBeTruthy();
+    expect(screen.queryByText(/\$ pwd/)).toBeNull();
+    await userEvent.click(summary);
+    restored.unmount();
+
+    const closed = show(message);
+    expect((await screen.findByText("Reasoning")).closest("details")!.open).toBe(false);
+    closed.unmount();
+    show({ ...message, id: "another-message" });
+    expect(await screen.findByText(/\$ pwd/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Source" })).toBeTruthy();
+  });
+
   // What a model that keeps its reasoning to itself stores: the part and the provider's signature, no text.
   const sealed = { type: "reasoning", text: "", state: "done", providerMetadata: { anthropic: { signature: "c2VhbGVk" } } };
 

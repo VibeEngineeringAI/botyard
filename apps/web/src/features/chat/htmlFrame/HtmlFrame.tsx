@@ -8,6 +8,7 @@ import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { useTheme } from "../../../lib/theme.ts";
 import { MediaViewer } from "../../../ui/MediaViewer.tsx";
 import { Icon } from "../../../ui/index.ts";
+import { useDetailOpen } from "../detailState.ts";
 import { str, type ToolView } from "../tools.ts";
 import { buildFrame, FRAME_MIN_HEIGHT, FRAME_SANDBOX, openableLink, readFrameMessage } from "./document.ts";
 
@@ -44,7 +45,7 @@ export function HtmlFrame({ view }: { view: ToolView }) {
   const budget = useRef(MESSAGE_BUDGET);
   const [height, setHeight] = useState(STARTING_HEIGHT);
   const [link, setLink] = useState<string | null>(null);
-  const [showSource, setShowSource] = useState(false);
+  const [showSource, setShowSource] = useDetailOpen(false);
 
   useEffect(() => {
     if (!doc) return;
@@ -150,7 +151,7 @@ export function HtmlFrame({ view }: { view: ToolView }) {
           className="shrink-0 cursor-zoom-in rounded-control px-1.5 py-0.5 font-medium text-ink hover:bg-sunken">
           Expand
         </button>}
-        <button type="button" aria-expanded={showSource} onClick={() => setShowSource((open) => !open)} className="shrink-0 cursor-pointer rounded-control px-1.5 py-0.5 font-medium text-ink hover:bg-sunken">
+        <button type="button" aria-expanded={showSource} onClick={() => setShowSource(!showSource)} className="shrink-0 cursor-pointer rounded-control px-1.5 py-0.5 font-medium text-ink hover:bg-sunken">
           {showSource ? "Hide source" : "Source"}
         </button>
       </figcaption>
