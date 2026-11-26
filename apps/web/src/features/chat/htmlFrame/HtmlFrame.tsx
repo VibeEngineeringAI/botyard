@@ -4,7 +4,7 @@
  * and sanitize.ts. This component only places the frame and listens to the
  * frame’s size reports and clicks on links or graphics.
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { useTheme } from "../../../lib/theme.ts";
 import { MediaViewer } from "../../../ui/MediaViewer.tsx";
 import { Icon } from "../../../ui/index.ts";
@@ -38,6 +38,7 @@ export function HtmlFrame({ view }: { view: ToolView }) {
   const doc = useMemo(() => (ready && html ? buildFrame(html, theme) : null), [ready, html, theme]);
 
   const [expanded, setExpanded] = useState(false);
+  const isExpanded = useEffectEvent(() => expanded);
   const expandButton = useRef<HTMLButtonElement>(null);
   const frame = useRef<HTMLIFrameElement>(null);
   const budget = useRef(MESSAGE_BUDGET);
@@ -66,7 +67,7 @@ export function HtmlFrame({ view }: { view: ToolView }) {
       const message = readFrameMessage(event.data);
       if (!message) return;
       if (message.kind === "size") {
-        if (expanded) return;
+        if (isExpanded()) return;
         heard = true;
         pending = message.height;
         const wait = RESIZE_EVERY_MS - (Date.now() - lastApplied);
@@ -81,14 +82,14 @@ export function HtmlFrame({ view }: { view: ToolView }) {
     };
     window.addEventListener("message", onMessage);
     const silent = setTimeout(() => {
-      if (!expanded && !heard) setHeight(SILENT_HEIGHT);
+      if (!heard) setHeight(SILENT_HEIGHT);
     }, SILENT_AFTER_MS);
     return () => {
       window.removeEventListener("message", onMessage);
       clearTimeout(silent);
       clearTimeout(timer);
     };
-  }, [doc, expanded]);
+  }, [doc]);
 
   if (failed) {
     return (
@@ -153,18 +154,16 @@ export function HtmlFrame({ view }: { view: ToolView }) {
           {showSource ? "Hide source" : "Source"}
         </button>
       </figcaption>
-      {doc && expanded && (
-        <>
-          <div aria-hidden="true" style={{ height }} />
-          <MediaViewer title={title} onClose={() => {
+      {expanded && <div aria-hidden="true" style={{ height }} />}
+      {doc && (
+        <MediaViewer expanded={expanded} title={title} notice={expanded && linkNotice}
+          onClose={() => {
             setExpanded(false);
             expandButton.current?.focus();
-          }} notice={linkNotice}>
-            {page}
-          </MediaViewer>
-        </>
+          }}>
+          {page}
+        </MediaViewer>
       )}
-      {doc && !expanded && page}
       {!doc && (
         <p role="note" className="m-0 px-3 py-2.5 text-[13px] text-subtle">
           This page can&rsquo;t be shown safely in this browser, so it isn&rsquo;t shown. Its source is below.

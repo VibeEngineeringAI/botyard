@@ -1,4 +1,4 @@
-import { useId, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useId, useMemo, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { MediaViewer } from "../../ui/MediaViewer.tsx";
 import { cn } from "../../lib/cn.ts";
 import { niceCeiling, periodLabel } from "./logic.ts";
@@ -26,18 +26,19 @@ export interface UsageChartProps {
 
 export function UsageChart(props: UsageChartProps) {
   const [open, setOpen] = useState(false);
-  return <>
+  return (
     <div className="flex flex-col gap-1">
-      <ChartPlot {...props} onExpand={() => setOpen(true)} />
+      {open && <div aria-hidden="true" className="h-[140px]" />}
+      <MediaViewer expanded={open} title={props.label} onClose={() => setOpen(false)}>
+        <ChartPlot {...props} className={open ? "h-full grid-rows-[1fr_auto] p-4" : props.className}
+          onExpand={open ? undefined : () => setOpen(true)} />
+      </MediaViewer>
       <button type="button" aria-haspopup="dialog" aria-label={`Enlarge ${props.label}`} onClick={() => setOpen(true)}
         className="touch-target self-end cursor-zoom-in rounded-control px-1.5 py-0.5 text-[12px] text-subtle hover:bg-sunken hover:text-ink">
         Enlarge
       </button>
     </div>
-    {open && <MediaViewer title={props.label} onClose={() => setOpen(false)}>
-      <ChartPlot {...props} className="h-full grid-rows-[1fr_auto] p-4" />
-    </MediaViewer>}
-  </>;
+  );
 }
 
 /**
@@ -48,10 +49,10 @@ export function UsageChart(props: UsageChartProps) {
 function ChartPlot({ label, periods, series, value, format, className, onExpand }: UsageChartProps & { onExpand?: () => void }) {
   const [active, setActive] = useState<number | null>(null);
   const readoutId = useId();
-  const columns = periods.map((period) => {
+  const columns = useMemo(() => periods.map((period) => {
     const values = series.map((s) => value(s.key, period));
     return { period, values, total: values.reduce((sum, v) => sum + v, 0) };
-  });
+  }), [periods, series, value]);
   const max = niceCeiling(Math.max(0, ...columns.map((c) => c.total)));
   const empty = columns.every((c) => c.total === 0);
   const dense = columns.length > 45;

@@ -1,9 +1,10 @@
 import { memo, type ReactNode } from "react";
-import { Streamdown, type Components } from "streamdown";
+import { Streamdown, defaultComponents, type Components } from "streamdown";
 import type { Bot } from "@botyard/core";
 import { clockTime } from "../../lib/format.ts";
 import { clickableUrl } from "../../lib/remoteMedia.ts";
 import { BotAvatar, Icon, IconButton, Menu, SafeImage, Spinner, UserAvatar } from "../../ui/index.ts";
+import { ImageInsideLink } from "../../ui/SafeImage.tsx";
 import { ApprovalCard } from "./ApprovalCard.tsx";
 import { answerModel } from "./modelInfo.ts";
 import { ToolCall, type ToolContext } from "./ToolCall.tsx";
@@ -243,6 +244,7 @@ export function Thinking({ label = "Thinking" }: { label?: string }) {
 
 /** Markdown images follow the same rule as attachments: only carried or same-server images load by themselves. */
 const markdownComponents: Components = {
+  a: (props) => <ImageInsideLink value={true}><defaultComponents.a {...props} /></ImageInsideLink>,
   img: ({ src, alt }) => <SafeImage src={src} alt={alt} className="max-h-[320px] max-w-full rounded-panel border border-line" />,
 };
 

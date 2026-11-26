@@ -226,6 +226,13 @@ describe("images in messages", () => {
     }
   });
 
+  it("keeps a linked markdown image inside its original link", async () => {
+    show(botMessage([{ type: "text", text: `[![Graph](/files/graph.png)](https://example.com/report)` }]));
+    const image = await screen.findByRole("img", { name: "Graph" });
+    expect(image.parentElement?.getAttribute("data-streamdown")).toBe("link");
+    expect(screen.queryByRole("button", { name: "Enlarge Graph" })).toBeNull();
+  });
+
   it("enlarges an image attachment, zooms and fits it, and reopens at the fitted size", async () => {
     show(botMessage([{ type: "file", mediaType: "image/png", filename: "Plot", url: PIXEL }]));
     const trigger = await screen.findByRole("button", { name: "Enlarge Plot" });

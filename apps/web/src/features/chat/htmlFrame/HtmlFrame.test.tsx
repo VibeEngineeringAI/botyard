@@ -43,14 +43,20 @@ describe("HtmlFrame", () => {
 
   it("opens a sandboxed viewer for a graphic clicked in its own frame", async () => {
     render(<HtmlFrame view={part()} />);
+    const originalFrame = frame();
+    const originalWindow = originalFrame.contentWindow;
     post({ botyardFrame: "expand" }, window);
     expect(screen.queryByRole("dialog")).toBeNull();
     post({ botyardFrame: "expand" }, frame().contentWindow);
     const dialog = screen.getByRole("dialog", { name: "Q3 sales" });
     expect(dialog.contains(frame())).toBe(true);
+    expect(frame() === originalFrame).toBe(true);
+    expect(frame().contentWindow === originalWindow).toBe(true);
     expect(frame().getAttribute("sandbox")).toBe("allow-scripts");
     await userEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(screen.queryByRole("dialog")).toBeNull();
+    expect(frame() === originalFrame).toBe(true);
+    expect(frame().contentWindow === originalWindow).toBe(true);
     expect(frame().srcdoc).toBe(built.doc);
   });
 

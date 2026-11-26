@@ -1,5 +1,5 @@
 import { Streamdown, defaultRehypePlugins, type Components } from "streamdown";
-import { SafeImage } from "../../ui/index.ts";
+import { ImageInsideLink, SafeImage } from "../../ui/SafeImage.tsx";
 
 /**
  * Item readmes come from the catalog or from third-party registries, so they
@@ -14,9 +14,11 @@ const rehypePlugins = Object.entries(defaultRehypePlugins)
 
 const components: Components = {
   a: ({ href, children }) => (
-    <a href={href} target="_blank" rel="noopener noreferrer nofollow" className="text-accent underline-offset-2 hover:underline">
-      {children}
-    </a>
+    <ImageInsideLink value={true}>
+      <a href={href} target="_blank" rel="noopener noreferrer nofollow" className="text-accent underline-offset-2 hover:underline">
+        {children}
+      </a>
+    </ImageInsideLink>
   ),
   img: ({ src, alt }) => (typeof src === "string" && src ? <SafeImage src={src} alt={alt} className="max-w-full rounded-panel" /> : null),
 };
