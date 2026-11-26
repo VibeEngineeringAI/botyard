@@ -312,3 +312,16 @@ it("prices a candidate at the provider's published price unless its profile sets
   });
 });
 
+it("removes a profile's own price with price: null and keeps it when the patch says nothing", async () => {
+  const a = await setup();
+  await provider(a.ctx.docs, "p", "openai");
+  const made = await a.profile("gpt-5.4-mini", { price: { inputPerMTok: 1, outputPerMTok: 2, cacheReadPerMTok: 0.5 } });
+  const patch = async (body: object) => (await (await a.request("PATCH", `profiles/${made.id}`, body)).json()) as ModelProfile;
+  expect((await patch({ label: "Mini" })).price).toEqual({ inputPerMTok: 1, outputPerMTok: 2, cacheReadPerMTok: 0.5 });
+  const cleared = await patch({ price: null });
+  expect(cleared).not.toHaveProperty("price");
+  expect(cleared.label).toBe("Mini");
+  expect((await a.ctx.docs.get<ModelProfile>(keys.workspace, keys.modelProfile(made.id)))!.data).not.toHaveProperty("price");
+  expect((await a.request("POST", "profiles", { label: "x", provider: "p", model: "m", tier: "small", price: null })).status).toBe(400);
+});
+

@@ -55,8 +55,10 @@ export function catalog(ctx: AppContext) {
     return mutate(async () => {
       const old = id ? await get<ModelProfile>(keys.modelProfile(id), "Model profile") : undefined;
       const now = ctx.now();
+      // A patch with `price: null` removes the profile's own price.
+      const { price, ...rest } = input;
       const profile = ModelProfile.parse({
-        createdAt: now, id: id ?? newId("mpf", now), ...old?.data, ...input, updatedAt: now,
+        createdAt: now, id: id ?? newId("mpf", now), ...old?.data, ...rest, ...(price === null ? { price: undefined } : price !== undefined ? { price } : {}), updatedAt: now,
       });
       const provider = await ctx.docs.get(ws, keys.provider(profile.provider));
       if (!provider) invalid(`Provider ${profile.provider} does not exist.`);
