@@ -120,11 +120,13 @@ async function until(what, fn, { timeoutMs = 120_000, intervalMs = 500 } = {}) {
 async function chat(conversationId, text, as = token) {
   let res;
   let body;
-  // The server releases a conversation just after the previous stream ends; PROTOCOL.md tells clients to retry a 409.
+  // One request, one streamed turn: `whenBusy: "refuse"` asks for a 409 instead of joining a turn that is
+  // still running (PROTOCOL.md §15). The server releases a conversation just after the previous stream ends.
   for (let attempt = 0; ; attempt++) {
     res = await request("POST", "/api/chat", {
       id: conversationId,
       message: { id: randomUUID(), role: "user", parts: [{ type: "text", text }] },
+      whenBusy: "refuse",
     }, { raw: true, as });
     body = await res.text();
     if (res.status !== 409 || !body.includes("turn_in_progress") || attempt >= 50) break;
@@ -221,6 +223,27 @@ async function memberSteps(run, botId, adminConversationId, state, computerId) {
     const found = modelKeysIn(chunks.filter((c) => c.messageMetadata).map((c) => c.messageMetadata));
     check(found.length === 0, `The member's chat stream carries model metadata: ${found.join(", ")}`);
     return `${reply.length} chars`;
+  });
+  await step("a message sent while the bot answers joins its turn, with no model fields", async () => {
+    const send = (text) => request("POST", "/api/chat", { id: conversation.id, message: { id: randomUUID(), role: "user", parts: [{ type: "text", text }] } }, { raw: true, as });
+    // The response starts when the turn has; the second message then finds the bot answering.
+    const first = await send("Tell me what you can do, in a few sentences.");
+    const second = await send("And keep it short.");
+    const accepted = await second.text();
+    const stream = await first.text();
+    check(second.status === 202, `A message sent during a turn answered ${second.status}, expected 202: ${brief(accepted)}`);
+    const waiting = JSON.parse(accepted).waiting;
+    check(waiting?.id && waiting.role === "user", `The 202 carries no waiting message: ${brief(accepted)}`);
+    check(modelKeysIn(waiting).length === 0 && !/"email"/.test(accepted), `The member's 202 carries more than the message: ${brief(accepted)}`);
+    const steered = stream.includes('"steering-message"');
+    const items = await until("the message to be read and answered", async () => {
+      const page = await api.get(`/api/conversations/${conversation.id}/messages?limit=50`, { as });
+      const at = page.items.findIndex((m) => m.role === "user" && m.parts.some((p) => p.text === "And keep it short."));
+      return { done: !page.waiting && at >= 0 && page.items.slice(at + 1).some((m) => m.role === "assistant"), value: page.items, seen: page };
+    }, { timeoutMs: 60_000 });
+    check(items.filter((m) => m.parts.some((p) => p.text === "And keep it short.")).length === 1, "The message was stored more than once.");
+    check(!JSON.stringify(items).includes("steering-message"), "A stored message contains a steering part.");
+    return steered ? "read at the bot's next step, in the same stream" : "answered in the next turn";
   });
   await step("member's messages carry no model or provider fields", async () => {
     const { items } = await api.get(`/api/conversations/${conversation.id}/messages?limit=50`, { as });
