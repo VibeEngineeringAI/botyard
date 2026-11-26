@@ -51,6 +51,12 @@ export function routingLog(ctx: AppContext, usage: UsageStore = usageStore(ctx, 
       } catch {
         ctx.log("models", "Could not look up whose conversation a call belongs to; it is counted for nobody.");
       }
+      try {
+        // So the stored call and the totals carry the same cost.
+        decision = await usage.priced(decision);
+      } catch {
+        ctx.log("models", "Could not look up a model's price; the call is stored without a cost.");
+      }
       await ctx.docs.put(partition(dayOf(idTime(decision.id))), keys.routingDecision(decision.id), decision,
         { condition: "absent", expiresAt: decision.at + retention * DAY });
       try {

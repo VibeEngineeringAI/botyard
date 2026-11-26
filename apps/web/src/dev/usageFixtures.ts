@@ -1,8 +1,9 @@
 /**
  * DEV ONLY. Usage figures for the fixture API: a year of made-up calls by the
  * fixture people and bots, folded the way the server folds its totals. One
- * model is priced by the provider, one from a price list and one has no price,
- * so every wording of a cost shows up.
+ * model's cost is reported by the provider, two are estimated from published
+ * prices and one (a local endpoint) has no price, so every wording of a cost
+ * shows up.
  */
 import type { RoutingDecision, TaskKind, UsageCounters, UsageDimension, UsageReport, UsageRow, UsageSubjectMonth } from "@botyard/core";
 
@@ -29,9 +30,10 @@ function random(seed: number) {
 }
 
 const MODELS = [
-  { provider: "p_or", model: "anthropic/claude-sonnet-5.5", in: 3, out: 15, cost: "reported" },
-  { provider: "p_ant", model: "claude-haiku-5-5", in: 1, out: 5, cost: "estimated" },
-  { provider: "p_oai", model: "gpt-5.4-mini", in: 0, out: 0, cost: "none" },
+  { provider: "p_or", model: "anthropic/claude-sonnet-5.5", in: 2, out: 10, cost: "reported" },
+  { provider: "p_ant", model: "claude-opus-5-5", in: 4, out: 20, cost: "estimated" },
+  { provider: "p_local", model: "qwen3-coder:30b", in: 0, out: 0, cost: "none" },
+  { provider: "p_oai", model: "gpt-5.4-mini", in: 0.75, out: 4.5, cost: "estimated" },
 ] as const;
 const PAIRS: { userId: string | null; botId: string; weight: number; task: TaskKind; model: number }[] = [
   { userId: "u_ada", botId: "b_atlas", weight: 1, task: "chat", model: 0 },
@@ -41,10 +43,10 @@ const PAIRS: { userId: string | null; botId: string; weight: number; task: TaskK
   { userId: "u_sam", botId: "b_pike", weight: 0.45, task: "chat", model: 2 },
   { userId: "u_ada", botId: "b_wren", weight: 0.35, task: "unattended", model: 1 },
   { userId: null, botId: "b_pike", weight: 0.25, task: "unattended", model: 2 },
-  { userId: "u_ada", botId: "b_atlas", weight: 0.2, task: "title", model: 1 },
-  { userId: "u_mo", botId: "b_juno", weight: 0.15, task: "classify", model: 1 },
-  { userId: "u_ada", botId: "b_atlas", weight: 0.1, task: "summarize", model: 1 },
-  { userId: "u_mo", botId: "b_juno", weight: 0.08, task: "review", model: 2 },
+  { userId: "u_ada", botId: "b_atlas", weight: 0.2, task: "title", model: 3 },
+  { userId: "u_mo", botId: "b_juno", weight: 0.15, task: "classify", model: 3 },
+  { userId: "u_ada", botId: "b_atlas", weight: 0.1, task: "summarize", model: 3 },
+  { userId: "u_mo", botId: "b_juno", weight: 0.08, task: "review", model: 3 },
 ];
 
 let cached: { hour: number; entries: Entry[] } | undefined;

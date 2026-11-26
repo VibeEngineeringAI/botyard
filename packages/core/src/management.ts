@@ -167,7 +167,10 @@ export const ModelProfile = z.object({
   supports: z
     .object({ tools: z.boolean().default(true), images: z.boolean().default(false), reasoning: z.boolean().default(false) })
     .default({ tools: true, images: false, reasoning: false }),
-  /** USD per million tokens. Used for cost estimates when the provider reports no cost. */
+  /**
+   * USD per million tokens. Used for cost estimates when the provider reports no cost. Absent: the
+   * provider's published price for the model is used where one is known (see pricing.ts).
+   */
   price: z
     .object({
       inputPerMTok: z.number().nonnegative(),
@@ -304,7 +307,8 @@ export const ModelProfileInput = ModelProfile.omit({ id: true, createdAt: true, 
   notes: true,
 });
 export type ModelProfileInput = z.input<typeof ModelProfileInput>;
-export const ModelProfilePatch = ModelProfileInput.partial();
+/** `price: null` removes the profile's own price, so the provider's published price applies again (see pricing.ts). */
+export const ModelProfilePatch = ModelProfileInput.partial().extend({ price: ModelProfileInput.shape.price.nullable() });
 export type ModelProfilePatch = z.input<typeof ModelProfilePatch>;
 
 export const ModelPolicyInput = ModelPolicy.omit({ id: true, createdAt: true, updatedAt: true, isDefault: true }).partial({

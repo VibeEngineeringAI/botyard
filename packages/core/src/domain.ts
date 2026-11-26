@@ -77,7 +77,11 @@ export const ComputerSpec = z.object({
   autoStart: z.boolean().default(false),
   /** Overrides the coordinator policy's idle timeout for this bot. */
   idleShutdownSeconds: z.number().int().min(10).max(86_400).optional(),
-  memoryMiB: z.number().int().min(64).max(4096).default(256),
+  /**
+   * Memory of the VM. On the host a running computer takes up to this plus about 190 MiB.
+   * 512 is the least a headless Chromium loads pages with; a shell and scripts need far less.
+   */
+  memoryMiB: z.number().int().min(64).max(4096).default(512),
   /**
    * Size of the data disk, which holds everything the computer changes (installed packages
    * included). A disk grows to this on the next boot; it is never made smaller. The server's

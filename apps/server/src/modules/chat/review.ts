@@ -19,6 +19,7 @@ import { experimental_decide, type Experimental_DecisionQuestion } from "ai";
 import {
   CompactionSettings,
   keys,
+  listPrice,
   mayManage,
   newId,
   reviewSettings,
@@ -31,7 +32,7 @@ import {
 } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import type { ChatEngine } from "./engine.ts";
-import { choiceOf, estimateTokens, providerKind, resolveDecisionModel, type Candidate } from "./router.ts";
+import { choiceOf, estimateCharge, estimateTokens, providerKind, resolveDecisionModel, type Candidate } from "./router.ts";
 import { planFor, policyFor, recordDecision } from "./routing.ts";
 import { inSetup, saveInstructions, writeInstructions } from "./setup.ts";
 import { addSpend, changeConversation, getBot, messageText, recentMessages } from "./store.ts";
@@ -161,8 +162,11 @@ async function decide(ctx: AppContext, engine: ChatEngine, bot: Bot, conversatio
         if (answer?.type === "boolean") answers[id] = answer.probability;
       }
       const usage = (result as { usage?: { inputTokens?: number; outputTokens?: number } }).usage ?? {};
-      const price = candidate.price;
-      const cost = price ? ((usage.inputTokens ?? 0) * price.inputPerMTok + (usage.outputTokens ?? 0) * price.outputPerMTok) / 1_000_000 : undefined;
+      // Charged like any other call: at the candidate's price, else the provider's published one
+      // (a candidate from the bot's pinned routing carries none), long-prompt tier included. A decision
+      // reports only its totals: input read from or written to a cache is charged as plain input.
+      const price = candidate.price ?? listPrice(kind, candidate.model);
+      const cost = price ? estimateCharge(price, { input: usage.inputTokens ?? 0, cacheRead: 0, cacheWrite: 0, output: usage.outputTokens ?? 0 }) : undefined;
       attempts.push({ ...choiceOf(candidate), ok: true, ms: ms() });
       await recordDecision(ctx, {
         id: newId("dec", ctx.now()), at: ctx.now(), task: "review", botId: bot.id, conversationId,
