@@ -110,7 +110,7 @@ export function UsageChart({ label, periods, series, value, format, className }:
                     <span className="font-mono font-medium">{format(v)}</span>
                   </span>
                 ))}
-                {series.length > 1 && (
+                {shown.values.filter((v) => v > 0).length > 1 && (
                   <span className="flex items-center justify-between gap-3 border-t border-line pt-1">
                     <span className="text-subtle">Total</span>
                     <span className="font-mono font-medium">{format(shown.total)}</span>
