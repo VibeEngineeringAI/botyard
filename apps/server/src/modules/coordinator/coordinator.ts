@@ -58,7 +58,7 @@ const positiveInt = (env: Record<string, string | undefined>, name: string, fall
 export function coordinatorLimits(env: Record<string, string | undefined>): CoordinatorLimits {
   return {
     maxMemoryMiB: positiveInt(env, "BOTYARD_COMPUTER_MAX_MEMORY_MIB", 1024),
-    maxDiskMiB: positiveInt(env, "BOTYARD_COMPUTER_MAX_DISK_MIB", 4096),
+    maxDiskMiB: positiveInt(env, "BOTYARD_COMPUTER_MAX_DISK_MIB", 5120),
     minFreeMiB: wholeNumber(env, "BOTYARD_COMPUTER_MIN_FREE_MIB", 1024, 0),
     maxRecords: positiveInt(env, "BOTYARD_COMPUTER_MAX_RECORDS", 50),
   };

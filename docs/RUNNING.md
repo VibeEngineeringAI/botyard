@@ -147,7 +147,7 @@ Prompts are built so that a conversation only ever appends to what was sent befo
 | `BOTYARD_COMPUTERS` | `unkernel` | `unkernel` for real VMs, `mock` for an in-process fake (tests, demos). Each keeps its own local disk file, so switching on one data dir is safe. |
 | `BOTYARD_COMPUTER_NET_ALLOW` | unset | Hosts, addresses or CIDR ranges (comma-separated) a computer may reach although they are private, e.g. a self-hosted model server: `192.168.1.50,10.20.0.0/16,models.lan`. A host name opens whatever addresses it resolves to when a guest looks it up, for as long as that computer runs, so only list names whose DNS you control; prefer an address or a narrow range. Ranges broader than /8 (IPv4) or /32 (IPv6) are refused at startup. |
 | `BOTYARD_COMPUTER_MAX_MEMORY_MIB` | `1024` | Most memory a bot's computer may boot with. A bot asking for more fails to start with a message saying so. |
-| `BOTYARD_COMPUTER_MAX_DISK_MIB` | `4096` | Largest data disk a bot's computer may boot with, and the largest disk image a restore accepts. A bot asking for more fails to start with a message saying so. |
+| `BOTYARD_COMPUTER_MAX_DISK_MIB` | `5120` | Largest data disk a bot's computer may boot with, and the largest disk image a restore accepts. A bot asking for more fails to start with a message saying so. |
 | `BOTYARD_COMPUTER_MIN_FREE_MIB` | `1024` | No computer starts while the data dir's volume has less free space than this; the refusal says so. `0` turns the check off. |
 | `BOTYARD_COMPUTER_MAX_RECORDS` | `50` | Most computers (one per bot that has used one) the workspace may hold. Each keeps its disk and one snapshot; deleting the bot frees both. |
 

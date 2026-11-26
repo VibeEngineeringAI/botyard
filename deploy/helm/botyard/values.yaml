@@ -98,9 +98,12 @@ storage:
 # unless changed, at most computers.maxDiskMiB). Nothing stops full disks from filling this
 # volume, which SQLite shares: allow for the disks you expect to fill, plus about half as
 # much again for snapshots when objects.driver is fs.
+# The size applies when the claim is first made. Whether it can be raised later, and whether
+# it is enforced at all, depends on the storage class: k3s's local-path does neither (a claim
+# there is a folder on the node's disk, limited only by that disk).
 persistence:
   enabled: true
-  size: 10Gi
+  size: 30Gi
   storageClass: ""      # "" uses the cluster default
   accessMode: ReadWriteOnce
   existingClaim: ""
@@ -112,7 +115,7 @@ computers:
   # Largest data disk one bot's computer may ask for (a new bot asks for 2048). A disk takes
   # only what is written to it, on the data volume; with objects.driver fs its compressed
   # snapshot is there too. Size the volume for the disks you expect to be filled.
-  maxDiskMiB: 4096
+  maxDiskMiB: 5120
   maxRecords: 50
   # Private hosts or CIDR ranges computers MAY reach. By default they can reach the public
   # internet only: loopback, link-local (cloud metadata) and private ranges, which include

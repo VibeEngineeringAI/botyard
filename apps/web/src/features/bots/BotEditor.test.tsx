@@ -87,7 +87,7 @@ describe("BotEditor", () => {
     const disk = (await screen.findByRole("combobox", { name: "Disk" })) as HTMLSelectElement;
     expect(disk.selectedOptions[0]!.textContent).toBe("2 GiB");
     // Nothing below the 1 GiB disk the computer already has.
-    expect([...disk.options].map((o) => o.textContent)).toEqual(["1 GiB", "2 GiB", "4 GiB", "8 GiB", "16 GiB"]);
+    expect([...disk.options].map((o) => o.textContent)).toEqual(["1 GiB", "2 GiB", "4 GiB", "5 GiB"]);
     await userEvent.selectOptions(disk, "4096");
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(server.writes()).toHaveLength(1));

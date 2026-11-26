@@ -29,9 +29,11 @@ ingress:
 web:
   hsts: true
 
-# local-path volumes live on one node, so the server pod stays on that node.
+# local-path volumes live on one node, so the server pod stays on that node. The size is only
+# a label there: the volume is a folder on the node's disk and can use all of it, and the claim
+# cannot be resized, so leave this as it was at install when upgrading.
 persistence:
-  size: 10Gi
+  size: 30Gi
 
 # Files on an S3-compatible store in the cluster instead of the volume (SeaweedFS, MinIO):
 # storage:

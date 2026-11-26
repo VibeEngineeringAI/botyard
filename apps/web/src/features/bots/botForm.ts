@@ -16,7 +16,8 @@ export const BOT_COLORS = ["#3867C8", "#16856B", "#B95528", "#854FB2", "#B43567"
 export const BOT_GLYPHS: BotGlyph[] = ["circle", "triangle", "square", "hex", "bars", "diamond", "ring", "cross"];
 export const MAX_FALLBACKS = 8;
 export const MEMORY_CHOICES = [64, 128, 256, 512, 1024, 2048, 4096] as const;
-export const DISK_CHOICES = [256, 512, 1024, 2048, 4096, 8192, 16384] as const;
+/** Up to the server's default ceiling (BOTYARD_COMPUTER_MAX_DISK_MIB). A larger size set through the API still shows. */
+export const DISK_CHOICES = [256, 512, 1024, 2048, 4096, 5120] as const;
 
 /** Tools the server knows that a bot can be made to ask before using. */
 export const KNOWN_TOOLS: { name: string; description: string }[] = [
