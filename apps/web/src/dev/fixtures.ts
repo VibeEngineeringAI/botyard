@@ -35,7 +35,7 @@ T0.setHours(10, 40, 0, 0);
 const at = (min: number) => T0.getTime() + min * 60_000;
 
 const routing = (model: string) => ({ primary: { provider: "p_or", model }, fallbacks: [] });
-const computer = (memoryMiB = 256) => ({ enabled: true, autoStart: false, memoryMiB, distro: "alpine" as const, network: true, idleShutdownSeconds: 600 });
+const computer = (memoryMiB = 256) => ({ enabled: true, autoStart: false, memoryMiB, diskMiB: 2048, distro: "alpine" as const, network: true, idleShutdownSeconds: 600 });
 const bot = (id: string, name: string, role: string, color: string, glyph: Bot["glyph"], model: string, hasComputer = true): Bot => ({
   id,
   name,

@@ -386,7 +386,7 @@ function Snapshot({ c }: { c: Computer }) {
   return (
     <span className="flex flex-col font-mono leading-tight" title={new Date(c.lastSnapshot.at).toLocaleString()}>
       <span>{shortWhen(c.lastSnapshot.at)}</span>
-      <span className="text-[12px] text-subtle">{bytes(c.lastSnapshot.bytes)}</span>
+      <span className="text-[12px] text-subtle">{bytes(c.lastSnapshot.storedBytes ?? c.lastSnapshot.bytes)}</span>
     </span>
   );
 }
@@ -491,7 +491,7 @@ function Actions({ c, bot, onStop, onExec }: { c: Computer; bot?: Bot; onStop: (
   });
   const snapshot = useMutation({
     mutationFn: () => api.computers.snapshot(c.id),
-    onSuccess: (r) => (refresh(), toast.success(r.lastSnapshot ? `Snapshot saved (${bytes(r.lastSnapshot.bytes)}).` : "Snapshot saved.")),
+    onSuccess: (r) => (refresh(), toast.success(r.lastSnapshot ? `Snapshot saved (${bytes(r.lastSnapshot.storedBytes ?? r.lastSnapshot.bytes)}).` : "Snapshot saved.")),
     onError: (err) => toast.error(errorMessage(err)),
   });
   const startable = c.state === "stopped" || c.state === "failed";

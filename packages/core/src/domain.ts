@@ -68,6 +68,9 @@ export type ModelRouting = z.infer<typeof ModelRouting>;
 export const BotGlyph = z.enum(["circle", "triangle", "square", "hex", "bars", "diamond", "ring", "cross"]);
 export type BotGlyph = z.infer<typeof BotGlyph>;
 
+/** Data disk size of a bot that has none set: bots saved before the setting existed, and new ones. */
+export const DEFAULT_COMPUTER_DISK_MIB = 2048;
+
 export const ComputerSpec = z.object({
   enabled: z.boolean().default(true),
   /** Boot the computer when the bot gets its first message instead of on first tool use. */
@@ -75,6 +78,12 @@ export const ComputerSpec = z.object({
   /** Overrides the coordinator policy's idle timeout for this bot. */
   idleShutdownSeconds: z.number().int().min(10).max(86_400).optional(),
   memoryMiB: z.number().int().min(64).max(4096).default(256),
+  /**
+   * Size of the data disk, which holds everything the computer changes (installed packages
+   * included). A disk grows to this on the next boot; it is never made smaller. The server's
+   * own ceiling (BOTYARD_COMPUTER_MAX_DISK_MIB) applies at boot.
+   */
+  diskMiB: z.number().int().min(64).max(65_536).default(DEFAULT_COMPUTER_DISK_MIB),
   distro: z.enum(["alpine", "debian", "none"]).default("alpine"),
   network: z.boolean().default(true),
 });
@@ -260,6 +269,8 @@ export const Computer = z.object({
   state: ComputerState,
   provider: z.enum(["unkernel", "mock"]),
   memoryMiB: z.number(),
+  /** Size of the data disk as of the last boot. Unset on computers last booted before disks had a size setting (64 MiB then). */
+  diskMiB: z.number().optional(),
   distro: z.string(),
   leases: z.array(Lease).default([]),
   /** Which coordinator process hosts the running VM. Unset when stopped. */
@@ -270,7 +281,14 @@ export const Computer = z.object({
   idleSince: z.number().optional(),
   /** When the coordinator plans to stop it if it stays idle. */
   shutdownAt: z.number().optional(),
-  lastSnapshot: z.object({ key: z.string(), at: z.number(), bytes: z.number() }).optional(),
+  lastSnapshot: z.object({
+    key: z.string(),
+    at: z.number(),
+    /** Size of the disk image the snapshot holds. */
+    bytes: z.number(),
+    /** Size of the stored object when the image was compressed for storage. Unset: stored as it is. */
+    storedBytes: z.number().optional(),
+  }).optional(),
   error: z.string().optional(),
   createdAt: z.number(),
   updatedAt: z.number(),

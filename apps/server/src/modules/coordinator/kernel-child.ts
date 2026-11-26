@@ -1,10 +1,7 @@
 // One inline kernel per child. Synchronous disk copying here also pauses guest execution.
-import { constants, copyFileSync, existsSync } from "node:fs";
-import { open, rename, rm } from "node:fs/promises";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { createKernel, fetchDistro, openDisk, type KernelHandle, type Subprocess } from "unkernel/node";
 import type { ComputerSpec, ExecOptions, ExecResult } from "@botyard/core";
+import { copyImageSync, DiskError, prepareDisk } from "./disk.ts";
 import { createNetPolicy, filteredBackend, type NetPolicySpec } from "./netfilter.ts";
 import { outputLimit, truncated } from "./provider.ts";
 
@@ -68,15 +65,7 @@ async function handle(request: Request) {
   switch (request.op) {
     case "boot": {
       disk = request.disk;
-      if (!existsSync(disk)) {
-        const tmp = disk + ".new-" + process.pid;
-        const file = await open(tmp, "wx", 0o600);
-        try {
-          try { await file.truncate(64 * 1024 ** 2); } finally { await file.close(); }
-          await promisify(execFile)("mkfs.ext4", ["-q", "-L", "kwdata", tmp]);
-          await rename(tmp, disk);
-        } finally { await rm(tmp, { force: true }); }
-      }
+      const prepared = await prepareDisk(disk, request.spec.diskMiB);
       const { distro, network, memoryMiB } = request.spec;
       vm = await createKernel({
         distro: distro === "none" ? undefined : await fetchDistro(distro),
@@ -85,13 +74,16 @@ async function handle(request: Request) {
       void vm.exited.then(exit => process.exit(exit.code));
       const mounts = await vm.exec("cat", ["/proc/mounts"]);
       if (!/^\S+ \/data ext4 rw[, ]/m.test(mounts.stdout)) throw new Error("The guest data disk did not mount.");
-      return;
+      return prepared;
     }
     case "sync":
       // The kernel runs on this thread, so the synchronous copy right after the
       // flush is one point in the guest's time: a crash-consistent image.
       if (!await vm.sync()) throw new Error("The guest disk did not flush.");
-      copyFileSync(disk, request.path, constants.COPYFILE_FICLONE);
+      copyImageSync(disk, request.path);
+      // Without copy-on-write the copy takes as long as the disk's data. The parent kept renewing
+      // meanwhile, but an overdue watchdog would fire before those renewals are read: let them in first.
+      if (watchdogAt - Date.now() < watchdogGraceMs) armWatchdog(watchdogGraceMs);
       return;
     case "stop": vm.write("poweroff\n"); return;
     case "exec": return run(request.command, request.options);
@@ -109,19 +101,27 @@ async function handle(request: Request) {
 }
 // The parent can be suspended independently of its children. Let the guest
 // exit before another host can reclaim its disk after a missed heartbeat.
-let watchdog = setTimeout(() => process.exit(1), 25_000);
+const watchdogGraceMs = 2000;
+let watchdog: NodeJS.Timeout | undefined;
+let watchdogAt = 0;
+function armWatchdog(remainingMs: number) {
+  clearTimeout(watchdog);
+  watchdogAt = Date.now() + remainingMs;
+  watchdog = setTimeout(() => process.exit(1), remainingMs);
+}
+armWatchdog(25_000);
 process.on("disconnect", () => process.exit(1));
 process.on("message", async (message: (Request & { id: number }) | { op: "watchdog"; remainingMs: number }) => {
   if (message.op === "watchdog") {
-    clearTimeout(watchdog);
-    watchdog = setTimeout(() => process.exit(1), message.remainingMs);
+    armWatchdog(message.remainingMs);
     return;
   }
   try {
     const value = await handle(message);
     process.send?.({ id: message.id, value });
-  } catch {
-    // Guest output, paths, environment and commands may contain secrets.
-    process.send?.({ id: message.id, error: "The computer could not complete the " + message.op + " operation." });
+  } catch (error) {
+    // Guest output, paths, environment and commands may contain secrets. A DiskError holds only sizes.
+    const safe = error instanceof DiskError ? error.message : "The computer could not complete the " + message.op + " operation.";
+    process.send?.({ id: message.id, error: safe });
   }
 });

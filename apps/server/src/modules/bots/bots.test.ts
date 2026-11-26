@@ -287,6 +287,31 @@ describe("first run", () => {
   });
 });
 
+describe("computer disk size", () => {
+  it("defaults to 2 GiB, grows freely and refuses a size below the disk the computer already has", async () => {
+    const { call, ctx } = await start({});
+    expect((await call("GET", "bots/bot_atlas")).computer.diskMiB).toBe(2048);
+    // Nothing has booted yet: any size is only a wish.
+    expect((await call("PATCH", "bots/bot_atlas", { computer: { diskMiB: 4096 } })).computer.diskMiB).toBe(4096);
+    expect((await call("PATCH", "bots/bot_atlas", { computer: { diskMiB: 1024 } })).computer.diskMiB).toBe(1024);
+    await call("PATCH", "bots/bot_atlas", { computer: { diskMiB: 32 } }, 400);
+    await call("PATCH", "bots/bot_atlas", { computer: { diskMiB: 70_000 } }, 400);
+
+    // The coordinator records the disk's size when the computer boots.
+    await ctx.docs.put(keys.workspace, keys.computer("cmp_bot_atlas"), {
+      id: "cmp_bot_atlas", botId: "bot_atlas", name: "atlas-01", provider: "mock", state: "stopped", leases: [],
+      distro: "alpine", memoryMiB: 256, diskMiB: 1024, createdAt: time, updatedAt: time,
+    });
+    const refused = await call("PATCH", "bots/bot_atlas", { computer: { diskMiB: 512 } }, 400);
+    expect(refused.error.message).toBe("This bot's computer already has a 1024 MiB disk, and a disk cannot be made smaller. Choose 1024 MiB or more.");
+    // A patch that leaves the disk size out asks for the default, which is larger here.
+    expect((await call("PATCH", "bots/bot_atlas", { computer: { memoryMiB: 512 } })).computer).toMatchObject({ memoryMiB: 512, diskMiB: 2048 });
+    await call("PATCH", "bots/bot_atlas", { computer: { diskMiB: 1024 } });
+    // Other edits are not held up by the disk.
+    expect((await call("PATCH", "bots/bot_atlas", { role: "Reading" })).role).toBe("Reading");
+  });
+});
+
 describe("bot deletion", () => {
   it("keeps bots that could message a deleted bot editable", async () => {
     const { call } = await start({});

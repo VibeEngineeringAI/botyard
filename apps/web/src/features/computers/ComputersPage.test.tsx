@@ -17,7 +17,7 @@ const bot = (id: string, name: string): Bot =>
     color: "#3867C8",
     glyph: "circle",
     routing: { primary: { provider: "p", model: "m" }, fallbacks: [] },
-    computer: { enabled: true, autoStart: false, memoryMiB: 256, distro: "alpine", network: true },
+    computer: { enabled: true, autoStart: false, memoryMiB: 256, diskMiB: 2048, distro: "alpine", network: true },
     canMessage: "all",
     requireApprovalFor: [],
     createdAt: 0,

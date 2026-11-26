@@ -25,7 +25,7 @@ const atlas: Bot = {
     maxDailyUsd: 25,
     openrouter: { sort: "price", order: ["anthropic"], allowFallbacks: false },
   },
-  computer: { enabled: true, autoStart: false, idleShutdownSeconds: 90, memoryMiB: 512, distro: "alpine", network: true },
+  computer: { enabled: true, autoStart: false, idleShutdownSeconds: 90, memoryMiB: 512, diskMiB: 2048, distro: "alpine", network: true },
   canMessage: ["bot_juno"],
   requireApprovalFor: ["computer_exec"],
   createdAt: 1,
@@ -39,6 +39,18 @@ describe("bot form model", () => {
     const { id: _id, createdAt: _c, updatedAt: _u, instructions: _i, ...rest } = atlas;
     expect(input).toEqual(rest);
     expect(toDraft(atlas).computer.idleMinutes).toBe("1.5");
+  });
+
+  it("gives a bot saved before disks had a size the default, and checks the size's range", () => {
+    const { diskMiB: _none, ...computer } = atlas.computer;
+    const old = { ...atlas, computer } as unknown as Bot;
+    const d = toDraft(old);
+    expect(d.computer.diskMiB).toBe(2048);
+    expect(newDraft(providers, []).computer.diskMiB).toBe(2048);
+    d.computer.diskMiB = 8192;
+    expect(toPatch(old, d, providers).computer?.diskMiB).toBe(8192);
+    d.computer.diskMiB = 32;
+    expect(validate(d, providers).disk).toBe("Disk size must be between 64 MiB and 64 GiB.");
   });
 
   it("patches only the fields that changed", () => {
@@ -145,6 +157,7 @@ describe("bot form model", () => {
     expect(serverError(new ApiError(400, "invalid_request", "routing.primary.model: Too small")).field).toBe("primary");
     expect(serverError(new ApiError(400, "invalid_request", "routing.fallbacks.1.model: Too small")).field).toBe("fallbacks.1");
     expect(serverError(new ApiError(400, "invalid_request", "Provider prv_x does not exist."))).toEqual({ message: "Provider prv_x does not exist." });
+    expect(serverError(new ApiError(400, "invalid_request", "This bot's computer already has a 4096 MiB disk, and a disk cannot be made smaller. Choose 4096 MiB or more.")).field).toBe("disk");
   });
 
   it("filters models by every typed word and moves items", () => {

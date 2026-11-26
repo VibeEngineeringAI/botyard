@@ -55,7 +55,7 @@ export const atlas: Bot = {
   color: "#3867C8",
   glyph: "circle",
   modelPolicyId: "pol_balanced",
-  computer: { enabled: true, autoStart: false, memoryMiB: 256, distro: "alpine", network: true },
+  computer: { enabled: true, autoStart: false, memoryMiB: 256, diskMiB: 2048, distro: "alpine", network: true },
   canMessage: "all",
   requireApprovalFor: [],
   createdAt: 0,

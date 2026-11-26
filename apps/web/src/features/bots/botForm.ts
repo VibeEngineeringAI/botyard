@@ -7,6 +7,7 @@
  * Model fields (`routing`, `modelPolicyId`, `pinnedTier`) are admin-only. For
  * members (`{ models: false }`) they are never read from the bot nor sent.
  */
+import { DEFAULT_COMPUTER_DISK_MIB } from "@botyard/core";
 import type { Bot, BotGlyph, BotInput, BotPatch, ComplexityTier, MemberBot, ModelRef, OpenRouterRouting, PublicProvider } from "@botyard/core";
 import { ApiError, errorMessage } from "../../lib/api.ts";
 
@@ -15,6 +16,7 @@ export const BOT_COLORS = ["#3867C8", "#16856B", "#B95528", "#854FB2", "#B43567"
 export const BOT_GLYPHS: BotGlyph[] = ["circle", "triangle", "square", "hex", "bars", "diamond", "ring", "cross"];
 export const MAX_FALLBACKS = 8;
 export const MEMORY_CHOICES = [64, 128, 256, 512, 1024, 2048, 4096] as const;
+export const DISK_CHOICES = [256, 512, 1024, 2048, 4096, 8192, 16384] as const;
 
 /** Tools the server knows that a bot can be made to ask before using. */
 export const KNOWN_TOOLS: { name: string; description: string }[] = [
@@ -66,6 +68,7 @@ export interface BotDraft {
     /** Minutes; empty means "use the workspace default". */
     idleMinutes: string;
     memoryMiB: number;
+    diskMiB: number;
     distro: "alpine" | "debian" | "none";
     network: boolean;
   };
@@ -123,6 +126,8 @@ export function toDraft(bot: Bot | MemberBot): BotDraft {
       autoStart: bot.computer.autoStart,
       idleMinutes: bot.computer.idleShutdownSeconds === undefined ? "" : trimNumber(bot.computer.idleShutdownSeconds / 60),
       memoryMiB: bot.computer.memoryMiB,
+      // Bots saved before disks had a size have none; the server gives them the default.
+      diskMiB: bot.computer.diskMiB ?? DEFAULT_COMPUTER_DISK_MIB,
       distro: bot.computer.distro,
       network: bot.computer.network,
     },
@@ -161,7 +166,7 @@ export function newDraft(providers: PublicProvider[], existing: (Bot | MemberBot
     cheap: { ...primary, model: "" },
     maxDailyUsd: "",
     openrouter: emptyOpenRouter(),
-    computer: { enabled: true, autoStart: false, idleMinutes: "", memoryMiB: 256, distro: "alpine", network: true },
+    computer: { enabled: true, autoStart: false, idleMinutes: "", memoryMiB: 256, diskMiB: DEFAULT_COMPUTER_DISK_MIB, distro: "alpine", network: true },
     canMessageAll: true,
     canMessage: [],
     requireApprovalFor: [],
@@ -220,6 +225,7 @@ export function toInput(draft: BotDraft, providers: PublicProvider[], scope: For
       autoStart: draft.computer.autoStart,
       ...(idle !== "" && { idleShutdownSeconds: Math.round(Number(idle) * 60) }),
       memoryMiB: draft.computer.memoryMiB,
+      diskMiB: draft.computer.diskMiB,
       distro: draft.computer.distro,
       network: draft.computer.network,
     },
@@ -297,6 +303,8 @@ export function validate(draft: BotDraft, providers: PublicProvider[], scope: Fo
   }
   const mem = draft.computer.memoryMiB;
   if (!Number.isInteger(mem) || mem < 64 || mem > 4096) errors.memory = "Memory must be between 64 and 4096 MiB.";
+  const disk = draft.computer.diskMiB;
+  if (!Number.isInteger(disk) || disk < 64 || disk > 65_536) errors.disk = "Disk size must be between 64 MiB and 64 GiB.";
   return errors;
 }
 
@@ -322,6 +330,7 @@ export function serverError(err: unknown): { message: string; field?: string } {
   const message = errorMessage(err);
   if (err instanceof ApiError) {
     if (/^A bot named /.test(message)) return { message, field: "name" };
+    if (/a disk cannot be made smaller/.test(message)) return { message, field: "disk" };
     const m = /^([\w.]+): (.+)$/.exec(message);
     if (m) {
       for (const [re, field] of serverPaths) {

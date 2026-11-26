@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { Bot, BotGlyph, Computer } from "@botyard/core";
 import { cn } from "../../lib/cn.ts";
 import { BotAvatar, Button, Checkbox, Field, Input, Mono, Pill, Select, StatusPill, Switch, glyphPaths } from "../../ui/index.ts";
-import { BOT_COLORS, BOT_GLYPHS, KNOWN_TOOLS, MEMORY_CHOICES } from "./botForm.ts";
+import { BOT_COLORS, BOT_GLYPHS, DISK_CHOICES, KNOWN_TOOLS, MEMORY_CHOICES } from "./botForm.ts";
 import { ChipsInput, FormCard, Pair, ToggleRow, type SectionProps } from "./parts.tsx";
 
 /**
@@ -183,6 +183,9 @@ export function ComputerSection({ draft, update, errors, computer }: SectionProp
   const c = draft.computer;
   const set = (patch: Partial<typeof c>) => update((d) => ({ ...d, computer: { ...d.computer, ...patch } }));
   const memoryChoices = MEMORY_CHOICES.includes(c.memoryMiB as (typeof MEMORY_CHOICES)[number]) ? MEMORY_CHOICES : [...MEMORY_CHOICES, c.memoryMiB].sort((a, b) => a - b);
+  // A disk only grows: sizes below the one the computer already has are left out, the current one always shown.
+  const diskFloor = computer?.diskMiB ?? 0;
+  const diskChoices = [...new Set([...DISK_CHOICES, c.diskMiB])].filter((d) => d >= diskFloor || d === c.diskMiB).sort((a, b) => a - b);
   return (
     <FormCard
       title="Computer"
@@ -233,6 +236,17 @@ export function ComputerSection({ draft, update, errors, computer }: SectionProp
                   {memoryChoices.map((m) => (
                     <option key={m} value={m}>
                       {m >= 1024 ? `${m / 1024} GiB` : `${m} MiB`}
+                    </option>
+                  ))}
+                </Select>
+              )}
+            </Field>
+            <Field label="Disk" hint="Room for files and installed software. It grows at the next start; it cannot be made smaller." error={errors.disk}>
+              {({ id, describedBy, invalid }) => (
+                <Select id={id} aria-describedby={describedBy} aria-invalid={invalid || undefined} value={c.diskMiB} onChange={(e) => set({ diskMiB: Number(e.target.value) })}>
+                  {diskChoices.map((d) => (
+                    <option key={d} value={d}>
+                      {d >= 1024 ? `${d / 1024} GiB` : `${d} MiB`}
                     </option>
                   ))}
                 </Select>

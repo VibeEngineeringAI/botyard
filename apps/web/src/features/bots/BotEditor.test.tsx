@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
-import type { Bot, PublicProvider } from "@botyard/core";
+import type { Bot, Computer, PublicProvider } from "@botyard/core";
 import type { ModelPolicy } from "@botyard/core";
 import { renderWithProviders, testMember } from "../../test/render.tsx";
 import { BotEditor } from "./BotEditor.tsx";
@@ -24,7 +24,7 @@ const atlas: Bot = {
       { provider: "prv_demo", model: "demo" },
     ],
   },
-  computer: { enabled: true, autoStart: false, memoryMiB: 256, distro: "alpine", network: true },
+  computer: { enabled: true, autoStart: false, memoryMiB: 256, diskMiB: 2048, distro: "alpine", network: true },
   canMessage: "all",
   requireApprovalFor: [],
   createdAt: 1,
@@ -78,6 +78,22 @@ describe("BotEditor", () => {
     expect(alert.textContent).toContain("Couldn't save. A bot named Juno already exists.");
     expect(name.getAttribute("aria-invalid")).toBe("true");
     expect(document.getElementById(name.getAttribute("aria-describedby")!)!.textContent).toBe("A bot named Juno already exists.");
+  });
+
+  it("offers disk sizes from the one the computer has upwards, and shows the server's refusal at the field", async () => {
+    const server = mockApi({ "PATCH /api/bots/bot_atlas": () => apiError(400, "invalid_request", "This bot's computer already has a 4096 MiB disk, and a disk cannot be made smaller. Choose 4096 MiB or more.") });
+    const computer: Computer = { id: "cmp_bot_atlas", botId: "bot_atlas", name: "atlas-01", state: "stopped", provider: "unkernel", memoryMiB: 256, diskMiB: 1024, distro: "alpine", leases: [], createdAt: 1, updatedAt: 1 };
+    renderWithProviders(<BotEditor bot={atlas} providers={providers} policies={policies} bots={[atlas, juno]} computer={computer} />);
+    const disk = (await screen.findByRole("combobox", { name: "Disk" })) as HTMLSelectElement;
+    expect(disk.selectedOptions[0]!.textContent).toBe("2 GiB");
+    // Nothing below the 1 GiB disk the computer already has.
+    expect([...disk.options].map((o) => o.textContent)).toEqual(["1 GiB", "2 GiB", "4 GiB", "8 GiB", "16 GiB"]);
+    await userEvent.selectOptions(disk, "4096");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(server.writes()).toHaveLength(1));
+    expect(server.writes()[0]!.body).toEqual({ computer: { ...atlas.computer, diskMiB: 4096 } });
+    await screen.findByRole("alert");
+    expect(document.getElementById(disk.getAttribute("aria-describedby")!)!.textContent).toBe("This bot's computer already has a 4096 MiB disk, and a disk cannot be made smaller. Choose 4096 MiB or more.");
   });
 
   it("blocks saving with client-side problems and points at them", async () => {

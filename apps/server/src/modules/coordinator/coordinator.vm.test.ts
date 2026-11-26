@@ -46,8 +46,10 @@ it.skipIf(process.env.BOTYARD_TEST_VM !== "1")("powers off a real Alpine child a
     expect(noisy.stdout.length).toBeLessThan(263000);
     expect(noisy.stdout.endsWith("[output truncated]")).toBe(true);
     const saved = await service.snapshot(lease.computerId);
-    console.info({ snapshotBytes: saved.lastSnapshot?.bytes });
-    expect(saved.lastSnapshot?.bytes).toBe(64 * 1024 ** 2);
+    console.info({ snapshotBytes: saved.lastSnapshot?.bytes, storedBytes: saved.lastSnapshot?.storedBytes });
+    // The whole image at the default disk size, stored as little more than the few megabytes it holds.
+    expect(saved.lastSnapshot?.bytes).toBe(2048 * 1024 ** 2);
+    expect(saved.lastSnapshot?.storedBytes).toBeLessThan(16 * 1024 ** 2);
     await lease.release();
     await service.stop(lease.computerId, { snapshot: false });
     expect(() => process.kill(pid, 0)).toThrow();

@@ -1,5 +1,5 @@
 import type { Context } from "hono";
-import { Bot, BotGlyph, BotInput, BotPatch, forMemberBot, KEY_PATTERN, keys, mayManage, newId, type TransactOp, type Viewer } from "@botyard/core";
+import { Bot, BotGlyph, BotInput, BotPatch, computerIdForBot, forMemberBot, KEY_PATTERN, keys, mayManage, newId, type Computer, type TransactOp, type Viewer } from "@botyard/core";
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { isAdmin, viewerOf } from "../../lib/auth.ts";
 import { readJson, update } from "../../lib/http.ts";
@@ -107,6 +107,15 @@ async function validate(ctx: AppContext, input: unknown, bots: Bot[], previous: 
       if (!KEY_PATTERN.test(sk) || !(await ctx.docs.get(keys.workspace, sk))) {
         throw new HttpError(400, "invalid_request", `Provider ${id} does not exist.`);
       }
+    }
+  }
+  if (previous && bot.computer.diskMiB !== previous.computer.diskMiB) {
+    // A disk only grows (at the next boot). Refuse a smaller size here, where the person choosing it
+    // sees why, rather than leaving a computer that will not boot.
+    const computer = await ctx.docs.get<Computer>(keys.workspace, keys.computer(computerIdForBot(bot.id)));
+    const have = computer?.data.diskMiB;
+    if (have !== undefined && bot.computer.diskMiB < have) {
+      throw new HttpError(400, "invalid_request", `This bot's computer already has a ${have} MiB disk, and a disk cannot be made smaller. Choose ${have} MiB or more.`);
     }
   }
   const checks: TransactOp[] = [];

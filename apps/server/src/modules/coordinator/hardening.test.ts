@@ -1,6 +1,8 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { afterEach, expect, it } from "vitest";
 import { ComputerSpec, CoordinatorPolicy, MemoryObjectStore, keys, type Computer, type ComputerEvent } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
@@ -8,6 +10,7 @@ import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import { coordinatorModule } from "./index.ts";
 import { MockProvider } from "./mock.ts";
 
+const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const apps: BotyardApp[] = [];
 const dirs: string[] = [];
 afterEach(async () => {
@@ -86,7 +89,7 @@ it("caps the number of computer records, also when they are created at the same 
   await expect(t.service.start(["a", "b", "c", "d", "e"][started]!)).resolves.toBeTruthy();
 });
 
-it("records a checksum with each snapshot and refuses a tampered or oversized image", async () => {
+it("stores snapshots compressed with a checksum and refuses a tampered, oversized or unknown image", async () => {
   const objects = new MemoryObjectStore();
   const t = await setup({}, objects);
   await t.bot("a");
@@ -96,27 +99,85 @@ it("records a checksum with each snapshot and refuses a tampered or oversized im
   const stopped = await t.service.stop(lease.computerId, { snapshot: true });
   const key = stopped.lastSnapshot!.key;
   const saved = (await objects.head(key))!;
-  expect(saved.metadata.sha256).toMatch(/^[0-9a-f]{64}$/);
-
-  // Same size, different bytes: the checksum catches it.
   const original = Buffer.from(await (await objects.get(key))!.bytes());
+  expect(saved.metadata).toEqual({ encoding: "zstd", sha256: sha256(original) });
+  const image = zstdDecompressSync(original);
+  expect(stopped.lastSnapshot).toMatchObject({ bytes: image.length, storedBytes: original.length });
+  const folder = join(t.server.ctx.config.dataDir, "computers", lease.computerId);
+  const refused = async (message: string) => {
+    await rm(folder, { recursive: true, force: true });
+    await expect(t.service.acquire("a", { holder: "test" })).rejects.toMatchObject({ code: "boot_failed", message: expect.stringContaining(message) });
+    // Nothing of a refused image is left on the host.
+    expect((await readdir(folder)).filter(name => name !== "mock-disk.json.etag")).toEqual([]);
+  };
+  const put = (body: Buffer, metadata: Record<string, string> = { encoding: "zstd", sha256: sha256(body) }) => objects.put(key, body, { metadata });
+
+  // Different stored bytes: the checksum catches it.
   const tampered = Buffer.from(original);
   tampered[tampered.length - 2] = tampered[tampered.length - 2]! ^ 1;
-  await objects.put(key, tampered, { metadata: saved.metadata });
-  await rm(join(t.server.ctx.config.dataDir, "computers", lease.computerId), { recursive: true });
-  await expect(t.service.acquire("a", { holder: "test" })).rejects.toMatchObject({
-    code: "boot_failed", message: expect.stringContaining("does not match its checksum"),
-  });
+  await put(tampered, saved.metadata);
+  await refused("does not match its checksum");
   expect(await t.service.get(lease.computerId)).toMatchObject({ state: "failed", error: expect.stringContaining("checksum") });
 
-  // An image larger than recorded is refused before it is written out.
-  await objects.put(key, Buffer.concat([original, Buffer.from("x")]), { metadata: saved.metadata });
-  await expect(t.service.acquire("a", { holder: "test" })).rejects.toMatchObject({ message: expect.stringContaining("larger than recorded") });
+  // A stored object that unpacks to more than the recorded image is stopped at the recorded size.
+  await put(zstdCompressSync(Buffer.concat([image, Buffer.alloc(8 * 1024 ** 2)])));
+  await refused("larger than recorded");
+  await put(zstdCompressSync(image.subarray(0, image.length - 1)));
+  await refused("incomplete");
+  await put(Buffer.from("not zstd at all"));
+  await refused("could not be unpacked");
+  await put(original.subarray(0, original.length - 3));
+  await refused("could not be unpacked");
+  await put(original, { encoding: "lz9", sha256: sha256(original) });
+  await refused("in a way this server does not know");
 
-  // The genuine image restores.
-  await objects.put(key, original, { metadata: saved.metadata });
+  // The genuine object restores, and so does a plain image from before snapshots were compressed.
+  await put(original);
   const again = await t.service.acquire("a", { holder: "test" });
   expect(Buffer.from(await again.readFile("note")).toString()).toBe("original");
+  await again.release();
+  await t.service.stop(lease.computerId, { snapshot: false });
+  await put(image, { sha256: sha256(image) });
+  await rm(folder, { recursive: true });
+  const legacy = await t.service.acquire("a", { holder: "test" });
+  expect(Buffer.from(await legacy.readFile("note")).toString()).toBe("original");
+});
+
+it("refuses to boot a computer with a larger disk than the server allows, or to restore a larger image", async () => {
+  const objects = new MemoryObjectStore();
+  const t = await setup({ BOTYARD_COMPUTER_MAX_DISK_MIB: "1024" }, objects);
+  await t.bot("big", { diskMiB: 2048 });
+  await t.bot("fits", { diskMiB: 1024 });
+  await expect(t.service.acquire("big", { holder: "test" })).rejects.toMatchObject({
+    code: "boot_failed", message: "This bot's computer asks for a 2048 MiB disk, but this server allows at most 1024 MiB. Lower the bot's disk size, or ask an admin to raise the limit.",
+  });
+  // A bot saved before disks had a size asks for the default, which is above this server's limit too.
+  await t.server.ctx.docs.put(keys.workspace, keys.bot("old"), { id: "old", name: "old", computer: { enabled: true, memoryMiB: 256, distro: "alpine", network: true } });
+  await expect(t.service.acquire("old", { holder: "test" })).rejects.toMatchObject({ message: expect.stringContaining("asks for a 2048 MiB disk") });
+
+  const lease = await t.service.acquire("fits", { holder: "test" });
+  expect(await t.service.get(lease.computerId)).toMatchObject({ diskMiB: 1024 });
+  await lease.release();
+  const stopped = await t.service.stop(lease.computerId, { snapshot: true });
+  // The record claims an image above the limit: refused before anything is read.
+  const doc = (await t.server.ctx.docs.get<Computer>(keys.workspace, keys.computer(lease.computerId)))!;
+  await t.server.ctx.docs.put(keys.workspace, doc.sk, { ...doc.data, lastSnapshot: { ...stopped.lastSnapshot!, bytes: 1025 * 1024 ** 2 } });
+  await rm(join(t.server.ctx.config.dataDir, "computers", lease.computerId), { recursive: true });
+  await expect(t.service.acquire("fits", { holder: "test" })).rejects.toMatchObject({ message: expect.stringContaining("larger than the 1024 MiB this server allows") });
+});
+
+it("clears the working files a killed process left in a computer's folder before it boots", async () => {
+  const t = await setup();
+  await t.bot("a");
+  const lease = await t.service.acquire("a", { holder: "test" });
+  await lease.writeFile("note", "kept");
+  await lease.release();
+  await t.service.stop(lease.computerId, { snapshot: true });
+  const folder = join(t.server.ctx.config.dataDir, "computers", lease.computerId);
+  for (const name of ["mock-disk.json.snap_123", "mock-disk.json.snap_123.zst", "mock-disk.json.host_9", "mock-disk.json.new-77"]) await writeFile(join(folder, name), "left over");
+  const again = await t.service.acquire("a", { holder: "test" });
+  expect((await readdir(folder)).sort()).toEqual(["mock-disk.json", "mock-disk.json.etag"]);
+  expect(Buffer.from(await again.readFile("note")).toString()).toBe("kept");
 });
 
 it("takes a forced stop's snapshot after the guest powered off", async () => {

@@ -1,18 +1,18 @@
-import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
-import { mkdir, readFile, readlink, rename, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { createReadStream } from "node:fs";
+import { mkdir, readdir, readFile, readlink, rename, rm, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import {
-  ConditionFailedError, CoordinatorError, CoordinatorPolicy, computerIdForBot, keys, newId,
+  ConditionFailedError, CoordinatorError, CoordinatorPolicy, DEFAULT_COMPUTER_DISK_MIB, computerIdForBot, keys, newId,
   type Bot, type Computer, type ComputerCoordinator, type ComputerEvent, type ComputerHandle,
   type Doc, type Lease, type TransactOp,
 } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { queryAll, update } from "../../lib/http.ts";
 import { retryEvents, sessionKey, transition } from "./records.ts";
+import { MiB } from "./disk.ts";
 import { deadline, type ComputerProvider, type Guest } from "./provider.ts";
+import { packImage, snapshotEncoding, stallTimer, transferStallMs, unpackImage } from "./snapshot.ts";
 
 type ComputerDoc = Doc<Computer>;
 type Admission = (doc: ComputerDoc, policy: CoordinatorPolicy) => Promise<void>;
@@ -21,14 +21,17 @@ const ws = keys.workspace;
 const hostTimeout = 30_000;
 /** Longest a single command may run. Longer work runs in the background inside the guest. */
 export const maxExecMs = 10 * 60_000;
-/** Largest disk image accepted back from object storage. Data disks are created at 64 MiB. */
-export const maxDiskBytes = 256 * 1024 ** 2;
 /** Bumped by each new computer record, so the record cap holds when several processes create at once. */
 const recordsRevision = "meta#computers-revision";
 
 export interface CoordinatorLimits {
   /** Most memory a bot's computer may be booted with (BOTYARD_COMPUTER_MAX_MEMORY_MIB). */
   maxMemoryMiB: number;
+  /**
+   * Largest data disk a bot's computer may be booted with, and the largest image
+   * accepted back from object storage (BOTYARD_COMPUTER_MAX_DISK_MIB).
+   */
+  maxDiskMiB: number;
   /** Most computer records the workspace may hold (BOTYARD_COMPUTER_MAX_RECORDS). */
   maxRecords: number;
 }
@@ -44,15 +47,13 @@ function positiveInt(env: Record<string, string | undefined>, name: string, fall
 export function coordinatorLimits(env: Record<string, string | undefined>): CoordinatorLimits {
   return {
     maxMemoryMiB: positiveInt(env, "BOTYARD_COMPUTER_MAX_MEMORY_MIB", 1024),
+    maxDiskMiB: positiveInt(env, "BOTYARD_COMPUTER_MAX_DISK_MIB", 4096),
     maxRecords: positiveInt(env, "BOTYARD_COMPUTER_MAX_RECORDS", 50),
   };
 }
 
-async function fileSha256(path: string) {
-  const digest = createHash("sha256");
-  for await (const chunk of createReadStream(path)) digest.update(chunk as Buffer);
-  return digest.digest("hex");
-}
+/** The disk size a bot asks for. Bots saved before the setting existed get the default. */
+export function wantedDiskMiB(bot: Bot) { return bot.computer.diskMiB ?? DEFAULT_COMPUTER_DISK_MIB; }
 const offline = { hostId: undefined, startedAt: undefined, idleSince: undefined, shutdownAt: undefined, leases: [] };
 const unavailable = () => new CoordinatorError("not_running", "The computer is not running on this server.");
 const foreign = (c: Computer) => new CoordinatorError("not_running", `The computer is hosted elsewhere (${c.hostId}).`);
@@ -271,6 +272,12 @@ export class Coordinator implements ComputerCoordinator {
   }
   private async restore(doc: ComputerDoc, disk: string) {
     await mkdir(dirname(disk), { recursive: true, mode: 0o700 });
+    // A process killed during a snapshot, a restore or a disk resize leaves its working
+    // copy behind. Nothing else touches this computer's folder while it boots.
+    const prefix = basename(disk) + ".";
+    for (const name of await readdir(dirname(disk))) {
+      if (name.startsWith(prefix) && name !== prefix + "etag") await rm(join(dirname(disk), name), { force: true });
+    }
     if (!doc.data.lastSnapshot) return doc;
     if (await stat(disk, { throwIfNoEntry: false })) {
       // A previous host can receive the computer again with an older local image.
@@ -283,30 +290,31 @@ export class Coordinator implements ComputerCoordinator {
     const saved = await this.ctx.objects.get(doc.data.lastSnapshot.key);
     if (!saved) throw new Error("The saved disk was not found.");
     const tmp = disk + "." + this.session;
+    const stall = stallTimer(transferStallMs, "Restoring the saved disk timed out.");
     try {
-      if (saved.size > maxDiskBytes || bytes > maxDiskBytes) {
+      const limit = this.limits.maxDiskMiB * MiB;
+      // A compressed image is never much larger than the image; a megabyte covers the framing.
+      if (bytes > limit || saved.size > limit + MiB) {
         await saved.body.cancel();
-        throw new Error(`The saved disk is larger than ${maxDiskBytes / 1024 ** 2} MiB, so it was not restored.`);
+        throw new Error(`The saved disk is larger than the ${this.limits.maxDiskMiB} MiB this server allows, so it was not restored.`);
       }
-      const digest = createHash("sha256");
-      let received = 0;
-      const counted = saved.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, out) {
-          received += chunk.byteLength;
-          if (received > bytes) throw new Error("The saved disk is larger than recorded, so it was not restored.");
-          digest.update(chunk);
-          out.enqueue(chunk);
-        },
-      }));
-      await pipeline(Readable.fromWeb(counted as never), createWriteStream(tmp, { mode: 0o600 }), { signal: AbortSignal.any([this.cancelBoots.signal, AbortSignal.timeout(60_000)]) });
-      if ((await stat(tmp)).size !== bytes) throw new Error("The saved disk is incomplete.");
+      const { sha256 } = await unpackImage(saved.body, tmp, {
+        encoding: saved.metadata.encoding, imageBytes: bytes, onProgress: stall.touch,
+        signal: AbortSignal.any([this.cancelBoots.signal, stall.signal]),
+      });
       const expected = saved.metadata.sha256;
       // Snapshots from before checksums were recorded have none; their size was checked above.
       if (expected === undefined) this.ctx.log("coordinator", "restoring a snapshot that has no checksum", { computerId: doc.data.id });
-      else if (digest.digest("hex") !== expected) throw new Error("The saved disk does not match its checksum, so it was not restored.");
+      else if (sha256 !== expected) throw new Error("The saved disk does not match its checksum, so it was not restored.");
       await rename(tmp, disk);
       await writeFile(disk + ".etag", saved.etag, { mode: 0o600 });
-    } finally { await rm(tmp, { force: true }); }
+    } catch (error) {
+      // An abort surfaces as the pipeline's own error; say which deadline it was.
+      throw stall.signal.aborted ? stall.signal.reason : error;
+    } finally {
+      stall.stop();
+      await rm(tmp, { force: true });
+    }
     return this.save(doc, {}, "restored");
   }
   private async running(botId: string, policy: CoordinatorPolicy) {
@@ -316,6 +324,10 @@ export class Coordinator implements ComputerCoordinator {
     if (bot.computer.memoryMiB > this.limits.maxMemoryMiB) {
       throw new CoordinatorError("boot_failed",
         `This bot's computer asks for ${bot.computer.memoryMiB} MiB of memory, but this server allows at most ${this.limits.maxMemoryMiB} MiB. Lower the bot's computer memory.`);
+    }
+    if (wantedDiskMiB(bot) > this.limits.maxDiskMiB) {
+      throw new CoordinatorError("boot_failed",
+        `This bot's computer asks for a ${wantedDiskMiB(bot)} MiB disk, but this server allows at most ${this.limits.maxDiskMiB} MiB. Lower the bot's disk size, or ask an admin to raise the limit.`);
     }
     const doc = await this.reconcile(await this.seed(bot));
     const id = doc.data.id;
@@ -348,7 +360,8 @@ export class Coordinator implements ComputerCoordinator {
       const disk = this.path(id);
       doc = await this.restore(doc, disk);
       await this.heartbeatHost();
-      guest = await this.provider.boot(bot.computer, disk, this.cancelBoots.signal);
+      const diskMiB = wantedDiskMiB(bot);
+      guest = await this.provider.boot({ ...bot.computer, diskMiB }, disk, this.cancelBoots.signal);
       if (this.closing) throw unavailable();
       this.booting.delete(id);
       this.guests.set(id, guest);
@@ -360,7 +373,11 @@ export class Coordinator implements ComputerCoordinator {
         if (record.data.hostId === this.ctx.config.hostId) await this.save(record,
           { ...offline, state: "failed", error: "The computer exited unexpectedly." }, "failed");
       })).catch(() => this.ctx.log("coordinator", "Could not record a computer exit."));
-      return await this.save(doc, { state: "ready", lastActivityAt: this.ctx.now() }, "booted");
+      const booted = guest.disk ? Math.round(guest.disk.bytes / MiB) : diskMiB;
+      const note = guest.disk?.change === "grown" ? `Disk grown to ${booted} MiB.`
+        : guest.disk?.change === "grow-failed" ? "The disk could not be made larger and keeps its size." : undefined;
+      if (guest.disk?.change === "grow-failed") this.ctx.log("coordinator", "could not grow a computer's disk; it booted at its old size", { computerId: id, diskMiB: booted, wantedMiB: diskMiB });
+      return await this.save(doc, { state: "ready", diskMiB: booted, lastActivityAt: this.ctx.now() }, "booted", note);
     } catch (error) {
       await guest?.kill();
       this.guests.delete(id);
@@ -499,24 +516,39 @@ export class Coordinator implements ComputerCoordinator {
    * Uploads the data disk. With a running guest, its disks are flushed and the
    * image copied in one step of guest time (crash-consistent). Without one (the
    * guest powered off), the local image is a cleanly unmounted file system.
+   * The image is compressed into a file next to it first, so the upload carries
+   * the checksum of exactly what is stored and its deadline covers only the transfer.
    */
   private async upload(doc: ComputerDoc, guest?: Guest) {
-    const tmp = this.path(doc.data.id) + "." + newId("snap", this.ctx.now());
+    const disk = this.path(doc.data.id);
+    const copy = disk + "." + newId("snap", this.ctx.now());
+    const packed = copy + ".zst";
     const key = `computers/${doc.data.id}/disk.img`;
     try {
-      const image = guest ? tmp : this.path(doc.data.id);
-      if (guest) await guest.sync(tmp);
-      const sha256 = await fileSha256(image);
-      const source = createReadStream(image);
+      if (guest) await guest.sync(copy);
+      const { imageBytes, storedBytes, sha256 } = await packImage(guest ? copy : disk, packed);
+      await rm(copy, { force: true });
+      const source = createReadStream(packed);
+      const stall = stallTimer(transferStallMs, "Disk upload timed out.");
       try {
-        const body = Readable.toWeb(source, {
+        const body = (Readable.toWeb(source, {
           strategy: { highWaterMark: 64 * 1024, size: chunk => chunk.byteLength },
-        }) as ReadableStream<Uint8Array>;
-        const info = await deadline(this.ctx.objects.put(key, body, { metadata: { sha256 } }), 30_000, "Disk upload timed out.");
-        await writeFile(this.path(doc.data.id) + ".etag", info.etag, { mode: 0o600 });
-        return await this.save(doc, { lastSnapshot: { key, bytes: info.size, at: this.ctx.now() } }, "snapshot");
-      } finally { source.destroy(); }
-    } finally { await rm(tmp, { force: true }); }
+        }) as ReadableStream<Uint8Array>).pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, out) { stall.touch(); out.enqueue(chunk); },
+        }));
+        const info = await Promise.race([
+          this.ctx.objects.put(key, body, { metadata: { sha256, encoding: snapshotEncoding } }), stall.expired,
+        ]);
+        await writeFile(disk + ".etag", info.etag, { mode: 0o600 });
+        return await this.save(doc, { lastSnapshot: { key, bytes: imageBytes, storedBytes, at: this.ctx.now() } }, "snapshot");
+      } finally {
+        stall.stop();
+        source.destroy();
+      }
+    } finally {
+      await rm(copy, { force: true });
+      await rm(packed, { force: true });
+    }
   }
   snapshot(id: string) {
     return this.serial(id, async () => {

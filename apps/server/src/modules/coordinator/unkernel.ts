@@ -2,17 +2,21 @@ import { fork, type ChildProcess } from "node:child_process";
 import { CoordinatorError, type ComputerSpec, type ExecResult } from "@botyard/core";
 import type { Request } from "./kernel-child.ts";
 import type { NetPolicySpec } from "./netfilter.ts";
+import type { PreparedDisk } from "./disk.ts";
 import { deadline, type ComputerProvider, type Guest } from "./provider.ts";
 
 /**
- * The only variables the VM host process gets: enough to find mkfs.ext4 and
- * the unkernel distro cache. Never the server's secrets or cloud credentials,
+ * The only variables the VM host process gets: enough to find the e2fsprogs
+ * tools that make and grow data disks, and the unkernel distro cache. Never the server's secrets or cloud credentials,
  * so a guest escape into that process finds nothing to steal in its environment.
  */
 const CHILD_ENV = ["PATH", "HOME", "TMPDIR", "UNKERNEL_CACHE_DIR", "XDG_CACHE_HOME"];
 export function childEnvironment(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   return Object.fromEntries(CHILD_ENV.flatMap(name => env[name] ? [[name, env[name]]] : []));
 }
+
+/** Covers growing a disk first: a copy of its data where the host has no copy-on-write, a check and a resize. */
+const bootTimeout = 180_000;
 
 export class UnkernelProvider implements ComputerProvider {
   readonly name = "unkernel";
@@ -78,15 +82,17 @@ export class UnkernelProvider implements ComputerProvider {
     }
     const cancelBoot = () => child.kill("SIGKILL");
     signal.addEventListener("abort", cancelBoot, { once: true });
-    try { await rpc({ op: "boot", spec, disk, net }, 90_000); }
+    let prepared: PreparedDisk;
+    try { prepared = await rpc<PreparedDisk>({ op: "boot", spec, disk, net }, bootTimeout); }
     catch (error) { await kill(); throw error; }
     finally { signal.removeEventListener("abort", cancelBoot); }
     return {
-      exited, kill,
+      disk: prepared, exited, kill,
       exec: (command, options) => rpc<ExecResult>({ op: "exec", command, options }, (options.timeoutMs ?? 60_000) + 3000),
       readFile: path => rpc<Uint8Array>({ op: "read", path }),
       writeFile: (path, content) => rpc({ op: "write", path, content }),
-      sync: path => rpc({ op: "sync", path }),
+      // The guest is paused while a disk without copy-on-write is copied, which takes as long as its data.
+      sync: path => rpc({ op: "sync", path }, 120_000),
       async stop() {
         if (child.connected) await rpc({ op: "stop" });
         await exited;

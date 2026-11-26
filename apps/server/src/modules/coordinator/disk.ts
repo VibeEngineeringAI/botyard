@@ -1,0 +1,168 @@
+// A computer's data disk on the host: one sparse ext4 image file, labelled kwdata.
+import { execFile } from "node:child_process";
+import { closeSync, constants, copyFileSync, ftruncateSync, openSync, readSync, rmSync, writeSync } from "node:fs";
+import { copyFile, open, rename, rm, stat, type FileHandle } from "node:fs/promises";
+import { promisify } from "node:util";
+
+export const MiB = 1024 ** 2;
+const run = promisify(execFile);
+const chunkBytes = MiB;
+const pieceBytes = 64 * 1024;
+const zeros = Buffer.alloc(chunkBytes);
+
+/** A refusal whose message is a plain sentence made only of sizes, so it is safe to show to people. */
+export class DiskError extends Error {}
+
+export function isZero(chunk: Uint8Array) {
+  for (let offset = 0; offset < chunk.length; offset += chunkBytes) {
+    const end = Math.min(chunk.length, offset + chunkBytes);
+    if (zeros.compare(chunk, offset, end, 0, end - offset) !== 0) return false;
+  }
+  return true;
+}
+
+/**
+ * The stretches of `chunk` that hold data, as [start, end) offsets into it.
+ * `position` is where the chunk sits in the image: stretches are cut on 64 KiB
+ * borders of the image, so a little data in a large chunk does not make all of it count.
+ */
+export function* dataRuns(chunk: Uint8Array, position: number): Generator<[number, number]> {
+  let start = -1;
+  for (let offset = 0; offset < chunk.length;) {
+    const end = Math.min(chunk.length, offset + pieceBytes - (position + offset) % pieceBytes);
+    if (isZero(chunk.subarray(offset, end))) {
+      if (start >= 0) yield [start, offset];
+      start = -1;
+    } else if (start < 0) start = offset;
+    offset = end;
+  }
+  if (start >= 0) yield [start, chunk.length];
+}
+
+/**
+ * Writes an image at the positions its bytes belong to and skips runs of zeros,
+ * so the empty parts of a disk take no space on the host. `end` sets the length.
+ */
+export class SparseWriter {
+  position = 0;
+  private readonly file: FileHandle;
+  constructor(file: FileHandle) { this.file = file; }
+  async write(chunk: Uint8Array) {
+    for (const [start, end] of dataRuns(chunk, this.position)) {
+      for (let done = start; done < end;) {
+        done += (await this.file.write(chunk, done, end - done, this.position + done)).bytesWritten;
+      }
+    }
+    this.position += chunk.length;
+  }
+  end() { return this.file.truncate(this.position); }
+}
+
+/** A copy that shares the source's blocks where the file system can, and otherwise copies only what is not zeros. */
+export async function copyImage(source: string, target: string) {
+  try {
+    await copyFile(source, target, constants.COPYFILE_FICLONE_FORCE);
+    return;
+  } catch {
+    // No copy-on-write here (ext4, for one): copy the data by hand, below.
+    await rm(target, { force: true });
+  }
+  const input = await open(source, "r");
+  try {
+    const output = await open(target, "w", 0o600);
+    try {
+      const writer = new SparseWriter(output);
+      const buffer = Buffer.allocUnsafe(chunkBytes);
+      for (;;) {
+        const { bytesRead } = await input.read(buffer, 0, chunkBytes, writer.position);
+        if (!bytesRead) break;
+        await writer.write(buffer.subarray(0, bytesRead));
+      }
+      await writer.end();
+    } finally { await output.close(); }
+  } finally { await input.close(); }
+}
+
+/**
+ * The same copy without yielding. The VM's kernel runs on the calling thread,
+ * so the guest does not move while this runs and the copy is one point in its time.
+ */
+export function copyImageSync(source: string, target: string) {
+  try {
+    copyFileSync(source, target, constants.COPYFILE_FICLONE_FORCE);
+    return;
+  } catch {
+    rmSync(target, { force: true });
+  }
+  const input = openSync(source, "r");
+  try {
+    const output = openSync(target, "w", 0o600);
+    try {
+      const buffer = Buffer.allocUnsafe(chunkBytes);
+      let position = 0;
+      for (;;) {
+        const count = readSync(input, buffer, 0, chunkBytes, position);
+        if (!count) break;
+        for (const [start, end] of dataRuns(buffer.subarray(0, count), position)) {
+          for (let done = start; done < end;) done += writeSync(output, buffer, done, end - done, position + done);
+        }
+        position += count;
+      }
+      ftruncateSync(output, position);
+    } finally { closeSync(output); }
+  } finally { closeSync(input); }
+}
+
+async function setLength(path: string, bytes: number) {
+  const file = await open(path, "r+");
+  try { await file.truncate(bytes); } finally { await file.close(); }
+}
+
+export interface PreparedDisk {
+  bytes: number;
+  change: "created" | "grown" | "unchanged" | "grow-failed";
+}
+
+/**
+ * Makes the image at `disk` ready to boot at `sizeMiB`: creates it, or grows a
+ * smaller one with its files intact. A larger one is refused: ext4 cannot be
+ * shrunk safely under a file system that may be full.
+ *
+ * Growing works on a copy that replaces the image only when every step
+ * succeeded, so a crash or a damaged file system leaves the original as it was.
+ * If the file system cannot be checked or resized, the computer still boots at
+ * its old size (`grow-failed`) and the next boot tries again.
+ */
+export async function prepareDisk(disk: string, sizeMiB: number, env?: NodeJS.ProcessEnv): Promise<PreparedDisk> {
+  const wanted = sizeMiB * MiB;
+  const tmp = `${disk}.new-${process.pid}`;
+  const current = await stat(disk, { throwIfNoEntry: false });
+  if (current && current.size === wanted) return { bytes: wanted, change: "unchanged" };
+  if (current && current.size > wanted) {
+    const have = Math.ceil(current.size / MiB);
+    throw new DiskError(`Its disk is ${have} MiB and a disk cannot be made smaller. Set the bot's disk size to ${have} MiB or more.`);
+  }
+  try {
+    if (!current) {
+      const file = await open(tmp, "wx", 0o600);
+      try { await file.truncate(wanted); } finally { await file.close(); }
+      await run("mkfs.ext4", ["-q", "-L", "kwdata", tmp], { env });
+      await rename(tmp, disk);
+      return { bytes: wanted, change: "created" };
+    }
+    await copyImage(disk, tmp);
+    try {
+      // resize2fs wants a file system that was just checked. -p replays the journal of an
+      // image copied from a running guest and repairs only what is safe; exit code 1 means it did.
+      await run("e2fsck", ["-f", "-p", tmp], { env }).catch(error => {
+        if ((error as { code?: unknown }).code !== 1) throw error;
+      });
+      await setLength(tmp, wanted);
+      await run("resize2fs", [tmp], { env });
+    } catch {
+      return { bytes: current.size, change: "grow-failed" };
+    }
+    await rename(tmp, disk);
+    return { bytes: wanted, change: "grown" };
+  } finally { await rm(tmp, { force: true }); }
+}
