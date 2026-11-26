@@ -129,6 +129,12 @@ describe("ProfilesPage", () => {
       "Leave these empty to use OpenAI's published price: $0.75 in, $0.075 cached, $4.5 out, as checked on 26 Nov 2026. Enter your own if you pay something else.",
     );
     expect(dialog.getByRole("textbox", { name: "Input price" }).getAttribute("placeholder")).toBe("0.75");
+    expect(dialog.getByRole("textbox", { name: "Cached input price" }).getAttribute("placeholder")).toBe("0.075");
+    // With a price of your own, an empty cached price means your input price, not the published cached one.
+    await userEvent.type(dialog.getByRole("textbox", { name: "Input price" }), "0.5");
+    expect(dialog.getByRole("textbox", { name: "Cached input price" }).getAttribute("placeholder")).toBe("Same as input");
+    await userEvent.clear(dialog.getByRole("textbox", { name: "Input price" }));
+    expect(dialog.getByRole("textbox", { name: "Cached input price" }).getAttribute("placeholder")).toBe("0.075");
     await userEvent.type(dialog.getByRole("textbox", { name: "Cached input price" }), "0.05");
     await userEvent.click(dialog.getByRole("button", { name: "Save" }));
     expect(dialog.getByText("Enter the input and output prices too, or leave all three empty.")).toBeTruthy();
@@ -144,6 +150,8 @@ describe("ProfilesPage", () => {
     await userEvent.click(screen.getByRole("menuitem", { name: "Edit" }));
     dialog = within(await screen.findByRole("dialog", { name: "Edit Astra" }));
     expect(dialog.getByLabelText("How calls to this model are priced").textContent).toContain("published one ($8 in, $0.4 cached, $40 out (more for prompts over 272k tokens))");
+    // Its own price has no cached rate, so cached input is charged at its $6, not the published $0.40.
+    expect(dialog.getByRole("textbox", { name: "Cached input price" }).getAttribute("placeholder")).toBe("Same as input");
     // A price field the editor does not show is kept when the others change.
     await userEvent.clear(dialog.getByRole("textbox", { name: "Output price" }));
     await userEvent.type(dialog.getByRole("textbox", { name: "Output price" }), "31");

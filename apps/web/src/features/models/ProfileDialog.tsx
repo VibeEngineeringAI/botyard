@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { LIST_PRICES_AS_OF, listPrice, type ModelProfile, type ModelProfileInput, type ModelProfilePatch, type ModelTier, type PublicProvider } from "@botyard/core";
+import { LIST_PRICES_AS_OF, listPrice, type ListPrice, type ModelProfile, type ModelProfileInput, type ModelProfilePatch, type ModelTier, type PublicProvider } from "@botyard/core";
 import { api, errorMessage, type List, type ProviderModel } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, Checkbox, Dialog, Field, Input, Select, Switch, Textarea } from "../../ui/index.ts";
@@ -112,6 +112,16 @@ export function toProfileInput(d: ProfileDraft): ModelProfileInput {
     enabled: d.enabled,
     notes: d.notes.trim(),
   };
+}
+
+/**
+ * What an empty "Cached input price" stands for. With a price of your own,
+ * cached input is charged at your input price; the published cached price only
+ * applies while the profile has no price of its own.
+ */
+export function cachedPlaceholder(d: Pick<ProfileDraft, "priceIn" | "priceOut">, published: ListPrice | undefined): string {
+  const own = d.priceIn.trim() !== "" || d.priceOut.trim() !== "";
+  return !own && published ? perMTok(published.cacheReadPerMTok ?? published.inputPerMTok).slice(1) : "Same as input";
 }
 
 /** The same for an existing profile: emptied price fields take its own price away, so the published one applies again. */
@@ -238,7 +248,7 @@ export function ProfileDialog({ open, onClose, profile, providers }: { open: boo
             </Field>
             <Field label="Cached input price" error={errors.priceCached}>
               {({ id, describedBy, invalid }) => (
-                <Input id={id} aria-describedby={describedBy} aria-invalid={invalid || undefined} inputMode="decimal" className="font-mono" placeholder={published ? perMTok(published.cacheReadPerMTok ?? published.inputPerMTok).slice(1) : "Same as input"} value={draft.priceCached} onChange={(e) => set("priceCached", e.target.value)} />
+                <Input id={id} aria-describedby={describedBy} aria-invalid={invalid || undefined} inputMode="decimal" className="font-mono" placeholder={cachedPlaceholder(draft, published)} value={draft.priceCached} onChange={(e) => set("priceCached", e.target.value)} />
               )}
             </Field>
             <Field label="Output price" error={errors.priceOut}>
