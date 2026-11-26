@@ -140,6 +140,18 @@ Every few messages a conversation is reviewed by the model assigned to the **Rev
 
 Prompts are built so that a conversation only ever appends to what was sent before; Anthropic and OpenAI calls are marked for caching. The routing log shows how much of each call was read from the cache. To have cost estimates reflect that, give a model profile's price a `cacheReadPerMTok` and `cacheWritePerMTok`; without them cached input is counted at the full input price.
 
+### Usage
+
+Admins get a Usage page (`/usage`, `GET /api/usage`): spend, tokens and requests over time, by person, bot, model, provider and task. Every model call is counted, including titles, the complexity judge, group routing, summaries, reviews and instruction writing (they show under their own task). The figures are approximate and say so:
+
+- A cost is what the provider reported (OpenRouter) or an estimate from the model profile's price (every other provider kind). Estimates are marked "≈".
+- A model whose profile has no price has no cost. Its calls and tokens are counted and shown as "No price", and no total includes a guess for them. Give the profile a price to have later calls estimated; earlier calls stay unpriced.
+- Times are UTC: a day is a UTC day, like a bot's daily budget.
+
+A call nobody asked for directly (a routine or webhook run, a bot-to-bot message, a review or a summary) is counted for the person its conversation belongs to: the creator of the routine or webhook, or the person whose chat it happened in. Calls in conversations that belong to nobody show as "No person".
+
+The totals are written as each call is recorded and are kept for good; hourly figures are kept for a week. The single calls behind them are the routing decisions, kept for `BOTYARD_ROUTING_RETENTION_DAYS` (default 30). On start, and every hour after, each server checks the stored decisions against the totals and adds any that are missing, so a server that starts on data from before the totals existed fills them in from the decisions that are still stored (the server log says how many it added). Nothing older than that can be recovered. Several server processes can share a store: a call is counted once whichever of them records or re-checks it.
+
 ### Computers
 
 | Variable | Default | Meaning |
@@ -263,7 +275,7 @@ node scripts/smoke.mjs http://localhost:8787 --check state.json     # after a re
 node scripts/smoke.mjs http://localhost:8787 --auth-only            # only sign-in and member checks, on the seeded bots
 ```
 
-It signs in as that admin (or uses `--token $BOTYARD_API_TOKEN` when no admin credentials are set) and also checks the account rules: anonymous callers get 401 and a terse health; a new member can list bots and chat, but no bot, message or stream chunk they receive carries `routing`, `modelPolicyId`, `pinnedTier`, `provider`, `model`, token counts or routing ids; the member gets 403 on providers, model profiles and policies, routing decisions, users and settings, and 404 on the admin's conversation; the member sees computers without lease holders or hosts and gets `403 not_owner` force-stopping the admin's bot's computer; `logout-all` ends both of two sessions. It also checks the security headers, that a command longer than 10 minutes is refused, that a webhook with a reused delivery id and another body gets `409 idempotency_key_conflict` and stored headers are redacted, and (with real VMs) that the computer cannot reach the metadata address, the host gateway or the server's LAN address.
+It signs in as that admin (or uses `--token $BOTYARD_API_TOKEN` when no admin credentials are set) and also checks the account rules: anonymous callers get 401 and a terse health; a new member can list bots and chat, but no bot, message or stream chunk they receive carries `routing`, `modelPolicyId`, `pinnedTier`, `provider`, `model`, token counts or routing ids; the member gets 403 on providers, model profiles and policies, routing decisions, usage, users and settings, and 404 on the admin's conversation; the member sees computers without lease holders or hosts and gets `403 not_owner` force-stopping the admin's bot's computer; `logout-all` ends both of two sessions. It checks that the usage totals equal the sum of the stored routing decisions, and again after the restart. It also checks the security headers, that a command longer than 10 minutes is refused, that a webhook with a reused delivery id and another body gets `409 idempotency_key_conflict` and stored headers are redacted, and (with real VMs) that the computer cannot reach the metadata address, the host gateway or the server's LAN address.
 
 `scripts/smoke-cycle.sh <label> [--wipe-disks]` starts the server with the current environment (`BOTYARD_DATA_DIR` required, `BOTYARD_PORT` default 8811, admin credentials default to `smoke-admin@botyard.test` with a password kept in `<data dir>/<label>-admin-password`), runs the smoke test, stops it with SIGTERM, optionally deletes the local computer disks, starts it again and runs the persistence check. Example against the AWS emulators:
 
