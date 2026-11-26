@@ -1,5 +1,9 @@
+import { createContext, useContext, useState } from "react";
+import { MediaViewer } from "./MediaViewer.tsx";
 import { clickableUrl, inlineImageSrc } from "../lib/remoteMedia.ts";
 import { Icon } from "./icons.tsx";
+
+export const ImageInsideLink = createContext(false);
 
 /**
  * An image from content someone else wrote (a message, a tool result, a readme).
@@ -8,10 +12,24 @@ import { Icon } from "./icons.tsx";
  * the person must click to open. Nothing is fetched until then.
  */
 export function SafeImage({ src, alt, className }: { src: unknown; alt?: string; className?: string }) {
-  const inline = inlineImageSrc(src);
-  if (inline) return <img src={inline} alt={alt ?? "Image"} referrerPolicy="no-referrer" className={className} />;
-  const link = clickableUrl(src);
+  const insideLink = useContext(ImageInsideLink);
+  const [open, setOpen] = useState(false);
   const label = alt?.trim() || "Image";
+  const inline = inlineImageSrc(src);
+  if (inline && insideLink) return <img src={inline} alt={alt ?? "Image"} referrerPolicy="no-referrer" className={className} />;
+  if (inline) return (
+    <>
+      <button type="button" aria-haspopup="dialog" aria-label={`Enlarge ${label}`}
+        className="inline-block max-w-full cursor-zoom-in self-start rounded-panel align-middle"
+        onClick={() => setOpen(true)}>
+        <img src={inline} alt={alt ?? "Image"} referrerPolicy="no-referrer" className={className} />
+      </button>
+      {open && <MediaViewer title={label} onClose={() => setOpen(false)}>
+        <img src={inline} alt={alt ?? "Image"} referrerPolicy="no-referrer" className="size-full object-contain" />
+      </MediaViewer>}
+    </>
+  );
+  const link = clickableUrl(src);
   if (!link) {
     return (
       <span className="inline-flex items-center gap-1.5 text-[13px] text-subtle">
@@ -20,6 +38,7 @@ export function SafeImage({ src, alt, className }: { src: unknown; alt?: string;
       </span>
     );
   }
+  if (insideLink) return <span>{label} — image on {link.host}</span>;
   return (
     <a
       href={link.href}
