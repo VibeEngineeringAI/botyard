@@ -7,7 +7,7 @@ import { BotAvatar, Icon, IconButton, Menu, SafeImage, Spinner, UserAvatar } fro
 import { ApprovalCard } from "./ApprovalCard.tsx";
 import { answerModel } from "./modelInfo.ts";
 import { ToolCall, type ToolContext } from "./ToolCall.tsx";
-import { botyardDataPart, toToolView, type ToolView } from "./tools.ts";
+import { botyardDataPart, isToolPart, toToolView, type ToolView } from "./tools.ts";
 import type { ChatMessage, ChatPart, ResolvedAuthor } from "./types.ts";
 
 export interface MessageViewProps {
@@ -149,6 +149,7 @@ function BotMessage({ message, bot, bots, computerName, streaming, turnLabel, sh
   const at = message.metadata?.createdAt;
   const ctx: ToolContext = { bot, computerName, bots };
   const lastIndex = message.parts.length - 1;
+  const lastPart = message.parts[lastIndex];
   return (
     <article aria-label={`${name} said`} className="group flex gap-3">
       {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} /> : <span className="size-8 shrink-0 rounded-control bg-sunken" aria-hidden="true" />}
@@ -176,7 +177,7 @@ function BotMessage({ message, bot, bots, computerName, streaming, turnLabel, sh
         {message.parts.map((p, i) => (
           <PartView key={partKey(p, i)} part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} />
         ))}
-        {streaming && message.parts.length === 0 && <Thinking />}
+        {streaming && (!lastPart || showsNothing(lastPart)) && <Thinking />}
         {message.metadata?.incomplete && !streaming && !message.parts.some((p) => p.type === "data-botyard-status") && (
           <IncompleteMarker reason="error" />
         )}
@@ -218,6 +219,17 @@ function MessageMenu({ pinned, onTogglePin, label }: { pinned: boolean; onToggle
 function partKey(p: ChatPart, i: number): string {
   const id = (p as { toolCallId?: string }).toolCallId;
   return id ? `tool-${id}` : `${p.type}-${i}`;
+}
+
+/**
+ * Parts that put nothing on screen: a step boundary, text or reasoning with nothing in it (models
+ * that keep their reasoning to themselves still send the part, empty), and provider extras.
+ * While an answer streams and its newest part is one of these, the bot is shown as thinking.
+ */
+function showsNothing(part: ChatPart): boolean {
+  if (part.type === "text" || part.type === "reasoning") return !part.text.trim();
+  if (part.type === "file" || part.type === "source-url" || part.type === "data-botyard-status" || part.type === "data-botyard-note") return false;
+  return !isToolPart(part);
 }
 
 export function Thinking({ label = "Thinking" }: { label?: string }) {
@@ -317,7 +329,9 @@ function IncompleteMarker({ reason, error }: { reason: string; error?: string })
   );
 }
 
+/** The model's reasoning, collapsed. Nothing at all when there is no text: a disclosure must not open onto nothing. */
 export function Reasoning({ text, streaming }: { text: string; streaming?: boolean }) {
+  if (!text.trim()) return null;
   return (
     <details className="group rounded-panel text-[13px] text-subtle">
       <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 rounded-control py-0.5 hover:text-ink [&::-webkit-details-marker]:hidden">

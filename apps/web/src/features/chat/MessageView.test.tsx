@@ -40,6 +40,57 @@ describe("MessageView", () => {
     expect(details.open).toBe(false);
   });
 
+  // What a model that keeps its reasoning to itself stores: the part and the provider's signature, no text.
+  const sealed = { type: "reasoning", text: "", state: "done", providerMetadata: { anthropic: { signature: "c2VhbGVk" } } };
+
+  it("shows no reasoning disclosure for reasoning that has no text", async () => {
+    show(
+      botMessage([
+        { type: "step-start" },
+        { type: "custom", kind: "anthropic.usage" },
+        sealed,
+        { type: "tool-computer_exec", toolCallId: "t1", state: "output-available", input: { command: "ls" }, output: { stdout: "a", stderr: "", exitCode: 0, timedOut: false, truncated: false } },
+        { type: "step-start" },
+        { ...sealed, text: " \n" },
+        { type: "text", text: "Here are the stories." },
+      ]),
+    );
+    const article = await screen.findByRole("article", { name: "Atlas said" });
+    expect(within(article).getByText("Here are the stories.")).toBeTruthy();
+    expect(within(article).queryByText("Reasoning")).toBeNull();
+    expect(article.querySelector("details")).toBeNull();
+    expect(within(article).queryByRole("status")).toBeNull();
+  });
+
+  it("shows that the bot is thinking, not an empty disclosure, while reasoning streams without text", async () => {
+    show(botMessage([{ type: "step-start" }, { type: "reasoning", text: "", state: "streaming" }]), { streaming: true });
+    const article = await screen.findByRole("article", { name: "Atlas said" });
+    expect(within(article).getByRole("status").textContent).toBe("Thinking…");
+    expect(article.querySelector("details")).toBeNull();
+  });
+
+  it("keeps showing that the bot is thinking between a tool result and the next step's first text", async () => {
+    const ran = { type: "tool-computer_exec", toolCallId: "t1", state: "output-available", input: { command: "ls" }, output: { stdout: "a", stderr: "", exitCode: 0, timedOut: false, truncated: false } };
+    const first = show(botMessage([{ type: "step-start" }, ran, { type: "step-start" }, sealed]), { streaming: true });
+    const article = await screen.findByRole("article", { name: "Atlas said" });
+    expect(within(article).getByRole("status").textContent).toBe("Thinking…");
+    expect(article.querySelector("details")).toBeNull();
+    first.unmount();
+    // Once text arrives the status goes away.
+    show(botMessage([{ type: "step-start" }, ran, { type: "step-start" }, sealed, { type: "text", text: "Found it.", state: "streaming" }]), { streaming: true });
+    const next = await screen.findByRole("article", { name: "Atlas said" });
+    expect(await within(next).findByText("Found it.")).toBeTruthy();
+    expect(within(next).queryByRole("status")).toBeNull();
+  });
+
+  it("opens streamed reasoning onto its text", async () => {
+    show(botMessage([{ type: "reasoning", text: "Checking the retry code first.", state: "streaming" }]), { streaming: true });
+    const details = (await screen.findByText("Thinking…")).closest("details")!;
+    expect(details.open).toBe(false);
+    expect(within(details).getByText("Checking the retry code first.")).toBeTruthy();
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
   it("renders a computer command with its output and exit code", async () => {
     show(
       botMessage([

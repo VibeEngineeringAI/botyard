@@ -168,6 +168,8 @@ const fixtureCheckpoints: Record<string, Checkpoint[]> = {
 const user = { type: "user" } as const;
 const b = (botId: string) => ({ type: "bot", botId }) as const;
 const text = (t: string) => ({ type: "text", text: t, state: "done" });
+/** A model that keeps its reasoning to itself still sends the part: no text, only the provider's signature. */
+const sealedReasoning = () => ({ type: "reasoning", text: "", state: "done", providerMetadata: { anthropic: { signature: "c2VhbGVk" } } });
 
 const testOutput = `Switched to branch 'fix/webhook-retry'
  ✓ webhooks/signature.test.ts (12)
@@ -215,6 +217,8 @@ export const fixtureMessages: Record<string, Message[]> = {
           input: { command: "git checkout fix/webhook-retry && pnpm test webhooks --repeat 3" },
           output: { stdout: testOutput, stderr: "", exitCode: 0, timedOut: false, durationMs: 38_200 },
         },
+        { type: "step-start" },
+        sealedReasoning(),
         {
           type: "tool-computer_read_file",
           toolCallId: "t2",
@@ -222,6 +226,8 @@ export const fixtureMessages: Record<string, Message[]> = {
           input: { path: "src/webhooks/retry.ts" },
           output: { path: "src/webhooks/retry.ts", content: "export async function retryDelivery(…) { … }", bytes: 3412, truncated: false },
         },
+        { type: "step-start" },
+        sealedReasoning(),
         text(
           "All three runs pass. The fix backs off with **jitter** and keys retries on the delivery id, so duplicates now replay the stored response instead of re-running:\n\n- `retry.ts` uses exponential backoff capped at 30s\n- the idempotency key is `dlv:<deliveryId>`\n\nI've asked Juno to confirm staging picks it up.",
         ),

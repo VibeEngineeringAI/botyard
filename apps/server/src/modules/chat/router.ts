@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import type { Experimental_DecisionModel, LanguageModel } from "ai";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { createAnthropic } from "@ai-sdk/anthropic";
+import { getModelCapabilities as anthropicCapabilities } from "@ai-sdk/anthropic/internal";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { keys, type Bot, type ComplexityTier, type ModelChoice, type ModelProfile, type ModelRef, type Provider, type TaskKind } from "@botyard/core";
@@ -341,22 +342,47 @@ function openaiCacheKey(prompt: CallOptions["prompt"]): string {
   return createHash("sha256").update(JSON.stringify(prompt.slice(0, firstTurn < 0 ? prompt.length : firstTurn + 1))).digest("hex").slice(0, 32);
 }
 
+/**
+ * Current OpenAI and Anthropic models reason before they answer and, unless asked, return that
+ * reasoning sealed: a part with no text. For a profile marked as reasoning, each call asks for a
+ * summary, so a reader has something to follow. On Claude that includes the notes it writes
+ * between tool calls, which arrive as reasoning too. The reasoning is done and billed either way.
+ *
+ * Providers treat these settings as part of what they cache, so they must not vary between the
+ * calls of a conversation: they depend only on the provider kind and the profile, never on the
+ * task, the step or who is reading.
+ */
+function reasoningSummaryOptions(kind: "openai" | "anthropic", candidate: Candidate): NonNullable<CallOptions["providerOptions"]>[string] {
+  if (candidate.supports?.reasoning !== true) return {};
+  if (kind === "openai") return { reasoningSummary: "auto" };
+  // `display` is only accepted with adaptive thinking; a Claude model without it would reject the call.
+  return anthropicCapabilities(candidate.model).supportsAdaptiveThinking ? { thinking: { type: "adaptive", display: "summarized" } } : {};
+}
+
 /** Adjusts a call for the vendor it goes to. */
-function vendorOptions(kind: Provider["kind"], options: CallOptions): CallOptions {
+function vendorOptions({ ref: candidate, kind }: ResolvedModel, options: CallOptions): CallOptions {
   if (kind !== "openai" && kind !== "anthropic") return options;
   const adjusted = options.maxOutputTokens !== undefined && options.maxOutputTokens < REASONING_OUTPUT_FLOOR
     ? { ...options, maxOutputTokens: REASONING_OUTPUT_FLOOR }
     : options;
-  if (kind === "anthropic") return { ...adjusted, prompt: markAnthropicCache(adjusted.prompt) };
+  const summaries = reasoningSummaryOptions(kind, candidate);
+  if (kind === "anthropic") {
+    return {
+      ...adjusted,
+      prompt: markAnthropicCache(adjusted.prompt),
+      providerOptions: { ...adjusted.providerOptions, anthropic: { ...summaries, ...adjusted.providerOptions?.anthropic } },
+    };
+  }
   // Stateless: OpenAI keeps no copy of the exchange to continue from later. The history is sent each time.
   return {
     ...adjusted,
-    providerOptions: { ...adjusted.providerOptions, openai: { store: false, promptCacheKey: openaiCacheKey(adjusted.prompt), ...adjusted.providerOptions?.openai } },
+    providerOptions: { ...adjusted.providerOptions, openai: { store: false, promptCacheKey: openaiCacheKey(adjusted.prompt), ...summaries, ...adjusted.providerOptions?.openai } },
   };
 }
 
-function optionsFor({ ref: candidate, kind }: ResolvedModel, call: CallOptions, inputTokens: number): CallOptions {
-  const options = vendorOptions(kind, call);
+function optionsFor(resolved: ResolvedModel, call: CallOptions, inputTokens: number): CallOptions {
+  const { ref: candidate } = resolved;
+  const options = vendorOptions(resolved, call);
   if (candidate.supports?.tools === false && (options.tools?.length || options.prompt.some(m =>
     m.role === "tool" || (m.role === "assistant" && m.content.some(p => p.type === "tool-call" || p.type === "tool-result"))))) {
     throw new ModelUnavailableError("This model does not support the tools in this request.", { category: "bad_request" });

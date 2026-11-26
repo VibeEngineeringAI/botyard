@@ -520,11 +520,21 @@ export function mayManage(viewer: Pick<Viewer, "userId" | "role">, createdBy: st
   return viewer.role === "admin" || (createdBy !== undefined && createdBy === viewer.userId);
 }
 
-/** Removes model, provider, token and routing details from a message's metadata. */
-export function forMemberMessage<M extends Pick<Message, "meta">>(message: M): M {
+const isProviderKey = (key: string) => /providermetadata$/i.test(key);
+
+/**
+ * Removes model, provider, token and routing details from a message: from its
+ * metadata, and from its parts, where providers leave their own marks (a
+ * `providerMetadata` object keyed by vendor, and `custom` parts named after one).
+ */
+export function forMemberMessage<M extends Pick<Message, "meta"> & Partial<Pick<Message, "parts">>>(message: M): M {
   const meta: Record<string, unknown> = { ...message.meta };
   for (const key of MEMBER_HIDDEN_META) delete meta[key];
-  return { ...message, meta };
+  if (!message.parts) return { ...message, meta };
+  const parts = message.parts
+    .filter((part) => part.type !== "custom")
+    .map((part) => (Object.keys(part).some(isProviderKey) ? Object.fromEntries(Object.entries(part).filter(([key]) => !isProviderKey(key))) : part));
+  return { ...message, meta, parts };
 }
 
 /**

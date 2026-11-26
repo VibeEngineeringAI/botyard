@@ -131,6 +131,13 @@ computer, and stores whatever was produced with `meta.incomplete: true` and a st
 ## 3. Parts you will see in assistant messages
 
 Standard AI SDK v7 UI parts: `step-start`, `text`, `reasoning`, `file`, `source-url`, and tool parts.
+
+**A `reasoning` part may have no text.** OpenAI's and Anthropic's current models reason before they answer and
+return that reasoning sealed unless asked for a summary: the part is there (its `providerMetadata` is what lets the
+server hand the reasoning back on the next call) and `text` is `""`. The server asks for summaries on calls to a
+profile with `supports.reasoning` (§9), and even then a part can come back empty. Show reasoning only when its text
+is not blank; while an answer streams and nothing visible has arrived yet, show that the bot is thinking. Stored
+parts are never trimmed for this: the empty ones are replayed to the model.
 Tool parts are typed **static** tools: `type: "tool-<toolName>"`, with `toolCallId`, `state`, `input`, `output`, `errorText`, `approval`.
 States: `input-streaming` → `input-available` → `output-available` | `output-error` | (approval states below).
 
@@ -296,6 +303,13 @@ triggers that bot in a group chat). Streaming speed: `BOTYARD_DEMO_DELAY_MS` (de
   system prompt, and old tool output is cut at a checkpoint, not on a sliding window. Anthropic calls mark the end of
   the system prompt and the end of the prompt for caching; OpenAI calls carry a `prompt_cache_key` derived from the
   system prompt and first message. Each `RoutingDecision` records `cacheReadTokens` and `cacheWriteTokens`.
+- **Reasoning summaries.** For a profile with `supports.reasoning`, every call asks the provider to return a summary
+  of the model's reasoning: Anthropic `thinking: { type: "adaptive", display: "summarized" }` (only on models with
+  adaptive thinking; it also returns the notes Claude writes between tool calls, which arrive as reasoning), OpenAI
+  `reasoning.summary: "auto"`. The reasoning is done and billed either way. Providers count these settings as part
+  of what they cache, so they depend only on the provider kind and the profile, never on the task, the step or the
+  reader; changing a profile's `supports.reasoning` costs each open conversation one uncached call. Reasoning parts
+  go back to the model exactly as they came, text and signature.
 - Otherwise: the newest 200 messages; tool outputs older than the last 6 messages are shortened to 2,000 characters, and
   whole messages are dropped from the oldest end until about 96,000 characters (~24k tokens) remain, with a note telling
   the model how many were left out.
@@ -313,7 +327,7 @@ Members (`role: "member"`) get the same routes and stream with these fields **ab
 | stream `error` chunk | the detailed text: `errorText` is the category sentence from §2 |
 | `tool-output-error` / `tool-input-error` `errorText` | replaced by "Something went wrong while the bot was answering." when it could name a provider or model |
 | `Message.meta` (messages route) | `provider`, `model`, `fellBack`, `inputTokens`, `outputTokens`, `routingId` |
-| `Message.parts[*]` | `providerMetadata`, `callProviderMetadata` and any other `*ProviderMetadata` key |
+| `Message.parts[*]` (messages route, pin route) | `providerMetadata`, `callProviderMetadata` and any other `*ProviderMetadata` key; `custom` parts are dropped entirely |
 | `data-botyard-status` part | `category`; `error` is the category sentence |
 | `Conversation` (list, get, create, patch) | `pinnedTier`, `complexity` |
 | `Checkpoint` (checkpoints list, compact, rebuild) | `model`, `tokensBefore`, `tokensAfter` (`MemberCheckpoint`) |
@@ -322,7 +336,7 @@ Members (`role: "member"`) get the same routes and stream with these fields **ab
 | routes | `PUT /api/conversations/:id/tier` and `POST /api/models/policies/:id/preview` answer 403 |
 
 Errors that reach other bots (`message_bot` tool errors) and routine/webhook runs use the plain category sentence for everyone.
-The model's own text is not filtered: a model may still describe itself in its answer.
+The model's own text is not filtered, in its answer or in its reasoning summaries: a model may still describe itself.
 
 ## 11. Model choice (admins: how a turn is routed)
 
