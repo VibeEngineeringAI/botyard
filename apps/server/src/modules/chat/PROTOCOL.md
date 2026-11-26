@@ -567,4 +567,10 @@ The stored copy remains available after the VM stops and is deleted with the cha
 with private, no-store caching. A missing image or inaccessible conversation returns 404.
 Clients use their authenticated API fetch and display the resulting blob. No guest URL or
 storage credential is needed. Input and output are limited to 5 MiB. Supported PNGs are
-non-interlaced, with up to 4,194,304 pixels and at most 8192 pixels per side.
+static and non-interlaced, with up to 4,194,304 pixels and at most 8192 pixels per side.
+The decoder applies EXIF rotation and mirroring to the pixels. It converts profiled colors
+to sRGB and preserves numeric gamma and chromaticity when those define the source colors.
+Chat stores an 8-bit preview. EXIF, embedded profiles and text are removed. Animated PNGs
+require the bot to export one frame. HDR PNGs require an SDR sRGB export.
+If a freshly encoded preview exceeds 5 MiB, the server tries an exact palette of up to
+256 RGBA colors. If that cannot fit, the tool reports the encoded size and dimensions.

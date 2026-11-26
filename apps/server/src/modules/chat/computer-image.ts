@@ -1,42 +1,41 @@
-import { Worker } from "node:worker_threads";
+import { fork } from "node:child_process";
 import { tool, type ToolSet } from "ai";
 import { z } from "zod";
 import { keys, newId } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { guestFileLimit } from "../coordinator/provider.ts";
+import type { PngReply } from "./png-worker.ts";
 import type { LeaseManager } from "./tools.ts";
 
-interface ImagePixels {
-  png: Uint8Array;
-  width: number;
-  height: number;
-}
-
-const invalidImage = "Choose a non-interlaced PNG up to 5 MiB and 4 megapixels, with each side at most 8192 pixels.";
 let activeImages = 0;
 
-async function normalize(bytes: Uint8Array): Promise<ImagePixels> {
-  if (!bytes.length || bytes.length > guestFileLimit) throw new Error(invalidImage);
-  const worker = new Worker(new URL("./png-worker.ts", import.meta.url), {
-    workerData: bytes, execArgv: [], resourceLimits: { maxOldGenerationSizeMb: 96 },
+function normalize(bytes: Uint8Array): Promise<Exclude<PngReply, { error: string }>> {
+  if (!bytes.length || bytes.length > guestFileLimit) throw new Error("Choose a PNG file up to 5 MiB.");
+  const child = fork(new URL("./png-worker.ts", import.meta.url), {
+    execArgv: ["--max-old-space-size=96"], env: {}, stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "advanced",
   });
-  const timeout = setTimeout(() => void worker.terminate(), 10_000);
-  try {
-    return await new Promise<ImagePixels>((resolve, reject) => {
-      worker.once("message", (image: ImagePixels | null) => image ? resolve(image) : reject(new Error(invalidImage)));
-      worker.once("error", () => reject(new Error("Could not process the PNG.")));
-      worker.once("exit", () => reject(new Error("Processing the PNG stopped before it finished.")));
+  return new Promise((resolve, reject) => {
+    let reply: PngReply | undefined;
+    let timedOut = false;
+    // Terminating the process also stops native libvips work outside the JavaScript heap.
+    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 10_000);
+    child.once("message", (value: PngReply) => { reply = value; });
+    child.once("error", () => reject(new Error("Could not start the PNG decoder.")));
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      if (timedOut) reject(new Error("The PNG took too long to process. Reduce its dimensions and try again."));
+      else if (code !== 0 || !reply) reject(new Error("The PNG decoder stopped before it finished."));
+      else if ("error" in reply) reject(new Error(reply.error));
+      else resolve(reply);
     });
-  } finally {
-    clearTimeout(timeout);
-    await worker.terminate();
-  }
+    child.send(bytes, error => { if (error) child.kill("SIGKILL"); });
+  });
 }
 
 export function computerImageTool(ctx: AppContext, lease: LeaseManager, conversationId: string): ToolSet {
   return {
     computer_show_image: tool({
-      description: "Show a PNG screenshot or plot from your computer to everyone in this conversation. The computer is shared across your chats. Choose a file intended for this audience.",
+      description: "Show a static PNG screenshot or plot from your computer to everyone in this conversation. The computer is shared across your chats. Choose a file intended for this audience.",
       inputSchema: z.object({ path: z.string().min(1).max(4096), alt: z.string().trim().min(1).max(500) }),
       execute: async ({ path, alt }, { abortSignal }) => {
         const computer = await lease.get();

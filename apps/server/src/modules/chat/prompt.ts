@@ -130,7 +130,7 @@ export function systemPrompt(input: PromptInput): string {
     );
   }
   if (input.toolNames.includes("computer_show_image")) {
-    lines.push("- computer_show_image: save a screenshot or plot as a non-interlaced PNG on your computer, then give its path and alt text to show it in this chat.");
+    lines.push("- computer_show_image: save a screenshot or a single plot frame as a static, non-interlaced PNG on your computer, then give its path and alt text to show it in this chat.");
   }
   if (input.toolNames.includes("show_html")) {
     lines.push("- show_html: show a chart, table, diagram or mockup as a page in the chat. Static HTML, CSS and inline SVG only: scripts and network requests do not work in it.");
