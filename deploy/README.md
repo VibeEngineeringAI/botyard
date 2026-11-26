@@ -18,6 +18,8 @@ Both pods run as a non-root user with a read-only root filesystem and every capa
 
 A bot's computer is an [unkernel](https://github.com/pithings/unkernel) VM: a Linux kernel compiled to WebAssembly that runs as an ordinary child process of the server. It needs no KVM, no privileged pod and no device access, so there is nothing for Kubernetes to schedule or for an operator to reconcile. The server's own coordinator already does the lifecycle work an operator would: it boots a computer when a bot needs one, hands out leases, shuts it down when idle, evicts the least recently used one when full, and snapshots its disk to object storage so it comes back after a restart.
 
+To restrict each VM worker to its assigned disk on a prepared Linux node, see the [optional Shirudo disk guard](shirudo/README.md).
+
 What that design costs:
 
 - **One server pod.** A request for a computer that lives in another pod is refused, not forwarded, so the chart refuses `server.replicas` above 1.
