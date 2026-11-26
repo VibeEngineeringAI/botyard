@@ -196,7 +196,12 @@ Tools a bot may have (only those that apply to it):
 | `computer_read_file` | `{ path }` | `{ path, content, bytes, truncated }` |
 | `message_bot` | `{ bot, message }` (bot name or id) | `{ botId, botName, conversationId, reply }` |
 | `load_skill` | `{ name }` | `{ name, instructions, files: string[] }` |
+| `create_skill` | `{ name, description, instructions }` | `{ id, name, created }` |
+| `create_routine` | `{ name, prompt, cron?, timezone? }` | `{ id, name, created }` |
+| `create_webhook` | `{ name, prompt }` | `{ id, name, created }` |
 | `read_skill_file` | `{ skill, path }` | `{ path, content }` |
+
+Creation tools are available in a direct chat with a bot manager. The result links to the resource. A matching live resource returns `created: false`. Skill publication always needs approval. Display the full instructions, the workspace audience and the bot receiving the install. A routine with a cron schedule always needs approval. Display its prompt, cron, timezone (UTC by default) and the server's first-run estimate in `approval.requestReason`. Approval activates the schedule at the next occurrence after the decision. Manual routines and signed webhooks follow the bot's configured tool approvals.
 
 MCP tools are **dynamic** tools: `type: "dynamic-tool"`, with `toolName: "mcp_<server>__<tool>"` (server name
 lowercased, non-alphanumerics → `_`), same states and fields. Their `output` is the MCP result
@@ -334,7 +339,9 @@ Key-less and deterministic, so the product works out of the box. It answers in t
 demo model. In the latest message it reacts to: a `` `backticked command` `` or a line starting with `run ...`
 (calls `computer_exec`, then summarises the output), `ask <BotName> ...` (calls `message_bot`), `use the <name> skill`
 (calls `load_skill`), and `hand off to @Name` / `pass it to Name` (ends its answer with `@Name, over to you.`, which
-triggers that bot in a group chat). Streaming speed: `BOTYARD_DEMO_DELAY_MS` (default 25 ms between chunks).
+triggers that bot in a group chat). In an eligible direct chat, `create a skill "Name": instructions`,
+`create a routine "Name": prompt`, and `create a webhook "Name": prompt` exercise the creation tools. The demo creates manual routines.
+Streaming speed: `BOTYARD_DEMO_DELAY_MS` (default 25 ms between chunks).
 
 ## 9. How history reaches the model
 

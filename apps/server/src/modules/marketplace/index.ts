@@ -12,6 +12,7 @@ import { viewerOf } from "../../lib/auth.ts";
 import { readJson } from "../../lib/http.ts";
 import { CapabilityCache } from "./capabilities.ts";
 import { Catalog, DEFAULT_CATALOG_DIR, loadBuiltinCatalog } from "./catalog.ts";
+import { AuthoredAssignments, isAuthored, readAuthored, type AuthoredInstall } from "./authored.ts";
 import { effectiveBots, InstallService, toPublic } from "./installs.ts";
 import { parseRegistryList, refreshRegistries, type RegistryReport } from "./registries.ts";
 
@@ -58,13 +59,14 @@ export function createMarketplaceModule(options: MarketplaceOptions = {}): Serve
       const hosts = new Set(configured.registries.map((registry) => registry.host));
       const catalog = new Catalog(ctx, builtin, () => hosts);
 
-      let capabilities: CapabilityCache | undefined;
       const installs = new InstallService(ctx, catalog, (itemIds) => {
-        capabilities?.invalidate();
         for (const itemId of itemIds) ctx.events.publish({ type: "install.changed", itemId });
       });
-      capabilities = new CapabilityCache(ctx, installs, options.revalidateMs ?? 2000);
+      const capabilities = new CapabilityCache(ctx, installs, options.revalidateMs ?? 2000);
       ctx.services.capabilities = capabilities;
+      ctx.onShutdown(ctx.events.subscribe(event => {
+        if (event.type === "install.changed") capabilities.invalidate();
+      }));
 
       const shutdown = new AbortController();
       ctx.onShutdown(() => shutdown.abort());
@@ -102,6 +104,12 @@ export function createMarketplaceModule(options: MarketplaceOptions = {}): Serve
           );
       }
 
+      async function publicInstall(record: AuthoredInstall, assignments = new AuthoredAssignments(ctx.docs)) {
+        const install = toPublic(record);
+        if (isAuthored(record)) install.botIds = await assignments.targets(record);
+        return install;
+      }
+
       app.get("/api/marketplace/items", async (c) => {
         const type = c.req.query("type");
         if (type !== undefined && !MarketplaceItemType.safeParse(type).success) {
@@ -111,23 +119,26 @@ export function createMarketplaceModule(options: MarketplaceOptions = {}): Serve
         const q = c.req.query("q")?.trim();
         const current = await installs.load();
         const effective = effectiveBots(current, await installs.bundleIndex(current));
-        const items = (await catalog.all())
+        const authored = [...current.values()].flatMap((doc) => readAuthored(doc.data) ?? []);
+        const assignments = new AuthoredAssignments(ctx.docs);
+        const items = (await catalog.all(authored))
           .filter((item) => !type || item.type === type)
           .filter((item) => !category || item.categories.some((entry) => entry.toLowerCase() === category))
           .filter((item) => !q || matches(item, q))
           .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
-          .map((item) => {
+          .map(async (item) => {
             const record = current.get(item.id)?.data;
+            if (record && isAuthored(record)) return summarize(item, await assignments.targets(record));
             return summarize(item, record ? (item.type === "bundle" ? record.botIds : (effective.get(item.id) ?? record.botIds)) : null);
           });
-        return c.json({ items });
+        return c.json({ items: await Promise.all(items) });
       });
 
       app.get("/api/marketplace/items/:id", async (c) => {
         const item = await catalog.get(c.req.param("id"));
         if (!item) throw notFound("Marketplace item");
         const install = (await ctx.docs.get<Install>(keys.workspace, keys.install(item.id)))?.data;
-        const detail: MarketplaceItemDetail = install ? { ...item, install: toPublic(install) } : item;
+        const detail: MarketplaceItemDetail = install ? { ...item, install: await publicInstall(install) } : item;
         return c.json(detail);
       });
 
@@ -138,14 +149,16 @@ export function createMarketplaceModule(options: MarketplaceOptions = {}): Serve
       });
 
       app.get("/api/installs", async (c) => {
-        const items = [...(await installs.load()).values()].map((doc) => toPublic(doc.data)).sort((a, b) => a.itemId.localeCompare(b.itemId));
+        const assignments = new AuthoredAssignments(ctx.docs);
+        const items = await Promise.all([...(await installs.load()).values()].map(doc => publicInstall(doc.data, assignments)));
+        items.sort((a, b) => a.itemId.localeCompare(b.itemId));
         return c.json({ items });
       });
 
       app.put("/api/installs/:itemId", async (c) => {
         const input = await readJson(c, InstallInput);
         const install = await installs.put(c.req.param("itemId"), input, viewerOf(c));
-        return c.json(toPublic(install));
+        return c.json(await publicInstall(install));
       });
 
       app.delete("/api/installs/:itemId", async (c) => {

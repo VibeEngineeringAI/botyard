@@ -1,6 +1,7 @@
 /** Pure helpers for the marketplace screens (no React, no fetch). */
 import type { InstallInput, MarketplaceItemDetail, MarketplaceItemSummary, MarketplaceItemType, PublicInstall, SecretSpec } from "@botyard/core";
 
+export const BOT_SOURCE = "workspace:bots";
 export const BUILTIN_SOURCE = "builtin";
 
 /** The browse tabs. `installed` and `updates` filter on the client; the rest map to `?type=`. */
@@ -50,7 +51,7 @@ export function categoriesOf(items: Pick<MarketplaceItemSummary, "categories">[]
 }
 
 export function isRemote(source: string): boolean {
-  return source !== BUILTIN_SOURCE;
+  return source !== BUILTIN_SOURCE && source !== BOT_SOURCE;
 }
 
 /** "Installed on all bots" / "Installed on 2 bots", or null when not installed. */
