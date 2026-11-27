@@ -19,9 +19,8 @@ export interface NavItem {
 /** The primary sections. The desktop rail shows all of them; the phone tab bar shows `tab: true` plus "More". */
 export const sections = [
   { to: "/chats", label: "Chats", icon: Icon.Chats, tab: true },
-  { to: "/bots", label: "Bots", icon: Icon.Bots, tab: true },
   { to: "/computers", label: "Computers", icon: Icon.Computers, tab: true },
-  { to: "/routines", label: "Routines", icon: Icon.Routines, tab: false },
+  { to: "/routines", label: "Routines", icon: Icon.Routines, tab: true },
   { to: "/marketplace", label: "Marketplace", icon: Icon.Marketplace, tab: false },
   { to: "/models", label: "Models", icon: ModelsIcon, tab: false, adminOnly: true },
   { to: "/usage", label: "Usage", icon: UsageIcon, tab: false, adminOnly: true },
@@ -35,7 +34,6 @@ export const accountSection = { to: "/account", label: "Account", icon: Icon.Use
 
 /** Listed on the phone "More" page. Webhooks has no rail slot; it is reached from Routines and More. */
 export const moreSections = [
-  { to: "/routines", label: "Routines", icon: Icon.Routines },
   { to: "/webhooks", label: "Webhooks", icon: Icon.Webhooks },
   { to: "/marketplace", label: "Marketplace", icon: Icon.Marketplace },
   { to: "/models", label: "Models", icon: ModelsIcon, adminOnly: true },
@@ -49,13 +47,15 @@ export function visibleNav<T extends NavItem>(items: readonly T[], isAdmin: bool
 }
 
 export type RailSection = (typeof sections)[number]["to"] | typeof settingsSection.to | typeof accountSection.to;
-export type TabSection = "/chats" | "/bots" | "/computers" | "/more";
+export type TabSection = "/chats" | "/computers" | "/routines" | "/more";
 
 const prefixed = (pathname: string, to: string) => pathname === to || pathname.startsWith(`${to}/`);
 
 /** The rail item to highlight for a path. Webhooks live under Routines (the rail has no Webhooks slot). */
 export function railSectionFor(pathname: string): RailSection | null {
   if (prefixed(pathname, "/webhooks")) return "/routines";
+  // Bots and chats are one section: a bot is its chat.
+  if (prefixed(pathname, "/bots")) return "/chats";
   // The routing log is part of the Models section.
   if (prefixed(pathname, "/routing")) return "/models";
   if (prefixed(pathname, settingsSection.to)) return settingsSection.to;
@@ -65,6 +65,8 @@ export function railSectionFor(pathname: string): RailSection | null {
 
 /** The phone tab to highlight: the tab bar's own sections, else "More" for anything reached from More. */
 export function tabSectionFor(pathname: string): TabSection | null {
+  if (prefixed(pathname, "/bots")) return "/chats";
+  if (prefixed(pathname, "/webhooks")) return "/routines";
   for (const s of sections) if (s.tab && prefixed(pathname, s.to)) return s.to;
   if (prefixed(pathname, "/more") || prefixed(pathname, "/routing") || prefixed(pathname, accountSection.to) || moreSections.some((s) => prefixed(pathname, s.to))) return "/more";
   return null;

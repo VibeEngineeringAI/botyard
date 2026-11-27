@@ -131,7 +131,7 @@ function renderThread() {
 }
 
 async function say(text: string) {
-  const box = await screen.findByPlaceholderText("Message Atlas");
+  const box = await screen.findByLabelText("Message Atlas");
   await userEvent.type(box, `${text}{Enter}`);
 }
 

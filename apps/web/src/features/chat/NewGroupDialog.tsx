@@ -3,15 +3,12 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import type { Bot, ConversationInput } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
-import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { BotAvatar, Button, Checkbox, Dialog, EmptyState, Field, Icon, Input, QueryState, useToast } from "../../ui/index.ts";
 import { parseEmails, unknownAddresses, useDirectory } from "./people.ts";
 import { useBots } from "./hooks.ts";
 import { BotSubtitleLine } from "./BotSubtitle.tsx";
-
-type Mode = "direct" | "group";
 
 /**
  * Admins pick people from the user list and send `memberIds`. Members cannot
@@ -21,12 +18,14 @@ type Mode = "direct" | "group";
 export type NewConversation = ConversationInput;
 export { parseEmails };
 
-/** Start a direct chat with one bot, or a group with several. */
-export function NewChatDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+/**
+ * Start a group chat with several bots (and, optionally, other people). A chat
+ * with one bot is that bot: it is started from the chat list, not from here.
+ */
+export function NewGroupDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const bots = useBots();
   const navigate = useNavigate();
   const client = useQueryClient();
-  const [mode, setMode] = useState<Mode>("direct");
   const [picked, setPicked] = useState<string[]>([]);
   const [name, setName] = useState("");
   const [turns, setTurns] = useState(3);
@@ -42,7 +41,6 @@ export function NewChatDialog({ open, onClose }: { open: boolean; onClose: () =>
     setPicked([]);
     setName("");
     setTurns(3);
-    setMode("direct");
   };
   const close = () => {
     create.reset();
@@ -51,7 +49,6 @@ export function NewChatDialog({ open, onClose }: { open: boolean; onClose: () =>
   };
 
   const create = useMutation({
-    // For a direct chat the server returns the existing conversation with that bot, if any.
     mutationFn: (input: NewConversation) => api.conversations.create(input),
     onSuccess: (c, input) => {
       const asked = (input.memberIds?.length ?? 0) + (input.memberEmails?.length ?? 0);
@@ -64,8 +61,8 @@ export function NewChatDialog({ open, onClose }: { open: boolean; onClose: () =>
     },
   });
 
-  const toggle = (id: string) => setPicked((p) => (mode === "direct" ? [id] : p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
-  const valid = mode === "direct" ? picked.length === 1 : picked.length >= 2;
+  const toggle = (id: string) => setPicked((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
+  const valid = picked.length >= 2;
 
   const peopleInput = (): Pick<NewConversation, "memberIds" | "memberEmails"> => {
     if (isAdmin) return peopleIds.length ? { memberIds: peopleIds } : {};
@@ -75,70 +72,47 @@ export function NewChatDialog({ open, onClose }: { open: boolean; onClose: () =>
 
   const submit = () => {
     if (!valid) return;
-    create.mutate(
-      mode === "direct"
-        ? { kind: "direct", botIds: picked }
-        : { kind: "group", botIds: picked, title: name.trim() || undefined, maxBotTurns: turns, ...peopleInput() },
-    );
+    create.mutate({ kind: "group", botIds: picked, title: name.trim() || undefined, maxBotTurns: turns, ...peopleInput() });
   };
 
   return (
     <Dialog
       open={open}
       onClose={close}
-      title="New chat"
+      title="New group"
       onSubmit={submit}
       footer={
         <>
           <Button onClick={close}>Cancel</Button>
           <Button type="submit" variant="primary" disabled={!valid} loading={create.isPending}>
-            {mode === "direct" ? "Start chat" : "Create group"}
+            Create group
           </Button>
         </>
       }
     >
       <div className="flex flex-col gap-4">
-        <div role="radiogroup" aria-label="Chat type" className="grid grid-cols-2 gap-1 rounded-control bg-sunken p-1">
-          {(["direct", "group"] as const).map((m) => (
-            <button
-              key={m}
-              type="button"
-              role="radio"
-              aria-checked={mode === m}
-              onClick={() => {
-                setMode(m);
-                setPicked((p) => (m === "direct" ? p.slice(0, 1) : p));
-              }}
-              className={cn("h-8 rounded-[6px] text-[13px] font-medium touch-target", mode === m ? "bg-surface text-ink" : "text-subtle hover:text-ink")}
-            >
-              {m === "direct" ? "One bot" : "Group"}
-            </button>
-          ))}
-        </div>
-
         <fieldset className="m-0 flex flex-col gap-1 border-0 p-0">
-          <legend className="mb-1.5 text-[13px] font-medium">{mode === "direct" ? "Pick a bot" : "Pick two or more bots"}</legend>
+          <legend className="mb-1.5 text-[13px] font-medium">Pick two or more bots</legend>
           <QueryState
             query={bots}
             isEmpty={(d) => d.items.length === 0}
             empty={
-              <EmptyState icon={<Icon.Bots />} title="No bots yet" action={<Link to="/bots" onClick={close}>Create a bot</Link>}>
-                A chat needs at least one bot.
+              <EmptyState icon={<Icon.Bots />} title="No bots yet" action={<Link to="/chats/new" onClick={close}>Start a chat</Link>}>
+                A group needs at least two bots. Each new chat makes one.
               </EmptyState>
             }
           >
             {(d) => (
               <ul className="m-0 flex max-h-[280px] list-none flex-col gap-0.5 overflow-y-auto p-0">
                 {d.items.map((b) => (
-                  <BotOption key={b.id} bot={b} multi={mode === "group"} checked={picked.includes(b.id)} onToggle={() => toggle(b.id)} />
+                  <BotOption key={b.id} bot={b} checked={picked.includes(b.id)} onToggle={() => toggle(b.id)} />
                 ))}
               </ul>
             )}
           </QueryState>
         </fieldset>
 
-        {mode === "group" && (
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-[1fr_140px]">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-[1fr_140px]">
             <Field label="Group name" hint="Optional.">
               {({ id, describedBy }) => <Input id={id} aria-describedby={describedBy} maxLength={120} value={name} onChange={(e) => setName(e.target.value)} placeholder="Launch room" />}
             </Field>
@@ -156,11 +130,9 @@ export function NewChatDialog({ open, onClose }: { open: boolean; onClose: () =>
                 />
               )}
             </Field>
-          </div>
-        )}
+        </div>
 
-        {mode === "group" && (
-          <fieldset className="m-0 flex flex-col gap-1.5 border-0 p-0">
+        <fieldset className="m-0 flex flex-col gap-1.5 border-0 p-0">
             <legend className="mb-1 text-[13px] font-medium">People</legend>
             {isAdmin ? (
               !directory ? (
@@ -191,8 +163,7 @@ export function NewChatDialog({ open, onClose }: { open: boolean; onClose: () =>
                 )}
               </Field>
             )}
-          </fieldset>
-        )}
+        </fieldset>
 
         {create.error && <AddressErrors error={create.error} emails={create.variables?.memberEmails ?? []} />}
       </div>
@@ -221,11 +192,11 @@ export function AddressErrors({ error, emails }: { error: unknown; emails: strin
   );
 }
 
-function BotOption({ bot, multi, checked, onToggle }: { bot: Bot; multi: boolean; checked: boolean; onToggle: () => void }) {
+function BotOption({ bot, checked, onToggle }: { bot: Bot; checked: boolean; onToggle: () => void }) {
   return (
     <li>
-      <label className={cn("flex cursor-pointer items-center gap-2.5 rounded-control px-2 py-1.5 hover:bg-sunken touch-target", checked && "bg-sunken")}>
-        <input type={multi ? "checkbox" : "radio"} name="new-chat-bot" checked={checked} onChange={onToggle} className="size-4 accent-(--accent)" />
+      <label className={`flex cursor-pointer items-center gap-2.5 rounded-control px-2 py-1.5 hover:bg-sunken touch-target${checked ? " bg-sunken" : ""}`}>
+        <input type="checkbox" name="new-group-bot" checked={checked} onChange={onToggle} className="size-4 accent-(--accent)" />
         <BotAvatar color={bot.color} glyph={bot.glyph} />
         <span className="flex min-w-0 flex-col">
           <span className="font-medium">{bot.name}</span>

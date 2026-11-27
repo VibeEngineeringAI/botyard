@@ -1,21 +1,29 @@
 import type { Bot } from "@botyard/core";
 import type { ChatEngine } from "./engine.ts";
 
-/** Bots @mentioned in `text`, in the order they first appear. Names may contain spaces. */
+/**
+ * Bots @mentioned in `text`, in the order they first appear. Names may contain spaces; where one
+ * name starts another ("Ops" and "Ops Lead"), the longest one at a spot is the mention.
+ */
 export function mentionedBots(text: string, members: Bot[]): Bot[] {
   const lower = text.toLowerCase();
-  const found: { bot: Bot; at: number }[] = [];
+  const hits: { bot: Bot; at: number; end: number }[] = [];
   for (const bot of members) {
     const needle = `@${bot.name.toLowerCase()}`;
-    let at = lower.indexOf(needle);
-    while (at !== -1) {
+    for (let at = lower.indexOf(needle); at !== -1; at = lower.indexOf(needle, at + 1)) {
       const after = lower[at + needle.length];
-      if (after === undefined || !/[\p{L}\p{N}_-]/u.test(after)) break;
-      at = lower.indexOf(needle, at + 1);
+      if (after === undefined || !/[\p{L}\p{N}_-]/u.test(after)) hits.push({ bot, at, end: at + needle.length });
     }
-    if (at !== -1) found.push({ bot, at });
   }
-  return found.sort((a, b) => a.at - b.at).map((entry) => entry.bot);
+  hits.sort((a, b) => a.at - b.at || b.end - a.end);
+  const found: Bot[] = [];
+  let covered = -1;
+  for (const hit of hits) {
+    if (hit.at < covered) continue;
+    covered = hit.end;
+    if (!found.includes(hit.bot)) found.push(hit.bot);
+  }
+  return found;
 }
 
 const STOP = new Set(["the", "and", "for", "you", "your", "with", "that", "this", "what", "can", "how", "are", "please", "about", "from", "have", "our", "into", "who", "should", "would", "could", "them", "they"]);

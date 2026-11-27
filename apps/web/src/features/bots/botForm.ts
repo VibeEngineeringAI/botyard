@@ -76,6 +76,8 @@ export interface BotDraft {
   };
   canMessageAll: boolean;
   canMessage: string[];
+  /** Other people's bots this bot's creator agrees to it talking with (both sides must agree). */
+  connectedBots: string[];
   requireApprovalFor: string[];
 }
 
@@ -135,6 +137,7 @@ export function toDraft(bot: Bot | MemberBot): BotDraft {
     },
     canMessageAll: bot.canMessage === "all",
     canMessage: bot.canMessage === "all" ? [] : [...bot.canMessage],
+    connectedBots: [...(bot.connectedBots ?? [])],
     requireApprovalFor: [...bot.requireApprovalFor],
   };
 }
@@ -171,6 +174,7 @@ export function newDraft(providers: PublicProvider[], existing: (Bot | MemberBot
     computer: { enabled: true, autoStart: false, idleMinutes: "", memoryMiB: 512, diskMiB: DEFAULT_COMPUTER_DISK_MIB, distro: "alpine", network: true },
     canMessageAll: true,
     canMessage: [],
+    connectedBots: [],
     requireApprovalFor: [],
   };
 }
@@ -232,6 +236,7 @@ export function toInput(draft: BotDraft, providers: PublicProvider[], scope: For
       network: draft.computer.network,
     },
     canMessage: draft.canMessageAll ? "all" : [...draft.canMessage],
+    connectedBots: [...draft.connectedBots],
     requireApprovalFor: [...draft.requireApprovalFor],
   };
 }
@@ -259,6 +264,16 @@ export function toPatch(original: Bot | MemberBot, draft: BotDraft, providers: P
     if (JSON.stringify(next[key]) !== JSON.stringify(base[key])) patch[key] = next[key];
   }
   if (scope.models) for (const key of CLEARABLE) if (key in base && !(key in next)) patch[key] = null;
+  // Connections go as changes, so saving cannot reconnect a bot someone else disconnected meanwhile.
+  if (patch.connectedBots) {
+    const before = new Set(base.connectedBots ?? []);
+    const after = new Set(next.connectedBots ?? []);
+    delete patch.connectedBots;
+    const connect = [...after].filter((id) => !before.has(id));
+    const disconnect = [...before].filter((id) => !after.has(id));
+    if (connect.length) patch.connect = connect;
+    if (disconnect.length) patch.disconnect = disconnect;
+  }
   return patch as BotPatchBody;
 }
 

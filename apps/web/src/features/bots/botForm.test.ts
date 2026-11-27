@@ -37,7 +37,7 @@ describe("bot form model", () => {
     const input = toInput(toDraft(atlas), providers);
     // Instructions are not part of the form: nobody types them.
     const { id: _id, createdAt: _c, updatedAt: _u, instructions: _i, ...rest } = atlas;
-    expect(input).toEqual(rest);
+    expect(input).toEqual({ ...rest, connectedBots: [] });
     expect(toDraft(atlas).computer.idleMinutes).toBe("1.5");
   });
 

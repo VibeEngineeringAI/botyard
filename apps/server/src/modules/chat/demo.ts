@@ -6,6 +6,7 @@
  * Cues it reacts to in the latest message:
  * - a `backticked command` or a line starting with "run ..."  -> calls computer_exec
  * - "ask <Bot> ..."                                           -> calls message_bot
+ * - a Botyard note with a picked bot's reply (handoff.ts)      -> passes the reply on
  * - "use the <name> skill"                                    -> calls load_skill
  * - "hand off to @Bot" / "pass it to @Bot"                   -> ends its answer with "@Bot, over to you."
  * After a tool result it summarises the result. Otherwise it answers briefly in
@@ -145,6 +146,9 @@ export class DemoModel implements LanguageModelV4 {
       return { kind: "text", text: (text || "Done.") + suffix };
     }
 
+    const relayed = /^\[Botyard\] The person picked (.+?) for their message above, so Botyard passed it on\. .+? replied:\s*([\s\S]*)$/.exec(message);
+    if (relayed) return { kind: "text", text: `${relayed[1]} replied: "${clip(relayed[2]!.trim(), 200)}"` };
+
     const creation = /^(?:please\s+)?create (?:a |an )?(skill|routine|webhook) (?:called |named )?"([^"\n]+)"\s*:\s*(\S[\s\S]*)$/i.exec(message);
     if (creation) {
       const kind = creation[1]!.toLowerCase();
@@ -161,11 +165,17 @@ export class DemoModel implements LanguageModelV4 {
       return { kind: "text", text: `I'd run \`${command.trim()}\`, but I don't have a computer for this turn. Turn on my computer in my settings and ask again.` };
     }
 
-    const ask = /\bask\s+@?([A-Za-z][\w-]*)\b[\s,:]*(?:to\s+|whether\s+|if\s+|about\s+)?([\s\S]*)/i.exec(message);
+    const ask = /\bask\s+@?/i.exec(message);
     if (ask && tools.has("message_bot")) {
-      const target = bots.find((bot) => bot.name.toLowerCase() === ask[1]!.toLowerCase() || bot.id === ask[1]);
+      const after = message.slice(ask.index + ask[0].length);
+      // The longest name that starts here, so "ask Ops Lead" is not "ask Ops".
+      // The longest name (or an id) that starts here, so "ask Ops Lead" is not "ask Ops".
+      const startsWith = (word: string) => after.toLowerCase().startsWith(word.toLowerCase()) && !/[\w-]/.test(after[word.length] ?? "");
+      const byName = [...bots].sort((a, b) => b.name.length - a.name.length).find((bot) => startsWith(bot.name));
+      const byId = byName ? undefined : bots.find((bot) => startsWith(bot.id));
+      const target = byName ?? byId;
       if (target) {
-        const question = ask[2]!.trim() || "What do you think?";
+        const question = after.slice((byName ? target.name : target.id).length).replace(/^[\s,:]*(?:to\s+|whether\s+|if\s+|about\s+)?/i, "").trim() || "What do you think?";
         return { kind: "tool", toolName: "message_bot", input: { bot: target.name, message: question } };
       }
     }

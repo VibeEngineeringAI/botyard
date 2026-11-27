@@ -223,11 +223,18 @@ export const BotInput = Bot.omit({ id: true, createdAt: true, updatedAt: true, s
   requireApprovalFor: true,
 });
 export type BotInput = z.input<typeof BotInput>;
-/** `null` on a model field clears it (the bot then falls back to its policy, or to the workspace default). */
+/**
+ * `null` on a model field clears it (the bot then falls back to its policy, or to the workspace default).
+ * `connect` / `disconnect` add bots to `connectedBots` or remove them, applied to the stored list, so two
+ * people editing at once cannot undo each other's change (a stale full `connectedBots` could reconnect a
+ * bot someone just disconnected). Disconnecting wins when an id is in both.
+ */
 export const BotPatch = BotInput.partial().extend({
   routing: BotInput.shape.routing.nullable().optional(),
   modelPolicyId: z.string().nullable().optional(),
   pinnedTier: BotInput.shape.pinnedTier.nullable().optional(),
+  connect: z.array(z.string()).optional(),
+  disconnect: z.array(z.string()).optional(),
 });
 export type BotPatch = z.input<typeof BotPatch>;
 

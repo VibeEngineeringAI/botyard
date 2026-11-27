@@ -137,8 +137,18 @@ export const Bot = z.object({
   /** Admin override: always treat this bot's turns as this complexity tier. */
   pinnedTier: ComplexityTier.optional(),
   computer: ComputerSpec,
-  /** Which bots this bot may message: all of them, or a list of bot ids. */
+  /**
+   * Which bots with the same creator this bot may message: all of them, or a list of bot ids.
+   * Bots of other people are not covered by it (see `connectedBots`).
+   */
   canMessage: z.union([z.literal("all"), z.array(z.string())]).default("all"),
+  /**
+   * Bots of other people (any other creator, workspace bots with no creator included) that this
+   * bot's creator agrees it may talk with. Two such bots may message each other only while each
+   * lists the other, so both creators agreed, and either can end it at any time by removing the
+   * other. Absent on bots from before it existed: none.
+   */
+  connectedBots: z.array(z.string()).optional(),
   /** Tool calls that need the user's approval before they run. */
   requireApprovalFor: z.array(z.string()).default([]),
   /**

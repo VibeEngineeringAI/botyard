@@ -3,7 +3,7 @@ import { tool, type ToolSet } from "ai";
 import { createMCPClient, type MCPClient, type MCPClientConfig } from "@ai-sdk/mcp";
 import { Experimental_StdioMCPTransport } from "@ai-sdk/mcp/mcp-stdio";
 import { z } from "zod";
-import type { Bot, ComputerCoordinator, ComputerHandle, InstalledMcpServer, InstalledSkill } from "@botyard/core";
+import { differentCreators, mayMessage, type Bot, type ComputerCoordinator, type ComputerHandle, type InstalledMcpServer, type InstalledSkill } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 
 /** A bot asking a bot asking a bot is the deepest chain allowed. */
@@ -169,11 +169,10 @@ export function messageBotTool(options: {
         message: z.string().min(1).max(20_000),
       }),
       execute: async ({ bot: name, message }, { abortSignal }) => {
-        const wanted = name.replace(/^@/, "").trim().toLowerCase();
-        const target = allBots.find((candidate) => candidate.id === name || candidate.name.toLowerCase() === wanted);
+        const target = findBotRef(allBots, name);
         if (!target) throw new Error(`There is no bot called "${name}".`);
         if (target.id === bot.id) throw new Error("You cannot message yourself.");
-        if (bot.canMessage !== "all" && !bot.canMessage.includes(target.id)) throw new Error(`${bot.name} is not allowed to message ${target.name}.`);
+        if (!mayMessage(bot, target)) throw new Error(notAllowedToMessage(bot, target));
         if (chain.includes(target.id)) {
           throw new Error(`${target.name} is already working on a request earlier in this chain of messages, so it cannot be asked again until that finishes.`);
         }
@@ -184,8 +183,23 @@ export function messageBotTool(options: {
   };
 }
 
+/** The bot a message_bot call addresses, by id or (case-insensitive, optional @) name. */
+export function findBotRef<B extends { id: string; name: string }>(bots: readonly B[], ref: string): B | undefined {
+  const wanted = ref.replace(/^@/, "").trim().toLowerCase();
+  return bots.find((b) => b.id === ref || b.name.toLowerCase() === wanted);
+}
+
 export function messageableBots(bot: Bot, allBots: Bot[]): Bot[] {
-  return allBots.filter((other) => other.id !== bot.id && (bot.canMessage === "all" || bot.canMessage.includes(other.id)));
+  return allBots.filter((other) => mayMessage(bot, other));
+}
+
+/** Why `bot` may not message `target`, for the person or the model. */
+export function notAllowedToMessage(bot: Bot, target: Bot): string {
+  if (!differentCreators(bot, target)) return `${bot.name} is not allowed to message ${target.name}.`;
+  const mine = (bot.connectedBots ?? []).includes(target.id);
+  const theirs = (target.connectedBots ?? []).includes(bot.id);
+  if (mine && !theirs) return `${target.name} has a different creator, who has not agreed to it talking with ${bot.name} (or has stopped it).`;
+  return `${target.name} has a different creator. ${bot.name} can talk with it only while both creators have connected the two bots in their details.`;
 }
 
 function findSkill(skills: InstalledSkill[], name: string): InstalledSkill {

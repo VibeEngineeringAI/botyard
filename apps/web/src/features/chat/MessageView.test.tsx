@@ -21,6 +21,32 @@ function show(message: ChatMessage, props: Partial<Parameters<typeof MessageView
 }
 
 describe("MessageView", () => {
+  it("shows a picked bot's reply as a card that links to the bots' conversation", async () => {
+    const note = (data: Record<string, unknown>, text: string): ChatMessage => ({
+      id: "n", role: "system", parts: [{ type: "text", text }, { type: "data-botyard-handoff-result", data }] as unknown as ChatPart[],
+      metadata: { author: { type: "system" }, createdAt: Date.UTC(2026, 10, 25, 10, 42) },
+    });
+    show(note({ for: "m1", botId: "b_juno", ok: true, conversationId: "dm_1" }, "The person picked Juno for their message above, so Botyard passed it on. Juno replied:\n\nStaging is **green**."));
+    const card = await screen.findByRole("region", { name: "Juno replied" });
+    // The reply, not the sentence written for the chat's bot.
+    expect(within(card).getByText("green").getAttribute("data-streamdown")).toBe("strong");
+    expect(card.textContent).not.toContain("Botyard passed it on");
+    expect(within(card).getByRole("link", { name: "Open the bots’ conversation" }).getAttribute("href")).toBe("/chats/dm_1");
+  });
+
+  it("shows a bot being asked while it works on the reply", async () => {
+    show({ id: "n", role: "system", parts: [{ type: "text", text: "Asking Juno…" }, { type: "data-botyard-handoff-result", data: { for: "m1", botId: "b_juno", state: "asking", ok: false } }] as unknown as ChatPart[], metadata: { author: { type: "system" } } });
+    expect((await screen.findByRole("status")).textContent).toContain("Asking Juno…");
+  });
+
+  it("says when a picked bot could not answer", async () => {
+    const text = "Juno could not answer the person's message: Juno is busy answering another message from Atlas. Try again shortly.";
+    show({ id: "n", role: "system", parts: [{ type: "text", text }, { type: "data-botyard-handoff-result", data: { for: "m1", botId: "b_juno", ok: false } }] as unknown as ChatPart[], metadata: { author: { type: "system" } } });
+    const card = await screen.findByRole("region", { name: "Juno could not answer" });
+    expect(card.textContent).toContain("Try again shortly.");
+    expect(within(card).queryByRole("link")).toBeNull();
+  });
+
   it("shows the bot's name, model slug and markdown text", async () => {
     show(botMessage([{ type: "text", text: "All **three** runs pass." }]));
     const article = await screen.findByRole("article", { name: "Atlas said" });

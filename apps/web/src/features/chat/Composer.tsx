@@ -22,8 +22,19 @@ export interface ComposerSend {
 export interface ComposerProps {
   /** "Atlas" or "Launch room". */
   targetName: string;
-  /** Bots that can be @mentioned (group chats). Empty for direct chats. */
+  /**
+   * Bots that can be @mentioned. In a group chat, the members: a mention picks who answers.
+   * In a direct chat, the bots this chat's bot may message: a mention asks it to bring that bot in.
+   */
   mentionable: Bot[];
+  /** Every bot, to read which one an @Name means where names overlap ("Ops", "Ops Lead"). Defaults to `mentionable`. */
+  knownBots?: Bot[];
+  /**
+   * A group chat: every @Name in the text is sent as `mentions` and decides who answers.
+   * In a direct chat only bots picked from the list are sent: Botyard passes the message to each
+   * before the chat's bot answers. A typed @Name is left to the bot to judge (it may only be a quote).
+   */
+  group?: boolean;
   /** The answering bot in a direct chat: shows its model and computer toggle. */
   bot?: Bot;
   computerName?: string;
@@ -46,20 +57,39 @@ export interface ComposerProps {
   onChoiceMatch?: ((index: number | null) => void) | undefined;
 }
 
-/** Bot ids whose `@Name` appears in the text, in the order they first appear. */
+/**
+ * Bot ids whose `@Name` appears in the text, in the order they first appear. Where one name
+ * starts another ("Ops" and "Ops Lead"), the longest one at a spot is the mention (as on the server).
+ */
 export function findMentions(text: string, bots: Bot[]): string[] {
-  return bots
-    .map((b) => ({ id: b.id, at: text.search(new RegExp(`(^|[^\\w])@${b.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i")) }))
-    .filter((m) => m.at >= 0)
-    .sort((x, y) => x.at - y.at)
-    .map((m) => m.id);
+  const lower = text.toLowerCase();
+  const hits: { id: string; at: number; end: number }[] = [];
+  for (const b of bots) {
+    const needle = `@${b.name.toLowerCase()}`;
+    for (let at = lower.indexOf(needle); at !== -1; at = lower.indexOf(needle, at + 1)) {
+      const before = at === 0 ? "" : lower[at - 1]!;
+      const after = lower[at + needle.length] ?? "";
+      if (!/[\p{L}\p{N}_]/u.test(before) && !/[\p{L}\p{N}_-]/u.test(after)) hits.push({ id: b.id, at, end: at + needle.length });
+    }
+  }
+  hits.sort((x, y) => x.at - y.at || y.end - x.end);
+  const found: string[] = [];
+  let covered = -1;
+  for (const hit of hits) {
+    if (hit.at < covered) continue;
+    covered = hit.end;
+    if (!found.includes(hit.id)) found.push(hit.id);
+  }
+  return found;
 }
 
 const MENTION_QUERY = /(^|\s)@([\w-]*)$/;
 
 /** What happens to a message sent now, while bots are answering. Shown above the box. */
-export function steeringHint(answering: readonly Bot[], group: boolean, mentions: readonly string[], afterAnswer: boolean): string {
+export function steeringHint(answering: readonly Bot[], group: boolean, mentions: readonly string[], afterAnswer: boolean, bringing: readonly string[] = []): string {
   const first = answering[0]?.name ?? "The bot";
+  // Picked bots are asked before the bot's next answer, so such a message waits for the current one.
+  if (!group && bringing.length) return `${first} is working. After its current answer, ${listNames(bringing)} ${bringing.length === 1 ? "gets" : "get"} your message, then ${first} answers.`;
   if (!group) return afterAnswer ? `${first} is working. It reads your message after its current answer.` : `${first} is working. It reads your message at its next step.`;
   if (steersInGroup(mentions, answering)) {
     const name = answering.find((b) => b.id === mentions[0])!.name;
@@ -68,17 +98,23 @@ export function steeringHint(answering: readonly Bot[], group: boolean, mentions
   return `The bots read your message when they have finished answering. Mention only @${first} to reach it now.`;
 }
 
+function listNames(names: readonly string[]): string {
+  return names.length < 2 ? (names[0] ?? "") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
 /** Round icon buttons in the composer's toolbar. Their own class list, so nothing fights over the radius. */
 const roundButton =
   "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border p-0 transition-colors touch-target disabled:cursor-not-allowed disabled:opacity-40";
 
-export function Composer({ targetName, mentionable, bot, computerName, busy, answering, onSend, onStop, disabled, choices, onChoiceMatch }: ComposerProps) {
+export function Composer({ targetName, mentionable, knownBots, group = false, bot, computerName, busy, answering, onSend, onStop, disabled, choices, onChoiceMatch }: ComposerProps) {
   const [text, setText] = useState("");
   const [useComputer, setUseComputer] = useState(true);
   const [afterAnswer, setAfterAnswer] = useState(false);
   const [caret, setCaret] = useState(0);
   const [active, setActive] = useState(0);
   const [dismissed, setDismissed] = useState<string | null>(null);
+  /** Bots chosen from the @ list since the last send (direct chats send only these). */
+  const [picked, setPicked] = useState<string[]>([]);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [reading, setReading] = useState(0);
   const [attachError, setAttachError] = useState<string | null>(null);
@@ -116,6 +152,7 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
   const activeIndex = Math.min(active, Math.max(0, options.length - 1));
 
   const pick = (b: Bot) => {
+    setPicked((p) => (p.includes(b.id) ? p : [...p, b.id]));
     const before = text.slice(0, caret).replace(/@([\w-]*)$/, `@${b.name} `);
     const next = before + text.slice(caret);
     setText(next);
@@ -157,7 +194,13 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
   // A bot that is answering takes the message into its turn, so sending is never held back for it.
   // The server needs words with every message, attachments or not.
   const canSend = text.trim().length > 0 && reading === 0 && !disabled && (steering || !busy);
-  const mentionsNow = useMemo(() => (steering && mentionable.length ? findMentions(text, mentionable) : []), [steering, text, mentionable]);
+  const mentionsNow = useMemo(() => (steering && group ? findMentions(text, mentionable) : []), [steering, group, text, mentionable]);
+  // Direct chats: picked bots whose @Name is still in the text. Matched against every bot, so a pick
+  // edited into a longer name ("@Ops" to "@Ops Lead") no longer counts.
+  const pickedNow = useMemo(
+    () => (group ? [] : findMentions(text, knownBots ?? mentionable).filter((id) => picked.includes(id))),
+    [group, text, knownBots, mentionable, picked],
+  );
   const matched = choices?.length ? matchChoice(text, choices) : null;
   useEffect(() => {
     onChoiceMatch?.(matched);
@@ -174,12 +217,13 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
     }
     onSend({
       text: outgoing,
-      mentions: findMentions(text, mentionable),
+      mentions: group ? findMentions(text, mentionable) : pickedNow,
       useComputer: hasComputer ? useComputer : undefined,
-      ...(steering && afterAnswer ? { whenBusy: "queue" as const } : {}),
+      ...(steering && (afterAnswer || pickedNow.length) ? { whenBusy: "queue" as const } : {}),
       ...(attachments.length ? { files: attachments.map((a) => a.part) } : {}),
     });
     setText("");
+    setPicked([]);
     setCaret(0);
     setAfterAnswer(false);
     attachmentsRef.current = [];
@@ -239,7 +283,9 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
   const placeholder = attachments.length
     ? "Add a message to send with it"
     : mentionable.length && roomy
-      ? `Message ${targetName} — type @ to mention a bot`
+      ? group
+        ? `Message ${targetName} — type @ to mention a bot`
+        : `Message ${targetName} — type @ to bring in another bot`
       : `Message ${targetName}`;
 
   return (
@@ -293,7 +339,7 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
       {steering && (
         <p role="status" className="m-0 flex items-start gap-1.5 px-3 text-[12px] leading-4 text-subtle">
           <Icon.Send size={12} className="mt-0.5 shrink-0" />
-          <span>{steeringHint(answering!, mentionable.length > 0, mentionsNow, afterAnswer)}</span>
+          <span>{steeringHint(answering!, group, mentionsNow, afterAnswer, pickedNow.map((id) => (knownBots ?? mentionable).find((b) => b.id === id)?.name ?? "the bot you picked"))}</span>
         </p>
       )}
       <div
@@ -334,8 +380,14 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
           aria-activedescendant={open ? `${listId}-${options[activeIndex]!.id}` : undefined}
           aria-describedby={attachError ? errorId : undefined}
           onChange={(e) => {
-            setText(e.target.value);
+            const next = e.target.value;
+            setText(next);
             setCaret(e.target.selectionStart);
+            // A pick lasts only while its @Name does: retyping the name later (in a quote, say) is not a pick.
+            if (picked.length) {
+              const still = findMentions(next, knownBots ?? mentionable);
+              setPicked((p) => p.filter((id) => still.includes(id)));
+            }
           }}
           onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
           onKeyDown={onKeyDown}
@@ -407,7 +459,7 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
                 }
               />
             )}
-            {!bot && mentionable.length > 0 && <span className="truncate text-[12px] text-subtle max-shell:hidden">Replies from: {mentionable.map((b) => b.name).join(", ")}</span>}
+            {group && mentionable.length > 0 && <span className="truncate text-[12px] text-subtle max-shell:hidden">Replies from: {mentionable.map((b) => b.name).join(", ")}</span>}
           </div>
           {busy && (
             <button type="button" aria-label="Stop" title="Stop" onClick={onStop} className={cn(roundButton, "border-line bg-surface text-ink hover:bg-sunken")}>

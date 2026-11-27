@@ -337,6 +337,24 @@ export async function recentMessages(ctx: AppContext, conversationId: string, li
   return (await pageMessages(ctx, conversationId, { limit, latest: true })).items;
 }
 
+/**
+ * Every message after the newest assistant message, oldest first, however many there are:
+ * unlike `recentMessages`, never cut off at a page.
+ */
+export async function messagesSinceAnswer(ctx: AppContext, conversationId: string): Promise<Message[]> {
+  const newestFirst: Message[] = [];
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await pageMessages(ctx, conversationId, { limit: 100, latest: true, ...(cursor ? { cursor } : {}) });
+    for (const message of [...page.items].reverse()) {
+      if (message.role === "assistant") return newestFirst.reverse();
+      newestFirst.push(message);
+    }
+    if (!page.cursor) return newestFirst.reverse();
+    cursor = page.cursor;
+  }
+}
+
 export function messageText(message: Pick<Message, "parts">): string {
   return message.parts
     .filter((part) => part.type === "text" && typeof part.text === "string")
