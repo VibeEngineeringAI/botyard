@@ -529,6 +529,23 @@ export function mayManage(viewer: Pick<Viewer, "userId" | "role">, createdBy: st
   return viewer.role === "admin" || (createdBy !== undefined && createdBy === viewer.userId);
 }
 
+/** Do two bots belong to different creators? A workspace bot (no creator) belongs to nobody, so it differs from every person's. */
+export function differentCreators(a: Pick<Bot, "createdBy">, b: Pick<Bot, "createdBy">): boolean {
+  return a.createdBy !== b.createdBy;
+}
+
+/**
+ * May bot `from` message bot `to` (message_bot, or a person picking `to` in a
+ * chat with `from`)? Bots with one creator follow the sender's `canMessage`.
+ * Bots of different creators talk only while each lists the other in
+ * `connectedBots`: both creators agreed, and either one can end it.
+ */
+export function mayMessage(from: Pick<Bot, "id" | "createdBy" | "canMessage" | "connectedBots">, to: Pick<Bot, "id" | "createdBy" | "connectedBots">): boolean {
+  if (from.id === to.id) return false;
+  if (!differentCreators(from, to)) return from.canMessage === "all" || from.canMessage.includes(to.id);
+  return (from.connectedBots ?? []).includes(to.id) && (to.connectedBots ?? []).includes(from.id);
+}
+
 const isProviderKey = (key: string) => /providermetadata$/i.test(key);
 
 /**

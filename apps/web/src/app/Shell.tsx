@@ -22,7 +22,8 @@ export function Shell() {
   useWorkspaceEvents();
   useNativeIntegration();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const inThread = /^\/chats\/[^/]+/.test(pathname);
+  // A bot's details and the new-chat form are pages with the tab bar; only a thread hides it.
+  const inThread = /^\/chats\/(?!new$|bots\/)[^/]+/.test(pathname);
   return (
     <div className="flex h-[var(--app-height,100dvh)] w-full overflow-hidden bg-ground pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] pt-[env(safe-area-inset-top)] text-ink">
       <a

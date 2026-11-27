@@ -56,8 +56,9 @@ const bot = (id: string, name: string, role: string, color: string, glyph: Bot["
 });
 
 export const fixtureBots: Bot[] = [
-  { ...bot("b_atlas", "Atlas", "Research", "#6D4AD9", "circle", "anthropic/claude-sonnet-5.5"), createdBy: "u_ada" },
-  { ...bot("b_juno", "Juno", "Ops", "#2E6F9E", "triangle", "openai/gpt-6-mini"), createdBy: "u_mo" },
+  // Ada's and Mo's bots: Atlas and Juno are connected; Juno also asks to talk with Ada's Hacker News Bot.
+  { ...bot("b_atlas", "Atlas", "Research", "#6D4AD9", "circle", "anthropic/claude-sonnet-5.5"), createdBy: "u_ada", connectedBots: ["b_juno"] },
+  { ...bot("b_juno", "Juno", "Ops", "#2E6F9E", "triangle", "openai/gpt-6-mini"), createdBy: "u_mo", connectedBots: ["b_atlas", "b_digest"] },
   bot("b_pike", "Pike", "Support triage", "#9C3D78", "hex", "google/gemini-3-flash"),
   bot("b_wren", "Wren", "Release notes", "#6B7A1E", "bars", "openrouter/auto"),
   // Just created: still asking what it is for.
@@ -126,6 +127,8 @@ export const fixtureConversations: Conversation[] = [
   conv("c_digest", "direct", "Hacker News Bot", ["b_digest"], "What should I send you?", at(7)),
   conv("g_launch", "group", "Launch room", ["b_atlas", "b_juno", "b_wren"], "3 of 3 bot turns used — waiting for you", at(205), 3, ["u_mo", "u_sam"]),
   conv("g_support", "group", "Support rota", ["b_pike", "b_juno"], "Pike: Escalated one to Juno.", at(-2900)),
+  // Juno asked Atlas on the person's behalf (an @ pick in the chat with Juno).
+  { ...conv("dm_juno_atlas", "bot-dm", "Juno ↔ Atlas", ["b_juno", "b_atlas"], "Both rollbacks came from the same retry change.", at(5)), ownerId: undefined, sourceConversationId: "c_juno" },
 ];
 
 const msg = (id: string, conversationId: string, author: Message["author"], parts: Record<string, unknown>[], createdAt: number, model?: string): Message => ({
@@ -194,6 +197,20 @@ export const fixtureMessages: Record<string, Message[]> = {
       { type: "tool-show_html", toolCallId: "html1", state: "output-available", input: { title: "Deploys last week", html: DEPLOY_CHART }, output: { shown: true } },
       text("Thursday carried a third of the week's deploys. Both rollbacks were on Friday, one each in harbor-api and billing-worker."),
     ], at(4), "openai/gpt-6-mini"),
+    // The person picked Atlas with @: Botyard asked it first and stored its reply as a note.
+    msg("j3", "c_juno", user, [text("@Atlas do both rollbacks have the same cause?"), { type: "data-botyard-handoff", data: { botIds: ["b_atlas"] } }], at(4.5)),
+    msg("j4", "c_juno", { type: "system" }, [
+      text("The person picked Atlas for their message above, so Botyard passed it on. Atlas replied:\n\nYes. Both came from the **retry change** in `harbor-common` 2.3.1: it retried non-idempotent POSTs. Pinning 2.3.0 fixed both services."),
+      { type: "data-botyard-handoff-result", data: { for: "j3", botId: "b_atlas", state: "done", ok: true, conversationId: "dm_juno_atlas" } },
+    ], at(5)),
+    msg("j5", "c_juno", { type: "bot", botId: "b_juno" }, [text("Atlas traced both to the same retry change, so it's one fix: keep `harbor-common` pinned at 2.3.0 until 2.3.2 ships.")], at(5.2), "openai/gpt-6-mini"),
+    // Still being asked: the note before the reply comes back.
+    msg("j6", "c_juno", user, [text("@Atlas is 2.3.2 out yet?"), { type: "data-botyard-handoff", data: { botIds: ["b_atlas"] } }], at(5.5)),
+    msg("j7", "c_juno", { type: "system" }, [text("Asking Atlas…"), { type: "data-botyard-handoff-result", data: { for: "j6", botId: "b_atlas", state: "asking", ok: false } }], at(5.6)),
+  ],
+  dm_juno_atlas: [
+    msg("x1", "dm_juno_atlas", { type: "bot", botId: "b_juno" }, [text("The person I am chatting with picked you to answer this (Botyard passed it on):\n\n@Atlas do both rollbacks have the same cause?")], at(4.6)),
+    msg("x2", "dm_juno_atlas", { type: "bot", botId: "b_atlas" }, [text("Yes. Both came from the **retry change** in `harbor-common` 2.3.1: it retried non-idempotent POSTs. Pinning 2.3.0 fixed both services.")], at(5), "anthropic/claude-sonnet-5.5"),
   ],
   c_digest: [
     msg("d0", "c_digest", { type: "system" }, [text("Hacker News Bot was just created. It starts by asking what it is for.")], at(6)),
@@ -473,7 +490,8 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     if ((m = p.match(/^\/api\/usage\/subjects\/(user|bot)\/([^/]+)$/))) return json(fixtureUsageSubject(m[1] as "user" | "bot", decodeURIComponent(m[2]!), url.searchParams.get("month") ?? undefined));
     if (p === "/api/routing/decisions") return json(fixtureDecisions(url.searchParams));
   }
-  if (p === "/api/conversations") return json({ items: fixtureConversations });
+  // Like the server: chats between bots only when asked for.
+  if (p === "/api/conversations") return json({ items: fixtureConversations.filter((c) => (url.searchParams.get("kind") === "bot-dm") === (c.kind === "bot-dm")) });
   if (/^\/api\/conversations\/[^/]+\/kickoff$/.test(p)) return json({ started: false });
   // No turn outlives its stream here: Stop finds none and the client drops the stream it is reading.
   if (/^\/api\/conversations\/[^/]+\/turn$/.test(p)) return json({ active: false });

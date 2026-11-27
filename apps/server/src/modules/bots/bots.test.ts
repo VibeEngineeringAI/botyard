@@ -171,6 +171,32 @@ describe("bots", () => {
     expect(await call("PATCH", "bots/bot_atlas", { canMessage: ["bot_juno"] })).toMatchObject({ canMessage: ["bot_juno"] });
   });
 
+  it("connects a bot only to bots of other creators that exist", async () => {
+    const { call } = await start({});
+    // Seeded bots have no creator: to a person's bot they belong to someone else.
+    const scout = await call("POST", "bots", { ...botInput("Scout"), connectedBots: ["bot_atlas", "bot_atlas"] }, 201);
+    expect(scout.connectedBots).toEqual(["bot_atlas"]);
+    expect((await call("PATCH", "bots/bot_atlas", { connectedBots: ["bot_juno"] }, 400)).error.message).toBe(
+      "connectedBots: Juno has the same creator as Atlas. Choose it under who Atlas may message instead.",
+    );
+    expect((await call("PATCH", `bots/${scout.id}`, { connectedBots: [scout.id] }, 400)).error.message).toContain("itself");
+    expect((await call("PATCH", `bots/${scout.id}`, { connectedBots: ["missing"] }, 400)).error.message).toContain("missing");
+    expect(await call("PATCH", "bots/bot_atlas", { connectedBots: [scout.id] })).toMatchObject({ connectedBots: [scout.id] });
+    // A connected bot that is deleted drops out instead of blocking later edits.
+    await call("DELETE", `bots/${scout.id}`);
+    expect(await call("PATCH", "bots/bot_atlas", { role: "Research and more" })).toMatchObject({ connectedBots: [] });
+  });
+
+  it("applies connect and disconnect to the stored list, so a stale editor cannot reconnect a bot", async () => {
+    const { call } = await start({});
+    const scout = await call("POST", "bots", { ...botInput("Scout"), connectedBots: ["bot_atlas"] }, 201);
+    // One editor disconnects Atlas; another, who still saw it connected, adds Juno.
+    expect(await call("PATCH", `bots/${scout.id}`, { disconnect: ["bot_atlas"] })).toMatchObject({ connectedBots: [] });
+    expect(await call("PATCH", `bots/${scout.id}`, { connect: ["bot_juno"] })).toMatchObject({ connectedBots: ["bot_juno"] });
+    expect(await call("PATCH", `bots/${scout.id}`, { connect: ["bot_pike"], disconnect: ["bot_pike", "bot_juno"] })).toMatchObject({ connectedBots: [] });
+    expect((await call("PATCH", `bots/${scout.id}`, { connect: ["missing"] }, 400)).error.message).toContain("missing");
+  });
+
   it("names the field and the problem when the merged bot is invalid", async () => {
     const { call, ctx } = await start({});
     const stored = await ctx.docs.get<Bot>(keys.workspace, keys.bot("bot_atlas"));

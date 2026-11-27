@@ -52,7 +52,19 @@ show those only when present (`features/chat/modelInfo.ts`), never a placeholder
 
 **Ownership** (the server answers 403 `not_owner` or 404; the UI does not offer what it would refuse).
 `mayManage(createdBy)` is the server's rule: the creator or an admin; nothing with no creator is a member's.
-- Bots: everyone chats with every bot. The editor is read-only (a disabled fieldset and a line saying who can change
+- Bots: a bot and your chat with it are one thing. The Chats list has one row per bot (the server keeps one direct
+  chat per person and bot), "+" makes a new bot (name, colour, shape) and opens its chat, and the bot's name at the top
+  of its chat opens its details. Group chats and chats between bots are listed below the bots; ownerless direct
+  chats from before accounts are listed apart, never as yours. The old `/bots` addresses redirect. The list shows
+  your bots and workspace bots (no creator); someone else's bot appears only once you have a chat with it. Bots of
+  different creators talk only while both creators tick each other's bot (`connectedBots`, "Other people's bots" in
+  the details), and either can untick it at any time. `mayMessage` in core is the rule, shared with the server. A
+  bot's row shows how many such requests wait for you.
+- @mentions: in a group they pick who answers. In a direct chat the @ list offers the bots this bot may message;
+  each one picked is sent as `mentions`, and before the bot answers the server passes the message to it and stores
+  its reply as a Botyard note, shown as a card linking to the bots' own chat (`apps/server/src/modules/chat/handoff.ts`).
+  A message with picks sent while the bot is answering waits for that answer. A typed @Name that was not picked is
+  left to the bot to judge (it may be a quote). The editor is read-only (a disabled fieldset and a line saying who can change
   it) unless `mayManage(bot.createdBy)`; Delete likewise. Force stop on a computer needs the same.
 - Computers: members get lease holders as `in-use` and see "In use". The Computers page and the chat side panel say a
   bot's computer is shared by everyone who uses the bot.
@@ -93,7 +105,8 @@ src/
     account/            /account: the signed-in person's page (picture, role and what it allows, name, password, sign out); PersonAvatar
     auth/               AuthGate (root: public screens bare, the rest behind sign-in), sign-in, setup, SSO return
     chat/               chat list, thread, composer, tool blocks, approvals, side panels; choices.tsx (a bot's question with answers to pick)
-    bots/ computers/ routines/ webhooks/ marketplace/ settings/ more/
+    bots/               a bot's details (/chats/bots/:botId), the full new-chat form (/chats/new), NewBotDialog
+    computers/ routines/ webhooks/ marketplace/ settings/ more/
   dev/                  DEV-ONLY fixtures (never in production builds)
   test/                 setup, renderWithProviders() (signed in as testAdmin; pass { viewer: testMember }), renderApp()
                         (real auth gate), mockApi()
@@ -101,11 +114,11 @@ src/
 
 ## Adding a page
 
-1. Write the component in `src/features/<section>/`. The placeholders (`BotsPage.tsx`, `ComputersPage.tsx`, …) are
+1. Write the component in `src/features/<section>/`. The placeholders (`ComputersPage.tsx`, …) are
    already routed; replace their bodies. Keep `<DeviceSettings />` on the Settings page: it is the only place to
    switch theme and set the server address/token.
-2. New routes go in `src/app/router.tsx` (`createRoute({ getParentRoute: () => rootRoute, path: "/bots/$botId", component })`,
-   then add it to `children`). `<Link to="/bots/$botId" params={{ botId }}>` is type-checked against the tree.
+2. New routes go in `src/app/router.tsx` (`createRoute({ getParentRoute: () => rootRoute, path: "/routines/$routineId", component })`,
+   then add it to `children`). `<Link to="/routines/$routineId" params={{ routineId }}>` is type-checked against the tree.
 3. A page is `<main className="flex min-w-0 flex-1 flex-col bg-ground">` with a `<PageHeader>` first. For a list +
    detail page copy `features/chat/ChatsLayout.tsx`: a 280px column topped by `<ColumnHeader>`, with `shell:`
    classes and an `<Outlet />`. A new top-level section also needs its entry in `app/nav.ts`.

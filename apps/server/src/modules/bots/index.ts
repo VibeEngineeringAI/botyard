@@ -1,5 +1,5 @@
 import type { Context } from "hono";
-import { Bot, BotGlyph, BotInput, BotPatch, computerIdForBot, forMemberBot, KEY_PATTERN, keys, mayManage, newId, type Computer, type TransactOp, type Viewer } from "@botyard/core";
+import { Bot, BotGlyph, BotInput, BotPatch, computerIdForBot, differentCreators, forMemberBot, KEY_PATTERN, keys, mayManage, newId, type Computer, type TransactOp, type Viewer } from "@botyard/core";
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { isAdmin, viewerOf } from "../../lib/auth.ts";
 import { readJson, update } from "../../lib/http.ts";
@@ -136,6 +136,23 @@ async function validate(ctx: AppContext, input: unknown, bots: Bot[], previous: 
     }
     bot.canMessage = bot.canMessage.filter(id => existing.has(id));
   }
+  if (bot.connectedBots) {
+    const byId = new Map(bots.map(other => [other.id, other]));
+    const kept = new Set(previous?.connectedBots ?? []);
+    for (const id of new Set(bot.connectedBots)) {
+      const other = byId.get(id);
+      // As above: a deleted bot that lingers is dropped, a new id must exist.
+      if (!other) {
+        if (!kept.has(id)) throw new HttpError(400, "invalid_request", `Bot ${id} does not exist.`);
+        continue;
+      }
+      if (other.id === bot.id) throw new HttpError(400, "invalid_request", "connectedBots: A bot cannot be connected to itself.");
+      if (!differentCreators(bot, other)) {
+        throw new HttpError(400, "invalid_request", `connectedBots: ${other.name} has the same creator as ${bot.name}. Choose it under who ${bot.name} may message instead.`);
+      }
+    }
+    bot.connectedBots = [...new Set(bot.connectedBots)].filter(id => byId.has(id) && id !== bot.id);
+  }
   return { bot, checks };
 }
 
@@ -184,9 +201,16 @@ const botsModule: ServerModule = {
       const sk = keys.bot(id);
       if (!KEY_PATTERN.test(sk)) throw notFound("Bot");
       const viewer = viewerOf(c);
+      const { connect, disconnect, ...fields } = patch as Partial<Bot> & { connect?: string[]; disconnect?: string[] };
       const merge = async (current: Bot) => {
         requireManager(viewer, current);
-        const next: Record<string, unknown> = { ...current, ...patch, updatedAt: ctx.now() };
+        const next: Record<string, unknown> = { ...current, ...fields, updatedAt: ctx.now() };
+        if (connect || disconnect) {
+          // Against the list as stored now (this runs again on a retry), not the one the client saw.
+          const drop = new Set(disconnect ?? []);
+          const list = [...((fields.connectedBots ?? current.connectedBots) ?? []), ...(connect ?? [])];
+          next.connectedBots = [...new Set(list)].filter(id => !drop.has(id));
+        }
         for (const key of clear) delete next[key];
         // Only an admin's script reaches here with instructions (see rejectModelFields).
         if (patch.instructions !== undefined && patch.instructions !== current.instructions) {
@@ -198,7 +222,7 @@ const botsModule: ServerModule = {
       };
       // Changes visible to other bots' validation/default selection must also
       // advance the workspace revision. Ordinary edits only need the bot CAS.
-      const shared = clear.length > 0 || ["name", "routing", "modelPolicyId", "canMessage", "color", "glyph"].some(key => Object.hasOwn(patch, key));
+      const shared = clear.length > 0 || ["name", "routing", "modelPolicyId", "canMessage", "connectedBots", "connect", "disconnect", "color", "glyph"].some(key => Object.hasOwn(patch, key));
       const bot = shared ? await changeWorkspace(ctx, async () => {
         const doc = await ctx.docs.get<Bot>(keys.workspace, sk);
         if (!doc) throw notFound("Bot");

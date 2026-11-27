@@ -1,4 +1,4 @@
-import { useMutation, useQueries, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useBlocker, useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Bot, BotPatch, Computer, ModelPolicy, PublicProvider } from "@botyard/core";
@@ -29,7 +29,7 @@ function useEditorData(botId: string | undefined, isAdmin: boolean) {
 }
 
 export function BotPage() {
-  const { botId } = useParams({ from: "/bots/$botId" });
+  const { botId } = useParams({ from: "/chats/bots/$botId" });
   return <EditorLoader key={botId} botId={botId} />;
 }
 
@@ -45,7 +45,7 @@ function EditorLoader({ botId }: { botId?: string }) {
     const notFound = failed.error instanceof ApiError && failed.error.isNotFound && failed === bot;
     return (
       <main className="flex min-w-0 flex-1 flex-col bg-ground">
-        <PageHeader title={botId ? "Bot" : "New bot"} leading={<BackToList />} />
+        <PageHeader title={botId ? "Bot" : "New chat"} leading={<BackToList />} />
         <ErrorState
           title={notFound ? "This bot doesn't exist" : "Couldn't load this bot"}
           message={notFound ? "It may have been deleted. Pick another bot from the list." : errorMessage(failed.error)}
@@ -57,7 +57,7 @@ function EditorLoader({ botId }: { botId?: string }) {
   if (required.some((q) => q.isPending)) {
     return (
       <main className="flex min-w-0 flex-1 flex-col bg-ground">
-        <PageHeader title={botId ? "Bot" : "New bot"} leading={<BackToList />} />
+        <PageHeader title={botId ? "Bot" : "New chat"} leading={<BackToList />} />
         <ListSkeleton rows={6} label="Loading bot" />
       </main>
     );
@@ -68,7 +68,7 @@ function EditorLoader({ botId }: { botId?: string }) {
 
 function BackToList() {
   return (
-    <Link to="/bots" aria-label="All bots" className="-ml-2 flex size-11 items-center justify-center rounded-control text-ink hover:bg-sunken shell:hidden">
+    <Link to="/chats" aria-label="Back to chats" className="-ml-2 flex size-11 items-center justify-center rounded-control text-ink hover:bg-sunken shell:hidden">
       <Icon.Back size={18} />
     </Link>
   );
@@ -86,7 +86,14 @@ export interface BotEditorProps {
 }
 
 export function BotEditor({ bot, providers, policies, bots, computer }: BotEditorProps) {
-  const { isAdmin, mayManage } = useViewer();
+  const { isAdmin, mayManage, user } = useViewer();
+  // Only admins can list people; members see other people's bots without their creator's name.
+  const people = useQuery({ queryKey: qk.users.list, queryFn: api.users.list, enabled: isAdmin, retry: false, staleTime: 60_000 });
+  const creatorOf = (id: string) => {
+    if (id === user.id) return "Your bot";
+    const person = people.data?.items.find((u) => u.id === id)?.name;
+    return person ? `${person}'s bot` : undefined;
+  };
   // Everyone may chat with any bot; changing or deleting it needs its creator or an admin (403 `not_owner` otherwise).
   const readOnly = !!bot && !mayManage(bot.createdBy);
   const scope = { models: isAdmin };
@@ -154,7 +161,7 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
           void client.invalidateQueries({ queryKey: qk.conversations.list });
           void navigate({ to: "/chats/$conversationId", params: { conversationId: chat.id } });
         } catch {
-          void navigate({ to: "/bots/$botId", params: { botId: saved.id } });
+          void navigate({ to: "/chats/bots/$botId", params: { botId: saved.id } });
         }
         return;
       }
@@ -173,7 +180,7 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
       void client.invalidateQueries({ queryKey: qk.conversations.all });
       toast.success(`${baseline!.name} deleted.`);
       leaving.current = true;
-      void navigate({ to: "/bots" });
+      void navigate({ to: "/chats" });
     },
   });
 
@@ -230,19 +237,19 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
             <BotAvatar color={draft.color} glyph={draft.glyph} />
           </>
         }
-        title={baseline ? (readOnly ? name : `Edit ${name}`) : "New bot"}
+        title={baseline ? (readOnly ? name : `Edit ${name}`) : "New chat"}
         subtitle={baseline ? <Mono>{baseline.id}</Mono> : "Not saved yet"}
         actions={
           <>
             {dirty && <span className="hidden text-[12px] text-subtle wide:inline">Unsaved changes</span>}
             {baseline && (
-              <IconButton label={`Message ${name}`} variant="secondary" disabled={message.isPending} onClick={() => message.mutate()} className="shell:hidden">
+              <IconButton label={`Chat with ${name}`} variant="secondary" disabled={message.isPending} onClick={() => message.mutate()} className="shell:hidden">
                 <Icon.Chats size={16} />
               </IconButton>
             )}
             {baseline && (
               <Button icon={<Icon.Chats size={16} />} loading={message.isPending} onClick={() => message.mutate()} className="max-shell:hidden">
-                Message
+                Open chat
               </Button>
             )}
             {dirty && baseline && !readOnly && (
@@ -252,7 +259,7 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
             )}
             {!readOnly && (
               <Button type="submit" form={formId} variant="primary" loading={save.isPending} disabled={!!baseline && !dirty}>
-                {baseline ? "Save" : "Create bot"}
+                {baseline ? "Save" : "Create"}
               </Button>
             )}
           </>
@@ -263,7 +270,7 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
           id={formId}
           ref={formRef}
           noValidate
-          aria-label={baseline ? (readOnly ? name : `Edit ${name}`) : "New bot"}
+          aria-label={baseline ? (readOnly ? name : `Edit ${name}`) : "New chat"}
           onSubmit={(e) => {
             e.preventDefault();
             submit();
@@ -329,7 +336,7 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
             </div>
           ) : (
             <p className="m-0 mb-4 rounded-panel border border-line bg-surface px-4 py-3 text-[13px] text-subtle shell:mb-5">
-              Give it a name. When you create it, it opens a chat and asks what you need; you don&rsquo;t write a prompt.
+              Each chat is its own bot. Give it a name; when you create it, its chat opens and it asks what you need. You don&rsquo;t write a prompt.
             </p>
           )}
           <fieldset disabled={readOnly} className="m-0 min-w-0 border-0 p-0 @container">
@@ -359,7 +366,15 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
                   </div>
                 )}
                 <div className="order-4">
-                  <MessagingSection draft={draft} update={update} errors={errors} others={others} botName={draft.name.trim() || "this bot"} />
+                  <MessagingSection
+                    draft={draft}
+                    update={update}
+                    errors={errors}
+                    others={others}
+                    botName={draft.name.trim() || "this bot"}
+                    self={baseline ? { id: baseline.id, createdBy: baseline.createdBy } : { createdBy: user.id }}
+                    creatorOf={creatorOf}
+                  />
                 </div>
                 {baseline && !readOnly && (
                   <section aria-labelledby={`${formId}-danger`} className="order-6 flex flex-col gap-3 rounded-panel border border-line bg-surface p-4 shell:p-5">
@@ -367,7 +382,7 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
                       Delete
                     </h2>
                     <p className="m-0 text-[13px] text-subtle">
-                      Removes {name} from the workspace. Its chats stay readable; routines and webhooks that use it stop working.
+                      Removes {name} from the workspace for everyone. Your chat with it stays readable; routines and webhooks that use it stop working.
                     </p>
                     <Button variant="danger" className="self-start" onClick={() => setConfirmDelete(true)}>
                       Delete {name}
@@ -398,7 +413,7 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
         }
       >
         <p className="m-0 text-[14px]">
-          {name} will be removed from the roster and can no longer be messaged. Existing chats with it stay in your history.
+          {name} will be removed from everyone&rsquo;s chat list and can no longer be messaged. Existing chats with it stay readable.
         </p>
         {remove.error && (
           <p role="alert" className="m-0 mt-3 text-[13px] text-danger">

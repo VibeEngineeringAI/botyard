@@ -15,6 +15,14 @@ export function useConversations() {
   return useQuery({ queryKey: qk.conversations.list, queryFn: () => api.conversations.list() });
 }
 
+/**
+ * Chats between bots that you can read (their source chat is yours). The plain list leaves them
+ * out; this key sits under the list's, so the live events that refresh the list refresh it too.
+ */
+export function useBotToBotChats() {
+  return useQuery({ queryKey: [...qk.conversations.list, "bot-dm"], queryFn: () => api.conversations.list({ kind: "bot-dm" }), retry: false });
+}
+
 export function useConversation(id: string) {
   return useQuery({ queryKey: qk.conversations.detail(id), queryFn: () => api.conversations.get(id) });
 }

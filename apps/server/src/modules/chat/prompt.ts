@@ -120,6 +120,11 @@ export function systemPrompt(input: PromptInput): string {
   }
   if (input.toolNames.includes("message_bot")) {
     lines.push(`- message_bot: send a message to another bot and get its reply. You may message: ${input.messageable.map((m) => `${m.name}${m.role ? ` (${m.role})` : ""}`).join(", ")}.`);
+    if (conversation.kind === "direct") {
+      lines.push(
+        "  An @Name from the user asks you to bring that bot in. If a [Botyard] note after their message shows it was already asked, use its reply (or say why there is none) and do not ask again. Otherwise ask it with message_bot (it cannot see this chat) and report its answer. A mention that only refers to a bot, such as a quote, is not a request.",
+      );
+    }
   }
   if (input.skills.length) {
     lines.push("- Skills: instructions for specific tasks. When one applies, call load_skill with its item ID before you start, then follow it. read_skill_file reads its other files.");

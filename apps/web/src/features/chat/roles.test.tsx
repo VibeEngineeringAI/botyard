@@ -13,7 +13,7 @@ import { ViewerProvider } from "../../lib/viewer.tsx";
 import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
 import { testAdmin, testMember } from "../../test/viewers.ts";
 import { ToastProvider } from "../../ui/index.ts";
-import { NewChatDialog } from "./NewChatDialog.tsx";
+import { NewGroupDialog } from "./NewGroupDialog.tsx";
 import { ThreadPage } from "./ThreadPage.tsx";
 
 afterEach(resetFetch);
@@ -274,9 +274,9 @@ describe("a group chat", () => {
   });
 });
 
-describe("new chat dialog", () => {
+describe("new group dialog", () => {
   function renderDialog(viewer: PublicUser) {
-    const rootRoute = createRootRoute({ component: () => <NewChatDialog open onClose={() => {}} /> });
+    const rootRoute = createRootRoute({ component: () => <NewGroupDialog open onClose={() => {}} /> });
     const router = createRouter({ routeTree: rootRoute, history: createMemoryHistory({ initialEntries: ["/"] }) });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     return render(
@@ -295,7 +295,6 @@ describe("new chat dialog", () => {
     renderDialog(testMember);
     await screen.findByText("Atlas");
     for (const word of MODEL_WORDS) expect(pageText().toLowerCase()).not.toContain(word.toLowerCase());
-    await userEvent.click(screen.getByRole("radio", { name: "Group" }));
     await userEvent.click(screen.getByRole("checkbox", { name: /Atlas/ }));
     await userEvent.click(screen.getByRole("checkbox", { name: /Juno/ }));
     await userEvent.type(screen.getByLabelText("Add people by email"), "Sam@Example.com, kit@example.com");
@@ -311,7 +310,6 @@ describe("new chat dialog", () => {
     const api = serve(testAdmin, { "POST /api/conversations": (b) => ({ ...fixtureConversations[4]!, ...(b as object), id: "g_new" }) });
     renderDialog(testAdmin);
     expect(await screen.findAllByText("anthropic/claude-sonnet-5.5")).toBeTruthy();
-    await userEvent.click(screen.getByRole("radio", { name: "Group" }));
     await userEvent.click(screen.getByRole("checkbox", { name: /Atlas/ }));
     await userEvent.click(screen.getByRole("checkbox", { name: /Juno/ }));
     await userEvent.click(await screen.findByRole("checkbox", { name: /Mo Member/ }));
@@ -324,8 +322,7 @@ describe("new chat dialog", () => {
   it("names each address the server could not find", async () => {
     serve(testMember, { "POST /api/conversations": () => apiError(400, "unknown_member", "No account uses kit@example.com.") });
     renderDialog(testMember);
-    await userEvent.click(await screen.findByRole("radio", { name: "Group" }));
-    await userEvent.click(screen.getByRole("checkbox", { name: /Atlas/ }));
+    await userEvent.click(await screen.findByRole("checkbox", { name: /Atlas/ }));
     await userEvent.click(screen.getByRole("checkbox", { name: /Juno/ }));
     await userEvent.type(screen.getByLabelText("Add people by email"), "sam@example.com, kit@example.com");
     await userEvent.click(screen.getByRole("button", { name: "Create group" }));
