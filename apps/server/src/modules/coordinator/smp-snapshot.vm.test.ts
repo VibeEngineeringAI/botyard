@@ -19,20 +19,32 @@ it.skipIf(process.env.BOTYARD_TEST_VM !== "1")("restores a live two-CPU snapshot
       const lease = await service.acquire("writer", { holder: "snapshot" });
       expect((await lease.exec("cat /sys/devices/system/cpu/online")).stdout.trim()).toBe("0-1");
       const sources = await lease.exec("head -c 262144 /dev/urandom > a && head -c 262144 /dev/urandom > b && sha256sum a b");
-      expect(sources.exitCode).toBe(0);
+      expect(sources.exitCode, sources.stderr).toBe(0);
       const hashes = sources.stdout.trim().split("\n").map(line => line.split(" ")[0]);
+      // Make the initial name durable and fsync each replacement before and after rename.
       // Readers of 'current' must see one complete file, including after journal replay.
       const started = await lease.exec(`
+        set -e
+        cp a current
+        sync current .
         (
           while [ ! -e /tmp/stop-writer ]; do
-            for source in a b; do
-              cp "$source" pending && mv pending current || exit 1
+            for source in b a; do
+              cp "$source" pending
+              sync pending
+              mv pending current
+              sync .
+              touch /tmp/writer-ready
             done
           done
-        ) </dev/null >/dev/null 2>&1 &
-        while [ ! -f current ]; do sleep 0.05; done
+        ) </dev/null >/tmp/writer-log 2>&1 &
+        writer=$!
+        while [ ! -e /tmp/writer-ready ]; do
+          kill -0 "$writer" || { cat /tmp/writer-log >&2; exit 1; }
+          sleep 0.05
+        done
       `);
-      expect(started.exitCode).toBe(0);
+      expect(started.exitCode, started.stderr).toBe(0);
       await service.snapshot(lease.computerId);
       expect((await lease.exec("touch /tmp/stop-writer")).exitCode).toBe(0);
       await lease.release();
@@ -40,7 +52,7 @@ it.skipIf(process.env.BOTYARD_TEST_VM !== "1")("restores a live two-CPU snapshot
       await rm(join(dataDir, "computers", lease.computerId, "data.img"));
       const restored = await service.acquire("writer", { holder: "restore" });
       const digest = await restored.exec("sha256sum current");
-      expect(digest.exitCode).toBe(0);
+      expect(digest.exitCode, digest.stderr).toBe(0);
       expect(hashes).toContain(digest.stdout.split(" ")[0]);
       await restored.release();
     } finally { await server.close(); }

@@ -9,7 +9,8 @@ import { alpineBaseSha256, chromiumPackagesURL } from "./alpine-build-inputs.ts"
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const manifestSchema = z.object({
-  version: z.literal(1),
+  version: z.literal(2),
+  builderSha256: digest,
   unkernelVersion: z.literal(unkernel.version),
   baseSha256: z.literal(alpineBaseSha256),
   packagesSha256: digest,
@@ -29,6 +30,15 @@ function releaseDirectory() {
 
 const imagePath = (directory: string, sha256: string) => join(directory, `alpine-chromium-${sha256}.ext4`);
 const packagesDigest = async () => createHash("sha256").update(await readFile(chromiumPackagesURL)).digest("hex");
+
+// Builder and installer changes can change the filesystem even with the same packages.
+async function builderDigest() {
+  const hash = createHash("sha256");
+  for (const name of ["alpine-build-inputs.ts", "alpine-repository-archive.ts", "build-alpine-chromium.ts", "install-alpine-chromium.ts"]) {
+    hash.update(await readFile(new URL(name, import.meta.url))).update("\0");
+  }
+  return hash.digest("hex");
+}
 
 async function inspectImage(path: string, expectedSize?: number) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -58,7 +68,7 @@ export async function publishChromiumImage(base: string, image: string, packages
     const existing = await inspectImage(target, identity.size);
     if (existing.imageSha256 !== identity.imageSha256) throw new Error(`The existing image is corrupt. Remove ${target} and rebuild.`);
   }
-  const manifest = { version: 1, unkernelVersion: unkernel.version, baseSha256: alpineBaseSha256, packagesSha256, ...identity };
+  const manifest = { version: 2, builderSha256: await builderDigest(), unkernelVersion: unkernel.version, baseSha256: alpineBaseSha256, packagesSha256, ...identity };
   const temporary = join(directory, `.${manifestName}-${randomUUID()}`);
   try {
     await writeFile(temporary, JSON.stringify(manifest) + "\n", { flag: "wx" });
@@ -107,6 +117,7 @@ export async function preparedChromiumImage() {
   try {
     if (!info.isFile()) throw new Error("The manifest must be a regular file.");
     const manifest = manifestSchema.parse(JSON.parse(await readFile(path, "utf8")));
+    if (manifest.builderSha256 !== await builderDigest()) throw new Error("The image build instructions have changed.");
     if (manifest.packagesSha256 !== await packagesDigest()) throw new Error("The package lock has changed.");
     const image = imagePath(directory, manifest.imageSha256);
     await verifyImage(image, manifest.size, manifest.imageSha256);
@@ -121,4 +132,3 @@ export async function requireChromiumImage() {
   if (!image) throw new Error(`The Alpine Chromium image is missing. Run ${buildCommand} from the repository root.`);
   return image;
 }
-

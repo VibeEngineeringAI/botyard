@@ -19,6 +19,8 @@ export function childEnvironment(env: NodeJS.ProcessEnv = process.env): Record<s
 
 /** Covers growing a disk first: a copy of its data where the host has no copy-on-write, a check and a resize. */
 const bootTimeout = 180_000;
+// Only grant this budget after the guest requests a staged APK transaction.
+const chromiumUpgradeTimeout = 15 * 60_000;
 const guardFailure = "The Shirudo disk guard could not enroll the worker. Check the node shield, data mount and launcher.";
 
 /** The launcher enrolls a single-threaded process before exec starts Node or its thread pool. */
@@ -65,16 +67,17 @@ export class UnkernelProvider implements ComputerProvider {
       execPath: this.launcher ?? process.execPath, execArgv: [], env, stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "advanced",
     });
     this.children.add(child);
-    const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
+    const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; upgrading?: () => void }>();
     // RPC ids start at one. Zero is the protected worker's startup acknowledgement.
     const ready = this.launcher ? new Promise<void>((resolve, reject) => {
       pending.set(0, { resolve: () => resolve(), reject });
     }) : undefined;
     let sequence = 0;
     const exited = new Promise<void>(resolve => {
-      child.once("close", code => {
+      child.once("close", (code, signal) => {
         this.children.delete(child);
-        const message = pending.has(0) && code === 78 ? guardFailure : "The computer has stopped.";
+        const reason = signal ? `signal ${signal}` : `exit code ${code}`;
+        const message = pending.has(0) && code === 78 ? guardFailure : `The computer process stopped with ${reason}.`;
         const error = new CoordinatorError("not_running", message);
         for (const waiter of pending.values()) waiter.reject(error);
         pending.clear();
@@ -85,8 +88,9 @@ export class UnkernelProvider implements ComputerProvider {
       const error = new CoordinatorError("not_running", pending.has(0) ? guardFailure : "The computer process is unavailable.");
       for (const waiter of pending.values()) waiter.reject(error);
     });
-    child.on("message", (reply: { id: number; value?: unknown; error?: string }) => {
+    child.on("message", (reply: { id: number; value?: unknown; error?: string; phase?: "upgrading" }) => {
       const waiter = pending.get(reply.id);
+      if (reply.phase === "upgrading") { waiter?.upgrading?.(); return; }
       if (reply.error) waiter?.reject(new Error(reply.error));
       else waiter?.resolve(reply.value);
       pending.delete(reply.id);
@@ -98,13 +102,21 @@ export class UnkernelProvider implements ComputerProvider {
     async function rpc<T = void>(request: Request, timeout = 30_000): Promise<T> {
       if (!child.connected) throw new CoordinatorError("not_running", "The computer has stopped.");
       const id = ++sequence;
-      const reply = new Promise<unknown>((resolve, reject) => pending.set(id, { resolve, reject }));
+      const upgrading = Symbol("upgrading");
+      let extend: (() => void) | undefined;
+      const phase = request.op === "boot" && request.alpineImage
+        ? new Promise<typeof upgrading>(resolve => { extend = () => resolve(upgrading); })
+        : undefined;
+      const reply = new Promise<unknown>((resolve, reject) => pending.set(id, { resolve, reject, upgrading: extend }));
       try {
         child.send({ ...request, id }, error => {
           if (error) pending.get(id)?.reject(new CoordinatorError("not_running", "The computer has disconnected."));
         });
         const alarm = "The computer process stopped responding.";
-        try { return await deadline(reply, timeout, alarm) as T; }
+        try {
+          const first = await deadline(phase ? Promise.race([reply, phase]) : reply, timeout, alarm);
+          return (first === upgrading ? await deadline(reply, chromiumUpgradeTimeout, alarm) : first) as T;
+        }
         catch (error) {
           if (error instanceof Error && error.message === alarm) {
             await kill();

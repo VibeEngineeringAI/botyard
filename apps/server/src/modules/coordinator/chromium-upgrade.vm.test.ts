@@ -1,13 +1,37 @@
-import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, readlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ComputerSpec, computerIdForBot, keys } from "@botyard/core";
-import { createKernel, fetchDistro, openDisk } from "unkernel/node";
+import { createKernel, fetchDistro } from "unkernel/node";
 import { expect, it } from "vitest";
 import { createTestApp } from "../../app.ts";
+import { chromiumInstalledSha256 } from "./alpine-build-inputs.ts";
 import { requireChromiumImage } from "./alpine-image.ts";
 import { prepareDisk } from "./disk.ts";
 import coordinator from "./index.ts";
+
+async function openWorkerDisks(disk: string) {
+  // Tasks, child processes and descriptors can disappear during a /proc walk.
+  const vanished = (error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return "";
+  };
+  const children = new Set<string>();
+  for (const tid of await readdir("/proc/self/task")) {
+    const pids = await readFile(`/proc/self/task/${tid}/children`, "utf8").catch(vanished);
+    for (const pid of pids.trim().split(/\s+/)) if (pid) children.add(pid);
+  }
+  const disks: string[] = [];
+  for (const pid of children) {
+    const folder = `/proc/${pid}/fd`;
+    const entries = await readdir(folder).catch((error: unknown) => { vanished(error); return []; });
+    for (const entry of entries) {
+      const path = await readlink(join(folder, entry)).catch(vanished);
+      if (path.startsWith(disk)) disks.push(path);
+    }
+  }
+  return disks;
+}
 
 it.skipIf(process.env.BOTYARD_TEST_CHROMIUM !== "1")("upgrades a customized stock Alpine disk offline and preserves its apk world across boots", async () => {
   const baked = await requireChromiumImage();
@@ -22,7 +46,7 @@ it.skipIf(process.env.BOTYARD_TEST_CHROMIUM !== "1")("upgrades a customized stoc
     // The extra read-only device supplies a genuine signed Alpine package while this
     // guest still runs the original distro. Neither guest has a network backend.
     const old = await createKernel({ distro: base, memoryMiB: 512,
-      disks: [await openDisk(disk), await openDisk(baked, { readOnly: true })],
+      disks: [{ kind: "file", path: disk }, { kind: "file", path: baked, readOnly: true }],
     });
     try {
       const result = await old.exec("sh", ["-ec", `
@@ -50,13 +74,16 @@ it.skipIf(process.env.BOTYARD_TEST_CHROMIUM !== "1")("upgrades a customized stoc
       await setDisk(64);
       await expect(service.acquire("old", { holder: "test" })).rejects.toThrow("offline Chromium upgrade failed");
       expect(await readdir(folder)).not.toContain("data.img.chromium-upgrade");
-      const original = await createKernel({ distro: base, memoryMiB: 256, disks: [await openDisk(disk, { snapshot: true })] });
+      const original = await createKernel({ distro: base, memoryMiB: 256, disks: [{ kind: "file", path: disk, snapshot: true }] });
       try {
         const intact = await original.exec("sh", ["-ec", "apk info --installed my-tools libpng && ! apk info --installed chromium && grep -qxF preserved /home/user/note"]);
         expect(intact.exitCode, intact.stderr).toBe(0);
       } finally { original.write("poweroff\n"); await original.exited; }
       await setDisk(2048);
+      const started = performance.now();
       let lease = await service.acquire("old", { holder: "test" });
+      console.info(`Offline upgrade of the customized Alpine disk and guest boot: ${Math.round(performance.now() - started)} ms`);
+      if (process.platform === "linux") expect(await openWorkerDisks(disk)).toEqual([disk]);
       const check = await lease.exec(`set -e
         apk info --installed chromium font-dejavu my-tools libpng
         for pkg in chromium font-dejavu libpng; do grep -qxF "$pkg" /etc/apk/world; done
@@ -69,11 +96,70 @@ it.skipIf(process.env.BOTYARD_TEST_CHROMIUM !== "1")("upgrades a customized stoc
         sudo apk --no-network --no-cache --repositories-file /dev/null del font-dejavu
       `);
       expect(check.exitCode, check.stderr).toBe(0);
-      await lease.release();
-      await service.stop(id, { snapshot: false });
-      lease = await service.acquire("old", { holder: "test" });
-      const again = await lease.exec("apk info --installed my-tools chromium libpng && ! grep -qxF font-dejavu /etc/apk/world && grep -qxF preserved /home/user/note");
-      expect(again.exitCode, again.stderr).toBe(0);
+      const reboot = async () => {
+        await lease.release();
+        await service.stop(id, { snapshot: false });
+        lease = await service.acquire("old", { holder: "test" });
+      };
+      const marker = "/data/distros/alpine/.botyard-chromium-v1";
+      const root = async (command: string) => {
+        const result = await lease.exec(command, { user: "root" });
+        expect(result.exitCode, result.stderr).toBe(0);
+      };
+      // Install a small, file-owning browser fixture to emulate an overlay from
+      // a different release. apk itself records the older package and its files.
+      const installBrowser = (version: string, pinned: boolean) => root(`set -e
+        apk_local() { apk --no-network --no-cache --repositories-file /dev/null "$@"; }
+        apk_local del chromium
+        mkdir -p /tmp/pkg/usr/bin
+        echo fixture > /tmp/pkg/usr/bin/chromium
+        apk mkpkg -I name:chromium -I version:${version} -F /tmp/pkg -o /tmp/browser.apk
+        apk_local --allow-untrusted add /tmp/browser.apk
+        apk_local add 'chromium${pinned ? "=" + version : ""}'
+        apk info --installed 'chromium=${version}'
+      `);
+      await installBrowser("1.0-r0", false);
+      await root(`echo old-revision > "${marker}"`);
+      await reboot();
+      await root(`set -e
+        lower=/run/kw-lower/kw/distro
+        version=$(apk --root "$lower" list --installed --manifest chromium | awk '{print $2}')
+        apk info --installed "chromium=$version" my-tools libpng
+        grep -qxF '${chromiumInstalledSha256}' "${marker}"
+        grep -qxF font-dejavu /etc/apk/world && exit 1
+        apk info --installed font-dejavu && exit 1
+        grep -qxF preserved /home/user/note
+        apk info --who-owns /usr/bin/chromium | grep -F "chromium-$version"
+      `);
+      // The former empty marker also represents a migrated user. Respect an
+      // explicit pin and negative world constraint during conversion.
+      await installBrowser("1.0-r0", true);
+      await root(`apk --no-network --no-cache --repositories-file /dev/null add '!font-dejavu' && : > "${marker}"`);
+      await reboot();
+      await root(`set -e
+        apk info --installed 'chromium=1.0-r0'
+        grep -qxF 'chromium=1.0-r0' /etc/apk/world
+        grep -qxF '!font-dejavu' /etc/apk/world
+        grep -qxF '${chromiumInstalledSha256}' "${marker}"
+      `);
+      await installBrowser("999.0-r0", false);
+      await root(`echo previous > "${marker}"`);
+      await reboot();
+      await root("apk info --installed 'chromium=999.0-r0' my-tools && grep -qxF preserved /home/user/note");
+      // A stock disk can also explicitly exclude both packages before its first migration.
+      await root(`set -e
+        apk --no-network --no-cache --repositories-file /dev/null del chromium
+        apk --no-network --no-cache --repositories-file /dev/null add '!chromium' '!font-dejavu'
+        rm "${marker}"
+      `);
+      await reboot();
+      await root(`set -e
+        apk info --installed chromium && exit 1
+        apk info --installed font-dejavu && exit 1
+        grep -qxF '!chromium' /etc/apk/world
+        grep -qxF '!font-dejavu' /etc/apk/world
+        grep -qxF '${chromiumInstalledSha256}' "${marker}"
+      `);
       await lease.release();
     } finally { await server.close(); }
   } finally { await rm(dataDir, { recursive: true, force: true }); }

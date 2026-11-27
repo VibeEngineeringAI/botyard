@@ -1,5 +1,5 @@
 // One inline kernel per child. Its main thread services host block I/O for every guest CPU.
-import { createKernel, fetchDistro, openDisk, type KernelHandle, type Subprocess } from "unkernel/node";
+import { createKernel, fetchDistro, type KernelHandle, type Subprocess } from "unkernel/node";
 import type { ComputerSpec, ExecOptions, ExecResult } from "@botyard/core";
 import { upgradeAlpineDisk } from "./chromium-upgrade.ts";
 import { copyImageSync, DiskError, prepareDisk } from "./disk.ts";
@@ -92,7 +92,7 @@ async function readGuestFile(path: string): Promise<Buffer> {
   }
 }
 
-async function handle(request: Request) {
+async function handle(request: Request & { id: number }) {
   switch (request.op) {
     case "boot": {
       disk = request.disk;
@@ -101,7 +101,7 @@ async function handle(request: Request) {
       const image = distro === "none" ? undefined : request.alpineImage ?? await fetchDistro(distro);
       const boot = async (path: string) => {
         const kernel = await createKernel({
-          distro: image, cpus: request.cpus, disks: [await openDisk(path)],
+          distro: image, cpus: request.cpus, disks: [{ kind: "file", path }],
           memoryMiB, net: network ? filteredBackend(createNetPolicy(request.net)) : undefined,
         });
         const mounts = await kernel.exec("cat", ["/proc/mounts"]);
@@ -109,7 +109,9 @@ async function handle(request: Request) {
         return kernel;
       };
       vm = await boot(disk);
-      if (request.alpineImage) vm = await upgradeAlpineDisk(disk, vm, boot);
+      if (request.alpineImage) {
+        vm = await upgradeAlpineDisk(disk, vm, boot, () => process.send?.({ id: request.id, phase: "upgrading" }));
+      }
       void vm.exited.then(exit => process.exit(exit.code));
       return prepared;
     }

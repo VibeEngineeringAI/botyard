@@ -67,7 +67,7 @@ it("rejects a same-size corrupted image and a legacy unverified image", async ()
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it.each(["baseSha256", "packagesSha256", "unkernelVersion", "imageSha256"])("rejects a changed %s", async field => {
+it.each(["builderSha256", "baseSha256", "packagesSha256", "unkernelVersion", "imageSha256"])("rejects a changed %s", async field => {
   await publish(1);
   const path = join(directory, "alpine-chromium.json");
   const manifest = JSON.parse(await readFile(path, "utf8"));
