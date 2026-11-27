@@ -102,7 +102,13 @@
  *   POST   /api/bots/:id/setup/restart               -> Bot                               (creator or admin: back to the first-run instructions)
  *
  * [chat]
- *   GET    /api/conversations                        -> { items: Conversation[] }   (newest activity first; excludes kind "run" unless ?kind=run)
+ *   GET    /api/conversations                        -> { items: ConversationListItem[], cursor? }
+ *            Newest activity first, paged from the caller's inbox (`keys.inbox`): ?limit (default CONVERSATION_PAGE_SIZE,
+ *            at most CONVERSATION_PAGE_MAX) and ?cursor. ?kind=direct|group (default: both), bot-dm or run.
+ *            ?shared=1 lists the ownerless direct and group chats from before accounts instead (the INBOX_WORKSPACE inbox;
+ *            `unread` is always 0 there). A page may hold fewer than `limit` items (an entry whose conversation is gone, or
+ *            whose kind does not match ?kind within its group, is skipped); keep going while `cursor` is present.
+ *   POST   /api/conversations/:id/read               -> { ok: true }   (readers; sets the caller's unread count to 0)
  *   POST   /api/conversations        ConversationInput -> Conversation
  *   GET    /api/conversations/:id                    -> Conversation
  *   PATCH  /api/conversations/:id    ConversationPatch -> Conversation

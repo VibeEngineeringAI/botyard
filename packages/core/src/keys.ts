@@ -40,6 +40,10 @@
  * ws#default                 usage#state                 since when usage is counted, and how far it has been checked against the decisions
  * ws#default                 cxh#<userId>#<botId>        recent complexity history
  * conv#<conversationId>      ckpt#<checkpointId>         Checkpoint
+ * inbox#<userId>             entry#<conversationId>      InboxEntry: one person's unread count and current activity row
+ * inbox#<userId>             act#<group>#<at>#<convId>   activity row, newest last; group is chat (direct, group), botdm or run
+ * inbox#_workspace           (same)                      ownerless direct and group chats from before accounts, readable by everyone
+ * ws#default                 inbox#backfill              one-time backfill of inboxes from the conversation records
  * catalog                    item#<itemId>               MarketplaceItem
  * ws#default                 install#<itemId>            Install
  * queue#<name>               job#<jobId>                 Job
@@ -134,6 +138,17 @@ export const keys = {
   usageCheckLease: "usage#check",
   /** Recent complexity history of one person with one bot (workspace partition). */
   complexityHistory: (userId: string, botId: string) => `cxh#${userId}#${botId}`,
+  /**
+   * One person's inbox (see InboxEntry). Readers of a conversation each get an entry: the owner and members of a direct or
+   * group chat, the owner of the source chat of a bot-to-bot chat, and the owner of a run. Ownerless direct and group chats
+   * go in `inbox(INBOX_WORKSPACE)`, which everyone reads. Conversations nobody may read get no entry.
+   */
+  inbox: (userId: string) => `inbox#${userId}`,
+  inboxEntry: (conversationId: string) => `entry#${conversationId}`,
+  /** `at` is the conversation's last activity (lastMessageAt, else createdAt). Query `inboxActivityPrefix(group)` reversed for newest first. */
+  inboxActivity: (group: InboxGroup, at: number, conversationId: string) => `act#${group}#${String(at).padStart(15, "0")}#${conversationId}`,
+  inboxActivityPrefix: (group: InboxGroup) => `act#${group}#`,
+  inboxBackfill: "inbox#backfill",
   /** Compaction checkpoints live in the conversation's partition. */
   checkpoint: (id: string) => `ckpt#${id}`,
   catalog: "catalog",
@@ -143,6 +158,15 @@ export const keys = {
   job: (id: string) => `job#${id}`,
   jobDue: (availableAt: number, id: string) => `due#${String(availableAt).padStart(15, "0")}#${id}`,
 } as const;
+
+/** Pseudo user id of the shared inbox for ownerless direct and group chats. */
+export const INBOX_WORKSPACE = "_workspace";
+
+/** Which inbox listing a conversation appears in: `chat` (direct and group), `botdm` or `run`. */
+export type InboxGroup = "chat" | "botdm" | "run";
+export function inboxGroup(kind: "direct" | "group" | "bot-dm" | "run"): InboxGroup {
+  return kind === "bot-dm" ? "botdm" : kind === "run" ? "run" : "chat";
+}
 
 /** The computer id for a bot. One computer per bot. */
 export function computerIdForBot(botId: string): string {

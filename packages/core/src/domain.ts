@@ -239,10 +239,41 @@ export const Conversation = z.object({
     .optional(),
   lastMessageAt: z.number().optional(),
   lastMessagePreview: z.string().max(200).optional(),
+  /**
+   * Set while a tool call in this conversation waits for a person to approve or deny it; cleared when no
+   * approval is left open. `botId` is the bot that asked (the newest one, if several wait).
+   */
+  awaitingApproval: z.object({ botId: z.string().optional(), since: z.number() }).optional(),
   createdAt: z.number(),
   updatedAt: z.number(),
 });
 export type Conversation = z.infer<typeof Conversation>;
+
+/** A row of GET /api/conversations: the conversation plus what is new in it for the person asking. */
+export const ConversationListItem = Conversation.extend({
+  /** Messages stored since this person last read the conversation, not counting their own. Capped at 99. */
+  unread: z.number().int().min(0).max(99).default(0),
+});
+export type ConversationListItem = z.infer<typeof ConversationListItem>;
+
+/**
+ * One person's entry for one conversation in their inbox partition (`keys.inbox`). The list route pages
+ * the activity rows and loads the conversations they name; this record says which activity row is current.
+ */
+export const InboxEntry = z.object({
+  conversationId: z.string(),
+  /** Sort key of the current activity row (`keys.inboxActivity`). Moved in the same transaction as this record. */
+  activitySk: z.string(),
+  unread: z.number().int().min(0).max(99).default(0),
+  readAt: z.number().optional(),
+});
+export type InboxEntry = z.infer<typeof InboxEntry>;
+
+/** Routine and webhook run conversations are deleted, with their messages, this long after their last activity. */
+export const RUN_CONVERSATION_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+/** Default and largest page size of GET /api/conversations. */
+export const CONVERSATION_PAGE_SIZE = 100;
+export const CONVERSATION_PAGE_MAX = 200;
 
 export const MessageAuthor = z.discriminatedUnion("type", [
   z.object({ type: z.literal("user") }),
