@@ -21,10 +21,22 @@ const base = {
 };
 
 describe("WebhookEditor", () => {
+  it("keeps a new draft on navigation and lets the author discard it", async () => {
+    fakeApi(base);
+    const { router } = renderWithProviders(<WebhookEditor />);
+    await userEvent.type(await screen.findByLabelText("Name"), "Daily digest");
+    void router.navigate({ to: "/chats" });
+    await userEvent.click(await screen.findByRole("button", { name: "Keep editing" }));
+    expect(screen.getByDisplayValue("Daily digest")).toBeTruthy();
+    void router.navigate({ to: "/chats" });
+    await userEvent.click(await screen.findByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/chats"));
+  });
+
   it("creates an endpoint with the chosen scheme, key source and target", async () => {
     const api = fakeApi({ ...base, "POST /api/webhooks": (r: { body: object }) => ({ ...endpoint, ...r.body, id: "hook_new", secret: "whsec_once" }) });
     const user = userEvent.setup();
-    renderWithProviders(<WebhookEditor />);
+    const { router } = renderWithProviders(<WebhookEditor />);
     await user.type(await screen.findByLabelText("Name"), "Disputes");
     await user.click(screen.getByRole("radio", { name: "Stripe" }));
     // Stripe events carry their id in the body, so the key source follows.
@@ -34,6 +46,7 @@ describe("WebhookEditor", () => {
     await user.type(screen.getByLabelText("Attempts"), "3");
     await user.click(screen.getByRole("button", { name: "Create" }));
     await waitFor(() => expect(api.calls.some((c) => c.method === "POST")).toBe(true));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/webhooks/hook_new"));
     expect(api.calls.find((c) => c.method === "POST")!.body).toEqual({
       name: "Disputes",
       target: { type: "routine", routineId: "rtn_1" },
@@ -42,6 +55,17 @@ describe("WebhookEditor", () => {
       maxAttempts: 3,
       enabled: true,
     });
+  });
+
+  it.each([
+    [true, "Rotate the signing secret to sign a test delivery."],
+    [false, "Enable the endpoint to send a test delivery."],
+  ] as const)("explains why a test delivery is disabled (enabled=%s)", async (enabled, reason) => {
+    fakeApi(base);
+    renderWithProviders(<WebhookEditor endpoint={{ ...endpoint, enabled }} />);
+    const button = await screen.findByRole("button", { name: "Send test delivery", description: reason });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    expect(within(button.parentElement!).getByText(reason)).toBeTruthy();
   });
 
   it("shows a rotated secret once, with a curl signed by it", async () => {

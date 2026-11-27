@@ -5,6 +5,7 @@ import { listPrice, type ModelPolicy, type ModelProfile, type PublicProvider } f
 import { api, errorMessage, type List } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, Card, Dialog, EmptyState, Icon, IconButton, Menu, Mono, PageHeader, Pill, QueryState, Switch, Table, useToast } from "../../ui/index.ts";
+import { ActionHint } from "../settings/ActionHint.tsx";
 import { ModelsIcon } from "../../ui/modelIcons.tsx";
 import { usePolicies, useProfiles } from "./hooks.ts";
 import { MODEL_TIER_LABEL, perMTok, policiesUsing, tokens } from "./logic.ts";
@@ -31,10 +32,12 @@ export function ProfilesPage() {
             <Link to="/routing" className="hidden text-[13px] font-medium wide:inline">
               Routing log
             </Link>
-            <Button variant="primary" icon={<Icon.Plus size={14} />} onClick={() => setEditing("new")} disabled={!providers.data}>
-              <span className="max-shell:hidden">New profile</span>
-              <span className="shell:hidden">New</span>
-            </Button>
+            <ActionHint reason={!providers.data && (providers.isError ? "Couldn’t load providers" : "Loading providers…")}>
+              <Button variant="primary" icon={<Icon.Plus size={14} />} onClick={() => setEditing("new")} disabled={!providers.data}>
+                <span className="max-shell:hidden">New profile</span>
+                <span className="shell:hidden">New</span>
+              </Button>
+            </ActionHint>
           </>
         }
       />
@@ -219,7 +222,11 @@ function EnabledSwitch({ profile }: { profile: ModelProfile }) {
     onError: (err) => toast.error(errorMessage(err)),
     onSettled: () => void client.invalidateQueries({ queryKey: qk.models.all }),
   });
-  return <Switch aria-label={`${profile.label} enabled`} checked={profile.enabled} disabled={toggle.isPending} onChange={(v) => toggle.mutate(v)} />;
+  return (
+    <ActionHint reason={toggle.isPending && "Saving…"}>
+      <Switch aria-label={`${profile.label} enabled`} checked={profile.enabled} disabled={toggle.isPending} onChange={(v) => toggle.mutate(v)} />
+    </ActionHint>
+  );
 }
 
 function RowMenu({ profile, onEdit, onDelete }: { profile: ModelProfile; onEdit: (p: ModelProfile) => void; onDelete: (p: ModelProfile) => void }) {

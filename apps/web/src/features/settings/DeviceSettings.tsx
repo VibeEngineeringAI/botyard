@@ -3,6 +3,7 @@ import { errorMessage } from "../../lib/api.ts";
 import { getApiBaseUrl, setApiBaseUrl } from "../../lib/connection.ts";
 import { useTheme, type ThemePreference } from "../../lib/theme.ts";
 import { Button, Card, Field, Input, SectionLabel, useToast } from "../../ui/index.ts";
+import { ActionHint } from "./ActionHint.tsx";
 
 const themes: { value: ThemePreference; label: string }[] = [
   { value: "system", label: "System" },
@@ -62,9 +63,11 @@ export function DeviceSettings() {
           )}
         </Field>
         <div className="flex flex-wrap gap-2">
-          <Button type="submit" variant="primary" disabled={!changed}>
-            Save server address
-          </Button>
+          <ActionHint reason={!changed && "No changes"}>
+            <Button type="submit" variant="primary" disabled={!changed}>
+              Save server address
+            </Button>
+          </ActionHint>
         </div>
       </form>
     </Card>

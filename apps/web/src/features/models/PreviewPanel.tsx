@@ -4,6 +4,7 @@ import type { ComplexityAssessment, ModelChoice, ModelPolicy, ModelProfile, Task
 import { api, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, Card, DefinitionList, Field, Icon, Mono, Pill, Select, Textarea } from "../../ui/index.ts";
+import { ActionHint } from "../settings/ActionHint.tsx";
 import { COMPLEXITY_LABEL, METHOD_TEXT, TASKS, TASK_INFO, reasonText, signalFacts } from "./logic.ts";
 import { ScoreTrack, type Thresholds } from "./ScoreTrack.tsx";
 import { activeBots } from "../bots/archive.tsx";
@@ -61,9 +62,11 @@ export function PreviewPanel({ policy, profiles, unsaved }: { policy: ModelPolic
                 </Select>
               )}
             </Field>
-            <Button type="submit" variant="primary" loading={preview.isPending} disabled={!text.trim()}>
-              Try it
-            </Button>
+            <ActionHint reason={!text.trim() && "Enter a message"}>
+              <Button type="submit" variant="primary" loading={preview.isPending} disabled={!text.trim()}>
+                Try it
+              </Button>
+            </ActionHint>
           </div>
         </form>
         {preview.error && (

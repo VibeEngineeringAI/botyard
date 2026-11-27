@@ -29,6 +29,18 @@ describe("routine drafts", () => {
 });
 
 describe("RoutineEditor", () => {
+  it("keeps a new draft on navigation and lets the author discard it", async () => {
+    fakeApi({ "GET /api/bots": bots, "GET /api/webhooks": { items: [] }, "POST /api/routines/describe-cron": describe5 });
+    const { router } = renderWithProviders(<RoutineEditor />);
+    await userEvent.type(await screen.findByLabelText("Name"), "Daily digest");
+    void router.navigate({ to: "/chats" });
+    await userEvent.click(await screen.findByRole("button", { name: "Keep editing" }));
+    expect(screen.getByDisplayValue("Daily digest")).toBeTruthy();
+    void router.navigate({ to: "/chats" });
+    await userEvent.click(await screen.findByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/chats"));
+  });
+
   it("creates a schedule routine once the cron is valid", async () => {
     const api = fakeApi({
       "GET /api/bots": bots,
@@ -37,7 +49,7 @@ describe("RoutineEditor", () => {
       "POST /api/routines": (r: { body: object }) => ({ ...routine, ...r.body, id: "rtn_new" }),
     });
     const user = userEvent.setup();
-    renderWithProviders(<RoutineEditor />);
+    const { router } = renderWithProviders(<RoutineEditor />);
     await user.click(await screen.findByRole("button", { name: "Create" }));
     expect(screen.getByText("Give the routine a name.")).toBeTruthy();
     await user.type(screen.getByLabelText("Name"), "Morning brief");
@@ -45,8 +57,17 @@ describe("RoutineEditor", () => {
     await screen.findByText("Every weekday at 09:00");
     await user.click(screen.getByRole("button", { name: "Create" }));
     const post = await postedRoutine(api.calls);
+    await waitFor(() => expect(router.state.location.pathname).toBe("/routines/rtn_new"));
     expect(post).toMatchObject({ name: "Morning brief", botId: "b_atlas", prompt: "Summarize.", enabled: true, trigger: { type: "schedule", cron: "0 9 * * 1-5" } });
     expect((post as { trigger: { timezone: string } }).trigger.timezone).toBeTruthy();
+  });
+
+  it("leaves a pristine new routine after the default bot loads", async () => {
+    fakeApi({ "GET /api/bots": bots, "GET /api/webhooks": { items: [] }, "POST /api/routines/describe-cron": describe5 });
+    const { router } = renderWithProviders(<RoutineEditor />);
+    await screen.findByDisplayValue(/Atlas/);
+    void router.navigate({ to: "/chats" });
+    await waitFor(() => expect(router.state.location.pathname).toBe("/chats"));
   });
 
   it("requires an endpoint for a webhook trigger", async () => {

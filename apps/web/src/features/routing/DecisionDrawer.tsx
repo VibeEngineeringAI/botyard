@@ -177,6 +177,7 @@ function PinTier({ conversationId, pinnedAtTheTime }: { conversationId: string; 
         <Button size="sm" variant="ghost" disabled={pin.isPending} onClick={() => pin.mutate(null)}>
           Clear pin
         </Button>
+        {pin.isPending && <span role="status" className="self-center text-[12px] text-subtle">Saving pin…</span>}
       </div>
     </section>
   );

@@ -151,6 +151,8 @@ export function PolicyForm({ saved }: { saved: CoordinatorPolicy }) {
           Reset
         </Button>
       </div>
+      {save.isPending && <span className="text-[12px] text-subtle">Saving policy…</span>}
+      {!dirty && <span className="text-[12px] text-subtle">No changes to save or reset.</span>}
     </form>
   );
 }

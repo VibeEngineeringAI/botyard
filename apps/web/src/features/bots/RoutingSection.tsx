@@ -6,6 +6,19 @@ import { defaultModel, MAX_FALLBACKS, newKey, usesOpenRouter, type FallbackDraft
 import { ModelCombobox } from "./ModelCombobox.tsx";
 import { ChipsInput, Pair, ProviderSelect, ToggleRow, type SectionProps } from "./parts.tsx";
 
+export function WorkspaceDefaultHint({ providers, pinnedModel }: { providers: PublicProvider[]; pinnedModel?: string }) {
+  const realProvider = providers.some((provider) => provider.kind !== "mock");
+  let hint = "No provider yet. Add a provider to connect a model.";
+  if (pinnedModel) hint = `No default policy yet. This bot falls back to its pinned model, ${pinnedModel}.`;
+  else if (realProvider) hint = "Without a default policy this bot has no model to call. Set a default policy or pin a model.";
+  else if (providers.length) hint = "No default policy yet. This bot uses the built-in demo model.";
+  return (
+    <p className="mx-1 mt-2 text-[13px] text-subtle">
+      {hint} <Link to="/models/policies">Manage policies</Link>
+    </p>
+  );
+}
+
 /** Move item `from` to index `to`, returning a new array. */
 export function moveItem<T>(list: T[], from: number, to: number): T[] {
   if (to < 0 || to >= list.length || from === to) return list;
@@ -28,7 +41,7 @@ export function RoutingFields({ draft, update, errors, providers }: SectionProps
     <>
       {providers.length === 0 && (
         <p role="status" className="m-0 rounded-control bg-sunken px-3 py-2.5 text-[13px]">
-          No model providers yet. <Link to="/settings" hash="providers">Add one in Settings</Link> first.
+          No model providers yet. <Link to="/models/providers">Add a provider</Link> first.
         </p>
       )}
       <Pair model>
@@ -129,7 +142,7 @@ export function RoutingFields({ draft, update, errors, providers }: SectionProps
       {usesOpenRouter(draft, providers) && (
         <OpenRouterAdvanced value={draft.openrouter} onChange={(openrouter) => update((d) => ({ ...d, openrouter }))} />
       )}
-      <Link to="/settings" hash="providers" className="self-start text-[13px]">
+      <Link to="/models/providers" className="self-start text-[13px]">
         Manage providers
       </Link>
     </>
@@ -206,8 +219,8 @@ function FallbackList({
             return (
               <li key={f.key} data-fallback={f.key} onKeyDown={onRowKey(i)} className="flex flex-col gap-1">
                 <div className="flex items-start gap-2 rounded-control border border-line bg-surface p-1.5 aria-invalid:border-danger" aria-invalid={!!err || undefined}>
-                  <span className="mt-2 w-5 shrink-0 text-center font-mono text-[12px] text-subtle" aria-hidden="true">
-                    {i + 1}
+                  <span className="mt-2 shrink-0 text-center font-mono text-[12px] text-subtle" aria-hidden="true">
+                    {i + 1}/{fallbacks.length}
                   </span>
                   <div className="grid min-w-0 flex-1 grid-cols-1 gap-1.5 @xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
                     <ProviderSelect
@@ -247,6 +260,7 @@ function FallbackList({
       <Button size="sm" className="self-start" icon={<Icon.Plus size={14} />} disabled={fallbacks.length >= MAX_FALLBACKS || providers.length === 0} onClick={add}>
         Add fallback
       </Button>
+      {providers.length === 0 && <span className="text-[12px] text-subtle">Add a provider to choose a fallback.</span>}
       {fallbacks.length >= MAX_FALLBACKS && <p className="m-0 text-[12px] text-subtle">That's the most a bot can have ({MAX_FALLBACKS}).</p>}
       <p aria-live="polite" className="sr-only">
         {announcement}

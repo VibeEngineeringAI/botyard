@@ -31,6 +31,7 @@ import {
   ColumnHeader,
   sideNavItem,
 } from "../../ui/index.ts";
+import { ActionHint } from "../settings/ActionHint.tsx";
 import { EventLog } from "./EventLog.tsx";
 import { ExecDrawer } from "./ExecDrawer.tsx";
 import { useBotMap, useConversationRefs } from "./hooks.ts";
@@ -80,13 +81,17 @@ export function ComputersPage() {
       <FilterColumn computers={items} bots={bots} filter={filter} onChange={setFilter} />
       <main className="flex min-w-0 flex-1 flex-col overflow-y-auto bg-ground">
         <PageHeader
-          title="Fleet"
+          title="Computers"
           subtitle={max !== undefined ? `${running} of ${max} running` : computers.isPending ? "Loading…" : `${running} running`}
           actions={
             <>
-              <Button className="max-shell:hidden" disabled={idle.length === 0} onClick={() => setStopIdleOpen(true)}>
-                Stop all idle
-              </Button>
+              <span className="hidden shell:inline-flex">
+                <ActionHint reason={idle.length === 0 && (computers.isPending ? "Loading computers…" : computers.isError ? "Computers unavailable" : "No idle computers")}>
+                  <Button disabled={idle.length === 0} onClick={() => setStopIdleOpen(true)}>
+                    Stop all idle
+                  </Button>
+                </ActionHint>
+              </span>
               <Button variant="primary" icon={<Icon.Play size={14} />} onClick={() => setStartOpen(true)}>
                 <span className="max-shell:sr-only">Start computer</span>
               </Button>
@@ -161,7 +166,7 @@ export function ComputersPage() {
         </div>
       </main>
       {isAdmin && (
-        <aside aria-label="Fleet policy" className="hidden w-[320px] shrink-0 overflow-y-auto border-l border-line bg-surface p-4 wide:block">
+        <aside aria-label="Computer policy" className="hidden w-[320px] shrink-0 overflow-y-auto border-l border-line bg-surface p-4 wide:block">
           <PolicyPanel />
         </aside>
       )}
@@ -497,19 +502,25 @@ function Actions({ c, bot, onStop, onExec }: { c: Computer; bot?: Bot; onStop: (
   const startable = c.state === "stopped" || c.state === "failed";
   // An archived bot's computer stays stopped until the bot is restored.
   const archived = !!bot?.archived;
+  const unavailable = !bot ? "Bot unavailable" : !bot.computer.enabled ? "Computer disabled for this bot" : undefined;
+  const commandReason = archived ? "Restore the archived bot first" : c.state === "stopping" ? "Shutdown in progress" : unavailable;
+  const runningReason = canOperate(c) ? undefined : `Computer is ${c.state}`;
+  const snapshotReason = snapshot.isPending ? "Saving snapshot…" : runningReason;
   const items: MenuItem[] = [
-    { label: "Run a command…", onSelect: () => onExec(c), disabled: c.state === "stopping" || !bot?.computer.enabled || archived },
-    { label: "Snapshot now", onSelect: () => snapshot.mutate(), disabled: !canOperate(c) || snapshot.isPending },
-    { label: "Stop…", onSelect: () => onStop(c), disabled: !canOperate(c), danger: true },
+    { label: menuLabel("Run a command…", commandReason), onSelect: () => onExec(c), disabled: !!commandReason },
+    { label: menuLabel("Snapshot now", snapshotReason), onSelect: () => snapshot.mutate(), disabled: !!snapshotReason },
+    { label: menuLabel("Stop…", runningReason), onSelect: () => onStop(c), disabled: !!runningReason, danger: true },
   ];
   return (
     <div className="inline-flex items-center gap-1">
       {startable && archived ? (
         <span className="px-1 text-[12px] text-subtle">{bot!.name} is archived</span>
       ) : startable ? (
-        <Button size="sm" loading={start.isPending} disabled={bot ? !bot.computer.enabled : true} onClick={() => start.mutate()}>
-          Start
-        </Button>
+        <ActionHint reason={unavailable}>
+          <Button size="sm" loading={start.isPending} disabled={!!unavailable} onClick={() => start.mutate()}>
+            Start
+          </Button>
+        </ActionHint>
       ) : canOperate(c) ? (
         <Button size="sm" onClick={() => onStop(c)}>
           Stop
@@ -528,6 +539,11 @@ function Actions({ c, bot, onStop, onExec }: { c: Computer; bot?: Bot; onStop: (
 }
 
 // --- Dialogs -----------------------------------------------------------------
+
+function menuLabel(label: string, reason?: string) {
+  if (!reason) return label;
+  return <span>{label}<small className="block text-subtle">{reason}</small></span>;
+}
 
 function StartDialog({ open, onClose, bots, computers }: { open: boolean; onClose: () => void; bots: Bot[]; computers: Computer[] }) {
   const client = useQueryClient();
@@ -621,6 +637,7 @@ function StopIdleDialog({ open, onClose, idle, snapshot }: { open: boolean; onCl
         </>
       }
     >
+      {idle.length === 0 && <p className="text-[13px] text-subtle">No idle computers to stop.</p>}
       <ul className="m-0 flex list-none flex-col gap-1 p-0 font-mono text-[13px]">
         {idle.map((c) => (
           <li key={c.id}>{c.name}</li>

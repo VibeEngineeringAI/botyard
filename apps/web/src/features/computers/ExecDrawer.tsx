@@ -3,6 +3,7 @@ import { useState } from "react";
 import type { Computer, ExecResult } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { Button, CodeBlock, Drawer, Field, Input, Pill, Select } from "../../ui/index.ts";
+import { ActionHint } from "../settings/ActionHint.tsx";
 
 const TIMEOUTS = [10, 30, 60, 300] as const;
 
@@ -57,9 +58,11 @@ export function ExecForm({ computer }: { computer: Computer }) {
               </Select>
             )}
           </Field>
-          <Button type="submit" variant="primary" loading={exec.isPending} disabled={!command.trim()}>
-            Run
-          </Button>
+          <ActionHint reason={!command.trim() && "Enter a command"}>
+            <Button type="submit" variant="primary" loading={exec.isPending} disabled={!command.trim()}>
+              Run
+            </Button>
+          </ActionHint>
         </div>
       </form>
       {exec.error && (

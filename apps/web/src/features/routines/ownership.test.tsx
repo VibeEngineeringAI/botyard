@@ -1,6 +1,6 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PublicUser, PublicWebhookEndpoint, Routine, RoutineRun, WebhookDelivery } from "@botyard/core";
 import { setFetch } from "../../lib/api.ts";
 import { renderWithProviders, testAdmin, testMember } from "../../test/render.tsx";
@@ -24,6 +24,26 @@ const endpoint = (id: string, name: string, createdBy?: string, over: Partial<Pu
 });
 
 describe("routine and endpoint lists", () => {
+  it.each([
+    ["/routines", true], ["/routines", false], ["/webhooks", true], ["/webhooks", false],
+  ] as const)("selects the first visible row at %s only on desktop (desktop=%s)", async (path, desktop) => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: desktop && query === "(min-width: 900px)", addEventListener() {}, removeEventListener() {},
+    }));
+    try {
+      fakeApi({
+        "GET /api/routines": { items: [routine("a", "A", sam.id), routine("z", "Z", testAdmin.id), routine("b", "B", testAdmin.id)] },
+        "GET /api/webhooks": { items: [endpoint("a", "A", sam.id), endpoint("z", "Z", testAdmin.id), endpoint("b", "B", testAdmin.id)] },
+        "GET /api/bots": bots, "GET /api/users": { items: [testAdmin, sam] },
+      });
+      const { router } = renderWithProviders(path === "/routines" ? <RoutinesPage /> : <WebhooksPage />, undefined, { path });
+      await screen.findByRole("link", { name: /^B( |$)/ });
+      expect(router.state.location.pathname).toBe(desktop ? path + "/b" : path);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("shows a member their own list, with no creator lines and no request for people", async () => {
     const api = fakeApi({ "GET /api/routines": { items: [routine("r1", "My digest", testMember.id)] }, "GET /api/webhooks": { items: [] }, "GET /api/bots": bots });
     renderWithProviders(<RoutinesPage />, undefined, { viewer: testMember });

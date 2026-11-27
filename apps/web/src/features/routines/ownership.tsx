@@ -5,6 +5,8 @@
  * which belong to the creator). These helpers name the creator for admins and
  * split an admin's lists into theirs and other people's.
  */
+import { Navigate, useRouterState } from "@tanstack/react-router";
+import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { useQuery } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { api } from "../../lib/api.ts";
@@ -42,10 +44,18 @@ export function useOwnership(createdBy: string | undefined, exists = true): Owne
  * A list of things people create. Members see their own list as is; admins see
  * "Yours" first, then "Other people's".
  */
-export function OwnedList<T extends { id: string; createdBy?: string }>({ items, label, render }: { items: T[]; label: string; render: (item: T) => ReactNode }) {
+export function OwnedList<T extends { id: string; createdBy?: string }>({ items, base, label, render }: { items: T[]; base: "/routines" | "/webhooks"; label: string; render: (item: T) => ReactNode }) {
   const { user, isAdmin } = useViewer();
   const mine = items.filter((i) => i.createdBy === user.id);
   const others = items.filter((i) => i.createdBy !== user.id);
+  const desktop = useMediaQuery(BREAKPOINTS.shell);
+  const path = useRouterState({ select: (s) => s.location.pathname });
+  const first = isAdmin ? mine[0] ?? others[0] : items[0];
+  if (desktop && first && (path === base || path === base + "/")) {
+    return base === "/routines"
+      ? <Navigate to="/routines/$routineId" params={{ routineId: first.id }} replace />
+      : <Navigate to="/webhooks/$endpointId" params={{ endpointId: first.id }} replace />;
+  }
   const list = (xs: T[], aria: string) => (
     <ul aria-label={aria} className="m-0 flex list-none flex-col gap-0.5 p-2 max-shell:p-0">
       {xs.map(render)}
