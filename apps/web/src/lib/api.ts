@@ -320,7 +320,7 @@ export const api = {
   },
 
   bots: {
-    list: () => get<List<Bot>>("/api/bots"),
+    list: ({ signal }: { signal?: AbortSignal } = {}) => get<List<Bot>>("/api/bots", undefined, signal),
     get: (id: string) => get<Bot>(`/api/bots/${enc(id)}`),
     create: (input: BotInput) => post<Bot>("/api/bots", input),
     update: (id: string, input: BotPatch) => patch<Bot>(`/api/bots/${enc(id)}`, input),
@@ -336,7 +336,7 @@ export const api = {
   },
 
   conversations: {
-    list: (q?: { kind?: ConversationKind }) => get<List<Conversation>>("/api/conversations", q),
+    list: (q?: { kind?: ConversationKind }, signal?: AbortSignal) => get<List<Conversation>>("/api/conversations", q, signal),
     get: (id: string) => get<Conversation>(`/api/conversations/${enc(id)}`),
     create: (input: ConversationInput) => post<Conversation>("/api/conversations", input),
     update: (id: string, input: ConversationPatch) => patch<Conversation>(`/api/conversations/${enc(id)}`, input),
@@ -365,7 +365,7 @@ export const api = {
   },
 
   computers: {
-    list: () => get<List<Computer>>("/api/computers"),
+    list: ({ signal }: { signal?: AbortSignal } = {}) => get<List<Computer>>("/api/computers", undefined, signal),
     get: (id: string) => get<Computer>(`/api/computers/${enc(id)}`),
     start: (botId: string) => post<Computer>(`/api/bots/${enc(botId)}/computer/start`),
     stop: (id: string, opts: { force?: boolean; snapshot?: boolean } = {}) => post<Computer>(`/api/computers/${enc(id)}/stop`, opts),

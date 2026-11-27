@@ -3,29 +3,44 @@
  * src/features/<section>/, add a `createRoute` below, and add it to
  * `routeTree`. Links are type-checked against this tree.
  */
-import { createRootRoute, createRoute, createRouter, createHashHistory, createBrowserHistory, redirect } from "@tanstack/react-router";
+import { createRootRoute, createRoute, createRouter, createHashHistory, createBrowserHistory, lazyRouteComponent, redirect } from "@tanstack/react-router";
 import { Shell } from "./Shell.tsx";
-import { ChatsLayout, ChatsIndex } from "../features/chat/ChatsLayout.tsx";
-import { ThreadPage } from "../features/chat/ThreadPage.tsx";
-import { BotPage, NewBotPage } from "../features/bots/BotEditor.tsx";
-import { ArchivedIndex } from "../features/bots/ArchivedBots.tsx";
-import { ComputersPage } from "../features/computers/ComputersPage.tsx";
-import { RoutinesPage, RoutinesIndex } from "../features/routines/RoutinesPage.tsx";
-import { NewRoutinePage, RoutineDetailPage } from "../features/routines/RoutineEditor.tsx";
-import { WebhooksPage, WebhooksIndex } from "../features/webhooks/WebhooksPage.tsx";
-import { NewWebhookPage, WebhookDetailPage } from "../features/webhooks/WebhookEditor.tsx";
-import { MarketplacePage } from "../features/marketplace/MarketplacePage.tsx";
-import { MarketplaceBrowseRoute, MarketplaceItemRoute, parseBrowseSearch, parseItemSearch } from "../features/marketplace/routes.tsx";
-import { SettingsPage } from "../features/settings/SettingsPage.tsx";
-import { AccountPage } from "../features/account/AccountPage.tsx";
-import { MorePage } from "../features/more/MorePage.tsx";
-import { ModelsRoute, PoliciesIndex, PolicyRoute, ProfilesPage, RoutingRoute } from "../features/models/routes.tsx";
-import { parseUsageSearch, UsageRoute } from "../features/usage/routes.tsx";
+import { parseBrowseSearch, parseItemSearch } from "../features/marketplace/logic.ts";
+import { parseUsageSearch } from "../features/usage/logic.ts";
 import { AppRoot } from "../features/auth/AuthGate.tsx";
-import { AuthCallbackPage } from "../features/auth/AuthCallbackPage.tsx";
-import { SetupPage } from "../features/auth/SetupPage.tsx";
-import { parseSignInSearch, SignInPage } from "../features/auth/SignInPage.tsx";
+import { SignInPage, parseSignInSearch } from "../features/auth/SignInPage.tsx";
+import { ListSkeleton } from "../ui/index.ts";
 import { NotFound } from "./NotFound.tsx";
+
+const ChatsLayout = lazyRouteComponent(() => import("../features/chat/ChatsLayout.tsx"), "ChatsLayout");
+const ChatsIndex = lazyRouteComponent(() => import("../features/chat/ChatsLayout.tsx"), "ChatsIndex");
+const ThreadPage = lazyRouteComponent(() => import("../features/chat/ThreadPage.tsx"), "ThreadPage");
+const BotPage = lazyRouteComponent(() => import("../features/bots/BotEditor.tsx"), "BotPage");
+const NewBotPage = lazyRouteComponent(() => import("../features/bots/BotEditor.tsx"), "NewBotPage");
+const ArchivedIndex = lazyRouteComponent(() => import("../features/bots/ArchivedBots.tsx"), "ArchivedIndex");
+const ComputersPage = lazyRouteComponent(() => import("../features/computers/ComputersPage.tsx"), "ComputersPage");
+const RoutinesPage = lazyRouteComponent(() => import("../features/routines/RoutinesPage.tsx"), "RoutinesPage");
+const RoutinesIndex = lazyRouteComponent(() => import("../features/routines/RoutinesPage.tsx"), "RoutinesIndex");
+const NewRoutinePage = lazyRouteComponent(() => import("../features/routines/RoutineEditor.tsx"), "NewRoutinePage");
+const RoutineDetailPage = lazyRouteComponent(() => import("../features/routines/RoutineEditor.tsx"), "RoutineDetailPage");
+const WebhooksPage = lazyRouteComponent(() => import("../features/webhooks/WebhooksPage.tsx"), "WebhooksPage");
+const WebhooksIndex = lazyRouteComponent(() => import("../features/webhooks/WebhooksPage.tsx"), "WebhooksIndex");
+const NewWebhookPage = lazyRouteComponent(() => import("../features/webhooks/WebhookEditor.tsx"), "NewWebhookPage");
+const WebhookDetailPage = lazyRouteComponent(() => import("../features/webhooks/WebhookEditor.tsx"), "WebhookDetailPage");
+const MarketplacePage = lazyRouteComponent(() => import("../features/marketplace/MarketplacePage.tsx"), "MarketplacePage");
+const MarketplaceBrowseRoute = lazyRouteComponent(() => import("../features/marketplace/routes.tsx"), "MarketplaceBrowseRoute");
+const MarketplaceItemRoute = lazyRouteComponent(() => import("../features/marketplace/routes.tsx"), "MarketplaceItemRoute");
+const SettingsPage = lazyRouteComponent(() => import("../features/settings/SettingsPage.tsx"), "SettingsPage");
+const AccountPage = lazyRouteComponent(() => import("../features/account/AccountPage.tsx"), "AccountPage");
+const MorePage = lazyRouteComponent(() => import("../features/more/MorePage.tsx"), "MorePage");
+const ModelsRoute = lazyRouteComponent(() => import("../features/models/routes.tsx"), "ModelsRoute");
+const PoliciesIndex = lazyRouteComponent(() => import("../features/models/routes.tsx"), "PoliciesIndex");
+const PolicyRoute = lazyRouteComponent(() => import("../features/models/routes.tsx"), "PolicyRoute");
+const ProfilesPage = lazyRouteComponent(() => import("../features/models/routes.tsx"), "ProfilesPage");
+const RoutingRoute = lazyRouteComponent(() => import("../features/models/routes.tsx"), "RoutingRoute");
+const UsageRoute = lazyRouteComponent(() => import("../features/usage/routes.tsx"), "UsageRoute");
+const AuthCallbackPage = lazyRouteComponent(() => import("../features/auth/AuthCallbackPage.tsx"), "AuthCallbackPage");
+const SetupPage = lazyRouteComponent(() => import("../features/auth/SetupPage.tsx"), "SetupPage");
 
 /**
  * Every route hangs off the root. The root renders /sign-in, /setup and /auth
@@ -166,6 +181,8 @@ export const router = createRouter({
   routeTree,
   history: useHash ? createHashHistory() : createBrowserHistory(),
   defaultPreload: "intent",
+  defaultPendingMs: 1000,
+  defaultPendingComponent: () => <ListSkeleton rows={3} label="Loading page" />,
 });
 
 declare module "@tanstack/react-router" {

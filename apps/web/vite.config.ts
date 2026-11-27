@@ -25,7 +25,14 @@ export default defineConfig({
   preview: { port, strictPort: true },
   build: {
     outDir: "dist",
-    sourcemap: true,
+    sourcemap: "hidden",
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [{ name: "router", test: /\/src\/app\/router\.tsx$/ }],
+        },
+      },
+    },
     // Streamdown (markdown + sanitizer) is one ~550 kB chunk; it is split from the app code already.
     chunkSizeWarningLimit: 600,
   },

@@ -1,6 +1,6 @@
-import { QueryClient } from "@tanstack/react-query";
+import { InfiniteQueryObserver, QueryClient, QueryObserver } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Computer } from "@botyard/core";
 import { applyEventToCache, dispatchWorkspaceEvent, readEventStream, resetWorkingBots, useWorkingBots } from "./events.ts";
 import { qk } from "./queryKeys.ts";
@@ -30,23 +30,72 @@ describe("readEventStream", () => {
 });
 
 describe("applyEventToCache", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
   const setup = () => {
     const client = new QueryClient();
     const spy = vi.spyOn(client, "invalidateQueries");
-    const keys = () => spy.mock.calls.map((c) => c[0]?.queryKey);
+    const keys = () => {
+      vi.advanceTimersByTime(100);
+      return spy.mock.calls.map((c) => c[0]?.queryKey);
+    };
     return { client, keys };
   };
 
-  it("message.created refetches that conversation's messages and the list", () => {
+  it("message.created refetches that conversation's messages", () => {
     const { client, keys } = setup();
     applyEventToCache(client, { type: "message.created", conversationId: "c1", messageId: "m1" });
-    expect(keys()).toEqual([qk.conversations.messages("c1"), qk.conversations.list]);
+    expect(keys()).toEqual([qk.conversations.messages("c1")]);
   });
 
-  it("message.updated (an extended message) refetches like message.created", () => {
+  it("standalone message.updated refreshes history and the list", () => {
     const { client, keys } = setup();
     applyEventToCache(client, { type: "message.updated", conversationId: "c1", messageId: "m1" });
     expect(keys()).toEqual([qk.conversations.messages("c1"), qk.conversations.list]);
+  });
+
+  it("refreshes the list for a waiting message with no paired conversation change", () => {
+    const { client, keys } = setup();
+    applyEventToCache(client, { type: "message.created", conversationId: "c1", messageId: "wait_1" });
+    expect(keys()).toEqual([qk.conversations.messages("c1"), qk.conversations.list]);
+  });
+
+  it.each([1, 3])("refetches each active query once for %i stored message pairs in a burst", async (count) => {
+    const client = new QueryClient();
+    const queries = [
+      qk.conversations.list,
+      [...qk.conversations.list, "bot-dm"],
+      qk.conversations.detail("c1"),
+    ].map((queryKey) => {
+      const queryFn = vi.fn(async () => "fresh");
+      const observer = new QueryObserver(client, { queryKey, queryFn, initialData: "cached", staleTime: Infinity });
+      return { queryFn, unsubscribe: observer.subscribe(() => {}) };
+    });
+    const fetchHistoryPage = vi.fn(async ({ pageParam }: { pageParam: number }) => pageParam);
+    const history = new InfiniteQueryObserver(client, {
+      queryKey: qk.conversations.messages("c1"),
+      queryFn: fetchHistoryPage,
+      initialPageParam: 0,
+      getNextPageParam: (last) => last + 1,
+      initialData: { pages: [0, 1, 2, 3], pageParams: [0, 1, 2, 3] },
+      staleTime: Infinity,
+    });
+    const unsubscribeHistory = history.subscribe(() => {});
+    try {
+      for (let i = 0; i < count; i++) {
+        applyEventToCache(client, { type: "message.created", conversationId: "c1", messageId: String(i) });
+        applyEventToCache(client, { type: "conversation.changed", conversationId: "c1" });
+        await vi.advanceTimersByTimeAsync(10);
+      }
+      await vi.advanceTimersByTimeAsync(100);
+      expect(queries.map(({ queryFn }) => queryFn.mock.calls.length)).toEqual([1, 1, 1]);
+      expect(fetchHistoryPage.mock.calls.map(([page]) => page.pageParam)).toEqual([0, 1, 2, 3]);
+    } finally {
+      unsubscribeHistory();
+      for (const query of queries) query.unsubscribe();
+      client.clear();
+    }
   });
 
   it("conversation.changed refetches the list and that conversation", () => {
@@ -137,12 +186,12 @@ describe("restartEventStream", () => {
 });
 
 describe("admin-only events and the end of a session", () => {
-  it("handles models.changed and routing.decision centrally", () => {
+  it("handles models.changed and routing.decision centrally", async () => {
     const client = new QueryClient();
     const spy = vi.spyOn(client, "invalidateQueries");
     applyEventToCache(client, { type: "models.changed" });
     applyEventToCache(client, { type: "routing.decision", decisionId: "d1" });
-    expect(spy.mock.calls.map((c) => c[0]?.queryKey)).toEqual([qk.models.all, qk.routing.all, qk.usage.all]);
+    await vi.waitFor(() => expect(spy.mock.calls.map((c) => c[0]?.queryKey)).toEqual([qk.models.all, qk.routing.all, qk.usage.all]));
   });
 
   it("passes the event name along", async () => {
