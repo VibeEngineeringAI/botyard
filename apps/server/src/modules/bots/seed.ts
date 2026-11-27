@@ -35,6 +35,8 @@ export async function seed(ctx: AppContext) {
       ...timestamps, id: "prv_openrouter", name: "OpenRouter", kind: "openrouter", baseUrl: openRouterUrl,
       headers: {}, apiKeyEnc: ctx.secrets.encrypt(key),
     } satisfies Provider);
+    // Providers are ready for the first user-created bot. The sample team is opt-in.
+    if (ctx.config.env.BOTYARD_SEED !== "on") return { ops, result };
     const routing = key ? { primary: { provider: "prv_openrouter", model: "openrouter/auto" }, fallbacks: [demo] } : { primary: demo };
     async function conversation(id: string, kind: "group" | "direct", title: string, botIds: string[]) {
       const sk = keys.conversation(id);

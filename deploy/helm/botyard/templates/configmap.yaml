@@ -26,6 +26,8 @@ data:
   {{- end }}
   {{- if not .Values.seed }}
   BOTYARD_SEED: "off"
+  {{- else if .Values.sampleBots }}
+  BOTYARD_SEED: "on"
   {{- end }}
   {{- with .Values.registries }}
   BOTYARD_REGISTRIES: {{ join "," . | quote }}

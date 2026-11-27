@@ -125,7 +125,8 @@ computers:
   # the cluster's pod and service networks, are refused.
   netAllow: []
 
-seed: true              # create the four demo bots on first start
+seed: true              # create the built-in demo model provider on first start
+sampleBots: false       # with seed, also create four sample bots (Atlas, Juno, Pike, Wren) on first start
 registries: []          # extra marketplace registries (https URLs)
 
 server:

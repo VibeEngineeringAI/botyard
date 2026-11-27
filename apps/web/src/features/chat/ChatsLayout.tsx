@@ -8,7 +8,6 @@ import { shortWhen } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { useWorkingBots } from "../../lib/events.ts";
-import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import {
   BotAvatar,
   ColumnHeader,
@@ -146,6 +145,12 @@ function ChatList({ pathname }: { pathname: string }) {
   const [groupOpen, setGroupOpen] = useState(false);
   const newChat = useNewChat();
 
+  // A deleted bot may leave an empty direct chat or an empty, ownerless demo room behind.
+  const listedChats = (conversations.data?.items ?? []).filter((chat) =>
+    chat.lastMessageAt !== undefined || !!chat.lastMessagePreview ||
+    (chat.kind === "group" && chat.ownerId !== undefined) || chat.botIds.some((id) => bots.byId.has(id)),
+  );
+
   return (
     <aside aria-label="Chats" className="flex min-w-0 flex-1 flex-col bg-surface">
       <ColumnHeader
@@ -170,7 +175,7 @@ function ChatList({ pathname }: { pathname: string }) {
       <nav aria-label="Conversations" className="min-h-0 flex-1 overflow-y-auto">
         <QueryState
           query={bots}
-          isEmpty={(d) => d.items.length === 0 && (conversations.data?.items.length ?? 0) === 0}
+          isEmpty={(d) => d.items.length === 0 && listedChats.length === 0 && !betweenBots.data?.items.length}
           empty={
             <EmptyState
               icon={<Icon.Chats />}
@@ -187,9 +192,9 @@ function ChatList({ pathname }: { pathname: string }) {
         >
           {(data) => (
             <Sections
-              rows={botChats(data.items, conversations.data?.items ?? [], user.id, (bot) => mayManage(bot.createdBy))}
-              shared={sharedDirectChats(conversations.data?.items ?? [], user.id)}
-              others={[...(conversations.data?.items.filter((c) => c.kind === "group") ?? []), ...(betweenBots.data?.items ?? [])]}
+              rows={botChats(data.items, listedChats, user.id, (bot) => mayManage(bot.createdBy))}
+              shared={sharedDirectChats(listedChats, user.id)}
+              others={[...listedChats.filter((c) => c.kind === "group"), ...(betweenBots.data?.items ?? [])]}
               archivedCount={data.items.filter((b) => b.archived).length}
               bots={bots.byId}
               computers={computers.byBot}
@@ -238,7 +243,6 @@ function Sections({
     [others, shared, bots, q],
   );
   const { mayManage } = useViewer();
-  const wide = useMediaQuery(BREAKPOINTS.shell);
   const { archive } = useBotArchive();
   const [deleting, setDeleting] = useState<Bot | null>(null);
   const navigate = useNavigate();
@@ -254,13 +258,14 @@ function Sections({
       {(shownRows.length > 0 || showArchived) && groups.length + between.length + older.length > 0 && <SectionTitle first>Bots</SectionTitle>}
       {shownRows.map((r) => {
         const bot = r.bot;
-        const row = <BotRow row={r} computer={bot ? computers.get(bot.id) : undefined} pathname={pathname} hasMenu={!!bot && wide && mayManage(bot.createdBy)} />;
+        const row = <BotRow row={r} computer={bot ? computers.get(bot.id) : undefined} pathname={pathname} />;
         if (!bot) return <div key={r.conversation!.id}>{row}</div>;
         const manage = mayManage(bot.createdBy);
         return (
-          <div key={bot.id} className="group relative">
+          <div key={bot.id} className="flex items-center">
             <SwipeRow
               id={bot.id}
+              className="min-w-0 flex-1"
               actions={
                 manage
                   ? [
@@ -272,11 +277,11 @@ function Sections({
             >
               {row}
             </SwipeRow>
-            {manage && wide && (
-              <div className="absolute right-1.5 top-1.5 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 has-[[aria-expanded=true]]:opacity-100">
+            {manage && (
+              <div className="mr-1 shrink-0">
                 <Menu
                   trigger={
-                    <IconButton label={`Actions for ${bot.name}`} size="sm">
+                    <IconButton label={`Actions for ${bot.name}`} size="sm" className="max-shell:size-11">
                       <Icon.More size={16} />
                     </IconButton>
                   }
@@ -337,12 +342,10 @@ const rowClass =
  * chat (the server returns the existing one if another tab just made it).
  * It stays highlighted while that bot's settings are open.
  */
-function BotRow({ row: { bot, conversation, requests }, computer, pathname, hasMenu }: { row: BotChat; computer?: Computer; pathname: string; hasMenu?: boolean }) {
+function BotRow({ row: { bot, conversation, requests }, computer, pathname }: { row: BotChat; computer?: Computer; pathname: string }) {
   const view = bot?.computer.enabled ? computerStateView[computer?.state ?? "stopped"] : null;
   const active = (!!conversation && pathname === `/chats/${conversation.id}`) || (!!bot && pathname === `/chats/bots/${bot.id}`);
   const working = useWorkingBots(conversation?.id ?? "").size > 0;
-  // The ⋯ button sits over the top-right corner on hover and focus.
-  const underMenu = hasMenu && "group-focus-within:invisible group-hover:invisible";
   const body = (
     <>
       {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} className="max-shell:size-10 max-shell:rounded-panel" /> : <GroupAvatar />}
@@ -350,14 +353,14 @@ function BotRow({ row: { bot, conversation, requests }, computer, pathname, hasM
         <span className="flex items-baseline justify-between gap-2">
           <strong className="truncate font-semibold">{bot?.name ?? conversation?.title ?? "Deleted bot"}</strong>
           {working ? (
-            <span className={cn("inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium text-busy", underMenu)}>
+            <span className="inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium text-busy">
               <Spinner size={10} />
               Working
             </span>
           ) : view ? (
-            <span className={cn("inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium", toneText[view.tone], underMenu)}>{view.label}</span>
+            <span className={cn("inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium", toneText[view.tone])}>{view.label}</span>
           ) : (
-            conversation?.lastMessageAt && <time className={cn("shrink-0 font-mono text-[12px] text-subtle", underMenu)}>{shortWhen(conversation.lastMessageAt)}</time>
+            conversation?.lastMessageAt && <time className="shrink-0 font-mono text-[12px] text-subtle">{shortWhen(conversation.lastMessageAt)}</time>
           )}
         </span>
         <span className="flex items-baseline justify-between gap-2">
