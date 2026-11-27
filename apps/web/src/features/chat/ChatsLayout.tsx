@@ -251,7 +251,9 @@ function Sections({
   const groups = shownOthers.filter((c) => c.kind === "group");
   const between = shownOthers.filter((c) => c.kind === "bot-dm");
   const older = shownOthers.filter((c) => c.kind === "direct");
-  if (shownRows.length === 0 && shownOthers.length === 0 && !showArchived) return <p className="m-0 px-4 py-6 text-center text-[13px] text-subtle">No chats match “{search}”.</p>;
+  if (shownRows.length === 0 && shownOthers.length === 0 && !showArchived) {
+    return <p className="m-0 px-4 py-6 text-center text-[13px] text-subtle">{q ? `No chats match “${search}”.` : "No chats yet. Start one with +."}</p>;
+  }
   return (
     <SwipeList>
     <div className="flex flex-col gap-0.5 px-2 pb-4 pt-2 max-shell:px-0">

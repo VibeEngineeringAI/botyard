@@ -218,9 +218,9 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
             {!historyQuery.error && messages.length === 0 && (
               <EmptyState
                 icon={directBot ? <BotAvatar color={directBot.color} glyph={directBot.glyph} size="lg" /> : <GroupAvatar size="lg" />}
-                title={archivedBot ? `${archivedBot.name} is archived` : directBot ? `Start a chat with ${directBot.name}` : `Start ${title}`}
+                title={archivedBot ? `${archivedBot.name} is archived` : directBot ? `Start a chat with ${directBot.name}` : closedGroup || groupArchived ? title : `Start ${title}`}
               >
-                {archivedBot
+                {archivedBot || closedGroup || groupArchived
                   ? "There are no messages in this chat."
                   : directBot
                   ? inSetup
@@ -474,7 +474,8 @@ function ThreadHeader({
         <span className="truncate text-[12px] leading-4 text-subtle">
           {isGroup ? (
             <>
-              {people}, {members.map((b) => (b.archived ? `${b.name} (archived)` : b.name)).join(", ")} · max {conversation.maxBotTurns} bot turns per message
+              {people}
+              {members.length > 0 && `, ${members.map((b) => (b.archived ? `${b.name} (archived)` : b.name)).join(", ")}`} · max {conversation.maxBotTurns} bot turns per message
             </>
           ) : bot ? (
             <BotHeaderSubtitle bot={bot} />
