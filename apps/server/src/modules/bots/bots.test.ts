@@ -176,12 +176,12 @@ describe("bots", () => {
     // Seeded bots have no creator: to a person's bot they belong to someone else.
     const scout = await call("POST", "bots", { ...botInput("Scout"), connectedBots: ["bot_atlas", "bot_atlas"] }, 201);
     expect(scout.connectedBots).toEqual(["bot_atlas"]);
-    expect((await call("PATCH", "bots/bot_atlas", { connectedBots: ["bot_juno"] }, 400)).error.message).toBe(
+    expect((await call("PATCH", "bots/bot_atlas", { connect: ["bot_juno"] }, 400)).error.message).toBe(
       "connectedBots: Juno has the same creator as Atlas. Choose it under who Atlas may message instead.",
     );
-    expect((await call("PATCH", `bots/${scout.id}`, { connectedBots: [scout.id] }, 400)).error.message).toContain("itself");
-    expect((await call("PATCH", `bots/${scout.id}`, { connectedBots: ["missing"] }, 400)).error.message).toContain("missing");
-    expect(await call("PATCH", "bots/bot_atlas", { connectedBots: [scout.id] })).toMatchObject({ connectedBots: [scout.id] });
+    expect((await call("PATCH", `bots/${scout.id}`, { connect: [scout.id] }, 400)).error.message).toContain("itself");
+    expect((await call("PATCH", `bots/${scout.id}`, { connect: ["missing"] }, 400)).error.message).toContain("missing");
+    expect(await call("PATCH", "bots/bot_atlas", { connect: [scout.id] })).toMatchObject({ connectedBots: [scout.id] });
     // A connected bot that is deleted drops out instead of blocking later edits.
     await call("DELETE", `bots/${scout.id}`);
     expect(await call("PATCH", "bots/bot_atlas", { role: "Research and more" })).toMatchObject({ connectedBots: [] });
@@ -195,6 +195,8 @@ describe("bots", () => {
     expect(await call("PATCH", `bots/${scout.id}`, { connect: ["bot_juno"] })).toMatchObject({ connectedBots: ["bot_juno"] });
     expect(await call("PATCH", `bots/${scout.id}`, { connect: ["bot_pike"], disconnect: ["bot_pike", "bot_juno"] })).toMatchObject({ connectedBots: [] });
     expect((await call("PATCH", `bots/${scout.id}`, { connect: ["missing"] }, 400)).error.message).toContain("missing");
+    // A whole list is refused on PATCH: one from an editor opened earlier could undo someone's disconnect.
+    expect((await call("PATCH", `bots/${scout.id}`, { connectedBots: ["bot_atlas"] }, 400)).error.message).toContain("connect and disconnect");
   });
 
   it("names the field and the problem when the merged bot is invalid", async () => {
@@ -297,8 +299,8 @@ describe("first run", () => {
       expect(JSON.stringify(before)).not.toContain(secret);
     }
     const convs = (await docs.query<Conversation>(keys.workspace, { prefix: keys.conversation("") })).items.map(d => d.data);
-    expect(convs).toHaveLength(5);
-    expect(convs.filter(c => c.kind === "direct").map(c => c.botIds)).toEqual(bots.map(b => [b.id]));
+    // Only the group: each person's direct chat with a bot is made when they first open it.
+    expect(convs).toHaveLength(1);
     expect(convs.find(c => c.kind === "group")).toMatchObject({ id: "conv_launch", title: "Launch room", botIds: ["bot_atlas", "bot_juno", "bot_wren"] });
   });
 

@@ -53,7 +53,7 @@ describe("a bot picked with @ in a direct chat", () => {
     // Juno got the person's words, said to be theirs, in its chat with Atlas.
     expect(dm).toMatchObject({ kind: "bot-dm", botIds: [atlas.id, juno.id], sourceConversationId: id });
     const [request] = await h.messages(dm!.id);
-    expect(text(request!)).toBe("The person I am chatting with picked you to answer this (Botyard passed it on):\n\n@Juno is staging on the new build?");
+    expect(text(request!)).toBe("The person I am chatting with picked you to answer this (Botyard passed it on).\n\n@Juno is staging on the new build?");
     expect(h.events).toContainEqual({ type: "bot.working", conversationId: id, botId: juno.id, active: true });
     expect(h.events).toContainEqual({ type: "bot.working", conversationId: id, botId: juno.id, active: false });
     // The person's chat list still has one chat with Atlas.
@@ -77,21 +77,37 @@ describe("a bot picked with @ in a direct chat", () => {
     expect((await h.messages(id)).filter((m) => m.role === "system")).toHaveLength(2);
   });
 
-  it("is refused before anything is stored when the chat's bot may not message it, it is gone, or it is the bot itself", async () => {
+  it("refuses only a pick of the chat's own bot; a pick it may not reach or that is gone gets a note", async () => {
     h = await startHarness();
     const wren = await h.addBot("Wren");
     const atlas = await h.addBot("Atlas", { canMessage: [wren.id] });
     const juno = await h.addBot("Juno");
     const id = await direct(h, atlas.id);
-    const refused = async (mentions: string[]) => {
-      const res = await h!.send(id, "@someone hi", { mentions });
-      expect(res.status).toBe(400);
-      return ((await res.json()) as { error: { message: string } }).error.message;
-    };
-    expect(await refused([juno.id])).toBe("Atlas is not allowed to message Juno. Change who it may message in its details.");
-    expect(await refused(["bot_gone"])).toBe("A bot you mentioned no longer exists. Remove the mention and send again.");
-    expect(await refused([atlas.id])).toBe("Atlas is the bot in this chat already.");
+    const self = await h.send(id, "@Atlas hi", { mentions: [atlas.id] });
+    expect(self.status).toBe(400);
+    expect(((await self.json()) as { error: { message: string } }).error.message).toBe("Atlas is the bot in this chat already.");
     expect(await h.messages(id)).toEqual([]);
+    // Kept rather than refused, so a message sent while the bot answers is never stranded.
+    await readChunks(await h.send(id, "@Juno @Gone hi", { mentions: [juno.id, "bot_gone"] }));
+    const notes = (await h.messages(id)).filter((m) => m.role === "system").map(text);
+    expect(notes).toEqual(["Juno was not asked. Atlas is not allowed to message Juno.", "That bot was not asked: it was deleted."]);
+    expect(await dms(h)).toHaveLength(0);
+  });
+
+  it("passes on a pick to another person's bot only while both creators have connected them", async () => {
+    h = await startHarness();
+    const atlas = await h.addBot("Atlas", { createdBy: "u_ada", connectedBots: ["bot_juno"] });
+    const juno = await h.addBot("Juno", { createdBy: "u_mo" });
+    const id = await direct(h, atlas.id);
+    await readChunks(await h.send(id, "@Juno status?", { mentions: [juno.id] }));
+    await h.addBot("Juno", { createdBy: "u_mo", connectedBots: [atlas.id] });
+    await readChunks(await h.send(id, "@Juno and now?", { mentions: [juno.id] }));
+    const notes = (await h.messages(id)).filter((m) => m.role === "system");
+    expect(notes.map((n) => [result(n)!.ok, text(n).split("\n")[0]])).toEqual([
+      [false, "Juno was not asked. Juno has a different creator, who has not agreed to it talking with Atlas (or has stopped it)."],
+      [true, "The person picked Juno for their message above, so Botyard passed it on. Juno replied:"],
+    ]);
+    expect(result(notes[1]!)!.conversationId).toBe((await dms(h))[0]!.id);
   });
 
   it("says so in the note when the picked bot cannot answer, and the chat's bot still answers", async () => {
@@ -221,6 +237,8 @@ describe("stopping and revoking before a message reaches a bot", () => {
     await h.idle();
     const notes = () => h!.messages(id).then((all) => all.filter((m) => m.role === "system"));
     expect((await notes()).map(text)).toEqual(["Juno was not asked: the person stopped Atlas first."]);
+    // The pick left the stored message, so a crash before the note could not have revived it.
+    expect((await h.messages(id)).some((m) => m.parts.some((p) => p.type === "data-botyard-handoff"))).toBe(false);
     await readChunks(await h.send(id, "never mind"));
     await h.idle();
     expect(await notes()).toHaveLength(1);
@@ -251,7 +269,73 @@ describe("stopping and revoking before a message reaches a bot", () => {
     await putMessage(h.ctx, msg(0, { role: "assistant", author: { type: "bot", botId: "bot_atlas" } }));
     await putMessage(h.ctx, msg(1, { parts: [{ type: "text", text: "@Juno?" }, { type: "data-botyard-handoff", data: { botIds: ["bot_juno"] } }] as Message["parts"] }));
     for (let n = 2; n < 260; n++) await putMessage(h.ctx, msg(n, {}));
-    expect(owedHandoffs(await messagesSinceAnswer(h.ctx, id))).toEqual([{ messageId: "msg_0001", botId: "bot_juno", text: "@Juno?" }]);
+    expect(owedHandoffs(await messagesSinceAnswer(h.ctx, id))).toEqual([{ messageId: "msg_0001", botId: "bot_juno", text: "@Juno?", files: [] }]);
+  });
+});
+
+describe("what the reviews of PR #10 found", () => {
+  const JUNO = { routing: { primary: { provider: "prv_demo", model: "juno" }, fallbacks: [] } };
+
+  it("keeps the picked bot's reply in the bots' chat when a creator disconnects them while it answers", async () => {
+    let juno: Bot | undefined;
+    const junoModel = scripted([{ text: "Staging is green." }], {
+      before: async () => {
+        await h!.ctx.docs.put(keys.workspace, keys.bot(juno!.id), { ...juno!, connectedBots: [] });
+      },
+    });
+    h = await startHarness({ resolveModel: byModel({ juno: junoModel as LanguageModelV4 }) });
+    const atlas = await h.addBot("Atlas", { createdBy: "u_ada", connectedBots: ["bot_juno"] });
+    juno = await h.addBot("Juno", { ...JUNO, createdBy: "u_mo", connectedBots: [atlas.id] });
+    const id = await direct(h, atlas.id);
+    await readChunks(await h.send(id, "@Juno is staging green?", { mentions: [juno.id] }));
+    const note = (await h.messages(id)).find((m) => m.role === "system")!;
+    expect(result(note)).toMatchObject({ ok: false, state: "done" });
+    expect(text(note)).toBe("Juno could not answer the person's message: Juno's reply was not passed on. Juno has a different creator, who has not agreed to it talking with Atlas (or has stopped it).");
+    expect(text(note)).not.toContain("Staging is green");
+  });
+
+  it("does not blame the person when the turn runs out of time", async () => {
+    const slow = gated([{ text: "late" }]);
+    h = await startHarness({ resolveModel: byModel({ juno: slow.model as LanguageModelV4 }), maxTurnMs: 150 });
+    const atlas = await h.addBot("Atlas");
+    const juno = await h.addBot("Juno", JUNO);
+    const wren = await h.addBot("Wren");
+    const id = await direct(h, atlas.id);
+    const sent = h.send(id, "@Juno @Wren status?", { mentions: [juno.id, wren.id] });
+    await slow.reached(0);
+    await readChunks(await sent);
+    slow.openAll();
+    await h.idle();
+    const notes = (await h.messages(id)).filter((m) => m.role === "system");
+    expect(notes.map(text)).toEqual([
+      "Juno was asked, but Atlas's turn ended (it ran too long, or the server restarted) before it answered. Any answer is in the bots' conversation.",
+      "Wren was not asked: Atlas's turn ended (it ran too long, or the server restarted) first. Send the message again to ask it.",
+    ]);
+  });
+
+  it("passes the message's attachments on with it", async () => {
+    h = await startHarness();
+    const atlas = await h.addBot("Atlas");
+    const juno = await h.addBot("Juno");
+    const id = await direct(h, atlas.id);
+    const file = { type: "file", mediaType: "text/plain", filename: "notes.txt", url: `data:text/plain;base64,${Buffer.from("Ship Thursday").toString("base64")}` };
+    await readChunks(await h.send(id, "", { mentions: [juno.id], message: { id: "client-msg", role: "user", parts: [{ type: "text", text: "@Juno read this" }, file] } }));
+    const dm = (await dms(h))[0]!;
+    const request = (await h.messages(dm.id)).find((m) => m.role === "user")!;
+    expect(text(request)).toContain("They attached a file, which is included.");
+    expect(request.parts).toContainEqual(expect.objectContaining({ type: "file", filename: "notes.txt" }));
+  });
+
+  it("asks once for a message stored twice because its sender retried", () => {
+    const at = 1;
+    const sent = (id: string) => ({ id, conversationId: "c", author: { type: "user" }, role: "user", createdAt: at, meta: {}, parts: [{ type: "text", text: "@Juno?" }, { type: "data-botyard-handoff", data: { botIds: ["bot_juno"] } }, { type: "data-botyard-client-id", data: "client-1" }] }) as Message;
+    expect(owedHandoffs([sent("msg_1"), sent("msg_2")]).map((o) => o.messageId)).toEqual(["msg_1"]);
+  });
+
+  it("reads group mentions as whole words on both sides, as the composer does", () => {
+    const juno = Bot.parse({ id: "bot_juno", name: "Juno", color: "#336699", glyph: "circle", computer: {}, createdAt: 0, updatedAt: 0 });
+    expect(mentionedBots("write to ops@Juno.example", [juno])).toEqual([]);
+    expect(mentionedBots("(@Juno) please", [juno])).toEqual([juno]);
   });
 });
 

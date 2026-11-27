@@ -106,9 +106,12 @@ export function botChats(
   return rows.sort((a, b) => active(b) - active(a) || (b.bot?.createdAt ?? 0) - (a.bot?.createdAt ?? 0));
 }
 
-/** Direct chats you can read but do not own: ownerless ones from before accounts existed. */
+/**
+ * Direct chats you can read but do not own: ownerless ones from before accounts existed. Empty
+ * ones are left out: older servers seeded one per bot, which would list each bot a second time.
+ */
 export function sharedDirectChats(conversations: readonly Conversation[], viewerId: string): Conversation[] {
-  return conversations.filter((c) => c.kind === "direct" && c.ownerId !== viewerId);
+  return conversations.filter((c) => c.kind === "direct" && c.ownerId !== viewerId && (c.ownerId !== undefined || c.lastMessageAt !== undefined));
 }
 
 function ChatList({ pathname }: { pathname: string }) {

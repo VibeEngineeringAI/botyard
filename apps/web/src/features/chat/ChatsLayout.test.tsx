@@ -43,6 +43,8 @@ describe("botChats", () => {
     const rows = botChats([bot("b", 1)], [legacy, mine], ME);
     expect(rows.map((r) => r.conversation?.id)).toEqual(["c_mine"]);
     expect(sharedDirectChats([legacy, mine], ME).map((c) => c.id)).toEqual(["c_legacy"]);
+    // An empty one (older servers seeded one per bot) would list the bot twice: left out.
+    expect(sharedDirectChats([direct("c_seeded", "b", undefined, null)], ME)).toEqual([]);
     // With only the shared one, the bot has no chat of yours yet: opening it starts your own.
     expect(botChats([bot("b", 1)], [legacy], ME)[0]!.conversation).toBeUndefined();
   });

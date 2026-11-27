@@ -11,8 +11,10 @@ export function mentionedBots(text: string, members: Bot[]): Bot[] {
   for (const bot of members) {
     const needle = `@${bot.name.toLowerCase()}`;
     for (let at = lower.indexOf(needle); at !== -1; at = lower.indexOf(needle, at + 1)) {
+      // Whole mentions only, as the composer reads them: not "email@Juno" or "@Junot".
+      const before = lower[at - 1];
       const after = lower[at + needle.length];
-      if (after === undefined || !/[\p{L}\p{N}_-]/u.test(after)) hits.push({ bot, at, end: at + needle.length });
+      if ((before === undefined || !/[\p{L}\p{N}_]/u.test(before)) && (after === undefined || !/[\p{L}\p{N}_-]/u.test(after))) hits.push({ bot, at, end: at + needle.length });
     }
   }
   hits.sort((a, b) => a.at - b.at || b.end - a.end);

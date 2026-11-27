@@ -240,7 +240,9 @@ export function transcriptFor(bot: Bot, messages: Message[], names: Map<string, 
     }
     if (author.type === "bot") {
       const text = messageText(message);
-      if (text) out.push({ id: message.id, role: "user", parts: [{ type: "text", text: `${names.get(author.botId) ?? "Another bot"}: ${text}` }] });
+      // Files a bot passes on (a person's attachments, with a pick) reach the model as the person's would.
+      const files = message.parts.filter((part) => part.type === "file").map(textFileAsText);
+      if (text) out.push({ id: message.id, role: "user", parts: [{ type: "text", text: `${names.get(author.botId) ?? "Another bot"}: ${text}` }, ...files] as UIMessage["parts"] });
       continue;
     }
     const parts = message.parts.filter((part) => part.type === "text" || part.type === "file").map(textFileAsText);

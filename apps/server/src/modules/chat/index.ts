@@ -30,7 +30,7 @@ import { ChatEngine, EXPIRED_DENIAL, type ChatOptions, type TurnOutcome } from "
 import { startReviewer } from "./review.ts";
 import { inSetup, setupNotice } from "./setup.ts";
 import { chooseResponders, mentionedBots } from "./group.ts";
-import { checkHandoffs, handoffPart } from "./handoff.ts";
+import { checkHandoffs, HANDOFF_PART, handoffPart, handoffsOf } from "./handoff.ts";
 import { notAllowedToMessage } from "./tools.ts";
 import { isMemberViewer, memberConversation, memberMessage } from "./member.ts";
 import {
@@ -323,8 +323,11 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             const conversation = waiting.length ? await getConversation(ctx, conversationId) : null;
             if (conversation && !(await approvalPending(ctx, conversationId))) {
               for (const message of waiting) {
-                const stored = await storeWaiting(ctx, lock, message);
-                if (stopped && conversation.kind === "direct") await engine.settleStoppedHandoffs(conversation, stored, lock);
+                // Stopped by the person (not out of time): its picks are settled, never left owed. The pick
+                // leaves the stored message, so a crash before the notes are written cannot revive it.
+                const picks = stopped && lock.signal.aborted && conversation.kind === "direct" ? handoffsOf(message.parts as { type: string }[]) : [];
+                const stored = await storeWaiting(ctx, lock, picks.length ? { ...message, parts: message.parts.filter((p) => p.type !== HANDOFF_PART) } : message);
+                await engine.settleStoppedHandoffs(conversation, stored.id, picks, lock);
               }
               progressed = true;
               if (!stopped) await answerWaiting(conversation, waiting, lock);
@@ -517,7 +520,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         const members = await membersOf(ctx, conversation);
         if (members.length === 0) throw notFound("Bot");
         // In a direct chat, bots picked with @ are hand-offs the chat's bot must make (handoff.ts).
-        const handoffs = conversation.kind === "direct" && body.mentions?.length ? checkHandoffs(members[0]!, await listBots(ctx), body.mentions) : [];
+        const handoffs = conversation.kind === "direct" && body.mentions?.length ? checkHandoffs(members[0]!, body.mentions) : [];
         const parts = [...sent, ...handoffPart(handoffs)];
 
         const useComputer = body.useComputer ?? true;

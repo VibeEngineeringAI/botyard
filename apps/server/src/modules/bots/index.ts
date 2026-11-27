@@ -202,13 +202,17 @@ const botsModule: ServerModule = {
       if (!KEY_PATTERN.test(sk)) throw notFound("Bot");
       const viewer = viewerOf(c);
       const { connect, disconnect, ...fields } = patch as Partial<Bot> & { connect?: string[]; disconnect?: string[] };
+      // A whole list from an editor opened earlier would bring back a connection someone has since ended.
+      if (fields.connectedBots !== undefined) {
+        throw new HttpError(400, "invalid_request", "connectedBots: Change connections with connect and disconnect, so a list opened earlier cannot undo someone else's change.");
+      }
       const merge = async (current: Bot) => {
         requireManager(viewer, current);
         const next: Record<string, unknown> = { ...current, ...fields, updatedAt: ctx.now() };
         if (connect || disconnect) {
           // Against the list as stored now (this runs again on a retry), not the one the client saw.
           const drop = new Set(disconnect ?? []);
-          const list = [...((fields.connectedBots ?? current.connectedBots) ?? []), ...(connect ?? [])];
+          const list = [...(current.connectedBots ?? []), ...(connect ?? [])];
           next.connectedBots = [...new Set(list)].filter(id => !drop.has(id));
         }
         for (const key of clear) delete next[key];

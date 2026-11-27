@@ -16,11 +16,11 @@
  * most once, even when a turn is stopped or the server restarts part-way.
  *
  * Picking a bot is the person's own request to message it, so it does not wait
- * for the approval a bot may need before it calls message_bot by itself.
+ * for the approval a bot may need before it calls message_bot by itself. Whether
+ * the bot may message a pick at all (`mayMessage`) is checked when it is asked.
  */
-import { differentCreators, type Bot, type Message } from "@botyard/core";
+import type { Bot, Message } from "@botyard/core";
 import { HttpError } from "../../context.ts";
-import { messageableBots, notAllowedToMessage } from "./tools.ts";
 
 /** On a user message: the bots picked with @. */
 export const HANDOFF_PART = "data-botyard-handoff";
@@ -41,30 +41,20 @@ export interface HandoffResult {
   conversationId?: string;
 }
 
+/** At most this many bots can be picked in one message. */
+const MAX_PICKS = 8;
+
 /**
- * The bots `requested` names that `bot` may message, in order, or a plain
- * refusal naming the first one it cannot reach.
+ * The bots a message picks, without repeats. Only picking the chat's own bot is refused here:
+ * whether the bot may message each pick is decided when it is asked (`passOnHandoffs`), and a pick
+ * it may not reach gets a note saying why. Refusing the message instead would strand it when it was
+ * sent while the bot was answering, since sending it again would be refused the same way.
  */
-export function checkHandoffs(bot: Bot, allBots: Bot[], requested: readonly string[]): string[] {
+export function checkHandoffs(bot: Bot, requested: readonly string[]): string[] {
   const ids = [...new Set(requested)];
-  if (!ids.length) return [];
-  const byId = new Map(allBots.map((b) => [b.id, b]));
-  const reachable = new Set(messageableBots(bot, allBots).map((b) => b.id));
-  for (const id of ids) {
-    const target = byId.get(id);
-    if (!target) throw new HttpError(400, "invalid_request", "A bot you mentioned no longer exists. Remove the mention and send again.");
-    if (!reachable.has(id)) {
-      throw new HttpError(
-        400,
-        "invalid_request",
-        target.id === bot.id
-          ? `${bot.name} is the bot in this chat already.`
-          : differentCreators(bot, target)
-            ? notAllowedToMessage(bot, target)
-            : `${notAllowedToMessage(bot, target)} Change who it may message in its details.`,
-      );
-    }
-  }
+  if (ids.includes(bot.id)) throw new HttpError(400, "invalid_request", `${bot.name} is the bot in this chat already.`);
+  if (ids.length > MAX_PICKS) throw new HttpError(400, "invalid_request", `Pick at most ${MAX_PICKS} bots in one message.`);
+  if (ids.some((id) => !/^[\w-]{1,64}$/.test(id))) throw new HttpError(400, "invalid_request", "A bot you mentioned does not exist. Remove the mention and send again.");
   return ids;
 }
 
@@ -89,6 +79,14 @@ export interface OwedHandoff {
   messageId: string;
   botId: string;
   text: string;
+  /** The message's attachments, passed on with its words. */
+  files: Message["parts"][number][];
+}
+
+/** The id the sender's client gave a message, kept on messages that waited (store.ts `waitingAsMessage`). */
+function clientIdOf(parts: readonly LoosePart[]): string | undefined {
+  const part = parts.find((p) => p.type === "data-botyard-client-id");
+  return typeof part?.data === "string" ? part.data : undefined;
 }
 
 /**
@@ -108,11 +106,17 @@ export function owedHandoffs(messages: readonly Message[]): OwedHandoff[] {
     }
   }
   const owed: OwedHandoff[] = [];
+  // A send retried after its answer was lost is stored twice under one client id: ask for the first only.
+  const sent = new Set<string>();
   for (const message of recent) {
     if (message.role !== "user") continue;
     const parts = message.parts as LoosePart[];
+    const clientId = clientIdOf(parts);
+    if (clientId && sent.has(clientId)) continue;
+    if (clientId) sent.add(clientId);
     const text = parts.filter((p) => p.type === "text" && typeof p.text === "string").map((p) => p.text).join("\n").trim();
-    for (const botId of handoffsOf(parts)) if (!done.has(`${message.id} ${botId}`)) owed.push({ messageId: message.id, botId, text });
+    const files = message.parts.filter((p) => p.type === "file");
+    for (const botId of handoffsOf(parts)) if (!done.has(`${message.id} ${botId}`)) owed.push({ messageId: message.id, botId, text, files });
   }
   return owed;
 }
@@ -139,6 +143,7 @@ export function handoffNote(conversationId: string, id: string, createdAt: numbe
 }
 
 /** What the picked bot is sent: the person's words, said to be theirs. */
-export function handoffRequest(text: string): string {
-  return `The person I am chatting with picked you to answer this (Botyard passed it on):\n\n${text}`;
+export function handoffRequest(text: string, files = 0): string {
+  const attached = files ? ` They attached ${files === 1 ? "a file, which is" : `${files} files, which are`} included.` : "";
+  return `The person I am chatting with picked you to answer this (Botyard passed it on).${attached}\n\n${text}`;
 }

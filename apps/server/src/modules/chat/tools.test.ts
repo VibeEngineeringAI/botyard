@@ -177,17 +177,17 @@ describe("message_bot", () => {
       return chunks.find((c) => c.type === "tool-output-error")?.errorText ?? chunks.find((c) => c.type === "tool-output-available")?.output.reply;
     };
     expect(await outcome()).toBe("Juno has a different creator. Atlas can talk with it only while both creators have connected the two bots in their details.");
-    await h.call("PATCH", `bots/${atlas.id}`, { connectedBots: [juno.id] }, 200, ada);
+    await h.call("PATCH", `bots/${atlas.id}`, { connect: [juno.id] }, 200, ada);
     expect(await outcome()).toBe("Juno has a different creator, who has not agreed to it talking with Atlas (or has stopped it).");
     // Only Juno's creator can agree for Juno.
-    await h.call("PATCH", `bots/${juno.id}`, { connectedBots: [atlas.id] }, 403, ada);
-    await h.call("PATCH", `bots/${juno.id}`, { connectedBots: [atlas.id] }, 200, mo);
+    await h.call("PATCH", `bots/${juno.id}`, { connect: [atlas.id] }, 403, ada);
+    await h.call("PATCH", `bots/${juno.id}`, { connect: [atlas.id] }, 200, mo);
     expect(await outcome()).toBe("juno here");
     // Either side ends it.
-    await h.call("PATCH", `bots/${juno.id}`, { connectedBots: [] }, 200, mo);
+    await h.call("PATCH", `bots/${juno.id}`, { disconnect: [atlas.id] }, 200, mo);
     expect(await outcome()).toContain("has not agreed");
-    await h.call("PATCH", `bots/${juno.id}`, { connectedBots: [atlas.id] }, 200, mo);
-    await h.call("PATCH", `bots/${atlas.id}`, { connectedBots: [] }, 200, ada);
+    await h.call("PATCH", `bots/${juno.id}`, { connect: [atlas.id] }, 200, mo);
+    await h.call("PATCH", `bots/${atlas.id}`, { disconnect: [juno.id] }, 200, ada);
     expect(await outcome()).toContain("only while both creators have connected");
   });
 

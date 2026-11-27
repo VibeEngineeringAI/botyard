@@ -62,6 +62,18 @@ export interface ComposerProps {
  * starts another ("Ops" and "Ops Lead"), the longest one at a spot is the mention (as on the server).
  */
 export function findMentions(text: string, bots: Bot[]): string[] {
+  return [...new Set(mentionHits(text, bots))];
+}
+
+/** How many times each bot is mentioned. */
+export function mentionCounts(text: string, bots: Bot[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const id of mentionHits(text, bots)) counts.set(id, (counts.get(id) ?? 0) + 1);
+  return counts;
+}
+
+/** The bot of each whole @Name in the text, in order; the longest name wins where names overlap. */
+function mentionHits(text: string, bots: Bot[]): string[] {
   const lower = text.toLowerCase();
   const hits: { id: string; at: number; end: number }[] = [];
   for (const b of bots) {
@@ -78,7 +90,7 @@ export function findMentions(text: string, bots: Bot[]): string[] {
   for (const hit of hits) {
     if (hit.at < covered) continue;
     covered = hit.end;
-    if (!found.includes(hit.id)) found.push(hit.id);
+    found.push(hit.id);
   }
   return found;
 }
@@ -114,7 +126,9 @@ export function Composer({ targetName, mentionable, knownBots, group = false, bo
   const [active, setActive] = useState(0);
   const [dismissed, setDismissed] = useState<string | null>(null);
   /** Bots chosen from the @ list since the last send (direct chats send only these). */
-  const [picked, setPicked] = useState<string[]>([]);
+  // Picked bots, each with how many times its @Name was in the text right after the pick. Erasing any
+  // of them forgets the pick: a name left in a quote, or typed again later, is not a pick.
+  const [picked, setPicked] = useState<Record<string, number>>({});
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [reading, setReading] = useState(0);
   const [attachError, setAttachError] = useState<string | null>(null);
@@ -152,9 +166,9 @@ export function Composer({ targetName, mentionable, knownBots, group = false, bo
   const activeIndex = Math.min(active, Math.max(0, options.length - 1));
 
   const pick = (b: Bot) => {
-    setPicked((p) => (p.includes(b.id) ? p : [...p, b.id]));
     const before = text.slice(0, caret).replace(/@([\w-]*)$/, `@${b.name} `);
     const next = before + text.slice(caret);
+    setPicked((p) => ({ ...p, [b.id]: mentionCounts(next, knownBots ?? mentionable).get(b.id) ?? 1 }));
     setText(next);
     setActive(0);
     requestAnimationFrame(() => {
@@ -198,7 +212,7 @@ export function Composer({ targetName, mentionable, knownBots, group = false, bo
   // Direct chats: picked bots whose @Name is still in the text. Matched against every bot, so a pick
   // edited into a longer name ("@Ops" to "@Ops Lead") no longer counts.
   const pickedNow = useMemo(
-    () => (group ? [] : findMentions(text, knownBots ?? mentionable).filter((id) => picked.includes(id))),
+    () => (group ? [] : findMentions(text, knownBots ?? mentionable).filter((id) => id in picked)),
     [group, text, knownBots, mentionable, picked],
   );
   const matched = choices?.length ? matchChoice(text, choices) : null;
@@ -223,7 +237,7 @@ export function Composer({ targetName, mentionable, knownBots, group = false, bo
       ...(attachments.length ? { files: attachments.map((a) => a.part) } : {}),
     });
     setText("");
-    setPicked([]);
+    setPicked({});
     setCaret(0);
     setAfterAnswer(false);
     attachmentsRef.current = [];
@@ -384,9 +398,9 @@ export function Composer({ targetName, mentionable, knownBots, group = false, bo
             setText(next);
             setCaret(e.target.selectionStart);
             // A pick lasts only while its @Name does: retyping the name later (in a quote, say) is not a pick.
-            if (picked.length) {
-              const still = findMentions(next, knownBots ?? mentionable);
-              setPicked((p) => p.filter((id) => still.includes(id)));
+            if (Object.keys(picked).length) {
+              const counts = mentionCounts(next, knownBots ?? mentionable);
+              setPicked((p) => Object.fromEntries(Object.entries(p).filter(([id, n]) => (counts.get(id) ?? 0) >= n)));
             }
           }}
           onSelect={(e) => setCaret(e.currentTarget.selectionStart)}

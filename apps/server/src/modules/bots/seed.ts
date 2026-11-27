@@ -36,16 +36,15 @@ export async function seed(ctx: AppContext) {
       headers: {}, apiKeyEnc: ctx.secrets.encrypt(key),
     } satisfies Provider);
     const routing = key ? { primary: { provider: "prv_openrouter", model: "openrouter/auto" }, fallbacks: [demo] } : { primary: demo };
-    async function conversation(id: string, kind: "group" | "direct", title: string, botIds: string[]) {
+    async function conversation(id: string, kind: "group", title: string, botIds: string[]) {
       const sk = keys.conversation(id);
       if (!(await ctx.docs.get(keys.workspace, sk))) put(sk, Conversation.parse({ ...timestamps, id, kind, title, botIds }));
     }
     for (const [i, [name, role, instructions]] of team.entries()) {
-      const slug = name.toLowerCase();
-      const id = "bot_" + slug;
+      const id = "bot_" + name.toLowerCase();
       put(keys.bot(id), Bot.parse({ ...timestamps, id, name, role, instructions, routing, color: palette[i], glyph: BotGlyph.options[i], computer: {} }));
       result.push(id);
-      await conversation("conv_" + slug, "direct", name, [id]);
+      // No direct chats: each person's own chat with a bot is made when they first open it.
     }
     await conversation("conv_launch", "group", "Launch room", ["bot_atlas", "bot_juno", "bot_wren"]);
     return { ops, result };

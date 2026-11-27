@@ -1145,7 +1145,7 @@ export class ChatEngine {
    */
   async run(
     request: BotRunRequest,
-    internal: { author?: MessageAuthor; chain?: string[]; conversation?: Conversation; beforeDelivery?: () => Promise<void> } = {},
+    internal: { author?: MessageAuthor; chain?: string[]; conversation?: Conversation; beforeDelivery?: () => Promise<void>; files?: readonly Message["parts"][number][] } = {},
   ): Promise<BotRunResult> {
     const { ctx } = this;
     const bot = await getBot(ctx, request.botId);
@@ -1172,7 +1172,7 @@ export class ChatEngine {
         conversationId: conversation.id,
         author: internal.author ?? { type: "system" },
         role: "user",
-        parts: [{ type: "text", text: request.prompt }],
+        parts: [{ type: "text", text: request.prompt }, ...(internal.files ?? [])],
         meta: { trigger },
         createdAt: ctx.now(),
       }, { lock });
@@ -1204,15 +1204,19 @@ export class ChatEngine {
   private async passOnHandoffs(bot: Bot, conversation: Conversation, allBots: Bot[], messages: Message[], request: TurnRequest, signal: AbortSignal): Promise<Message[]> {
     const { ctx } = this;
     // Picks come from every message since the last answer, which a long queue can push out of `messages`
-    // (the model's history). A note left "asking" by a stopped server may sit before a partial answer.
-    const owed = owedHandoffs(await messagesSinceAnswer(ctx, conversation.id));
-    const unsettled = unsettledHandoffs(messages);
+    // (the model's history). A note left "asking" by a stopped server may sit there or before a partial answer.
+    const sinceAnswer = await messagesSinceAnswer(ctx, conversation.id);
+    const owed = owedHandoffs(sinceAnswer);
+    const seen = new Set<string>();
+    const unsettled = unsettledHandoffs([...messages, ...sinceAnswer]).filter(({ note }) => !seen.has(note.id) && !!seen.add(note.id));
     if (!owed.length && !unsettled.length) return [];
     const names = new Map(allBots.map((b) => [b.id, b.name]));
     const nameOf = (id: string) => names.get(id) ?? "That bot";
     const note = (id: string, createdAt: number, text: string, result: HandoffResult) => handoffNote(conversation.id, id, createdAt, text, result);
     // recordMessage publishes the events and may give a new note a later id.
     const write = (message: Message, updated = false) => recordMessage(ctx, message, { lock: request.lock, ...(updated ? { updated } : {}) });
+    // The person pressed Stop (or the lock was lost), as opposed to the turn running out of time or the server stopping.
+    const personStopped = () => request.lock.signal.aborted;
     const out: Message[] = [];
 
     // A server stopped mid hand-off: the bot may have answered. Never ask it twice; say where its answer is.
@@ -1224,7 +1228,9 @@ export class ChatEngine {
     for (const handoff of owed) {
       const base = { for: handoff.messageId, botId: handoff.botId };
       if (signal.aborted) {
-        out.push(await write(note(newId("msg", ctx.now()), ctx.now(), `${nameOf(handoff.botId)} was not asked: the person stopped ${bot.name} first.`, { ...base, state: "done", ok: false })));
+        // The turn's (partial) answer will follow, so a pick left without a note would never be asked.
+        const why = personStopped() ? `the person stopped ${bot.name} first.` : `${bot.name}'s turn ended (it ran too long, or the server restarted) first. Send the message again to ask it.`;
+        out.push(await write(note(newId("msg", ctx.now()), ctx.now(), `${nameOf(handoff.botId)} was not asked: ${why}`, { ...base, state: "done", ok: false })));
         continue;
       }
       // Who this bot may message now, not when the message was sent: it may have changed meanwhile.
@@ -1237,18 +1243,23 @@ export class ChatEngine {
         out.push(await write(note(newId("msg", ctx.now()), ctx.now(), text, { ...base, state: "done", ok: false })));
         continue;
       }
-      const asking = await write(note(newId("msg", ctx.now()), ctx.now(), `Asking ${target.name}…`, { ...base, state: "asking", ok: false }));
+      // The bots' conversation first, so even a note settled after a crash can link to it.
+      const { conversation: dm } = await findOrCreateBotDm(ctx, self, target, conversation);
+      const asking = await write(note(newId("msg", ctx.now()), ctx.now(), `Asking ${target.name}…`, { ...base, state: "asking", ok: false, conversationId: dm.id }));
       ctx.events.publish({ type: "bot.working", conversationId: conversation.id, botId: target.id, active: true });
       let text: string;
-      let result: HandoffResult = { ...base, state: "done", ok: false };
+      let result: HandoffResult = { ...base, state: "done", ok: false, conversationId: dm.id };
       try {
-        const reply = await this.messageBot(self, target, handoffRequest(handoff.text), request.chain, signal, conversation);
-        result = { ...result, ok: true, conversationId: reply.conversationId };
+        const reply = await this.messageBot(self, target, handoffRequest(handoff.text, handoff.files.length), request.chain, signal, conversation, handoff.files);
+        result = { ...result, ok: true };
         text = `The person picked ${target.name} for their message above, so Botyard passed it on. ${target.name} replied:\n\n${reply.reply}`;
       } catch (error) {
-        if (error instanceof NotDeliveredError) text = signal.aborted ? `${target.name} was not asked: the person stopped ${bot.name} first.` : `${target.name} was not asked. ${error.message}`;
-        else if (signal.aborted) text = `${target.name} was asked, but the person stopped ${bot.name} before it answered.`;
-        else if (error instanceof ToolError || error instanceof HttpError) text = `${target.name} could not answer the person's message: ${error.message}`;
+        const ended = `${bot.name}'s turn ended (it ran too long, or the server restarted)`;
+        if (error instanceof NotDeliveredError) {
+          text = !signal.aborted ? `${target.name} was not asked. ${error.message}` : personStopped() ? `${target.name} was not asked: the person stopped ${bot.name} first.` : `${target.name} was not asked: ${ended} first. Send the message again to ask it.`;
+        } else if (signal.aborted) {
+          text = personStopped() ? `${target.name} was asked, but the person stopped ${bot.name} before it answered.` : `${target.name} was asked, but ${ended} before it answered. Any answer is in the bots' conversation.`;
+        } else if (error instanceof ToolError || error instanceof HttpError) text = `${target.name} could not answer the person's message: ${error.message}`;
         else {
           // Not a sentence written for people (a storage fault, say): keep it in the log.
           ctx.log("chat", "a hand-off failed", { conversationId: conversation.id, botId: target.id, error: String(error) });
@@ -1266,19 +1277,18 @@ export class ChatEngine {
    * A message with picks that waited while the bot answered, and that the person stopped:
    * it is stored unanswered, so its picks are settled as not asked rather than owed to a later turn.
    */
-  async settleStoppedHandoffs(conversation: Conversation, message: Message, lock: TurnLock): Promise<void> {
-    const picks = handoffsOf(message.parts as { type: string }[]);
+  async settleStoppedHandoffs(conversation: Conversation, messageId: string, picks: readonly string[], lock: TurnLock): Promise<void> {
     if (!picks.length) return;
     const bot = await getBot(this.ctx, conversation.botIds[0]!);
     for (const botId of picks) {
       const target = await getBot(this.ctx, botId);
       const text = `${target?.name ?? "That bot"} was not asked: the person stopped ${bot?.name ?? "the bot"} first.`;
       const now = this.ctx.now();
-      await recordMessage(this.ctx, handoffNote(conversation.id, newId("msg", now), now, text, { for: message.id, botId, state: "done", ok: false }), { lock });
+      await recordMessage(this.ctx, handoffNote(conversation.id, newId("msg", now), now, text, { for: messageId, botId, state: "done", ok: false }), { lock });
     }
   }
 
-  private async messageBot(from: Bot, to: Bot, text: string, chain: string[], signal: AbortSignal | undefined, source: Conversation): Promise<MessageBotResult> {
+  private async messageBot(from: Bot, to: Bot, text: string, chain: string[], signal: AbortSignal | undefined, source: Conversation, files: readonly Message["parts"][number][] = []): Promise<MessageBotResult> {
     // The callers' bot records are from the start of the turn; a creator may have disconnected the bots since.
     const allowed = async () => {
       const [sender, target] = await Promise.all([getBot(this.ctx, from.id), getBot(this.ctx, to.id)]);
@@ -1290,8 +1300,15 @@ export class ChatEngine {
     try {
       const result = await this.run(
         { botId: to.id, conversationId: conversation.id, prompt: text, trigger: { type: "bot", ref: from.id }, ...(signal ? { signal } : {}) },
-        { author: { type: "bot", botId: from.id }, chain: [...chain, to.id], conversation, beforeDelivery: allowed },
+        { author: { type: "bot", botId: from.id }, chain: [...chain, to.id], conversation, beforeDelivery: allowed, files },
       );
+      // Either creator may have disconnected the bots while it answered: then the reply stays in the bots' chat.
+      try {
+        await allowed();
+      } catch (error) {
+        if (error instanceof NotDeliveredError) throw new ToolError(`${to.name}'s reply was not passed on. ${error.message}`);
+        throw error;
+      }
       return { botId: to.id, botName: to.name, conversationId: conversation.id, reply: result.text };
     } catch (error) {
       if (error instanceof TurnInProgressError) throw new ToolError(`${to.name} is busy answering another message from ${from.name}. Try again shortly.`);

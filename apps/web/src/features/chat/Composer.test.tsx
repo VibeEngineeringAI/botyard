@@ -172,6 +172,19 @@ describe("findMentions", () => {
     expect(onSend).toHaveBeenCalledWith({ text: "Juno said “thanks @Juno”", mentions: [], useComputer: true });
   });
 
+  it("forgets a pick when its own @Name is erased, even with the name still quoted elsewhere", async () => {
+    const onSend = vi.fn();
+    render(<Composer targetName="Atlas" mentionable={[juno]} bot={atlas} busy={false} onSend={onSend} onStop={vi.fn()} />);
+    const box = screen.getByLabelText("Message Atlas") as HTMLTextAreaElement;
+    await userEvent.type(box, "she wrote “thanks @Juno” ");
+    await userEvent.type(box, "@Ju");
+    await userEvent.click(screen.getByRole("option", { name: /^Juno/ }));
+    expect(box.value).toBe("she wrote “thanks @Juno” @Juno ");
+    // Erase the picked "@Juno " at the end; the quoted one stays.
+    await userEvent.type(box, "{Backspace}".repeat(6) + "{Enter}");
+    expect(onSend).toHaveBeenCalledWith({ text: "she wrote “thanks @Juno”", mentions: [], useComputer: true });
+  });
+
   it("still names a picked bot that stopped being offered while the bot was answering", async () => {
     const { rerender } = render(<Composer targetName="Atlas" mentionable={[juno]} knownBots={[atlas, juno]} bot={atlas} busy answering={[atlas]} onSend={vi.fn()} onStop={vi.fn()} />);
     const box = screen.getByLabelText("Message Atlas");
