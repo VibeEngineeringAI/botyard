@@ -16,7 +16,9 @@ RUN pnpm install --frozen-lockfile --filter "@botyard/server..."
 # Bake Chromium into the read-only Alpine guest root before packaging the server.
 RUN apt-get update && apt-get install -y --no-install-recommends e2fsprogs
 ENV UNKERNEL_CACHE_DIR=/opt/unkernel
-RUN node apps/server/src/modules/coordinator/build-alpine-chromium.ts
+RUN install -d -o node -g node /opt/unkernel
+USER node
+RUN timeout --kill-after=15s 15m node apps/server/src/modules/coordinator/build-alpine-chromium.ts
 
 FROM node:26.8.1-bookworm-slim
 # e2fsprogs: the coordinator formats each computer's data disk with mkfs.ext4 and grows it with e2fsck and
@@ -25,12 +27,13 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends e2fsprogs tini \
   && rm -rf /var/lib/apt/lists/*
 ENV NODE_ENV=production \
+    BOTYARD_REQUIRE_CHROMIUM=1 \
     UNKERNEL_CACHE_DIR=/opt/unkernel \
     BOTYARD_DATA_DIR=/data \
     BOTYARD_PORT=8787
 COPY --from=worker-launcher /botyard-shirudo-worker /usr/local/libexec/botyard-shirudo-worker
 COPY --from=deps /app /app
-COPY --from=deps /opt/unkernel /opt/unkernel
+COPY --from=deps --chown=root:root /opt/unkernel /opt/unkernel
 RUN mkdir -p /data && chown node:node /data
 USER node
 WORKDIR /app/apps/server

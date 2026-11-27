@@ -84,8 +84,8 @@ export async function copyImage(source: string, target: string) {
 }
 
 /**
- * The same copy without yielding. The VM's kernel runs on the calling thread,
- * so the guest does not move while this runs and the copy is one point in its time.
+ * The same copy without yielding. The calling thread services the guest block device.
+ * Holding that thread through the copy keeps the on-disk bytes stable even with multiple guest CPUs.
  */
 export function copyImageSync(source: string, target: string) {
   try {

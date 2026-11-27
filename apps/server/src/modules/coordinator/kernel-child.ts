@@ -1,13 +1,13 @@
-// One inline kernel per child. Synchronous disk copying here also pauses guest execution.
-import { createKernel, openDisk, type KernelHandle, type Subprocess } from "unkernel/node";
+// One inline kernel per child. Its main thread services host block I/O for every guest CPU.
+import { createKernel, fetchDistro, openDisk, type KernelHandle, type Subprocess } from "unkernel/node";
 import type { ComputerSpec, ExecOptions, ExecResult } from "@botyard/core";
-import { guestImage } from "./alpine-image.ts";
+import { upgradeAlpineDisk } from "./chromium-upgrade.ts";
 import { copyImageSync, DiskError, prepareDisk } from "./disk.ts";
 import { createNetPolicy, filteredBackend, type NetPolicySpec } from "./netfilter.ts";
 import { guestFileLimit, outputLimit, truncated } from "./provider.ts";
 
 export type Request =
-  | { op: "boot"; spec: ComputerSpec; disk: string; net: NetPolicySpec; cpus: 1 | 2 }
+  | { op: "boot"; alpineImage?: string; spec: ComputerSpec; disk: string; net: NetPolicySpec; cpus: 1 | 2 }
   | { op: "exec"; command: string; options: ExecOptions }
   | { op: "read"; path: string }
   | { op: "write"; path: string; content: Uint8Array | string }
@@ -98,18 +98,24 @@ async function handle(request: Request) {
       disk = request.disk;
       const prepared = await prepareDisk(disk, request.spec.diskMiB);
       const { distro, network, memoryMiB } = request.spec;
-      vm = await createKernel({
-        distro: await guestImage(distro), cpus: request.cpus,
-        disks: [await openDisk(disk)], memoryMiB, net: network ? filteredBackend(createNetPolicy(request.net)) : undefined,
-      });
+      const image = distro === "none" ? undefined : request.alpineImage ?? await fetchDistro(distro);
+      const boot = async (path: string) => {
+        const kernel = await createKernel({
+          distro: image, cpus: request.cpus, disks: [await openDisk(path)],
+          memoryMiB, net: network ? filteredBackend(createNetPolicy(request.net)) : undefined,
+        });
+        const mounts = await kernel.exec("cat", ["/proc/mounts"]);
+        if (!/^\S+ \/data ext4 rw[, ]/m.test(mounts.stdout)) throw new Error("The guest data disk did not mount.");
+        return kernel;
+      };
+      vm = await boot(disk);
+      if (request.alpineImage) vm = await upgradeAlpineDisk(disk, vm, boot);
       void vm.exited.then(exit => process.exit(exit.code));
-      const mounts = await vm.exec("cat", ["/proc/mounts"]);
-      if (!/^\S+ \/data ext4 rw[, ]/m.test(mounts.stdout)) throw new Error("The guest data disk did not mount.");
       return prepared;
     }
     case "sync":
-      // The kernel runs on this thread, so the synchronous copy right after the
-      // flush is one point in the guest's time: a crash-consistent image.
+      // This thread serves all host block writes, including for SMP guests.
+      // A synchronous copy after the flush excludes other host writes throughout the copy.
       if (!await vm.sync()) throw new Error("The guest disk did not flush.");
       copyImageSync(disk, request.path);
       // Without copy-on-write the copy takes as long as the disk's data. The parent kept renewing

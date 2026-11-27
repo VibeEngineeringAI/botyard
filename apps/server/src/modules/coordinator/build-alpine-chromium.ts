@@ -1,44 +1,76 @@
-// Build with Node on the host. All Alpine package scripts run in a disposable ARM64 guest.
+// Build on the host. The VM installs signed Alpine packages with no network device.
 import { execFileSync } from "node:child_process";
-import { mkdtemp, open, rename, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
+import { copyFile, mkdir, mkdtemp, open, readFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { createKernel, directBackend, fetchDistro, openDisk } from "unkernel/node";
-import { chromiumImage } from "./alpine-image.ts";
+import { pipeline } from "node:stream/promises";
+import { fileURLToPath } from "node:url";
+import { fetchDistro } from "unkernel/node";
+import { alpineBaseSha256, chromiumPackagesURL } from "./alpine-build-inputs.ts";
+import { publishChromiumImage } from "./alpine-image.ts";
 
-const base = await fetchDistro("alpine");
-const target = chromiumImage(base);
+const mirror = "https://dl-cdn.alpinelinux.org/alpine/v3.24/";
+const offlineRepository = process.env.BOTYARD_ALPINE_REPOSITORY;
+const deadline = AbortSignal.timeout(12 * 60_000);
+const packages = await readFile(chromiumPackagesURL, "utf8");
+const files = packages.trimEnd().split("\n").map((line) => {
+  const match = /^([0-9a-f]{64})  ((?:main|community)\/aarch64\/[a-zA-Z0-9+_.-]+\.apk)$/.exec(line);
+  if (!match) throw new Error("Invalid Alpine Chromium package lock.");
+  return { path: match[2]!, digest: match[1]! };
+});
+if (!files.length) throw new Error("Empty Alpine Chromium package lock.");
+
+async function sha256(path: string) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest("hex");
+}
+
+const base = await fetchDistro("alpine", { signal: deadline });
+if (await sha256(base) !== alpineBaseSha256) throw new Error("The Alpine base image does not match the pinned digest.");
 const scratch = await mkdtemp(join(dirname(base), ".chromium-"));
 const image = join(scratch, "root.ext4");
-try {
-  const file = await open(image, "wx");
-  try { await file.truncate(1152 * 1024 ** 2); } finally { await file.close(); }
-  execFileSync("mkfs.ext4", ["-q", "-m", "0", "-L", "kwroot", "-O", "^has_journal", image]);
-  const vm = await createKernel({
-    distro: base, disks: [await openDisk(image)], memoryMiB: 1024, net: directBackend(),
-  });
-  try {
-    const installed = await vm.exec("sh", ["-ec", `
-      mount /dev/wdb /mnt
-      cp -a /run/kw-lower/kw/distro/. /mnt/
-      cp /etc/resolv.conf /mnt/etc/resolv.conf
-      mount -o bind /dev /mnt/dev
-      chroot /mnt /etc/kw-apk-enable
-      chroot /mnt apk add --no-cache chromium font-dejavu
-      # The guest sets its resolver at boot.
-      rm -f /mnt/etc/resolv.conf
-      packages=$(sha256sum /mnt/lib/apk/db/installed)
-      printf '%s-chromium-%.16s\\n' "$(cat /mnt/usr/lib/kw-image)" "$packages" > /mnt/usr/lib/kw-image
-      umount /mnt/dev
-      umount /mnt
-    `], { user: "root", signal: AbortSignal.timeout(600_000) });
-    if (installed.exitCode !== 0) throw new Error(installed.stdout + installed.stderr);
-  } finally {
-    vm.write("poweroff\n");
-    await vm.exited;
+const seed = join(scratch, "seed");
+const repository = join(seed, "usr/lib/botyard/chromium-apks");
+
+async function download(path: string, digest?: string) {
+  const target = join(repository, path);
+  if (offlineRepository) {
+    await copyFile(join(offlineRepository, path), target);
+  } else {
+    const response = await fetch(new URL(path, mirror), { signal: deadline, redirect: "error" });
+    if (!response.ok || !response.body) throw new Error(`Alpine mirror returned ${response.status} for ${path}.`);
+    await pipeline(response.body, createWriteStream(target, { flags: "wx" }), { signal: deadline });
   }
-  execFileSync("e2fsck", ["-fn", image], { stdio: "inherit" });
-  await rename(image, target);
-  console.log(target);
+  if (digest && await sha256(target) !== digest) throw new Error(`Alpine package checksum mismatch for ${path}.`);
+}
+
+try {
+  for (const repo of ["main", "community"]) {
+    await mkdir(join(repository, repo, "aarch64"), { recursive: true });
+    await download(`${repo}/aarch64/APKINDEX.tar.gz`);
+  }
+  for (let start = 0; start < files.length; start += 8) {
+    const batch = files.slice(start, start + 8);
+    const results = await Promise.allSettled(batch.map(({ path, digest }) => download(path, digest)));
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+  }
+
+  const file = await open(image, "wx");
+  try {
+    await file.truncate(2 * 1024 ** 3);
+  } finally {
+    await file.close();
+  }
+  execFileSync("mkfs.ext4", ["-q", "-m", "0", "-L", "kwroot", "-O", "^has_journal", "-d", seed, image], { timeout: 90_000 });
+  const installer = fileURLToPath(new URL("./install-alpine-chromium.ts", import.meta.url));
+  execFileSync(process.execPath, [installer, base, image], {
+    stdio: "inherit", env: { PATH: process.env.PATH }, timeout: 10 * 60_000, killSignal: "SIGKILL",
+  });
+  execFileSync("e2fsck", ["-fn", image], { stdio: "inherit", timeout: 90_000 });
+  const lockDigest = createHash("sha256").update(packages).digest("hex");
+  console.log(await publishChromiumImage(base, image, lockDigest));
 } finally {
   await rm(scratch, { recursive: true, force: true });
 }

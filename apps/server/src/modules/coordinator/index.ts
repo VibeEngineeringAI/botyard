@@ -42,10 +42,10 @@ export function coordinatorModule(provider?: ComputerProvider): ServerModule {
       if (kind !== "mock" && kind !== "unkernel") throw new Error("BOTYARD_COMPUTERS must be unkernel or mock.");
       const launcher = shirudoLauncher(ctx.config.env.BOTYARD_SHIRUDO_DISK_GUARD);
       if (launcher && kind === "mock") throw new Error("The Shirudo disk guard requires the unkernel provider.");
-      const alpineCpus = ctx.config.env.BOTYARD_ALPINE_VCPUS ?? "1";
+      const alpineCpus = provider || kind === "mock" ? "1" : ctx.config.env.BOTYARD_ALPINE_VCPUS || "1";
       if (alpineCpus !== "1" && alpineCpus !== "2") throw new Error("BOTYARD_ALPINE_VCPUS must be 1 or 2.");
       const service = new Coordinator(ctx, provider ?? (kind === "mock" ? new MockProvider()
-        : new UnkernelProvider(networkPolicy(ctx), launcher, alpineCpus === "2" ? 2 : 1)));
+        : new UnkernelProvider(networkPolicy(ctx), launcher, alpineCpus === "2" ? 2 : 1, ctx.config.env.BOTYARD_REQUIRE_CHROMIUM === "1")));
       await service.initialize();
       ctx.services.coordinator = service;
       ctx.onShutdown(() => service.shutdown());

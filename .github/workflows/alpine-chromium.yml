@@ -1,0 +1,30 @@
+name: Alpine guest image
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/alpine-chromium.yml'
+      - 'apps/server/src/modules/coordinator/**'
+      - 'apps/server/package.json'
+      - 'packages/core/src/domain.ts'
+      - 'deploy/docker/server.Dockerfile'
+      - 'pnpm-lock.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build the server with a fresh Alpine image
+        run: docker build -f deploy/docker/server.Dockerfile -t botyard-chromium-ci .
+      - name: Test the packaged image without network access
+        run: |
+          docker run --rm --network none --name botyard-chromium-ci \
+            -e BOTYARD_TEST_CHROMIUM=1 -e BOTYARD_TEST_VM=1 botyard-chromium-ci \
+            node_modules/.bin/vitest run --no-file-parallelism chromium.vm.test.ts chromium-upgrade.vm.test.ts smp-snapshot.vm.test.ts

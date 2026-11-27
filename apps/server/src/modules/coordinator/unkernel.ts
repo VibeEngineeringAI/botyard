@@ -1,6 +1,7 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { CoordinatorError, type ComputerSpec, type ExecResult } from "@botyard/core";
+import { preparedChromiumImage, requireChromiumImage } from "./alpine-image.ts";
 import type { Request } from "./kernel-child.ts";
 import type { NetPolicySpec } from "./netfilter.ts";
 import type { PreparedDisk } from "./disk.ts";
@@ -33,11 +34,13 @@ export class UnkernelProvider implements ComputerProvider {
   private readonly network: () => Promise<NetPolicySpec>;
   private readonly launcher?: string;
   private readonly alpineCpus: 1 | 2;
+  private readonly requireChromium: boolean;
   /** `network` is asked at each boot, so the server's current addresses are refused. */
-  constructor(network: () => Promise<NetPolicySpec>, launcher?: string, alpineCpus: 1 | 2 = 1) {
+  constructor(network: () => Promise<NetPolicySpec>, launcher?: string, alpineCpus: 1 | 2 = 1, requireChromium = false) {
     this.network = network;
     this.launcher = launcher;
     this.alpineCpus = alpineCpus;
+    this.requireChromium = requireChromium;
   }
   renewHostLease(remainingMs: number) {
     for (const child of this.children) {
@@ -47,6 +50,11 @@ export class UnkernelProvider implements ComputerProvider {
   async boot(spec: ComputerSpec, disk: string, signal: AbortSignal): Promise<Guest> {
     signal.throwIfAborted();
     const net = await this.network();
+    signal.throwIfAborted();
+    let alpineImage: string | undefined;
+    if (spec.distro === "alpine") {
+      alpineImage = this.requireChromium ? await requireChromiumImage() : await preparedChromiumImage();
+    }
     signal.throwIfAborted();
     const env = childEnvironment();
     if (this.launcher) {
@@ -111,7 +119,7 @@ export class UnkernelProvider implements ComputerProvider {
     let prepared: PreparedDisk;
     try {
       if (ready) await deadline(ready, bootTimeout, guardFailure);
-      prepared = await rpc<PreparedDisk>({ op: "boot", spec, disk, net, cpus: spec.distro === "alpine" ? this.alpineCpus : 1 }, bootTimeout);
+      prepared = await rpc<PreparedDisk>({ op: "boot", spec, disk, net, alpineImage, cpus: spec.distro === "alpine" ? this.alpineCpus : 1 }, bootTimeout);
     } catch (error) { await kill(); throw error; }
     finally { signal.removeEventListener("abort", cancelBoot); }
     return {
@@ -119,7 +127,7 @@ export class UnkernelProvider implements ComputerProvider {
       exec: (command, options) => rpc<ExecResult>({ op: "exec", command, options }, (options.timeoutMs ?? 60_000) + 3000),
       readFile: path => rpc<Uint8Array>({ op: "read", path }),
       writeFile: (path, content) => rpc({ op: "write", path, content }),
-      // The guest is paused while a disk without copy-on-write is copied, which takes as long as its data.
+      // Disk writes wait while the child copies the image. Without copy-on-write this takes as long as its data.
       sync: path => rpc({ op: "sync", path }, 120_000),
       async stop() {
         if (child.connected) await rpc({ op: "stop" });

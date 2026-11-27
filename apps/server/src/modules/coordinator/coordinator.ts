@@ -539,7 +539,7 @@ export class Coordinator implements ComputerCoordinator {
   }
   /**
    * Uploads the data disk. With a running guest, its disks are flushed and the
-   * image copied in one step of guest time (crash-consistent). Without one (the
+   * image copied while host block writes are paused (crash-consistent). Without one (the
    * guest powered off), the local image is a cleanly unmounted file system.
    * The image is read twice: once for its checksum, which the store wants up
    * front, and once compressed straight into the upload, so a snapshot writes
