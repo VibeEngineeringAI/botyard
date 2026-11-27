@@ -126,6 +126,8 @@ export async function deleteBot(ctx: AppContext, botId: string, by: { userId: st
     return { ...current, archived: { at: current.archived?.at ?? now, by: by.userId, byName: by.name, purgeAt: now }, updatedAt: now };
   });
   if (!claimed || !still(claimed) || !due(claimed)) return false;
+  // Cleanup can take time or fail after this bot has already become archived.
+  ctx.events.publish({ type: "bot.changed", botId });
   await retireBot(ctx, botId);
   await removeComputerRecord(ctx, botId);
   return changeWorkspace(ctx, async () => {

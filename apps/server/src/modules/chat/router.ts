@@ -11,6 +11,7 @@ import { getModelCapabilities as anthropicCapabilities } from "@ai-sdk/anthropic
 import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { keys, listPrice, tokenCharge, type Bot, type ComplexityTier, type ModelChoice, type ModelProfile, type ModelRef, type Provider, type TaskKind } from "@botyard/core";
+import { providersFor } from "../bots/provider-store.ts";
 import type { AppContext } from "../../context.ts";
 import { DemoModel, type DemoContext } from "./demo.ts";
 import { promptJson } from "./attachmentCost.ts";
@@ -86,9 +87,9 @@ export function memberErrorSentence(category: ErrorCategory | string | undefined
 }
 
 async function loadProvider(ctx: AppContext, id: string): Promise<Provider> {
-  const doc = await ctx.docs.get<Provider>(keys.workspace, keys.provider(id));
-  if (!doc) throw new ModelUnavailableError(`The model provider "${id}" does not exist. Pick another model in the bot's routing.`, { category: "not_configured" });
-  return doc.data;
+  const provider = (await providersFor(ctx)).get(id);
+  if (!provider) throw new ModelUnavailableError(`The model provider "${id}" does not exist. Pick another model in the bot's routing.`, { category: "not_configured" });
+  return provider;
 }
 
 function apiKey(ctx: AppContext, provider: Provider): string | undefined {
@@ -201,7 +202,7 @@ export async function resolveModel(
  * output). Undefined for providers that have no such thing.
  */
 export async function resolveDecisionModel(ctx: AppContext, ref: ModelRef, options: Pick<RouterOptions, "fetch" | "resolveDecision">): Promise<Experimental_DecisionModel | undefined> {
-  const provider = (await ctx.docs.get<Provider>(keys.workspace, keys.provider(ref.provider)))?.data;
+  const provider = (await providersFor(ctx)).get(ref.provider);
   const override = provider && options.resolveDecision?.(provider, ref);
   if (override) return override;
   const key = provider && apiKey(ctx, provider);
@@ -214,8 +215,7 @@ export async function resolveDecisionModel(ctx: AppContext, ref: ModelRef, optio
 
 /** The kind of provider a ref points at, or undefined when it does not exist. */
 export async function providerKind(ctx: AppContext, ref: ModelRef): Promise<Provider["kind"] | undefined> {
-  const doc = await ctx.docs.get<Provider>(keys.workspace, keys.provider(ref.provider));
-  return doc?.data.kind;
+  return (await providersFor(ctx)).kindOf(ref.provider);
 }
 
 /** A model the router may use, with what is known about it. */

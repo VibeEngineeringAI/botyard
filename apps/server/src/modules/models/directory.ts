@@ -1,9 +1,9 @@
 import {
   keys, listPrice, TIERED_TASKS, type Bot, type ComplexityTier, type ModelDirectory, type ModelPolicy,
-  type ModelProfile, type Provider, type ModelRef, type ResolvedModels, type TaskKind,
+  type ModelProfile, type ModelRef, type ResolvedModels, type TaskKind,
 } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
-import { queryAll } from "../../lib/http.ts";
+import { providersFor } from "../bots/provider-store.ts";
 import type { Catalog } from "./catalog.ts";
 
 const tiers: Record<ComplexityTier, ComplexityTier[]> = {
@@ -16,14 +16,13 @@ type Candidate = ResolvedModels["candidates"][number];
 type Snapshot = { profiles: Map<string, ModelProfile>; policies: Map<string, ModelPolicy>; defaultId?: string; version: number };
 
 export async function providerAvailability(ctx: AppContext) {
-  const providers = await queryAll<Pick<Provider, "id" | "kind">>(ctx.docs, keys.workspace, { prefix: keys.provider("") });
-  const real = new Set(providers.filter(p => p.data.kind !== "mock").map(p => p.data.id));
-  const kinds = new Map(providers.map(p => [p.data.id, p.data.kind]));
+  const { demoOnly, kindOf } = await providersFor(ctx);
   return {
-    demoOnly: real.size === 0,
-    kindOf: (providerId: string) => kinds.get(providerId),
+    demoOnly,
+    kindOf,
     permitsPin(ref: ModelRef) {
-      return real.size === 0 || ref.model !== demo.model || real.has(ref.provider);
+      const kind = kindOf(ref.provider);
+      return demoOnly || ref.model !== demo.model || (kind !== undefined && kind !== "mock");
     },
   };
 }
@@ -79,22 +78,22 @@ export function directory(ctx: AppContext, catalog: Catalog, record: ModelDirect
   let cached: Snapshot | undefined;
   let refresh: Promise<Snapshot> | undefined;
   let until = 0;
-  let demoEligibility: { until: number; value: ReturnType<typeof providerAvailability> } | undefined;
   const bots = new Map<string, { until: number; value: Promise<BotRouting | undefined> }>();
   ctx.onShutdown(ctx.events.subscribe(event => {
     if (event.type === "models.changed") {
-      until = 0;
+      cached = undefined;
       refresh = undefined;
     }
     if (event.type === "bot.changed") bots.delete(event.botId);
   }));
 
   async function load(): Promise<Snapshot> {
-    if (!cached?.profiles.size) await catalog.seed();
     const pointer = await catalog.pointer();
     const version = pointer?.version ?? 0;
-    if (cached?.version === version) return cached;
+    const mayNeedSeed = ctx.config.env.BOTYARD_SEED !== "off" && !cached?.profiles.size;
+    if (cached?.version === version && !mayNeedSeed) return cached;
     const [profiles, policies] = await Promise.all([catalog.profiles(), catalog.policies()]);
+    if (!profiles.length || pointer?.data.seedAfter) await catalog.seed();
     // A remote transaction may land between the two prefix queries.
     if (((await catalog.pointer())?.version ?? 0) !== version) return load();
     return {
@@ -142,15 +141,7 @@ export function directory(ctx: AppContext, catalog: Catalog, record: ModelDirect
     async policyForBot(id) { return structuredClone((await context(id)).policy); },
     async resolve(id, task, tier) {
       const { data, policy, bot } = await context(id);
-      if (!demoEligibility || ctx.now() >= demoEligibility.until) {
-        const value = providerAvailability(ctx);
-        demoEligibility = { value, until: ctx.now() + 2000 };
-        // Provider creation does not invalidate the model catalog. Recheck a
-        // demo-only workspace on the next call so adding a provider takes effect immediately.
-        const clear = () => { if (demoEligibility?.value === value) demoEligibility = undefined; };
-        void value.then(availability => { if (availability.demoOnly) clear(); }, clear);
-      }
-      return structuredClone({ policy, candidates: candidates(data, policy, bot, task, tier, await demoEligibility.value) });
+      return structuredClone({ policy, candidates: candidates(data, policy, bot, task, tier, await providerAvailability(ctx)) });
     },
     record,
   };

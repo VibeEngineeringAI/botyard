@@ -50,5 +50,6 @@ export async function seed(ctx: AppContext) {
     await conversation("conv_launch", "group", "Launch room", ["bot_atlas", "bot_juno", "bot_wren"]);
     return { ops, result };
   });
+  if (created.length) ctx.events.publish({ type: "models.changed" });
   for (const botId of created) ctx.events.publish({ type: "bot.changed", botId });
 }
