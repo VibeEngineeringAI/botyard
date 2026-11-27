@@ -18,7 +18,7 @@ pnpm --filter @botyard/server start   # or: pnpm dev:server
 
 The server refuses to start without `BOTYARD_SECRET_KEY` unless `BOTYARD_DOCUMENTS=memory`. Store the key with your other secrets: a new key makes the stored provider keys and webhook secrets unreadable. With the Vite dev server (`pnpm dev`), also set `BOTYARD_TRUSTED_ORIGINS=http://localhost:5181` so the browser can sign in.
 
-It listens on `http://localhost:8787`, stores documents in SQLite and objects on disk under `apps/server/.data`, seeds four demo bots on the key-less demo model and runs real computers. `SIGTERM`/`SIGINT` stops it cleanly: running computers are snapshotted to the object store first. The server exits 30 seconds after the signal whatever is still going on; a computer whose snapshot was not finished by then keeps its disk in the data dir and boots from it next time.
+It listens on `http://localhost:8787`, stores documents in SQLite and objects on disk under `apps/server/.data`, creates the key-less demo model provider (no bots: create your own, or start with `BOTYARD_SEED=on` for four sample bots) and runs real computers. `SIGTERM`/`SIGINT` stops it cleanly: running computers are snapshotted to the object store first. The server exits 30 seconds after the signal whatever is still going on; a computer whose snapshot was not finished by then keeps its disk in the data dir and boots from it next time.
 
 On first start there are no accounts. Either set `BOTYARD_ADMIN_EMAIL` and `BOTYARD_ADMIN_PASSWORD` (the admin is created at startup, once), or look for this line in the server log and enter the code in the app's setup screen (`POST /api/auth/setup`):
 
@@ -40,7 +40,7 @@ Each process that starts before setup prints its own code; any of them works unt
 | `BOTYARD_API_TOKEN` | unset | A service token for scripts: `Authorization: Bearer <token>` acts as an admin. Tokens in the query string are never accepted. |
 | `BOTYARD_DATA_DIR` | `.data` (relative to the working directory) | SQLite file, local objects and computer disks. |
 | `BOTYARD_HOST_ID` | random per process | Identifies this process as a computer host and as the sender of live events. Must be unique per running process. |
-| `BOTYARD_SEED` | on | `off` skips seeding the demo bots and provider. |
+| `BOTYARD_SEED` | unset | Read on first start only. Unset: creates the built-in demo model provider. `on`: also creates four sample bots (Atlas, Juno, Pike, Wren) and their chats. `off`: creates neither. |
 | `BOTYARD_DEMO_DELAY_MS` | `25` | Delay between streamed chunks of the demo model. |
 
 ### Accounts and sign-in
@@ -130,7 +130,7 @@ Several processes can share one document store and object store. Live events (`G
 
 ### Model providers
 
-The demo model (`prv_demo`, model `demo`) needs no key. With `OPENROUTER_API_KEY` set on first start, the seed also creates an OpenRouter provider and routes the demo bots to `openrouter/auto` with the demo model as fallback. Other providers are created through `POST /api/providers` or the web client (Settings → Model providers): `openrouter`, `openai` (OpenAI's Responses API; requests are sent with `store: false`, so OpenAI keeps no copy to continue from), `anthropic` (Anthropic's Messages API) or any `openai-compatible` endpoint. The first three need only a key; a base URL is for a gateway in front of them. Each bot routes through `routing.primary`, then `routing.fallbacks` in order.
+The demo model (`prv_demo`, model `demo`) needs no key. With `OPENROUTER_API_KEY` set on first start, the seed also creates an OpenRouter provider and routes the sample bots (with `BOTYARD_SEED=on`) to `openrouter/auto` with the demo model as fallback. Other providers are created through `POST /api/providers` or the web client (Settings → Model providers): `openrouter`, `openai` (OpenAI's Responses API; requests are sent with `store: false`, so OpenAI keeps no copy to continue from), `anthropic` (Anthropic's Messages API) or any `openai-compatible` endpoint. The first three need only a key; a base URL is for a gateway in front of them. Each bot routes through `routing.primary`, then `routing.fallbacks` in order.
 
 ### Bot setup, reviews and prompt caching
 
@@ -274,7 +274,7 @@ BOTYARD_TEST_VM=1 pnpm --filter @botyard/server exec vitest run src/modules/coor
 export BOTYARD_ADMIN_EMAIL=admin@example.org BOTYARD_ADMIN_PASSWORD='a long password'   # same values the server started with
 node scripts/smoke.mjs http://localhost:8787 [--state state.json]
 node scripts/smoke.mjs http://localhost:8787 --check state.json     # after a restart: everything is still there
-node scripts/smoke.mjs http://localhost:8787 --auth-only            # only sign-in and member checks, on the seeded bots
+node scripts/smoke.mjs http://localhost:8787 --auth-only            # only sign-in and member checks, on an existing bot
 ```
 
 It signs in as that admin (or uses `--token $BOTYARD_API_TOKEN` when no admin credentials are set) and also checks the account rules: anonymous callers get 401 and a terse health; a new member can list bots and chat, but no bot, message or stream chunk they receive carries `routing`, `modelPolicyId`, `pinnedTier`, `provider`, `model`, token counts or routing ids; the member gets 403 on providers, model profiles and policies, routing decisions, usage, users and settings, and 404 on the admin's conversation; the member sees computers without lease holders or hosts and gets `403 not_owner` force-stopping the admin's bot's computer; `logout-all` ends both of two sessions. It checks that the usage totals equal the sum of the stored routing decisions, and again after the restart. It also checks the security headers, that a command longer than 10 minutes is refused, that a webhook with a reused delivery id and another body gets `409 idempotency_key_conflict` and stored headers are redacted, and (with real VMs) that the computer cannot reach the metadata address, the host gateway or the server's LAN address.

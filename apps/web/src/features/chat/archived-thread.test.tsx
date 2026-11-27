@@ -17,9 +17,12 @@ const at = Date.now() - 3 * 86_400_000;
 const archive = (b: Bot): Bot => ({ ...b, archived: { at, by: testAdmin.id, byName: testAdmin.name, purgeAt: at + BOT_ARCHIVE_RETENTION_MS } });
 const conv = (id: string): Conversation => fixtureConversations.find((c) => c.id === id)!;
 
-/** By default Atlas (in both chats) is archived. */
-function serve(archivedIds: string[] = ["b_atlas"]) {
-  const bots = fixtureBots.map((b) => (archivedIds.includes(b.id) ? archive(b) : b));
+/** By default Atlas (in both chats) is archived. Bots in `deletedIds` are gone from the list. */
+function serve(archivedIds: string[] = ["b_atlas"], deletedIds: string[] = [], expiredIds: string[] = []) {
+  const expire = (b: Bot): Bot => ({ ...b, archived: { at: at - BOT_ARCHIVE_RETENTION_MS, by: testAdmin.id, byName: testAdmin.name, purgeAt: at } });
+  const bots = fixtureBots
+    .filter((b) => !deletedIds.includes(b.id))
+    .map((b) => (expiredIds.includes(b.id) ? expire(b) : archivedIds.includes(b.id) ? archive(b) : b));
   return mockApi({
     "GET /api/bots": () => ({ items: bots }),
     "GET /api/conversations/c_digest": () => conv("c_digest"),
@@ -124,5 +127,30 @@ describe("a chat with an archived bot", () => {
     expect(names.some((n) => n.startsWith("Juno"))).toBe(true);
     expect(names.some((n) => n.startsWith("Atlas"))).toBe(false);
     expect(within(screen.getByRole("banner")).getByText(/Atlas \(archived\)/)).toBeTruthy();
+  });
+});
+
+describe("a group chat one of whose bots was deleted", () => {
+  it("is read-only, though its other bots are active", async () => {
+    serve([], ["b_atlas"]);
+    renderThread("g_launch");
+    const bar = await screen.findByRole("region", { name: "This chat is read-only" });
+    expect(within(bar).getByText("A bot in this chat was deleted, so the chat is read-only now.")).toBeTruthy();
+    expect(screen.queryByRole("combobox")).toBeNull();
+    // Its history is still there.
+    expect((await screen.findAllByRole("article", { name: "Juno said" })).length).toBeGreaterThan(0);
+  });
+
+  it("is read-only while a delete is still finishing (its archive time is up)", async () => {
+    serve([], [], ["b_atlas"]);
+    renderThread("g_launch");
+    expect(await screen.findByRole("region", { name: "This chat is read-only" })).toBeTruthy();
+  });
+
+  it("stays open while its bots are only archived", async () => {
+    serve();
+    renderThread("g_launch");
+    expect(await screen.findByRole("combobox")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "This chat is read-only" })).toBeNull();
   });
 });

@@ -8,7 +8,7 @@
 //       Persistence check after a restart: everything from the earlier run is
 //       still there and the bot's computer boots with the file written before.
 //   node scripts/smoke.mjs <baseUrl> --auth-only
-//       Only the sign-in and member checks, against the seeded bots.
+//       Only the sign-in and member checks, against an existing bot.
 //
 // Signs in as the admin from BOTYARD_ADMIN_EMAIL + BOTYARD_ADMIN_PASSWORD (the
 // same variables that create the first admin on the server). Without them it
@@ -347,9 +347,9 @@ async function authSmoke() {
   await signInAdmin();
   let botId;
   let conversationId;
-  await step("admin chats with a seeded bot", async () => {
+  await step("admin chats with an existing bot", async () => {
     const { items } = await api.get("/api/bots");
-    check(items.length >= 1, "No bots are listed; the demo team should be seeded on first start.");
+    check(items.length >= 1, "No bots are listed. Create one, or start a fresh server with BOTYARD_SEED=on for the sample bots.");
     botId = items[0].id;
     conversationId = (await api.post("/api/conversations", { kind: "direct", botIds: [botId] })).id;
     const { reply } = await chat(conversationId, "Hello from the admin.");
@@ -379,7 +379,7 @@ async function smoke() {
 
   await step("list seeded bots", async () => {
     const { items } = await api.get("/api/bots");
-    check(items.length >= 1, "No bots are listed; the demo team should be seeded on first start.");
+    check(items.length >= 1, "No bots are listed. Start a fresh server with BOTYARD_SEED=on for the sample bots.");
     return items.map((b) => b.name).join(", ");
   });
 

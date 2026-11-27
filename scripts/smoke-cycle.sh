@@ -14,6 +14,8 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 port=${BOTYARD_PORT:-8811}
 data=${BOTYARD_DATA_DIR:?Set BOTYARD_DATA_DIR}
 export BOTYARD_PORT=$port
+# The smoke test expects the sample bots on a fresh store.
+export BOTYARD_SEED=${BOTYARD_SEED:-on}
 mkdir -p "$data"
 # The server creates this admin on first start and the smoke test signs in with it.
 # The password is kept next to the data so a second cycle on the same stores still signs in.

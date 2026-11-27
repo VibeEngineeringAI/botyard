@@ -1,6 +1,6 @@
 /** In place of the composer when no bot in the chat can answer because they are archived. */
 import { useState } from "react";
-import type { Bot } from "@botyard/core";
+import type { Bot, Conversation } from "@botyard/core";
 import { useViewer } from "../../lib/viewer.tsx";
 import { Button, Icon } from "../../ui/index.ts";
 import { DeleteBotDialog, purgeDate, useBotArchive } from "../bots/archive.tsx";
@@ -42,6 +42,29 @@ export function ArchivedBar({ bot, hasFiles }: { bot: Bot; hasFiles: boolean }) 
         </div>
       )}
       <DeleteBotDialog bot={bot} open={deleting} onClose={() => setDeleting(false)} />
+    </section>
+  );
+}
+
+/**
+ * True when a bot of this group chat was deleted (or its archive time is up): the
+ * server keeps such a chat read-only, even for the bots still in it.
+ */
+export function groupClosedByDeletion(conversation: Pick<Conversation, "kind" | "botIds">, bots: ReadonlyMap<string, Bot>, now = Date.now()): boolean {
+  if (conversation.kind !== "group") return false;
+  return conversation.botIds.some((id) => {
+    const bot = bots.get(id);
+    return !bot || (bot.archived !== undefined && bot.archived.purgeAt <= now);
+  });
+}
+
+/** A group chat one of whose bots was deleted. */
+export function DeletedGroupBar() {
+  return (
+    <section aria-label="This chat is read-only" className={barClass}>
+      <p className="m-0 text-[14px]">
+        <strong className="font-semibold">A bot in this chat was deleted, so the chat is read-only now.</strong> You can still read it.
+      </p>
     </section>
   );
 }
