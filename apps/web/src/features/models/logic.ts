@@ -3,19 +3,9 @@
  * management.ts (what a policy cell actually uses), the editor's warnings, and
  * the plain-language labels for tasks, tiers, reasons and signals.
  */
-import {
-  COMPLEXITY_ORDER,
-  TIERED_TASKS,
-  type ComplexityReason,
-  type ComplexitySignals,
-  type ComplexityTier,
-  type ListPrice,
-  type ModelPolicy,
-  type ModelProfile,
-  type ModelTier,
-  type TaskKind,
-  type TaskRoute,
-} from "@botyard/core";
+import type { ComplexityReason, ComplexitySignals, ComplexityTier, ListPrice, ModelPolicy, ModelProfile, ModelTier, TaskKind, TaskRoute } from "@botyard/core";
+import { TIERED_TASKS } from "@botyard/core/rules";
+import { COMPLEXITY_ORDER } from "@botyard/core/rules";
 
 export const TASKS: readonly TaskKind[] = ["chat", "tool-use", "unattended", "summarize", "title", "classify", "route", "review", "instruct"];
 

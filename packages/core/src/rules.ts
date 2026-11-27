@@ -1,0 +1,136 @@
+/**
+ * Rules and constants with no zod in them, for the web client: `@botyard/core/rules` loads none of the
+ * schemas, which the main entry builds when it is imported. Everything here is also exported from
+ * `@botyard/core`. Only type imports from the schema modules, so nothing of theirs runs.
+ */
+import type { Bot, Computer, Conversation, Message } from "./domain.ts";
+import type { Checkpoint, ComplexityTier, Viewer } from "./management.ts";
+
+export * from "./pricing.ts";
+export * from "./usage.ts";
+
+/** Data disk size of a bot that has none set: bots saved before the setting existed, and new ones. */
+export const DEFAULT_COMPUTER_DISK_MIB = 2048;
+
+/** How long an archived bot can be restored before it is deleted for good. */
+export const BOT_ARCHIVE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** True while a bot is archived (whether or not the purge has run yet). */
+export function isArchived(bot: { archived?: Bot["archived"] }): boolean {
+  return bot.archived !== undefined;
+}
+
+/** What a model call is for (`TaskKind` in management.ts is built from this list). */
+export const TASK_KINDS = [
+  "chat", // answering a person
+  "tool-use", // a turn that is using the bot's computer, skills or MCP tools
+  "unattended", // routine and webhook runs, bot-to-bot messages
+  "summarize", // writing compaction checkpoints
+  "title", // naming a conversation
+  "classify", // the complexity judge
+  "route", // choosing which bot answers in a group
+  "review", // the periodic check: do the bot's instructions or the conversation's history need rewriting?
+  "instruct", // writing a bot's instructions
+] as const;
+
+/** Tasks whose model depends on the turn's complexity. The others use the `standard` list only. */
+export const TIERED_TASKS: readonly (typeof TASK_KINDS)[number][] = ["chat", "tool-use", "unattended"];
+
+export const COMPLEXITY_ORDER: readonly ComplexityTier[] = ["simple", "standard", "complex"];
+
+/** A bot as a member sees it: no routing, no policy. */
+export type MemberBot = Omit<Bot, "routing" | "modelPolicyId" | "pinnedTier" | "instructions">;
+
+const MEMBER_HIDDEN_META = ["provider", "model", "fellBack", "inputTokens", "cacheReadTokens", "outputTokens", "routingId"] as const;
+
+/** Removes everything a member must not learn about models from a bot, and its instructions (nobody edits those by hand). */
+export function forMemberBot<B extends Bot>(bot: B): MemberBot {
+  const { routing: _routing, modelPolicyId: _policy, pinnedTier: _tier, instructions: _instructions, ...rest } = bot as B & { modelPolicyId?: unknown; pinnedTier?: unknown };
+  return rest as unknown as MemberBot;
+}
+
+/** A conversation as a member sees it: without the routing state an admin may have pinned. */
+export type MemberConversation = Omit<Conversation, "pinnedTier" | "complexity" | "complexityByBot" | "review">;
+
+export function forMemberConversation<C extends Conversation>(conversation: C): MemberConversation {
+  const { pinnedTier: _pinned, complexity: _complexity, complexityByBot: _byBot, review: _review, ...rest } = conversation;
+  return rest as unknown as MemberConversation;
+}
+
+/** A checkpoint as a member sees it: the summary, without the model that wrote it or token counts. */
+export type MemberCheckpoint = Omit<Checkpoint, "model" | "tokensBefore" | "tokensAfter">;
+
+export function forMemberCheckpoint(checkpoint: Checkpoint): MemberCheckpoint {
+  const { model: _model, tokensBefore: _before, tokensAfter: _after, ...rest } = checkpoint;
+  return rest;
+}
+
+/**
+ * A computer as a member sees it: who holds each lease is replaced by a plain
+ * marker (holders embed other people's conversation ids), and host details and
+ * raw error text are removed.
+ */
+export function forMemberComputer<C extends Computer>(computer: C): C {
+  const { hostId: _host, ...rest } = computer;
+  return {
+    ...rest,
+    leases: computer.leases.map((lease) => ({ ...lease, holder: "in-use" })),
+    ...(computer.error ? { error: "The computer reported a problem. Ask an admin for details." } : {}),
+  } as unknown as C;
+}
+
+/** May this viewer change or delete something a person created? Its creator or an admin; things with no creator are admin-only. */
+export function mayManage(viewer: Pick<Viewer, "userId" | "role">, createdBy: string | undefined): boolean {
+  return viewer.role === "admin" || (createdBy !== undefined && createdBy === viewer.userId);
+}
+
+/** Do two bots belong to different creators? A workspace bot (no creator) belongs to nobody, so it differs from every person's. */
+export function differentCreators(a: Pick<Bot, "createdBy">, b: Pick<Bot, "createdBy">): boolean {
+  return a.createdBy !== b.createdBy;
+}
+
+/**
+ * May bot `from` message bot `to` (message_bot, or a person picking `to` in a
+ * chat with `from`)? Bots with one creator follow the sender's `canMessage`.
+ * Bots of different creators talk only while each lists the other in
+ * `connectedBots`: both creators agreed, and either one can end it.
+ */
+export function mayMessage(
+  from: Pick<Bot, "id" | "createdBy" | "canMessage" | "connectedBots" | "archived">,
+  to: Pick<Bot, "id" | "createdBy" | "connectedBots" | "archived">,
+): boolean {
+  if (from.id === to.id) return false;
+  // An archived bot neither sends nor answers.
+  if (from.archived || to.archived) return false;
+  if (!differentCreators(from, to)) return from.canMessage === "all" || from.canMessage.includes(to.id);
+  return (from.connectedBots ?? []).includes(to.id) && (to.connectedBots ?? []).includes(from.id);
+}
+
+const isProviderKey = (key: string) => /providermetadata$/i.test(key);
+
+/**
+ * Removes model, provider, token and routing details from a message: from its
+ * metadata, and from its parts, where providers leave their own marks (a
+ * `providerMetadata` object keyed by vendor, and `custom` parts named after one).
+ */
+export function forMemberMessage<M extends Pick<Message, "meta"> & Partial<Pick<Message, "parts">>>(message: M): M {
+  const meta: Record<string, unknown> = { ...message.meta };
+  for (const key of MEMBER_HIDDEN_META) delete meta[key];
+  if (!message.parts) return { ...message, meta };
+  const parts = message.parts
+    .filter((part) => part.type !== "custom")
+    .map((part) => (Object.keys(part).some(isProviderKey) ? Object.fromEntries(Object.entries(part).filter(([key]) => !isProviderKey(key))) : part));
+  return { ...message, meta, parts };
+}
+
+/**
+ * The same rule for the metadata object the chat stream attaches to a message
+ * (`{ botId, createdAt, model, provider, ... }`).
+ */
+export function forMemberStreamMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
+  const safe: Record<string, unknown> = { ...metadata };
+  for (const key of MEMBER_HIDDEN_META) delete safe[key];
+  delete safe.routing;
+  delete safe.usage;
+  return safe;
+}

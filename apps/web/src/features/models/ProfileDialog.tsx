@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { LIST_PRICES_AS_OF, listPrice, type ListPrice, type ModelProfile, type ModelProfileInput, type ModelProfilePatch, type ModelTier, type PublicProvider } from "@botyard/core";
+import type { ListPrice, ModelProfile, ModelProfileInput, ModelProfilePatch, ModelTier, PublicProvider } from "@botyard/core";
+import { LIST_PRICES_AS_OF, listPrice } from "@botyard/core/rules";
 import { api, errorMessage, type List, type ProviderModel } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, Checkbox, Dialog, Field, Input, Select, Switch, Textarea } from "../../ui/index.ts";

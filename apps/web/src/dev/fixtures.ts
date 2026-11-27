@@ -14,7 +14,8 @@
  *   waiting=1        every chat has a message that was sent while a bot was answering and is not read yet
  *                    (add working=<botId> so a bot is answering)
  */
-import { BOT_ARCHIVE_RETENTION_MS, forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage, forMemberStreamMetadata, Bot, BotInput, ConversationInput, type Checkpoint, type Computer, type Conversation, type Message, type PublicUser, type PublicWebhookEndpoint, type Routine, type RoutineRun } from "@botyard/core";
+import { Bot, BotInput, ConversationInput, type Checkpoint, type Computer, type Conversation, type Message, type PublicUser, type PublicWebhookEndpoint, type Routine, type RoutineRun } from "@botyard/core";
+import { BOT_ARCHIVE_RETENTION_MS, forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage, forMemberStreamMetadata } from "@botyard/core/rules";
 import { setFetch } from "../lib/api.ts";
 import { setThemePreference } from "../lib/theme.ts";
 import { fixtureDecisions, fixtureUsage, fixtureUsageSubject } from "./usageFixtures.ts";

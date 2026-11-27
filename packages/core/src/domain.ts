@@ -5,6 +5,7 @@
  * service; they never leave the server (see the `Public*` types).
  */
 import { z } from "zod";
+import { DEFAULT_COMPUTER_DISK_MIB } from "./rules.ts";
 import { ComplexityTier } from "./management.ts";
 
 export const WORKSPACE_ID = "default";
@@ -67,9 +68,6 @@ export type ModelRouting = z.infer<typeof ModelRouting>;
 
 export const BotGlyph = z.enum(["circle", "triangle", "square", "hex", "bars", "diamond", "ring", "cross"]);
 export type BotGlyph = z.infer<typeof BotGlyph>;
-
-/** Data disk size of a bot that has none set: bots saved before the setting existed, and new ones. */
-export const DEFAULT_COMPUTER_DISK_MIB = 2048;
 
 export const ComputerSpec = z.object({
   enabled: z.boolean().default(true),
@@ -178,13 +176,6 @@ export const Bot = z.object({
 });
 export type Bot = z.infer<typeof Bot>;
 
-/** How long an archived bot can be restored before it is deleted for good. */
-export const BOT_ARCHIVE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-
-/** True while a bot is archived (whether or not the purge has run yet). */
-export function isArchived(bot: { archived?: Bot["archived"] }): boolean {
-  return bot.archived !== undefined;
-}
 
 // --- Conversations ----------------------------------------------------------
 

@@ -7,7 +7,7 @@
  * Model fields (`routing`, `modelPolicyId`, `pinnedTier`) are admin-only. For
  * members (`{ models: false }`) they are never read from the bot nor sent.
  */
-import { DEFAULT_COMPUTER_DISK_MIB } from "@botyard/core";
+import { DEFAULT_COMPUTER_DISK_MIB } from "@botyard/core/rules";
 import type { Bot, BotGlyph, BotInput, BotPatch, ComplexityTier, MemberBot, ModelRef, OpenRouterRouting, PublicProvider } from "@botyard/core";
 import { ApiError, errorMessage } from "../../lib/api.ts";
 

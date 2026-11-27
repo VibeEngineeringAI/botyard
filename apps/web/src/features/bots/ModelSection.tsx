@@ -1,7 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import { useId } from "react";
 import type { ComplexityTier, ModelPolicy, PublicProvider } from "@botyard/core";
-import { COMPLEXITY_ORDER } from "@botyard/core";
+import { COMPLEXITY_ORDER } from "@botyard/core/rules";
 import { cn } from "../../lib/cn.ts";
 import { Field, Select } from "../../ui/index.ts";
 import { defaultModel, defaultProvider, type ModelMode } from "./botForm.ts";

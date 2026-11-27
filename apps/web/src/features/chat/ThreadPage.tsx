@@ -1,6 +1,7 @@
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import { mayMessage, type Bot, type Computer, type Conversation } from "@botyard/core";
+import type { Bot, Computer, Conversation } from "@botyard/core";
+import { mayMessage } from "@botyard/core/rules";
 import { api, errorMessage, ApiError } from "../../lib/api.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import {

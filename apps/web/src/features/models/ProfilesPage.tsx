@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
-import { listPrice, type ModelPolicy, type ModelProfile, type PublicProvider } from "@botyard/core";
+import type { ModelPolicy, ModelProfile, PublicProvider } from "@botyard/core";
+import { listPrice } from "@botyard/core/rules";
 import { api, errorMessage, type List } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, Card, Dialog, EmptyState, Icon, IconButton, Menu, Mono, PageHeader, Pill, QueryState, Switch, Table, useToast } from "../../ui/index.ts";

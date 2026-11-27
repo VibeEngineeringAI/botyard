@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { forMemberMessage, mayMessage } from "./management.ts";
+import { forMemberMessage, mayMessage } from "./rules.ts";
 import type { Message } from "./domain.ts";
 
 it("forMemberMessage removes what names the model or provider, from the metadata and from the parts", () => {

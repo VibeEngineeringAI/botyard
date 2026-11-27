@@ -7,7 +7,8 @@ import { createMemoryHistory, createRootRoute, createRoute, createRouter, Router
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
-import { forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage, type Bot, type Checkpoint, type Conversation, type Message, type PublicUser } from "@botyard/core";
+import type { Bot, Checkpoint, Conversation, Message, PublicUser } from "@botyard/core";
+import { forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage } from "@botyard/core/rules";
 import { fixtureBots, fixtureComputers, fixtureConversations, fixtureMessages } from "../../dev/fixtures.ts";
 import { resetWorkingBots } from "../../lib/events.ts";
 import { ViewerProvider } from "../../lib/viewer.tsx";
