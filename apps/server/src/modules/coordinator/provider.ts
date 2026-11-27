@@ -1,9 +1,10 @@
+import type { PreparedDisk } from "./disk.ts";
 import type { ComputerSpec, ExecOptions, ExecResult } from "@botyard/core";
 
 export interface Guest {
   /** The data disk as booted. A provider without real disks leaves it out. */
-  disk?: { bytes: number; change: "created" | "grown" | "unchanged" | "grow-failed" };
-  exited: Promise<void>;
+  disk?: PreparedDisk;
+  exited: Promise<string | void>;
   exec(command: string, options: ExecOptions): Promise<ExecResult>;
   readFile(path: string): Promise<Uint8Array>;
   writeFile(path: string, content: string | Uint8Array): Promise<void>;

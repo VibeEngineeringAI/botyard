@@ -5,6 +5,7 @@ import { z } from "zod";
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { viewerOf } from "../../lib/auth.ts";
 import { readJson } from "../../lib/http.ts";
+import { requireChromiumImage } from "./alpine-image.ts";
 import { Coordinator, maxExecMs } from "./coordinator.ts";
 import { MockProvider } from "./mock.ts";
 import { localAddresses, parseNetAllow, type NetPolicySpec } from "./netfilter.ts";
@@ -42,7 +43,12 @@ export function coordinatorModule(provider?: ComputerProvider): ServerModule {
       if (kind !== "mock" && kind !== "unkernel") throw new Error("BOTYARD_COMPUTERS must be unkernel or mock.");
       const launcher = shirudoLauncher(ctx.config.env.BOTYARD_SHIRUDO_DISK_GUARD);
       if (launcher && kind === "mock") throw new Error("The Shirudo disk guard requires the unkernel provider.");
-      const service = new Coordinator(ctx, provider ?? (kind === "mock" ? new MockProvider() : new UnkernelProvider(networkPolicy(ctx), launcher)));
+      const alpineCpus = provider || kind === "mock" ? "1" : ctx.config.env.BOTYARD_ALPINE_VCPUS || "1";
+      if (alpineCpus !== "1" && alpineCpus !== "2") throw new Error("BOTYARD_ALPINE_VCPUS must be 1 or 2.");
+      const requireBrowser = ctx.config.env.BOTYARD_REQUIRE_CHROMIUM === "1";
+      if (!provider && kind === "unkernel" && requireBrowser) await requireChromiumImage();
+      const service = new Coordinator(ctx, provider ?? (kind === "mock" ? new MockProvider()
+        : new UnkernelProvider(networkPolicy(ctx), launcher, alpineCpus === "2" ? 2 : 1, requireBrowser)));
       await service.initialize();
       ctx.services.coordinator = service;
       ctx.onShutdown(() => service.shutdown());
