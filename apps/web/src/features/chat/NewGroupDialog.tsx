@@ -63,7 +63,10 @@ export function NewGroupDialog({ open, onClose }: { open: boolean; onClose: () =
   });
 
   const toggle = (id: string) => setPicked((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
-  const valid = picked.length >= 2;
+  // A bot archived while the dialog is open drops out of the list: it no longer counts, and isn't sent.
+  const active = new Set(activeBots(bots.data?.items ?? []).map((b) => b.id));
+  const chosen = picked.filter((id) => active.has(id));
+  const valid = chosen.length >= 2;
 
   const peopleInput = (): Pick<NewConversation, "memberIds" | "memberEmails"> => {
     if (isAdmin) return peopleIds.length ? { memberIds: peopleIds } : {};
@@ -73,7 +76,7 @@ export function NewGroupDialog({ open, onClose }: { open: boolean; onClose: () =
 
   const submit = () => {
     if (!valid) return;
-    create.mutate({ kind: "group", botIds: picked, title: name.trim() || undefined, maxBotTurns: turns, ...peopleInput() });
+    create.mutate({ kind: "group", botIds: chosen, title: name.trim() || undefined, maxBotTurns: turns, ...peopleInput() });
   };
 
   return (

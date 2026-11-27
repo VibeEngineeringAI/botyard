@@ -516,8 +516,10 @@ function deleteSummary(name: string, computer: Computer | undefined): string {
 
 /** The direct chat with an archived bot, if the viewer has one. Archived bots can't start new chats. */
 function OpenChatLink({ bot }: { bot: Bot }) {
+  const { user } = useViewer();
   const chats = useConversations();
-  const chat = chats.data?.items.find((c) => c.kind === "direct" && c.botIds[0] === bot.id);
+  // The viewer's own chat; ownerless ones from before accounts are shared and listed separately.
+  const chat = chats.data?.items.find((c) => c.kind === "direct" && c.botIds[0] === bot.id && c.ownerId === user.id);
   if (!chat) return null;
   return (
     <Link

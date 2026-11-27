@@ -38,6 +38,7 @@ import {
   changeConversation,
   createConversation,
   deleteConversation,
+  findDirect,
   findOrCreateDirect,
   getBot,
   getConversation,
@@ -394,11 +395,16 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         const viewer = viewerOf(c);
         const input = await readJson(c, ConversationInput);
         const botIds = [...new Set(input.botIds)];
-        // Opening the direct chat with an archived bot still works, so its history can be read.
-        await requireBots(ctx, botIds, input.kind === "direct" ? botIds : []);
+        const bots = await requireBots(ctx, botIds, input.kind === "direct" ? botIds : []);
         if (input.kind === "direct") {
           if (botIds.length !== 1) throw new HttpError(400, "invalid_request", "A direct conversation has exactly one bot.");
           if (input.memberIds?.length || input.memberEmails?.length) throw new HttpError(400, "invalid_request", "Only a group chat can include other people.");
+          // An archived bot's existing chat still opens, so its history can be read; no new one starts.
+          if (bots[0]!.archived) {
+            const existing = await findDirect(ctx, viewer, botIds[0]!);
+            if (!existing) throw botArchived(bots[0]!);
+            return c.json(shapeConversation(viewer, existing), 200);
+          }
           const { conversation, created } = await findOrCreateDirect(ctx, viewer, botIds[0]!, input.title);
           if (created) ctx.events.publish({ type: "conversation.changed", conversationId: conversation.id });
           return c.json(shapeConversation(viewer, conversation), created ? 201 : 200);

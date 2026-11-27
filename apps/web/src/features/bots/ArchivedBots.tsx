@@ -4,7 +4,7 @@
  * these bots); only a bot's creator or an admin may restore or delete it.
  */
 import { useQuery } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 import type { Bot } from "@botyard/core";
 import { isArchived } from "@botyard/core";
@@ -53,6 +53,12 @@ export function ArchivedColumn() {
 function ArchivedList({ bots }: { bots: Bot[] }) {
   const { mayManage } = useViewer();
   const { restore } = useBotArchive();
+  const navigate = useNavigate();
+  const pathname = useRouterState({ select: (st) => st.location.pathname });
+  // Deleting the bot whose details are open beside the list: its address would lead nowhere.
+  const leaveIfOpen = (b: Bot) => {
+    if (pathname === `/chats/bots/${b.id}`) void navigate({ to: "/chats/archived" });
+  };
   const [deleting, setDeleting] = useState<Bot | null>(null);
   const now = useNow(60_000);
   const wide = useMediaQuery(BREAKPOINTS.shell);
@@ -95,7 +101,7 @@ function ArchivedList({ bots }: { bots: Bot[] }) {
           );
         })}
       </ul>
-      <DeleteBotDialog bot={deleting ?? undefined} open={!!deleting} onClose={() => setDeleting(null)} />
+      <DeleteBotDialog bot={deleting ?? undefined} open={!!deleting} onClose={() => setDeleting(null)} onDeleted={leaveIfOpen} />
     </SwipeList>
   );
 }

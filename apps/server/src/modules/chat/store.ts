@@ -128,15 +128,24 @@ async function findOrCreate(
  * existed stay listed for everyone but are adopted only by the service
  * identity (the server's API token), which is who created them.
  */
+const directWith = (viewer: Viewer, botId: string) => (c: Conversation) =>
+  c.kind === "direct" && c.botIds.length === 1 && c.botIds[0] === botId &&
+  (c.ownerId === viewer.userId || (viewer.via === "service" && !c.ownerId));
+
 export function findOrCreateDirect(ctx: AppContext, viewer: Viewer, botId: string, title?: string) {
   return findOrCreate(
     ctx,
     directIndexFor(viewer.userId, botId),
-    (c) =>
-      c.kind === "direct" && c.botIds.length === 1 && c.botIds[0] === botId &&
-      (c.ownerId === viewer.userId || (viewer.via === "service" && !c.ownerId)),
+    directWith(viewer, botId),
     () => newConversation(ctx, { kind: "direct", botIds: [botId], ownerId: viewer.userId, ...(title ? { title } : {}) }),
   );
+}
+
+/** The caller's direct conversation with a bot, if they have one; never creates it. */
+export async function findDirect(ctx: AppContext, viewer: Viewer, botId: string): Promise<Conversation | null> {
+  const indexed = await fromIndex(ctx, directIndexFor(viewer.userId, botId));
+  if (indexed) return indexed;
+  return (await listConversations(ctx)).filter(directWith(viewer, botId)).sort((a, b) => a.createdAt - b.createdAt)[0] ?? null;
 }
 
 /**

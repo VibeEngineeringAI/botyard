@@ -67,8 +67,9 @@ describe("archiving a bot", () => {
     const refused = await h.send(chat, "hello", {}, alice);
     expect(refused.status).toBe(409);
     expect(await refused.json()).toEqual({ error: { code: "bot_archived", message: "Atlas is archived and can't answer. Restore it to chat with it again." } });
-    // The old direct chat can still be opened; a new group with it cannot.
-    await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 200, alice);
+    // The old direct chat can still be opened; a first one with it, or a new group, cannot.
+    expect((await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 200, alice)).id).toBe(chat);
+    expect((await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 409, bob)).error.code).toBe("bot_archived");
     const other = await h.addBot("Juno", { createdBy: "alice" });
     expect((await h.call("POST", "conversations", { kind: "group", botIds: [bot.id, other.id] }, 409, alice)).error.code).toBe("bot_archived");
     // Its name stays taken while it is archived.

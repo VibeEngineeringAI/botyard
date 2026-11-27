@@ -118,8 +118,8 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
     () => (isGroup ? members.filter((b) => !b.archived) : directBot ? [...bots.values()].filter((b) => mayMessage(directBot, b)) : []),
     [isGroup, members, directBot, bots],
   );
-  // A group goes on while any of its bots can answer; with all of them archived, nobody can.
-  const groupArchived = isGroup && members.length > 0 && mentionable.length === 0;
+  // A group goes on while any of its bots can answer; with all of them archived or deleted, nobody can.
+  const groupArchived = isGroup && mentionable.length === 0;
   const knownBots = useMemo(() => [...bots.values()], [bots]);
   const mentionNames = useMemo(() => [...new Set([...members, ...mentionable].map((b) => b.name))], [members, mentionable]);
   const directComputer = directBot ? computers.byBot.get(directBot.id) : undefined;

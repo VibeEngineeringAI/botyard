@@ -51,6 +51,15 @@ export function ArchivedGroupBar({ bots }: { bots: Bot[] }) {
   const { mayManage } = useViewer();
   const { restore } = useBotArchive();
   const manageable = bots.filter((b) => mayManage(b.createdBy));
+  if (bots.length === 0) {
+    return (
+      <section aria-label="No bot here can answer" className={barClass}>
+        <p className="m-0 text-[14px]">
+          <strong className="font-semibold">The bots in this chat were deleted.</strong> You can read it, but no one can answer.
+        </p>
+      </section>
+    );
+  }
   return (
     <section aria-label="Every bot here is archived" className={barClass}>
       <p className="m-0 text-[14px]">
