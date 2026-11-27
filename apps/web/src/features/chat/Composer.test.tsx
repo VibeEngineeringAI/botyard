@@ -1,10 +1,11 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ViewerProvider } from "../../lib/viewer.tsx";
 import { setApiBaseUrl } from "../../lib/connection.ts";
 import { testAdmin, testMember } from "../../test/viewers.ts";
 import { fixtureBots } from "../../dev/fixtures.ts";
+import { renderWithProviders } from "../../test/render.tsx";
 import { Composer, findMentions } from "./Composer.tsx";
 
 const [atlas, juno, , wren] = fixtureBots as [(typeof fixtureBots)[0], (typeof fixtureBots)[0], (typeof fixtureBots)[0], (typeof fixtureBots)[0]];
@@ -28,13 +29,43 @@ describe("Composer", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  it("shows the model and lets the user turn the computer off for a turn", async () => {
+  it("shows the model as plain text without management access and lets the user turn the computer off for a turn", async () => {
     const onSend = vi.fn();
     render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} computerName="atlas-01" busy={false} onSend={onSend} onStop={vi.fn()} />);
     expect(screen.getByText("anthropic/claude-sonnet-5.5")).toBeTruthy();
+    expect(screen.queryByRole("link")).toBeNull();
     await userEvent.click(screen.getByRole("switch"));
     await userEvent.type(screen.getByLabelText("Message Atlas"), "hi{Enter}");
     expect(onSend).toHaveBeenCalledWith({ text: "hi", mentions: [], useComputer: false });
+  });
+
+  it("links the desktop model to the manageable bot", async () => {
+    renderWithProviders(<Composer targetName="Atlas" mentionable={[]} bot={atlas} mayManageBot busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
+    expect((await screen.findByRole("link", { name: atlas.routing!.primary.model })).getAttribute("href")).toBe("/chats/bots/b_atlas");
+  });
+
+  it("puts the computer, queue switch and attachments in the phone options sheet", async () => {
+    const match = window.matchMedia.bind(window);
+    const media = vi.spyOn(window, "matchMedia").mockImplementation((q) => Object.defineProperty(match(q), "matches", { value: false }));
+    try {
+      const onSend = vi.fn();
+      render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} mayManageBot busy answering={[atlas]} onSend={onSend} onStop={vi.fn()} />);
+      expect(screen.queryByRole("switch")).toBeNull();
+      expect(screen.queryByText(atlas.routing!.primary.model)).toBeNull();
+      await userEvent.click(screen.getByRole("button", { name: "Message options" }));
+      const sheet = within(screen.getByRole("dialog", { name: "Message options" }));
+      const input = document.querySelector<HTMLInputElement>('dialog input[type="file"]')!;
+      const pick = vi.spyOn(input, "click");
+      await userEvent.click(sheet.getByRole("button", { name: "Attach files" }));
+      expect(pick).toHaveBeenCalledOnce();
+      await userEvent.click(sheet.getByRole("switch", { name: "Use computer" }));
+      await userEvent.click(sheet.getByRole("switch", { name: "After this answer" }));
+      await userEvent.click(sheet.getByRole("button", { name: "Close" }));
+      await userEvent.type(screen.getByLabelText("Message Atlas"), "later{Enter}");
+      expect(onSend).toHaveBeenCalledWith({ text: "later", mentions: [], useComputer: false, whenBusy: "queue" });
+    } finally {
+      media.mockRestore();
+    }
   });
 
   it("picks a bot from the @mention list with the keyboard and sends mentions in order", async () => {
@@ -76,13 +107,13 @@ describe("Composer", () => {
     expect(onSend).toHaveBeenLastCalledWith({ text: "never mind", mentions: [], useComputer: true });
   });
 
-  it("says a picked bot is asked after the current answer, and sends it to wait for that answer", async () => {
+  it("queues a picked bot without a steering hint", async () => {
     const onSend = vi.fn();
     render(<Composer targetName="Atlas" mentionable={[juno, wren]} bot={atlas} busy answering={[atlas]} onSend={onSend} onStop={vi.fn()} />);
     const box = screen.getByLabelText("Message Atlas");
     await userEvent.type(box, "@j");
     await userEvent.keyboard("{Enter}");
-    expect(screen.getByText("Atlas is working. After its current answer, Juno gets your message, then Atlas answers.")).toBeTruthy();
+    expect(screen.queryByRole("status")).toBeNull();
     await userEvent.type(box, "check staging{Enter}");
     expect(onSend).toHaveBeenCalledWith({ text: "@Juno check staging", mentions: [juno.id], useComputer: true, whenBusy: "queue" });
   });
@@ -98,7 +129,7 @@ describe("Composer", () => {
     const onSend = vi.fn();
     const onStop = vi.fn();
     render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy answering={[atlas]} onSend={onSend} onStop={onStop} />);
-    expect(screen.getByRole("status").textContent).toBe("Atlas is working. It reads your message at its next step.");
+    expect(screen.getByRole("status").textContent).toBe("Guide Atlas’s current answer.");
     const box = screen.getByLabelText("Message Atlas");
     await userEvent.type(box, "I meant Paris, Texas{Enter}");
     expect(onSend).toHaveBeenCalledWith({ text: "I meant Paris, Texas", mentions: [], useComputer: true });
@@ -111,7 +142,7 @@ describe("Composer", () => {
     const onSend = vi.fn();
     render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy answering={[atlas]} onSend={onSend} onStop={vi.fn()} />);
     await userEvent.click(screen.getByRole("switch", { name: "After this answer" }));
-    expect(screen.getByRole("status").textContent).toBe("Atlas is working. It reads your message after its current answer.");
+    expect(screen.queryByRole("status")).toBeNull();
     await userEvent.type(screen.getByLabelText("Message Atlas"), "then add tests{Enter}");
     expect(onSend).toHaveBeenCalledWith({ text: "then add tests", mentions: [], useComputer: true, whenBusy: "queue" });
     await userEvent.type(screen.getByLabelText("Message Atlas"), "and docs{Enter}");
@@ -126,9 +157,9 @@ describe("Composer", () => {
 
   it("in a group, says who reads the message and when", async () => {
     render(<Composer targetName="Launch room" group mentionable={[atlas, juno, wren]} busy={false} answering={[atlas]} onSend={vi.fn()} onStop={vi.fn()} />);
-    expect(screen.getByRole("status").textContent).toBe("The bots read your message when they have finished answering. Mention only @Atlas to reach it now.");
+    expect(screen.queryByRole("status")).toBeNull();
     await userEvent.type(screen.getByLabelText("Message Launch room"), "@Atlas use the EU numbers");
-    expect(screen.getByRole("status").textContent).toBe("Atlas reads this at its next step.");
+    expect(screen.getByRole("status").textContent).toBe("Guide Atlas’s current answer.");
   });
 });
 
@@ -175,14 +206,17 @@ describe("findMentions", () => {
     expect(onSend).toHaveBeenCalledWith({ text: "Juno said “thanks @Juno”", mentions: [], useComputer: true });
   });
 
-  it("still names a picked bot that stopped being offered while the bot was answering", async () => {
-    const { rerender } = render(<Composer targetName="Atlas" mentionable={[juno]} knownBots={[atlas, juno]} bot={atlas} busy answering={[atlas]} onSend={vi.fn()} onStop={vi.fn()} />);
+  it("still queues a picked bot that stopped being offered while the bot was answering", async () => {
+    const onSend = vi.fn();
+    const { rerender } = render(<Composer targetName="Atlas" mentionable={[juno]} knownBots={[atlas, juno]} bot={atlas} busy answering={[atlas]} onSend={onSend} onStop={vi.fn()} />);
     const box = screen.getByLabelText("Message Atlas");
     await userEvent.type(box, "@Ju");
     await userEvent.click(screen.getByRole("option", { name: /^Juno/ }));
     // Juno's creator disconnects the bots: Juno drops out of the list, the pick stays for the server to refuse plainly.
-    rerender(<Composer targetName="Atlas" mentionable={[]} knownBots={[atlas, juno]} bot={atlas} busy answering={[atlas]} onSend={vi.fn()} onStop={vi.fn()} />);
-    expect(screen.getByRole("status").textContent).toContain("Juno gets your message");
+    rerender(<Composer targetName="Atlas" mentionable={[]} knownBots={[atlas, juno]} bot={atlas} busy answering={[atlas]} onSend={onSend} onStop={vi.fn()} />);
+    expect(screen.queryByRole("status")).toBeNull();
+    await userEvent.type(box, "check{Enter}");
+    expect(onSend).toHaveBeenCalledWith(expect.objectContaining({ mentions: [juno.id], whenBusy: "queue" }));
   });
 
   it("matches whole names case-insensitively, in text order", () => {
