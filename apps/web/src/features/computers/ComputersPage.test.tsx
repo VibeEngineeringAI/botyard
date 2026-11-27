@@ -115,6 +115,19 @@ describe("ComputersPage", () => {
     ]);
   });
 
+  it("offers no Start or command on an archived bot's computer, and says why", async () => {
+    const archivedWren = { ...bot("b_wren", "Wren"), archived: { at: NOW - 1000, by: "u_ada", byName: "Ada", purgeAt: NOW + 86_400_000 } };
+    serve({ "GET /api/bots": { items: [bot("b_pike", "Pike"), bot("b_atlas", "Atlas"), archivedWren] } });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    renderWithProviders(<ComputersPage />);
+    const table = await screen.findByRole("table", { name: "Computers" });
+    const wren = within(table).getByText("wren-01").closest("tr")!;
+    expect(await within(wren).findByText("Wren is archived")).toBeTruthy();
+    expect(within(wren).queryByRole("button", { name: "Start" })).toBeNull();
+    await user.click(within(wren).getByRole("button", { name: "More actions for wren-01" }));
+    expect((screen.getByRole("menuitem", { name: "Run a command…" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
   describe("as a member", () => {
     const asMember = computers.map((c) => ({ ...c, leases: c.leases.map((l) => ({ ...l, holder: "in-use" })) }));
 

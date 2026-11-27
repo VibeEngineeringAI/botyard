@@ -13,7 +13,7 @@
  *   waiting=1        every chat has a message that was sent while a bot was answering and is not read yet
  *                    (add working=<botId> so a bot is answering)
  */
-import { forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage, forMemberStreamMetadata, type Bot, type Checkpoint, type Computer, type Conversation, type Message, type PublicUser, type PublicWebhookEndpoint, type Routine, type RoutineRun } from "@botyard/core";
+import { BOT_ARCHIVE_RETENTION_MS, forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage, forMemberStreamMetadata, type Bot, type Checkpoint, type Computer, type Conversation, type Message, type PublicUser, type PublicWebhookEndpoint, type Routine, type RoutineRun } from "@botyard/core";
 import { setFetch } from "../lib/api.ts";
 import { setThemePreference } from "../lib/theme.ts";
 import { fixtureDecisions, fixtureUsage, fixtureUsageSubject } from "./usageFixtures.ts";
@@ -26,6 +26,8 @@ interface FixtureOptions {
   auth: "signed-in" | "signed-out" | "setup";
   sso: boolean;
   waiting?: boolean;
+  /** `archive=b_atlas,b_wren`: those bots are archived, and two more archived bots (Quill, Moss) exist. */
+  archive?: string[];
 }
 function options(): FixtureOptions {
   try {
@@ -378,7 +380,35 @@ function chatStream(): Response {
 
 const isMember = () => options().as === "member";
 const streamMeta = (meta: Record<string, unknown>) => (isMember() ? forMemberStreamMetadata(meta) : meta);
-const botsFor = () => (isMember() ? fixtureBots.map((b) => forMemberBot(b) as Bot) : fixtureBots);
+/** Archive state in this tab, seeded from `archive=`; archive/restore change it until reload. */
+let archivedState: Map<string, NonNullable<Bot["archived"]>> | undefined;
+function archiveState() {
+  if (archivedState) return archivedState;
+  const DAY = 86_400_000;
+  const mark = (days: number, by = "u_ada", byName = "Ada Okafor") => {
+    const at = Date.now() - days * DAY;
+    return { at, by, byName, purgeAt: at + BOT_ARCHIVE_RETENTION_MS };
+  };
+  archivedState = new Map((options().archive ?? []).map((id) => [id, mark(3)] as const));
+  if (options().archive) {
+    archivedState.set("b_quill", mark(3));
+    archivedState.set("b_moss", mark(26, "u_sam", "Sam Reyes"));
+  }
+  return archivedState;
+}
+const archivedExtras = (): Bot[] =>
+  options().archive
+    ? [
+        { ...bot("b_quill", "Quill", "Drafts", "#B3366B", "diamond", "anthropic/claude-haiku-5.5"), createdBy: "u_ada" },
+        { ...bot("b_moss", "Moss", "Data pulls", "#7A6A12", "bars", "openai/gpt-6-mini"), createdBy: "u_sam" },
+      ]
+    : [];
+const withArchive = (b: Bot): Bot => {
+  const a = archiveState().get(b.id);
+  const { archived: _gone, ...rest } = b;
+  return a ? { ...rest, archived: a } : rest;
+};
+const botsFor = () => [...fixtureBots, ...archivedExtras()].map(withArchive).map((b) => (isMember() ? (forMemberBot(b) as Bot) : b));
 /** A message sent while a bot was answering (PROTOCOL.md §15), as the messages route lists it. */
 const waitingFor = (id: string, textOf = "Use the staging numbers, not production."): Message => ({
   ...msg(`wait_${id}`, id, user, [text(textOf)], Date.now()),
@@ -434,6 +464,15 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     return chatStream();
   }
   if (p === "/api/bots") return json({ items: botsFor() });
+  if ((m = p.match(/^\/api\/bots\/([^/]+)\/(archive|restore)$/)) && method === "POST") {
+    const id = m[1]!;
+    if (m[2] === "archive") {
+      const at = Date.now();
+      archiveState().set(id, { at, by: viewer().id, byName: viewer().name, purgeAt: at + BOT_ARCHIVE_RETENTION_MS });
+    } else archiveState().delete(id);
+    const b = botsFor().find((x) => x.id === id);
+    return b ? json(b) : json({ error: { code: "not_found", message: "That bot doesn't exist." } }, 404);
+  }
   if ((m = p.match(/^\/api\/bots\/([^/]+)$/))) {
     const b = botsFor().find((x) => x.id === m![1]);
     return b ? json(b) : json({ error: { code: "not_found", message: "That bot doesn't exist." } }, 404);
@@ -552,6 +591,7 @@ export function maybeInstallFixtures(): void {
         auth: auth === "signed-out" || auth === "setup" ? auth : "signed-in",
         sso: params.get("sso") === "1",
         waiting: params.get("waiting") === "1",
+        ...(params.get("archive") !== null ? { archive: params.get("archive")!.split(",").filter(Boolean) } : {}),
       } satisfies FixtureOptions),
     );
   }

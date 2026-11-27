@@ -159,6 +159,8 @@ export interface MenuItem {
   onSelect: () => void;
   danger?: boolean;
   disabled?: boolean;
+  /** Draws a separator line above this item. */
+  separatorBefore?: boolean;
 }
 
 interface Box {
@@ -292,7 +294,8 @@ export function Menu({ trigger, items, align = "end" }: { trigger: ReactElement<
             align === "end" ? "right-0" : "left-0",
           )}
         >
-          {items.map((item, i) => (
+          {items.map((item, i) => [
+            item.separatorBefore && <div key={`sep-${i}`} role="separator" className="my-1 h-px bg-line" />,
             <button
               key={i}
               ref={(el) => {
@@ -311,8 +314,8 @@ export function Menu({ trigger, items, align = "end" }: { trigger: ReactElement<
               )}
             >
               {item.label}
-            </button>
-          ))}
+            </button>,
+          ])}
         </div>
       )}
     </div>

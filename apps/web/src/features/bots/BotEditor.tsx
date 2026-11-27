@@ -1,11 +1,15 @@
-import { useMutation, useQueries, useQueryClient } from "@tanstack/react-query";
-import { Link, useBlocker, useNavigate, useParams } from "@tanstack/react-router";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, Navigate, useBlocker, useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Bot, BotPatch, Computer, ModelPolicy, PublicProvider } from "@botyard/core";
 import { api, ApiError, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
+import { bytes } from "../../lib/format.ts";
+import { cn } from "../../lib/cn.ts";
 import { BotAvatar, Button, Dialog, ErrorState, Icon, IconButton, ListSkeleton, Mono, PageHeader, useToast } from "../../ui/index.ts";
+import { useConversations, useNow } from "../chat/hooks.ts";
+import { activeBots, agoLabel, archiverName, DeleteBotDialog, hasSavedFiles, purgeDate, restoreHint, RETENTION_DAYS, savedBytes, useBotArchive } from "./archive.tsx";
 import { isDirty, newDraft, serverError, toDraft, toInput, toPatch, validate, type BotDraft } from "./botForm.ts";
 import { ModelSection } from "./ModelSection.tsx";
 import { ApprovalsSection, ComputerSection, IdentitySection, MessagingSection, PurposeSection } from "./Sections.tsx";
@@ -33,12 +37,20 @@ export function BotPage() {
   return <EditorLoader key={botId} botId={botId} />;
 }
 
+/** /bots/archived/$botId: the same page, beside the archived list. */
+export function ArchivedBotPage() {
+  const { botId } = useParams({ from: "/bots/archived/$botId" });
+  return <EditorLoader key={botId} botId={botId} archivedRoute />;
+}
+
 export function NewBotPage() {
   return <EditorLoader key="new" />;
 }
 
-function EditorLoader({ botId }: { botId?: string }) {
+function EditorLoader({ botId, archivedRoute = false }: { botId?: string; archivedRoute?: boolean }) {
   const { isAdmin } = useViewer();
+  // Once the editor is up it decides when to move (it may hold unsaved changes).
+  const editorShown = useRef(false);
   const { bot, providers, bots, computers, policies, required } = useEditorData(botId, isAdmin);
   const failed = required.find((q) => q.error);
   if (failed) {
@@ -62,13 +74,31 @@ function EditorLoader({ botId }: { botId?: string }) {
       </main>
     );
   }
+  // An archived bot is shown beside the archived list, an active one beside the roster.
+  if (bot.data && !!bot.data.archived !== archivedRoute && !editorShown.current) {
+    return bot.data.archived ? (
+      <Navigate to="/bots/archived/$botId" params={{ botId: bot.data.id }} replace />
+    ) : (
+      <Navigate to="/bots/$botId" params={{ botId: bot.data.id }} replace />
+    );
+  }
+  editorShown.current = true;
   const computer = botId ? computers.data?.items.find((c) => c.botId === botId) : undefined;
-  return <BotEditor bot={bot.data} providers={providers.data?.items ?? []} policies={policies.data?.items} bots={bots.data!.items} computer={computer} />;
+  return (
+    <BotEditor
+      bot={bot.data}
+      providers={providers.data?.items ?? []}
+      policies={policies.data?.items}
+      bots={bots.data!.items}
+      computer={computer}
+      archivedRoute={archivedRoute}
+    />
+  );
 }
 
-function BackToList() {
+function BackToList({ archived = false }: { archived?: boolean }) {
   return (
-    <Link to="/bots" aria-label="All bots" className="-ml-2 flex size-11 items-center justify-center rounded-control text-ink hover:bg-sunken shell:hidden">
+    <Link to={archived ? "/bots/archived" : "/bots"} aria-label={archived ? "Archived bots" : "All bots"} className="-ml-2 flex size-11 items-center justify-center rounded-control text-ink hover:bg-sunken shell:hidden">
       <Icon.Back size={18} />
     </Link>
   );
@@ -83,12 +113,18 @@ export interface BotEditorProps {
   policies?: ModelPolicy[];
   bots: Bot[];
   computer?: Computer;
+  /** Shown at /bots/archived/$botId. When the bot is archived or restored, the editor moves to the other address unless it holds unsaved changes. */
+  archivedRoute?: boolean;
 }
 
-export function BotEditor({ bot, providers, policies, bots, computer }: BotEditorProps) {
-  const { isAdmin, mayManage } = useViewer();
+export function BotEditor({ bot, providers, policies, bots, computer, archivedRoute = false }: BotEditorProps) {
+  const { isAdmin, mayManage, user } = useViewer();
   // Everyone may chat with any bot; changing or deleting it needs its creator or an admin (403 `not_owner` otherwise).
-  const readOnly = !!bot && !mayManage(bot.createdBy);
+  const canManage = !!bot && mayManage(bot.createdBy);
+  // An archived bot can't be changed (409 `archived`) until it is restored.
+  const archived = bot?.archived ? bot : undefined;
+  const readOnly = !!bot && (!canManage || !!archived);
+  const { archive } = useBotArchive();
   const scope = { models: isAdmin };
   const client = useQueryClient();
   const navigate = useNavigate();
@@ -103,6 +139,7 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
   const [submitted, setSubmitted] = useState(false);
   const [saveError, setSaveError] = useState<{ message: string; field?: string } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmArchive, setConfirmArchive] = useState(false);
   const [changedElsewhere, setChangedElsewhere] = useState<Bot | null>(null);
 
   const dirty = isDirty(baselineDraft, draft, providers, scope);
@@ -165,18 +202,6 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
     onError: (err) => setSaveError(serverError(err)),
   });
 
-  const remove = useMutation({
-    mutationFn: () => api.bots.remove(baseline!.id),
-    onSuccess: () => {
-      client.removeQueries({ queryKey: qk.bots.detail(baseline!.id) });
-      void client.invalidateQueries({ queryKey: qk.bots.all });
-      void client.invalidateQueries({ queryKey: qk.conversations.all });
-      toast.success(`${baseline!.name} deleted.`);
-      leaving.current = true;
-      void navigate({ to: "/bots" });
-    },
-  });
-
   const restart = useMutation({
     mutationFn: () => api.bots.restartSetup(baseline!.id),
     onSuccess: (saved) => {
@@ -217,17 +242,30 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
     setSaveError(null);
   };
 
+  // Archived (here or anywhere) or restored: move beside the matching list. With unsaved
+  // changes it stays, read-only while archived, until they are discarded or it is restored.
+  useEffect(() => {
+    if (!bot || !!bot.archived === archivedRoute || dirty) return;
+    leaving.current = true;
+    void navigate(
+      bot.archived
+        ? { to: "/bots/archived/$botId", params: { botId: bot.id }, replace: true }
+        : { to: "/bots/$botId", params: { botId: bot.id }, replace: true },
+    );
+  }, [bot?.archived, archivedRoute, dirty]);
+
   const name = baseline?.name ?? "";
   const problemCount = submitted ? Object.keys(clientErrors).length : 0;
-  const others = bots.filter((b) => b.id !== baseline?.id);
+  // Archived bots can't be messaged: offer only active ones, but keep any already allowed so they can be unticked.
+  const others = activeBots(bots, draft.canMessage).filter((b) => b.id !== baseline?.id);
 
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-ground">
       <PageHeader
         leading={
           <>
-            <BackToList />
-            <BotAvatar color={draft.color} glyph={draft.glyph} />
+            <BackToList archived={!!archived} />
+            <BotAvatar color={draft.color} glyph={draft.glyph} className={cn(archived && "opacity-50")} />
           </>
         }
         title={baseline ? (readOnly ? name : `Edit ${name}`) : "New bot"}
@@ -235,12 +273,13 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
         actions={
           <>
             {dirty && <span className="hidden text-[12px] text-subtle wide:inline">Unsaved changes</span>}
-            {baseline && (
+            {archived && <OpenChatLink bot={archived} />}
+            {baseline && !archived && (
               <IconButton label={`Message ${name}`} variant="secondary" disabled={message.isPending} onClick={() => message.mutate()} className="shell:hidden">
                 <Icon.Chats size={16} />
               </IconButton>
             )}
-            {baseline && (
+            {baseline && !archived && (
               <Button icon={<Icon.Chats size={16} />} loading={message.isPending} onClick={() => message.mutate()} className="max-shell:hidden">
                 Message
               </Button>
@@ -270,7 +309,30 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
           }}
           className="mx-auto flex w-full max-w-[1120px] flex-col gap-4 p-4 shell:gap-5 shell:p-6"
         >
-          {readOnly && (
+          {archived && <ArchivedBanner bot={archived} canManage={canManage} computer={computer} onDelete={() => setConfirmDelete(true)} />}
+          {archived && dirty && (
+            <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-panel border border-danger bg-surface px-4 py-3 text-[13px]">
+              <span className="flex min-w-0 flex-1 items-start gap-2">
+                <Icon.Alert size={16} className="mt-0.5 shrink-0 text-danger" />
+                <span>
+                  {name} was archived while you were editing, so your changes can't be saved.{" "}
+                  {canManage ? "Restore it to keep them, or discard them." : "They are shown below until you discard them."}
+                </span>
+              </span>
+              <Button size="sm" onClick={discard}>
+                Discard changes
+              </Button>
+            </div>
+          )}
+          {archived && (
+            <p role="note" className="m-0 flex items-start gap-2 rounded-panel border border-line bg-surface px-4 py-3 text-[13px]">
+              <Icon.Info size={16} className="mt-0.5 shrink-0 text-accent" />
+              <span>
+                An archived bot can't be changed. {canManage ? "Restore it first. " : ""}Its name stays taken while it's archived, so a new bot can't be called {name}.
+              </span>
+            </p>
+          )}
+          {readOnly && !archived && (
             <p role="note" className="m-0 flex items-start gap-2 rounded-panel border border-line bg-surface px-4 py-3 text-[13px]">
               <Icon.Info size={16} className="mt-0.5 shrink-0 text-accent" />
               <span>
@@ -364,15 +426,43 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
                 {baseline && !readOnly && (
                   <section aria-labelledby={`${formId}-danger`} className="order-6 flex flex-col gap-3 rounded-panel border border-line bg-surface p-4 shell:p-5">
                     <h2 id={`${formId}-danger`} className="m-0 label-caps">
-                      Delete
+                      Archive or delete
                     </h2>
-                    <p className="m-0 text-[13px] text-subtle">
-                      Removes {name} from the workspace. Its chats stay readable; routines and webhooks that use it stop working.
-                    </p>
-                    <Button variant="danger" className="self-start" onClick={() => setConfirmDelete(true)}>
-                      Delete {name}
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <div className="flex min-w-[220px] flex-1 flex-col gap-0.5">
+                        <strong className="text-[14px] font-semibold">Archive {name}</strong>
+                        <span className="text-[13px] text-subtle">
+                          {name} stops answering, its routines pause and its computer shuts down with its files saved. Its chats stay.{" "}
+                          {baseline.createdBy === user.id ? "You" : baseline.createdBy ? "Its creator" : "An admin"}
+                          {baseline.createdBy ? " or an admin" : ""} can restore it within {RETENTION_DAYS} days; after that it's deleted for good.
+                        </span>
+                      </div>
+                      <Button
+                        icon={<Icon.Archive size={16} />}
+                        loading={archive.isPending}
+                        onClick={() => (dirty ? setConfirmArchive(true) : archive.mutate(baseline))}
+                      >
+                        Archive {name}
+                      </Button>
+                    </div>
+                    <div role="separator" className="h-px bg-line" />
+                    <div className="flex flex-wrap items-center gap-3">
+                      <div className="flex min-w-[220px] flex-1 flex-col gap-0.5">
+                        <strong className="text-[14px] font-semibold">Delete permanently</strong>
+                        <span className="text-[13px] text-subtle">
+                          {deleteSummary(name, computer)} Chats with {name} stay readable. This can't be undone.
+                        </span>
+                      </div>
+                      <Button variant="danger" onClick={() => setConfirmDelete(true)}>
+                        Delete {name}…
+                      </Button>
+                    </div>
                   </section>
+                )}
+                {archived && (
+                  <div className="order-6">
+                    <WhileArchived bot={archived} computer={computer} />
+                  </div>
                 )}
               </div>
             </div>
@@ -380,31 +470,38 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
         </form>
       </div>
 
-      <Dialog
+      <DeleteBotDialog
+        bot={baseline}
         open={confirmDelete}
-        onClose={() => {
-          setConfirmDelete(false);
-          remove.reset();
+        onClose={() => setConfirmDelete(false)}
+        onDeleted={() => {
+          leaving.current = true;
+          void navigate({ to: archived ? "/bots/archived" : "/bots" });
         }}
-        title={`Delete ${name}?`}
-        description="This can't be undone."
+      />
+
+      <Dialog
+        open={confirmArchive}
+        onClose={() => setConfirmArchive(false)}
+        title="Discard your changes and archive?"
+        description={`Your unsaved changes to ${name} will be lost.`}
         footer={
           <>
-            <Button onClick={() => setConfirmDelete(false)}>Cancel</Button>
-            <Button variant="danger" loading={remove.isPending} onClick={() => remove.mutate()}>
-              Delete bot
+            <Button onClick={() => setConfirmArchive(false)}>Keep editing</Button>
+            <Button
+              variant="danger"
+              onClick={() => {
+                setConfirmArchive(false);
+                discard();
+                if (baseline) archive.mutate(baseline);
+              }}
+            >
+              Discard and archive
             </Button>
           </>
         }
       >
-        <p className="m-0 text-[14px]">
-          {name} will be removed from the roster and can no longer be messaged. Existing chats with it stay in your history.
-        </p>
-        {remove.error && (
-          <p role="alert" className="m-0 mt-3 text-[13px] text-danger">
-            {errorMessage(remove.error)}
-          </p>
-        )}
+        <p className="m-0 text-[14px]">An archived bot can't be changed. Save first if you want to keep them, then archive it.</p>
       </Dialog>
 
       <Dialog
@@ -424,5 +521,115 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
         <p className="m-0 text-[14px]">Save first if you want to keep them.</p>
       </Dialog>
     </main>
+  );
+}
+
+/** The first sentence about deleting, with the size of the saved files when it is known. */
+function deleteSummary(name: string, computer: Computer | undefined): string {
+  const size = savedBytes(computer);
+  if (size !== undefined) return `Erases its computer and ${bytes(size)} of saved files now, and the routines that use ${name} stop for good.`;
+  return `Erases its computer and saved files now, and the routines that use ${name} stop for good.`;
+}
+
+/** The direct chat with an archived bot, if the viewer has one. Archived bots can't start new chats. */
+function OpenChatLink({ bot }: { bot: Bot }) {
+  const chats = useConversations();
+  const chat = chats.data?.items.find((c) => c.kind === "direct" && c.botIds[0] === bot.id);
+  if (!chat) return null;
+  return (
+    <Link
+      to="/chats/$conversationId"
+      params={{ conversationId: chat.id }}
+      className="inline-flex h-9 items-center gap-1.5 rounded-control border border-line bg-surface px-3 text-[13px] font-medium text-ink hover:bg-sunken hover:no-underline"
+    >
+      <Icon.Chats size={16} />
+      Open chat
+    </Link>
+  );
+}
+
+/** Routines the viewer can see that the archive paused. Members see only their own. */
+function usePausedRoutines(botId: string) {
+  const routines = useQuery({ queryKey: qk.routines.list, queryFn: api.routines.list, retry: false });
+  return routines.data ? routines.data.items.filter((r) => r.botId === botId && r.pausedByArchive) : undefined;
+}
+
+/** "Archived 3 days ago by you", when it goes for good, and Restore / Delete now for those who may. */
+function ArchivedBanner({ bot, canManage, computer, onDelete }: { bot: Bot; canManage: boolean; computer?: Computer; onDelete: () => void }) {
+  const { user, isAdmin } = useViewer();
+  const { restore } = useBotArchive();
+  const now = useNow(60_000);
+  const paused = usePausedRoutines(bot.id);
+  // Members see only their own routines, so they get no count.
+  const gains = [
+    hasSavedFiles(computer) && "brings back its saved files",
+    isAdmin && paused
+      ? paused.length > 0 && `starts its ${paused.length === 1 ? "1 paused routine" : `${paused.length} paused routines`} again`
+      : "starts the routines it paused again",
+  ].filter((x): x is string => !!x);
+  const restoring = gains.length ? `Restoring ${gains.join(" and ")}.` : "";
+  return (
+    <section aria-label={`${bot.name} is archived`} className="flex flex-wrap items-center gap-4 rounded-panel border border-line bg-surface px-5 py-4">
+      <Icon.Archive size={22} strokeWidth={1.8} className="shrink-0 text-subtle" />
+      <div className="flex min-w-[240px] flex-[1_1_320px] flex-col gap-0.5">
+        <strong className="text-[15px] font-semibold">
+          Archived {agoLabel(bot.archived!.at, now)} by {archiverName(bot, user.id)}
+        </strong>
+        <span className="text-[13px] text-subtle">
+          {bot.name} is deleted for good on {purgeDate(bot, true)} unless it's restored.{" "}
+          {canManage ? restoring : restoreHint(bot)}
+        </span>
+      </div>
+      {canManage && (
+        <div className="flex flex-wrap gap-2">
+          <Button variant="primary" icon={<Icon.Restore size={16} />} loading={restore.isPending} onClick={() => restore.mutate({ bot })}>
+            Restore {bot.name}
+          </Button>
+          <Button variant="danger" onClick={onDelete}>
+            Delete now…
+          </Button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+/** What is stopped while a bot is archived. */
+function WhileArchived({ bot, computer }: { bot: Bot; computer?: Computer }) {
+  const paused = usePausedRoutines(bot.id);
+  const size = savedBytes(computer);
+  const hasComputer = !!computer || bot.computer.enabled;
+  return (
+    <section aria-label="While it's archived" className="flex flex-col gap-3 rounded-panel border border-line bg-surface p-4 shell:p-5">
+      <h2 className="m-0 label-caps">While it's archived</h2>
+      <ul className="m-0 flex flex-col gap-1.5 pl-[18px] text-[13px]">
+        <li>
+          {!hasComputer
+            ? "It has no computer, so nothing is kept for it."
+            : hasSavedFiles(computer)
+              ? `Its computer is stopped. Its files are kept${size !== undefined ? ` (${bytes(size)})` : ""} and count toward storage.`
+              : "Its computer is stopped. It has no saved files."}
+        </li>
+        <li>
+          {paused && paused.length > 0 ? (
+            <>
+              {paused.length === 1 ? "Its routine " : "Its routines "}
+              {paused.map((r, i) => (
+                <span key={r.id}>
+                  {i > 0 && (i === paused.length - 1 ? " and " : ", ")}
+                  <strong className="font-semibold">{r.name}</strong>
+                </span>
+              ))}
+              {paused.length === 1 ? " is paused." : " are paused."}
+            </>
+          ) : (
+            "Its routines are paused."
+          )}{" "}
+          Webhooks that send to {bot.name} answer that the bot is archived.
+        </li>
+        <li>Other bots can't message it, and it doesn't answer in group chats.</li>
+        <li>Chats stay readable for everyone who was in them.</li>
+      </ul>
+    </section>
   );
 }

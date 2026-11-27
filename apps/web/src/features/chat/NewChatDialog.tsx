@@ -9,6 +9,7 @@ import { useViewer } from "../../lib/viewer.tsx";
 import { BotAvatar, Button, Checkbox, Dialog, EmptyState, Field, Icon, Input, QueryState, useToast } from "../../ui/index.ts";
 import { parseEmails, unknownAddresses, useDirectory } from "./people.ts";
 import { useBots } from "./hooks.ts";
+import { activeBots } from "../bots/archive.tsx";
 import { BotSubtitleLine } from "./BotSubtitle.tsx";
 
 type Mode = "direct" | "group";
@@ -120,7 +121,7 @@ export function NewChatDialog({ open, onClose }: { open: boolean; onClose: () =>
           <legend className="mb-1.5 text-[13px] font-medium">{mode === "direct" ? "Pick a bot" : "Pick two or more bots"}</legend>
           <QueryState
             query={bots}
-            isEmpty={(d) => d.items.length === 0}
+            isEmpty={(d) => activeBots(d.items).length === 0}
             empty={
               <EmptyState icon={<Icon.Bots />} title="No bots yet" action={<Link to="/bots" onClick={close}>Create a bot</Link>}>
                 A chat needs at least one bot.
@@ -129,7 +130,7 @@ export function NewChatDialog({ open, onClose }: { open: boolean; onClose: () =>
           >
             {(d) => (
               <ul className="m-0 flex max-h-[280px] list-none flex-col gap-0.5 overflow-y-auto p-0">
-                {d.items.map((b) => (
+                {activeBots(d.items).map((b) => (
                   <BotOption key={b.id} bot={b} multi={mode === "group"} checked={picked.includes(b.id)} onToggle={() => toggle(b.id)} />
                 ))}
               </ul>

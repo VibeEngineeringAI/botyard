@@ -1,12 +1,29 @@
-import { useQuery } from "@tanstack/react-query";
-import { Link, Outlet, useRouterState } from "@tanstack/react-router";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 import type { Bot, Computer, ModelPolicy, PublicProvider } from "@botyard/core";
-import { api } from "../../lib/api.ts";
+import { api, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
+import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
-import { BotAvatar, ColumnHeader, EmptyState, Icon, Input, QueryState, computerStateView, toneText } from "../../ui/index.ts";
+import {
+  BotAvatar,
+  ColumnHeader,
+  EmptyState,
+  Icon,
+  IconButton,
+  Input,
+  Menu,
+  QueryState,
+  SwipeList,
+  SwipeRow,
+  computerStateView,
+  toneText,
+  useToast,
+} from "../../ui/index.ts";
+import { activeBots, DeleteBotDialog, useBotArchive } from "./archive.tsx";
+import { ArchivedColumn } from "./ArchivedBots.tsx";
 
 /**
  * /bots: the 280px roster column + the selected bot's editor (or the new-bot
@@ -14,11 +31,12 @@ import { BotAvatar, ColumnHeader, EmptyState, Icon, Input, QueryState, computerS
  */
 export function BotsPage() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const inDetail = /^\/bots\/[^/]+/.test(pathname);
+  const onArchived = /^\/bots\/archived(\/|$)/.test(pathname);
+  const inDetail = onArchived ? /^\/bots\/archived\/[^/]+/.test(pathname) : /^\/bots\/[^/]+/.test(pathname);
   return (
     <div className="flex min-w-0 flex-1">
       <div className={cn("w-full shrink-0 border-line shell:flex shell:w-[280px] shell:border-r", inDetail ? "hidden" : "flex")}>
-        <BotRoster />
+        {onArchived ? <ArchivedColumn /> : <BotRoster />}
       </div>
       <div className={cn("min-w-0 flex-1", inDetail ? "flex" : "hidden shell:flex")}>
         <Outlet />
@@ -55,6 +73,8 @@ function BotRoster() {
   const policies = useQuery({ queryKey: qk.models.policies, queryFn: api.models.policies, enabled: isAdmin, retry: false });
   const computers = useQuery({ queryKey: qk.computers.list, queryFn: api.computers.list, retry: false });
   const [search, setSearch] = useState("");
+  const active = useMemo(() => activeBots(bots.data?.items ?? []), [bots.data]);
+  const archivedCount = (bots.data?.items.length ?? 0) - active.length;
   const providerById = useMemo(() => new Map((providers.data?.items ?? []).map((p) => [p.id, p])), [providers.data]);
   const policyById = useMemo(() => new Map((policies.data?.items ?? []).map((p) => [p.id, p])), [policies.data]);
   const computerByBot = useMemo(() => new Map((computers.data?.items ?? []).map((c) => [c.botId, c])), [computers.data]);
@@ -73,7 +93,8 @@ function BotRoster() {
         </Link>
         }
       />
-      {(bots.data?.items.length ?? 0) > 5 && (
+      {/* Stays while it holds a search, so a filter is never applied without its box. */}
+      {(active.length > 5 || search !== "") && (
         <div className="px-4 pb-1 pt-3 max-shell:border-b max-shell:border-line max-shell:pb-3 max-shell:pt-1">
           <label htmlFor="bot-search" className="sr-only">
             Search bots
@@ -99,8 +120,25 @@ function BotRoster() {
             </EmptyState>
           }
         >
-          {(data) => (
-            <RosterList bots={data.items} models={isAdmin ? { providers: providerById, policies: policyById } : undefined} computers={computerByBot} search={search} />
+          {() => (
+            <>
+              {active.length === 0 ? (
+                <EmptyState
+                  icon={<Icon.Bots />}
+                  title="No active bots"
+                  action={
+                    <Link to="/bots/new" className="text-[13px] font-medium">
+                      Create a bot
+                    </Link>
+                  }
+                >
+                  Every bot here is archived. Restore one from the Archived list, or create a new one.
+                </EmptyState>
+              ) : (
+                <RosterList bots={active} models={isAdmin ? { providers: providerById, policies: policyById } : undefined} computers={computerByBot} search={search} />
+              )}
+              {archivedCount > 0 && <ArchivedLink count={archivedCount} />}
+            </>
           )}
         </QueryState>
       </nav>
@@ -115,18 +153,95 @@ interface ModelInfo {
 }
 
 function RosterList({ bots, models, computers, search }: { bots: Bot[]; models?: ModelInfo; computers: ReadonlyMap<string, Computer>; search: string }) {
+  const wide = useMediaQuery(BREAKPOINTS.shell);
+  const { mayManage } = useViewer();
+  const { archive } = useBotArchive();
+  const [deleting, setDeleting] = useState<Bot | null>(null);
+  const message = useMessageBot();
   const q = search.trim().toLowerCase();
   const haystack = (b: Bot) => `${b.name} ${b.role} ${models ? modelText(b, models) : ""}`.toLowerCase();
   const shown = q ? bots.filter((b) => haystack(b).includes(q)) : bots;
   if (shown.length === 0) return <p className="m-0 px-4 py-6 text-center text-[13px] text-subtle">No bots match “{search}”.</p>;
   return (
-    <ul className="m-0 flex list-none flex-col gap-0.5 p-2 max-shell:p-0">
-      {shown.map((b) => (
-        <li key={b.id}>
-          <RosterRow bot={b} models={models} computer={computers.get(b.id)} />
-        </li>
-      ))}
-    </ul>
+    <SwipeList>
+      <ul className="m-0 flex list-none flex-col gap-0.5 p-2 max-shell:p-0">
+        {shown.map((b) => {
+          const manage = mayManage(b.createdBy);
+          return (
+            <li key={b.id} className="group relative">
+              <SwipeRow
+                id={b.id}
+                actions={
+                  manage
+                    ? [
+                        { key: "delete", label: "Delete", tone: "delete", icon: <Icon.Trash size={20} strokeWidth={1.9} />, onSelect: () => setDeleting(b) },
+                        { key: "archive", label: "Archive", tone: "archive", icon: <Icon.Archive size={20} strokeWidth={1.9} />, onSelect: () => archive.mutate(b) },
+                      ]
+                    : []
+                }
+              >
+                <RosterRow bot={b} models={models} computer={computers.get(b.id)} hasMenu={manage && wide} />
+              </SwipeRow>
+              {manage && wide && (
+                <div className="absolute right-1.5 top-1.5 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 has-[[aria-expanded=true]]:opacity-100">
+                  <Menu
+                    trigger={
+                      <IconButton label={`Actions for ${b.name}`} size="sm">
+                        <Icon.More size={16} />
+                      </IconButton>
+                    }
+                    items={[
+                      { label: `Message ${b.name}`, onSelect: () => message.mutate(b) },
+                      { label: "Archive", onSelect: () => archive.mutate(b) },
+                      { label: "Delete permanently…", danger: true, separatorBefore: true, onSelect: () => setDeleting(b) },
+                    ]}
+                  />
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      <DeleteBotDialog bot={deleting ?? undefined} open={!!deleting} onClose={() => setDeleting(null)} />
+    </SwipeList>
+  );
+}
+
+/** Opens (or starts) the direct chat with a bot. */
+function useMessageBot() {
+  const client = useQueryClient();
+  const navigate = useNavigate();
+  const toast = useToast();
+  return useMutation({
+    // The server returns the existing direct chat with this bot when there is one.
+    mutationFn: (bot: Bot) => api.conversations.create({ kind: "direct", botIds: [bot.id] }),
+    onSuccess: (c) => {
+      void client.invalidateQueries({ queryKey: qk.conversations.list });
+      void navigate({ to: "/chats/$conversationId", params: { conversationId: c.id } });
+    },
+    onError: (err) => toast.error(errorMessage(err)),
+  });
+}
+
+/** The last row of the roster: how many bots are archived, opening their list. */
+function ArchivedLink({ count }: { count: number }) {
+  return (
+    <div className="px-2 pb-2 max-shell:p-0">
+      <Link
+        to="/bots/archived"
+        className={cn(
+          "flex min-h-10 items-center gap-2.5 rounded-control px-2.5 text-ink hover:bg-sunken hover:no-underline",
+          "max-shell:min-h-14 max-shell:gap-3 max-shell:rounded-none max-shell:border-b max-shell:border-line max-shell:px-4",
+        )}
+      >
+        <span className="flex w-8 justify-center text-subtle max-shell:w-10">
+          <Icon.Archive size={20} strokeWidth={1.8} />
+        </span>
+        <span className="flex-1 font-medium">Archived</span>
+        <span className="font-mono text-[13px] text-subtle">{count}</span>
+        <Icon.ChevronRight size={16} className="text-subtle" />
+      </Link>
+    </div>
   );
 }
 
@@ -138,7 +253,7 @@ function modelText(bot: Bot, models: ModelInfo): string {
   return fallback ? `${fallback.name} (default)` : "Default policy";
 }
 
-function RosterRow({ bot, models, computer }: { bot: Bot; models?: ModelInfo; computer?: Computer }) {
+function RosterRow({ bot, models, computer, hasMenu }: { bot: Bot; models?: ModelInfo; computer?: Computer; hasMenu?: boolean }) {
   const view = bot.computer.enabled ? computerStateView[computer?.state ?? "stopped"] : computerStateView.none;
   return (
     <Link
@@ -154,7 +269,7 @@ function RosterRow({ bot, models, computer }: { bot: Bot; models?: ModelInfo; co
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex items-baseline justify-between gap-2">
           <strong className="truncate font-semibold">{bot.name}</strong>
-          <span className={cn("shrink-0 text-[12px] font-medium", toneText[view.tone])}>{view.label}</span>
+          <span className={cn("shrink-0 text-[12px] font-medium", toneText[view.tone], hasMenu && "group-focus-within:invisible group-hover:invisible")}>{view.label}</span>
         </span>
         {bot.role && <span className="truncate text-[13px] text-subtle">{bot.role}</span>}
         {models && <ModelLine bot={bot} models={models} />}

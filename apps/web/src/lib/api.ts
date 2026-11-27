@@ -325,6 +325,11 @@ export const api = {
     create: (input: BotInput) => post<Bot>("/api/bots", input),
     update: (id: string, input: BotPatch) => patch<Bot>(`/api/bots/${enc(id)}`, input),
     remove: (id: string) => del(`/api/bots/${enc(id)}`),
+    /** Stops it answering, pauses its routines and stops its computer with its files saved. Idempotent. */
+    archive: (id: string) => post<Bot>(`/api/bots/${enc(id)}/archive`),
+    /** Undoes `archive` until `archived.purgeAt`; 404 after that. Idempotent. */
+    /** With `archivedAt`, restores only that archive (409 `changed` otherwise). */
+    restore: (id: string, archivedAt?: number) => post<Bot>(`/api/bots/${enc(id)}/restore`, archivedAt === undefined ? undefined : { archivedAt }),
     /** Back to the first-run instructions: the bot asks again what it is for. */
     restartSetup: (id: string) => post<Bot>(`/api/bots/${enc(id)}/setup/restart`),
     capabilities: (id: string) => get<BotCapabilities>(`/api/bots/${enc(id)}/capabilities`),

@@ -8,6 +8,8 @@ export interface ApprovalCardProps {
   computerName?: string;
   /** Sends the answer. Rejects with an error the card shows inline. */
   onRespond: (approved: boolean) => Promise<void>;
+  /** Set when no answer can be sent (its bot is archived): shown instead of the buttons. */
+  blockedReason?: string;
 }
 
 const bodyKeys = ["body", "text", "message", "content", "prompt"];
@@ -35,7 +37,7 @@ function scalar(v: unknown): string | undefined {
 }
 
 /** A pending tool call the user must approve or deny. */
-export function ApprovalCard({ view, botName, computerName, onRespond }: ApprovalCardProps) {
+export function ApprovalCard({ view, botName, computerName, onRespond, blockedReason }: ApprovalCardProps) {
   const [pending, setPending] = useState<"approve" | "deny" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const { icon, title } = describe(view, botName, computerName);
@@ -114,7 +116,8 @@ export function ApprovalCard({ view, botName, computerName, onRespond }: Approva
           {error}
         </p>
       )}
-      {!answered && (
+      {!answered && blockedReason && <p className="m-0 text-[13px] text-subtle">{blockedReason}</p>}
+      {!answered && !blockedReason && (
         <div className="flex flex-wrap gap-2 max-shell:[&>button]:flex-1">
           <Button variant="primary" loading={pending === "approve"} disabled={pending !== null} onClick={() => void respond(true)}>
             Approve

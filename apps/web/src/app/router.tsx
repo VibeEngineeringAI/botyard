@@ -8,7 +8,8 @@ import { Shell } from "./Shell.tsx";
 import { ChatsLayout, ChatsIndex } from "../features/chat/ChatsLayout.tsx";
 import { ThreadPage } from "../features/chat/ThreadPage.tsx";
 import { BotsPage, BotsIndex } from "../features/bots/BotsPage.tsx";
-import { BotPage, NewBotPage } from "../features/bots/BotEditor.tsx";
+import { ArchivedBotPage, BotPage, NewBotPage } from "../features/bots/BotEditor.tsx";
+import { ArchivedIndex } from "../features/bots/ArchivedBots.tsx";
 import { ComputersPage } from "../features/computers/ComputersPage.tsx";
 import { RoutinesPage, RoutinesIndex } from "../features/routines/RoutinesPage.tsx";
 import { NewRoutinePage, RoutineDetailPage } from "../features/routines/RoutineEditor.tsx";
@@ -63,6 +64,8 @@ const botsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/bots", 
 const botsIndexRoute = createRoute({ getParentRoute: () => botsRoute, path: "/", component: BotsIndex });
 const botNewRoute = createRoute({ getParentRoute: () => botsRoute, path: "new", component: NewBotPage });
 const botRoute = createRoute({ getParentRoute: () => botsRoute, path: "$botId", component: BotPage });
+const botsArchivedRoute = createRoute({ getParentRoute: () => botsRoute, path: "archived", component: ArchivedIndex });
+const archivedBotRoute = createRoute({ getParentRoute: () => botsRoute, path: "archived/$botId", component: ArchivedBotPage });
 const computersRoute = createRoute({ getParentRoute: () => rootRoute, path: "/computers", component: ComputersPage });
 const routinesRoute = createRoute({ getParentRoute: () => rootRoute, path: "/routines", component: RoutinesPage });
 const routinesIndexRoute = createRoute({ getParentRoute: () => routinesRoute, path: "/", component: RoutinesIndex });
@@ -92,7 +95,7 @@ const children = [
   setupRoute,
   authCallbackRoute,
   chatsRoute.addChildren([chatsIndexRoute, threadRoute]),
-  botsRoute.addChildren([botsIndexRoute, botNewRoute, botRoute]),
+  botsRoute.addChildren([botsIndexRoute, botNewRoute, botsArchivedRoute, archivedBotRoute, botRoute]),
   computersRoute,
   routinesRoute.addChildren([routinesIndexRoute, routineNewRoute, routineRoute]),
   webhooksRoute.addChildren([webhooksIndexRoute, webhookNewRoute, webhookRoute]),
