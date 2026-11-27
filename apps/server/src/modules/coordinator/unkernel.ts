@@ -32,10 +32,12 @@ export class UnkernelProvider implements ComputerProvider {
   private readonly children = new Set<ChildProcess>();
   private readonly network: () => Promise<NetPolicySpec>;
   private readonly launcher?: string;
+  private readonly alpineCpus: 1 | 2;
   /** `network` is asked at each boot, so the server's current addresses are refused. */
-  constructor(network: () => Promise<NetPolicySpec>, launcher?: string) {
+  constructor(network: () => Promise<NetPolicySpec>, launcher?: string, alpineCpus: 1 | 2 = 1) {
     this.network = network;
     this.launcher = launcher;
+    this.alpineCpus = alpineCpus;
   }
   renewHostLease(remainingMs: number) {
     for (const child of this.children) {
@@ -109,7 +111,7 @@ export class UnkernelProvider implements ComputerProvider {
     let prepared: PreparedDisk;
     try {
       if (ready) await deadline(ready, bootTimeout, guardFailure);
-      prepared = await rpc<PreparedDisk>({ op: "boot", spec, disk, net }, bootTimeout);
+      prepared = await rpc<PreparedDisk>({ op: "boot", spec, disk, net, cpus: spec.distro === "alpine" ? this.alpineCpus : 1 }, bootTimeout);
     } catch (error) { await kill(); throw error; }
     finally { signal.removeEventListener("abort", cancelBoot); }
     return {

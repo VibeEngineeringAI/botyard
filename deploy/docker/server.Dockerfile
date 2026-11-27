@@ -13,9 +13,10 @@ COPY . .
 # The server and the workspace packages it uses (all storage backends included). It runs
 # from TypeScript source through tsx, so the dev dependencies stay.
 RUN pnpm install --frozen-lockfile --filter "@botyard/server..."
-# Fetch the Alpine image bot computers boot from now, so a pod needs no download at run time.
+# Bake Chromium into the read-only Alpine guest root before packaging the server.
+RUN apt-get update && apt-get install -y --no-install-recommends e2fsprogs
 ENV UNKERNEL_CACHE_DIR=/opt/unkernel
-RUN cd apps/server && node --input-type=module -e 'const { fetchDistro } = await import("unkernel"); console.log(await fetchDistro("alpine"));'
+RUN node apps/server/src/modules/coordinator/build-alpine-chromium.ts
 
 FROM node:26.8.1-bookworm-slim
 # e2fsprogs: the coordinator formats each computer's data disk with mkfs.ext4 and grows it with e2fsck and

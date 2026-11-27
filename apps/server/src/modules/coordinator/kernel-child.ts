@@ -1,12 +1,13 @@
 // One inline kernel per child. Synchronous disk copying here also pauses guest execution.
-import { createKernel, fetchDistro, openDisk, type KernelHandle, type Subprocess } from "unkernel/node";
+import { createKernel, openDisk, type KernelHandle, type Subprocess } from "unkernel/node";
 import type { ComputerSpec, ExecOptions, ExecResult } from "@botyard/core";
+import { guestImage } from "./alpine-image.ts";
 import { copyImageSync, DiskError, prepareDisk } from "./disk.ts";
 import { createNetPolicy, filteredBackend, type NetPolicySpec } from "./netfilter.ts";
 import { guestFileLimit, outputLimit, truncated } from "./provider.ts";
 
 export type Request =
-  | { op: "boot"; spec: ComputerSpec; disk: string; net: NetPolicySpec }
+  | { op: "boot"; spec: ComputerSpec; disk: string; net: NetPolicySpec; cpus: 1 | 2 }
   | { op: "exec"; command: string; options: ExecOptions }
   | { op: "read"; path: string }
   | { op: "write"; path: string; content: Uint8Array | string }
@@ -98,7 +99,7 @@ async function handle(request: Request) {
       const prepared = await prepareDisk(disk, request.spec.diskMiB);
       const { distro, network, memoryMiB } = request.spec;
       vm = await createKernel({
-        distro: distro === "none" ? undefined : await fetchDistro(distro),
+        distro: await guestImage(distro), cpus: request.cpus,
         disks: [await openDisk(disk)], memoryMiB, net: network ? filteredBackend(createNetPolicy(request.net)) : undefined,
       });
       void vm.exited.then(exit => process.exit(exit.code));
