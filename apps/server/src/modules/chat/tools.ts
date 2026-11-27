@@ -173,6 +173,7 @@ export function messageBotTool(options: {
         const target = allBots.find((candidate) => candidate.id === name || candidate.name.toLowerCase() === wanted);
         if (!target) throw new Error(`There is no bot called "${name}".`);
         if (target.id === bot.id) throw new Error("You cannot message yourself.");
+        if (target.archived) throw new Error(`${target.name} is archived and can't answer messages.`);
         if (bot.canMessage !== "all" && !bot.canMessage.includes(target.id)) throw new Error(`${bot.name} is not allowed to message ${target.name}.`);
         if (chain.includes(target.id)) {
           throw new Error(`${target.name} is already working on a request earlier in this chain of messages, so it cannot be asked again until that finishes.`);
@@ -185,7 +186,7 @@ export function messageBotTool(options: {
 }
 
 export function messageableBots(bot: Bot, allBots: Bot[]): Bot[] {
-  return allBots.filter((other) => other.id !== bot.id && (bot.canMessage === "all" || bot.canMessage.includes(other.id)));
+  return allBots.filter((other) => other.id !== bot.id && !other.archived && (bot.canMessage === "all" || bot.canMessage.includes(other.id)));
 }
 
 function findSkill(skills: InstalledSkill[], name: string): InstalledSkill {

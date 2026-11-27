@@ -164,15 +164,30 @@ function waitingView(conversationId: string, waiting: WaitingMessage): Message {
 const approvalPending = async (ctx: AppContext, conversationId: string) =>
   (await recentMessages(ctx, conversationId, 5)).some((message) => message.parts.some((part) => part.state === "approval-requested"));
 
+/** The conversation's bots that can answer: archived and deleted ones are left out. */
 async function membersOf(ctx: AppContext, conversation: Conversation): Promise<Bot[]> {
   const bots = await Promise.all(conversation.botIds.map((id) => getBot(ctx, id)));
-  return bots.filter((bot): bot is Bot => Boolean(bot));
+  return bots.filter((bot): bot is Bot => Boolean(bot) && !bot!.archived);
 }
 
-async function requireBots(ctx: AppContext, ids: string[]): Promise<Bot[]> {
+/** Why nobody can answer in a conversation whose bots are all archived or deleted. */
+async function noOneAnswers(ctx: AppContext, conversation: Conversation): Promise<HttpError> {
+  const bots = (await Promise.all(conversation.botIds.map((id) => getBot(ctx, id)))).filter((bot): bot is Bot => Boolean(bot));
+  if (!bots.length) return notFound("Bot");
+  return conversation.kind === "direct"
+    ? botArchived(bots[0]!)
+    : new HttpError(409, "bot_archived", "Every bot in this group chat is archived, so none of them can answer.");
+}
+
+const botArchived = (bot: Bot) => new HttpError(409, "bot_archived", `${bot.name} is archived and can't answer. Restore it to chat with it again.`);
+
+/** Bots that must exist and be active; `kept` may stay even if archived (they were already in the conversation). */
+async function requireBots(ctx: AppContext, ids: string[], kept: string[] = []): Promise<Bot[]> {
   const bots = await Promise.all(ids.map((id) => getBot(ctx, id)));
   const missing = ids.filter((_, i) => !bots[i]);
   if (missing.length) throw new HttpError(400, "invalid_request", `Unknown bot: ${missing.join(", ")}`);
+  const archived = (bots as Bot[]).find((bot) => bot.archived && !kept.includes(bot.id));
+  if (archived) throw new HttpError(409, "bot_archived", `${archived.name} is archived. Restore it before adding it to a chat.`);
   return bots as Bot[];
 }
 
@@ -230,7 +245,8 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           const conversation = await requireConversation(ctx, conversationId);
           const id = queue.shift()!;
           const bot = conversation.botIds.includes(id) ? await getBot(ctx, id) : null;
-          if (!bot) continue;
+          // Archived after it was queued: the bots after it still answer.
+          if (!bot || bot.archived) continue;
           if (used >= conversation.maxBotTurns) {
             await recordMessage(ctx, {
               id: newId("msg", ctx.now()), conversationId, author: { type: "system" }, role: "system",
@@ -352,7 +368,8 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         const viewer = viewerOf(c);
         const input = await readJson(c, ConversationInput);
         const botIds = [...new Set(input.botIds)];
-        await requireBots(ctx, botIds);
+        // Opening the direct chat with an archived bot still works, so its history can be read.
+        await requireBots(ctx, botIds, input.kind === "direct" ? botIds : []);
         if (input.kind === "direct") {
           if (botIds.length !== 1) throw new HttpError(400, "invalid_request", "A direct conversation has exactly one bot.");
           if (input.memberIds?.length || input.memberEmails?.length) throw new HttpError(400, "invalid_request", "Only a group chat can include other people.");
@@ -424,7 +441,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           botIds = [...new Set(patch.botIds)];
           if (existing.kind !== "group") throw new HttpError(400, "invalid_request", "Only a group conversation's bots can be changed.");
           if (botIds.length < 2) throw new HttpError(400, "invalid_request", "A group conversation needs at least two different bots.");
-          await requireBots(ctx, botIds);
+          await requireBots(ctx, botIds, existing.botIds);
         }
         const conversation = await changeConversation(ctx, id, (current) => ({
           ...current,
@@ -489,7 +506,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         if (!text) throw new HttpError(400, "invalid_request", "The message has no text.");
         if (Buffer.byteLength(JSON.stringify(parts)) + Buffer.byteLength(JSON.stringify(body.message.id)) > MAX_USER_MESSAGE_CHARS) throw new HttpError(413, "too_large", "The message is too large. Attachments over about 150 KB are not supported yet.");
         const members = await membersOf(ctx, conversation);
-        if (members.length === 0) throw notFound("Bot");
+        if (members.length === 0) throw await noOneAnswers(ctx, conversation);
 
         const useComputer = body.useComputer ?? true;
         // A turn that is just finishing frees the conversation within moments: wait that long for it.
@@ -669,6 +686,9 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           if (candidates.length !== 1 || index !== recent.length - 1) {
             throw new HttpError(409, "ambiguous_approval", "This decision cannot be matched to a unique current tool call.");
           }
+          // Checked before the decision is stored, so the approval stays open for after a restore.
+          const author = await getBot(ctx, message.author.botId);
+          if (author?.archived) throw botArchived(author);
           const answered = {
             ...part,
             state: "approval-responded",

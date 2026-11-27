@@ -66,6 +66,7 @@ async function createResource<T extends object>(
   for (let attempt = 0; attempt < 8; attempt++) {
     const current = await ctx.docs.get<Bot>(keys.workspace, keys.bot(bot.id));
     if (!current || !mayManage(viewer, current.data.createdBy)) throw new Error("Only a bot manager can create items for this bot.");
+    if (current.data.archived) throw new Error(`${current.data.name} is archived, so nothing can be created for it.`);
     const quota = await ctx.docs.get<{ entries: CreationEntry[] }>(keys.workspace, quotaKey);
     const entries = quota?.data.entries ?? [];
     const documents = await Promise.all(entries.map(entry => ctx.docs.get<T>(keys.workspace, entry.sk)));

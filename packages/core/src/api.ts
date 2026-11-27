@@ -78,11 +78,27 @@
  *   GET    /api/providers/:id/models                 -> { items: { id: string, name?: string, contextLength?: number }[] }
  *   (Bots: admins get `Bot`; members get `MemberBot`. A member's POST or PATCH that carries `routing`,
  *    `modelPolicyId` or `pinnedTier` answers 403 `forbidden_field`; a bot they create uses the default policy.)
- *   GET    /api/bots                                 -> { items: Bot[] }
+ *   GET    /api/bots                                 -> { items: Bot[] }                  (archived bots included, with `archived` set, so their names still resolve)
  *   POST   /api/bots                 BotInput        -> Bot
  *   GET    /api/bots/:id                             -> Bot
- *   PATCH  /api/bots/:id             BotPatch        -> Bot
- *   DELETE /api/bots/:id                             -> { ok: true }
+ *   PATCH  /api/bots/:id             BotPatch        -> Bot                               (409 `archived` while the bot is archived)
+ *   DELETE /api/bots/:id                             -> { ok: true }                      (deletes for good, archived or not)
+ *   POST   /api/bots/:id/archive                     -> Bot                               (creator or admin. Stops its computer with a snapshot and
+ *                                                                                          pauses its routines. Idempotent: again on an archived bot
+ *                                                                                          keeps the first `archived` and finishes any undone step)
+ *   POST   /api/bots/:id/restore    BotRestore      -> Bot                               (creator or admin. Turns back on the routines the archive
+ *                                                                                          paused. Idempotent; 404 once `archived.purgeAt` has passed;
+ *                                                                                          409 `changed` when `archivedAt` no longer matches)
+ *   An archived bot answers nobody. `POST /api/chat` to it, and approving one of its tool calls, answer 409
+ *   `bot_archived` (in a group chat it is skipped, and the 409 comes only when every bot is archived);
+ *   kickoff answers `{ started: false }`; `message_bot` to it fails with a sentence; a new group chat
+ *   with it, or adding it to one, is 409 `bot_archived`. Opening the direct chat with it still works, so
+ *   its history can be read. Routine and webhook runs are accepted as usual (they are queued) and the
+ *   run fails with the same sentence. Turning on a routine of an archived bot is 409 `bot_archived`.
+ *   Archiving stops a turn it is answering. Its name stays taken until it is deleted. Bots are deleted
+ *   for good at `archived.purgeAt` (`BOT_ARCHIVE_RETENTION_MS` after archiving). A DELETE first sets
+ *   `archived.purgeAt` to now, so from then on it cannot be restored, and the purge finishes a delete
+ *   that stopped part-way.
  *   POST   /api/bots/:id/setup/restart               -> Bot                               (creator or admin: back to the first-run instructions)
  *
  * [chat]
@@ -213,7 +229,7 @@ export type ProviderPatch = z.infer<typeof ProviderPatch>;
  * `instructions` is accepted from admins only (scripts and seeding); a member who sends it gets 403
  * `forbidden_field`. A bot created without instructions starts in setup (`setup.state: "pending"`).
  */
-export const BotInput = Bot.omit({ id: true, createdAt: true, updatedAt: true, setup: true }).partial({
+export const BotInput = Bot.omit({ id: true, createdAt: true, updatedAt: true, setup: true, archived: true }).partial({
   role: true,
   instructions: true,
   color: true,
@@ -223,6 +239,9 @@ export const BotInput = Bot.omit({ id: true, createdAt: true, updatedAt: true, s
   requireApprovalFor: true,
 });
 export type BotInput = z.input<typeof BotInput>;
+/** `archivedAt`: restore only that archive (an Undo must not undo a later archive). */
+export const BotRestore = z.object({ archivedAt: z.number().optional() });
+export type BotRestore = z.input<typeof BotRestore>;
 /** `null` on a model field clears it (the bot then falls back to its policy, or to the workspace default). */
 export const BotPatch = BotInput.partial().extend({
   routing: BotInput.shape.routing.nullable().optional(),
