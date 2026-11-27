@@ -15,6 +15,7 @@ import { hashKey, useQueryClient, type QueryClient, type QueryKey } from "@tanst
 import type { Computer, WorkspaceEvent } from "@botyard/core";
 import { authedFetch, type List } from "./api.ts";
 import { apiUrl } from "./connection.ts";
+import { refreshHistory } from "./history.ts";
 import { qk } from "./queryKeys.ts";
 import { endSession } from "./session.ts";
 
@@ -50,6 +51,28 @@ function queueInvalidation(client: QueryClient, key: QueryKey): void {
   }, 100);
 }
 
+const pendingHistory = new WeakMap<QueryClient, Map<string, { newest: boolean; updates: Set<string> }>>();
+
+function queueHistory(client: QueryClient, id: string, update?: string) {
+  let batch = pendingHistory.get(client);
+  if (!batch) {
+    batch = new Map();
+    pendingHistory.set(client, batch);
+  }
+  let change = batch.get(id);
+  if (!change) {
+    change = { newest: false, updates: new Set() };
+    batch.set(id, change);
+    const queued = change;
+    setTimeout(() => {
+      batch.delete(id);
+      void refreshHistory(client, id, queued.updates, queued.newest);
+    }, 100);
+  }
+  if (update) change.updates.add(update);
+  else change.newest = true;
+}
+
 /** Which queries an event makes stale. Exported for tests. */
 export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void {
   switch (e.type) {
@@ -62,13 +85,13 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
       queueInvalidation(client, qk.conversations.detail(e.conversationId));
       return;
     case "message.created":
-      // Stored messages also publish conversation.changed. Waiting entries publish only this event.
-      queueInvalidation(client, qk.conversations.messages(e.conversationId));
-      if (e.messageId.startsWith("wait_")) queueInvalidation(client, qk.conversations.list);
+      // Coalesce this with conversation.changed when both events arrive.
+      queueHistory(client, e.conversationId);
+      queueInvalidation(client, qk.conversations.list);
       return;
     case "message.updated":
       // Approval and compaction updates can arrive without conversation.changed.
-      queueInvalidation(client, qk.conversations.messages(e.conversationId));
+      queueHistory(client, e.conversationId, e.messageId);
       queueInvalidation(client, qk.conversations.list);
       return;
     case "bot.working":

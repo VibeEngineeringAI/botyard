@@ -27,6 +27,7 @@ import type {
   Computer,
   ComputerEvent,
   Conversation,
+  ConversationListItem,
   ConversationInput,
   ConversationKind,
   ConversationPatch,
@@ -336,7 +337,9 @@ export const api = {
   },
 
   conversations: {
-    list: (q?: { kind?: ConversationKind }, signal?: AbortSignal) => get<List<Conversation>>("/api/conversations", q, signal),
+    list: (q?: { kind?: ConversationKind; shared?: boolean; limit?: number; cursor?: string }, signal?: AbortSignal) =>
+      get<List<ConversationListItem>>("/api/conversations", q && { ...q, shared: q.shared ? 1 : undefined }, signal),
+    read: (id: string) => post<Ok>(`/api/conversations/${enc(id)}/read`),
     get: (id: string) => get<Conversation>(`/api/conversations/${enc(id)}`),
     create: (input: ConversationInput) => post<Conversation>("/api/conversations", input),
     update: (id: string, input: ConversationPatch) => patch<Conversation>(`/api/conversations/${enc(id)}`, input),

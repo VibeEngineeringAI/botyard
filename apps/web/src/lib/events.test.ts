@@ -3,6 +3,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Computer } from "@botyard/core";
 import { applyEventToCache, dispatchWorkspaceEvent, readEventStream, resetWorkingBots, useWorkingBots } from "./events.ts";
+import { api } from "./api.ts";
 import { qk } from "./queryKeys.ts";
 
 function streamOf(...chunks: string[]) {
@@ -46,7 +47,7 @@ describe("applyEventToCache", () => {
   it("message.created refetches that conversation's messages", () => {
     const { client, keys } = setup();
     applyEventToCache(client, { type: "message.created", conversationId: "c1", messageId: "m1" });
-    expect(keys()).toEqual([qk.conversations.messages("c1")]);
+    expect(keys()).toEqual([qk.conversations.messages("c1"), qk.conversations.list]);
   });
 
   it("standalone message.updated refreshes history and the list", () => {
@@ -72,13 +73,14 @@ describe("applyEventToCache", () => {
       const observer = new QueryObserver(client, { queryKey, queryFn, initialData: "cached", staleTime: Infinity });
       return { queryFn, unsubscribe: observer.subscribe(() => {}) };
     });
-    const fetchHistoryPage = vi.fn(async ({ pageParam }: { pageParam: number }) => pageParam);
+    const pages = ["first", "second", "third", "fourth"].map((cursor) => ({ items: [], cursor }));
+    const fetchHistoryPage = vi.spyOn(api.conversations, "messages").mockResolvedValue(pages[0]!);
     const history = new InfiniteQueryObserver(client, {
       queryKey: qk.conversations.messages("c1"),
-      queryFn: fetchHistoryPage,
-      initialPageParam: 0,
-      getNextPageParam: (last) => last + 1,
-      initialData: { pages: [0, 1, 2, 3], pageParams: [0, 1, 2, 3] },
+      queryFn: ({ pageParam }) => api.conversations.messages("c1", { latest: true, cursor: pageParam }),
+      initialPageParam: undefined as string | undefined,
+      getNextPageParam: (last) => last.cursor,
+      initialData: { pages, pageParams: [undefined, "first", "second", "third"] },
       staleTime: Infinity,
     });
     const unsubscribeHistory = history.subscribe(() => {});
@@ -90,8 +92,10 @@ describe("applyEventToCache", () => {
       }
       await vi.advanceTimersByTimeAsync(100);
       expect(queries.map(({ queryFn }) => queryFn.mock.calls.length)).toEqual([1, 1, 1]);
-      expect(fetchHistoryPage.mock.calls.map(([page]) => page.pageParam)).toEqual([0, 1, 2, 3]);
+      expect(fetchHistoryPage.mock.calls.map(([, params]) => params?.cursor)).toEqual([undefined]);
+      expect(history.getCurrentResult().data?.pages).toEqual(pages);
     } finally {
+      fetchHistoryPage.mockRestore();
       unsubscribeHistory();
       for (const query of queries) query.unsubscribe();
       client.clear();

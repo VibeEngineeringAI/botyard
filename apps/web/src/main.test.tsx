@@ -26,7 +26,7 @@ it("starts the real router on a fixture link before any API call reaches the net
   }
 });
 
-it("aborts both conversation list requests when leaving Chats", async () => {
+it("aborts all conversation list requests when leaving Chats", async () => {
   const { ChatsLayout } = await import("./features/chat/ChatsLayout.tsx");
   const { renderWithProviders } = await import("./test/render.tsx");
   const originalFetch = getFetch();
@@ -39,10 +39,10 @@ it("aborts both conversation list requests when leaving Chats", async () => {
   });
   const app = renderWithProviders(<ChatsLayout />);
   try {
-    await vi.waitFor(() => expect([...listSignals.keys()].sort()).toEqual(["/api/conversations", "/api/conversations?kind=bot-dm"]));
+    await vi.waitFor(() => expect([...listSignals.keys()].sort()).toEqual(["/api/conversations", "/api/conversations?kind=bot-dm", "/api/conversations?shared=1"]));
   } finally {
     app.unmount();
     setFetch(originalFetch);
   }
-  expect([...listSignals.values()].map((signal) => signal?.aborted)).toEqual([true, true]);
+  expect([...listSignals.values()].map((signal) => signal?.aborted)).toEqual([true, true, true]);
 });

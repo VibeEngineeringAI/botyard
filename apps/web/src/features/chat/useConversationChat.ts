@@ -7,6 +7,7 @@ import { api, authedFetch, errorMessage, type List } from "../../lib/api.ts";
 import { apiUrl } from "../../lib/connection.ts";
 import { syncWorkingBots, useWorkingBots } from "../../lib/events.ts";
 import { onAppWake } from "../../lib/native.ts";
+import { refreshHistory } from "../../lib/history.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useToast } from "../../ui/index.ts";
 import type { ComposerSend } from "./Composer.tsx";
@@ -111,7 +112,7 @@ export function useConversationChat(conversationId: string) {
   const resync = useCallback(
     () =>
       Promise.all([
-        queryClient.invalidateQueries({ queryKey: qk.conversations.messages(conversationId) }),
+        refreshHistory(queryClient, conversationId),
         queryClient.invalidateQueries({ queryKey: qk.conversations.turn(conversationId) }),
       ]).then(() => undefined),
     [queryClient, conversationId],
@@ -129,7 +130,7 @@ export function useConversationChat(conversationId: string) {
       if (lost && !unsure) setLostAt(Date.now());
       if (unsure) setChecking(true);
       try {
-        await (lost ? resync() : queryClient.invalidateQueries({ queryKey: messagesKey }));
+        await (lost ? resync() : refreshHistory(queryClient, conversationId));
       } finally {
         if (unsure) setChecking(false);
       }
@@ -242,7 +243,7 @@ export function useConversationChat(conversationId: string) {
       try {
         const accepted = await sendWhileBusy(conversationId, entry);
         setOutbox((all) => all.map((e) => (e.clientId === entry.clientId ? { ...e, state: "accepted", waiting: accepted } : e)));
-        void queryClient.invalidateQueries({ queryKey: messagesKey });
+        void refreshHistory(queryClient, conversationId);
       } catch (error) {
         setOutbox((all) => all.map((e) => (e.clientId === entry.clientId ? { ...e, state: "failed", error: errorMessage(error) } : e)));
       }
@@ -312,7 +313,7 @@ export function useConversationChat(conversationId: string) {
           old ? { ...old, pages: old.pages.map((pg) => ({ ...pg, items: pg.items.map((m) => markAnswered(m, view.toolCallId, approved)) })) } : old,
         );
       }
-      void queryClient.invalidateQueries({ queryKey: messagesKey });
+      void refreshHistory(queryClient, conversationId);
     },
     [conversationId, messagesKey, queryClient],
   );

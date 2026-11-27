@@ -6,6 +6,7 @@
  * Open http://localhost:5181/dev/fixtures?to=/chats/c_atlas&theme=dark
  * Fixture mode then lasts for the tab (sessionStorage) until you close it.
  *
+ *   empty=1          an empty inbox workspace for the first-chat checklist
  *   as=member        sign in as a member (member-shaped bots, messages, stream)
  *   auth=signed-out  no session: the app shows sign-in
  *   auth=setup       a server with no users yet: the app shows first-run setup
@@ -13,7 +14,7 @@
  *   waiting=1        every chat has a message that was sent while a bot was answering and is not read yet
  *                    (add working=<botId> so a bot is answering)
  */
-import { BOT_ARCHIVE_RETENTION_MS, forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage, forMemberStreamMetadata, type Bot, type Checkpoint, type Computer, type Conversation, type Message, type PublicUser, type PublicWebhookEndpoint, type Routine, type RoutineRun } from "@botyard/core";
+import { BOT_ARCHIVE_RETENTION_MS, forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage, forMemberStreamMetadata, Bot, BotInput, ConversationInput, type Checkpoint, type Computer, type Conversation, type Message, type PublicUser, type PublicWebhookEndpoint, type Routine, type RoutineRun } from "@botyard/core";
 import { setFetch } from "../lib/api.ts";
 import { setThemePreference } from "../lib/theme.ts";
 import { fixtureDecisions, fixtureUsage, fixtureUsageSubject } from "./usageFixtures.ts";
@@ -26,6 +27,7 @@ interface FixtureOptions {
   auth: "signed-in" | "signed-out" | "setup";
   sso: boolean;
   waiting?: boolean;
+  empty?: boolean;
   /** `archive=b_atlas,b_wren`: those bots are archived, and two more archived bots (Quill, Moss) exist. */
   archive?: string[];
 }
@@ -122,7 +124,7 @@ const conv = (id: string, kind: Conversation["kind"], title: string, botIds: str
 });
 
 export const fixtureConversations: Conversation[] = [
-  conv("c_atlas", "direct", "Atlas", ["b_atlas"], "Wants to send an email — needs approval", at(6)),
+  { ...conv("c_atlas", "direct", "Atlas", ["b_atlas"], "Wants to send an email — needs approval", at(6)), awaitingApproval: { botId: "b_atlas", since: at(6) } },
   conv("c_juno", "direct", "Juno", ["b_juno"], "Staging deploy check passed.", at(4)),
   conv("c_pike", "direct", "Pike", ["b_pike"], "Tagged 6 new tickets as billing.", at(-42)),
   conv("c_wren", "direct", "Wren", ["b_wren"], "Draft for v2.4 is ready to review.", at(-1500)),
@@ -131,6 +133,7 @@ export const fixtureConversations: Conversation[] = [
   conv("g_support", "group", "Support rota", ["b_pike", "b_juno"], "Pike: Escalated one to Juno.", at(-2900)),
   // Juno asked Atlas on the person's behalf (an @ pick in the chat with Juno).
   { ...conv("dm_juno_atlas", "bot-dm", "Juno ↔ Atlas", ["b_juno", "b_atlas"], "Both rollbacks came from the same retry change.", at(5)), ownerId: undefined, sourceConversationId: "c_juno" },
+  { ...conv("g_shared", "group", "Workspace notes", ["b_wren"], "Notes from the original workspace.", at(-3100)), ownerId: undefined },
 ];
 
 const msg = (id: string, conversationId: string, author: Message["author"], parts: Record<string, unknown>[], createdAt: number, model?: string): Message => ({
@@ -425,7 +428,11 @@ const withArchive = (b: Bot): Bot => {
   const { archived: _gone, ...rest } = b;
   return a ? { ...rest, archived: a } : rest;
 };
-const botsFor = () => [...fixtureBots, ...archivedExtras()].map(withArchive).map((b) => (isMember() ? (forMemberBot(b) as Bot) : b));
+const createdBots: Bot[] = [];
+const createdChats: Conversation[] = [];
+const chatsFor = () => options().empty ? createdChats : [...fixtureConversations, ...createdChats];
+const botsFor = () => (options().empty ? createdBots : [...fixtureBots, ...archivedExtras(), ...createdBots])
+  .map(withArchive).map((b) => (isMember() ? (forMemberBot(b) as Bot) : b));
 /** A message sent while a bot was answering (PROTOCOL.md §15), as the messages route lists it. */
 const waitingFor = (id: string, textOf = "Use the staging numbers, not production."): Message => ({
   ...msg(`wait_${id}`, id, user, [text(textOf)], Date.now()),
@@ -436,6 +443,9 @@ const messagesFor = (id: string) => (fixtureMessages[id] ?? []).map((m) => (isMe
 const checkpointsFor = (id: string) =>
   (fixtureCheckpoints[id] ?? []).map((cp) => (isMember() ? forMemberCheckpoint(cp) : cp));
 const forbidden = () => json({ error: { code: "forbidden", message: "Only an admin can do this." } }, 403);
+
+const readChats = new Set<string>();
+const unreadCounts: Record<string, number> = { c_atlas: 2, c_juno: 1, g_launch: 3 };
 
 export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.origin);
@@ -480,6 +490,17 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     if (sent.detached) return json({ waiting: waitingFor(sent.id ?? "c_atlas", sent.message?.parts?.[0]?.text) }, 202);
     return chatStream();
   }
+  if (p === "/api/bots" && method === "POST") {
+    const input = BotInput.parse(JSON.parse(String(init?.body)));
+    const stamp = Date.now();
+    const created = Bot.parse({
+      color: "#6D4AD9", glyph: "circle", computer: computer(),
+      ...input, id: crypto.randomUUID(), createdBy: viewer().id, createdAt: stamp, updatedAt: stamp,
+      setup: { state: "pending", purpose: "", revision: 0 },
+    });
+    createdBots.push(created);
+    return json(isMember() ? forMemberBot(created) : created, 201);
+  }
   if (p === "/api/bots") return json({ items: botsFor() });
   if ((m = p.match(/^\/api\/bots\/([^/]+)\/(archive|restore)$/)) && method === "POST") {
     const id = m[1]!;
@@ -494,7 +515,7 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     const b = botsFor().find((x) => x.id === m![1]);
     return b ? json(b) : json({ error: { code: "not_found", message: "That bot doesn't exist." } }, 404);
   }
-  if (p === "/api/computers") return json({ items: isMember() ? fixtureComputers().map(forMemberComputer) : fixtureComputers() });
+  if (p === "/api/computers") return json({ items: opts.empty ? [] : isMember() ? fixtureComputers().map(forMemberComputer) : fixtureComputers() });
   if (p === "/api/computers/events") return json({ items: [] });
   if ((m = p.match(/^\/api\/computers\/([^/]+)\/stop$/))) {
     const c = fixtureComputers().find((x) => x.id === m![1]);
@@ -505,6 +526,7 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
   if (p === "/api/coordinator/policy") return json({ maxConcurrent: 4, idleTimeoutSeconds: 600, evictLruWhenFull: true, snapshotOnShutdown: true, maxLifetimeSeconds: 0, leaseTtlSeconds: 120 });
   if (p === "/api/providers" || p.startsWith("/api/models/")) {
     if (isMember()) return forbidden();
+    if (opts.empty && ["/api/providers", "/api/models/profiles", "/api/models/policies"].includes(p)) return json({ items: [] });
     if (p === "/api/providers") {
       const provider = (id: string, name: string, kind: string, baseUrl: string) => ({ id, name, kind, baseUrl, headers: {}, hasApiKey: true, createdAt: at(-20_000), updatedAt: at(-20_000) });
       return json({ items: [provider("p_or", "OpenRouter", "openrouter", "https://openrouter.ai/api/v1"), provider("p_ant", "Anthropic", "anthropic", "https://api.anthropic.com/v1"), provider("p_oai", "OpenAI", "openai", "https://api.openai.com/v1"), provider("p_local", "Workshop server", "openai-compatible", "http://workshop.internal:11434/v1")] });
@@ -529,8 +551,42 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     if ((m = p.match(/^\/api\/usage\/subjects\/(user|bot)\/([^/]+)$/))) return json(fixtureUsageSubject(m[1] as "user" | "bot", decodeURIComponent(m[2]!), url.searchParams.get("month") ?? undefined));
     if (p === "/api/routing/decisions") return json(fixtureDecisions(url.searchParams));
   }
+  if (p === "/api/conversations" && method === "POST") {
+    const input = ConversationInput.parse(JSON.parse(String(init?.body)));
+    const ownerId = viewer().id;
+    const existing = input.kind === "direct" && chatsFor().find((c) =>
+      c.kind === "direct" && c.ownerId === ownerId && c.botIds[0] === input.botIds[0]);
+    if (existing) return json(existing);
+    const stamp = Date.now();
+    const chat: Conversation = {
+      id: crypto.randomUUID(), kind: input.kind, ownerId, botIds: input.botIds,
+      title: input.title ?? botsFor().find((b) => b.id === input.botIds[0])?.name ?? "",
+      maxBotTurns: input.maxBotTurns ?? 3, memberIds: input.memberIds ?? [], createdAt: stamp, updatedAt: stamp,
+    };
+    createdChats.push(chat);
+    return json(chat, 201);
+  }
   // Like the server: chats between bots only when asked for.
-  if (p === "/api/conversations") return json({ items: fixtureConversations.filter((c) => (url.searchParams.get("kind") === "bot-dm") === (c.kind === "bot-dm")) });
+  if (p === "/api/conversations") {
+    const kind = url.searchParams.get("kind");
+    const shared = url.searchParams.get("shared") === "1";
+    const viewerId = viewer().id;
+    const rows = chatsFor().filter((c) => {
+      if (kind && c.kind !== kind) return false;
+      if (c.kind === "bot-dm") return !shared && kind === "bot-dm" && !isMember();
+      return shared ? !c.ownerId : c.ownerId === viewerId || c.memberIds.includes(viewerId);
+    }).sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0));
+    const offset = Number(url.searchParams.get("cursor") ?? 0);
+    const limit = Number(url.searchParams.get("limit") ?? 100);
+    return json({
+      items: rows.slice(offset, offset + limit).map((c) => ({ ...c, unread: shared || readChats.has(viewerId + ":" + c.id) ? 0 : unreadCounts[c.id] ?? 0 })),
+      cursor: offset + limit < rows.length ? String(offset + limit) : undefined,
+    });
+  }
+  if ((m = p.match(/^\/api\/conversations\/([^/]+)\/read$/)) && method === "POST") {
+    readChats.add(viewer().id + ":" + m[1]);
+    return json({ ok: true });
+  }
   if (/^\/api\/conversations\/[^/]+\/kickoff$/.test(p)) return json({ started: false });
   // No turn outlives its stream here: Stop finds none and the client drops the stream it is reading.
   if (/^\/api\/conversations\/[^/]+\/turn$/.test(p)) return json({ active: false });
@@ -541,7 +597,7 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     Object.assign(b, { instructions: "", setup: { state: "pending", purpose: "", revision: b.setup?.revision ?? 0 }, updatedAt: Date.now() });
     return json(b);
   }
-  if (p === "/api/routines") return json({ items: ownedFor(routines) });
+  if (p === "/api/routines") return json({ items: opts.empty ? [] : ownedFor(routines) });
   if (p === "/api/routines/describe-cron") return json({ valid: true, description: "Every weekday at 08:00", next: [at(1440), at(2880)] });
   if ((m = p.match(/^\/api\/routines\/([^/]+)\/runs$/))) {
     const r = ownedFor(routines).find((x) => x.id === m![1]);
@@ -551,19 +607,19 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     const r = ownedFor(routines).find((x) => x.id === m![1]);
     return r ? json(r) : json({ error: { code: "not_found", message: "That routine doesn't exist." } }, 404);
   }
-  if (p === "/api/webhooks") return json({ items: ownedFor(endpoints) });
+  if (p === "/api/webhooks") return json({ items: opts.empty ? [] : ownedFor(endpoints) });
   if ((m = p.match(/^\/api\/webhooks\/([^/]+)\/deliveries$/))) return json({ items: [] });
   if ((m = p.match(/^\/api\/webhooks\/([^/]+)$/))) {
     const e = ownedFor(endpoints).find((x) => x.id === m![1]);
     return e ? json(e) : json({ error: { code: "not_found", message: "That endpoint doesn't exist." } }, 404);
   }
   if ((m = p.match(/^\/api\/conversations\/([^/]+)\/people$/))) {
-    const c = fixtureConversations.find((x) => x.id === m![1]);
+    const c = chatsFor().find((x) => x.id === m![1]);
     const ids = c ? [c.ownerId, ...(c.memberIds ?? [])] : [];
     return json({ items: fixtureUsers.filter((u) => ids.includes(u.id)).map((u) => ({ id: u.id, name: u.name })) });
   }
   if ((m = p.match(/^\/api\/conversations\/([^/]+)$/))) {
-    const c = fixtureConversations.find((x) => x.id === m![1]);
+    const c = chatsFor().find((x) => x.id === m![1]);
     return c ? json(c) : json({ error: { code: "not_found", message: "That chat doesn't exist." } }, 404);
   }
   if ((m = p.match(/^\/api\/conversations\/([^/]+)\/messages$/))) return json({ items: messagesFor(m[1]!), ...(opts.waiting ? { waiting: [waitingFor(m[1]!)] } : {}) });
@@ -600,6 +656,9 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
 export function maybeInstallFixtures(): void {
   const params = new URLSearchParams(location.search);
   if (location.pathname.startsWith("/dev/fixtures")) {
+    createdBots.length = 0;
+    createdChats.length = 0;
+    readChats.clear();
     sessionStorage.setItem(FLAG, "1");
     const auth = params.get("auth");
     sessionStorage.setItem(
@@ -608,6 +667,7 @@ export function maybeInstallFixtures(): void {
         as: params.get("as") === "member" ? "member" : "admin",
         auth: auth === "signed-out" || auth === "setup" ? auth : "signed-in",
         sso: params.get("sso") === "1",
+        empty: params.get("empty") === "1",
         waiting: params.get("waiting") === "1",
         ...(params.get("archive") !== null ? { archive: params.get("archive")!.split(",").filter(Boolean) } : {}),
       } satisfies FixtureOptions),

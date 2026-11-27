@@ -2,6 +2,8 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import type { Bot } from "@botyard/core";
+import { useConfiguredProvider } from "../chat/FirstChat.tsx";
+import { useViewer } from "../../lib/viewer.tsx";
 import { api } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { BotAvatar, Button, Dialog, Field, Input, useToast } from "../../ui/index.ts";
@@ -17,6 +19,8 @@ const QUICK = { models: false } as const;
  * what it is for. Everything else has a default and lives in its details.
  */
 export function NewBotDialog({ open, onClose, bots }: { open: boolean; onClose: () => void; bots: readonly Bot[] }) {
+  const { isAdmin } = useViewer();
+  const provider = useConfiguredProvider(open && isAdmin);
   const navigate = useNavigate();
   const client = useQueryClient();
   const toast = useToast();
@@ -99,6 +103,12 @@ export function NewBotDialog({ open, onClose, bots }: { open: boolean; onClose: 
             )}
           </Field>
         </div>
+        {(!isAdmin || provider === false) && (
+          <p className="m-0 rounded-control bg-sunken p-3 text-sm">
+            {isAdmin ? "Your bot will answer with canned demo replies until you add a model provider."
+              : "If your workspace uses the demo model, your bot will answer with canned demo replies until an admin adds a model provider."}
+          </p>
+        )}
         <fieldset className="m-0 flex flex-col gap-1.5 border-0 p-0">
           <legend className="mb-1.5 p-0 text-[13px] font-medium">Colour</legend>
           <div role="radiogroup" aria-label="Colour" className="flex flex-wrap gap-1.5">
