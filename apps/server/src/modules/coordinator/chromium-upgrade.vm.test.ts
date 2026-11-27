@@ -45,7 +45,7 @@ it.skipIf(process.env.BOTYARD_TEST_CHROMIUM !== "1")("upgrades a customized stoc
     await prepareDisk(disk, 64);
     // The extra read-only device supplies a genuine signed Alpine package while this
     // guest still runs the original distro. Neither guest has a network backend.
-    const old = await createKernel({ distro: base, memoryMiB: 512,
+    const old = await createKernel({ worker: true, distro: base, memoryMiB: 512,
       disks: [{ kind: "file", path: disk }, { kind: "file", path: baked, readOnly: true }],
     });
     try {
@@ -72,14 +72,35 @@ it.skipIf(process.env.BOTYARD_TEST_CHROMIUM !== "1")("upgrades a customized stoc
         computer: ComputerSpec.parse({ distro: "alpine", memoryMiB: 512, diskMiB, network: false }),
       });
       await setDisk(64);
-      await expect(service.acquire("old", { holder: "test" })).rejects.toThrow("offline Chromium upgrade failed");
+      // A failed staged install must leave a working guest so the bot can repair its world.
+      const recovery = await service.acquire("old", { holder: "test" });
+      expect((await service.events({ computerId: id })).some(event =>
+        event.type === "booted" && event.detail?.includes("Chromium setup is pending"))).toBe(true);
       expect(await readdir(folder)).not.toContain("data.img.chromium-upgrade");
-      const original = await createKernel({ distro: base, memoryMiB: 256, disks: [{ kind: "file", path: disk, snapshot: true }] });
-      try {
-        const intact = await original.exec("sh", ["-ec", "apk info --installed my-tools libpng && ! apk info --installed chromium && grep -qxF preserved /home/user/note"]);
-        expect(intact.exitCode, intact.stderr).toBe(0);
-      } finally { original.write("poweroff\n"); await original.exited; }
+      const intact = await recovery.exec(`set -e
+        apk info --installed my-tools libpng
+        ! apk info --installed chromium
+        grep -qxF preserved /home/user/note
+        # Reproduce inherited world entries missing from a customized installed database.
+        for pkg in chromium font-dejavu; do
+          grep -qxF "$pkg" /etc/apk/world || echo "$pkg" >> /etc/apk/world
+        done
+        echo 'chromium=0.0-r0' >> /etc/apk/world
+      `, { user: "root" });
+      expect(intact.exitCode, intact.stderr).toBe(0);
+      await recovery.release();
+      await service.stop(id, { snapshot: false });
       await setDisk(2048);
+      const conflict = await service.acquire("old", { holder: "repair" });
+      const repair = await conflict.exec(`set -e
+        grep -qxF 'chromium=0.0-r0' /etc/apk/world
+        sed -i '/^chromium=0[.]0-r0$/d' /etc/apk/world
+        for pkg in chromium font-dejavu; do grep -qxF "$pkg" /etc/apk/world; done
+        ! apk info --installed chromium
+      `, { user: "root" });
+      expect(repair.exitCode, repair.stderr).toBe(0);
+      await conflict.release();
+      await service.stop(id, { snapshot: false });
       const started = performance.now();
       let lease = await service.acquire("old", { holder: "test" });
       console.info(`Offline upgrade of the customized Alpine disk and guest boot: ${Math.round(performance.now() - started)} ms`);

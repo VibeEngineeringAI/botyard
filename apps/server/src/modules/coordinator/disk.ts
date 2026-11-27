@@ -119,6 +119,7 @@ async function setLength(path: string, bytes: number) {
 }
 
 export interface PreparedDisk {
+  warning?: string;
   bytes: number;
   change: "created" | "grown" | "unchanged" | "grow-failed";
 }

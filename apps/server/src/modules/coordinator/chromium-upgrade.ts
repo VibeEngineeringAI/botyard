@@ -1,8 +1,8 @@
 // Reconcile a persistent apk database using apk's solver, scripts and signed packages.
-import { rename, rm } from "node:fs/promises";
+import { rename, rm, stat, statfs } from "node:fs/promises";
 import type { KernelHandle } from "unkernel/node";
 import { chromiumInstalledSha256 } from "./alpine-build-inputs.ts";
-import { copyImage, DiskError } from "./disk.ts";
+import { copyImage, DiskError, MiB } from "./disk.ts";
 import { deadline } from "./provider.ts";
 
 const marker = "/data/distros/alpine/.botyard-chromium-v1";
@@ -27,13 +27,13 @@ const reconcile = `
   : > "$tmp/upgrade"
   : > "$tmp/verify"
   : > "$tmp/absent"
-  solve=0
+  : > "$tmp/required"
   for pkg in chromium font-dejavu; do
     if [ "$initial" = 1 ]; then
       grep -Eq "^!$pkg([@=<>~]|$)" /etc/apk/world && continue
       if ! grep -Eq "^$pkg([@=<>~]|$)" /etc/apk/world; then echo "$pkg" >> "$tmp/add"; fi
       # An inherited world constraint may be missing from the persistent database.
-      if ! apk info --installed "$pkg" >/dev/null; then solve=1; fi
+      if ! apk info --installed "$pkg" >/dev/null; then echo "$pkg" >> "$tmp/required"; fi
     elif ! apk info --installed "$pkg" >/dev/null; then
       echo "$pkg" >> "$tmp/absent"
     fi
@@ -55,12 +55,12 @@ const reconcile = `
     esac
   done < "$tmp/different"
 
-  if [ -s "$tmp/add" ] || [ -s "$tmp/upgrade" ] || [ "$solve" = 1 ]; then
+  if [ -s "$tmp/add" ] || [ -s "$tmp/upgrade" ] || [ -s "$tmp/required" ]; then
     [ "$1" = apply ] || exit 42
     set -f
-    if [ -s "$tmp/add" ] || [ "$solve" = 1 ]; then
+    if [ -s "$tmp/add" ] || [ -s "$tmp/required" ]; then
       apk_local add $(cat "$tmp/add")
-      while read -r pkg; do apk info --installed "$pkg" >/dev/null; done < "$tmp/add"
+      while read -r pkg; do apk info --installed "$pkg" >/dev/null; done < "$tmp/required"
     fi
     if [ -s "$tmp/upgrade" ]; then apk_local upgrade --no-preupgrade $(cat "$tmp/upgrade"); fi
     while read -r constraint; do apk info --installed "$constraint" >/dev/null; done < "$tmp/verify"
@@ -82,25 +82,56 @@ async function shutdown(vm: KernelHandle) {
   if (exit.code !== 0) throw new DiskError("The Alpine computer did not shut down cleanly during its Chromium upgrade.");
 }
 
-export async function upgradeAlpineDisk(disk: string, first: KernelHandle, boot: (path: string) => Promise<KernelHandle>, onUpgrade: () => void) {
-  const check = await first.exec("sh", ["-ec", reconcile, "sh", "check"], { user: "root" });
-  if (check.exitCode === 0) return first;
-  if (check.exitCode !== 42) throw new DiskError("The Alpine computer could not check its installed packages.");
+const packageWarning = "The computer booted with its original data disk. Chromium setup is pending. Check free space in the guest and its Alpine package constraints, then restart.";
+const spaceWarning = "The computer booted with its original data disk. Chromium setup needs more free space on the host for a staged disk copy.";
 
-  // The coordinator holds the computer's exclusive host lease during boot.
-  // A killed worker can leave this copy behind. Replacing it on retry always
-  // starts from the last committed image.
+type BootKernel = (path: string, staged?: boolean) => Promise<KernelHandle>;
+
+async function checkOriginal(disk: string, boot: BootKernel, onUpgrade: () => void) {
+  const kernel = await boot(disk);
+  const check = await kernel.exec("sh", ["-ec", reconcile, "sh", "check"], { user: "root" });
+  if (check.exitCode === 0) return { kernel };
+  if (check.exitCode !== 42) return { kernel, warning: packageWarning };
+
+  const [file, volume] = await Promise.all([stat(disk), statfs(disk)]);
+  // A sparse copy needs its allocated blocks plus room for the guest package writes.
+  const needed = Math.min(file.size, file.blocks * 512 + 900 * MiB);
+  if (volume.bavail * volume.bsize < needed) return { kernel, warning: spaceWarning };
   onUpgrade();
-  await shutdown(first);
+  await shutdown(kernel);
+  return undefined;
+}
+
+async function installOnCopy(kernel: KernelHandle) {
+  let applied = false;
+  try {
+    const result = await kernel.exec("sh", ["-ec", reconcile, "sh", "apply"], { user: "root" });
+    applied = result.exitCode === 0;
+  } finally {
+    try { await shutdown(kernel); }
+    catch (cause) {
+      if (applied) throw cause;
+      throw new DiskError("The staged Chromium transaction failed and its guest could not shut down cleanly. The original disk was preserved.", { cause });
+    }
+  }
+  return applied;
+}
+
+export async function upgradeAlpineDisk(disk: string, boot: BootKernel, onUpgrade: () => void) {
+  const original = await checkOriginal(disk, boot, onUpgrade);
+  if (original) return original;
+
+  // The host lease covers the staged transaction. No failed transaction replaces the original.
   const staged = disk + ".chromium-upgrade";
+  let warning: string | undefined;
   try {
     await copyImage(disk, staged);
-    const next = await boot(staged);
-    try {
-      const result = await next.exec("sh", ["-ec", reconcile, "sh", "apply"], { user: "root" });
-      if (result.exitCode !== 0) throw new DiskError("The offline Chromium upgrade failed. Check free space on the bot disk and its Alpine package constraints, then retry.");
-    } finally { await shutdown(next); }
-    await rename(staged, disk);
+    if (await installOnCopy(await boot(staged, true))) await rename(staged, disk);
+    else warning = packageWarning;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOSPC" && code !== "EDQUOT") throw error;
+    warning = spaceWarning;
   } finally { await rm(staged, { force: true }); }
-  return boot(disk);
+  return { kernel: await boot(disk), warning };
 }

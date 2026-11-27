@@ -46,7 +46,7 @@ export class UnkernelProvider implements ComputerProvider {
   }
   renewHostLease(remainingMs: number) {
     for (const child of this.children) {
-      if (child.connected) child.send({ op: "watchdog", remainingMs });
+      if (child.connected) child.send({ op: "watchdog", expiresAt: Date.now() + remainingMs });
     }
   }
   async boot(spec: ComputerSpec, disk: string, signal: AbortSignal): Promise<Guest> {
@@ -73,15 +73,18 @@ export class UnkernelProvider implements ComputerProvider {
       pending.set(0, { resolve: () => resolve(), reject });
     }) : undefined;
     let sequence = 0;
-    const exited = new Promise<void>(resolve => {
+    const exited = new Promise<string>(resolve => {
       child.once("close", (code, signal) => {
         this.children.delete(child);
         const reason = signal ? `signal ${signal}` : `exit code ${code}`;
-        const message = pending.has(0) && code === 78 ? guardFailure : `The computer process stopped with ${reason}.`;
+        let message = `The computer process stopped with ${reason}.`;
+        if (pending.has(0) && code === 78) message = guardFailure;
+        if (code === 72) message = "The computer stopped because its host lease watchdog expired.";
+        if (code === 73) message = "The computer stopped because its coordinator disconnected.";
         const error = new CoordinatorError("not_running", message);
         for (const waiter of pending.values()) waiter.reject(error);
         pending.clear();
-        resolve();
+        resolve(message);
       });
     });
     child.on("error", () => {

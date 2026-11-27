@@ -99,30 +99,29 @@ async function handle(request: Request & { id: number }) {
       const prepared = await prepareDisk(disk, request.spec.diskMiB);
       const { distro, network, memoryMiB } = request.spec;
       const image = distro === "none" ? undefined : request.alpineImage ?? await fetchDistro(distro);
-      const boot = async (path: string) => {
+      const boot = async (path: string, staged = false) => {
         const kernel = await createKernel({
-          distro: image, cpus: request.cpus, disks: [{ kind: "file", path }],
-          memoryMiB, net: network ? filteredBackend(createNetPolicy(request.net)) : undefined,
+          worker: staged, distro: image, cpus: request.cpus, disks: [{ kind: "file", path }],
+          memoryMiB, net: network && !staged ? filteredBackend(createNetPolicy(request.net)) : undefined,
         });
         const mounts = await kernel.exec("cat", ["/proc/mounts"]);
         if (!/^\S+ \/data ext4 rw[, ]/m.test(mounts.stdout)) throw new Error("The guest data disk did not mount.");
         return kernel;
       };
-      vm = await boot(disk);
-      if (request.alpineImage) {
-        vm = await upgradeAlpineDisk(disk, vm, boot, () => process.send?.({ id: request.id, phase: "upgrading" }));
-      }
+      // The staged installer has a dedicated thread and no network. Its synchronous
+      // APK writes and disk flushes leave the lease watchdog responsive.
+      const result = request.alpineImage
+        ? await upgradeAlpineDisk(disk, boot, () => process.send?.({ id: request.id, phase: "upgrading" }))
+        : { kernel: await boot(disk) };
+      vm = result.kernel;
       void vm.exited.then(exit => process.exit(exit.code));
-      return prepared;
+      return { ...prepared, warning: result.warning };
     }
     case "sync":
       // This thread serves all host block writes, including for SMP guests.
       // A synchronous copy after the flush excludes other host writes throughout the copy.
       if (!await vm.sync()) throw new Error("The guest disk did not flush.");
       copyImageSync(disk, request.path);
-      // Without copy-on-write the copy takes as long as the disk's data. The parent kept renewing
-      // meanwhile, but an overdue watchdog would fire before those renewals are read: let them in first.
-      if (watchdogAt - Date.now() < watchdogGraceMs) armWatchdog(watchdogGraceMs);
       return;
     case "stop": vm.write("poweroff\n"); return;
     case "exec": return run(request.command, request.options);
@@ -136,19 +135,22 @@ async function handle(request: Request & { id: number }) {
 }
 // The parent can be suspended independently of its children. Let the guest
 // exit before another host can reclaim its disk after a missed heartbeat.
-const watchdogGraceMs = 2000;
 let watchdog: NodeJS.Timeout | undefined;
-let watchdogAt = 0;
-function armWatchdog(remainingMs: number) {
+let pendingExit: NodeJS.Immediate | undefined;
+function armWatchdog(expiresAt: number) {
   clearTimeout(watchdog);
-  watchdogAt = Date.now() + remainingMs;
-  watchdog = setTimeout(() => process.exit(1), remainingMs);
+  clearImmediate(pendingExit);
+  watchdog = setTimeout(() => {
+    // Process a renewal already queued in IPC before acting on an overdue timer.
+    pendingExit = setImmediate(() => process.exit(72));
+  }, Math.max(1, expiresAt - Date.now()));
 }
-armWatchdog(25_000);
-process.on("disconnect", () => process.exit(1));
-process.on("message", async (message: (Request & { id: number }) | { op: "watchdog"; remainingMs: number }) => {
+armWatchdog(Date.now() + 25_000);
+process.on("disconnect", () => process.exit(73));
+process.on("message", async (message: (Request & { id: number }) | { op: "watchdog"; expiresAt: number }) => {
   if (message.op === "watchdog") {
-    armWatchdog(message.remainingMs);
+    // An old renewal received after a blocking disk operation cannot extend the lease.
+    if (message.expiresAt > Date.now()) armWatchdog(message.expiresAt);
     return;
   }
   try {
