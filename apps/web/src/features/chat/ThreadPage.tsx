@@ -30,6 +30,7 @@ import { useBots, useComputersByBot, useConversation } from "./hooks.ts";
 import { MessageView, Thinking } from "./MessageView.tsx";
 import { DirectPanel, GroupPanel } from "./SidePanel.tsx";
 import { pendingLabel, streamingRowId, type PendingMessage } from "./steer.ts";
+import { TurnAnnouncements } from "./TurnAnnouncements.tsx";
 import { ThreadScroller } from "./Thread.tsx";
 import { resolveAuthor, type ChatMessage } from "./types.ts";
 import { useConversationChat } from "./useConversationChat.ts";
@@ -90,9 +91,9 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const wide = useMediaQuery(BREAKPOINTS.wide);
   const [panelOpen, setPanelOpen] = useState(false);
   const computers = useComputersByBot();
-  const { chat, historyQuery, messages, pending, working, answering, assumed, busy, error, send, stop, retrySend, discardSend, respondToApproval } = useConversationChat(conversation.id);
+  const { chat, historyQuery, messages, pending, working, answering, assumed, busy, liveFinished, error, send, stop, retrySend, discardSend, respondToApproval } = useConversationChat(conversation.id);
   const checkpoints = useCheckpoints(conversation.id);
-  const pin = usePinMessage(conversation.id);
+  const { mutate: togglePin } = usePinMessage(conversation.id);
   const storedIds = useMemo(() => new Set(historyQuery.history.map((m) => m.id)), [historyQuery.history]);
   const { user: me, mayManage } = useViewer();
   const directory = useDirectory();
@@ -133,7 +134,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const lastLive = chat.messages[chat.messages.length - 1];
   // An answer the person steered is shown in stretches; the last one is the part still streaming.
   const streamingId = streamingRowId(messages, chat.status === "streaming" && lastLive?.role === "assistant" ? lastLive.id : undefined);
-  const contentKey = `${messages.length}:${lastLive ? JSON.stringify(lastLive.parts).length : 0}:${working.size}:${assumed}:${chat.status}:${pending.map((p) => p.state).join()}`;
+  const contentKey = `${messages.length}:${working.size}:${assumed}:${chat.status}:${pending.map((p) => p.state).join()}`;
   // Who is answering now: the bot of the streaming answer, and bots working on the server.
   const streamingBotId = busy ? (lastLive?.role === "assistant" ? lastLive.metadata?.botId : undefined) ?? directBot?.id : undefined;
   const answeringBots = useMemo(
@@ -157,7 +158,9 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const pendingNote = (p: PendingMessage) =>
     pendingLabel(p, { group: isGroup, answering: answeringBots, botName: directBot?.name, nameOf: (id) => bots.get(id)?.name, approvalOpen });
   const [highlighted, setHighlighted] = useState<number | null>(null);
-  const answers = useMemo(() => choiceAnswers(messages), [messages]);
+  const priorAnswers = useRef<Map<string, string> | undefined>(undefined);
+  const answers = useMemo(() => choiceAnswers(messages, priorAnswers.current), [messages]);
+  useEffect(() => { priorAnswers.current = answers; }, [answers]);
   const choiceState = useMemo<ChoiceState>(
     () => ({
       activeToolCallId: offered?.toolCallId,
@@ -204,8 +207,10 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
           <ListSkeleton rows={4} label="Loading messages" />
         ) : (
           <ChoiceContext.Provider value={choiceState}>
+          <TurnAnnouncements history={historyQuery.history} live={lastLive} finished={liveFinished} bots={bots} fallbackBotId={directBot?.id} />
           <ThreadScroller
             contentKey={contentKey}
+            liveMessage={lastLive}
             hasOlder={!!historyQuery.hasNextPage}
             loadingOlder={historyQuery.isFetchingNextPage}
             onLoadOlder={() => void historyQuery.fetchNextPage()}
@@ -242,7 +247,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
                 mentionNames={mentionNames}
                 onApproval={respondToApproval}
                 personName={author.type === "user" ? personName(message) : undefined}
-                onTogglePin={storedIds.has(message.id) ? (pinned) => pin.mutate({ messageId: message.id, pinned }) : undefined}
+                onTogglePin={storedIds.has(message.id) ? togglePin : undefined}
               />
               {marker?.afterId === message.id && markerView}
               </Fragment>
@@ -303,6 +308,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
             </p>
           ) : (
             <Composer
+              conversationId={conversation.id}
               targetName={title}
               mentionable={mentionable}
               knownBots={knownBots}

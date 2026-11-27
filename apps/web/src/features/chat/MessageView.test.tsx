@@ -394,3 +394,19 @@ it("renders inert markdown without script elements or javascript links", async (
   expect(view.container.querySelector("script")).toBeNull();
   expect(view.container.querySelector('a[href^="javascript:" i]')).toBeNull();
 });
+
+it.each([true, false])("copies only the text parts and reports the clipboard result (success=%s)", async (success) => {
+  const write = vi.spyOn(navigator.clipboard, "writeText");
+  if (success) write.mockResolvedValue(undefined);
+  else write.mockRejectedValue(new Error("Permission denied"));
+  try {
+    show(botMessage([{ type: "text", text: "One" }, { type: "reasoning", text: "internal" }, { type: "text", text: "Two" }]), { onTogglePin: vi.fn() });
+    fireEvent.click(await screen.findByRole("button", { name: "Actions for Atlas's message" }));
+    expect(screen.getByRole("menuitem", { name: "Always keep in the bot's memory" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy text" }));
+    expect(write).toHaveBeenCalledWith("One\nTwo");
+    await screen.findByText(success ? "Text copied." : "Couldn’t copy the text.");
+  } finally {
+    write.mockRestore();
+  }
+});

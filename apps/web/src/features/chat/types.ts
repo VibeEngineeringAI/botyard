@@ -29,9 +29,13 @@ export interface ChatMeta {
 export type ChatMessage = UIMessage<ChatMeta>;
 export type ChatPart = ChatMessage["parts"][number];
 
+const converted = new WeakMap<Message, ChatMessage>();
+
 /** A stored message in the shape `useChat` uses. */
 export function toChatMessage(m: Message): ChatMessage {
-  return {
+  const cached = converted.get(m);
+  if (cached) return cached;
+  const message: ChatMessage = {
     id: m.id,
     role: m.role,
     parts: m.parts as unknown as ChatPart[],
@@ -49,6 +53,8 @@ export function toChatMessage(m: Message): ChatMessage {
       createdAt: m.createdAt,
     },
   };
+  converted.set(m, message);
+  return message;
 }
 
 export type ResolvedAuthor =
@@ -56,16 +62,29 @@ export type ResolvedAuthor =
   | { type: "system" }
   | { type: "bot"; botId: string | undefined; bot: Bot | undefined };
 
+const userAuthor = { type: "user" } as const;
+const systemAuthor = { type: "system" } as const;
+const botAuthors = new WeakMap<ReadonlyMap<string, Bot>, Map<string | undefined, ResolvedAuthor>>();
+
 /**
  * Who wrote a message. Assistant messages without a bot id fall back to
  * `fallbackBotId` (the only bot in a direct chat).
  */
 export function resolveAuthor(m: ChatMessage, bots: ReadonlyMap<string, Bot>, fallbackBotId?: string): ResolvedAuthor {
   const a = m.metadata?.author;
-  if (a?.type === "user" || (!a && m.role === "user")) return { type: "user" };
-  if (a?.type === "system" || (!a && m.role === "system")) return { type: "system" };
+  if (a?.type === "user" || (!a && m.role === "user")) return userAuthor;
+  if (a?.type === "system" || (!a && m.role === "system")) return systemAuthor;
   const botId = (a?.type === "bot" ? a.botId : undefined) ?? m.metadata?.botId ?? fallbackBotId;
-  return { type: "bot", botId, bot: botId ? bots.get(botId) : undefined };
+  let authors = botAuthors.get(bots);
+  if (!authors) {
+    authors = new Map();
+    botAuthors.set(bots, authors);
+  }
+  const cached = authors.get(botId);
+  if (cached) return cached;
+  const author = { type: "bot" as const, botId, bot: botId ? bots.get(botId) : undefined };
+  authors.set(botId, author);
+  return author;
 }
 
 /** Plain text of a message's text parts. */

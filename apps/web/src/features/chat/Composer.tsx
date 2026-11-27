@@ -20,6 +20,7 @@ export interface ComposerSend {
 }
 
 export interface ComposerProps {
+  conversationId?: string;
   /** "Atlas" or "Launch room". */
   targetName: string;
   /**
@@ -106,8 +107,24 @@ function listNames(names: readonly string[]): string {
 const roundButton =
   "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border p-0 transition-colors touch-target disabled:cursor-not-allowed disabled:opacity-40";
 
-export function Composer({ targetName, mentionable, knownBots, group = false, bot, computerName, busy, answering, onSend, onStop, disabled, choices, onChoiceMatch }: ComposerProps) {
-  const [text, setText] = useState("");
+export function Composer({ conversationId, targetName, mentionable, knownBots, group = false, bot, computerName, busy, answering, onSend, onStop, disabled, choices, onChoiceMatch }: ComposerProps) {
+  const draftKey = conversationId && `botyard.chat.draft.${conversationId}`;
+  const [text, setText] = useState(() => {
+    try {
+      return (draftKey && sessionStorage.getItem(draftKey)) || "";
+    } catch {
+      return "";
+    }
+  });
+  useEffect(() => {
+    if (!draftKey) return;
+    try {
+      if (text) sessionStorage.setItem(draftKey, text);
+      else sessionStorage.removeItem(draftKey);
+    } catch {
+      // Storage may be blocked or full. Keep the draft in the mounted composer.
+    }
+  }, [draftKey, text]);
   const [useComputer, setUseComputer] = useState(true);
   const [afterAnswer, setAfterAnswer] = useState(false);
   const [caret, setCaret] = useState(0);
@@ -120,6 +137,9 @@ export function Composer({ targetName, mentionable, knownBots, group = false, bo
   const [attachError, setAttachError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const ref = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (window.matchMedia?.("(pointer: fine)").matches) ref.current?.focus({ preventScroll: true });
+  }, []);
   const fileInput = useRef<HTMLInputElement>(null);
   // Files are read one after another, each against what is left of the budget, so the latest list is needed between awaits.
   const attachmentsRef = useRef(attachments);
@@ -250,7 +270,8 @@ export function Composer({ targetName, mentionable, knownBots, group = false, bo
         return;
       }
     }
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+    // On-screen keyboards have no Shift+Enter, so on touch screens Enter is a new line and the Send button sends.
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !window.matchMedia?.("(hover: none) and (pointer: coarse)").matches) {
       e.preventDefault();
       submit();
     }

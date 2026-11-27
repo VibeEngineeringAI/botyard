@@ -264,3 +264,68 @@ describe("Composer attachments", () => {
     expect((box as HTMLTextAreaElement).value).toBe("");
   });
 });
+
+describe("conversation drafts and input devices", () => {
+  const onSend = vi.fn();
+  const open = (id: string) => render(<Composer conversationId={id} targetName="Atlas" mentionable={[]} busy={false} onSend={onSend} onStop={() => {}} />);
+  const box = () => screen.getByLabelText<HTMLTextAreaElement>("Message Atlas");
+
+  it("restores each chat's text and removes its draft on send or deletion", async () => {
+    let chat = open("first");
+    await userEvent.type(box(), "first draft");
+    const attachment = new File(["private file contents"], "draft.txt", { type: "text/plain" });
+    await userEvent.upload(chat.container.querySelector<HTMLInputElement>('input[type="file"]')!, attachment);
+    await screen.findByText("draft.txt");
+    chat.unmount();
+    chat = open("second");
+    expect(box().value).toBe("");
+    await userEvent.type(box(), "second draft");
+    chat.unmount();
+    chat = open("first");
+    expect(box().value).toBe("first draft");
+    expect(screen.queryByText("draft.txt")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(sessionStorage.length).toBe(1);
+    chat.unmount();
+    open("second");
+    expect(box().value).toBe("second draft");
+    await userEvent.clear(box());
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  it("keeps typing and sending available when session storage is blocked", async () => {
+    const denied = () => { throw new Error("Storage blocked"); };
+    const storage = vi.spyOn(window, "sessionStorage", "get").mockImplementation(denied);
+    try {
+      open("first");
+      await userEvent.type(box(), "hello{Enter}");
+      expect(onSend).toHaveBeenLastCalledWith(expect.objectContaining({ text: "hello" }));
+    } finally {
+      storage.mockRestore();
+    }
+  });
+
+  it.each([true, false])("focuses only on fine pointers and preserves touch newlines (fine=%s)", async (fine) => {
+    const touch = "(hover: none) and (pointer: coarse)";
+    const matchMedia = window.matchMedia.bind(window);
+    const media = vi.spyOn(window, "matchMedia").mockImplementation((query) =>
+      Object.defineProperty(matchMedia(query), "matches", { value: query === (fine ? "(pointer: fine)" : touch) }),
+    );
+    try {
+      onSend.mockClear();
+      open("first");
+      expect(document.activeElement === box()).toBe(fine);
+      await userEvent.type(box(), "one{Enter}");
+      if (fine) {
+        expect(onSend).toHaveBeenCalledOnce();
+      } else {
+        expect(onSend).not.toHaveBeenCalled();
+        await userEvent.type(box(), "two");
+        await userEvent.click(screen.getByRole("button", { name: "Send" }));
+        expect(onSend).toHaveBeenCalledWith(expect.objectContaining({ text: "one\ntwo" }));
+      }
+    } finally {
+      media.mockRestore();
+    }
+  });
+});
