@@ -540,8 +540,13 @@ export function differentCreators(a: Pick<Bot, "createdBy">, b: Pick<Bot, "creat
  * Bots of different creators talk only while each lists the other in
  * `connectedBots`: both creators agreed, and either one can end it.
  */
-export function mayMessage(from: Pick<Bot, "id" | "createdBy" | "canMessage" | "connectedBots">, to: Pick<Bot, "id" | "createdBy" | "connectedBots">): boolean {
+export function mayMessage(
+  from: Pick<Bot, "id" | "createdBy" | "canMessage" | "connectedBots" | "archived">,
+  to: Pick<Bot, "id" | "createdBy" | "connectedBots" | "archived">,
+): boolean {
   if (from.id === to.id) return false;
+  // An archived bot neither sends nor answers.
+  if (from.archived || to.archived) return false;
   if (!differentCreators(from, to)) return from.canMessage === "all" || from.canMessage.includes(to.id);
   return (from.connectedBots ?? []).includes(to.id) && (to.connectedBots ?? []).includes(from.id);
 }

@@ -191,7 +191,8 @@ export async function runReview(ctx: AppContext, engine: ChatEngine, payload: Pa
   const { conversationId, botId } = payload;
   const conversation = (await ctx.docs.get<Conversation>(keys.workspace, keys.conversation(conversationId)))?.data;
   const bot = await getBot(ctx, botId);
-  if (!conversation || !bot || !conversation.botIds.includes(botId)) return;
+  // An archived bot is not reviewed: what is restored should be what was archived.
+  if (!conversation || !bot || bot.archived || !conversation.botIds.includes(botId)) return;
   const policy = await policyFor(ctx, botId);
   const settings: ReviewSettings = reviewSettings(policy);
   const pending = conversation.review?.pending ?? 0;

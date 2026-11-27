@@ -129,7 +129,8 @@ export async function writeInstructions(text: TextModel, input: WriterInput, log
 /** Stores new instructions on a bot. Resolves the saved bot, or null when it is gone. */
 export async function saveInstructions(ctx: AppContext, botId: string, written: Written, source: NonNullable<BotSetup["source"]>): Promise<Bot | null> {
   const saved = await update<Bot>(ctx.docs, keys.workspace, keys.bot(botId), (bot) => {
-    if (!bot) return null;
+    // Gone, or archived since the review started: what is restored should be what was archived.
+    if (!bot || bot.archived) return null;
     const now = ctx.now();
     return {
       ...bot,

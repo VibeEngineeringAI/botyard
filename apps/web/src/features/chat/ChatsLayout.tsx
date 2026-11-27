@@ -8,10 +8,29 @@ import { shortWhen } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { useWorkingBots } from "../../lib/events.ts";
-import { BotAvatar, ColumnHeader, EmptyState, GroupAvatar, Icon, IconButton, Input, QueryState, Spinner, computerStateView, toneText, useToast } from "../../ui/index.ts";
+import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
+import {
+  BotAvatar,
+  ColumnHeader,
+  EmptyState,
+  GroupAvatar,
+  Icon,
+  IconButton,
+  Input,
+  Menu,
+  QueryState,
+  Spinner,
+  SwipeList,
+  SwipeRow,
+  computerStateView,
+  toneText,
+  useToast,
+} from "../../ui/index.ts";
 import { useBots, useBotToBotChats, useComputersByBot, useConversations } from "./hooks.ts";
 import { NewGroupDialog } from "./NewGroupDialog.tsx";
 import { NewBotDialog } from "../bots/NewBotDialog.tsx";
+import { ArchivedColumn } from "../bots/ArchivedBots.tsx";
+import { DeleteBotDialog, useBotArchive } from "../bots/archive.tsx";
 
 /** Opens the new-chat dialog from anywhere under /chats. */
 const NewChatContext = createContext<() => void>(() => {});
@@ -27,14 +46,17 @@ export const useNewChat = () => useContext(NewChatContext);
  */
 export function ChatsLayout() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const inDetail = /^\/chats\/[^/]+/.test(pathname);
   const bots = useBots();
+  // The archived list takes the column at /chats/archived, and stays beside an archived bot's details.
+  const detailBotId = /^\/chats\/bots\/([^/]+)/.exec(pathname)?.[1];
+  const onArchived = pathname === "/chats/archived" || (!!detailBotId && !!bots.byId.get(decodeURIComponent(detailBotId))?.archived);
+  const inDetail = /^\/chats\/[^/]+/.test(pathname) && pathname !== "/chats/archived";
   const [newOpen, setNewOpen] = useState(false);
   return (
     <NewChatContext.Provider value={() => setNewOpen(true)}>
     <div className="flex min-w-0 flex-1">
       <div className={cn("w-full shrink-0 border-line shell:flex shell:w-[280px] shell:border-r", inDetail ? "hidden" : "flex")}>
-        <ChatList pathname={pathname} />
+        {onArchived ? <ArchivedColumn /> : <ChatList pathname={pathname} />}
       </div>
       <div className={cn("min-w-0 flex-1", inDetail ? "flex" : "hidden shell:flex")}>
         <Outlet />
@@ -97,9 +119,12 @@ export function botChats(
   const direct = new Map<string, Conversation>();
   for (const c of conversations) if (c.kind === "direct" && c.ownerId === viewerId && !direct.has(c.botIds[0]!)) direct.set(c.botIds[0]!, c);
   const known = new Set(bots.map((b) => b.id));
-  const listed = bots.filter((bot) => bot.createdBy === viewerId || bot.createdBy === undefined || direct.has(bot.id));
+  // Archived bots leave the list (they are under "Archived"); their chats are reached from there.
+  const listed = bots.filter((bot) => !bot.archived && (bot.createdBy === viewerId || bot.createdBy === undefined || direct.has(bot.id)));
   const requestsFor = (bot: Bot) =>
-    manages(bot) ? bots.filter((other) => other.createdBy !== bot.createdBy && other.connectedBots?.includes(bot.id) && !bot.connectedBots?.includes(other.id)).length : 0;
+    manages(bot)
+      ? bots.filter((other) => !other.archived && other.createdBy !== bot.createdBy && other.connectedBots?.includes(bot.id) && !bot.connectedBots?.includes(other.id)).length
+      : 0;
   const rows: BotChat[] = listed.map((bot) => ({ bot, conversation: direct.get(bot.id), requests: requestsFor(bot) || undefined }));
   for (const [botId, conversation] of direct) if (!known.has(botId)) rows.push({ conversation });
   const active = (r: BotChat) => r.conversation?.lastMessageAt ?? 0;
@@ -165,6 +190,7 @@ function ChatList({ pathname }: { pathname: string }) {
               rows={botChats(data.items, conversations.data?.items ?? [], user.id, (bot) => mayManage(bot.createdBy))}
               shared={sharedDirectChats(conversations.data?.items ?? [], user.id)}
               others={[...(conversations.data?.items.filter((c) => c.kind === "group") ?? []), ...(betweenBots.data?.items ?? [])]}
+              archivedCount={data.items.filter((b) => b.archived).length}
               bots={bots.byId}
               computers={computers.byBot}
               search={search}
@@ -182,6 +208,7 @@ function Sections({
   rows,
   shared,
   others,
+  archivedCount,
   bots,
   computers,
   search,
@@ -190,6 +217,7 @@ function Sections({
   rows: BotChat[];
   shared: Conversation[];
   others: Conversation[];
+  archivedCount: number;
   bots: ReadonlyMap<string, Bot>;
   computers: ReadonlyMap<string, Computer>;
   search: string;
@@ -209,16 +237,61 @@ function Sections({
       }),
     [others, shared, bots, q],
   );
+  const { mayManage } = useViewer();
+  const wide = useMediaQuery(BREAKPOINTS.shell);
+  const { archive } = useBotArchive();
+  const [deleting, setDeleting] = useState<Bot | null>(null);
+  const navigate = useNavigate();
+  // Not while searching: the archived list has its own rows.
+  const showArchived = archivedCount > 0 && !q;
   const groups = shownOthers.filter((c) => c.kind === "group");
   const between = shownOthers.filter((c) => c.kind === "bot-dm");
   const older = shownOthers.filter((c) => c.kind === "direct");
-  if (shownRows.length === 0 && shownOthers.length === 0) return <p className="m-0 px-4 py-6 text-center text-[13px] text-subtle">No chats match “{search}”.</p>;
+  if (shownRows.length === 0 && shownOthers.length === 0 && !showArchived) return <p className="m-0 px-4 py-6 text-center text-[13px] text-subtle">No chats match “{search}”.</p>;
   return (
+    <SwipeList>
     <div className="flex flex-col gap-0.5 px-2 pb-4 pt-2 max-shell:px-0">
-      {shownRows.length > 0 && groups.length + between.length + older.length > 0 && <SectionTitle first>Bots</SectionTitle>}
-      {shownRows.map((r) => (
-        <BotRow key={r.bot?.id ?? r.conversation!.id} row={r} computer={r.bot ? computers.get(r.bot.id) : undefined} pathname={pathname} />
-      ))}
+      {(shownRows.length > 0 || showArchived) && groups.length + between.length + older.length > 0 && <SectionTitle first>Bots</SectionTitle>}
+      {shownRows.map((r) => {
+        const bot = r.bot;
+        const row = <BotRow row={r} computer={bot ? computers.get(bot.id) : undefined} pathname={pathname} hasMenu={!!bot && wide && mayManage(bot.createdBy)} />;
+        if (!bot) return <div key={r.conversation!.id}>{row}</div>;
+        const manage = mayManage(bot.createdBy);
+        return (
+          <div key={bot.id} className="group relative">
+            <SwipeRow
+              id={bot.id}
+              actions={
+                manage
+                  ? [
+                      { key: "delete", label: "Delete", tone: "delete", icon: <Icon.Trash size={20} strokeWidth={1.9} />, onSelect: () => setDeleting(bot) },
+                      { key: "archive", label: "Archive", tone: "archive", icon: <Icon.Archive size={20} strokeWidth={1.9} />, onSelect: () => archive.mutate(bot) },
+                    ]
+                  : []
+              }
+            >
+              {row}
+            </SwipeRow>
+            {manage && wide && (
+              <div className="absolute right-1.5 top-1.5 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 has-[[aria-expanded=true]]:opacity-100">
+                <Menu
+                  trigger={
+                    <IconButton label={`Actions for ${bot.name}`} size="sm">
+                      <Icon.More size={16} />
+                    </IconButton>
+                  }
+                  items={[
+                    { label: "Bot details", onSelect: () => void navigate({ to: "/chats/bots/$botId", params: { botId: bot.id } }) },
+                    { label: "Archive", onSelect: () => archive.mutate(bot) },
+                    { label: "Delete permanently…", danger: true, separatorBefore: true, onSelect: () => setDeleting(bot) },
+                  ]}
+                />
+              </div>
+            )}
+          </div>
+        );
+      })}
+      {showArchived && <ArchivedLink count={archivedCount} />}
       {groups.length > 0 && <SectionTitle first={shownRows.length === 0}>Groups</SectionTitle>}
       {groups.map((c) => (
         <GroupRow key={c.id} c={c} bots={bots} />
@@ -232,6 +305,22 @@ function Sections({
         <GroupRow key={c.id} c={c} bots={bots} />
       ))}
     </div>
+    <DeleteBotDialog bot={deleting ?? undefined} open={!!deleting} onClose={() => setDeleting(null)} onDeleted={() => void navigate({ to: "/chats" })} />
+    </SwipeList>
+  );
+}
+
+/** The last row of the bot section: how many bots are archived, opening their list. */
+function ArchivedLink({ count }: { count: number }) {
+  return (
+    <Link to="/chats/archived" className={rowClass}>
+      <span className="flex w-8 shrink-0 justify-center text-subtle max-shell:w-10">
+        <Icon.Archive size={20} strokeWidth={1.8} />
+      </span>
+      <span className="flex-1 font-medium">Archived</span>
+      <span className="font-mono text-[13px] text-subtle">{count}</span>
+      <Icon.ChevronRight size={16} className="text-subtle" />
+    </Link>
   );
 }
 
@@ -248,10 +337,12 @@ const rowClass =
  * chat (the server returns the existing one if another tab just made it).
  * It stays highlighted while that bot's settings are open.
  */
-function BotRow({ row: { bot, conversation, requests }, computer, pathname }: { row: BotChat; computer?: Computer; pathname: string }) {
+function BotRow({ row: { bot, conversation, requests }, computer, pathname, hasMenu }: { row: BotChat; computer?: Computer; pathname: string; hasMenu?: boolean }) {
   const view = bot?.computer.enabled ? computerStateView[computer?.state ?? "stopped"] : null;
   const active = (!!conversation && pathname === `/chats/${conversation.id}`) || (!!bot && pathname === `/chats/bots/${bot.id}`);
   const working = useWorkingBots(conversation?.id ?? "").size > 0;
+  // The ⋯ button sits over the top-right corner on hover and focus.
+  const underMenu = hasMenu && "group-focus-within:invisible group-hover:invisible";
   const body = (
     <>
       {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} className="max-shell:size-10 max-shell:rounded-panel" /> : <GroupAvatar />}
@@ -259,14 +350,14 @@ function BotRow({ row: { bot, conversation, requests }, computer, pathname }: { 
         <span className="flex items-baseline justify-between gap-2">
           <strong className="truncate font-semibold">{bot?.name ?? conversation?.title ?? "Deleted bot"}</strong>
           {working ? (
-            <span className="inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium text-busy">
+            <span className={cn("inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium text-busy", underMenu)}>
               <Spinner size={10} />
               Working
             </span>
           ) : view ? (
-            <span className={cn("inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium", toneText[view.tone])}>{view.label}</span>
+            <span className={cn("inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium", toneText[view.tone], underMenu)}>{view.label}</span>
           ) : (
-            conversation?.lastMessageAt && <time className="shrink-0 font-mono text-[12px] text-subtle">{shortWhen(conversation.lastMessageAt)}</time>
+            conversation?.lastMessageAt && <time className={cn("shrink-0 font-mono text-[12px] text-subtle", underMenu)}>{shortWhen(conversation.lastMessageAt)}</time>
           )}
         </span>
         <span className="flex items-baseline justify-between gap-2">

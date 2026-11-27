@@ -14,10 +14,13 @@ import {
   IconButton,
   ListSkeleton,
   Menu,
+  Pill,
   Skeleton,
   StatusPill,
 } from "../../ui/index.ts";
 import { useViewer } from "../../lib/viewer.tsx";
+import { archivedDivider, hasSavedFiles } from "../bots/archive.tsx";
+import { ArchivedBar, ArchivedGroupBar } from "./ArchivedBar.tsx";
 import { CheckpointMarker, markerPlacement, useCheckpoints, useCompactNow, usePinMessage } from "./checkpoints.tsx";
 import { botSubtitle } from "./modelInfo.ts";
 import { conversationPeople, peopleLabel, useDirectory, usePeopleNames } from "./people.ts";
@@ -106,11 +109,17 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const readOnly = conversation.kind === "bot-dm" || conversation.kind === "run";
   const members = useMemo(() => conversation.botIds.map((id) => bots.get(id)).filter((b): b is Bot => !!b), [conversation.botIds, bots]);
   const directBot = conversation.kind === "direct" ? members[0] : undefined;
-  // In a direct chat, @Name asks this chat's bot to bring in another bot it may message.
+  // An archived bot answers nobody: no composer in its direct chat, and no @mention in a group.
+  const archivedBot = directBot?.archived ? directBot : undefined;
+  const deletedBot = conversation.kind === "direct" && !directBot;
+  // In a direct chat, @Name asks this chat's bot to bring in another bot it may message
+  // (`mayMessage` is false when either bot is archived).
   const mentionable = useMemo(
-    () => (isGroup ? members : directBot ? [...bots.values()].filter((b) => mayMessage(directBot, b)) : []),
+    () => (isGroup ? members.filter((b) => !b.archived) : directBot ? [...bots.values()].filter((b) => mayMessage(directBot, b)) : []),
     [isGroup, members, directBot, bots],
   );
+  // A group goes on while any of its bots can answer; with all of them archived or deleted, nobody can.
+  const groupArchived = isGroup && mentionable.length === 0;
   const knownBots = useMemo(() => [...bots.values()], [bots]);
   const mentionNames = useMemo(() => [...new Set([...members, ...mentionable].map((b) => b.name))], [members, mentionable]);
   const directComputer = directBot ? computers.byBot.get(directBot.id) : undefined;
@@ -140,7 +149,10 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
 
   // A question with answers to pick stays open only while it is the newest thing in an idle chat.
   const lastMessage = messages[messages.length - 1];
-  const offered = !answering && !readOnly && lastMessage ? choicesIn(lastMessage) : null;
+  // An archived bot's question can't be answered: no one can message it.
+  const lastAuthor = lastMessage ? resolveAuthor(lastMessage, bots, directBot?.id) : undefined;
+  const lastAuthorArchived = lastAuthor?.type === "bot" && !!lastAuthor.bot?.archived;
+  const offered = !answering && !readOnly && !archivedBot && !groupArchived && !lastAuthorArchived && lastMessage ? choicesIn(lastMessage) : null;
   const approvalOpen = !answering && !!lastMessage?.parts.some((p) => (p as { state?: string }).state === "approval-requested");
   const pendingNote = (p: PendingMessage) =>
     pendingLabel(p, { group: isGroup, answering: answeringBots, botName: directBot?.name, nameOf: (id) => bots.get(id)?.name, approvalOpen });
@@ -157,7 +169,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   );
 
   // A bot that was just created speaks first: opening its empty chat starts it asking what it is for.
-  const inSetup = directBot?.setup?.state === "pending" && mayManage(directBot.createdBy);
+  const inSetup = directBot?.setup?.state === "pending" && !archivedBot && mayManage(directBot.createdBy);
   const kickedOff = useRef(false);
   const [starting, setStarting] = useState(false);
   const empty = !historyQuery.isPending && !historyQuery.error && messages.length === 0;
@@ -204,9 +216,11 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
             {!historyQuery.error && messages.length === 0 && (
               <EmptyState
                 icon={directBot ? <BotAvatar color={directBot.color} glyph={directBot.glyph} size="lg" /> : <GroupAvatar size="lg" />}
-                title={directBot ? `Start a chat with ${directBot.name}` : `Start ${title}`}
+                title={archivedBot ? `${archivedBot.name} is archived` : directBot ? `Start a chat with ${directBot.name}` : `Start ${title}`}
               >
-                {directBot
+                {archivedBot
+                  ? "There are no messages in this chat."
+                  : directBot
                   ? inSetup
                     ? `${directBot.name} is new. It will ask what you need in a moment; you can also just tell it.`
                     : directBot.role || "Ask anything. It can use its computer, skills and other bots."
@@ -233,6 +247,13 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
               {marker?.afterId === message.id && markerView}
               </Fragment>
             ))}
+            {archivedBot && messages.length > 0 && (
+              <div role="separator" aria-label={archivedDivider(archivedBot, me.id, Date.now())} className="flex items-center gap-3 text-[12px] text-subtle">
+                <span className="h-px flex-1 bg-line" />
+                {archivedDivider(archivedBot, me.id, Date.now())}
+                <span className="h-px flex-1 bg-line" />
+              </div>
+            )}
             {pending.map((p) => (
               <PendingRow
                 key={p.key}
@@ -268,7 +289,15 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
           </ChoiceContext.Provider>
         )}
         <div className="mx-auto w-full max-w-[840px] shell:px-6 shell:pb-6">
-          {readOnly ? (
+          {archivedBot ? (
+            <ArchivedBar bot={archivedBot} hasFiles={hasSavedFiles(directComputer)} />
+          ) : groupArchived ? (
+            <ArchivedGroupBar bots={members} />
+          ) : deletedBot && !readOnly ? (
+            <p className="m-0 border-t border-line bg-surface px-4 py-3 text-center text-[13px] text-subtle shell:rounded-panel shell:border">
+              This bot was deleted. You can read this chat, but no one can message it.
+            </p>
+          ) : readOnly ? (
             <p className="m-0 border-t border-line bg-surface px-4 py-3 text-center text-[13px] text-subtle shell:rounded-panel shell:border">
               {conversation.kind === "bot-dm" ? "Bots talk here on their own. You can watch, but not post." : "This is a routine or webhook run. You can watch, but not post."}
             </p>
@@ -440,7 +469,7 @@ function ThreadHeader({
         <span className="truncate text-[12px] leading-4 text-subtle">
           {isGroup ? (
             <>
-              {people}, {members.map((b) => b.name).join(", ")} · max {conversation.maxBotTurns} bot turns per message
+              {people}, {members.map((b) => (b.archived ? `${b.name} (archived)` : b.name)).join(", ")} · max {conversation.maxBotTurns} bot turns per message
             </>
           ) : bot ? (
             <BotHeaderSubtitle bot={bot} />
@@ -449,7 +478,13 @@ function ThreadHeader({
           )}
         </span>
       </div>
-      {bot?.computer.enabled &&
+      {bot?.archived && (
+        <Pill className="h-8 text-subtle shell:h-[22px]">
+          <Icon.Archive size={13} strokeWidth={2} />
+          Archived
+        </Pill>
+      )}
+      {bot?.computer.enabled && !bot.archived &&
         (canOpenPanel ? (
           <button type="button" onClick={onOpenPanel} className="rounded-full" aria-label={`Computer ${computer?.name ?? ""}: ${state}. Show details`}>
             <ComputerPill state={state} computer={computer} />

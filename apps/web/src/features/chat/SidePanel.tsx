@@ -8,7 +8,7 @@ import { api, errorMessage } from "../../lib/api.ts";
 import { countdown, duration } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
-import { BotAvatar, Button, DefinitionList, Icon, Input, Skeleton, StatusPill, UserAvatar, useToast } from "../../ui/index.ts";
+import { BotAvatar, Button, DefinitionList, Icon, Input, Pill, Skeleton, StatusPill, UserAvatar, useToast } from "../../ui/index.ts";
 import { conversationPeople, parseEmails, useDirectory, usePeopleNames } from "./people.ts";
 import { AddressErrors } from "./NewGroupDialog.tsx";
 import { useBotCapabilities, useNow, useRoutines } from "./hooks.ts";
@@ -118,11 +118,12 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
             </Button>
           </>
         ) : (
-          <Button className="flex-1" variant="primary" loading={start.isPending} disabled={state === "stopping"} onClick={() => start.mutate()}>
+          <Button className="flex-1" variant="primary" loading={start.isPending} disabled={state === "stopping" || !!bot.archived} onClick={() => start.mutate()}>
             Start
           </Button>
         )}
       </div>
+      {bot.archived && !running && <p className="m-0 text-[13px] text-subtle">{bot.name} is archived. Restore it to start its computer.</p>}
       <p className="m-0 text-[12.5px] text-subtle">{SHARED_COMPUTER_NOTE}</p>
       <Link to="/computers" className="text-[13px]">
         Open computers
@@ -247,12 +248,12 @@ export function GroupPanel({ conversation, bots, computersByBot }: { conversatio
             const c = computersByBot.get(id);
             return (
               <li key={id} className="flex items-center gap-2.5 border-b border-line py-2 last:border-b-0">
-                {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} /> : <span className="size-8 rounded-control bg-sunken" />}
+                {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} className={bot.archived ? "opacity-50" : undefined} /> : <span className="size-8 rounded-control bg-sunken" />}
                 <span className="flex min-w-0 flex-1 flex-col">
                   <strong className="truncate font-semibold">{bot?.name ?? "Unknown bot"}</strong>
-                  {bot && <BotSubtitleLine bot={bot} />}
+                  {bot?.archived ? <span className="truncate text-[12px] text-subtle">Archived: it doesn't answer here.</span> : bot && <BotSubtitleLine bot={bot} />}
                 </span>
-                {bot?.computer.enabled && <StatusPill state={c?.state ?? "stopped"} />}
+                {bot?.archived ? <Pill>Archived</Pill> : bot?.computer.enabled && <StatusPill state={c?.state ?? "stopped"} />}
               </li>
             );
           })}

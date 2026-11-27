@@ -255,3 +255,16 @@ it("lets the worker complete admission if the caller loses the enqueue response"
   expect(retry).toMatchObject({ created: false, run: { status: "succeeded" } });
   expect(f.runner).toHaveBeenCalledTimes(1);
 });
+
+it("won't turn on a routine of an archived bot, and a person's choice outranks the archive's pause", async () => {
+  const { req, create, docs } = await fixture();
+  const routine = await create();
+  await docs.put(keys.workspace, keys.bot("bot"), { id: "bot", name: "Atlas", archived: { at: 0, by: "u", byName: "U", purgeAt: 1 } });
+  await docs.put(keys.workspace, keys.routine(routine.id), { ...routine, enabled: false, pausedByArchive: true });
+  const refused = await req("PATCH", "/" + routine.id, { enabled: true });
+  expect(refused.status).toBe(409);
+  expect(await refused.json()).toEqual({ error: { code: "bot_archived", message: "Atlas is archived. Restore it before turning this routine on." } });
+  // Renaming keeps the pause, even when the editor resends the unchanged `enabled: false`.
+  expect(await (await req("PATCH", "/" + routine.id, { name: "Renamed" })).json()).toMatchObject({ pausedByArchive: true });
+  expect(await (await req("PATCH", "/" + routine.id, { name: "Again", enabled: false })).json()).toMatchObject({ pausedByArchive: true });
+});

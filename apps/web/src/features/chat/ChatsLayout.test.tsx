@@ -94,7 +94,7 @@ describe("chat list", () => {
     expect(within(nav).getByRole("link", { name: /Launch room/ })).toBeTruthy();
     // Someone else's bot is not a chat of yours, but its request to talk shows on your bot.
     expect(within(nav).queryByText("Mo's bot")).toBeNull();
-    expect(within(nav).getByRole("button", { name: /Fresh/ }).textContent).toContain("1 request");
+    expect(within(nav).getByRole("button", { name: /^Fresh/ }).textContent).toContain("1 request");
     // Bots messaging each other: their chats are listed too, read-only.
     expect(within(nav).getByText("Between bots")).toBeTruthy();
     expect(within(nav).getByRole("link", { name: /b_talked ↔ Fresh/ }).getAttribute("href")).toBe("/chats/dm_1");
@@ -103,7 +103,7 @@ describe("chat list", () => {
   it("opens the chat with a bot nobody has talked to yet", async () => {
     const api = list({ "POST /api/conversations": (body) => ({ ...direct("c_fresh", "b_fresh"), ...(body as object) }) });
     const { router } = renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
-    await userEvent.click(await screen.findByRole("button", { name: /Fresh/ }));
+    await userEvent.click(await screen.findByRole("button", { name: /^Fresh/ }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/chats/c_fresh"));
     expect(api.writes()).toEqual([{ method: "POST", path: "/api/conversations", body: { kind: "direct", botIds: ["b_fresh"] } }]);
   });

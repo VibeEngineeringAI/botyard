@@ -343,6 +343,7 @@ export class Coordinator implements ComputerCoordinator {
   private async running(botId: string, policy: CoordinatorPolicy) {
     if (this.closing) throw unavailable();
     const bot = await this.bot(botId);
+    if (bot.archived) throw new CoordinatorError("disabled", `${bot.name} is archived, so its computer stays off. Restore the bot to use it.`);
     if (!bot.computer.enabled) throw new CoordinatorError("disabled", "This bot's computer is disabled.");
     if (bot.computer.memoryMiB > this.limits.maxMemoryMiB) {
       throw new CoordinatorError("boot_failed",
@@ -647,6 +648,12 @@ export class Coordinator implements ComputerCoordinator {
         return;
       }
       doc = await this.expire(doc, policy);
+      // A computer that started while its bot was being archived (another process's
+      // check came first) is stopped here, leases or not, with its files saved.
+      if ((await this.ctx.docs.get<Bot>(ws, keys.bot(doc.data.botId)))?.data.archived) {
+        await this.halt(id, { force: true, snapshot: true, reason: "bot-archived" });
+        return;
+      }
       if (doc.data.leases.length) return;
       const now = this.ctx.now();
       const schedule = await this.idleFields(doc, policy, doc.data.idleSince ?? now);

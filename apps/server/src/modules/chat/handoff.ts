@@ -59,7 +59,9 @@ export function checkHandoffs(bot: Bot, allBots: Bot[], requested: readonly stri
         "invalid_request",
         target.id === bot.id
           ? `${bot.name} is the bot in this chat already.`
-          : differentCreators(bot, target)
+          : target.archived
+            ? `${notAllowedToMessage(bot, target)} Remove the mention, or restore ${target.name} first.`
+            : differentCreators(bot, target)
             ? notAllowedToMessage(bot, target)
             : `${notAllowedToMessage(bot, target)} Change who it may message in its details.`,
       );

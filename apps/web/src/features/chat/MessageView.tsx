@@ -387,6 +387,7 @@ function PartView({
             view={view}
             botName={botName}
             computerName={ctx.computerName}
+            blockedReason={ctx.bot?.archived ? `Restore ${ctx.bot.name} to answer this.` : undefined}
             onRespond={(ok) => (onApproval ? onApproval(view, ok) : Promise.reject(new Error("Approvals aren't available here.")))}
           />
         );

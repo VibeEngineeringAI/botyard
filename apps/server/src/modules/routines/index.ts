@@ -1,4 +1,4 @@
-import { ConditionFailedError, RoutineInput, RoutinePatch, RoutineRun, keys, mayManage, newId, type Routine, type Viewer } from "@botyard/core";
+import { ConditionFailedError, RoutineInput, RoutinePatch, RoutineRun, keys, mayManage, newId, type Bot, type Routine, type TransactOp, type Viewer } from "@botyard/core";
 import type { Context } from "hono";
 import { z } from "zod";
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
@@ -8,9 +8,18 @@ import { disableWebhooksOwnedBy } from "../webhooks/owners.ts";
 import { describeCron, nextTime, schedule } from "./cron.ts";
 import { createRuns, getRoutine } from "./runs.ts";
 
-async function validate(ctx: AppContext, routine: Routine) {
-  if (!await ctx.docs.get(keys.workspace, keys.bot(routine.botId))) {
+/**
+ * Checks a routine before it is saved. Returns it with `botCheck`, which goes in the
+ * same transaction as the write: a bot archived after this read fails the write
+ * instead of getting an enabled routine past the archive's pause.
+ */
+async function validate(ctx: AppContext, routine: Routine): Promise<{ routine: Routine; botCheck: TransactOp }> {
+  const bot = await ctx.docs.get<Bot>(keys.workspace, keys.bot(routine.botId));
+  if (!bot) {
     throw new HttpError(400, "invalid_bot", "The selected bot does not exist.");
+  }
+  if (bot.data.archived && routine.enabled) {
+    throw new HttpError(409, "bot_archived", `${bot.data.name} is archived. Restore it before turning this routine on.`);
   }
   delete routine.nextRunAt;
   if (routine.trigger.type === "schedule") {
@@ -18,7 +27,7 @@ async function validate(ctx: AppContext, routine: Routine) {
     const next = nextTime(cron, ctx.now());
     if (routine.enabled) routine.nextRunAt = next;
   }
-  return routine;
+  return { routine, botCheck: { type: "check", sk: keys.bot(routine.botId), condition: { version: bot.version } } };
 }
 
 function list(ctx: AppContext) {
@@ -122,8 +131,8 @@ const routines: ServerModule = {
     app.post("/api/routines", async (c) => {
       const input = await readJson(c, RoutineInput);
       const now = ctx.now();
-      const routine = await validate(ctx, { ...input, enabled: input.enabled ?? true, id: newId("rtn", now), createdBy: viewerOf(c).userId, createdAt: now, updatedAt: now });
-      await ctx.docs.put(keys.workspace, keys.routine(routine.id), routine, { condition: "absent" });
+      const { routine, botCheck } = await validate(ctx, { ...input, enabled: input.enabled ?? true, id: newId("rtn", now), createdBy: viewerOf(c).userId, createdAt: now, updatedAt: now });
+      await ctx.docs.transact(keys.workspace, [botCheck, { type: "put", sk: keys.routine(routine.id), data: routine, condition: "absent" }]);
       changed(routine.id);
       return c.json(routine, 201);
     });
@@ -132,8 +141,12 @@ const routines: ServerModule = {
       // The create schema defaults enabled to true. PATCH must preserve an omitted value.
       const patch = await readJson(c, RoutinePatch.extend({ enabled: z.boolean().optional() }));
       const doc = await ownedRoutine(ctx, c, c.req.param("id"));
-      const routine = await validate(ctx, { ...doc.data, ...patch, updatedAt: ctx.now() });
-      await ctx.docs.put(doc.pk, doc.sk, routine, { condition: { version: doc.version } });
+      const next: Routine = { ...doc.data, ...patch, updatedAt: ctx.now() };
+      // Someone switched it on or off themselves: restoring the bot no longer decides it.
+      // (Editors resend the unchanged value with every save; that is not a choice.)
+      if (patch.enabled !== undefined && patch.enabled !== doc.data.enabled) delete next.pausedByArchive;
+      const { routine, botCheck } = await validate(ctx, next);
+      await ctx.docs.transact(keys.workspace, [botCheck, { type: "put", sk: doc.sk, data: routine, condition: { version: doc.version } }]);
       changed(routine.id);
       return c.json(routine);
     });

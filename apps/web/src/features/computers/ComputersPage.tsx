@@ -495,14 +495,18 @@ function Actions({ c, bot, onStop, onExec }: { c: Computer; bot?: Bot; onStop: (
     onError: (err) => toast.error(errorMessage(err)),
   });
   const startable = c.state === "stopped" || c.state === "failed";
+  // An archived bot's computer stays stopped until the bot is restored.
+  const archived = !!bot?.archived;
   const items: MenuItem[] = [
-    { label: "Run a command…", onSelect: () => onExec(c), disabled: c.state === "stopping" || !bot?.computer.enabled },
+    { label: "Run a command…", onSelect: () => onExec(c), disabled: c.state === "stopping" || !bot?.computer.enabled || archived },
     { label: "Snapshot now", onSelect: () => snapshot.mutate(), disabled: !canOperate(c) || snapshot.isPending },
     { label: "Stop…", onSelect: () => onStop(c), disabled: !canOperate(c), danger: true },
   ];
   return (
     <div className="inline-flex items-center gap-1">
-      {startable ? (
+      {startable && archived ? (
+        <span className="px-1 text-[12px] text-subtle">{bot!.name} is archived</span>
+      ) : startable ? (
         <Button size="sm" loading={start.isPending} disabled={bot ? !bot.computer.enabled : true} onClick={() => start.mutate()}>
           Start
         </Button>
@@ -529,7 +533,8 @@ function StartDialog({ open, onClose, bots, computers }: { open: boolean; onClos
   const client = useQueryClient();
   const toast = useToast();
   const byBot = useMemo(() => new Map(computers.map((c) => [c.botId, c])), [computers]);
-  const startable = bots.filter((b) => b.computer.enabled && !isRunning(byBot.get(b.id) ?? { state: "stopped" }));
+  // An archived bot's computer stays stopped until the bot is restored.
+  const startable = bots.filter((b) => !b.archived && b.computer.enabled && !isRunning(byBot.get(b.id) ?? { state: "stopped" }));
   const [botId, setBotId] = useState("");
   const chosen = startable.find((b) => b.id === botId) ?? startable[0];
   const start = useMutation({

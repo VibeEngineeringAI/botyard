@@ -290,6 +290,9 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   ]).finally(() => clearTimeout(timer));
 }
 
+/** A turn or run for an archived bot is refused with this; routines and webhooks record its message. */
+const archivedError = (bot: Bot) => new HttpError(409, "bot_archived", `${bot.name} is archived and can't answer. Restore it to use it again.`);
+
 /** A bot-to-bot message that was never stored for its recipient: it was stopped, or is no longer allowed. */
 export class NotDeliveredError extends ToolError {}
 
@@ -533,7 +536,11 @@ export class ChatEngine {
 
     const allBots = await listBots(ctx);
     const byId = new Map(allBots.map((b) => [b.id, b]));
-    const members = conversation.botIds.map((id) => byId.get(id)).filter((b): b is Bot => Boolean(b));
+    // Read again: the bot may have been archived or deleted since the caller loaded it.
+    const current = byId.get(bot.id);
+    if (!current) throw notFound("Bot");
+    if (current.archived) throw archivedError(bot);
+    const members = conversation.botIds.map((id) => byId.get(id)).filter((b): b is Bot => Boolean(b) && !b!.archived);
     const names = new Map(allBots.map((b) => [b.id, b.name]));
 
     // Someone is reading along. Only then can a person's message join the turn while it runs.
@@ -1072,7 +1079,10 @@ export class ChatEngine {
     internal: { userId?: string | undefined; record?: boolean; plan?: Plan; bot?: Bot } = {},
   ): ReturnType<TextModel["generate"]> {
     const { ctx } = this;
-    const bot = internal.bot ?? (await getBot(ctx, request.botId));
+    // Callers may hold a bot they loaded a while ago (titling after a turn): check what is stored now.
+    const stored = await getBot(ctx, request.botId);
+    if (stored?.archived) throw archivedError(stored);
+    const bot = internal.bot ?? stored;
     if (!bot) throw new Error(`The bot "${request.botId}" does not exist.`);
     const plan = internal.plan ?? (await planFor(ctx, bot, request.task, "standard"));
     const demo: DemoContext = { botName: bot.name, role: bot.role, bots: [], skills: [] };
@@ -1150,6 +1160,7 @@ export class ChatEngine {
     const { ctx } = this;
     const bot = await getBot(ctx, request.botId);
     if (!bot) throw new Error(`The bot "${request.botId}" does not exist.`);
+    if (bot.archived) throw archivedError(bot);
     let conversation = internal.conversation ?? (request.conversationId ? await getConversation(ctx, request.conversationId) : null);
     if (request.conversationId && !conversation) throw new Error(`The conversation "${request.conversationId}" does not exist.`);
     if (!conversation) {

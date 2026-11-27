@@ -1,11 +1,11 @@
 import type { Context } from "hono";
-import { Bot, BotGlyph, BotInput, BotPatch, computerIdForBot, differentCreators, forMemberBot, KEY_PATTERN, keys, mayManage, newId, type Computer, type TransactOp, type Viewer } from "@botyard/core";
+import { Bot, BOT_ARCHIVE_RETENTION_MS, BotGlyph, BotInput, BotPatch, BotRestore, computerIdForBot, differentCreators, forMemberBot, KEY_PATTERN, keys, mayManage, newId, type Computer, type TransactOp, type Viewer } from "@botyard/core";
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { isAdmin, viewerOf } from "../../lib/auth.ts";
 import { readJson, update } from "../../lib/http.ts";
 import { initialSetup } from "../chat/setup.ts";
 import { registerProviders } from "./providers.ts";
-import { removeComputerRecord, retireBot } from "./retire.ts";
+import { deleteBot, purgeArchivedBots, shelveBot, unshelveBot } from "./retire.ts";
 import { seed } from "./seed.ts";
 import { changeWorkspace, listBots, palette, providerIds } from "./workspace.ts";
 
@@ -81,6 +81,14 @@ function requireManager(viewer: Viewer, bot: Bot) {
 
 const view = (c: Context, bot: Bot) => (isAdmin(c) ? bot : forMemberBot(bot));
 
+/** Changing an archived bot is refused: what someone restores should be what was archived. */
+function requireActive(bot: Bot) {
+  if (bot.archived) throw new HttpError(409, "archived", `${bot.name} is archived. Restore it before changing it.`);
+}
+
+/** How often each server looks for archived bots whose 30 days are up. */
+const PURGE_INTERVAL_MS = 10 * 60 * 1000;
+
 /**
  * Validates a bot. Routing and policy references are checked only when they
  * are being set (`changed`), so an unrelated edit never fails on them, and a
@@ -98,9 +106,9 @@ async function validate(ctx: AppContext, input: unknown, bots: Bot[], previous: 
   if (bot.name !== bot.name.normalize("NFKC").trim().replace(/\s+/gu, " ")) {
     throw new HttpError(400, "invalid_request", "name: Remove extra spaces and unusual characters from the name.");
   }
-  if (bots.some(other => other.id !== bot.id && nameKey(other.name) === nameKey(bot.name))) {
-    throw new HttpError(409, "conflict", `A bot named ${bot.name} already exists.`);
-  }
+  const clash = bots.find(other => other.id !== bot.id && nameKey(other.name) === nameKey(bot.name));
+  if (clash?.archived) throw new HttpError(409, "conflict", `An archived bot is called ${clash.name}. Restore it or pick another name.`);
+  if (clash) throw new HttpError(409, "conflict", `A bot named ${bot.name} already exists.`);
   if (changed("routing")) {
     for (const id of providerIds(bot.routing)) {
       const sk = keys.provider(id);
@@ -167,6 +175,18 @@ const botsModule: ServerModule = {
     registerProviders(app, ctx);
     const changed = (botId: string) => ctx.events.publish({ type: "bot.changed", botId });
 
+    let purging: Promise<unknown> | undefined;
+    const purge = () => {
+      purging ??= purgeArchivedBots(ctx)
+        .catch(error => ctx.log("bots", "Could not delete archived bots whose time was up.", { error: error instanceof Error ? error.message : String(error) }))
+        .finally(() => { purging = undefined; });
+    };
+    const purgeTimer = setInterval(purge, PURGE_INTERVAL_MS).unref();
+    ctx.onShutdown(async () => {
+      clearInterval(purgeTimer);
+      await purging;
+    });
+
     app.get("/api/bots", async c => c.json({ items: (await listBots(ctx)).sort((a, b) => a.name.localeCompare(b.name)).map(bot => view(c, bot)) }));
     app.get("/api/bots/:id", async c => {
       const sk = keys.bot(c.req.param("id"));
@@ -204,6 +224,7 @@ const botsModule: ServerModule = {
       const { connect, disconnect, ...fields } = patch as Partial<Bot> & { connect?: string[]; disconnect?: string[] };
       const merge = async (current: Bot) => {
         requireManager(viewer, current);
+        requireActive(current);
         const next: Record<string, unknown> = { ...current, ...fields, updatedAt: ctx.now() };
         if (connect || disconnect) {
           // Against the list as stored now (this runs again on a retry), not the one the client saw.
@@ -244,25 +265,59 @@ const botsModule: ServerModule = {
       const bot = await update<Bot>(ctx.docs, keys.workspace, sk, current => {
         if (!current) throw notFound("Bot");
         requireManager(viewer, current);
+        requireActive(current);
         const now = ctx.now();
         return { ...current, instructions: "", setup: { state: "pending", purpose: "", revision: current.setup?.revision ?? 0, updatedAt: now }, updatedAt: now };
       });
       changed(id);
       return c.json(view(c, bot!));
     });
+    // Archive and restore are idempotent: running one again finishes side effects an earlier attempt left undone.
+    app.post("/api/bots/:id/archive", async c => {
+      const id = c.req.param("id");
+      const sk = keys.bot(id);
+      if (!KEY_PATTERN.test(sk)) throw notFound("Bot");
+      const viewer = viewerOf(c);
+      const bot = await update<Bot>(ctx.docs, keys.workspace, sk, current => {
+        if (!current) throw notFound("Bot");
+        requireManager(viewer, current);
+        if (current.archived) return null;
+        const now = ctx.now();
+        return { ...current, archived: { at: now, by: viewer.userId, byName: viewer.name, purgeAt: now + BOT_ARCHIVE_RETENTION_MS }, updatedAt: now };
+      });
+      changed(id);
+      await shelveBot(ctx, id, viewer.userId);
+      return c.json(view(c, bot!));
+    });
+    app.post("/api/bots/:id/restore", async c => {
+      const id = c.req.param("id");
+      const sk = keys.bot(id);
+      if (!KEY_PATTERN.test(sk)) throw notFound("Bot");
+      const viewer = viewerOf(c);
+      // The body is optional: an empty one restores whatever archive there is.
+      const { archivedAt } = (await c.req.text()).trim() ? await readJson(c, BotRestore) : {};
+      const bot = await update<Bot>(ctx.docs, keys.workspace, sk, current => {
+        // Past its date the bot is as good as deleted, even before the purge gets to it.
+        if (!current || (current.archived && current.archived.purgeAt <= ctx.now())) throw notFound("Bot");
+        requireManager(viewer, current);
+        if (archivedAt !== undefined && current.archived?.at !== archivedAt) {
+          throw new HttpError(409, "changed", `${current.name} changed after you archived it, so nothing was undone.`);
+        }
+        if (!current.archived) return null;
+        const { archived: _archived, ...rest } = current;
+        return { ...rest, updatedAt: ctx.now() };
+      });
+      changed(id);
+      await unshelveBot(ctx, id);
+      return c.json(view(c, bot!));
+    });
     app.delete("/api/bots/:id", async c => {
       const id = c.req.param("id");
       const existing = KEY_PATTERN.test(keys.bot(id)) ? await ctx.docs.get<Bot>(keys.workspace, keys.bot(id)) : null;
       if (!existing) throw notFound("Bot");
-      requireManager(viewerOf(c), existing.data);
-      // Before the bot record goes, so a failed cleanup can be finished by deleting again.
-      await retireBot(ctx, id);
-      await changeWorkspace(ctx, async () => {
-        const sk = keys.bot(id);
-        if (!(await ctx.docs.get(keys.workspace, sk))) throw notFound("Bot");
-        return { ops: [{ type: "delete", sk, condition: "exists" }], result: true };
-      });
-      await removeComputerRecord(ctx, id);
+      const viewer = viewerOf(c);
+      requireManager(viewer, existing.data);
+      await deleteBot(ctx, id, { userId: viewer.userId, name: viewer.name });
       changed(id);
       return c.json({ ok: true });
     });

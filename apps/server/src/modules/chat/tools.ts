@@ -195,6 +195,8 @@ export function messageableBots(bot: Bot, allBots: Bot[]): Bot[] {
 
 /** Why `bot` may not message `target`, for the person or the model. */
 export function notAllowedToMessage(bot: Bot, target: Bot): string {
+  if (target.archived) return `${target.name} is archived and can't answer messages.`;
+  if (bot.archived) return `${bot.name} is archived and can't send messages.`;
   if (!differentCreators(bot, target)) return `${bot.name} is not allowed to message ${target.name}.`;
   const mine = (bot.connectedBots ?? []).includes(target.id);
   const theirs = (target.connectedBots ?? []).includes(bot.id);

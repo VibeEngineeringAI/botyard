@@ -8,6 +8,7 @@ import { useViewer } from "../../lib/viewer.tsx";
 import { BotAvatar, Button, Checkbox, Dialog, EmptyState, Field, Icon, Input, QueryState, useToast } from "../../ui/index.ts";
 import { parseEmails, unknownAddresses, useDirectory } from "./people.ts";
 import { useBots } from "./hooks.ts";
+import { activeBots } from "../bots/archive.tsx";
 import { BotSubtitleLine } from "./BotSubtitle.tsx";
 
 /**
@@ -62,7 +63,10 @@ export function NewGroupDialog({ open, onClose }: { open: boolean; onClose: () =
   });
 
   const toggle = (id: string) => setPicked((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
-  const valid = picked.length >= 2;
+  // A bot archived while the dialog is open drops out of the list: it no longer counts, and isn't sent.
+  const active = new Set(activeBots(bots.data?.items ?? []).map((b) => b.id));
+  const chosen = picked.filter((id) => active.has(id));
+  const valid = chosen.length >= 2;
 
   const peopleInput = (): Pick<NewConversation, "memberIds" | "memberEmails"> => {
     if (isAdmin) return peopleIds.length ? { memberIds: peopleIds } : {};
@@ -72,7 +76,7 @@ export function NewGroupDialog({ open, onClose }: { open: boolean; onClose: () =
 
   const submit = () => {
     if (!valid) return;
-    create.mutate({ kind: "group", botIds: picked, title: name.trim() || undefined, maxBotTurns: turns, ...peopleInput() });
+    create.mutate({ kind: "group", botIds: chosen, title: name.trim() || undefined, maxBotTurns: turns, ...peopleInput() });
   };
 
   return (
@@ -95,7 +99,7 @@ export function NewGroupDialog({ open, onClose }: { open: boolean; onClose: () =
           <legend className="mb-1.5 text-[13px] font-medium">Pick two or more bots</legend>
           <QueryState
             query={bots}
-            isEmpty={(d) => d.items.length === 0}
+            isEmpty={(d) => activeBots(d.items).length === 0}
             empty={
               <EmptyState icon={<Icon.Bots />} title="No bots yet" action={<Link to="/chats/new" onClick={close}>Start a chat</Link>}>
                 A group needs at least two bots. Each new chat makes one.
@@ -104,7 +108,7 @@ export function NewGroupDialog({ open, onClose }: { open: boolean; onClose: () =
           >
             {(d) => (
               <ul className="m-0 flex max-h-[280px] list-none flex-col gap-0.5 overflow-y-auto p-0">
-                {d.items.map((b) => (
+                {activeBots(d.items).map((b) => (
                   <BotOption key={b.id} bot={b} checked={picked.includes(b.id)} onToggle={() => toggle(b.id)} />
                 ))}
               </ul>

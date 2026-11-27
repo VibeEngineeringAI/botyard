@@ -220,6 +220,9 @@ it("serves every coordinator route and returns the HTTP contract's error shape",
   expect((await call("coordinator/policy")).data).toEqual(policy);
   expect(await call("bots/absent/computer/start", "POST")).toMatchObject({ status: 404, data: { error: { code: "not_found" } } });
   expect(await call("bots/off/computer/start", "POST")).toMatchObject({ status: 409, data: { error: { code: "disabled" } } });
+  await f.docs.put(keys.workspace, keys.bot("shelved"), { id: "shelved", name: "Quill", computer: ComputerSpec.parse({}), archived: { at: 0, by: "u", byName: "U", purgeAt: 1 } });
+  expect(await call("bots/shelved/computer/start", "POST")).toMatchObject({ status: 409,
+    data: { error: { code: "disabled", message: "Quill is archived, so its computer stays off. Restore the bot to use it." } } });
   expect(await call("computers/no")).toMatchObject({ status: 404, data: { error: { code: "not_found" } } });
   const base = "computers/cmp_a";
   const started = await call("bots/a/computer/start", "POST");
@@ -363,4 +366,17 @@ it("deletes the bot's local computer folder when the bot is deleted", async () =
   await call(`bots/${bot.id}`, "DELETE");
   expect(await readdir(join(dataDir, "computers"))).toEqual([]);
   expect(await server.ctx.services.coordinator!.getForBot(bot.id)).toBeNull();
+});
+
+it("stops an archived bot's computer on its next sweep, even while it is leased, and saves its files", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const { service } = await f.host("one");
+  const lease = await service.acquire("a", holder);
+  const bot = await f.docs.get<Record<string, unknown>>(keys.workspace, keys.bot("a"));
+  await f.docs.put(keys.workspace, keys.bot("a"), { ...bot!.data, archived: { at: 0, by: "u", byName: "U", purgeAt: 1 } });
+  await service.tick();
+  const computer = await service.get(lease.computerId);
+  expect(computer).toMatchObject({ state: "stopped", lastSnapshot: expect.any(Object) });
+  await expect(service.acquire("a", holder)).rejects.toThrow("a is archived, so its computer stays off.");
 });

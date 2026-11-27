@@ -6,6 +6,7 @@ import { cn } from "../../lib/cn.ts";
 import { BotAvatar, Button, Dialog, Field, Icon, Input, SectionLabel, useToast } from "../../ui/index.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { useInstallMutation, useUninstallMutation } from "./hooks.ts";
+import { activeBots } from "../bots/archive.tsx";
 import {
   BOT_SOURCE,
   hasUpdate,
@@ -68,6 +69,8 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
   const update = hasUpdate(item.version, install);
   const installedBots = install ? (install.botIds === "all" ? "all" : new Set(install.botIds)) : null;
   const botName = (id: string) => bots.find((b) => b.id === id)?.name ?? id;
+  // Archived bots can't be given anything new; one it is already on stays listed so it can be taken off.
+  const choosable = activeBots(bots, install && install.botIds !== "all" ? install.botIds : []);
 
   const managed = item.type === "bundle" && members ? membersManagedByBundle(members) : [];
   const ownInstalls = item.type === "bundle" && members ? members.filter((m) => !managed.includes(m)) : [];
@@ -185,11 +188,11 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
         )}
         {form.target === "all" && !ownBotsOnly ? (
           <p className="m-0 text-[12px] text-subtle">Every bot gets it, including bots you add later.</p>
-        ) : bots.length === 0 ? (
+        ) : choosable.length === 0 ? (
           <p className="m-0 text-[13px] text-subtle">{ownBotsOnly ? "Create a bot to install this skill." : "There are no bots yet. Create one, or install on All bots."}</p>
         ) : (
           <ul aria-label="Choose bots" className="m-0 flex list-none flex-col p-0">
-            {bots.map((bot) => {
+            {choosable.map((bot) => {
               const checked = form.target === "all" || form.botIds.includes(bot.id);
               const had = installedBots === "all" || (installedBots?.has(bot.id) ?? false);
               const status = checked ? (had ? "Installed" : install ? "Will add" : null) : had ? "Will remove" : null;

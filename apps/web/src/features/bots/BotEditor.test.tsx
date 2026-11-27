@@ -305,9 +305,9 @@ describe("BotEditor", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Open chat" }));
     await waitFor(() => expect(server.writes()[0]).toEqual({ method: "POST", path: "/api/conversations", body: { kind: "direct", botIds: ["bot_atlas"] } }));
 
-    await userEvent.click(screen.getByRole("button", { name: "Delete Atlas" }));
-    const dialog = await screen.findByRole("dialog", { name: "Delete Atlas?" });
-    await userEvent.click(within(dialog).getByRole("button", { name: "Delete bot" }));
+    await userEvent.click(screen.getByRole("button", { name: "Delete Atlas…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Delete Atlas permanently?" });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Delete Atlas" }));
     await waitFor(() => expect(server.writes().at(-1)).toEqual({ method: "DELETE", path: "/api/bots/bot_atlas", body: undefined }));
   });
 
@@ -348,7 +348,8 @@ describe("BotEditor", () => {
       renderWithProviders(<BotEditor bot={{ ...memberAtlas, createdBy: testMember.id }} providers={[]} bots={[memberAtlas]} />, undefined, { viewer: testMember });
       expect((await screen.findByRole("textbox", { name: "Name" })).closest("fieldset")?.disabled).toBe(false);
       expect(screen.getByRole("button", { name: "Save" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Delete Atlas" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Delete Atlas…" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Archive Atlas" })).toBeTruthy();
       expect(screen.queryByText(/can change or delete it/)).toBeNull();
     });
 
@@ -356,7 +357,7 @@ describe("BotEditor", () => {
       mockApi({});
       renderEditor({ ...atlas, createdBy: "u_someone_else" });
       expect((await screen.findByRole("textbox", { name: "Name" })).closest("fieldset")?.disabled).toBe(false);
-      expect(screen.getByRole("button", { name: "Delete Atlas" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Delete Atlas…" })).toBeTruthy();
     });
   });
 });

@@ -72,13 +72,22 @@ export function Tabs<K extends string>({ items, value, onChange, label, classNam
 // --- Toasts ------------------------------------------------------------------
 
 export type ToastTone = "info" | "success" | "error";
+export interface ToastOptions {
+  /** A button in the toast, such as Undo. Pressing it runs `onSelect` and dismisses the toast. */
+  action?: { label: string; onSelect: () => void };
+  /** How long it stays, in ms. Defaults: 8 s for errors, 4 s otherwise. */
+  durationMs?: number;
+}
 interface ToastItem {
   id: number;
   message: ReactNode;
   tone: ToastTone;
+  action?: ToastOptions["action"];
 }
 interface ToastApi {
-  show: (message: ReactNode, tone?: ToastTone) => void;
+  /** Returns the toast's id, for `dismiss`. */
+  show: (message: ReactNode, tone?: ToastTone, options?: ToastOptions) => number;
+  dismiss: (id: number) => void;
   error: (message: ReactNode) => void;
   success: (message: ReactNode) => void;
 }
@@ -90,14 +99,23 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const next = useRef(1);
   const dismiss = useCallback((id: number) => setItems((xs) => xs.filter((x) => x.id !== id)), []);
   const show = useCallback(
-    (message: ReactNode, tone: ToastTone = "info") => {
+    (message: ReactNode, tone: ToastTone = "info", options: ToastOptions = {}) => {
       const id = next.current++;
-      setItems((xs) => [...xs.slice(-3), { id, message, tone }]);
-      setTimeout(() => dismiss(id), tone === "error" ? 8000 : 4000);
+      setItems((xs) => [...xs.slice(-3), { id, message, tone, action: options.action }]);
+      setTimeout(() => dismiss(id), options.durationMs ?? (tone === "error" ? 8000 : 4000));
+      return id;
     },
     [dismiss],
   );
-  const api = useMemo<ToastApi>(() => ({ show, error: (m) => show(m, "error"), success: (m) => show(m, "success") }), [show]);
+  const api = useMemo<ToastApi>(
+    () => ({
+      show,
+      dismiss,
+      error: (m) => void show(m, "error"),
+      success: (m) => void show(m, "success"),
+    }),
+    [show, dismiss],
+  );
   return (
     <ToastContext.Provider value={api}>
       {children}
@@ -115,6 +133,18 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               {t.tone === "error" ? <Icon.Alert size={16} /> : t.tone === "success" ? <Icon.Check size={16} /> : <Icon.Info size={16} />}
             </span>
             <span className="flex-1 pt-px">{t.message}</span>
+            {t.action && (
+              <button
+                type="button"
+                onClick={() => {
+                  dismiss(t.id);
+                  t.action!.onSelect();
+                }}
+                className="-my-1 h-8 shrink-0 rounded-control px-2.5 text-[13px] font-semibold text-accent hover:bg-sunken touch-target"
+              >
+                {t.action.label}
+              </button>
+            )}
             <IconButton label="Dismiss" size="sm" onClick={() => dismiss(t.id)}>
               <Icon.Close size={14} />
             </IconButton>

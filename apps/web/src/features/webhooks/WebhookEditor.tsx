@@ -16,6 +16,7 @@ import { SCHEMES, draftFrom, forgetSecret, peekSecret, stashSecret, toInput, val
 import { idempotencyHeader, signatureHeaders } from "./signing.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { OthersItemNote, useOwnership } from "../routines/ownership.tsx";
+import { activeBots } from "../bots/archive.tsx";
 
 /** /webhooks/$endpointId */
 export function WebhookDetailPage() {
@@ -274,9 +275,10 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
                       {({ id, describedBy, invalid }) => (
                         <Select id={id} aria-describedby={describedBy} aria-invalid={invalid || undefined} value={draft.botId} onChange={(e) => set("botId", e.target.value)}>
                           <option value="">Pick a bot</option>
-                          {bots.map((b) => (
+                          {activeBots(bots, [base.botId, draft.botId]).map((b) => (
                             <option key={b.id} value={b.id}>
                               {b.name}
+                              {b.archived ? " (archived)" : ""}
                             </option>
                           ))}
                         </Select>

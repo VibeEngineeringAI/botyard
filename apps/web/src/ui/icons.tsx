@@ -76,6 +76,9 @@ export const Icon = {
   Pin: make("Pin", <><path d="M9 4h6l-1 6 3 3H7l3-3z" /><path d="M12 13v7" /></>),
   Summary: make("Summary", <><path d="M5 5h14M5 10h14M5 15h8" /><path d="M16 17l2 2 3-4" /></>),
   User: make("User", <><circle cx="12" cy="8" r="3.5" /><path d="M5 20c1-4 4-5.5 7-5.5s6 1.5 7 5.5" /></>),
+  Archive: make("Archive", <><rect x="3" y="4" width="18" height="4" rx="1" /><path d="M5 8v11h14V8M10 12h4" /></>),
+  Restore: make("Restore", <><path d="M4 4v5h5" /><path d="M4.6 14a8 8 0 1 0 1.9-7.6L4 9" /></>),
+  Trash: make("Trash", <path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" />),
 };
 
 export type IconName = keyof typeof Icon;

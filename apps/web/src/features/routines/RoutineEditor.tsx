@@ -12,6 +12,7 @@ import { CronField, type CronValidity } from "./CronField.tsx";
 import { browserTimeZone } from "./model.ts";
 import { OthersItemNote, useOwnership } from "./ownership.tsx";
 import { RunHistory } from "./RunHistory.tsx";
+import { activeBots } from "../bots/archive.tsx";
 
 type TriggerType = RoutineTrigger["type"];
 
@@ -113,7 +114,8 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
 
   // A new routine defaults to the first bot once bots have loaded.
   useEffect(() => {
-    if (!routine && !draft.botId && bots[0]) setDraft((d) => ({ ...d, botId: bots[0]!.id }));
+    const first = activeBots(bots)[0];
+    if (!routine && !draft.botId && first) setDraft((d) => ({ ...d, botId: first.id }));
   }, [routine, draft.botId, bots]);
   // Someone else changed the routine (or the enabled switch in the list did): take it if the form is untouched.
   useEffect(() => {
@@ -226,10 +228,10 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
               <Select id={id} aria-describedby={describedBy} aria-invalid={invalid || undefined} value={draft.botId} onChange={(e) => set("botId", e.target.value)}>
                 {!draft.botId && <option value="">Pick a bot</option>}
                 {routine && !byId.has(routine.botId) && <option value={routine.botId}>Deleted bot</option>}
-                {bots.map((b) => (
+                {activeBots(bots, [routine?.botId, draft.botId]).map((b) => (
                   <option key={b.id} value={b.id}>
                     {b.name}
-                    {b.role ? ` · ${b.role}` : ""}
+                    {b.archived ? " (archived)" : b.role ? ` · ${b.role}` : ""}
                   </option>
                 ))}
               </Select>

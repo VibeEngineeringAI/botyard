@@ -158,10 +158,33 @@ export const Bot = z.object({
    * accounts existed) can only be changed by an admin.
    */
   createdBy: z.string().optional(),
+  /**
+   * Set while the bot is archived: it answers nobody, its routines are paused
+   * and its computer is stopped with its files saved. `POST /api/bots/:id/restore`
+   * clears it; at `purgeAt` the bot is deleted for good, as by `DELETE`.
+   */
+  archived: z
+    .object({
+      at: z.number(),
+      /** The user id of the person who archived it. */
+      by: z.string(),
+      /** Their name when they archived it, so everyone can be told who did without a user lookup. */
+      byName: z.string(),
+      purgeAt: z.number(),
+    })
+    .optional(),
   createdAt: z.number(),
   updatedAt: z.number(),
 });
 export type Bot = z.infer<typeof Bot>;
+
+/** How long an archived bot can be restored before it is deleted for good. */
+export const BOT_ARCHIVE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** True while a bot is archived (whether or not the purge has run yet). */
+export function isArchived(bot: { archived?: Bot["archived"] }): boolean {
+  return bot.archived !== undefined;
+}
 
 // --- Conversations ----------------------------------------------------------
 
@@ -371,6 +394,8 @@ export const Routine = z.object({
   nextRunAt: z.number().optional(),
   lastRunAt: z.number().optional(),
   lastRunStatus: z.enum(["succeeded", "failed"]).optional(),
+  /** Turned off because its bot was archived; restoring the bot turns it back on. Cleared when someone changes `enabled`. */
+  pausedByArchive: z.literal(true).optional(),
   /** The person who created it. Only they and admins can see or change it; its run conversations belong to them. Absent on older data: admins only. */
   createdBy: z.string().optional(),
   createdAt: z.number(),

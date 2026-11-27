@@ -23,7 +23,8 @@ export {
   type Tone,
 } from "./display.tsx";
 export { Dialog, Drawer, Menu, Tooltip, type MenuItem } from "./overlay.tsx";
-export { Tabs, ToastProvider, useToast, type TabItem } from "./feedback.tsx";
+export { Tabs, ToastProvider, useToast, type TabItem, type ToastOptions } from "./feedback.tsx";
+export { SwipeList, SwipeRow, type SwipeAction } from "./SwipeRow.tsx";
 export { BotAvatar, GroupAvatar, UserAvatar, glyphPaths, initialsOf, type AvatarSize } from "./Avatar.tsx";
 export { QueryState } from "./QueryState.tsx";
 export { SafeImage } from "./SafeImage.tsx";

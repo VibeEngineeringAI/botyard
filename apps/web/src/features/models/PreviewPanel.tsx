@@ -6,6 +6,7 @@ import { qk } from "../../lib/queryKeys.ts";
 import { Button, Card, DefinitionList, Field, Icon, Mono, Pill, Select, Textarea } from "../../ui/index.ts";
 import { COMPLEXITY_LABEL, METHOD_TEXT, TASKS, TASK_INFO, reasonText, signalFacts } from "./logic.ts";
 import { ScoreTrack, type Thresholds } from "./ScoreTrack.tsx";
+import { activeBots } from "../bots/archive.tsx";
 
 /** POST /api/models/policies/:id/preview: what this (saved) policy would pick for a pasted request. */
 export function PreviewPanel({ policy, profiles, unsaved }: { policy: ModelPolicy; profiles: ReadonlyMap<string, ModelProfile>; unsaved: boolean }) {
@@ -52,7 +53,7 @@ export function PreviewPanel({ policy, profiles, unsaved }: { policy: ModelPolic
               {({ id }) => (
                 <Select id={id} value={botId} onChange={(e) => setBotId(e.target.value)}>
                   <option value="">No bot: the policy alone</option>
-                  {(bots.data?.items ?? []).map((b) => (
+                  {activeBots(bots.data?.items ?? [], [botId]).map((b) => (
                     <option key={b.id} value={b.id}>
                       {b.name}
                     </option>

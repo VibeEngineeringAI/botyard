@@ -8,6 +8,7 @@ import { Shell } from "./Shell.tsx";
 import { ChatsLayout, ChatsIndex } from "../features/chat/ChatsLayout.tsx";
 import { ThreadPage } from "../features/chat/ThreadPage.tsx";
 import { BotPage, NewBotPage } from "../features/bots/BotEditor.tsx";
+import { ArchivedIndex } from "../features/bots/ArchivedBots.tsx";
 import { ComputersPage } from "../features/computers/ComputersPage.tsx";
 import { RoutinesPage, RoutinesIndex } from "../features/routines/RoutinesPage.tsx";
 import { NewRoutinePage, RoutineDetailPage } from "../features/routines/RoutineEditor.tsx";
@@ -60,6 +61,8 @@ export const threadRoute = createRoute({ getParentRoute: () => chatsRoute, path:
 // A bot and your chat with it are one thing, so a bot's details and the full new-bot form live under /chats too.
 const chatNewRoute = createRoute({ getParentRoute: () => chatsRoute, path: "new", component: NewBotPage });
 export const botDetailsRoute = createRoute({ getParentRoute: () => chatsRoute, path: "bots/$botId", component: BotPage });
+// Archived bots: the list replaces the chat list's column; an archived bot's details stay at /chats/bots/$botId.
+const chatsArchivedRoute = createRoute({ getParentRoute: () => chatsRoute, path: "archived", component: ArchivedIndex });
 
 // The old Bots section's addresses, for links and bookmarks made before it joined Chats.
 const botsRoute = createRoute({
@@ -74,6 +77,20 @@ const oldBotNewRoute = createRoute({
   path: "/bots/new",
   beforeLoad: () => {
     throw redirect({ to: "/chats/new" });
+  },
+});
+const oldArchivedRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/bots/archived",
+  beforeLoad: () => {
+    throw redirect({ to: "/chats/archived" });
+  },
+});
+const oldArchivedBotRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/bots/archived/$botId",
+  beforeLoad: ({ params }) => {
+    throw redirect({ to: "/chats/bots/$botId", params: { botId: params.botId } });
   },
 });
 const oldBotRoute = createRoute({
@@ -111,9 +128,11 @@ const children = [
   signInRoute,
   setupRoute,
   authCallbackRoute,
-  chatsRoute.addChildren([chatsIndexRoute, chatNewRoute, botDetailsRoute, threadRoute]),
+  chatsRoute.addChildren([chatsIndexRoute, chatNewRoute, chatsArchivedRoute, botDetailsRoute, threadRoute]),
   botsRoute,
   oldBotNewRoute,
+  oldArchivedRoute,
+  oldArchivedBotRoute,
   oldBotRoute,
   computersRoute,
   routinesRoute.addChildren([routinesIndexRoute, routineNewRoute, routineRoute]),
