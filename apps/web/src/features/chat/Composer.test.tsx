@@ -36,7 +36,7 @@ describe("Composer", () => {
 
   it("picks a bot from the @mention list with the keyboard and sends mentions in order", async () => {
     const onSend = vi.fn();
-    render(<Composer targetName="Launch room" mentionable={[atlas, juno, wren]} busy={false} onSend={onSend} onStop={vi.fn()} />);
+    render(<Composer targetName="Launch room" group mentionable={[atlas, juno, wren]} busy={false} onSend={onSend} onStop={vi.fn()} />);
     const box = screen.getByLabelText("Message Launch room");
     await userEvent.type(box, "@");
     expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["AtlasResearch", "JunoOps", "WrenRelease notes"]);
@@ -49,6 +49,39 @@ describe("Composer", () => {
     await userEvent.keyboard("{Tab}");
     await userEvent.type(box, "{Enter}");
     expect(onSend).toHaveBeenCalledWith({ text: "@Wren ask @Atlas", mentions: [wren.id, atlas.id], useComputer: undefined });
+  });
+
+  it("offers the other bots in a direct chat and sends only the ones picked from the list", async () => {
+    const onSend = vi.fn();
+    render(<Composer targetName="Atlas" mentionable={[juno, wren]} bot={atlas} busy={false} onSend={onSend} onStop={vi.fn()} />);
+    const box = screen.getByLabelText("Message Atlas");
+    expect((box as HTMLTextAreaElement).placeholder).toBe("Message Atlas — type @ to bring in another bot");
+    // Not a group: nobody else "replies from" here.
+    expect(screen.queryByText(/Replies from/)).toBeNull();
+    await userEvent.type(box, "@j");
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["JunoOps"]);
+    await userEvent.keyboard("{Enter}");
+    // Wren is typed, not picked: a quote or a reference, left to Atlas to judge.
+    await userEvent.type(box, "is staging green? @Wren said so{Escape}{Enter}");
+    expect(onSend).toHaveBeenCalledWith({ text: "@Juno is staging green? @Wren said so", mentions: [juno.id], useComputer: true });
+
+    // Picks are forgotten after sending, and one whose @Name was deleted is not sent.
+    await userEvent.type(box, "@w");
+    await userEvent.keyboard("{Enter}");
+    await userEvent.clear(box);
+    await userEvent.type(box, "never mind{Enter}");
+    expect(onSend).toHaveBeenLastCalledWith({ text: "never mind", mentions: [], useComputer: true });
+  });
+
+  it("says a picked bot is asked after the current answer, and sends it to wait for that answer", async () => {
+    const onSend = vi.fn();
+    render(<Composer targetName="Atlas" mentionable={[juno, wren]} bot={atlas} busy answering={[atlas]} onSend={onSend} onStop={vi.fn()} />);
+    const box = screen.getByLabelText("Message Atlas");
+    await userEvent.type(box, "@j");
+    await userEvent.keyboard("{Enter}");
+    expect(screen.getByText("Atlas is working. After its current answer, Juno gets your message, then Atlas answers.")).toBeTruthy();
+    await userEvent.type(box, "check staging{Enter}");
+    expect(onSend).toHaveBeenCalledWith({ text: "@Juno check staging", mentions: [juno.id], useComputer: true, whenBusy: "queue" });
   });
 
   it("shows Stop while a reply is streaming", async () => {
@@ -89,7 +122,7 @@ describe("Composer", () => {
   });
 
   it("in a group, says who reads the message and when", async () => {
-    render(<Composer targetName="Launch room" mentionable={[atlas, juno, wren]} busy={false} answering={[atlas]} onSend={vi.fn()} onStop={vi.fn()} />);
+    render(<Composer targetName="Launch room" group mentionable={[atlas, juno, wren]} busy={false} answering={[atlas]} onSend={vi.fn()} onStop={vi.fn()} />);
     expect(screen.getByRole("status").textContent).toBe("The bots read your message when they have finished answering. Mention only @Atlas to reach it now.");
     await userEvent.type(screen.getByLabelText("Message Launch room"), "@Atlas use the EU numbers");
     expect(screen.getByRole("status").textContent).toBe("Atlas reads this at its next step.");
@@ -97,6 +130,58 @@ describe("Composer", () => {
 });
 
 describe("findMentions", () => {
+  const ops = { ...juno, id: "b_ops", name: "Ops" };
+  const lead = { ...juno, id: "b_ops_lead", name: "Ops Lead" };
+
+  it("takes the longest name at a spot, so @Ops Lead is not also @Ops", () => {
+    expect(findMentions("@Ops Lead, then @Ops", [ops, lead])).toEqual([lead.id, ops.id]);
+    expect(findMentions("@Ops Lead only", [ops, lead])).toEqual([lead.id]);
+  });
+
+  it("does not send a pick edited into the name of a bot that cannot be mentioned here", async () => {
+    const onSend = vi.fn();
+    // Atlas may message Ops but not Ops Lead: only Ops is offered, yet "@Ops Lead" still means Ops Lead.
+    render(<Composer targetName="Atlas" mentionable={[ops]} knownBots={[ops, lead]} bot={atlas} busy={false} onSend={onSend} onStop={vi.fn()} />);
+    const box = screen.getByLabelText("Message Atlas");
+    await userEvent.type(box, "@Op");
+    await userEvent.click(screen.getByRole("option", { name: /^Ops/ }));
+    await userEvent.type(box, "Lead are we on call?{Enter}");
+    expect(onSend).toHaveBeenCalledWith({ text: "@Ops Lead are we on call?", mentions: [], useComputer: true });
+  });
+
+  it("does not send a picked bot whose mention was edited into another bot's name", async () => {
+    const onSend = vi.fn();
+    render(<Composer targetName="Atlas" mentionable={[ops, lead]} bot={atlas} busy={false} onSend={onSend} onStop={vi.fn()} />);
+    const box = screen.getByLabelText("Message Atlas");
+    await userEvent.type(box, "@Ops");
+    await userEvent.click(screen.getByRole("option", { name: /^Ops(?! Lead)/ }));
+    // The person types on, turning "@Ops " into "@Ops Lead": that is a typed mention of Ops Lead, not a pick of Ops.
+    await userEvent.type(box, "Lead are we on call?{Enter}");
+    expect(onSend).toHaveBeenCalledWith({ text: "@Ops Lead are we on call?", mentions: [], useComputer: true });
+  });
+
+
+  it("forgets a pick once its @Name is erased, so typing the name again later is not a pick", async () => {
+    const onSend = vi.fn();
+    render(<Composer targetName="Atlas" mentionable={[juno]} bot={atlas} busy={false} onSend={onSend} onStop={vi.fn()} />);
+    const box = screen.getByLabelText("Message Atlas");
+    await userEvent.type(box, "@Ju");
+    await userEvent.click(screen.getByRole("option", { name: /^Juno/ }));
+    await userEvent.clear(box);
+    await userEvent.type(box, "Juno said “thanks @Juno”{Enter}");
+    expect(onSend).toHaveBeenCalledWith({ text: "Juno said “thanks @Juno”", mentions: [], useComputer: true });
+  });
+
+  it("still names a picked bot that stopped being offered while the bot was answering", async () => {
+    const { rerender } = render(<Composer targetName="Atlas" mentionable={[juno]} knownBots={[atlas, juno]} bot={atlas} busy answering={[atlas]} onSend={vi.fn()} onStop={vi.fn()} />);
+    const box = screen.getByLabelText("Message Atlas");
+    await userEvent.type(box, "@Ju");
+    await userEvent.click(screen.getByRole("option", { name: /^Juno/ }));
+    // Juno's creator disconnects the bots: Juno drops out of the list, the pick stays for the server to refuse plainly.
+    rerender(<Composer targetName="Atlas" mentionable={[]} knownBots={[atlas, juno]} bot={atlas} busy answering={[atlas]} onSend={vi.fn()} onStop={vi.fn()} />);
+    expect(screen.getByRole("status").textContent).toContain("Juno gets your message");
+  });
+
   it("matches whole names case-insensitively, in text order", () => {
     expect(findMentions("@juno then @Atlas, not @Wrenly or email@wren", [atlas, juno, wren])).toEqual([juno.id, atlas.id]);
   });

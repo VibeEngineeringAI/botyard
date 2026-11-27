@@ -1,5 +1,5 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, Navigate, useBlocker, useNavigate, useParams } from "@tanstack/react-router";
+import { Link, useBlocker, useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Bot, BotPatch, Computer, ModelPolicy, PublicProvider } from "@botyard/core";
 import { api, ApiError, errorMessage } from "../../lib/api.ts";
@@ -33,31 +33,23 @@ function useEditorData(botId: string | undefined, isAdmin: boolean) {
 }
 
 export function BotPage() {
-  const { botId } = useParams({ from: "/bots/$botId" });
+  const { botId } = useParams({ from: "/chats/bots/$botId" });
   return <EditorLoader key={botId} botId={botId} />;
-}
-
-/** /bots/archived/$botId: the same page, beside the archived list. */
-export function ArchivedBotPage() {
-  const { botId } = useParams({ from: "/bots/archived/$botId" });
-  return <EditorLoader key={botId} botId={botId} archivedRoute />;
 }
 
 export function NewBotPage() {
   return <EditorLoader key="new" />;
 }
 
-function EditorLoader({ botId, archivedRoute = false }: { botId?: string; archivedRoute?: boolean }) {
+function EditorLoader({ botId }: { botId?: string }) {
   const { isAdmin } = useViewer();
-  // Once the editor is up it decides when to move (it may hold unsaved changes).
-  const editorShown = useRef(false);
   const { bot, providers, bots, computers, policies, required } = useEditorData(botId, isAdmin);
   const failed = required.find((q) => q.error);
   if (failed) {
     const notFound = failed.error instanceof ApiError && failed.error.isNotFound && failed === bot;
     return (
       <main className="flex min-w-0 flex-1 flex-col bg-ground">
-        <PageHeader title={botId ? "Bot" : "New bot"} leading={<BackToList />} />
+        <PageHeader title={botId ? "Bot" : "New chat"} leading={<BackToList />} />
         <ErrorState
           title={notFound ? "This bot doesn't exist" : "Couldn't load this bot"}
           message={notFound ? "It may have been deleted. Pick another bot from the list." : errorMessage(failed.error)}
@@ -69,20 +61,11 @@ function EditorLoader({ botId, archivedRoute = false }: { botId?: string; archiv
   if (required.some((q) => q.isPending)) {
     return (
       <main className="flex min-w-0 flex-1 flex-col bg-ground">
-        <PageHeader title={botId ? "Bot" : "New bot"} leading={<BackToList />} />
+        <PageHeader title={botId ? "Bot" : "New chat"} leading={<BackToList />} />
         <ListSkeleton rows={6} label="Loading bot" />
       </main>
     );
   }
-  // An archived bot is shown beside the archived list, an active one beside the roster.
-  if (bot.data && !!bot.data.archived !== archivedRoute && !editorShown.current) {
-    return bot.data.archived ? (
-      <Navigate to="/bots/archived/$botId" params={{ botId: bot.data.id }} replace />
-    ) : (
-      <Navigate to="/bots/$botId" params={{ botId: bot.data.id }} replace />
-    );
-  }
-  editorShown.current = true;
   const computer = botId ? computers.data?.items.find((c) => c.botId === botId) : undefined;
   return (
     <BotEditor
@@ -91,14 +74,13 @@ function EditorLoader({ botId, archivedRoute = false }: { botId?: string; archiv
       policies={policies.data?.items}
       bots={bots.data!.items}
       computer={computer}
-      archivedRoute={archivedRoute}
     />
   );
 }
 
 function BackToList({ archived = false }: { archived?: boolean }) {
   return (
-    <Link to={archived ? "/bots/archived" : "/bots"} aria-label={archived ? "Archived bots" : "All bots"} className="-ml-2 flex size-11 items-center justify-center rounded-control text-ink hover:bg-sunken shell:hidden">
+    <Link to={archived ? "/chats/archived" : "/chats"} aria-label={archived ? "Archived bots" : "Back to chats"} className="-ml-2 flex size-11 items-center justify-center rounded-control text-ink hover:bg-sunken shell:hidden">
       <Icon.Back size={18} />
     </Link>
   );
@@ -113,12 +95,17 @@ export interface BotEditorProps {
   policies?: ModelPolicy[];
   bots: Bot[];
   computer?: Computer;
-  /** Shown at /bots/archived/$botId. When the bot is archived or restored, the editor moves to the other address unless it holds unsaved changes. */
-  archivedRoute?: boolean;
 }
 
-export function BotEditor({ bot, providers, policies, bots, computer, archivedRoute = false }: BotEditorProps) {
+export function BotEditor({ bot, providers, policies, bots, computer }: BotEditorProps) {
   const { isAdmin, mayManage, user } = useViewer();
+  // Only admins can list people; members see other people's bots without their creator's name.
+  const people = useQuery({ queryKey: qk.users.list, queryFn: api.users.list, enabled: isAdmin, retry: false, staleTime: 60_000 });
+  const creatorOf = (id: string) => {
+    if (id === user.id) return "Your bot";
+    const person = people.data?.items.find((u) => u.id === id)?.name;
+    return person ? `${person}'s bot` : undefined;
+  };
   // Everyone may chat with any bot; changing or deleting it needs its creator or an admin (403 `not_owner` otherwise).
   const canManage = !!bot && mayManage(bot.createdBy);
   // An archived bot can't be changed (409 `archived`) until it is restored.
@@ -191,7 +178,7 @@ export function BotEditor({ bot, providers, policies, bots, computer, archivedRo
           void client.invalidateQueries({ queryKey: qk.conversations.list });
           void navigate({ to: "/chats/$conversationId", params: { conversationId: chat.id } });
         } catch {
-          void navigate({ to: "/bots/$botId", params: { botId: saved.id } });
+          void navigate({ to: "/chats/bots/$botId", params: { botId: saved.id } });
         }
         return;
       }
@@ -242,22 +229,10 @@ export function BotEditor({ bot, providers, policies, bots, computer, archivedRo
     setSaveError(null);
   };
 
-  // Archived (here or anywhere) or restored: move beside the matching list. With unsaved
-  // changes it stays, read-only while archived, until they are discarded or it is restored.
-  useEffect(() => {
-    if (!bot || !!bot.archived === archivedRoute || dirty) return;
-    leaving.current = true;
-    void navigate(
-      bot.archived
-        ? { to: "/bots/archived/$botId", params: { botId: bot.id }, replace: true }
-        : { to: "/bots/$botId", params: { botId: bot.id }, replace: true },
-    );
-  }, [bot?.archived, archivedRoute, dirty]);
-
   const name = baseline?.name ?? "";
   const problemCount = submitted ? Object.keys(clientErrors).length : 0;
   // Archived bots can't be messaged: offer only active ones, but keep any already allowed so they can be unticked.
-  const others = activeBots(bots, draft.canMessage).filter((b) => b.id !== baseline?.id);
+  const others = activeBots(bots, [...draft.canMessage, ...draft.connectedBots]).filter((b) => b.id !== baseline?.id);
 
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-ground">
@@ -268,20 +243,20 @@ export function BotEditor({ bot, providers, policies, bots, computer, archivedRo
             <BotAvatar color={draft.color} glyph={draft.glyph} className={cn(archived && "opacity-50")} />
           </>
         }
-        title={baseline ? (readOnly ? name : `Edit ${name}`) : "New bot"}
+        title={baseline ? (readOnly ? name : `Edit ${name}`) : "New chat"}
         subtitle={baseline ? <Mono>{baseline.id}</Mono> : "Not saved yet"}
         actions={
           <>
             {dirty && <span className="hidden text-[12px] text-subtle wide:inline">Unsaved changes</span>}
             {archived && <OpenChatLink bot={archived} />}
             {baseline && !archived && (
-              <IconButton label={`Message ${name}`} variant="secondary" disabled={message.isPending} onClick={() => message.mutate()} className="shell:hidden">
+              <IconButton label={`Chat with ${name}`} variant="secondary" disabled={message.isPending} onClick={() => message.mutate()} className="shell:hidden">
                 <Icon.Chats size={16} />
               </IconButton>
             )}
             {baseline && !archived && (
               <Button icon={<Icon.Chats size={16} />} loading={message.isPending} onClick={() => message.mutate()} className="max-shell:hidden">
-                Message
+                Open chat
               </Button>
             )}
             {dirty && baseline && !readOnly && (
@@ -291,7 +266,7 @@ export function BotEditor({ bot, providers, policies, bots, computer, archivedRo
             )}
             {!readOnly && (
               <Button type="submit" form={formId} variant="primary" loading={save.isPending} disabled={!!baseline && !dirty}>
-                {baseline ? "Save" : "Create bot"}
+                {baseline ? "Save" : "Create"}
               </Button>
             )}
           </>
@@ -302,7 +277,7 @@ export function BotEditor({ bot, providers, policies, bots, computer, archivedRo
           id={formId}
           ref={formRef}
           noValidate
-          aria-label={baseline ? (readOnly ? name : `Edit ${name}`) : "New bot"}
+          aria-label={baseline ? (readOnly ? name : `Edit ${name}`) : "New chat"}
           onSubmit={(e) => {
             e.preventDefault();
             submit();
@@ -391,7 +366,7 @@ export function BotEditor({ bot, providers, policies, bots, computer, archivedRo
             </div>
           ) : (
             <p className="m-0 mb-4 rounded-panel border border-line bg-surface px-4 py-3 text-[13px] text-subtle shell:mb-5">
-              Give it a name. When you create it, it opens a chat and asks what you need; you don&rsquo;t write a prompt.
+              Each chat is its own bot. Give it a name; when you create it, its chat opens and it asks what you need. You don&rsquo;t write a prompt.
             </p>
           )}
           <fieldset disabled={readOnly} className="m-0 min-w-0 border-0 p-0 @container">
@@ -421,7 +396,15 @@ export function BotEditor({ bot, providers, policies, bots, computer, archivedRo
                   </div>
                 )}
                 <div className="order-4">
-                  <MessagingSection draft={draft} update={update} errors={errors} others={others} botName={draft.name.trim() || "this bot"} />
+                  <MessagingSection
+                    draft={draft}
+                    update={update}
+                    errors={errors}
+                    others={others}
+                    botName={draft.name.trim() || "this bot"}
+                    self={baseline ? { id: baseline.id, createdBy: baseline.createdBy } : { createdBy: user.id }}
+                    creatorOf={creatorOf}
+                  />
                 </div>
                 {baseline && !readOnly && (
                   <section aria-labelledby={`${formId}-danger`} className="order-6 flex flex-col gap-3 rounded-panel border border-line bg-surface p-4 shell:p-5">
@@ -476,7 +459,7 @@ export function BotEditor({ bot, providers, policies, bots, computer, archivedRo
         onClose={() => setConfirmDelete(false)}
         onDeleted={() => {
           leaving.current = true;
-          void navigate({ to: archived ? "/bots/archived" : "/bots" });
+          void navigate({ to: "/chats" });
         }}
       />
 

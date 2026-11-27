@@ -262,7 +262,8 @@ export function SwipeRow({ id, actions, children, className }: { id: string; act
     if (moved.current || closedOther.current || wasOpen.current || isOpen) {
       e.preventDefault();
       e.stopPropagation();
-      if (isOpen) setOpenId(null);
+      // A mouse drag ends in a click too: that one leaves the row as the drag left it.
+      if (isOpen && !moved.current) setOpenId(null);
     }
     moved.current = false;
     closedOther.current = false;

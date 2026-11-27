@@ -188,6 +188,21 @@ describe("SwipeRow", () => {
     expect(state(row("a"))).toBe("closed");
   });
 
+  it("stays open after a mouse drag, whose release also fires a click", () => {
+    const { row, fg, onOpenA } = setup();
+    const el = fg("Atlas");
+    const mouse = (clientX: number) => ({ pointerId: 1, pointerType: "mouse", button: 0, clientX, clientY: 100 });
+    fireEvent.pointerDown(el, mouse(300));
+    for (const x of [280, 220, 200]) {
+      clock += 200;
+      fireEvent.pointerMove(el, mouse(x));
+    }
+    fireEvent.pointerUp(el, mouse(200));
+    fireEvent.click(screen.getByRole("button", { name: "Atlas" }));
+    expect(state(row("a"))).toBe("open");
+    expect(onOpenA).not.toHaveBeenCalled();
+  });
+
   it("ignores a second finger until the first lifts", () => {
     const { row, fg, onArchive } = setup();
     const el = fg("Atlas");

@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { Bot, Computer, PublicProvider } from "@botyard/core";
 import type { ModelPolicy } from "@botyard/core";
 import { renderWithProviders, testMember } from "../../test/render.tsx";
+import { testAdmin } from "../../test/viewers.ts";
 import { BotEditor } from "./BotEditor.tsx";
 import { apiError, mockApi, resetFetch } from "./testApi.ts";
 
@@ -47,8 +48,8 @@ const policy = (id: string, name: string, isDefault = false): ModelPolicy => ({
 });
 const policies = [policy("pol_balanced", "Balanced", true), policy("pol_fast", "Fast and cheap")];
 
-function renderEditor(bot: Bot | null = atlas) {
-  return renderWithProviders(<BotEditor bot={bot ?? undefined} providers={providers} policies={policies} bots={[atlas, juno]} />);
+function renderEditor(bot: Bot | null = atlas, bots: Bot[] = [atlas, juno]) {
+  return renderWithProviders(<BotEditor bot={bot ?? undefined} providers={providers} policies={policies} bots={bots} />);
 }
 
 describe("BotEditor", () => {
@@ -65,6 +66,28 @@ describe("BotEditor", () => {
     await waitFor(() => expect(server.writes()).toEqual([{ method: "PATCH", path: "/api/bots/bot_atlas", body: { name: "Atlas Prime" } }]));
     expect(await screen.findByText("Saved.")).toBeTruthy();
     expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("connects with other people's bots only by both creators ticking, and shows where each stands", async () => {
+    const server = mockApi({ "PATCH /api/bots/bot_atlas": (body) => ({ ...atlas, ...(body as object), updatedAt: 3 }) });
+    const mine = { ...atlas, connectedBots: ["bot_pike"] };
+    const others: Bot[] = [
+      { ...juno, createdBy: "u_mo", connectedBots: ["bot_atlas"] },
+      { ...juno, id: "bot_pike", name: "Pike", createdBy: "u_ada" },
+      { ...juno, id: "bot_wren", name: "Wren", createdBy: "u_sam", connectedBots: ["bot_atlas"] },
+      { ...juno, id: "bot_sage", name: "Sage", createdBy: "u_sam" },
+    ];
+    // Atlas has no creator here, so every person's bot belongs to someone else.
+    renderEditor(mine, [mine, ...others]);
+    const group = (await screen.findByText("Other people’s bots")).closest("fieldset")!;
+    const rows = within(group).getAllByRole("checkbox").map((box) => box.closest("label")!.textContent);
+    // Requests first, then connected, then waiting, then the rest.
+    expect(rows).toEqual(["JunoWants to talk with Atlas", "WrenWants to talk with Atlas", "PikeWaiting for its creator", "SageNot connected"]);
+    await userEvent.click(within(group).getByRole("checkbox", { name: /Juno/ }));
+    expect(within(group).getByRole("checkbox", { name: /Juno/ }).closest("label")!.textContent).toContain("Connected");
+    await userEvent.click(within(group).getByRole("checkbox", { name: /Pike/ }));
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(server.writes()).toEqual([{ method: "PATCH", path: "/api/bots/bot_atlas", body: { connect: ["bot_juno"], disconnect: ["bot_pike"] } }]));
   });
 
   it("shows a server rejection next to the field it is about", async () => {
@@ -166,9 +189,10 @@ describe("BotEditor", () => {
 
   it("creates a new bot", async () => {
     const server = mockApi({ "POST /api/bots": (body) => ({ ...atlas, ...(body as object), id: "bot_new" }) , "POST /api/conversations": () => ({ id: "conv_new", kind: "direct", title: "", botIds: ["bot_new"], maxBotTurns: 3, memberIds: [], createdAt: 0, updatedAt: 0 }) });
-    renderEditor(null);
+    // Juno is the viewer's too: "Only bots I pick" lists bots with the same creator.
+    renderEditor(null, [atlas, { ...juno, createdBy: testAdmin.id }]);
     // Nobody writes a prompt: the form has no instructions field and says the bot will ask.
-    expect(await screen.findByText(/it opens a chat and asks what you need/)).toBeTruthy();
+    expect(await screen.findByText(/its chat opens and it asks what you need/)).toBeTruthy();
     expect(screen.queryByRole("textbox", { name: /instructions|prompt/i })).toBeNull();
     await userEvent.type(await screen.findByRole("textbox", { name: "Name" }), "Pike");
     await userEvent.click(screen.getByRole("radio", { name: /Pin a specific model/ }));
@@ -177,7 +201,7 @@ describe("BotEditor", () => {
     await userEvent.click(screen.getByRole("radio", { name: "Only bots I pick" }));
     await userEvent.click(screen.getByRole("checkbox", { name: /Juno/ }));
     await userEvent.click(screen.getByRole("checkbox", { name: /computer_exec/ }));
-    await userEvent.click(screen.getByRole("button", { name: "Create bot" }));
+    await userEvent.click(screen.getByRole("button", { name: "Create" }));
     // The bot is created, then its chat is opened so it can ask what it is for.
     await waitFor(() => expect(server.writes().map((w) => w.path)).toEqual(["/api/bots", "/api/conversations"]));
     expect(server.writes()[1]!.body).toEqual({ kind: "direct", botIds: ["bot_new"] });
@@ -203,7 +227,7 @@ describe("BotEditor", () => {
     await userEvent.selectOptions(select, "pol_fast");
     expect(screen.getByRole("link", { name: "Open Fast and cheap" }).getAttribute("href")).toBe("/models/policies/pol_fast");
     await userEvent.selectOptions(screen.getByRole("combobox", { name: "Complexity tier" }), "simple");
-    await userEvent.click(screen.getByRole("button", { name: "Create bot" }));
+    await userEvent.click(screen.getByRole("button", { name: "Create" }));
     // The bot is created, then its chat is opened so it can ask what it is for.
     await waitFor(() => expect(server.writes().map((w) => w.path)).toEqual(["/api/bots", "/api/conversations"]));
     expect(server.writes()[1]!.body).toEqual({ kind: "direct", botIds: ["bot_new"] });
@@ -233,7 +257,7 @@ describe("BotEditor", () => {
     const text = container.textContent ?? "";
     for (const word of ["Model routing", "Primary model", "Provider", "Policy", "Fallback", "OpenRouter", "Complexity tier"]) expect(text).not.toContain(word);
     expect(screen.queryByRole("combobox", { name: /model/i })).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Create bot" }));
+    await userEvent.click(screen.getByRole("button", { name: "Create" }));
     // The bot is created, then its chat is opened so it can ask what it is for.
     await waitFor(() => expect(server.writes().map((w) => w.path)).toEqual(["/api/bots", "/api/conversations"]));
     expect(server.writes()[1]!.body).toEqual({ kind: "direct", botIds: ["bot_new"] });
@@ -278,7 +302,7 @@ describe("BotEditor", () => {
       "POST /api/conversations": () => ({ id: "conv_atlas", kind: "direct", title: "Atlas", botIds: ["bot_atlas"], maxBotTurns: 3, createdAt: 0, updatedAt: 0 }),
     });
     renderEditor();
-    await userEvent.click(await screen.findByRole("button", { name: "Message" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Open chat" }));
     await waitFor(() => expect(server.writes()[0]).toEqual({ method: "POST", path: "/api/conversations", body: { kind: "direct", botIds: ["bot_atlas"] } }));
 
     await userEvent.click(screen.getByRole("button", { name: "Delete Atlas…" }));
@@ -309,7 +333,7 @@ describe("BotEditor", () => {
       for (const name of ["Name", "Role"]) expect(screen.getByRole("textbox", { name }).closest("fieldset")?.disabled).toBe(true);
       expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
       expect(screen.queryByRole("button", { name: /Delete/ })).toBeNull();
-      await userEvent.click(screen.getByRole("button", { name: "Message" }));
+      await userEvent.click(screen.getByRole("button", { name: "Open chat" }));
       await waitFor(() => expect(server.writes().map((w) => w.path)).toEqual(["/api/conversations"]));
     });
 

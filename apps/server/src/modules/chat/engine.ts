@@ -22,6 +22,7 @@ import {
   CompactionSettings,
   keys,
   mayManage,
+  mayMessage,
   newId,
   type Bot,
   type CompactOptions,
@@ -60,6 +61,7 @@ import {
   type ComplexityHistory,
 } from "./complexity.ts";
 import type { DemoContext } from "./demo.ts";
+import { handoffNote, handoffRequest, handoffsOf, owedHandoffs, unsettledHandoffs, type HandoffResult } from "./handoff.ts";
 import { isMemberViewer, memberChunk } from "./member.ts";
 import { fitHistory, shortenSettledToolOutputs, summaryMessage, systemPrompt, transcriptFor, type PromptInput } from "./prompt.ts";
 import { promptJson } from "./attachmentCost.ts";
@@ -96,6 +98,7 @@ import {
   getMessage,
   listBots,
   listWaiting,
+  messagesSinceAnswer,
   messageText,
   nextMessageId,
   recentMessages,
@@ -108,7 +111,7 @@ import {
   type TurnLock,
   type WaitingMessage,
 } from "./store.ts";
-import { computerTools, connectMcp, LeaseManager, messageableBots, messageBotTool, skillTools, withPlainErrors, type MessageBotResult } from "./tools.ts";
+import { computerTools, connectMcp, LeaseManager, messageableBots, messageBotTool, notAllowedToMessage, skillTools, ToolError, withPlainErrors, type MessageBotResult } from "./tools.ts";
 
 export interface ChatOptions {
   /** Used for model providers and MCP servers (tests pass an in-process fetch). */
@@ -159,7 +162,8 @@ export interface TurnRequest {
   /** Bot ids already answering higher up a bot-to-bot chain, ending with this bot. */
   chain: string[];
   lock: TurnLock;
-  group?: { queue: string[]; used: number };
+  /** `from`: which bot mentioned each queued bot, for those a bot queued (index.ts `followUps`). */
+  group?: { queue: string[]; used: number; from?: Record<string, string> };
   /**
    * Aborts the turn: the caller's own signal for runs and bot-to-bot messages.
    * A person's turn has none. It stops when someone asks (the lock's signal), never because a connection closed.
@@ -288,6 +292,9 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 
 /** A turn or run for an archived bot is refused with this; routines and webhooks record its message. */
 const archivedError = (bot: Bot) => new HttpError(409, "bot_archived", `${bot.name} is archived and can't answer. Restore it to use it again.`);
+
+/** A bot-to-bot message that was never stored for its recipient: it was stopped, or is no longer allowed. */
+export class NotDeliveredError extends ToolError {}
 
 export class ChatEngine {
   readonly ctx: AppContext;
@@ -550,6 +557,17 @@ export class ChatEngine {
     const compaction = policy?.compaction ?? CompactionSettings.parse({});
     const compactor = compaction.enabled ? ctx.services.compactor : undefined;
     let source = await this.loadHistory(conversation.id, compactor);
+    // Bots the person picked with @ get the message before this bot answers; their replies are notes it reads.
+    if (conversation.kind === "direct" && !request.continueMessageId) {
+      const notes = await this.passOnHandoffs(bot, conversation, allBots, source.messages, request, signal);
+      if (notes.length) {
+        // A settled note replaces its earlier version where it stood; new notes follow.
+        const byId = new Map(notes.map((n) => [n.id, n]));
+        const kept = source.messages.map((m) => byId.get(m.id) ?? m);
+        const known = new Set(kept.map((m) => m.id));
+        source = { ...source, messages: [...kept, ...notes.filter((n) => !known.has(n.id))] };
+      }
+    }
     let continued = request.continueMessageId ? source.messages.find((m) => m.id === request.continueMessageId) : undefined;
     if (request.continueMessageId && !continued) {
       continued = (await getMessage(ctx, conversation.id, request.continueMessageId))?.message;
@@ -768,7 +786,8 @@ export class ChatEngine {
         if (!steering) return;
         try {
           for (const waiting of await listWaiting(ctx, conversation.id)) {
-            if (handed.has(waiting.id) || !mine(waiting)) continue;
+            // A message that picks bots to bring in waits for the next turn, which passes it on first (handoff.ts).
+            if (handed.has(waiting.id) || !mine(waiting) || handoffsOf(waiting.parts as { type: string; data?: unknown }[]).length) continue;
             // Exactly what a later turn will send for the stored message, so the prompt only grows.
             const [message] = await convertToModelMessages(transcriptFor(bot, [waitingAsMessage(conversation.id, waiting)], names));
             if (message?.role !== "user") continue;
@@ -1136,7 +1155,7 @@ export class ChatEngine {
    */
   async run(
     request: BotRunRequest,
-    internal: { author?: MessageAuthor; chain?: string[]; conversation?: Conversation } = {},
+    internal: { author?: MessageAuthor; chain?: string[]; conversation?: Conversation; beforeDelivery?: () => Promise<void> } = {},
   ): Promise<BotRunResult> {
     const { ctx } = this;
     const bot = await getBot(ctx, request.botId);
@@ -1155,6 +1174,9 @@ export class ChatEngine {
     const lock = await this.lockWhenFree(conversation.id, `run:${trigger}`, this.options.busyWaitMs, request.signal);
     if (!lock) throw new TurnInProgressError();
     try {
+      // The lock may have come after a wait: nothing is stored if the caller gave up or is no longer allowed meanwhile.
+      if (request.signal?.aborted) throw new NotDeliveredError("The message was not sent: it was stopped first.");
+      await internal.beforeDelivery?.();
       await this.checkBudget(bot);
       await recordMessage(ctx, {
         id: newId("msg", ctx.now()),
@@ -1178,23 +1200,112 @@ export class ChatEngine {
       });
       const outcome = await turn.done;
       // The error reaches other bots, routine runs and their readers: never the provider's detail.
-      if (outcome.incomplete) throw new Error(outcome.publicError ?? `${bot.name} was stopped before it finished.`);
+      if (outcome.incomplete) throw new ToolError(outcome.publicError ?? `${bot.name} was stopped before it finished.`);
       return { conversationId: conversation.id, messageId: outcome.message.id, text: outcome.text };
     } finally {
       await lock.release();
     }
   }
 
+  /**
+   * Passes the person's message to each bot they picked with @ and not yet answered for
+   * (handoff.ts), one after another, and stores one Botyard note per pick: the reply, or why
+   * there is none. Returns the notes, which are part of this turn's history.
+   */
+  private async passOnHandoffs(bot: Bot, conversation: Conversation, allBots: Bot[], messages: Message[], request: TurnRequest, signal: AbortSignal): Promise<Message[]> {
+    const { ctx } = this;
+    // Picks come from every message since the last answer, which a long queue can push out of `messages`
+    // (the model's history). A note left "asking" by a stopped server may sit before a partial answer.
+    const owed = owedHandoffs(await messagesSinceAnswer(ctx, conversation.id));
+    const unsettled = unsettledHandoffs(messages);
+    if (!owed.length && !unsettled.length) return [];
+    const names = new Map(allBots.map((b) => [b.id, b.name]));
+    const nameOf = (id: string) => names.get(id) ?? "That bot";
+    const note = (id: string, createdAt: number, text: string, result: HandoffResult) => handoffNote(conversation.id, id, createdAt, text, result);
+    // recordMessage publishes the events and may give a new note a later id.
+    const write = (message: Message, updated = false) => recordMessage(ctx, message, { lock: request.lock, ...(updated ? { updated } : {}) });
+    const out: Message[] = [];
+
+    // A server stopped mid hand-off: the bot may have answered. Never ask it twice; say where its answer is.
+    for (const { note: left, result } of unsettled) {
+      const text = `${nameOf(result.botId)} was asked, but Botyard stopped before it could pass on the reply. Any answer is in the bots' conversation.`;
+      out.push(await write(note(left.id, left.createdAt, text, { ...result, state: "done", ok: false }), true));
+    }
+
+    for (const handoff of owed) {
+      const base = { for: handoff.messageId, botId: handoff.botId };
+      if (signal.aborted) {
+        out.push(await write(note(newId("msg", ctx.now()), ctx.now(), `${nameOf(handoff.botId)} was not asked: the person stopped ${bot.name} first.`, { ...base, state: "done", ok: false })));
+        continue;
+      }
+      // Who this bot may message now, not when the message was sent: it may have changed meanwhile.
+      const current = await listBots(ctx);
+      const self = current.find((b) => b.id === bot.id) ?? bot;
+      const target = messageableBots(self, current).find((b) => b.id === handoff.botId);
+      if (!target) {
+        const still = current.find((b) => b.id === handoff.botId);
+        const text = still ? `${still.name} was not asked. ${notAllowedToMessage(self, still)}` : `${nameOf(handoff.botId)} was not asked: it was deleted.`;
+        out.push(await write(note(newId("msg", ctx.now()), ctx.now(), text, { ...base, state: "done", ok: false })));
+        continue;
+      }
+      const asking = await write(note(newId("msg", ctx.now()), ctx.now(), `Asking ${target.name}…`, { ...base, state: "asking", ok: false }));
+      ctx.events.publish({ type: "bot.working", conversationId: conversation.id, botId: target.id, active: true });
+      let text: string;
+      let result: HandoffResult = { ...base, state: "done", ok: false };
+      try {
+        const reply = await this.messageBot(self, target, handoffRequest(handoff.text), request.chain, signal, conversation);
+        result = { ...result, ok: true, conversationId: reply.conversationId };
+        text = `The person picked ${target.name} for their message above, so Botyard passed it on. ${target.name} replied:\n\n${reply.reply}`;
+      } catch (error) {
+        if (error instanceof NotDeliveredError) text = signal.aborted ? `${target.name} was not asked: the person stopped ${bot.name} first.` : `${target.name} was not asked. ${error.message}`;
+        else if (signal.aborted) text = `${target.name} was asked, but the person stopped ${bot.name} before it answered.`;
+        else if (error instanceof ToolError || error instanceof HttpError) text = `${target.name} could not answer the person's message: ${error.message}`;
+        else {
+          // Not a sentence written for people (a storage fault, say): keep it in the log.
+          ctx.log("chat", "a hand-off failed", { conversationId: conversation.id, botId: target.id, error: String(error) });
+          text = `${target.name} could not answer the person's message because something went wrong. Try again.`;
+        }
+      } finally {
+        ctx.events.publish({ type: "bot.working", conversationId: conversation.id, botId: target.id, active: false });
+      }
+      out.push(await write(note(asking.id, asking.createdAt, text, result), true));
+    }
+    return out;
+  }
+
+  /**
+   * A message with picks that waited while the bot answered, and that the person stopped:
+   * it is stored unanswered, so its picks are settled as not asked rather than owed to a later turn.
+   */
+  async settleStoppedHandoffs(conversation: Conversation, message: Message, lock: TurnLock): Promise<void> {
+    const picks = handoffsOf(message.parts as { type: string }[]);
+    if (!picks.length) return;
+    const bot = await getBot(this.ctx, conversation.botIds[0]!);
+    for (const botId of picks) {
+      const target = await getBot(this.ctx, botId);
+      const text = `${target?.name ?? "That bot"} was not asked: the person stopped ${bot?.name ?? "the bot"} first.`;
+      const now = this.ctx.now();
+      await recordMessage(this.ctx, handoffNote(conversation.id, newId("msg", now), now, text, { for: message.id, botId, state: "done", ok: false }), { lock });
+    }
+  }
+
   private async messageBot(from: Bot, to: Bot, text: string, chain: string[], signal: AbortSignal | undefined, source: Conversation): Promise<MessageBotResult> {
+    // The callers' bot records are from the start of the turn; a creator may have disconnected the bots since.
+    const allowed = async () => {
+      const [sender, target] = await Promise.all([getBot(this.ctx, from.id), getBot(this.ctx, to.id)]);
+      if (!sender || !target) throw new NotDeliveredError(`${to.name} or ${from.name} no longer exists.`);
+      if (!mayMessage(sender, target)) throw new NotDeliveredError(notAllowedToMessage(sender, target));
+    };
+    await allowed();
     const { conversation } = await findOrCreateBotDm(this.ctx, from, to, source);
     try {
       const result = await this.run(
         { botId: to.id, conversationId: conversation.id, prompt: text, trigger: { type: "bot", ref: from.id }, ...(signal ? { signal } : {}) },
-        { author: { type: "bot", botId: from.id }, chain: [...chain, to.id], conversation },
+        { author: { type: "bot", botId: from.id }, chain: [...chain, to.id], conversation, beforeDelivery: allowed },
       );
       return { botId: to.id, botName: to.name, conversationId: conversation.id, reply: result.text };
     } catch (error) {
-      if (error instanceof TurnInProgressError) throw new Error(`${to.name} is busy answering another message from ${from.name}. Try again shortly.`);
+      if (error instanceof TurnInProgressError) throw new ToolError(`${to.name} is busy answering another message from ${from.name}. Try again shortly.`);
       throw error;
     }
   }

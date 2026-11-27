@@ -143,7 +143,7 @@ export function IdentitySection({ draft, update, errors }: SectionProps) {
   );
 }
 
-function Swatch({ color, checked, onSelect }: { color: string; checked: boolean; onSelect: () => void }) {
+export function Swatch({ color, checked, onSelect }: { color: string; checked: boolean; onSelect: () => void }) {
   return (
     <button
       type="button"
@@ -158,7 +158,7 @@ function Swatch({ color, checked, onSelect }: { color: string; checked: boolean;
   );
 }
 
-function GlyphOption({ glyph, checked, onSelect }: { glyph: BotGlyph; checked: boolean; onSelect: () => void }) {
+export function GlyphOption({ glyph, checked, onSelect }: { glyph: BotGlyph; checked: boolean; onSelect: () => void }) {
   return (
     <button
       type="button"
@@ -268,8 +268,36 @@ export function ComputerSection({ draft, update, errors, computer }: SectionProp
   );
 }
 
-export function MessagingSection({ draft, update, others, botName }: SectionProps & { others: Bot[]; botName: string }) {
+/** Where two bots of different creators stand, from this bot's side (`mine`) and the other's (`theirs`). */
+export type Connection = "connected" | "asked" | "waiting" | "none";
+export function connectionOf(mine: boolean, theirs: boolean): Connection {
+  return mine && theirs ? "connected" : theirs ? "asked" : mine ? "waiting" : "none";
+}
+const CONNECTION_ORDER: Connection[] = ["asked", "connected", "waiting", "none"];
+
+export function MessagingSection({
+  draft,
+  update,
+  others,
+  botName,
+  self,
+  creatorOf,
+}: SectionProps & {
+  others: Bot[];
+  botName: string;
+  /** The bot being edited; a new bot has no id yet and will be the viewer's. */
+  self: { id?: string; createdBy?: string };
+  /** A person's name, when the viewer may know it. */
+  creatorOf?: (createdBy: string) => string | undefined;
+}) {
   const mode = draft.canMessageAll ? "all" : "some";
+  const own = others.filter((b) => b.createdBy === self.createdBy);
+  const theirs = others
+    .filter((b) => b.createdBy !== self.createdBy)
+    .map((b) => ({ bot: b, state: connectionOf(draft.connectedBots.includes(b.id), !!self.id && (b.connectedBots ?? []).includes(self.id)) }))
+    .sort((a, b) => CONNECTION_ORDER.indexOf(a.state) - CONNECTION_ORDER.indexOf(b.state) || a.bot.name.localeCompare(b.bot.name));
+  const toggleConnection = (id: string) =>
+    update((d) => ({ ...d, connectedBots: d.connectedBots.includes(id) ? d.connectedBots.filter((x) => x !== id) : [...d.connectedBots, id] }));
   return (
     <FormCard title={`Who ${botName} may message`}>
       <div role="radiogroup" aria-label="Who it may message" className="grid grid-cols-2 gap-1 rounded-control bg-sunken p-1">
@@ -295,15 +323,17 @@ export function MessagingSection({ draft, update, others, botName }: SectionProp
         ))}
       </div>
       <p className="m-0 text-[12px] text-subtle">
-        {draft.canMessageAll ? "It can hand work to any bot, including ones added later." : "It can message only the bots ticked below. None ticked means it works alone."}
+        {draft.canMessageAll
+          ? "It can hand work to any bot with the same creator, including ones added later."
+          : "It can message only the bots with the same creator ticked below. None ticked means it works alone with them."}
       </p>
       {!draft.canMessageAll &&
-        (others.length === 0 ? (
-          <p className="m-0 text-[13px] text-subtle">There are no other bots yet.</p>
+        (own.length === 0 ? (
+          <p className="m-0 text-[13px] text-subtle">There are no other bots with the same creator yet.</p>
         ) : (
           <fieldset className="m-0 flex flex-col border-0 p-0">
             <legend className="sr-only">Bots it may message</legend>
-            {others.map((b) => {
+            {own.map((b) => {
               const on = draft.canMessage.includes(b.id);
               return (
                 <label key={b.id} className="flex min-h-11 cursor-pointer items-center gap-2.5 border-b border-line last:border-b-0">
@@ -323,6 +353,41 @@ export function MessagingSection({ draft, update, others, botName }: SectionProp
             })}
           </fieldset>
         ))}
+      {theirs.length > 0 && (
+        <fieldset className="m-0 mt-2 flex flex-col border-0 p-0">
+          <legend className="mb-1 p-0 text-[13px] font-medium">Other people&rsquo;s bots</legend>
+          <p className="m-0 mb-1 text-[12px] text-subtle">
+            Bots of different creators talk only while both creators tick each other&rsquo;s bot. Either of you can stop it at any time by unticking it.
+          </p>
+          {theirs.map(({ bot: b, state }) => {
+            const owner = b.createdBy === undefined ? "Workspace bot" : creatorOf?.(b.createdBy);
+            return (
+              <label key={b.id} className="flex min-h-11 cursor-pointer items-center gap-2.5 border-b border-line last:border-b-0">
+                <input
+                  type="checkbox"
+                  className="size-4 shrink-0 cursor-pointer accent-(--accent)"
+                  checked={state === "connected" || state === "waiting"}
+                  onChange={() => toggleConnection(b.id)}
+                />
+                <BotAvatar color={b.color} glyph={b.glyph} size="xs" className="size-6 rounded-[6px]" />
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="truncate text-[14px]">{b.name}</span>
+                  {owner && <span className="truncate text-[12px] text-subtle">{owner}</span>}
+                </span>
+                <span className={cn("shrink-0 text-right text-[12px]", state === "asked" ? "font-medium text-accent" : state === "connected" ? "text-ready" : "text-subtle")}>
+                  {state === "connected"
+                    ? "Connected"
+                    : state === "asked"
+                      ? `Wants to talk with ${botName}`
+                      : state === "waiting"
+                        ? "Waiting for its creator"
+                        : "Not connected"}
+                </span>
+              </label>
+            );
+          })}
+        </fieldset>
+      )}
     </FormCard>
   );
 }

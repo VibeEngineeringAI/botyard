@@ -1,57 +1,164 @@
-import { Link, Outlet, useRouterState } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { createContext, useContext, useMemo, useState } from "react";
 import type { Bot, Computer, Conversation } from "@botyard/core";
+import { api, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { shortWhen } from "../../lib/format.ts";
-import { BotAvatar, ColumnHeader, EmptyState, GroupAvatar, Icon, IconButton, Input, QueryState, computerStateView, toneText } from "../../ui/index.ts";
-import { useBots, useComputersByBot, useConversations } from "./hooks.ts";
-import { NewChatDialog } from "./NewChatDialog.tsx";
+import { qk } from "../../lib/queryKeys.ts";
+import { useViewer } from "../../lib/viewer.tsx";
+import { useWorkingBots } from "../../lib/events.ts";
+import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
+import {
+  BotAvatar,
+  ColumnHeader,
+  EmptyState,
+  GroupAvatar,
+  Icon,
+  IconButton,
+  Input,
+  Menu,
+  QueryState,
+  Spinner,
+  SwipeList,
+  SwipeRow,
+  computerStateView,
+  toneText,
+  useToast,
+} from "../../ui/index.ts";
+import { useBots, useBotToBotChats, useComputersByBot, useConversations } from "./hooks.ts";
+import { NewGroupDialog } from "./NewGroupDialog.tsx";
+import { NewBotDialog } from "../bots/NewBotDialog.tsx";
+import { ArchivedColumn } from "../bots/ArchivedBots.tsx";
+import { DeleteBotDialog, useBotArchive } from "../bots/archive.tsx";
+
+/** Opens the new-chat dialog from anywhere under /chats. */
+const NewChatContext = createContext<() => void>(() => {});
+export const useNewChat = () => useContext(NewChatContext);
 
 /**
- * /chats: the 280px chat list column + the selected thread. On phones the
- * list and the thread are separate screens.
+ * /chats: the 280px chat list column + the selected thread, a bot's settings
+ * (/chats/bots/:botId) or the new-chat form (/chats/new). On phones the list
+ * and the detail are separate screens.
+ *
+ * A bot and your chat with it are one thing: the list has a row per bot, and a
+ * new chat is a new bot. Group chats and chats between bots are listed below.
  */
 export function ChatsLayout() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const inThread = /^\/chats\/[^/]+/.test(pathname);
+  const bots = useBots();
+  // The archived list takes the column at /chats/archived, and stays beside an archived bot's details.
+  const detailBotId = /^\/chats\/bots\/([^/]+)/.exec(pathname)?.[1];
+  const onArchived = pathname === "/chats/archived" || (!!detailBotId && !!bots.byId.get(decodeURIComponent(detailBotId))?.archived);
+  const inDetail = /^\/chats\/[^/]+/.test(pathname) && pathname !== "/chats/archived";
+  const [newOpen, setNewOpen] = useState(false);
   return (
+    <NewChatContext.Provider value={() => setNewOpen(true)}>
     <div className="flex min-w-0 flex-1">
-      <div className={cn("w-full shrink-0 border-line shell:flex shell:w-[280px] shell:border-r", inThread ? "hidden" : "flex")}>
-        <ChatList />
+      <div className={cn("w-full shrink-0 border-line shell:flex shell:w-[280px] shell:border-r", inDetail ? "hidden" : "flex")}>
+        {onArchived ? <ArchivedColumn /> : <ChatList pathname={pathname} />}
       </div>
-      <div className={cn("min-w-0 flex-1", inThread ? "flex" : "hidden shell:flex")}>
+      <div className={cn("min-w-0 flex-1", inDetail ? "flex" : "hidden shell:flex")}>
         <Outlet />
       </div>
     </div>
+    {/* Remounted on each open so it suggests a colour and shape no other bot has yet. */}
+    {newOpen && <NewBotDialog open onClose={() => setNewOpen(false)} bots={bots.data?.items ?? []} />}
+    </NewChatContext.Provider>
   );
 }
 
 /** Shown in the main area on desktop when no chat is selected. */
 export function ChatsIndex() {
+  const newChat = useNewChat();
   return (
     <main className="flex flex-1 items-center justify-center bg-ground">
-      <EmptyState icon={<Icon.Chats />} title="Pick a chat">
-        Choose a bot or group on the left, or start a new chat.
+      <EmptyState
+        icon={<Icon.Chats />}
+        title="Pick a chat"
+        action={
+          <button type="button" className="cursor-pointer border-0 bg-transparent p-0 text-[13px] font-medium text-accent hover:underline" onClick={newChat}>
+            Start a new chat
+          </button>
+        }
+      >
+        Each bot is one chat. Choose one on the left, or start a new chat to make a new bot.
       </EmptyState>
     </main>
   );
 }
 
-function ChatList() {
+/** One row of the list: a bot and your chat with it (absent until you first open it). */
+export interface BotChat {
+  bot?: Bot;
+  conversation?: Conversation;
+  /** Other people's bots asking to talk with this one, when it is yours to answer. */
+  requests?: number;
+}
+
+/**
+ * Your bots and the workspace's (no creator), each with your own direct chat
+ * with it, most recent activity first; bots you have not chatted with follow,
+ * newest first. Other people's bots are theirs: they are listed only if you
+ * already chat with one, and otherwise reach yours by connecting (both
+ * creators agree, in the bots' details). A chat of yours whose bot was deleted
+ * keeps its row so its history stays reachable.
+ *
+ * Only a chat you own is "your chat" with a bot: the server keeps one per
+ * person and bot, and that is where your next message goes. Ownerless direct
+ * chats from before accounts existed are readable by everyone and are listed
+ * apart (`sharedDirectChats`), never as yours.
+ */
+export function botChats(
+  bots: readonly Bot[],
+  conversations: readonly Conversation[],
+  viewerId: string,
+  manages: (bot: Bot) => boolean = (bot) => bot.createdBy === viewerId,
+): BotChat[] {
+  // The list is newest first, so the first one wins if older data has two.
+  const direct = new Map<string, Conversation>();
+  for (const c of conversations) if (c.kind === "direct" && c.ownerId === viewerId && !direct.has(c.botIds[0]!)) direct.set(c.botIds[0]!, c);
+  const known = new Set(bots.map((b) => b.id));
+  // Archived bots leave the list (they are under "Archived"); their chats are reached from there.
+  const listed = bots.filter((bot) => !bot.archived && (bot.createdBy === viewerId || bot.createdBy === undefined || direct.has(bot.id)));
+  const requestsFor = (bot: Bot) =>
+    manages(bot)
+      ? bots.filter((other) => !other.archived && other.createdBy !== bot.createdBy && other.connectedBots?.includes(bot.id) && !bot.connectedBots?.includes(other.id)).length
+      : 0;
+  const rows: BotChat[] = listed.map((bot) => ({ bot, conversation: direct.get(bot.id), requests: requestsFor(bot) || undefined }));
+  for (const [botId, conversation] of direct) if (!known.has(botId)) rows.push({ conversation });
+  const active = (r: BotChat) => r.conversation?.lastMessageAt ?? 0;
+  return rows.sort((a, b) => active(b) - active(a) || (b.bot?.createdAt ?? 0) - (a.bot?.createdAt ?? 0));
+}
+
+/** Direct chats you can read but do not own: ownerless ones from before accounts existed. */
+export function sharedDirectChats(conversations: readonly Conversation[], viewerId: string): Conversation[] {
+  return conversations.filter((c) => c.kind === "direct" && c.ownerId !== viewerId);
+}
+
+function ChatList({ pathname }: { pathname: string }) {
   const conversations = useConversations();
+  const betweenBots = useBotToBotChats();
   const bots = useBots();
   const computers = useComputersByBot();
+  const { user, mayManage } = useViewer();
   const [search, setSearch] = useState("");
-  const [newOpen, setNewOpen] = useState(false);
+  const [groupOpen, setGroupOpen] = useState(false);
+  const newChat = useNewChat();
 
   return (
     <aside aria-label="Chats" className="flex min-w-0 flex-1 flex-col bg-surface">
       <ColumnHeader
         title="Chats"
         action={
-          <IconButton label="New chat" variant="secondary" className="max-shell:size-11" onClick={() => setNewOpen(true)}>
-          <Icon.Plus size={16} />
-        </IconButton>
+          <div className="flex items-center gap-1.5">
+            <IconButton label="New group" variant="secondary" className="max-shell:size-11" onClick={() => setGroupOpen(true)}>
+              <Icon.Group size={16} />
+            </IconButton>
+            <IconButton label="New chat" variant="secondary" className="max-shell:size-11" onClick={newChat}>
+              <Icon.Plus size={16} />
+            </IconButton>
+          </div>
         }
       />
       <div className="px-4 pb-1 pt-3 max-shell:border-b max-shell:border-line max-shell:pb-3 max-shell:pt-1">
@@ -62,52 +169,130 @@ function ChatList() {
       </div>
       <nav aria-label="Conversations" className="min-h-0 flex-1 overflow-y-auto">
         <QueryState
-          query={conversations}
-          isEmpty={(d) => d.items.length === 0}
+          query={bots}
+          isEmpty={(d) => d.items.length === 0 && (conversations.data?.items.length ?? 0) === 0}
           empty={
             <EmptyState
               icon={<Icon.Chats />}
               title="No chats yet"
               action={
-                <button type="button" className="text-[13px] font-medium text-accent hover:underline" onClick={() => setNewOpen(true)}>
+                <button type="button" className="cursor-pointer border-0 bg-transparent p-0 text-[13px] font-medium text-accent hover:underline" onClick={newChat}>
                   Start a chat
                 </button>
               }
             >
-              {bots.data?.items.length === 0 ? "Create a bot first, then start a chat with it." : "Start a chat with one bot, or a group with several."}
+              Each chat is a bot. Name one and it asks what you need.
             </EmptyState>
           }
         >
-          {(data) => <Sections items={data.items} bots={bots.byId} computers={computers.byBot} search={search} />}
+          {(data) => (
+            <Sections
+              rows={botChats(data.items, conversations.data?.items ?? [], user.id, (bot) => mayManage(bot.createdBy))}
+              shared={sharedDirectChats(conversations.data?.items ?? [], user.id)}
+              others={[...(conversations.data?.items.filter((c) => c.kind === "group") ?? []), ...(betweenBots.data?.items ?? [])]}
+              archivedCount={data.items.filter((b) => b.archived).length}
+              bots={bots.byId}
+              computers={computers.byBot}
+              search={search}
+              pathname={pathname}
+            />
+          )}
         </QueryState>
       </nav>
-      <NewChatDialog open={newOpen} onClose={() => setNewOpen(false)} />
+      <NewGroupDialog open={groupOpen} onClose={() => setGroupOpen(false)} />
     </aside>
   );
 }
 
-function Sections({ items, bots, computers, search }: { items: Conversation[]; bots: ReadonlyMap<string, Bot>; computers: ReadonlyMap<string, Computer>; search: string }) {
+function Sections({
+  rows,
+  shared,
+  others,
+  archivedCount,
+  bots,
+  computers,
+  search,
+  pathname,
+}: {
+  rows: BotChat[];
+  shared: Conversation[];
+  others: Conversation[];
+  archivedCount: number;
+  bots: ReadonlyMap<string, Bot>;
+  computers: ReadonlyMap<string, Computer>;
+  search: string;
+  pathname: string;
+}) {
   const q = search.trim().toLowerCase();
-  const filtered = useMemo(
+  const shownRows = useMemo(
+    () => (q ? rows.filter((r) => `${r.bot?.name ?? r.conversation?.title ?? ""} ${r.bot?.role ?? ""} ${r.conversation?.lastMessagePreview ?? ""}`.toLowerCase().includes(q)) : rows),
+    [rows, q],
+  );
+  const shownOthers = useMemo(
     () =>
-      items.filter((c) => {
+      [...others, ...shared].filter((c) => {
         if (!q) return true;
         const names = c.botIds.map((id) => bots.get(id)?.name ?? "").join(" ");
         return `${c.title} ${names} ${c.lastMessagePreview ?? ""}`.toLowerCase().includes(q);
       }),
-    [items, bots, q],
+    [others, shared, bots, q],
   );
-  const direct = filtered.filter((c) => c.kind === "direct");
-  const groups = filtered.filter((c) => c.kind === "group");
-  const between = filtered.filter((c) => c.kind === "bot-dm");
-  if (filtered.length === 0) return <p className="m-0 px-4 py-6 text-center text-[13px] text-subtle">No chats match “{search}”.</p>;
+  const { mayManage } = useViewer();
+  const wide = useMediaQuery(BREAKPOINTS.shell);
+  const { archive } = useBotArchive();
+  const [deleting, setDeleting] = useState<Bot | null>(null);
+  const navigate = useNavigate();
+  // Not while searching: the archived list has its own rows.
+  const showArchived = archivedCount > 0 && !q;
+  const groups = shownOthers.filter((c) => c.kind === "group");
+  const between = shownOthers.filter((c) => c.kind === "bot-dm");
+  const older = shownOthers.filter((c) => c.kind === "direct");
+  if (shownRows.length === 0 && shownOthers.length === 0 && !showArchived) return <p className="m-0 px-4 py-6 text-center text-[13px] text-subtle">No chats match “{search}”.</p>;
   return (
+    <SwipeList>
     <div className="flex flex-col gap-0.5 px-2 pb-4 pt-2 max-shell:px-0">
-      {direct.length > 0 && <SectionTitle first>Direct</SectionTitle>}
-      {direct.map((c) => (
-        <DirectRow key={c.id} c={c} bot={bots.get(c.botIds[0]!)} computer={computers.get(c.botIds[0]!)} />
-      ))}
-      {groups.length > 0 && <SectionTitle first={direct.length === 0}>Groups</SectionTitle>}
+      {(shownRows.length > 0 || showArchived) && groups.length + between.length + older.length > 0 && <SectionTitle first>Bots</SectionTitle>}
+      {shownRows.map((r) => {
+        const bot = r.bot;
+        const row = <BotRow row={r} computer={bot ? computers.get(bot.id) : undefined} pathname={pathname} hasMenu={!!bot && wide && mayManage(bot.createdBy)} />;
+        if (!bot) return <div key={r.conversation!.id}>{row}</div>;
+        const manage = mayManage(bot.createdBy);
+        return (
+          <div key={bot.id} className="group relative">
+            <SwipeRow
+              id={bot.id}
+              actions={
+                manage
+                  ? [
+                      { key: "delete", label: "Delete", tone: "delete", icon: <Icon.Trash size={20} strokeWidth={1.9} />, onSelect: () => setDeleting(bot) },
+                      { key: "archive", label: "Archive", tone: "archive", icon: <Icon.Archive size={20} strokeWidth={1.9} />, onSelect: () => archive.mutate(bot) },
+                    ]
+                  : []
+              }
+            >
+              {row}
+            </SwipeRow>
+            {manage && wide && (
+              <div className="absolute right-1.5 top-1.5 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 has-[[aria-expanded=true]]:opacity-100">
+                <Menu
+                  trigger={
+                    <IconButton label={`Actions for ${bot.name}`} size="sm">
+                      <Icon.More size={16} />
+                    </IconButton>
+                  }
+                  items={[
+                    { label: "Bot details", onSelect: () => void navigate({ to: "/chats/bots/$botId", params: { botId: bot.id } }) },
+                    { label: "Archive", onSelect: () => archive.mutate(bot) },
+                    { label: "Delete permanently…", danger: true, separatorBefore: true, onSelect: () => setDeleting(bot) },
+                  ]}
+                />
+              </div>
+            )}
+          </div>
+        );
+      })}
+      {showArchived && <ArchivedLink count={archivedCount} />}
+      {groups.length > 0 && <SectionTitle first={shownRows.length === 0}>Groups</SectionTitle>}
       {groups.map((c) => (
         <GroupRow key={c.id} c={c} bots={bots} />
       ))}
@@ -115,7 +300,27 @@ function Sections({ items, bots, computers, search }: { items: Conversation[]; b
       {between.map((c) => (
         <GroupRow key={c.id} c={c} bots={bots} />
       ))}
+      {older.length > 0 && <SectionTitle first={shownRows.length + groups.length === 0}>Shared, from before accounts</SectionTitle>}
+      {older.map((c) => (
+        <GroupRow key={c.id} c={c} bots={bots} />
+      ))}
     </div>
+    <DeleteBotDialog bot={deleting ?? undefined} open={!!deleting} onClose={() => setDeleting(null)} onDeleted={() => void navigate({ to: "/chats" })} />
+    </SwipeList>
+  );
+}
+
+/** The last row of the bot section: how many bots are archived, opening their list. */
+function ArchivedLink({ count }: { count: number }) {
+  return (
+    <Link to="/chats/archived" className={rowClass}>
+      <span className="flex w-8 shrink-0 justify-center text-subtle max-shell:w-10">
+        <Icon.Archive size={20} strokeWidth={1.8} />
+      </span>
+      <span className="flex-1 font-medium">Archived</span>
+      <span className="font-mono text-[13px] text-subtle">{count}</span>
+      <Icon.ChevronRight size={16} className="text-subtle" />
+    </Link>
   );
 }
 
@@ -124,31 +329,88 @@ function SectionTitle({ children, first }: { children: React.ReactNode; first?: 
 }
 
 const rowClass =
-  "flex items-center gap-2.5 rounded-control px-2.5 py-2 text-ink hover:bg-sunken hover:no-underline " +
+  "flex w-full items-center gap-2.5 rounded-control px-2.5 py-2 text-left text-ink hover:bg-sunken hover:no-underline " +
   "max-shell:min-h-[68px] max-shell:gap-3 max-shell:rounded-none max-shell:border-b max-shell:border-line max-shell:px-4";
 
-function DirectRow({ c, bot, computer }: { c: Conversation; bot?: Bot; computer?: Computer }) {
+/**
+ * A bot's row. With a chat it links there; without one, choosing it starts the
+ * chat (the server returns the existing one if another tab just made it).
+ * It stays highlighted while that bot's settings are open.
+ */
+function BotRow({ row: { bot, conversation, requests }, computer, pathname, hasMenu }: { row: BotChat; computer?: Computer; pathname: string; hasMenu?: boolean }) {
   const view = bot?.computer.enabled ? computerStateView[computer?.state ?? "stopped"] : null;
-  return (
-    <Link to="/chats/$conversationId" params={{ conversationId: c.id }} className={rowClass} activeProps={{ className: "bg-sunken", "aria-current": "page" }}>
+  const active = (!!conversation && pathname === `/chats/${conversation.id}`) || (!!bot && pathname === `/chats/bots/${bot.id}`);
+  const working = useWorkingBots(conversation?.id ?? "").size > 0;
+  // The ⋯ button sits over the top-right corner on hover and focus.
+  const underMenu = hasMenu && "group-focus-within:invisible group-hover:invisible";
+  const body = (
+    <>
       {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} className="max-shell:size-10 max-shell:rounded-panel" /> : <GroupAvatar />}
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="flex items-baseline justify-between gap-2">
-          <strong className="truncate font-semibold">{bot?.name ?? c.title}</strong>
-          {view ? (
-            <span className={cn("inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium", toneText[view.tone])}>
-              {view.label}
+          <strong className="truncate font-semibold">{bot?.name ?? conversation?.title ?? "Deleted bot"}</strong>
+          {working ? (
+            <span className={cn("inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium text-busy", underMenu)}>
+              <Spinner size={10} />
+              Working
             </span>
+          ) : view ? (
+            <span className={cn("inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium", toneText[view.tone], underMenu)}>{view.label}</span>
           ) : (
-            c.lastMessageAt && <time className="shrink-0 font-mono text-[12px] text-subtle">{shortWhen(c.lastMessageAt)}</time>
+            conversation?.lastMessageAt && <time className={cn("shrink-0 font-mono text-[12px] text-subtle", underMenu)}>{shortWhen(conversation.lastMessageAt)}</time>
           )}
         </span>
         <span className="flex items-baseline justify-between gap-2">
-          <span className="truncate text-[13px] text-subtle max-shell:text-[14px]">{c.lastMessagePreview ?? bot?.role ?? "No messages yet"}</span>
-          {view && c.lastMessageAt && <time className="shrink-0 font-mono text-[12px] text-subtle">{shortWhen(c.lastMessageAt)}</time>}
+          <span className="truncate text-[13px] text-subtle max-shell:text-[14px]">{conversation?.lastMessagePreview ?? (bot?.role || "No messages yet")}</span>
+          {requests && (
+            <span className="shrink-0 text-[12px] font-medium text-accent" title="Other people's bots want to talk with it. Answer in its details.">
+              {requests === 1 ? "1 request" : `${requests} requests`}
+            </span>
+          )}
+          {view && conversation?.lastMessageAt && <time className="shrink-0 font-mono text-[12px] text-subtle">{shortWhen(conversation.lastMessageAt)}</time>}
         </span>
       </span>
-    </Link>
+    </>
+  );
+  if (conversation) {
+    return (
+      <Link
+        to="/chats/$conversationId"
+        params={{ conversationId: conversation.id }}
+        className={cn(rowClass, active && "bg-sunken")}
+        aria-current={active ? "page" : undefined}
+      >
+        {body}
+      </Link>
+    );
+  }
+  return <StartChatRow bot={bot!} active={active}>{body}</StartChatRow>;
+}
+
+function StartChatRow({ bot, active, children }: { bot: Bot; active: boolean; children: React.ReactNode }) {
+  const navigate = useNavigate();
+  const client = useQueryClient();
+  const toast = useToast();
+  const open = useMutation({
+    mutationFn: () => api.conversations.create({ kind: "direct", botIds: [bot.id] }),
+    onSuccess: (c) => {
+      client.setQueryData(qk.conversations.detail(c.id), c);
+      void client.invalidateQueries({ queryKey: qk.conversations.list });
+      void navigate({ to: "/chats/$conversationId", params: { conversationId: c.id } });
+    },
+    onError: (err) => toast.error(errorMessage(err)),
+  });
+  return (
+    <button
+      type="button"
+      className={cn(rowClass, "cursor-pointer border-0 bg-transparent font-[inherit]", active && "bg-sunken")}
+      aria-current={active ? "page" : undefined}
+      aria-busy={open.isPending || undefined}
+      disabled={open.isPending}
+      onClick={() => open.mutate()}
+    >
+      {children}
+    </button>
   );
 }
 

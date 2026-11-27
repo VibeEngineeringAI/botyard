@@ -1,3 +1,4 @@
+import { Link } from "@tanstack/react-router";
 import { memo, type ReactNode } from "react";
 import { Streamdown, defaultComponents, type Components } from "streamdown";
 import type { Bot } from "@botyard/core";
@@ -37,9 +38,75 @@ export interface MessageViewProps {
 export const MessageView = memo(function MessageView(props: MessageViewProps) {
   const { message, author } = props;
   if (author.type === "user") return <UserMessage {...props} />;
-  if (author.type === "system") return <SystemNotice text={textOf(message.parts)} at={message.metadata?.createdAt} />;
+  if (author.type === "system") {
+    const handoff = handoffResultOf(message.parts);
+    if (handoff) return <HandoffNote result={handoff} text={textOf(message.parts)} bots={props.bots} at={message.metadata?.createdAt} />;
+    return <SystemNotice text={textOf(message.parts)} at={message.metadata?.createdAt} />;
+  }
   return <BotMessage {...props} bot={author.bot} />;
 });
+
+interface HandoffResult {
+  for: string;
+  botId: string;
+  /** `asking` until the bot has answered (or could not). */
+  state?: "asking" | "done";
+  ok: boolean;
+  conversationId?: string;
+}
+
+/** A Botyard note answering a bot picked with @ (see the server's handoff.ts). */
+function handoffResultOf(parts: ChatPart[]): HandoffResult | undefined {
+  const part = parts.find((p) => p.type === "data-botyard-handoff-result") as { data?: Partial<HandoffResult> } | undefined;
+  const data = part?.data;
+  return data && typeof data.botId === "string" && typeof data.ok === "boolean" ? (data as HandoffResult) : undefined;
+}
+
+/**
+ * A picked bot's reply, passed back into this chat: who answered, what it said, and a link to
+ * the two bots' own chat. The note's text is written for the chat's bot; the reply is what
+ * follows its first blank line.
+ */
+function HandoffNote({ result, text, bots, at }: { result: HandoffResult; text: string; bots: ReadonlyMap<string, Bot>; at?: number }) {
+  const bot = bots.get(result.botId);
+  const name = bot?.name ?? "A bot";
+  const split = text.indexOf("\n\n");
+  const reply = result.ok && split >= 0 ? text.slice(split + 2).trim() : "";
+  if (result.state === "asking") {
+    return (
+      <div role="status" className="flex items-center gap-2 text-[13px] text-subtle">
+        {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} size="xs" /> : <Icon.Handoff size={14} />}
+        <Spinner size={12} className="text-busy" />
+        Asking {name}…
+      </div>
+    );
+  }
+  return (
+    <section aria-label={result.ok ? `${name} replied` : `${name} could not answer`} className="flex flex-col gap-2 rounded-panel border border-line bg-surface px-3.5 py-3">
+      <header className="flex items-center gap-2 text-[12.5px] text-subtle">
+        {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} size="xs" /> : <Icon.Handoff size={14} />}
+        <span className="min-w-0 flex-1 truncate">
+          <strong className="font-semibold text-ink">{name}</strong> {result.ok ? "replied to your message" : "could not answer"}
+        </span>
+        {at && <span className="font-mono text-[12px]">{clockTime(at)}</span>}
+      </header>
+      {result.ok ? (
+        <div className="md text-[14px]">
+          <Streamdown components={markdownComponents} mode="static" controls={false} lineNumbers={false}>
+            {reply}
+          </Streamdown>
+        </div>
+      ) : (
+        <p className="m-0 text-[13px] text-subtle">{text}</p>
+      )}
+      {result.conversationId && (
+        <Link to="/chats/$conversationId" params={{ conversationId: result.conversationId }} className="self-start text-[12.5px]">
+          Open the bots&rsquo; conversation
+        </Link>
+      )}
+    </section>
+  );
+}
 
 function textOf(parts: ChatPart[]): string {
   return parts.map((p) => (p.type === "text" ? p.text : "")).join("\n").trim();

@@ -10,7 +10,7 @@ import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { BotAvatar, Button, DefinitionList, Icon, Input, Pill, Skeleton, StatusPill, UserAvatar, useToast } from "../../ui/index.ts";
 import { conversationPeople, parseEmails, useDirectory, usePeopleNames } from "./people.ts";
-import { AddressErrors } from "./NewChatDialog.tsx";
+import { AddressErrors } from "./NewGroupDialog.tsx";
 import { useBotCapabilities, useNow, useRoutines } from "./hooks.ts";
 import { holderView, SHARED_COMPUTER_NOTE } from "../computers/model.ts";
 
@@ -59,7 +59,13 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
     return (
       <section className="flex flex-col gap-1 rounded-panel border border-line p-3.5">
         <span className="label-caps">Computer</span>
-        <p className="m-0 text-[13px] text-subtle">{bot.name} has no computer. Turn one on in the bot's settings.</p>
+        <p className="m-0 text-[13px] text-subtle">
+          {bot.name} has no computer. Turn one on in{" "}
+          <Link to="/chats/bots/$botId" params={{ botId: bot.id }}>
+            its details
+          </Link>
+          .
+        </p>
       </section>
     );
   }

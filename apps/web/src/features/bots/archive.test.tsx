@@ -152,7 +152,7 @@ describe("An archived bot's page", () => {
       "GET /api/conversations": () => ({ items: [] }),
       "POST /api/bots/bot_atlas/restore": () => mine,
     });
-    renderWithProviders(<BotEditor bot={archived(mine)} providers={[]} bots={[archived(mine)]} archivedRoute />, undefined, { viewer: testMember });
+    renderWithProviders(<BotEditor bot={archived(mine)} providers={[]} bots={[archived(mine)]} />, undefined, { viewer: testMember });
     const banner = await screen.findByRole("region", { name: "Atlas is archived" });
     expect(within(banner).getByText("Archived 3 days ago by you")).toBeTruthy();
     expect(screen.getByRole("textbox", { name: "Name" }).closest("fieldset")?.disabled).toBe(true);
@@ -170,7 +170,7 @@ describe("An archived bot's page", () => {
   it("tells someone who can't manage it who can restore it", async () => {
     mockApi({ "GET /api/routines": () => ({ items: [] }), "GET /api/conversations": () => ({ items: [] }) });
     const other = archived({ ...atlas, createdBy: "u_sam" }, 1, "u_sam", "Sam");
-    renderWithProviders(<BotEditor bot={other} providers={[]} bots={[other]} archivedRoute />, undefined, { viewer: testMember });
+    renderWithProviders(<BotEditor bot={other} providers={[]} bots={[other]} />, undefined, { viewer: testMember });
     const banner = await screen.findByRole("region", { name: "Atlas is archived" });
     expect(within(banner).getByText("Archived 1 day ago by Sam")).toBeTruthy();
     expect(within(banner).getByText(/Only the person who created it or an admin can restore it\./)).toBeTruthy();
@@ -180,13 +180,13 @@ describe("An archived bot's page", () => {
   it("only promises files back when its computer has saved some", async () => {
     mockApi({ "GET /api/routines": () => ({ items: [] }), "GET /api/conversations": () => ({ items: [] }) });
     const bot = archived(mine);
-    const { unmount } = renderWithProviders(<BotEditor bot={bot} providers={[]} bots={[bot]} computer={computer()} archivedRoute />, undefined, { viewer: testMember });
+    const { unmount } = renderWithProviders(<BotEditor bot={bot} providers={[]} bots={[bot]} computer={computer()} />, undefined, { viewer: testMember });
     let banner = await screen.findByRole("region", { name: "Atlas is archived" });
     expect(banner.textContent).not.toMatch(/saved files/);
     expect(screen.getByRole("region", { name: "While it's archived" }).textContent).toContain("Its computer is stopped. It has no saved files.");
     unmount();
     const saved = computer({ lastSnapshot: { key: "k", at: 0, bytes: 1024 ** 3 } });
-    renderWithProviders(<BotEditor bot={bot} providers={[]} bots={[bot]} computer={saved} archivedRoute />, undefined, { viewer: testMember });
+    renderWithProviders(<BotEditor bot={bot} providers={[]} bots={[bot]} computer={saved} />, undefined, { viewer: testMember });
     banner = await screen.findByRole("region", { name: "Atlas is archived" });
     expect(banner.textContent).toMatch(/Restoring brings back its saved files and starts the routines it paused again\./);
   });
@@ -218,9 +218,11 @@ describe("An archived bot's page", () => {
     expect((screen.getByRole("textbox", { name: "Role" }) as HTMLInputElement).value).toBe("Research lead");
     expect(screen.getByRole("textbox", { name: "Role" }).closest("fieldset")?.disabled).toBe(true);
     expect(router.state.location.pathname).toBe("/");
-    // Discarding lets it move to the archived address.
+    // Discarding shows the stored bot, still archived and read-only, at the same address.
     await userEvent.click(within(alert.closest("[role=alert]") as HTMLElement).getByRole("button", { name: "Discard changes" }));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/bots/archived/bot_atlas"));
+    await waitFor(() => expect((screen.getByRole("textbox", { name: "Role" }) as HTMLInputElement).value).toBe("Research"));
+    expect(screen.queryByText(/was archived while you were editing/)).toBeNull();
+    expect(router.state.location.pathname).toBe("/");
   });
 
   it("offers Archive and Delete permanently on an active bot", async () => {

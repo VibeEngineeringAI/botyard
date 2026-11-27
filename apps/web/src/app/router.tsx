@@ -7,8 +7,7 @@ import { createRootRoute, createRoute, createRouter, createHashHistory, createBr
 import { Shell } from "./Shell.tsx";
 import { ChatsLayout, ChatsIndex } from "../features/chat/ChatsLayout.tsx";
 import { ThreadPage } from "../features/chat/ThreadPage.tsx";
-import { BotsPage, BotsIndex } from "../features/bots/BotsPage.tsx";
-import { ArchivedBotPage, BotPage, NewBotPage } from "../features/bots/BotEditor.tsx";
+import { BotPage, NewBotPage } from "../features/bots/BotEditor.tsx";
 import { ArchivedIndex } from "../features/bots/ArchivedBots.tsx";
 import { ComputersPage } from "../features/computers/ComputersPage.tsx";
 import { RoutinesPage, RoutinesIndex } from "../features/routines/RoutinesPage.tsx";
@@ -59,13 +58,48 @@ const indexRoute = createRoute({
 export const chatsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/chats", component: ChatsLayout });
 const chatsIndexRoute = createRoute({ getParentRoute: () => chatsRoute, path: "/", component: ChatsIndex });
 export const threadRoute = createRoute({ getParentRoute: () => chatsRoute, path: "$conversationId", component: ThreadPage });
+// A bot and your chat with it are one thing, so a bot's details and the full new-bot form live under /chats too.
+const chatNewRoute = createRoute({ getParentRoute: () => chatsRoute, path: "new", component: NewBotPage });
+export const botDetailsRoute = createRoute({ getParentRoute: () => chatsRoute, path: "bots/$botId", component: BotPage });
+// Archived bots: the list replaces the chat list's column; an archived bot's details stay at /chats/bots/$botId.
+const chatsArchivedRoute = createRoute({ getParentRoute: () => chatsRoute, path: "archived", component: ArchivedIndex });
 
-const botsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/bots", component: BotsPage });
-const botsIndexRoute = createRoute({ getParentRoute: () => botsRoute, path: "/", component: BotsIndex });
-const botNewRoute = createRoute({ getParentRoute: () => botsRoute, path: "new", component: NewBotPage });
-const botRoute = createRoute({ getParentRoute: () => botsRoute, path: "$botId", component: BotPage });
-const botsArchivedRoute = createRoute({ getParentRoute: () => botsRoute, path: "archived", component: ArchivedIndex });
-const archivedBotRoute = createRoute({ getParentRoute: () => botsRoute, path: "archived/$botId", component: ArchivedBotPage });
+// The old Bots section's addresses, for links and bookmarks made before it joined Chats.
+const botsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/bots",
+  beforeLoad: () => {
+    throw redirect({ to: "/chats" });
+  },
+});
+const oldBotNewRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/bots/new",
+  beforeLoad: () => {
+    throw redirect({ to: "/chats/new" });
+  },
+});
+const oldArchivedRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/bots/archived",
+  beforeLoad: () => {
+    throw redirect({ to: "/chats/archived" });
+  },
+});
+const oldArchivedBotRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/bots/archived/$botId",
+  beforeLoad: ({ params }) => {
+    throw redirect({ to: "/chats/bots/$botId", params: { botId: params.botId } });
+  },
+});
+const oldBotRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/bots/$botId",
+  beforeLoad: ({ params }) => {
+    throw redirect({ to: "/chats/bots/$botId", params: { botId: params.botId } });
+  },
+});
 const computersRoute = createRoute({ getParentRoute: () => rootRoute, path: "/computers", component: ComputersPage });
 const routinesRoute = createRoute({ getParentRoute: () => rootRoute, path: "/routines", component: RoutinesPage });
 const routinesIndexRoute = createRoute({ getParentRoute: () => routinesRoute, path: "/", component: RoutinesIndex });
@@ -94,8 +128,12 @@ const children = [
   signInRoute,
   setupRoute,
   authCallbackRoute,
-  chatsRoute.addChildren([chatsIndexRoute, threadRoute]),
-  botsRoute.addChildren([botsIndexRoute, botNewRoute, botsArchivedRoute, archivedBotRoute, botRoute]),
+  chatsRoute.addChildren([chatsIndexRoute, chatNewRoute, chatsArchivedRoute, botDetailsRoute, threadRoute]),
+  botsRoute,
+  oldBotNewRoute,
+  oldArchivedRoute,
+  oldArchivedBotRoute,
+  oldBotRoute,
   computersRoute,
   routinesRoute.addChildren([routinesIndexRoute, routineNewRoute, routineRoute]),
   webhooksRoute.addChildren([webhooksIndexRoute, webhookNewRoute, webhookRoute]),

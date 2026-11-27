@@ -1,6 +1,6 @@
-import { Link, useParams } from "@tanstack/react-router";
+import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import type { Bot, Computer, Conversation } from "@botyard/core";
+import { mayMessage, type Bot, type Computer, type Conversation } from "@botyard/core";
 import { api, errorMessage, ApiError } from "../../lib/api.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import {
@@ -112,9 +112,16 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   // An archived bot answers nobody: no composer in its direct chat, and no @mention in a group.
   const archivedBot = directBot?.archived ? directBot : undefined;
   const deletedBot = conversation.kind === "direct" && !directBot;
-  const mentionable = useMemo(() => (isGroup ? members.filter((b) => !b.archived) : []), [isGroup, members]);
+  // In a direct chat, @Name asks this chat's bot to bring in another bot it may message
+  // (`mayMessage` is false when either bot is archived).
+  const mentionable = useMemo(
+    () => (isGroup ? members.filter((b) => !b.archived) : directBot ? [...bots.values()].filter((b) => mayMessage(directBot, b)) : []),
+    [isGroup, members, directBot, bots],
+  );
   // A group goes on while any of its bots can answer; with all of them archived, nobody can.
   const groupArchived = isGroup && members.length > 0 && mentionable.length === 0;
+  const knownBots = useMemo(() => [...bots.values()], [bots]);
+  const mentionNames = useMemo(() => [...new Set([...members, ...mentionable].map((b) => b.name))], [members, mentionable]);
   const directComputer = directBot ? computers.byBot.get(directBot.id) : undefined;
   const title = isGroup ? conversation.title || "Group chat" : (directBot?.name ?? conversation.title ?? "Chat");
   const panel = directBot ? (
@@ -232,7 +239,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
                 streaming={message.id === streamingId}
                 turnLabel={turnLabel}
                 showRole={isGroup}
-                mentionNames={members.map((b) => b.name)}
+                mentionNames={mentionNames}
                 onApproval={respondToApproval}
                 personName={author.type === "user" ? personName(message) : undefined}
                 onTogglePin={storedIds.has(message.id) ? (pinned) => pin.mutate({ messageId: message.id, pinned }) : undefined}
@@ -253,7 +260,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
                 pending={p}
                 note={pendingNote(p)}
                 bots={bots}
-                mentionNames={members.map((b) => b.name)}
+                mentionNames={mentionNames}
                 personName={personName(p.message)}
                 onRetry={p.clientId ? () => retrySend(p.clientId!) : undefined}
                 onDiscard={p.clientId ? () => discardSend(p.clientId!) : undefined}
@@ -261,8 +268,9 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
             ))}
             {chat.status === "submitted" && lastIsUser && <WorkingRow bot={directBot} label={directBot ? undefined : "The bots are reading"} />}
             {starting && !busy && directBot && !working.has(directBot.id) && <WorkingRow bot={directBot} />}
-            {/* While this client reads the answer, the stream itself shows the bot at work. */}
-            {!busy && [...working].map((id) => <WorkingRow key={id} bot={bots.get(id)} />)}
+            {/* While this client reads the answer, the stream itself shows the bot at work; a bot it brought in
+                with @ works in its own chat and is shown here. */}
+            {[...working].filter((id) => !busy || (directBot !== undefined && id !== directBot.id)).map((id) => <WorkingRow key={id} bot={bots.get(id)} />)}
             {/* A stream was lost and the server has not said yet who is answering. */}
             {assumed && working.size === 0 && <WorkingRow bot={directBot} />}
             {error && (
@@ -297,6 +305,8 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
             <Composer
               targetName={title}
               mentionable={mentionable}
+              knownBots={knownBots}
+              group={isGroup}
               bot={directBot}
               computerName={directComputer?.name}
               busy={answering}
@@ -433,13 +443,29 @@ function ThreadHeader({
   const directory = useDirectory();
   const names = usePeopleNames(conversation);
   const compact = useCompactNow(conversation.id);
+  const navigate = useNavigate();
   const people = peopleLabel(conversationPeople(conversation, user.id, directory, names));
   return (
     <header className="flex min-h-14 shrink-0 items-center gap-3 border-b border-line bg-surface py-2 pl-1 pr-3 shell:h-14 shell:px-6">
       <BackLink />
-      {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} /> : isGroup ? <GroupAvatar /> : null}
+      {bot ? (
+        // A bot and this chat are one thing: its name opens its details.
+        <Link to="/chats/bots/$botId" params={{ botId: bot.id }} tabIndex={-1} aria-hidden="true" className="shrink-0">
+          <BotAvatar color={bot.color} glyph={bot.glyph} />
+        </Link>
+      ) : isGroup ? (
+        <GroupAvatar />
+      ) : null}
       <div className="flex min-w-0 flex-1 flex-col">
-        <h1 className="m-0 truncate font-display text-[17px] font-semibold leading-tight shell:text-[18px]">{title}</h1>
+        <h1 className="m-0 truncate font-display text-[17px] font-semibold leading-tight shell:text-[18px]">
+          {bot ? (
+            <Link to="/chats/bots/$botId" params={{ botId: bot.id }} title={`${bot.name}'s details`} className="text-ink hover:underline">
+              {title}
+            </Link>
+          ) : (
+            title
+          )}
+        </h1>
         <span className="truncate text-[12px] leading-4 text-subtle">
           {isGroup ? (
             <>
@@ -478,7 +504,10 @@ function ThreadHeader({
             <Icon.More size={18} />
           </IconButton>
         }
-        items={[{ label: "Summarise older messages now", onSelect: () => compact.mutate() }]}
+        items={[
+          ...(bot ? [{ label: "Bot details", onSelect: () => void navigate({ to: "/chats/bots/$botId", params: { botId: bot.id } }) }] : []),
+          { label: "Summarise older messages now", onSelect: () => compact.mutate() },
+        ]}
       />
     </header>
   );

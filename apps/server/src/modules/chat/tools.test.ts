@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { ComputerSpec, type InstalledMcpServer, type ModelRef } from "@botyard/core";
+import botsModule from "../bots/index.ts";
 import { UNATTENDED_DENIAL, EXPIRED_DENIAL } from "./engine.ts";
 import type { LanguageModelV4 } from "./router.ts";
 import {
@@ -159,6 +160,35 @@ describe("message_bot", () => {
       'There is no bot called "Nobody".',
     ]);
     expect((await h.call("GET", "conversations?kind=bot-dm")).items).toHaveLength(0);
+  });
+
+  it("lets bots of two different people talk only while both creators agree, and either can stop it", async () => {
+    const ask = (prompt: unknown[]) => (lastRole(prompt) === "tool" ? { text: "done" } : { tool: "message_bot", input: { bot: "Juno", message: "hi" } });
+    h = await startHarness({ resolveModel: perBot({ atlas: scripted(ask), juno: scripted(() => ({ text: "juno here" })) }) }, { BOTYARD_SEED: "off" }, undefined, [botsModule]);
+    const ada = await h.addUser("u_ada");
+    const mo = await h.addUser("u_mo");
+    // Atlas may message "all" bots, but that covers only bots with its own creator.
+    const atlas = await h.addBot("Atlas", { ...routed("atlas"), createdBy: ada.userId });
+    const juno = await h.addBot("Juno", { ...routed("juno"), createdBy: mo.userId });
+    await h.addBot("Wren", { createdBy: ada.userId }); // so Atlas has message_bot at all
+    const chat = await h.call("POST", "conversations", { kind: "direct", botIds: [atlas.id] }, 201, ada);
+    const outcome = async () => {
+      const chunks = await readChunks(await h!.send(chat.id, "go", {}, ada));
+      return chunks.find((c) => c.type === "tool-output-error")?.errorText ?? chunks.find((c) => c.type === "tool-output-available")?.output.reply;
+    };
+    expect(await outcome()).toBe("Juno has a different creator. Atlas can talk with it only while both creators have connected the two bots in their details.");
+    await h.call("PATCH", `bots/${atlas.id}`, { connectedBots: [juno.id] }, 200, ada);
+    expect(await outcome()).toBe("Juno has a different creator, who has not agreed to it talking with Atlas (or has stopped it).");
+    // Only Juno's creator can agree for Juno.
+    await h.call("PATCH", `bots/${juno.id}`, { connectedBots: [atlas.id] }, 403, ada);
+    await h.call("PATCH", `bots/${juno.id}`, { connectedBots: [atlas.id] }, 200, mo);
+    expect(await outcome()).toBe("juno here");
+    // Either side ends it.
+    await h.call("PATCH", `bots/${juno.id}`, { connectedBots: [] }, 200, mo);
+    expect(await outcome()).toContain("has not agreed");
+    await h.call("PATCH", `bots/${juno.id}`, { connectedBots: [atlas.id] }, 200, mo);
+    await h.call("PATCH", `bots/${atlas.id}`, { connectedBots: [] }, 200, ada);
+    expect(await outcome()).toContain("only while both creators have connected");
   });
 
   it("refuses chains deeper than three bots", async () => {

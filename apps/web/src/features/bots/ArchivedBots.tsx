@@ -1,5 +1,5 @@
 /**
- * /bots/archived: the archived bots in the roster column, each with how long
+ * /chats/archived: the archived bots in the chat list's column, each with how long
  * until it is deleted for good. Everyone sees the list (they may have chats with
  * these bots); only a bot's creator or an admin may restore or delete it.
  */
@@ -26,15 +26,15 @@ export function ArchivedColumn() {
   return (
     <aside aria-label="Archived bots" className="flex min-w-0 flex-1 flex-col bg-surface">
       <div className="flex min-h-14 shrink-0 items-center gap-1 border-b border-line px-2 shell:h-14 max-shell:hidden">
-        <Link to="/bots" aria-label="Back to bots" className="flex size-9 items-center justify-center rounded-control text-ink hover:bg-sunken">
+        <Link to="/chats" aria-label="Back to chats" className="flex size-9 items-center justify-center rounded-control text-ink hover:bg-sunken">
           <Icon.Back size={18} />
         </Link>
         <h2 className="m-0 truncate font-display text-[18px] font-semibold">Archived</h2>
       </div>
       <div className="flex flex-col gap-1 px-4 pb-3 pt-1.5 shell:hidden">
-        <Link to="/bots" className="-ml-2.5 inline-flex h-11 items-center gap-0.5 self-start px-2.5 text-[15px] text-accent hover:no-underline">
+        <Link to="/chats" className="-ml-2.5 inline-flex h-11 items-center gap-0.5 self-start px-2.5 text-[15px] text-accent hover:no-underline">
           <Icon.Back size={18} />
-          Bots
+          Chats
         </Link>
         <h2 className="m-0 font-display text-[26px] font-semibold leading-[1.15]">Archived</h2>
       </div>
@@ -105,7 +105,7 @@ function ArchivedRow({ bot, now, manage, hasMenu }: { bot: Bot; now: number; man
   const soon = purgeSoon(bot, now);
   return (
     <Link
-      to="/bots/archived/$botId"
+      to="/chats/bots/$botId"
       params={{ botId: bot.id }}
       className={cn(
         "flex items-start gap-2.5 rounded-control px-2.5 py-2 text-ink hover:bg-sunken hover:no-underline",

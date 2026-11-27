@@ -19,6 +19,7 @@ import {
   type Viewer,
   KEY_PATTERN,
   mayManage,
+  mayMessage,
 } from "@botyard/core";
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { viewerOf } from "../../lib/auth.ts";
@@ -29,6 +30,8 @@ import { ChatEngine, EXPIRED_DENIAL, type ChatOptions, type TurnOutcome } from "
 import { startReviewer } from "./review.ts";
 import { inSetup, setupNotice } from "./setup.ts";
 import { chooseResponders, mentionedBots } from "./group.ts";
+import { checkHandoffs, handoffPart } from "./handoff.ts";
+import { notAllowedToMessage } from "./tools.ts";
 import { isMemberViewer, memberConversation, memberMessage } from "./member.ts";
 import {
   acceptWaiting,
@@ -39,6 +42,7 @@ import {
   getBot,
   getConversation,
   getMessage,
+  listBots,
   listConversations,
   listWaiting,
   mayRead,
@@ -231,10 +235,16 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
       });
 
       /** Runs bot turns after the streamed one in a group chat, while the caller still holds the lock. */
-      async function followUps(conversationId: string, queue: string[], used: number, useComputer: boolean, lock: TurnLock, first: { bot: Bot; outcome: TurnOutcome }, viewer: Viewer | undefined): Promise<void> {
+      /**
+       * `from`: for bots queued because another bot mentioned them, that bot. Whether it may
+       * message them is checked when their turn comes, with the bots as they are then.
+       */
+      async function followUps(conversationId: string, queue: string[], used: number, useComputer: boolean, lock: TurnLock, first: { bot: Bot; outcome: TurnOutcome }, viewer: Viewer | undefined, from: Record<string, string> = {}): Promise<void> {
         const enqueueMentions = (author: Bot, outcome: TurnOutcome, members: Bot[]) => {
           for (const bot of mentionedBots(outcome.text, members)) {
-            if (bot.id !== author.id && !queue.includes(bot.id)) queue.push(bot.id);
+            if (bot.id === author.id || queue.includes(bot.id)) continue;
+            queue.push(bot.id);
+            from[bot.id] = author.id;
           }
         };
         if (first.outcome.incomplete || first.outcome.pendingApproval) return;
@@ -244,9 +254,22 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           if (lock.signal.aborted) return;
           const conversation = await requireConversation(ctx, conversationId);
           const id = queue.shift()!;
+          const authorId = from[id];
+          delete from[id];
           const bot = conversation.botIds.includes(id) ? await getBot(ctx, id) : null;
           // Archived after it was queued: the bots after it still answer.
           if (!bot || bot.archived) continue;
+          // A bot that mentions another hands it the conversation: only where it may message that bot.
+          const author = authorId ? await getBot(ctx, authorId) : null;
+          if (authorId && (!author || !mayMessage(author, bot))) {
+            if (author) {
+              await recordMessage(ctx, {
+                id: newId("msg", ctx.now()), conversationId, author: { type: "system" }, role: "system",
+                parts: [{ type: "text", text: `${bot.name} did not take over from ${author.name}. ${notAllowedToMessage(author, bot)}` }], meta: {}, createdAt: ctx.now(),
+              }, { lock });
+            }
+            continue;
+          }
           if (used >= conversation.maxBotTurns) {
             await recordMessage(ctx, {
               id: newId("msg", ctx.now()), conversationId, author: { type: "system" }, role: "system",
@@ -255,7 +278,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             return;
           }
           used++;
-          const turn = await engine.startTurn({ conversation, bot, mode: "interactive", attached: false, useComputer, lock, group: { queue, used }, chain: [bot.id], ...(viewer ? { viewer } : {}) });
+          const turn = await engine.startTurn({ conversation, bot, mode: "interactive", attached: false, useComputer, lock, group: { queue, used, from }, chain: [bot.id], ...(viewer ? { viewer } : {}) });
           const outcome = await turn.done;
           if (outcome.incomplete || outcome.pendingApproval) return;
           enqueueMentions(bot, outcome, await membersOf(ctx, conversation));
@@ -315,7 +338,10 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             const waiting = await listWaiting(ctx, conversationId);
             const conversation = waiting.length ? await getConversation(ctx, conversationId) : null;
             if (conversation && !(await approvalPending(ctx, conversationId))) {
-              for (const message of waiting) await storeWaiting(ctx, lock, message);
+              for (const message of waiting) {
+                const stored = await storeWaiting(ctx, lock, message);
+                if (stopped && conversation.kind === "direct") await engine.settleStoppedHandoffs(conversation, stored, lock);
+              }
               progressed = true;
               if (!stopped) await answerWaiting(conversation, waiting, lock);
             }
@@ -500,13 +526,16 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         if (conversation.kind !== "direct" && conversation.kind !== "group") {
           throw new HttpError(400, "read_only", "This conversation is between bots or from a run; it cannot be replied to.");
         }
-        const parts = body.message.parts.filter((part) => part.type === "text" || part.type === "file");
-        checkAttachments(parts);
-        const text = messageText({ parts });
+        const sent = body.message.parts.filter((part) => part.type === "text" || part.type === "file");
+        checkAttachments(sent);
+        const text = messageText({ parts: sent });
         if (!text) throw new HttpError(400, "invalid_request", "The message has no text.");
-        if (Buffer.byteLength(JSON.stringify(parts)) + Buffer.byteLength(JSON.stringify(body.message.id)) > MAX_USER_MESSAGE_CHARS) throw new HttpError(413, "too_large", "The message is too large. Attachments over about 150 KB are not supported yet.");
+        if (Buffer.byteLength(JSON.stringify(sent)) + Buffer.byteLength(JSON.stringify(body.message.id)) > MAX_USER_MESSAGE_CHARS) throw new HttpError(413, "too_large", "The message is too large. Attachments over about 150 KB are not supported yet.");
         const members = await membersOf(ctx, conversation);
         if (members.length === 0) throw await noOneAnswers(ctx, conversation);
+        // In a direct chat, bots picked with @ are hand-offs the chat's bot must make (handoff.ts).
+        const handoffs = conversation.kind === "direct" && body.mentions?.length ? checkHandoffs(members[0]!, await listBots(ctx), body.mentions) : [];
+        const parts = [...sent, ...handoffPart(handoffs)];
 
         const useComputer = body.useComputer ?? true;
         // A turn that is just finishing frees the conversation within moments: wait that long for it.
@@ -521,7 +550,8 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             clientId: body.message.id,
             parts,
             viewer,
-            mode: body.whenBusy === "queue" ? "queue" : "steer",
+            // Picked bots are asked before a turn starts, so such a message waits for the current answer.
+            mode: body.whenBusy === "queue" || handoffs.length ? "queue" : "steer",
             addressed: conversation.kind !== "group" ? [] : explicit.length ? explicit : mentionedBots(text, members).map((bot) => bot.id),
             useComputer,
             createdAt: ctx.now(),
@@ -702,7 +732,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           const bot = await getBot(ctx, message.author.botId);
           if (!bot) throw notFound("Bot");
           const continuation = message.parts.find(p => p.type === "data-botyard-continuation")?.data as
-            { useComputer: boolean; group?: { queue: string[]; used: number } | null } | undefined;
+            { useComputer: boolean; group?: { queue: string[]; used: number; from?: Record<string, string> } | null } | undefined;
           const useComputer = continuation?.useComputer ?? message.parts.some(p => typeof p.type === "string" && p.type.startsWith("tool-computer_"));
           let group = continuation?.group;
           if (!group && conversation.kind === "group") {
@@ -732,7 +762,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
               const outcome = await turn.done;
               continued = true;
               stopped = outcome.aborted;
-              if (group) await followUps(conversation.id, group.queue, group.used, useComputer, lock, { bot, outcome }, viewer);
+              if (group) await followUps(conversation.id, group.queue, group.used, useComputer, lock, { bot, outcome }, viewer, group.from ?? {});
             } catch (error) {
               if (continued) throw error;
               // Leave the decision recorded but say the continuation failed, so the user is not left waiting.

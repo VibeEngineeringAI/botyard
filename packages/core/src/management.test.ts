@@ -1,5 +1,5 @@
-import { expect, it } from "vitest";
-import { forMemberMessage } from "./management.ts";
+import { describe, expect, it } from "vitest";
+import { forMemberMessage, mayMessage } from "./management.ts";
 import type { Message } from "./domain.ts";
 
 it("forMemberMessage removes what names the model or provider, from the metadata and from the parts", () => {
@@ -31,4 +31,27 @@ it("forMemberMessage removes what names the model or provider, from the metadata
   });
   // The stored message is left as it was.
   expect(message).toEqual(before);
+});
+
+describe("mayMessage", () => {
+  const b = (id: string, createdBy: string | undefined, canMessage: "all" | string[] = "all", connectedBots?: string[]) => ({ id, createdBy, canMessage, connectedBots });
+
+  it("follows the sender's canMessage between bots with one creator, workspace bots included", () => {
+    expect(mayMessage(b("a", "u1"), b("b", "u1"))).toBe(true);
+    expect(mayMessage(b("a", "u1", ["c"]), b("b", "u1"))).toBe(false);
+    expect(mayMessage(b("a", undefined), b("b", undefined))).toBe(true);
+    expect(mayMessage(b("a", "u1"), b("a", "u1"))).toBe(false);
+  });
+
+  it("needs both creators to connect bots of different creators, and either can end it", () => {
+    // "all" covers only the sender's own creator.
+    expect(mayMessage(b("a", "u1"), b("b", "u2"))).toBe(false);
+    expect(mayMessage(b("a", "u1", "all", ["b"]), b("b", "u2"))).toBe(false);
+    expect(mayMessage(b("a", "u1", "all", ["b"]), b("b", "u2", "all", ["a"]))).toBe(true);
+    expect(mayMessage(b("b", "u2", [], ["a"]), b("a", "u1", [], ["b"]))).toBe(true);
+    expect(mayMessage(b("a", "u1", "all", []), b("b", "u2", "all", ["a"]))).toBe(false);
+    // A workspace bot (no creator) is someone else's to a person's bot.
+    expect(mayMessage(b("a", undefined), b("b", "u2"))).toBe(false);
+    expect(mayMessage(b("a", undefined, "all", ["b"]), b("b", "u2", "all", ["a"]))).toBe(true);
+  });
 });
