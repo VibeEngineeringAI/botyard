@@ -25,6 +25,8 @@ import { HttpError, notFound, type AppContext, type ServerModule } from "../../c
 import { viewerOf } from "../../lib/auth.ts";
 import { emailKey } from "../auth/users.ts";
 import { readJson } from "../../lib/http.ts";
+import { listInbox, markRead } from "./inbox.ts";
+import { startChatMaintenance } from "./maintenance.ts";
 import { adminRoutes } from "./admin.ts";
 import { ChatEngine, EXPIRED_DENIAL, type ChatOptions, type TurnOutcome } from "./engine.ts";
 import { startReviewer } from "./review.ts";
@@ -44,9 +46,7 @@ import {
   getConversation,
   getMessage,
   listBots,
-  listConversations,
   listWaiting,
-  mayRead,
   ownerOf,
   readableConversation,
   messageText,
@@ -228,9 +228,11 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
       ctx.services.runner = engine.runner();
       ctx.services.conversationAccess = { visibleTo: (viewer, conversationId) => conversationVisibleTo(ctx, viewer, conversationId) };
       ctx.services.text = engine.text;
+      const maintenance = startChatMaintenance(ctx);
       const reviewer = startReviewer(ctx, engine);
       ctx.onShutdown(async () => {
         engine.shutdown.abort(new DOMException("The server is shutting down.", "AbortError"));
+        await maintenance.stop();
         await reviewer.stop();
         await engine.idle();
       });
@@ -378,17 +380,15 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
 
       app.get("/api/conversations", async (c) => {
         const viewer = viewerOf(c);
-        const kind = c.req.query("kind");
-        const all = await listConversations(ctx);
-        const byId = new Map(all.map((conversation) => [conversation.id, conversation]));
-        const load = async (id: string) => byId.get(id) ?? null;
-        const wanted = all.filter((conversation) => (kind ? conversation.kind === kind : conversation.kind === "direct" || conversation.kind === "group"));
-        const readable = await Promise.all(wanted.map((conversation) => mayRead(conversation, viewer, load)));
-        const items = wanted
-          .filter((_, i) => readable[i])
-          .sort((a, b) => (b.lastMessageAt ?? b.createdAt) - (a.lastMessageAt ?? a.createdAt) || (b.id < a.id ? -1 : 1))
-          .map((conversation) => shapeConversation(viewer, conversation));
-        return c.json({ items });
+        const page = await listInbox(ctx, viewer, c.req.query());
+        return c.json({ ...page, items: page.items.map(item => ({ ...shapeConversation(viewer, item), unread: item.unread })) });
+      });
+
+      app.post("/api/conversations/:id/read", async c => {
+        const viewer = viewerOf(c);
+        const conversation = await readableConversation(ctx, viewer, c.req.param("id"));
+        await markRead(ctx, conversation, viewer);
+        return c.json({ ok: true });
       });
 
       app.post("/api/conversations", async (c) => {
@@ -731,8 +731,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             approval: { ...(part.approval as object), approved: input.approved, ...(input.reason ? { reason: input.reason } : {}) },
           };
           const updated: Message = { ...message, parts: message.parts.map((p) => (p === part ? answered : p)) };
-          await putMessage(ctx, updated, { lock, version });
-          ctx.events.publish({ type: "message.updated", conversationId: conversation.id, messageId: message.id });
+          await recordMessage(ctx, updated, { lock, version, touch: false, updated: true });
           if (updated.parts.some((p) => p.state === "approval-requested")) return c.json({ ok: true });
 
           const bot = await getBot(ctx, message.author.botId);

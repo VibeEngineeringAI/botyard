@@ -88,6 +88,7 @@ import {
 } from "./router.ts";
 import { decisionFrom, planFor, policyFor, recordDecision, smallestWindow, type DecisionContext, type Plan } from "./routing.ts";
 import type { ModelRef, Provider } from "@botyard/core";
+import { providersFor } from "../bots/provider-store.ts";
 import {
   addSpend,
   changeConversation,
@@ -1060,8 +1061,11 @@ export class ChatEngine {
       names.add(candidate.model);
       if (candidate.profileId) names.add(candidate.profileId);
     }
-    const providers = await Promise.all([...new Set(candidates.map((c) => c.provider))].map((id) => this.ctx.docs.get<Provider>(keys.workspace, keys.provider(id))));
-    for (const provider of providers) if (provider) names.add(provider.data.name);
+    const providers = await providersFor(this.ctx);
+    for (const id of new Set(candidates.map((c) => c.provider))) {
+      const provider = providers.get(id);
+      if (provider) names.add(provider.name);
+    }
     return [...names].filter((name) => name.length >= 3);
   }
 
@@ -1189,6 +1193,8 @@ export class ChatEngine {
     try {
       // The lock may have come after a wait: nothing is stored if the caller gave up or is no longer allowed meanwhile.
       if (request.signal?.aborted) throw new NotDeliveredError("The message was not sent: it was stopped first.");
+      conversation = await getConversation(ctx, conversation.id);
+      if (!conversation) throw new Error("The conversation no longer exists.");
       await internal.beforeDelivery?.();
       await this.checkBudget(bot);
       await recordMessage(ctx, {

@@ -2,11 +2,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   Checkpoint,
   ComputerSpec,
-  Conversation,
   keys,
   ModelPolicy,
   ModelProfile,
   type Compactor,
+  type Conversation,
   type ConversationContext,
   type ComplexityTier,
   type Message,
@@ -16,6 +16,7 @@ import {
   type TaskKind,
   type Viewer,
 } from "@botyard/core";
+import { createConversation } from "./store.ts";
 import { asksForTools } from "./engine.ts";
 import type { LanguageModelV4 } from "./router.ts";
 import { fakeCoordinator, readChunks, scripted, startHarness, streamedText, type Harness, type Step } from "./test-helpers.ts";
@@ -120,9 +121,8 @@ describe("ownership", () => {
     expect((await h.call("GET", "conversations", undefined, 200, alice)).items.map((c: any) => c.id)).toEqual([id]);
 
     // Ownerless conversations (older data) stay visible to everyone.
-    const legacy = Conversation.parse({ id: "conv_old", kind: "group", title: "Old", botIds: [bot.id, bot.id], createdAt: 1, updatedAt: 1 });
-    await h.ctx.docs.put(keys.workspace, keys.conversation(legacy.id), legacy);
-    expect((await h.call("GET", "conversations", undefined, 200, bob)).items.map((c: any) => c.id)).toEqual(["conv_old"]);
+    await createConversation(h.ctx, { id: "conv_old", kind: "group", title: "Old", botIds: [bot.id, bot.id] });
+    expect((await h.call("GET", "conversations?shared=1", undefined, 200, bob)).items.map((c: any) => c.id)).toEqual(["conv_old"]);
     await h.call("GET", "conversations/conv_old", undefined, 200, carol);
 
     await h.call("DELETE", `conversations/${id}`, undefined, 200, alice);
