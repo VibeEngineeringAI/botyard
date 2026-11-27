@@ -20,7 +20,7 @@ import {
 } from "../../ui/index.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { archivedDivider, hasSavedFiles } from "../bots/archive.tsx";
-import { ArchivedBar, ArchivedGroupBar } from "./ArchivedBar.tsx";
+import { ArchivedBar, ArchivedGroupBar, DeletedGroupBar, groupClosedByDeletion } from "./ArchivedBar.tsx";
 import { CheckpointMarker, markerPlacement, useCheckpoints, useCompactNow, usePinMessage } from "./checkpoints.tsx";
 import { botSubtitle } from "./modelInfo.ts";
 import { conversationPeople, peopleLabel, useDirectory, usePeopleNames } from "./people.ts";
@@ -112,14 +112,16 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   // An archived bot answers nobody: no composer in its direct chat, and no @mention in a group.
   const archivedBot = directBot?.archived ? directBot : undefined;
   const deletedBot = conversation.kind === "direct" && !directBot;
+  // A group one of whose bots was deleted is read-only, for the bots left in it too.
+  const closedGroup = groupClosedByDeletion(conversation, bots);
   // In a direct chat, @Name asks this chat's bot to bring in another bot it may message
   // (`mayMessage` is false when either bot is archived).
   const mentionable = useMemo(
-    () => (isGroup ? members.filter((b) => !b.archived) : directBot ? [...bots.values()].filter((b) => mayMessage(directBot, b)) : []),
-    [isGroup, members, directBot, bots],
+    () => (isGroup ? (closedGroup ? [] : members.filter((b) => !b.archived)) : directBot ? [...bots.values()].filter((b) => mayMessage(directBot, b)) : []),
+    [isGroup, closedGroup, members, directBot, bots],
   );
   // A group goes on while any of its bots can answer; with all of them archived or deleted, nobody can.
-  const groupArchived = isGroup && mentionable.length === 0;
+  const groupArchived = isGroup && !closedGroup && mentionable.length === 0;
   const knownBots = useMemo(() => [...bots.values()], [bots]);
   const mentionNames = useMemo(() => [...new Set([...members, ...mentionable].map((b) => b.name))], [members, mentionable]);
   const directComputer = directBot ? computers.byBot.get(directBot.id) : undefined;
@@ -152,7 +154,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   // An archived bot's question can't be answered: no one can message it.
   const lastAuthor = lastMessage ? resolveAuthor(lastMessage, bots, directBot?.id) : undefined;
   const lastAuthorArchived = lastAuthor?.type === "bot" && !!lastAuthor.bot?.archived;
-  const offered = !answering && !readOnly && !archivedBot && !groupArchived && !lastAuthorArchived && lastMessage ? choicesIn(lastMessage) : null;
+  const offered = !answering && !readOnly && !archivedBot && !closedGroup && !groupArchived && !lastAuthorArchived && lastMessage ? choicesIn(lastMessage) : null;
   const approvalOpen = !answering && !!lastMessage?.parts.some((p) => (p as { state?: string }).state === "approval-requested");
   const pendingNote = (p: PendingMessage) =>
     pendingLabel(p, { group: isGroup, answering: answeringBots, botName: directBot?.name, nameOf: (id) => bots.get(id)?.name, approvalOpen });
@@ -241,6 +243,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
                 showRole={isGroup}
                 mentionNames={mentionNames}
                 onApproval={respondToApproval}
+                approvalsBlocked={closedGroup ? "This chat is read-only because a bot in it was deleted." : undefined}
                 personName={author.type === "user" ? personName(message) : undefined}
                 onTogglePin={storedIds.has(message.id) ? (pinned) => pin.mutate({ messageId: message.id, pinned }) : undefined}
               />
@@ -291,6 +294,8 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
         <div className="mx-auto w-full max-w-[840px] shell:px-6 shell:pb-6">
           {archivedBot ? (
             <ArchivedBar bot={archivedBot} hasFiles={hasSavedFiles(directComputer)} />
+          ) : closedGroup ? (
+            <DeletedGroupBar />
           ) : groupArchived ? (
             <ArchivedGroupBar bots={members} />
           ) : deletedBot && !readOnly ? (

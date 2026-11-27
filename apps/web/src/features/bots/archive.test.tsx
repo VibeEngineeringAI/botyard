@@ -82,6 +82,7 @@ describe("DeleteBotDialog", () => {
     expect(await within(dialog).findByText("Its computer and 2.1 GiB of saved files are erased.")).toBeTruthy();
     expect(await within(dialog).findByText("2 routines stop for good.")).toBeTruthy();
     expect(within(dialog).getByText("Chats with Atlas stay readable, but no one can message it.")).toBeTruthy();
+    expect(within(dialog).getByText("Group chats Atlas is in become read-only, for the other bots too.")).toBeTruthy();
     expect(within(dialog).getByText("This can't be undone.")).toBeTruthy();
     expect(within(dialog).getAllByRole("button").map((b) => b.getAttribute("aria-label") ?? b.textContent)).toEqual(["Close", "Archive instead", "Cancel", "Delete Atlas"]);
   });
