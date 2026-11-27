@@ -1019,7 +1019,7 @@ export class ChatEngine {
         const message = stored.at(-1) ?? { ...base, id: messageId, parts: [], meta: {}, createdAt };
         if (model.failures.length) ctx.log("chat", "model failover", { botId: bot.id, failures: model.failures, answered: model.answered });
         if (assessment && userId) this.rememberTurn(userId, bot.id, conversation.id, assessment, model.current?.tier);
-        if (compactor && ctx.services.text && source.viaCompactor) {
+        if (compactor && ctx.services.text && source.viaCompactor && built.tokens - fixedTokens >= budgetTokens) {
           this.track(() => compactor.schedule(conversation.id, compactOptions));
         }
         if (attended) this.track(() => scheduleReview(ctx, conversation.id, bot.id));

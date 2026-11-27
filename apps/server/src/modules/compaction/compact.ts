@@ -4,6 +4,9 @@ import { acquire } from "./lease.ts";
 import { context, conversationDoc, messages } from "./store.ts";
 import { chooseCut, contextTokens, entryFor, summaryBudget, safeCuts, speakerNames, summarize } from "./summary.ts";
 
+const RETRY = "compaction#retry";
+const MAX_DELAY = 15 * 60_000;
+
 type Options = CompactOptions & { reason: Checkpoint["reason"]; force?: boolean; signal?: AbortSignal };
 
 export async function compact(ctx: AppContext, id: string, options: Options, invocation?: "manual" | "rebuild" | { expectedPointer: string | null }) {
@@ -12,7 +15,14 @@ export async function compact(ctx: AppContext, id: string, options: Options, inv
     if (typeof invocation === "string") throw new HttpError(409, "busy", "A compaction is already running for this conversation.");
     return null;
   }
+  const pk = keys.messages(id);
+  let delay = 0;
   try {
+    const retry = await ctx.docs.get<{ retryAt: number; delay: number }>(pk, RETRY);
+    if (retry) {
+      if (typeof invocation !== "string" && ctx.now() < retry.data.retryAt) return null;
+      delay = retry.data.delay;
+    }
     const doc = await conversationDoc(ctx, id);
     if (typeof invocation === "object" && invocation.expectedPointer !== (doc.data.latestCheckpointId ?? null)) return null;
     const history = await context(ctx, doc.data);
@@ -47,11 +57,11 @@ export async function compact(ctx: AppContext, id: string, options: Options, inv
       ...(previous && { previousId: previous.id }), summary: generated.text, model: generated.choice,
       tokensBefore: before, tokensAfter: estimate(generated.text, [...pinned, ...history.messages.slice(rebuilding ? 0 : count)]),
     };
-    const pk = keys.messages(id);
     try {
       await ctx.docs.transact(pk, [
         { type: "check", sk: lease.holder, condition: "exists" },
         { type: "put", sk: keys.checkpoint(item.id), data: item, condition: "absent" },
+        ...(delay ? [{ type: "delete" as const, sk: RETRY }] : []),
       ]);
     } catch (error) {
       if (error instanceof ConditionFailedError) return null;
@@ -69,6 +79,20 @@ export async function compact(ctx: AppContext, id: string, options: Options, inv
     }
     ctx.events.publish({ type: "checkpoint.created", conversationId: id, checkpointId: item.id });
     return item;
+  } catch (error) {
+    if (!options.signal?.aborted && !lease.signal.aborted) {
+      const nextDelay = Math.min(MAX_DELAY, Math.max(60_000, delay * 2));
+      const retryAt = ctx.now() + nextDelay;
+      try {
+        await ctx.docs.transact(pk, [
+          { type: "check", sk: lease.holder, condition: "exists" },
+          { type: "put", sk: RETRY, data: { retryAt, delay: nextDelay }, expiresAt: retryAt + MAX_DELAY },
+        ]);
+      } catch (writeError) {
+        if (!(writeError instanceof ConditionFailedError)) ctx.log("compaction", "Could not save retry delay.", { conversationId: id, error: String(writeError) });
+      }
+    }
+    throw error;
   } finally {
     await lease.release();
   }

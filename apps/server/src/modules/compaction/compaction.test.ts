@@ -2,6 +2,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Checkpoint, CompactionSettings, Conversation, Message, ModelPolicy, forMemberCheckpoint, keys, type TextModel } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
+import { estimateTokens } from "../chat/router.ts";
+import { summarize } from "./summary.ts";
+import { compact } from "./compact.ts";
 import queue from "../queue/index.ts";
 import compaction, { rebuildCheckpoint } from "./index.ts";
 
@@ -191,6 +194,65 @@ it.each(["empty", "oversized", "failure"])("leaves no checkpoint after a later c
   expect(await h.ctx.docs.get(pk, "lock#compaction")).toBeNull();
 });
 
+it("packs the same complete lines as greedy whole-prompt estimation across rolls", async () => {
+  h.ctx.services.text!.estimateTokens = estimateTokens;
+  const entries = Array.from({ length: 75 }, (_, i) => ({
+    speaker: i % 2 ? "user" : "bot", text: `手順 ${i} "<tag>"\n` + "detail ".repeat(i % 7),
+  }));
+  const encode = (entry: typeof entries[number]) => JSON.stringify(entry).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e") + "\n";
+  const wrap = (body: string) => "<material>\n" + body + "</material>";
+  const expected = [];
+  const allowance = 400;
+  let body = "";
+  for (const entry of entries) {
+    if (estimateTokens(wrap(body + encode(entry))) > allowance) {
+      expected.push(wrap(body));
+      body = encode({ speaker: "Previous summary", text: "Brief." });
+    }
+    body += encode(entry);
+  }
+  expected.push(wrap(body));
+  await summarize(h.ctx, id, options, entries, allowance, 50, new AbortController().signal, false);
+  expect(generate.mock.calls.map(([call]) => call.prompt)).toEqual(expected);
+});
+
+it("summarizes 420 messages within 150 ms using the chat token estimator", async () => {
+  h.ctx.services.text!.estimateTokens = estimateTokens;
+  const entries = Array.from({ length: 420 }, (_, i) => ({
+    speaker: "user", text: "Please keep this detail in the handoff. ".repeat(17) + i,
+  }));
+  // Allow for transient contention with other test workers on shared CI hosts.
+  let elapsed = Infinity;
+  for (let i = 0; i < 3 && elapsed >= 150; i++) {
+    const start = performance.now();
+    await summarize(h.ctx, id, options, entries, 113_000, 512, new AbortController().signal, false);
+    elapsed = performance.now() - start;
+  }
+  expect(elapsed).toBeLessThan(150);
+  expect(generate.mock.lastCall![0].prompt).toContain(entries.at(-1)!.text);
+});
+
+it("backs off queued and overflow attempts before reading history, caps the delay, and resets on success", async () => {
+  await series(1, 5);
+  generate.mockRejectedValue(new Error("unavailable"));
+  const query = vi.spyOn(h.ctx.docs, "query");
+  for (const minutes of [1, 2, 4, 8, 15, 15]) {
+    await expect(service().compact(id, { ...options, reason: "overflow" })).rejects.toThrow(/summary/);
+    now += minutes * 60_000 - 1;
+    query.mockClear();
+    expect(await compact(h.ctx, id, options, { expectedPointer: null })).toBeNull();
+    expect(await service().compact(id, { ...options, reason: "overflow" })).toBeNull();
+    expect(query).not.toHaveBeenCalled();
+    now++;
+  }
+  generate.mockResolvedValueOnce({ text: "Brief.", choice });
+  expect(await force()).toBeTruthy();
+  await write(6);
+  await expect(force()).rejects.toThrow(/summary/);
+  now += 60_000;
+  await expect(force()).rejects.toThrow(/summary/);
+});
+
 it("refuses a summary longer than its source even within the output limit", async () => {
   await series(1, 3);
   generate.mockResolvedValueOnce({ text: "x".repeat(80), choice });
@@ -330,6 +392,19 @@ it("an expired holder cannot publish or release its successor's lock", async () 
   }
   expect((await second)?.summary).toBe("Winner.");
   expect((await h.ctx.docs.query(pk, { prefix: "ckpt#" })).items).toHaveLength(1);
+});
+
+it("an expired holder cannot impose a retry delay after a successor succeeds", async () => {
+  await series(1, 5);
+  generate.mockImplementationOnce(async () => {
+    now += 100_000;
+    await force();
+    throw new Error("expired attempt failed");
+  });
+  await expect(force()).rejects.toThrow(/summary/);
+  expect((await service().contextFor(id)).checkpoint?.coversThrough).toBe(mid(3));
+  await write(6);
+  expect((await force())?.coversThrough).toBe(mid(4));
 });
 
 it("replaying an acknowledged checkpoint job cannot compact newer turns", async () => {

@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it, vi } from "vitest";
 import { describeDocumentStore } from "@botyard/core/testing";
 import { SqliteDocumentStore } from "./sqlite.ts";
 
@@ -22,6 +22,24 @@ it("preserves data across close and reopen", async () => {
     expect(await second.get("p", "a")).toEqual(doc);
   } finally {
     await second.close();
+  }
+});
+
+it("reuses prepared reads and query shapes with fresh bindings", async () => {
+  const store = new SqliteDocumentStore({ path: ":memory:" });
+  const prepare = vi.spyOn(DatabaseSync.prototype, "prepare");
+  try {
+    await store.put("p", "a", { value: 1 });
+    await store.put("p", "b", { value: 2 });
+    prepare.mockClear();
+    for (const [key, value] of [["a", 1], ["b", 2]] as const) {
+      expect((await store.get("p", key))?.data).toEqual({ value });
+      expect((await store.query("p", { prefix: key })).items.map(doc => doc.data)).toEqual([{ value }]);
+    }
+    expect(prepare).toHaveBeenCalledTimes(2);
+  } finally {
+    prepare.mockRestore();
+    await store.close();
   }
 });
 

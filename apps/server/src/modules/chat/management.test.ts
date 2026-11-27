@@ -531,7 +531,16 @@ describe("context", () => {
     expect(flat[at("JUNO-SAID")]![1]).toContain("Juno: JUNO-SAID");
     expect(flat[at("ATLAS-SAID")]![0]).toBe("assistant");
     expect(JSON.stringify(prompt)).not.toMatch(/NOTE|data-botyard/);
-    // After the turn a background check is queued, with the budget from the smallest window.
+    expect(compactor.calls.schedule).toEqual([]);
+    expect(compactor.calls.compact).toEqual([]);
+  });
+
+  it("schedules above the compaction threshold before the prompt overflows", async () => {
+    const { compactor, atlas } = await withCompactor();
+    compactor.set({ pinned: [], messages: [message("m1", { type: "user" }, "user", "手".repeat(44_000))] });
+    const id = await direct(h!, atlas.id);
+    await readChunks(await h!.send(id, "next?"));
+    await h!.idle();
     expect(compactor.calls.schedule).toEqual([expect.objectContaining({ conversationId: id, botId: atlas.id, budgetTokens: expect.any(Number) })]);
     expect(compactor.calls.schedule[0].budgetTokens).toBeLessThan(Math.floor(128_000 * 0.7) - 4096);
     expect(compactor.calls.compact).toEqual([]);
