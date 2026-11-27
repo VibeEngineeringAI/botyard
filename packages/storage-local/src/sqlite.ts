@@ -59,7 +59,11 @@ export class SqliteDocumentStore implements DocumentStore {
 
   private prepare(sql: string): StatementSync {
     const cached = this.statements.get(sql);
-    if (cached) return cached;
+    if (cached) {
+      this.statements.delete(sql);
+      this.statements.set(sql, cached);
+      return cached;
+    }
     const statement = this.db.prepare(sql);
     // All query parameters are bound. The current query builder has at most 32 shapes.
     if (this.statements.size >= 64) this.statements.delete(this.statements.keys().next().value!);

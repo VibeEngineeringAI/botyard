@@ -1019,8 +1019,21 @@ export class ChatEngine {
         const message = stored.at(-1) ?? { ...base, id: messageId, parts: [], meta: {}, createdAt };
         if (model.failures.length) ctx.log("chat", "model failover", { botId: bot.id, failures: model.failures, answered: model.answered });
         if (assessment && userId) this.rememberTurn(userId, bot.id, conversation.id, assessment, model.current?.tier);
-        if (compactor && ctx.services.text && source.viaCompactor && built.tokens - fixedTokens >= budgetTokens) {
-          this.track(() => compactor.schedule(conversation.id, compactOptions));
+        if (compactor && ctx.services.text && source.viaCompactor) {
+          let historyTokens = built.tokens - fixedTokens;
+          // A continuation replaces an assistant message already counted in the prompt.
+          const replaced = continued && view.find(entry => entry.id === continued.id);
+          if (replaced) historyTokens -= estimateTokens(promptJson(replaced) + ",");
+          const written = [...stored];
+          for (const piece of pieces) {
+            if (!("steer" in piece)) continue;
+            const waiting = handed.get(piece.steer);
+            if (waiting) written.push(waitingAsMessage(conversation.id, waiting));
+          }
+          for (const entry of transcriptFor(bot, written, names)) {
+            historyTokens += estimateTokens(promptJson(entry) + ",");
+          }
+          if (historyTokens >= budgetTokens) this.track(() => compactor.schedule(conversation.id, compactOptions));
         }
         if (attended) this.track(() => scheduleReview(ctx, conversation.id, bot.id));
         return {

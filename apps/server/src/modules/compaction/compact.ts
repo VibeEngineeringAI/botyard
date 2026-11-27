@@ -61,7 +61,6 @@ export async function compact(ctx: AppContext, id: string, options: Options, inv
       await ctx.docs.transact(pk, [
         { type: "check", sk: lease.holder, condition: "exists" },
         { type: "put", sk: keys.checkpoint(item.id), data: item, condition: "absent" },
-        ...(delay ? [{ type: "delete" as const, sk: RETRY }] : []),
       ]);
     } catch (error) {
       if (error instanceof ConditionFailedError) return null;
@@ -76,6 +75,16 @@ export async function compact(ctx: AppContext, id: string, options: Options, inv
       if (!(error instanceof ConditionFailedError)) throw error;
       await ctx.docs.delete(pk, keys.checkpoint(item.id), { condition: { version: 1 } });
       return null;
+    }
+    if (retry) {
+      try {
+        await ctx.docs.transact(pk, [
+          { type: "check", sk: lease.holder, condition: "exists" },
+          { type: "delete", sk: RETRY, condition: { version: retry.version } },
+        ]);
+      } catch (error) {
+        if (!(error instanceof ConditionFailedError)) ctx.log("compaction", "Could not clear retry delay.", { conversationId: id, error: String(error) });
+      }
     }
     ctx.events.publish({ type: "checkpoint.created", conversationId: id, checkpointId: item.id });
     return item;

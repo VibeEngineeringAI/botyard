@@ -43,6 +43,26 @@ it("reuses prepared reads and query shapes with fresh bindings", async () => {
   }
 });
 
+it("evicts the least recently used statement when the cache fills", async () => {
+  const store = new SqliteDocumentStore({ path: ":memory:" });
+  const prepare = vi.spyOn(DatabaseSync.prototype, "prepare");
+  try {
+    // Exercise capacity directly because the public query builder has fewer than 64 shapes.
+    store["prepare"]("SELECT 0");
+    store["prepare"]("SELECT 1");
+    for (let n = 2; n < 64; n++) store["prepare"](`SELECT ${n}`);
+    store["prepare"]("SELECT 0");
+    store["prepare"]("SELECT 64");
+    prepare.mockClear();
+    store["prepare"]("SELECT 0");
+    store["prepare"]("SELECT 1");
+    expect(prepare.mock.calls).toEqual([["SELECT 1"]]);
+  } finally {
+    prepare.mockRestore();
+    await store.close();
+  }
+});
+
 it.each(["absent", { version: 1 }] as const)("serializes competing processes with condition %j", async condition => {
   const path = join(root, typeof condition + ".db");
   if (typeof condition === "object") {

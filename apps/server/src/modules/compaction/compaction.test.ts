@@ -368,6 +368,22 @@ it("pins hydrated messages atomically, preserves expiry, redacts member metadata
   expect(events).toContainEqual(expect.objectContaining({ type: "checkpoint.created", conversationId: id }));
 });
 
+it("keeps the cooldown when manual compaction loses the checkpoint pointer race", async () => {
+  await series(1, 5);
+  const retry = await h.ctx.docs.put(pk, "compaction#retry", { retryAt: now + 60_000, delay: 60_000 });
+  generate.mockImplementationOnce(async () => {
+    const doc = (await conversation())!;
+    await h.ctx.docs.put(doc.pk, doc.sk, { ...doc.data, title: "Renamed" }, { condition: { version: doc.version } });
+    return { text: "Brief.", choice };
+  });
+  expect(await compact(h.ctx, id, options, "manual")).toBeNull();
+  expect(await h.ctx.docs.get(pk, retry.sk)).toEqual(retry);
+  expect(await force()).toBeNull();
+  expect(generate).toHaveBeenCalledTimes(1);
+  expect(await compact(h.ctx, id, options, "manual")).toBeTruthy();
+  expect(await h.ctx.docs.get(pk, retry.sk)).toBeNull();
+});
+
 it("an expired holder cannot publish or release its successor's lock", async () => {
   await series(1, 5);
   let finishFirst!: () => void;

@@ -5,6 +5,8 @@ import { botModel } from "./modelInfo.ts";
 import { steersInGroup, type WhenBusy } from "./steer.ts";
 import { ATTACHMENT_ACCEPT, ATTACHMENT_BUDGET, AttachmentError, budgetUsed, MESSAGE_LIMIT_BYTES, messageBytes, readAttachment, sizeLabel, type Attachment } from "./attachments.ts";
 import type { Bot } from "@botyard/core";
+import { getApiBaseUrl } from "../../lib/connection.ts";
+import { useViewer } from "../../lib/viewer.tsx";
 import { cn } from "../../lib/cn.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { BotAvatar, Icon, Spinner, Switch } from "../../ui/index.ts";
@@ -107,8 +109,18 @@ function listNames(names: readonly string[]): string {
 const roundButton =
   "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border p-0 transition-colors touch-target disabled:cursor-not-allowed disabled:opacity-40";
 
-export function Composer({ conversationId, targetName, mentionable, knownBots, group = false, bot, computerName, busy, answering, onSend, onStop, disabled, choices, onChoiceMatch }: ComposerProps) {
-  const draftKey = conversationId && `botyard.chat.draft.${conversationId}`;
+export function Composer(props: ComposerProps) {
+  if (!props.conversationId) return <ComposerForm {...props} />;
+  return <ConversationComposer {...props} conversationId={props.conversationId} />;
+}
+
+function ConversationComposer(props: ComposerProps & { conversationId: string }) {
+  const { user } = useViewer();
+  const draftKey = "botyard.chat.draft." + JSON.stringify([getApiBaseUrl(), user.id, props.conversationId]);
+  return <ComposerForm key={draftKey} {...props} draftKey={draftKey} />;
+}
+
+function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = false, bot, computerName, busy, answering, onSend, onStop, disabled, choices, onChoiceMatch }: ComposerProps & { draftKey?: string }) {
   const [text, setText] = useState(() => {
     try {
       return (draftKey && sessionStorage.getItem(draftKey)) || "";

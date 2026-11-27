@@ -1,6 +1,9 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { ViewerProvider } from "../../lib/viewer.tsx";
+import { setApiBaseUrl } from "../../lib/connection.ts";
+import { testAdmin, testMember } from "../../test/viewers.ts";
 import { fixtureBots } from "../../dev/fixtures.ts";
 import { Composer, findMentions } from "./Composer.tsx";
 
@@ -267,8 +270,26 @@ describe("Composer attachments", () => {
 
 describe("conversation drafts and input devices", () => {
   const onSend = vi.fn();
-  const open = (id: string) => render(<Composer conversationId={id} targetName="Atlas" mentionable={[]} busy={false} onSend={onSend} onStop={() => {}} />);
+  const chatFor = (id: string, user = testAdmin) => (
+    <ViewerProvider user={user}>
+      <Composer conversationId={id} targetName="Atlas" mentionable={[]} busy={false} onSend={onSend} onStop={() => {}} />
+    </ViewerProvider>
+  );
+  const open = (id: string) => render(chatFor(id));
   const box = () => screen.getByLabelText<HTMLTextAreaElement>("Message Atlas");
+
+  it("isolates drafts in the same group across viewers and API servers", async () => {
+    const chat = open("shared");
+    await userEvent.type(box(), "private draft");
+    chat.rerender(chatFor("shared", testMember));
+    expect(box().value).toBe("");
+    setApiBaseUrl("https://other.example");
+    chat.rerender(chatFor("shared", testAdmin));
+    expect(box().value).toBe("");
+    setApiBaseUrl(null);
+    chat.rerender(chatFor("shared", testAdmin));
+    expect(box().value).toBe("private draft");
+  });
 
   it("restores each chat's text and removes its draft on send or deletion", async () => {
     let chat = open("first");
