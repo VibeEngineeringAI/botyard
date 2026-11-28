@@ -11,7 +11,7 @@
  * (e.g. the "Wren is working…" rows come from `useWorkingBots()`).
  */
 import { useEffect, useSyncExternalStore } from "react";
-import { hashKey, useQueryClient, type QueryClient, type QueryKey } from "@tanstack/react-query";
+import { hashKey, useQueryClient, type InvalidateQueryFilters, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import type { Computer, WorkspaceEvent } from "@botyard/core";
 import { api, authedFetch, type List } from "./api.ts";
 import { apiUrl, captureSession } from "./connection.ts";
@@ -55,6 +55,46 @@ function queueInvalidation(client: QueryClient, key: QueryKey, options: { slow?:
   if (options.conversationId) batch.conversations.add(options.conversationId);
 }
 
+/**
+ * Per client: the generation of trailing refreshes (bumped when a reconnect
+ * refetches everything) and the queries already waiting for one.
+ */
+const trailing = new WeakMap<QueryClient, { generation: number; waiting: Set<string> }>();
+
+function trailingState(client: QueryClient) {
+  let state = trailing.get(client);
+  if (!state) {
+    state = { generation: 0, waiting: new Set() };
+    trailing.set(client, state);
+  }
+  return state;
+}
+
+/**
+ * Invalidates without cancelling a fetch already in flight. The default
+ * (`cancelRefetch: true`) restarts it, so when events arrive faster than the
+ * server answers no response is ever kept and the screen shows nothing new
+ * until the events stop. Instead the running fetch (a refetch or a next page)
+ * finishes and is shown, and each query it served gets one trailing refresh for
+ * what changed meanwhile, since its success clears the invalidated mark: at
+ * most one request in flight and one waiting per query.
+ */
+function invalidateCoalesced(client: QueryClient, filters: InvalidateQueryFilters): void {
+  const state = trailingState(client);
+  for (const query of client.getQueryCache().findAll({ ...filters, fetchStatus: "fetching" })) {
+    if (state.waiting.has(query.queryHash) || !query.promise) continue;
+    state.waiting.add(query.queryHash);
+    const generation = state.generation;
+    const settled = () => {
+      if (state.generation !== generation) return;
+      state.waiting.delete(query.queryHash);
+      invalidateCoalesced(client, { queryKey: query.queryKey, exact: true });
+    };
+    query.promise.then(settled, settled);
+  }
+  void client.invalidateQueries(filters, { cancelRefetch: false });
+}
+
 function flushInvalidations(client: QueryClient, batch: Batch): void {
   const details = new Map<string, Promise<unknown>>();
   for (const queryKey of batch.keys.values()) {
@@ -65,23 +105,46 @@ function flushInvalidations(client: QueryClient, batch: Batch): void {
         return request;
       }]));
       for (const section of ["personal", "bot-dm", "shared"] as const) void refreshInbox(client, section, checks);
-      void client.invalidateQueries({ queryKey, predicate: query => query.queryKey[2] !== "pages" });
+      invalidateCoalesced(client, { queryKey, predicate: query => query.queryKey[2] !== "pages" });
     } else {
-      void client.invalidateQueries({ queryKey });
+      const query = queryKey[0] === "conversations" && queryKey[1] === "detail" ? client.getQueryCache().find({ queryKey, exact: true }) : undefined;
+      // A fetch already running may have started before the change: only reuse one this call starts.
+      const idle = query !== undefined && query.state.fetchStatus !== "fetching";
+      invalidateCoalesced(client, { queryKey });
       // Reuse the detail refetch if the changed conversation is open.
-      if (queryKey[0] === "conversations" && queryKey[1] === "detail") {
-        const query = client.getQueryCache().find({ queryKey, exact: true });
-        if (query?.promise) details.set(String(queryKey[2]), query.promise);
-      }
+      if (idle && query.promise && query.state.fetchStatus === "fetching") details.set(String(queryKey[2]), query.promise);
     }
   }
 }
 
 function clearInvalidations(client: QueryClient) {
+  // A reconnect refetches everything, which supersedes any trailing refresh.
+  const state = trailingState(client);
+  state.generation++;
+  state.waiting.clear();
   for (const batches of [pendingKeys, slowBatches]) {
     clearTimeout(batches.get(client)?.timer);
     batches.delete(client);
   }
+}
+
+/**
+ * Anything could have changed while the stream was down: refetch everything,
+ * restarting fetches that may hang on a connection the OS suspended. A page
+ * someone asked for ("Load older") is the exception: cancelling it would drop
+ * that page even when its answer arrives, so it finishes and the query is
+ * refreshed after it.
+ */
+function refetchAfterReconnect(client: QueryClient): void {
+  clearInvalidations(client);
+  const paging = client.getQueryCache().findAll({ fetchStatus: "fetching", predicate: (q) => q.state.fetchMeta?.fetchMore !== undefined });
+  if (paging.length === 0) {
+    void client.invalidateQueries();
+    return;
+  }
+  const kept = new Set(paging);
+  void client.invalidateQueries({ predicate: (q) => !kept.has(q) });
+  for (const query of paging) invalidateCoalesced(client, { queryKey: query.queryKey, exact: true });
 }
 
 const pendingHistory = new WeakMap<QueryClient, Map<string, { newest: boolean; updates: Set<string> }>>();
@@ -158,7 +221,9 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
       return;
     // Admin-only events (the server never sends them to members).
     case "models.changed":
+      // Also sent when a provider is added, changed or removed (server modules/bots/providers.ts).
       queueInvalidation(client, qk.models.all);
+      queueInvalidation(client, qk.providers.all);
       return;
     case "routing.decision":
       queueInvalidation(client, qk.routing.all, { slow: true });
@@ -405,11 +470,7 @@ export function useWorkspaceEvents(enabled = true): void {
     let connectedBefore = false;
     if (refCount++ === 0) {
       start(() => {
-        // Anything could have changed while we were disconnected.
-        if (connectedBefore) {
-          clearInvalidations(client);
-          void client.invalidateQueries();
-        }
+        if (connectedBefore) refetchAfterReconnect(client);
         connectedBefore = true;
       });
     }

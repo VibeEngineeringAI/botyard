@@ -83,10 +83,14 @@ export { conversationVisibleTo };
 const MAX_USER_MESSAGE_CHARS = 200_000;
 const MAX_MEMBERS = 50;
 
-/** Validates people for a group chat: each must exist; the owner is a participant anyway and is left out. */
-async function checkMembers(ctx: AppContext, ids: string[], ownerId: string): Promise<string[]> {
+/**
+ * Validates people for a group chat: each must exist; the owner is a participant anyway and is left out.
+ * `present` are already in the chat and may be kept even if their account was deleted since, so a
+ * replacement can send back the list it read, and an addition can name someone already there.
+ */
+async function checkMembers(ctx: AppContext, ids: string[], ownerId: string, present: readonly string[] = []): Promise<string[]> {
   const unique = [...new Set(ids)].filter((id) => id !== ownerId);
-  const found = await Promise.all(unique.map((id) => KEY_PATTERN.test(keys.user(id)) ? ctx.docs.get(keys.workspace, keys.user(id)) : null));
+  const found = await Promise.all(unique.map((id) => present.includes(id) || (KEY_PATTERN.test(keys.user(id)) && ctx.docs.get(keys.workspace, keys.user(id)))));
   const missing = unique.filter((_, i) => !found[i]);
   if (missing.length) throw new HttpError(400, "invalid_request", `Unknown person: ${missing.join(", ")}`);
   if (unique.length > MAX_MEMBERS) throw new HttpError(400, "invalid_request", `A group chat can include at most ${MAX_MEMBERS} other people.`);
@@ -562,11 +566,20 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         if (existing.ownerId && existing.ownerId !== viewer.userId) {
           throw new HttpError(403, "not_owner", "Only the person who started this chat can change its settings.");
         }
+        const replacing = patch.memberIds !== undefined || patch.memberEmails !== undefined;
+        const adding = patch.addMemberIds !== undefined || patch.addMemberEmails !== undefined;
+        if (replacing && adding) throw new HttpError(400, "invalid_request", "Either add people or replace the member list, not both in one request.");
         let memberIds: string[] | undefined;
-        if (patch.memberIds !== undefined || patch.memberEmails !== undefined) {
+        let joining: string[] = [];
+        if (replacing || adding) {
           if (existing.kind !== "group" || !existing.ownerId) throw new HttpError(400, "invalid_request", "Only a group chat someone started can include other people.");
           if (existing.ownerId !== viewer.userId) throw new HttpError(403, "forbidden", "Only the person who started this group chat can change who is in it.");
-          memberIds = await checkMembers(ctx, (await requestedMembers(ctx, viewerOf(c), patch)) ?? [], existing.ownerId);
+          const people = replacing ? patch : { memberIds: patch.addMemberIds, memberEmails: patch.addMemberEmails };
+          const requested = await checkMembers(ctx, (await requestedMembers(ctx, viewer, people)) ?? [], existing.ownerId, existing.memberIds);
+          if (replacing) memberIds = requested;
+          // Only people who were not in the chat when this request read it: one who was and leaves before
+          // the write below has left, and the invitation must not bring them back.
+          else joining = requested.filter((person) => !existing.memberIds.includes(person));
         }
         let botIds: string[] | undefined;
         if (patch.botIds) {
@@ -577,15 +590,27 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           await requireOpenGroup(ctx, existing);
           await requireBots(ctx, botIds, existing.botIds);
         }
-        const conversation = await changeConversation(ctx, id, (current) => ({
-          ...current,
-          ...(patch.title !== undefined ? { title: patch.title } : {}),
-          ...(botIds ? { botIds } : {}),
-          ...(patch.maxBotTurns !== undefined ? { maxBotTurns: patch.maxBotTurns } : {}),
-          ...(memberIds ? { memberIds } : {}),
-          updatedAt: ctx.now(),
-        }));
-        if (!memberIds) ctx.events.publish({ type: "conversation.changed", conversationId: id });
+        let membersChanged = false;
+        const conversation = await changeConversation(ctx, id, (current) => {
+          // Additions apply to the list as stored, inside the conditional write: when another request
+          // (a leave, another invitation) wrote first, the retry starts again from what it saved.
+          const joined = joining.filter((person) => !current.memberIds.includes(person));
+          if (joined.length && current.memberIds.length + joined.length > MAX_MEMBERS) {
+            throw new HttpError(400, "invalid_request", `A group chat can include at most ${MAX_MEMBERS} other people.`);
+          }
+          const nextMembers = memberIds ?? (joined.length ? [...current.memberIds, ...joined] : undefined);
+          membersChanged = nextMembers !== undefined;
+          return {
+            ...current,
+            ...(patch.title !== undefined ? { title: patch.title } : {}),
+            ...(botIds ? { botIds } : {}),
+            ...(patch.maxBotTurns !== undefined ? { maxBotTurns: patch.maxBotTurns } : {}),
+            ...(nextMembers ? { memberIds: nextMembers } : {}),
+            updatedAt: ctx.now(),
+          };
+        });
+        // A membership change publishes once the inbox has caught up (inbox.ts).
+        if (!membersChanged) ctx.events.publish({ type: "conversation.changed", conversationId: id });
         return c.json(shapeConversation(viewer, conversation));
       });
 

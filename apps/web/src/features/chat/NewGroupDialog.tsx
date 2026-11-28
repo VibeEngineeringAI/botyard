@@ -1,12 +1,13 @@
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import type { Bot, ConversationInput } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { BotAvatar, Button, Checkbox, Dialog, EmptyState, Field, Icon, Input, QueryState, useToast } from "../../ui/index.ts";
-import { parseEmails, unknownAddresses, useDirectory } from "./people.ts";
+import { checkRecipients, parseEmails, recipientProblem, unknownAddresses, useDirectory } from "./people.ts";
 import { useBots } from "./hooks.ts";
 import { activeBots } from "../bots/archive.tsx";
 import { BotSubtitleLine } from "./BotSubtitle.tsx";
@@ -15,6 +16,9 @@ import { BotSubtitleLine } from "./BotSubtitle.tsx";
  * Admins pick people from the user list and send `memberIds`. Members cannot
  * list users, so they type email addresses (`memberEmails`); the server
  * rejects unknown addresses by name, and each one is shown under the field.
+ * Every token typed there is checked before sending: anything that is not an
+ * address blocks the request and is named under the field, so a group is never
+ * created quietly without someone the member asked for.
  */
 export type NewConversation = ConversationInput;
 export { parseEmails };
@@ -32,6 +36,9 @@ export function NewGroupDialog({ open, onClose }: { open: boolean; onClose: () =
   const [turns, setTurns] = useState(3);
   const [peopleIds, setPeopleIds] = useState<string[]>([]);
   const [peopleEmails, setPeopleEmails] = useState("");
+  // Problems show once the member leaves the field or tries to submit, then follow every edit.
+  const [checkShown, setCheckShown] = useState(false);
+  const emailField = useRef<HTMLInputElement>(null);
   const { user, isAdmin } = useViewer();
   const directory = useDirectory();
   const toast = useToast();
@@ -39,6 +46,7 @@ export function NewGroupDialog({ open, onClose }: { open: boolean; onClose: () =
   const reset = () => {
     setPeopleIds([]);
     setPeopleEmails("");
+    setCheckShown(false);
     setPicked([]);
     setName("");
     setTurns(3);
@@ -68,14 +76,24 @@ export function NewGroupDialog({ open, onClose }: { open: boolean; onClose: () =
   const chosen = picked.filter((id) => active.has(id));
   const valid = chosen.length >= 2;
 
+  const recipients = checkRecipients(peopleEmails);
+  const problem = isAdmin ? undefined : recipientProblem(recipients);
+  const duplicateNote =
+    recipients.duplicates.length > 0 ? `${recipients.duplicates.join(", ")} ${recipients.duplicates.length === 1 ? "is" : "are"} listed more than once and will be added once.` : undefined;
+
   const peopleInput = (): Pick<NewConversation, "memberIds" | "memberEmails"> => {
     if (isAdmin) return peopleIds.length ? { memberIds: peopleIds } : {};
-    const emails = parseEmails(peopleEmails);
-    return emails.length ? { memberEmails: emails } : {};
+    return recipients.emails.length ? { memberEmails: recipients.emails } : {};
   };
 
   const submit = () => {
     if (!valid) return;
+    if (problem) {
+      create.reset(); // An earlier server answer is about a list that is no longer there.
+      setCheckShown(true);
+      emailField.current?.focus();
+      return;
+    }
     create.mutate({ kind: "group", botIds: chosen, title: name.trim() || undefined, maxBotTurns: turns, ...peopleInput() });
   };
 
@@ -161,9 +179,47 @@ export function NewGroupDialog({ open, onClose }: { open: boolean; onClose: () =
                 <p className="m-0 text-[13px] text-subtle">Nobody else has an account yet. Add people under Settings → Users.</p>
               )
             ) : (
-              <Field label="Add people by email" hint="Optional. Separate addresses with commas. They see this group in their chats.">
-                {({ id, describedBy }) => (
-                  <Input id={id} aria-describedby={describedBy} type="text" inputMode="email" autoComplete="off" value={peopleEmails} onChange={(e) => setPeopleEmails(e.target.value)} placeholder="sam@example.com" />
+              <Field
+                label="Add people by email"
+                hint={(checkShown && duplicateNote) || "Optional. Separate addresses with commas. They see this group in their chats."}
+                error={checkShown ? problem : undefined}
+              >
+                {({ id, describedBy, invalid }) => (
+                  <Input
+                    ref={emailField}
+                    id={id}
+                    aria-describedby={describedBy}
+                    aria-invalid={invalid || undefined}
+                    type="text"
+                    inputMode="email"
+                    autoComplete="off"
+                    value={peopleEmails}
+                    onChange={(e) => {
+                      setPeopleEmails(e.target.value);
+                      if (create.error) create.reset();
+                    }}
+                    onPaste={(e) => {
+                      // A one-line field drops line breaks from pasted text, which would glue
+                      // "sam@example.com\nkit@example.com" into one token. Keep them as separators.
+                      const pasted = e.clipboardData.getData("text/plain");
+                      if (!/[\r\n\t]/.test(pasted)) return;
+                      e.preventDefault();
+                      const field = e.currentTarget;
+                      const start = field.selectionStart ?? field.value.length;
+                      const end = field.selectionEnd ?? start;
+                      const insert = pasted
+                        .split(/\r?\n|\r/)
+                        .map((line) => line.replace(/\t/g, " ").trim())
+                        .filter(Boolean)
+                        .join(", ");
+                      const next = field.value.slice(0, start) + insert + field.value.slice(end);
+                      flushSync(() => setPeopleEmails(next));
+                      if (create.error) create.reset();
+                      field.setSelectionRange(start + insert.length, start + insert.length);
+                    }}
+                    onBlur={() => setCheckShown(true)}
+                    placeholder="sam@example.com"
+                  />
                 )}
               </Field>
             )}

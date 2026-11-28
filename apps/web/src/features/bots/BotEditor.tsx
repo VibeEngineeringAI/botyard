@@ -1,5 +1,5 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { Link, useLocation, useNavigate, useParams, useRouter, useRouterState } from "@tanstack/react-router";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Bot, BotPatch, Computer, ModelPolicy, PublicProvider } from "@botyard/core";
 import { api, ApiError, errorMessage } from "../../lib/api.ts";
@@ -10,9 +10,10 @@ import { cn } from "../../lib/cn.ts";
 import { BotAvatar, Button, Dialog, ErrorState, Icon, IconButton, ListSkeleton, Mono, PageHeader, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
-import { useConversations, useNow } from "../chat/hooks.ts";
+import { useNow } from "../chat/hooks.ts";
+import { useArchivedChat } from "./archivedChat.ts";
 import { activeBots, agoLabel, archiverName, DeleteBotDialog, hasSavedFiles, purgeDate, restoreHint, RETENTION_DAYS, savedBytes, useBotArchive } from "./archive.tsx";
-import { isDirty, newDraft, serverError, toDraft, toInput, toPatch, validate, type BotDraft } from "./botForm.ts";
+import { isDirty, newDraft, readQuickDraft, serverError, toDraft, toInput, toPatch, validate, type BotDraft, type QuickDraft } from "./botForm.ts";
 import { WorkspaceDefaultHint } from "./RoutingSection.tsx";
 import { ModelSection } from "./ModelSection.tsx";
 import { ApprovalsSection, ComputerSection, IdentitySection, MessagingSection, PurposeSection } from "./Sections.tsx";
@@ -41,10 +42,22 @@ export function BotPage() {
 }
 
 export function NewBotPage() {
-  return <EditorLoader key="new" />;
+  const router = useRouter();
+  const state = useRouterState({ select: (s) => s.location.state });
+  // What the New chat dialog carried over via "More options"; a direct visit carries nothing.
+  const incoming = readQuickDraft(state);
+  const entry = state.__TSR_key ?? state.key;
+  const [carried, setCarried] = useState({ entry, seed: incoming });
+  // The dialog stays reachable on this page, so a second "More options" starts the form over with its choices.
+  if (incoming && entry !== carried.entry) setCarried({ entry, seed: incoming });
+  useEffect(() => {
+    // Consume it, so Back/Forward or a reload after cancelling or creating doesn't refill a stale draft.
+    if (incoming) void router.navigate({ to: "/chats/new", replace: true, state: {} });
+  }, [entry]);
+  return <EditorLoader key={`new:${carried.entry ?? ""}`} seed={carried.seed} />;
 }
 
-function EditorLoader({ botId }: { botId?: string }) {
+function EditorLoader({ botId, seed }: { botId?: string; seed?: Partial<QuickDraft> }) {
   const { isAdmin } = useViewer();
   const { bot, providers, bots, computers, policies, required } = useEditorData(botId, isAdmin);
   const failed = required.find((q) => q.error);
@@ -77,6 +90,7 @@ function EditorLoader({ botId }: { botId?: string }) {
       policies={policies.data?.items}
       bots={bots.data!.items}
       computer={computer}
+      seed={seed}
     />
   );
 }
@@ -98,9 +112,11 @@ export interface BotEditorProps {
   policies?: ModelPolicy[];
   bots: Bot[];
   computer?: Computer;
+  /** For a new bot: the name, colour and shape already chosen in the New chat dialog. */
+  seed?: Partial<QuickDraft>;
 }
 
-export function BotEditor({ bot, providers, policies, bots, computer }: BotEditorProps) {
+export function BotEditor({ bot, providers, policies, bots, computer, seed }: BotEditorProps) {
   const { isAdmin, mayManage, user } = useViewer();
   // Only admins can list people; members see other people's bots without their creator's name.
   const people = useQuery({ queryKey: qk.users.list, queryFn: api.users.list, enabled: isAdmin, retry: false, staleTime: 60_000 });
@@ -118,6 +134,8 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
   const scope = { models: isAdmin };
   const client = useQueryClient();
   const navigate = useNavigate();
+  // The chat list's "N requests" links here with #connections; that opens nothing else and writes nothing.
+  const focusRequests = useLocation({ select: (l) => l.hash === "connections" });
   const toast = useToast();
   const formId = useId();
   const formRef = useRef<HTMLFormElement>(null);
@@ -125,7 +143,8 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
   const [baseline, setBaseline] = useState<Bot | undefined>(bot);
   const [initial] = useState<BotDraft>(() => (bot ? toDraft(bot) : newDraft(providers, bots)));
   const baselineDraft = useMemo(() => (baseline ? toDraft(baseline) : initial), [baseline, initial]);
-  const [draft, setDraft] = useState<BotDraft>(baselineDraft);
+  // The seed is a change from the blank form, so leaving with it asks before discarding.
+  const [draft, setDraft] = useState<BotDraft>(() => (!bot && seed ? { ...baselineDraft, ...seed } : baselineDraft));
   const [submitted, setSubmitted] = useState(false);
   const [saveError, setSaveError] = useState<{ message: string; field?: string } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -407,8 +426,10 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
                     errors={errors}
                     others={others}
                     botName={draft.name.trim() || "this bot"}
-                    self={baseline ? { id: baseline.id, createdBy: baseline.createdBy } : { createdBy: user.id }}
+                    self={baseline ? { id: baseline.id, createdBy: baseline.createdBy, archived: baseline.archived } : { createdBy: user.id }}
                     creatorOf={creatorOf}
+                    managesPeer={(b) => mayManage(b.createdBy)}
+                    focusRequests={!!baseline && focusRequests}
                   />
                 </div>
                 {baseline && !readOnly && (
@@ -512,11 +533,37 @@ function deleteSummary(name: string, computer: Computer | undefined): string {
 
 /** The direct chat with an archived bot, if the viewer has one. Archived bots can't start new chats. */
 function OpenChatLink({ bot }: { bot: Bot }) {
-  const { user } = useViewer();
-  const chats = useConversations();
-  // The viewer's own chat; ownerless ones from before accounts are shared and listed separately.
-  const chat = chats.data?.items.find((c) => c.kind === "direct" && c.botIds[0] === bot.id && c.ownerId === user.id);
-  if (!chat) return null;
+  const chat = useArchivedChat(bot);
+  if (chat.state === "loading") {
+    return (
+      <Button icon={<Icon.Chats size={16} />} loading>
+        Open chat
+      </Button>
+    );
+  }
+  if (chat.state === "error") {
+    return (
+      <span className="inline-flex items-center gap-2">
+        <span role="alert" className="text-[12px] text-danger">
+          {chat.message}
+        </span>
+        <Button icon={<Icon.Chats size={16} />} onClick={chat.retry}>
+          Try again
+        </Button>
+      </span>
+    );
+  }
+  if (chat.state === "more") {
+    return (
+      <span className="inline-flex items-center gap-2">
+        <span className="text-[12px] text-subtle">Not in your latest {chat.searched.toLocaleString("en")} chats.</span>
+        <Button icon={<Icon.Chats size={16} />} onClick={chat.more}>
+          Look further
+        </Button>
+      </span>
+    );
+  }
+  if (chat.state === "none") return <span className="text-[12px] text-subtle">You have no chat with {bot.name}.</span>;
   return (
     <Link
       to="/chats/$conversationId"

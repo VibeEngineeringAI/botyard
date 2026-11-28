@@ -176,6 +176,9 @@
  *   GET    /api/webhooks/:id/deliveries              -> { items: WebhookDelivery[], cursor? }   (newest first)
  *   GET    /api/webhooks/:id/deliveries/:deliveryId  -> WebhookDelivery
  *   POST   /api/webhooks/:id/deliveries/:deliveryId/retry -> WebhookDelivery
+ *          (optional `If-Match: "<attempts>-<processedAt>"` names the failure being retried; a repeat
+ *          of a retried failure starts nothing and answers 200 with `Idempotent-Replayed: true`;
+ *          a tag naming no failure of this delivery is 412)
  *   POST   /hooks/:endpointId                        -> WebhookAck   (public ingest; no API token)
  *
  * [marketplace]
@@ -291,8 +294,15 @@ export const ConversationPatch = z.object({
   title: z.string().max(120).optional(),
   botIds: z.array(z.string().max(100)).min(1).max(MAX_CONVERSATION_BOTS).optional(),
   maxBotTurns: z.number().int().min(1).max(12).optional(),
+  /** Replace the member list: these people (and the addresses below) become everyone besides the owner. */
   memberIds: z.array(z.string()).max(50).optional(),
   memberEmails: z.array(z.string().email()).max(50).optional(),
+  /**
+   * Add people to the member list as it is when the change is saved, so a concurrent leave or addition
+   * is kept. Cannot be combined with `memberIds`/`memberEmails`.
+   */
+  addMemberIds: z.array(z.string()).max(50).optional(),
+  addMemberEmails: z.array(z.string().email()).max(50).optional(),
 });
 export type ConversationPatch = z.infer<typeof ConversationPatch>;
 
