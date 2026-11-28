@@ -20,18 +20,47 @@ export interface Person {
   isOwner: boolean;
 }
 
-/** Everyone in the workspace, for admins only (members get undefined and no request is made). */
-export function useDirectory(): ReadonlyMap<string, PublicUser> | undefined {
+/**
+ * Everyone in the workspace, for admins only (members get undefined and no request is made).
+ * `needed`: false until something on screen would show it, so nothing is asked for before then;
+ * a list already loaded is still returned.
+ */
+export function useDirectory(needed = true): ReadonlyMap<string, PublicUser> | undefined {
   const { isAdmin } = useViewer();
-  const q = useQuery({ queryKey: qk.users.list, queryFn: api.users.list, enabled: isAdmin, staleTime: 60_000, retry: false });
+  const q = useQuery({ queryKey: qk.users.list, queryFn: api.users.list, enabled: isAdmin && needed, staleTime: 60_000, retry: false });
   return useMemo(() => (isAdmin && q.data ? new Map(q.data.items.map((u) => [u.id, u])) : undefined), [isAdmin, q.data]);
+}
+
+export type PeopleNames = ReadonlyMap<string, string> & {
+  /** The route answered (a failed refresh keeps its last answer): someone it does not list has left the chat. */
+  loaded: boolean;
+  /** The route failed: names are unknown, not gone. */
+  failed: boolean;
+  retry: () => void;
+};
+
+/**
+ * Whether the admin directory is needed to name the people with these ids: someone other than
+ * the viewer whom the conversation's own people route did not name. In a group this waits only
+ * while that route is still loading; once it has answered or failed, the directory is the fallback.
+ */
+export function namesMissing(
+  ids: Iterable<string | undefined>,
+  viewerId: string,
+  names: ReadonlyMap<string, string> & Pick<PeopleNames, "loaded" | "failed">,
+  isGroup: boolean,
+): boolean {
+  if (isGroup && !names.loaded && !names.failed) return false;
+  for (const id of ids) if (id && id !== viewerId && !names.has(id)) return true;
+  return false;
 }
 
 /**
  * Names of the people in a conversation, by user id, from the participants'
- * own route. Empty for direct chats (no one else is in them) and while loading.
+ * own route. Empty for direct chats (no one else is in them), while loading
+ * and when the lookup failed.
  */
-export function usePeopleNames(conversation: Pick<Conversation, "id" | "kind">): ReadonlyMap<string, string> & { loaded: boolean } {
+export function usePeopleNames(conversation: Pick<Conversation, "id" | "kind">): PeopleNames {
   const q = useQuery({
     queryKey: qk.conversations.people(conversation.id),
     queryFn: async () => {
@@ -47,7 +76,26 @@ export function usePeopleNames(conversation: Pick<Conversation, "id" | "kind">):
     staleTime: 60_000,
     retry: false,
   });
-  return useMemo(() => Object.assign(new Map((q.data ?? []).map((p) => [p.id, p.name])), { loaded: q.isSuccess || q.isError }), [q.data, q.isSuccess, q.isError]);
+  const { data, isError, refetch } = q;
+  return useMemo(
+    () => Object.assign(new Map((data ?? []).map((p) => [p.id, p.name])), { loaded: data !== undefined, failed: isError, retry: () => void refetch() }),
+    [data, isError, refetch],
+  );
+}
+
+/**
+ * What to call another person in a group: their name from the people route,
+ * else from the admin directory (also when the route failed). The route alone
+ * decides membership: "A former member" only once it answered without them.
+ * "…" (wait) only while the route is still loading; once it failed, the
+ * directory or "Someone" stands in, and `names.retry` asks again.
+ */
+export function personLabel(id: string, names: PeopleNames, directory?: ReadonlyMap<string, PublicUser>): string {
+  const name = names.get(id) ?? directory?.get(id)?.name;
+  if (name) return name;
+  if (names.loaded) return "A former member";
+  if (!names.failed) return "…";
+  return "Someone";
 }
 
 /** The owner first, then the other members, with the viewer marked. */

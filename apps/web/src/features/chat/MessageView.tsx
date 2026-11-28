@@ -12,6 +12,7 @@ import { ApprovalCard } from "./ApprovalCard.tsx";
 import { answerModel } from "./modelInfo.ts";
 import { ToolCall, type ToolContext } from "./ToolCall.tsx";
 import { botyardDataPart, isToolPart, toToolView, type ToolView } from "./tools.ts";
+import { UnavailableContent, unavailableReason } from "./unavailable.tsx";
 import { messageText, type ChatMessage, type ChatPart, type ResolvedAuthor } from "./types.ts";
 
 export interface MessageViewProps {
@@ -271,7 +272,11 @@ function BotMessage({ message, bot, bots, conversationId, computerName, streamin
           const key = `botyard.chat.detail.${JSON.stringify([detailRow, partId])}`;
           return (
             <DetailKey key={key} value={key}>
-              <PartView part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} />
+              {unavailableReason(p) ? (
+                <UnavailableContent messageId={message.id} reason={unavailableReason(p)!} />
+              ) : (
+                <PartView part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} />
+              )}
             </DetailKey>
           );
         })}
@@ -358,7 +363,7 @@ function partKey(p: ChatPart, i: number): string {
  */
 function showsNothing(part: ChatPart): boolean {
   if (part.type === "text" || part.type === "reasoning") return !part.text.trim();
-  if (part.type === "file" || part.type === "source-url" || part.type === "data-botyard-status" || part.type === "data-botyard-note") return false;
+  if (part.type === "file" || part.type === "source-url" || part.type === "data-botyard-status" || part.type === "data-botyard-note" || unavailableReason(part)) return false;
   return !isToolPart(part);
 }
 

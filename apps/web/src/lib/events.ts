@@ -3,8 +3,10 @@
  *
  * It is read with fetch rather than `EventSource` because EventSource cannot
  * send the `Authorization` header the desktop and mobile apps sign in with
- * (browsers on the server's origin use the session cookie). It reconnects with backoff, and on every (re)connect it invalidates all
- * queries so nothing missed while offline stays stale.
+ * (browsers on the server's origin use the session cookie). It reconnects with
+ * backoff, replaces a connection that has gone silent (the server pings every
+ * 20 s), and on the first connection after any failed or ended attempt it
+ * invalidates all queries once, so nothing missed while offline stays stale.
  *
  * `useWorkspaceEvents()` (mounted once in the app shell) turns each event into
  * query invalidations; `subscribeEvents()` lets a screen react to events too
@@ -13,7 +15,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { hashKey, useQueryClient, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import type { Computer, WorkspaceEvent } from "@botyard/core";
-import { api, authedFetch, type List } from "./api.ts";
+import { api, ApiError, authedFetch, type List } from "./api.ts";
 import { apiUrl } from "./connection.ts";
 import { clearInboxUnread, refreshInbox } from "../features/chat/inbox.ts";
 import { refreshHistory } from "./history.ts";
@@ -200,12 +202,35 @@ subscribeEvents((e) => {
  * the newest event is older news than the event and is ignored.
  */
 export function syncWorkingBots(conversationId: string, turn: { botId?: string }, askedAt: number): void {
-  if (askedAt < (workingEventAt.get(conversationId) ?? 0)) return;
+  if (askedAt <= (workingEventAt.get(conversationId) ?? -Infinity)) return;
   const cur = working.get(conversationId) ?? EMPTY;
   const next: ReadonlySet<string> = turn.botId ? new Set([turn.botId]) : EMPTY;
   if (next.size === cur.size && [...next].every((id) => cur.has(id))) return;
   working.set(conversationId, next);
   for (const l of workingListeners) l();
+}
+
+/**
+ * After a gap in the stream the event that ended a turn may be lost, and a
+ * refetch of queries doesn't touch this state. Asks the server once about each
+ * conversation shown as working — only those, never every inbox row. A
+ * conversation whose turn query is mounted (an open thread) is skipped: the
+ * refetch after the gap asks for it already.
+ */
+function recoverWorkingBots(client: QueryClient): void {
+  for (const [conversationId, bots] of working) {
+    if (!bots.size) continue;
+    if (client.getQueryCache().find({ queryKey: qk.conversations.turn(conversationId), exact: true })?.isActive()) continue;
+    const askedAt = Date.now();
+    api.conversations.turn(conversationId).then(
+      (turn) => syncWorkingBots(conversationId, turn, askedAt),
+      (err: unknown) => {
+        // Deleted, or the viewer was removed from it: nothing is running there for them.
+        if (err instanceof ApiError && (err.status === 404 || err.status === 403)) syncWorkingBots(conversationId, {}, askedAt);
+        // Otherwise (offline again, server error) keep what is shown; the next recovery asks again.
+      },
+    );
+  }
 }
 
 /** Ids of the bots currently working in a conversation, whichever device or stream started them. */
@@ -257,10 +282,30 @@ export function useEventStreamStatus(): StreamStatus {
 /**
  * Parses a text/event-stream body. Calls `onData` with each event's data
  * (multi-line `data:` fields joined with "\n") and its `event:` name ("" for
- * an unnamed event). Exported for tests.
+ * an unnamed event). Aborting `signal` cancels the reader and ends reading,
+ * even when the body itself ignores the abort. Exported for tests.
  */
-export async function readEventStream(body: ReadableStream<Uint8Array>, onData: (data: string, event: string) => void): Promise<void> {
+export async function readEventStream(
+  body: ReadableStream<Uint8Array>,
+  onData: (data: string, event: string) => void,
+  signal?: AbortSignal,
+): Promise<void> {
   const reader = body.getReader();
+  const cancel = () => void reader.cancel(signal?.reason).catch(() => {});
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener("abort", cancel, { once: true });
+  let finished = false;
+  try {
+    await readLines(reader, onData);
+    finished = true;
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+    // A subscriber threw: close the response rather than leave it holding a stream on the server.
+    if (!finished) cancel();
+  }
+}
+
+async function readLines(reader: ReadableStreamDefaultReader<Uint8Array>, onData: (data: string, event: string) => void): Promise<void> {
   const decoder = new TextDecoder();
   let buf = "";
   let data: string[] = [];
@@ -305,15 +350,73 @@ export function shouldRefetchOnFocus(): boolean {
   return refCount === 0 || lastActivity === undefined || status === "offline";
 }
 
+/**
+ * For React Query's `refetchOnReconnect`. While the stream is mounted it owns
+ * recovery when the network comes back: it reconnects at once and refetches
+ * every query when its headers arrive, after the server is sending it events,
+ * so nothing that changes in between is missed. Refetching on `online` as
+ * well would only fetch everything twice. If the stream can't connect then,
+ * it refetches everything itself.
+ */
+export function shouldRefetchOnReconnect(): boolean {
+  return refCount === 0;
+}
+
+/**
+ * The server pings every 20 s. An attempt that hears nothing for this long —
+ * no response, or a response gone silent — is a dead connection (a network
+ * that dropped without a reset, a reader the OS froze) and is replaced.
+ */
+const STALL_MS = 45_000;
+/** A connection must last this long before backoff starts over, so a server that keeps dropping it is retried ever more slowly. */
+const STABLE_MS = 30_000;
+/** `restartEventStream` leaves an attempt or a restart this young alone: it was made after whatever woke the app. */
+const SETTLE_MS = 5_000;
+
 let abort: AbortController | null = null;
 /** Ends the current attempt (or backoff wait) and reconnects at once. Set while the stream runs. */
 let kick: (() => void) | null = null;
+let attemptStartedAt = 0;
+let lastRestartAt = -Infinity;
+/** When the stream last connected after a gap. */
+let recoveredAt = -Infinity;
 
-function start(onOpen: () => void) {
+/**
+ * Runs the stream until `abort` is aborted. `onOpen(recovered)` is called on
+ * each connection; `recovered` is true when an earlier attempt failed or
+ * ended, so events may have been missed — including failures before the
+ * first connection, while queries were already being fetched.
+ * `onUnreachable()` is called when the network came back but the first
+ * attempt after it failed, so queries are not left waiting for the stream.
+ */
+function start(onOpen: (recovered: boolean) => void, onUnreachable: () => void) {
   lastActivity = undefined;
+  lastRestartAt = recoveredAt = -Infinity;
   const ac = new AbortController();
   abort = ac;
   let attempt = 0;
+  let missed = false;
+  // The browser saw the network go; when it returns, the connection is likely dead even if it looks open.
+  let networkLost = typeof navigator !== "undefined" && navigator.onLine === false;
+  let onlineAt: number | undefined;
+  const onOffline = () => (networkLost = true);
+  const onOnline = () => {
+    if (!networkLost) return;
+    networkLost = false;
+    const now = (onlineAt = Date.now());
+    // Every attempt or connection from before this moment went out over the old network, however
+    // young: replace it, past restartEventStream's burst guards. One made since (a wake-up handler
+    // that ran first) is already on the new network.
+    if (attemptStartedAt >= now || !kick) return;
+    lastRestartAt = now;
+    kick();
+  };
+  window.addEventListener("offline", onOffline);
+  window.addEventListener("online", onOnline);
+  ac.signal.addEventListener("abort", () => {
+    window.removeEventListener("offline", onOffline);
+    window.removeEventListener("online", onOnline);
+  }, { once: true });
   void (async () => {
     while (!ac.signal.aborted) {
       // One controller per attempt so a restart can drop a suspended reader without stopping the loop.
@@ -327,21 +430,40 @@ function start(onOpen: () => void) {
         attemptAc.abort();
       };
       setStatus("connecting");
+      const startedAt = (attemptStartedAt = Date.now());
+      let heardAt = startedAt;
+      let openedAt: number | undefined;
+      // Re-armed rather than an interval, and measured with the clock, so a timer a hidden tab throttles fires late but never early.
+      let watchdog: ReturnType<typeof setTimeout>;
+      const watch = () => {
+        const quiet = Date.now() - heardAt;
+        if (quiet >= STALL_MS) attemptAc.abort(new Error("events: no data or ping for too long"));
+        else watchdog = setTimeout(watch, Math.min(STALL_MS, STALL_MS - quiet));
+      };
+      watchdog = setTimeout(watch, STALL_MS);
+      // Some fetch implementations (native shells' patched fetch) ignore the signal; don't wait on them.
+      const aborted = new Promise<never>((_, reject) => {
+        attemptAc.signal.addEventListener("abort", () => reject(attemptAc.signal.reason), { once: true });
+      });
+      aborted.catch(() => {});
+      const request = authedFetch(apiUrl("/api/events"), {
+        headers: { Accept: "text/event-stream" },
+        signal: attemptAc.signal,
+      });
       try {
-        const res = await authedFetch(apiUrl("/api/events"), {
-          headers: { Accept: "text/event-stream" },
-          signal: attemptAc.signal,
-        });
+        const res = await Promise.race([request, aborted]);
         if (!res.ok || !res.body) throw new Error(`events: HTTP ${res.status}`);
         if (attemptAc.signal.aborted) throw attemptAc.signal.reason;
-        lastActivity = Date.now();
-        attempt = 0;
+        heardAt = lastActivity = openedAt = Date.now();
         setStatus("open");
-        onOpen();
+        if (missed) recoveredAt = openedAt;
+        onlineAt = undefined;
+        onOpen(missed);
+        missed = false;
         let signedOut = false;
         await readEventStream(res.body, (raw, name) => {
           if (attemptAc.signal.aborted) return;
-          lastActivity = Date.now();
+          heardAt = lastActivity = Date.now();
           // The session ended (signed out elsewhere, password or role changed): sign in again, never reconnect.
           if (name === "signed-out") {
             signedOut = true;
@@ -355,7 +477,7 @@ function start(onOpen: () => void) {
             return; // Not an event (e.g. a keep-alive payload).
           }
           if (e && typeof e.type === "string") dispatchWorkspaceEvent(e);
-        });
+        }, attemptAc.signal);
         if (signedOut) {
           ac.abort();
           setStatus("offline");
@@ -364,16 +486,33 @@ function start(onOpen: () => void) {
         }
       } catch {
         // Fall through to the reconnect below.
+      } finally {
+        clearTimeout(watchdog);
+        ac.signal.removeEventListener("abort", stop);
+        // The attempt is over. A response that lost the race to an abort (a fetch that ignores
+        // the signal) would otherwise hold one of the session's stream slots on the server.
+        attemptAc.abort();
+        void request.then((res) => void res.body?.cancel().catch(() => {}), () => {});
       }
-      ac.signal.removeEventListener("abort", stop);
       if (ac.signal.aborted) return;
+      missed = true;
+      if (onlineAt !== undefined && openedAt === undefined && !woken && startedAt >= onlineAt) {
+        onlineAt = undefined;
+        onUnreachable();
+      }
+      // A connection the server drops right away (e.g. another tab took its slot) must not reset backoff.
+      if (openedAt !== undefined && Date.now() - openedAt >= STABLE_MS) attempt = 0;
       if (woken) continue;
       setStatus("offline");
       // 1s, 2s, 4s … capped at 30s, with jitter so tabs don't reconnect in lockstep.
       const delay = Math.min(30_000, 1000 * 2 ** attempt++) * (0.75 + Math.random() * 0.5);
       await new Promise<void>((r) => {
-        const t = setTimeout(r, delay);
-        const done = () => (clearTimeout(t), r());
+        const done = () => {
+          clearTimeout(t);
+          ac.signal.removeEventListener("abort", done);
+          r();
+        };
+        const t = setTimeout(done, delay);
         ac.signal.addEventListener("abort", done, { once: true });
         kick = () => {
           attempt = 0;
@@ -388,10 +527,22 @@ function start(onOpen: () => void) {
  * Drops the current connection (which may be a reader the OS suspended while
  * the app was in the background) and reconnects now instead of after backoff.
  * The reconnect refetches every query. No-op while the stream isn't mounted.
+ * Wake-ups arrive in bursts (visible, online, resume), so even when forced it
+ * leaves alone an attempt made in the last few seconds or a connection that
+ * just recovered from a gap, and replaces the connection at most once per few
+ * seconds. While waiting out backoff after a failure it always retries at once.
  */
 export function restartEventStream(force = false): void {
-  if (!force && status === "open" && lastActivity !== undefined && Date.now() - lastActivity < 45_000) return;
-  kick?.();
+  const now = Date.now();
+  if (status !== "offline") {
+    if (now - lastRestartAt < SETTLE_MS) return;
+    if (status === "connecting" && now - attemptStartedAt < SETTLE_MS) return;
+    if (status === "open" && now - recoveredAt < SETTLE_MS) return;
+  }
+  if (!force && status === "open" && lastActivity !== undefined && now - lastActivity < STALL_MS) return;
+  if (!kick) return;
+  lastRestartAt = now;
+  kick();
 }
 
 /** Mount once near the root. Keeps the stream open while mounted. */
@@ -400,16 +551,17 @@ export function useWorkspaceEvents(enabled = true): void {
   useEffect(() => {
     if (!enabled) return;
     const off = subscribeEvents((e) => applyEventToCache(client, e));
-    let connectedBefore = false;
     if (refCount++ === 0) {
-      start(() => {
-        // Anything could have changed while we were disconnected.
-        if (connectedBefore) {
-          clearInvalidations(client);
-          void client.invalidateQueries();
-        }
-        connectedBefore = true;
-      });
+      const recover = () => {
+        clearInvalidations(client);
+        void client.invalidateQueries();
+        recoverWorkingBots(client);
+      };
+      start(
+        // Anything could have changed while we were disconnected: one refetch of everything covers it.
+        (recovered) => recovered && recover(),
+        recover,
+      );
     }
     return () => {
       off();

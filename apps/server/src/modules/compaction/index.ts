@@ -21,6 +21,13 @@ function requireResult<T>(result: T | null) {
   return result;
 }
 
+function parseLimit(raw: string | undefined) {
+  if (raw === undefined) return undefined;
+  const limit = Number(raw);
+  if (!Number.isInteger(limit) || limit < 1) throw new HttpError(400, "invalid_request", "The limit must be a whole number of at least 1.");
+  return limit;
+}
+
 /** The conversation if the caller may read it (the chat module's rule), else 404. */
 const readable = (ctx: AppContext, c: Context, id: string) => readableConversation(ctx, viewerOf(c), id);
 
@@ -68,8 +75,11 @@ export default {
       await worker?.stop();
     });
 
-    app.get("/api/conversations/:id/checkpoints", async c =>
-      c.json({ items: (await chain(ctx, await readable(ctx, c, c.req.param("id")))).map(checkpoint => shape(c, checkpoint)) }));
+    // `?limit=n` returns just the newest n: a thread needs only the newest to place its marker.
+    app.get("/api/conversations/:id/checkpoints", async c => {
+      const conversation = await readable(ctx, c, c.req.param("id"));
+      return c.json({ items: (await chain(ctx, conversation, parseLimit(c.req.query("limit")))).map(checkpoint => shape(c, checkpoint)) });
+    });
     app.post("/api/conversations/:id/compact", async c => {
       const conversation = await readable(ctx, c, c.req.param("id"));
       const options = await manualOptions(ctx, conversation);

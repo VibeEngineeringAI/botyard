@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { Bot, Checkpoint, Conversation, Message, PublicUser } from "@botyard/core";
 import { forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage } from "@botyard/core/rules";
 import { fixtureBots, fixtureComputers, fixtureConversations, fixtureMessages } from "../../dev/fixtures.ts";
-import { resetWorkingBots } from "../../lib/events.ts";
+import { applyEventToCache, resetWorkingBots } from "../../lib/events.ts";
 import { ViewerProvider } from "../../lib/viewer.tsx";
 import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
 import { testAdmin, testMember } from "../../test/viewers.ts";
@@ -67,7 +67,7 @@ const checkpoints: Checkpoint[] = [
 /** What a member gets: `MemberCheckpoint`, without the model or token counts. */
 const memberCheckpoints = checkpoints.map(forMemberCheckpoint);
 
-function serve(viewer: PublicUser, over: Record<string, (b: unknown) => unknown> = {}) {
+function serve(viewer: PublicUser, over: Record<string, (b: unknown, url: URL) => unknown> = {}) {
   const member = viewer.role === "member";
   const bots: Bot[] = member ? fixtureBots.map((b) => forMemberBot(b) as Bot) : fixtureBots;
   const messages = (id: string): Message[] => (fixtureMessages[id] ?? []).map((m) => (member ? forMemberMessage(m) : m));
@@ -90,12 +90,13 @@ function serve(viewer: PublicUser, over: Record<string, (b: unknown) => unknown>
   });
 }
 
-function renderThread(conversationId: string, viewer: PublicUser) {
+/** `staleTime`: the app's own client uses 15s, so a thread reuses what its page prefetched. */
+function renderThread(conversationId: string, viewer: PublicUser, { staleTime = 0 }: { staleTime?: number } = {}) {
   const rootRoute = createRootRoute();
   const thread = createRoute({ getParentRoute: () => rootRoute, path: "/chats/$conversationId", component: ThreadPage });
   const router = createRouter({ routeTree: rootRoute.addChildren([thread]), history: createMemoryHistory({ initialEntries: [`/chats/${conversationId}`] }) });
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime } } });
+  const view = render(
     <QueryClientProvider client={client}>
       <ToastProvider>
         <ViewerProvider user={viewer}>
@@ -104,6 +105,7 @@ function renderThread(conversationId: string, viewer: PublicUser) {
       </ToastProvider>
     </QueryClientProvider>,
   );
+  return Object.assign(view, { client });
 }
 
 const pageText = () => document.body.textContent ?? "";
@@ -250,6 +252,142 @@ describe("a direct chat", () => {
     await screen.findAllByRole("article", { name: "Atlas said" });
     expect(screen.queryByRole("note", { name: "Summary checkpoint" })).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  /** Serves the chain, answering `?limit=n` with the newest n, and records which reads were made. */
+  function serveChain(items: Checkpoint[], over: Parameters<typeof serve>[1] = {}) {
+    const reads: string[] = [];
+    const api = serve(testAdmin, {
+      "GET /api/conversations/c_atlas/checkpoints": (_b, url) => {
+        const limit = url.searchParams.get("limit");
+        reads.push(limit ? "limit=" + limit : "all");
+        return { items: limit ? items.slice(0, Number(limit)) : items };
+      },
+      ...over,
+    });
+    return { api, reads };
+  }
+
+  it("reads only the newest checkpoint to open the thread, and the chain when its viewer opens", async () => {
+    const { reads } = serveChain(checkpoints);
+    renderThread("c_atlas", testAdmin, { staleTime: 15_000 });
+    const marker = await screen.findByRole("note", { name: "Summary checkpoint" });
+    const articles = screen.getAllByRole("article");
+    expect(articles[1]!.compareDocumentPosition(marker) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    expect(reads).toEqual(["limit=1"]);
+
+    await userEvent.click(within(marker).getByRole("button", { name: "View summary" }));
+    const drawer = await screen.findByRole("dialog", { name: "What the bot remembers" });
+    // The newest summary shows at once; the earlier one arrives with the chain.
+    expect(within(drawer).getByText("Atlas verified the retry fix: three green runs.")).toBeTruthy();
+    const chain = within(drawer).getByRole("list", { name: /Summary checkpoints/ });
+    await waitFor(() => expect(within(chain).getAllByRole("listitem")).toHaveLength(2));
+    expect(within(drawer).queryByRole("status")).toBeNull();
+    expect(reads).toEqual(["limit=1", "all"]);
+  });
+
+  it("does not read a chain when the newest checkpoint is the first", async () => {
+    const { reads } = serveChain([{ ...checkpoints[0]!, previousId: undefined }]);
+    renderThread("c_atlas", testAdmin, { staleTime: 15_000 });
+    await userEvent.click(within(await screen.findByRole("note", { name: "Summary checkpoint" })).getByRole("button", { name: "View summary" }));
+    const drawer = await screen.findByRole("dialog", { name: "What the bot remembers" });
+    expect(within(within(drawer).getByRole("list", { name: /Summary checkpoints/ })).getAllByRole("listitem")).toHaveLength(1);
+    expect(within(drawer).queryByRole("alert")).toBeNull();
+    expect(within(drawer).queryByRole("status")).toBeNull();
+    expect(reads).toEqual(["limit=1"]);
+  });
+
+  it("says when earlier summaries could not be loaded, rather than showing none, and retries", async () => {
+    let failing = true;
+    const reads: string[] = [];
+    serve(testAdmin, {
+      "GET /api/conversations/c_atlas/checkpoints": (_b, url) => {
+        const limit = url.searchParams.get("limit");
+        reads.push(limit ? "limit=" + limit : "all");
+        if (limit) return { items: checkpoints.slice(0, 1) };
+        return failing ? apiError(503, "unavailable", "The server is busy. Try again in a moment.") : { items: checkpoints };
+      },
+    });
+    renderThread("c_atlas", testAdmin);
+    await userEvent.click(within(await screen.findByRole("note", { name: "Summary checkpoint" })).getByRole("button", { name: "View summary" }));
+    const drawer = await screen.findByRole("dialog", { name: "What the bot remembers" });
+    const alert = await within(drawer).findByRole("alert");
+    expect(alert.textContent).toContain("Earlier summaries couldn't be loaded.");
+    // The summary in use stays readable.
+    expect(within(drawer).getByText("Atlas verified the retry fix: three green runs.")).toBeTruthy();
+    failing = false;
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    const chain = within(drawer).getByRole("list", { name: /Summary checkpoints/ });
+    await waitFor(() => expect(within(chain).getAllByRole("listitem")).toHaveLength(2));
+    expect(within(drawer).queryByRole("alert")).toBeNull();
+  });
+
+  it.each([
+    ["is gone", () => apiError(404, "not_found", "Conversation not found.")],
+    ["lacks the summary in use", () => ({ items: checkpoints.slice(1) })],
+  ])("treats a chain that %s as unavailable, not empty", async (_case, all) => {
+    serve(testAdmin, {
+      "GET /api/conversations/c_atlas/checkpoints": (_b, url) => (url.searchParams.get("limit") ? { items: checkpoints.slice(0, 1) } : all()),
+    });
+    renderThread("c_atlas", testAdmin);
+    await userEvent.click(within(await screen.findByRole("note", { name: "Summary checkpoint" })).getByRole("button", { name: "View summary" }));
+    const drawer = await screen.findByRole("dialog", { name: "What the bot remembers" });
+    expect((await within(drawer).findByRole("alert")).textContent).toContain("Earlier summaries couldn't be loaded.");
+    expect(within(within(drawer).getByRole("list", { name: /Summary checkpoints/ })).getAllByRole("listitem")).toHaveLength(1);
+  });
+
+  it("marks a summarised chat whose newest checkpoint could not be read, and retries", async () => {
+    let failing = true;
+    const conversation = { ...fixtureConversations.find((c) => c.id === "c_atlas")!, latestCheckpointId: "cp2" };
+    serve(testAdmin, {
+      "GET /api/conversations/c_atlas": () => conversation,
+      "GET /api/conversations/c_atlas/checkpoints": () => (failing ? apiError(503, "unavailable", "The server is busy.") : { items: checkpoints.slice(0, 1) }),
+    });
+    renderThread("c_atlas", testAdmin);
+    const marker = await screen.findByRole("note", { name: "Summary checkpoint" });
+    expect(marker.textContent).toContain("the summary couldn't be loaded");
+    expect(screen.getAllByRole("article")[0]!.compareDocumentPosition(marker) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    failing = false;
+    await userEvent.click(within(marker).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(screen.getByRole("note", { name: "Summary checkpoint" }).textContent).toContain("Nothing was removed."));
+    expect(screen.getByRole("note", { name: "Summary checkpoint" }).textContent).not.toContain("couldn't");
+    expect(within(screen.getByRole("note", { name: "Summary checkpoint" })).getByRole("button", { name: "View summary" })).toBeTruthy();
+  });
+
+  it("shows no marker when the read fails for a chat that was never summarised", async () => {
+    serve(testAdmin, { "GET /api/conversations/c_atlas/checkpoints": () => apiError(503, "unavailable", "The server is busy.") });
+    renderThread("c_atlas", testAdmin);
+    await screen.findAllByRole("article");
+    await waitFor(() => expect(screen.queryByRole("note", { name: "Summary checkpoint" })).toBeNull());
+  });
+
+  it("moves the marker as soon as a new checkpoint is made, by request or by event", async () => {
+    let items: Checkpoint[] = [];
+    serve(testAdmin, {
+      "GET /api/conversations/c_atlas/checkpoints": (_b, url) => ({ items: url.searchParams.get("limit") ? items.slice(0, 1) : items }),
+      "POST /api/conversations/c_atlas/compact": () => {
+        items = [{ ...checkpoints[1]!, previousId: undefined }];
+        return items[0];
+      },
+    });
+    const { client } = renderThread("c_atlas", testAdmin);
+    await screen.findAllByRole("article");
+    expect(screen.queryByRole("note", { name: "Summary checkpoint" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Chat options" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Summarise older messages now" }));
+    // Right after your first message (m1), so before Atlas's first answer.
+    const first = await screen.findByRole("note", { name: "Summary checkpoint" });
+    expect(first.compareDocumentPosition(screen.getAllByRole("article")[0]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    items = checkpoints;
+    applyEventToCache(client, { type: "checkpoint.created", conversationId: "c_atlas", checkpointId: "cp2" });
+    await waitFor(() => {
+      const marker = screen.getByRole("note", { name: "Summary checkpoint" });
+      // After m2, between Atlas's two answers.
+      const articles = screen.getAllByRole("article");
+      expect(articles[0]!.compareDocumentPosition(marker) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(marker.compareDocumentPosition(articles[1]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
   });
 });
 

@@ -1,11 +1,44 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { ChatMessage } from "./types.ts";
-import { Button, Icon } from "../../ui/index.ts";
+import { Button, Icon, Spinner } from "../../ui/index.ts";
+
+/**
+ * Rows on screen and where they were, so a later layout can put them back under the reader.
+ * Several rows, because one of them may be replaced in the same commit (a pending message
+ * becoming a stored one, an error notice going away).
+ */
+type Anchor = { rows: { row: Element; offset: number }[]; scrollTop: number };
+const ANCHOR_ROWS = 4;
+
+/** A row that takes up space in the column: not hidden, and not a dialog (open ones float above). */
+const inFlow = (el: Element) => el.tagName !== "DIALOG" && el.getClientRects().length > 0;
+
+/**
+ * What a row of the column lays out as, or null when it takes no space. A `display: contents`
+ * wrapper (ThreadPage marks each message row that way for focus handoff) has no box of its own:
+ * the one element inside it stands in for it.
+ */
+function boxOf(row: Element): Element | null {
+  if (inFlow(row)) return row;
+  const inner = row.tagName === "DIALOG" ? null : row.firstElementChild;
+  return inner && inFlow(inner) ? inner : null;
+}
+
+/** Near enough to the bottom to keep following new messages. */
+const STICK_SLACK = 80;
 
 /**
  * The scrolling message column. Sticks to the bottom while the user is at the
  * bottom; once they scroll up it stays put and offers "Jump to latest".
- * Loading older messages keeps the visible message in place.
+ *
+ * "Stays put" is kept by an anchor rather than by height arithmetic: the first
+ * row under the top edge is remembered after every scroll and every layout, and
+ * whenever content changes (older messages prepended, a stream growing, an image
+ * loading, the viewport resizing) that row is scrolled back to the same offset.
+ * Several changes can land in any order (a stream chunk while an older page is
+ * still loading, then the page) and each is corrected on its own. Rows stay in
+ * the DOM, so screen readers, focus, find in page and copying are unaffected.
+ * Chromium's own scroll anchoring is turned off so it does not correct twice.
  */
 export function ThreadScroller({
   children,
@@ -27,58 +60,151 @@ export function ThreadScroller({
   header?: ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const columnRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const anchor = useRef<Anchor | null>(null);
+  /** The scroll position and height as of our last look, to tell the user's scrolling from layout changes. */
+  const seen = useRef({ scrollTop: 0, scrollHeight: 0 });
   const [showJump, setShowJump] = useState(false);
-  const prevHeight = useRef<number | null>(null);
+  const loadButtonFocused = useRef(false);
+  const loadRequested = useRef(false);
 
-  const atBottom = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  /** Remembers the position and the first row under the top edge, as they are now. */
+  const remember = useCallback(() => {
+    const el = ref.current;
+    const column = columnRef.current;
+    if (!el || !column) return;
+    seen.current = { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight };
+    const top = el.getBoundingClientRect().top;
+    const rows = column.children;
+    // The header and the "Load earlier" control come first and are not messages.
+    let lo = 0;
+    while (lo < rows.length && rows[lo]!.hasAttribute("data-scroll-skip")) lo++;
+    // Rows are stacked top to bottom: binary search for the first one still showing,
+    // stepping over rows that have no box (a closed checkpoint drawer, say).
+    let hi = rows.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      let probe = mid;
+      let box: Element | null = null;
+      while (probe < hi && !(box = boxOf(rows[probe]!))) probe++;
+      if (!box) hi = mid;
+      else if (box.getBoundingClientRect().bottom > top) hi = probe;
+      else lo = probe + 1;
+    }
+    const found: Anchor["rows"] = [];
+    for (let i = lo; i < rows.length && found.length < ANCHOR_ROWS; i++) {
+      const box = boxOf(rows[i]!);
+      if (box) found.push({ row: box, offset: box.getBoundingClientRect().top - top });
+    }
+    anchor.current = found.length ? { rows: found, scrollTop: el.scrollTop } : null;
+  }, []);
+
+  /**
+   * The user scrolled since we last looked but the scroll event has not arrived yet.
+   * Decide with the height they saw, not the one the new content just made.
+   */
+  const noticeUserScroll = (el: HTMLElement) => {
+    if (el.scrollTop === seen.current.scrollTop) return;
+    // Content shrinking under a view at the bottom pulls scrollTop up too; that is not the user leaving.
+    // Allow a pixel of rounding at fractional zoom.
+    const clampedAtBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 2;
+    const nearBottom = clampedAtBottom || seen.current.scrollHeight - el.scrollTop - el.clientHeight < STICK_SLACK;
+    stick.current = el.scrollTop < seen.current.scrollTop ? nearBottom : stick.current || nearBottom;
+  };
+
+  /** Undoes any layout shift under the remembered rows, keeping whatever scrolling the user did since. */
+  const restore = useCallback((el: HTMLElement) => {
+    const a = anchor.current;
+    const kept = a?.rows.find(({ row }) => row.isConnected && inFlow(row));
+    if (!a || !kept) return;
+    const want = kept.offset - (el.scrollTop - a.scrollTop);
+    const now = kept.row.getBoundingClientRect().top - el.getBoundingClientRect().top;
+    const shift = now - want;
+    if (Math.abs(shift) >= 1) el.scrollTop += shift;
+  }, []);
+
+  /** Puts the view back where the reader expects it after content or size changed. */
+  const settle = useCallback(() => {
+    const el = ref.current;
+    if (!el) return;
+    noticeUserScroll(el);
+    if (stick.current) el.scrollTop = el.scrollHeight;
+    else restore(el);
+    remember();
+  }, [remember, restore]);
 
   const onScroll = useCallback(() => {
     const el = ref.current;
     if (!el) return;
-    stick.current = atBottom(el);
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < STICK_SLACK;
+    // Moving down (a smooth "Jump to latest", or our own anchor correction) never unsticks.
+    stick.current = el.scrollTop < seen.current.scrollTop ? nearBottom : stick.current || nearBottom;
     if (stick.current) setShowJump(false);
-  }, []);
+    // Layout may have shifted since the last look (an image decoded) with the resize callback
+    // still to come; correct it before re-reading the anchor, or the shift becomes the new normal.
+    else restore(el);
+    remember();
+  }, [remember, restore]);
 
   useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    if (prevHeight.current !== null) {
-      // Older messages were prepended: keep the same content under the viewport.
-      el.scrollTop += el.scrollHeight - prevHeight.current;
-      prevHeight.current = null;
-      return;
-    }
-    if (stick.current) el.scrollTop = el.scrollHeight;
-    else setShowJump(true);
-  }, [contentKey, liveMessage]);
+    settle();
+    if (!stick.current) setShowJump(true);
+  }, [contentKey, liveMessage, settle]);
 
-  // Images and late layout can grow the content without a new key.
+  // The last page removes the focused "Load earlier" button; keep keyboard focus at the reading
+  // position instead of letting it fall back to the top of the page.
+  useLayoutEffect(() => {
+    if (hasOlder || !loadButtonFocused.current) return;
+    loadButtonFocused.current = false;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    // The anchor may be the tail of a row above; give focus to the first row that starts on screen.
+    const rows = anchor.current?.rows.filter(({ row }) => row.isConnected) ?? [];
+    const row = (rows.find(({ offset }) => offset >= 0) ?? rows[0])?.row;
+    if (!(row instanceof HTMLElement)) return;
+    if (!row.hasAttribute("tabindex")) row.tabIndex = -1;
+    row.focus({ preventScroll: true });
+  }, [hasOlder]);
+
+  // Images, late layout and a resized window change sizes without a new key.
   useEffect(() => {
     const el = ref.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const inner = el.firstElementChild;
-    if (!inner) return;
-    const ro = new ResizeObserver(() => {
-      if (stick.current) el.scrollTop = el.scrollHeight;
-    });
-    ro.observe(inner);
+    const column = columnRef.current;
+    if (!el || !column || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => settle());
+    ro.observe(column);
+    ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [settle]);
 
   const loadOlder = () => {
-    if (ref.current) prevHeight.current = ref.current.scrollHeight;
+    // Two quick presses can both land before the busy state renders.
+    if (loadingOlder || loadRequested.current) return;
+    loadRequested.current = true;
+    requestAnimationFrame(() => (loadRequested.current = false));
+    // The reader is at the top asking for more: hold their place even when everything fits on screen.
+    stick.current = false;
+    remember();
     onLoadOlder();
   };
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
-      <div ref={ref} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto overscroll-contain" aria-live="off">
-        <div className="mx-auto flex w-full max-w-[840px] flex-col gap-5 px-4 py-4 shell:px-6 shell:py-6">
-          {header}
+      <div ref={ref} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]" aria-live="off">
+        <div ref={columnRef} className="mx-auto flex w-full max-w-[840px] flex-col gap-5 px-4 py-4 shell:px-6 shell:py-6">
+          {header && <div data-scroll-skip="">{header}</div>}
           {hasOlder && (
-            <div className="flex justify-center">
-              <Button size="sm" loading={loadingOlder} onClick={loadOlder}>
+            <div data-scroll-skip="" className="flex justify-center">
+              {/* Not `loading`: that disables the button, and a disabled button drops keyboard focus. */}
+              <Button
+                size="sm"
+                icon={loadingOlder ? <Spinner /> : undefined}
+                aria-busy={loadingOlder || undefined}
+                aria-disabled={loadingOlder || undefined}
+                onClick={loadOlder}
+                onFocus={() => (loadButtonFocused.current = true)}
+                onBlur={() => (loadButtonFocused.current = false)}
+              >
                 Load earlier messages
               </Button>
             </div>
@@ -96,6 +222,8 @@ export function ThreadScroller({
               const el = ref.current;
               if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
               stick.current = true;
+              // A scroll event still queued from before the click must not read as scrolling away.
+              remember();
               setShowJump(false);
             }}
           >
