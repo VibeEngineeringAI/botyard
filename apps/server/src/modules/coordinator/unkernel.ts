@@ -33,6 +33,8 @@ export function shirudoLauncher(mode: string | undefined) {
 export class UnkernelProvider implements ComputerProvider {
   readonly name = "unkernel";
   private readonly children = new Set<ChildProcess>();
+  /** When the host lease last renewed through `renewHostLease` runs out (epoch ms). */
+  private hostLeaseExpiresAt?: number;
   private readonly network: () => Promise<NetPolicySpec>;
   private readonly launcher?: string;
   private readonly alpineCpus: 1 | 2;
@@ -45,8 +47,9 @@ export class UnkernelProvider implements ComputerProvider {
     this.requireChromium = requireChromium;
   }
   renewHostLease(remainingMs: number) {
+    this.hostLeaseExpiresAt = Date.now() + remainingMs;
     for (const child of this.children) {
-      if (child.connected) child.send({ op: "watchdog", expiresAt: Date.now() + remainingMs });
+      if (child.connected) child.send({ op: "watchdog", expiresAt: this.hostLeaseExpiresAt });
     }
   }
   async boot(spec: ComputerSpec, disk: string, signal: AbortSignal, options: { keepFreeBytes?: number } = {}): Promise<Guest> {
@@ -64,7 +67,11 @@ export class UnkernelProvider implements ComputerProvider {
       env.BOTYARD_WORKER_NODE = process.execPath;
     }
     // Its own process group, so killing it also kills the file system tools it runs (see `kill`).
-    const child = fork(new URL("./kernel-child.ts", import.meta.url), {
+    // The child's first watchdog follows the host lease as last renewed, which a slow start
+    // (network policy, image checks) may already have used part of. An argument, so the
+    // child's environment stays the fixed list it is given.
+    const watchdogArgs = this.hostLeaseExpiresAt === undefined ? [] : [`--watchdog-expires-at=${this.hostLeaseExpiresAt}`];
+    const child = fork(new URL("./kernel-child.ts", import.meta.url), watchdogArgs, {
       execPath: this.launcher ?? process.execPath, execArgv: [], env, stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "advanced",
       detached: true,
     });

@@ -29,3 +29,19 @@ it.skipIf(process.platform !== "linux")("consumes queued host renewals after a s
     await closed;
   }
 });
+
+it.skipIf(process.platform !== "linux")("starts its watchdog at the host lease the parent last renewed", async () => {
+  const started = Date.now();
+  const child = fork(new URL("./kernel-child.ts", import.meta.url), [`--watchdog-expires-at=${started + 500}`], {
+    execArgv: [], env: { BOTYARD_WORKER_DIRECTORY: "/unused" },
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
+  });
+  const closed = once(child, "close");
+  try {
+    expect(await closed).toEqual([72, null]);
+    expect(Date.now() - started).toBeLessThan(10_000);
+  } finally {
+    child.kill("SIGKILL");
+    await closed;
+  }
+});

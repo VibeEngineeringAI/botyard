@@ -145,7 +145,8 @@ function armWatchdog(expiresAt: number) {
     pendingExit = setImmediate(() => process.exit(72));
   }, Math.max(1, expiresAt - Date.now()));
 }
-armWatchdog(Date.now() + 25_000);
+const leaseArg = process.argv.find(arg => arg.startsWith("--watchdog-expires-at="));
+armWatchdog(Math.min(Date.now() + 25_000, Number(leaseArg?.slice("--watchdog-expires-at=".length)) || Infinity));
 process.on("disconnect", () => process.exit(73));
 // Whichever way this process exits (the watchdog, a lost parent), a file system tool it
 // started goes with it rather than running on against the disk image. A SIGKILL from the
