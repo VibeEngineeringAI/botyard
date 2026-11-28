@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
-import type { Routine, RoutineInput, RoutineTrigger } from "@botyard/core";
+import { useCallback, useMemo, useState, type ReactNode } from "react";
+import type { Routine, RoutineInput, RoutinePatch, RoutineTrigger } from "@botyard/core";
 import { api, errorMessage, type List } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
@@ -12,7 +12,7 @@ import { useBotMap } from "../computers/hooks.ts";
 import { BackToList } from "./AutomationColumn.tsx";
 import { CronField, type CronValidity } from "./CronField.tsx";
 import { createKeys, createRoutine } from "./createRoutine.ts";
-import { browserTimeZone } from "./model.ts";
+import { browserTimeZone, updateRoutine, useRoutineDetail } from "./model.ts";
 import { OthersItemNote, useOwnership } from "./ownership.tsx";
 import { RunHistory } from "./RunHistory.tsx";
 import { activeBots } from "../bots/archive.tsx";
@@ -56,6 +56,52 @@ export function toInput(d: RoutineDraft): RoutineInput {
 
 const same = (a: RoutineDraft, b: RoutineDraft) => JSON.stringify(a) === JSON.stringify(b);
 
+/**
+ * Only what this editor changed since `base` (the routine as it loaded). Saving
+ * then leaves fields someone else changed in the meantime alone, and the server
+ * keeps the schedule's due time unless the trigger or switch is part of the save.
+ */
+export function patchFrom(base: RoutineDraft, draft: RoutineDraft): RoutinePatch {
+  const before = toInput(base);
+  const after = toInput(draft);
+  const patch: RoutinePatch = {};
+  if (after.name !== before.name) patch.name = after.name;
+  if (after.botId !== before.botId) patch.botId = after.botId;
+  if (after.prompt !== before.prompt) patch.prompt = after.prompt;
+  if (JSON.stringify(after.trigger) !== JSON.stringify(before.trigger)) patch.trigger = after.trigger;
+  if (after.enabled !== before.enabled) patch.enabled = after.enabled;
+  return patch;
+}
+
+const TRIGGER_FIELDS = ["triggerType", "cron", "timezone", "endpointId"] as const;
+const isTriggerField = (k: keyof RoutineDraft) => (TRIGGER_FIELDS as readonly string[]).includes(k);
+
+/** The fields this form changed. They are laid over whatever version of the routine the form shows. */
+export type RoutineEdits = Partial<RoutineDraft>;
+
+/**
+ * Records one field edit. The trigger is one value (as it is on the server), so
+ * editing any part of it takes all of it from `shown`: someone else's later
+ * trigger change then never mixes with this one.
+ */
+export function editField<K extends keyof RoutineDraft>(edits: RoutineEdits, shown: RoutineDraft, k: K, v: RoutineDraft[K]): RoutineEdits {
+  const next: RoutineEdits = { ...edits, [k]: v };
+  if (isTriggerField(k)) for (const t of TRIGGER_FIELDS) if (t !== k) (next as Record<string, unknown>)[t] = shown[t];
+  return next;
+}
+
+/**
+ * The edits still unsaved once `sent` is saved: those made while the save was in
+ * flight, including ones that put a field back to its earlier value.
+ */
+export function editsAfterSave(edits: RoutineEdits, sent: RoutineDraft): RoutineEdits {
+  const out: RoutineEdits = {};
+  const changed = (k: keyof RoutineDraft) => k in edits && edits[k] !== sent[k];
+  for (const k of ["name", "botId", "prompt", "enabled"] as const) if (changed(k)) (out as Record<string, unknown>)[k] = edits[k];
+  if (TRIGGER_FIELDS.some(changed)) for (const t of TRIGGER_FIELDS) (out as Record<string, unknown>)[t] = edits[t];
+  return out;
+}
+
 /** `promptHidden`: an admin editing someone else's routine whose instructions the server did not send. */
 export function validateDraft(d: RoutineDraft, cron: CronValidity, promptHidden = false): Partial<Record<keyof RoutineDraft, string>> {
   const e: Partial<Record<keyof RoutineDraft, string>> = {};
@@ -74,7 +120,7 @@ export function validateDraft(d: RoutineDraft, cron: CronValidity, promptHidden 
 /** /routines/$routineId */
 export function RoutineDetailPage() {
   const { routineId } = useParams({ strict: false }) as { routineId: string };
-  const query = useQuery({ queryKey: qk.routines.detail(routineId), queryFn: () => api.routines.get(routineId) });
+  const query = useRoutineDetail(routineId);
   if (query.isPending) {
     return (
       <main className="flex min-w-0 flex-1 flex-col bg-ground">
@@ -105,8 +151,9 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
   const navigate = useNavigate();
   const { bots, byId } = useBotMap();
   const webhooks = useQuery({ queryKey: qk.webhooks.list, queryFn: api.webhooks.list });
-  const [draft, setDraft] = useState<RoutineDraft>(() => draftFrom(routine));
-  const [base, setBase] = useState<RoutineDraft>(() => draftFrom(routine));
+  const [edits, setEdits] = useState<RoutineEdits>({});
+  // What this form just saved, shown over `routine` until the cache moves on from that copy.
+  const [justSaved, setJustSaved] = useState<{ over: Routine; values: RoutineEdits }>();
   const [cronValidity, setCronValidity] = useState<CronValidity>("pending");
   const [showErrors, setShowErrors] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -115,28 +162,21 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
   // An admin may get someone else's routine without its instructions; then they are left untouched.
   const promptHidden = !!routine && owner.othersItem && !routine.prompt;
 
+  // The form shows the newest routine the cache has (someone else's saves included) with this form's edits on top.
   // A new routine defaults to the first bot once bots have loaded.
-  useEffect(() => {
-    const first = activeBots(bots)[0];
-    if (!routine && !draft.botId && first) {
-      setDraft((d) => ({ ...d, botId: first.id }));
-      setBase((d) => ({ ...d, botId: first.id }));
-    }
-  }, [routine, draft.botId, bots]);
-  // Someone else changed the routine (or the enabled switch in the list did): take it if the form is untouched.
-  useEffect(() => {
-    if (!routine) return;
-    const next = draftFrom(routine);
-    if (!same(next, base)) {
-      setDraft((d) => (same(d, base) ? next : { ...d, enabled: next.enabled }));
-      setBase(next);
-    }
-  }, [routine, base]);
+  const firstBot = activeBots(bots)[0]?.id;
+  const base = useMemo(
+    () => (routine ? { ...draftFrom(routine), ...(justSaved?.over === routine ? justSaved.values : {}) } : draftFrom(undefined, { botId: firstBot })),
+    [routine, justSaved, firstBot],
+  );
+  const draft: RoutineDraft = { ...base, ...edits };
 
   const errors = validateDraft(draft, cronValidity, promptHidden);
-  const dirty = !routine || !same(draft, base);
-  const { leaving, dialog } = useUnsavedChanges(!same(draft, base), "Your unsaved routine changes will be lost.");
-  const set = <K extends keyof RoutineDraft>(k: K, v: RoutineDraft[K]) => setDraft((d) => ({ ...d, [k]: v }));
+  // Compared as a patch, so values the form hides (a schedule while the trigger is Manual) don't count.
+  const changed = routine ? Object.keys(patchFrom(base, draft)).length > 0 : !same(draft, base);
+  const dirty = !routine || changed;
+  const { leaving, dialog } = useUnsavedChanges(changed, "Your unsaved routine changes will be lost.");
+  const set = <K extends keyof RoutineDraft>(k: K, v: RoutineDraft[K]) => setEdits((e) => editField(e, { ...base, ...e }, k, v));
   const err = (k: keyof RoutineDraft) => (showErrors ? errors[k] : undefined);
 
   // One idempotency key per new-routine form, so a retry after a lost answer cannot make a second routine.
@@ -146,23 +186,31 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
     // Sent now or failed now, never queued: a save paused while offline would replay on reconnect over
     // edits made since, or after the author discarded the draft and left.
     networkMode: "always",
-    mutationFn: (sent: RoutineDraft) => {
-      const input = toInput(sent);
-      if (!routine) return createRoutine(input, createKey.keyFor(input));
-      const { prompt, ...rest } = input;
-      return api.routines.update(routine.id, promptHidden ? rest : { ...rest, prompt });
+    mutationFn: async ({ draft: sent, base: from }: { draft: RoutineDraft; base: RoutineDraft }) => {
+      if (!routine) {
+        const input = toInput(sent);
+        return createRoutine(input, createKey.keyFor(input));
+      }
+      const { prompt, ...rest } = patchFrom(from, sent);
+      return (await updateRoutine(client, routine.id, promptHidden || prompt === undefined ? rest : { ...rest, prompt })).saved;
     },
-    onSuccess: (saved) => {
-      client.setQueryData(qk.routines.detail(saved.id), saved);
+    onSuccess: (saved, { draft: sent, base: from }) => {
       void client.invalidateQueries({ queryKey: qk.routines.list });
       setShowErrors(false);
       if (routine) {
-        const d = draftFrom(saved);
-        setBase(d);
-        setDraft(d);
+        // Until the cache moves past the copy shown now (to this answer, or to a re-read when another
+        // answer overlapped it), show the saved values for the fields this save changed.
+        const savedDraft = draftFrom(saved);
+        const values: RoutineEdits = {};
+        for (const k of Object.keys(savedDraft) as (keyof RoutineDraft)[]) {
+          if (sent[k] !== from[k]) (values as Record<string, unknown>)[k] = savedDraft[k];
+        }
+        setJustSaved({ over: routine, values });
+        // Edits made while the save was in flight stay in the form.
+        setEdits((current) => editsAfterSave(current, sent));
       }
     },
-    onError: (error, sent) => createKey.failed(error, toInput(sent)),
+    onError: (error, { draft: sent }) => createKey.failed(error, toInput(sent)),
   });
   const run = useMutation({
     mutationFn: () => api.routines.run(routine!.id),
@@ -189,7 +237,7 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
     if (Object.keys(errors).length === 0) {
       // Per-call callbacks: TanStack drops them once this editor has unmounted, so a save that answers after
       // the author left neither toasts nor pulls them back to the routine.
-      save.mutate(draft, {
+      save.mutate({ draft, base }, {
         onSuccess: (saved) => {
           if (routine) {
             toast.success("Routine saved.");
@@ -316,7 +364,7 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
               timezone={draft.timezone}
               showErrors={showErrors}
               onValidity={onValidity}
-              onChange={({ cron, timezone }) => setDraft((d) => ({ ...d, cron, timezone }))}
+              onChange={({ cron, timezone }) => setEdits((e) => ({ ...editField(e, { ...base, ...e }, "cron", cron), timezone }))}
             />
           )}
           {draft.triggerType === "webhook" && (

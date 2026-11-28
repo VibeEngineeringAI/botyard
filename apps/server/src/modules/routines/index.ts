@@ -14,7 +14,7 @@ import { createRuns, getRoutine } from "./runs.ts";
  * same transaction as the write: a bot archived after this read fails the write
  * instead of getting an enabled routine past the archive's pause.
  */
-async function validate(ctx: AppContext, routine: Routine): Promise<{ routine: Routine; botCheck: TransactOp }> {
+async function validate(ctx: AppContext, routine: Routine, previous?: Routine): Promise<{ routine: Routine; botCheck: TransactOp }> {
   const bot = await ctx.docs.get<Bot>(keys.workspace, keys.bot(routine.botId));
   if (!bot) {
     throw new HttpError(400, "invalid_bot", "The selected bot does not exist.");
@@ -27,9 +27,24 @@ async function validate(ctx: AppContext, routine: Routine): Promise<{ routine: R
     const cron = schedule(routine.trigger.cron, routine.trigger.timezone);
     checkFrequency(routine.trigger.cron);
     const next = nextTime(cron, ctx.now());
-    if (routine.enabled) routine.nextRunAt = next;
+    if (routine.enabled) routine.nextRunAt = keepsSchedule(previous, routine) ? previous!.nextRunAt : next;
   }
   return { routine, botCheck: { type: "check", sk: keys.bot(routine.botId), condition: { version: bot.version } } };
+}
+
+/**
+ * Whether an edit leaves the schedule alone: the routine was already on the
+ * same cron and timezone, and stays enabled. Then it keeps its next due time,
+ * even one already past that the scheduler has not picked up yet; recomputing
+ * it from now would skip that occurrence.
+ */
+function keepsSchedule(previous: Routine | undefined, routine: Routine): boolean {
+  const before = previous?.trigger;
+  const after = routine.trigger;
+  return (
+    previous !== undefined && previous.enabled && routine.enabled && previous.nextRunAt !== undefined &&
+    before?.type === "schedule" && after.type === "schedule" && before.cron === after.cron && before.timezone === after.timezone
+  );
 }
 
 function list(ctx: AppContext) {
@@ -292,15 +307,28 @@ const routines: ServerModule = {
     app.patch("/api/routines/:id", async (c) => {
       // The create schema defaults enabled to true. PATCH must preserve an omitted value.
       const patch = await readJson(c, RoutinePatch.extend({ enabled: z.boolean().optional() }));
-      const doc = await ownedRoutine(ctx, c, c.req.param("id"));
-      const next: Routine = { ...doc.data, ...patch, updatedAt: ctx.now() };
-      // Someone switched it on or off themselves: restoring the bot no longer decides it.
-      // (Editors resend the unchanged value with every save; that is not a choice.)
-      if (patch.enabled !== undefined && patch.enabled !== doc.data.enabled) delete next.pausedByArchive;
-      const { routine, botCheck } = await validate(ctx, next);
-      await ctx.docs.transact(keys.workspace, [botCheck, { type: "put", sk: doc.sk, data: routine, condition: { version: doc.version } }]);
-      changed(routine.id);
-      return c.json(routine);
+      // Only the fields in the patch change. If the routine changed since it was read (another
+      // editor saved, the scheduler started a run, its bot was archived), apply the patch again
+      // to the newer version instead of overwriting that change with the old one.
+      for (let attempt = 0; ; attempt++) {
+        const doc = await ownedRoutine(ctx, c, c.req.param("id"));
+        const next: Routine = { ...doc.data, ...patch, updatedAt: ctx.now() };
+        // Someone switched it on or off themselves: restoring the bot no longer decides it.
+        // (An unchanged value resent with a save is not a choice.)
+        if (patch.enabled !== undefined && patch.enabled !== doc.data.enabled) delete next.pausedByArchive;
+        // The pause belongs to the bot that was archived. Moved to another bot, the routine stays off,
+        // and restoring that other bot (archived later or not) must not turn it on.
+        if (patch.botId !== undefined && patch.botId !== doc.data.botId) delete next.pausedByArchive;
+        const { routine, botCheck } = await validate(ctx, next, doc.data);
+        try {
+          await ctx.docs.transact(keys.workspace, [botCheck, { type: "put", sk: doc.sk, data: routine, condition: { version: doc.version } }]);
+        } catch (error) {
+          if (error instanceof ConditionFailedError && attempt < 5) continue;
+          throw error;
+        }
+        changed(routine.id);
+        return c.json(routine);
+      }
     });
     app.delete("/api/routines/:id", async (c) => {
       const doc = await ownedRoutine(ctx, c, c.req.param("id"));
