@@ -52,7 +52,8 @@ export function ModelSection({
         {(
           [
             ["policy", "Use a model policy", "The policy picks a model for each turn from how complex it looks."],
-            ["pinned", "Pin a specific model", "Always this model, with fallbacks in order when it fails."],
+            // The server still routes a pinned bot through the workspace default policy first (see routeCandidates).
+            ["pinned", "Pin a specific model", "The workspace default policy's models come first. This model, then its fallbacks in order, are used when the policy offers none or they fail."],
           ] as const
         ).map(([mode, label, hint]) => (
           <label

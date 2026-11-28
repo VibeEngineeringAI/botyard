@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { CompactionSettings, ComplexitySettings, ModelPolicy, ModelProfile, ReviewSettings } from "@botyard/core";
 import { cn } from "../../lib/cn.ts";
 import { Card, Input, Switch } from "../../ui/index.ts";
@@ -7,6 +7,13 @@ import { ThresholdSlider } from "./ScoreTrack.tsx";
 
 /** Reports which number fields currently hold something that can't be saved. */
 export type InvalidReporter = (key: string, invalid: boolean) => void;
+
+/**
+ * A count per field key. Bumping a field's count makes its input drop whatever
+ * text it holds and show the stored value, even when that value did not change
+ * (taking the other admin's version of a field that holds text not yet valid).
+ */
+export const FieldResets = createContext<Readonly<Record<string, number>>>({});
 
 /** A setting: label and one plain line on the left, the control on the right (stacked when narrow). */
 function Row({ label, hint, children }: { label: string; hint: ReactNode; children: ReactNode }) {
@@ -21,9 +28,20 @@ function Row({ label, hint, children }: { label: string; hint: ReactNode; childr
   );
 }
 
+/** Whether `text` is a number the field may pass up, in shown units. */
+function accepts(text: string, min: number, max: number, integer: boolean): boolean {
+  const n = Number(text);
+  return text.trim() !== "" && Number.isFinite(n) && n >= min && n <= max && (!integer || Number.isInteger(n));
+}
+
+/** Shown units back to stored units, without float noise such as 57 / 100 = 0.5700000000000001. */
+const toStored = (n: number, scale: number) => (scale === 1 ? n : Number((n / scale).toPrecision(12)));
+
 /**
  * An integer (or decimal) input that keeps what was typed while it is not a
- * valid value, shows why, and only passes valid values up.
+ * valid value, shows why, and only passes valid values up. Invalid text stays
+ * (and keeps the form from saving) after the field loses focus: it is never
+ * swapped for the last valid value, which would save something nobody typed.
  */
 function NumberField({
   value,
@@ -50,15 +68,27 @@ function NumberField({
   scale?: number;
 }) {
   const id = useId();
-  const shown = String(Math.round(value * scale * 1000) / 1000);
-  const [text, setText] = useState(shown);
-  const [focused, setFocused] = useState(false);
-  useEffect(() => {
-    if (!focused) setText(shown);
-  }, [shown, focused]);
-  const parsed = Number(text);
   const integer = step >= 1;
-  const valid = text.trim() !== "" && Number.isFinite(parsed) && parsed >= min && parsed <= max && (!integer || Number.isInteger(parsed));
+  const shown = String(Number((value * scale).toPrecision(12)));
+  const [text, setText] = useState(shown);
+  // Follow the stored value when something else changes it, but never replace
+  // what was typed because of a value this field passed up itself.
+  const [lastValue, setLastValue] = useState(value);
+  const [committed, setCommitted] = useState<number | null>(null);
+  if (value !== lastValue) {
+    setLastValue(value);
+    if (value !== committed) setText(shown);
+    // Only the change this field itself just passed up is skipped; any later one is followed.
+    setCommitted(null);
+  }
+  const reset = useContext(FieldResets)[fieldKey] ?? 0;
+  const [lastReset, setLastReset] = useState(reset);
+  if (reset !== lastReset) {
+    setLastReset(reset);
+    setText(shown);
+    setCommitted(null);
+  }
+  const valid = accepts(text, min, max, integer);
   useEffect(() => {
     onInvalid(fieldKey, !valid);
   }, [valid, fieldKey, onInvalid]);
@@ -75,12 +105,17 @@ function NumberField({
           inputMode={integer ? "numeric" : "decimal"}
           className="text-right font-mono"
           value={text}
-          onFocus={() => setFocused(true)}
-          onBlur={() => setFocused(false)}
+          onBlur={() => {
+            // Tidy a valid entry ("05" -> "5"); leave an invalid one for the person to fix.
+            if (valid && toStored(Number(text), scale) === value) setText(shown);
+          }}
           onChange={(e) => {
             setText(e.target.value);
-            const n = Number(e.target.value);
-            if (e.target.value.trim() !== "" && Number.isFinite(n) && n >= min && n <= max && (!integer || Number.isInteger(n))) onChange(n / scale);
+            if (!accepts(e.target.value, min, max, integer)) return;
+            const n = toStored(Number(e.target.value), scale);
+            if (n === value) return;
+            setCommitted(n);
+            onChange(n);
           }}
         />
         </span>
@@ -98,6 +133,24 @@ function NumberField({
 
 export function ComplexityForm({ value, onChange, onInvalid }: { value: ComplexitySettings; onChange: (v: ComplexitySettings) => void; onInvalid: InvalidReporter }) {
   const set = <K extends keyof ComplexitySettings>(k: K, v: ComplexitySettings[K]) => onChange({ ...value, [k]: v });
+  const bandRow = useRef<HTMLDivElement>(null);
+  const [bandInvalid, setBandInvalid] = useState(false);
+  const reportInvalid = useCallback<InvalidReporter>(
+    (key, bad) => {
+      if (key === "uncertainBand") setBandInvalid(bad);
+      onInvalid(key, bad);
+    },
+    [onInvalid],
+  );
+  const setJudge = (judge: ComplexitySettings["judge"]) => {
+    // Hiding the band while it holds text that cannot be saved would keep the
+    // last valid value typed on the way to it. Stay until it is fixed.
+    if (bandInvalid && judge !== "uncertain") {
+      bandRow.current?.querySelector<HTMLElement>("input")?.focus();
+      return;
+    }
+    set("judge", judge);
+  };
   const thresholdsLabel = useId();
   const judgeLabel = useId();
   const off = !value.enabled;
@@ -146,7 +199,7 @@ export function ComplexityForm({ value, onChange, onInvalid }: { value: Complexi
               ] as const
             ).map(([k, label, hint]) => (
               <label key={k} className={cn("flex flex-1 cursor-pointer items-start gap-2.5 rounded-control border border-line px-3 py-2 touch-target", value.judge === k && "border-accent")}>
-                <input type="radio" name={judgeLabel} className="mt-0.5 accent-(--accent)" checked={value.judge === k} onChange={() => set("judge", k)} />
+                <input type="radio" name={judgeLabel} className="mt-0.5 accent-(--accent)" checked={value.judge === k} onChange={() => setJudge(k)} />
                 <span className="flex flex-col">
                   <span className="text-[13px] font-medium">{label}</span>
                   <span className="text-[12px] text-subtle">{hint}</span>
@@ -155,11 +208,12 @@ export function ComplexityForm({ value, onChange, onInvalid }: { value: Complexi
             ))}
           </div>
           {value.judge === "uncertain" && (
+            <div ref={bandRow}>
             <Row label="Unsure means within" hint="Of either threshold. Shown hatched on the track above.">
               <NumberField
                 label="Uncertainty band"
                 fieldKey="uncertainBand"
-                onInvalid={onInvalid}
+                onInvalid={reportInvalid}
                 min={0}
                 max={0.5}
                 step={0.01}
@@ -168,6 +222,7 @@ export function ComplexityForm({ value, onChange, onInvalid }: { value: Complexi
                 suffix="±"
               />
             </Row>
+            </div>
           )}
         </div>
         <Row label="Step down after" hint="Easier turns in a row before a conversation drops a tier. Stepping up is immediate.">
@@ -215,10 +270,10 @@ export function ReviewForm({ value, onChange, onInvalid }: { value: ReviewSettin
             <NumberField label="Stop waiting after" fieldKey="forceAfterMessages" onInvalid={onInvalid} min={2} max={2000} value={value.forceAfterMessages} onChange={(v) => set("forceAfterMessages", v)} suffix="messages" />
           </Row>
           <Row label="Rewrite instructions when" hint="How sure the reviewer must be that the manager asked for a lasting change.">
-            <NumberField label="Rewrite instructions when" fieldKey="instructionsThreshold" onInvalid={onInvalid} min={0} max={100} scale={100} value={value.instructionsThreshold} onChange={(v) => set("instructionsThreshold", v)} suffix="% sure" />
+            <NumberField label="Rewrite instructions when" fieldKey="instructionsThreshold" step={0.01} onInvalid={onInvalid} min={0} max={100} scale={100} value={value.instructionsThreshold} onChange={(v) => set("instructionsThreshold", v)} suffix="% sure" />
           </Row>
           <Row label="Compact when" hint="How sure the reviewer must be that a summary of the older messages is enough.">
-            <NumberField label="Compact when" fieldKey="compactionThreshold" onInvalid={onInvalid} min={0} max={100} scale={100} value={value.compactionThreshold} onChange={(v) => set("compactionThreshold", v)} suffix="% sure" />
+            <NumberField label="Compact when" fieldKey="compactionThreshold" step={0.01} onInvalid={onInvalid} min={0} max={100} scale={100} value={value.compactionThreshold} onChange={(v) => set("compactionThreshold", v)} suffix="% sure" />
           </Row>
           <Row label="Only consider compacting above" hint="Below this many older tokens the saving is not worth the rewrite, so the question is not asked.">
             <NumberField label="Only consider compacting above" fieldKey="minCompactTokens" onInvalid={onInvalid} min={0} max={1_000_000} value={value.minCompactTokens} onChange={(v) => set("minCompactTokens", v)} suffix="tokens" />
@@ -264,7 +319,7 @@ export function CompactionForm({
               </>
             }
           >
-            <NumberField label="Compact at" fieldKey="triggerRatio" onInvalid={onInvalid} min={20} max={95} scale={100} value={value.triggerRatio} onChange={(v) => set("triggerRatio", v)} suffix="%" />
+            <NumberField label="Compact at" fieldKey="triggerRatio" step={0.01} onInvalid={onInvalid} min={20} max={95} scale={100} value={value.triggerRatio} onChange={(v) => set("triggerRatio", v)} suffix="%" />
           </Row>
           <Row label="Always keep verbatim" hint="The latest messages are never summarised.">
             <NumberField label="Always keep verbatim" fieldKey="keepRecentMessages" onInvalid={onInvalid} min={2} max={100} value={value.keepRecentMessages} onChange={(v) => set("keepRecentMessages", v)} suffix="messages" />

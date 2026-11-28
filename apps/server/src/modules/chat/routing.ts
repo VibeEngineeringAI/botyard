@@ -16,6 +16,7 @@ import {
   type ComplexityTier,
   type ModelPolicy,
   type ModelProfile,
+  type ResolvedModels,
   type RoutingDecision,
   type TaskKind,
 } from "@botyard/core";
@@ -64,6 +65,27 @@ function noCandidates() {
   return new HttpError(503, "not_configured", memberErrorSentence("not_configured"));
 }
 
+/** Where one tier's candidates come from: the models service for a real turn, a chosen policy for a preview. */
+export type Resolver = (task: TaskKind, tier: ComplexityTier) => Promise<ResolvedModels>;
+
+/**
+ * The plan a resolver gives: each tier from `tier` up (light tasks: `standard` only) in step-up order,
+ * and a bot without a policy keeping its cheap model first for light work. May be empty.
+ */
+export async function planWith(bot: Pick<Bot, "routing"> | null, task: TaskKind, tier: ComplexityTier, resolve: Resolver): Promise<Plan> {
+  const tiers = isTiered(task) ? COMPLEXITY_ORDER.slice(tierIndex(tier)) : (["standard"] as ComplexityTier[]);
+  const resolved = await Promise.all(tiers.map(async (t) => ({ tier: t, result: await resolve(task, t) })));
+  const policy = resolved[0]?.result.policy;
+  let candidates = stepUpOrder(resolved.map(({ tier: t, result }) => ({ tier: t, candidates: result.candidates })));
+  // Light work on a bot without a policy keeps using its cheap model first.
+  const cheap = bot?.routing?.cheap;
+  if (!policy && !isTiered(task) && cheap) {
+    const preferred = candidates.find(candidate => candidate.provider === cheap.provider && candidate.model === cheap.model);
+    if (preferred) candidates = dedupe([preferred, ...candidates]);
+  }
+  return policy ? { policy, candidates } : { candidates };
+}
+
 export async function planFor(ctx: AppContext, bot: Bot, task: TaskKind, tier: ComplexityTier): Promise<Plan> {
   const models = ctx.services.models;
   const fallback = async (): Promise<Plan> => {
@@ -72,24 +94,15 @@ export async function planFor(ctx: AppContext, bot: Bot, task: TaskKind, tier: C
     return { candidates };
   };
   if (!models) return fallback();
-  const tiers = isTiered(task) ? COMPLEXITY_ORDER.slice(tierIndex(tier)) : (["standard"] as ComplexityTier[]);
-  let resolved;
+  let plan: Plan;
   try {
-    resolved = await Promise.all(tiers.map(async (t) => ({ tier: t, result: await models.resolve(bot.id, task, t) })));
+    plan = await planWith(bot, task, tier, (t, level) => models.resolve(bot.id, t, level));
   } catch (error) {
     ctx.log("chat", "could not resolve models; using the bot's pinned routing", { botId: bot.id, task, error: String(error) });
     return fallback();
   }
-  const policy = resolved[0]?.result.policy;
-  let candidates = stepUpOrder(resolved.map(({ tier: t, result }) => ({ tier: t, candidates: result.candidates })));
-  // Light work on a bot without a policy keeps using its cheap model first.
-  const cheap = bot.routing?.cheap;
-  if (!policy && !isTiered(task) && cheap) {
-    const preferred = candidates.find(candidate => candidate.provider === cheap.provider && candidate.model === cheap.model);
-    if (preferred) candidates = dedupe([preferred, ...candidates]);
-  }
-  if (!candidates.length) candidates = (await fallback()).candidates;
-  return policy ? { policy, candidates } : { candidates };
+  if (!plan.candidates.length) return { ...plan, ...(await fallback()) };
+  return plan;
 }
 
 export async function policyFor(ctx: AppContext, botId: string): Promise<ModelPolicy | undefined> {
@@ -169,32 +182,7 @@ export function recordDecision(ctx: AppContext, decision: RoutingDecision): Prom
     .finally(() => clearTimeout(timer));
 }
 
-// --- Policy resolution for previews ----------------------------------------------
-
-/** Tiers in the order a policy looks for models: the tier itself, then higher ones, then lower ones. */
-function nearestTiers(tier: ComplexityTier): ComplexityTier[] {
-  const at = tierIndex(tier);
-  return [tier, ...COMPLEXITY_ORDER.slice(at + 1), ...COMPLEXITY_ORDER.slice(0, at).reverse()];
-}
-
-/** A policy's candidates for (task, tier), following the rules documented on `ModelPolicy.tasks`. */
-export function policyCandidates(policy: ModelPolicy, task: TaskKind, tier: ComplexityTier, profiles: Map<string, ModelProfile>): Candidate[] {
-  const route = policy.tasks[task] ?? policy.tasks.chat;
-  if (!route) return [];
-  for (const t of isTiered(task) ? nearestTiers(tier) : ["standard"] as const) {
-    const enabled = route[t].map((id) => profiles.get(id)).filter((profile): profile is ModelProfile => Boolean(profile?.enabled));
-    if (enabled.length) {
-      return enabled.map((profile) => ({
-        profileId: profile.id,
-        provider: profile.provider,
-        model: profile.model,
-        contextTokens: profile.contextTokens,
-        ...(profile.price ? { price: profile.price } : {}),
-      }));
-    }
-  }
-  return [];
-}
+// --- Previews ---------------------------------------------------------------------
 
 export async function loadProfiles(ctx: AppContext, ids: Iterable<string>): Promise<Map<string, ModelProfile>> {
   const unique = [...new Set(ids)];
