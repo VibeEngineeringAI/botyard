@@ -847,20 +847,25 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
     writes = run.catch(() => undefined);
     return run;
   };
+  const abortTurn = () => ended.abort(new DOMException("The turn was stopped.", "AbortError"));
+  // Each record is looked at on its own, so one failed read never hides a stop the other found.
   const checkStop = () => {
     if (released || ended.signal.aborted) return;
     const asked = answer;
-    Promise.all([ctx.docs.get<StopRecord>(pk, STOP_SK), ctx.docs.get<StopRecord>(pk, answerStopKey(asked))]).then(([turn, one]) => {
-      if (released) return;
-      const stopped = turn?.data.holder === holder || (one?.data.holder === holder && one.data.answer === asked && answer === asked);
-      if (stopped) ended.abort(new DOMException("The turn was stopped.", "AbortError"));
-    }, (error) => ctx.log("chat", "could not look for a stop request", { conversationId, error: String(error) }));
+    const failed = (error: unknown) => ctx.log("chat", "could not look for a stop request", { conversationId, error: String(error) });
+    ctx.docs.get<StopRecord>(pk, STOP_SK).then((turn) => {
+      if (!released && turn?.data.holder === holder) abortTurn();
+    }, failed);
+    ctx.docs.get<StopRecord>(pk, answerStopKey(asked)).then((one) => {
+      if (!released && answer === asked && one?.data.holder === holder) abortTurn();
+    }, failed);
   };
   const unsubscribe = ctx.events.subscribe((event) => {
     if (event.type === "conversation.changed" && event.conversationId === conversationId && !event.messageOnly) checkStop();
   });
   const renew = setInterval(() => {
     rewrite().then(checkStop, (error) => {
+      if (released) return;
       clearInterval(renew);
       ended.abort(new DOMException("The conversation lock was lost.", "AbortError"));
       ctx.log("chat", "could not renew a conversation lock", { conversationId, error: String(error) });
@@ -906,7 +911,7 @@ export async function requestStop(
   ctx: AppContext,
   conversationId: string,
   userId: string,
-  only?: (turn: { botId?: string; answer?: string }) => boolean | Promise<boolean>,
+  only?: (turn: { botId?: string; answer: string }) => boolean | Promise<boolean>,
 ): Promise<boolean> {
   const pk = keys.messages(conversationId);
   const lock = await ctx.docs.get<LockRecord>(pk, LOCK_SK);
