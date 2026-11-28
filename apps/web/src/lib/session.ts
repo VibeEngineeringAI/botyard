@@ -3,10 +3,14 @@
  * listens, clears cached data and sends the person to the sign-in screen,
  * remembering where they were.
  */
-import { setSessionToken } from "./connection.ts";
+import { captureSession, isCurrentSession, nextSessionGeneration, setSessionToken, type SessionTicket } from "./connection.ts";
+
+export type { SessionTicket } from "./connection.ts";
+export { captureSession, isCurrentSession } from "./connection.ts";
 
 export type SignedOutReason = "expired" | "signed-out";
-type Listener = (reason: SignedOutReason) => void;
+/** `ended` is the session that just ended (its server), captured before anything was forgotten. */
+type Listener = (reason: SignedOutReason, ended: SessionTicket) => void;
 const listeners = new Set<Listener>();
 
 export function onSignedOut(listener: Listener): () => void {
@@ -19,19 +23,67 @@ export function onSignedOut(listener: Listener): () => void {
  * `signed-out` notice (which can arrive before the logout response) reads as
  * "you're signed out" rather than "your session ended".
  */
-let signingOut = false;
+let signingOut: number | null = null;
 export function beginSignOut(): () => void {
-  signingOut = true;
+  // Only the session that is signing itself out: a 401 in a session that comes after it is still "expired".
+  const mine = captureSession().generation;
+  signingOut = mine;
   return () => {
-    signingOut = false;
+    if (signingOut === mine) signingOut = null;
   };
 }
 
-/** Forgets this device's session and tells the app. */
-export function endSession(reason: SignedOutReason): void {
+/**
+ * Forgets this device's session and tells the app. With `from`, only when
+ * that is still the current session: a 401 or a sign-out that answers a
+ * request made before someone signed in again (or before the server changed)
+ * says nothing about the session this device has now. Returns whether it ended.
+ */
+export function endSession(reason: SignedOutReason, from?: SessionTicket): boolean {
+  if (from && !isCurrentSession(from)) return false;
+  const ended = captureSession();
   setSessionToken(null);
-  const why = signingOut ? "signed-out" : reason;
-  for (const l of listeners) l(why);
+  nextSessionGeneration();
+  const why = signingOut === ended.generation ? "signed-out" : reason;
+  for (const l of listeners) l(why, ended);
+  return true;
+}
+
+/** Thrown in place of a result that arrived after the session it was asked for had ended. Not shown to anyone. */
+export class SessionChangedError extends Error {
+  constructor() {
+    super("The session changed before this finished.");
+    this.name = "SessionChangedError";
+  }
+}
+
+export function isSessionChanged(err: unknown): boolean {
+  return err instanceof SessionChangedError;
+}
+
+/**
+ * Runs work for the current session and lets its outcome through only if
+ * that session is still current when it finishes; otherwise rejects with
+ * `SessionChangedError` (whether the work succeeded or failed), so callers
+ * neither cache another account's answer nor show its errors to someone else.
+ * Long preparation should pass `session.signal` along and call
+ * `assertCurrentSession(session)` before each request.
+ */
+export async function withinSession<T>(work: (session: SessionTicket) => Promise<T>): Promise<T> {
+  const session = captureSession();
+  let result: T;
+  try {
+    result = await work(session);
+  } catch (err) {
+    if (!isCurrentSession(session)) throw new SessionChangedError();
+    throw err;
+  }
+  if (!isCurrentSession(session)) throw new SessionChangedError();
+  return result;
+}
+
+export function assertCurrentSession(session: SessionTicket): void {
+  if (!isCurrentSession(session)) throw new SessionChangedError();
 }
 
 /**

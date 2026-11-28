@@ -11,6 +11,7 @@
  * The verifier is single use: `takeSsoFlow()` removes it before the exchange
  * is sent, whatever the outcome.
  */
+import { getApiBaseUrl } from "./connection.ts";
 import { safeRedirect } from "./session.ts";
 
 const FLOW_KEY = "botyard.ssoFlow";
@@ -22,6 +23,8 @@ export interface SsoFlow {
   /** Where to go after signing in (an app path). */
   redirect: string;
   startedAt: number;
+  /** The API address the flow was started against. Its code and verifier go to no other server. */
+  server: string;
 }
 
 function session(): Storage | null {
@@ -42,9 +45,10 @@ function read(): SsoFlow | null {
   if (!raw) return null;
   try {
     const v = JSON.parse(raw) as Partial<SsoFlow>;
-    if (typeof v.verifier !== "string" || typeof v.startedAt !== "number" || typeof v.redirect !== "string") return null;
+    if (typeof v.verifier !== "string" || typeof v.startedAt !== "number" || typeof v.redirect !== "string" || typeof v.server !== "string") return null;
     if (Date.now() - v.startedAt > SSO_FLOW_MAX_AGE_MS || v.startedAt > Date.now() + 60_000) return null;
-    return { verifier: v.verifier, redirect: safeRedirect(v.redirect), startedAt: v.startedAt };
+    if (v.server !== getApiBaseUrl()) return null;
+    return { verifier: v.verifier, redirect: safeRedirect(v.redirect), startedAt: v.startedAt, server: v.server };
   } catch {
     return null;
   }
@@ -53,6 +57,11 @@ function read(): SsoFlow | null {
 /** Is a sign-in flow that this tab started still waiting for its code? */
 export function hasPendingSsoFlow(): boolean {
   return read() !== null;
+}
+
+/** The page the pending flow (started against this server) was for, without forgetting the flow. */
+export function pendingSsoRedirect(): string | undefined {
+  return read()?.redirect;
 }
 
 /** Forgets any pending flow (cancelled, failed, or finished). */
@@ -82,7 +91,7 @@ export async function beginSsoFlow(redirect: string): Promise<{ challenge: strin
   const bytes = new Uint8Array(32);
   crypto.getRandomValues(bytes);
   const verifier = base64url(bytes);
-  const flow: SsoFlow = { verifier, redirect: safeRedirect(redirect), startedAt: Date.now() };
+  const flow: SsoFlow = { verifier, redirect: safeRedirect(redirect), startedAt: Date.now(), server: getApiBaseUrl() };
   try {
     store.setItem(FLOW_KEY, JSON.stringify(flow));
   } catch {
