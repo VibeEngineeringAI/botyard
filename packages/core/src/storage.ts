@@ -241,6 +241,8 @@ export interface ObjectPutOptions {
   metadata?: Record<string, string>;
   /** Fail with ConditionFailedError if the key already exists. */
   ifAbsent?: boolean;
+  /** Abort an in-flight upload when signaled. */
+  signal?: AbortSignal;
 }
 
 /**

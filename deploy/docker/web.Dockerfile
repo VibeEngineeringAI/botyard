@@ -5,8 +5,13 @@
 FROM node:26.8.1-bookworm-slim AS build
 RUN npm install -g pnpm@12.18.0
 WORKDIR /app
-COPY . .
-RUN pnpm install --frozen-lockfile --filter "@botyard/web..."
+# Copy workspace manifests first so dependency installation stays cached across source edits.
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
+COPY --parents apps/*/package.json packages/*/package.json ./
+RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store \
+    pnpm install --frozen-lockfile --filter "@botyard/web..."
+COPY packages/core ./packages/core
+COPY apps/web ./apps/web
 RUN pnpm --filter @botyard/web build
 
 FROM nginxinc/nginx-unprivileged:stable-alpine

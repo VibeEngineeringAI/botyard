@@ -1,0 +1,44 @@
+{{- $fullname := include "botyard.fullname" . }}
+{{- $pdb := .Values.podDisruptionBudget | default dict }}
+{{- $web := $pdb.web | default dict }}
+{{- $webOn := $web.enabled }}
+{{- if eq (toString $webOn) "auto" }}
+{{- $webOn = gt (int .Values.web.replicas) 1 }}
+{{- end }}
+{{- if $webOn }}
+# Keeps a web pod serving through node drains. (With one replica this would block drains, so
+# "auto" leaves it out.) The server has no budget: it runs one pod.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-web
+  labels:
+    {{- include "botyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: web
+spec:
+  minAvailable: {{ $web.minAvailable | default 1 }}
+  selector:
+    matchLabels:
+      {{- include "botyard.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: web
+{{- end }}
+{{- $runner := $pdb.runner | default dict }}
+{{- if and .Values.runner.enabled $runner.enabled }}
+---
+# Drain runners one at a time. Voluntary eviction only paces the drain: a runner shutting down
+# powers its computers off without taking snapshots, so before replacing runner pods operators
+# stop (drain) their computers through the API with `snapshot: true` and verify the snapshots.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-runner
+  labels:
+    {{- include "botyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runner
+spec:
+  maxUnavailable: {{ $runner.maxUnavailable | default 1 }}
+  selector:
+    matchLabels:
+      {{- include "botyard.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: runner
+{{- end }}

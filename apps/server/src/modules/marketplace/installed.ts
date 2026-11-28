@@ -36,7 +36,8 @@ export async function materialize(objects: ObjectStore, item: MarketplaceItem, c
     await objects.put(prefix + file.path, new TextEncoder().encode(file.content), { contentType: file.path.endsWith(".md") ? "text/markdown; charset=utf-8" : "text/plain; charset=utf-8" });
   }
   const { skill: _files, ...rest } = item;
-  await objects.put(snapshotKey(item.id, copy), new TextEncoder().encode(JSON.stringify(rest)), { contentType: "application/json" });
+  const snapshotBody = files.length ? { ...rest, skillFiles: files.map((file) => file.path) } : rest;
+  await objects.put(snapshotKey(item.id, copy), new TextEncoder().encode(JSON.stringify(snapshotBody)), { contentType: "application/json" });
 }
 
 /** Only the retired install points to this prefix. */

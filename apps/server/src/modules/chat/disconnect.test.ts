@@ -159,6 +159,40 @@ describe("stopping a turn", () => {
     expect(tool(next)).toMatchObject({ state: "output-available" });
   });
 
+  it("cancels the command that is running, not only the model, when someone stops the turn", async () => {
+    h = await startHarness();
+    const computer = fakeCoordinator();
+    let killed: unknown;
+    let started!: () => void;
+    const running = new Promise<void>((resolve) => (started = resolve));
+    const acquire = computer.acquire.bind(computer);
+    computer.acquire = async (botId, options) => {
+      const handle = await acquire(botId, options);
+      return {
+        ...handle,
+        // Like the real computer: the command is killed when its signal fires, and only then returns.
+        exec: (_command, execOptions = {}) => new Promise<ExecResult>((resolve) => {
+          started();
+          execOptions.signal?.addEventListener("abort", () => {
+            killed = execOptions.signal!.reason;
+            resolve({ stdout: "", stderr: "", exitCode: null, timedOut: false });
+          }, { once: true });
+        }),
+      };
+    };
+    h.ctx.services.coordinator = computer;
+    const bot = await h.addBot("Atlas", withComputer);
+    const id = await direct(h, bot.id);
+    const res = await h.send(id, "`sleep 100`");
+    await running;
+    expect(await h.call("POST", `conversations/${id}/stop`)).toEqual({ stopped: true });
+    await readChunks(res);
+    await h.idle();
+    expect(killed).toBeDefined();
+    expect(status((await h.messages(id))[1]!)).toMatchObject({ data: { reason: "aborted" } });
+    expect(computer.leasesHeld).toBe(0);
+  });
+
   it("stops a turn whose reader is already gone", async () => {
     h = await startHarness();
     const computer = slowComputer(h);

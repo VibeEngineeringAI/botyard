@@ -37,7 +37,8 @@ import { startReviewer } from "./review.ts";
 import { inSetup, setupNotice } from "./setup.ts";
 import { chooseResponders, mentionedBots } from "./group.ts";
 import { checkHandoffs, HANDOFF_RESULT_PART, handoffPart } from "./handoff.ts";
-import { notAllowedToMessage } from "./tools.ts";
+import { notAllowedToMessage, registerMcpClientCache } from "./tools.ts";
+import { McpClientCache } from "../marketplace/toolservers.ts";
 import { isMemberViewer, memberConversation, memberMessage } from "./member.ts";
 import { readableInlineFile } from "./prompt.ts";
 import {
@@ -326,19 +327,34 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
     setup(app, ctx) {
       const engine = new ChatEngine(ctx, options);
       chat.engine = engine;
+      // Remote MCP clients outlive a turn; an install change drops that server's clients.
+      const mcpClients = new McpClientCache({
+        now: ctx.now,
+        events: ctx.events,
+        onCloseError: (error) => ctx.log("chat", "MCP client close failed", { error: String(error) }),
+      });
+      registerMcpClientCache(ctx, mcpClients);
       ctx.services.runner = engine.runner();
       ctx.services.conversationAccess = { visibleTo: (viewer, conversationId) => conversationVisibleTo(ctx, viewer, conversationId) };
       ctx.services.text = engine.text;
       ctx.onShutdown(watchMigrationList(ctx));
       const maintenance = startChatMaintenance(ctx);
       const reviewer = startReviewer(ctx, engine);
+      const stopTurns = () => {
+        if (!engine.shutdown.signal.aborted) engine.shutdown.abort(new DOMException("The server is shutting down.", "AbortError"));
+      };
+      // Registered before the "signal" step: a server that runs hooks in reverse order without phases still stops turns first.
       ctx.onShutdown(async () => {
-        engine.shutdown.abort(new DOMException("The server is shutting down.", "AbortError"));
+        stopTurns();
         await maintenance.stop();
         await reviewer.stop();
         await engine.idle();
         await inboxIdle(ctx);
-      });
+        // Only once no turn holds a lease any more.
+        await mcpClients.close();
+      }, "drain");
+      // Running turns stop before queue workers drain and computers shut down, so none waits on a computer that is going away.
+      ctx.onShutdown(stopTurns, "signal");
 
       /** Runs bot turns after the streamed one in a group chat, while the caller still holds the lock. */
       /**
@@ -874,7 +890,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
               await settle(conversation.id, lock, stopped);
             }
             // Titling is a model call and needs no lock; holding it here would refuse the user's next message.
-            await engine.titleIfNeeded(conversation.id, first, text, viewer.userId);
+            if (!conversation.title) await engine.titleIfNeeded(conversation.id, first, text, viewer.userId);
           });
           // Comment lines keep an idle connection open while a tool runs; the client's stream parser skips them.
           return createUIMessageStreamResponse({ stream: turn.stream, keepAliveMs: engine.options.keepAliveMs });

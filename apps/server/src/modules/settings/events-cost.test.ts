@@ -1,7 +1,8 @@
 /**
  * What open event streams cost per stored message (P9): a stored message announces
  * `conversation.changed` with `messageOnly`, and five open tabs must not each read the
- * conversation for it, in the process that stored it or in another one.
+ * conversation for it, in the process that stored it or in another one. Who may see a
+ * conversation is cached per process, so the five tabs share one check.
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { keys, MemoryDocumentStore, newId, type DocumentStore, type Viewer } from "@botyard/core";
@@ -69,9 +70,11 @@ describe("event stream cost", () => {
     const here = counted(inner, true);
     const there = counted(inner, false);
     const modules = () => [createSettingsModule({ sessionCheckMs: 60_000, pingMs: 60_000 }), createChatModule()];
-    const a = await createTestApp({ docs: here.store, modules: modules(), config: { hostId: "process-a" } });
+    // Memory stores use the in-process bus unless told otherwise; these two processes share events through the store.
+    const env = { BOTYARD_SHARED_EVENTS: "1" };
+    const a = await createTestApp({ docs: here.store, modules: modules(), config: { hostId: "process-a", env } });
     apps.push(a);
-    const b = await createTestApp({ docs: there.store, modules: modules(), config: { hostId: "process-b" } });
+    const b = await createTestApp({ docs: there.store, modules: modules(), config: { hostId: "process-b", env } });
     apps.push(b);
     // Each check of who may see a conversation event reads its record at least once.
     const checks = new Map<BotyardApp, number>([[a, 0], [b, 0]]);
@@ -111,18 +114,18 @@ describe("event stream cost", () => {
     const remoteChecks = checks.get(b)! - before.there;
     console.log(`visibility checks per stored message with 5 open streams: here ${localChecks / messages}, in another process ${remoteChecks / messages};`
       + ` conversation reads per message by the store itself ${(here.counter.reads - before.store) / messages}`);
-    // At most each stream's first check (its cache may already be warm); nothing per message.
-    expect(localChecks).toBeLessThanOrEqual(5);
-    expect(remoteChecks).toBeLessThanOrEqual(5);
+    // At most one check per process, shared by its five streams (the cache may already be warm); nothing per message.
+    expect(localChecks).toBeLessThanOrEqual(1);
+    expect(remoteChecks).toBeLessThanOrEqual(1);
     // The other process reads nothing for the messages but those checks.
     expect(there.counter.reads - before.remoteStore).toBe(remoteChecks);
 
-    // A change of members, from either process, is still checked at once by every stream.
+    // A change of members, from either process, is still checked at once: one fresh check per process, shared by its streams.
     const changed = { here: checks.get(a)!, there: checks.get(b)! };
     a.ctx.events.publish({ type: "conversation.changed", conversationId: conversation.id });
     await until(() => [...local, ...remote].every((stream) => arrived(stream) === published));
-    expect(checks.get(a)! - changed.here).toBe(5);
-    expect(checks.get(b)! - changed.there).toBe(5);
+    expect(checks.get(a)! - changed.here).toBe(1);
+    expect(checks.get(b)! - changed.there).toBe(1);
     for (const stream of [...local, ...remote]) await stream.reader.cancel();
   });
 });

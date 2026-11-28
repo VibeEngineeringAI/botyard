@@ -58,7 +58,7 @@ jobs:
           if [ -f .tmp/apk-context/alpine-chromium-apks.tar ]; then
             echo '5e7700911585f047d6a0ad6666760c4246a49bda157248390c09b0c24653fc5f  .tmp/apk-context/alpine-chromium-apks.tar' | sha256sum --check
           fi
-          docker build --build-context alpine-apks=.tmp/apk-context -f deploy/docker/server.Dockerfile -t botyard-chromium-ci .
+          docker build --target test --build-context alpine-apks=.tmp/apk-context -f deploy/docker/server.Dockerfile -t botyard-chromium-ci .
       - name: Test the packaged image without network access
         run: |
           docker run --rm --network none --name botyard-chromium-ci \

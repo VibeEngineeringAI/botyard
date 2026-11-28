@@ -76,7 +76,7 @@ export function forMemberComputer<C extends Computer>(computer: C): C {
   const { hostId: _host, ...rest } = computer;
   return {
     ...rest,
-    leases: computer.leases.map((lease) => ({ ...lease, holder: "in-use" })),
+    leases: computer.leases.map(({ holderLabel: _label, ...lease }) => ({ ...lease, holder: "in-use" })),
     ...(computer.error ? { error: "The computer reported a problem. Ask an admin for details." } : {}),
   } as unknown as C;
 }

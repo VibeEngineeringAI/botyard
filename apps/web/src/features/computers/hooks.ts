@@ -3,7 +3,7 @@ import { useMemo } from "react";
 import type { Bot, Computer } from "@botyard/core";
 import { api } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import type { ConversationRef } from "./model.ts";
+import { unlabelledChatIds, type ConversationRef } from "./model.ts";
 
 /** Bots, plus a lookup by id. Shared by the computers, routines and webhooks screens. */
 export function useBotMap() {
@@ -12,12 +12,13 @@ export function useBotMap() {
   return { ...query, bots: query.data?.items ?? [], byId };
 }
 
-/** Only named chat leases need a title. Several leases can refer to the same chat. */
+/**
+ * Titles for chat leases the server did not label. Leases carrying
+ * `holderLabel` need no lookup, which saves a request per lease (and a 404 for
+ * chats the viewer cannot open). Several leases can refer to the same chat.
+ */
 export function useConversationRefs(computers: Computer[]): ReadonlyMap<string, ConversationRef> {
-  const ids = useMemo(() => {
-    const holders = computers.flatMap((computer) => computer.leases.map((lease) => lease.holder));
-    return [...new Set(holders.filter((holder) => holder.startsWith("chat:") && holder.length > 5).map((holder) => holder.slice(5)))];
-  }, [computers]);
+  const ids = useMemo(() => unlabelledChatIds(computers), [computers]);
   const refs = useQueries({
     queries: ids.map((id) => ({
       queryKey: qk.conversations.holder(id),

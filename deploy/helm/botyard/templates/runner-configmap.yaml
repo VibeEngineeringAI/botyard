@@ -1,0 +1,27 @@
+{{- if .Values.runner.enabled }}
+# The runner's settings: computers, the Landlock worker and Botyard's public address. No
+# sign-in, documents or object store: it serves no people, only the API, and every snapshot
+# streams over HTTP to and from the API pod (which alone holds object-store credentials).
+# BOTYARD_PUBLIC_URL is not served here: the runner resolves its host and refuses guest traffic
+# to those addresses, so an untrusted computer cannot reach Botyard's own ingress from inside
+# the cluster.
+# Kept apart from the server's ConfigMap so the runner pods' checksum/env hashes only this
+# file: an API-only config change never rolls the runners (and their VMs).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "botyard.fullname" . }}-runner-env
+  labels:
+    {{- include "botyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runner
+data:
+  BOTYARD_ROLE: runner
+  BOTYARD_PORT: {{ .Values.runner.port | quote }}
+  BOTYARD_DATA_DIR: /data
+  {{- with .Values.publicUrl }}
+  BOTYARD_PUBLIC_URL: {{ . | quote }}
+  {{- end }}
+  BOTYARD_RUNNER_DETACH_GRACE_MS: {{ include "botyard.detachGraceMs" . | quote }}
+  {{- include "botyard.computersEnv" . | nindent 2 }}
+  {{- include "botyard.landlockEnv" . | nindent 2 }}
+{{- end }}

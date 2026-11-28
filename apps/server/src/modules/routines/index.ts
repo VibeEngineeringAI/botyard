@@ -316,14 +316,14 @@ const routines: ServerModule = {
   setup(app, ctx) {
     const runs = createRuns(ctx);
     const maxPerPerson = routineLimit(ctx.config.env);
-    ctx.services.routines = { trigger: runs.trigger, waitFor: runs.waitFor };
+    ctx.services.routines = { trigger: runs.trigger, waitFor: runs.waitFor, getRun: runs.getRun };
     // When a person's account is deleted or disabled, their routines and webhooks stop running (admins can still see them).
     ctx.userDeletedHooks.push(async (userId) => void (await disableOwnedBy(ctx, userId)));
     const scheduler = createScheduler(ctx, runs);
     ctx.onShutdown(async () => {
       await scheduler.stop();
       await runs.stop();
-    });
+    }, "drain");
 
     const changed = (id: string) => ctx.events.publish({ type: "routine.changed", routineId: id });
     app.get("/api/routines", async (c) => {

@@ -125,3 +125,79 @@ it("sweeps expired rows from other partitions during a later write", async () =>
     await store.close();
   }
 });
+
+it("pings with a lightweight read query without blocking on a write lock", async () => {
+  const path = join(root, "ping-lock.db");
+  const store = new SqliteDocumentStore({ path });
+  const locker = new DatabaseSync(path);
+  try {
+    await store.put("p", "a", { ok: true });
+    locker.exec("BEGIN IMMEDIATE");
+    const started = performance.now();
+    await store.ping();
+    expect(performance.now() - started).toBeLessThan(1000);
+  } finally {
+    try { locker.exec("ROLLBACK"); } catch { /* ignore */ }
+    locker.close();
+    await store.close();
+  }
+});
+
+it("does not run expiry sweep on failed CAS rollbacks and bounds each sweep batch to 500 rows", async () => {
+  const path = join(root, "bounded-sweep.db");
+  let time = 100;
+  const store = new SqliteDocumentStore({ path, now: () => time });
+  const reader = new DatabaseSync(path);
+  const countExpired = () => Number(reader.prepare("SELECT COUNT(*) AS n FROM documents WHERE pk = 'exp'").get()?.n);
+  try {
+    await store.put("live", "k", { v: 1 });
+    for (let i = 0; i < 650; i++) {
+      await store.put("exp", `k${String(i).padStart(4, "0")}`, { i }, { expiresAt: 200 });
+    }
+    expect(countExpired()).toBe(650);
+    time += 60_000;
+    // A failed CAS must roll back without executing the expiry sweep.
+    await expect(store.put("live", "k", { v: 2 }, { condition: "absent" })).rejects.toMatchObject({ code: "condition_failed" });
+    expect(countExpired()).toBe(650);
+    // A committed write sweeps at most 500 expired rows outside the write transaction.
+    await store.put("live", "k2", { v: 1 });
+    expect(countExpired()).toBe(150);
+    time += 60_000;
+    await store.put("live", "k3", { v: 1 });
+    expect(countExpired()).toBe(0);
+  } finally {
+    reader.close();
+    await store.close();
+  }
+});
+
+it("readOnly mode opens without mutating schema/WAL, skips expiry sweeps, and rejects writes", async () => {
+  const path = join(root, "read-only.db");
+  const writer = new SqliteDocumentStore({ path, now: () => 100 });
+  try {
+    await writer.put("p", "live", { ok: true });
+    await writer.put("p", "expired", { old: true }, { expiresAt: 200 });
+  } finally {
+    await writer.close();
+  }
+
+  const reader = new SqliteDocumentStore({ path, now: () => 100_000, readOnly: true });
+  try {
+    expect((await reader.get("p", "live"))?.data).toEqual({ ok: true });
+    expect(await reader.get("p", "expired")).toBeNull();
+    expect((await reader.query("p")).items.map(doc => doc.sk)).toEqual(["live"]);
+    await reader.ping();
+    await expect(reader.put("p", "new", { x: 1 })).rejects.toMatchObject({ code: "read_only" });
+    await expect(reader.delete("p", "live")).rejects.toMatchObject({ code: "read_only" });
+    await expect(reader.transact("p", [{ type: "put", sk: "new", data: { x: 1 } }])).rejects.toMatchObject({ code: "read_only" });
+  } finally {
+    await reader.close();
+  }
+
+  const raw = new DatabaseSync(path, { readOnly: true });
+  try {
+    expect(Number(raw.prepare("SELECT COUNT(*) AS n FROM documents WHERE sk = 'expired'").get()?.n)).toBe(1);
+  } finally {
+    raw.close();
+  }
+});

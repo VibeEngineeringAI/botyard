@@ -99,12 +99,15 @@ interface SetupOptions {
   kind?: Provider["kind"];
   modelName?: string;
   usage?: { inputTokens: number; outputTokens: number };
+  /** BOTYARD_REVIEW_REWRITE_INSTRUCTIONS: on unless a test says otherwise. */
+  rewriteInstructions?: boolean;
 }
 
 async function setup(options: SetupOptions = {}) {
   const model = botModel(options.oneShot);
   const { model: decisionModel, calls } = decider(options.decide ?? {}, options.usage);
-  h = await startHarness({ resolveModel: () => model as LanguageModelV4, ...(options.hook === false ? {} : { resolveDecision: () => decisionModel as never }) });
+  const env: Record<string, string> = options.rewriteInstructions === false ? {} : { BOTYARD_REVIEW_REWRITE_INSTRUCTIONS: "1" };
+  h = await startHarness({ resolveModel: () => model as LanguageModelV4, ...(options.hook === false ? {} : { resolveDecision: () => decisionModel as never }) }, env);
   await h.addProvider({ id: "prv_x", kind: options.kind ?? "openai-compatible", baseUrl: "http://unused.invalid/v1" });
   const ada = await h.addUser("ada");
   const bob = await h.addUser("bob");
@@ -256,6 +259,17 @@ describe("the bot's instructions", () => {
     expect((await conversationOf(id)).review!.last).toEqual({ instructions: 0.6, acted: [] });
   });
 
+  it("are never asked about or rewritten unless the server opts in, so every conversation's cache stays valid", async () => {
+    const { open, talk, review, calls, model, bot } = await setup({ rewriteInstructions: false, decide: { instructions: 1 }, oneShot: (system) => (isWriter(system) ? REVISED : "A title") });
+    const id = await open();
+    await talk(id, ["From now on, always answer in French.", "b", "c", "d"]);
+    await review(id);
+    expect(calls).toHaveLength(0);
+    expect(model.oneShots.some((c) => isWriter(c.system))).toBe(false);
+    expect(await botOf(bot.id)).toMatchObject({ instructions: "You help with the launch plan.", setup: { revision: 1 } });
+    expect((await conversationOf(id)).review).toMatchObject({ pending: 0, last: { acted: [], skipped: "Nothing to ask: automatic instruction changes are off and the older part is small." } });
+  });
+
   it("cannot be changed by someone who does not manage the bot", async () => {
     const { open, talk, review, calls, bob, bot } = await setup({ decide: { instructions: 1 } });
     const id = await open(bob);
@@ -301,6 +315,17 @@ describe("compaction", () => {
     expect(older.preview[0].text.length).toBeLessThanOrEqual(161);
     expect(compactions).toEqual([expect.objectContaining({ conversationId: id, reason: "review", force: true })]);
     expect((await conversationOf(id)).review!.last).toEqual({ instructions: 0.1, compaction: 0.8, acted: ["compaction"] });
+  });
+
+  it("is still asked about when instruction changes are off", async () => {
+    const { open, talk, review, calls } = await setup({ rewriteInstructions: false, decide: { instructions: 1, compaction: 0.8 } });
+    const compactions = fakeCompactor(h!, Array.from({ length: 30 }, (_, i) => old(i)));
+    const id = await open();
+    await talk(id, ["From now on, always answer in French.", "b", "c", "d"]);
+    await review(id);
+    expect(Object.keys(calls[0]!.questions)).toEqual(["compaction"]);
+    expect(compactions).toHaveLength(1);
+    expect((await conversationOf(id)).review!.last).toEqual({ compaction: 0.8, acted: ["compaction"] });
   });
 
   it("is not done when the reviewer thinks the older messages are still needed", async () => {

@@ -143,6 +143,11 @@ async function normalize(input: Buffer) {
   return { png, width, height };
 }
 
+let finished = false;
+process.once("disconnect", () => {
+  if (!finished) process.exit(1);
+});
+
 process.once("message", async (bytes: Uint8Array) => {
   let reply: PngReply;
   try {
@@ -150,5 +155,8 @@ process.once("message", async (bytes: Uint8Array) => {
   } catch (error) {
     reply = { error: error instanceof ImageError ? error.message : invalid };
   }
-  process.send!(reply, () => process.disconnect?.());
+  finished = true;
+  if (process.connected && process.send) {
+    process.send(reply, () => process.disconnect?.());
+  }
 });

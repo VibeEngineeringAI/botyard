@@ -14,7 +14,7 @@
  */
 import { useEffect, useSyncExternalStore } from "react";
 import { hashKey, useQueryClient, type InvalidateQueryFilters, type QueryClient, type QueryKey } from "@tanstack/react-query";
-import type { Computer, WorkspaceEvent } from "@botyard/core";
+import type { Computer, ComputerEvent, WorkspaceEvent } from "@botyard/core";
 import { api, ApiError, authedFetch, type List } from "./api.ts";
 import { apiUrl, captureSession } from "./connection.ts";
 import { clearInboxUnread, refreshInbox } from "../features/chat/inbox.ts";
@@ -172,6 +172,31 @@ function queueHistory(client: QueryClient, event: Extract<WorkspaceEvent, { type
   if (event.type === "message.created") change.newest = true;
 }
 
+const MAX_COMPUTER_EVENTS = 100;
+
+function matchesComputerEventsKey(queryKey: QueryKey, computerId: string): boolean {
+  if (queryKey.length <= qk.computers.events.length) return true;
+  const filter = queryKey[qk.computers.events.length];
+  if (filter === undefined || filter === "" || filter === "all") return true;
+  if (typeof filter === "string") return filter === computerId;
+  if (typeof filter === "object" && filter !== null && "computerId" in filter) {
+    const id = (filter as { computerId?: string }).computerId;
+    return !id || id === computerId;
+  }
+  return false;
+}
+
+function prependComputerEvent(client: QueryClient, event: ComputerEvent): void {
+  for (const query of client.getQueryCache().findAll({ queryKey: qk.computers.events })) {
+    if (!matchesComputerEventsKey(query.queryKey, event.computerId)) continue;
+    client.setQueryData<List<ComputerEvent>>(query.queryKey, (old) => {
+      if (!old) return old;
+      if (old.items.some((item) => item.id === event.id)) return old;
+      return { ...old, items: [event, ...old.items].slice(0, MAX_COMPUTER_EVENTS) };
+    });
+  }
+}
+
 /** Which queries an event makes stale. Exported for tests. */
 export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void {
   switch (e.type) {
@@ -203,7 +228,7 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
       queueInvalidation(client, qk.computers.detail(e.computerId));
       return;
     case "computer.event":
-      queueInvalidation(client, qk.computers.events);
+      prependComputerEvent(client, e.event);
       return;
     case "routine.changed":
       queueInvalidation(client, qk.routines.list);
@@ -246,13 +271,26 @@ const EMPTY: ReadonlySet<string> = new Set();
 
 /** When the last `bot.working` event for each conversation arrived. */
 const workingEventAt = new Map<string, number>();
+const WORKING_EVENT_TTL_MS = 60_000;
+
+function pruneWorkingEventAt(now: number) {
+  for (const [id, at] of workingEventAt) {
+    if (!working.has(id) && now - at > WORKING_EVENT_TTL_MS) workingEventAt.delete(id);
+  }
+}
 
 function setWorking(conversationId: string, botId: string, active: boolean) {
-  workingEventAt.set(conversationId, Date.now());
+  const now = Date.now();
+  workingEventAt.set(conversationId, now);
   const cur = new Set(working.get(conversationId) ?? []);
   if (active) cur.add(botId);
   else cur.delete(botId);
-  working.set(conversationId, cur);
+  if (cur.size === 0) {
+    working.delete(conversationId);
+  } else {
+    working.set(conversationId, cur);
+  }
+  pruneWorkingEventAt(now);
   for (const l of workingListeners) l();
 }
 
@@ -270,8 +308,14 @@ export function syncWorkingBots(conversationId: string, turn: { botId?: string }
   if (askedAt <= (workingEventAt.get(conversationId) ?? -Infinity)) return;
   const cur = working.get(conversationId) ?? EMPTY;
   const next: ReadonlySet<string> = turn.botId ? new Set([turn.botId]) : EMPTY;
+  if (next.size === 0) {
+    working.delete(conversationId);
+    workingEventAt.delete(conversationId);
+  } else {
+    working.set(conversationId, next);
+  }
+  pruneWorkingEventAt(Date.now());
   if (next.size === cur.size && [...next].every((id) => cur.has(id))) return;
-  working.set(conversationId, next);
   for (const l of workingListeners) l();
 }
 
@@ -348,12 +392,14 @@ export function useEventStreamStatus(): StreamStatus {
  * Parses a text/event-stream body. Calls `onData` with each event's data
  * (multi-line `data:` fields joined with "\n") and its `event:` name ("" for
  * an unnamed event). Aborting `signal` cancels the reader and ends reading,
- * even when the body itself ignores the abort. Exported for tests.
+ * even when the body itself ignores the abort. Calls `onActivity` on any event
+ * or comment frame (such as `: ping` keep-alives). Exported for tests.
  */
 export async function readEventStream(
   body: ReadableStream<Uint8Array>,
   onData: (data: string, event: string) => void,
   signal?: AbortSignal,
+  onActivity?: () => void,
 ): Promise<void> {
   const reader = body.getReader();
   const cancel = () => void reader.cancel(signal?.reason).catch(() => {});
@@ -361,7 +407,7 @@ export async function readEventStream(
   else signal?.addEventListener("abort", cancel, { once: true });
   let finished = false;
   try {
-    await readLines(reader, onData);
+    await readLines(reader, onData, onActivity);
     finished = true;
   } finally {
     signal?.removeEventListener("abort", cancel);
@@ -370,22 +416,31 @@ export async function readEventStream(
   }
 }
 
-async function readLines(reader: ReadableStreamDefaultReader<Uint8Array>, onData: (data: string, event: string) => void): Promise<void> {
+async function readLines(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  onData: (data: string, event: string) => void,
+  onActivity?: () => void,
+): Promise<void> {
   const decoder = new TextDecoder();
   let buf = "";
   let data: string[] = [];
   let event = "";
   const takeLine = (line: string) => {
     if (line === "") {
-      if (data.length) onData(data.join("\n"), event);
+      if (data.length) {
+        onActivity?.();
+        onData(data.join("\n"), event);
+      }
       data = [];
       event = "";
+    } else if (line.startsWith(":")) {
+      onActivity?.();
     } else if (line.startsWith("data:")) {
       data.push(line.slice(5).replace(/^ /, ""));
     } else if (line.startsWith("event:")) {
       event = line.slice(6).trim();
     }
-    // `id:`, `retry:` and `:` comments are not used by this server.
+    // `id:` and `retry:` are not used by this server.
   };
   for (;;) {
     const { value, done } = await reader.read();
@@ -407,12 +462,26 @@ async function readLines(reader: ReadableStreamDefaultReader<Uint8Array>, onData
   }
 }
 
+/**
+ * The server pings every 20 s. An attempt that hears nothing for this long —
+ * no response, or a response gone silent — is a dead connection (a network
+ * that dropped without a reset, a reader the OS froze) and is replaced.
+ */
+const STALL_MS = 45_000;
+/** A connection must last this long before backoff starts over, so a server that keeps dropping it is retried ever more slowly. */
+const STABLE_MS = 30_000;
+/** `restartEventStream` leaves an attempt or a restart this young alone: it was made after whatever woke the app. */
+const SETTLE_MS = 5_000;
+
 let lastActivity: number | undefined;
+let reconnectingAt: number | undefined;
 let refCount = 0;
 
-/** Focus and reconnect can arrive together. The open stream owns the refresh. */
+/** Focus and reconnect can arrive together. The open stream owns the refresh unless offline or stale. */
 export function shouldRefetchOnFocus(): boolean {
-  return refCount === 0 || lastActivity === undefined || status === "offline";
+  if (refCount === 0 || lastActivity === undefined || status === "offline") return true;
+  if (reconnectingAt !== undefined && Date.now() - reconnectingAt <= STALL_MS) return false;
+  return Date.now() - lastActivity > STALL_MS;
 }
 
 /**
@@ -426,17 +495,6 @@ export function shouldRefetchOnFocus(): boolean {
 export function shouldRefetchOnReconnect(): boolean {
   return refCount === 0;
 }
-
-/**
- * The server pings every 20 s. An attempt that hears nothing for this long —
- * no response, or a response gone silent — is a dead connection (a network
- * that dropped without a reset, a reader the OS froze) and is replaced.
- */
-const STALL_MS = 45_000;
-/** A connection must last this long before backoff starts over, so a server that keeps dropping it is retried ever more slowly. */
-const STABLE_MS = 30_000;
-/** `restartEventStream` leaves an attempt or a restart this young alone: it was made after whatever woke the app. */
-const SETTLE_MS = 5_000;
 
 let abort: AbortController | null = null;
 /** Ends the current attempt (or backoff wait) and reconnects at once. Set while the stream runs. */
@@ -456,6 +514,7 @@ let recoveredAt = -Infinity;
  */
 function start(onOpen: (recovered: boolean) => void, onUnreachable: () => void) {
   lastActivity = undefined;
+  reconnectingAt = undefined;
   lastRestartAt = recoveredAt = -Infinity;
   const ac = new AbortController();
   abort = ac;
@@ -464,9 +523,12 @@ function start(onOpen: (recovered: boolean) => void, onUnreachable: () => void) 
   // The browser saw the network go; when it returns, the connection is likely dead even if it looks open.
   let networkLost = typeof navigator !== "undefined" && navigator.onLine === false;
   let onlineAt: number | undefined;
-  const onOffline = () => (networkLost = true);
+  const onOffline = () => {
+    if (ac.signal.aborted) return;
+    networkLost = true;
+  };
   const onOnline = () => {
-    if (!networkLost) return;
+    if (ac.signal.aborted || !networkLost) return;
     networkLost = false;
     const now = (onlineAt = Date.now());
     // Every attempt or connection from before this moment went out over the old network, however
@@ -478,114 +540,134 @@ function start(onOpen: (recovered: boolean) => void, onUnreachable: () => void) 
   };
   window.addEventListener("offline", onOffline);
   window.addEventListener("online", onOnline);
-  ac.signal.addEventListener("abort", () => {
-    window.removeEventListener("offline", onOffline);
-    window.removeEventListener("online", onOnline);
-  }, { once: true });
   void (async () => {
-    while (!ac.signal.aborted) {
-      // One controller per attempt so a restart can drop a suspended reader without stopping the loop.
-      const attemptAc = new AbortController();
-      const stop = () => attemptAc.abort();
-      ac.signal.addEventListener("abort", stop, { once: true });
-      let woken = false;
-      kick = () => {
-        woken = true;
-        attempt = 0;
-        attemptAc.abort();
-      };
-      setStatus("connecting");
-      const startedAt = (attemptStartedAt = Date.now());
-      let heardAt = startedAt;
-      let openedAt: number | undefined;
-      // Re-armed rather than an interval, and measured with the clock, so a timer a hidden tab throttles fires late but never early.
-      let watchdog: ReturnType<typeof setTimeout>;
-      const watch = () => {
-        const quiet = Date.now() - heardAt;
-        if (quiet >= STALL_MS) attemptAc.abort(new Error("events: no data or ping for too long"));
-        else watchdog = setTimeout(watch, Math.min(STALL_MS, STALL_MS - quiet));
-      };
-      watchdog = setTimeout(watch, STALL_MS);
-      // Some fetch implementations (native shells' patched fetch) ignore the signal; don't wait on them.
-      const aborted = new Promise<never>((_, reject) => {
-        attemptAc.signal.addEventListener("abort", () => reject(attemptAc.signal.reason), { once: true });
-      });
-      aborted.catch(() => {});
-      // The stream's `signed-out` notice is about the session it was opened with.
-      const session = captureSession();
-      const request = authedFetch(apiUrl("/api/events"), {
-        headers: { Accept: "text/event-stream" },
-        signal: attemptAc.signal,
-      });
-      try {
-        const res = await Promise.race([request, aborted]);
-        if (!res.ok || !res.body) throw new Error(`events: HTTP ${res.status}`);
-        if (attemptAc.signal.aborted) throw attemptAc.signal.reason;
-        heardAt = lastActivity = openedAt = Date.now();
-        setStatus("open");
-        if (missed) recoveredAt = openedAt;
-        onlineAt = undefined;
-        onOpen(missed);
-        missed = false;
-        let signedOut = false;
-        await readEventStream(res.body, (raw, name) => {
-          if (attemptAc.signal.aborted) return;
-          heardAt = lastActivity = Date.now();
-          // The session ended (signed out elsewhere, password or role changed): sign in again, never reconnect.
-          if (name === "signed-out") {
-            signedOut = true;
+    try {
+      while (!ac.signal.aborted) {
+        // One controller per attempt so a restart can drop a suspended reader without stopping the loop.
+        const attemptAc = new AbortController();
+        const stop = () => attemptAc.abort();
+        ac.signal.addEventListener("abort", stop, { once: true });
+        let woken = false;
+        kick = () => {
+          woken = true;
+          reconnectingAt = Date.now();
+          attempt = 0;
+          attemptAc.abort();
+        };
+        setStatus("connecting");
+        const startedAt = (attemptStartedAt = Date.now());
+        let heardAt = startedAt;
+        let openedAt: number | undefined;
+        // Armed before the request so a connection that stalls before its headers is retried too.
+        // Re-armed rather than an interval, and measured with the clock, so a timer a hidden tab throttles fires late but never early.
+        let watchdog: ReturnType<typeof setTimeout>;
+        const watch = () => {
+          const quiet = Date.now() - heardAt;
+          if (quiet >= STALL_MS) attemptAc.abort(new Error("events: no data or ping for too long"));
+          else watchdog = setTimeout(watch, Math.min(STALL_MS, STALL_MS - quiet));
+        };
+        watchdog = setTimeout(watch, STALL_MS);
+        // Some fetch implementations (native shells' patched fetch) ignore the signal; don't wait on them.
+        let onAttemptAbort!: () => void;
+        const aborted = new Promise<never>((_, reject) => {
+          onAttemptAbort = () => reject(attemptAc.signal.reason);
+          attemptAc.signal.addEventListener("abort", onAttemptAbort, { once: true });
+        });
+        aborted.catch(() => {});
+        // The stream's `signed-out` notice is about the session it was opened with.
+        const session = captureSession();
+        const request = authedFetch(apiUrl("/api/events"), {
+          headers: { Accept: "text/event-stream" },
+          signal: attemptAc.signal,
+        });
+        try {
+          const res = await Promise.race([request, aborted]);
+          if (!res.ok || !res.body) throw new Error(`events: HTTP ${res.status}`);
+          if (attemptAc.signal.aborted) throw attemptAc.signal.reason;
+          heardAt = lastActivity = openedAt = Date.now();
+          reconnectingAt = undefined;
+          setStatus("open");
+          if (missed) recoveredAt = openedAt;
+          onlineAt = undefined;
+          onOpen(missed);
+          missed = false;
+          let signedOut = false;
+          const markActivity = () => {
+            if (attemptAc.signal.aborted) return;
+            heardAt = lastActivity = Date.now();
+          };
+          await readEventStream(
+            res.body,
+            (raw, name) => {
+              if (attemptAc.signal.aborted) return;
+              markActivity();
+              // The session ended (signed out elsewhere, password or role changed): sign in again, never reconnect.
+              if (name === "signed-out") {
+                signedOut = true;
+                return;
+              }
+              if (name && name !== "message") return; // `ready`, `ping`
+              let e: WorkspaceEvent;
+              try {
+                e = JSON.parse(raw) as WorkspaceEvent;
+              } catch {
+                return; // Not an event (e.g. a keep-alive payload).
+              }
+              if (e && typeof e.type === "string") dispatchWorkspaceEvent(e);
+            },
+            attemptAc.signal,
+            markActivity,
+          );
+          if (signedOut) {
+            ac.abort();
+            reconnectingAt = undefined;
+            setStatus("offline");
+            endSession("expired", session);
             return;
           }
-          if (name && name !== "message") return; // `ready`, `ping`
-          let e: WorkspaceEvent;
-          try {
-            e = JSON.parse(raw) as WorkspaceEvent;
-          } catch {
-            return; // Not an event (e.g. a keep-alive payload).
-          }
-          if (e && typeof e.type === "string") dispatchWorkspaceEvent(e);
-        }, attemptAc.signal);
-        if (signedOut) {
-          ac.abort();
-          setStatus("offline");
-          endSession("expired", session);
-          return;
+        } catch {
+          // Fall through to the reconnect below.
+        } finally {
+          clearTimeout(watchdog);
+          ac.signal.removeEventListener("abort", stop);
+          attemptAc.signal.removeEventListener("abort", onAttemptAbort);
+          // The attempt is over. A response that lost the race to an abort (a fetch that ignores
+          // the signal) would otherwise hold one of the session's stream slots on the server.
+          attemptAc.abort();
+          void request.then((res) => void res.body?.cancel().catch(() => {}), () => {});
         }
-      } catch {
-        // Fall through to the reconnect below.
-      } finally {
-        clearTimeout(watchdog);
-        ac.signal.removeEventListener("abort", stop);
-        // The attempt is over. A response that lost the race to an abort (a fetch that ignores
-        // the signal) would otherwise hold one of the session's stream slots on the server.
-        attemptAc.abort();
-        void request.then((res) => void res.body?.cancel().catch(() => {}), () => {});
+        if (ac.signal.aborted) return;
+        missed = true;
+        if (onlineAt !== undefined && openedAt === undefined && !woken && startedAt >= onlineAt) {
+          onlineAt = undefined;
+          onUnreachable();
+        }
+        // A connection the server drops right away (e.g. another tab took its slot) must not reset backoff.
+        if (openedAt !== undefined && Date.now() - openedAt >= STABLE_MS) attempt = 0;
+        if (woken) continue;
+        reconnectingAt = undefined;
+        setStatus("offline");
+        // 1s, 2s, 4s … capped at 30s, with jitter so tabs don't reconnect in lockstep.
+        const delay = Math.min(30_000, 1000 * 2 ** attempt++) * (0.75 + Math.random() * 0.5);
+        await new Promise<void>((r) => {
+          // Whichever ends the wait (timer, kick or abort) removes the listener, so none pile up across reconnects.
+          const done = () => {
+            clearTimeout(t);
+            ac.signal.removeEventListener("abort", done);
+            r();
+          };
+          const t = setTimeout(done, delay);
+          ac.signal.addEventListener("abort", done, { once: true });
+          kick = () => {
+            reconnectingAt = Date.now();
+            attempt = 0;
+            done();
+          };
+        });
       }
-      if (ac.signal.aborted) return;
-      missed = true;
-      if (onlineAt !== undefined && openedAt === undefined && !woken && startedAt >= onlineAt) {
-        onlineAt = undefined;
-        onUnreachable();
-      }
-      // A connection the server drops right away (e.g. another tab took its slot) must not reset backoff.
-      if (openedAt !== undefined && Date.now() - openedAt >= STABLE_MS) attempt = 0;
-      if (woken) continue;
-      setStatus("offline");
-      // 1s, 2s, 4s … capped at 30s, with jitter so tabs don't reconnect in lockstep.
-      const delay = Math.min(30_000, 1000 * 2 ** attempt++) * (0.75 + Math.random() * 0.5);
-      await new Promise<void>((r) => {
-        const done = () => {
-          clearTimeout(t);
-          ac.signal.removeEventListener("abort", done);
-          r();
-        };
-        const t = setTimeout(done, delay);
-        ac.signal.addEventListener("abort", done, { once: true });
-        kick = () => {
-          attempt = 0;
-          done();
-        };
-      });
+    } finally {
+      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("online", onOnline);
     }
   })();
 }

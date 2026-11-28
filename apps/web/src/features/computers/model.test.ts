@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { holderView, humanSpan, isRunning, shutdownCountdown } from "./model.ts";
+import { holderView, humanSpan, isRunning, phaseLabel, shutdownCountdown, unlabelledChatIds } from "./model.ts";
 
 describe("holderView", () => {
   const convs = new Map([
@@ -38,5 +38,20 @@ describe("humanSpan / isRunning", () => {
   it("counts every state that holds a slot", () => {
     expect(["booting", "ready", "busy", "idle", "stopping"].every((state) => isRunning({ state: state as never }))).toBe(true);
     expect(isRunning({ state: "stopped" }) || isRunning({ state: "failed" })).toBe(false);
+  });
+});
+
+describe("lease labels", () => {
+  it("uses the server's holderLabel when the conversation is not known", () => {
+    expect(holderView("chat:conv_9", new Map(), "Quarterly plan")).toMatchObject({ kind: "Chat", detail: "Quarterly plan", conversationId: "conv_9" });
+    expect(holderView("routine:run_1", new Map(), "Morning brief")).toEqual({ kind: "Routine run", detail: "Morning brief" });
+  });
+  it("only looks up chat leases without a label", () => {
+    const lease = (holder: string, holderLabel?: string) => ({ id: holder, holder, holderLabel, acquiredAt: 0, expiresAt: 0 });
+    expect(unlabelledChatIds([{ leases: [lease("chat:a", "A"), lease("chat:b"), lease("chat:b"), lease("routine:r"), lease("chat:")] }])).toEqual(["b"]);
+  });
+  it("reads phases", () => {
+    expect(phaseLabel("restoring")).toBe("Restoring");
+    expect(phaseLabel("snapshot-upload")).toBe("Snapshot upload");
   });
 });

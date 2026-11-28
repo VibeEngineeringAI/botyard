@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ComplexityReason, ComplexitySettings, type Message } from "@botyard/core";
-import { assess, extractSignals, parseJudge, recordTurn, scoreSignals, stabilize, tierFor, wantsJudge } from "./complexity.ts";
+import { assess, extractSignals, judgesShortPhrases, parseJudge, recordTurn, scoreSignals, stabilize, tierFor, wantsJudge } from "./complexity.ts";
 
 const settings = ComplexitySettings.parse({});
 const user = (text: string) => ({ role: "user" as const, author: { type: "user" as const }, meta: {}, parts: [{ type: "text", text }] });
@@ -110,6 +110,24 @@ describe("judge", () => {
     expect(wantsJudge(0.75, { ...settings, judge: "uncertain" })).toBe(true);
     expect(wantsJudge(0.15, { ...settings, judge: "always" })).toBe(true);
     expect(wantsJudge(0.35, { ...settings, judge: "off" })).toBe(false);
+  });
+
+  it("leaves simple short phrases to the heuristic unless short-phrase judging is turned on", () => {
+    const request = "Prove the Riemann hypothesis.";
+    const score = scoreSignals(extractSignals({ request: user(request), recent: [], conversationId: "c", settings })).score;
+    expect(score).toBeLessThan(settings.thresholds.standard - settings.uncertainBand);
+    // Off: the answer does not wait on a model call for an everyday message.
+    expect(wantsJudge(score, settings, request, { shortPhrases: false })).toBe(false);
+    expect(wantsJudge(score, settings, request, { shortPhrases: true })).toBe(true);
+    // Off does not silence the other reasons to ask.
+    expect(wantsJudge(0.3, settings, request, { shortPhrases: false })).toBe(true);
+    expect(wantsJudge(score, { ...settings, judge: "always" }, request, { shortPhrases: false })).toBe(true);
+  });
+
+  it("judges short phrases only when the server opts in with BOTYARD_COMPLEXITY_JUDGE=1", () => {
+    expect(judgesShortPhrases({})).toBe(false);
+    expect(judgesShortPhrases({ BOTYARD_COMPLEXITY_JUDGE: "0" })).toBe(false);
+    expect(judgesShortPhrases({ BOTYARD_COMPLEXITY_JUDGE: "1" })).toBe(true);
   });
 
   it("blends the judge's score in and says which way it moved", () => {

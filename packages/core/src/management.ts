@@ -477,7 +477,7 @@ export type CheckpointInfo = Omit<Checkpoint, "summary">;
 
 /** Routes that need no sign-in. Matched against the request path. */
 export const PUBLIC_ROUTES: readonly RegExp[] = [
-  /^\/api\/health$/,
+  /^\/api\/health(\/(live|ready))?$/,
   /^\/api\/auth\/(config|login|setup|exchange)$/,
   /^\/api\/auth\/oidc\/(start|callback)$/,
   /^\/hooks\//,

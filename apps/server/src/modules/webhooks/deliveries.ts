@@ -1,6 +1,15 @@
-import { ConditionFailedError, KEY_PATTERN, keys, type Doc, type TransactOp, type WebhookDelivery, type WebhookTarget } from "@botyard/core";
+import {
+  ConditionFailedError, KEY_PATTERN, RoutineRun, StorageError, keys,
+  type Doc, type TransactOp, type WebhookDelivery, type WebhookTarget,
+} from "@botyard/core";
 import { type AppContext, need, notFound } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
+
+export type PendingRoutineRun = {
+  routineId: string;
+  runId: string;
+  sameOwner: boolean;
+};
 
 export type Delivery = WebhookDelivery & {
   target: WebhookTarget;
@@ -8,11 +17,16 @@ export type Delivery = WebhookDelivery & {
   jobId: string;
   jobAttempt: number;
   botStarted?: boolean;
+  routineRun?: PendingRoutineRun;
   /** Failure tags (see retry.ts) a manual retry started from, newest last. */
   retriedFrom?: string[];
 };
 export type Reference = { endpointId: string; deliveryId: string };
 export const retention = 30 * 86_400_000;
+const MAX_CHANGE_ATTEMPTS = 25;
+
+export const backoff = (attempt: number) =>
+  Math.min(300_000, Math.round(2000 * 2 ** Math.min(8, attempt - 1) * (0.75 + Math.random() * 0.5)));
 
 export function publish(ctx: AppContext, d: Delivery, status: WebhookDelivery["status"] | "duplicate" = d.status) {
   ctx.events.publish({ type: "webhook.delivery", endpointId: d.endpointId, deliveryId: d.id, status });
@@ -59,7 +73,7 @@ export async function changeIfPresent(
   alongside?: (next: Delivery) => TransactOp[],
 ): Promise<Delivery | null> {
   const pk = keys.hookPartition(ref.endpointId);
-  for (;;) {
+  for (let attempt = 0; ; attempt++) {
     const doc = await ctx.docs.get<Delivery>(pk, keys.delivery(ref.deliveryId));
     if (!doc) return null;
     const next = edit(doc.data);
@@ -74,7 +88,9 @@ export async function changeIfPresent(
       if (next.status !== doc.data.status) publish(ctx, next);
       return next;
     } catch (error) {
-      if (!(error instanceof ConditionFailedError)) throw error;
+      if (!(error instanceof ConditionFailedError) || attempt + 1 >= MAX_CHANGE_ATTEMPTS) throw error;
+      const delay = Math.min(100, Math.round(2 * 2 ** Math.min(6, attempt) * Math.random()));
+      await new Promise((resolve) => setTimeout(resolve, delay));
     }
   }
 }
@@ -131,13 +147,111 @@ type PendingMarker = { deliveryId: string; at: number; jobId?: string };
  * retry's job is left for that retry (or the sweep): a slow repeat of an older
  * retry must not erase it.
  */
-async function clearPending(ctx: AppContext, d: Delivery) {
+export async function clearPending(ctx: AppContext, d: Pick<Delivery, "endpointId" | "id"> & { jobId?: string }) {
   const pk = keys.hookPartition(d.endpointId);
   const marker = await ctx.docs.get<PendingMarker>(pk, keys.deliveryPending(d.id));
   if (!marker || (marker.data.jobId !== undefined && marker.data.jobId !== d.jobId)) return;
   await ctx.docs.delete(pk, marker.sk, { condition: { version: marker.version } }).catch((error) => {
     if (!(error instanceof ConditionFailedError)) throw error;
   });
+}
+
+/**
+ * Reconciles a routine-targeted delivery that handed off execution to the
+ * routines queue. Returns true if the delivery transitioned out of processing.
+ */
+export async function reconcileRoutineDelivery(ctx: AppContext, ref: Reference): Promise<boolean> {
+  const pk = keys.hookPartition(ref.endpointId);
+  const doc = await ctx.docs.get<Delivery>(pk, keys.delivery(ref.deliveryId));
+  if (!doc) return false;
+  const current = doc.data;
+  if (current.status !== "processing" || !current.routineRun) {
+    if (current.status === "processed" || current.status === "failed") await clearPending(ctx, current);
+    return false;
+  }
+  const { routineId, runId, sameOwner } = current.routineRun;
+  let run: RoutineRun | null = null;
+  const routines = ctx.services.routines;
+  if (routines?.getRun) {
+    run = await routines.getRun(routineId, runId);
+  } else {
+    const runDoc = await ctx.docs.get<RoutineRun>(keys.routineRuns(routineId), keys.routineRun(runId));
+    run = runDoc ? RoutineRun.parse(runDoc.data) : null;
+  }
+  if (run && run.status !== "succeeded" && run.status !== "failed") return false;
+  if (run && run.status === "succeeded") {
+    const result: WebhookDelivery["result"] = sameOwner
+      ? { ok: true, runId: run.id, conversationId: run.conversationId, summary: run.resultPreview }
+      : { ok: true, runId: run.id };
+    const done = await change(ctx, ref, (d) =>
+      d.status === "processing" && d.routineRun?.runId === runId
+        ? {
+          ...d,
+          status: "processed",
+          processedAt: ctx.now(),
+          result,
+          error: undefined,
+          routineRun: undefined,
+        }
+        : null);
+    if (done.status === "processed") {
+      await clearPending(ctx, done);
+      if (done.request.bodyKey) await ctx.objects.delete(done.request.bodyKey);
+      return true;
+    }
+    return false;
+  }
+  const message = !run
+    ? "The routine run could not be found."
+    : ((sameOwner && run.error) || "The routine did not finish successfully.").slice(0, 2000);
+  let scheduledRetry: { jobId: string; delayMs: number; remainingAttempts: number } | undefined;
+  const updated = await change(ctx, ref, (d) => {
+    if (d.status !== "processing" || d.routineRun?.runId !== runId) return null;
+    const failed = d.attempts >= d.maxAttempts;
+    if (failed) {
+      scheduledRetry = undefined;
+      return {
+        ...d,
+        status: "failed",
+        error: message,
+        nextAttemptAt: undefined,
+        processedAt: ctx.now(),
+        result: { ok: false },
+        routineRun: undefined,
+      };
+    }
+    const delayMs = backoff(d.attempts);
+    const nextJobId = `${d.id}.r${d.attempts}`;
+    scheduledRetry = {
+      jobId: nextJobId,
+      delayMs,
+      remainingAttempts: Math.max(1, d.maxAttempts - d.attempts),
+    };
+    return {
+      ...d,
+      status: "retrying",
+      error: message,
+      nextAttemptAt: ctx.now() + delayMs,
+      jobId: nextJobId,
+      jobAttempt: 0,
+      routineRun: undefined,
+    };
+  });
+  if (updated.status === "failed") {
+    await clearPending(ctx, updated);
+    return true;
+  }
+  if (scheduledRetry) {
+    const retry = scheduledRetry;
+    await need(ctx, "queue").enqueue<Reference>("webhooks", ref, {
+      id: retry.jobId,
+      delayMs: retry.delayMs,
+      maxAttempts: retry.remainingAttempts,
+    });
+    await clearPending(ctx, updated);
+    return true;
+  }
+  return false;
 }
 
 export async function enqueueDelivery(ctx: AppContext, d: Delivery, replay?: { body: Buffer; digest: string }) {
@@ -178,24 +292,86 @@ export async function enqueueDelivery(ctx: AppContext, d: Delivery, replay?: { b
 }
 
 /**
+ * Where the next sweep resumes reading each endpoint's pending markers, per
+ * app context. Markers for routine runs that are still going stay in the index,
+ * so without a cursor a full first page of them would hide every marker behind
+ * it from every sweep.
+ */
+const sweepCursors = new WeakMap<AppContext, Map<string, string>>();
+
+/** One page of an endpoint's pending markers, starting where the last sweep stopped and wrapping at the end. */
+async function pendingPage(ctx: AppContext, endpointId: string, limit: number, cursors: Map<string, string>) {
+  const pk = keys.hookPartition(endpointId);
+  const options = { prefix: keys.deliveryPending(""), limit };
+  const cursor = cursors.get(endpointId);
+  let page = cursor
+    ? await ctx.docs.query<{ deliveryId: string; at: number }>(pk, { ...options, cursor }).catch((error) => {
+      if (error instanceof StorageError && error.code === "invalid_cursor") return null;
+      throw error;
+    })
+    : null;
+  // No saved cursor, or one that is no longer valid or runs past the end
+  // because the markers after it are gone: read from the front.
+  if (!page?.items.length) page = await ctx.docs.query<{ deliveryId: string; at: number }>(pk, options);
+  if (page.cursor) cursors.set(endpointId, page.cursor);
+  else cursors.delete(endpointId);
+  return page.items;
+}
+
+/**
  * Enqueues deliveries that were acknowledged but never enqueued (the process
  * stopped between the two), once they are older than `graceMs`. It reads the
- * endpoint list and, per endpoint, at most `limit` pending markers: a prefix
- * query that normally returns nothing, never a scan of the deliveries. The job
- * id is the delivery's job id, so a delivery enqueued twice runs once.
+ * endpoint list and, per endpoint, one page of at most `limit` pending markers:
+ * a prefix query that normally returns nothing, never a scan of the deliveries.
+ * Each sweep continues from the page after the previous sweep's, so every
+ * marker is visited within ceil(markers / limit) sweeps. The job id is the
+ * delivery's job id, so a delivery enqueued twice runs once.
  */
-export async function sweepPending(ctx: AppContext, options: { graceMs?: number; limit?: number } = {}) {
+export async function sweepPending(
+  ctx: AppContext,
+  options: { graceMs?: number; limit?: number; onRoutineRun?: (routineId: string, runId: string, ref: Reference) => void } = {},
+) {
   const graceMs = options.graceMs ?? 60_000;
   const limit = options.limit ?? 25;
   const endpoints = await queryAll<{ id: string }>(ctx.docs, keys.workspace, { prefix: keys.hook("") });
+  let cursors = sweepCursors.get(ctx);
+  if (!cursors) sweepCursors.set(ctx, cursors = new Map());
+  const live = new Set(endpoints.map(({ data }) => data.id));
+  for (const id of cursors.keys()) if (!live.has(id)) cursors.delete(id);
   let enqueued = 0;
   for (const { data: endpoint } of endpoints) {
     const pk = keys.hookPartition(endpoint.id);
-    const { items } = await ctx.docs.query<{ deliveryId: string; at: number }>(pk, { prefix: keys.deliveryPending(""), limit });
+    const items = await pendingPage(ctx, endpoint.id, limit, cursors);
     for (const marker of items) {
       if (marker.data.at > ctx.now() - graceMs) continue;
       const doc = await ctx.docs.get<Delivery>(pk, keys.delivery(marker.data.deliveryId));
-      if (!doc || doc.data.status !== "received" || await ctx.docs.get(pk, "deleted")) {
+      if (!doc || await ctx.docs.get(pk, "deleted")) {
+        await ctx.docs.delete(pk, marker.sk, { condition: { version: marker.version } }).catch((error) => {
+          if (!(error instanceof ConditionFailedError)) throw error;
+        });
+        continue;
+      }
+      if (doc.data.status === "processing" && doc.data.routineRun) {
+        const ref = { endpointId: endpoint.id, deliveryId: doc.data.id };
+        const finished = await reconcileRoutineDelivery(ctx, ref);
+        if (finished) enqueued++;
+        else options.onRoutineRun?.(doc.data.routineRun.routineId, doc.data.routineRun.runId, ref);
+        continue;
+      }
+      if (doc.data.status === "retrying") {
+        const queue = need(ctx, "queue");
+        if (!await queue.get("webhooks", doc.data.jobId)) {
+          await queue.enqueue<Reference>("webhooks", { endpointId: endpoint.id, deliveryId: doc.data.id }, {
+            id: doc.data.jobId,
+            delayMs: Math.max(0, (doc.data.nextAttemptAt ?? ctx.now()) - ctx.now()),
+            maxAttempts: Math.max(1, doc.data.maxAttempts - doc.data.attempts),
+          });
+          enqueued++;
+        }
+        await clearPending(ctx, doc.data);
+        continue;
+      }
+      if (doc.data.status !== "received") {
         await ctx.docs.delete(pk, marker.sk, { condition: { version: marker.version } }).catch((error) => {
           if (!(error instanceof ConditionFailedError)) throw error;
         });

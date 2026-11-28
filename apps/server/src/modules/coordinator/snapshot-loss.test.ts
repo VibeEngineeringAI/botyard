@@ -5,7 +5,7 @@ import { mkdtemp, open, readdir, readFile, rm, utimes, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ComputerSpec, keys, type ComputerEvent, type ObjectStore } from "@botyard/core";
+import { ComputerSpec, MemoryObjectStore, keys, type ComputerEvent, type ObjectStore } from "@botyard/core";
 import { FsObjectStore, SqliteDocumentStore } from "@botyard/storage-local";
 import { createApp, type BotyardApp } from "../../app.ts";
 import { SERVICE_VIEWER } from "../../lib/auth.ts";
@@ -39,9 +39,9 @@ class StubbornProvider extends MockProvider {
   }
 }
 /** One server process: fresh store handles on the shared files, and its own data folder. */
-async function server(state: State, dataDir: string, provider = new StubbornProvider(), hostId = "one", env: Record<string, string> = {}) {
+async function server(state: State, dataDir: string, provider = new StubbornProvider(), hostId = "one", env: Record<string, string> = {}, objectsOverride?: ObjectStore) {
   const docs = new SqliteDocumentStore({ path: state.sqlite });
-  const objects: ObjectStore = new FsObjectStore({ root: state.objects });
+  const objects: ObjectStore = objectsOverride ?? new FsObjectStore({ root: state.objects });
   const get = objects.get.bind(objects);
   objects.get = async key => {
     const found = await get(key);
@@ -726,7 +726,8 @@ describe("markers that must outlast interrupted boots", () => {
     await probe.close();
     try {
       const state = await fresh();
-      const mock = await server(state, await dir());
+      // Use an in-memory object store so FsObjectStore's own durability fsyncs do not mask marker syncs.
+      const mock = await server(state, await dir(), undefined, "one", {}, new MemoryObjectStore());
       await mock.docs.put(keys.workspace, keys.bot("a"), { id: "a", name: "a", computer: ComputerSpec.parse({}) });
       const lease = await mock.service.acquire("a", holder);
       await lease.release();
@@ -734,7 +735,7 @@ describe("markers that must outlast interrupted boots", () => {
       expect(sync).not.toHaveBeenCalled();
       // A provider standing in for one with real disks.
       const real = Object.assign(new StubbornProvider(), { name: "unkernel" as const });
-      const other = await server(await fresh(), await dir(), real, "two", { BOTYARD_COMPUTER_MIN_FREE_MIB: "0" });
+      const other = await server(await fresh(), await dir(), real, "two", { BOTYARD_COMPUTER_MIN_FREE_MIB: "0" }, new MemoryObjectStore());
       await other.docs.put(keys.workspace, keys.bot("a"), { id: "a", name: "a", computer: ComputerSpec.parse({}) });
       await (await other.service.acquire("a", holder)).release();
       expect(sync).toHaveBeenCalled();
