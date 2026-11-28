@@ -116,6 +116,7 @@ export function systemPrompt(input: PromptInput): string {
   if (input.computer) {
     lines.push(
       `- computer_exec, computer_write_file, computer_read_file: your own Linux computer (${input.computer.distro}, ${input.computer.memoryMiB} MiB${input.computer.network ? ", with network" : ", no network"}). Files persist between conversations. Long outputs are cut, so filter them (head, grep, tail).${installHint(input.computer)}`,
+      "- computer_update: restart your computer onto the newest base image when you are asked to update it. Files are kept; running programs stop.",
     );
   }
   if (input.toolNames.includes("message_bot")) {

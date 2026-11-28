@@ -4,7 +4,7 @@ import { restartEventStream, useEventStreamStatus, useWorkspaceEvents } from "..
 import { useConversations } from "../features/chat/hooks.ts";
 import { cn } from "../lib/cn.ts";
 import { capacitorApp, onAppWake, trackVisualViewport, useHardwareBack } from "../lib/native.ts";
-import { Icon, StatusDot } from "../ui/index.ts";
+import { Icon, SkipLink, StatusDot } from "../ui/index.ts";
 import { useViewer } from "../lib/viewer.tsx";
 import { PersonAvatar } from "../features/account/PersonAvatar.tsx";
 import { accountSection, railSectionFor, sections, settingsSection, tabSectionFor, visibleNav } from "./nav.ts";
@@ -33,16 +33,11 @@ export function Shell() {
   const inThread = /^\/chats\/(?!new$|bots\/)[^/]+/.test(pathname);
   return (
     <div className="flex h-[var(--app-height,100dvh)] w-full overflow-hidden bg-ground pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] pt-[env(safe-area-inset-top)] text-ink">
-      <a
-        href="#main"
-        className="sr-only focus:not-sr-only focus:fixed focus:left-2 focus:top-2 focus:z-50 focus:rounded-control focus:bg-surface focus:px-3 focus:py-2"
-      >
-        Skip to content
-      </a>
+      <SkipLink targetId="main" />
       <Rail attention={attention} active={railSectionFor(pathname)} />
       <div className="flex min-w-0 flex-1 flex-col">
         <ConnectionBanner />
-        <div id="main" className="flex min-h-0 flex-1">
+        <div id="main" tabIndex={-1} className="flex min-h-0 flex-1">
           <Outlet />
         </div>
         {!inThread && <TabBar attention={attention} active={tabSectionFor(pathname)} />}

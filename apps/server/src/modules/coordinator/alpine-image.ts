@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { link, lstat, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { link, lstat, open, readdir, readFile, readlink, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { defaultCacheDir } from "unkernel/node";
@@ -24,7 +24,8 @@ const buildCommand = "node apps/server/src/modules/coordinator/build-alpine-chro
 const manifestName = "alpine-chromium.json";
 const imageFilePattern = /^alpine-chromium-[a-f0-9]{64}\.ext4$/;
 
-function releaseDirectory() {
+/** The unkernel release cache this server boots from. Its name is part of every image identity. */
+export function releaseDirectory() {
   // fetchDistro uses the normalized mirror URL as its cache key when configured.
   const mirror = process.env.UNKERNEL_RELEASE_URL;
   const tag = mirror ? "url-" + createHash("sha256").update(mirror.replace(/\/*$/, "/")).digest("hex").slice(0, 12)
@@ -33,6 +34,17 @@ function releaseDirectory() {
 }
 
 const imagePath = (directory: string, sha256: string) => join(directory, `alpine-chromium-${sha256}.ext4`);
+const imageName = /^alpine-chromium-([a-f0-9]{64})\.ext4$/;
+
+/** How a computer record names the Chromium image at `path`: its content digest. */
+export function chromiumImageId(path: string) {
+  const sha256 = imageName.exec(basename(path))?.[1];
+  if (!sha256) throw new Error("The Chromium image path is not content-addressed.");
+  return "alpine-chromium:" + sha256;
+}
+
+/** How a computer record names a stock unkernel distro: its name and the release it comes from. */
+export function stockImageId(distro: string) { return `${distro}:${basename(releaseDirectory())}`; }
 
 // Cache builder and package lock digests per process instead of re-reading and hashing 5 files on every boot.
 let cachedPackagesDigest: Promise<string> | undefined;
@@ -177,11 +189,14 @@ async function readManifestImageName(manifestPath: string): Promise<string | und
 async function gcOlderImages(directory: string, currentName: string, previousName: string | undefined) {
   const keep = new Set<string>([currentName]);
   if (previousName) keep.add(previousName);
+  const open = process.platform === "linux" ? await openFiles().catch(() => new Set<string>()) : new Set<string>();
 
   const entries = await readdir(directory).catch(() => [] as string[]);
   for (const name of entries) {
     if (!imageFilePattern.test(name) || keep.has(name)) continue;
-    await rm(join(directory, name), { force: true }).catch(() => {});
+    const full = join(directory, name);
+    if (open.has(full)) continue;
+    await rm(full, { force: true }).catch(() => {});
   }
 }
 
@@ -189,7 +204,7 @@ export async function publishChromiumImage(
   base: string,
   image: string,
   packagesSha256: string,
-  options: { artifactVersion?: string } = {},
+  options: { artifactVersion?: string; gc?: boolean } = {},
 ) {
   const directory = dirname(base);
   if (packagesSha256 !== await packagesDigest()) throw new Error("The installed Alpine package list differs from the lock.");
@@ -224,7 +239,7 @@ export async function publishChromiumImage(
       previousName = await readManifestImageName(manifestPath);
       await rename(temporary, manifestPath);
     } finally { await rm(temporary, { force: true }); }
-    await gcOlderImages(directory, targetName, previousName);
+    if (options.gc !== false) await gcOlderImages(directory, targetName, previousName);
     return target;
   });
 }
@@ -315,4 +330,71 @@ export async function requireChromiumImage() {
   const image = await preparedChromiumImage();
   if (!image) throw new Error(`The Alpine Chromium image is missing. Run ${buildCommand} from the repository root.`);
   return image;
+}
+
+/** Every file any process on this host has open, as far as this user may see. */
+async function openFiles() {
+  const paths = new Set<string>();
+  // Processes and descriptors can disappear during the walk, and other users' are hidden.
+  const gone = (error: unknown) => {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "EACCES" && code !== "EPERM" && code !== "ESRCH") throw error;
+    return undefined;
+  };
+  for (const pid of await readdir("/proc")) {
+    if (!/^\d+$/.test(pid)) continue;
+    const entries = await readdir(`/proc/${pid}/fd`).catch(gone) ?? [];
+    for (const entry of entries) {
+      const target = await readlink(`/proc/${pid}/fd/${entry}`).catch(gone);
+      if (target) paths.add(target);
+    }
+  }
+  return paths;
+}
+
+async function readCurrentImage(directory: string) {
+  try {
+    const manifest = z.object({ imageSha256: digest }).parse(JSON.parse(await readFile(join(directory, manifestName), "utf8")));
+    return imagePath(directory, manifest.imageSha256);
+  } catch (cause) {
+    throw new Error(`There is no readable image manifest in ${directory}, so no image is known to be current. Run ${buildCommand} first.`, { cause });
+  }
+}
+
+export interface PruneResult { current: string; removed: string[]; inUse: string[] }
+
+/**
+ * Deletes the Chromium images in this release's cache that its manifest no longer names
+ * and that no process has open: images of earlier builds that running computers have let go.
+ * Skips files modified at or after prune started and re-reads the manifest before each delete
+ * so a concurrent publish cannot lose its new image. Linux only (it reads /proc).
+ */
+export async function pruneChromiumImages({
+  dryRun = false,
+  beforeDelete,
+}: { dryRun?: boolean; beforeDelete?: (path: string) => Promise<void> | void } = {}): Promise<PruneResult> {
+  if (process.platform !== "linux") throw new Error("Pruning images needs /proc, so it runs on Linux only.");
+  const directory = releaseDirectory();
+  // Sub-millisecond, like file times: Date.now() would count a file written earlier in the same millisecond as newer.
+  const startedAt = performance.timeOrigin + performance.now();
+  const initialCurrent = await readCurrentImage(directory);
+  let current = initialCurrent;
+  const open = await openFiles();
+  const result: PruneResult = { current, removed: [], inUse: [] };
+  for (const name of (await readdir(directory)).sort()) {
+    // The unversioned name is what builds before content addressing wrote.
+    if (!imageName.test(name) && name !== "alpine-chromium.ext4") continue;
+    const path = join(directory, name);
+    if (path === initialCurrent || path === current) continue;
+    if (open.has(path)) { result.inUse.push(path); continue; }
+    await beforeDelete?.(path);
+    const info = await optionalStat(path);
+    if (!info || info.mtimeMs >= startedAt || info.ctimeMs >= startedAt) continue;
+    current = await readCurrentImage(directory);
+    result.current = current;
+    if (path === current) continue;
+    if (!dryRun) await rm(path, { force: true });
+    result.removed.push(path);
+  }
+  return result;
 }

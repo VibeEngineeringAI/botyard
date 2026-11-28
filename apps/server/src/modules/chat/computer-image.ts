@@ -182,6 +182,8 @@ export function computerImageTool(
       inputSchema: z.object({ path: z.string().min(1).max(4096), alt: z.string().trim().min(1).max(500) }),
       execute: async ({ path, alt }, { abortSignal }) => {
         abortSignal?.throwIfAborted();
+        // Read under the turn's lease, so a computer update in the same turn waits for it. The
+        // processor slot is taken only after, so a boot, an update, or object upload never holds one.
         const file = await lease.withComputer(
           (computer) => computer.readFile(path, abortSignal ? { signal: abortSignal } : {}),
           { retryOnLost: true, ...(abortSignal ? { signal: abortSignal } : {}) },

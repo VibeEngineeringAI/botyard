@@ -191,6 +191,63 @@ describe("live events", () => {
     expect(events).toBeLessThan(20);
   });
 
+  it("releases its subscriptions and session slot when the session check fails", async () => {
+    const { h, member } = await setup({ maxStreamsPerSession: 1 });
+    const auth = h.ctx.services.auth!;
+    // Count the listeners the events route holds on the event bus and on session ends.
+    const busListeners = new Set<unknown>();
+    const subscribe = h.ctx.events.subscribe.bind(h.ctx.events);
+    h.ctx.events.subscribe = (listener) => {
+      busListeners.add(listener);
+      const unsubscribe = subscribe(listener);
+      return () => {
+        busListeners.delete(listener);
+        unsubscribe();
+      };
+    };
+    const endListeners = new Set<unknown>();
+    const onSessionEnded = auth.onSessionEnded.bind(auth);
+    auth.onSessionEnded = (listener) => {
+      endListeners.add(listener);
+      const stop = onSessionEnded(listener);
+      return () => {
+        endListeners.delete(listener);
+        stop();
+      };
+    };
+    const isSessionActive = auth.isSessionActive.bind(auth);
+    const checks: string[] = [];
+
+    for (let round = 0; round < 3; round++) {
+      const stream = await open(h, member);
+      const otherTab = await open(h, member);
+      // The second stream for this session (limit 1) closed the first.
+      await stream.until(() => stream.done);
+      expect(busListeners.size).toBe(1);
+      expect(endListeners.size).toBe(1);
+      auth.isSessionActive = async (sessionId) => {
+        checks.push(sessionId);
+        throw new Error("the store is unavailable");
+      };
+      await otherTab.until(() => otherTab.done);
+      auth.isSessionActive = isSessionActive;
+      // A failed check is not a sign-out.
+      expect(otherTab.received.some((r) => r.event === "signed-out")).toBe(false);
+      expect(busListeners.size).toBe(0);
+      expect(endListeners.size).toBe(0);
+    }
+    expect(checks.length).toBeGreaterThanOrEqual(3);
+
+    // The failed streams left no slot behind: two new streams still close only the older one.
+    const fresh = await open(h, member);
+    const newer = await open(h, member);
+    await fresh.until(() => fresh.done);
+    h.ctx.events.publish({ type: "bot.changed", botId: "bot_x" });
+    await newer.until(() => newer.events().length === 1);
+    expect(newer.done).toBe(false);
+    await newer.close();
+  });
+
   it("keeps a few streams per session open and closes the oldest", async () => {
     const { h, member, admin } = await setup({ maxStreamsPerSession: 2 });
     const first = await open(h, member);

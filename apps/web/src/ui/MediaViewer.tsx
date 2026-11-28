@@ -2,6 +2,7 @@ import { isValidElement, useId, useLayoutEffect, useRef, useState, type ReactNod
 import { createPortal } from "react-dom";
 import { Button, IconButton } from "./controls.tsx";
 import { Icon } from "./icons.tsx";
+import { closeModalDialog, showModalDialog } from "../lib/modals.ts";
 
 const levels = [1, 1.5, 2, 3, 4] as const;
 
@@ -68,14 +69,19 @@ export function MediaViewer({ title, onClose, children, notice, expanded, downlo
 
   useLayoutEffect(() => {
     const el = dialog.current!;
-    // Promote the existing DOM subtree to the top layer without reparenting the iframe.
-    if (modal) {
-      if (el.open) el.close();
-      el.showModal();
-    } else {
-      el.setAttribute("open", "");
-    }
+    // Promote the existing DOM subtree to the top layer without reparenting the iframe,
+    // and demote it the same way: a dialog shown modally stays modal until closed.
+    if (el.open) closeModalDialog(el);
+    if (modal) showModalDialog(el);
+    else el.setAttribute("open", "");
   }, [modal]);
+
+  useLayoutEffect(() => {
+    const el = dialog.current;
+    return () => {
+      if (el?.open) closeModalDialog(el);
+    };
+  }, []);
 
   function zoom(next: number) {
     const el = viewport.current;
@@ -97,7 +103,7 @@ export function MediaViewer({ title, onClose, children, notice, expanded, downlo
   }, [modal, level]);
 
   function close() {
-    dialog.current?.close();
+    if (dialog.current) closeModalDialog(dialog.current);
     center.current = { x: 0.5, y: 0.5 };
     setLevel(0);
     onClose();

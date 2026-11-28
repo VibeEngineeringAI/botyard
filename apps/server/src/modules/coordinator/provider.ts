@@ -57,6 +57,8 @@ export interface Guest {
   hostId?: string;
   /** Unique guest incarnation token to fence delayed stop/kill requests across takeovers. */
   incarnation?: string;
+  /** The base image it booted (see `Computer.image`). Unset when it has none. */
+  image?: string;
   exited: Promise<string | void>;
   exec(command: string, options: ExecOptions): Promise<ExecResult>;
   readFile(path: string, options?: { signal?: AbortSignal }): Promise<Uint8Array>;
@@ -93,6 +95,12 @@ export interface ComputerProvider {
   selectRunner?(options?: { preferredRunnerId?: string; requiredRunnerId?: string }): Promise<string>;
   /** `keepFreeBytes`: what a copy made during boot (beyond growing the disk) must leave free on the data volume. */
   boot(spec: ComputerSpec, disk: string, signal: AbortSignal, options?: { keepFreeBytes?: number; computerId?: string; cold?: boolean; hostId?: string; ownerSession?: string; incarnation?: string }): Promise<Guest>;
+  /**
+   * The image a boot of `distro` would use now, named as `Guest.image` names it. A computer
+   * running another one has an update. Throws when the image a boot needs is missing or invalid.
+   * Optional: remote or image-less providers omit it.
+   */
+  currentImage?(distro: string): Promise<string | undefined>;
 }
 
 /** Maximum bytes returned by one guest file read, including binary chat images. */

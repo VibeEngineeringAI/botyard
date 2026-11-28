@@ -128,6 +128,7 @@ it("uploads at stop after a boot that replaced the disk with an upgraded copy, l
   let upgrade = false;
   const provider = {
     name: "mock" as const,
+    currentImage: (distro: string) => mock.currentImage(distro),
     async boot(...args: Parameters<MockProvider["boot"]>) {
       const guest = await mock.boot(...args);
       return { ...guest, disk: { bytes: 64 * 1024 ** 2, change: "unchanged" as const, ...(upgrade ? { upgraded: true } : {}) } };

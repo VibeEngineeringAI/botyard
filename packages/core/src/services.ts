@@ -3,7 +3,7 @@
  * one of these and puts it on the app context; other modules depend only on
  * the interface, never on another module's files.
  */
-import type { Computer, ComputerEvent, CoordinatorPolicy, McpSpec, Message, RoutineRun, WorkspaceEvent } from "./domain.ts";
+import type { Computer, ComputerBackup, ComputerBackups, ComputerEvent, ComputerUpdate, CoordinatorPolicy, McpSpec, Message, RoutineRun, WorkspaceEvent } from "./domain.ts";
 import type { Checkpoint, CompactionSettings, ModelChoice, TaskKind } from "./management.ts";
 
 // --- Computers (implemented by the coordinator module) -----------------------
@@ -62,6 +62,20 @@ export interface ComputerCoordinator {
   /** Saves the data disk to object storage now. */
   snapshot(computerId: string): Promise<Computer>;
   /**
+   * Restarts a running computer onto the newest base image this host has, with its files kept:
+   * a clean poweroff, a snapshot, a boot on the new image, and the snapshot restored on the next
+   * boot if that boot fails. Rejects with CoordinatorError("leased") while it has leases, unless `force`.
+   * Optional: providers without images have nothing to update.
+   */
+  update?(computerId: string, options?: { force?: boolean }): Promise<ComputerUpdate>;
+  /** The computer's pre-update backups, newest first. `configured` is false on a server without a backup bucket. */
+  backups?(computerId: string): Promise<ComputerBackups>;
+  /**
+   * Makes a pre-update backup the computer's saved disk, so its next boot, on any host, starts
+   * from it. Only while it is stopped or failed (CoordinatorError("leased") otherwise).
+   */
+  restoreBackup?(computerId: string, backupId: string): Promise<Computer>;
+  /**
    * Deletes a stopped or failed computer: its record, saved snapshot and local
    * disk on this host. Does nothing while it is running. Optional: callers fall
    * back to deleting the record and snapshot themselves.
@@ -79,7 +93,8 @@ export interface ComputerCoordinator {
 }
 
 export class CoordinatorError extends Error {
-  readonly code: "capacity" | "leased" | "not_found" | "disabled" | "boot_failed" | "not_running";
+  /** `backup_failed`: the pre-update backup bucket could not store or return a disk. */
+  readonly code: "capacity" | "leased" | "not_found" | "disabled" | "boot_failed" | "not_running" | "backup_failed";
   constructor(code: CoordinatorError["code"], message: string, options?: { cause?: unknown }) {
     super(message, options);
     this.name = "CoordinatorError";
@@ -191,7 +206,13 @@ export interface ProcessOptions {
   pollMs?: number;
   /** Delay before attempt n+1. Default: exponential from 2s, capped at 5 minutes. */
   backoffMs?: (attempt: number) => number;
-  /** Called when a job has used all its attempts. */
+  /**
+   * Called when a job has used all its attempts, before the job is stored as failed: the job is
+   * still `running` and its claim is held (and renewed) while this runs. If it throws, the job
+   * stays claimed and this is called again once the claim expires, until it returns, so it runs
+   * at least once and must be idempotent. It must return, not throw, when there is nothing left
+   * to record (for example the record it would update is gone), or it is retried forever.
+   */
   onFailed?: (job: Job, error: unknown) => Promise<void> | void;
 }
 

@@ -348,7 +348,7 @@ it("records the client id so repeated user messages can be reconciled", async ()
   const bot = await h.addBot("Atlas");
   const id = await direct(h, bot.id);
   await readChunks(await h.send(id, "again"));
-  expect((await h.messages(id))[0]!.parts).toContainEqual({ type: "data-botyard-client-id", data: "client-msg" });
+  expect((await h.messages(id))[0]!.parts).toContainEqual({ type: "data-botyard-client-id", data: "client-msg-1" });
 });
 
 it("falls back if a provider closes the stream before any content", async () => {

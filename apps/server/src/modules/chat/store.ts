@@ -11,6 +11,7 @@
  *   waitingKey(id)                   -> WaitingMessage       a message sent while a turn was running, until the turn takes it
  *   keys.messageParts(conv, id)      (object store)          parts of a message too large for a document
  *   GONE_SK                          -> who took part in a deleted conversation, for a few minutes (expires)
+ *   sentKey(userId, clientId)        -> SentRecord           a person's message by the id their client gave it, so a resend is not taken twice (expires)
  */
 import {
   ConditionFailedError,
@@ -22,10 +23,11 @@ import {
   newId,
   type Bot,
   type Conversation,
-  type Message,
+  Message,
   type TransactOp,
   type Viewer,
 } from "@botyard/core";
+import { createHash } from "node:crypto";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
 import { inboxWork, readers, scheduleInbox } from "./inbox.ts";
 import { queryAll } from "../../lib/http.ts";
@@ -261,11 +263,14 @@ export async function changeConversation(ctx: AppContext, id: string, change: Co
   return commitChange(ctx, id, change, message?.id, message);
 }
 
+/** Tries at saving one conversation change before giving up with the conflict (a 409 over HTTP). */
+const CHANGE_ATTEMPTS = 8;
+
 // One revision and receipt per claimed message keeps recovery within the
 // single-partition transaction limit, however many messages accumulated.
 async function commitChange(ctx: AppContext, id: string, change: ConversationChange, messageId?: string, message?: Message): Promise<Conversation> {
   const sk = keys.conversation(id);
-  for (;;) {
+  for (let attempt = 1; ; attempt++) {
     const doc = await ctx.docs.get<Conversation>(keys.workspace, sk);
     if (!doc) throw notFound("Conversation");
     let current = doc.data;
@@ -304,8 +309,10 @@ async function commitChange(ctx: AppContext, id: string, change: ConversationCha
     try {
       await ctx.docs.transact(keys.workspace, ops);
     } catch (error) {
-      if (error instanceof ConditionFailedError) continue;
-      throw error;
+      if (!(error instanceof ConditionFailedError) || attempt >= CHANGE_ATTEMPTS) throw error;
+      // Jittered, so writers that collided do not collide again in step.
+      await new Promise((resolve) => setTimeout(resolve, Math.random() * Math.min(100, 5 * 2 ** attempt)));
+      continue;
     }
     if (ops.length > 1 || delivering) scheduleInbox(ctx, id);
     // Only activity: who takes part did not change, so live-event filters need not check again.
@@ -434,6 +441,58 @@ async function hydrate(ctx: AppContext, stored: StoredMessage): Promise<Message>
   return { ...message, parts: JSON.parse(new TextDecoder().decode(await object.bytes())) };
 }
 
+/**
+ * Why a listed message's content could not be shown. `missing` and `damaged` are permanent (the
+ * offloaded parts object is gone, or is not a list of parts that each have a `type`); `failed` is a read error that may pass.
+ */
+export type UnavailableReason = "missing" | "damaged" | "failed";
+export const UNAVAILABLE_PART = "data-botyard-unavailable";
+
+/**
+ * The stored parts shape, with the `type` every UI message part has (member redaction and the
+ * client switch on it). Unknown part types stay: they are records like any other.
+ */
+const StoredParts = Message.shape.parts.refine(
+  (parts) => parts.every((part) => typeof part.type === "string"),
+  "Every part needs a type.",
+);
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Like `hydrate`, for a transcript a person reads: an answer whose offloaded content cannot be
+ * read comes back with only an `UNAVAILABLE_PART` saying so, so one bad message does not hide the
+ * rest of its page. Never hand the result to a model or write it back: model prompts, approvals,
+ * compaction and edits keep using `hydrate`, which throws.
+ */
+async function hydrateForReading(ctx: AppContext, stored: StoredMessage): Promise<Message> {
+  if (!stored.partsObject) return stored;
+  const { partsObject, ...message } = stored;
+  let reason: UnavailableReason;
+  let text: string | undefined;
+  try {
+    const object = await ctx.objects.get(partsObject);
+    if (object) text = new TextDecoder().decode(await object.bytes());
+    reason = "missing";
+  } catch {
+    // Not logged: a store's error text can carry request details (URLs, headers). The ids and the reason are enough.
+    reason = "failed";
+  }
+  if (text !== undefined) {
+    const parts = StoredParts.safeParse(parseJson(text));
+    if (parts.success) return { ...message, parts: parts.data };
+    reason = "damaged";
+  }
+  ctx.log("chat", "stored message content is unavailable", { conversationId: message.conversationId, messageId: message.id, reason });
+  return { ...message, parts: [{ type: UNAVAILABLE_PART, data: { reason } }] };
+}
+
 export async function getMessage(ctx: AppContext, conversationId: string, id: string): Promise<{ message: Message; version: number } | null> {
   const doc = await ctx.docs.get<StoredMessage>(keys.messages(conversationId), keys.message(id));
   return doc ? { message: await hydrate(ctx, doc.data), version: doc.version } : null;
@@ -442,7 +501,7 @@ export async function getMessage(ctx: AppContext, conversationId: string, id: st
 export async function pageMessages(
   ctx: AppContext,
   conversationId: string,
-  options: { limit: number; cursor?: string; latest: boolean },
+  options: { limit: number; cursor?: string; latest: boolean; forReading?: boolean },
 ): Promise<{ items: Message[]; cursor?: string }> {
   const page = await ctx.docs.query<StoredMessage>(keys.messages(conversationId), {
     prefix: MESSAGE_PREFIX,
@@ -450,7 +509,8 @@ export async function pageMessages(
     reverse: options.latest,
     ...(options.cursor ? { cursor: options.cursor } : {}),
   });
-  const items = await Promise.all(page.items.map(doc => hydrate(ctx, doc.data)));
+  const load = options.forReading ? hydrateForReading : hydrate;
+  const items = await Promise.all(page.items.map(doc => load(ctx, doc.data)));
   if (options.latest) items.reverse();
   return page.cursor ? { items, cursor: page.cursor } : { items };
 }
@@ -601,21 +661,69 @@ export interface WaitingMessage {
 
 /**
  * Leaves a message for the running turn. False when no turn holds the
- * conversation any more (the caller then starts a turn itself). The check and
+ * conversation any more (the caller then starts a turn itself), or when a write
+ * in `with_` failed its condition (the caller tells which). The check and
  * the write are one transaction, so a message is never left behind a turn
  * that has already released the conversation.
  */
-export async function acceptWaiting(ctx: AppContext, conversationId: string, waiting: WaitingMessage): Promise<boolean> {
+export async function acceptWaiting(ctx: AppContext, conversationId: string, waiting: WaitingMessage, with_: TransactOp[] = []): Promise<boolean> {
   try {
     await ctx.docs.transact(keys.messages(conversationId), [
       { type: "check", sk: LOCK_SK, condition: "exists" },
       { type: "put", sk: waitingKey(waiting.id), data: waiting, condition: "absent" },
+      ...with_,
     ]);
     return true;
   } catch (error) {
     if (error instanceof ConditionFailedError) return false;
     throw error;
   }
+}
+
+// --- Messages a client sends again -----------------------------------------------
+
+const SENT_PREFIX = "sent#";
+/** Long enough to cover a resend after a lost response, a restart, or a phone that was offline for days. */
+const SENT_TTL_MS = 7 * 24 * 60 * 60_000;
+
+/**
+ * A person's message, by the id their client gave it (`ChatRequest.message.id`). It is
+ * written in the same transaction that accepts the message (as waiting or stored), on the
+ * condition that it is absent, so the same message from the same person is taken once,
+ * whichever process gets it and whenever it is sent again.
+ */
+export interface SentRecord {
+  clientId: string;
+  userId: string;
+  /** Set when it was accepted as a waiting message; it is stored later under a new id. */
+  waitingId?: string;
+  /** SHA-256 of what was sent (parts and choices): a resend must match it to be taken for the same message. */
+  fingerprint: string;
+  at: number;
+}
+
+/** Scoped to the sender: another person reusing an id neither collides with nor reads this one. */
+function sentKey(userId: string, clientId: string): string {
+  return SENT_PREFIX + createHash("sha256").update(`${userId}\n${clientId}`).digest("hex");
+}
+
+/** The write that claims a client id; add it to the transaction that accepts the message. */
+export function claimSent(ctx: AppContext, record: SentRecord): TransactOp {
+  return { type: "put", sk: sentKey(record.userId, record.clientId), data: record, condition: "absent", expiresAt: ctx.now() + SENT_TTL_MS };
+}
+
+export async function findSent(ctx: AppContext, conversationId: string, userId: string, clientId: string): Promise<SentRecord | null> {
+  return (await ctx.docs.get<SentRecord>(keys.messages(conversationId), sentKey(userId, clientId)))?.data ?? null;
+}
+
+export async function getWaiting(ctx: AppContext, conversationId: string, waitingId: string): Promise<WaitingMessage | null> {
+  return (await ctx.docs.get<WaitingMessage>(keys.messages(conversationId), waitingKey(waitingId)))?.data ?? null;
+}
+
+/** The client id a stored or waiting message was sent with. */
+export function clientIdOf(message: Pick<Message, "parts">): string | undefined {
+  const data = message.parts.find((part) => part.type === "data-botyard-client-id")?.data;
+  return typeof data === "string" ? data : undefined;
 }
 
 /** Waiting messages, oldest first. */
@@ -658,7 +766,8 @@ export interface TurnLock {
   readonly signal: AbortSignal;
   readonly holder: string;
   /** Records which bot is answering under this lock (null: none right now), for `turnState`. Resolves once stored. */
-  answering(botId: string | null): Promise<void>;
+  /** `computer`: the person's choice about the computer the turn runs with; absent when no computers are set up. */
+  answering(botId: string | null, computer?: boolean): Promise<void>;
   release(): Promise<void>;
 }
 
@@ -676,6 +785,8 @@ interface LockRecord {
   /** Absent on locks written by a server from before stop requests existed. */
   holder?: string;
   botId?: string;
+  /** The person's choice about the computer the answering turn runs with; absent when no computers are set up. */
+  computer?: boolean;
 }
 
 interface StopRecord {
@@ -701,10 +812,11 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
   // fences renewal and release even when the next holder has the same version.
   const holder = keys.turnHolder(newId("turn", ctx.now()));
   let botId: string | undefined;
+  let computer: boolean | undefined;
   const write = (initial: boolean) => {
     const at = ctx.now();
     const condition = initial ? "absent" : "exists";
-    const data: LockRecord = { owner, at, holder, ...(botId ? { botId } : {}) };
+    const data: LockRecord = { owner, at, holder, ...(botId ? { botId } : {}), ...(botId && computer !== undefined ? { computer } : {}) };
     return ctx.docs.transact(pk, [
       { type: "put", sk: LOCK_SK, data, condition, expiresAt: at + ttlMs },
       { type: "put", sk: holder, data: {}, condition, expiresAt: at + ttlMs },
@@ -739,9 +851,11 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
     conversationId,
     signal: ended.signal,
     holder,
-    async answering(id) {
-      if (released || botId === (id ?? undefined)) return;
+    async answering(id, uses) {
+      const next = id ? uses : undefined;
+      if (released || (botId === (id ?? undefined) && computer === next)) return;
       botId = id ?? undefined;
+      computer = next;
       // The next renewal writes it again; a lost lock is reported there.
       await write(false).catch((error) => {
         if (!(error instanceof ConditionFailedError)) ctx.log("chat", "could not record the answering bot", { conversationId, error: String(error) });
@@ -784,6 +898,13 @@ export async function turnState(ctx: AppContext, conversationId: string): Promis
   const lock = await ctx.docs.get<LockRecord>(keys.messages(conversationId), LOCK_SK);
   if (!lock) return { active: false };
   return { active: true, ...(lock.data.botId ? { botId: lock.data.botId } : {}) };
+}
+
+/** The bot answering now and the computer choice its turn runs with, for telling which waiting messages it can take. */
+export async function runningTurn(ctx: AppContext, conversationId: string): Promise<{ botId?: string; computer?: boolean } | null> {
+  const lock = await ctx.docs.get<LockRecord>(keys.messages(conversationId), LOCK_SK);
+  if (!lock) return null;
+  return { ...(lock.data.botId ? { botId: lock.data.botId } : {}), ...(lock.data.computer !== undefined ? { computer: lock.data.computer } : {}) };
 }
 
 export async function isLocked(ctx: AppContext, conversationId: string): Promise<boolean> {

@@ -37,10 +37,12 @@ import { ActionHint } from "../settings/ActionHint.tsx";
 import { EventLog } from "./EventLog.tsx";
 import { ExecDrawer } from "./ExecDrawer.tsx";
 import { useBotMap, useConversationRefs } from "./hooks.ts";
-import { canOperate, holderView, humanSpan, isRunning, phaseLabel, SHARED_COMPUTER_NOTE, shutdownCountdown, type ConversationRef } from "./model.ts";
+import { canOperate, holderView, humanSpan, imageLabel, isRunning, phaseLabel, SHARED_COMPUTER_NOTE, shutdownCountdown, type ConversationRef } from "./model.ts";
 import { PolicyPanel } from "./PolicyPanel.tsx";
 import { RestartDialog } from "./RestartDialog.tsx";
 import { StopDialog } from "./StopDialog.tsx";
+import { UpdateDialog } from "./UpdateDialog.tsx";
+import { BackupsDialog } from "./BackupsDialog.tsx";
 import { useNow } from "./time.ts";
 
 type StateFilter = "all" | "busy" | "ready" | "idle" | "transition" | "stopped" | "failed";
@@ -260,7 +262,7 @@ function FilterColumn({ computers, bots, filter, onChange }: { computers: Comput
 
 // --- The list ----------------------------------------------------------------
 
-type OverlayKind = "stop" | "exec" | "restart" | "cold" | "restore";
+type OverlayKind = "stop" | "exec" | "restart" | "cold" | "restore" | "update" | "backups";
 type Overlay = { kind: OverlayKind; computer: Computer } | null;
 
 interface ListProps {
@@ -287,6 +289,8 @@ function ComputerList({ computers, bots, snapshotOnShutdown, onViewEvents }: Lis
     onRestart: open("restart"),
     onColdBoot: open("cold"),
     onRestoreSnapshot: open("restore"),
+    onUpdate: open("update"),
+    onBackups: open("backups"),
     onViewEvents,
   };
   // Keep the overlay pointed at the freshest copy of its computer.
@@ -352,6 +356,25 @@ function ComputerList({ computers, bots, snapshotOnShutdown, onViewEvents }: Lis
         />
       )}
       {current && <ExecDrawer computer={current} open={overlay.kind === "exec"} onClose={() => setOverlay(null)} />}
+      {current && (
+        <UpdateDialog
+          key={`update-${current.id}`}
+          computer={current}
+          mayForce={mayManage(bots.get(current.botId)?.createdBy)}
+          conversations={conversations}
+          open={overlay.kind === "update"}
+          onClose={() => setOverlay(null)}
+        />
+      )}
+      {current && (
+        <BackupsDialog
+          key={`backups-${current.id}`}
+          computer={current}
+          mayRestore={mayManage(bots.get(current.botId)?.createdBy)}
+          open={overlay.kind === "backups"}
+          onClose={() => setOverlay(null)}
+        />
+      )}
     </>
   );
 }
@@ -362,6 +385,8 @@ interface RowHandlers {
   onRestart: (c: Computer) => void;
   onColdBoot: (c: Computer) => void;
   onRestoreSnapshot: (c: Computer) => void;
+  onUpdate: (c: Computer) => void;
+  onBackups: (c: Computer) => void;
   onViewEvents: (c: Computer) => void;
 }
 
@@ -376,13 +401,13 @@ function mib(n: number) {
 }
 
 function Identity({ c, bot }: { c: Computer; bot?: Bot }) {
-  const specs = [`${c.memoryMiB} MiB`, c.diskMiB !== undefined ? `${mib(c.diskMiB)} disk` : null, distroName(c.distro)].filter(Boolean).join(" · ");
+  const specs = [`${c.memoryMiB} MiB`, c.diskMiB !== undefined ? `${mib(c.diskMiB)} disk` : null, c.image ? imageLabel(c.image) : distroName(c.distro)].filter(Boolean).join(" · ");
   return (
     <div className="flex min-w-0 items-center gap-2.5">
       {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} size="sm" /> : <span className="size-7 shrink-0 rounded-[7px] bg-sunken" />}
       <span className="flex min-w-0 flex-col gap-0.5">
         <span className="truncate font-mono text-[13px]">{c.name}</span>
-        <span className="truncate text-[12px] text-subtle">
+        <span className="truncate text-[12px] text-subtle" title={c.image}>
           {bot ? (
             <Link to="/chats/bots/$botId" params={{ botId: c.botId }} title={`Open ${bot.name}'s settings, including its computer`}>
               {bot.name}
@@ -517,10 +542,13 @@ function Phase({ c }: { c: Computer }) {
   );
 }
 
-function StateCell({ c }: { c: Computer }) {
+function StateCell({ c, align = "start" }: { c: Computer; align?: "start" | "end" }) {
   return (
-    <span className="flex flex-col items-start gap-1">
-      <StatusPill state={c.state} />
+    <span className={cn("flex flex-col gap-1", align === "end" ? "items-end" : "items-start")}>
+      <span className="inline-flex items-center gap-1.5">
+        <StatusPill state={c.state} />
+        <UpdateBadge c={c} />
+      </span>
       <Phase c={c} />
     </span>
   );
@@ -611,6 +639,16 @@ function ComputerRow({ c, bot, conversations, ...handlers }: RowProps) {
   );
 }
 
+/** The server answering this page has a newer base image than the one the computer booted. */
+function UpdateBadge({ c }: { c: Computer }) {
+  if (!c.updateAvailable || !canOperate(c)) return null;
+  return (
+    <Pill tone="accent" title="A newer base image is available. It moves onto it when it next restarts, or by itself once it is idle if the policy allows.">
+      New image
+    </Pill>
+  );
+}
+
 /** A computer's last error, on any state: a running computer can still carry one (a failed snapshot, a degraded boot). */
 function ErrorLine({ message, failed, onViewEvents }: { message: string; failed: boolean; onViewEvents: () => void }) {
   return (
@@ -634,7 +672,7 @@ function ComputerCard({ c, bot, conversations, ...handlers }: RowProps) {
           <div className="min-w-0 flex-1">
             <Identity c={c} bot={bot} />
           </div>
-          <StateCell c={c} />
+          <StateCell c={c} align="end" />
         </div>
         <dl className="m-0 grid grid-cols-2 gap-x-4 gap-y-2 text-[13px]">
           <CardFact label="Lease holder" wide>
@@ -671,7 +709,7 @@ function CardFact({ label, children, wide }: { label: string; children: ReactNod
   );
 }
 
-function Actions({ c, bot, onStop, onExec, onRestart, onColdBoot, onRestoreSnapshot, onViewEvents }: { c: Computer; bot?: Bot } & RowHandlers) {
+function Actions({ c, bot, onStop, onExec, onRestart, onColdBoot, onRestoreSnapshot, onUpdate, onBackups, onViewEvents }: { c: Computer; bot?: Bot } & RowHandlers) {
   const { mayManage } = useViewer();
   const client = useQueryClient();
   const toast = useToast();
@@ -698,10 +736,13 @@ function Actions({ c, bot, onStop, onExec, onRestart, onColdBoot, onRestoreSnaps
   const mayCold = mayManage(bot?.createdBy);
   const coldReason =
     archived ? "Restore the archived bot first" : unavailable ?? (startable || canOperate(c) ? undefined : `Computer is ${c.state}`);
+  const updateReason = runningReason ?? (c.updateAvailable ? undefined : "Already on the current image");
   const items: MenuItem[] = [
     { label: menuLabel("Run a command…", commandReason), onSelect: () => onExec(c), disabled: !!commandReason },
     { label: menuLabel("Snapshot now", snapshotReason), onSelect: () => snapshot.mutate(), disabled: !!snapshotReason },
     { label: menuLabel("Restart…", restartReason), onSelect: () => onRestart(c), disabled: !!restartReason },
+    { label: menuLabel("Update to the new image…", updateReason), onSelect: () => onUpdate(c), disabled: !!updateReason },
+    { label: "Backups…", onSelect: () => onBackups(c) },
     ...(mayCold && c.dirtyLocal && c.lastSnapshot
       ? [{ label: menuLabel("Restore last snapshot…", coldReason), onSelect: () => onRestoreSnapshot(c), disabled: !!coldReason, danger: true }]
       : []),
@@ -720,9 +761,16 @@ function Actions({ c, bot, onStop, onExec, onRestart, onColdBoot, onRestoreSnaps
           </Button>
         </ActionHint>
       ) : canOperate(c) ? (
-        <Button size="sm" onClick={() => onStop(c)}>
-          Stop
-        </Button>
+        <>
+          {c.updateAvailable && (
+            <Button size="sm" onClick={() => onUpdate(c)}>
+              Update
+            </Button>
+          )}
+          <Button size="sm" onClick={() => onStop(c)}>
+            Stop
+          </Button>
+        </>
       ) : null}
       <Menu
         trigger={

@@ -102,12 +102,91 @@ describe("BotEditor", () => {
     const group = (await screen.findByText("Other people’s bots")).closest("fieldset")!;
     const rows = within(group).getAllByRole("checkbox").map((box) => box.closest("label")!.textContent);
     // Requests first, then connected, then waiting, then the rest.
-    expect(rows).toEqual(["JunoWants to talk with Atlas", "WrenWants to talk with Atlas", "PikeWaiting for its creator", "SageNot connected"]);
+    // An admin manages Pike too, so it is the viewer's tick that is missing, not its creator's.
+    expect(rows).toEqual([
+      "JunoSomeone else’s botWants to talk with Atlas",
+      "WrenSomeone else’s botWants to talk with Atlas",
+      "PikeSomeone else’s botTick Atlas in Pike’s details too",
+      "SageSomeone else’s botNot connected",
+    ]);
     await userEvent.click(within(group).getByRole("checkbox", { name: /Juno/ }));
     expect(within(group).getByRole("checkbox", { name: /Juno/ }).closest("label")!.textContent).toContain("Connected");
     await userEvent.click(within(group).getByRole("checkbox", { name: /Pike/ }));
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(server.writes()).toEqual([{ method: "PATCH", path: "/api/bots/bot_atlas", body: { connect: ["bot_juno"], disconnect: ["bot_pike"] } }]));
+  });
+
+  describe("arriving from a bot's request count", () => {
+    const asker: Bot = { ...juno, createdBy: "u_mo", connectedBots: ["bot_atlas"] };
+    it.each([
+      ["an admin", testAdmin, atlas],
+      ["the bot's creator, a member", testMember, { ...atlas, createdBy: testMember.id }],
+    ] as const)("puts %s's focus on the first request and writes nothing", async (_who, viewer, bot) => {
+      const server = mockApi({});
+      renderWithProviders(<BotEditor bot={bot} providers={[]} bots={[bot, asker]} />, undefined, { viewer, path: "/chats/bots/bot_atlas#connections" });
+      const box = await screen.findByRole("checkbox", { name: /Juno/ });
+      await waitFor(() => expect(document.activeElement).toBe(box));
+      expect(box.closest("label")!.textContent).toContain("Wants to talk with Atlas");
+      expect(server.writes()).toEqual([]);
+    });
+
+    it("keeps focus where it was without the link's hash", async () => {
+      mockApi({});
+      renderWithProviders(<BotEditor bot={atlas} providers={[]} bots={[atlas, asker]} />, undefined, { path: "/chats/bots/bot_atlas" });
+      const box = await screen.findByRole("checkbox", { name: /Juno/ });
+      expect(document.activeElement).not.toBe(box);
+    });
+
+    it("moves focus when the count is chosen while the same bot's details are already open", async () => {
+      mockApi({});
+      const { router } = renderWithProviders(<BotEditor bot={atlas} providers={[]} bots={[atlas, asker]} />, undefined, { path: "/chats/bots/bot_atlas" });
+      const box = await screen.findByRole("checkbox", { name: /Juno/ });
+      expect(document.activeElement).not.toBe(box);
+      router.history.push("/chats/bots/bot_atlas#connections");
+      await waitFor(() => expect(document.activeElement).toBe(box));
+      // Later edits do not pull focus back.
+      const name = screen.getByRole("textbox", { name: "Name" });
+      await userEvent.click(name);
+      await userEvent.type(name, "x");
+      expect(document.activeElement).toBe(name);
+    });
+
+    it("lands on the section, read-only, for someone who cannot answer", async () => {
+      const server = mockApi({});
+      const theirs = { ...atlas, createdBy: "u_sam" };
+      renderWithProviders(<BotEditor bot={theirs} providers={[]} bots={[theirs, asker]} />, undefined, { viewer: testMember, path: "/chats/bots/bot_atlas#connections" });
+      const box = await screen.findByRole("checkbox", { name: /Juno/ });
+      expect(box.closest("fieldset[disabled]")).not.toBeNull();
+      await waitFor(() => expect(document.activeElement?.id).toBe("connections"));
+      expect(server.writes()).toEqual([]);
+    });
+  });
+
+  it("says what each other bot can actually do: workspace, archived and member-owned peers", async () => {
+    mockApi({});
+    const mine = { ...atlas, createdBy: testMember.id, connectedBots: ["bot_ws", "bot_old", "bot_mo"] };
+    const others: Bot[] = [
+      { ...juno, id: "bot_ws", name: "Desk", createdBy: undefined },
+      { ...juno, id: "bot_old", name: "Old", createdBy: "u_sam", connectedBots: ["bot_atlas"], archived: { at: 1, by: "u_sam", byName: "Sam", purgeAt: 9e12 } },
+      { ...juno, id: "bot_mo", name: "Mo", createdBy: "u_sam" },
+    ];
+    renderWithProviders(<BotEditor bot={mine} providers={[]} bots={[mine, ...others]} />, undefined, { viewer: testMember });
+    const group = (await screen.findByText("Other people’s bots")).closest("fieldset")!;
+    const text = (name: RegExp) => within(group).getByRole("checkbox", { name }).closest("label")!.textContent;
+    expect(text(/Desk/)).toBe("DeskWorkspace bot, run by adminsWaiting for an admin");
+    expect(text(/Old/)).toContain("Archived, so they can't talk");
+    expect(text(/Old/)).not.toContain("Connected");
+    expect(text(/Mo/)).toBe("MoSomeone else’s botWaiting for its creator");
+  });
+
+  it("does not call an archived bot's connections connected", async () => {
+    mockApi({});
+    const archived = { ...atlas, createdBy: testMember.id, connectedBots: ["bot_juno", "bot_pike"], archived: { at: 1, by: testMember.id, byName: "Mo", purgeAt: 9e12 } };
+    renderWithProviders(<BotEditor bot={archived} providers={[]} bots={[archived, { ...juno, createdBy: "u_sam", connectedBots: ["bot_atlas"] }, { ...juno, id: "bot_pike", name: "Pike", createdBy: "u_sam" }]} />, undefined, { viewer: testMember });
+    const group = (await screen.findByText("Other people’s bots")).closest("fieldset")!;
+    expect(within(group).getByRole("checkbox", { name: /Juno/ }).closest("label")!.textContent).toContain("Paused while Atlas is archived");
+    // Ticked only on this side: nobody can answer for an archived bot until it is restored.
+    expect(within(group).getByRole("checkbox", { name: /Pike/ }).closest("label")!.textContent).toContain("Paused while Atlas is archived");
   });
 
   it("shows a server rejection next to the field it is about", async () => {
@@ -261,6 +340,9 @@ describe("BotEditor", () => {
     renderEditor();
     const pinned = await screen.findByRole("radio", { name: /Pin a specific model/ });
     expect((pinned as HTMLInputElement).checked).toBe(true);
+    // A pinned bot still runs on the workspace default policy first; the pin is the fallback.
+    expect(screen.queryByText(/Always this model/)).toBeNull();
+    expect(screen.getByText(/The workspace default policy's models come first\./)).toBeTruthy();
     expect(screen.getByRole("combobox", { name: "Primary model" })).toBeTruthy();
     await userEvent.click(screen.getByRole("radio", { name: /Use a model policy/ }));
     expect(screen.getByText(/Saving removes the pinned model/)).toBeTruthy();

@@ -3,7 +3,7 @@ import { readFile, stat } from "node:fs/promises";
 import { setPriority } from "node:os";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { CoordinatorError, type ComputerSpec, type ExecResult } from "@botyard/core";
-import { preparedChromiumImage, requireChromiumImage } from "./alpine-image.ts";
+import { chromiumImageId, preparedChromiumImage, requireChromiumImage, stockImageId } from "./alpine-image.ts";
 import type { ControlMessage, Reply, Request } from "./kernel-child.ts";
 import type { NetPolicySpec } from "./netfilter.ts";
 import { MiB, type PreparedDisk } from "./disk.ts";
@@ -266,7 +266,6 @@ export class UnkernelProvider implements ComputerProvider {
       }
     }
   }
-
   renewHostLease(remainingMs: number, ownerSession?: string) {
     const targetSession = ownerSession?.trim() || undefined;
     const sentAt = performance.now();
@@ -278,19 +277,27 @@ export class UnkernelProvider implements ComputerProvider {
     }
   }
 
+  /** The read-only root a boot of `distro` gets: the prepared Chromium image for Alpine when there is one, else unkernel's stock image. */
+  private async image(distro: string) {
+    if (distro === "none") return {};
+    const alpineImage = distro === "alpine"
+      ? this.requireChromium ? await requireChromiumImage() : await preparedChromiumImage()
+      : undefined;
+    return { alpineImage, id: alpineImage ? chromiumImageId(alpineImage) : stockImageId(distro) };
+  }
+
+  async currentImage(distro: string) { return (await this.image(distro)).id; }
+
   async boot(
     spec: ComputerSpec,
     disk: string,
     signal: AbortSignal,
-    options: { keepFreeBytes?: number; computerId?: string; cold?: boolean; hostId?: string; ownerSession?: string } = {},
+    options: { keepFreeBytes?: number; computerId?: string; cold?: boolean; hostId?: string; ownerSession?: string; incarnation?: string } = {},
   ): Promise<Guest> {
     signal.throwIfAborted();
     const net = await this.resolveNetwork();
     signal.throwIfAborted();
-    let alpineImage: string | undefined;
-    if (spec.distro === "alpine") {
-      alpineImage = this.requireChromium ? await requireChromiumImage() : await preparedChromiumImage();
-    }
+    const { alpineImage, id: image } = await this.image(spec.distro);
     signal.throwIfAborted();
     const effectiveLauncher = this.launcher ?? workerLauncher(this.env);
     const guardMessage = effectiveLauncher?.includes("landlock") ? landlockFailure : guardFailure;
@@ -447,6 +454,7 @@ export class UnkernelProvider implements ComputerProvider {
     }
     return {
       disk: prepared,
+      image,
       exited,
       kill,
       exec: (command, execOptions) => {

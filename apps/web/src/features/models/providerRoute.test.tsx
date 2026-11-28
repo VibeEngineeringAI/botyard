@@ -9,6 +9,10 @@ import { ToastProvider } from "../../ui/index.ts";
 
 afterEach(resetFetch);
 
+// Readiness only: resolving the first route waits on lazy route chunks, which can
+// take over the default 1s under suite load.
+const ROUTE_READY = { timeout: 4_000 };
+
 function openBookmark(path: string) {
   const history = createMemoryHistory({ initialEntries: [path] });
   const router = createRouter({ routeTree: appRouter.routeTree, history });
@@ -29,7 +33,7 @@ it("redirects the settings bookmark to Providers inside Models", async () => {
     "GET /api/models/policies": () => ({ items: [] }),
   });
   const router = openBookmark("/settings#providers");
-  expect(await screen.findByRole("heading", { level: 1, name: "Providers" })).toBeTruthy();
+  expect(await screen.findByRole("heading", { level: 1, name: "Providers" }, ROUTE_READY)).toBeTruthy();
   expect(router.state.location.href).toBe("/models/providers");
   const nav = within(screen.getByRole("navigation", { name: "Models sections" }));
   expect(nav.getByRole("link", { name: "Providers" }).getAttribute("aria-current")).toBe("page");
@@ -38,6 +42,6 @@ it("redirects the settings bookmark to Providers inside Models", async () => {
 it("redirects a member away from Providers before fetching provider data", async () => {
   const server = mockApi({ "GET /api/auth/me": () => testMember });
   const router = openBookmark("/models/providers");
-  await waitFor(() => expect(router.state.location.pathname).toBe("/chats"));
+  await waitFor(() => expect(router.state.location.pathname).toBe("/chats"), ROUTE_READY);
   expect(server.calls.some((call) => call.path === "/api/providers")).toBe(false);
 });

@@ -1,5 +1,5 @@
 import {
-  keys, listPrice, TIERED_TASKS, type Bot, type ComplexityTier, type ModelDirectory, type ModelPolicy,
+  COMPLEXITY_ORDER, keys, listPrice, TIERED_TASKS, type Bot, type ComplexityTier, type ModelDirectory, type ModelPolicy,
   type ModelProfile, type ModelRef, type ResolvedModels, type TaskKind,
 } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
@@ -11,7 +11,7 @@ const tiers: Record<ComplexityTier, ComplexityTier[]> = {
 };
 const supports = { tools: true, images: false, reasoning: false };
 export const demo = { provider: "prv_demo", model: "demo" };
-type BotRouting = Pick<Bot, "modelPolicyId" | "routing">;
+export type BotRouting = Pick<Bot, "modelPolicyId" | "routing">;
 type Candidate = ResolvedModels["candidates"][number];
 type Snapshot = { profiles: Map<string, ModelProfile>; policies: Map<string, ModelPolicy>; defaultId?: string; version: number };
 
@@ -27,7 +27,24 @@ export async function providerAvailability(ctx: AppContext) {
   };
 }
 
-function candidates(snapshot: Snapshot, policy: ModelPolicy | undefined, bot: BotRouting | undefined, task: TaskKind, tier: ComplexityTier, availability: Awaited<ReturnType<typeof providerAvailability>>) {
+export type Availability = Awaited<ReturnType<typeof providerAvailability>>;
+
+/**
+ * The task's own entry, else `chat`'s. An entry with no profile in the lists the task reads (all three
+ * tiers, or `standard` for light work) counts as no entry, as the policy editor shows and saves it.
+ */
+export function taskRoute(policy: ModelPolicy | undefined, task: TaskKind) {
+  const own = policy?.tasks[task];
+  const levels = TIERED_TASKS.includes(task) ? COMPLEXITY_ORDER : (["standard"] as const);
+  // Stored policies may predate a tier's list, so a missing one counts as empty.
+  return own && levels.some(level => own[level]?.length) ? own : policy?.tasks.chat;
+}
+
+/**
+ * Models to try for (task, tier): the policy's, then the bot's pinned routing, then the demo model in
+ * a demo-only workspace. The one rule both real turns and policy previews follow.
+ */
+export function routeCandidates(profiles: ReadonlyMap<string, ModelProfile>, policy: ModelPolicy | undefined, bot: BotRouting | undefined, task: TaskKind, tier: ComplexityTier, availability: Availability) {
   const result: Candidate[] = [];
   const seen = new Set<string>();
   function append(ref: ModelRef, profile?: ModelProfile) {
@@ -45,12 +62,12 @@ function candidates(snapshot: Snapshot, policy: ModelPolicy | undefined, bot: Bo
       price: profile?.price ?? (isDemo ? { inputPerMTok: 0, outputPerMTok: 0 } : listPrice(availability.kindOf(ref.provider), ref.model)),
     });
   }
-  const route = policy?.tasks[task] ?? policy?.tasks.chat;
+  const route = taskRoute(policy, task);
   const light = !TIERED_TASKS.includes(task);
   if (route) {
     for (const level of light ? ["standard"] as const : tiers[tier]) {
-      for (const id of route[level]) {
-        const profile = snapshot.profiles.get(id);
+      for (const id of route[level] ?? []) {
+        const profile = profiles.get(id);
         if (profile?.enabled) append(profile, profile);
       }
       if (result.length) break;
@@ -141,7 +158,7 @@ export function directory(ctx: AppContext, catalog: Catalog, record: ModelDirect
     async policyForBot(id) { return structuredClone((await context(id)).policy); },
     async resolve(id, task, tier) {
       const { data, policy, bot } = await context(id);
-      return structuredClone({ policy, candidates: candidates(data, policy, bot, task, tier, await providerAvailability(ctx)) });
+      return structuredClone({ policy, candidates: routeCandidates(data.profiles, policy, bot, task, tier, await providerAvailability(ctx)) });
     },
     record,
   };

@@ -42,8 +42,14 @@ export class MockProvider implements ComputerProvider {
   failBoots = 0;
   /** When set, guests report this as their resource use. */
   stats?: GuestStats;
-  async boot(_spec: ComputerSpec, disk: string, signal: AbortSignal): Promise<Guest> {
+  /** Raise it to give later boots a new base image. */
+  imageVersion = 1;
+  currentImage(distro: string) {
+    return Promise.resolve(distro === "none" ? undefined : `mock-${distro}:${this.imageVersion}`);
+  }
+  async boot(spec: ComputerSpec, disk: string, signal: AbortSignal): Promise<Guest> {
     signal.throwIfAborted();
+    const image = await this.currentImage(spec.distro);
     this.boots++;
     if (this.bootDelayMs) await delay(this.bootDelayMs, undefined, { signal });
     if (this.failBoots > 0) {
@@ -72,7 +78,7 @@ export class MockProvider implements ComputerProvider {
       return Promise.resolve();
     }
     const guest: Guest = {
-      exited, kill,
+      image, exited, kill,
       ...(this.stats ? { stats: async () => ({ ...this.stats }) } : {}),
       async stop() { await flush(); await kill(); },
       async sync(copy) { check(); await flush(); await copyFile(disk, copy); },

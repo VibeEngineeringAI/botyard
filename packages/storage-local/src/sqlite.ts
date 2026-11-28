@@ -1,6 +1,6 @@
 import { DatabaseSync, type StatementSync, type SQLOutputValue } from "node:sqlite";
 import {
-  assertKey, clampLimit, ConditionFailedError, decodeCursor, encodeCursor, encodeData,
+  assertKey, clampLimit, compareKeys, ConditionFailedError, decodeCursor, encodeCursor, encodeData,
   MAX_TRANSACT_BYTES, MAX_TRANSACT_OPS, StorageError,
   type Condition, type DeleteOptions, type Doc, type DocumentStore, type PutOptions,
   type QueryOptions, type QueryResult, type TransactOp,
@@ -91,7 +91,7 @@ export class SqliteDocumentStore implements DocumentStore {
       return cached;
     }
     const statement = this.db.prepare(sql);
-    // All query parameters are bound. The current query builder has at most 32 shapes.
+    // All query parameters are bound. The query builder has 3 shapes.
     if (this.statements.size >= 64) this.statements.delete(this.statements.keys().next().value!);
     this.statements.set(sql, statement);
     return statement;
@@ -218,27 +218,31 @@ export class SqliteDocumentStore implements DocumentStore {
   async query<T = unknown>(pk: string, options: QueryOptions = {}): Promise<QueryResult<T>> {
     assertKey(pk, "pk");
     const limit = clampLimit(options.limit);
-    const clauses = ["pk = ?", live];
-    const params: (string | number)[] = [pk, this.now()];
+    // SQLite seeks on one lower and one upper bound per column and checks any others row by row,
+    // so fold prefix, from, to and cursor into the tightest pair here.
+    let lower = "", lowerOp: ">=" | ">" = ">=", upper = "\x7f";
+    const raise = (key: string, op: ">=" | ">") => {
+      const order = compareKeys(key, lower);
+      if (order > 0 || (order === 0 && op === ">")) [lower, lowerOp] = [key, op];
+    };
+    const cap = (key: string) => {
+      if (compareKeys(key, upper) < 0) upper = key;
+    };
     if (options.prefix) {
       // Every valid sort-key byte is below DEL, so these bounds cover exactly this prefix.
-      clauses.push("sk >= ?", "sk < ?");
-      params.push(options.prefix, options.prefix + "\x7f");
+      raise(options.prefix, ">=");
+      cap(options.prefix + "\x7f");
     }
-    if (options.from !== undefined) {
-      clauses.push("sk >= ?");
-      params.push(options.from);
-    }
-    if (options.to !== undefined) {
-      clauses.push("sk < ?");
-      params.push(options.to);
-    }
+    if (options.from !== undefined) raise(options.from, ">=");
+    if (options.to !== undefined) cap(options.to);
     if (options.cursor) {
-      clauses.push(options.reverse ? "sk < ?" : "sk > ?");
-      params.push(decodeCursor(options.cursor));
+      const after = decodeCursor(options.cursor);
+      if (options.reverse) cap(after);
+      else raise(after, ">");
     }
-    const rows = this.prepare(`SELECT * FROM documents WHERE ${clauses.join(" AND ")}
-      ORDER BY sk ${options.reverse ? "DESC" : "ASC"} LIMIT ?`).all(...params, limit + 1);
+    if (compareKeys(lower, upper) >= 0) return { items: [] };
+    const rows = this.prepare(`SELECT * FROM documents WHERE pk = ? AND sk ${lowerOp} ? AND sk < ? AND ${live}
+      ORDER BY sk ${options.reverse ? "DESC" : "ASC"} LIMIT ?`).all(pk, lower, upper, this.now(), limit + 1);
     const more = rows.length > limit;
     if (more) rows.pop();
     const items = rows.map(document<T>);

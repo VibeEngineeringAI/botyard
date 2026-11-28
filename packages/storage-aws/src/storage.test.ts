@@ -186,3 +186,95 @@ it("skips bucket creation and rejects mutations when S3ObjectStore is readOnly o
   await expect(roFromEnv.put("a", new Uint8Array([1]))).rejects.toMatchObject({ code: "read_only" });
   await roFromEnv.close();
 });
+
+describe("DynamoDB query paging over expired rows", () => {
+  // A Query stub with DynamoDB's semantics: Limit counts rows before the filter,
+  // ScannedCount reports them, and LastEvaluatedKey is the last row scanned.
+  function table(rows: { sk: string; expiresAt?: number }[], maxScanned = Infinity) {
+    const sorted = [...rows].sort((a, b) => a.sk < b.sk ? -1 : 1);
+    const client = new DynamoDBClient({});
+    const limits: number[] = [];
+    vi.spyOn(client, "send").mockImplementation(async (command: any) => {
+      const input = command.input;
+      const v = input.ExpressionAttributeValues;
+      const now = Number(v[":now"].N);
+      let range = sorted.filter(r => (!v[":lo"] || r.sk >= v[":lo"].S) && (!v[":hi"] ||
+        (input.KeyConditionExpression.includes("BETWEEN") ? r.sk <= v[":hi"].S : r.sk < v[":hi"].S)));
+      if (!input.ScanIndexForward) range = range.reverse();
+      const start = input.ExclusiveStartKey?.sk.S;
+      if (start !== undefined) range = range.filter(r => input.ScanIndexForward ? r.sk > start : r.sk < start);
+      limits.push(input.Limit);
+      // maxScanned stands in for the 1 MB cap, which can end a page before Limit.
+      const scanned = range.slice(0, Math.min(input.Limit, maxScanned));
+      const Items = scanned.filter(r => r.expiresAt === undefined || r.expiresAt > now).map(r => ({
+        pk: { S: "p" }, sk: { S: r.sk }, version: { N: "1" }, updatedAt: { N: "1" }, data: { S: "{}" },
+        ...(r.expiresAt !== undefined && { expiresAt: { N: String(r.expiresAt) } }),
+      }));
+      const more = scanned.length < range.length;
+      return { Items, Count: Items.length, ScannedCount: scanned.length,
+        ...(more && { LastEvaluatedKey: { pk: { S: "p" }, sk: { S: scanned.at(-1)!.sk } } }) };
+    });
+    return { store: new DynamoDocumentStore({ tableName: "docs", client, now: () => 100 }), limits, client };
+  }
+  const sk = (i: number) => String(i).padStart(5, "0");
+  const gap = (live: number, expired: number, tail: number) => Array.from({ length: live + expired + tail }, (_, i) =>
+    ({ sk: sk(i), ...(i >= live && i < live + expired && { expiresAt: 50 }) }));
+
+  it("crosses a long run of expired rows with geometrically growing requests", async () => {
+    const { store, limits, client } = table(gap(100, 2000, 1));
+    const first = await store.query("p");
+    expect(first.items.map(d => d.sk)).toEqual(Array.from({ length: 100 }, (_, i) => sk(i)));
+    expect(decodeCursor(first.cursor!)).toBe(sk(99));
+    expect(limits).toEqual([101, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1000]);
+    limits.length = 0;
+    const second = await store.query("p", { cursor: first.cursor });
+    expect(second.items.map(d => d.sk)).toEqual([sk(2100)]);
+    expect(second.cursor).toBeUndefined();
+    expect(limits.length).toBeLessThanOrEqual(12);
+    client.destroy();
+  });
+
+  it("returns no cursor when only expired rows follow a full page", async () => {
+    const { store, limits, client } = table(gap(100, 2000, 0));
+    const page = await store.query("p");
+    expect(page.items).toHaveLength(100);
+    expect(page.cursor).toBeUndefined();
+    expect(limits.length).toBeLessThanOrEqual(12);
+    client.destroy();
+  });
+
+  it.each([1, 7, 1000])("pages through interleaved expired rows with limit %i, forwards and backwards", async limit => {
+    const rows = Array.from({ length: 1500 }, (_, i) => ({ sk: String(i).padStart(4, "0"),
+      ...((i % 5 !== 0 || (i > 300 && i < 1200)) && { expiresAt: 50 }) }));
+    const expected = rows.filter(r => r.expiresAt === undefined).map(r => r.sk);
+    const { store, limits, client } = table(rows);
+    for (const reverse of [false, true]) {
+      const seen: string[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await store.query("p", { limit, reverse, cursor });
+        expect(page.items.length).toBeLessThanOrEqual(limit);
+        if (page.cursor) expect(page.items).toHaveLength(limit);
+        seen.push(...page.items.map(d => d.sk));
+        cursor = page.cursor;
+      } while (cursor);
+      expect(seen).toEqual(reverse ? [...expected].reverse() : expected);
+    }
+    expect(Math.max(...limits)).toBeLessThanOrEqual(1001);
+    client.destroy();
+  });
+
+  it("does not grow requests when the size cap, not expiry, shortens a page", async () => {
+    const { store, limits, client } = table(gap(10, 0, 0), 3);
+    const page = await store.query("p", { limit: 5 });
+    expect(page.items.map(d => d.sk)).toEqual([0, 1, 2, 3, 4].map(sk));
+    expect(limits).toEqual([6, 3]);
+    client.destroy();
+  });
+
+  it("keeps the BETWEEN upper bound out of a prefix page", async () => {
+    const { store, client } = table([{ sk: "a1" }, { sk: "a2", expiresAt: 50 }, { sk: "a3" }, { sk: "a\x7f" }, { sk: "b" }]);
+    expect((await store.query("p", { prefix: "a", from: "a1" })).items.map(d => d.sk)).toEqual(["a1", "a3"]);
+    client.destroy();
+  });
+});

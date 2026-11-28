@@ -7,6 +7,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { ComputerSpec, CoordinatorError, CoordinatorPolicy, MemoryDocumentStore, computerIdForBot, MemoryObjectStore, keys, type Computer, type WorkspaceEvent } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import coordinator, { coordinatorModule, maxExecRequestMs } from "./index.ts";
+import type { UpdateBackups } from "./backups.ts";
 import { maxExecMs, parseDetachGraceMs } from "./coordinator.ts";
 import { MockProvider } from "./mock.ts";
 import type { ComputerProvider, Guest, RunnerDiskInfo, SnapshotImport } from "./provider.ts";
@@ -22,11 +23,11 @@ function cluster() {
   let now = 1_800_000_000_000;
   const docs = new MemoryDocumentStore({ now: () => now });
   const objects = new MemoryObjectStore({ now: () => now });
-  async function host(hostId: string, useEnv = false) {
+  async function host(hostId: string, useEnv = false, backups?: UpdateBackups) {
     const mock = new MockProvider();
     const dataDir = await mkdtemp(join(tmpdir(), "botyard-coordinator-"));
     dirs.push(dataDir);
-    const server = await createTestApp({ modules: [useEnv ? coordinator : coordinatorModule(mock)], docs, objects, now: () => now,
+    const server = await createTestApp({ modules: [useEnv ? coordinator : coordinatorModule(mock, backups)], docs, objects, now: () => now,
       config: { dataDir, hostId, env: { BOTYARD_COMPUTERS: "mock" } } });
     apps.push(server);
     contexts.set(server.ctx.services.coordinator!, server.ctx);
@@ -392,7 +393,6 @@ it("stops an archived bot's computer on its next sweep, even while it is leased,
   expect(computer).toMatchObject({ state: "stopped", lastSnapshot: expect.any(Object) });
   await expect(service.acquire("a", holder)).rejects.toThrow("a is archived, so its computer stays off.");
 });
-
 
 it("stops eviction victims outside the capacity lock, so other admissions are decided meanwhile", async () => {
   const f = cluster();
@@ -1920,3 +1920,418 @@ it("shares one bounded maxExecRequestMs deadline across restore+boot and exec on
     timeoutSpy.mockRestore();
   }
 }, 15_000);
+
+it("records the booted image and restarts a computer onto a newer one with its files kept", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const { service, mock } = await f.host("one");
+  const lease = await service.acquire("a", holder);
+  await lease.writeFile("/home/user/notes", "kept");
+  expect(await service.get(lease.computerId)).toMatchObject({ image: "mock-alpine:1", updateAvailable: false });
+  expect((await service.update!(lease.computerId)).outcome).toBe("current");
+  mock.imageVersion = 2;
+  expect(await service.get(lease.computerId)).toMatchObject({ image: "mock-alpine:1", updateAvailable: true });
+  expect((await service.list())[0]?.updateAvailable).toBe(true);
+  await expect(service.update!(lease.computerId)).rejects.toMatchObject({ code: "leased" });
+  await lease.release();
+  const before = (await service.events({ computerId: lease.computerId })).length;
+  const result = await service.update!(lease.computerId);
+  expect(result).toMatchObject({ outcome: "updated", computer: { state: "idle", image: "mock-alpine:2", updateAvailable: false } });
+  expect(mock.boots).toBe(2);
+  const history = (await service.events({ computerId: lease.computerId })).slice(0, -before).map(e => e.type).reverse();
+  expect(history).toEqual(["updating", "stopping", "snapshot", "stopped", "booting", "booted", "idle", "updated"]);
+  const after = await service.acquire("a", holder);
+  expect(Buffer.from(await after.readFile("/home/user/notes")).toString()).toBe("kept");
+  // The stored record never carries the per-response flag.
+  expect((await f.docs.get<Computer>(keys.workspace, keys.computer(after.computerId)))?.data.updateAvailable).toBeUndefined();
+  await after.release();
+  await service.stop(after.computerId);
+  mock.imageVersion = 3;
+  expect(await service.update!(after.computerId)).toMatchObject({ outcome: "next-boot", computer: { state: "stopped" } });
+});
+
+it("updates idle computers on its sweep, one at a time, and leaves busy and large ones alone", async () => {
+  const f = cluster();
+  await f.bot("a");
+  await f.bot("b");
+  const { service, mock, dataDir } = await f.host("one", false, { store: new MemoryObjectStore({ now: f.now }), retentionMs: 7 * 86_400_000 });
+  await service.setPolicy(CoordinatorPolicy.parse({ idleTimeoutSeconds: 3600 }));
+  const busy = await service.acquire("a", holder);
+  await service.start("b");
+  mock.imageVersion = 2;
+  await service.setPolicy(CoordinatorPolicy.parse({ idleTimeoutSeconds: 3600, autoUpdateIdle: false }));
+  await service.tick();
+  // Nothing is queued when the policy is off.
+  expect((await service.getForBot("b"))?.image).toBe("mock-alpine:1");
+  // Any real disk takes more than zero bytes, so nothing qualifies.
+  await service.setPolicy(CoordinatorPolicy.parse({ idleTimeoutSeconds: 3600, autoUpdateMaxDiskMiB: 0 }));
+  await writeFile(join(dataDir, "computers", "cmp_b", "mock-disk.json"), JSON.stringify([["/pad", "x".repeat(8192)]]));
+  await service.tick();
+  expect((await service.getForBot("b"))?.image).toBe("mock-alpine:1");
+  await service.setPolicy(CoordinatorPolicy.parse({ idleTimeoutSeconds: 3600 }));
+  await service.tick();
+  await vi.waitFor(async () => expect(await service.getForBot("b")).toMatchObject({ state: "idle", image: "mock-alpine:2" }));
+  expect(await service.getForBot("a")).toMatchObject({ state: "busy", image: "mock-alpine:1", updateAvailable: true });
+  expect((await service.events({ computerId: "cmp_b", limit: 1 }))[0]).toMatchObject({ type: "updated" });
+  await busy.release();
+  await service.tick();
+  await vi.waitFor(async () => expect(await service.getForBot("a")).toMatchObject({ state: "idle", image: "mock-alpine:2" }));
+});
+
+it("drops the local disk when the new image fails to boot, so the next boot restores the snapshot from before", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const { service, mock } = await f.host("one");
+  const lease = await service.acquire("a", holder);
+  await lease.writeFile("/home/user/notes", "before the update");
+  await lease.release();
+  mock.imageVersion = 2;
+  mock.failBoots = 1;
+  await expect(service.update!(lease.computerId)).rejects.toMatchObject({ code: "boot_failed" });
+  expect(await service.get(lease.computerId)).toMatchObject({ state: "failed",
+    error: "The computer failed to boot: Mock boot failed. Its disk goes back to the snapshot taken before the update when it next starts." });
+  const again = await service.acquire("a", holder);
+  expect((await service.events({ computerId: again.computerId, limit: 5 })).map(e => e.type)).toContain("restored");
+  expect(Buffer.from(await again.readFile("/home/user/notes")).toString()).toBe("before the update");
+  expect((await service.get(again.computerId))?.image).toBe("mock-alpine:2");
+});
+
+it("serves the update route and lets only a manager force it", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const { app, service, mock } = await f.host("one");
+  const lease = await service.acquire("a", holder);
+  mock.imageVersion = 2;
+  const call = async (body?: unknown) => {
+    const res = await app.request("/api/computers/cmp_a/update", { method: "POST",
+      headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: res.status, data: await res.json() };
+  };
+  expect(await call()).toMatchObject({ status: 409, data: { error: { code: "leased" } } });
+  expect(await call({ force: 1 })).toMatchObject({ status: 400 });
+  // A member who did not create the bot may not end the bot's work.
+  const member = { userId: "u", name: "M", role: "member", email: "m@example.org", via: "session" };
+  const refused = await app.request("/api/computers/cmp_a/update", { method: "POST",
+    headers: { "content-type": "application/json", "x-botyard-test-viewer": JSON.stringify(member) }, body: JSON.stringify({ force: true }) });
+  expect(refused.status).toBe(403);
+  expect((await refused.json()).error.code).toBe("not_owner");
+  expect(mock.boots).toBe(1);
+  expect(await call({ force: true })).toMatchObject({ status: 200, data: { outcome: "updated", computer: { image: "mock-alpine:2", leases: [] } } });
+  await expect(lease.exec("true")).rejects.toMatchObject({ code: "not_running" });
+  expect(await call()).toMatchObject({ status: 200, data: { outcome: "current" } });
+});
+
+it("waits at shutdown for an update that has powered its guest off, and loses none of its files", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const one = await f.host("one");
+  const lease = await one.service.acquire("a", holder);
+  await lease.writeFile("/home/user/notes", "saved");
+  await lease.release();
+  one.mock.imageVersion = 2;
+  // Hold the snapshot upload, when the guest is off and not yet booting again.
+  const put = f.objects.put.bind(f.objects);
+  let uploading!: () => void;
+  const upload = new Promise<void>(resolve => { uploading = resolve; });
+  vi.spyOn(f.objects, "put").mockImplementationOnce(async (...args) => {
+    uploading();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    return put(...args);
+  });
+  let settled = false;
+  const updating = one.service.update!(lease.computerId).finally(() => { settled = true; });
+  updating.catch(() => {});
+  await upload;
+  await one.service.shutdown();
+  expect(settled).toBe(true);
+  await expect(updating).rejects.toBeTruthy();
+  expect(one.mock.boots).toBe(1);
+  const two = await f.host("two");
+  const next = await two.service.acquire("a", holder);
+  expect(Buffer.from(await next.readFile("/home/user/notes")).toString()).toBe("saved");
+});
+
+const week = 7 * 86_400_000;
+
+it("backs the disk up to the backup bucket before updating, and keeps the old image when that fails", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const bucket = new MemoryObjectStore({ now: f.now });
+  const { service, mock } = await f.host("one", false, { store: bucket, retentionMs: week });
+  const lease = await service.acquire("a", holder);
+  await lease.writeFile("/home/user/notes", "before");
+  await lease.release();
+  mock.imageVersion = 2;
+  const put = vi.spyOn(bucket, "put").mockRejectedValueOnce(new Error("Bucket unreachable."));
+  await expect(service.update!(lease.computerId)).rejects.toMatchObject({ code: "backup_failed", message: expect.stringContaining("could not be backed up") });
+  expect(await service.get(lease.computerId)).toMatchObject({ state: "idle", image: "mock-alpine:1", updateAvailable: true });
+  expect(mock.boots).toBe(1);
+  put.mockRestore();
+
+  const result = await service.update!(lease.computerId);
+  expect(result).toMatchObject({ outcome: "updated", computer: { image: "mock-alpine:2" },
+    backup: { computerId: lease.computerId, image: "mock-alpine:1", at: f.now() } });
+  const types = (await service.events({ computerId: lease.computerId, limit: 10 })).map(e => e.type).reverse();
+  expect(types.slice(types.indexOf("backed-up"))).toEqual(["backed-up", "updating", "stopping", "snapshot", "stopped", "booting", "booted", "idle", "updated"]);
+  const listed = await service.backups!(lease.computerId);
+  expect(listed).toEqual({ configured: true, retentionDays: 7, items: [result.backup] });
+  // The image, then the manifest that makes it a backup.
+  expect((await bucket.list("update-backups/")).items.map(o => o.key)).toEqual([
+    `update-backups/${lease.computerId}/${result.backup!.id}.img`, `update-backups/${lease.computerId}/${result.backup!.id}.json`,
+  ]);
+  expect((await bucket.head(`update-backups/${lease.computerId}/${result.backup!.id}.img`))?.metadata).toMatchObject({ encoding: "zstd" });
+});
+
+it("backs off automatic updates after a failed backup, and updates nothing automatically without a bucket", async () => {
+  const f = cluster();
+  await f.bot("a");
+  await f.bot("b");
+  const bucket = new MemoryObjectStore({ now: f.now });
+  const one = await f.host("one", false, { store: bucket, retentionMs: week });
+  await one.service.setPolicy(CoordinatorPolicy.parse({ idleTimeoutSeconds: 86_400 }));
+  await one.service.start("a");
+  one.mock.imageVersion = 2;
+  const put = vi.spyOn(bucket, "put").mockRejectedValue(new Error("Bucket unreachable."));
+  await one.service.tick();
+  await vi.waitFor(() => expect(put).toHaveBeenCalledTimes(1));
+  await vi.waitFor(async () => expect((await one.service.events({ computerId: "cmp_a", limit: 1 }))[0]?.type).toBe("idle"));
+  f.advance(14 * 60_000);
+  await one.service.tick();
+  expect(put).toHaveBeenCalledTimes(1);
+  put.mockRestore();
+  f.advance(60_000);
+  await one.service.tick();
+  await vi.waitFor(async () => expect(await one.service.getForBot("a")).toMatchObject({ image: "mock-alpine:2" }));
+
+  const two = await f.host("two");
+  await two.service.setPolicy(CoordinatorPolicy.parse({ idleTimeoutSeconds: 86_400 }));
+  const log = vi.spyOn(f.ctxOf(two.service), "log");
+  await two.service.start("b");
+  two.mock.imageVersion = 2;
+  await two.service.tick();
+  await two.service.tick();
+  expect(await two.service.getForBot("b")).toMatchObject({ image: "mock-alpine:1", updateAvailable: true });
+  expect(log.mock.calls.filter(([, message]) => String(message).includes("BOTYARD_COMPUTER_BACKUP_S3_BUCKET"))).toHaveLength(1);
+  expect(await two.service.backups!("cmp_b")).toEqual({ configured: false, items: [] });
+});
+
+it("deletes backups after the retention period and with their computer", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const bucket = new MemoryObjectStore({ now: f.now });
+  const { service, mock } = await f.host("one", false, { store: bucket, retentionMs: week });
+  const lease = await service.acquire("a", holder);
+  await lease.release();
+  mock.imageVersion = 2;
+  const first = (await service.update!(lease.computerId)).backup!;
+  f.advance(week - 1);
+  mock.imageVersion = 3;
+  const second = (await service.update!(lease.computerId)).backup!;
+  expect((await service.backups!(lease.computerId)).items.map(b => b.id)).toEqual([second.id, first.id]);
+  f.advance(2);
+  expect((await service.backups!(lease.computerId)).items.map(b => b.id)).toEqual([second.id]);
+  // The hourly sweep deletes what has expired from the bucket itself: an image and its manifest each.
+  await service.tick();
+  await vi.waitFor(async () => expect((await bucket.list("update-backups/")).items).toHaveLength(2));
+  await service.stop(lease.computerId);
+  await service.remove!(lease.computerId);
+  expect((await bucket.list("update-backups/")).items).toEqual([]);
+});
+
+it("restores a backup as the stopped computer's saved disk, on any host", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const bucket = new MemoryObjectStore({ now: f.now });
+  const one = await f.host("one", false, { store: bucket, retentionMs: week });
+  let lease = await one.service.acquire("a", holder);
+  await lease.writeFile("/home/user/notes", "before the update");
+  await lease.release();
+  one.mock.imageVersion = 2;
+  const { backup } = await one.service.update!(lease.computerId);
+  lease = await one.service.acquire("a", holder);
+  await lease.writeFile("/home/user/notes", "after the update");
+  await lease.release();
+  await expect(one.service.restoreBackup!(lease.computerId, backup!.id)).rejects.toMatchObject({ code: "leased" });
+  await one.service.stop(lease.computerId);
+  await expect(one.service.restoreBackup!(lease.computerId, "bak_missing")).rejects.toMatchObject({ code: "not_found" });
+  await expect(one.service.restoreBackup!(lease.computerId, "../disk")).rejects.toMatchObject({ code: "not_found" });
+  const replaced = (await one.service.get(lease.computerId))!.lastSnapshot!.key;
+  const restored = await one.service.restoreBackup!(lease.computerId, backup!.id);
+  const copy = restored.lastSnapshot!.key;
+  expect(copy).toMatch(new RegExp(`^computers/${lease.computerId}/disk-snap_\\w+\\.img$`));
+  expect(await f.objects.head(replaced)).toBeNull();
+  // Another host, which never had this disk, boots the restored one.
+  const two = await f.host("two");
+  const there = await two.service.acquire("a", holder);
+  expect(Buffer.from(await there.readFile("/home/user/notes")).toString()).toBe("before the update");
+  await there.release();
+  const stopped = await two.service.stop(lease.computerId);
+  expect(stopped.lastSnapshot?.key).not.toBe(copy);
+  expect(await f.objects.head(copy)).toBeNull();
+  // The first host's own copy was dropped with the restore, so it boots the saved disk too.
+  const back = await one.service.acquire("a", holder);
+  expect(Buffer.from(await back.readFile("/home/user/notes")).toString()).toBe("before the update");
+  await back.release();
+});
+
+it("restores the backup over a host's newer local disk, whatever etag or stamp that disk has", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const bucket = new MemoryObjectStore({ now: f.now });
+  const one = await f.host("one", false, { store: bucket, retentionMs: week });
+  const two = await f.host("two", false, { store: bucket, retentionMs: week });
+  const stamp = join(one.dataDir, "computers", "cmp_a", "mock-disk.json.stamp");
+  const read = async () => {
+    const lease = await one.service.acquire("a", holder);
+    const text = Buffer.from(await lease.readFile("/home/user/notes")).toString();
+    await lease.release();
+    return text;
+  };
+  const dirty = async () => {
+    const lease = await one.service.acquire("a", holder);
+    await lease.writeFile("/home/user/notes", "only on host one");
+    await lease.release();
+    await one.service.stop("cmp_a", { snapshot: false });
+  };
+  let lease = await one.service.acquire("a", holder);
+  await lease.writeFile("/home/user/notes", "backed up");
+  await lease.release();
+  one.mock.imageVersion = 2;
+  const { backup } = await one.service.update!("cmp_a");
+  await one.service.stop("cmp_a");
+  await one.service.restoreBackup!("cmp_a", backup!.id);
+  expect(await read()).toBe("backed up");
+  await dirty();
+  // S3's etag is the MD5 of the bytes, so the same backup restored again gets the same one.
+  const { etag } = JSON.parse(await readFile(stamp, "utf8")) as { etag: string };
+  const restored = (await two.service.restoreBackup!("cmp_a", backup!.id)).lastSnapshot!.key;
+  const head = f.objects.head.bind(f.objects);
+  vi.spyOn(f.objects, "head").mockImplementation(async key => {
+    const info = await head(key);
+    return info && key === restored ? { ...info, etag: etag! } : info;
+  });
+  expect(await read()).toBe("backed up");
+  // A disk with no stamp (from before stamps existed) does not outlast a restore either.
+  await dirty();
+  await rm(stamp);
+  await two.service.restoreBackup!("cmp_a", backup!.id);
+  expect(await read()).toBe("backed up");
+});
+
+it("refuses a backup that does not match its manifest and leaves nothing behind", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const bucket = new MemoryObjectStore({ now: f.now });
+  const { service, mock } = await f.host("one", false, { store: bucket, retentionMs: week });
+  const lease = await service.acquire("a", holder);
+  await lease.release();
+  mock.imageVersion = 2;
+  const { backup } = await service.update!(lease.computerId);
+  const stopped = await service.stop(lease.computerId);
+  const key = `update-backups/${lease.computerId}/${backup!.id}.img`;
+  const saved = (await bucket.get(key))!;
+  const bytes = new Uint8Array(await new Response(saved.body).arrayBuffer());
+  // Same size, one byte changed.
+  const last = bytes.length - 1;
+  bytes[last] = bytes[last]! ^ 1;
+  await bucket.put(key, bytes, { metadata: saved.metadata });
+  await expect(service.restoreBackup!(lease.computerId, backup!.id)).rejects.toMatchObject({ code: "backup_failed", message: expect.stringContaining("checksum") });
+  // Shorter than recorded.
+  await bucket.put(key, bytes.subarray(1), { metadata: saved.metadata });
+  await expect(service.restoreBackup!(lease.computerId, backup!.id)).rejects.toMatchObject({ code: "backup_failed", message: expect.stringContaining("incomplete") });
+  // A backup without its manifest is not one.
+  await bucket.delete(`update-backups/${lease.computerId}/${backup!.id}.json`);
+  await expect(service.restoreBackup!(lease.computerId, backup!.id)).rejects.toMatchObject({ code: "not_found" });
+  expect((await service.backups!(lease.computerId)).items).toEqual([]);
+  expect(await service.get(lease.computerId)).toEqual(stopped);
+  expect((await f.objects.list(`computers/${lease.computerId}/`)).items.map(o => o.key)).toEqual([stopped.lastSnapshot!.key]);
+});
+
+it("leaves a computer alone when another host starts it during its update", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const one = await f.host("one");
+  const two = await f.host("two");
+  const lease = await one.service.acquire("a", holder);
+  await lease.release();
+  one.mock.imageVersion = 2;
+  // Between the poweroff and the boot of the update, the other host takes the computer.
+  const coordinator = one.service as unknown as { rebootUpdated: (...args: unknown[]) => Promise<unknown> };
+  const reboot = coordinator.rebootUpdated.bind(one.service);
+  coordinator.rebootUpdated = async (...args) => {
+    await two.service.start("a");
+    return reboot(...args);
+  };
+  await expect(one.service.update!(lease.computerId)).rejects.toMatchObject({ code: "not_running", message: expect.stringContaining("started elsewhere") });
+  expect(one.mock.boots).toBe(1);
+  expect(await two.service.get(lease.computerId)).toMatchObject({ state: "idle", hostId: "two" });
+});
+
+it("checks a start's limits before powering a computer off for an update", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const { service, mock } = await f.host("one");
+  await service.start("a");
+  mock.imageVersion = 2;
+  await f.bot("a", { memoryMiB: 2048 });
+  await expect(service.update!("cmp_a")).rejects.toMatchObject({ message: expect.stringContaining("at most 1024 MiB") });
+  expect(await service.get("cmp_a")).toMatchObject({ state: "idle", image: "mock-alpine:1" });
+  expect(mock.boots).toBe(1);
+});
+
+it("runs queued automatic updates one at a time, re-reads the policy for each, and keeps maintaining other computers meanwhile", async () => {
+  const f = cluster();
+  await f.bot("a");
+  await f.bot("b");
+  const bucket = new MemoryObjectStore({ now: f.now });
+  const { service, mock } = await f.host("one", false, { store: bucket, retentionMs: week });
+  await service.setPolicy(CoordinatorPolicy.parse({ idleTimeoutSeconds: 3600 }));
+  await service.start("a");
+  await service.start("b");
+  mock.imageVersion = 2;
+  // Hold the first backup upload.
+  const put = bucket.put.bind(bucket);
+  let started!: () => void;
+  const holding = new Promise<void>(resolve => { started = resolve; });
+  let finish!: () => void;
+  const held = new Promise<void>(resolve => { finish = resolve; });
+  vi.spyOn(bucket, "put").mockImplementationOnce(async (...args) => {
+    started();
+    await held;
+    return put(...args);
+  });
+  await service.tick();
+  await holding;
+  expect([...(service as unknown as { updates: Set<string> }).updates].sort()).toEqual(["cmp_a", "cmp_b"]);
+  // The sweep does not wait for the update that is running.
+  await service.tick();
+  // Turning automatic updates off stops the one still queued.
+  await service.setPolicy(CoordinatorPolicy.parse({ idleTimeoutSeconds: 3600, autoUpdateIdle: false }));
+  finish();
+  await vi.waitFor(async () => expect((await service.events({ computerId: "cmp_a", limit: 5 })).some(e => e.type === "updated")).toBe(true));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(await service.get("cmp_a")).toMatchObject({ image: "mock-alpine:2" });
+  expect(await service.get("cmp_b")).toMatchObject({ state: "idle", image: "mock-alpine:1", updateAvailable: true });
+  expect(mock.boots).toBe(3);
+});
+
+it("serves the backup routes", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const bucket = new MemoryObjectStore({ now: f.now });
+  const { app, service, mock } = await f.host("one", false, { store: bucket, retentionMs: week });
+  const lease = await service.acquire("a", holder);
+  await lease.release();
+  mock.imageVersion = 2;
+  const { backup } = await service.update!(lease.computerId);
+  const call = async (path: string, method = "GET") => {
+    const res = await app.request("/api/computers/cmp_a" + path, { method });
+    return { status: res.status, data: await res.json() };
+  };
+  expect(await call("/backups")).toEqual({ status: 200, data: { configured: true, retentionDays: 7, items: [backup] } });
+  expect(await call(`/backups/${backup!.id}/restore`, "POST")).toMatchObject({ status: 409, data: { error: { code: "leased" } } });
+  await service.stop(lease.computerId);
+  expect(await call(`/backups/${backup!.id}/restore`, "POST")).toMatchObject({ status: 200, data: { id: "cmp_a", state: "stopped" } });
+  vi.spyOn(bucket, "list").mockRejectedValueOnce(new Error("Bucket unreachable."));
+  expect(await call("/backups")).toMatchObject({ status: 502, data: { error: { code: "backup_failed", message: "The backup bucket could not be read. Try again later." } } });
+});

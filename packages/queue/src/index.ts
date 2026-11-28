@@ -78,15 +78,6 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
       let interval = poll;
       const maxInterval = Math.max(poll, maxIdleMs);
 
-      async function notifyFailed(failedJob: Job<T>, error: unknown) {
-        if (!options.onFailed) return;
-        try {
-          await options.onFailed(structuredClone(failedJob), error);
-        } catch (hookError) {
-          console.error("Queue onFailed handler failed.", { workerId, queue, jobId: failedJob.id, error: hookError });
-        }
-      }
-
       async function run(id: string, dueKey: string): Promise<RunOutcome> {
         const doc = await docs.get<Job<T>>(pk, keys.job(id));
         if (!doc || stopped) return "skipped";
@@ -114,21 +105,79 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
           job = next;
         }
 
+        /**
+         * Renews the claim every third of the visibility timeout while work runs, so no
+         * other worker takes the job meanwhile. `release` stops renewing and says whether
+         * the claim held; once it is lost, another worker owns the job.
+         */
+        function hold(controller?: AbortController) {
+          let extending: Promise<void> | undefined;
+          let lost = false;
+          const heartbeat = setInterval(() => {
+            if (extending || lost || job.availableAt === now() + visibility) return;
+            extending = move({ ...job, availableAt: now() + visibility }).catch((error) => {
+              lost = true;
+              controller?.abort(error instanceof Error ? error : new Error("Queue lease lost."));
+              if (!(error instanceof ConditionFailedError)) {
+                console.error("Queue lease renewal failed.", { workerId, queue, jobId: id, error });
+              }
+            }).finally(() => {
+              extending = undefined;
+            });
+          }, Math.max(1, Math.floor(visibility / 3)));
+          return {
+            async release() {
+              clearInterval(heartbeat);
+              await extending;
+              return !lost;
+            },
+          };
+        }
+
+        /**
+         * Ends a job that used all its attempts. It first renews the claim (fencing a
+         * worker whose claim expired, and saving the error), then runs the failure
+         * handler while holding the claim, then marks the job failed. If the handler
+         * throws, the job stays claimed and is offered again when the claim expires, so
+         * a handler that records the outcome elsewhere is retried until it succeeds. If
+         * the claim is lost meanwhile, the worker that took it over finishes the job.
+         */
+        async function fail(lastError: string, error: unknown) {
+          await move({ ...job, lastError, availableAt: now() + visibility });
+          if (options.onFailed) {
+            const claim = hold();
+            let handled = false;
+            try {
+              await options.onFailed(structuredClone({ ...job, status: "failed" }), error ?? new Error(lastError));
+              handled = true;
+            } catch (hookError) {
+              console.error("Queue failure handler failed; it will run again.", {
+                workerId,
+                queue,
+                jobId: id,
+                error: hookError,
+              });
+            }
+            if (!(await claim.release()) || !handled) return;
+          }
+          await move({ ...job, status: "failed" }, true);
+        }
+
         if (job.status === "running" && job.attempts >= job.maxAttempts) {
-          // Its last claim expired without a result. Running it again would exceed maxAttempts,
-          // and loop forever if the job itself kills the worker.
-          const abandoned = new Error("The worker stopped before the job finished.");
+          // Its last claim expired without a result, or its failure handler has not succeeded yet.
+          // Running it again would exceed maxAttempts, and loop forever if the job itself kills the worker.
           try {
-            await move({ ...job, status: "failed", lastError: abandoned.message }, true);
+            await fail(job.lastError ?? "The worker stopped before the job finished.", undefined);
           } catch (error) {
             if (error instanceof ConditionFailedError) return "contended";
             throw error;
           }
-          await notifyFailed(job, abandoned);
           return "skipped";
         }
         try {
-          await move({ ...job, status: "running", attempts: job.attempts + 1, availableAt: now() + visibility });
+          // An earlier attempt's error would be misreported if this attempt's worker dies.
+          const { lastError: _, ...fresh } = job;
+          await move({ ...fresh, status: "running", attempts: job.attempts + 1, availableAt: now() + visibility });
         } catch (error) {
           if (error instanceof ConditionFailedError) return "contended";
           throw error;
@@ -136,32 +185,16 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
         const controller = new AbortController();
         controllers.add(controller);
         if (stopped) controller.abort(new Error("Worker stopping."));
-        let extending: Promise<void> | undefined;
-        let lost = false;
-        const heartbeat = setInterval(() => {
-          if (extending || lost || job.availableAt === now() + visibility) return;
-          extending = move({ ...job, availableAt: now() + visibility }).catch((error) => {
-            lost = true;
-            controller.abort(error instanceof Error ? error : new Error("Queue lease lost."));
-            if (!(error instanceof ConditionFailedError)) {
-              console.error("Queue lease renewal failed.", { workerId, queue, jobId: id, error });
-            }
-          }).finally(() => {
-            extending = undefined;
-          });
-        }, Math.max(1, Math.floor(visibility / 3)));
+        const claim = hold(controller);
         let failure: { error: unknown } | undefined;
         try {
           await handler(structuredClone(job), { signal: controller.signal });
         } catch (error) {
           failure = { error };
         } finally {
-          clearInterval(heartbeat);
           controllers.delete(controller);
-          await extending;
         }
-        if (lost) return "ran";
-        const exhausted = failure && job.attempts >= job.maxAttempts;
+        if (!(await claim.release())) return "ran";
         try {
           if (!failure) await move({ ...job, status: "done" }, true);
           else {
@@ -169,7 +202,7 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
               0,
               2000,
             );
-            if (exhausted) await move({ ...job, status: "failed", lastError }, true);
+            if (job.attempts >= job.maxAttempts) await fail(lastError, failure.error);
             else {
               await move({
                 ...job,
@@ -184,7 +217,6 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
           if (!(error instanceof ConditionFailedError)) throw error;
           return "ran";
         }
-        if (exhausted) await notifyFailed(job, failure!.error);
         return "ran";
       }
 

@@ -1,7 +1,7 @@
 // Reconcile a persistent apk database using apk's solver, scripts and signed packages.
 import { rename, rm, stat, statfs } from "node:fs/promises";
 import type { KernelHandle } from "unkernel/node";
-import { chromiumInstalledSha256 } from "./alpine-build-inputs.ts";
+import { basePackages, chromiumInstalledSha256 } from "./alpine-build-inputs.ts";
 import { copyImage, DiskError, MiB } from "./disk.ts";
 import { deadline } from "./provider.ts";
 
@@ -9,26 +9,39 @@ const marker = "/data/distros/alpine/.botyard-chromium-v1";
 const lower = "/run/kw-lower/kw/distro";
 const repository = lower + "/usr/lib/botyard/chromium-apks";
 
-// Check and apply use the same plan. An empty legacy marker means the bot has
-// already received its first browser; absent packages then stay absent.
+// Markers written before the base package list existed hold only a revision line
+// (or nothing); those bots have been offered exactly these packages.
+const legacyOffered = "chromium font-dejavu";
+
+// Include basePackages so promoting a package already present as a dependency still reconciles.
+export const reconcileRevision = `${chromiumInstalledSha256}+${basePackages.join(",")}`;
+
+// Check and apply use the same plan. The marker's first line is the package revision
+// last reconciled, the following lines the base packages the bot has been offered.
+// An offered package the bot no longer has was removed on purpose and stays absent;
+// a base package the bot has never been offered is added, unless its world forbids it.
 const reconcile = `
   marker="${marker}"
-  revision="${chromiumInstalledSha256}"
-  if [ -f "$marker" ] && grep -qxF "$revision" "$marker"; then exit 0; fi
+  revision="${reconcileRevision}"
+  if [ -f "$marker" ] && [ "$(head -n 1 "$marker")" = "$revision" ]; then exit 0; fi
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
   apk_local() {
     apk --no-network --no-cache --repositories-file /dev/null \\
       -X "${repository}/main" -X "${repository}/community" "$@"
   }
-  initial=0
-  if [ ! -e "$marker" ]; then initial=1; fi
+  offered=""
+  if [ -e "$marker" ]; then
+    offered=" $(tail -n +2 "$marker" | tr '\\n' ' ') "
+    [ -n "$(printf '%s' "$offered" | tr -d ' ')" ] || offered=" ${legacyOffered} "
+  fi
   : > "$tmp/add"
   : > "$tmp/upgrade"
   : > "$tmp/verify"
   : > "$tmp/absent"
   : > "$tmp/required"
-  for pkg in chromium font-dejavu; do
+  for pkg in ${basePackages.join(" ")}; do
+    case "$offered" in *" $pkg "*) initial=0 ;; *) initial=1 ;; esac
     if [ "$initial" = 1 ]; then
       grep -Eq "^!$pkg([@=<>~]|$)" /etc/apk/world && continue
       if ! grep -Eq "^$pkg([@=<>~]|$)" /etc/apk/world; then echo "$pkg" >> "$tmp/add"; fi
@@ -50,7 +63,7 @@ const reconcile = `
     # The lower image also contains stock Alpine packages outside the browser repository.
     if [ ! -f "${repository}/main/aarch64/$pkg-$baked.apk" ] && [ ! -f "${repository}/community/aarch64/$pkg-$baked.apk" ]; then continue; fi
     echo "$pkg" >> "$tmp/upgrade"
-    case "$pkg" in chromium|font-dejavu)
+    case " ${basePackages.join(" ")} " in *" $pkg "*)
       if ! grep -Eq "^!?$pkg[@=<>~]" /etc/apk/world; then echo "$pkg>=$baked" >> "$tmp/verify"; fi ;;
     esac
   done < "$tmp/different"
@@ -68,7 +81,7 @@ const reconcile = `
       if apk info --installed "$pkg" >/dev/null; then exit 1; fi
     done < "$tmp/absent"
   fi
-  printf '%s\\n' "$revision" > "$marker.new"
+  printf '%s\\n' "$revision" ${basePackages.join(" ")} > "$marker.new"
   mv "$marker.new" "$marker"
 `;
 

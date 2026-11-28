@@ -1,188 +1,346 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setFetch } from "../../lib/api.ts";
 import { setApiBaseUrl, setSessionToken } from "../../lib/connection.ts";
+import { endSession } from "../../lib/session.ts";
 import { resetFetch } from "../../test/mockApi.ts";
-import { renderWithProviders } from "../../test/render.tsx";
+import { renderWithProviders, testAdmin, testMember } from "../../test/render.tsx";
+import { clearComputerImages } from "./ComputerImage.tsx";
+import { LIMITS } from "./imageCache.ts";
 import { ToolCall } from "./ToolCall.tsx";
 import { toToolView } from "./tools.ts";
 
-/**
- * An IntersectionObserver the test controls: nothing intersects until
- * `scrollIntoView()` says so. (happy-dom's own never calls back.)
- */
-class FakeIntersectionObserver {
-  static live = new Set<FakeIntersectionObserver>();
-  readonly callback: IntersectionObserverCallback;
-  readonly options: IntersectionObserverInit | undefined;
-  readonly targets = new Set<Element>();
-  constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
-    this.callback = callback;
-    this.options = options;
+/** Every observed element is on screen at once. */
+class VisibleObserver {
+  readonly cb: IntersectionObserverCallback;
+  constructor(cb: IntersectionObserverCallback) { this.cb = cb; }
+  observe(el: Element) {
+    queueMicrotask(() => this.cb([{ isIntersecting: true, target: el } as IntersectionObserverEntry], this as never));
   }
-  observe(target: Element) {
-    this.targets.add(target);
-    FakeIntersectionObserver.live.add(this);
-  }
-  unobserve(target: Element) {
-    this.targets.delete(target);
-  }
-  disconnect() {
-    this.targets.clear();
-    FakeIntersectionObserver.live.delete(this);
-  }
-  takeRecords(): IntersectionObserverEntry[] {
-    return [];
-  }
+  unobserve() {}
+  disconnect() {}
+  takeRecords() { return []; }
 }
 
-/** Waits for the image to start observing, then reports it on screen. */
-async function scrollIntoView() {
-  await vi.waitFor(() => expect(FakeIntersectionObserver.live.size).toBeGreaterThan(0));
-  act(() => {
-    for (const observer of [...FakeIntersectionObserver.live]) {
-      const entries = [...observer.targets].map((target) => ({ isIntersecting: true, target }) as IntersectionObserverEntry);
-      observer.callback(entries, observer as unknown as IntersectionObserver);
-    }
-  });
-}
-
-/** Renders the tool call and brings it on screen. */
-async function renderVisible(ui: Parameters<typeof renderWithProviders>[0]) {
-  const result = renderWithProviders(ui);
-  await scrollIntoView();
-  return result;
-}
-
+let blobs = 0;
 beforeEach(() => {
-  FakeIntersectionObserver.live.clear();
-  vi.stubGlobal("IntersectionObserver", FakeIntersectionObserver);
+  blobs = 0;
+  vi.stubGlobal("IntersectionObserver", VisibleObserver);
+  vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:image-${++blobs}`);
 });
-
 afterEach(() => {
+  clearComputerImages();
   resetFetch();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
 const imageId = "img_01k00000000000000000000000";
-const view = toToolView({
+const viewOf = (id: string, alt = "Daily run times") => toToolView({
   type: "dynamic-tool", toolCallId: "call", toolName: "computer_show_image", state: "output-available",
-  input: { path: "plot.png" }, output: { imageId, alt: "Daily run times", url: "https://untrusted.invalid/plot.png" },
+  input: { path: "plot.png" }, output: { imageId: id, alt, url: "https://untrusted.invalid/plot.png" },
 })!;
+const view = viewOf(imageId);
 const ctx = { conversationId: "c_current", bots: new Map() };
+const png = () => new Response(new Blob([new Uint8Array(10)]), { headers: { "content-type": "image/png" } });
 
-it.each(["cookie", "bearer"])("uses the current chat and %s credentials and revokes the display URL", async mode => {
+it.each(["cookie", "bearer"])("uses the current chat and %s credentials", async mode => {
   if (mode === "bearer") {
     setApiBaseUrl("https://botyard.example");
     setSessionToken("device-session");
   }
-  const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response("image bytes", { headers: { "content-type": "image/png" } }));
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => png());
   setFetch(fetch);
-  vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:image-preview");
-  const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-  const component = await renderVisible(<ToolCall view={view} ctx={ctx} />);
-  expect((await screen.findByRole("img", { name: "Daily run times" })).getAttribute("src")).toBe("blob:image-preview");
+  renderWithProviders(<ToolCall view={view} ctx={ctx} />);
+  expect((await screen.findByRole("img", { name: "Daily run times" })).getAttribute("src")).toBe("blob:image-1");
   const [url, init] = fetch.mock.calls[0]!;
   expect(url).toBe((mode === "bearer" ? "https://botyard.example" : "") + `/api/conversations/c_current/images/${imageId}`);
   expect(init!.credentials).toBe(mode === "bearer" ? "omit" : "include");
   expect(new Headers(init!.headers).get("authorization")).toBe(mode === "bearer" ? "Bearer device-session" : null);
-  component.unmount();
-  expect(revoke).toHaveBeenCalledWith("blob:image-preview");
 });
 
-it("shows an unavailable image when access was revoked and lets the user retry", async () => {
-  let attempt = 0;
-  setFetch(async () => {
-    attempt++;
-    if (attempt === 1) return new Response(null, { status: 404 });
-    return new Response("image bytes", { headers: { "content-type": "image/jpeg" } });
+it("waits until the image comes near the screen", async () => {
+  let observer: { cb: IntersectionObserverCallback; el: Element } | undefined;
+  vi.stubGlobal("IntersectionObserver", class {
+    readonly cb: IntersectionObserverCallback;
+    constructor(cb: IntersectionObserverCallback) { this.cb = cb; }
+    observe(el: Element) { observer = { cb: this.cb, el }; }
+    disconnect() {}
   });
-  vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:retried");
-  vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-  await renderVisible(<ToolCall view={view} ctx={ctx} />);
-  expect(await screen.findByText("This image could not be loaded.")).toBeTruthy();
-  expect(screen.queryByRole("img")).toBeNull();
-  await userEvent.click(screen.getByRole("button", { name: "Retry" }));
-  expect((await screen.findByRole("img", { name: "Daily run times" })).getAttribute("src")).toBe("blob:retried");
-});
-
-it("accepts any image/* content-type with parameters and rejects non-images", async () => {
-  setFetch(async () => new Response("webp bytes", { headers: { "content-type": "image/webp; charset=binary" } }));
-  vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:webp-preview");
-  vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-  const ok = await renderVisible(<ToolCall view={view} ctx={ctx} />);
-  expect((await screen.findByRole("img", { name: "Daily run times" })).getAttribute("src")).toBe("blob:webp-preview");
-  ok.unmount();
-
-  setFetch(async () => new Response("<html/>", { headers: { "content-type": "text/html; charset=utf-8" } }));
-  await renderVisible(<ToolCall view={view} ctx={ctx} />);
-  expect(await screen.findByText("This image could not be loaded.")).toBeTruthy();
-  expect(screen.queryByRole("img")).toBeNull();
-});
-
-it("caches fetched image blobs across remounts on the same query client", async () => {
-  const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response("image bytes", { headers: { "content-type": "image/png" } }));
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => png());
   setFetch(fetch);
-  let seq = 0;
-  vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:cached-${++seq}`);
-  const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const first = render(<QueryClientProvider client={client}><ToolCall view={view} ctx={ctx} /></QueryClientProvider>);
-  await scrollIntoView();
-  expect((await screen.findByRole("img", { name: "Daily run times" })).getAttribute("src")).toBe("blob:cached-1");
-  first.unmount();
-  expect(revoke).toHaveBeenCalledWith("blob:cached-1");
-
-  const second = render(<QueryClientProvider client={client}><ToolCall view={view} ctx={ctx} /></QueryClientProvider>);
-  await scrollIntoView();
-  expect((await screen.findByRole("img", { name: "Daily run times" })).getAttribute("src")).toBe("blob:cached-2");
-  expect(fetch).toHaveBeenCalledTimes(1);
-  second.unmount();
-  expect(revoke).toHaveBeenCalledWith("blob:cached-2");
-});
-
-it("waits to fetch an image until it scrolls near the screen", async () => {
-  const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response("image bytes", { headers: { "content-type": "image/png" } }));
-  setFetch(fetch);
-  vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:lazy");
-  vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-
   renderWithProviders(<ToolCall view={view} ctx={ctx} />);
   expect(await screen.findByText("Loading image…")).toBeTruthy();
-  const [observer] = FakeIntersectionObserver.live;
-  expect(observer!.options).toEqual({ rootMargin: "200px" });
-  expect(observer!.targets.size).toBe(1);
-  // Still off screen a while later: nothing is fetched.
-  await new Promise((r) => setTimeout(r, 20));
+  await act(async () => {});
   expect(fetch).not.toHaveBeenCalled();
-  expect(screen.queryByRole("img")).toBeNull();
-
-  await scrollIntoView();
-  expect((await screen.findByRole("img", { name: "Daily run times" })).getAttribute("src")).toBe("blob:lazy");
+  act(() => observer!.cb([{ isIntersecting: true, target: observer!.el } as IntersectionObserverEntry], {} as never));
+  expect(await screen.findByRole("img", { name: "Daily run times" })).toBeTruthy();
   expect(fetch).toHaveBeenCalledTimes(1);
-  // Seen once is enough: the observer is gone.
-  expect(FakeIntersectionObserver.live.size).toBe(0);
 });
 
 it("loads at once where IntersectionObserver does not exist", async () => {
   vi.stubGlobal("IntersectionObserver", undefined);
-  const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response("image bytes", { headers: { "content-type": "image/png" } }));
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => png());
   setFetch(fetch);
-  vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:eager");
-  vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
   renderWithProviders(<ToolCall view={view} ctx={ctx} />);
-  expect((await screen.findByRole("img", { name: "Daily run times" })).getAttribute("src")).toBe("blob:eager");
+  expect((await screen.findByRole("img", { name: "Daily run times" })).getAttribute("src")).toBe("blob:image-1");
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
+it.each([404, 403, 410])("says a %i image is gone, offers no retry and does not ask again", async status => {
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(null, { status }));
+  setFetch(fetch);
+  const first = renderWithProviders(<ToolCall view={view} ctx={ctx} />);
+  expect(await screen.findByText("This image is no longer available.")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /try again/i })).toBeNull();
+  expect(screen.queryByRole("img")).toBeNull();
+  first.unmount();
+  renderWithProviders(<ToolCall view={view} ctx={ctx} />);
+  expect(await screen.findByText("This image is no longer available.")).toBeTruthy();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("treats a non-PNG answer as gone", async () => {
+  setFetch(async () => new Response("<html>", { headers: { "content-type": "text/html" } }));
+  renderWithProviders(<ToolCall view={view} ctx={ctx} />);
+  expect(await screen.findByText("This image is no longer available.")).toBeTruthy();
+});
+
+it.each([
+  ["a 503", () => new Response(null, { status: 503 })],
+  ["a 429", () => new Response(null, { status: 429 })],
+  ["a network failure", () => { throw new TypeError("Failed to fetch"); }],
+])("offers to try again after %s, keeps focus, and shows the image once it loads", async (_, fail) => {
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => fail());
+  setFetch(fetch);
+  renderWithProviders(<ToolCall view={view} ctx={ctx} />);
+  expect(await screen.findByText("This image could not be loaded right now.")).toBeTruthy();
+  const retry = screen.getByRole("button", { name: "Try again to load Daily run times" });
+  fetch.mockImplementation(async () => png());
+  await userEvent.click(retry);
+  const enlarge = await screen.findByRole("button", { name: "Enlarge Daily run times" });
+  expect(document.activeElement).toBe(enlarge);
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it("keeps focus on the retry button when trying again fails again", async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(null, { status: 503 }));
+  setFetch(fetch);
+  renderWithProviders(<ToolCall view={view} ctx={ctx} />);
+  await userEvent.click(await screen.findByRole("button", { name: /try again/i }));
+  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+  await screen.findByText("This image could not be loaded right now.");
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: /try again/i }));
+});
+
+it("moves focus to the message when a retry finds the image gone", async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(null, { status: 503 }));
+  setFetch(fetch);
+  renderWithProviders(<ToolCall view={view} ctx={ctx} />);
+  const retry = await screen.findByRole("button", { name: /try again/i });
+  fetch.mockImplementation(async () => new Response(null, { status: 404 }));
+  await userEvent.click(retry);
+  const message = await screen.findByText("This image is no longer available.");
+  expect(document.activeElement?.contains(message)).toBe(true);
+});
+
+it("does not take focus back if the person moved on during a retry", async () => {
+  let answer!: (r: Response) => void;
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(null, { status: 503 }));
+  setFetch(fetch);
+  renderWithProviders(<><ToolCall view={view} ctx={ctx} /><input aria-label="Elsewhere" /></>);
+  const retry = await screen.findByRole("button", { name: /try again/i });
+  fetch.mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+  await userEvent.click(retry);
+  const elsewhere = screen.getByRole("textbox", { name: "Elsewhere" });
+  elsewhere.focus();
+  await act(async () => answer(png()));
+  await screen.findByRole("img", { name: "Daily run times" });
+  expect(document.activeElement).toBe(elsewhere);
+});
+
+it("accepts a PNG content type with parameters or other casing", async () => {
+  setFetch(async () => new Response(new Blob([new Uint8Array(4)]), { headers: { "content-type": "Image/PNG; charset=binary" } }));
+  renderWithProviders(<ToolCall view={view} ctx={ctx} />);
+  expect(await screen.findByRole("img", { name: "Daily run times" })).toBeTruthy();
+});
+
+it("does not lose a fresh image to another download finishing at the same moment", async () => {
+  const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  const big = () => new Response(new Blob([new Uint8Array(LIMITS.bytes * 0.6)]), { headers: { "content-type": "image/png" } });
+  setFetch(async () => big());
+  const other = viewOf("img_01k00000000000000000000001", "Second plot");
+  renderWithProviders(<><ToolCall view={view} ctx={ctx} /><ToolCall view={other} ctx={ctx} /></>);
+  expect(await screen.findByRole("img", { name: "Daily run times" })).toBeTruthy();
+  expect(await screen.findByRole("img", { name: "Second plot" })).toBeTruthy();
+  expect(revoke).not.toHaveBeenCalled();
+});
+
+it("does not cache a transient failure", async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(null, { status: 503 }));
+  setFetch(fetch);
+  const first = renderWithProviders(<ToolCall view={view} ctx={ctx} />);
+  await screen.findByText("This image could not be loaded right now.");
+  first.unmount();
+  fetch.mockImplementation(async () => png());
+  renderWithProviders(<ToolCall view={view} ctx={ctx} />);
+  expect(await screen.findByRole("img", { name: "Daily run times" })).toBeTruthy();
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it("shares one download between two copies of the same image", async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => png());
+  setFetch(fetch);
+  renderWithProviders(<><ToolCall view={view} ctx={ctx} /><ToolCall view={view} ctx={ctx} /></>);
+  await waitFor(() => expect(screen.getAllByRole("img", { name: "Daily run times" })).toHaveLength(2));
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("never shows one person's cached image to another, or after the session ends", async () => {
+  const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => png());
+  setFetch(fetch);
+  const admin = renderWithProviders(<ToolCall view={view} ctx={ctx} />, undefined, { viewer: testAdmin });
+  await screen.findByRole("img");
+  admin.unmount();
+  const member = renderWithProviders(<ToolCall view={view} ctx={ctx} />, undefined, { viewer: testMember });
+  await screen.findByRole("img");
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(revoke).toHaveBeenCalledWith("blob:image-1");
+  member.unmount();
+  act(() => { endSession("signed-out"); });
+  expect(revoke).toHaveBeenCalledWith("blob:image-2");
+  renderWithProviders(<ToolCall view={view} ctx={ctx} />, undefined, { viewer: testMember });
+  await screen.findByRole("img");
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+it("stays within its entry limit and never revokes an image still on screen", async () => {
+  const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  setFetch(async () => png());
+  const shown = renderWithProviders(<ToolCall view={view} ctx={ctx} />);
+  await screen.findByRole("img");
+  const ids = Array.from({ length: LIMITS.entries + 5 }, (_, i) => `img_01k0000000000000000000${String(i).padStart(4, "0")}`);
+  for (const id of ids) {
+    const r = renderWithProviders(<ToolCall view={viewOf(id, id)} ctx={ctx} />);
+    await screen.findByRole("img", { name: id });
+    r.unmount();
+  }
+  expect(revoke).not.toHaveBeenCalledWith("blob:image-1");
+  expect(revoke.mock.calls.length).toBeGreaterThanOrEqual(5);
+  shown.unmount();
+});
+
+describe("focus after a slow retry", () => {
+  let answer!: (r: Response) => void;
+  async function retryPending(how: "pointer" | "keyboard") {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(null, { status: 503 }));
+    setFetch(fetch);
+    renderWithProviders(<><ToolCall view={view} ctx={ctx} /><input aria-label="Elsewhere" /></>);
+    const retry = await screen.findByRole("button", { name: /try again/i });
+    fetch.mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    if (how === "pointer") await userEvent.click(retry);
+    else {
+      retry.focus();
+      await userEvent.keyboard("{Enter}");
+    }
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    expect(screen.getByText("Loading image…")).toBeTruthy();
+    expect(document.activeElement).toBe(retry);
+  }
+  async function finish() {
+    await act(async () => answer(png()));
+    return screen.findByRole("button", { name: "Enlarge Daily run times" });
+  }
+
+  it.each(["pointer", "keyboard"] as const)("lands on the image without scrolling to it (%s)", async how => {
+    const focus = vi.spyOn(HTMLElement.prototype, "focus");
+    await retryPending(how);
+    focus.mockClear();
+    const enlarge = await finish();
+    expect(document.activeElement).toBe(enlarge);
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+  });
+
+  it.each([
+    ["the wheel", () => fireEvent.wheel(document.body, { deltaY: 1325 })],
+    ["a touch", () => fireEvent.touchStart(document.body)],
+    ["a click elsewhere", () => fireEvent.pointerDown(document.body)],
+    ["a scrolling key", () => fireEvent.keyDown(document.activeElement!, { key: "PageDown" })],
+    ["moving focus", () => screen.getByRole("textbox", { name: "Elsewhere" }).focus()],
+    ["scrolling the chat (scrollbar drag, screen reader)", () => fireEvent.scroll(document.body)],
+  ])("leaves focus alone after %s while it loads", async (_, act_) => {
+    const focus = vi.spyOn(HTMLElement.prototype, "focus");
+    await retryPending("keyboard");
+    act(() => { act_(); });
+    focus.mockClear();
+    const enlarge = await finish();
+    expect(document.activeElement).not.toBe(enlarge);
+    expect(focus.mock.contexts).not.toContain(enlarge);
+  });
+
+  it("notices moving on that happens before the retry has even rendered", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(null, { status: 503 }));
+    setFetch(fetch);
+    renderWithProviders(<ToolCall view={view} ctx={ctx} />);
+    const retry = await screen.findByRole("button", { name: /try again/i });
+    fetch.mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    retry.focus();
+    act(() => {
+      retry.click();
+      fireEvent.wheel(document.body, { deltaY: 1325 });
+    });
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    const enlarge = await finish();
+    expect(document.activeElement).not.toBe(enlarge);
+  });
+
+  it("leaves focus alone when the image is out of view by the time it loads", async () => {
+    await retryPending("keyboard");
+    const frame = screen.getByText("Loading image…").closest("[tabindex='-1']") as HTMLElement;
+    frame.getBoundingClientRect = () => ({ top: 5000, bottom: 5200, width: 300, height: 200 }) as DOMRect;
+    const enlarge = await finish();
+    expect(document.activeElement).not.toBe(enlarge);
+  });
+
+  it("still lands on the image when the key that retried is pressed again", async () => {
+    await retryPending("keyboard");
+    await userEvent.keyboard("{Enter}");
+    const enlarge = await finish();
+    expect(document.activeElement).toBe(enlarge);
+  });
+});
+
+it("keeps the image's size in every state so loading does not move the chat", async () => {
+  const sized = toToolView({
+    type: "dynamic-tool", toolCallId: "call", toolName: "computer_show_image", state: "output-available",
+    input: { path: "plot.png" }, output: { imageId, alt: "Wide plot", width: 1280, height: 640 },
+  })!;
+  setFetch(async () => new Response(null, { status: 503 }));
+  renderWithProviders(<ToolCall view={sized} ctx={ctx} />);
+  const box = (await screen.findByText("This image could not be loaded right now.")).parentElement!;
+  expect(box.style.width).toBe("640px");
+  expect(box.style.aspectRatio).toBe("1280 / 640");
+  expect(box.style.maxHeight).toBe("320px");
+});
+
+it("keeps the message readable for a narrow picture while matching its height", async () => {
+  const tall = toToolView({
+    type: "dynamic-tool", toolCallId: "call", toolName: "computer_show_image", state: "output-available",
+    input: { path: "plot.png" }, output: { imageId, alt: "Tall plot", width: 200, height: 800 },
+  })!;
+  setFetch(async () => new Response(null, { status: 503 }));
+  renderWithProviders(<ToolCall view={tall} ctx={ctx} />);
+  const box = (await screen.findByText("This image could not be loaded right now.")).parentElement!;
+  expect(box.style.width).toBe("80px");
+  expect(box.style.minWidth).toBe("min(100%, 12rem)");
+  expect(box.style.maxHeight).toBe("320px");
+});
+
 it("enlarges images in MediaViewer with single-layer scaling and a Download button", async () => {
-  setFetch(async () => new Response("image bytes", { headers: { "content-type": "image/png" } }));
-  vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:inspect");
-  vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-  await renderVisible(<ToolCall view={view} ctx={ctx} />);
+  setFetch(async () => png());
+  renderWithProviders(<ToolCall view={view} ctx={ctx} />);
   await screen.findByRole("img", { name: "Daily run times" });
   await userEvent.click(screen.getByRole("button", { name: "Enlarge Daily run times" }));
   const dialog = screen.getByRole("dialog", { name: "Daily run times" });

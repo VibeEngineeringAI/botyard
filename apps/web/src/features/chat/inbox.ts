@@ -16,6 +16,17 @@ export async function fetchInboxPage(client: QueryClient, section: Section, curs
   return clearReadRows(await listPage(section, cursor, signal), pendingReads.get(client));
 }
 
+/**
+ * Run conversations (`?kind=run`), listed apart from the Inbox. Under
+ * `qk.conversations.list` but outside its `pages`, so chat events refetch it
+ * while the Inbox's head merging leaves it alone; reads clear it like the Inbox.
+ */
+export const runListKey = [...qk.conversations.list, "runs"] as const;
+
+export async function fetchRunPage(client: QueryClient, cursor?: string, signal?: AbortSignal) {
+  return clearReadRows(await api.conversations.list({ kind: "run", cursor }, signal), pendingReads.get(client));
+}
+
 function mergeHead(old: Inbox, head: List<ConversationListItem>): Inbox {
   const pages = [head];
   const pageParams: Inbox["pageParams"] = [undefined];
@@ -95,7 +106,8 @@ export function clearInboxUnread(client: QueryClient, id: string) {
 function clearRows(client: QueryClient, id: string, optimistic?: symbol) {
   const cache = client.getQueryCache();
   const read = new Set([id]);
-  for (const query of cache.findAll({ queryKey: qk.conversations.inboxPages })) {
+  const lists = [...cache.findAll({ queryKey: qk.conversations.inboxPages }), ...cache.findAll({ queryKey: runListKey, exact: true })];
+  for (const query of lists) {
     if (!optimistic) refreshes.get(query)?.read.add(id);
     const clear = () => {
       if (optimistic && pendingReads.get(client)?.get(id) !== optimistic) return;

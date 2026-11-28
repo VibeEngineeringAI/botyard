@@ -90,6 +90,9 @@ export const eventTone: Record<ComputerEventType, Tone> = {
   stopping: "idle",
   stopped: "idle",
   evicted: "busy",
+  "backed-up": "ready",
+  updating: "accent",
+  updated: "ready",
   failed: "danger",
 };
 
@@ -105,6 +108,9 @@ export const eventLabel: Record<ComputerEventType, string> = {
   stopping: "stopping",
   stopped: "stopped",
   evicted: "evicted",
+  "backed-up": "backed up",
+  updating: "updating",
+  updated: "updated",
   failed: "failed",
 };
 
@@ -125,6 +131,16 @@ export function eventStamp(at: number, now: number): string {
 export function phaseLabel(phase: string): string {
   const words = phase.replace(/[-_]+/g, " ").trim();
   return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/** "Chromium image d108a144", "Debian, unkernel v0.2.0-…": a short name for `Computer.image`. */
+export function imageLabel(image: string): string {
+  const i = image.indexOf(":");
+  const kind = i < 0 ? image : image.slice(0, i);
+  const version = i < 0 ? "" : image.slice(i + 1);
+  if (kind === "alpine-chromium") return `Chromium image ${version.slice(0, 8)}`;
+  const name = kind.charAt(0).toUpperCase() + kind.slice(1);
+  return version ? `${name} ${version}` : name;
 }
 
 /** HH:MM:SS in local time. */

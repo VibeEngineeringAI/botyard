@@ -32,6 +32,27 @@ data:
   # A fenced coordinator (host lease lost) exits so Kubernetes restarts the pod.
   BOTYARD_EXIT_ON_FENCE: "1"
   {{- end }}
+  {{- $backup := (.Values.computers.updateBackup | default dict) }}
+  {{- $backupS3 := ($backup.s3 | default dict) }}
+  {{- with $backupS3.bucket }}
+  BOTYARD_COMPUTER_BACKUP_S3_BUCKET: {{ . | quote }}
+  BOTYARD_COMPUTER_BACKUP_DAYS: {{ $backup.retentionDays | default 7 | quote }}
+  {{- with $backupS3.prefix }}
+  BOTYARD_COMPUTER_BACKUP_S3_PREFIX: {{ . | quote }}
+  {{- end }}
+  {{- with $backupS3.endpoint }}
+  BOTYARD_COMPUTER_BACKUP_S3_ENDPOINT: {{ . | quote }}
+  {{- end }}
+  {{- with $backupS3.region }}
+  BOTYARD_COMPUTER_BACKUP_S3_REGION: {{ . | quote }}
+  {{- end }}
+  {{- if $backupS3.forcePathStyle }}
+  BOTYARD_COMPUTER_BACKUP_S3_FORCE_PATH_STYLE: "1"
+  {{- end }}
+  {{- if $backupS3.createBucket }}
+  BOTYARD_COMPUTER_BACKUP_S3_CREATE_BUCKET: "1"
+  {{- end }}
+  {{- end }}
   {{- if not .Values.seed }}
   BOTYARD_SEED: "off"
   {{- else if .Values.sampleBots }}

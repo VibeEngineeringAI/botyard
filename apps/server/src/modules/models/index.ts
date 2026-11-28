@@ -1,5 +1,5 @@
 import { keys, ModelProfileInput, ModelProfilePatch, ModelPolicyInput, ModelPolicyPatch } from "@botyard/core";
-import type { ServerModule } from "../../context.ts";
+import { HttpError, type ServerModule } from "../../context.ts";
 import { requireAdmin } from "../../lib/auth.ts";
 import { readJson } from "../../lib/http.ts";
 import { readPatch } from "../bots/workspace.ts";
@@ -7,6 +7,20 @@ import { catalog } from "./catalog.ts";
 import { directory } from "./directory.ts";
 import { retentionDays, routingLog } from "./routing-log.ts";
 import { usageStore } from "./usage.ts";
+
+/**
+ * Optional optimistic concurrency for policy edits: `?ifUpdatedAt=<updatedAt>`
+ * of the policy the client read. The editor sends it so two admins never
+ * silently overwrite each other's task cells; clients that omit it keep
+ * last-write-wins. A query parameter rather than If-Match, because the shared
+ * CORS policy only allows the authorization and content-type request headers.
+ */
+function ifUpdatedAt(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  if (raw === "" || !Number.isSafeInteger(value)) throw new HttpError(400, "invalid_request", "ifUpdatedAt must be the policy's updatedAt.");
+  return value;
+}
 
 const models: ServerModule = {
   name: "models",
@@ -64,7 +78,8 @@ const models: ServerModule = {
     app.get("/api/models/policies", async c => c.json({ items: (await store.policies()).map(doc => doc.data) }));
     app.get("/api/models/policies/:id", async c => c.json((await store.getPolicy(c.req.param("id"))).data));
     app.post("/api/models/policies", async c => c.json(await store.savePolicy(await readJson(c, ModelPolicyInput)), 201));
-    app.patch("/api/models/policies/:id", async c => c.json(await store.savePolicy(await readPatch(c, ModelPolicyPatch), c.req.param("id"))));
+    app.patch("/api/models/policies/:id", async c =>
+      c.json(await store.savePolicy(await readPatch(c, ModelPolicyPatch), c.req.param("id"), ifUpdatedAt(c.req.query("ifUpdatedAt")))));
     app.delete("/api/models/policies/:id", async c => c.json(await store.deletePolicy(c.req.param("id"))));
     app.post("/api/models/policies/:id/default", async c => c.json(await store.setDefault(c.req.param("id"))));
     app.get("/api/routing/decisions", async c => c.json(await log.list(c.req.query())));

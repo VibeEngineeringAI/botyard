@@ -18,6 +18,8 @@ export type Delivery = WebhookDelivery & {
   jobAttempt: number;
   botStarted?: boolean;
   routineRun?: PendingRoutineRun;
+  /** Failure tags (see retry.ts) a manual retry started from, newest last. */
+  retriedFrom?: string[];
 };
 export type Reference = { endpointId: string; deliveryId: string };
 export const retention = 30 * 86_400_000;
@@ -47,17 +49,41 @@ export function backlogOp(backlog: Doc<Backlog> | null, delta: number): Transact
   };
 }
 
-export async function change(ctx: AppContext, ref: Reference, edit: (d: Delivery) => Delivery | null) {
+/**
+ * Applies `edit` to the delivery with a conditional write, retrying on a
+ * concurrent change; null from `edit` leaves it as is. `alongside` returns
+ * writes to the same partition that commit only together with the edited
+ * delivery.
+ */
+export async function change(ctx: AppContext, ref: Reference, edit: (d: Delivery) => Delivery | null, alongside?: (next: Delivery) => TransactOp[]) {
+  const d = await changeIfPresent(ctx, ref, edit, alongside);
+  if (!d) throw notFound("Webhook delivery");
+  return d;
+}
+
+/**
+ * `change`, for a queue job's failure handler whose delivery may be gone
+ * (expired, or removed with its endpoint): null instead of a 404, so the
+ * handler ends instead of throwing with nothing left to record.
+ */
+export async function changeIfPresent(
+  ctx: AppContext,
+  ref: Reference,
+  edit: (d: Delivery) => Delivery | null,
+  alongside?: (next: Delivery) => TransactOp[],
+): Promise<Delivery | null> {
   const pk = keys.hookPartition(ref.endpointId);
   for (let attempt = 0; ; attempt++) {
     const doc = await ctx.docs.get<Delivery>(pk, keys.delivery(ref.deliveryId));
-    if (!doc) throw notFound("Webhook delivery");
+    if (!doc) return null;
     const next = edit(doc.data);
     if (!next) return doc.data;
     const delta = Number(isWaiting(next.status)) - Number(isWaiting(doc.data.status));
     try {
       const write: TransactOp = { type: "put", sk: doc.sk, data: next, condition: { version: doc.version }, ...(doc.expiresAt ? { expiresAt: doc.expiresAt } : {}) };
-      if (delta) await ctx.docs.transact(pk, [write, backlogOp(await ctx.docs.get<Backlog>(pk, backlogKey), delta)]);
+      const also = alongside?.(next) ?? [];
+      if (delta) also.push(backlogOp(await ctx.docs.get<Backlog>(pk, backlogKey), delta));
+      if (also.length) await ctx.docs.transact(pk, [write, ...also]);
       else await ctx.docs.put(pk, doc.sk, next, { condition: { version: doc.version }, expiresAt: doc.expiresAt });
       if (next.status !== doc.data.status) publish(ctx, next);
       return next;
@@ -106,12 +132,28 @@ export class BodyUnavailableError extends Error {
  * a crash between acknowledging a delivery and enqueuing its job is found by
  * `sweepPending` without scanning deliveries.
  */
-export function pendingMarker(d: Pick<Delivery, "id" | "receivedAt">, at: number) {
-  return { type: "put" as const, sk: keys.deliveryPending(d.id), data: { deliveryId: d.id, at }, expiresAt: d.receivedAt + retention };
+export function pendingMarker(d: Pick<Delivery, "id" | "receivedAt">, at: number, jobId?: string) {
+  return {
+    type: "put" as const,
+    sk: keys.deliveryPending(d.id),
+    data: { deliveryId: d.id, at, ...(jobId && { jobId }) } satisfies PendingMarker,
+    expiresAt: d.receivedAt + retention,
+  };
 }
+type PendingMarker = { deliveryId: string; at: number; jobId?: string };
 
-export async function clearPending(ctx: AppContext, d: Pick<Delivery, "endpointId" | "id">) {
-  await ctx.docs.delete(keys.hookPartition(d.endpointId), keys.deliveryPending(d.id));
+/**
+ * Removes the marker once `d.jobId` is queued. A marker written for a newer
+ * retry's job is left for that retry (or the sweep): a slow repeat of an older
+ * retry must not erase it.
+ */
+export async function clearPending(ctx: AppContext, d: Pick<Delivery, "endpointId" | "id"> & { jobId?: string }) {
+  const pk = keys.hookPartition(d.endpointId);
+  const marker = await ctx.docs.get<PendingMarker>(pk, keys.deliveryPending(d.id));
+  if (!marker || (marker.data.jobId !== undefined && marker.data.jobId !== d.jobId)) return;
+  await ctx.docs.delete(pk, marker.sk, { condition: { version: marker.version } }).catch((error) => {
+    if (!(error instanceof ConditionFailedError)) throw error;
+  });
 }
 
 /**

@@ -3,32 +3,41 @@ import { Link, useRouter, useSearch } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import type { LoginResult, PublicUser } from "@botyard/core";
 import { api, ApiError } from "../../lib/api.ts";
-import { setSessionToken } from "../../lib/connection.ts";
+import { captureSession, isCurrentSession, nextSessionGeneration, setSessionToken } from "../../lib/connection.ts";
+import { onSignedOut, SessionChangedError, type SessionTicket } from "../../lib/session.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { clearSsoFlow, hasPendingSsoFlow, parseAuthError, takeSsoFlow } from "../../lib/sso.ts";
 import { Button, ListSkeleton } from "../../ui/index.ts";
 import { AuthLayout, FormNotice } from "./AuthLayout.tsx";
 import { clearDrafts, completeSignIn, dropSessionData, signInError } from "./session.ts";
+import { ssoFailureSearch } from "./ssoReturn.ts";
 
 export const NOT_STARTED_HERE = "This sign-in link was not started from this device.";
+
+interface Exchange {
+  /** The session the exchange was sent from. Its answer belongs to that session only. */
+  session: SessionTicket;
+  answer: Promise<{ result: LoginResult; redirect: string }>;
+}
 
 /**
  * One exchange per code, even if the screen mounts twice (a code is spent
  * after one try, so a repeat only ever replays this tab's own result). The flow's verifier
  * is taken (and forgotten) before the request goes out, so it is used once.
  */
-const exchanges = new Map<string, Promise<{ result: LoginResult; redirect: string }>>();
-function exchangeOnce(code: string): Promise<{ result: LoginResult; redirect: string }> {
-  let p = exchanges.get(code);
-  if (!p) {
+const exchanges = new Map<string, Exchange>();
+function exchangeOnce(code: string): Exchange {
+  let entry = exchanges.get(code);
+  if (!entry) {
     const flow = takeSsoFlow();
-    p = flow
+    const answer = flow
       ? api.auth.exchange({ code, verifier: flow.verifier }).then((result) => ({ result, redirect: flow.redirect }))
       : Promise.reject(new Error(NOT_STARTED_HERE));
     // Kept until sign-in completes: the screen can remount while the code is still in the address.
-    exchanges.set(code, p);
+    entry = { session: captureSession(), answer };
+    exchanges.set(code, entry);
   }
-  return p;
+  return entry;
 }
 
 /** Who is signed in on this device right now, if anyone. A 401 means nobody. */
@@ -44,7 +53,7 @@ async function currentUser(cached: PublicUser | undefined): Promise<PublicUser |
 
 type Step =
   | { kind: "checking" }
-  | { kind: "confirm"; email: string }
+  | { kind: "confirm"; email: string; userId: string }
   | { kind: "exchanging" }
   /** `toApp`: the person may still be signed in, so offer the app (which shows sign-in if they are not). */
   | { kind: "error"; message: string; toApp?: boolean };
@@ -60,6 +69,8 @@ export function AuthCallbackPage() {
   const authError = parseAuthError(search.authError);
   const client = useQueryClient();
   const router = useRouter();
+  // Read once, before the effect below forgets the flow (it can run twice).
+  const [failure] = useState(() => (authError ? ssoFailureSearch(authError) : undefined));
   const [step, setStep] = useState<Step>(() => {
     if (authError) return { kind: "checking" };
     if (!code) return { kind: "error", message: "This sign-in link is missing its code. Sign in again." };
@@ -67,12 +78,12 @@ export function AuthCallbackPage() {
     return { kind: "checking" };
   });
 
-  // A failed sign-in is shown on the sign-in screen.
+  // A failed sign-in is shown on the sign-in screen, which keeps the page the flow was started for.
   useEffect(() => {
-    if (!authError) return;
+    if (!failure) return;
     clearSsoFlow();
-    void router.navigate({ to: "/sign-in", search: { authError }, replace: true });
-  }, [authError, router]);
+    void router.navigate({ to: "/sign-in", search: failure, replace: true });
+  }, [failure, router]);
 
   // A link that was not started here: drop the code from the address so it is not traded on a reload either.
   useEffect(() => {
@@ -81,8 +92,16 @@ export function AuthCallbackPage() {
 
   const exchange = () => {
     setStep({ kind: "exchanging" });
-    exchangeOnce(code)
+    // A remount reuses the exchange already out, so check the session that sent it, not this screen's.
+    const { session, answer } = exchangeOnce(code);
+    answer
       .then(({ result, redirect }) => {
+        // The server address (or who is signed in) changed meanwhile: this answer is for a session no longer here.
+        if (!isCurrentSession(session)) {
+          // Never replay this answer later under whatever session is here then.
+          exchanges.delete(code);
+          throw new SessionChangedError();
+        }
         completeSignIn(client, result);
         router.history.replace(redirect);
         // The code has left the address, so its outcome is not needed again. Keeping it would let the
@@ -104,7 +123,7 @@ export function AuthCallbackPage() {
     currentUser(client.getQueryData<PublicUser>(qk.auth.me))
       .then((user) => {
         if (!live) return;
-        if (user) setStep({ kind: "confirm", email: user.email });
+        if (user) setStep({ kind: "confirm", email: user.email, userId: user.id });
         else exchange();
       })
       // Can't tell who is signed in: the exchange would hit the same problem, so let it say so.
@@ -116,7 +135,16 @@ export function AuthCallbackPage() {
   }, [code, step.kind, authError]);
 
   const signOutAndContinue = async () => {
+    // Who is being signed out: read before the step changes (the cache may never have held them on a cold start).
+    const leaving = step.kind === "confirm" ? step.userId : client.getQueryData<PublicUser>(qk.auth.me)?.id;
     setStep({ kind: "exchanging" });
+    const session = captureSession();
+    // A 401 from the logout ends this same session (in lib/api.ts); that counts as signed out, not as a change.
+    // The signed-out session that follows is then the one that must still be here afterwards.
+    let afterEnd: SessionTicket | null = null;
+    const off = onSignedOut((_reason, ended) => {
+      if (ended.generation === session.generation) afterEnd = captureSession();
+    });
     try {
       await api.auth.logout();
     } catch (err) {
@@ -124,9 +152,20 @@ export function AuthCallbackPage() {
         setStep({ kind: "error", message: `Couldn't sign you out first: ${signInError(err)}`, toApp: true });
         return;
       }
+    } finally {
+      off();
     }
+    // Someone else signed in, or the server changed, while this waited: not ours to end or replace.
+    if (!isCurrentSession(afterEnd ?? session)) {
+      exchanges.delete(code);
+      setStep({ kind: "error", message: signInError(new SessionChangedError()), toApp: true });
+      return;
+    }
+    const server = session.server;
     setSessionToken(null);
-    clearDrafts();
+    // Work still running for the account being left must not land in the next one.
+    nextSessionGeneration();
+    if (leaving) clearDrafts({ server, userId: leaving });
     dropSessionData(client);
     exchange();
   };

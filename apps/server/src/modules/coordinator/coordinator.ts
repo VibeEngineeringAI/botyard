@@ -4,11 +4,15 @@ import { basename, dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import {
   ConditionFailedError, CoordinatorError, CoordinatorPolicy, DEFAULT_COMPUTER_DISK_MIB, computerIdForBot, keys, newId,
-  type Bot, type Computer, type ComputerCoordinator, type ComputerEvent, type ComputerHandle,
-  type Doc, type Lease, type TransactOp,
+  type Bot, type Computer, type ComputerBackup, type ComputerBackups, type ComputerCoordinator, type ComputerEvent, type ComputerHandle, type ComputerUpdate,
+  type Doc, type Lease, type ObjectStore, type TransactOp,
 } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { queryAll, update } from "../../lib/http.ts";
+import {
+  allBackupsPrefix, backupIdPattern, backupKey, backupPrefix, DAY_MS, listAll, listBackups, manifestKey, readManifest, takenAt, toBackup,
+  type BackupManifest, type UpdateBackups,
+} from "./backups.ts";
 import { retryEvents, sessionKey, transition, type EventNote } from "./records.ts";
 import { MiB } from "./disk.ts";
 import { clearDiskStamp, readDiskStamp, writeDiskStamp, type DiskStamp } from "./disk-stamp.ts";
@@ -106,6 +110,10 @@ export function computerView(data: StoredComputer): Computer {
   const { storedSha256: _checksum, ...snapshot } = lastSnapshot;
   return { ...rest, lastSnapshot: snapshot };
 }
+/** After a failed automatic update, that computer is not updated automatically again for this long. */
+const updateRetryMs = 15 * 60_000;
+/** How often expired pre-update backups are looked for across the whole bucket. */
+const backupSweepMs = 3_600_000;
 
 export interface CoordinatorLimits {
   /** Most memory a bot's computer may be booted with (BOTYARD_COMPUTER_MAX_MEMORY_MIB). */
@@ -198,6 +206,16 @@ async function statIfAny(path: string) {
   }
 }
 
+/**
+ * Legacy `.etag` stamps held either just the etag or `key\netag`. Checking the key too
+ * matters because an etag can repeat (S3's is the MD5 of the bytes, and restoring one backup
+ * twice stores the same bytes under two keys).
+ */
+function stampMatches(stamp: string, key: string, etag: string) {
+  const [first, second] = stamp.split("\n");
+  return second === undefined ? first === etag : first === key && second === etag;
+}
+
 /** Removes the working copies a process killed during a snapshot, a restore or a disk resize left beside `image`. */
 async function clearWorkingCopies(image: string) {
   const prefix = basename(image) + ".";
@@ -239,6 +257,8 @@ export interface CoordinatorOptions {
    * (exit code 75) so a supervisor restarts it; otherwise keep serving everything else.
    */
   onFence?: (reason: string) => void;
+  /** Pre-update backup bucket, when configured. */
+  backups?: UpdateBackups;
 }
 
 function exitOnFence() {
@@ -294,10 +314,32 @@ export class Coordinator implements ComputerCoordinator {
   private policyCache?: { value: CoordinatorPolicy; at: number };
   private pulse?: Promise<void>;
   private shutdownWork?: Promise<void>;
-  constructor(ctx: AppContext, provider: ComputerProvider, limits: CoordinatorLimits = coordinatorLimits(ctx.config.env), options: CoordinatorOptions = {}) {
+  /** Computers with an automatic image update queued or running. */
+  private readonly updates = new Set<string>();
+  /** Computers whose update (automatic or asked for) is running now; maintenance passes them by meanwhile. */
+  private readonly updating = new Set<string>();
+  /** Computers between the poweroff and the boot of an update, which shutdown waits for. */
+  private readonly restarting = new Set<string>();
+  /** Automatic updates run one at a time per host: each powers off a guest and uploads its whole disk. */
+  private readonly updateLock = Symbol("update");
+  /** The last reason each distro's current image was unknown, so it is logged once. */
+  private readonly imageProblems = new Map<string, string>();
+  private readonly backupBucket?: UpdateBackups;
+  /** When each computer's last automatic update failed, so they back off. */
+  private readonly updateFailures = new Map<string, number>();
+  private lastBackupSweep = 0;
+  private warnedNoBackups = false;
+  constructor(
+    ctx: AppContext,
+    provider: ComputerProvider,
+    limits: CoordinatorLimits = coordinatorLimits(ctx.config.env),
+    options: CoordinatorOptions = {},
+    backups?: UpdateBackups,
+  ) {
     this.ctx = ctx;
     this.provider = provider;
     this.limits = limits;
+    this.backupBucket = options.backups ?? backups;
     this.session = newId("host", ctx.now());
     this.transfers = new Semaphore(limits.maxDiskTransfers);
     this.onFence = options.onFence ?? (ctx.config.env.BOTYARD_EXIT_ON_FENCE === "1" ? exitOnFence : undefined);
@@ -566,10 +608,44 @@ export class Coordinator implements ComputerCoordinator {
   private path(id: string) {
     return join(this.folder(id), this.usesLocalDisk ? "data.img" : `${this.provider.name}-disk.json`);
   }
-  async list() { return (await this.records()).map(d => computerView(d.data)); }
+  async list() {
+    // Several running computers share one distro: its current image is looked up once per listing.
+    const images = new Map<string, Promise<string | undefined>>();
+    return Promise.all((await this.records()).map(d => this.view(d.data, images)));
+  }
   async get(id: string) {
     const doc = await this.record(id);
-    return doc ? computerView(doc.data) : null;
+    return doc ? this.view(doc.data) : null;
+  }
+  /** The image this host boots `distro` with now, or undefined when that cannot be told (nothing is updated then). */
+  private currentImage(distro: string, images?: Map<string, Promise<string | undefined>>) {
+    if (!this.provider.currentImage) return Promise.resolve(undefined);
+    const known = images?.get(distro);
+    if (known) return known;
+    const lookup = this.provider.currentImage(distro).then(image => {
+      this.imageProblems.delete(distro);
+      return image;
+    }, (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      if (this.imageProblems.get(distro) !== message) {
+        this.ctx.log("coordinator", "the current base image is unavailable, so computers are not updated onto it", { distro, error: message });
+      }
+      this.imageProblems.set(distro, message);
+      return undefined;
+    });
+    images?.set(distro, lookup);
+    return lookup;
+  }
+  /** Is this computer running here on an image other than the one this host boots now? */
+  private async outdated(c: Computer, images?: Map<string, Promise<string | undefined>>) {
+    if (!this.guests.has(c.id) || c.hostId !== this.ctx.config.hostId || !c.image) return false;
+    const current = await this.currentImage(c.distro, images);
+    return current !== undefined && current !== c.image;
+  }
+  /** The record as the API returns it. `updateAvailable` is worked out for each response and never stored. */
+  private async view(c: StoredComputer, images?: Map<string, Promise<string | undefined>>): Promise<Computer> {
+    const shown = computerView(c);
+    return this.guests.has(c.id) ? { ...shown, updateAvailable: await this.outdated(c, images) } : shown;
   }
   getForBot(id: string) { return this.get(computerIdForBot(id)); }
   /** The policy, read from the store at most every few seconds; a change made here applies at once. */
@@ -697,7 +773,8 @@ export class Coordinator implements ComputerCoordinator {
     let memoryMiB = this.claims.memoryMiB;
     for (const value of this.booting.values()) memoryMiB += value;
     for (const id of this.guests.keys()) {
-      if (this.evicting.has(id)) continue;
+      // An updating computer is in both `guests` and `booting` before poweroff: count it once.
+      if (this.evicting.has(id) || this.booting.has(id)) continue;
       slots++;
       memoryMiB += this.guestMemory.get(id) ?? 0;
     }
@@ -743,7 +820,7 @@ export class Coordinator implements ComputerCoordinator {
           }
           const now = this.ctx.now();
           const idle = (await this.records()).filter(({ data }) => this.guests.has(data.id) && !this.evicting.has(data.id) &&
-            !tried.has(data.id) && data.hostId === this.ctx.config.hostId && data.leases.every(l => l.expiresAt <= now))
+            !this.updating.has(data.id) && !tried.has(data.id) && data.hostId === this.ctx.config.hostId && data.leases.every(l => l.expiresAt <= now))
             .sort((a, b) => (a.data.lastActivityAt ?? 0) - (b.data.lastActivityAt ?? 0));
           const without = (from: typeof used, victim: string) =>
             ({ slots: from.slots - 1, memoryMiB: from.memoryMiB - (this.guestMemory.get(victim) ?? 0) });
@@ -815,15 +892,19 @@ export class Coordinator implements ComputerCoordinator {
       return true;
     }
     const stamp = await readDiskStamp(disk);
-    // A disk made on this host and never saved or restored.
-    if (!stamp) return true;
+    // A disk from before stamps existed is kept, unless the record says the snapshot holds the
+    // whole disk: saved powered off, or restored from a backup, since this host last had it.
+    if (!stamp) return !data.snapshotCurrent;
+    if (stamp.dirty) return false;
+    // A different snapshot key (e.g. a backup restored onto a new key with the same checksum/etag) must replace this disk.
+    if (stamp.key && stamp.key !== snapshot.key) return false;
     const recorded = snapshot.storedSha256 ?? snapshot.sha256;
     if (stamp.sha256 && recorded) return stamp.sha256 === recorded;
     if (stamp.key) return stamp.key === snapshot.key;
-    if (stamp.etag === undefined) return true;
-    // Stamps from before checksums were kept name the object by its etag alone.
+    if (stamp.etag === undefined) return false;
+    // Stamps from before checksums were kept name the object by its etag (or `key\netag`).
     const info = await this.ctx.objects.head(snapshot.key);
-    return !info || info.etag === stamp.etag;
+    return !info || stampMatches(stamp.etag, snapshot.key, info.etag);
   }
   private async restore(doc: ComputerDoc, disk: string, cold: boolean, discardDirty = false): Promise<Restored> {
     const id = doc.data.id;
@@ -1030,13 +1111,8 @@ export class Coordinator implements ComputerCoordinator {
       kind: "warm", runnerSnapshotKey: key,
     };
   }
-  private async running(botId: string, policy: CoordinatorPolicy, mode: BootMode) {
-    if (this.closing) throw unavailable();
-    const cold = mode.cold === true;
-    const discardDirty = !cold && mode.discardDirty === true;
-    const bot = await this.bot(botId);
-    if (bot.archived) throw new CoordinatorError("disabled", `${bot.name} is archived, so its computer stays off. Restore the bot to use it.`);
-    if (!bot.computer.enabled) throw new CoordinatorError("disabled", "This bot's computer is disabled.");
+  /** The memory and disk a bot's computer asks for must be within what this server boots. */
+  private withinLimits(bot: Bot) {
     if (bot.computer.memoryMiB > this.limits.maxMemoryMiB) {
       throw new CoordinatorError("boot_failed",
         `This bot's computer asks for ${bot.computer.memoryMiB} MiB of memory, but this server allows at most ${this.limits.maxMemoryMiB} MiB. Lower the bot's computer memory.`);
@@ -1045,6 +1121,15 @@ export class Coordinator implements ComputerCoordinator {
       throw new CoordinatorError("boot_failed",
         `This bot's computer asks for a ${wantedDiskMiB(bot)} MiB disk, but this server allows at most ${this.limits.maxDiskMiB} MiB. Lower the bot's disk size, or ask an admin to raise the limit.`);
     }
+  }
+  private async running(botId: string, policy: CoordinatorPolicy, mode: BootMode) {
+    if (this.closing) throw unavailable();
+    const cold = mode.cold === true;
+    const discardDirty = !cold && mode.discardDirty === true;
+    const bot = await this.bot(botId);
+    if (bot.archived) throw new CoordinatorError("disabled", `${bot.name} is archived, so its computer stays off. Restore the bot to use it.`);
+    if (!bot.computer.enabled) throw new CoordinatorError("disabled", "This bot's computer is disabled.");
+    this.withinLimits(bot);
     let doc = await this.reconcile(await this.seed(bot));
     const id = doc.data.id;
     if (discardDirty && !doc.data.lastSnapshot) {
@@ -1095,7 +1180,7 @@ export class Coordinator implements ComputerCoordinator {
     this.guestMemory.delete(id);
     this.statsAt.delete(id);
   }
-  private async boot(doc: ComputerDoc, bot: Bot, mode: BootMode) {
+  private async boot(doc: ComputerDoc, bot: Bot, mode: BootMode = {}) {
     const id = doc.data.id;
     const cold = mode.cold === true;
     const discardDirty = !cold && mode.discardDirty === true;
@@ -1151,7 +1236,7 @@ export class Coordinator implements ComputerCoordinator {
       // A fresh disk differs from the snapshot, as does a grown or upgraded one.
       const replaced = cold || guest.disk?.change === "grown" || guest.disk?.upgraded;
       const runner = guest.hostId ?? runnerId;
-      return await this.save(doc, { state: "ready", diskMiB: booted, lastActivityAt: this.ctx.now(), bootKind: restored.kind,
+      return await this.save(doc, { state: "ready", diskMiB: booted, image: guest.image, lastActivityAt: this.ctx.now(), bootKind: restored.kind,
         phase: undefined, phaseStartedAt: undefined,
         ...(discardDirty ? { dirtyLocal: false, dirtyHostId: undefined, dirtyRunnerId: undefined, snapshotCurrent: !replaced } : {}),
         ...(replaced ? { snapshotCurrent: false } : {}),
@@ -1287,7 +1372,7 @@ export class Coordinator implements ComputerCoordinator {
   start(botId: string, options: { cold?: boolean; discardDirty?: boolean } = {}) {
     return this.admit(botId, async (doc, policy) => {
       if (!doc.data.leases.length && doc.data.state !== "idle") doc = await this.idle(doc, policy);
-      return computerView(doc.data);
+      return this.view(doc.data);
     }, { cold: options.cold === true, discardDirty: options.discardDirty === true });
   }
   /** Stops the computer if it runs, then boots it again (with a fresh disk when `cold`, or discarding dirty changes when `discardDirty`). */
@@ -1458,59 +1543,67 @@ export class Coordinator implements ComputerCoordinator {
     const previous = doc.data.lastSnapshot?.key;
     const result = await this.transfers.run(async () => {
       const began = performance.now();
-      const snap = newId("snap", this.ctx.now());
-      const copy = disk + "." + snap;
-      const key = `${snapshotPrefix(doc.data.id)}disk-${snap}.img`;
-      const release = guest
-        ? await this.reserveSpace(((await statIfAny(disk))?.blocks ?? 0) * 512, "Saving the disk of a running computer")
-        : undefined;
+      const key = `${snapshotPrefix(doc.data.id)}disk-${newId("snap", this.ctx.now())}.img`;
+      const { info, bytes, storedSha256 } = await this.pack(disk, guest, this.ctx.objects, key, {});
+      const durationMs = performance.now() - began;
       try {
-        if (guest) await guest.sync(copy);
-        const packed = packImage(guest ? copy : disk);
-        const stall = stallTimer(transferStallMs, "Disk upload timed out.");
-        try {
-          const body = packed.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-            transform(chunk, out) { stall.touch(); out.enqueue(chunk); },
-          }));
-          // The signal ends the upload in stores that support it; the race ends the wait in those that do not.
-          const info = await Promise.race([
-            this.ctx.objects.put(key, body, { metadata: { encoding: snapshotEncoding }, signal: stall.signal }), stall.expired,
-          ]);
-          const { bytes, storedSha256 } = await packed.checksum;
-          const durationMs = performance.now() - began;
-          try {
-            doc = await this.save(doc, {
-              lastSnapshot: { key, bytes, storedSha256, sha256: storedSha256, storedBytes: info.size, at: this.ctx.now() },
-              snapshotCurrent: !guest,
-              // A running guest goes on writing after the copy.
-              ...(guest ? { dirtyLocal: true, dirtyHostId: this.ctx.config.hostId } : { dirtyLocal: false, dirtyHostId: undefined }),
-            }, "snapshot", undefined, durationMs);
-          } catch (error) {
-            // Only a refused write surely left the record as it was; otherwise the new object may be the one it names.
-            if (error instanceof ConditionFailedError) {
-              await this.ctx.objects.delete(key).catch(() => this.ctx.log("coordinator", "could not remove an unrecorded snapshot", { computerId: doc.data.id }));
-            }
-            throw error;
-          }
-          // Only now: a stamp naming an object the record does not name would make the next boot
-          // restore the record's older snapshot over this newer local disk.
-          await writeDiskStamp(disk, { key, sha256: storedSha256, etag: info.etag });
-          this.ctx.log("coordinator", "saved a computer's disk", { computerId: doc.data.id, snapshot: key, bytes, storedBytes: info.size, live: !!guest, durationMs: Math.round(durationMs) });
-          return { doc, key };
-        } finally {
-          stall.stop();
-          packed.destroy();
+        doc = await this.save(doc, {
+          lastSnapshot: { key, bytes, storedSha256, sha256: storedSha256, storedBytes: info.size, at: this.ctx.now() },
+          snapshotCurrent: !guest,
+          // A running guest goes on writing after the copy.
+          ...(guest ? { dirtyLocal: true, dirtyHostId: this.ctx.config.hostId } : { dirtyLocal: false, dirtyHostId: undefined }),
+        }, "snapshot", undefined, durationMs);
+      } catch (error) {
+        // Only a refused write surely left the record as it was; otherwise the new object may be the one it names.
+        if (error instanceof ConditionFailedError) {
+          await this.ctx.objects.delete(key).catch(() => this.ctx.log("coordinator", "could not remove an unrecorded snapshot", { computerId: doc.data.id }));
         }
-      } finally {
-        release?.();
-        await rm(copy, { force: true });
+        throw error;
       }
+      // Only now: a stamp naming an object the record does not name would make the next boot
+      // restore the record's older snapshot over this newer local disk.
+      await writeDiskStamp(disk, { key, sha256: storedSha256, etag: info.etag });
+      this.ctx.log("coordinator", "saved a computer's disk", { computerId: doc.data.id, snapshot: key, bytes, storedBytes: info.size, live: !!guest, durationMs: Math.round(durationMs) });
+      return { doc, key };
     });
     if (previous && previous !== result.key) {
       // Left behind on failure; removing the computer clears its whole prefix.
       await this.ctx.objects.delete(previous).catch(() => this.ctx.log("coordinator", "could not remove a replaced snapshot", { computerId: doc.data.id }));
     }
     return result.doc;
+  }
+  /**
+   * Compresses the disk image into `store` under `key`, reading it once. With a running guest, its
+   * disks are flushed and a copy taken while host block writes are paused (crash-consistent), after
+   * reserving room for the copy; without one, the local image is read as it is. Resolves once the
+   * object is stored, with the image's size and the SHA-256 of the stored bytes.
+   */
+  private async pack(disk: string, guest: Guest | undefined, store: ObjectStore, key: string, metadata: Record<string, string>) {
+    const copy = disk + "." + newId("snap", this.ctx.now());
+    const release = guest
+      ? await this.reserveSpace(((await statIfAny(disk))?.blocks ?? 0) * 512, "Saving the disk of a running computer")
+      : undefined;
+    try {
+      if (guest) await guest.sync(copy);
+      const packed = packImage(guest ? copy : disk);
+      const stall = stallTimer(transferStallMs, "Disk upload timed out.");
+      try {
+        const body = packed.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, out) { stall.touch(); out.enqueue(chunk); },
+        }));
+        // The signal ends the upload in stores that support it; the race ends the wait in those that do not.
+        const info = await Promise.race([
+          store.put(key, body, { metadata: { ...metadata, encoding: snapshotEncoding }, signal: stall.signal }), stall.expired,
+        ]);
+        return { info, ...await packed.checksum };
+      } finally {
+        stall.stop();
+        packed.destroy();
+      }
+    } finally {
+      release?.();
+      await rm(copy, { force: true });
+    }
   }
   /**
    * `upload` for a disk on remote runner `runnerId`: the runner streams it, compressed, straight
@@ -1584,7 +1677,7 @@ export class Coordinator implements ComputerCoordinator {
     return this.serial(id, async () => {
       const doc = await this.required(id);
       const guest = this.local(doc);
-      return computerView((await this.upload(doc, guest)).data);
+      return this.view((await this.upload(doc, guest)).data);
     });
   }
   private local(doc: ComputerDoc) {
@@ -1614,7 +1707,278 @@ export class Coordinator implements ComputerCoordinator {
         cursor = page.cursor;
       } while (cursor);
       await rm(this.folder(id), { recursive: true, force: true });
+      if (this.backupBucket) {
+        try {
+          for (const item of await listAll(this.backupBucket.store, backupPrefix(id))) await this.backupBucket.store.delete(item.key);
+        } catch (error) {
+          // The retention sweep deletes them once they expire.
+          this.ctx.log("coordinator", "could not delete a removed computer's pre-update backups", { computerId: id, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
     });
+  }
+  update(id: string, options: { force?: boolean } = {}) {
+    return this.serial(id, async () => (await this.marked(id, () => this.refresh(id, options)))!);
+  }
+  private async marked<T>(id: string, work: () => Promise<T>) {
+    this.updating.add(id);
+    try { return await work(); }
+    finally { this.updating.delete(id); }
+  }
+  /**
+   * Restarts a running computer onto the image this host boots now. Its disk is first backed up to
+   * the backup bucket while it still runs the old image, then snapshotted after a clean poweroff;
+   * if the new image fails to boot, the local disk is dropped so the next boot restores that snapshot.
+   * Automatic updates return undefined instead of interrupting a computer that is no longer idle.
+   */
+  private async refresh(id: string, options: { force?: boolean; automatic?: boolean }): Promise<ComputerUpdate | undefined> {
+    if (this.closing) {
+      if (options.automatic) return undefined;
+      throw unavailable();
+    }
+    let doc = await this.required(id);
+    if (doc.data.state === "stopped" || doc.data.state === "failed") {
+      return options.automatic ? undefined : { outcome: "next-boot", computer: computerView(doc.data) };
+    }
+    this.local(doc);
+    if (!await this.outdated(doc.data)) {
+      return options.automatic ? undefined : { outcome: "current", computer: await this.view(doc.data) };
+    }
+    const policy = await this.getPolicy();
+    // Queued automatic updates may wait a while: the policy as it is now decides.
+    if (options.automatic && !await this.mayAutoUpdate(id, policy)) return undefined;
+    doc = await this.expire(doc, policy);
+    if (options.automatic && (doc.data.state !== "idle" || doc.data.leases.length)) return undefined;
+    if (doc.data.leases.length && !options.force) {
+      throw new CoordinatorError("leased", "The computer is in use, so it was not restarted onto the new image. Try again when its work is done.");
+    }
+    const bot = await this.bot(doc.data.botId);
+    if (bot.archived || !bot.computer.enabled) {
+      if (options.automatic) return undefined;
+      throw new CoordinatorError("disabled", "This bot's computer is turned off, so it is not restarted. It boots the new image when it is next turned on.");
+    }
+    // The checks a start makes, while the computer still runs: a refusal after the poweroff would leave it off.
+    this.withinLimits(bot);
+    const release = await this.reserveSpace(await this.growthCopyBytes(id, bot), "Growing this computer's disk");
+    try {
+      let backup: ComputerBackup | undefined;
+      // Taken while it still runs the old image: if the backup fails, nothing has changed.
+      if (this.backupBucket) ({ doc, backup } = await this.backUp(doc, this.local(doc), this.backupBucket));
+      await this.save(doc, {}, "updating", options.automatic ? "Restarting while idle onto a newer base image." : "Restarting onto a newer base image.");
+      this.restarting.add(id);
+      // Its slot stays taken from the poweroff to the boot, so no other computer starts into it.
+      this.booting.set(id, bot.computer.memoryMiB);
+      try {
+        // halt() marks the computer failed and keeps its local disk if the snapshot fails.
+        await this.halt(id, { force: options.force, snapshot: true, reason: "update" });
+        doc = await this.rebootUpdated(id, bot);
+      } finally {
+        this.booting.delete(id);
+        this.restarting.delete(id);
+      }
+      doc = await this.idle(doc, policy);
+      doc = await this.save(doc, {}, "updated");
+      return { outcome: "updated", computer: await this.view(doc.data), ...(backup ? { backup } : {}) };
+    } finally { release(); }
+  }
+  /**
+   * Stores the disk and then its manifest in the backup bucket. A failure to store either is
+   * reported as `backup_failed` and leaves nothing behind that a later read would trust.
+   */
+  private async backUp(doc: ComputerDoc, guest: Guest, bucket: UpdateBackups) {
+    const id = doc.data.id;
+    const at = this.ctx.now();
+    const backupId = newId("bak", at);
+    const image = doc.data.image;
+    let backup: ComputerBackup;
+    try {
+      const { info, bytes, storedSha256 } = await this.transfers.run(() =>
+        this.pack(this.path(id), guest, bucket.store, backupKey(id, backupId), { at: String(at) }));
+      const manifest: BackupManifest = { at, bytes, storedBytes: info.size, storedSha256, ...(image ? { image } : {}) };
+      await bucket.store.put(manifestKey(id, backupId), new TextEncoder().encode(JSON.stringify(manifest)), { contentType: "application/json" });
+      backup = toBackup(id, backupId, manifest);
+    } catch (cause) {
+      await this.dropBackup(bucket, id, backupId);
+      // A full data volume refuses the copy before anything is sent; say that, not a bucket failure.
+      if (cause instanceof CoordinatorError) throw cause;
+      this.ctx.log("coordinator", "pre-update backup failed; the computer keeps its current image", { computerId: id, error: cause instanceof Error ? cause.message : String(cause) });
+      throw new CoordinatorError("backup_failed", "The disk could not be backed up to the backup bucket, so the computer was not updated. It keeps running its current image.", { cause });
+    }
+    try {
+      doc = await this.save(doc, {}, "backed-up", "Disk backed up before an update.");
+    } catch (error) {
+      // The update stops here, so the backup would only be a copy nobody asked for.
+      await this.dropBackup(bucket, id, backupId);
+      throw error;
+    }
+    // The backup is taken; failing to tidy older ones must not stop the update. The hourly sweep retries.
+    await this.expireBackups(backupPrefix(id)).catch(error =>
+      this.ctx.log("coordinator", "could not delete expired pre-update backups", { computerId: id, error: error instanceof Error ? error.message : String(error) }));
+    return { doc, backup };
+  }
+  private async dropBackup(bucket: UpdateBackups, id: string, backupId: string) {
+    // The manifest first: without it the image is never listed, and expiry deletes it.
+    for (const key of [manifestKey(id, backupId), backupKey(id, backupId)]) {
+      await bucket.store.delete(key).catch(error =>
+        this.ctx.log("coordinator", "could not delete an unfinished pre-update backup; it expires with the others", { computerId: id, error: error instanceof Error ? error.message : String(error) }));
+    }
+  }
+  /** Reads from the backup bucket, saying so in a sentence when it fails. */
+  private async fromBucket<T>(read: () => Promise<T>): Promise<T> {
+    try { return await read(); }
+    catch (cause) {
+      this.ctx.log("coordinator", "could not read the pre-update backup bucket", { error: cause instanceof Error ? cause.message : String(cause) });
+      throw new CoordinatorError("backup_failed", "The backup bucket could not be read. Try again later.", { cause });
+    }
+  }
+  /** Deletes the objects under `prefix` that were stored before the retention period. */
+  private async expireBackups(prefix: string) {
+    if (!this.backupBucket) return;
+    const cutoff = this.ctx.now() - this.backupBucket.retentionMs;
+    for (const item of await listAll(this.backupBucket.store, prefix)) {
+      if (takenAt(item) < cutoff) await this.backupBucket.store.delete(item.key);
+    }
+  }
+  async backups(id: string): Promise<ComputerBackups> {
+    await this.required(id);
+    const bucket = this.backupBucket;
+    if (!bucket) return { configured: false, items: [] };
+    const cutoff = this.ctx.now() - bucket.retentionMs;
+    const items = (await this.fromBucket(() => listBackups(bucket.store, id)))
+      .filter(b => b.at >= cutoff)
+      .sort((a, b) => b.at - a.at);
+    return { configured: true, retentionDays: Math.max(1, Math.round(bucket.retentionMs / DAY_MS)), items };
+  }
+  /**
+   * Makes a pre-update backup the computer's saved disk. It is copied to a key of its own, checked
+   * against its manifest's checksum on the way, and the record switched to it only if nothing changed
+   * meanwhile, so a host that boots the computer at the same time sees either the old saved disk or
+   * this one, whole.
+   */
+  restoreBackup(id: string, backupId: string) {
+    return this.serial(id, async () => {
+      if (!this.backupBucket) throw new CoordinatorError("not_found", "This server keeps no pre-update backups.");
+      if (!backupIdPattern.test(backupId)) throw new CoordinatorError("not_found", "Backup not found.");
+      const doc = await this.required(id);
+      if (this.guests.has(id) || this.booting.has(id) || (doc.data.state !== "stopped" && doc.data.state !== "failed")) {
+        throw new CoordinatorError("leased", "Stop the computer before restoring a backup.");
+      }
+      const bucket = this.backupBucket;
+      const manifest = await this.fromBucket(() => readManifest(bucket.store, id, backupId));
+      if (!manifest || manifest.at < this.ctx.now() - bucket.retentionMs) throw new CoordinatorError("not_found", "Backup not found.");
+      const limit = this.limits.maxDiskMiB * MiB;
+      if (manifest.bytes > limit || manifest.storedBytes > limit + MiB) {
+        throw new CoordinatorError("backup_failed", `The backup is larger than the ${this.limits.maxDiskMiB} MiB this server allows, so it was not restored.`);
+      }
+      const saved = await this.fromBucket(() => bucket.store.get(backupKey(id, backupId)));
+      if (!saved) throw new CoordinatorError("not_found", "Backup not found.");
+      if (saved.size !== manifest.storedBytes || saved.metadata.encoding !== snapshotEncoding) {
+        await saved.body.cancel();
+        throw new CoordinatorError("backup_failed", "The backup is incomplete, so it was not restored.");
+      }
+      const key = `${snapshotPrefix(id)}disk-${newId("snap", this.ctx.now())}.img`;
+      const digest = createHash("sha256");
+      const stall = stallTimer(transferStallMs, "Copying the backup timed out.");
+      let info;
+      try {
+        const body = saved.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, out) { stall.touch(); digest.update(chunk); out.enqueue(chunk); },
+        }));
+        info = await Promise.race([this.ctx.objects.put(key, body, { metadata: { encoding: snapshotEncoding }, signal: stall.signal }), stall.expired]);
+        if (digest.digest("hex") !== manifest.storedSha256 || info.size !== manifest.storedBytes) {
+          throw new CoordinatorError("backup_failed", "The backup does not match its checksum, so it was not restored.");
+        }
+      } catch (error) {
+        await this.ctx.objects.delete(key).catch(() => this.ctx.log("coordinator", "could not remove a failed backup copy", { computerId: id }));
+        if (error instanceof CoordinatorError) throw error;
+        this.ctx.log("coordinator", "could not copy a pre-update backup", { computerId: id, error: error instanceof Error ? error.message : String(error) });
+        throw new CoordinatorError("backup_failed", "The backup could not be copied, so it was not restored. Try again later.", { cause: error });
+      } finally { stall.stop(); }
+      const previous = doc.data.lastSnapshot?.key;
+      let restored;
+      try {
+        // Nobody has leased the computer since: the copy holds its whole disk, superseding any dirty local disk.
+        restored = await this.save(doc, {
+          lastSnapshot: { key, bytes: manifest.bytes, storedSha256: manifest.storedSha256, sha256: manifest.storedSha256, storedBytes: info.size, at: this.ctx.now() },
+          snapshotCurrent: true, error: undefined,
+          dirtyLocal: false, dirtyHostId: undefined, dirtyRunnerId: undefined,
+          runnerSnapshotKey: undefined, dirtyGeneration: undefined, priorDirtyGeneration: undefined,
+        }, "restored", "Disk restored from a backup taken before an update.");
+      } catch (error) {
+        if (!(error instanceof ConditionFailedError)) throw error;
+        await this.ctx.objects.delete(key).catch(() => this.ctx.log("coordinator", "could not remove an unrecorded backup copy", { computerId: id }));
+        throw new CoordinatorError("leased", "The computer changed while its backup was being restored. Try again.");
+      }
+      if (previous && previous !== key) {
+        await this.ctx.objects.delete(previous).catch(() => this.ctx.log("coordinator", "could not remove a replaced snapshot", { computerId: id }));
+      }
+      await this.dropLocalDisk(id);
+      return computerView(restored.data);
+    });
+  }
+  /**
+   * Removes this host's copy of the disk, so the next boot restores the saved one. The disk goes
+   * before its stamp: a boot trusts a local disk that has no stamp, so a crash in between must not
+   * leave one.
+   */
+  private async dropLocalDisk(id: string) {
+    const disk = this.path(id);
+    await rm(disk, { force: true });
+    await clearDiskStamp(disk);
+  }
+  private async rebootUpdated(id: string, bot: Bot) {
+    const doc = await this.required(id);
+    // Another server may have started it since the poweroff; a boot here would put two guests on its disk.
+    if (doc.data.state !== "stopped" || doc.data.hostId) {
+      throw new CoordinatorError("not_running", "The computer was started elsewhere during its update, so this server left it alone.");
+    }
+    try { return await this.boot(doc, bot, {}); }
+    catch (error) {
+      if (!(error instanceof CoordinatorError) || error.code !== "boot_failed") throw error;
+      const failed = await this.required(id);
+      const saved = failed.data.lastSnapshot;
+      if (saved && saved.bytes <= this.limits.maxDiskMiB * MiB) {
+        // This host's copy is dropped whoever holds the record now: the new image may have changed it.
+        await this.dropLocalDisk(id);
+        // Another server may have started it since this boot failed: that record is not this rollback's to annotate.
+        if (failed.data.state === "failed" && !failed.data.hostId) {
+          await this.save(failed, { error: `${failed.data.error} Its disk goes back to the snapshot taken before the update when it next starts.` })
+            .catch((note: unknown) => { if (!(note instanceof ConditionFailedError)) throw note; });
+        }
+        this.ctx.log("coordinator", "a computer failed to boot its new image; its next boot restores the snapshot from before", { computerId: id });
+      } else {
+        // That snapshot could not be restored here, so the local disk is all there is.
+        this.ctx.log("coordinator", "a computer failed to boot its new image; its local disk is kept because its snapshot is over the size limit", { computerId: id });
+      }
+      throw error;
+    }
+  }
+  /** Whether an idle computer may be updated automatically now: the policy allows it, a bucket takes its backup, and its disk is small enough. */
+  private async mayAutoUpdate(id: string, policy: CoordinatorPolicy) {
+    if (!policy.autoUpdateIdle || !this.backupBucket) return false;
+    const failed = this.updateFailures.get(id);
+    if (failed !== undefined && this.ctx.now() - failed < updateRetryMs) return false;
+    // What the disk takes on the host, which is what a backup reads.
+    const disk = await statIfAny(this.path(id));
+    return !!disk && disk.blocks * 512 <= policy.autoUpdateMaxDiskMiB * MiB;
+  }
+  /** Queues an idle computer's move onto a newer image. They run one at a time on each host. */
+  private async autoUpdate(doc: ComputerDoc, policy: CoordinatorPolicy) {
+    const id = doc.data.id;
+    if (this.updates.has(id) || !await this.outdated(doc.data)) return;
+    if (!this.backupBucket) {
+      if (!this.warnedNoBackups) this.ctx.log("coordinator", "idle computers are not updated automatically: set BOTYARD_COMPUTER_BACKUP_S3_BUCKET to back them up first");
+      this.warnedNoBackups = true;
+      return;
+    }
+    if (!await this.mayAutoUpdate(id, policy)) return;
+    this.updates.add(id);
+    void this.serial(this.updateLock, () => this.serial(id, () => this.marked(id, () => this.refresh(id, { automatic: true }))))
+      .catch(error => {
+        this.updateFailures.set(id, this.ctx.now());
+        this.ctx.log("coordinator", "automatic image update failed", { computerId: id, error: error instanceof Error ? error.message : String(error) });
+      })
+      .finally(() => this.updates.delete(id));
   }
   stop(id: string, options?: StopOptions) { return this.serial(id, () => this.halt(id, options)); }
   private async halt(id: string, options: StopOptions = {}) {
@@ -1728,10 +2092,11 @@ export class Coordinator implements ComputerCoordinator {
       const discovery = await this.discover();
       await Promise.allSettled([...this.pendingReattach.keys()].map(id => this.serial(id, () => this.retryPending(id, discovery))));
     }
+    // Computers being halted or updated are left to finish; the next pass sees them.
     const results = await Promise.allSettled(records.filter(({ data }) =>
-      data.state !== "stopped" && data.state !== "failed" && !this.halting.has(data.id)
+      data.state !== "stopped" && data.state !== "failed" && !this.halting.has(data.id) && !this.updating.has(data.id)
     ).map(({ data: { id } }) => this.serial(id, async () => {
-      if (this.closing || this.halting.has(id)) return;
+      if (this.closing || this.halting.has(id) || this.updating.has(id)) return;
       let doc = await this.required(id);
       const guest = this.guests.get(id);
       if (!guest) { await this.reconcile(doc, hosts); return; }
@@ -1756,12 +2121,19 @@ export class Coordinator implements ComputerCoordinator {
       }
       if (now >= doc.data.shutdownAt! || (policy.maxLifetimeSeconds && now >= doc.data.startedAt! + policy.maxLifetimeSeconds * 1000)) {
         halts.push(this.background(id));
+      } else if (policy.autoUpdateIdle) {
+        await this.autoUpdate(doc, policy);
       }
     })));
     if (performance.now() - this.collectedAt >= collectEveryMs) {
       this.collectedAt = performance.now();
       try { await this.collect(new Set(records.map(d => d.data.id))); }
       catch (error) { this.ctx.log("coordinator", "Clearing leftover computer folders failed.", { error: errorText(error) }); }
+    }
+    if (this.backupBucket && this.ctx.now() - this.lastBackupSweep >= backupSweepMs) {
+      this.lastBackupSweep = this.ctx.now();
+      void this.expireBackups(allBackupsPrefix)
+        .catch(error => this.ctx.log("coordinator", "could not delete expired pre-update backups", { error: error instanceof Error ? error.message : String(error) }));
     }
     const failed = results.find(r => r.status === "rejected");
     if (failed) throw failed.reason;
@@ -1804,7 +2176,7 @@ export class Coordinator implements ComputerCoordinator {
       const remaining = (cap: number) => deadlineAt === undefined ? cap : Math.max(0, Math.min(cap, deadlineAt - Date.now()));
       const unregisterReserve = boundedBudget !== undefined ? Math.min(2_000, Math.floor(boundedBudget * 0.25)) : 5_000;
       const killReserve = boundedBudget !== undefined ? Math.min(2_000, Math.floor(boundedBudget * 0.25)) : 3_000;
-      const ids = [...new Set([...this.guests.keys(), ...this.booting.keys(), ...this.admissions.keys()])];
+      const ids = [...new Set([...this.guests.keys(), ...this.booting.keys(), ...this.admissions.keys(), ...this.restarting])];
       let results: PromiseSettledResult<void>[] = [];
       if (this.provider.remote) {
         // Remote guests live on runner pods that outlive API rollouts: grant the full detach grace window

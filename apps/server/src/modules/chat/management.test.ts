@@ -757,10 +757,11 @@ it.each([
   ["chat", "standard", ["l"]], ["unattended", "complex", ["l"]], ["route", "simple", []],
   ["title", "complex", []], ["summarize", "standard", []], ["classify", "standard", []],
 ] as const)("policy preview resolves %s at %s with an empty standard list", async (task, tier, expected) => {
-  const { policyCandidates } = await import("./routing.ts");
+  const { routeCandidates } = await import("../models/directory.ts");
+  const availability = { demoOnly: false, kindOf: () => "openrouter" as const, permitsPin: () => true };
   const pol = policy({ chat: { simple: ["s"], standard: ["disabled"], complex: ["l"] } });
   const profiles = [profile("s", "s", "small"), profile("l", "l", "large"), profile("disabled", "d", "medium", { enabled: false })];
-  expect(policyCandidates(pol, task, tier, new Map(profiles.map(p => [p.id, p]))).map(c => c.profileId)).toEqual(expected);
+  expect(routeCandidates(new Map(profiles.map(p => [p.id, p])), pol, undefined, task, tier, availability).map(c => c.profileId)).toEqual(expected);
 });
 
 it("a delayed history update counts the turn without replacing the newest tier", async () => {

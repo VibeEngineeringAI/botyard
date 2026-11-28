@@ -362,3 +362,68 @@ BOTYARD_COMPUTER_MAX_RECORDS: {{ .Values.computers.maxRecords | quote }}
 BOTYARD_COMPUTER_NET_ALLOW: {{ join "," . | quote }}
 {{- end }}
 {{- end -}}
+
+{{/*
+The key that encrypts stored secrets: auth.secretKey, else the one already in the chart's Secret,
+else a new random one. Keep a generated key for the life of the release: a new one would make
+stored secrets unreadable. The result is cached for this render, so the Secret and the
+Deployment's checksum see the same key even when a new one is generated.
+*/}}
+{{- define "botyard.secretKey" -}}
+{{- $cache := .Values.auth -}}
+{{- if not (hasKey $cache "__renderedSecretKey") -}}
+{{- $key := .Values.auth.secretKey -}}
+{{- if not $key -}}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace (include "botyard.fullname" .) -}}
+{{- if and $existing $existing.data (index $existing.data "secret-key") -}}
+{{- $key = index $existing.data "secret-key" | b64dec -}}
+{{- else -}}
+{{- $key = randAlphaNum 48 -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $cache "__renderedSecretKey" $key -}}
+{{- end -}}
+{{- index $cache "__renderedSecretKey" -}}
+{{- end -}}
+
+{{/* The stringData of the chart's Secret. */}}
+{{- define "botyard.secretData" -}}
+secret-key: {{ include "botyard.secretKey" . | quote }}
+{{- with .Values.auth.adminPassword }}
+admin-password: {{ . | quote }}
+{{- end }}
+{{- with .Values.auth.apiToken }}
+api-token: {{ . | quote }}
+{{- end }}
+{{- with .Values.auth.oidc.clientSecret }}
+oidc-client-secret: {{ . | quote }}
+{{- end }}
+{{- with .Values.storage.objects.s3.accessKeyId }}
+aws-access-key-id: {{ . | quote }}
+{{- end }}
+{{- with .Values.storage.objects.s3.secretAccessKey }}
+aws-secret-access-key: {{ . | quote }}
+{{- end }}
+{{- with ((.Values.computers.updateBackup | default dict).s3 | default dict).accessKeyId }}
+backup-s3-access-key-id: {{ . | quote }}
+{{- end }}
+{{- with ((.Values.computers.updateBackup | default dict).s3 | default dict).secretAccessKey }}
+backup-s3-secret-access-key: {{ . | quote }}
+{{- end }}
+{{- with .Values.storage.documents.cosmos.key }}
+cosmos-key: {{ . | quote }}
+{{- end }}
+{{- with .Values.storage.objects.azureBlob.connectionString }}
+azure-storage-connection-string: {{ . | quote }}
+{{- end }}
+{{- end -}}
+
+{{/*
+Changes whenever the chart's Secret changes, so the server pod restarts and reads the new values
+(env from a Secret is read only when a container starts). Pod annotations are readable by anyone
+who can list pods, so this is not a bare hash of the values, which could be guessed for a weak
+password: the secret key, 48 random characters unless set by hand, is hashed in front of them.
+*/}}
+{{- define "botyard.secretChecksum" -}}
+{{- printf "%s\n%s" (include "botyard.secretKey" .) (include "botyard.secretData" .) | sha256sum -}}
+{{- end -}}

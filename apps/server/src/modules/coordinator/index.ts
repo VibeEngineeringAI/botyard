@@ -6,6 +6,7 @@ import { HttpError, notFound, type AppContext, type ServerModule } from "../../c
 import { viewerOf } from "../../lib/auth.ts";
 import { readJson } from "../../lib/http.ts";
 import { requireChromiumImage } from "./alpine-image.ts";
+import { updateBackupsFromEnv, type UpdateBackups } from "./backups.ts";
 import { Coordinator, coordinatorLimits, maxExecMs, maxExecRequestMs } from "./coordinator.ts";
 import { MockProvider } from "./mock.ts";
 import { localAddresses, parseNetAllow, type NetPolicySpec } from "./netfilter.ts";
@@ -19,6 +20,7 @@ export { maxExecRequestMs };
 const stopBody = z.object({ force: z.boolean().optional(), snapshot: z.boolean().optional() });
 const restartBody = stopBody.extend({ cold: z.boolean().optional(), discardDirty: z.boolean().optional() });
 const startBody = z.object({ cold: z.boolean().optional(), discardDirty: z.boolean().optional() });
+const updateBody = z.object({ force: z.boolean().optional() });
 const commandBody = z.object({
   command: z.string().min(1),
   timeoutMs: z.number().int().positive().max(maxExecMs, "A command may run for at most 10 minutes (600000 ms).").optional(),
@@ -40,7 +42,8 @@ export function networkPolicy(ctx: AppContext): () => Promise<NetPolicySpec> {
 
 const forViewer = (viewer: Viewer, computer: Computer) => viewer.role === "admin" ? computer : forMemberComputer(computer);
 
-export function coordinatorModule(provider?: ComputerProvider): ServerModule {
+/** `backups` replaces the bucket named by BOTYARD_COMPUTER_BACKUP_S3_* (tests pass a memory store). */
+export function coordinatorModule(provider?: ComputerProvider, backups?: UpdateBackups): ServerModule {
   return {
     name: "coordinator",
     async setup(app, ctx) {
@@ -58,12 +61,15 @@ export function coordinatorModule(provider?: ComputerProvider): ServerModule {
       if (alpineCpus !== "1" && alpineCpus !== "2") throw new Error("BOTYARD_ALPINE_VCPUS must be 1 or 2.");
       const requireBrowser = ctx.config.env.BOTYARD_REQUIRE_CHROMIUM === "1";
       if (local && requireBrowser) await requireChromiumImage();
+      const bucket = backups ?? await updateBackupsFromEnv(ctx.config.env);
+      // Registered before the coordinator's own hook, so it closes after the coordinator has stopped (hooks run in reverse).
+      if (bucket && !backups) ctx.onShutdown(() => bucket.store.close());
       const service = new Coordinator(ctx, provider ?? (kind === "mock" ? new MockProvider()
         : runnerUrls.length ? new RemoteComputerProvider({ urls: runnerUrls, token: runnerToken!, detachGraceMs, log: (message, extra) => ctx.log("coordinator", message, extra) })
         : new UnkernelProvider(networkPolicy(ctx), launcher, alpineCpus === "2" ? 2 : 1, requireBrowser, {
           env: ctx.config.env,
           log: (message, extra) => ctx.log("coordinator", message, extra),
-        })));
+        })), undefined, { backups: bucket });
       if (runnerUrls.length) ctx.log("coordinator", "computers run on remote runners", { runners: runnerUrls.length });
       await service.initialize();
       ctx.services.coordinator = service;
@@ -127,6 +133,19 @@ export function coordinatorModule(provider?: ComputerProvider): ServerModule {
         // A snapshot copies the whole disk while the guest runs.
         await requireManager(c, await computer(c.req.param("id")), "Only the bot's creator or an admin can save a running computer's disk.");
         return shaped(c, await service.snapshot(c.req.param("id")));
+      });
+      app.get("/api/computers/:id/backups", async c => c.json(await service.backups(c.req.param("id"))));
+      app.post("/api/computers/:id/backups/:backupId/restore", async c => {
+        await requireManager(c, await computer(c.req.param("id")), "Only the bot's creator or an admin can restore a backup.");
+        return shaped(c, await service.restoreBackup(c.req.param("id"), c.req.param("backupId")));
+      });
+      app.post("/api/computers/:id/update", async c => {
+        const body = c.req.raw.body ? await readJson(c, updateBody) : {};
+        if (body.force) {
+          await requireManager(c, await computer(c.req.param("id")), "Only the bot's creator or an admin can restart a computer that is in use.");
+        }
+        const result = await service.update(c.req.param("id"), body);
+        return c.json({ ...result, computer: forViewer(viewerOf(c), result.computer) });
       });
       app.post("/api/computers/:id/exec", async c => {
         const { command, timeoutMs = 60_000 } = await readJson(c, commandBody);

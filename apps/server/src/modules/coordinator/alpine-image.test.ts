@@ -1,12 +1,12 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import unkernel from "unkernel/package.json" with { type: "json" };
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { preparedChromiumImage, publishChromiumImage, requireChromiumImage, withPublishLock } from "./alpine-image.ts";
+import { chromiumImageId, preparedChromiumImage, pruneChromiumImages, publishChromiumImage, requireChromiumImage, stockImageId, withPublishLock } from "./alpine-image.ts";
 import { chromiumPackagesURL } from "./alpine-build-inputs.ts";
 
 const execFileAsync = promisify(execFile);
@@ -27,13 +27,13 @@ afterEach(async () => {
   await rm(cache, { recursive: true, force: true });
 });
 
-async function publish(seed: number) {
+async function publish(seed: number, options?: { gc?: boolean }) {
   const bytes = Buffer.alloc(4096, seed);
   bytes.writeUInt16LE(0xef53, 1080);
   const file = join(directory, `scratch-${seed}`);
   await writeFile(file, bytes);
   const lock = createHash("sha256").update(await readFile(chromiumPackagesURL)).digest("hex");
-  return publishChromiumImage(join(directory, "alpine.erofs"), file, lock);
+  return publishChromiumImage(join(directory, "alpine.erofs"), file, lock, options);
 }
 
 it("retains both verified immutable images across simultaneous publications", async () => {
@@ -374,3 +374,60 @@ it("serializes 8 in-process callers and 3 real spawned child processes strictly 
     }
   }
 }, 30_000);
+
+it("names images by content and release, so a computer can tell it booted an older one", async () => {
+  const image = await publish(1);
+  expect(chromiumImageId(image)).toMatch(/^alpine-chromium:[a-f0-9]{64}$/);
+  expect(chromiumImageId(image)).not.toBe(chromiumImageId(await publish(2)));
+  expect(() => chromiumImageId(join(directory, "alpine-chromium.ext4"))).toThrow("content-addressed");
+  expect(stockImageId("debian")).toBe("debian:v" + unkernel.version);
+});
+
+it.skipIf(process.platform !== "linux")("prunes earlier images except the current one and any still open", async () => {
+  await expect(pruneChromiumImages()).rejects.toThrow("no readable image manifest");
+  const [first, second] = [await publish(1, { gc: false }), await publish(2, { gc: false })];
+  const current = await publish(3, { gc: false });
+  const legacy = join(directory, "alpine-chromium.ext4");
+  await writeFile(legacy, "old");
+  const held = await open(first, "r");
+  try {
+    expect(await pruneChromiumImages({ dryRun: true })).toEqual({ current, removed: [legacy, second].sort(), inUse: [first] });
+    expect(await stat(second)).toBeTruthy();
+    expect(await pruneChromiumImages()).toEqual({ current, removed: [legacy, second].sort(), inUse: [first] });
+  } finally { await held.close(); }
+  expect((await pruneChromiumImages()).removed).toEqual([first]);
+  expect((await readdir(directory)).filter(name => name.endsWith(".ext4"))).toEqual([current.slice(directory.length + 1)]);
+  expect(await preparedChromiumImage()).toBe(current);
+});
+
+it.skipIf(process.platform !== "linux")("skips an image that becomes current mid-prune", async () => {
+  const manifestPath = join(directory, "alpine-chromium.json");
+  const first = await publish(1);
+  const firstManifest = await readFile(manifestPath, "utf8");
+  const second = await publish(2);
+  const result = await pruneChromiumImages({
+    beforeDelete: async (path) => {
+      if (path === first) await writeFile(manifestPath, firstManifest);
+    },
+  });
+  expect(result).toEqual({ current: first, removed: [], inUse: [] });
+  expect(await stat(first)).toBeTruthy();
+  expect(await stat(second)).toBeTruthy();
+});
+
+it.skipIf(process.platform !== "linux")("skips an image whose mtime or ctime is at or after prune started", async () => {
+  const newerMtime = await publish(1, { gc: false });
+  const newerCtime = await publish(2, { gc: false });
+  const current = await publish(3, { gc: false });
+  const future = new Date(Date.now() + 60_000);
+  await utimes(newerMtime, future, future);
+  const result = await pruneChromiumImages({
+    beforeDelete: async (path) => {
+      // Backdating mtime still updates ctime to now (after prune started), like hard-linking a freshly built image.
+      if (path === newerCtime) await utimes(newerCtime, new Date(0), new Date(0));
+    },
+  });
+  expect(result).toEqual({ current, removed: [], inUse: [] });
+  expect(await stat(newerMtime)).toBeTruthy();
+  expect(await stat(newerCtime)).toBeTruthy();
+});
