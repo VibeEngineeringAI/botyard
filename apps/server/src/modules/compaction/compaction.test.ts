@@ -368,6 +368,22 @@ it("pins hydrated messages atomically, preserves expiry, redacts member metadata
   expect(events).toContainEqual(expect.objectContaining({ type: "checkpoint.created", conversationId: id }));
 });
 
+it("keeps the cooldown when manual compaction loses the checkpoint pointer race", async () => {
+  await series(1, 5);
+  const retry = await h.ctx.docs.put(pk, "compaction#retry", { retryAt: now + 60_000, delay: 60_000 });
+  generate.mockImplementationOnce(async () => {
+    const doc = (await conversation())!;
+    await h.ctx.docs.put(doc.pk, doc.sk, { ...doc.data, title: "Renamed" }, { condition: { version: doc.version } });
+    return { text: "Brief.", choice };
+  });
+  expect(await compact(h.ctx, id, options, "manual")).toBeNull();
+  expect(await h.ctx.docs.get(pk, retry.sk)).toEqual(retry);
+  expect(await force()).toBeNull();
+  expect(generate).toHaveBeenCalledTimes(1);
+  expect(await compact(h.ctx, id, options, "manual")).toBeTruthy();
+  expect(await h.ctx.docs.get(pk, retry.sk)).toBeNull();
+});
+
 it("an expired holder cannot publish or release its successor's lock", async () => {
   await series(1, 5);
   let finishFirst!: () => void;
@@ -518,6 +534,8 @@ it("a turn from a slower server sorts after the cut, with its answer at the stre
   h.ctx.services.text = { generate, estimateTokens: text => Math.ceil(text.length / 4) };
   const bot = Bot.parse({ id: "writer", name: "Writer", role: "", color: "#000000", glyph: "circle", computer: {}, createdAt: now, updatedAt: now });
   await h.ctx.docs.put(keys.workspace, keys.bot(bot.id), bot);
+  // The group's other bot must exist too: a group chat with a deleted bot is read-only.
+  await h.ctx.docs.put(keys.workspace, keys.bot("reviewer"), { ...bot, id: "reviewer", name: "Reviewer" });
   await h.ctx.docs.put(keys.workspace, keys.provider("prv_demo"), { id: "prv_demo", name: "Demo", kind: "mock" });
   // Simulate a previous server independently allocating IDs a minute ahead.
   for (let i = 1; i <= 5; i++) await write(i, { id: "msg_" + idTimePart(now + 60_000 + i) + "0".repeat(16) });

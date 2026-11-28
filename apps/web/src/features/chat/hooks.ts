@@ -2,7 +2,9 @@ import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import type { Bot, Computer } from "@botyard/core";
 import { api } from "../../lib/api.ts";
+import { MESSAGE_PAGE_SIZE } from "../../lib/history.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { fetchInboxPage } from "./inbox.ts";
 import { toChatMessage, type ChatMessage } from "./types.ts";
 
 export function useBots() {
@@ -11,16 +13,28 @@ export function useBots() {
   return { ...query, byId };
 }
 
-export function useConversations() {
-  return useQuery({ queryKey: qk.conversations.list, queryFn: ({ signal }) => api.conversations.list(undefined, signal) });
+export function useConversations(section: "personal" | "bot-dm" | "shared" = "personal") {
+  const query = useInfiniteQuery({
+    queryKey: qk.conversations.inbox(section),
+    queryFn: ({ pageParam, signal, client }) => fetchInboxPage(client, section, pageParam, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.cursor || undefined,
+  });
+  const data = useMemo(() => {
+    if (!query.data) return undefined;
+    const seen = new Set<string>();
+    const items = query.data.pages.flatMap((page) => page.items).filter((row) => {
+      if (seen.has(row.id)) return false;
+      seen.add(row.id);
+      return true;
+    });
+    return { items, firstPage: query.data.pages[0]!.items };
+  }, [query.data]);
+  return { ...query, data };
 }
 
-/**
- * Chats between bots that you can read (their source chat is yours). The plain list leaves them
- * out; this key sits under the list's, so the live events that refresh the list refresh it too.
- */
 export function useBotToBotChats() {
-  return useQuery({ queryKey: [...qk.conversations.list, "bot-dm"], queryFn: ({ signal }) => api.conversations.list({ kind: "bot-dm" }, signal), retry: false });
+  return useConversations("bot-dm");
 }
 
 export function useConversation(id: string) {
@@ -52,7 +66,7 @@ export function useTurnState(conversationId: string, watch: boolean) {
   });
 }
 
-export const MESSAGE_PAGE_SIZE = 50;
+export { MESSAGE_PAGE_SIZE } from "../../lib/history.ts";
 
 /**
  * Stored messages, newest page first in `pages`; `history` is oldest-first.

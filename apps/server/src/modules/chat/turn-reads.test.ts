@@ -69,7 +69,10 @@ describe("one turn's store requests", () => {
     expect(reads("msg#").filter((c) => c.limit !== 1).map((c) => c.limit)).toEqual([5, 200]);
     // Before the message, at a step's end, when the turn ends, and after the lock is released.
     expect(reads("waiting#")).toHaveLength(4);
-    // The turn's own messages are new: written without reading them first, and they are not stop requests.
-    expect(turn.filter((c) => c.op === "get")).toEqual([]);
+    // The turn's own messages are new: written without reading them first, and storing one is not a stop request.
+    // The one read left per message is the inbox's pending marker: another process may already have delivered
+    // the message, and the marker is in another partition than the receipt, so no transaction can replace it.
+    const gets = turn.filter((c) => c.op === "get");
+    expect(gets.map((c) => c.sk!.replace(/msg_\w+$/, "<id>")), JSON.stringify(turn, null, 1)).toEqual(["inbox-pending#<id>", "inbox-pending#<id>"]);
   });
 });

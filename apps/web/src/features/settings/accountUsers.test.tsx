@@ -20,17 +20,17 @@ describe("Settings by role", () => {
     expect(await screen.findByRole("heading", { name: "Account" })).toBeTruthy();
     const nav = screen.getByRole("complementary", { name: "Settings sections" });
     expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Account", "This device"]);
-    expect(screen.queryByText("Model providers")).toBeNull();
+    expect(screen.queryByRole("link", { name: "Models → Providers" })).toBeNull();
     expect(screen.queryByText("Users")).toBeNull();
     await new Promise((r) => setTimeout(r, 20));
     expect(api.calls.map((c) => c.path)).toEqual([]);
   });
 
-  it("shows an admin providers, storage, server, users, account and this device", async () => {
+  it("shows an admin storage, server, users, account and this device", async () => {
     mockApi({ "GET /api/providers": () => ({ items: [] }), "GET /api/users": () => ({ items: [testAdmin] }) });
     renderWithProviders(<SettingsPage />);
     const nav = await screen.findByRole("complementary", { name: "Settings sections" });
-    expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Model providers", "Storage", "Server", "Users", "Account", "This device"]);
+    expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Storage", "Server", "Users", "Account", "This device"]);
     expect(await screen.findByRole("list", { name: "People" })).toBeTruthy();
   });
 

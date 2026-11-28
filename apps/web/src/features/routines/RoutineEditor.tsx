@@ -2,10 +2,12 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import type { Routine, RoutineInput, RoutineTrigger } from "@botyard/core";
-import { api, errorMessage } from "../../lib/api.ts";
+import { api, errorMessage, type List } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, Dialog, ErrorState, Field, Icon, Input, ListSkeleton, PageHeader, Pill, SectionLabel, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
+import { ActionHint } from "../settings/ActionHint.tsx";
+import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
 import { useBotMap } from "../computers/hooks.ts";
 import { BackToList } from "./AutomationColumn.tsx";
 import { CronField, type CronValidity } from "./CronField.tsx";
@@ -115,7 +117,10 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
   // A new routine defaults to the first bot once bots have loaded.
   useEffect(() => {
     const first = activeBots(bots)[0];
-    if (!routine && !draft.botId && first) setDraft((d) => ({ ...d, botId: first.id }));
+    if (!routine && !draft.botId && first) {
+      setDraft((d) => ({ ...d, botId: first.id }));
+      setBase((d) => ({ ...d, botId: first.id }));
+    }
   }, [routine, draft.botId, bots]);
   // Someone else changed the routine (or the enabled switch in the list did): take it if the form is untouched.
   useEffect(() => {
@@ -129,6 +134,7 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
 
   const errors = validateDraft(draft, cronValidity, promptHidden);
   const dirty = !routine || !same(draft, base);
+  const { leaving, dialog } = useUnsavedChanges(!same(draft, base), "Your unsaved routine changes will be lost.");
   const set = <K extends keyof RoutineDraft>(k: K, v: RoutineDraft[K]) => setDraft((d) => ({ ...d, [k]: v }));
   const err = (k: keyof RoutineDraft) => (showErrors ? errors[k] : undefined);
 
@@ -149,6 +155,7 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
         toast.success("Routine saved.");
       } else {
         toast.success("Routine created.");
+        leaving.current = true;
         void navigate({ to: "/routines/$routineId", params: { routineId: saved.id } });
       }
     },
@@ -165,8 +172,10 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
     mutationFn: () => api.routines.remove(routine!.id),
     onSuccess: () => {
       client.removeQueries({ queryKey: qk.routines.detail(routine!.id) });
+      client.setQueryData<List<Routine>>(qk.routines.list, (list) => list && ({ ...list, items: list.items.filter((item) => item.id !== routine!.id) }));
       void client.invalidateQueries({ queryKey: qk.routines.list });
       toast.success(`Deleted “${routine!.name}”.`);
+      leaving.current = true;
       void navigate({ to: "/routines" });
     },
   });
@@ -195,12 +204,14 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
             )}
             {routine && (
               <Button icon={<Icon.Play size={14} />} loading={run.isPending} onClick={() => run.mutate()}>
-                Run now
+                <span className="max-shell:sr-only">Run now</span>
               </Button>
             )}
-            <Button variant="primary" loading={save.isPending} disabled={!dirty} onClick={submit}>
-              {routine ? "Save" : "Create"}
-            </Button>
+            <ActionHint reason={!dirty && "No changes"}>
+              <Button variant="primary" loading={save.isPending} disabled={!dirty} onClick={submit}>
+                {routine ? "Save" : "Create"}
+              </Button>
+            </ActionHint>
           </>
         }
       />
@@ -362,6 +373,7 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
           {remove.error ? <p role="alert" className="m-0 text-[13px] text-danger">{errorMessage(remove.error)}</p> : <p className="m-0 text-[13px]">This can't be undone.</p>}
         </Dialog>
       )}
+      {dialog}
     </main>
   );
 }

@@ -2,10 +2,12 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useState, type ReactNode } from "react";
 import type { PublicWebhookEndpoint, WebhookInput } from "@botyard/core";
-import { api, errorMessage } from "../../lib/api.ts";
+import { api, errorMessage, type List } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, Dialog, ErrorState, Field, Icon, Input, ListSkeleton, PageHeader, Pill, SectionLabel, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
+import { ActionHint } from "../settings/ActionHint.tsx";
+import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
 import { CopyButton } from "../../ui/CopyButton.tsx";
 import { DurationInput } from "../../ui/DurationInput.tsx";
 import { useBotMap } from "../computers/hooks.ts";
@@ -70,6 +72,7 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
   const creating = !endpoint;
   const errors = validateEndpoint(draft, creating);
   const dirty = creating || !same(draft, base);
+  const { leaving, dialog } = useUnsavedChanges(!same(draft, base), "Your unsaved endpoint changes will be lost.");
   const set = <K extends keyof EndpointDraft>(k: K, v: EndpointDraft[K]) => setDraft((d) => ({ ...d, [k]: v }));
   const err = (k: keyof EndpointDraft) => (showErrors ? errors[k] : undefined);
 
@@ -89,6 +92,7 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
         client.setQueryData(qk.webhooks.detail(saved.id), view);
         if (plain) stashSecret(saved.id, plain);
         toast.success("Endpoint created.");
+        leaving.current = true;
         void navigate({ to: "/webhooks/$endpointId", params: { endpointId: saved.id } });
       }
     },
@@ -105,8 +109,10 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
     mutationFn: () => api.webhooks.remove(endpoint!.id),
     onSuccess: () => {
       client.removeQueries({ queryKey: qk.webhooks.detail(endpoint!.id) });
+      client.setQueryData<List<PublicWebhookEndpoint>>(qk.webhooks.list, (list) => list && ({ ...list, items: list.items.filter((item) => item.id !== endpoint!.id) }));
       void client.invalidateQueries({ queryKey: qk.webhooks.list });
       toast.success(`Deleted “${endpoint!.name}”.`);
+      leaving.current = true;
       void navigate({ to: "/webhooks" });
     },
   });
@@ -155,25 +161,28 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
                 {endpoint.enabled ? "Receiving" : "Disabled"}
               </Pill>
             )}
-            {endpoint && (
-              <Button
-                className="max-shell:hidden"
-                loading={test.isPending}
-                disabled={!canTest}
-                title={canTest ? "Posts a signed sample body to the endpoint" : endpoint.enabled ? "Needs the secret on screen: rotate it to sign a test." : "The endpoint is disabled."}
-                onClick={() => test.mutate()}
-              >
-                Send test delivery
+            <ActionHint reason={!dirty && "No changes"}>
+              <Button variant="primary" loading={save.isPending} disabled={!dirty} onClick={submit}>
+                {endpoint ? "Save" : "Create"}
               </Button>
-            )}
-            <Button variant="primary" loading={save.isPending} disabled={!dirty} onClick={submit}>
-              {endpoint ? "Save" : "Create"}
-            </Button>
+            </ActionHint>
           </>
         }
       />
       <div className="flex w-full max-w-[1120px] flex-col gap-5 p-4 shell:p-6">
         {endpoint && owner.othersItem && <OthersItemNote creator={owner.creator} kind="endpoint" />}
+        {endpoint && (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <Button loading={test.isPending} disabled={!canTest} aria-describedby={canTest ? undefined : "test-delivery-hint"} onClick={() => test.mutate()}>
+              Send test delivery
+            </Button>
+            {!canTest && (
+              <span id="test-delivery-hint" className="text-[12px] text-subtle">
+                {endpoint.enabled ? "Rotate the signing secret to sign a test delivery." : "Enable the endpoint to send a test delivery."}
+              </span>
+            )}
+          </div>
+        )}
         {secret && <SecretOnce secret={secret} onDismiss={() => setSecret(undefined)} />}
         <form
           noValidate
@@ -443,6 +452,7 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
           {remove.error ? <p role="alert" className="m-0 text-[13px] text-danger">{errorMessage(remove.error)}</p> : <p className="m-0 text-[13px]">This can't be undone.</p>}
         </Dialog>
       )}
+      {dialog}
     </main>
   );
 }

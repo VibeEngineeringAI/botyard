@@ -5,6 +5,7 @@
  * service; they never leave the server (see the `Public*` types).
  */
 import { z } from "zod";
+import { DEFAULT_COMPUTER_DISK_MIB } from "./rules.ts";
 import { ComplexityTier } from "./management.ts";
 
 export const WORKSPACE_ID = "default";
@@ -67,9 +68,6 @@ export type ModelRouting = z.infer<typeof ModelRouting>;
 
 export const BotGlyph = z.enum(["circle", "triangle", "square", "hex", "bars", "diamond", "ring", "cross"]);
 export type BotGlyph = z.infer<typeof BotGlyph>;
-
-/** Data disk size of a bot that has none set: bots saved before the setting existed, and new ones. */
-export const DEFAULT_COMPUTER_DISK_MIB = 2048;
 
 export const ComputerSpec = z.object({
   enabled: z.boolean().default(true),
@@ -178,13 +176,6 @@ export const Bot = z.object({
 });
 export type Bot = z.infer<typeof Bot>;
 
-/** How long an archived bot can be restored before it is deleted for good. */
-export const BOT_ARCHIVE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-
-/** True while a bot is archived (whether or not the purge has run yet). */
-export function isArchived(bot: { archived?: Bot["archived"] }): boolean {
-  return bot.archived !== undefined;
-}
 
 // --- Conversations ----------------------------------------------------------
 
@@ -239,10 +230,41 @@ export const Conversation = z.object({
     .optional(),
   lastMessageAt: z.number().optional(),
   lastMessagePreview: z.string().max(200).optional(),
+  /**
+   * Set while a tool call in this conversation waits for a person to approve or deny it; cleared when no
+   * approval is left open. `botId` is the bot that asked (the newest one, if several wait).
+   */
+  awaitingApproval: z.object({ botId: z.string().optional(), since: z.number() }).optional(),
   createdAt: z.number(),
   updatedAt: z.number(),
 });
 export type Conversation = z.infer<typeof Conversation>;
+
+/** A row of GET /api/conversations: the conversation plus what is new in it for the person asking. */
+export const ConversationListItem = Conversation.extend({
+  /** Messages stored since this person last read the conversation, not counting their own. Capped at 99. */
+  unread: z.number().int().min(0).max(99).default(0),
+});
+export type ConversationListItem = z.infer<typeof ConversationListItem>;
+
+/**
+ * One person's entry for one conversation in their inbox partition (`keys.inbox`). The list route pages
+ * the activity rows and loads the conversations they name; this record says which activity row is current.
+ */
+export const InboxEntry = z.object({
+  conversationId: z.string(),
+  /** Sort key of the current activity row (`keys.inboxActivity`). Moved in the same transaction as this record. */
+  activitySk: z.string(),
+  unread: z.number().int().min(0).max(99).default(0),
+  readAt: z.number().optional(),
+  /** Outbox revision last applied to this entry; deliveries at or below it are skipped. */
+  revision: z.number().int().optional(),
+});
+export type InboxEntry = z.infer<typeof InboxEntry>;
+
+/** Default and largest page size of GET /api/conversations. */
+export const CONVERSATION_PAGE_SIZE = 100;
+export const CONVERSATION_PAGE_MAX = 200;
 
 export const MessageAuthor = z.discriminatedUnion("type", [
   z.object({ type: z.literal("user") }),
@@ -593,6 +615,8 @@ export type WorkspaceEvent =
    * re-check access. Absent means anything may have changed, including the people in it.
    */
   | { type: "conversation.changed"; conversationId: string; messageOnly?: true }
+  /** One person read a conversation in their inbox: delivered only to that person, so their other tabs clear the unread count. */
+  | { type: "inbox.read"; conversationId: string; userId: string }
   | { type: "message.created"; conversationId: string; messageId: string }
   /** A stored message changed in place (an approval was answered, a partial answer was extended). */
   | { type: "message.updated"; conversationId: string; messageId: string }

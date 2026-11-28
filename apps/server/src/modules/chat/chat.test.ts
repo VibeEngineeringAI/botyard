@@ -321,8 +321,10 @@ it("resumes the group queue and turn count after approval", async () => {
   await readChunks(await h.send(id, "run pwd", { mentions: ids }));
   await h.idle();
   const pending = (await h.messages(id))[1]!.parts.find(p => p.state === "approval-requested")!;
+  expect((await h.call("GET", `conversations/${id}`)).awaitingApproval).toEqual({ botId: gated.id, since: h.clock.time });
   await h.call("POST", `conversations/${id}/approvals`, { toolCallId: pending.toolCallId, approved: true });
   await h.idle();
+  expect((await h.call("GET", `conversations/${id}`)).awaitingApproval).toBeUndefined();
   expect(authors(await h.messages(id))).toEqual(["user", gated.id, first.id, "system"]);
 });
 

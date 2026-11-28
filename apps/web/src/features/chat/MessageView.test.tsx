@@ -54,6 +54,27 @@ describe("MessageView", () => {
     expect(within(article).getByText("three").getAttribute("data-streamdown")).toBe("strong");
   });
 
+  it("opens mobile group metadata in the message actions and keeps pinning available", async () => {
+    const match = window.matchMedia.bind(window);
+    const media = vi.spyOn(window, "matchMedia").mockImplementation((q) => Object.defineProperty(match(q), "matches", { value: false }));
+    try {
+      const pin = vi.fn();
+      show(botMessage([{ type: "text", text: "Done." }], { inputTokens: 2000, outputTokens: 252 }), {
+        showRole: true, turnLabel: "bot turn 1 of 3", onTogglePin: pin,
+      });
+      const actions = await screen.findByRole("button", { name: "Actions for Atlas's message" });
+      expect(screen.queryByText(/2,252 tokens/)).toBeNull();
+      await userEvent.click(actions);
+      const sheet = within(screen.getByRole("dialog", { name: "Message details" }));
+      expect(sheet.getByText("anthropic/claude-sonnet-5.5 · 2,252 tokens")).toBeTruthy();
+      expect(sheet.getByText("Research · bot turn 1 of 3")).toBeTruthy();
+      await userEvent.click(sheet.getByRole("button", { name: "Always keep in the bot's memory" }));
+      expect(pin).toHaveBeenCalledWith({ messageId: "m", pinned: true });
+    } finally {
+      media.mockRestore();
+    }
+  });
+
   it("links bot-created items to their management pages", async () => {
     const resources = [
       { kind: "skill", path: "/marketplace/skill-id" },

@@ -8,6 +8,7 @@ import { keys, MemoryDocumentStore, newId, type DocumentStore, type Viewer } fro
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import { createChatModule } from "../chat/index.ts";
+import { inboxIdle } from "../chat/inbox.ts";
 import { createConversation, recordMessage } from "../chat/store.ts";
 import { createSettingsModule } from "./index.ts";
 
@@ -72,34 +73,56 @@ describe("event stream cost", () => {
     apps.push(a);
     const b = await createTestApp({ docs: there.store, modules: modules(), config: { hostId: "process-b" } });
     apps.push(b);
+    // Each check of who may see a conversation event reads its record at least once.
+    const checks = new Map<BotyardApp, number>([[a, 0], [b, 0]]);
+    for (const app of [a, b]) {
+      const access = app.ctx.services.conversationAccess!;
+      app.ctx.services.conversationAccess = { visibleTo: (viewer, id) => (checks.set(app, checks.get(app)! + 1), access.visibleTo(viewer, id)) };
+    }
     const conversation = await createConversation(a.ctx, { kind: "direct", botIds: ["bot_x"], ownerId: alice.userId });
 
+    await inboxIdle(a.ctx);
     const local = await openStreams(a, 5);
     const remote = await openStreams(b, 5);
+    // Both processes have caught up once every stream has this; what came before is not counted.
+    a.ctx.events.publish({ type: "bot.changed", botId: "bot_sync" });
+    const synced = (stream: { data: unknown[] }) => stream.data.some((e) => (e as { botId?: string }).botId === "bot_sync");
+    await until(() => [...local, ...remote].every(synced));
+    const base = new Map<{ data: unknown[] }, number>([...local, ...remote].map((stream) => [stream, stream.data.length]));
+    const arrived = (stream: { data: unknown[] }) => stream.data.length - base.get(stream)!;
+    // What process A publishes about the conversation; every stream, here and there, should get all of it.
+    let published = 0;
+    a.ctx.events.subscribe((event) => {
+      if ("conversationId" in event && event.conversationId === conversation.id) published++;
+    });
     const messages = 20;
-    const before = { here: here.counter.reads, there: there.counter.reads };
+    const before = { here: checks.get(a)!, there: checks.get(b)!, store: here.counter.reads, remoteStore: there.counter.reads };
     for (let i = 0; i < messages; i++) {
       await recordMessage(a.ctx, {
         id: newId("msg", a.ctx.now()), conversationId: conversation.id, author: { type: "user" }, role: "user", userId: alice.userId,
         parts: [{ type: "text", text: `hello ${i}` }], meta: {}, createdAt: a.ctx.now(),
       });
     }
-    await until(() => [...local, ...remote].every((stream) => stream.data.length === messages * 2));
+    await inboxIdle(a.ctx);
+    await until(() => [...local, ...remote].every((stream) => arrived(stream) === published));
+    console.log(`events per stream: ${published} for ${messages} messages`);
     expect(remote[0]!.data).toContainEqual({ type: "conversation.changed", conversationId: conversation.id, messageOnly: true });
-    // recordMessage itself reads the conversation once per message (to move its activity marker).
-    const localReads = here.counter.reads - before.here - messages;
-    const remoteReads = there.counter.reads - before.there;
-    console.log(`conversation reads per stored message with 5 open streams: here ${localReads / messages}, in another process ${remoteReads / messages}`);
-    // Each stream checks once (its first event); nothing more per message.
-    expect(localReads).toBe(5);
-    expect(remoteReads).toBe(5);
+    const localChecks = checks.get(a)! - before.here;
+    const remoteChecks = checks.get(b)! - before.there;
+    console.log(`visibility checks per stored message with 5 open streams: here ${localChecks / messages}, in another process ${remoteChecks / messages};`
+      + ` conversation reads per message by the store itself ${(here.counter.reads - before.store) / messages}`);
+    // At most each stream's first check (its cache may already be warm); nothing per message.
+    expect(localChecks).toBeLessThanOrEqual(5);
+    expect(remoteChecks).toBeLessThanOrEqual(5);
+    // The other process reads nothing for the messages but those checks.
+    expect(there.counter.reads - before.remoteStore).toBe(remoteChecks);
 
     // A change of members, from either process, is still checked at once by every stream.
-    const changed = { here: here.counter.reads, there: there.counter.reads };
+    const changed = { here: checks.get(a)!, there: checks.get(b)! };
     a.ctx.events.publish({ type: "conversation.changed", conversationId: conversation.id });
-    await until(() => [...local, ...remote].every((stream) => stream.data.length === messages * 2 + 1));
-    expect(here.counter.reads - changed.here).toBe(5);
-    expect(there.counter.reads - changed.there).toBe(5);
+    await until(() => [...local, ...remote].every((stream) => arrived(stream) === published));
+    expect(checks.get(a)! - changed.here).toBe(5);
+    expect(checks.get(b)! - changed.there).toBe(5);
     for (const stream of [...local, ...remote]) await stream.reader.cancel();
   });
 });

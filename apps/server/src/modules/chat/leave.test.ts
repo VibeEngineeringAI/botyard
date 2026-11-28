@@ -97,6 +97,8 @@ describe("bots in a conversation", () => {
     const wren = await h.addBot("Wren");
     const { id } = await h.call("POST", "conversations", { kind: "group", botIds: [atlas.id, wren.id] }, 201);
     const doc = (await h.ctx.docs.get<Record<string, unknown>>(keys.workspace, keys.conversation(id)))!;
+    // The ids within the cap are bots that exist; those past it are long gone and must not close the group.
+    for (let i = 0; i < MAX_CONVERSATION_BOTS - 2; i++) await h.addBot(`Old${i}`);
     const botIds = [atlas.id, wren.id, ...Array.from({ length: 300 }, (_, i) => `bot_old${i}`)];
     await h.ctx.docs.put(keys.workspace, keys.conversation(id), { ...doc.data, botIds });
     const read = new Set<number>();

@@ -5,6 +5,7 @@ import { api, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, Dialog, Field, Icon, IconButton, Input, Pill, useToast } from "../../ui/index.ts";
+import { useUnsavedChanges } from "./useUnsavedChanges.tsx";
 import {
   emptyProviderDraft,
   headerKey,
@@ -29,7 +30,10 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
   const client = useQueryClient();
   const toast = useToast();
   const formId = useId();
-  const [draft, setDraft] = useState<ProviderDraft>(() => (provider ? providerToDraft(provider) : emptyProviderDraft()));
+  const [base] = useState<ProviderDraft>(() => (provider ? providerToDraft(provider) : emptyProviderDraft()));
+  const [draft, setDraft] = useState(base);
+  const { dialog, requestClose } = useUnsavedChanges(JSON.stringify(draft) !== JSON.stringify(base), "Your unsaved provider changes will be lost.");
+  const dismiss = () => requestClose(onClose);
   const [submitted, setSubmitted] = useState(false);
   const errors = validateProvider(draft);
   const shown = submitted ? errors : {};
@@ -52,99 +56,102 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
   };
 
   return (
-    <Dialog
-      open
-      onClose={onClose}
-      title={provider ? `Edit ${provider.name}` : "Add a model provider"}
-      description={provider ? kindLabel[provider.kind] : "Where bots send their model calls."}
-      footer={
-        <>
-          <Button onClick={onClose}>Cancel</Button>
-          <Button type="submit" form={formId} variant="primary" loading={save.isPending}>
-            {provider ? "Save provider" : "Add provider"}
-          </Button>
-        </>
-      }
-    >
-      <form
-        id={formId}
-        noValidate
-        className="flex flex-col gap-4"
-        onSubmit={(e) => {
-          e.preventDefault();
-          submit();
-        }}
-      >
-        {save.error && (
-          <p role="alert" className="m-0 flex items-start gap-2 rounded-control border border-danger px-3 py-2.5 text-[13px]">
-            <Icon.Alert size={16} className="mt-0.5 shrink-0 text-danger" />
-            <span>
-              <strong className="font-semibold">Couldn't save. </strong>
-              {errorMessage(save.error)}
-            </span>
-          </p>
-        )}
-        <Field label="Name" hint="Shown in each bot's provider list." error={shown.name}>
-          {({ id, describedBy, invalid }) => (
-            <Input id={id} aria-describedby={describedBy} aria-invalid={invalid || undefined} maxLength={80} placeholder={draft.kind === "openai-compatible" ? "vLLM · gpu-box-1" : kindLabel[draft.kind]} value={draft.name} onChange={(e) => set({ name: e.target.value })} />
-          )}
-        </Field>
-
-        {readOnly ? (
-          <p className="m-0 rounded-control bg-sunken px-3 py-2.5 text-[13px] text-subtle">
-            The built-in demo model answers with canned replies, so you can try Botyard without an API key. Only its name can be changed.
-          </p>
-        ) : (
+    <>
+      <Dialog
+        open
+        onClose={dismiss}
+        title={provider ? `Edit ${provider.name}` : "Add a model provider"}
+        description={provider ? kindLabel[provider.kind] : "Where bots send their model calls."}
+        footer={
           <>
-            <fieldset className="m-0 flex flex-col gap-1.5 border-0 p-0">
-              <legend className="mb-1.5 p-0 text-[13px] font-medium">Type</legend>
-              <div role="radiogroup" aria-label="Type" className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {kinds.map((k) => (
-                  <button
-                    key={k.value}
-                    type="button"
-                    role="radio"
-                    aria-checked={draft.kind === k.value}
-                    onClick={() => set({ kind: k.value })}
-                    className={cn(
-                      "flex cursor-pointer flex-col items-start gap-0.5 rounded-control border bg-surface px-3 py-2.5 text-left touch-target",
-                      draft.kind === k.value ? "border-accent outline outline-1 outline-accent" : "border-line hover:bg-sunken",
-                    )}
-                  >
-                    <span className="text-[14px] font-semibold">{k.label}</span>
-                    <span className="text-[12px] text-subtle">{k.hint}</span>
-                  </button>
-                ))}
-              </div>
-            </fieldset>
-
-            <Field
-              label={defaultUrl ? "Base URL (optional)" : "Base URL"}
-              hint={defaultUrl ? `Leave empty for ${defaultUrl}.` : "The address that ends in /v1, where /models and /chat/completions live."}
-              error={shown.baseUrl}
-            >
-              {({ id, describedBy, invalid }) => (
-                <Input
-                  id={id}
-                  aria-describedby={describedBy}
-                  aria-invalid={invalid || undefined}
-                  inputMode="url"
-                  autoComplete="off"
-                  spellCheck={false}
-                  className="font-mono text-[13px]"
-                  placeholder={defaultUrl ?? "http://10.0.4.12:8000/v1"}
-                  value={draft.baseUrl}
-                  onChange={(e) => set({ baseUrl: e.target.value })}
-                />
-              )}
-            </Field>
-
-            <ApiKeyField provider={provider} draft={draft} set={set} />
-            <HeadersEditor draft={draft} setDraft={setDraft} error={shown.headers} />
+            <Button onClick={dismiss}>Cancel</Button>
+            <Button type="submit" form={formId} variant="primary" loading={save.isPending}>
+              {provider ? "Save provider" : "Add provider"}
+            </Button>
           </>
-        )}
-      </form>
-    </Dialog>
+        }
+      >
+        <form
+          id={formId}
+          noValidate
+          className="flex flex-col gap-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            submit();
+          }}
+        >
+          {save.error && (
+            <p role="alert" className="m-0 flex items-start gap-2 rounded-control border border-danger px-3 py-2.5 text-[13px]">
+              <Icon.Alert size={16} className="mt-0.5 shrink-0 text-danger" />
+              <span>
+                <strong className="font-semibold">Couldn't save. </strong>
+                {errorMessage(save.error)}
+              </span>
+            </p>
+          )}
+          <Field label="Name" hint="Shown in each bot's provider list." error={shown.name}>
+            {({ id, describedBy, invalid }) => (
+              <Input id={id} aria-describedby={describedBy} aria-invalid={invalid || undefined} maxLength={80} placeholder={draft.kind === "openai-compatible" ? "vLLM · gpu-box-1" : kindLabel[draft.kind]} value={draft.name} onChange={(e) => set({ name: e.target.value })} />
+            )}
+          </Field>
+
+          {readOnly ? (
+            <p className="m-0 rounded-control bg-sunken px-3 py-2.5 text-[13px] text-subtle">
+              The built-in demo model answers with canned replies, so you can try Botyard without an API key. Only its name can be changed.
+            </p>
+          ) : (
+            <>
+              <fieldset className="m-0 flex flex-col gap-1.5 border-0 p-0">
+                <legend className="mb-1.5 p-0 text-[13px] font-medium">Type</legend>
+                <div role="radiogroup" aria-label="Type" className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {kinds.map((k) => (
+                    <button
+                      key={k.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={draft.kind === k.value}
+                      onClick={() => set({ kind: k.value })}
+                      className={cn(
+                        "flex cursor-pointer flex-col items-start gap-0.5 rounded-control border bg-surface px-3 py-2.5 text-left touch-target",
+                        draft.kind === k.value ? "border-accent outline outline-1 outline-accent" : "border-line hover:bg-sunken",
+                      )}
+                    >
+                      <span className="text-[14px] font-semibold">{k.label}</span>
+                      <span className="text-[12px] text-subtle">{k.hint}</span>
+                    </button>
+                  ))}
+                </div>
+              </fieldset>
+
+              <Field
+                label={defaultUrl ? "Base URL (optional)" : "Base URL"}
+                hint={defaultUrl ? `Leave empty for ${defaultUrl}.` : "The address that ends in /v1, where /models and /chat/completions live."}
+                error={shown.baseUrl}
+              >
+                {({ id, describedBy, invalid }) => (
+                  <Input
+                    id={id}
+                    aria-describedby={describedBy}
+                    aria-invalid={invalid || undefined}
+                    inputMode="url"
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="font-mono text-[13px]"
+                    placeholder={defaultUrl ?? "http://10.0.4.12:8000/v1"}
+                    value={draft.baseUrl}
+                    onChange={(e) => set({ baseUrl: e.target.value })}
+                  />
+                )}
+              </Field>
+
+              <ApiKeyField provider={provider} draft={draft} set={set} />
+              <HeadersEditor draft={draft} setDraft={setDraft} error={shown.headers} />
+            </>
+          )}
+        </form>
+      </Dialog>
+      {dialog}
+    </>
   );
 }
 

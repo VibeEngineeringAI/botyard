@@ -1,10 +1,11 @@
 import { Link } from "@tanstack/react-router";
-import { memo, type ReactNode } from "react";
+import { memo, useState, type ReactNode } from "react";
 import { Streamdown, defaultComponents, type Components } from "streamdown";
 import type { Bot } from "@botyard/core";
 import { clockTime } from "../../lib/format.ts";
+import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { clickableUrl } from "../../lib/remoteMedia.ts";
-import { BotAvatar, Icon, IconButton, Menu, SafeImage, Spinner, useToast, UserAvatar } from "../../ui/index.ts";
+import { BotAvatar, Button, Drawer, Icon, IconButton, Menu, SafeImage, Spinner, useToast, UserAvatar } from "../../ui/index.ts";
 import { ImageInsideLink } from "../../ui/SafeImage.tsx";
 import { DetailKey, useDetailOpen } from "./detailState.ts";
 import { ApprovalCard } from "./ApprovalCard.tsx";
@@ -22,6 +23,7 @@ export interface MessageViewProps {
   computerName?: string;
   /** True while this message is still streaming in. */
   streaming?: boolean;
+  showThinking?: boolean;
   /** Group chats: "bot turn 2 of 3". */
   turnLabel?: string;
   /** Group chats: show the bot's role next to its name. */
@@ -29,6 +31,8 @@ export interface MessageViewProps {
   /** Names to highlight as @mentions in user text. */
   mentionNames?: string[];
   onApproval?: (view: ToolView, approved: boolean) => Promise<void>;
+  /** Set when approvals can't be answered in this chat: shown instead of Approve and Deny. */
+  approvalsBlocked?: string;
   /** Group chats: the name of the other person who wrote this user message (absent for your own). */
   personName?: string;
   /** Stored messages only: pins or unpins the message in the bot's memory. */
@@ -56,7 +60,7 @@ interface HandoffResult {
 }
 
 /** A Botyard note answering a bot picked with @ (see the server's handoff.ts). */
-function handoffResultOf(parts: ChatPart[]): HandoffResult | undefined {
+export function handoffResultOf(parts: ChatPart[]): HandoffResult | undefined {
   const part = parts.find((p) => p.type === "data-botyard-handoff-result") as { data?: Partial<HandoffResult> } | undefined;
   const data = part?.data;
   return data && typeof data.botId === "string" && typeof data.ok === "boolean" ? (data as HandoffResult) : undefined;
@@ -140,8 +144,8 @@ function OtherPersonMessage({ message, mentionNames = [], onTogglePin, personNam
     <article aria-label={`${personName} said`} className="group flex gap-3">
       <UserAvatar initials={initialsOf(personName)} />
       <div className="flex min-w-0 max-w-[min(560px,85%)] flex-col gap-2">
-        <div className="flex flex-wrap items-baseline gap-x-2">
-          <strong className="font-semibold">{personName}</strong>
+        <div className="flex items-center gap-x-2 shell:flex-wrap shell:items-baseline">
+          <strong className="font-semibold max-shell:truncate">{personName}</strong>
           {at && <span className="font-mono text-[12px] text-subtle">{clockTime(at)}</span>}
           {message.metadata?.pinned && <PinMarker />}
           <MessageMenu message={message} onTogglePin={onTogglePin} label={`${personName}'s message`} />
@@ -213,38 +217,53 @@ export function SystemNote({ text, at }: { text: string; at?: number }) {
   );
 }
 
-function BotMessage({ message, bot, bots, conversationId, computerName, streaming, turnLabel, showRole, onApproval, onTogglePin }: MessageViewProps & { bot: Bot | undefined }) {
+function BotMessage({ message, bot, bots, conversationId, computerName, streaming, showThinking = true, turnLabel, showRole, onApproval, approvalsBlocked, onTogglePin }: MessageViewProps & { bot: Bot | undefined }) {
   const name = bot?.name ?? "Bot";
+  const roomy = useMediaQuery(BREAKPOINTS.shell);
   const model = answerModel(message.metadata, bot);
   const at = message.metadata?.createdAt;
   const origin = message.parts.find((part) => part.type === "data-botyard-stream-row");
   const detailRow = origin && "data" in origin && typeof origin.data === "string" ? origin.data : message.id;
-  const ctx: ToolContext = { bot, computerName, bots, conversationId };
+  const ctx: ToolContext = { bot, computerName, bots, conversationId, ...(approvalsBlocked ? { approvalsBlocked } : {}) };
   const lastIndex = message.parts.length - 1;
   const lastPart = message.parts[lastIndex];
   let reasoningIndex = 0;
+  const role = showRole ? bot?.role : undefined;
+  const modelDetail = model && (
+    <span
+      className={roomy ? "min-w-0 truncate font-mono text-[12px] text-subtle" : "break-all font-mono text-[12px] text-subtle"}
+      title={[model.fellBack ? "A fallback model answered" : "Model", model.provider && `provider ${model.provider}`].filter(Boolean).join(" · ")}
+    >
+      {model.model}{model.fellBack && " (fell back)"}{model.tokens !== undefined && ` · ${model.tokens.toLocaleString("en-US")} tokens`}
+    </span>
+  );
+  const mobileDetails = !roomy && (role || turnLabel || model) ? (
+    <>
+      {(role || turnLabel) && <span>{[role, turnLabel].filter(Boolean).join(" · ")}</span>}
+      {modelDetail}
+    </>
+  ) : undefined;
   return (
     <article aria-label={`${name} said`} className="group flex gap-3">
       {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} /> : <span className="size-8 shrink-0 rounded-control bg-sunken" aria-hidden="true" />}
       <div className="flex min-w-0 flex-1 flex-col gap-2.5">
-        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-          <strong className="font-semibold">{name}</strong>
-          {showRole && bot?.role && <span className="text-[12px] text-subtle">{bot.role}</span>}
-          {at && <span className="font-mono text-[12px] text-subtle">{clockTime(at)}</span>}
-          {model && (
-            <span
-              className="min-w-0 truncate font-mono text-[12px] text-subtle"
-              title={[model.fellBack ? "A fallback model answered" : "Model", model.provider && `provider ${model.provider}`].filter(Boolean).join(" · ")}
-            >
-              {model.model}
-              {model.fellBack && " (fell back)"}
-              {model.tokens !== undefined && ` · ${model.tokens.toLocaleString("en-US")} tokens`}
-            </span>
-          )}
+        <div className="flex items-center gap-x-2 gap-y-0.5 shell:flex-wrap shell:items-baseline">
+          <strong className="font-semibold max-shell:truncate">{name}</strong>
+          {roomy && role && <span className="text-[12px] text-subtle">{role}</span>}
+          {at && <span className="shrink-0 font-mono text-[12px] text-subtle">{clockTime(at)}</span>}
+          {roomy && modelDetail}
           {message.metadata?.pinned && <PinMarker />}
-          <span className="ml-auto flex items-center gap-1.5">
-            {turnLabel && <span className="font-mono text-[12px] text-subtle">{turnLabel}</span>}
-            {!streaming && <MessageMenu message={message} onTogglePin={onTogglePin} label={`${name}'s message`} />}
+          <span className="ml-auto flex items-center gap-1.5 max-shell:shrink-0">
+            {roomy && turnLabel && <span className="font-mono text-[12px] text-subtle">{turnLabel}</span>}
+            {(!streaming || mobileDetails) && (
+              <MessageMenu
+                message={message}
+                onTogglePin={onTogglePin}
+                label={`${name}'s message`}
+                detailsOnly={streaming}
+                details={mobileDetails}
+              />
+            )}
           </span>
         </div>
         {message.parts.map((p, i) => {
@@ -256,7 +275,7 @@ function BotMessage({ message, bot, bots, conversationId, computerName, streamin
             </DetailKey>
           );
         })}
-        {streaming && (!lastPart || showsNothing(lastPart)) && <Thinking />}
+        {showThinking && streaming && (!lastPart || showsNothing(lastPart)) && <Thinking />}
         {message.metadata?.incomplete && !streaming && !message.parts.some((p) => p.type === "data-botyard-status") && (
           <IncompleteMarker reason="error" />
         )}
@@ -275,10 +294,11 @@ function PinMarker() {
 }
 
 /** The per-message menu. Hidden until hover or focus on pointer devices; always shown on touch screens. */
-function MessageMenu({ message, onTogglePin, label }: Pick<MessageViewProps, "message" | "onTogglePin"> & { label: string }) {
+function MessageMenu({ message, onTogglePin, label, details, detailsOnly }: Pick<MessageViewProps, "message" | "onTogglePin"> & { label: string; details?: ReactNode; detailsOnly?: boolean | undefined }) {
   const toast = useToast();
   const hasText = message.parts.some((part) => part.type === "text" && part.text.length > 0);
-  if (!onTogglePin && !hasText) return null;
+  const [open, setOpen] = useState(false);
+  if (!details && !onTogglePin && !hasText) return null;
   const pinned = !!message.metadata?.pinned;
   const copy = async () => {
     try {
@@ -288,6 +308,30 @@ function MessageMenu({ message, onTogglePin, label }: Pick<MessageViewProps, "me
       toast.error("Couldn’t copy the text.");
     }
   };
+  const items = [
+    ...(onTogglePin ? [{
+      label: pinned ? "Stop always keeping in the bot's memory" : "Always keep in the bot's memory",
+      onSelect: () => onTogglePin({ messageId: message.id, pinned: !pinned }),
+    }] : []),
+    ...(hasText ? [{ label: "Copy text", onSelect: copy }] : []),
+  ];
+  if (details) {
+    return (
+      <>
+        <IconButton label={`Actions for ${label}`} size="sm" aria-haspopup="dialog" onClick={() => setOpen(true)}>
+          <Icon.More size={16} />
+        </IconButton>
+        <Drawer side="bottom" title="Message details" open={open} onClose={() => setOpen(false)}>
+          <div className="flex flex-col items-start gap-2 p-4 text-[13px] text-subtle">
+            {details}
+            {!detailsOnly && items.map((item) => (
+              <Button key={item.label} variant="ghost" onClick={() => { setOpen(false); item.onSelect(); }}>{item.label}</Button>
+            ))}
+          </div>
+        </Drawer>
+      </>
+    );
+  }
   return (
     <span className="opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
       <Menu
@@ -296,13 +340,7 @@ function MessageMenu({ message, onTogglePin, label }: Pick<MessageViewProps, "me
             <Icon.More size={16} />
           </IconButton>
         }
-        items={[
-          ...(onTogglePin ? [{
-            label: pinned ? "Stop always keeping in the bot's memory" : "Always keep in the bot's memory",
-            onSelect: () => onTogglePin({ messageId: message.id, pinned: !pinned }),
-          }] : []),
-          ...(hasText ? [{ label: "Copy text", onSelect: copy }] : []),
-        ]}
+        items={items}
       />
     </span>
   );
@@ -400,7 +438,7 @@ function PartView({
             view={view}
             botName={botName}
             computerName={ctx.computerName}
-            blockedReason={ctx.bot?.archived ? `Restore ${ctx.bot.name} to answer this.` : undefined}
+            blockedReason={ctx.bot?.archived ? `Restore ${ctx.bot.name} to answer this.` : ctx.approvalsBlocked}
             onRespond={(ok) => (onApproval ? onApproval(view, ok) : Promise.reject(new Error("Approvals aren't available here.")))}
           />
         );

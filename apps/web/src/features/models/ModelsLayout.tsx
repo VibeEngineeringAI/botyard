@@ -45,6 +45,11 @@ function ModelsColumn({ pathname }: { pathname: string }) {
             {count !== undefined && <span className="font-mono text-[12px] text-subtle">{count}</span>}
             <Icon.ChevronRight size={14} className="text-subtle shell:hidden" />
           </Link>
+          <Link to="/models/providers" className={sideNavItem(pathname === "/models/providers")} activeProps={{ "aria-current": "page" }}>
+            <Icon.Plug size={16} className="text-subtle" />
+            <span className="flex-1">Providers</span>
+            <Icon.ChevronRight size={14} className="text-subtle shell:hidden" />
+          </Link>
           <Link to="/routing" className={sideNavItem(pathname.startsWith("/routing"))} aria-current={pathname.startsWith("/routing") ? "page" : undefined}>
             <RoutingIcon size={16} className="text-subtle" />
             <span className="flex-1">Routing log</span>

@@ -4,7 +4,8 @@ import type { Hono } from "hono";
 import { z } from "zod";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
 import { readCapped, ResponseTooLarge } from "../../lib/fetch.ts";
-import { queryAll, readJson, update } from "../../lib/http.ts";
+import { readJson, update } from "../../lib/http.ts";
+import { providersFor } from "./provider-store.ts";
 import { changeWorkspace, listBots, providerIds, readPatch } from "./workspace.ts";
 
 export const openRouterUrl = "https://openrouter.ai/api/v1";
@@ -105,8 +106,7 @@ export function registerProviders(app: Hono, ctx: AppContext) {
     return doc;
   }
   app.get("/api/providers", async c => {
-    const docs = await queryAll<Provider>(ctx.docs, keys.workspace, { prefix: keys.provider("") });
-    return c.json({ items: docs.map(doc => publicProvider(doc.data)) });
+    return c.json({ items: (await providersFor(ctx)).list().map(publicProvider) });
   });
   app.post("/api/providers", async c => {
     const input = await readJson(c, ProviderInput);
@@ -117,6 +117,7 @@ export function registerProviders(app: Hono, ctx: AppContext) {
     await changeWorkspace(ctx, async () => ({
       ops: [{ type: "put", sk: keys.provider(provider.id), data: provider, condition: "absent" }], result: true,
     }));
+    ctx.events.publish({ type: "models.changed" });
     return c.json(publicProvider(provider), 201);
   });
   app.patch("/api/providers/:id", async c => {
@@ -127,6 +128,7 @@ export function registerProviders(app: Hono, ctx: AppContext) {
       return configure(ctx, current, patch);
     });
     cache.delete(id);
+    ctx.events.publish({ type: "models.changed" });
     return c.json(publicProvider(next!));
   });
   app.delete("/api/providers/:id", async c => {
@@ -138,6 +140,7 @@ export function registerProviders(app: Hono, ctx: AppContext) {
       return { ops: [{ type: "delete", sk: doc.sk, condition: { version: doc.version } }], result: true };
     });
     cache.delete(id);
+    ctx.events.publish({ type: "models.changed" });
     return c.json({ ok: true });
   });
   app.post("/api/providers/:id/test", async c => {

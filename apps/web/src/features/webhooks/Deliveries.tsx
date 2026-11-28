@@ -1,5 +1,4 @@
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
 import { Fragment, useState } from "react";
 import type { WebhookDelivery } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
@@ -10,6 +9,7 @@ import { Button, CodeBlock, EmptyState, Pill, QueryState, SectionLabel, Select, 
 import { CopyButton } from "../../ui/CopyButton.tsx";
 import { humanSpan } from "../computers/model.ts";
 import { useNow } from "../computers/time.ts";
+import { RunConversationLink } from "../routines/RunHistory.tsx";
 import { deliveryStatusView, prettyBody } from "./model.ts";
 
 export const DELIVERY_PAGE_SIZE = 25;
@@ -221,9 +221,7 @@ export function DeliveryDetails({ endpointId, d, othersItem = false }: { endpoin
                   </span>
                 )}
                 {d.result.conversationId && !othersItem && (
-                  <Link to="/chats/$conversationId" params={{ conversationId: d.result.conversationId }}>
-                    Open conversation
-                  </Link>
+                  <RunConversationLink conversationId={d.result.conversationId} activityAt={d.processedAt ?? d.receivedAt} />
                 )}
               </span>
             </>

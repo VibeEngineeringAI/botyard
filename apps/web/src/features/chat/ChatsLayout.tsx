@@ -1,14 +1,13 @@
-import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useMemo, useState } from "react";
-import type { Bot, Computer, Conversation } from "@botyard/core";
+import type { Bot, Computer, Conversation, ConversationListItem } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { shortWhen } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { useWorkingBots } from "../../lib/events.ts";
-import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import {
   BotAvatar,
   ColumnHeader,
@@ -26,7 +25,9 @@ import {
   toneText,
   useToast,
 } from "../../ui/index.ts";
-import { useBots, useComputersByBot, useConversations } from "./hooks.ts";
+import { useBots, useBotToBotChats, useComputersByBot, useConversations } from "./hooks.ts";
+import { FirstChat } from "./FirstChat.tsx";
+import { InboxUnreadContext } from "./useMarkRead.ts";
 import { NewGroupDialog } from "./NewGroupDialog.tsx";
 import { NewBotDialog } from "../bots/NewBotDialog.tsx";
 import { ArchivedColumn } from "../bots/ArchivedBots.tsx";
@@ -47,6 +48,20 @@ export const useNewChat = () => useContext(NewChatContext);
 export function ChatsLayout() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const bots = useBots();
+  const personal = useConversations();
+  const between = useBotToBotChats();
+  const shared = useConversations("shared");
+  const lists = { personal, between, shared };
+  const selected = useParams({ from: "/chats/$conversationId", shouldThrow: false, select: params => params.conversationId });
+  const sections = Object.values(lists);
+  const unread = selected === undefined ? undefined :
+    personal.data?.items.find(row => row.id === selected)?.unread ??
+    between.data?.items.find(row => row.id === selected)?.unread ??
+    shared.data?.items.find(row => row.id === selected)?.unread;
+  const selectedUnread = unread ?? (sections.every(list => list.isSuccess) ? "unlisted" : undefined);
+  const { isAdmin } = useViewer();
+  const empty = bots.data?.items.length === 0 && sections.every((list) => list.data?.items.length === 0 && !list.hasNextPage);
+  const firstRun = empty && isAdmin && /^\/chats\/?$/.test(pathname);
   // The archived list takes the column at /chats/archived, and stays beside an archived bot's details.
   const detailBotId = /^\/chats\/bots\/([^/]+)/.exec(pathname)?.[1];
   const onArchived = pathname === "/chats/archived" || (!!detailBotId && !!bots.byId.get(decodeURIComponent(detailBotId))?.archived);
@@ -54,14 +69,19 @@ export function ChatsLayout() {
   const [newOpen, setNewOpen] = useState(false);
   return (
     <NewChatContext.Provider value={() => setNewOpen(true)}>
-    <div className="flex min-w-0 flex-1">
+    {firstRun ? <main className="flex min-w-0 flex-1 flex-col bg-ground">
+      <ColumnHeader title="Chats" />
+      <div className="flex flex-1 items-start shell:items-center"><FirstChat onCreate={() => setNewOpen(true)} /></div>
+    </main> : <div className="flex min-w-0 flex-1">
       <div className={cn("w-full shrink-0 border-line shell:flex shell:w-[280px] shell:border-r", inDetail ? "hidden" : "flex")}>
-        {onArchived ? <ArchivedColumn /> : <ChatList pathname={pathname} />}
+        {onArchived ? <ArchivedColumn /> : <ChatList pathname={pathname} lists={lists} />}
       </div>
       <div className={cn("min-w-0 flex-1", inDetail ? "flex" : "hidden shell:flex")}>
-        <Outlet />
+        <InboxUnreadContext.Provider value={selectedUnread}>
+          <Outlet />
+        </InboxUnreadContext.Provider>
       </div>
-    </div>
+    </div>}
     {/* Remounted on each open so it suggests a colour and shape no other bot has yet. */}
     {newOpen && <NewBotDialog open onClose={() => setNewOpen(false)} bots={bots.data?.items ?? []} />}
     </NewChatContext.Provider>
@@ -88,10 +108,12 @@ export function ChatsIndex() {
   );
 }
 
+type RowConversation = Conversation & Partial<Pick<ConversationListItem, "unread">>;
+
 /** One row of the list: a bot and your chat with it (absent until you first open it). */
 export interface BotChat {
   bot?: Bot;
-  conversation?: Conversation;
+  conversation?: RowConversation;
   /** Other people's bots asking to talk with this one, when it is yours to answer. */
   requests?: number;
 }
@@ -136,19 +158,24 @@ export function sharedDirectChats(conversations: readonly Conversation[], viewer
   return conversations.filter((c) => c.kind === "direct" && c.ownerId !== viewerId);
 }
 
-function ChatList({ pathname }: { pathname: string }) {
-  const conversations = useConversations();
-  const betweenBots = useQuery({
-    queryKey: qk.conversations.botDms,
-    queryFn: ({ signal }) => api.conversations.list({ kind: "bot-dm" }, signal),
-    retry: false,
-  });
+type InboxQuery = ReturnType<typeof useConversations>;
+type InboxLists = { personal: InboxQuery; between: InboxQuery; shared: InboxQuery };
+
+function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) {
+  const { personal: conversations, between: betweenBots, shared } = lists;
   const bots = useBots();
   const computers = useComputersByBot();
+  const sections = Object.values(lists);
   const { user, mayManage } = useViewer();
   const [search, setSearch] = useState("");
   const [groupOpen, setGroupOpen] = useState(false);
   const newChat = useNewChat();
+
+  // A deleted bot may leave an empty direct chat or an empty, ownerless demo room behind.
+  const listed = (chat: Conversation) =>
+    chat.lastMessageAt !== undefined || !!chat.lastMessagePreview ||
+    (chat.kind === "group" && chat.ownerId !== undefined) || chat.botIds.some((id) => bots.byId.has(id));
+  const listedChats = (conversations.data?.items ?? []).filter(listed);
 
   return (
     <aside aria-label="Chats" className="flex min-w-0 flex-1 flex-col bg-surface">
@@ -174,7 +201,7 @@ function ChatList({ pathname }: { pathname: string }) {
       <nav aria-label="Conversations" className="min-h-0 flex-1 overflow-y-auto">
         <QueryState
           query={bots}
-          isEmpty={(d) => d.items.length === 0 && (conversations.data?.items.length ?? 0) === 0}
+          isEmpty={(d) => d.items.length === 0 && sections.every((list) => !list.data?.items.some(listed) && !list.hasNextPage)}
           empty={
             <EmptyState
               icon={<Icon.Chats />}
@@ -191,9 +218,10 @@ function ChatList({ pathname }: { pathname: string }) {
         >
           {(data) => (
             <Sections
-              rows={botChats(data.items, conversations.data?.items ?? [], user.id, (bot) => mayManage(bot.createdBy))}
-              shared={sharedDirectChats(conversations.data?.items ?? [], user.id)}
-              others={[...(conversations.data?.items.filter((c) => c.kind === "group") ?? []), ...(betweenBots.data?.items ?? [])]}
+              rows={botChats(data.items, listedChats, user.id, (bot) => mayManage(bot.createdBy))}
+              shared={shared.data?.items.filter((item) => !item.ownerId && listed(item)) ?? []}
+              lists={lists}
+              others={[...listedChats.filter((c) => c.kind === "group"), ...(betweenBots.data?.items ?? [])]}
               archivedCount={data.items.filter((b) => b.archived).length}
               bots={bots.byId}
               computers={computers.byBot}
@@ -209,6 +237,7 @@ function ChatList({ pathname }: { pathname: string }) {
 }
 
 function Sections({
+  lists,
   rows,
   shared,
   others,
@@ -218,6 +247,7 @@ function Sections({
   search,
   pathname,
 }: {
+  lists: InboxLists;
   rows: BotChat[];
   shared: Conversation[];
   others: Conversation[];
@@ -232,39 +262,44 @@ function Sections({
     () => (q ? rows.filter((r) => `${r.bot?.name ?? r.conversation?.title ?? ""} ${r.bot?.role ?? ""} ${r.conversation?.lastMessagePreview ?? ""}`.toLowerCase().includes(q)) : rows),
     [rows, q],
   );
-  const shownOthers = useMemo(
-    () =>
-      [...others, ...shared].filter((c) => {
-        if (!q) return true;
-        const names = c.botIds.map((id) => bots.get(id)?.name ?? "").join(" ");
-        return `${c.title} ${names} ${c.lastMessagePreview ?? ""}`.toLowerCase().includes(q);
-      }),
-    [others, shared, bots, q],
-  );
+  const matches = (c: Conversation) => {
+    if (!q) return true;
+    const names = c.botIds.map((id) => bots.get(id)?.name ?? "").join(" ");
+    return `${c.title} ${names} ${c.lastMessagePreview ?? ""}`.toLowerCase().includes(q);
+  };
   const { mayManage } = useViewer();
-  const wide = useMediaQuery(BREAKPOINTS.shell);
   const { archive } = useBotArchive();
   const [deleting, setDeleting] = useState<Bot | null>(null);
   const navigate = useNavigate();
   // Not while searching: the archived list has its own rows.
   const showArchived = archivedCount > 0 && !q;
-  const groups = shownOthers.filter((c) => c.kind === "group");
-  const between = shownOthers.filter((c) => c.kind === "bot-dm");
-  const older = shownOthers.filter((c) => c.kind === "direct");
-  if (shownRows.length === 0 && shownOthers.length === 0 && !showArchived) return <p className="m-0 px-4 py-6 text-center text-[13px] text-subtle">No chats match “{search}”.</p>;
+  const groups = others.filter((c) => c.kind === "group" && matches(c));
+  const between = others.filter((c) => c.kind === "bot-dm" && matches(c));
+  const older = shared.filter(matches);
+  const nothing = !shownRows.length && !groups.length && !between.length && !older.length;
+  const noMatches = q && nothing;
+  const more = (list: InboxQuery, name: string) => {
+    if (list.isError) return <button className="py-2 text-sm text-accent" onClick={() => void list.refetch()}>Retry loading {name}</button>;
+    return list.hasNextPage && <button aria-label={`Show more ${name}`} className="py-2 text-sm text-accent" disabled={list.isFetching} onClick={() => void list.fetchNextPage()}>Show more</button>;
+  };
+  if (!q && nothing && !showArchived && !Object.values(lists).some((list) => list.hasNextPage)) {
+    return <p className="m-0 px-4 py-6 text-center text-[13px] text-subtle">No chats yet. Start one with +.</p>;
+  }
   return (
     <SwipeList>
     <div className="flex flex-col gap-0.5 px-2 pb-4 pt-2 max-shell:px-0">
+      {noMatches && <p className="px-4 text-sm text-subtle">No chats match “{search}”.{Object.values(lists).some((list) => list.hasNextPage) && " Search covers loaded chats only."}</p>}
       {(shownRows.length > 0 || showArchived) && groups.length + between.length + older.length > 0 && <SectionTitle first>Bots</SectionTitle>}
       {shownRows.map((r) => {
         const bot = r.bot;
-        const row = <BotRow row={r} computer={bot ? computers.get(bot.id) : undefined} pathname={pathname} hasMenu={!!bot && wide && mayManage(bot.createdBy)} />;
+        const row = <BotRow row={r} computer={bot ? computers.get(bot.id) : undefined} pathname={pathname} />;
         if (!bot) return <div key={r.conversation!.id}>{row}</div>;
         const manage = mayManage(bot.createdBy);
         return (
-          <div key={bot.id} className="group relative">
+          <div key={bot.id} className="flex items-center">
             <SwipeRow
               id={bot.id}
+              className="min-w-0 flex-1"
               actions={
                 manage
                   ? [
@@ -276,11 +311,11 @@ function Sections({
             >
               {row}
             </SwipeRow>
-            {manage && wide && (
-              <div className="absolute right-1.5 top-1.5 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 has-[[aria-expanded=true]]:opacity-100">
+            {manage && (
+              <div className="mr-1 shrink-0">
                 <Menu
                   trigger={
-                    <IconButton label={`Actions for ${bot.name}`} size="sm">
+                    <IconButton label={`Actions for ${bot.name}`} size="sm" className="max-shell:size-11">
                       <Icon.More size={16} />
                     </IconButton>
                   }
@@ -300,14 +335,17 @@ function Sections({
       {groups.map((c) => (
         <GroupRow key={c.id} c={c} bots={bots} />
       ))}
-      {between.length > 0 && <SectionTitle>Between bots</SectionTitle>}
+      {more(lists.personal, "chats")}
+      {(between.length > 0 || lists.between.hasNextPage) && <SectionTitle>Between bots</SectionTitle>}
       {between.map((c) => (
         <GroupRow key={c.id} c={c} bots={bots} />
       ))}
-      {older.length > 0 && <SectionTitle first={shownRows.length + groups.length === 0}>Shared, from before accounts</SectionTitle>}
+      {more(lists.between, "chats between bots")}
+      {(older.length > 0 || lists.shared.hasNextPage) && <SectionTitle first={shownRows.length + groups.length === 0}>Shared, from before accounts</SectionTitle>}
       {older.map((c) => (
         <GroupRow key={c.id} c={c} bots={bots} />
       ))}
+      {more(lists.shared, "shared chats")}
     </div>
     <DeleteBotDialog bot={deleting ?? undefined} open={!!deleting} onClose={() => setDeleting(null)} onDeleted={() => void navigate({ to: "/chats" })} />
     </SwipeList>
@@ -336,42 +374,45 @@ const rowClass =
   "flex w-full items-center gap-2.5 rounded-control px-2.5 py-2 text-left text-ink hover:bg-sunken hover:no-underline " +
   "max-shell:min-h-[68px] max-shell:gap-3 max-shell:rounded-none max-shell:border-b max-shell:border-line max-shell:px-4";
 
+function Badges({ chat }: { chat?: RowConversation }) {
+  return <>
+    {!!chat?.unread && <span aria-label={`${chat.unread} unread`} className="shrink-0 rounded-full bg-accent px-1.5 font-mono text-[11px] font-semibold text-on-accent">{chat.unread}</span>}
+    {chat?.awaitingApproval && <span className="shrink-0 rounded bg-sunken px-1.5 text-[11px] font-semibold text-accent">Needs approval</span>}
+  </>;
+}
+
 /**
  * A bot's row. With a chat it links there; without one, choosing it starts the
  * chat (the server returns the existing one if another tab just made it).
  * It stays highlighted while that bot's settings are open.
  */
-function BotRow({ row: { bot, conversation, requests }, computer, pathname, hasMenu }: { row: BotChat; computer?: Computer; pathname: string; hasMenu?: boolean }) {
+function BotRow({ row: { bot, conversation, requests }, computer, pathname }: { row: BotChat; computer?: Computer; pathname: string }) {
   const view = bot?.computer.enabled ? computerStateView[computer?.state ?? "stopped"] : null;
   const active = (!!conversation && pathname === `/chats/${conversation.id}`) || (!!bot && pathname === `/chats/bots/${bot.id}`);
   const working = useWorkingBots(conversation?.id ?? "").size > 0;
-  // The ⋯ button sits over the top-right corner on hover and focus.
-  const underMenu = hasMenu && "group-focus-within:invisible group-hover:invisible";
   const body = (
     <>
       {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} className="max-shell:size-10 max-shell:rounded-panel" /> : <GroupAvatar />}
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="flex items-baseline justify-between gap-2">
-          <strong className="truncate font-semibold">{bot?.name ?? conversation?.title ?? "Deleted bot"}</strong>
+          <strong className="mr-auto truncate font-semibold">{bot?.name ?? conversation?.title ?? "Deleted bot"}</strong>
           {working ? (
-            <span className={cn("inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium text-busy", underMenu)}>
+            <span className="inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium text-busy">
               <Spinner size={10} />
               Working
             </span>
-          ) : view ? (
-            <span className={cn("inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium", toneText[view.tone], underMenu)}>{view.label}</span>
-          ) : (
-            conversation?.lastMessageAt && <time className={cn("shrink-0 font-mono text-[12px] text-subtle", underMenu)}>{shortWhen(conversation.lastMessageAt)}</time>
-          )}
+          ) : null}
+          <Badges chat={conversation} />
         </span>
         <span className="flex items-baseline justify-between gap-2">
-          <span className="truncate text-[13px] text-subtle max-shell:text-[14px]">{conversation?.lastMessagePreview ?? (bot?.role || "No messages yet")}</span>
+          <span className="truncate text-[13px] text-subtle max-shell:text-[14px]">{conversation?.lastMessagePreview ?? bot?.role}</span>
           {requests && (
             <span className="shrink-0 text-[12px] font-medium text-accent" title="Other people's bots want to talk with it. Answer in its details.">
               {requests === 1 ? "1 request" : `${requests} requests`}
             </span>
           )}
-          {view && conversation?.lastMessageAt && <time className="shrink-0 font-mono text-[12px] text-subtle">{shortWhen(conversation.lastMessageAt)}</time>}
+          {view && <span role="img" title={`Computer: ${view.label}`} aria-label={`Computer: ${view.label}`} className={toneText[view.tone]}><Icon.Computers size={13} /></span>}
+          {conversation?.lastMessageAt && <time className="shrink-0 font-mono text-[12px] text-subtle">{shortWhen(conversation.lastMessageAt)}</time>}
         </span>
       </span>
     </>
@@ -425,7 +466,8 @@ function GroupRow({ c, bots }: { c: Conversation; bots: ReadonlyMap<string, Bot>
       <GroupAvatar className="max-shell:size-10 max-shell:rounded-panel" />
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="flex items-baseline justify-between gap-2">
-          <strong className="truncate font-semibold">{c.title || names || "Group"}</strong>
+          <strong className="mr-auto truncate font-semibold">{c.title || names || "Group"}</strong>
+          <Badges chat={c} />
           {c.lastMessageAt && <time className="shrink-0 font-mono text-[12px] text-subtle">{shortWhen(c.lastMessageAt)}</time>}
         </span>
         <span className="truncate text-[13px] text-subtle max-shell:text-[14px]">{c.lastMessagePreview ?? names}</span>

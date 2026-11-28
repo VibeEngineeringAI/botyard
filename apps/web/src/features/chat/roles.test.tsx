@@ -7,8 +7,10 @@ import { createMemoryHistory, createRootRoute, createRoute, createRouter, Router
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
-import { forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage, type Bot, type Checkpoint, type Conversation, type Message, type PublicUser } from "@botyard/core";
+import type { Bot, Checkpoint, Conversation, Message, PublicUser } from "@botyard/core";
+import { forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage } from "@botyard/core/rules";
 import { fixtureBots, fixtureComputers, fixtureConversations, fixtureMessages } from "../../dev/fixtures.ts";
+import { resetWorkingBots } from "../../lib/events.ts";
 import { ViewerProvider } from "../../lib/viewer.tsx";
 import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
 import { testAdmin, testMember } from "../../test/viewers.ts";
@@ -16,7 +18,10 @@ import { ToastProvider } from "../../ui/index.ts";
 import { NewGroupDialog } from "./NewGroupDialog.tsx";
 import { ThreadPage } from "./ThreadPage.tsx";
 
-afterEach(resetFetch);
+afterEach(() => {
+  resetFetch();
+  resetWorkingBots();
+});
 
 /** Everything a member must never see. */
 const MODEL_WORDS = [
@@ -125,6 +130,30 @@ describe("a direct chat", () => {
     expect(within(answer).getByText(/anthropic\/claude-sonnet-5\.5 · 2,252 tokens/)).toBeTruthy();
     expect(within(answer).getByTitle(/provider p_or/)).toBeTruthy();
     expect(within(screen.getByRole("banner")).getByText("anthropic/claude-sonnet-5.5")).toBeTruthy();
+  });
+
+  it("shows a single handoff status and keeps delivery timing on the pending message", async () => {
+    serve(testAdmin, {
+      "GET /api/conversations/c_juno": () => fixtureConversations.find((c) => c.id === "c_juno"),
+      "GET /api/conversations/c_juno/turn": () => ({ active: true, botId: "b_juno" }),
+      "GET /api/conversations/c_juno/checkpoints": () => ({ items: [] }),
+      "GET /api/conversations/c_juno/messages": () => ({
+        items: fixtureMessages.c_juno,
+        waiting: [{
+          id: "waiting", conversationId: "c_juno", author: { type: "user" }, role: "user", createdAt: 1, meta: {},
+          parts: [{ type: "text", text: "Use staging." }, { type: "data-botyard-waiting", data: { mode: "queue" } }],
+        }],
+      }),
+    });
+    renderThread("c_juno", testAdmin);
+    await screen.findByText("Guide Juno’s current answer.");
+    expect(screen.getAllByText("Asking Atlas…")).toHaveLength(1);
+    expect(screen.queryByText("Juno is working…")).toBeNull();
+    const form = screen.getByLabelText("Message Juno").closest("form")!;
+    expect(within(form).getByRole("button", { name: "Stop" })).toBeTruthy();
+    const pending = screen.getByText("Use staging.").closest("[data-pending]")!;
+    expect(within(pending as HTMLElement).getByRole("status").textContent).toBe("Juno reads this after its current answer.");
+    expect(screen.getAllByText(/after its current answer/)).toHaveLength(1);
   });
 
   it("marks the newest checkpoint after the last message it covers, and opens the summary and its chain", async () => {

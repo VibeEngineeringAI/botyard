@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 import type { Bot, ComplexityTier, ModelProfile, RoutingDecision, RoutingSummary, TaskKind } from "@botyard/core";
-import { COMPLEXITY_ORDER } from "@botyard/core";
+import { COMPLEXITY_ORDER } from "@botyard/core/rules";
 import { api, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { shortWhen } from "../../lib/format.ts";

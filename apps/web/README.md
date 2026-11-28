@@ -130,6 +130,10 @@ src/
    show it with `useToast().error(...)` or `<ErrorState>`. Every endpoint may 404 while the server is being built:
    that becomes "This isn't available on the server yet." and must never crash a page.
 
+**Importing from core.** Take runtime helpers and constants (`mayManage`, `isArchived`, prices, `TASK_KINDS`, …) from
+`@botyard/core/rules`, which has no zod in it. A runtime import from `@botyard/core` builds every schema and puts zod
+in the page that imports it; type imports (`import type`) from `@botyard/core` cost nothing.
+
 ## Primitives (`src/ui`)
 
 `Button` (primary / secondary / ghost / danger, `loading`, `icon`), `IconButton` (needs `label`), `Input`,

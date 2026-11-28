@@ -1,6 +1,7 @@
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import { mayMessage, type Bot, type Computer, type Conversation } from "@botyard/core";
+import type { Bot, Computer, Conversation } from "@botyard/core";
+import { mayMessage } from "@botyard/core/rules";
 import { api, errorMessage, ApiError } from "../../lib/api.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import {
@@ -20,19 +21,20 @@ import {
 } from "../../ui/index.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { archivedDivider, hasSavedFiles } from "../bots/archive.tsx";
-import { ArchivedBar, ArchivedGroupBar } from "./ArchivedBar.tsx";
+import { ArchivedBar, ArchivedGroupBar, DeletedGroupBar, groupClosedByDeletion } from "./ArchivedBar.tsx";
 import { CheckpointMarker, markerPlacement, useCheckpoints, useCompactNow, usePinMessage } from "./checkpoints.tsx";
 import { botSubtitle } from "./modelInfo.ts";
 import { conversationPeople, peopleLabel, useDirectory, usePeopleNames } from "./people.ts";
 import { ChoiceContext, choiceAnswers, choicesIn, type ChoiceState } from "./choices.tsx";
 import { Composer } from "./Composer.tsx";
 import { useBots, useComputersByBot, useConversation } from "./hooks.ts";
-import { MessageView, Thinking } from "./MessageView.tsx";
+import { handoffResultOf, MessageView, Thinking } from "./MessageView.tsx";
 import { DirectPanel, GroupPanel } from "./SidePanel.tsx";
 import { pendingLabel, streamingRowId, type PendingMessage } from "./steer.ts";
 import { TurnAnnouncements } from "./TurnAnnouncements.tsx";
 import { ThreadScroller } from "./Thread.tsx";
 import { resolveAuthor, type ChatMessage } from "./types.ts";
+import { useMarkRead } from "./useMarkRead.ts";
 import { useConversationChat } from "./useConversationChat.ts";
 
 export function ThreadPage() {
@@ -92,6 +94,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const [panelOpen, setPanelOpen] = useState(false);
   const computers = useComputersByBot();
   const { chat, historyQuery, messages, pending, working, answering, assumed, busy, liveFinished, error, send, stop, retrySend, discardSend, respondToApproval } = useConversationChat(conversation.id);
+  useMarkRead(conversation.id, historyQuery.isSuccess);
   const checkpoints = useCheckpoints(conversation.id);
   const { mutate: togglePin } = usePinMessage(conversation.id);
   const storedIds = useMemo(() => new Set(historyQuery.history.map((m) => m.id)), [historyQuery.history]);
@@ -113,14 +116,16 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   // An archived bot answers nobody: no composer in its direct chat, and no @mention in a group.
   const archivedBot = directBot?.archived ? directBot : undefined;
   const deletedBot = conversation.kind === "direct" && !directBot;
+  // A group one of whose bots was deleted is read-only, for the bots left in it too.
+  const closedGroup = groupClosedByDeletion(conversation, bots);
   // In a direct chat, @Name asks this chat's bot to bring in another bot it may message
   // (`mayMessage` is false when either bot is archived).
   const mentionable = useMemo(
-    () => (isGroup ? members.filter((b) => !b.archived) : directBot ? [...bots.values()].filter((b) => mayMessage(directBot, b)) : []),
-    [isGroup, members, directBot, bots],
+    () => (isGroup ? (closedGroup ? [] : members.filter((b) => !b.archived)) : directBot ? [...bots.values()].filter((b) => mayMessage(directBot, b)) : []),
+    [isGroup, closedGroup, members, directBot, bots],
   );
   // A group goes on while any of its bots can answer; with all of them archived or deleted, nobody can.
-  const groupArchived = isGroup && mentionable.length === 0;
+  const groupArchived = isGroup && !closedGroup && mentionable.length === 0;
   const knownBots = useMemo(() => [...bots.values()], [bots]);
   const mentionNames = useMemo(() => [...new Set([...members, ...mentionable].map((b) => b.name))], [members, mentionable]);
   const directComputer = directBot ? computers.byBot.get(directBot.id) : undefined;
@@ -146,14 +151,25 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const checkpointList = checkpoints.data ?? [];
   const marker = markerPlacement(checkpointList[0], messages.map((m) => m.id));
   const markerView = <CheckpointMarker checkpoints={checkpointList} />;
-  const lastIsUser = messages[messages.length - 1]?.role === "user";
+  // Outstanding handoffs already explain what the running turn is waiting for.
+  const handoffs = new Map<string, string>();
+  if (answering) {
+    for (const message of messages) {
+      const result = message.role === "system" && handoffResultOf(message.parts);
+      if (result && result.state === "asking") handoffs.set(message.id, bots.get(result.botId)?.name ?? "another bot");
+    }
+  }
+  const askedNames = [...new Set(handoffs.values())];
+  const workingLabel = askedNames.length ? `Asking ${askedNames.join(", ")}`
+    : answeringBots.length > 1 ? `${answeringBots.map((bot) => bot.name).join(", ")} are working`
+    : undefined;
 
   // A question with answers to pick stays open only while it is the newest thing in an idle chat.
   const lastMessage = messages[messages.length - 1];
   // An archived bot's question can't be answered: no one can message it.
   const lastAuthor = lastMessage ? resolveAuthor(lastMessage, bots, directBot?.id) : undefined;
   const lastAuthorArchived = lastAuthor?.type === "bot" && !!lastAuthor.bot?.archived;
-  const offered = !answering && !readOnly && !archivedBot && !groupArchived && !lastAuthorArchived && lastMessage ? choicesIn(lastMessage) : null;
+  const offered = !answering && !readOnly && !archivedBot && !closedGroup && !groupArchived && !lastAuthorArchived && lastMessage ? choicesIn(lastMessage) : null;
   const approvalOpen = !answering && !!lastMessage?.parts.some((p) => (p as { state?: string }).state === "approval-requested");
   const pendingNote = (p: PendingMessage) =>
     pendingLabel(p, { group: isGroup, answering: answeringBots, botName: directBot?.name, nameOf: (id) => bots.get(id)?.name, approvalOpen });
@@ -221,9 +237,9 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
             {!historyQuery.error && messages.length === 0 && (
               <EmptyState
                 icon={directBot ? <BotAvatar color={directBot.color} glyph={directBot.glyph} size="lg" /> : <GroupAvatar size="lg" />}
-                title={archivedBot ? `${archivedBot.name} is archived` : directBot ? `Start a chat with ${directBot.name}` : `Start ${title}`}
+                title={archivedBot ? `${archivedBot.name} is archived` : directBot ? `Start a chat with ${directBot.name}` : closedGroup || groupArchived ? title : `Start ${title}`}
               >
-                {archivedBot
+                {archivedBot || closedGroup || groupArchived
                   ? "There are no messages in this chat."
                   : directBot
                   ? inSetup
@@ -235,21 +251,25 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
             {marker?.atTop && messages.length > 0 && markerView}
             {rows.map(({ message, author, turnLabel }) => (
               <Fragment key={message.id}>
-              <MessageView
-                conversationId={conversation.id}
-                message={message}
-                author={author}
-                bots={bots}
-                computerName={author.type === "bot" && author.botId ? computers.byBot.get(author.botId)?.name : undefined}
-                streaming={message.id === streamingId}
-                turnLabel={turnLabel}
-                showRole={isGroup}
-                mentionNames={mentionNames}
-                onApproval={respondToApproval}
-                personName={author.type === "user" ? personName(message) : undefined}
-                onTogglePin={storedIds.has(message.id) ? togglePin : undefined}
-              />
-              {marker?.afterId === message.id && markerView}
+                {!handoffs.has(message.id) && (
+                  <MessageView
+                    conversationId={conversation.id}
+                    message={message}
+                    author={author}
+                    bots={bots}
+                    computerName={author.type === "bot" && author.botId ? computers.byBot.get(author.botId)?.name : undefined}
+                    showThinking={!handoffs.size}
+                    streaming={message.id === streamingId}
+                    turnLabel={turnLabel}
+                    showRole={isGroup}
+                    mentionNames={mentionNames}
+                    onApproval={respondToApproval}
+                    approvalsBlocked={closedGroup ? "This chat is read-only because a bot in it was deleted." : undefined}
+                    personName={author.type === "user" ? personName(message) : undefined}
+                    onTogglePin={storedIds.has(message.id) ? togglePin : undefined}
+                  />
+                )}
+                {marker?.afterId === message.id && markerView}
               </Fragment>
             ))}
             {archivedBot && messages.length > 0 && (
@@ -271,13 +291,9 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
                 onDiscard={p.clientId ? () => discardSend(p.clientId!) : undefined}
               />
             ))}
-            {chat.status === "submitted" && lastIsUser && <WorkingRow bot={directBot} label={directBot ? undefined : "The bots are reading"} />}
-            {starting && !busy && directBot && !working.has(directBot.id) && <WorkingRow bot={directBot} />}
-            {/* While this client reads the answer, the stream itself shows the bot at work; a bot it brought in
-                with @ works in its own chat and is shown here. */}
-            {[...working].filter((id) => !busy || (directBot !== undefined && id !== directBot.id)).map((id) => <WorkingRow key={id} bot={bots.get(id)} />)}
-            {/* A stream was lost and the server has not said yet who is answering. */}
-            {assumed && working.size === 0 && <WorkingRow bot={directBot} />}
+            {(answering || starting) && (!streamingId || handoffs.size > 0) && (
+              <WorkingRow bot={directBot ?? answeringBots[0]} label={workingLabel} />
+            )}
             {error && (
               <div role="alert" className="flex flex-wrap items-center gap-2.5 rounded-panel border border-line bg-surface px-3.5 py-2.5 text-[13px]">
                 <Icon.Alert size={16} className="text-danger" />
@@ -296,6 +312,8 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
         <div className="mx-auto w-full max-w-[840px] shell:px-6 shell:pb-6">
           {archivedBot ? (
             <ArchivedBar bot={archivedBot} hasFiles={hasSavedFiles(directComputer)} />
+          ) : closedGroup ? (
+            <DeletedGroupBar />
           ) : groupArchived ? (
             <ArchivedGroupBar bots={members} />
           ) : deletedBot && !readOnly ? (
@@ -314,6 +332,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
               knownBots={knownBots}
               group={isGroup}
               bot={directBot}
+              mayManageBot={!!directBot && mayManage(directBot.createdBy)}
               computerName={directComputer?.name}
               busy={answering}
               answering={answeringBots.length ? answeringBots : answering && directBot ? [directBot] : undefined}
@@ -475,7 +494,8 @@ function ThreadHeader({
         <span className="truncate text-[12px] leading-4 text-subtle">
           {isGroup ? (
             <>
-              {people}, {members.map((b) => (b.archived ? `${b.name} (archived)` : b.name)).join(", ")} · max {conversation.maxBotTurns} bot turns per message
+              {people}
+              {members.length > 0 && `, ${members.map((b) => (b.archived ? `${b.name} (archived)` : b.name)).join(", ")}`} · max {conversation.maxBotTurns} bot turns per message
             </>
           ) : bot ? (
             <BotHeaderSubtitle bot={bot} />

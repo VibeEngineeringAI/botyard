@@ -65,6 +65,7 @@ describe("ComputersPage", () => {
     const api = serve();
     const { client } = renderWithProviders(<ComputersPage />);
     const table = await screen.findByRole("table", { name: "Computers" });
+    expect(screen.getByRole("heading", { level: 1, name: "Computers" })).toBeTruthy();
     expect(screen.getByRole("meter", { name: "Running computers" }).getAttribute("aria-valuetext")).toBe("2 of 4 running");
     const pike = within(table).getByText("pike-01").closest("tr")!;
     // Real time trickles on under shouldAdvanceTime, so allow a second of drift.
@@ -127,7 +128,7 @@ describe("ComputersPage", () => {
     expect(await within(wren).findByText("Wren is archived")).toBeTruthy();
     expect(within(wren).queryByRole("button", { name: "Start" })).toBeNull();
     await user.click(within(wren).getByRole("button", { name: "More actions for wren-01" }));
-    expect((screen.getByRole("menuitem", { name: "Run a command…" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("menuitem", { name: /Run a command… Restore the archived bot first/ }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   describe("as a member", () => {

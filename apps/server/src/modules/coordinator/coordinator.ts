@@ -468,24 +468,26 @@ export class Coordinator implements ComputerCoordinator {
       doc = await this.restore(doc, disk);
       await this.heartbeatHost();
       const diskMiB = wantedDiskMiB(bot);
-      guest = await this.provider.boot({ ...bot.computer, diskMiB }, disk, this.cancelBoots.signal);
+      // A Chromium upgrade copies the disk during boot; it must leave the floor and other copies' room free.
+      guest = await this.provider.boot({ ...bot.computer, diskMiB }, disk, this.cancelBoots.signal,
+        { keepFreeBytes: this.limits.minFreeMiB * MiB + this.reserved });
       if (this.closing) throw unavailable();
       this.booting.delete(id);
       this.guests.set(id, guest);
       const instance = guest;
-      void guest.exited.then(() => this.serial(id, async () => {
+      void guest.exited.then(reason => this.serial(id, async () => {
         if (this.guests.get(id) !== instance) return;
         this.guests.delete(id);
         const record = await this.required(id);
         if (record.data.hostId === this.ctx.config.hostId) await this.save(record,
-          { ...offline, state: "failed", error: "The computer exited unexpectedly." }, "failed");
+          { ...offline, state: "failed", error: reason || "The computer exited unexpectedly." }, "failed");
       })).catch(() => this.ctx.log("coordinator", "Could not record a computer exit."));
       const booted = guest.disk ? Math.round(guest.disk.bytes / MiB) : diskMiB;
       const note = guest.disk?.change === "grown" ? `Disk grown to ${booted} MiB.`
         : guest.disk?.change === "grow-failed" ? "The disk could not be made larger and keeps its size." : undefined;
       if (guest.disk?.change === "grow-failed") this.ctx.log("coordinator", "could not grow a computer's disk; it booted at its old size", { computerId: id, diskMiB: booted, wantedMiB: diskMiB });
       return await this.save(doc, { state: "ready", diskMiB: booted, lastActivityAt: this.ctx.now(),
-        ...(guest.disk?.change === "grown" ? { snapshotCurrent: false } : {}) }, "booted", note);
+        ...(guest.disk?.change === "grown" || guest.disk?.upgraded ? { snapshotCurrent: false } : {}) }, "booted", [note, guest.disk?.warning].filter(Boolean).join(" ") || undefined);
     } catch (error) {
       await guest?.kill();
       this.guests.delete(id);
@@ -640,8 +642,8 @@ export class Coordinator implements ComputerCoordinator {
   }
   /**
    * Uploads the data disk. With a running guest, its disks are flushed and the
-   * image copied in one step of guest time (crash-consistent); the copy first
-   * reserves room on the data volume. Without one (the guest powered off), the
+   * image copied while host block writes are paused (crash-consistent); the copy
+   * first reserves room on the data volume. Without one (the guest powered off), the
    * local image is a cleanly unmounted file system, and the snapshot holds the
    * whole disk until the computer is leased again. The image is read once,
    * compressed straight into the upload, and the stored bytes are checksummed.

@@ -1,9 +1,10 @@
 /** Archiving a bot: recoverable for 30 days, then deleted for good. Deleting is immediate. */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BOT_ARCHIVE_RETENTION_MS, keys, Routine, type Bot, type ComputerCoordinator } from "@botyard/core";
-import { fakeCoordinator, readChunks, startHarness, T0, type Harness } from "../chat/test-helpers.ts";
+import { fakeCoordinator, readChunks, scripted, startHarness, streamedText, T0, type Harness } from "../chat/test-helpers.ts";
 import { messageableBots } from "../chat/tools.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
+import models from "../models/index.ts";
 import botsModule from "./index.ts";
 import { purgeArchivedBots } from "./retire.ts";
 
@@ -92,6 +93,33 @@ describe("archiving a bot", () => {
     expect(await h.call("POST", `bots/${bot.id}/restore`, undefined, 200, alice)).not.toHaveProperty("archived");
   });
 
+  it("checks archive, restore and deletion on a peer before cache invalidations arrive", async () => {
+    const { h, alice, bot } = await setup();
+    const conversation = await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201, alice);
+    const model = scripted([{ text: "Ready." }]);
+    const peer = await startHarness({ resolveModel: () => model }, { BOTYARD_SEED: "off" }, h, [models]);
+    try {
+      await peer.ctx.services.models!.resolve(bot.id, "chat", "simple");
+      // Simulate a lost fan-out write. Both clocks stay fixed throughout.
+      const publish = vi.spyOn(h.ctx.events, "publish").mockImplementation(() => {});
+      try {
+        await h.call("POST", `bots/${bot.id}/archive`, undefined, 200, alice);
+        expect((await peer.send(conversation.id, "hello", {}, alice)).status).toBe(409);
+        expect(model.doStreamCalls).toHaveLength(0);
+        await h.call("POST", `bots/${bot.id}/restore`, undefined, 200, alice);
+        expect(streamedText(await readChunks(await peer.send(conversation.id, "hello", {}, alice)))).toBe("Ready.");
+        await peer.idle();
+        await h.call("DELETE", `bots/${bot.id}`, undefined, 200, alice);
+        expect((await peer.send(conversation.id, "hello", {}, alice)).status).toBe(404);
+        expect(model.doStreamCalls).toHaveLength(1);
+      } finally {
+        publish.mockRestore();
+      }
+    } finally {
+      await peer.close();
+    }
+  });
+
   it("leaves an archived bot out of a group chat's answers", async () => {
     const { h, alice, bot } = await setup();
     const other = await h.addBot("Juno", { createdBy: "alice" });
@@ -144,6 +172,61 @@ describe("archiving a bot", () => {
     expect(await stored(h, bot.id)).toBeUndefined();
     expect(stops.at(-1)).toEqual({ id: `cmp_${bot.id}`, options: { force: true, snapshot: false, reason: "bot-deleted" } });
     await h.call("POST", `bots/${bot.id}/restore`, undefined, 404, alice);
+  });
+});
+
+describe("deleting a bot that is in group chats", () => {
+  it("makes the group chat read-only, for the bots left in it too", async () => {
+    const { h, alice, bot } = await setup();
+    const juno = await h.addBot("Juno", { createdBy: "alice" });
+    const wren = await h.addBot("Wren", { createdBy: "alice" });
+    const group = (await h.call("POST", "conversations", { kind: "group", botIds: [bot.id, juno.id, wren.id] }, 201, alice)).id;
+    await readChunks(await h.send(group, "@Juno, status?", {}, alice));
+    await h.idle();
+    const before = (await h.messages(group, alice)).length;
+    await h.call("DELETE", `bots/${bot.id}`, undefined, 200, alice);
+
+    const refused = await h.send(group, "@Juno, still there?", {}, alice);
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({ error: { code: "read_only", message: "A bot in this group chat was deleted, so the chat is read-only now." } });
+    // Taking the deleted bot out does not open it again; renaming it is fine.
+    expect((await h.call("PATCH", `conversations/${group}`, { botIds: [juno.id, wren.id] }, 409, alice)).error.code).toBe("read_only");
+    await h.call("PATCH", `conversations/${group}`, { title: "Launch" }, 200, alice);
+    // Its history can still be read.
+    expect((await h.messages(group, alice)).length).toBe(before);
+  });
+
+  it("is read-only from the moment the delete starts, even if it stops part-way", async () => {
+    const { h, alice, bot } = await setup();
+    const juno = await h.addBot("Juno", { createdBy: "alice" });
+    const group = (await h.call("POST", "conversations", { kind: "group", botIds: [bot.id, juno.id] }, 201, alice)).id;
+    h.ctx.services.coordinator!.remove = async () => {
+      throw new Error("The disk could not be removed.");
+    };
+    const res = await h.app.request(`/api/bots/${bot.id}`, { method: "DELETE", headers: { [TEST_VIEWER_HEADER]: JSON.stringify(alice) } });
+    expect(res.status).toBe(500);
+    expect((await h.send(group, "@Juno?", {}, alice)).status).toBe(409);
+  });
+
+  it("stops a turn running in the group, whichever bot is answering", async () => {
+    const { h, alice, bot } = await setup();
+    const juno = await h.addBot("Juno", { createdBy: "alice" });
+    const group = (await h.call("POST", "conversations", { kind: "group", botIds: [bot.id, juno.id] }, 201, alice)).id;
+    const direct = (await h.call("POST", "conversations", { kind: "direct", botIds: [juno.id] }, 201, alice)).id;
+    for (const chat of [group, direct]) await h.ctx.docs.put(keys.messages(chat), keys.turnLock, { owner: "elsewhere", at: T0, holder: "turn#1", botId: juno.id });
+    await h.call("DELETE", `bots/${bot.id}`, undefined, 200, alice);
+    expect((await h.ctx.docs.get(keys.messages(group), "stop#turn"))?.data).toEqual({ holder: "turn#1", by: "alice", at: T0 });
+    // Juno's own chat is not affected.
+    expect(await h.ctx.docs.get(keys.messages(direct), "stop#turn")).toBeNull();
+  });
+
+  it("leaves a group chat open while its bots are only archived", async () => {
+    const { h, alice, bot } = await setup();
+    const juno = await h.addBot("Juno", { createdBy: "alice" });
+    const group = (await h.call("POST", "conversations", { kind: "group", botIds: [bot.id, juno.id] }, 201, alice)).id;
+    await h.call("POST", `bots/${bot.id}/archive`, undefined, 200, alice);
+    expect((await h.send(group, "@Juno?", {}, alice)).status).toBe(200);
+    await h.idle();
   });
 });
 

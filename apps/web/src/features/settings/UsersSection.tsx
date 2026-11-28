@@ -100,6 +100,7 @@ function UserRow({ user, onReset, onRemove }: { user: PublicUser; onReset: () =>
         <span className="hidden w-28 text-right text-[12px] text-subtle shell:inline">
           {user.lastLoginAt ? `Signed in ${shortWhen(user.lastLoginAt)}` : "Never signed in"}
         </span>
+        {update.isPending && <span role="status" className="text-[12px] text-subtle">Updating…</span>}
         <Menu
           trigger={
             <IconButton label={`Actions for ${user.name}`} size="sm" disabled={update.isPending}>

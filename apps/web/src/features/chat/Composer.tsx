@@ -1,13 +1,16 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
+import { Link } from "@tanstack/react-router";
 import type { FileUIPart } from "ai";
 import { matchChoice, type ChoiceOption } from "./choices.tsx";
 import { botModel } from "./modelInfo.ts";
 import { steersInGroup, type WhenBusy } from "./steer.ts";
 import { ATTACHMENT_ACCEPT, ATTACHMENT_BUDGET, AttachmentError, budgetUsed, MAX_ATTACHMENTS, MESSAGE_LIMIT_BYTES, messageBytes, readAttachment, sizeLabel, type Attachment } from "./attachments.ts";
 import type { Bot } from "@botyard/core";
+import { getApiBaseUrl } from "../../lib/connection.ts";
+import { useViewer } from "../../lib/viewer.tsx";
 import { cn } from "../../lib/cn.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
-import { BotAvatar, Icon, Spinner, Switch } from "../../ui/index.ts";
+import { BotAvatar, Button, Drawer, Icon, Spinner, Switch } from "../../ui/index.ts";
 
 export interface ComposerSend {
   text: string;
@@ -38,6 +41,7 @@ export interface ComposerProps {
   group?: boolean;
   /** The answering bot in a direct chat: shows its model and computer toggle. */
   bot?: Bot;
+  mayManageBot?: boolean;
   computerName?: string;
   /**
    * A bot is answering in this conversation, whether or not this tab reads its stream
@@ -86,29 +90,22 @@ export function findMentions(text: string, bots: Bot[]): string[] {
 
 const MENTION_QUERY = /(^|\s)@([\w-]*)$/;
 
-/** What happens to a message sent now, while bots are answering. Shown above the box. */
-export function steeringHint(answering: readonly Bot[], group: boolean, mentions: readonly string[], afterAnswer: boolean, bringing: readonly string[] = []): string {
-  const first = answering[0]?.name ?? "The bot";
-  // Picked bots are asked before the bot's next answer, so such a message waits for the current one.
-  if (!group && bringing.length) return `${first} is working. After its current answer, ${listNames(bringing)} ${bringing.length === 1 ? "gets" : "get"} your message, then ${first} answers.`;
-  if (!group) return afterAnswer ? `${first} is working. It reads your message after its current answer.` : `${first} is working. It reads your message at its next step.`;
-  if (steersInGroup(mentions, answering)) {
-    const name = answering.find((b) => b.id === mentions[0])!.name;
-    return `${name} reads this at its next step.`;
-  }
-  return `The bots read your message when they have finished answering. Mention only @${first} to reach it now.`;
-}
-
-function listNames(names: readonly string[]): string {
-  return names.length < 2 ? (names[0] ?? "") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
-}
-
 /** Round icon buttons in the composer's toolbar. Their own class list, so nothing fights over the radius. */
 const roundButton =
   "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border p-0 transition-colors touch-target disabled:cursor-not-allowed disabled:opacity-40";
 
-export function Composer({ conversationId, targetName, mentionable, knownBots, group = false, bot, computerName, busy, answering, onSend, onStop, disabled, choices, onChoiceMatch }: ComposerProps) {
-  const draftKey = conversationId && `botyard.chat.draft.${conversationId}`;
+export function Composer(props: ComposerProps) {
+  if (!props.conversationId) return <ComposerForm {...props} />;
+  return <ConversationComposer {...props} conversationId={props.conversationId} />;
+}
+
+function ConversationComposer(props: ComposerProps & { conversationId: string }) {
+  const { user } = useViewer();
+  const draftKey = "botyard.chat.draft." + JSON.stringify([getApiBaseUrl(), user.id, props.conversationId]);
+  return <ComposerForm key={draftKey} {...props} draftKey={draftKey} />;
+}
+
+function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = false, bot, mayManageBot, computerName, busy, answering, onSend, onStop, disabled, choices, onChoiceMatch }: ComposerProps & { draftKey?: string }) {
   const [text, setText] = useState(() => {
     try {
       return (draftKey && sessionStorage.getItem(draftKey)) || "";
@@ -305,6 +302,42 @@ export function Composer({ conversationId, targetName, mentionable, knownBots, g
   const model = botModel(bot);
   // The @ hint does not fit on one line on a phone.
   const roomy = useMediaQuery(BREAKPOINTS.shell);
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const mobileOptions = !roomy && (hasComputer || (steering && !!bot));
+  const steeringBot = group ? answering?.find((b) => b.id === mentionsNow[0]) : answering?.[0];
+  const showHint = steeringBot && !afterAnswer && !pickedNow.length && (!group || steersInGroup(mentionsNow, answering ?? []));
+  const attachmentInput = (
+    <input
+      ref={fileInput}
+      type="file"
+      multiple
+      accept={ATTACHMENT_ACCEPT}
+      tabIndex={-1}
+      aria-hidden="true"
+      className="hidden"
+      onChange={(e) => {
+        const files = [...(e.target.files ?? [])];
+        // Picking the same file again after removing it should still fire a change.
+        e.target.value = "";
+        addFiles(files);
+        setOptionsOpen(false);
+      }}
+    />
+  );
+  const switches = (
+    <>
+      {hasComputer && (
+        <Switch
+          pill={roomy}
+          className="min-w-0 max-w-full"
+          checked={useComputer}
+          onChange={setUseComputer}
+          label={<span className="truncate">Use computer{computerName && <span className="font-mono"> {computerName}</span>}</span>}
+        />
+      )}
+      {steering && bot && <Switch pill={roomy} checked={afterAnswer} onChange={setAfterAnswer} label="After this answer" />}
+    </>
+  );
   const placeholder = attachments.length
     ? "Add a message to send with it"
     : mentionable.length && roomy
@@ -361,10 +394,10 @@ export function Composer({ conversationId, targetName, mentionable, knownBots, g
           )}
         </p>
       ) : null}
-      {steering && (
+      {showHint && (
         <p role="status" className="m-0 flex items-start gap-1.5 px-3 text-[12px] leading-4 text-subtle">
           <Icon.Send size={12} className="mt-0.5 shrink-0" />
-          <span>{steeringHint(answering!, group, mentionsNow, afterAnswer, pickedNow.map((id) => (knownBots ?? mentionable).find((b) => b.id === id)?.name ?? "the bot you picked"))}</span>
+          <span>Guide {steeringBot.name}’s current answer.</span>
         </p>
       )}
       <div
@@ -422,68 +455,24 @@ export function Composer({ conversationId, targetName, mentionable, knownBots, g
         <div className="flex min-w-0 items-center gap-1.5 px-2 pb-2 pt-1">
           <button
             type="button"
-            aria-label="Attach files"
-            title="Attach images, PDFs or text files"
+            aria-label={mobileOptions ? "Message options" : "Attach files"}
+            aria-haspopup={mobileOptions ? "dialog" : undefined}
+            title={mobileOptions ? "Message options" : "Attach images, PDFs or text files"}
             disabled={disabled}
-            onClick={() => fileInput.current?.click()}
+            onClick={() => mobileOptions ? setOptionsOpen(true) : fileInput.current?.click()}
             className={cn(roundButton, "border-transparent bg-transparent text-subtle hover:bg-sunken hover:text-ink")}
           >
             <Icon.Plus size={18} />
           </button>
-          <input
-            ref={fileInput}
-            type="file"
-            multiple
-            accept={ATTACHMENT_ACCEPT}
-            tabIndex={-1}
-            aria-hidden="true"
-            className="hidden"
-            onChange={(e) => {
-              const files = [...(e.target.files ?? [])];
-              // Picking the same file again after removing it should still fire a change.
-              e.target.value = "";
-              addFiles(files);
-            }}
-          />
+          {!mobileOptions && attachmentInput}
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-            {model && (
-              <span
-                title={`Model this bot answers with: ${model}`}
-                className="inline-flex h-[30px] min-w-0 max-w-[260px] shrink items-center truncate rounded-full border border-line px-2.5 font-mono text-[12px] font-medium text-subtle max-shell:max-w-[140px]"
-              >
+            {roomy && model && bot && (mayManageBot ? (
+              <Link to="/chats/bots/$botId" params={{ botId: bot.id }} title={`${bot.name}’s details`}
+                className="inline-flex h-[30px] min-w-0 max-w-[260px] items-center rounded-full border border-line px-2.5 font-mono text-[12px] font-medium text-subtle hover:bg-sunken">
                 <span className="truncate">{model}</span>
-              </span>
-            )}
-            {hasComputer && (
-              <Switch
-                pill
-                className="min-w-0 max-w-full"
-                checked={useComputer}
-                onChange={setUseComputer}
-                label={
-                  <span className="truncate">
-                    <span className="max-shell:hidden">Use computer</span>
-                    <span className="shell:hidden">Computer</span>
-                    {computerName && <span className="font-mono max-shell:hidden"> {computerName}</span>}
-                  </span>
-                }
-              />
-            )}
-            {steering && bot && (
-              <Switch
-                pill
-                className="min-w-0 max-w-full"
-                aria-label="After this answer"
-                checked={afterAnswer}
-                onChange={setAfterAnswer}
-                label={
-                  <span className="truncate">
-                    <span className="max-shell:hidden">After this answer</span>
-                    <span className="shell:hidden">After answer</span>
-                  </span>
-                }
-              />
-            )}
+              </Link>
+            ) : <span className="truncate font-mono text-[12px] text-subtle">{model}</span>)}
+            {roomy && switches}
             {group && mentionable.length > 0 && <span className="truncate text-[12px] text-subtle max-shell:hidden">Replies from: {mentionable.map((b) => b.name).join(", ")}</span>}
           </div>
           {busy && (
@@ -498,6 +487,15 @@ export function Composer({ conversationId, targetName, mentionable, knownBots, g
           )}
         </div>
       </div>
+      {mobileOptions && (
+        <Drawer side="bottom" title="Message options" open={optionsOpen} onClose={() => setOptionsOpen(false)}>
+          <div className="flex flex-col items-start gap-2 p-4">
+            {attachmentInput}
+            <Button icon={<Icon.Plus size={16} />} onClick={() => fileInput.current?.click()}>Attach files</Button>
+            {switches}
+          </div>
+        </Drawer>
+      )}
       {attachError && (
         <p id={errorId} role="alert" className="m-0 flex items-start gap-1.5 px-3 text-[12px] leading-4 text-danger">
           <Icon.Alert size={12} className="mt-0.5 shrink-0" />

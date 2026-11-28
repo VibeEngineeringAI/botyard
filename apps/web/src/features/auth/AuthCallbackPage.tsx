@@ -8,7 +8,7 @@ import { qk } from "../../lib/queryKeys.ts";
 import { clearSsoFlow, hasPendingSsoFlow, parseAuthError, takeSsoFlow } from "../../lib/sso.ts";
 import { Button, ListSkeleton } from "../../ui/index.ts";
 import { AuthLayout, FormNotice } from "./AuthLayout.tsx";
-import { completeSignIn, dropSessionData, signInError } from "./session.ts";
+import { clearDrafts, completeSignIn, dropSessionData, signInError } from "./session.ts";
 
 export const NOT_STARTED_HERE = "This sign-in link was not started from this device.";
 
@@ -126,6 +126,7 @@ export function AuthCallbackPage() {
       }
     }
     setSessionToken(null);
+    clearDrafts();
     dropSessionData(client);
     exchange();
   };

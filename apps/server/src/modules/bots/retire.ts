@@ -12,9 +12,16 @@ const listRoutines = (ctx: AppContext) => queryAll<Routine>(ctx.docs, keys.works
  * documents (they cannot be re-enabled without a bot), the complexity history
  * people built up with the bot is dropped (it only steers that bot's model
  * choice), and the computer is stopped through the coordinator without a snapshot.
+ * A turn it is answering is stopped, and so is any turn in a group chat it is in:
+ * those chats are read-only from now on (the chat module refuses new turns there).
  * A bot's own policy reference and pinned routing go with its record.
  */
-export async function retireBot(ctx: AppContext, botId: string) {
+export async function retireBot(ctx: AppContext, botId: string, by: string) {
+  for (const conversation of await listConversations(ctx)) {
+    if (!conversation.botIds.includes(botId)) continue;
+    const state = await turnState(ctx, conversation.id);
+    if (state.active && (conversation.kind === "group" || state.botId === botId)) await requestStop(ctx, conversation.id, by);
+  }
   const history = await queryAll(ctx.docs, keys.workspace, { prefix: keys.complexityHistory("", "").slice(0, -1) });
   for (const doc of history.filter(doc => doc.sk.endsWith(`#${botId}`))) await ctx.docs.delete(doc.pk, doc.sk);
   const routines = await listRoutines(ctx);
@@ -126,7 +133,9 @@ export async function deleteBot(ctx: AppContext, botId: string, by: { userId: st
     return { ...current, archived: { at: current.archived?.at ?? now, by: by.userId, byName: by.name, purgeAt: now }, updatedAt: now };
   });
   if (!claimed || !still(claimed) || !due(claimed)) return false;
-  await retireBot(ctx, botId);
+  // Cleanup can take time or fail after this bot has already become archived.
+  ctx.events.publish({ type: "bot.changed", botId });
+  await retireBot(ctx, botId, by.userId);
   await removeComputerRecord(ctx, botId);
   return changeWorkspace(ctx, async () => {
     const doc = await ctx.docs.get<Bot>(keys.workspace, sk);

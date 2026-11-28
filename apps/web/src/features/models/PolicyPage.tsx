@@ -1,10 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useBlocker, useNavigate, useParams } from "@tanstack/react-router";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate, useParams } from "@tanstack/react-router";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { reviewSettings, type ModelPolicy, type ModelPolicyPatch, type ReviewSettings } from "@botyard/core";
 import { api, ApiError, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, Dialog, ErrorState, Field, Icon, IconButton, Input, ListSkeleton, Menu, PageHeader, Pill, Tabs, Textarea, useToast } from "../../ui/index.ts";
+import { ActionHint } from "../settings/ActionHint.tsx";
+import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
 import { usePolicy, useProfiles } from "./hooks.ts";
 import { normalizeTasks } from "./logic.ts";
 import { BackToModels } from "./ModelsLayout.tsx";
@@ -104,14 +106,7 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
     // Only a new server version matters here.
   }, [policy.updatedAt]);
 
-  const leaving = useRef(false);
-  const dirtyRef = useRef(dirty);
-  dirtyRef.current = dirty;
-  const blocker = useBlocker({
-    shouldBlockFn: ({ current, next }) => dirtyRef.current && !leaving.current && current.pathname !== next.pathname,
-    enableBeforeUnload: () => dirtyRef.current && !leaving.current,
-    withResolver: true,
-  });
+  const { leaving, dialog } = useUnsavedChanges(dirty, `Your changes to ${baseline.name} will be lost.`);
 
   const applySaved = (saved: ModelPolicy) => {
     client.setQueryData(qk.models.policy(saved.id), saved);
@@ -188,9 +183,11 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
                 { label: "Delete policy", danger: true, onSelect: () => setDeleting(true) },
               ]}
             />
-            <Button variant="primary" loading={save.isPending} disabled={!dirty || invalid.size > 0} onClick={() => save.mutate()}>
-              Save
-            </Button>
+            <ActionHint reason={invalid.size ? "Fix the highlighted fields" : !dirty && "No changes"}>
+              <Button variant="primary" loading={save.isPending} disabled={!dirty || invalid.size > 0} onClick={() => save.mutate()}>
+                Save
+              </Button>
+            </ActionHint>
           </>
         }
       />
@@ -284,22 +281,7 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
           }}
         />
       )}
-      <Dialog
-        open={blocker.status === "blocked"}
-        onClose={() => blocker.reset?.()}
-        title="Leave without saving?"
-        description={`Your changes to ${baseline.name} will be lost.`}
-        footer={
-          <>
-            <Button onClick={() => blocker.reset?.()}>Keep editing</Button>
-            <Button variant="danger" onClick={() => blocker.proceed?.()}>
-              Discard changes
-            </Button>
-          </>
-        }
-      >
-        <p className="m-0 text-[14px]">Save first if you want to keep them.</p>
-      </Dialog>
+      {dialog}
     </main>
   );
 }
@@ -323,9 +305,11 @@ function RenameDialog({ policy, onClose, onSaved }: { policy: ModelPolicy; onClo
       footer={
         <>
           <Button onClick={onClose}>Cancel</Button>
-          <Button type="submit" variant="primary" loading={save.isPending} disabled={!name.trim()}>
-            Save
-          </Button>
+          <ActionHint reason={!name.trim() && "Enter a name"}>
+            <Button type="submit" variant="primary" loading={save.isPending} disabled={!name.trim()}>
+              Save
+            </Button>
+          </ActionHint>
         </>
       }
     >

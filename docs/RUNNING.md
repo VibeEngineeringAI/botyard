@@ -18,7 +18,7 @@ pnpm --filter @botyard/server start   # or: pnpm dev:server
 
 The server refuses to start without `BOTYARD_SECRET_KEY` unless `BOTYARD_DOCUMENTS=memory`. Store the key with your other secrets: a new key makes the stored provider keys and webhook secrets unreadable. With the Vite dev server (`pnpm dev`), also set `BOTYARD_TRUSTED_ORIGINS=http://localhost:5181` so the browser can sign in.
 
-It listens on `http://localhost:8787`, stores documents in SQLite and objects on disk under `apps/server/.data`, seeds four demo bots on the key-less demo model and runs real computers. `SIGTERM`/`SIGINT` stops it cleanly: running computers are snapshotted to the object store first. The server exits 30 seconds after the signal whatever is still going on; a computer whose snapshot was not finished by then keeps its disk in the data dir and boots from it next time.
+It listens on `http://localhost:8787`, stores documents in SQLite and objects on disk under `apps/server/.data`, creates the key-less demo model provider (no bots: create your own, or start with `BOTYARD_SEED=on` for four sample bots) and runs real computers. `SIGTERM`/`SIGINT` stops it cleanly: running computers are snapshotted to the object store first. The server exits 30 seconds after the signal whatever is still going on; a computer whose snapshot was not finished by then keeps its disk in the data dir and boots from it next time.
 
 On first start there are no accounts. Either set `BOTYARD_ADMIN_EMAIL` and `BOTYARD_ADMIN_PASSWORD` (the admin is created at startup, once), or look for this line in the server log and enter the code in the app's setup screen (`POST /api/auth/setup`):
 
@@ -40,7 +40,7 @@ Each process that starts before setup prints its own code; any of them works unt
 | `BOTYARD_API_TOKEN` | unset | A service token for scripts: `Authorization: Bearer <token>` acts as an admin. Tokens in the query string are never accepted. |
 | `BOTYARD_DATA_DIR` | `.data` (relative to the working directory) | SQLite file, local objects and computer disks. |
 | `BOTYARD_HOST_ID` | random per process | Identifies this process as a computer host and as the sender of live events. Must be unique per running process. |
-| `BOTYARD_SEED` | on | `off` skips seeding the demo bots and provider. |
+| `BOTYARD_SEED` | unset | Read on first start only. Unset: creates the built-in demo model provider. `on`: also creates four sample bots (Atlas, Juno, Pike, Wren) and their chats. `off`: creates neither. |
 | `BOTYARD_DEMO_DELAY_MS` | `25` | Delay between streamed chunks of the demo model. |
 
 ### Accounts and sign-in
@@ -133,7 +133,7 @@ Several processes can share one document store and object store. Live events (`G
 
 ### Model providers
 
-The demo model (`prv_demo`, model `demo`) needs no key. With `OPENROUTER_API_KEY` set on first start, the seed also creates an OpenRouter provider and routes the demo bots to `openrouter/auto` with the demo model as fallback. Other providers are created through `POST /api/providers` or the web client (Settings → Model providers): `openrouter`, `openai` (OpenAI's Responses API; requests are sent with `store: false`, so OpenAI keeps no copy to continue from), `anthropic` (Anthropic's Messages API) or any `openai-compatible` endpoint. The first three need only a key; a base URL is for a gateway in front of them. Each bot routes through `routing.primary`, then `routing.fallbacks` in order.
+The demo model (`prv_demo`, model `demo`) needs no key. With `OPENROUTER_API_KEY` set on first start, the seed also creates an OpenRouter provider and routes the sample bots (with `BOTYARD_SEED=on`) to `openrouter/auto` with the demo model as fallback. Other providers are created through `POST /api/providers` or the web client (Settings → Model providers): `openrouter`, `openai` (OpenAI's Responses API; requests are sent with `store: false`, so OpenAI keeps no copy to continue from), `anthropic` (Anthropic's Messages API) or any `openai-compatible` endpoint. The first three need only a key; a base URL is for a gateway in front of them. Each bot routes through `routing.primary`, then `routing.fallbacks` in order.
 
 ### Bot setup, reviews and prompt caching
 
@@ -162,6 +162,8 @@ The totals are written as each call is recorded and are kept for good; hourly fi
 | Variable | Default | Meaning |
 |---|---|---|
 | `BOTYARD_COMPUTERS` | `unkernel` | `unkernel` for real VMs, `mock` for an in-process fake (tests, demos). Each keeps its own local disk file, so switching on one data dir is safe. |
+| `BOTYARD_REQUIRE_CHROMIUM` | Docker `1`, native unset | Verify the required Chromium image at server startup and at guest boot. Set this to `1` on native servers that must always provide Chromium. |
+| `BOTYARD_ALPINE_VCPUS` | `1` | Number of CPUs per Alpine VM, either `1` or `2`. A change takes effect on the next guest boot. In Helm, set `computers.alpineVcpus`. |
 | `BOTYARD_COMPUTER_NET_ALLOW` | unset | Hosts, addresses or CIDR ranges (comma-separated) a computer may reach although they are private, e.g. a self-hosted model server: `192.168.1.50,10.20.0.0/16,models.lan`. A host name opens whatever addresses it resolves to when a guest looks it up, for as long as that computer runs, so only list names whose DNS you control; prefer an address or a narrow range. Ranges broader than /8 (IPv4) or /32 (IPv6) are refused at startup. |
 | `BOTYARD_COMPUTER_MAX_MEMORY_MIB` | `1024` | Most memory a bot's computer may boot with. A bot asking for more fails to start with a message saying so. |
 | `BOTYARD_COMPUTER_MAX_DISK_MIB` | `5120` | Largest data disk a bot's computer may boot with, and the largest disk image a restore accepts. A bot asking for more fails to start with a message saying so. |
@@ -178,9 +180,40 @@ A disk grows, never shrinks. When a computer boots with a disk smaller than its 
 
 Nothing stops running computers from writing their disks full, and on a default install those files share a volume with the SQLite database and the local object store. Budget the data dir for the disks you expect to fill plus their snapshots, or lower the ceiling; `BOTYARD_COMPUTER_MIN_FREE_MIB` only keeps new computers from starting on a nearly full volume.
 
-**Installing software, browsers.** Commands run as the user `user`, who has `sudo` without a password inside the VM, so a bot installs packages with `sudo apk add <package>` (Alpine) or `sudo apt-get install -y <package>` (Debian); its instructions tell it so. Alpine starts with only the `main` repository; `sudo /etc/kw-apk-enable` adds `community`. Root inside the VM gets a bot nothing outside it: the network rules below are applied by the server, not by the guest.
+**Chromium in Alpine guests.** The Docker server ships Chromium and DejaVu fonts in the read-only Alpine image. Each bot starts its own browser and stores its profile on its own disk. Run Chromium as the default guest user. The GPU helper needs `--disable-gpu-sandbox` under unkernel; the page renderers keep their sandbox.
 
-Measured on a 2 GiB disk with 1024 MiB of memory (Alpine 3.24, aarch64 under emulation, one CPU): `sudo apk add chromium` takes 45–75 s and 820 MiB of disk. `chromium --headless --disable-gpu --disable-gpu-sandbox --dump-dom https://example.com` (or `--screenshot=shot.png`) takes about 30 s on a quiet host and uses about 230 MiB of memory; a long Wikipedia article took 4.5 minutes. Without `--disable-gpu-sandbox` Chromium aborts: its GPU helper process is killed by its own system-call filter in this VM. The page renderers stay sandboxed. It also runs with 512 MiB of memory, the default for a new bot; with 256 MiB it did not finish a page in 8 minutes. On the host a computer takes about 190 MiB plus as much of its memory as it has used, and it does not give memory back while it runs: 716 MiB for a 512 MiB computer after Chromium, 1.2 GiB for a 1024 MiB one. A text browser is the practical choice for reading pages: `sudo apk add lynx` takes 3 s and `lynx -dump <url>` 2 s.
+```sh
+chromium --headless --disable-gpu --disable-gpu-sandbox \
+  --window-size=1280,720 --screenshot=/tmp/page.png https://example.com
+```
+
+For a native install, run the following from the repository root as the server user, with the same `UNKERNEL_CACHE_DIR` as the server. The builder requires Node 26, the installed workspace dependencies, e2fsprogs, and access to the package sources at build time. The resulting cache can be provisioned before starting an offline server.
+
+```sh
+node apps/server/src/modules/coordinator/build-alpine-chromium.ts
+BOTYARD_TEST_CHROMIUM=1 pnpm --filter @botyard/server test chromium.vm.test.ts
+```
+
+If a bot installed packages on an older Alpine image, its first Chromium boot reconciles its existing package database using signed packages bundled with the image. This works with guest networking disabled. Allow space on the host for a staged copy of the data disk and roughly 900 MiB free inside the guest. A 2 GiB data disk is a reasonable starting point. If the host lacks space for staging or the APK transaction fails, the bot boots its original data disk and records the reason in its boot event. Free host space, increase the guest disk size, or repair the package constraints inside the running bot. The next boot retries the update. User files and custom repositories persist. On a later browser package revision the coordinator reconciles older installed browser packages against the signed local repository again, including for guests with networking disabled. Upper-layer APK pins and explicit removals remain in effect. A package migration has a separate 15-minute boot budget.
+
+The read-only Chromium root has a logical size of 2 GiB and is packaged once per server image. Each bot writes to its own separate data disk.
+
+**Archived build inputs.** The pinned tar contains all 255 ARM64 APKs and both signed package indexes. Its SHA-256 is recorded in `alpine-build-inputs.ts`. CI looks for `alpine-chromium-apks.tar` in the repository release `alpine-chromium-inputs-5e7700911585` and verifies its checksum. Building from the local archive works after Alpine's live mirror retires a pinned revision. Until the archive is provisioned, the builder can also fetch the locked packages from the live mirror.
+
+Place the tar in a directory such as `.tmp/apk-context`. When the private release is available, a user with repository read access can download it with `gh release download alpine-chromium-inputs-5e7700911585 --pattern alpine-chromium-apks.tar --dir .tmp/apk-context`. For native or Docker builds, use the corresponding command below.
+
+```sh
+BOTYARD_ALPINE_ARCHIVE="$PWD/.tmp/apk-context/alpine-chromium-apks.tar" \
+  node apps/server/src/modules/coordinator/build-alpine-chromium.ts
+docker build --build-context alpine-apks=.tmp/apk-context \
+  -f deploy/docker/server.Dockerfile -t botyard-server .
+```
+
+For an unpacked archive, point `BOTYARD_ALPINE_REPOSITORY` at the directory containing `main/aarch64/` and `community/aarch64/`. To refresh Chromium, resolve `chromium font-dejavu` recursively against Alpine v3.24 aarch64. Refresh `alpine-chromium.packages` with each archive's SHA-256 and repository-relative path. Verify the signed indexes and final APK identities, then update the installed-set and archive digests in `alpine-build-inputs.ts` and the release tag and cache key in the CI workflow. Package the two repository directories with the signed indexes as a tar file, verify its checksum, and attach it as `alpine-chromium-apks.tar` to the matching GitHub release. Build and test the new cache before distribution. A native host should restrict cache writes to trusted operators. After draining all guests, it can remove older content-addressed images while retaining the image named in the current manifest.
+
+One vCPU is the default. With two 1 GiB guests simultaneously launching separate browsers and capturing 1280 × 720 offline pages, both screenshots finished in 16.3 seconds at one vCPU each and 10.0 seconds at two vCPUs each on the test host. A second CPU per VM also increases host CPU demand when several bots browse at once. Size the server pod's CPU requests and limits and the coordinator's concurrency for the number of active browsers. Reuse a browser within a batch to avoid paying startup time for each page.
+
+Bots can install additional packages with `sudo apk add <package>` on Alpine or `sudo apt-get install -y <package>` on Debian. The Chromium image enables Alpine's community repository. On stock Alpine, `sudo /etc/kw-apk-enable` enables it. The default 512 MiB guest can run Chromium; allow more memory for complex pages.
 
 **Network.** A bot with `computer.network: true` may reach the public internet and nothing else. Its connections leave through the server's own sockets, and every one is checked against the address it actually goes to: loopback, link-local (including the cloud metadata address 169.254.169.254 and fe80::/10), private (10/8, 172.16/12, 192.168/16), carrier-grade NAT (100.64/10), unique-local (fc00::/7), unspecified, multicast, reserved and documentation ranges are refused, for IPv4, IPv6 and IPv4 inside IPv6 (mapped, compatible, NAT64, 6to4), and so are this server's own addresses (its interfaces and what `BOTYARD_PUBLIC_URL` resolves to). The guest's DNS answers leave such addresses out, and the address that was checked is the one connected to, so a name pointing inside (or rebinding) does not get around it. The guest has no IPv6 and no UDP beyond DNS.
 
@@ -190,7 +223,7 @@ Measured on a 2 GiB disk with 1024 MiB of memory (Alpine 3.24, aarch64 under emu
 
 **Snapshots.** A snapshot is the whole disk image, compressed with zstd as it is uploaded (object metadata `encoding: zstd`), so the empty part of a disk costs nothing: an empty 2 GiB disk is stored as about 70 KiB. Each snapshot is a new object (`computers/<id>/disk-<snapshot id>.img`); the computer record names it with the SHA-256 of its stored bytes, and the object it replaced is deleted afterwards. A stop uploads nothing when nobody has leased the computer since its last snapshot after power-off. A snapshot of a running computer is refused when copying its disk would leave less than `BOTYARD_COMPUTER_MIN_FREE_MIB` free. A restore refuses an object that does not match its checksum (older snapshots: the image's SHA-256 in the object's metadata), cannot be unpacked, is larger or smaller than recorded or larger than `BOTYARD_COMPUTER_MAX_DISK_MIB`, and the computer ends `failed` with the reason. Restored images are written sparse. Uploads and restores have no fixed time limit; they are given up when no data has moved for 30 seconds. Plain images stored by earlier versions restore as before; a server from before compression cannot restore a compressed snapshot (it reports the saved disk as incomplete).
 
-Measured with SQLite, local objects and a 2 GiB disk: with the disk nearly empty, a snapshot takes 1–2 s and a restore with boot 3–4 s. Holding 1.5 GiB (Chromium plus 700 MB of random data, stored as 1.0 GiB), a snapshot takes 5–9 s and a restore with boot 3–7 s when the host's disk is free: about 1.2 s to checksum, 3 s to pack or unpack. On a host whose disk was saturated by other work the same operations took up to a minute. A snapshot taken when a computer stops (forced stops included) is copied after the guest has powered off, so it holds a cleanly unmounted file system. A snapshot of a running computer (`POST /api/computers/:id/snapshot`) flushes the guest's disks and copies the image in one step of guest time (the VM runs on the thread doing the copy): a crash-consistent image, like after a power cut. The journal makes the file system consistent on the next boot, but a file being written at that moment may be partial; the guest image has no `fsfreeze`, so the server cannot quiesce applications. Snapshots from before checksums existed restore with a size check only.
+Measured with SQLite, local objects and a 2 GiB disk: with the disk nearly empty, a snapshot takes 1–2 s and a restore with boot 3–4 s. Holding 1.5 GiB (Chromium plus 700 MB of random data, stored as 1.0 GiB), a snapshot takes 5–9 s and a restore with boot 3–7 s when the host's disk is free: about 1.2 s to checksum, 3 s to pack or unpack. On a host whose disk was saturated by other work the same operations took up to a minute. A snapshot taken when a computer stops (forced stops included) is copied after the guest has powered off, so it holds a cleanly unmounted file system. A snapshot of a running computer (`POST /api/computers/:id/snapshot`) flushes the guest's disks and copies the image while the thread that serves guest block writes is paused, including when Alpine runs with two vCPUs: a crash-consistent image, like after a power cut. The journal makes the file system consistent on the next boot, but a file being written at that moment may be partial; the guest image has no `fsfreeze`, so the server cannot quiesce applications. Snapshots from before checksums existed restore with a size check only.
 
 ### Marketplace
 
@@ -288,7 +321,7 @@ BOTYARD_TEST_VM=1 pnpm --filter @botyard/server exec vitest run src/modules/coor
 export BOTYARD_ADMIN_EMAIL=admin@example.org BOTYARD_ADMIN_PASSWORD='a long password'   # same values the server started with
 node scripts/smoke.mjs http://localhost:8787 [--state state.json]
 node scripts/smoke.mjs http://localhost:8787 --check state.json     # after a restart: everything is still there
-node scripts/smoke.mjs http://localhost:8787 --auth-only            # only sign-in and member checks, on the seeded bots
+node scripts/smoke.mjs http://localhost:8787 --auth-only            # only sign-in and member checks, on an existing bot
 ```
 
 It signs in as that admin (or uses `--token $BOTYARD_API_TOKEN` when no admin credentials are set) and also checks the account rules: anonymous callers get 401 and a terse health; a new member can list bots and chat, but no bot, message or stream chunk they receive carries `routing`, `modelPolicyId`, `pinnedTier`, `provider`, `model`, token counts or routing ids; the member gets 403 on providers, model profiles and policies, routing decisions, usage, users and settings, and 404 on the admin's conversation; the member sees computers without lease holders or hosts and gets `403 not_owner` force-stopping the admin's bot's computer; `logout-all` ends both of two sessions. It checks that the usage totals equal the sum of the stored routing decisions, and again after the restart. It also checks the security headers, that a command longer than 10 minutes is refused, that a webhook with a reused delivery id and another body gets `409 idempotency_key_conflict` and stored headers are redacted, and (with real VMs) that the computer cannot reach the metadata address, the host gateway or the server's LAN address.

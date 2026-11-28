@@ -33,6 +33,7 @@ const MarketplaceItemRoute = lazyRouteComponent(() => import("../features/market
 const SettingsPage = lazyRouteComponent(() => import("../features/settings/SettingsPage.tsx"), "SettingsPage");
 const AccountPage = lazyRouteComponent(() => import("../features/account/AccountPage.tsx"), "AccountPage");
 const MorePage = lazyRouteComponent(() => import("../features/more/MorePage.tsx"), "MorePage");
+const ProvidersPage = lazyRouteComponent(() => import("../features/settings/ProvidersSection.tsx"), "ProvidersSection");
 const ModelsRoute = lazyRouteComponent(() => import("../features/models/routes.tsx"), "ModelsRoute");
 const PoliciesIndex = lazyRouteComponent(() => import("../features/models/routes.tsx"), "PoliciesIndex");
 const PolicyRoute = lazyRouteComponent(() => import("../features/models/routes.tsx"), "PolicyRoute");
@@ -127,11 +128,19 @@ const webhookRoute = createRoute({ getParentRoute: () => webhooksRoute, path: "$
 const marketplaceRoute = createRoute({ getParentRoute: () => rootRoute, path: "/marketplace", component: MarketplacePage });
 const marketplaceIndexRoute = createRoute({ getParentRoute: () => marketplaceRoute, path: "/", component: MarketplaceBrowseRoute, validateSearch: parseBrowseSearch });
 const marketplaceItemRoute = createRoute({ getParentRoute: () => marketplaceRoute, path: "$itemId", component: MarketplaceItemRoute, validateSearch: parseItemSearch });
-const settingsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings", component: SettingsPage });
+const settingsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/settings",
+  component: SettingsPage,
+  beforeLoad: ({ location }) => {
+    if (location.hash === "providers") throw redirect({ to: "/models/providers", replace: true });
+  },
+});
 const accountRoute = createRoute({ getParentRoute: () => rootRoute, path: "/account", component: AccountPage });
 const moreRoute = createRoute({ getParentRoute: () => rootRoute, path: "/more", component: MorePage });
 const modelsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/models", component: ModelsRoute });
 const modelsIndexRoute = createRoute({ getParentRoute: () => modelsRoute, path: "/", component: ProfilesPage });
+const providersRoute = createRoute({ getParentRoute: () => modelsRoute, path: "providers", component: ProvidersPage });
 const profilesRoute = createRoute({ getParentRoute: () => modelsRoute, path: "profiles", component: ProfilesPage });
 const policiesRoute = createRoute({ getParentRoute: () => modelsRoute, path: "policies", component: PoliciesIndex });
 const policyRoute = createRoute({ getParentRoute: () => modelsRoute, path: "policies/$policyId", component: PolicyRoute });
@@ -156,7 +165,7 @@ const children = [
   settingsRoute,
   accountRoute,
   moreRoute,
-  modelsRoute.addChildren([modelsIndexRoute, profilesRoute, policiesRoute, policyRoute]),
+  modelsRoute.addChildren([modelsIndexRoute, providersRoute, profilesRoute, policiesRoute, policyRoute]),
   routingRoute,
   usageRoute,
 ];

@@ -202,6 +202,7 @@ it("switches off implicit demo when a provider appears and honors an explicit de
     const bot = await h.addBot("Echo");
     expect((await models.resolve(bot.id, "chat", "simple")).candidates.map(c => c.model)).toEqual(["demo"]);
     await h.addProvider({ id: "local", kind: "openai-compatible" });
+    h.ctx.events.publish({ type: "models.changed" }); // addProvider writes the fixture directly.
     // Adding a first provider must not break existing bots: with no policy model yet, the bot's own pin still answers.
     expect((await models.resolve(bot.id, "chat", "simple")).candidates.map(c => c.model)).toEqual(["demo"]);
     // A bot with no pin at all gets nothing implicit once a real provider exists.

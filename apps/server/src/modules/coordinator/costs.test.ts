@@ -122,6 +122,38 @@ it("uploads a disk at stop only when it may have changed since the last snapshot
   await next.release();
 });
 
+it("uploads at stop after a boot that replaced the disk with an upgraded copy, lease or not", async () => {
+  const mock = new MockProvider();
+  let upgrade = false;
+  const provider = {
+    name: "mock" as const,
+    async boot(...args: Parameters<MockProvider["boot"]>) {
+      const guest = await mock.boot(...args);
+      return { ...guest, disk: { bytes: 64 * 1024 ** 2, change: "unchanged" as const, ...(upgrade ? { upgraded: true } : {}) } };
+    },
+  };
+  const dataDir = await mkdtemp(join(tmpdir(), "botyard-costs-"));
+  dirs.push(dataDir);
+  const objects = new MemoryObjectStore();
+  let puts = 0;
+  const put = objects.put.bind(objects);
+  objects.put = (...args) => { puts++; return put(...args); };
+  const server = await createTestApp({ modules: [coordinatorModule(provider)], objects, config: { dataDir, hostId: "one", env: { BOTYARD_COMPUTERS: "mock" } } });
+  apps.push(server);
+  const service = server.ctx.services.coordinator!;
+  await server.ctx.docs.put(keys.workspace, keys.bot("a"), { id: "a", name: "a", computer: ComputerSpec.parse({}) });
+  await (await service.acquire("a", { holder: "test" })).release();
+  const id = (await service.getForBot("a"))!.id;
+  await service.stop(id);
+  await service.start("a");
+  await service.stop(id);
+  expect(puts).toBe(1);
+  upgrade = true;
+  await service.start("a");
+  await service.stop(id);
+  expect(puts).toBe(2);
+});
+
 it("reads one computer's events from its own log", async () => {
   const t = await setup();
   for (const id of ["busy", "quiet"]) await t.bot(id);

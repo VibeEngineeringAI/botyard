@@ -1,6 +1,7 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
+import { RUN_CONVERSATION_RETENTION_MS } from "@botyard/core/rules";
 import type { RoutineRun } from "@botyard/core";
 import { api } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
@@ -121,8 +122,13 @@ function RunResult({ run, othersItem }: { run: RoutineRun; othersItem: boolean }
 function OpenLink({ run, othersItem }: { run: RoutineRun; othersItem: boolean }) {
   // Someone else's run conversation is theirs: the link would only answer "not found".
   if (!run.conversationId || othersItem) return null;
+  return <RunConversationLink conversationId={run.conversationId} activityAt={run.finishedAt ?? run.startedAt ?? run.queuedAt} />;
+}
+
+export function RunConversationLink({ conversationId, activityAt }: { conversationId: string; activityAt: number }) {
+  if (Date.now() - activityAt >= RUN_CONVERSATION_RETENTION_MS) return <span className="text-subtle">Conversation deleted after 30 days</span>;
   return (
-    <Link to="/chats/$conversationId" params={{ conversationId: run.conversationId }} className="whitespace-nowrap text-[13px]">
+    <Link to="/chats/$conversationId" params={{ conversationId }} className="whitespace-nowrap text-[13px]">
       Open conversation
     </Link>
   );

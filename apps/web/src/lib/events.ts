@@ -12,9 +12,11 @@
  */
 import { useEffect, useSyncExternalStore } from "react";
 import { hashKey, useQueryClient, type QueryClient, type QueryKey } from "@tanstack/react-query";
-import type { Computer, Conversation, WorkspaceEvent } from "@botyard/core";
-import { authedFetch, type List } from "./api.ts";
+import type { Computer, WorkspaceEvent } from "@botyard/core";
+import { api, authedFetch, type List } from "./api.ts";
 import { apiUrl } from "./connection.ts";
+import { clearInboxUnread, refreshInbox } from "../features/chat/inbox.ts";
+import { refreshHistory } from "./history.ts";
 import { qk } from "./queryKeys.ts";
 import { endSession } from "./session.ts";
 
@@ -33,24 +35,46 @@ export function dispatchWorkspaceEvent(e: WorkspaceEvent): void {
 
 // --- Query invalidation ------------------------------------------------------
 
-type InvalidationBatch = { keys: Map<string, QueryKey>; timer: ReturnType<typeof setTimeout> };
-const pendingKeys = new WeakMap<QueryClient, InvalidationBatch>();
-const slowBatches = new WeakMap<QueryClient, InvalidationBatch>();
+type Batch = { keys: Map<string, QueryKey>; conversations: Set<string>; timer: ReturnType<typeof setTimeout> };
+const pendingKeys = new WeakMap<QueryClient, Batch>();
+/** Keys that change with every model call (routing, usage): refetched at most once per 30 s. */
+const slowBatches = new WeakMap<QueryClient, Batch>();
 
-function queueInvalidation(client: QueryClient, key: QueryKey, slow = false): void {
-  const batches = slow ? slowBatches : pendingKeys;
-  const pending = batches.get(client);
-  if (pending) {
-    pending.keys.set(hashKey(key), key);
-    return;
+function queueInvalidation(client: QueryClient, key: QueryKey, options: { slow?: boolean; conversationId?: string } = {}): void {
+  const batches = options.slow ? slowBatches : pendingKeys;
+  let batch = batches.get(client);
+  if (!batch) {
+    const created: Batch = { keys: new Map(), conversations: new Set(), timer: setTimeout(() => {
+      batches.delete(client);
+      flushInvalidations(client, created);
+    }, options.slow ? 30_000 : 100) };
+    batches.set(client, created);
+    batch = created;
   }
+  batch.keys.set(hashKey(key), key);
+  if (options.conversationId) batch.conversations.add(options.conversationId);
+}
 
-  const keys = new Map([[hashKey(key), key]]);
-  const timer = setTimeout(() => {
-    batches.delete(client);
-    for (const queryKey of keys.values()) void client.invalidateQueries({ queryKey });
-  }, slow ? 30_000 : 100);
-  batches.set(client, { keys, timer });
+function flushInvalidations(client: QueryClient, batch: Batch): void {
+  const details = new Map<string, Promise<unknown>>();
+  for (const queryKey of batch.keys.values()) {
+    if (queryKey === qk.conversations.list) {
+      const checks = new Map([...batch.conversations].map(id => [id, () => {
+        const request = details.get(id) ?? api.conversations.get(id);
+        details.set(id, request);
+        return request;
+      }]));
+      for (const section of ["personal", "bot-dm", "shared"] as const) void refreshInbox(client, section, checks);
+      void client.invalidateQueries({ queryKey, predicate: query => query.queryKey[2] !== "pages" });
+    } else {
+      void client.invalidateQueries({ queryKey });
+      // Reuse the detail refetch if the changed conversation is open.
+      if (queryKey[0] === "conversations" && queryKey[1] === "detail") {
+        const query = client.getQueryCache().find({ queryKey, exact: true });
+        if (query?.promise) details.set(String(queryKey[2]), query.promise);
+      }
+    }
+  }
 }
 
 function clearInvalidations(client: QueryClient) {
@@ -60,6 +84,29 @@ function clearInvalidations(client: QueryClient) {
   }
 }
 
+const pendingHistory = new WeakMap<QueryClient, Map<string, { newest: boolean; updates: Set<string> }>>();
+
+function queueHistory(client: QueryClient, event: Extract<WorkspaceEvent, { type: "message.created" | "message.updated" }>) {
+  const id = event.conversationId;
+  let batch = pendingHistory.get(client);
+  if (!batch) {
+    batch = new Map();
+    pendingHistory.set(client, batch);
+  }
+  let change = batch.get(id);
+  if (!change) {
+    change = { newest: false, updates: new Set() };
+    batch.set(id, change);
+    const queued = change;
+    setTimeout(() => {
+      batch.delete(id);
+      void refreshHistory(client, id, queued.updates, queued.newest);
+    }, 100);
+  }
+  change.updates.add(event.messageId);
+  if (event.type === "message.created") change.newest = true;
+}
+
 /** Which queries an event makes stale. Exported for tests. */
 export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void {
   switch (e.type) {
@@ -67,33 +114,17 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
       queueInvalidation(client, qk.bots.list);
       queueInvalidation(client, qk.bots.detail(e.botId));
       return;
-    case "conversation.changed": {
-      // A stored message announces its history immediately before this change.
-      // Standalone changes can change access to DMs through their source chat.
-      const message = pendingKeys.get(client)?.keys.has(hashKey(qk.conversations.messages(e.conversationId)));
-      const dms = client.getQueryData<List<Conversation>>(qk.conversations.botDms);
-      if (message && dms?.items.some((chat) => chat.id === e.conversationId)) {
-        queueInvalidation(client, qk.conversations.botDms);
-      } else {
-        queueInvalidation(client, qk.conversations.list);
-        const chats = client.getQueryData<List<Conversation>>(qk.conversations.list);
-        if (dms && (!message || !chats?.items.some((chat) => chat.id === e.conversationId))) {
-          // Unlisted conversations can also be runs. Batch discovery of new DMs.
-          queueInvalidation(client, qk.conversations.botDms, message === true);
-        }
-      }
+    case "inbox.read":
+      clearInboxUnread(client, e.conversationId);
+      return;
+    case "conversation.changed":
+      queueInvalidation(client, qk.conversations.list, { conversationId: e.conversationId });
       queueInvalidation(client, qk.conversations.detail(e.conversationId));
       return;
-    }
     case "message.created":
-      // Stored messages also publish conversation.changed. Waiting entries publish only this event.
-      queueInvalidation(client, qk.conversations.messages(e.conversationId));
-      if (e.messageId.startsWith("wait_")) queueInvalidation(client, qk.conversations.list);
-      return;
     case "message.updated":
-      // Approval and compaction updates can arrive without conversation.changed.
-      queueInvalidation(client, qk.conversations.messages(e.conversationId));
-      queueInvalidation(client, qk.conversations.list);
+      queueHistory(client, e);
+      queueInvalidation(client, qk.conversations.list, { conversationId: e.conversationId });
       return;
     case "bot.working":
       // Not cached data; see useWorkingBots().
@@ -130,8 +161,8 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
       queueInvalidation(client, qk.models.all);
       return;
     case "routing.decision":
-      queueInvalidation(client, qk.routing.all, true);
-      queueInvalidation(client, qk.usage.all, true);
+      queueInvalidation(client, qk.routing.all, { slow: true });
+      queueInvalidation(client, qk.usage.all, { slow: true });
       return;
     case "install.changed":
       queueInvalidation(client, qk.marketplace.all);
@@ -205,6 +236,11 @@ function setStatus(s: StreamStatus) {
   if (s === status) return;
   status = s;
   for (const l of statusListeners) l();
+}
+
+/** Whether live events are arriving, so their refreshes can be relied on. */
+export function eventStreamOpen(): boolean {
+  return status === "open";
 }
 
 export function useEventStreamStatus(): StreamStatus {

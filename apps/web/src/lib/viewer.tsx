@@ -9,7 +9,8 @@
  * Hiding things from members here is presentation only: the server already
  * sends members reduced data and answers 403 on admin routes.
  */
-import { mayManage, type PublicUser } from "@botyard/core";
+import type { PublicUser } from "@botyard/core";
+import { mayManage } from "@botyard/core/rules";
 import { Navigate } from "@tanstack/react-router";
 import { createContext, useContext, type ReactNode } from "react";
 

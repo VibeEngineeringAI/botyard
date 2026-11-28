@@ -472,10 +472,10 @@ describe("usage totals", () => {
     // The profile's price settles it: the provider is not read, so a failing read of it cannot leave the call uncounted.
     await profile("house-model");
     await put(call());
-    const get = app.ctx.docs.get.bind(app.ctx.docs);
-    const reads = vi.spyOn(app.ctx.docs, "get").mockImplementation(async (pk: string, sk: string) => {
-      if (sk === keys.provider("prv_gateway")) throw new Error("the provider cannot be read");
-      return get(pk, sk) as never;
+    const query = app.ctx.docs.query.bind(app.ctx.docs);
+    const reads = vi.spyOn(app.ctx.docs, "query").mockImplementation(async (pk, options) => {
+      if (pk === keys.workspace && options?.prefix === keys.provider("")) throw new Error("the provider cannot be read");
+      return query(pk, options) as never;
     });
     expect(await store.checkRecent()).toBe(1);
     reads.mockRestore();

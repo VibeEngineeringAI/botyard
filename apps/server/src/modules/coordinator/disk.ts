@@ -104,8 +104,8 @@ export async function copyImage(source: string, target: string) {
 }
 
 /**
- * The same copy without yielding. The VM's kernel runs on the calling thread,
- * so the guest does not move while this runs and the copy is one point in its time.
+ * The same copy without yielding. The calling thread services the guest block device.
+ * Holding that thread through the copy keeps the on-disk bytes stable even with multiple guest CPUs.
  */
 export function copyImageSync(source: string, target: string) {
   try {
@@ -139,6 +139,9 @@ async function setLength(path: string, bytes: number) {
 }
 
 export interface PreparedDisk {
+  warning?: string;
+  /** The boot replaced the disk with a copy that had software installed (see chromium-upgrade.ts). */
+  upgraded?: boolean;
   bytes: number;
   change: "created" | "grown" | "unchanged" | "grow-failed";
 }

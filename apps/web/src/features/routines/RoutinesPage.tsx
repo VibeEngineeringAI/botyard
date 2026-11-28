@@ -6,6 +6,7 @@ import { cn } from "../../lib/cn.ts";
 import { shortWhen } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { BotAvatar, EmptyState, Icon, QueryState, StatusDot, Switch, toneText, useToast } from "../../ui/index.ts";
+import { ActionHint } from "../settings/ActionHint.tsx";
 import { useBotMap } from "../computers/hooks.ts";
 import { AutomationColumn, AutomationLayout, PickOne } from "./AutomationColumn.tsx";
 import { useCronDescription } from "./model.ts";
@@ -50,6 +51,7 @@ function RoutineList() {
       >
         {(d) => (
           <OwnedList
+            base="/routines"
             label="Routines"
             items={[...d.items].sort((a, b) => a.name.localeCompare(b.name))}
             render={(r) => <RoutineRow key={r.id} r={r} bot={bots.get(r.botId)} endpoint={r.trigger.type === "webhook" ? endpoints.get(r.trigger.endpointId) : undefined} />}
@@ -120,13 +122,15 @@ export function EnabledSwitch({ r, withLabel }: { r: Routine; withLabel?: boolea
     onSettled: () => void client.invalidateQueries({ queryKey: qk.routines.all }),
   });
   return (
-    <Switch
-      checked={r.enabled}
-      disabled={toggle.isPending}
-      aria-label={withLabel ? undefined : `${r.name} enabled`}
-      label={withLabel ? (r.enabled ? "Enabled" : "Paused") : undefined}
-      onChange={(v) => toggle.mutate(v)}
-    />
+    <ActionHint reason={toggle.isPending && "Saving…"}>
+      <Switch
+        checked={r.enabled}
+        disabled={toggle.isPending}
+        aria-label={withLabel ? undefined : `${r.name} enabled`}
+        label={withLabel ? (r.enabled ? "Enabled" : "Paused") : undefined}
+        onChange={(v) => toggle.mutate(v)}
+      />
+    </ActionHint>
   );
 }
 

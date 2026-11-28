@@ -7,7 +7,7 @@
  */
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { Bot, Computer } from "@botyard/core";
-import { BOT_ARCHIVE_RETENTION_MS, isArchived } from "@botyard/core";
+import { BOT_ARCHIVE_RETENTION_MS, isArchived } from "@botyard/core/rules";
 import { api, ApiError, errorMessage, type List } from "../../lib/api.ts";
 import { bytes, clockTime, shortWhen } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
@@ -275,6 +275,7 @@ export function DeleteBotDialog({ bot, open, onClose, onDeleted }: { bot: Bot | 
         <li>{facts.computerLine}</li>
         {facts.routineLine && <li>{facts.routineLine}</li>}
         <li>Chats with {name} stay readable, but no one can message it.</li>
+        <li>Group chats {name} is in become read-only, for the other bots too.</li>
       </ul>
       <p className="m-0 mt-3 text-[14px] font-semibold text-danger">This can't be undone.</p>
       {remove.error && (

@@ -1,7 +1,7 @@
 import { useMutation } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import type { Bot, ComplexityTier, ModelProfile, RoutingDecision } from "@botyard/core";
-import { COMPLEXITY_ORDER } from "@botyard/core";
+import { COMPLEXITY_ORDER } from "@botyard/core/rules";
 import { api, errorMessage } from "../../lib/api.ts";
 import { Button, DefinitionList, Drawer, Icon, Mono, Pill, SectionLabel, useToast } from "../../ui/index.ts";
 import { usePolicies } from "../models/hooks.ts";
@@ -177,6 +177,7 @@ function PinTier({ conversationId, pinnedAtTheTime }: { conversationId: string; 
         <Button size="sm" variant="ghost" disabled={pin.isPending} onClick={() => pin.mutate(null)}>
           Clear pin
         </Button>
+        {pin.isPending && <span role="status" className="self-center text-[12px] text-subtle">Saving pin…</span>}
       </div>
     </section>
   );
