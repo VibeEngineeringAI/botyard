@@ -238,7 +238,12 @@ function renewWatchdog(remainingMs: number, sentAt?: number) {
   if (remainingMs > 0) armWatchdog(remainingMs);
 }
 
-armWatchdog(25_000);
+// The first watchdog follows the host lease as the parent last renewed it, which a slow start
+// (network policy, image checks) may already have used part of. The parent measures what was left
+// when it forked this process; this process's own startup (performance.now() counts from it) has
+// used more since.
+const leftAtFork = process.env.BOTYARD_WATCHDOG_REMAINING_MS ? Number(process.env.BOTYARD_WATCHDOG_REMAINING_MS) : NaN;
+armWatchdog(Math.min(25_000, Number.isFinite(leftAtFork) ? leftAtFork - performance.now() : Infinity));
 process.on("disconnect", () => process.exit(73));
 // Whichever way this process exits (the watchdog, a lost parent), a file system tool it
 // started goes with it rather than running on against the disk image. A SIGKILL from the

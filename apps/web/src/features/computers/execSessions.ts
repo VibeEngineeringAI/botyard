@@ -94,21 +94,38 @@ export function setDraft(computerId: string, value: string): void {
   drafts.set(scopedKey(computerId), value);
 }
 
+export type ExecOutcome = { kind: "done"; result: ExecResult } | { kind: "failed"; error: string };
+
 /** Starts a command and returns its entry id at once; the entry fills in when it finishes. */
-export function runCommand(computerId: string, command: string, timeoutMs: number, now = Date.now()): string {
+export function runCommand(
+  computerId: string,
+  command: string,
+  timeoutMs: number,
+  options?: { now?: number; onSettled?: (outcome: ExecOutcome) => void },
+): string {
   const key = scopedKey(computerId);
   const id = `x${++seq}`;
   const controller = new AbortController();
   controllers.set(id, controller);
-  const entry: ExecEntry = { id, command, timeoutMs, startedAt: now, status: "running" };
+  const entry: ExecEntry = { id, command, timeoutMs, startedAt: options?.now ?? Date.now(), status: "running" };
   sessions.set(key, [entry, ...(sessions.get(key) ?? EMPTY)].slice(0, HISTORY_LIMIT));
   emit();
   // A result that lands after a session boundary finds its list gone and is dropped by `update`.
   api.computers.exec(computerId, { command, timeoutMs }, controller.signal).then(
-    (result) => update(key, id, { status: "done", result, finishedAt: Date.now() }),
+    (result) => {
+      if (!sessions.has(key)) return;
+      update(key, id, { status: "done", result, finishedAt: Date.now() });
+      options?.onSettled?.({ kind: "done", result });
+    },
     (err: unknown) => {
-      if (controller.signal.aborted) update(key, id, { status: "cancelled", finishedAt: Date.now() });
-      else update(key, id, { status: "failed", error: errorMessage(err), finishedAt: Date.now() });
+      if (!sessions.has(key)) return;
+      if (controller.signal.aborted) {
+        update(key, id, { status: "cancelled", finishedAt: Date.now() });
+      } else {
+        const error = errorMessage(err);
+        update(key, id, { status: "failed", error, finishedAt: Date.now() });
+        options?.onSettled?.({ kind: "failed", error });
+      }
     },
   ).finally(() => controllers.delete(id));
   return id;

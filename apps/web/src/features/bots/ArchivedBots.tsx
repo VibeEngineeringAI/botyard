@@ -15,7 +15,7 @@ import { useViewer } from "../../lib/viewer.tsx";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { BotAvatar, EmptyState, Icon, IconButton, Menu, QueryState, SwipeList, SwipeRow } from "../../ui/index.ts";
 import { useNow } from "../chat/hooks.ts";
-import { archivedByLine, daysLeftLabel, deletedInLabel, DeleteBotDialog, purgeSoon, restoreHint, RETENTION_DAYS, useBotArchive } from "./archive.tsx";
+import { archivedByLine, daysLeftLabel, deletedInLabel, DeleteBotDialog, purgeSoon, restoreHint, RETENTION_DAYS, useBotArchive, useBotLifecycle } from "./archive.tsx";
 
 export function ArchivedColumn() {
   const bots = useQuery({ queryKey: qk.bots.list, queryFn: api.bots.list });
@@ -52,7 +52,6 @@ export function ArchivedColumn() {
 
 function ArchivedList({ bots }: { bots: Bot[] }) {
   const { mayManage } = useViewer();
-  const { restore } = useBotArchive();
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (st) => st.location.pathname });
   // Deleting the bot whose details are open beside the list: its address would lead nowhere.
@@ -65,44 +64,61 @@ function ArchivedList({ bots }: { bots: Bot[] }) {
   return (
     <SwipeList>
       <ul className="m-0 flex list-none flex-col gap-0.5 p-2 max-shell:p-0">
-        {bots.map((b) => {
-          const manage = mayManage(b.createdBy);
-          return (
-            <li key={b.id} className="group relative">
-              <SwipeRow
-                id={b.id}
-                actions={
-                  manage
-                    ? [
-                        { key: "delete", label: "Delete", tone: "delete", icon: <Icon.Trash size={20} strokeWidth={1.9} />, onSelect: () => setDeleting(b) },
-                        { key: "restore", label: "Restore", tone: "restore", icon: <Icon.Restore size={20} strokeWidth={1.9} />, onSelect: () => restore.mutate({ bot: b }) },
-                      ]
-                    : []
-                }
-              >
-                <ArchivedRow bot={b} now={now} manage={manage} hasMenu={manage && wide} />
-              </SwipeRow>
-              {manage && wide && (
-                <div className="absolute right-1.5 top-1.5 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 has-[[aria-expanded=true]]:opacity-100">
-                  <Menu
-                    trigger={
-                      <IconButton label={`Actions for ${b.name}`} size="sm">
-                        <Icon.More size={16} />
-                      </IconButton>
-                    }
-                    items={[
-                      { label: `Restore ${b.name}`, onSelect: () => restore.mutate({ bot: b }) },
-                      { label: "Delete now…", danger: true, separatorBefore: true, onSelect: () => setDeleting(b) },
-                    ]}
-                  />
-                </div>
-              )}
-            </li>
-          );
-        })}
+        {bots.map((b) => (
+          <ArchivedListItem key={b.id} bot={b} now={now} manage={mayManage(b.createdBy)} wide={wide} onDelete={setDeleting} />
+        ))}
       </ul>
       <DeleteBotDialog bot={deleting ?? undefined} open={!!deleting} onClose={() => setDeleting(null)} onDeleted={leaveIfOpen} />
     </SwipeList>
+  );
+}
+
+function ArchivedListItem({
+  bot,
+  now,
+  manage,
+  wide,
+  onDelete,
+}: {
+  bot: Bot;
+  now: number;
+  manage: boolean;
+  wide: boolean;
+  onDelete: (bot: Bot) => void;
+}) {
+  const { restore } = useBotArchive();
+  const pending = useBotLifecycle(bot.id);
+  return (
+    <li className="group relative">
+      <SwipeRow
+        id={bot.id}
+        actions={
+          manage
+            ? [
+                { key: "delete", label: "Delete", tone: "delete", icon: <Icon.Trash size={20} strokeWidth={1.9} />, onSelect: () => onDelete(bot) },
+                { key: "restore", label: "Restore", tone: "restore", icon: <Icon.Restore size={20} strokeWidth={1.9} />, onSelect: () => restore.mutate({ bot }) },
+              ]
+            : []
+        }
+      >
+        <ArchivedRow bot={bot} now={now} manage={manage} hasMenu={manage && wide} />
+      </SwipeRow>
+      {manage && wide && (
+        <div className="absolute right-1.5 top-1.5 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 has-[[aria-expanded=true]]:opacity-100">
+          <Menu
+            trigger={
+              <IconButton label={`Actions for ${bot.name}`} size="sm">
+                <Icon.More size={16} />
+              </IconButton>
+            }
+            items={[
+              { label: `Restore ${bot.name}`, disabled: !!pending, onSelect: () => restore.mutate({ bot }) },
+              { label: "Delete now…", danger: true, separatorBefore: true, onSelect: () => onDelete(bot) },
+            ]}
+          />
+        </div>
+      )}
+    </li>
   );
 }
 

@@ -5,18 +5,20 @@ import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Bot, Computer, Conversation, Routine } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
+import { useDiscardableMutation } from "../../lib/discardable.ts";
 import { bytes, countdown, duration } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useTakeBack } from "../../lib/takeBack.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { BotAvatar, Button, DefinitionList, Field, Icon, Input, Pill, Skeleton, StatusPill, UserAvatar, useToast } from "../../ui/index.ts";
 import { checkRecipients, conversationPeople, recipientProblem, useDirectory, usePeopleNames } from "./people.ts";
 import { AddressErrors } from "./NewGroupDialog.tsx";
 import { useBotCapabilities, useRoutines } from "./hooks.ts";
-import { canOperate, holderView, isRunning, SHARED_COMPUTER_NOTE, type ConversationRef } from "../computers/model.ts";
+import { canOperate, holderView, isRunning, SHARED_COMPUTER_NOTE } from "../computers/model.ts";
+import { useConversationRefs } from "../computers/hooks.ts";
+import { oneShot } from "../computers/oneShot.ts";
 import { StopDialog } from "../computers/StopDialog.tsx";
 import { useNow } from "../computers/time.ts";
-
-const NO_CONVERSATIONS: ReadonlyMap<string, ConversationRef> = new Map();
 
 export function DirectPanel({ bot, computer, computerLoading, conversationId }: { bot: Bot; computer?: Computer; computerLoading: boolean; conversationId: string }) {
   return (
@@ -55,12 +57,14 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
     void client.invalidateQueries({ queryKey: qk.computers.all });
   };
   const onError = (e: unknown) => toast.error(errorMessage(e));
-  const start = useMutation({ mutationFn: () => api.computers.start(bot.id), onSuccess: done, onError });
+  const start = useMutation({ ...oneShot, mutationFn: () => api.computers.start(bot.id), onSuccess: done, onError });
   const snapshot = useMutation({
+    ...oneShot,
     mutationFn: (id: string) => api.computers.snapshot(id),
     onSuccess: (c) => (done(c), toast.success("Snapshot saved.")),
     onError,
   });
+  const conversations = useConversationRefs(computer ? [computer] : []);
 
   if (!bot.computer.enabled) {
     return (
@@ -127,6 +131,7 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
             <Button className="flex-1" loading={snapshot.isPending} disabled={!canOperate(computer)} onClick={() => snapshot.mutate(computer.id)}>
               Snapshot
             </Button>
+            {/* Waits for the policy so the snapshot box starts as the policy says. */}
             <Button className="flex-1" variant="danger" loading={stopOpen && policy.isPending} disabled={!canOperate(computer)} onClick={() => setStopOpen(true)}>
               {state === "stopping" ? "Stopping…" : "Stop"}
             </Button>
@@ -144,10 +149,11 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
       </Link>
       {computer && stopOpen && !policy.isPending && (
         <StopDialog
+          key={computer.id}
           computer={computer}
           // The workspace policy decides the default; the checkbox in the dialog overrides it.
           defaultSnapshot={policy.data?.snapshotOnShutdown ?? true}
-          conversations={NO_CONVERSATIONS}
+          conversations={conversations}
           mayForce={mayManage(bot.createdBy)}
           open
           onClose={() => setStopOpen(false)}
@@ -320,34 +326,43 @@ export function GroupPanel({
   );
 }
 
-/** A member who did not start the group leaves it. The group goes on for everyone else. */
-function LeaveGroup({ conversationId }: { conversationId: string }) {
+/**
+ * A member who did not start the group leaves it. The group goes on for everyone else. A Leave confirmed offline is
+ * taken back by Cancel, closing the panel or going to another page (see lib/takeBack.ts).
+ */
+export function LeaveGroup({ conversationId }: { conversationId: string }) {
   const client = useQueryClient();
   const toast = useToast();
   const navigate = useNavigate();
   const [confirming, setConfirming] = useState(false);
-  const leave = useMutation({
-    mutationFn: () => api.conversations.leave(conversationId),
+  const leave = useDiscardableMutation({
+    mutationFn: (_: void) => api.conversations.leave(conversationId),
     onSuccess: () => {
       client.removeQueries({ queryKey: qk.conversations.detail(conversationId) });
       client.removeQueries({ queryKey: qk.conversations.messages(conversationId) });
       void client.invalidateQueries({ queryKey: qk.conversations.list });
       toast.success("You left the group.");
-      void navigate({ to: "/chats" });
+      if (guard.shown.current) void navigate({ to: "/chats" });
     },
     onError: (error) => toast.error(errorMessage(error)),
   });
+  const guard = useTakeBack(confirming, [leave], () => setConfirming(false));
   return (
     <div className="flex flex-wrap items-center gap-2 border-t border-line pt-4">
       {confirming ? (
         <>
           <span className="text-[13px]">You stop seeing this chat. Only the person who started it can add you again.</span>
-          <Button variant="danger" size="sm" loading={leave.isPending} onClick={() => leave.mutate()}>
+          <Button variant="danger" size="sm" loading={leave.isPending} onClick={() => guard.once(() => leave.mutate())}>
             Leave
           </Button>
-          <Button variant="ghost" size="sm" disabled={leave.isPending} onClick={() => setConfirming(false)}>
+          <Button variant="ghost" size="sm" disabled={guard.sending} onClick={guard.close}>
             Cancel
           </Button>
+          {leave.isPaused && (
+            <p role="status" className="m-0 basis-full text-[13px] text-subtle">
+              You're offline. You will leave the group when you're back online. Cancel to stay in it.
+            </p>
+          )}
         </>
       ) : (
         <Button variant="danger" size="sm" onClick={() => setConfirming(true)}>

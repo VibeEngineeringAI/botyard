@@ -207,6 +207,8 @@ export class UnkernelProvider implements ComputerProvider {
   readonly name = "unkernel";
   readonly usesLocalDisk = true;
   private readonly children = new Map<ChildProcess, { computerId?: string; ownerSession?: string }>();
+  /** Each owner session's last host lease renewal: what was left of it, and when (monotonic ms). */
+  private readonly hostLeases = new Map<string | undefined, { remainingMs: number; at: number }>();
   private readonly network: () => Promise<NetPolicySpec>;
   private readonly launcher?: string;
   private readonly alpineCpus: 1 | 2;
@@ -269,6 +271,7 @@ export class UnkernelProvider implements ComputerProvider {
   renewHostLease(remainingMs: number, ownerSession?: string) {
     const targetSession = ownerSession?.trim() || undefined;
     const sentAt = performance.now();
+    this.hostLeases.set(targetSession, { remainingMs, at: sentAt });
     const message: ControlMessage = { op: "watchdog", remainingMs, sentAt };
     for (const [child, meta] of this.children) {
       // Never allow a sessionless renewal to refresh children owned by a named session.
@@ -302,6 +305,10 @@ export class UnkernelProvider implements ComputerProvider {
     const effectiveLauncher = this.launcher ?? workerLauncher(this.env);
     const guardMessage = effectiveLauncher?.includes("landlock") ? landlockFailure : guardFailure;
     const env = childEnvironment(this.env);
+    // The child's first watchdog follows its owner session's host lease as last renewed, which a slow
+    // start (network policy, image checks) may already have used part of. Monotonic, as renewals are.
+    const lease = this.hostLeases.get(options.ownerSession?.trim() || undefined);
+    if (lease) env.BOTYARD_WATCHDOG_REMAINING_MS = String(Math.max(0, Math.floor(lease.remainingMs - (performance.now() - lease.at))));
     if (effectiveLauncher) {
       env.BOTYARD_WORKER_DIRECTORY = dirname(resolve(disk));
       env.BOTYARD_WORKER_NODE = process.execPath;

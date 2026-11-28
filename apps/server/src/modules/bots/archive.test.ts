@@ -1,7 +1,8 @@
 /** Archiving a bot: recoverable for 30 days, then deleted for good. Deleting is immediate. */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BOT_ARCHIVE_RETENTION_MS, keys, Routine, type Bot, type ComputerCoordinator } from "@botyard/core";
+import { BOT_ARCHIVE_RETENTION_MS, keys, newId, Routine, type Bot, type ComputerCoordinator } from "@botyard/core";
 import { fakeCoordinator, readChunks, scripted, startHarness, streamedText, T0, type Harness } from "../chat/test-helpers.ts";
+import { answerStopKey } from "../chat/store.ts";
 import { messageableBots } from "../chat/tools.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import models from "../models/index.ts";
@@ -53,7 +54,7 @@ describe("archiving a bot", () => {
     await h.call("POST", `bots/${bot.id}/archive`, undefined, 403, bob);
     const archived = await h.call("POST", `bots/${bot.id}/archive`, undefined, 200, alice);
     expect(archived.archived).toEqual({ at: T0, by: "alice", byName: "alice", purgeAt: T0 + BOT_ARCHIVE_RETENTION_MS });
-    expect(stops).toEqual([{ id: `cmp_${bot.id}`, options: { force: true, snapshot: true, reason: "bot-archived" } }]);
+    expect(stops).toEqual([{ id: `cmp_${bot.id}`, options: { force: false, snapshot: true, reason: "bot-archived" } }]);
     expect(await routine(h, "rtn_on")).toMatchObject({ enabled: false, pausedByArchive: true });
     expect(await routine(h, "rtn_on")).not.toHaveProperty("nextRunAt");
     expect(await routine(h, "rtn_off")).not.toHaveProperty("pausedByArchive");
@@ -213,9 +214,13 @@ describe("deleting a bot that is in group chats", () => {
     const juno = await h.addBot("Juno", { createdBy: "alice" });
     const group = (await h.call("POST", "conversations", { kind: "group", botIds: [bot.id, juno.id] }, 201, alice)).id;
     const direct = (await h.call("POST", "conversations", { kind: "direct", botIds: [juno.id] }, 201, alice)).id;
-    for (const chat of [group, direct]) await h.ctx.docs.put(keys.messages(chat), keys.turnLock, { owner: "elsewhere", at: T0, holder: "turn#1", botId: juno.id });
+    const holder = keys.turnHolder(newId("turn", T0));
+    for (const chat of [group, direct]) {
+      await h.ctx.docs.put(keys.messages(chat), keys.turnLock, { owner: "elsewhere", at: T0, holder, botId: juno.id });
+      await h.ctx.docs.put(keys.messages(chat), holder, {});
+    }
     await h.call("DELETE", `bots/${bot.id}`, undefined, 200, alice);
-    expect((await h.ctx.docs.get(keys.messages(group), "stop#turn"))?.data).toEqual({ holder: "turn#1", by: "alice", at: T0 });
+    expect((await h.ctx.docs.get(keys.messages(group), "stop#turn"))?.data).toMatchObject({ holder, by: "alice" });
     // Juno's own chat is not affected.
     expect(await h.ctx.docs.get(keys.messages(direct), "stop#turn")).toBeNull();
   });
@@ -235,9 +240,12 @@ describe("archiving and deleting, part-way", () => {
     const { h, alice, bot } = await setup();
     const chat = (await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201, alice)).id;
     // A turn held by another server process.
-    await h.ctx.docs.put(keys.messages(chat), keys.turnLock, { owner: "elsewhere", at: T0, holder: "turn#1", botId: bot.id });
+    const holder = keys.turnHolder(newId("turn", T0));
+    const answer = newId("answer", T0);
+    await h.ctx.docs.put(keys.messages(chat), keys.turnLock, { owner: "elsewhere", at: T0, holder, answer, botId: bot.id });
+    await h.ctx.docs.put(keys.messages(chat), holder, {});
     await h.call("POST", `bots/${bot.id}/archive`, undefined, 200, alice);
-    expect((await h.ctx.docs.get(keys.messages(chat), "stop#turn"))?.data).toEqual({ holder: "turn#1", by: "alice", at: T0 });
+    expect((await h.ctx.docs.get(keys.messages(chat), answerStopKey(answer)))?.data).toMatchObject({ holder, answer, by: "alice" });
   });
 
   it("can't be restored once a delete has started, and the purge finishes a delete that failed part-way", async () => {

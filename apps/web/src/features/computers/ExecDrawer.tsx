@@ -1,8 +1,8 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Computer, ExecResult } from "@botyard/core";
 import { cn } from "../../lib/cn.ts";
 import { clockTime, duration } from "../../lib/format.ts";
-import { Button, CodeBlock, Drawer, Field, Pill, Select, Spinner, Textarea } from "../../ui/index.ts";
+import { Button, CodeBlock, Drawer, Field, Pill, Select, Spinner, Textarea, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { cancelCommand, clearHistory, getDraft, runCommand, setDraft, useExecHistory, useSessionScope, type ExecEntry } from "./execSessions.ts";
 import { useNow } from "./time.ts";
@@ -34,15 +34,40 @@ function SessionExecForm({ computer }: { computer: Computer }) {
   const [timeout, setTimeoutSec] = useState<number>(60);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const selected = history.find((e) => e.id === selectedId) ?? history[0];
+  const toast = useToast();
+  const shown = useRef(false);
+  const hasRunning = useRef(false);
+  hasRunning.current = history.some((e) => e.status === "running");
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+      if (hasRunning.current) toast.show(`The command was already sent to ${computer.name}, so it may still run. Reopen this drawer to see its output.`, "info");
+    };
+  }, [toast, computer.name]);
   const setCommand = (v: string) => {
     setCommandState(v);
     setDraft(computer.id, v);
   };
-  const run = (c: string, timeoutMs = timeout * 1000) => setSelectedId(runCommand(computer.id, c, timeoutMs));
+  const run = (c: string, timeoutMs = timeout * 1000) =>
+    setSelectedId(
+      runCommand(computer.id, c, timeoutMs, {
+        onSettled: (outcome) => {
+          if (shown.current) return;
+          if (outcome.kind === "failed") {
+            toast.error(`“${c}” did not run on ${computer.name}. ${outcome.error}`);
+            return;
+          }
+          const { result } = outcome;
+          const ended = result.timedOut ? "timed out" : result.exitCode === null ? "was killed by a signal" : `exited with code ${result.exitCode}`;
+          if (result.exitCode === 0 && !result.timedOut) toast.success(`“${c}” on ${computer.name} ${ended}.`);
+          else toast.error(`“${c}” on ${computer.name} ${ended}.`);
+        },
+      }),
+    );
   const submit = () => {
     if (command.trim()) run(command.trim());
   };
-
   return (
     <div className="flex flex-col gap-4 p-4">
       <p className="m-0 text-[13px] text-subtle">

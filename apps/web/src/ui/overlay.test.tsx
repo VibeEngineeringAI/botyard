@@ -1,5 +1,6 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { Button } from "./controls.tsx";
 import { Dialog, Menu, fitWithin, placePopover } from "./overlay.tsx";
@@ -194,4 +195,26 @@ describe("Menu", () => {
       for (const s of spies) s.mockRestore();
     }
   });
+});
+
+it("gives focus back to the opener when a dialog that mounts per opening is removed", async () => {
+  function Opener() {
+    const [open, setOpen] = useState(false);
+    return (
+      <>
+        <Button onClick={() => setOpen(true)}>Open</Button>
+        {open && (
+          <Dialog open onClose={() => setOpen(false)} title="Per opening" footer={<Button onClick={() => setOpen(false)}>Cancel</Button>}>
+            <input aria-label="Field" autoFocus />
+          </Dialog>
+        )}
+      </>
+    );
+  }
+  render(<Opener />);
+  const opener = screen.getByRole("button", { name: "Open" });
+  await userEvent.click(opener);
+  await userEvent.click(screen.getByRole("textbox", { name: "Field" }));
+  await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(document.activeElement).toBe(opener));
 });

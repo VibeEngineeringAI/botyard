@@ -357,7 +357,7 @@ it("drops the archive's pause when a paused routine moves to another bot, so res
   const { id } = await f.create({ trigger: { type: "schedule", cron: "* * * * *" } });
   const path = "/" + id;
   await f.docs.put(keys.workspace, keys.bot("bot"), { id: "bot", name: "Atlas", archived });
-  await shelveBot(f.ctx, "bot", "u");
+  await shelveBot(f.ctx, "bot", "u", archived.at);
   expect(await (await f.req("GET", path)).json()).toMatchObject({ enabled: false, pausedByArchive: true });
 
   // Moved to Juno and left off, as the editor sends it.
@@ -365,7 +365,7 @@ it("drops the archive's pause when a paused routine moves to another bot, so res
   expect(moved).toMatchObject({ botId: "juno", enabled: false });
   expect(moved).not.toHaveProperty("pausedByArchive");
   await f.docs.put(keys.workspace, keys.bot("juno"), { id: "juno", name: "Juno", archived });
-  await shelveBot(f.ctx, "juno", "u");
+  await shelveBot(f.ctx, "juno", "u", archived.at);
   await f.docs.put(keys.workspace, keys.bot("juno"), { id: "juno", name: "Juno" });
   await unshelveBot(f.ctx, "juno");
   // Restoring the bot it was paused for does not reach it either.
@@ -384,7 +384,7 @@ it("drops the archive's pause when a paused routine moves to another bot, so res
   // A routine that stays on its own bot is still turned back on by that bot's restore.
   const kept = await f.create({ trigger: { type: "schedule", cron: "* * * * *" } });
   await f.docs.put(keys.workspace, keys.bot("bot"), { id: "bot", name: "Atlas", archived });
-  await shelveBot(f.ctx, "bot", "u");
+  await shelveBot(f.ctx, "bot", "u", archived.at);
   expect(await (await f.req("PATCH", "/" + kept.id, { name: "Renamed", enabled: false })).json()).toMatchObject({ pausedByArchive: true });
   await f.docs.put(keys.workspace, keys.bot("bot"), { id: "bot", name: "Atlas" });
   await unshelveBot(f.ctx, "bot");
