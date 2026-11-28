@@ -42,9 +42,9 @@ export async function change(ctx: AppContext, ref: Reference, edit: (d: Delivery
 }
 
 /**
- * `change`, for a queue job whose delivery may be gone (expired, or removed
- * with its endpoint): null instead of a 404, so the job can end instead of
- * failing again on every attempt.
+ * `change`, for a queue job's failure handler whose delivery may be gone
+ * (expired, or removed with its endpoint): null instead of a 404, so the
+ * handler ends instead of throwing with nothing left to record.
  */
 export async function changeIfPresent(ctx: AppContext, ref: Reference, edit: (d: Delivery) => Delivery | null): Promise<Delivery | null> {
   const pk = keys.hookPartition(ref.endpointId);

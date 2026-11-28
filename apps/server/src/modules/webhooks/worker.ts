@@ -1,6 +1,6 @@
 import { expandTemplate, type Job, keys, type Routine, type WebhookDelivery, type WebhookEndpoint } from "@botyard/core";
 import { type AppContext, need } from "../../context.ts";
-import { changeIfPresent, type Delivery, type Reference } from "./deliveries.ts";
+import { change, type Delivery, type Reference } from "./deliveries.ts";
 import { creatorRefusal, mayTriggerRoutine, ROUTINE_NOT_ALLOWED } from "./owners.ts";
 
 /** A delivery that must not run at all (who may run what): it fails at once instead of being retried. */
@@ -12,14 +12,12 @@ export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
   const ref = job.payload;
   // A deleted endpoint's queued deliveries must not reach their target.
   if (await ctx.docs.get(keys.hookPartition(ref.endpointId), "deleted")) return;
-  const delivery = await changeIfPresent(ctx, ref, (d) => {
+  const delivery = await change(ctx, ref, (d) => {
     if (d.jobId !== job.id || d.jobAttempt >= job.attempts || d.status === "processed" || d.status === "failed") {
       return null;
     }
     return { ...d, status: "processing", jobAttempt: job.attempts, attempts: d.attempts + 1, nextAttemptAt: undefined };
   });
-  // The delivery expired or went with its endpoint: there is nothing to run, now or on a later attempt.
-  if (!delivery) return;
   const owns = (d: Delivery) => d.jobId === job.id && d.jobAttempt === job.attempts && d.status === "processing";
   if (!owns(delivery)) return;
   let result: WebhookDelivery["result"];
@@ -58,12 +56,12 @@ export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
       const prompt = expandTemplate(target.promptTemplate, payload);
       // BotRunner has no idempotency token. An unresolved marker survives even a
       // manual retry, so an uncertain dispatch can never start a second bot.
-      const marked = await changeIfPresent(ctx, ref, (d) => {
+      const marked = await change(ctx, ref, (d) => {
         if (!owns(d)) return null;
         if (d.botStarted) throw new Error("The previous bot run has an unknown outcome.");
         return { ...d, botStarted: true };
       });
-      if (!marked || !owns(marked)) return;
+      if (!owns(marked)) return;
       try {
         const run = await runner.run({
           botId: target.botId,
@@ -83,7 +81,7 @@ export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
     const message = (error instanceof Error ? error.message : String(error)).slice(0, 2000);
     const refused = error instanceof Refused;
     const failed = refused || job.attempts >= job.maxAttempts;
-    await changeIfPresent(ctx, ref, (d) =>
+    await change(ctx, ref, (d) =>
       owns(d)
         ? {
           ...d,
@@ -97,7 +95,7 @@ export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
     if (refused) return;
     throw new Error(message);
   }
-  const done = await changeIfPresent(ctx, ref, (d) =>
+  const done = await change(ctx, ref, (d) =>
     owns(d)
       ? {
         ...d,
@@ -109,5 +107,5 @@ export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
       : null);
   // Only failed deliveries can be retried, so a processed body is no longer needed.
   // If this delete is lost, the periodic sweep removes it.
-  if (done?.status === "processed") await ctx.objects.delete(delivery.request.bodyKey!);
+  if (done.status === "processed") await ctx.objects.delete(delivery.request.bodyKey!);
 }
