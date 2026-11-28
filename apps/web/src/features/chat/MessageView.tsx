@@ -13,6 +13,7 @@ import { ApprovalCard } from "./ApprovalCard.tsx";
 import { answerModel } from "./modelInfo.ts";
 import { ToolCall, type ToolContext } from "./ToolCall.tsx";
 import { botyardDataPart, isToolPart, toToolView, type ToolView } from "./tools.ts";
+import { UnavailableContent, unavailableReason } from "./unavailable.tsx";
 import { messageText, type ChatMessage, type ChatPart, type ResolvedAuthor } from "./types.ts";
 
 export interface MessageViewProps {
@@ -44,6 +45,9 @@ export const MessageView = memo(function MessageView(props: MessageViewProps) {
   const { message, author } = props;
   if (author.type === "user") return <UserMessage {...props} />;
   if (author.type === "system") {
+    // The server could not read this note's stored content: say so, as for any other message.
+    const lost = message.parts.map(unavailableReason).find((reason) => reason !== null);
+    if (lost) return <UnavailableContent messageId={message.id} reason={lost} />;
     const handoff = handoffResultOf(message.parts);
     if (handoff) return <HandoffNote result={handoff} text={textOf(message.parts)} bots={props.bots} at={message.metadata?.createdAt} />;
     return <SystemNotice text={textOf(message.parts)} at={message.metadata?.createdAt} />;
@@ -131,6 +135,8 @@ function UserMessage({ message, mentionNames = [], onTogglePin, personName }: Me
             </div>
           ) : p.type === "file" ? (
             <FileCard key={i} part={p} />
+          ) : unavailableReason(p) ? (
+            <UnavailableContent key={i} messageId={message.id} reason={unavailableReason(p)!} />
           ) : null,
         )}
       </div>
@@ -158,6 +164,8 @@ function OtherPersonMessage({ message, mentionNames = [], onTogglePin, personNam
             </div>
           ) : p.type === "file" ? (
             <FileCard key={i} part={p} />
+          ) : unavailableReason(p) ? (
+            <UnavailableContent key={i} messageId={message.id} reason={unavailableReason(p)!} />
           ) : null,
         )}
       </div>
@@ -272,7 +280,11 @@ function BotMessage({ message, bot, bots, conversationId, computerName, streamin
           const key = `botyard.chat.detail.${JSON.stringify([detailRow, partId])}`;
           return (
             <DetailKey key={key} value={key}>
-              <PartView part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} />
+              {unavailableReason(p) ? (
+                <UnavailableContent messageId={message.id} reason={unavailableReason(p)!} />
+              ) : (
+                <PartView part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} />
+              )}
             </DetailKey>
           );
         })}
@@ -359,7 +371,7 @@ function partKey(p: ChatPart, i: number): string {
  */
 function showsNothing(part: ChatPart): boolean {
   if (part.type === "text" || part.type === "reasoning") return !part.text.trim();
-  if (part.type === "file" || part.type === "source-url" || part.type === "data-botyard-status" || part.type === "data-botyard-note") return false;
+  if (part.type === "file" || part.type === "source-url" || part.type === "data-botyard-status" || part.type === "data-botyard-note" || unavailableReason(part)) return false;
   return !isToolPart(part);
 }
 

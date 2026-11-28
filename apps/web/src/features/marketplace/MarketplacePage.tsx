@@ -8,7 +8,8 @@ import { RefreshRegistriesButton } from "./RefreshRegistries.tsx";
 
 /**
  * /marketplace: a 280px sections column (desktop only) beside the browse grid
- * or an item page. On phones the tabs in the browse header cover the same ground.
+ * or an item page. On phones the tabs in the browse header (which include
+ * Installed and Updates) cover the same ground.
  */
 export function MarketplacePage() {
   return (
@@ -45,11 +46,16 @@ function SectionsColumn() {
         </Link>
         <Link to="/marketplace" search={{ tab: "installed" }} className={cn(row, onBrowse && tab === "installed" && current)} aria-current={onBrowse && tab === "installed" ? "page" : undefined}>
           <span className="flex-1">Installed</span>
-          <span className="font-mono text-subtle">{installedCount}</span>
+          {all.data && !all.error ? <span className="font-mono text-subtle">{installedCount}</span> : <UnknownCount failed={!!all.error} />}
         </Link>
         <Link to="/marketplace" search={{ tab: "updates" }} className={cn(row, onBrowse && tab === "updates" && current)} aria-current={onBrowse && tab === "updates" ? "page" : undefined}>
           <span className="flex-1">Updates available</span>
-          <span className={cn("font-mono", updatesCount ? "text-accent" : "text-subtle")}>{updatesCount}</span>
+          {/* Until both lists load, or after a refetch fails, the count is unknown or stale, not a confirmed number. */}
+          {all.data && installs.data && !all.error && !installs.error ? (
+            <span className={cn("font-mono", updatesCount ? "text-accent" : "text-subtle")}>{updatesCount}</span>
+          ) : (
+            <UnknownCount failed={!!(installs.error || all.error)} />
+          )}
         </Link>
         <SectionLabel as="h3" className="px-2.5 pb-1 pt-4">
           Sources
@@ -73,5 +79,15 @@ function SectionsColumn() {
         />
       </nav>
     </aside>
+  );
+}
+
+/** Stands in for a count that hasn't loaded (or couldn't), so it never reads as a real 0. */
+function UnknownCount({ failed }: { failed: boolean }) {
+  return (
+    <span className="font-mono text-subtle">
+      <span aria-hidden="true">–</span>
+      <span className="sr-only">{failed ? "count unavailable" : "counting"}</span>
+    </span>
   );
 }

@@ -629,3 +629,80 @@ it("a queued check respects an admin disabling compaction before the worker runs
   expect(generate).not.toHaveBeenCalled();
   expect((await conversation())!.data.latestCheckpointId).toBeUndefined();
 });
+
+/** A long-running chat: `count` linked checkpoints, each with a summary of about 2 KB. */
+async function checkpointFixture(count: number) {
+  let previous: Checkpoint | undefined;
+  for (let n = 1; n <= count; n++) {
+    const item = Checkpoint.parse({
+      id: "ckpt_" + n.toString().padStart(4, "0"), conversationId: id, coversThrough: mid(n * 10), messagesCovered: n * 10,
+      ...(previous && { previousId: previous.id }), summary: `Checkpoint ${n}. ` + "Decisions, open questions and files touched so far. ".repeat(40),
+      tokensBefore: 20_000 + n, tokensAfter: 2_000 + n, model: choice, reason: n % 5 ? "threshold" : "manual", createdAt: n,
+    });
+    await h.ctx.docs.put(pk, keys.checkpoint(item.id), item);
+    previous = item;
+  }
+  const doc = (await conversation())!;
+  await h.ctx.docs.put(doc.pk, doc.sk, { ...doc.data, latestCheckpointId: previous?.id });
+  return previous;
+}
+
+function countReads() {
+  const get = vi.spyOn(h.ctx.docs, "get");
+  const query = vi.spyOn(h.ctx.docs, "query");
+  return () => ({
+    gets: get.mock.calls.filter(([partition, sk]) => partition === pk && sk.startsWith(keys.checkpoint(""))).length,
+    queries: query.mock.calls.filter(([partition, opts]) => partition === pk && opts?.prefix === keys.checkpoint("")).length,
+  });
+}
+
+it("serves the newest checkpoint alone for opening a thread and the whole chain in one query for its history", async () => {
+  const newest = (await checkpointFixture(48))!;
+  // An orphan that lost a pointer race is never part of the chain.
+  await h.ctx.docs.put(pk, keys.checkpoint("ckpt_9999"), { ...newest, id: "ckpt_9999", previousId: undefined });
+
+  let reads = countReads();
+  const open = await request(root + "/checkpoints?limit=1");
+  const openBody = await open.text();
+  expect(JSON.parse(openBody).items).toEqual([forMemberCheckpoint(newest)]);
+  expect(reads()).toEqual({ gets: 1, queries: 0 });
+  vi.restoreAllMocks();
+
+  reads = countReads();
+  const expand = await request(root + "/checkpoints");
+  const expandBody = await expand.text();
+  const items = JSON.parse(expandBody).items as Checkpoint[];
+  expect(items).toHaveLength(48);
+  expect(items.map(item => item.id)).toEqual(Array.from({ length: 48 }, (_, i) => "ckpt_" + (48 - i).toString().padStart(4, "0")));
+  expect(reads()).toEqual({ gets: 0, queries: 1 });
+  expect(openBody.length * 40).toBeLessThan(expandBody.length);
+});
+
+it("pages a chain longer than one query page and still reports a broken chain", async () => {
+  await checkpointFixture(130);
+  const reads = countReads();
+  const items = (await (await request(root + "/checkpoints")).json() as { items: Checkpoint[] }).items;
+  expect(items).toHaveLength(130);
+  expect(items.at(-1)).not.toHaveProperty("previousId");
+  expect(reads()).toEqual({ gets: 0, queries: 2 });
+  expect((await (await request(root + "/checkpoints?limit=3")).json() as { items: Checkpoint[] }).items.map(item => item.id))
+    .toEqual(["ckpt_0130", "ckpt_0129", "ckpt_0128"]);
+  vi.restoreAllMocks();
+  const bounded = countReads();
+  const many = (await (await request(root + "/checkpoints?limit=101")).json() as { items: Checkpoint[] }).items;
+  expect(many.map(item => item.id)).toEqual(items.slice(0, 101).map(item => item.id));
+  expect(bounded()).toEqual({ gets: 0, queries: 2 });
+
+  await h.ctx.docs.delete(pk, keys.checkpoint("ckpt_0007"));
+  expect((await request(root + "/checkpoints")).status).toBe(409);
+  expect((await request(root + "/checkpoints?limit=2")).status).toBe(200);
+});
+
+it("rejects a limit that is not a positive whole number", async () => {
+  for (const limit of ["0", "-1", "1.5", "all", ""]) {
+    expect((await request(root + "/checkpoints?limit=" + limit)).status).toBe(400);
+  }
+  expect(await (await request(root + "/checkpoints?limit=1")).json()).toEqual({ items: [] });
+  // Someone outside the conversation learns nothing from a bad limit either.
+  expect((await request(root + "/checkpoints?limit=0", "GET", "stranger")).status).toBe(404);
+});

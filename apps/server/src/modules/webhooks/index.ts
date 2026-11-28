@@ -249,14 +249,9 @@ export default {
       const endpointId = hook.id;
       const deliveryId = c.req.param("deliveryId");
       const tags = parseIfMatch(c.req.header("if-match"));
-      const existing = await ctx.docs.get<Delivery>(keys.hookPartition(endpointId), keys.delivery(deliveryId));
-      if (!existing) throw notFound("Webhook delivery");
-      // Written first so a crash between the status change and the enqueue is recovered by the sweep.
-      if ((existing.data.status === "failed" && decide(existing.data, tags) === "retry") || existing.data.status === "received") {
-        const marker = pendingMarker(existing.data, ctx.now(), deliveryId + "." + existing.data.attempts);
-        await ctx.docs.put(keys.hookPartition(endpointId), marker.sk, marker.data, { expiresAt: marker.expiresAt });
-      }
       let replayed = false;
+      // An accepted retry commits with its pending marker, naming its job, so a stop before the
+      // enqueue is recovered by the sweep. A refused or replayed request writes no marker.
       const d = await change(ctx, { endpointId, deliveryId }, (current) => {
         replayed = false;
         const jobId = deliveryId + "." + current.attempts;
@@ -281,7 +276,7 @@ export default {
           processedAt: undefined,
           retriedFrom: recordRetry(current),
         };
-      });
+      }, (next) => [pendingMarker(next, ctx.now(), next.jobId)]);
       // A repeat still re-enqueues a queued retry (by its job id, so at most once) in case the first call stopped before it.
       if (d.status === "received") {
         start();

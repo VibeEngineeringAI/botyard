@@ -17,8 +17,8 @@ import {
   Icon,
   IconButton,
   Input,
+  ListSkeleton,
   Menu,
-  QueryState,
   Spinner,
   SwipeList,
   SwipeRow,
@@ -61,7 +61,8 @@ export function ChatsLayout() {
     shared.data?.items.find(row => row.id === selected)?.unread;
   const selectedUnread = unread ?? (sections.every(list => list.isSuccess) ? "unlisted" : undefined);
   const { isAdmin } = useViewer();
-  const empty = bots.data?.items.length === 0 && sections.every((list) => list.data?.items.length === 0 && !list.hasNextPage);
+  // Only lists that loaded can be empty: a failed one is unknown, and first run must not hide its retry.
+  const empty = bots.isSuccess && bots.data.items.length === 0 && sections.every((list) => list.isSuccess && list.data?.items.length === 0 && !list.hasNextPage);
   const firstRun = empty && isAdmin && /^\/chats\/?$/.test(pathname);
   // The archived list takes the column at /chats/archived, and stays beside an archived bot's details.
   const detailBotId = /^\/chats\/bots\/([^/]+)/.exec(pathname)?.[1];
@@ -177,6 +178,7 @@ export function sharedDirectChats(conversations: readonly Conversation[], viewer
 }
 
 type InboxQuery = ReturnType<typeof useConversations>;
+type Lookup = { isError: boolean; isFetching: boolean; refetch: () => Promise<unknown> };
 type InboxLists = { personal: InboxQuery; between: InboxQuery; shared: InboxQuery };
 
 function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) {
@@ -189,25 +191,44 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
   const [groupOpen, setGroupOpen] = useState(false);
   const newChat = useNewChat();
 
+  // The bot list answered at some point (a failed refresh keeps its last answer). Without it,
+  // a chat whose bot is missing is unknown, not deleted, so chats stay listed and reachable.
+  const botsKnown = bots.data !== undefined;
   // Everything below is derived once per change of the data it reads, not per
   // keystroke, so the rows get the same objects and skip redrawing.
   const botsById = bots.byId;
   // A deleted bot may leave an empty direct chat or an empty, ownerless demo room behind.
   const listed = useCallback(
     (chat: Conversation) =>
-      chat.lastMessageAt !== undefined || !!chat.lastMessagePreview ||
+      !botsKnown || chat.lastMessageAt !== undefined || !!chat.lastMessagePreview ||
       (chat.kind === "group" && chat.ownerId !== undefined) || chat.botIds.some((id) => botsById.has(id)),
-    [botsById],
+    [botsKnown, botsById],
   );
   const listedChats = useMemo(() => (conversations.data?.items ?? []).filter(listed), [conversations.data, listed]);
   // The viewer's own rule (useViewer().mayManage), keyed on who they are rather than on a function that may be remade.
   const rows = useMemo(
-    () => (bots.data ? botChats(bots.data.items, listedChats, user.id, (bot) => mayManageRule({ userId: user.id, role: user.role }, bot.createdBy)) : []),
+    () => (botChats(bots.data?.items ?? [], listedChats, user.id, (bot) => mayManageRule({ userId: user.id, role: user.role }, bot.createdBy))),
     [bots.data, listedChats, user.id, user.role],
   );
   const olderChats = useMemo(() => shared.data?.items.filter((item) => !item.ownerId && listed(item)) ?? [], [shared.data, listed]);
   const others = useMemo(() => [...listedChats.filter((c) => c.kind === "group"), ...(betweenBots.data?.items ?? [])], [listedChats, betweenBots.data]);
   const archivedCount = useMemo(() => bots.data?.items.filter((b) => b.archived).length ?? 0, [bots.data]);
+  // Everything that failed goes in one notice with one retry; what did load stays usable.
+  const lookups: [Lookup, string][] = [
+    [bots, "bots"],
+    ...sections.filter((list) => !list.isFetchNextPageError).map((list): [Lookup, string] => [list, sectionName(list, lists)]),
+  ];
+  const failed = lookups.filter(([q]) => q.isError);
+  const notice = failed.length > 0 && (
+    <LoadFailed
+      what={orList(failed.map(([, name]) => name))}
+      busy={failed.some(([q]) => q.isFetching)}
+      onRetry={() => failed.forEach(([q]) => void q.refetch())}
+    />
+  );
+  const pending = bots.isPending || sections.some((list) => list.isPending);
+  // "No chats" only once every list has answered.
+  const empty = bots.isSuccess && bots.data.items.length === 0 && sections.every((list) => list.isSuccess && !list.data?.items.some(listed) && !list.hasNextPage);
 
   return (
     <aside aria-label="Chats" className="flex min-w-0 flex-1 flex-col bg-surface">
@@ -231,37 +252,37 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
         <Input id="chat-search" type="search" placeholder="Search chats" value={search} onChange={(e) => setSearch(e.target.value)} />
       </div>
       <nav aria-label="Conversations" className="min-h-0 flex-1 overflow-y-auto">
-        <QueryState
-          query={bots}
-          isEmpty={(d) => d.items.length === 0 && sections.every((list) => !list.data?.items.some(listed) && !list.hasNextPage)}
-          empty={
-            <EmptyState
-              icon={<Icon.Chats />}
-              title="No chats yet"
-              action={
-                <button type="button" className="cursor-pointer border-0 bg-transparent p-0 text-[13px] font-medium text-accent hover:underline" onClick={newChat}>
-                  Start a chat
-                </button>
-              }
-            >
-              Each chat is a bot. Name one and it asks what you need.
-            </EmptyState>
-          }
-        >
-          {() => (
-            <Sections
-              rows={rows}
-              shared={olderChats}
-              lists={lists}
-              others={others}
-              archivedCount={archivedCount}
-              bots={botsById}
-              computers={computers.byBot}
-              search={search}
-              pathname={pathname}
-            />
-          )}
-        </QueryState>
+        {notice}
+        {bots.isPending ? (
+          <ListSkeleton rows={3} label="Loading chats" />
+        ) : empty ? (
+          <EmptyState
+            icon={<Icon.Chats />}
+            title="No chats yet"
+            action={
+              <button type="button" className="cursor-pointer border-0 bg-transparent p-0 text-[13px] font-medium text-accent hover:underline" onClick={newChat}>
+                Start a chat
+              </button>
+            }
+          >
+            Each chat is a bot. Name one and it asks what you need.
+          </EmptyState>
+        ) : (
+          <Sections
+            rows={rows}
+            shared={olderChats}
+            lists={lists}
+            others={others}
+            archivedCount={archivedCount}
+            bots={botsById}
+            botsKnown={botsKnown}
+            unsure={failed.length > 0 || pending}
+            pending={pending}
+            computers={computers.byBot}
+            search={search}
+            pathname={pathname}
+          />
+        )}
       </nav>
       <NewGroupDialog open={groupOpen} onClose={() => setGroupOpen(false)} />
     </aside>
@@ -275,6 +296,9 @@ function Sections({
   others,
   archivedCount,
   bots,
+  botsKnown,
+  unsure,
+  pending,
   computers,
   search,
   pathname,
@@ -285,6 +309,11 @@ function Sections({
   others: Conversation[];
   archivedCount: number;
   bots: ReadonlyMap<string, Bot>;
+  /** False while the bot list has never loaded: a bot missing from `bots` is unknown, not deleted. */
+  botsKnown: boolean;
+  /** Some list failed or is still loading, so nothing shown does not mean no chats. */
+  unsure: boolean;
+  pending: boolean;
   computers: ReadonlyMap<string, Computer>;
   search: string;
   pathname: string;
@@ -322,10 +351,14 @@ function Sections({
   const nothing = !shownRows.length && !groups.length && !between.length && !older.length;
   const noMatches = q && nothing;
   const more = (list: InboxQuery, name: string) => {
-    if (list.isError) return <button className="py-2 text-sm text-accent" onClick={() => void list.refetch()}>Retry loading {name}</button>;
+    // A failed later page is retried where it goes; a failed list as a whole is in the list's notice.
+    if (list.isFetchNextPageError) return <button className="py-2 text-sm text-accent" disabled={list.isFetching} onClick={() => void list.fetchNextPage()}>Retry loading more {name}</button>;
     return list.hasNextPage && <button aria-label={`Show more ${name}`} className="py-2 text-sm text-accent" disabled={list.isFetching} onClick={() => void list.fetchNextPage()}>Show more</button>;
   };
   if (!q && nothing && !showArchived && !Object.values(lists).some((list) => list.hasNextPage)) {
+    // Nothing to show is "no chats" only once every list has answered.
+    if (pending) return <ListSkeleton rows={3} label="Loading chats" />;
+    if (unsure) return null;
     return <p className="m-0 px-4 py-6 text-center text-[13px] text-subtle">No chats yet. Start one with +.</p>;
   }
   return (
@@ -336,6 +369,7 @@ function Sections({
       {shownRows.map((r) => (
         <BotListItem
           key={r.bot?.id ?? r.conversation!.id}
+          botsKnown={botsKnown}
           bot={r.bot}
           conversation={r.conversation}
           requests={r.requests}
@@ -369,7 +403,28 @@ function Sections({
   );
 }
 
+function sectionName(list: InboxQuery, lists: InboxLists) {
+  return list === lists.personal ? "your chats" : list === lists.between ? "chats between bots" : "shared chats";
+}
+
+/** "a", "a or b", "a, b or c". */
+const orList = (names: string[]) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} or ${names.at(-1)}`);
+
+/** A list that couldn't be loaded: what is missing, and a retry. What did load stays usable. */
+function LoadFailed({ what, busy, onRetry }: { what: string; busy?: boolean; onRetry: () => void }) {
+  return (
+    <div role="alert" className="mx-2 mt-2 flex flex-wrap items-center gap-2 rounded-panel border border-line bg-surface px-3 py-2 text-[13px] max-shell:mx-4">
+      <Icon.Alert size={16} className="shrink-0 text-danger" />
+      <span className="min-w-0 flex-1">Couldn't load {what}.</span>
+      <button type="button" className="cursor-pointer border-0 bg-transparent p-0 text-[13px] font-medium text-accent hover:underline disabled:opacity-60" disabled={busy} onClick={onRetry}>
+        Try again
+      </button>
+    </div>
+  );
+}
+
 interface BotListItemProps {
+  botsKnown: boolean;
   bot?: Bot;
   conversation?: RowConversation;
   requests?: number;
@@ -387,8 +442,8 @@ interface BotListItemProps {
  * bot, chat, computer, request count, highlight or permission changes.
  * The "Working" indicator comes from its own subscription (useWorkingBots).
  */
-const BotListItem = memo(function BotListItem({ bot, conversation, requests, computer, active, manage, onDetails, onArchive, onDelete }: BotListItemProps) {
-  const row = <BotRow bot={bot} conversation={conversation} requests={requests} computer={computer} active={active} />;
+const BotListItem = memo(function BotListItem({ botsKnown, bot, conversation, requests, computer, active, manage, onDetails, onArchive, onDelete }: BotListItemProps) {
+  const row = <BotRow botsKnown={botsKnown} bot={bot} conversation={conversation} requests={requests} computer={computer} active={active} />;
   if (!bot) return <div>{row}</div>;
   return (
     <div className="flex items-center">
@@ -463,7 +518,7 @@ function Badges({ chat }: { chat?: RowConversation }) {
  * chat (the server returns the existing one if another tab just made it).
  * It stays highlighted while that bot's settings are open.
  */
-function BotRow({ bot, conversation, requests, computer, active }: BotChat & { computer?: Computer; active: boolean }) {
+function BotRow({ botsKnown, bot, conversation, requests, computer, active }: BotChat & { botsKnown: boolean; computer?: Computer; active: boolean }) {
   const view = bot?.computer.enabled ? computerStateView[computer?.state ?? "stopped"] : null;
   const working = useWorkingBots(conversation?.id ?? "").size > 0;
   const body = (
@@ -471,7 +526,7 @@ function BotRow({ bot, conversation, requests, computer, active }: BotChat & { c
       {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} className="max-shell:size-10 max-shell:rounded-panel" /> : <GroupAvatar />}
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="flex items-baseline justify-between gap-2">
-          <strong className="mr-auto truncate font-semibold">{bot?.name ?? conversation?.title ?? "Deleted bot"}</strong>
+          <strong className="mr-auto truncate font-semibold">{bot?.name || conversation?.title || (botsKnown ? "Deleted bot" : "Chat")}</strong>
           {working ? (
             <span className="inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium text-busy">
               <Spinner size={10} />

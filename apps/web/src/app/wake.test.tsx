@@ -12,6 +12,10 @@ import { router as appRouter } from "./router.tsx";
 
 afterEach(resetFetch);
 
+// Readiness only: the first render waits on lazy route chunks, which can take
+// over the default 1s under suite load. The signal assertions keep their defaults.
+const ROUTE_READY = { timeout: 4_000 };
+
 it.each([false, true])("counts chat thread requests on paired focus and wake signals (native=%s)", async (native) => {
   let resume: (() => void) | undefined;
   if (native) {
@@ -53,7 +57,7 @@ it.each([false, true])("counts chat thread requests on paired focus and wake sig
     <QueryClientProvider client={client}><ToastProvider><RouterProvider router={router} /></ToastProvider></QueryClientProvider>,
   );
   try {
-    await screen.findAllByRole("article", { name: "Atlas said" });
+    await screen.findAllByRole("article", { name: "Atlas said" }, ROUTE_READY);
     await waitFor(() => expect(client.isFetching()).toBe(0));
     const listed = () => requests.filter((url) => url.pathname === "/api/conversations").length;
     const paths = (start: number) => requests.slice(start).map((url) => url.pathname + url.search).sort();
@@ -96,4 +100,4 @@ it.each([false, true])("counts chat thread requests on paired focus and wake sig
     vi.unstubAllGlobals();
     client.clear();
   }
-});
+}, 10_000);

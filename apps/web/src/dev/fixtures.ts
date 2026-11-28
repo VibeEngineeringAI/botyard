@@ -94,7 +94,10 @@ export const fixtureComputers = (): Computer[] => [
     lastSnapshot: { key: "snap/atlas", at: at(-88), bytes: 48_000_000 },
   }),
   comp("k_juno", "b_juno", "juno-01", "ready", { startedAt: now() - 3_600_000 }),
-  comp("k_pike", "b_pike", "pike-01", "idle", { startedAt: now() - 7_200_000, idleSince: now() - 60_000, shutdownAt: now() + 9 * 60_000 + 41_000 }),
+  comp("k_pike", "b_pike", "pike-01", "idle", {
+    startedAt: now() - 7_200_000, idleSince: now() - 60_000, shutdownAt: now() + 9 * 60_000 + 41_000,
+    image: "alpine-chromium:d108a1442cee06df5c89c0df37ed8052402a203868b1ed87c9ff1905268f5357", updateAvailable: true,
+  }),
 ];
 
 export const fixtureUsers: PublicUser[] = [
@@ -445,6 +448,8 @@ const checkpointsFor = (id: string) =>
   (fixtureCheckpoints[id] ?? []).map((cp) => (isMember() ? forMemberCheckpoint(cp) : cp));
 const forbidden = () => json({ error: { code: "forbidden", message: "Only an admin can do this." } }, 403);
 
+const computerOverrides = new Map<string, Partial<Computer>>();
+const computersFor = (): Computer[] => fixtureComputers().map((c) => ({ ...c, ...computerOverrides.get(c.id) }));
 const readChats = new Set<string>();
 const unreadCounts: Record<string, number> = { c_atlas: 2, c_juno: 1, g_launch: 3 };
 
@@ -516,15 +521,60 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     const b = botsFor().find((x) => x.id === m![1]);
     return b ? json(b) : json({ error: { code: "not_found", message: "That bot doesn't exist." } }, 404);
   }
-  if (p === "/api/computers") return json({ items: opts.empty ? [] : isMember() ? fixtureComputers().map(forMemberComputer) : fixtureComputers() });
+  if (p === "/api/computers") return json({ items: opts.empty ? [] : isMember() ? computersFor().map(forMemberComputer) : computersFor() });
   if (p === "/api/computers/events") return json({ items: [] });
+  if ((m = p.match(/^\/api\/computers\/([^/]+)\/backups$/))) {
+    const image = "alpine-chromium:4289d0616f29e794dde9821c03bb18d039b84683a8bbefa856ebbd542e30f794";
+    return json({ configured: true, retentionDays: 7, items: [{ id: "bak_01fixture", computerId: m[1], at: at(-2 * 24 * 60), image, bytes: 2_147_483_648, storedBytes: 412_000_000 }] });
+  }
+  if ((m = p.match(/^\/api\/computers\/([^/]+)\/backups\/([^/]+)\/restore$/)) && method === "POST") {
+    const c = computersFor().find((x) => x.id === m![1]);
+    if (!c) return json({ error: { code: "not_found", message: "No such computer." } }, 404);
+    const owner = fixtureBots.find((x) => x.id === c.botId)?.createdBy;
+    if (isMember() && owner !== viewer().id) return json({ error: { code: "not_owner", message: "Only the bot's creator or an admin can restore a backup." } }, 403);
+    if (c.state !== "stopped" && c.state !== "failed") return json({ error: { code: "leased", message: "Stop the computer before restoring a backup." } }, 409);
+    const patch: Partial<Computer> = {
+      state: "stopped",
+      lastSnapshot: { key: `computers/${c.id}/disk-${m[2]}.img`, at: Date.now(), bytes: 2_147_483_648, storedBytes: 412_000_000 },
+      updatedAt: Date.now(),
+    };
+    computerOverrides.set(c.id, { ...computerOverrides.get(c.id), ...patch });
+    const restored = { ...c, ...patch };
+    return json(isMember() ? forMemberComputer(restored) : restored);
+  }
+  if ((m = p.match(/^\/api\/computers\/([^/]+)\/update$/)) && method === "POST") {
+    const c = computersFor().find((x) => x.id === m![1]);
+    if (!c) return json({ error: { code: "not_found", message: "No such computer." } }, 404);
+    const force = (JSON.parse(String(init?.body ?? "{}")) as { force?: boolean }).force === true;
+    const owner = fixtureBots.find((x) => x.id === c.botId)?.createdBy;
+    if (force && isMember() && owner !== viewer().id) return json({ error: { code: "not_owner", message: "Only the bot's creator or an admin can force an update." } }, 403);
+    if (c.leases.length && !force) return json({ error: { code: "leased", message: "The computer is in use." } }, 409);
+    if (c.state === "stopped" || c.state === "failed") return json({ outcome: "next-boot", computer: isMember() ? forMemberComputer(c) : c });
+    if (!c.updateAvailable) return json({ outcome: "current", computer: isMember() ? forMemberComputer(c) : c });
+    const stamp = Date.now();
+    const backup = { id: `bak_${stamp}`, computerId: c.id, at: stamp, image: c.image, bytes: 2_147_483_648, storedBytes: 412_000_000 };
+    const patch: Partial<Computer> = {
+      state: "idle",
+      leases: [],
+      updateAvailable: false,
+      image: "alpine-chromium:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      updatedAt: stamp,
+    };
+    computerOverrides.set(c.id, { ...computerOverrides.get(c.id), ...patch });
+    const updated = { ...c, ...patch };
+    return json({ outcome: "updated", computer: isMember() ? forMemberComputer(updated) : updated, backup });
+  }
   if ((m = p.match(/^\/api\/computers\/([^/]+)\/stop$/))) {
-    const c = fixtureComputers().find((x) => x.id === m![1]);
+    const c = computersFor().find((x) => x.id === m![1]);
     const force = (JSON.parse(String(init?.body ?? "{}")) as { force?: boolean }).force === true;
     if (c && c.leases.length && !force) return json({ error: { code: "leased", message: "The computer is in use." } }, 409);
-    return c ? json({ ...c, state: "stopped", leases: [] }) : json({ error: { code: "not_found", message: "No such computer." } }, 404);
+    if (!c) return json({ error: { code: "not_found", message: "No such computer." } }, 404);
+    const patch: Partial<Computer> = { state: "stopped", leases: [] };
+    computerOverrides.set(c.id, { ...computerOverrides.get(c.id), ...patch });
+    const stopped = { ...c, ...patch };
+    return json(isMember() ? forMemberComputer(stopped) : stopped);
   }
-  if (p === "/api/coordinator/policy") return json({ maxConcurrent: 4, idleTimeoutSeconds: 600, evictLruWhenFull: true, snapshotOnShutdown: true, maxLifetimeSeconds: 0, leaseTtlSeconds: 120 });
+  if (p === "/api/coordinator/policy") return json({ maxConcurrent: 4, idleTimeoutSeconds: 600, evictLruWhenFull: true, snapshotOnShutdown: true, maxLifetimeSeconds: 0, leaseTtlSeconds: 120, autoUpdateIdle: true, autoUpdateMaxDiskMiB: 2048 });
   if (p === "/api/providers" || p.startsWith("/api/models/")) {
     if (isMember()) return forbidden();
     if (opts.empty && ["/api/providers", "/api/models/profiles", "/api/models/policies"].includes(p)) return json({ items: [] });
