@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Computer, CoordinatorPolicy } from "@botyard/core";
 import { ApiError, api, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
@@ -85,8 +85,9 @@ export function StopDialog({
       if (r.kind === "stopped") toast.success(`${computer.name} stopped.`);
     },
     onError: (err, { attempt }) => {
-      // The dialog shows its own errors; one closed meanwhile cannot, so say it here.
-      if (attempt.cancelled && err instanceof StopShortfall) toast.error(err.message);
+      // The dialog shows its own errors; one closed or left meanwhile cannot, so say it here. A stop
+      // cancelled before it was sent ends without a request, and Cancel already said so.
+      if (attempt.cancelled && attempt.sent) toast.error(errorMessage(err));
     },
     onSettled: () => void client.invalidateQueries({ queryKey: qk.computers.all }),
   });
@@ -110,6 +111,11 @@ export function StopDialog({
       },
     );
   };
+  // Leaving the page cancels a stop not yet sent, as Cancel does.
+  useEffect(() => () => {
+    if (current.current) current.current.cancelled = true;
+    current.current = null;
+  }, []);
   const close = () => {
     const attempt = current.current;
     current.current = null;

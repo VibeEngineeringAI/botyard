@@ -2,6 +2,7 @@ import { onlineManager } from "@tanstack/react-query";
 import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
+import { StopDialog } from "./StopDialog.tsx";
 import type { Bot, Computer } from "@botyard/core";
 import { setFetch } from "../../lib/api.ts";
 import { renderWithProviders } from "../../test/render.tsx";
@@ -174,5 +175,40 @@ describe("StopDialog offline and online", () => {
     expect(await screen.findByText("atlas-01 stopped.")).toBeTruthy();
     expect(screen.queryByRole("dialog", { name: "Stop atlas-01?" })).toBeNull();
     expect(reached).toHaveLength(1);
+  });
+
+  it("does not send a stop still waiting on the policy when the dialog goes away", async () => {
+    let policy!: (r: Response) => void;
+    const reached: string[] = [];
+    setFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), "http://test").pathname;
+      if (path === "/api/coordinator/policy") return new Promise<Response>((r) => (policy = r));
+      reached.push(`${init?.method ?? "GET"} ${path}`);
+      return Response.json({ ...atlas, state: "stopped", leases: [] });
+    }) as typeof fetch);
+    const user = userEvent.setup();
+    const idle = { ...atlas, state: "idle" as const, leases: [] };
+    const { unmount } = renderWithProviders(<StopDialog computer={idle} defaultSnapshot conversations={new Map()} mayForce open onClose={() => {}} />);
+    const dialog = await screen.findByRole("dialog", { name: "Stop atlas-01?" });
+    await user.click(within(dialog).getByRole("button", { name: "Stop" }));
+    // Navigating away while the policy is read again: nothing was sent yet, and nothing is afterwards.
+    unmount();
+    await act(async () => policy(Response.json({ maxConcurrent: 4, idleTimeoutSeconds: 600, evictLruWhenFull: true, snapshotOnShutdown: true, maxLifetimeSeconds: 0, leaseTtlSeconds: 120 })));
+    await settle();
+    expect(reached).toEqual([]);
+  });
+
+  it("tells of a failure of a stop already sent after the dialog was closed", async () => {
+    let answer!: (r: Response) => void;
+    serve(() => new Promise<Response>((r) => (answer = r)));
+    const { user, dialog } = await openStop();
+    await user.click(within(dialog).getByRole("button", { name: "Stop" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await screen.findByText("The stop request for atlas-01 was already sent, so it may still stop.");
+    await act(async () => answer(apiError(409, "not_running", "The computer powered off but saving its disk failed.")));
+    expect(await screen.findByText("The computer powered off but saving its disk failed.")).toBeTruthy();
   });
 });

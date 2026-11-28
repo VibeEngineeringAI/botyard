@@ -1,7 +1,7 @@
 // A disk change whose only copy is the local disk, the save of it failing at shutdown, and a
 // restart on a fresh data folder (Kubernetes emptyDir): the earlier saved copy comes back, the
 // loss is recorded, and nothing claims the change was recovered. Real SQLite and files.
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, open, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -92,6 +92,30 @@ async function savedOldThenWroteNew(state: Parameters<typeof server>[0], dataDir
 }
 async function snapshotKeys(objects: ObjectStore, id: string) {
   return (await objects.list(`computers/${id}/`)).items.map(item => item.key);
+}
+/** Makes the next database transaction that stages an event of `type` fail once, after (or instead of) committing. */
+function dropOnce(docs: SqliteDocumentStore, type: string, commit: boolean) {
+  const transact = docs.transact.bind(docs);
+  let armed = true;
+  docs.transact = async (pk, ops) => {
+    const hit = armed && ops.some(op => op.type === "put" && (op.data as { type?: unknown } | undefined)?.type === type);
+    if (hit) armed = false;
+    if (!hit || commit) await transact(pk, ops);
+    if (hit) throw new Error("The connection to the database dropped.");
+  };
+}
+/** Makes the next transaction that stages an event of `type` lose its version race: the record changes just before it. */
+function conflictOnce(docs: SqliteDocumentStore, type: string, id: string) {
+  const transact = docs.transact.bind(docs);
+  let armed = true;
+  docs.transact = async (pk, ops) => {
+    if (armed && ops.some(op => op.type === "put" && (op.data as { type?: unknown } | undefined)?.type === type)) {
+      armed = false;
+      const current = (await docs.get(keys.workspace, keys.computer(id)))!;
+      await docs.put(keys.workspace, keys.computer(id), current.data);
+    }
+    await transact(pk, ops);
+  };
 }
 
 it("keeps the last good snapshot when the shutdown save fails, withholds an older start on a fresh data folder, and starts from it only once an admin gives the disk up", async () => {
@@ -508,18 +532,6 @@ describe("a restore that fails or is cut short", () => {
     const latest = (await b.service.stop(lease.computerId)).lastSnapshot!.key;
     return { a, aDir, id: lease.computerId, latest };
   }
-  /** Makes A's next database transaction that stages an event of `type` fail once, after (or instead of) committing. */
-  function dropOnce(docs: SqliteDocumentStore, type: string, commit: boolean) {
-    const transact = docs.transact.bind(docs);
-    let armed = true;
-    docs.transact = async (pk, ops) => {
-      const hit = armed && ops.some(op => op.type === "put" && (op.data as { type?: unknown } | undefined)?.type === type);
-      if (hit) armed = false;
-      if (!hit || commit) await transact(pk, ops);
-      if (hit) throw new Error("The connection to the database dropped.");
-    };
-  }
-
   it("claims nothing when the download fails, and the retry restores the latest snapshot instead of starting the older local disk", async () => {
     const state: State = { sqlite: join(await dir(), "db.sqlite"), objects: await dir(), upload: "ok" };
     const { a, aDir, id, latest } = await latestSavedOnB(state);
@@ -589,5 +601,143 @@ describe("a restore that fails or is cut short", () => {
     const onB = http(b);
     expect((await onB.call("bots/a/computer/start")).status).toBe(200);
     expect((await onB.run("cat /f")).stdout).toBe("unsynced\n");
+  });
+});
+
+describe("markers that must outlast interrupted boots", () => {
+  /** On host A: "SAVED" saved, then "UNSAVED" written and the computer stopped without a save. */
+  async function unsavedLocal(state: State, dataDir: string) {
+    const a = await server(state, dataDir, undefined, "host-a");
+    await a.docs.put(keys.workspace, keys.bot("a"), { id: "a", name: "a", computer: ComputerSpec.parse({}) });
+    let lease = await a.service.acquire("a", holder);
+    await lease.writeFile("/kept", "SAVED");
+    await lease.release();
+    await a.service.stop(lease.computerId);
+    lease = await a.service.acquire("a", holder);
+    await lease.writeFile("/kept", "UNSAVED");
+    await lease.release();
+    await a.service.stop(lease.computerId, { snapshot: false });
+    return { a, id: lease.computerId };
+  }
+  const fresh = async (): Promise<State> => ({ sqlite: join(await dir(), "db.sqlite"), objects: await dir(), upload: "ok" });
+
+  it("keeps its own unsaved disk when the retry of an interrupted claim fails before its own claim commits", async () => {
+    const { a } = await unsavedLocal(await fresh(), await dir());
+    // Boot 1's claim reaches the record, but the process never hears back.
+    dropOnce(a.docs, "booting", true);
+    await expect(a.service.acquire("a", holder)).rejects.toThrow("The connection to the database dropped.");
+    // Boot 2 resumes it and fails before its own claim is recorded.
+    dropOnce(a.docs, "booting", false);
+    await expect(a.service.acquire("a", holder)).rejects.toThrow("The connection to the database dropped.");
+    const lease = await a.service.acquire("a", holder);
+    expect(text(await lease.readFile("/kept"))).toBe("UNSAVED");
+  });
+
+  it("keeps its own unsaved disk when the retry of an interrupted claim loses the record to another write", async () => {
+    const { a, id } = await unsavedLocal(await fresh(), await dir());
+    dropOnce(a.docs, "booting", true);
+    await expect(a.service.acquire("a", holder)).rejects.toThrow("The connection to the database dropped.");
+    conflictOnce(a.docs, "booting", id);
+    await expect(a.service.acquire("a", holder)).rejects.toMatchObject({ code: "not_running" });
+    const lease = await a.service.acquire("a", holder);
+    expect(text(await lease.readFile("/kept"))).toBe("UNSAVED");
+  });
+
+  it("keeps redoing an admin-allowed restore after the retry fails before its own claim commits", async () => {
+    const state = await fresh();
+    const { generation } = await unsyncedOnA(state, await dir());
+    const b = await server(state, await dir(), undefined, "host-b", { BOTYARD_COMPUTER_ABANDON_DISK: `cmp_a:${generation}` });
+    // B's claim is recorded and the process never hears back, so the restored disk was never put in place.
+    dropOnce(b.docs, "booting", true);
+    await expect(b.service.start("a")).rejects.toThrow("The connection to the database dropped.");
+    dropOnce(b.docs, "booting", false);
+    await expect(b.service.start("a")).rejects.toThrow("The connection to the database dropped.");
+    expect((await b.service.start("a")).state).toBe("idle");
+    expect((await http(b).run("cat /f")).stdout).toBe("old\n");
+  });
+
+  it("starts an admin-allowed empty disk after a boot that failed before creating it", async () => {
+    const state = await fresh();
+    const first = await server(state, await dir());
+    await first.docs.put(keys.workspace, keys.bot("a"), { id: "a", name: "a", computer: ComputerSpec.parse({}) });
+    const lease = await first.service.acquire("a", holder);
+    await lease.writeFile("/data", "only copy");
+    await lease.release();
+    await first.service.stop(lease.computerId, { snapshot: false });
+    const { generation } = (await stored(first.docs, lease.computerId)).diskWriter as { generation: string };
+    await first.app.close();
+    const provider = new StubbornProvider();
+    provider.failBoots = 1;
+    const next = await server(state, await dir(), provider, "one", { BOTYARD_COMPUTER_ABANDON_DISK: `${lease.computerId}:${generation}` });
+    await expect(next.service.acquire("a", holder)).rejects.toMatchObject({ code: "boot_failed" });
+    const again = await next.service.acquire("a", holder);
+    await expect(again.readFile("/data")).rejects.toThrow();
+  });
+
+  it("does not keep aside a disk that a start nobody used left matching the snapshot", async () => {
+    const state = await fresh();
+    const aDir = await dir();
+    const a = await server(state, aDir, undefined, "host-a");
+    await a.docs.put(keys.workspace, keys.bot("a"), { id: "a", name: "a", computer: ComputerSpec.parse({}) });
+    let lease = await a.service.acquire("a", holder);
+    await lease.writeFile("/f", "v1");
+    await lease.release();
+    await a.service.stop(lease.computerId);
+    // Started and stopped with nobody using it: the snapshot still holds the disk, so nothing is uploaded.
+    await a.service.start("a");
+    await a.service.stop(lease.computerId);
+    const b = await server(state, await dir(), undefined, "host-b");
+    lease = await b.service.acquire("a", holder);
+    await lease.writeFile("/f", "v2");
+    await lease.release();
+    await b.service.stop(lease.computerId);
+    lease = await a.service.acquire("a", holder);
+    expect(text(await lease.readFile("/f"))).toBe("v2");
+    expect((await readdir(join(aDir, "computers", "cmp_a"))).filter(name => name.startsWith("unsaved-"))).toEqual([]);
+    expect((await a.service.events({ computerId: "cmp_a" })).find(e => e.type === "restored")?.detail).toBeUndefined();
+  });
+
+  it("keeps at most three disks aside per computer, removing the oldest and logging it", async () => {
+    const state = await fresh();
+    const aDir = await dir();
+    const { a, onA, generation } = await unsyncedOnA(state, aDir);
+    const folder = join(aDir, "computers", "cmp_a");
+    // Three disks kept aside earlier, oldest first.
+    for (const [i, name] of ["unsaved-gen_old1.json", "unsaved-gen_old2.json", "unsaved-gen_old3.json"].entries()) {
+      await writeFile(join(folder, name), "[]");
+      await utimes(join(folder, name), 1_000 + i, 1_000 + i);
+    }
+    const b = await server(state, await dir(), undefined, "host-b", { BOTYARD_COMPUTER_ABANDON_DISK: `cmp_a:${generation}` });
+    const onB = http(b);
+    expect((await onB.call("bots/a/computer/start")).status).toBe(200);
+    await onB.run("echo from-b > /g");
+    expect((await onB.call("computers/cmp_a/stop", { force: true })).data.state).toBe("stopped");
+    const log = vi.spyOn(a.app.ctx, "log");
+    // A starts from B's save and keeps its own unsaved disk aside: the oldest earlier one goes.
+    expect((await onA.call("bots/a/computer/start")).status).toBe(200);
+    const kept = (await readdir(folder)).filter(name => name.startsWith("unsaved-") && !name.endsWith(".etag")).sort();
+    expect(kept).toEqual([`unsaved-${generation}.json`, "unsaved-gen_old2.json", "unsaved-gen_old3.json"].sort());
+    expect(log).toHaveBeenCalledWith("coordinator", expect.stringContaining("removed the oldest disk kept aside"), expect.objectContaining({ computerId: "cmp_a", removed: "unsaved-gen_old1.json" }));
+  });
+
+  it("syncs its markers to the volume only for real disks", async () => {
+    const probe = await open(join(await dir(), "probe"), "w");
+    const sync = vi.spyOn(Object.getPrototypeOf(probe) as { sync(): Promise<void> }, "sync");
+    await probe.close();
+    try {
+      const state = await fresh();
+      const mock = await server(state, await dir());
+      await mock.docs.put(keys.workspace, keys.bot("a"), { id: "a", name: "a", computer: ComputerSpec.parse({}) });
+      const lease = await mock.service.acquire("a", holder);
+      await lease.release();
+      await mock.service.stop(lease.computerId);
+      expect(sync).not.toHaveBeenCalled();
+      // A provider standing in for one with real disks.
+      const real = Object.assign(new StubbornProvider(), { name: "unkernel" as const });
+      const other = await server(await fresh(), await dir(), real, "two", { BOTYARD_COMPUTER_MIN_FREE_MIB: "0" });
+      await other.docs.put(keys.workspace, keys.bot("a"), { id: "a", name: "a", computer: ComputerSpec.parse({}) });
+      await (await other.service.acquire("a", holder)).release();
+      expect(sync).toHaveBeenCalled();
+    } finally { sync.mockRestore(); }
   });
 });

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import type { Stats } from "node:fs";
-import { mkdir, open, readdir, readFile, readlink, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import { lstat, mkdir, open, readdir, readFile, readlink, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import {
   ConditionFailedError, CoordinatorError, CoordinatorPolicy, DEFAULT_COMPUTER_DISK_MIB, computerIdForBot, keys, newId,
@@ -35,7 +35,8 @@ type StoredComputer = Computer & {
   /**
    * Set by each boot and written beside the local disk before the guest starts, so only the
    * host whose guest last wrote the disk holds a local copy carrying this value. A snapshot
-   * ETag stamp cannot show that: every host that restored a snapshot carries its stamp.
+   * ETag stamp cannot show that: every host that restored a snapshot carries its stamp. A backup
+   * restore sets a generation of no host (`hostId` empty): the restored copy is on no local disk.
    */
   diskWriter?: { generation: string; hostId: string };
 };
@@ -44,6 +45,8 @@ type Admission = (doc: ComputerDoc, policy: CoordinatorPolicy) => Promise<void>;
 type StopOptions = Parameters<ComputerCoordinator["stop"]>[1];
 const ws = keys.workspace;
 const hostTimeout = 30_000;
+/** Most disks one computer keeps aside with unsaved changes (`unsaved-*` in its folder) before the oldest is removed. */
+const maxKeptDisks = 3;
 /** Longest a single command may run. Longer work runs in the background inside the guest. */
 export const maxExecMs = 10 * 60_000;
 /**
@@ -144,43 +147,70 @@ function stampMatches(stamp: string, key: string, etag: string) {
 async function clearWorkingCopies(image: string) {
   const prefix = basename(image) + ".";
   for (const name of await readdir(dirname(image))) {
-    if (name.startsWith(prefix) && !["etag", "generation", "saved", "pending"].includes(name.slice(prefix.length))) await rm(join(dirname(image), name), { force: true });
+    const rest = name.slice(prefix.length);
+    if (name.startsWith(prefix) && !["etag", "generation", "saved"].includes(rest) && !/^claim-\w+$/.test(rest)) await rm(join(dirname(image), name), { force: true });
   }
 }
 const generationFile = (image: string) => image + ".generation";
 /** The generation whose disk, powered off, is wholly in object storage. */
 const savedFile = (image: string) => image + ".saved";
-/** A generation this host is claiming in the record and has not yet started writing under (a `Claim`). */
-const pendingFile = (image: string) => image + ".pending";
 /**
- * A boot's claim on the disk, written beside it before the record names its generation: where the
- * boot starts from and, when that is a file already (the local disk it keeps, or the checked download
- * it is about to move into place), the file's inode. A rename keeps the inode, so after an interruption
- * the claim vouches only for the very file it named: a replacement that never finished cannot pass
- * the older disk off as the new one.
+ * A boot's claim on the disk, one file per generation, written beside it before the record names that
+ * generation: where the boot starts from and, when that is a file already (the local disk it keeps,
+ * or the checked download it is about to move into place), the file's inode. A rename keeps the
+ * inode, so after an interruption a claim vouches only for the very file it named: a replacement that
+ * never finished cannot pass the older disk off as the new one. A later boot writes a claim of its
+ * own and leaves earlier ones be, so whichever generation the record ends up naming keeps its claim.
+ * Claims go once a guest has booted on the disk `.generation` names.
  */
-type Claim = { generation: string; from: "local" | "snapshot" | "empty"; ino?: number };
+type Claim = { from: "local" | "snapshot" | "empty"; ino?: string };
+const claimFile = (image: string, generation: string) => `${image}.claim-${generation}`;
 /** A snapshot fetched and checked beside the disk, not yet in its place. */
-type Download = { path: string; stamp: string; ino: number; discard(): Promise<void> };
-async function readClaim(disk: string) {
-  const raw = await readMarker(pendingFile(disk));
+type Download = { path: string; stamp: string; ino: string; discard(): Promise<void> };
+/** The disk file itself, never what a link there points to, with an inode number that fits; undefined when there is none. */
+async function fileAt(path: string): Promise<BigIntStats | undefined> {
+  try { return await lstat(path, { bigint: true }); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+async function readClaim(disk: string, generation: string) {
+  const raw = await readMarker(claimFile(disk, generation));
   return raw === undefined ? undefined : JSON.parse(raw) as Claim;
 }
-/** Whether the file at `disk` is the one this generation names: written under it, or claimed for it. */
-async function isWritersDisk(disk: string, generation: string, present: Stats) {
-  if (await readMarker(generationFile(disk)) === generation) return true;
-  const claim = await readClaim(disk);
-  return claim?.generation === generation && claim.ino === present.ino;
+/** Removes this disk's claims, but for the one of `keep` (which the record may still name). */
+async function dropClaims(disk: string, keep?: string) {
+  const prefix = basename(disk) + ".claim-";
+  for (const name of await readdir(dirname(disk))) {
+    if (name.startsWith(prefix) && /^\w+$/.test(name.slice(prefix.length)) && name.slice(prefix.length) !== keep) await rm(join(dirname(disk), name), { force: true });
+  }
 }
-/** Writes a small marker so that it survives power loss once this returns: temporary file, fsync, rename, fsync of the folder. */
-async function writeDurably(path: string, content: string) {
+/** Whether the file at `disk` is the one this generation names: written under it, or claimed for it. */
+async function isWritersDisk(disk: string, generation: string, present: BigIntStats) {
+  if (await readMarker(generationFile(disk)) === generation) return true;
+  const claim = await readClaim(disk, generation);
+  return claim?.ino !== undefined && claim.ino === present.ino.toString();
+}
+/** Whether anything this version writes beside a disk is there: such a disk is not one from before disk writers. */
+async function hasMarkers(disk: string) {
+  const prefix = basename(disk) + ".";
+  return (await readdir(dirname(disk))).some(name => name.startsWith(prefix) && /^(generation|saved|claim-\w+)$/.test(name.slice(prefix.length)));
+}
+/**
+ * Writes a small marker: temporary file, then rename. With `sync` (real disks) it survives power loss
+ * once this returns: the file and the folder are fsynced. The mock's disks are scratch files, so their
+ * markers skip that.
+ */
+async function writeMarkerFile(path: string, content: string, sync: boolean) {
   const tmp = path + ".tmp";
   const file = await open(tmp, "w", 0o600);
   try {
     await file.writeFile(content);
-    await file.sync();
+    if (sync) await file.sync();
   } finally { await file.close(); }
   await rename(tmp, path);
+  if (!sync) return;
   const folder = await open(dirname(path), "r");
   try { await folder.sync(); } finally { await folder.close(); }
 }
@@ -525,12 +555,17 @@ export class Coordinator implements ComputerCoordinator {
     const disk = await stat(this.path(id), { throwIfNoEntry: false });
     return disk && disk.size < wantedDiskMiB(bot) * MiB ? disk.blocks * 512 : 0;
   }
+  /** Writes a marker beside a disk, durably when the disk is a real one. */
+  private marker(path: string, content: string) {
+    return writeMarkerFile(path, content, this.provider.name === "unkernel");
+  }
   /**
    * Called before a restored snapshot (or an empty disk) takes the local disk's place. Unless that
    * disk is known to be wholly saved (its generation was saved powered off), it may hold the only
    * copy of changes, so it is renamed aside on the same file system rather than replaced. Disks
    * from before generations were recorded have no proof either way and are kept too. An admin
    * removes a kept disk once recovered or not needed; deleting the computer removes its folder.
+   * At most `maxKeptDisks` stay: keeping one more removes the oldest other, and logs it.
    */
   private async keepUnsaved(id: string, disk: string) {
     if (!await stat(disk, { throwIfNoEntry: false })) return undefined;
@@ -545,7 +580,23 @@ export class Coordinator implements ComputerCoordinator {
     // Its stamp named the snapshot it came from; kept with it as evidence, and so it cannot vouch for the restored disk.
     await rename(disk + ".etag", kept + ".etag").catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
     this.ctx.log("coordinator", "kept a local disk with unsaved changes before replacing it", { computerId: id, kept });
+    await this.pruneKept(id, kept);
     return kept;
+  }
+  /** Removes the disks kept aside before `newest` beyond the most a computer keeps, oldest written first. */
+  private async pruneKept(id: string, newest: string) {
+    const folder = dirname(newest);
+    const others: { name: string; at: number }[] = [];
+    for (const name of await readdir(folder)) {
+      if (!name.startsWith("unsaved-") || name.endsWith(".etag") || name === basename(newest)) continue;
+      others.push({ name, at: (await stat(join(folder, name))).mtimeMs });
+    }
+    others.sort((a, b) => b.at - a.at || b.name.localeCompare(a.name));
+    for (const { name } of others.slice(maxKeptDisks - 1)) {
+      await rm(join(folder, name), { force: true });
+      await rm(join(folder, name + ".etag"), { force: true });
+      this.ctx.log("coordinator", `removed the oldest disk kept aside with unsaved changes, so at most ${maxKeptDisks} are kept`, { computerId: id, removed: name });
+    }
   }
   /** Computers whose unsaved latest disk an admin chose to give up (BOTYARD_COMPUTER_ABANDON_DISK=<id>:<generation or legacy>,...). */
   private abandoned(id: string, generation: string) {
@@ -559,7 +610,7 @@ export class Coordinator implements ComputerCoordinator {
    */
   private async planDisk(doc: ComputerDoc, disk: string): Promise<{ from: "local" | "snapshot" | "empty"; note?: string }> {
     const { id, diskWriter: writer, lastSnapshot } = doc.data;
-    const present = await stat(disk, { throwIfNoEntry: false });
+    const present = await fileAt(disk);
     const clean = Boolean(doc.data.snapshotCurrent && lastSnapshot);
     // Never booted to the end (each successful boot sets `diskMiB`) and never saved: no guest has written anything to lose.
     if (!lastSnapshot && doc.data.diskMiB === undefined) return { from: present ? "local" : "empty" };
@@ -567,15 +618,17 @@ export class Coordinator implements ComputerCoordinator {
       if (present && await isWritersDisk(disk, writer.generation, present)) return { from: "local" };
       // A boot here claimed the disk and stopped before its new disk was in place (the file there, if
       // any, is not the one it claimed for): replace it again, from the same source.
-      const claim = await readClaim(disk);
-      if (claim?.generation === writer.generation && claim.from !== "local") return { from: claim.from };
+      const claim = await readClaim(disk, writer.generation);
+      if (claim && claim.from !== "local") return { from: claim.from };
     }
+    // The rule from before disk writers applies only to a disk this version never wrote beside.
+    const legacy = !writer && present && !await hasMarkers(disk);
     if (clean) {
       // A disk from before generations were recorded that still matches the snapshot saves a download.
-      if (!writer && present && await this.stampCurrent(doc, disk)) return { from: "local" };
+      if (legacy && await this.stampCurrent(doc, disk)) return { from: "local" };
       return { from: "snapshot" };
     }
-    if (!writer && present) {
+    if (legacy) {
       // Recorded before generations: the stamp rule this server used before. Sound when one server
       // ran the computer, as the chart enforces; a newer snapshot replaces the disk and the disk is kept aside.
       return { from: await this.stampCurrent(doc, disk) ? "local" : "snapshot" };
@@ -603,7 +656,10 @@ export class Coordinator implements ComputerCoordinator {
     // whole disk: saved powered off, or restored from a backup, since this host last had it.
     if (stamp === undefined) return !doc.data.snapshotCurrent;
     const info = await this.ctx.objects.head(doc.data.lastSnapshot.key);
-    return !info || stampMatches(stamp, doc.data.lastSnapshot.key, info.etag);
+    // Gone from the store: the local disk is all there is, unless the record says the snapshot held all
+    // of it, when the restore then says plainly that it is missing.
+    if (!info) return !doc.data.snapshotCurrent;
+    return stampMatches(stamp, doc.data.lastSnapshot.key, info.etag);
   }
   /**
    * Fetches the record's snapshot into a working copy beside the disk and checks its size and
@@ -639,7 +695,7 @@ export class Coordinator implements ComputerCoordinator {
       // Snapshots from before checksums were recorded have none; their size was checked above.
       if (expected === undefined) this.ctx.log("coordinator", "restoring a snapshot that has no checksum", { computerId: doc.data.id });
       else if (sha256 !== expected) throw new Error("The saved disk does not match its checksum, so it was not restored.");
-      const { ino } = await stat(tmp);
+      const ino = (await fileAt(tmp))!.ino.toString();
       // Its room stays reserved until the copy is in place or gone.
       return { path: tmp, stamp: stampOf(snapshot.key, saved.etag), ino, discard: async () => { release?.(); await rm(tmp, { force: true }); } };
     } catch (error) {
@@ -716,9 +772,12 @@ export class Coordinator implements ComputerCoordinator {
     // The fence: this host claims the disk in the record (on its version) before it changes it. The
     // computer stays clean only while nobody leases it (a lease marks it dirty before any command runs)
     // until a powered-off save. The claim lets this host recognise its own claim if it stops between
-    // writing it and the record, and names the one file it vouches for (see `Claim`).
-    const claim: Claim = { generation, from: plan.from, ino: download?.ino ?? (plan.from === "local" ? (await stat(disk)).ino : undefined) };
-    await writeDurably(pendingFile(disk), JSON.stringify(claim));
+    // writing it and the record, and names the one file it vouches for (see `Claim`). Claims of earlier
+    // boots stay, unless the record names none of them: until this one commits, it may still name one.
+    await dropClaims(disk, doc.data.diskWriter?.generation);
+    const ino = download?.ino ?? (plan.from === "local" ? (await fileAt(disk))!.ino.toString() : undefined);
+    const claim: Claim = { from: plan.from, ...(ino !== undefined ? { ino } : {}) };
+    await this.marker(claimFile(disk, generation), JSON.stringify(claim));
     try {
       doc = await this.save(doc, { ...offline, provider: this.provider.name, state: "booting", hostId: this.ctx.config.hostId,
         error: undefined, memoryMiB: bot.computer.memoryMiB, distro: bot.computer.distro,
@@ -727,7 +786,8 @@ export class Coordinator implements ComputerCoordinator {
     } catch (error) {
       // Any other failure may have committed the claim, which then still names only the file it vouches for.
       if (!(error instanceof ConditionFailedError)) throw error;
-      await rm(pendingFile(disk), { force: true });
+      // Refused, so the record surely does not name this claim; any earlier one it may name stays.
+      await rm(claimFile(disk, generation), { force: true });
       throw foreign((await this.required(id)).data);
     }
     let guest: Guest | undefined;
@@ -742,9 +802,10 @@ export class Coordinator implements ComputerCoordinator {
         if (kept) notes.push(`This server's own disk held changes that were never saved. It was kept as ${basename(kept)} beside the new disk for an admin to recover.`);
         if (plan.from === "snapshot" || kept || notes.length) doc = await this.save(doc, { unsavedSince: undefined }, "restored", notes.join(" ") || undefined);
       }
-      // Before the guest can write: from here this host's disk is the one the record names.
-      await writeDurably(generationFile(disk), generation);
-      await rm(pendingFile(disk), { force: true });
+      // Before the guest can write: from here this host's disk is the one the record names. The claim
+      // stays until the guest is up: an empty disk is created only by the boot, and a boot that fails
+      // before that must leave a retry knowing to create it.
+      await this.marker(generationFile(disk), generation);
       await rm(savedFile(disk), { force: true });
       await this.heartbeatHost();
       const diskMiB = wantedDiskMiB(bot);
@@ -754,6 +815,7 @@ export class Coordinator implements ComputerCoordinator {
       if (this.closing) throw unavailable();
       this.booting.delete(id);
       this.guests.set(id, guest);
+      await dropClaims(disk);
       const instance = guest;
       void guest.exited.then(reason => this.serial(id, async () => {
         if (this.guests.get(id) !== instance) return;
@@ -967,7 +1029,7 @@ export class Coordinator implements ComputerCoordinator {
     // restore the record's older snapshot over this newer local disk.
     await writeFile(disk + ".etag", stampOf(key, info.etag), { mode: 0o600 });
     // Powered off, the disk this generation wrote is now wholly saved: restoring over it loses nothing.
-    if (savedGeneration !== undefined) await writeDurably(savedFile(disk), savedGeneration);
+    if (savedGeneration !== undefined) await this.marker(savedFile(disk), savedGeneration);
     if (previous && previous !== key) {
       // Left behind on failure; removing the computer clears its whole prefix.
       await this.ctx.objects.delete(previous).catch(() => this.ctx.log("coordinator", "could not remove a replaced snapshot", { computerId: doc.data.id }));
@@ -1018,7 +1080,7 @@ export class Coordinator implements ComputerCoordinator {
     const writer = doc.data.diskWriter;
     if (!writer) return false;
     const disk = this.path(doc.data.id);
-    const present = await stat(disk, { throwIfNoEntry: false });
+    const present = await fileAt(disk);
     return present !== undefined && await isWritersDisk(disk, writer.generation, present);
   }
   /**
@@ -1282,11 +1344,12 @@ export class Coordinator implements ComputerCoordinator {
       const previous = doc.data.lastSnapshot?.key;
       let restored;
       try {
-        // Nobody has leased the computer since: the copy holds its whole disk. No host's local disk
-        // is that disk, so the record names no writer: every host restores the copy at its next boot.
+        // Nobody has leased the computer since: the copy holds its whole disk. No host's local disk is
+        // that disk, so the record names a generation no host's disk carries (and not none, which would
+        // let a disk from before disk writers stand in by its stamp): every host restores the copy.
         restored = await this.save(doc, {
           lastSnapshot: { key, bytes: manifest.bytes, storedSha256: manifest.storedSha256, storedBytes: info.size, at: this.ctx.now() },
-          snapshotCurrent: true, error: undefined, unsavedSince: undefined, diskWriter: undefined,
+          snapshotCurrent: true, error: undefined, unsavedSince: undefined, diskWriter: { generation: newId("gen", this.ctx.now()), hostId: "" },
         }, "restored", "Disk restored from a backup taken before an update.");
       } catch (error) {
         if (!(error instanceof ConditionFailedError)) throw error;
@@ -1409,6 +1472,10 @@ export class Coordinator implements ComputerCoordinator {
         // Coded so the API returns this sentence rather than a bare server error.
         throw new CoordinatorError("not_running", error, { cause });
       }
+    } else if (doc.data.snapshotCurrent && doc.data.lastSnapshot && await this.localDiskIsLatest(doc)) {
+      // Powered off and nobody leased it since that snapshot, which so holds this disk: say so beside it,
+      // as a save would, or a later restore over it would keep it aside as if it held unsaved changes.
+      await this.marker(savedFile(this.path(id)), doc.data.diskWriter!.generation);
     }
     return computerView((await this.save(doc, { ...offline, state: "stopped" }, "stopped")).data);
   }

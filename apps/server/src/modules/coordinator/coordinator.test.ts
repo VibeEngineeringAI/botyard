@@ -712,6 +712,57 @@ it("keeps aside a disk with unsaved changes when a backup is restored over it on
   expect(Buffer.from(await lease.readFile("/home/user/notes")).toString()).toBe("backed up");
 });
 
+it("does not let a host's own newer disk pass for a restored backup through an old-style stamp", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const bucket = new MemoryObjectStore({ now: f.now });
+  const one = await f.host("one", false, { store: bucket, retentionMs: week });
+  const two = await f.host("two", false, { store: bucket, retentionMs: week });
+  let lease = await one.service.acquire("a", holder);
+  await lease.writeFile("/home/user/notes", "backed up");
+  await lease.release();
+  one.mock.imageVersion = 2;
+  const { backup } = await one.service.update!("cmp_a");
+  lease = await one.service.acquire("a", holder);
+  await lease.writeFile("/home/user/notes", "CORRUPT");
+  await lease.release();
+  await one.service.stop("cmp_a", { snapshot: false });
+  // A stamp as servers before #17 wrote it, the etag alone: here the one the restored copy gets,
+  // as S3 gives the same bytes the same MD5 etag.
+  await writeFile(join(one.dataDir, "computers", "cmp_a", "mock-disk.json.etag"), "E1", { mode: 0o600 });
+  const restored = (await two.service.restoreBackup!("cmp_a", backup!.id)).lastSnapshot!.key;
+  const head = f.objects.head.bind(f.objects);
+  vi.spyOn(f.objects, "head").mockImplementation(async key => {
+    const info = await head(key);
+    return info && key === restored ? { ...info, etag: "E1" } : info;
+  });
+  lease = await one.service.acquire("a", holder);
+  expect(Buffer.from(await lease.readFile("/home/user/notes")).toString()).toBe("backed up");
+  await lease.release();
+  // Its stop saves the restored disk, not the one it replaced.
+  await one.service.stop("cmp_a");
+  const three = await f.host("three");
+  expect(Buffer.from(await (await three.service.acquire("a", holder)).readFile("/home/user/notes")).toString()).toBe("backed up");
+});
+
+it("does not boot a local disk in place of a current snapshot that cannot be found", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const one = await f.host("one");
+  const lease = await one.service.acquire("a", holder);
+  await lease.writeFile("/home/user/notes", "saved");
+  await lease.release();
+  const stopped = await one.service.stop(lease.computerId);
+  // As a server from before disk writers left it: no writer in the record, no markers beside the disk.
+  const record = (await f.docs.get<Record<string, unknown>>(keys.workspace, keys.computer(lease.computerId)))!;
+  const { diskWriter: _writer, ...legacy } = record.data;
+  await f.docs.put(keys.workspace, record.sk, legacy);
+  const folder = join(one.dataDir, "computers", lease.computerId);
+  for (const name of await readdir(folder)) if (!["mock-disk.json", "mock-disk.json.etag"].includes(name)) await rm(join(folder, name));
+  await f.objects.delete(stopped.lastSnapshot!.key);
+  await expect(one.service.acquire("a", holder)).rejects.toMatchObject({ code: "boot_failed", message: expect.stringContaining("The saved disk was not found.") });
+});
+
 it("refuses a backup that does not match its manifest and leaves nothing behind", async () => {
   const f = cluster();
   await f.bot("a");
