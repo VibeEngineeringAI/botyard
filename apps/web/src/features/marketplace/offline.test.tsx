@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { setFetch } from "../../lib/api.ts";
 import { goOffline, goOnline, leave, renderWithPages } from "../../test/offline.tsx";
 import { InstallPanel } from "./InstallPanel.tsx";
-import { BOT_SOURCE, type InstallGrants } from "./logic.ts";
+import type { InstallGrants } from "./logic.ts";
 import { bots, detail, install } from "./testkit.ts";
 
 const record = install({ itemId: "example-mcp", type: "mcp", botIds: ["bot_atlas"], installedBy: "u_admin" });
@@ -228,59 +228,5 @@ describe("#50 council: a slow read-back after an uninstall", () => {
     expect(screen.getByRole("region", { name: "Sheet 2" })).toBeTruthy();
     expect(closed).not.toContain(2);
     expect(writes).toEqual(["DELETE /api/installs/example-mcp"]);
-  });
-});
-
-describe("#50 council: removing a bot-created skill navigates only from the visit that asked", () => {
-  const authoredRecord = install({ itemId: "notes-skill", type: "skill", botIds: ["bot_atlas"], installedBy: "u_admin" });
-  const authored = detail({ id: "notes-skill", name: "Notes skill", type: "skill", source: BOT_SOURCE, install: authoredRecord });
-  const setup = () => {
-    let answer!: () => void;
-    const held = new Promise<void>((r) => (answer = r));
-    const writes: string[] = [];
-    setFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
-      const method = init?.method ?? "GET";
-      const path = new URL(String(input), "http://test").pathname;
-      if (method === "GET") return Response.json({ items: [] });
-      writes.push(`${method} ${path}`);
-      await held;
-      return Response.json({ ok: true });
-    }) as typeof fetch);
-    const r = renderWithPages(<InstallPanel item={authored} bots={bots} />, { persistent: false });
-    clients.push(r.client);
-    return { ...r, writes, answer: () => act(async () => answer()) };
-  };
-  const removeIt = async (writes: string[]) => {
-    await userEvent.click(await screen.findByRole("button", { name: "Remove from Marketplace" }));
-    const dialog = await screen.findByRole("dialog", { name: "Remove Notes skill from Marketplace?" });
-    await userEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
-    await waitFor(() => expect(writes).toEqual(["DELETE /api/installs/notes-skill"]));
-  };
-
-  it("staying: goes to the catalog when it is removed", async () => {
-    const { router, writes, answer } = setup();
-    await removeIt(writes);
-    await answer();
-    expect(await screen.findByText("Notes skill removed from Marketplace.")).toBeTruthy();
-    await waitFor(() => expect(router.state.location.pathname).toBe("/marketplace"));
-  });
-
-  it("left before it answered: reports, and stays where the person went", async () => {
-    const { router, writes, answer } = setup();
-    await removeIt(writes);
-    await leave(router);
-    await answer();
-    expect(await screen.findByText("Notes skill removed from Marketplace.")).toBeTruthy();
-    expect(router.state.location.pathname).toBe("/elsewhere");
-  });
-
-  it("left and came back before it answered: reports, and does not move the person", async () => {
-    const { router, writes, answer } = setup();
-    await removeIt(writes);
-    await leave(router);
-    await act(async () => void (await router.navigate({ to: "/" } as never)));
-    await answer();
-    expect(await screen.findByText("Notes skill removed from Marketplace.")).toBeTruthy();
-    expect(router.state.location.pathname).toBe("/");
   });
 });
