@@ -875,14 +875,32 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
   };
 }
 
+/** The turn `requestStop` would stop: the bot answering now, and when the turn began (absent on locks it cannot tell for). */
+export interface RunningTurn {
+  botId?: string;
+  startedAt?: number;
+}
+
+/** A turn's start, from its holder id (`holder#turn_<newId>`, time-sortable). */
+function turnStartedAt(holder: string): number | undefined {
+  return /^holder#turn_[0-9a-hjkmnp-tv-z]{26}$/.test(holder) ? idTime(holder) : undefined;
+}
+
 /**
  * Asks the turn running in a conversation to stop, whichever server process
- * runs it. False when no turn is running. The caller checks who may ask.
+ * runs it. False when no turn is running, or when `only` turns the running
+ * one down. `only` is asked about the very turn the request names, so a caller
+ * that wants one kind of turn stopped (one bot's, one begun before some time)
+ * never stops another that took the lock meanwhile. The caller checks who may ask.
  */
-export async function requestStop(ctx: AppContext, conversationId: string, userId: string): Promise<boolean> {
+export async function requestStop(ctx: AppContext, conversationId: string, userId: string, only?: (turn: RunningTurn) => boolean): Promise<boolean> {
   const pk = keys.messages(conversationId);
   const lock = await ctx.docs.get<LockRecord>(pk, LOCK_SK);
   if (!lock?.data.holder) return false;
+  if (only) {
+    const startedAt = turnStartedAt(lock.data.holder);
+    if (!only({ ...(lock.data.botId ? { botId: lock.data.botId } : {}), ...(startedAt !== undefined ? { startedAt } : {}) })) return false;
+  }
   const at = ctx.now();
   await ctx.docs.put<StopRecord>(pk, STOP_SK, { holder: lock.data.holder, by: userId, at }, { expiresAt: at + STOP_TTL_MS });
   // The holder reads the request when it hears this (see `tryLock`).

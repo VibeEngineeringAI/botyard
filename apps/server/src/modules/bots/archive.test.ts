@@ -53,7 +53,7 @@ describe("archiving a bot", () => {
     await h.call("POST", `bots/${bot.id}/archive`, undefined, 403, bob);
     const archived = await h.call("POST", `bots/${bot.id}/archive`, undefined, 200, alice);
     expect(archived.archived).toEqual({ at: T0, by: "alice", byName: "alice", purgeAt: T0 + BOT_ARCHIVE_RETENTION_MS });
-    expect(stops).toEqual([{ id: `cmp_${bot.id}`, options: { force: true, snapshot: true, reason: "bot-archived" } }]);
+    expect(stops).toEqual([{ id: `cmp_${bot.id}`, options: { force: true, snapshot: true, reason: "bot-archived", whileArchived: T0 } }]);
     expect(await routine(h, "rtn_on")).toMatchObject({ enabled: false, pausedByArchive: true });
     expect(await routine(h, "rtn_on")).not.toHaveProperty("nextRunAt");
     expect(await routine(h, "rtn_off")).not.toHaveProperty("pausedByArchive");

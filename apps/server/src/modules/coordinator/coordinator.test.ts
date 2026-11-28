@@ -801,3 +801,54 @@ it("serves the backup routes", async () => {
   vi.spyOn(bucket, "list").mockRejectedValueOnce(new Error("Bucket unreachable."));
   expect(await call("/backups")).toMatchObject({ status: 502, data: { error: { code: "backup_failed", message: "The backup bucket could not be read. Try again later." } } });
 });
+
+it("stops a computer for an archive only while its bot is still in that archive", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const { service } = await f.host("one");
+  const lease = await service.acquire("a", holder);
+  const bot = (await f.docs.get<Record<string, unknown>>(keys.workspace, keys.bot("a")))!.data;
+  const archived = { at: 5, by: "u", byName: "U", purgeAt: 10 };
+
+  // Not archived, or archived another time: left running, leases and all.
+  await expect(service.stop(lease.computerId, { force: true, whileArchived: 5 })).rejects.toMatchObject({ code: "superseded" });
+  await f.docs.put(keys.workspace, keys.bot("a"), { ...bot, archived: { ...archived, at: 6 } });
+  await expect(service.stop(lease.computerId, { force: true, whileArchived: 5 })).rejects.toMatchObject({ code: "superseded" });
+  expect(await service.get(lease.computerId)).toMatchObject({ state: "busy", leases: [expect.objectContaining({ id: lease.leaseId })] });
+
+  // A restore that lands after the coordinator read the bot fails the stop's write.
+  await f.docs.put(keys.workspace, keys.bot("a"), { ...bot, archived });
+  const get = f.docs.get.bind(f.docs);
+  let restore = true;
+  vi.spyOn(f.docs, "get").mockImplementation(async (pk, sk) => {
+    const doc = await get(pk, sk);
+    if (restore && sk === keys.bot("a")) {
+      restore = false;
+      await f.docs.put(keys.workspace, keys.bot("a"), bot);
+    }
+    return doc as never;
+  });
+  await expect(service.stop(lease.computerId, { force: true, whileArchived: 5 })).rejects.toThrow();
+  expect((await service.get(lease.computerId))?.state).toBe("busy");
+  vi.restoreAllMocks();
+
+  // Still in it: stopped.
+  await f.docs.put(keys.workspace, keys.bot("a"), { ...bot, archived });
+  expect(await service.stop(lease.computerId, { force: true, snapshot: true, whileArchived: 5 })).toMatchObject({ state: "stopped" });
+});
+
+it("answers a stop bound to an archive the same on every host, and leaves another host's computer to it", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const one = await f.host("one");
+  const two = await f.host("two");
+  const lease = await one.service.acquire("a", holder);
+  const bot = (await f.docs.get<Record<string, unknown>>(keys.workspace, keys.bot("a")))!.data;
+  // Restored: the other host says so, rather than that the computer runs elsewhere.
+  await expect(two.service.stop(lease.computerId, { force: true, whileArchived: 5 })).rejects.toMatchObject({ code: "superseded" });
+  // Still archived: it is not this host's to stop; its own host's sweep stops it.
+  await f.docs.put(keys.workspace, keys.bot("a"), { ...bot, archived: { at: 5, by: "u", byName: "U", purgeAt: 10 } });
+  await expect(two.service.stop(lease.computerId, { force: true, whileArchived: 5 })).rejects.toMatchObject({ code: "not_running" });
+  await one.service.tick();
+  expect((await one.service.get(lease.computerId))?.state).toBe("stopped");
+});

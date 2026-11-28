@@ -6,7 +6,7 @@
  */
 import { tool, type ToolSet } from "ai";
 import { z } from "zod";
-import { keys, type Bot, type BotSetup, type TextModel } from "@botyard/core";
+import { botUpdatedAt, keys, type Bot, type BotSetup, type TextModel } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { update } from "../../lib/http.ts";
 
@@ -131,7 +131,7 @@ export async function saveInstructions(ctx: AppContext, botId: string, written: 
   const saved = await update<Bot>(ctx.docs, keys.workspace, keys.bot(botId), (bot) => {
     // Gone, or archived since the review started: what is restored should be what was archived.
     if (!bot || bot.archived) return null;
-    const now = ctx.now();
+    const now = botUpdatedAt(bot, ctx.now());
     return {
       ...bot,
       instructions: written.instructions,

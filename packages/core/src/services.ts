@@ -53,8 +53,14 @@ export interface ComputerCoordinator {
   getForBot(botId: string): Promise<Computer | null>;
   /** Boots the bot's computer without taking a lease. It will idle out per the policy. */
   start(botId: string): Promise<Computer>;
-  /** Stops a computer. Rejects with CoordinatorError("leased") if it is leased, unless `force`. */
-  stop(computerId: string, options?: { force?: boolean; snapshot?: boolean; reason?: string }): Promise<Computer>;
+  /**
+   * Stops a computer. Rejects with CoordinatorError("leased") if it is leased, unless `force`.
+   * `whileArchived`: stop only while the computer's bot is still in the archive made at that time
+   * (its `archived.at`), checked in the same write that starts the stop, so a stop meant for an
+   * archive never takes the computer (or the leases) of a bot restored since. Rejects with
+   * CoordinatorError("superseded") when the bot is not in that archive any more.
+   */
+  stop(computerId: string, options?: { force?: boolean; snapshot?: boolean; reason?: string; whileArchived?: number }): Promise<Computer>;
   /** Saves the data disk to object storage now. */
   snapshot(computerId: string): Promise<Computer>;
   /**
@@ -87,8 +93,11 @@ export interface ComputerCoordinator {
 }
 
 export class CoordinatorError extends Error {
-  /** `backup_failed`: the pre-update backup bucket could not store or return a disk. */
-  readonly code: "capacity" | "leased" | "not_found" | "disabled" | "boot_failed" | "not_running" | "backup_failed";
+  /**
+   * `backup_failed`: the pre-update backup bucket could not store or return a disk.
+   * `superseded`: a stop bound to an archive (`whileArchived`) found the bot restored or archived again.
+   */
+  readonly code: "capacity" | "leased" | "not_found" | "disabled" | "boot_failed" | "not_running" | "backup_failed" | "superseded";
   constructor(code: CoordinatorError["code"], message: string, options?: { cause?: unknown }) {
     super(message, options);
     this.name = "CoordinatorError";

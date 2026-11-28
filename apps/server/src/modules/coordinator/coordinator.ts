@@ -1094,15 +1094,35 @@ export class Coordinator implements ComputerCoordinator {
   private async halt(id: string, options: StopOptions = {}) {
     let doc = await this.required(id);
     if (doc.data.state === "stopped" || doc.data.state === "failed") return computerView(doc.data);
+    // A stop bound to an archive commits only if the bot is still in it: the check on the bot's
+    // version rides in the same transaction as the computer's (which a new lease also changes).
+    // It is asked first, so the answer is the same whichever host runs the computer.
+    const checks: TransactOp[] = [];
+    const superseded = () => new CoordinatorError("superseded", "The bot was restored or archived again, so its computer was left as it is.");
+    const stillArchived = async () => {
+      const bot = await this.ctx.docs.get<Bot>(ws, keys.bot(doc.data.botId));
+      return bot?.data.archived?.at === options.whileArchived ? bot : null;
+    };
+    if (options.whileArchived !== undefined) {
+      const bot = await stillArchived();
+      if (!bot) throw superseded();
+      checks.push({ type: "check", sk: bot.sk, condition: { version: bot.version } });
+    }
     const guest = this.local(doc);
     const policy = await this.getPolicy();
     doc = await this.expire(doc, policy);
     if (doc.data.leases.length && !options.force) throw new CoordinatorError("leased", "The computer has active leases.");
     // The snapshot is taken after a clean poweroff, forced stops included, so it
     // holds an unmounted file system rather than a copy of a live one.
-    doc = await transition(this.ctx, this.session, doc, { state: "stopping", leases: [], idleSince: undefined, shutdownAt: undefined }, [
-      { type: "stopping", detail: options.reason }, ...(options.reason === "evicted" ? [{ type: "evicted" as const }] : []),
-    ]);
+    try {
+      doc = await transition(this.ctx, this.session, doc, { state: "stopping", leases: [], idleSince: undefined, shutdownAt: undefined }, [
+        { type: "stopping", detail: options.reason }, ...(options.reason === "evicted" ? [{ type: "evicted" as const }] : []),
+      ], checks);
+    } catch (error) {
+      // Tell a restore that landed meanwhile apart from any other change, which the caller may retry.
+      if (error instanceof ConditionFailedError && options.whileArchived !== undefined && !(await stillArchived())) throw superseded();
+      throw error;
+    }
     try {
       await deadline(guest.stop(), poweroffMs, "Guest poweroff timed out.");
     } catch (error) {
@@ -1143,8 +1163,12 @@ export class Coordinator implements ComputerCoordinator {
       doc = await this.expire(doc, policy);
       // A computer that started while its bot was being archived (another process's
       // check came first) is stopped here, leases or not, with its files saved.
-      if ((await this.ctx.docs.get<Bot>(ws, keys.bot(doc.data.botId)))?.data.archived) {
-        await this.halt(id, { force: true, snapshot: true, reason: "bot-archived" });
+      // Bound to the archive seen here, so a restore landing meanwhile keeps the computer and its leases.
+      const archived = (await this.ctx.docs.get<Bot>(ws, keys.bot(doc.data.botId)))?.data.archived;
+      if (archived) {
+        await this.halt(id, { force: true, snapshot: true, reason: "bot-archived", whileArchived: archived.at }).catch(error => {
+          if (!(error instanceof CoordinatorError && error.code === "superseded")) throw error;
+        });
         return;
       }
       if (doc.data.leases.length) return;

@@ -108,12 +108,21 @@ export function hasSavedFiles(computer: Computer | undefined): boolean {
 /** The open "archived, Undo" toast for each bot in this tab, so a later archive or restore can take it away. */
 const undoToasts = new Map<string, number>();
 
-/** Restore only the archive the toast was about: not one made later, here or elsewhere. */
-async function undoArchive(bot: Bot, archivedAt: number): Promise<{ restored: boolean; bot: Bot }> {
+/** Someone archived the bot again while a restore was finishing; the server answers with the bot as it is now. */
+export const archivedAgain = (bot: Bot) => `${bot.name} was archived again before the restore finished, so it stays archived.`;
+/** Someone restored the bot while an archive was finishing. */
+export const restoredMeanwhile = (bot: Bot) => `${bot.name} was restored before archiving finished, so it stays active.`;
+
+/**
+ * Restore only the archive the toast was about: not one made later, here or elsewhere.
+ * `restored` is what the answer shows, not what was asked: the bot may be archived again by then.
+ */
+async function undoArchive(bot: Bot, archivedAt: number): Promise<{ restored: boolean; changed: boolean; bot: Bot }> {
   try {
-    return { restored: true, bot: await api.bots.restore(bot.id, archivedAt) };
+    const saved = await api.bots.restore(bot.id, archivedAt);
+    return { restored: !saved.archived, changed: false, bot: saved };
   } catch (error) {
-    if (error instanceof ApiError && error.code === "changed") return { restored: false, bot: await api.bots.get(bot.id) };
+    if (error instanceof ApiError && error.code === "changed") return { restored: false, changed: true, bot: await api.bots.get(bot.id) };
     throw error;
   }
 }
@@ -138,6 +147,10 @@ export function useBotArchive() {
     onSuccess: (saved) => {
       dropUndo(saved.id);
       invalidateAfterArchive(client, saved);
+      if (saved.archived) {
+        toast.show(archivedAgain(saved));
+        return;
+      }
       const computer = client.getQueryData<List<Computer>>(qk.computers.list)?.items.find((c) => c.botId === saved.id);
       toast.success(`${saved.name} restored. Routines the archive paused run again${hasSavedFiles(computer) ? " and its saved files are back" : ""}.`);
     },
@@ -146,9 +159,10 @@ export function useBotArchive() {
 
   const undo = useMutation({
     mutationFn: ({ bot, archivedAt }: { bot: Bot; archivedAt: number }) => undoArchive(bot, archivedAt),
-    onSuccess: ({ restored, bot }) => {
+    onSuccess: ({ restored, changed, bot }) => {
       invalidateAfterArchive(client, bot);
-      if (!restored) toast.show(`${bot.name} changed after you archived it, so nothing was undone.`);
+      if (changed) toast.show(`${bot.name} changed after you archived it, so nothing was undone.`);
+      else if (!restored) toast.show(archivedAgain(bot));
     },
     onError: (err, { bot }) => toast.error(notFound(err, bot)),
   });
@@ -158,19 +172,20 @@ export function useBotArchive() {
     onSuccess: (saved) => {
       dropUndo(saved.id);
       invalidateAfterArchive(client, saved);
-      const archivedAt = saved.archived?.at;
+      if (!saved.archived) {
+        toast.show(restoredMeanwhile(saved));
+        return;
+      }
+      const archivedAt = saved.archived.at;
       const id = toast.show(`${saved.name} archived. Deleted for good in ${RETENTION_DAYS} days.`, "info", {
         durationMs: 6000,
-        action:
-          archivedAt === undefined
-            ? undefined
-            : {
-                label: "Undo",
-                onSelect: () => {
-                  undoToasts.delete(saved.id);
-                  undo.mutate({ bot: saved, archivedAt });
-                },
-              },
+        action: {
+          label: "Undo",
+          onSelect: () => {
+            undoToasts.delete(saved.id);
+            undo.mutate({ bot: saved, archivedAt });
+          },
+        },
       });
       undoToasts.set(saved.id, id);
     },
