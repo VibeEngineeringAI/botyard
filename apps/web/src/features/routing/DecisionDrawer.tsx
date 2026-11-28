@@ -22,7 +22,7 @@ export function DecisionDrawer({ decision: d, bot, profiles, onClose }: { decisi
   const cost = useCallCost()(d);
   // The same cached list the pages read, with the abort signal: whether it loaded decides between "deleted" and "unknown".
   const bots = useQuery(nameLists.bots);
-  const botName = botLabel(bot ?? bots.data?.items.find((b) => b.id === d.botId), bots);
+  const botName = bot?.name ?? botLabel(d.botId, bots);
 
   return (
     <Drawer open onClose={onClose} title="Routing decision" className="shell:w-[min(440px,100vw)]">
@@ -111,7 +111,7 @@ export function DecisionDrawer({ decision: d, bot, profiles, onClose }: { decisi
               ["Context sent", d.contextTokens !== undefined ? `${tokens(d.contextTokens)} tokens` : "—"],
               ["Older messages", d.usedCheckpointId ? "A checkpoint summary stood in for them" : "Sent as they are"],
               ["Tokens in / out", d.inputTokens !== undefined || d.outputTokens !== undefined ? `${(d.inputTokens ?? 0).toLocaleString()} / ${(d.outputTokens ?? 0).toLocaleString()}` : "—"],
-              ["Cost", cost.startsWith("≈") ? `${cost} (estimated from a price list)` : cost === "No cost recorded" ? "No cost recorded with this call. The usage totals may hold one if it was priced when counted." : cost],
+              ["Cost", cost.startsWith("≈") ? `${cost} (estimated from a price list)` : cost === "No cost recorded" ? "No cost recorded with this call. It is not priced afterwards at a later price." : cost],
             ]}
           />
         </section>

@@ -17,9 +17,10 @@
  * later change to the retention setting cannot let a call be counted twice.
  *
  * The marker also keeps what that transaction booked (`booked`): the call's
- * exact share of the totals, which the decision itself may not carry (a call
- * stored without a cost is priced, or not, when it is counted). Markers written
- * before this hold only `at`; what they booked is not recoverable.
+ * exact share of the totals. Counting never prices a call: one stored without
+ * a cost is booked as unpriced (its cost unknown), whatever the model costs
+ * today. Markers written before this hold only `at`; an older version priced
+ * such calls when it counted them, so what they booked is not recoverable.
  *
  * Three grains because the page reads three kinds of range: a day by hour, a
  * month or quarter by day, a year by month. Each reads documents of its own
@@ -222,11 +223,12 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
   }
 
   /**
-   * The decision with a cost, where it has none and one can be worked out.
-   * New calls are priced when they are made. This is for the decisions stored
-   * before models without a price of their own were charged at the provider's
-   * published price: they are counted at today's price for the model instead
-   * of as "no price". `price` replaces the lookup when the caller already has it.
+   * The decision with an estimated cost, where the provider reported none and
+   * the model has a price. Only for a call being recorded as it ends: the price
+   * is the one in force when the call was made, and it is stored with the call,
+   * marked as an estimate, so nothing works it out again later. A decision
+   * already stored is never passed here: today's price need not be the one its
+   * call was made at.
    */
   async function priced(decision: RoutingDecision): Promise<RoutingDecision> {
     const input = decision.inputTokens ?? 0;
@@ -360,7 +362,8 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
    * out, it is assumed to expire after the current retention.
    */
   async function count(stored: RoutingDecision, sourceExpiresAt?: number | null): Promise<boolean> {
-    const decision = await marked(await priced(stored));
+    // Never priced here: a stored call without a cost is counted as unpriced, not at today's price.
+    const decision = await marked(stored);
     const at = idTime(decision.id);
     const iso = new Date(at).toISOString();
     const day = iso.slice(8, 10);

@@ -226,17 +226,17 @@ describe("calls stored without a cost", () => {
   const putDecision = (d: RoutingDecision, expiresAt?: number) =>
     app.ctx.docs.put(keys.routingDay("2026-02-02"), keys.routingDecision(d.id), d, expiresAt === undefined ? {} : { expiresAt });
 
-  it("take what the totals booked when counted, unknown for old markers, pending before they are counted", async () => {
+  it("are never priced at today's price: unpriced once counted, unknown for old markers, pending before they are counted", async () => {
     await setup();
     const { usageStore } = await import("./usage.ts");
     const store = usageStore(app.ctx, 30);
-    // Counted by the backfill while the profile had a price: the marker keeps what was booked.
-    const booked = uncosted(now - 3);
-    await putDecision(booked, booked.at + 30 * DAY);
+    // The profile has a price today; the calls below were stored without a cost.
     await app.ctx.docs.put(keys.workspace, keys.modelProfile("pf_late"), { id: "pf_late", provider: "p", model: "late", price: { inputPerMTok: 1000, outputPerMTok: 1000 } });
-    expect(await store.count(booked, booked.at + 30 * DAY)).toBe(true);
-    await app.ctx.docs.delete(keys.workspace, keys.modelProfile("pf_late"));
-    // Counted by an older version: its marker says only when.
+    // Counted by the periodic check: booked as unpriced, not at the profile's price.
+    const counted = uncosted(now - 3);
+    await putDecision(counted, counted.at + 30 * DAY);
+    expect(await store.count(counted, counted.at + 30 * DAY)).toBe(true);
+    // Counted by an older version, which may have priced it: its marker says only when.
     const legacy = uncosted(now - 2);
     await putDecision(legacy);
     await app.ctx.docs.put(keys.usageMonth("2026-02"), keys.usageCounted("02", legacy.id), { at: legacy.at });
@@ -244,10 +244,11 @@ describe("calls stored without a cost", () => {
     await putDecision(uncosted(now - 1));
 
     const row = await lateRow();
-    expect(row).toMatchObject({ decisions: 3, costUsd: 0.03, estimatedUsd: 0.03, unpricedRequests: 0, unknownRequests: 1, pendingRequests: 1, inputTokens: 30, outputTokens: 60 });
-    const counted = await usageRow();
-    // What the summary states as a cost is exactly what the totals booked.
-    expect(row!.costUsd).toBe(counted!.costUsd);
+    expect(row).toMatchObject({ decisions: 3, costUsd: 0, estimatedUsd: 0, unpricedRequests: 1, unpricedTokens: 30, unknownRequests: 1, pendingRequests: 1, inputTokens: 30, outputTokens: 60 });
+    const totals = await usageRow();
+    // The summary states no cost the totals do not hold, and the totals hold no cost for these calls.
+    expect(totals).toMatchObject({ costUsd: 0, estimatedUsd: 0 });
+    expect(row!.costUsd).toBe(totals!.costUsd);
   });
 
   it("keep their marker until the stored decision expires, whatever retention says later", async () => {

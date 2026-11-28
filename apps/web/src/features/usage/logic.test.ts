@@ -95,11 +95,11 @@ describe("the words for a cost", () => {
   it("say where a total comes from and what it leaves out", () => {
     expect(spendNotes(counters({ costUsd: 3, estimatedUsd: 1, unpricedRequests: 4, unpricedTokens: 2_000_000 }))).toEqual([
       "$1.00 estimated from published or your own prices, $2.00 reported by the provider.",
-      "Not included: 4 calls (2M tokens) to models with no price.",
+      "Not included: 4 calls (2M tokens) with no price on record.",
     ]);
     expect(spendNotes(counters({ costUsd: 3, estimatedUsd: 3 }))).toEqual(["Estimated from published API prices, or your own where a profile sets one."]);
     expect(spendNotes(counters({ costUsd: 3 }))).toEqual(["As reported by the provider."]);
-    expect(spendNotes(counters({ unpricedRequests: 2, unpricedTokens: 900 }))).toEqual(["2 calls (900 tokens) to models with no price, so the cost is not known."]);
+    expect(spendNotes(counters({ unpricedRequests: 2, unpricedTokens: 900 }))).toEqual(["2 calls (900 tokens) with no price on record, so the cost is not known."]);
     expect(spendNotes(ZERO)).toEqual([]);
   });
   it("format amounts of any size", () => {

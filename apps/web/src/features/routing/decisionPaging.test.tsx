@@ -155,6 +155,22 @@ describe("routing decision paging", () => {
     expect(server.queries[before]!.cursor).toBe(resume);
   });
 
+  it("does not say nothing matches while newer decisions above are not searched", async () => {
+    const server = log(Array.from({ length: 600 }, (_, k) => entry(600 - k)), 500);
+    const { client } = render();
+    await screen.findByRole("table", { name: "Routing decisions" });
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Filter by bot" }), "bot_rare");
+    await userEvent.click(await screen.findByRole("button", { name: "Search older decisions" }));
+    expect(await screen.findByText("No decisions match")).toBeTruthy();
+
+    server.entries.unshift(...Array.from({ length: 600 }, (_, k) => entry(2_000 - k)));
+    await act(() => client.invalidateQueries({ queryKey: qk.routing.all }));
+    await waitFor(() => expect(screen.getAllByText(/Newer decisions arrived/).length).toBeGreaterThan(0));
+    expect(screen.queryByText("No decisions match")).toBeNull();
+    expect(screen.getByText("No matches found yet")).toBeTruthy();
+    expect(screen.getByText(/Some newer decisions, above, .*have not been searched yet\./)).toBeTruthy();
+  });
+
   it("joins on a shared row when the live page ends with a late-written decision", async () => {
     const server = log([entry(5), entry(4), entry(3), entry(2), entry(1)], 2);
     const { client } = render();

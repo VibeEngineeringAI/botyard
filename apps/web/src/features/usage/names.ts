@@ -47,14 +47,25 @@ export function nameBook(data: List<{ id: string; name: string }> | undefined, f
   };
 }
 
+/** The end of an id, enough to tell two deleted things apart: "bot_01JX…a1b2c3" → "a1b2c3". */
+export function shortId(id: string): string {
+  return id.slice(id.indexOf("_") + 1).slice(-6);
+}
+
+/** The word for something deleted, with the end of its id, so two deleted bots or people are not one name. */
+export function goneLabel(gone: string, id: string): string {
+  return `${gone} · ${shortId(id)}`;
+}
+
 /**
  * The name for an id, or, when it is not in the book, either the word for something deleted
- * (only once a whole list has said so) or the id itself with why the name is missing.
+ * (only once a whole list has said so, with its id to tell it from others) or the id itself
+ * with why the name is missing.
  */
 export function lookUp(book: NameBook, id: string, gone: string): Named {
   const name = book.names.get(id);
   if (name !== undefined) return { label: name };
-  if (book.complete) return { label: gone };
+  if (book.complete) return { label: goneLabel(gone, id), sub: id, mono: true };
   return { label: id, sub: book.loading ? "Looking up the name…" : "Name not available right now" };
 }
 

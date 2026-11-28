@@ -15,6 +15,7 @@ import { COMPLEXITY_LABEL, TASKS, TASK_INFO, tokens } from "../models/logic.ts";
 import { botLabel, countersOf, summaryCost, useCallCost, type RoutingTotals } from "./cost.ts";
 import { BackToModels } from "../models/ModelsLayout.tsx";
 import { choiceLabel } from "../models/PreviewPanel.tsx";
+import { nameLists } from "../usage/names.ts";
 import { DecisionDrawer } from "./DecisionDrawer.tsx";
 import { GapNotice, ScanStatus, searchedText } from "./PagingStatus.tsx";
 
@@ -35,7 +36,7 @@ export function RoutingPage() {
   const [filters, setFilters] = useState<DecisionFilters>({});
   const [open, setOpen] = useState<RoutingDecision | null>(null);
   const profiles = useProfileMap();
-  const bots = useQuery({ queryKey: qk.bots.list, queryFn: api.bots.list });
+  const bots = useQuery(nameLists.bots);
   const botMap = useMemo(() => new Map((bots.data?.items ?? []).map((b) => [b.id, b])), [bots.data]);
   const summary = useQuery({ queryKey: qk.routing.summary(days), queryFn: () => api.routing.summary(days) });
 
@@ -184,7 +185,7 @@ export function SummaryView({ summary, profiles }: { summary: RoutingTotals; pro
                 </td>
                 <td className="whitespace-nowrap text-right font-mono" title={c.note}>
                   {c.text}
-                  {c.note && c.text.includes("$") && <span className="block text-[11.5px] text-subtle">{c.note}</span>}
+                  {c.note && <span className="block text-[11.5px] text-subtle">{c.note}</span>}
                 </td>
               </tr>
               );
@@ -205,7 +206,7 @@ interface SectionProps {
   profiles: ReadonlyMap<string, ModelProfile>;
   onOpen: (d: RoutingDecision) => void;
 }
-type BotList = { isSuccess: boolean; isError: boolean };
+type BotList = Parameters<typeof botLabel>[1];
 
 function DecisionsSection({ filters, setFilters, bots, botMap, botList, profiles, onOpen }: SectionProps) {
   const decisions = useDecisionPages(qk.routing.decisions(filters), { ...filters, limit: PAGE_SIZE });
@@ -268,7 +269,7 @@ function DecisionsSection({ filters, setFilters, bots, botMap, botList, profiles
             <>
               {decisions.gapAt !== undefined && <GapNotice pages={decisions} noun={DECISIONS} />}
               <Card>
-                <EmptyState icon={<RoutingIcon />} title={decisions.hasNextPage ? "No matches found yet" : "No decisions match"}>
+                <EmptyState icon={<RoutingIcon />} title={decisions.hasNextPage || decisions.gapAt !== undefined ? "No matches found yet" : "No decisions match"}>
                   {searchedText(decisions, DECISIONS)}
                 </EmptyState>
               </Card>
@@ -345,7 +346,7 @@ function DecisionsTable({
                     <td>
                       <span className="flex items-center gap-2">
                         {bot && <BotAvatar color={bot.color} glyph={bot.glyph} size="sm" />}
-                        <span className="truncate">{botLabel(bot, botList)}</span>
+                        <span className="truncate">{botLabel(d.botId, botList)}</span>
                       </span>
                     </td>
                     <td>{TASK_INFO[d.task]?.label ?? d.task}</td>
@@ -386,7 +387,7 @@ function DecisionsTable({
                 <button type="button" onClick={() => onOpen(d)} className="flex w-full flex-col gap-1.5 rounded-panel border border-line bg-surface p-3.5 text-left">
                   <span className="flex items-center gap-2">
                     {bot && <BotAvatar color={bot.color} glyph={bot.glyph} size="sm" />}
-                    <span className="min-w-0 flex-1 truncate font-medium">{botLabel(bot, botList)}</span>
+                    <span className="min-w-0 flex-1 truncate font-medium">{botLabel(d.botId, botList)}</span>
                     <span className="font-mono text-[12px] text-subtle">{shortWhen(d.at)}</span>
                   </span>
                   <span className="flex flex-wrap items-center gap-2 text-[12.5px]">

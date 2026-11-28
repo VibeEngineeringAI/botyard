@@ -9,9 +9,9 @@ import { counters, plus, tallyOf, usageStore, type Booked, type Tally, type Usag
  */
 export type SummaryModel = RoutingSummary["byModel"][number] & {
   estimatedUsd: number; unpricedRequests: number; unpricedTokens: number;
-  /** Stored without a cost and counted before markers kept what they booked: the totals may hold a price for them, unknown here. */
+  /** Stored without a cost and counted by an older version, which may have priced them then and did not keep what it booked: unknown here. */
   unknownRequests: number;
-  /** Stored without a cost and not in the totals yet: they are priced, or not, when they are counted. */
+  /** Stored without a cost and not in the totals yet. Counting never prices them: they will be unpriced there too. */
   pendingRequests: number;
 };
 /**
@@ -71,10 +71,11 @@ export function routingLog(ctx: AppContext, usage: UsageStore = usageStore(ctx, 
         ctx.log("models", "Could not look up whose conversation a call belongs to; it is counted for nobody.");
       }
       try {
-        // So the stored call and the totals carry the same cost.
+        // Priced now, at the price of the moment the call was made, and stored with it as an estimate:
+        // the totals count the stored cost, and nothing prices the call again later.
         decision = await usage.priced(decision);
       } catch {
-        ctx.log("models", "Could not look up a model's price; the call is stored without a cost.");
+        ctx.log("models", "Could not look up a model's price; the call is stored and counted without a cost.");
       }
       await ctx.docs.put(partition(dayOf(idTime(decision.id))), keys.routingDecision(decision.id), decision,
         { condition: "absent", expiresAt: decision.at + retention * DAY });

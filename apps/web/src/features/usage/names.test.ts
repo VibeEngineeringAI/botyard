@@ -11,8 +11,12 @@ describe("lookUp", () => {
   });
 
   it("says an id is gone only after a whole list answered without it", () => {
-    expect(lookUp(nameBook(list, false, "idle"), "u_2", "Removed person")).toEqual({ label: "Removed person" });
-    expect(lookUp(nameBook({ items: [] }, false, "idle"), "u_2", "Removed person")).toEqual({ label: "Removed person" });
+    expect(lookUp(nameBook(list, false, "idle"), "u_2", "Removed person")).toEqual({ label: "Removed person · 2", sub: "u_2", mono: true });
+    expect(lookUp(nameBook({ items: [] }, false, "idle"), "u_2", "Removed person")).toEqual({ label: "Removed person · 2", sub: "u_2", mono: true });
+    // Two deleted bots are two names, in a filter list as in the table.
+    const gone = nameBook({ items: [] }, false, "idle");
+    const [a, b] = ["bot_01aaaaaa111111", "bot_01bbbbbb222222"].map((id) => lookUp(gone, id, "Deleted bot"));
+    expect([a!.label, b!.label]).toEqual(["Deleted bot · 111111", "Deleted bot · 222222"]);
   });
 
   it("keeps the id while the list is loading, failed, or only one page of more", () => {

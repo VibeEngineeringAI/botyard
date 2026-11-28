@@ -181,7 +181,7 @@ describe("RoutingPage", () => {
     expect(screen.getByText(/\+ 4,000 calls with no price/)).toBeTruthy();
     const rows = within(screen.getByRole("table", { name: "Decisions per model" })).getAllByRole("row").slice(1);
     expect(within(rows[0]!).getAllByRole("cell").at(-1)!.textContent).toBe("≈ $0.25");
-    expect(within(rows[1]!).getAllByRole("cell").at(-1)!.textContent).toBe("No price");
+    expect(within(rows[1]!).getAllByRole("cell").at(-1)!.textContent).toBe("No price4,000 calls, 1.5k tokens");
   });
 
   it("keeps the estimate marker and the missing price on a call, in the table and the drawer", async () => {
@@ -218,6 +218,64 @@ describe("RoutingPage", () => {
     await waitFor(() => expect(within(table).getAllByRole("row")[1]!.textContent).toContain("Deleted bot"));
   });
 
+  it("does not call a bot deleted from one page of a longer bot list", async () => {
+    server({ "GET /api/bots": () => ({ items: [], cursor: "more" }) });
+    render();
+    const table = await screen.findByRole("table", { name: "Routing decisions" });
+    await waitFor(() => expect(within(table).getAllByRole("row")[1]!.textContent).toContain("Bot name unavailable"));
+    expect(table.textContent).not.toContain("Deleted bot");
+  });
+
+  it("does not call a new bot deleted while the bot list is being fetched again", async () => {
+    let release!: () => void;
+    let calls = 0;
+    server({
+      "GET /api/bots": () => {
+        // The first answer is from before the bot existed; the next one's body is held until released.
+        if (++calls === 1) return { items: [] };
+        const held = new Promise<void>((resolve) => (release = resolve));
+        const body = new ReadableStream({
+          start: (c) => void held.then(() => (c.enqueue(new TextEncoder().encode(JSON.stringify({ items: [atlas] }))), c.close())),
+        });
+        return new Response(body, { headers: { "content-type": "application/json" } });
+      },
+    });
+    const { client } = render();
+    const table = await screen.findByRole("table", { name: "Routing decisions" });
+    await waitFor(() => expect(within(table).getAllByRole("row")[1]!.textContent).toContain("Deleted bot"));
+    void client.invalidateQueries({ queryKey: ["bots"] });
+    await waitFor(() => expect(within(table).getAllByRole("row")[1]!.textContent).toContain("Loading bot…"));
+    expect(table.textContent).not.toContain("Deleted bot");
+    release();
+    await waitFor(() => expect(within(table).getAllByRole("row")[1]!.textContent).toContain(atlas.name));
+  });
+
+  it("tells two deleted bots apart", async () => {
+    const api = server({ "GET /api/bots": () => ({ items: [] }) });
+    api.setFirst([decision("rd_a", { botId: "bot_01aaaaaa111111" }), decision("rd_b", { botId: "bot_01bbbbbb222222" })]);
+    render();
+    const table = await screen.findByRole("table", { name: "Routing decisions" });
+    await waitFor(() => expect(within(table).getAllByRole("row")[1]!.textContent).toContain("Deleted bot · 111111"));
+    expect(within(table).getAllByRole("row")[2]!.textContent).toContain("Deleted bot · 222222");
+  });
+
+  it("says how much of a mixed total was estimated and how much reported, and shows every cell's note", async () => {
+    const mixed: RoutingTotals = {
+      ...summary(1),
+      byModel: [
+        { provider: "prv_or", model: "anthropic/claude-haiku-5.5", profileId: "pf_haiku", decisions: 6, inputTokens: 40_000, outputTokens: 9_000, costUsd: 1, estimatedUsd: 0.4 },
+        { provider: "prv_or", model: "anthropic/claude-sonnet-5.5", profileId: "pf_sonnet", decisions: 4, inputTokens: 1_000, outputTokens: 100, costUsd: 0, unpricedRequests: 4, unpricedTokens: 1_100 },
+      ],
+    };
+    renderWithProviders(<SummaryView summary={mixed} profiles={new Map([[haiku.id, haiku], [sonnet.id, sonnet]])} />);
+    expect((await screen.findAllByText("≈ $1.00")).length).toBeGreaterThan(0);
+    expect(screen.getByText(/\$0\.40 estimated, \$0\.60 reported by the provider; \+ 4 calls with no price/)).toBeTruthy();
+    const rows = within(screen.getByRole("table", { name: "Decisions per model" })).getAllByRole("row").slice(1);
+    expect(within(rows[0]!).getAllByRole("cell").at(-1)!.textContent).toBe("≈ $1.00$0.40 estimated, $0.60 reported by the provider");
+    // A cell with no amount still says, on the page and not only on hover, what it is made of.
+    expect(within(rows[1]!).getAllByRole("cell").at(-1)!.textContent).toBe("No price4 calls, 1.1k tokens");
+  });
+
   it("shows a call stored without a price as unpriced even after its profile gets a price", async () => {
     const unpriced = decision("rd_p", { chosen: { profileId: "pf_haiku", provider: "prv_or", model: "anthropic/claude-haiku-5.5" }, inputTokens: 1_000, outputTokens: 200, costUsd: undefined, costEstimated: undefined });
     const api = server({ "GET /api/models/profiles": () => ({ items: [{ ...haiku, price: { inputPerMTok: 1000, outputPerMTok: 1000 } }, sonnet] }) });
@@ -238,7 +296,7 @@ describe("RoutingPage", () => {
     renderWithProviders(<SummaryView summary={totals} profiles={new Map()} />);
     const rows = within(await screen.findByRole("table", { name: "Decisions per model" })).getAllByRole("row").slice(1);
     expect(within(rows[0]!).getAllByRole("cell").at(-1)!.textContent).toBe("≈ $0.03+ 1 call with a cost not on record, 1 call not counted yet");
-    expect(within(rows[1]!).getAllByRole("cell").at(-1)!.textContent).toBe("Unknown");
+    expect(within(rows[1]!).getAllByRole("cell").at(-1)!.textContent).toBe("Unknown2 calls with a cost not on record");
     expect(within(rows[1]!).getAllByRole("cell").at(-1)!.getAttribute("title")).toBe("2 calls with a cost not on record");
     expect(screen.getAllByText("≈ $0.03")).toHaveLength(2);
     expect(screen.getByText(/\+ 3 calls with a cost not on record, 1 call not counted yet/)).toBeTruthy();

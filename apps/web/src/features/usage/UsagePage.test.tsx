@@ -117,7 +117,7 @@ describe("UsagePage", () => {
     const charts = screen.getByRole("region", { name: "Usage over time" });
     expect(within(charts).getByText("≈ $3.25")).toBeTruthy();
     expect(within(charts).getByText("$0.50 estimated from published or your own prices, $2.75 reported by the provider.")).toBeTruthy();
-    expect(within(charts).getByText("Not included: 3 calls (10k tokens) to models with no price.")).toBeTruthy();
+    expect(within(charts).getByText("Not included: 3 calls (10k tokens) with no price on record.")).toBeTruthy();
     expect(within(charts).getByText("78.5k")).toBeTruthy();
     expect(within(charts).getByText("72k in, 6.5k out. 12k of the input was read from a provider's cache.")).toBeTruthy();
     expect(within(charts).getByText("21")).toBeTruthy();
@@ -142,7 +142,7 @@ describe("UsagePage", () => {
     await userEvent.click(screen.getByRole("radio", { name: "Model" }));
     const models = await screen.findByRole("table", { name: "Usage by model" });
     expect(api.main().get("by")).toBe("model");
-    expect(rowsOf(models).map((cells) => cells[0])).toEqual(["HaikuOpenRouter · anthropic/claude-haiku-5.5", "local/tinyRemoved provider", "Total"]);
+    expect(rowsOf(models).map((cells) => cells[0])).toEqual(["HaikuOpenRouter · anthropic/claude-haiku-5.5", "local/tinyRemoved provider · local", "Total"]);
 
     await userEvent.click(within(models).getByRole("button", { name: "Requests" }));
     await userEvent.click(within(models).getByRole("button", { name: "Requests" }));
@@ -209,7 +209,7 @@ describe("UsagePage", () => {
     await screen.findByRole("table", { name: "Usage by bot" });
     const charts = within(screen.getByRole("region", { name: "Usage over time" }));
     expect(charts.getByText("No price")).toBeTruthy();
-    expect(charts.getByText("3 calls (10k tokens) to models with no price, so the cost is not known.")).toBeTruthy();
+    expect(charts.getByText("3 calls (10k tokens) with no price on record, so the cost is not known.")).toBeTruthy();
     expect(charts.getByText(/Nothing in this view has a known cost/)).toBeTruthy();
     // Tokens and requests are still drawn; spend is not, because an empty chart would say "nothing was spent".
     expect(charts.getAllByRole("img").map((chart) => chart.getAttribute("aria-label"))).toEqual(["Tokens per day by bot", "Requests per day by bot"]);
@@ -324,7 +324,7 @@ describe("UsagePage", () => {
       });
       renderWithProviders(<Harness />);
       const people = await screen.findByRole("table", { name: "Usage by person" });
-      await waitFor(() => expect(rowsOf(people).map((cells) => cells[0])).toEqual(["Ada Admin", "No personWork in conversations that belong to nobody", "Removed person", "Total"]));
+      await waitFor(() => expect(rowsOf(people).map((cells) => cells[0])).toEqual(["Ada Admin", "No personWork in conversations that belong to nobody", "Removed person · memberu_member", "Total"]));
       await userEvent.click(screen.getByRole("radio", { name: "Bot" }));
       const bots = await screen.findByRole("table", { name: "Usage by bot" });
       expect(rowsOf(bots).map((cells) => cells[0])).toEqual(["Atlas", "bot_junoName not available right now", "Total"]);
@@ -335,7 +335,7 @@ describe("UsagePage", () => {
       server(entries, { "GET /api/users": () => answer });
       const { client } = renderWithProviders(<Harness />);
       const people = await screen.findByRole("table", { name: "Usage by person" });
-      await waitFor(() => expect(rowsOf(people)[2]![0]).toBe("Removed person"));
+      await waitFor(() => expect(rowsOf(people)[2]![0]).toBe("Removed person · memberu_member"));
 
       // Mo has just joined: the older list does not name them, the fresher one will.
       let release!: () => void;

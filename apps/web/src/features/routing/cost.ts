@@ -2,10 +2,11 @@
  * Cost wording for the routing log, by the rule the usage totals are counted
  * with: an estimate carries "≈", a call with no price says so instead of "$0".
  */
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, type FetchStatus } from "@tanstack/react-query";
 import type { RoutingDecision, RoutingSummary, UsageCounters } from "@botyard/core";
+import type { List } from "../../lib/api.ts";
 import { money, spend, type Spend } from "../usage/logic.ts";
-import { nameLists } from "../usage/names.ts";
+import { goneLabel, nameBook, nameLists } from "../usage/names.ts";
 
 /**
  * GET /api/routing/summary as the models module sends it. The extra fields are
@@ -47,8 +48,9 @@ export function countersOf(rows: readonly SummaryModel[]): UsageCounters {
 const calls = (n: number) => `${n.toLocaleString("en-US")} ${n === 1 ? "call" : "calls"}`;
 
 /**
- * The cost of summary rows in words: `spend`'s, plus the calls whose cost is
- * not known here, named rather than priced or counted as $0.
+ * The cost of summary rows in words: `spend`'s, with how much of an amount
+ * was estimated and how much reported when it mixes both, plus the calls whose
+ * cost is not known here, named rather than priced or counted as $0.
  */
 export function summaryCost(rows: readonly SummaryModel[]): Spend {
   const c = countersOf(rows);
@@ -58,10 +60,12 @@ export function summaryCost(rows: readonly SummaryModel[]): Spend {
     ...(unknown ? [`${calls(unknown)} with a cost not on record`] : []),
     ...(pending ? [`${calls(pending)} not counted yet`] : []),
   ];
-  if (!notes.length) return spend(c);
-  if (c.costUsd === 0 && c.unpricedRequests === 0) return { text: "Unknown", note: notes.join(", ") };
+  if (notes.length && c.costUsd === 0 && c.unpricedRequests === 0) return { text: "Unknown", note: notes.join(", ") };
   const base = spend(c);
-  return { text: base.text, note: [base.note, `+ ${notes.join(", ")}`].filter(Boolean).join("; ") };
+  const reported = c.costUsd - c.estimatedUsd;
+  const mix = c.estimatedUsd > 0 && reported > 1e-9 ? `${money(c.estimatedUsd)} estimated, ${money(reported)} reported by the provider` : undefined;
+  const note = [mix, base.note, ...(notes.length ? [`+ ${notes.join(", ")}`] : [])].filter(Boolean).join("; ");
+  return note ? { text: base.text, note } : { text: base.text };
 }
 
 /**
@@ -94,12 +98,16 @@ export function useCallCost(): (d: RoutingDecision) => string {
 }
 
 /**
- * A bot's name for the routing log. "Deleted bot" only when the bot list has
- * loaded and it is not in it: a list that failed (a 503, say) or is still
- * loading says nothing about whether the bot exists.
+ * A bot's name for the routing log, by the same rule the usage page names bots with
+ * (`nameBook`): "Deleted bot" only when the whole list has loaded (no further page),
+ * its last fetch did not fail and none is under way, and the bot is not in it. A list
+ * that failed (a 503, say), has more pages, or is being fetched again (a new bot may
+ * be in the answer) says nothing about whether the bot exists.
  */
-export function botLabel(bot: { name: string } | undefined, list: { isSuccess: boolean; isError: boolean }): string {
-  if (bot) return bot.name;
-  if (list.isSuccess) return "Deleted bot";
-  return list.isError ? "Bot name unavailable" : "Loading bot…";
+export function botLabel(id: string, list: { data?: List<{ id: string; name: string }>; isError: boolean; fetchStatus: FetchStatus }): string {
+  const book = nameBook(list.data, list.isError, list.fetchStatus);
+  const name = book.names.get(id);
+  if (name !== undefined) return name;
+  if (book.complete) return goneLabel("Deleted bot", id);
+  return book.loading ? "Loading bot…" : "Bot name unavailable";
 }

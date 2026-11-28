@@ -14,7 +14,11 @@ const pagesText = (n: number) => (n === 1 ? "1 page" : `${n.toLocaleString()} pa
 
 /** For a list with no rows yet: how far the search went, and whether older ones remain unsearched. */
 export function searchedText(pages: DecisionPages, noun: Noun): string {
-  return `Searched ${pagesText(pages.scan.pages)} of the log without a match.${pages.hasNextPage ? ` Older ${noun.many} have not been searched yet.` : ""}`;
+  // A gap is newer rows the live page no longer reaches: no match there is known either.
+  const gap = pages.gapAt !== undefined;
+  const unsearched =
+    gap && pages.hasNextPage ? `Some newer ${noun.many}, above, and older ones` : gap ? `Some newer ${noun.many}, above,` : pages.hasNextPage ? `Older ${noun.many}` : undefined;
+  return `Searched ${pagesText(pages.scan.pages)} of the log without a match.${unsearched ? ` ${unsearched} have not been searched yet.` : ""}`;
 }
 
 /** Where the search of older rows stands, and the one way to take it further. */

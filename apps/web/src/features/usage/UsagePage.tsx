@@ -336,7 +336,7 @@ function Charts({ folded, slots, periods, dimension, each, named }: ChartsProps)
             // Nothing to draw: an empty chart would read as "nothing was spent".
             <p className="m-0 flex h-[120px] items-center rounded-control bg-sunken px-4 text-[12.5px] text-subtle">
               <span>
-                Nothing in this view has a known cost: these models have no published price here. Give them one on their <Link to="/models/profiles">profiles</Link> and later calls are estimated.
+                Nothing in this view has a known cost: no price was on record when these calls were made. Give the models a price on their <Link to="/models/profiles">profiles</Link> and later calls are estimated; past calls keep no cost.
               </span>
             </p>
           ) : (
