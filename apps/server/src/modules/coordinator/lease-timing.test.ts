@@ -62,6 +62,8 @@ interface Faults {
   holdTransact: Promise<void> | undefined;
   /** Holds the next query of computer records before it reaches the store. */
   holdRecords: Promise<void> | undefined;
+  /** Called when that query is reached and held, so a test moves time on only once startup is there. */
+  recordsHeld?: () => void;
 }
 
 async function fixture(options: FixtureOptions = {}) {
@@ -89,6 +91,7 @@ async function fixture(options: FixtureOptions = {}) {
         if (name === "query" && (args[1] as { prefix?: string } | undefined)?.prefix === "computer#" && faults.holdRecords) {
           const hold = faults.holdRecords;
           faults.holdRecords = undefined;
+          faults.recordsHeld?.();
           await hold;
         }
         if (name === "transact" && (args[1] as TransactOp[]).some(op => op.sk === "host#one")) {
@@ -281,8 +284,11 @@ it("writes nothing once its watchdog fenced it, even when a slow renewal then fi
 it("keeps its lease renewed through a slow startup", async () => {
   const f = await fixture({
     async duringStartup({ advance, faults }) {
-      const slow = latch();
+      const slow = latch(), held = latch();
       faults.holdRecords = slow.opened;
+      faults.recordsHeld = held.open;
+      // Startup reads its host and namespace from real files first; time moves on only once it waits on the store.
+      await held.opened;
       await advance(40_000);
       slow.open();
     },
@@ -301,8 +307,11 @@ it("makes no further writes when its watchdog fences it during startup", async (
     },
     startupMayFail: true,
     async duringStartup({ advance, faults }) {
-      const slow = latch();
+      const slow = latch(), held = latch();
       faults.holdRecords = slow.opened;
+      faults.recordsHeld = held.open;
+      // Startup reads its host and namespace from real files first; time moves on only once it waits on the store.
+      await held.opened;
       faults.refuse = true; // No renewal lands, so the watchdog fences while the records are read.
       await advance(30_000);
       slow.open();

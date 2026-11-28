@@ -594,12 +594,13 @@ function rng(seed: number) {
 // held store calls inside a sweep, and wall-clock steps. Whatever the order, a host whose store
 // answers in time is never fenced, and every staged event is delivered within one sweep.
 // BOTYARD_POLL_SEED, BOTYARD_POLL_RUNS and BOTYARD_POLL_STEPS widen or replay it.
+const pollBase = Number(process.env.BOTYARD_POLL_SEED ?? 1);
+const pollRuns = Number(process.env.BOTYARD_POLL_RUNS ?? 12);
+const pollSteps = Number(process.env.BOTYARD_POLL_STEPS ?? 14);
 it("keeps a healthy host and delivers staged events under random renewal faults and clock steps", async () => {
   vi.useRealTimers();
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout", "performance"] });
-  const base = Number(process.env.BOTYARD_POLL_SEED ?? 1);
-  const runs = Number(process.env.BOTYARD_POLL_RUNS ?? 12);
-  const steps = Number(process.env.BOTYARD_POLL_STEPS ?? 14);
+  const base = pollBase, runs = pollRuns, steps = pollSteps;
   for (let run = 0; run < runs; run++) {
     const seed = base + run;
     const random = rng(seed);
@@ -681,7 +682,8 @@ it("keeps a healthy host and delivers staged events under random renewal faults 
     await flush();
     for (const app of apps.splice(0)) await app.close();
   }
-}, 60_000);
+  // A deep run (BOTYARD_POLL_RUNS/STEPS) gets time in proportion, so only its invariants can fail it.
+}, Math.max(60_000, pollRuns * pollSteps * 100));
 
 it("recovers all computers of a silent host in the same sweep", async () => {
   const f = await fixture();
