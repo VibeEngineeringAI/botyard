@@ -157,24 +157,43 @@ it("marks a deep link beyond the loaded page once on open and again after a mess
 it.each([{ providers: [] }, { providers: [{ kind: "mock" }] }])("offers setup and explains demo replies for providers %j", async ({ providers }) => {
   mockApi({
     "GET /api/bots": empty, "GET /api/conversations": empty, "GET /api/computers": empty,
-    "GET /api/providers": () => ({ items: providers }), "GET /api/models/policies": empty,
+    "GET /api/providers": () => ({ items: providers }), "GET /api/models/policies": empty, "GET /api/models/profiles": empty,
   });
   renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
   expect((await screen.findByText("Add a model provider")).closest("a")?.pathname).toBe("/models/providers");
-  expect(screen.getByText("Choose a default policy").closest("a")?.pathname).toBe("/models/policies");
-  fireEvent.click(screen.getByRole("button", { name: "Create your first bot" }));
+  expect(screen.getByText("Choose a chat model")).toBeTruthy();
+  const create = screen.getByRole("button", { name: "Create your first bot" }) as HTMLButtonElement;
+  await waitFor(() => expect(create.disabled).toBe(false));
+  fireEvent.click(create);
   expect(await screen.findByText(/canned demo replies/)).toBeTruthy();
 });
 
-it("reflects a connected provider and default policy in setup", async () => {
+// The server seeds "Standard" with no tasks while only the demo provider exists; adding a provider does not fill it.
+it("keeps setup open while the default policy has no chat model for a connected provider", async () => {
   mockApi({
     "GET /api/bots": empty, "GET /api/conversations": empty, "GET /api/computers": empty,
-    "GET /api/providers": () => ({ items: [{ kind: "openrouter" }] }),
-    "GET /api/models/policies": () => ({ items: [{ isDefault: true }] }),
+    "GET /api/providers": () => ({ items: [{ id: "prv_or", name: "OpenRouter", kind: "openrouter" }] }),
+    "GET /api/providers/prv_or/models": () => ({ items: [{ id: "openrouter/auto" }] }),
+    "GET /api/models/policies": () => ({ items: [{ id: "mpl_std", name: "Standard", isDefault: true, tasks: {} }] }),
+    "GET /api/models/profiles": empty,
   });
   renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
   await screen.findByText("Model provider connected");
-  await screen.findByText("Default policy selected");
+  await screen.findByRole("combobox", { name: "Chat model" });
+  expect(screen.queryByText("Default policy selected")).toBeNull();
+  expect((screen.getByRole("button", { name: "Create your first bot" }) as HTMLButtonElement).disabled).toBe(true);
+});
+
+it("reflects a connected provider and a chat model in setup", async () => {
+  mockApi({
+    "GET /api/bots": empty, "GET /api/conversations": empty, "GET /api/computers": empty,
+    "GET /api/providers": () => ({ items: [{ id: "prv_or", kind: "openrouter" }] }),
+    "GET /api/models/policies": () => ({ items: [{ id: "mpl_std", name: "Standard", isDefault: true, tasks: { chat: { simple: [], standard: ["mpf_or"], complex: [] } } }] }),
+    "GET /api/models/profiles": () => ({ items: [{ id: "mpf_or", provider: "prv_or", enabled: true }] }),
+  });
+  renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
+  await screen.findByText("Model provider connected");
+  await screen.findByText("Chat model chosen");
   fireEvent.click(screen.getByRole("button", { name: "Create your first bot" }));
   await screen.findByRole("dialog");
   expect(screen.queryByText(/canned demo replies/)).toBeNull();

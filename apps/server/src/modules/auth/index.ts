@@ -89,6 +89,32 @@ function setupCode(): string {
 }
 const normalizeCode = (code: string) => code.toUpperCase().replace(/[^A-Z0-9]/g, "");
 
+/**
+ * Browser single sign-on always ends on BOTYARD_PUBLIC_URL: the provider calls
+ * back there, the session cookie is set there, and the visitor lands on a page
+ * there. A web client served from any other address (a separate web host, or
+ * the Vite dev server while the public URL names the API) never gets that
+ * session, so say so at startup instead of letting the first sign-in find out.
+ */
+function warnAboutBrowserReturn(ctx: AppContext, settings: AuthSettings): void {
+  if (ctx.config.env.BOTYARD_PUBLIC_URL === undefined) {
+    ctx.log(
+      "auth",
+      `BOTYARD_PUBLIC_URL is not set, so single sign-on in a browser returns to ${settings.publicOrigin}. ` +
+        "Set it to the address people open Botyard at, and register <that address>/api/auth/oidc/callback at the provider.",
+    );
+  }
+  const others = [...settings.trustedOrigins].filter((origin) => origin !== settings.publicOrigin);
+  if (others.length) {
+    ctx.log(
+      "auth",
+      `Single sign-on in a browser returns only to ${settings.publicOrigin}. Pages opened from ${others.join(", ")} ` +
+        (settings.localLogin ? "can sign in with a password, or " : "cannot sign in, because passwords are off; ") +
+        "open Botyard at the public address to use single sign-on. The desktop and mobile apps are not affected.",
+    );
+  }
+}
+
 export function createAuthModule(options: AuthOptions = {}): ServerModule {
   return {
     name: "auth",
@@ -106,6 +132,7 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
       if (ctx.config.env.BOTYARD_LOCAL_LOGIN === "0" && !settings.oidc) {
         ctx.log("auth", "BOTYARD_LOCAL_LOGIN=0 is ignored because single sign-on is not configured.");
       }
+      if (settings.oidc) warnAboutBrowserReturn(ctx, settings);
       await ensureFirstAdmin(ctx, cost, options.onSetupCode);
 
       async function signIn(c: Context, user: User, method: Session["method"]): Promise<LoginResult> {
@@ -317,6 +344,8 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
 
       // --- Single sign-on ---------------------------------------------------
 
+      const publicOrigin = new URL(settings.publicOrigin).origin;
+
       function parseRedirect(raw: string | undefined): Redirect | null {
         if (raw === undefined || raw === "") return { kind: "path", value: "/" };
         if (raw.length > 1000) return null;
@@ -324,7 +353,10 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         // A path on this server only: no scheme, no authority, no backslashes or control characters.
         if (!raw.startsWith("/") || raw.startsWith("//") || /[\\\u0000-\u001f\u007f-\u009f]/.test(raw)) return null;
         const url = URL.parse(raw, settings.publicOrigin);
-        if (!url || url.origin !== new URL(settings.publicOrigin).origin) return null;
+        if (!url || url.origin !== publicOrigin) return null;
+        // Dot segments ("/.//host", "/%2e//host", "/a/..//host") normalize to "//host", which a
+        // later resolution reads as another server.
+        if (url.pathname.startsWith("//") || url.pathname.includes("\\")) return null;
         return { kind: "path", value: url.pathname + url.search + url.hash };
       }
 
@@ -335,6 +367,8 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
           return url.href;
         }
         const url = new URL(redirect.value, settings.publicOrigin);
+        // parseRedirect only lets same-origin paths through; this guards against that ever changing.
+        if (url.origin !== publicOrigin) throw new Error("A sign-in redirect resolved to another origin.");
         for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
         return url.href;
       }

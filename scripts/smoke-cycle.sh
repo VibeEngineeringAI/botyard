@@ -9,8 +9,15 @@
 # Needs BOTYARD_PORT (default 8811) and BOTYARD_DATA_DIR (a relative path is taken from
 # the directory you run this in, for the server too). Logs go to <data dir>/<label>-*.log.
 set -euo pipefail
-label=${1:?Usage: scripts/smoke-cycle.sh <label> [--wipe-disks]}
+usage="Usage: scripts/smoke-cycle.sh <label> [--wipe-disks]"
+fail_usage() { echo "$1" >&2; echo "$usage" >&2; exit 2; }
+(($# >= 1)) || fail_usage "Give a label for this run's files, such as local or aws."
+(($# <= 2)) || fail_usage "Too many arguments."
+label=$1
 wipe=${2:-}
+# The label names files in the data dir; a flag here would leave --wipe-disks unread and skip the restore check.
+[[ $label =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail_usage "The label must be a plain name such as local or aws, not \"$label\"."
+[[ -z $wipe || $wipe == --wipe-disks ]] || fail_usage "Unexpected argument \"$wipe\"."
 root=$(cd "$(dirname "$0")/.." && pwd)
 port=${BOTYARD_PORT:-8811}
 data=${BOTYARD_DATA_DIR:?Set BOTYARD_DATA_DIR}
