@@ -14,7 +14,7 @@ import {
 } from "@botyard/core";
 import type { AppContext, ServerModule } from "../../context.ts";
 import { isParticipant, optionalViewer, sessionIdOf, viewerOf } from "../../lib/auth.ts";
-import { DRIVERS, loadPlugin, type DriverInfo } from "../../storage.ts";
+import { DRIVERS, loadDriverEnv, type DriverInfo } from "../../storage.ts";
 import { forMemberComputerEvent } from "../coordinator/records.ts";
 
 const VERSION = "0.0.1";
@@ -126,15 +126,16 @@ export function createSettingsModule(options: SettingsOptions = {}): ServerModul
       const drivers: StorageDriverView[] = [];
       for (const kind of ["documents", "objects"] as const) {
         for (const [driver, info] of Object.entries(DRIVERS[kind]) as [string, DriverInfo][]) {
-          let plugin: StoragePlugin | undefined;
-          if (info.package) plugin = ctx.storagePlugins[info.package] ?? (await loadPlugin(info.package).catch(() => undefined));
+          let env: StoragePlugin["env"] | undefined;
+          // The active drivers' packages are already loaded; the others are read without their SDKs.
+          if (info.package) env = ctx.storagePlugins[info.package]?.env ?? (await loadDriverEnv(info.package));
           drivers.push({
             driver,
             label: info.label,
             cloud: info.cloud,
             kind,
             active: ctx.config[kind] === driver,
-            env: (plugin?.env[driver] ?? []).map((entry) => ({ ...entry, set: Boolean(ctx.config.env[entry.name]) })),
+            env: (env?.[driver] ?? []).map((entry) => ({ ...entry, set: Boolean(ctx.config.env[entry.name]) })),
           });
         }
       }
