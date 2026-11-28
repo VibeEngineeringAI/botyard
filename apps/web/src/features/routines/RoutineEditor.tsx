@@ -197,26 +197,28 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
     // edits made since, or after the author discarded the draft and left.
     networkMode: "always",
     scope: saveScope("routine", routine?.id),
-    mutationFn: async ({ draft: sent, base: from, press }: { draft: RoutineDraft; base: RoutineDraft; press: number }) => {
+    mutationFn: async ({ draft: sent, edits: mine, press }: { draft: RoutineDraft; edits: RoutineEdits; press: number }) => {
       guard.check(press);
       if (!routine) {
         const input = toInput(sent);
         return createRoutine(input, createKey.keyFor(input));
       }
-      const { prompt, ...rest } = patchFrom(from, sent);
+      // Diffed now, when it is sent, against the routine as the cache has it: for a save that waited its
+      // turn, that is the answer of the save ahead of it, not the copy shown when it was pressed. An edit
+      // that put a field back to its value from before that save is then still sent.
+      const now = draftFrom(client.getQueryData<Routine>(qk.routines.detail(routine.id)) ?? routine);
+      const { prompt, ...rest } = patchFrom(now, { ...now, ...mine });
       return (await updateRoutine(client, routine.id, promptHidden || prompt === undefined ? rest : { ...rest, prompt })).saved;
     },
-    onSuccess: (saved, { draft: sent, base: from }) => {
+    onSuccess: (saved, { draft: sent, edits: mine }) => {
       void client.invalidateQueries({ queryKey: qk.routines.list });
       setShowErrors(false);
       if (routine) {
         // Until the cache moves past the copy shown now (to this answer, or to a re-read when another
-        // answer overlapped it), show the saved values for the fields this save changed.
+        // answer overlapped it), show the saved values for the fields this save carried.
         const savedDraft = draftFrom(saved);
         const values: RoutineEdits = {};
-        for (const k of Object.keys(savedDraft) as (keyof RoutineDraft)[]) {
-          if (sent[k] !== from[k]) (values as Record<string, unknown>)[k] = savedDraft[k];
-        }
+        for (const k of Object.keys(mine) as (keyof RoutineDraft)[]) (values as Record<string, unknown>)[k] = savedDraft[k];
         setJustSaved({ over: routine, values });
         // Edits made while the save was in flight stay in the form.
         setEdits((current) => editsAfterSave(current, sent));
@@ -307,7 +309,7 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
       if (press === undefined) return;
       // A save that answers after the author left neither toasts nor pulls them back to the routine.
       // (TanStack also drops per-call callbacks after unmount; `closed` does not depend on that.)
-      save.mutate({ draft, base, press }, {
+      save.mutate({ draft, edits, press }, {
         onSuccess: (saved) => {
           if (guard.closed.current) return;
           if (routine) {

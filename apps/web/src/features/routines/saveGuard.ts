@@ -46,8 +46,8 @@ export const saveScope = (kind: string, id: string | undefined) => (id === undef
 export function useSaveGuard() {
   const closed = useEditorClosed();
   const latest = useRef(0);
-  // A ref, not `isPending`: two submits in the same tick both see `isPending` false, because TanStack
-  // publishes the pending state only after the current task.
+  // A ref, not the render-time `isPending`, which is only current once React has re-rendered after the
+  // first submit (two submits in one tick both see it false). This flag holds from the moment Create is pressed.
   const creating = useRef(false);
   return {
     closed,

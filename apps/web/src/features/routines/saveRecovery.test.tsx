@@ -1,4 +1,4 @@
-import { notifyManager, onlineManager, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from "@tanstack/react-router";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
@@ -16,10 +16,7 @@ import { NewWebhookPage, WebhookDetailPage } from "../webhooks/WebhookEditor.tsx
 import { draftFrom, NewRoutinePage, RoutineDetailPage } from "./RoutineEditor.tsx";
 import { keepNewerEdits } from "./saveGuard.ts";
 
-const tanstackScheduler = (cb: () => void) => void setTimeout(cb, 0);
-
 afterEach(() => {
-  notifyManager.setScheduler(tanstackScheduler);
   onlineManager.setOnline(true);
   setFetch((...a) => globalThis.fetch(...a));
   for (const n of [1, 2, 3]) forgetSecret(`hook_new${n}`);
@@ -273,8 +270,6 @@ describe.each(creates)("$label: one Create per form", (form) => {
     const user = userEvent.setup();
     const router = renderApp(form.path);
     await form.fill(user);
-    // A first attempt fails offline. The form already shows its errors, so the next submit changes no
-    // state and React does not re-render between the two submits below: both see the form as it was.
     goOffline(net);
     await user.click(screen.getByRole("button", { name: "Create" }));
     await screen.findByRole("alert");
@@ -290,36 +285,6 @@ describe.each(creates)("$label: one Create per form", (form) => {
     expect(net.writes.map((w) => w.call)).toEqual([form.call]);
     expect(made(net)).toHaveLength(1);
     await screen.findByText(form.toast);
-  });
-
-  it("a second submit after the first Create went out, before TanStack has published that it is pending, makes nothing", async () => {
-    const net = server();
-    net.slow = true;
-    const user = userEvent.setup();
-    const router = renderApp(form.path);
-    await form.fill(user);
-    // As above, so the submits below change no React state and nothing re-renders the form between them.
-    goOffline(net);
-    await user.click(screen.getByRole("button", { name: "Create" }));
-    await screen.findByRole("alert");
-    net.offline = false;
-    act(() => onlineManager.setOnline(true));
-
-    // TanStack tells React a mutation is pending from a later task (setTimeout 0). Holding that task keeps
-    // the form showing "not pending" while the first Create is already on the wire.
-    const held: (() => void)[] = [];
-    notifyManager.setScheduler((cb) => void held.push(cb));
-    submitForm();
-    await waitFor(() => expect(net.writes).toHaveLength(1));
-    submitForm();
-    notifyManager.setScheduler(tanstackScheduler);
-    act(() => held.splice(0).forEach((cb) => cb()));
-
-    await net.answer();
-    await waitFor(() => expect(router.state.location.pathname).toBe(`/${form.path.split("/")[1]}/${made(net)[0]?.id}`));
-    await new Promise((r) => setTimeout(r, 50));
-    expect(net.writes.map((w) => w.call)).toEqual([form.call]);
-    expect(made(net)).toHaveLength(1);
   });
 
   it("a reopened form's Create goes out at once, beside an abandoned one still on its way", async () => {
@@ -503,6 +468,29 @@ describe.each(forms.filter((f) => f.button === "Save"))("$label: newer edits and
     expect(net.writes).toEqual([{ call: form.call, name: "First" }]);
     expect(router.state.location.pathname).toBe("/computers");
     expect(screen.queryByText(form.toast)).toBeNull();
+  });
+
+  it("a waiting save that puts a field back to its value from before the save ahead of it still sends it", async () => {
+    const net = server();
+    net.slow = true;
+    const user = userEvent.setup();
+    renderApp(form.path);
+    const original = item(net).name;
+    await screen.findByDisplayValue(original);
+
+    await saveWithEnter(user, "Renamed");
+    await waitFor(() => expect(net.writes).toHaveLength(1));
+    await saveWithEnter(user, original);
+    await net.answer();
+    await waitFor(() => expect(net.writes).toHaveLength(2));
+    await net.answer();
+    await screen.findByText(form.toast);
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(net.writes).toEqual([{ call: form.call, name: "Renamed" }, { call: form.call, name: original }]);
+    expect(item(net).name).toBe(original);
+    expect(screen.getByDisplayValue(original)).toBeTruthy();
+    expect(screen.queryByDisplayValue("Renamed")).toBeNull();
   });
 
   it("keeps a name edit and an Enabled toggle made while a slow save was in flight", async () => {
