@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { showModalDialog } from "./modals.ts";
 import { capacitorApp, handleBack, onAppWake, trackVisualViewport } from "./native.ts";
 
 afterEach(() => {
@@ -8,26 +9,93 @@ afterEach(() => {
 });
 
 describe("handleBack", () => {
-  it("closes the topmost open dialog through its cancel handler first", () => {
-    document.body.innerHTML = `<dialog open id="a"></dialog><dialog open id="b"></dialog>`;
+  const dialog = (id: string) => {
+    const d = document.createElement("dialog");
+    d.id = id;
+    document.body.append(d);
+    return d;
+  };
+
+  it("cancels the most recently opened modal, not the last one in the document", () => {
+    const [a, b] = [dialog("a"), dialog("b")];
     const cancelled: string[] = [];
-    for (const d of document.querySelectorAll("dialog")) d.addEventListener("cancel", () => cancelled.push(d.id));
+    for (const d of [a, b]) d.addEventListener("cancel", () => cancelled.push(d.id));
+    showModalDialog(b);
+    showModalDialog(a);
     const history = { canGoBack: () => true, back: vi.fn() };
     const exit = vi.fn();
     handleBack(history, exit);
-    expect(cancelled).toEqual(["b"]);
+    expect(cancelled).toEqual(["a"]);
+    a.close();
+    handleBack(history, exit);
+    expect(cancelled).toEqual(["a", "b"]);
     expect(history.back).not.toHaveBeenCalled();
     expect(exit).not.toHaveBeenCalled();
   });
 
-  it("goes back in history, and leaves the app only at the root", () => {
+  it("navigates past an inline (non-modal) open dialog", () => {
+    const inline = dialog("inline");
+    inline.setAttribute("open", "");
+    const cancel = vi.fn();
+    inline.addEventListener("cancel", cancel);
+    const back = vi.fn();
+    handleBack({ canGoBack: () => true, back }, vi.fn());
+    expect(back).toHaveBeenCalledOnce();
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it("forgets a modal that was closed, demoted to inline, or removed from the page", () => {
+    const [closed, demoted, removed] = [dialog("closed"), dialog("demoted"), dialog("removed")];
+    for (const d of [closed, demoted, removed]) showModalDialog(d);
+    closed.close();
+    demoted.close();
+    demoted.setAttribute("open", "");
+    removed.remove();
+    const back = vi.fn();
+    handleBack({ canGoBack: () => true, back }, vi.fn());
+    expect(back).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a modal that was re-shown before its close event arrived", () => {
+    const d = dialog("d");
+    d.setAttribute("open", "");
+    showModalDialog(d);
+    // Browsers queue `close`; it can land after the dialog is open again.
+    d.dispatchEvent(new Event("close"));
+    const cancel = vi.fn();
+    d.addEventListener("cancel", cancel);
+    handleBack({ canGoBack: () => true, back: vi.fn() }, vi.fn());
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("goes back in history, and leaves the app only at the root", async () => {
     const exit = vi.fn();
     const back = vi.fn();
-    handleBack({ canGoBack: () => true, back }, exit);
+    await handleBack({ canGoBack: () => true, back }, exit);
     expect(back).toHaveBeenCalledOnce();
-    handleBack({ canGoBack: () => false, back }, exit);
+    await handleBack({ canGoBack: () => false, back }, exit);
     expect(exit).toHaveBeenCalledOnce();
     expect(back).toHaveBeenCalledOnce();
+  });
+
+  it("leaves the app from the root only when every blocker allows it", async () => {
+    const location = { href: "/routines/r2", pathname: "/routines/r2", search: "", hash: "", state: { __TSR_index: 0 } };
+    const seen: unknown[] = [];
+    let answer = true;
+    const history = {
+      canGoBack: () => false,
+      back: vi.fn(),
+      location,
+      _getBlockers: () => [{ blockerFn: (args: unknown) => (seen.push(args), answer) }],
+    };
+    const exit = vi.fn();
+    await handleBack(history, exit);
+    expect(exit).not.toHaveBeenCalled();
+    expect(seen[0]).toMatchObject({ currentLocation: location, action: "BACK" });
+    answer = false;
+    await handleBack(history, exit);
+    expect(exit).toHaveBeenCalledOnce();
+    expect(history.back).not.toHaveBeenCalled();
   });
 });
 

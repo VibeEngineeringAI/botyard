@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
-  "exports": { ".": "./src/index.ts" },
+  "exports": { ".": "./src/index.ts", "./drivers": "./src/drivers.ts" },
   "scripts": { "test": "vitest run", "typecheck": "tsc --noEmit -p ." },
   "dependencies": { "@botyard/core": "workspace:*" },
   "devDependencies": { "vitest": "^5.0.0", "typescript": "^7.0.2" }

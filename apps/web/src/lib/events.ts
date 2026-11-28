@@ -16,7 +16,7 @@ import { useEffect, useSyncExternalStore } from "react";
 import { hashKey, useQueryClient, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import type { Computer, WorkspaceEvent } from "@botyard/core";
 import { api, ApiError, authedFetch, type List } from "./api.ts";
-import { apiUrl } from "./connection.ts";
+import { apiUrl, captureSession } from "./connection.ts";
 import { clearInboxUnread, refreshInbox } from "../features/chat/inbox.ts";
 import { refreshHistory } from "./history.ts";
 import { qk } from "./queryKeys.ts";
@@ -446,6 +446,8 @@ function start(onOpen: (recovered: boolean) => void, onUnreachable: () => void) 
         attemptAc.signal.addEventListener("abort", () => reject(attemptAc.signal.reason), { once: true });
       });
       aborted.catch(() => {});
+      // The stream's `signed-out` notice is about the session it was opened with.
+      const session = captureSession();
       const request = authedFetch(apiUrl("/api/events"), {
         headers: { Accept: "text/event-stream" },
         signal: attemptAc.signal,
@@ -481,7 +483,7 @@ function start(onOpen: (recovered: boolean) => void, onUnreachable: () => void) 
         if (signedOut) {
           ac.abort();
           setStatus("offline");
-          endSession("expired");
+          endSession("expired", session);
           return;
         }
       } catch {

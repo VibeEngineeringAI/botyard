@@ -3,7 +3,7 @@
  * management.ts (what a policy cell actually uses), the editor's warnings, and
  * the plain-language labels for tasks, tiers, reasons and signals.
  */
-import type { ComplexityReason, ComplexitySignals, ComplexityTier, ListPrice, ModelPolicy, ModelProfile, ModelTier, TaskKind, TaskRoute } from "@botyard/core";
+import type { Bot, ComplexityReason, ComplexitySignals, ComplexityTier, ListPrice, ModelPolicy, ModelProfile, ModelTier, TaskKind, TaskRoute } from "@botyard/core";
 import { TIERED_TASKS } from "@botyard/core/rules";
 import { COMPLEXITY_ORDER } from "@botyard/core/rules";
 
@@ -65,7 +65,7 @@ export function resolveCell(
   tier: ComplexityTier,
   profiles: ReadonlyMap<string, ModelProfile>,
 ): Resolved {
-  const own = tasks[task];
+  const own = hasEntry(tasks, task) ? tasks[task] : undefined;
   const route = own ?? tasks.chat;
   const source: TaskKind = own ? task : "chat";
   const tiered = isTiered(task);
@@ -87,12 +87,23 @@ export function enabledProfiles(ids: readonly string[] | undefined, profiles: Re
   });
 }
 
-/** Drops task entries whose lists are all empty, so "no entry" (use chat) is what the server sees. */
+/**
+ * Whether a task has models of its own. An entry with nothing in the lists the task reads (its cells)
+ * counts as none and the task uses Chat's, the same rule the server routes by.
+ */
+export function hasEntry(tasks: ModelPolicy["tasks"], task: TaskKind): boolean {
+  const r = tasks[task];
+  return Boolean(r && cellsFor(task).some((tier) => r[tier]?.length));
+}
+
+/** Drops task entries with nothing the task reads, so "no entry" (use chat) is what the server sees. */
 export function normalizeTasks(tasks: ModelPolicy["tasks"]): ModelPolicy["tasks"] {
   const out: ModelPolicy["tasks"] = {};
   for (const task of TASKS) {
     const r = tasks[task];
-    if (r && (r.simple.length || r.standard.length || r.complex.length)) out[task] = { simple: [...r.simple], standard: [...r.standard], complex: [...r.complex] };
+    if (!r || !hasEntry(tasks, task)) continue;
+    // Light tasks read `standard` only; lists elsewhere would be kept but never used.
+    out[task] = isTiered(task) ? { simple: [...(r.simple ?? [])], standard: [...(r.standard ?? [])], complex: [...(r.complex ?? [])] } : { ...emptyRoute(), standard: [...r.standard] };
   }
   return out;
 }
@@ -146,7 +157,7 @@ export function warningText(w: PolicyWarning): string {
   const task = TASK_INFO[w.task].label;
   switch (w.kind) {
     case "no-models":
-      return `${task} has no enabled model at any tier. Bots fall back to their pinned model, or the built-in demo model.`;
+      return `${task} has no enabled model at any tier. Bots fall back to their pinned model; without one they fail, unless the workspace has no provider of its own yet (then the built-in demo model answers).`;
     case "no-tools":
       return `${w.profile.label} is listed for tool use but does not support tools.`;
     case "context-spread":
@@ -243,6 +254,23 @@ export function priceText(price: ListPrice): string {
   const cached = price.cacheReadPerMTok !== undefined ? `, ${perMTok(price.cacheReadPerMTok)} cached` : "";
   const long = price.long ? ` (more for prompts over ${tokens(price.long.aboveInputTokens)} tokens)` : "";
   return `${perMTok(price.inputPerMTok)} in${cached}, ${perMTok(price.outputPerMTok)} out${long}`;
+}
+
+/**
+ * The policy that routes a bot, as the server picks it: its own if that still exists, else the workspace
+ * default. A pinned model does not opt a bot out: behind a policy it is only the last resort.
+ */
+export function effectivePolicy(bot: Pick<Bot, "modelPolicyId">, policies: readonly ModelPolicy[]): ModelPolicy | undefined {
+  return policies.find((p) => p.id === bot.modelPolicyId) ?? policies.find((p) => p.isDefault);
+}
+
+/**
+ * The policy list with `policy` as this page knows it: newer than a list that may still be refetching
+ * (just created, just saved, just made the default, which unsets the old default).
+ */
+export function withPolicy(policies: readonly ModelPolicy[], policy: ModelPolicy): ModelPolicy[] {
+  const others = policies.filter((p) => p.id !== policy.id).map((p) => (policy.isDefault && p.isDefault ? { ...p, isDefault: false } : p));
+  return [...others, policy];
 }
 
 /** Which policies list a profile anywhere. */

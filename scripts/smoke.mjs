@@ -4,11 +4,18 @@
 //   node scripts/smoke.mjs <baseUrl> [--token T] [--state state.json]
 //       Drives the main product paths. With --state, writes the ids it created
 //       so a later run can check they survived a restart.
-//   node scripts/smoke.mjs <baseUrl> [--token T] --check state.json
+//   node scripts/smoke.mjs <baseUrl> [--token T] --check state.json [--expect-restore]
 //       Persistence check after a restart: everything from the earlier run is
 //       still there and the bot's computer boots with the file written before.
+//       --expect-restore: the computer's local disk was deleted, so it must have
+//       been restored from its snapshot since the earlier run (not reused).
 //   node scripts/smoke.mjs <baseUrl> --auth-only
-//       Only the sign-in and member checks, against an existing bot.
+//       Only the sign-in and member checks, on the first bot (one on the demo
+//       model is made when the workspace has none).
+//
+// Works on a brand-new workspace: it makes its own provider and bot. Needs the
+// demo model provider, which the server creates on first start unless
+// BOTYARD_SEED=off.
 //
 // Signs in as the admin from BOTYARD_ADMIN_EMAIL + BOTYARD_ADMIN_PASSWORD (the
 // same variables that create the first admin on the server). Without them it
@@ -27,14 +34,19 @@ const flag = (name) => {
 const serviceToken = flag("--token") ?? process.env.BOTYARD_API_TOKEN;
 const stateFile = flag("--state");
 const checkFile = flag("--check");
-const authOnly = args.includes("--auth-only") ? (args.splice(args.indexOf("--auth-only"), 1), true) : false;
+const takeSwitch = (name) => (args.includes(name) ? (args.splice(args.indexOf(name), 1), true) : false);
+const authOnly = takeSwitch("--auth-only");
+const expectRestore = takeSwitch("--expect-restore");
 const adminEmail = process.env.BOTYARD_ADMIN_EMAIL;
 const adminPassword = process.env.BOTYARD_ADMIN_PASSWORD;
 /** Bearer used by default: the admin's session once signed in. */
 let token = serviceToken;
 const base = (args[0] ?? process.env.BOTYARD_URL ?? "").replace(/\/+$/, "");
-if (!base) {
-  console.error("Usage: node scripts/smoke.mjs <baseUrl> [--token T] [--state file | --check file]");
+const usage = "Usage: node scripts/smoke.mjs <baseUrl> [--token T] [--state file | --check file [--expect-restore] | --auth-only]";
+// Anything left over (a misspelt flag, or brackets copied from the usage line) would otherwise be ignored silently.
+const unknown = args.slice(base && args.length ? 1 : 0);
+if (!base || !/^https?:\/\//.test(base) || unknown.length) {
+  console.error(unknown.length ? `Unexpected argument ${JSON.stringify(unknown[0])}.\n${usage}` : !base ? usage : `The base URL must start with http:// or https://, not ${JSON.stringify(base)}.\n${usage}`);
   process.exit(2);
 }
 
@@ -78,6 +90,9 @@ const api = {
   post: async (path, body, options) => (await request("POST", path, body ?? {}, options)).json,
   put: async (path, body, options) => (await request("PUT", path, body, options)).json,
 };
+
+/** The key-less demo model every workspace gets on first start (unless BOTYARD_SEED=off). */
+const DEMO_MODEL = { provider: "prv_demo", model: "demo" };
 
 /** Keys a member must never see anywhere in a bot, message or stream chunk. */
 const MODEL_KEYS = new Set(["routing", "modelPolicyId", "pinnedTier", "provider", "model", "fellBack", "inputTokens", "cacheReadTokens", "outputTokens", "routingId", "usage", "instructions"]);
@@ -347,13 +362,15 @@ async function authSmoke() {
   await signInAdmin();
   let botId;
   let conversationId;
-  await step("admin chats with an existing bot", async () => {
+  await step("admin chats with a bot (made on the demo model if there is none)", async () => {
     const { items } = await api.get("/api/bots");
-    check(items.length >= 1, "No bots are listed. Create one, or start a fresh server with BOTYARD_SEED=on for the sample bots.");
-    botId = items[0].id;
+    let bot = items.find((b) => !b.archived);
+    // A fresh workspace has no bots unless it was seeded; make one so the member checks have something to use.
+    bot ??= await api.post("/api/bots", { name: `Smoke${run}`.slice(0, 40), role: "Smoke test", routing: { primary: DEMO_MODEL, fallbacks: [] } });
+    botId = bot.id;
     conversationId = (await api.post("/api/conversations", { kind: "direct", botIds: [botId] })).id;
     const { reply } = await chat(conversationId, "Hello from the admin.");
-    return `${items[0].name}: ${reply.length} chars`;
+    return `${bot.name}${items.includes(bot) ? "" : " (created)"}: ${reply.length} chars`;
   });
   await memberSteps(run, botId, conversationId);
   console.log(`\nAuth smoke test passed against ${base}.`);
@@ -377,10 +394,10 @@ async function smoke() {
     return `${health.storage.documents} + ${health.storage.objects}`;
   });
 
-  await step("list seeded bots", async () => {
+  await step("list bots (none yet is fine: this run makes its own)", async () => {
     const { items } = await api.get("/api/bots");
-    check(items.length >= 1, "No bots are listed. Start a fresh server with BOTYARD_SEED=on for the sample bots.");
-    return items.map((b) => b.name).join(", ");
+    check(Array.isArray(items), `GET /api/bots returned no list: ${brief(items)}`);
+    return items.length ? items.map((b) => b.name).join(", ") : "no bots yet";
   });
 
   let bot;
@@ -388,29 +405,32 @@ async function smoke() {
     // Nothing listens on port 9, so the primary fails before streaming and the demo fallback answers.
     const provider = await api.post("/api/providers", { name: `Smoke ${run}`, kind: "openai-compatible", baseUrl: "http://127.0.0.1:9/v1", apiKey: "smoke-not-a-real-key" });
     check(provider.id && provider.hasApiKey === true && !("apiKey" in provider) && !("apiKeyEnc" in provider), `Provider view is wrong: ${brief(provider)}`);
-    const routing = { primary: { provider: provider.id, model: "smoke-model" }, fallbacks: [{ provider: "prv_demo", model: "demo" }] };
+    const routing = { primary: { provider: provider.id, model: "smoke-model" }, fallbacks: [DEMO_MODEL] };
     bot = await api.post("/api/bots", { name: `Smoke${run}`.slice(0, 40), role: "Smoke test", routing, computer: { enabled: true, memoryMiB: 256 } });
     const read = await api.get(`/api/bots/${bot.id}`);
-    check(read.routing.primary.provider === provider.id && read.routing.fallbacks[0]?.provider === "prv_demo", `Routing did not round-trip: ${brief(read.routing)}`);
+    check(read.routing.primary.provider === provider.id && read.routing.fallbacks[0]?.provider === DEMO_MODEL.provider, `Routing did not round-trip: ${brief(read.routing)}`);
     state.providerId = provider.id;
     state.botId = bot.id;
     return `${bot.name} (${bot.id})`;
   });
 
   let conversation;
-  // With a workspace default model policy the policy decides and the pinned routing is the last resort;
-  // without one, the failing primary is tried first and the fallback answers.
+  // When the workspace's default model policy routes chat to models, they answer and the bot's pinned routing
+  // is the last resort. A fresh workspace's default policy ("Standard") routes no models until a real provider
+  // is added, so the pinned routing is used as written: the failing primary first, then the demo fallback.
   let policyDecides = false;
   await step("chat over POST /api/chat (policy, or primary fails and fallback answers)", async () => {
     const policies = await request("GET", "/api/models/policies", undefined, { expect: [200, 404] });
-    policyDecides = policies.status === 200 && policies.json.items.some((p) => p.isDefault);
+    // A chat turn resolves the "chat" (or "tool-use") task; either falls back to "chat" when it has no entry.
+    const routes = (policy) => ["chat", "tool-use"].some((task) => Object.values(policy.tasks?.[task] ?? policy.tasks?.chat ?? {}).some((ids) => ids.length > 0));
+    policyDecides = policies.status === 200 && policies.json.items.some((p) => p.isDefault && routes(p));
     conversation = await api.post("/api/conversations", { kind: "direct", botIds: [bot.id] });
     const { reply, metadata } = await chat(conversation.id, "Hello from the smoke test.");
     check(reply.includes(bot.name), `The reply does not come from ${bot.name}: ${brief(reply)}`);
     if (!policyDecides) check(metadata.fellBack === true, `Expected the fallback model to answer: ${brief(metadata)}`);
     check(metadata.model, `The admin's stream lost its model metadata: ${brief(metadata)}`);
     state.conversationId = conversation.id;
-    return `${reply.length} chars, ${policyDecides ? "default policy" : "pinned routing"}, fellBack=${metadata.fellBack}, model=${metadata.model}`;
+    return `${reply.length} chars, ${policyDecides ? "default policy's models" : "pinned routing (default policy routes no models)"}, fellBack=${metadata.fellBack}, model=${metadata.model}`;
   });
 
   const marker = `smoke-${run}-${randomUUID().slice(0, 8)}`;
@@ -539,6 +559,8 @@ async function smoke() {
 
   await step("usage totals equal the sum of the stored model calls", usageMatchesCalls);
 
+  // A later --expect-restore counts only restores after this point.
+  state.savedAt = Date.now();
   if (stateFile) await writeFile(stateFile, JSON.stringify(state, null, 2));
   console.log(`\nSmoke test passed against ${base}${stateFile ? ` (state in ${stateFile})` : ""}.`);
 }
@@ -604,10 +626,15 @@ async function persistence(file) {
     check(result.exitCode === 0 && result.stdout.includes(state.marker), `The file is gone or different: ${brief(result)}`);
     const after = await api.get(`/api/computers/${state.computerId}`);
     const { items: events } = await api.get(`/api/computers/events?computerId=${state.computerId}&limit=20`);
-    const restored = events.some((e) => e.type === "restored");
+    const restored = events.some((e) => e.type === "restored" && (state.savedAt === undefined || e.at >= state.savedAt));
+    if (expectRestore) check(restored, `The local disk was deleted, but no restore from the snapshot was recorded since the earlier run. Recent events: ${brief(events.map((e) => e.type))}`);
     return `was ${before.state}, now ${after.state}; ${restored ? "disk restored from snapshot" : "local disk reused"}; stdout "${result.stdout.trim()}"`;
   });
   console.log(`\nPersistence check passed against ${base}.`);
 }
 
+if (expectRestore && !checkFile) {
+  console.error("--expect-restore goes with --check.");
+  process.exit(2);
+}
 await (checkFile ? persistence(checkFile) : authOnly ? authSmoke() : smoke());
