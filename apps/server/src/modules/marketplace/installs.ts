@@ -16,7 +16,8 @@
  * versions are removed after it; a crash in between leaves only unreferenced
  * objects in the interrupted operation's private prefix.
  */
-import { ConditionFailedError, MAX_TRANSACT_OPS, keys, mayManage, newId, type Bot, type Doc, type Install, type MarketplaceItem, type PublicInstall, type TransactOp, type Viewer } from "@botyard/core";
+import { z } from "zod";
+import { ConditionFailedError, InstallInput, MAX_TRANSACT_OPS, keys, mayManage, newId, type Bot, type Doc, type Install, type MarketplaceItem, type PublicInstall, type TransactOp, type Viewer } from "@botyard/core";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
 import { AuthoredAssignments, assignerOf, BOT_SKILL_SOURCE, isAuthored, REVISION_KEY, type AuthoredInstall } from "./authored.ts";
@@ -26,6 +27,13 @@ import type { ToolServerGuard } from "./toolservers.ts";
 import { expandSpec } from "./validate.ts";
 
 export type BotList = "all" | string[];
+
+/**
+ * PUT /api/installs/:itemId body. `version` is not in the core InstallInput yet (contract request): when set it must
+ * equal the catalog's current version, and it is the only way an existing install changes version.
+ */
+export const InstallRequest = InstallInput.extend({ version: z.string().min(1).max(64).optional() });
+export type InstallRequest = z.infer<typeof InstallRequest>;
 
 const MAX_BOTS_PER_INSTALL = 200;
 
@@ -70,6 +78,56 @@ export function effectiveBots(installs: Installs, bundles: BundleIndex): Map<str
     out.set(id, unionBots(lists));
   }
   return out;
+}
+
+/** One install record that puts an item on bots: its own ("direct"), or an installed bundle containing it. */
+export interface Grant {
+  kind: "direct" | "bundle";
+  bundleId?: string;
+  botIds: BotList;
+  installedBy?: string;
+}
+
+/** The grants behind one skill or MCP server, by the same rule as `effectiveBots` and the capability cache. */
+export function grantsOf(installs: Installs, bundles: BundleIndex, itemId: string): Grant[] {
+  const record = installs.get(itemId)?.data;
+  if (!record || record.type === "bundle") return [];
+  const own: Grant = { kind: "direct", botIds: record.botIds, ...(record.installedBy ? { installedBy: record.installedBy } : {}) };
+  if (isAuthored(record)) return [own];
+  // A record a bundle installed holds the union of its bundles' bots: those bundles are its grants.
+  const grants: Grant[] = record.viaBundle ? [] : [own];
+  for (const [bundleId, members] of bundles) {
+    const bundle = installs.get(bundleId)?.data;
+    if (!bundle || !members.includes(itemId)) continue;
+    grants.push({ kind: "bundle", bundleId, botIds: bundle.botIds, ...(bundle.installedBy ? { installedBy: bundle.installedBy } : {}) });
+  }
+  return grants;
+}
+
+/** What uninstalling would do to one item. `after` null: the item is gone. */
+export interface RemovalEffect {
+  itemId: string;
+  type: Install["type"];
+  before: BotList;
+  after: BotList | null;
+  grantsAfter: Grant[];
+  secretsKept: string[];
+  secretsDeleted: string[];
+}
+
+export type RemovalPreview =
+  | { allowed: true; effects: RemovalEffect[] }
+  | { allowed: false; code: string; message: string };
+
+const TOO_MANY_CHANGES = "This change touches too many installs at once. Uninstall some bundles first.";
+
+/** How many operations `commit` would put in its transaction for this plan (keep in step with it). */
+function operationCount(plan: Plan, installs: Installs): number {
+  let count = 0;
+  for (const [id, record] of plan.changes) if (record !== null || installs.has(id)) count++;
+  for (const id of plan.reads) if (installs.has(id) && !plan.changes.has(id)) count++;
+  if (count === 0) return 0;
+  return count + (plan.checks?.size ?? 0) + 1;
 }
 
 interface Plan {
@@ -129,38 +187,67 @@ export class InstallService {
    * take a bot they manage off someone else's install, which changes nothing else
    * about it.
    */
-  async put(itemId: string, input: { botIds: BotList; secrets?: Record<string, string> | undefined }, viewer: Viewer): Promise<Install> {
+  async put(itemId: string, input: InstallRequest, viewer: Viewer): Promise<Install> {
     const listed = await this.catalog.get(itemId);
     if (!listed) throw notFound("Marketplace item");
     if (listed.source === BOT_SKILL_SOURCE) return this.putAuthored(itemId, listed.name, input, viewer);
+    // The form was built from what the person saw; a catalog that moved since then would install something else.
+    if (input.version !== undefined && input.version !== listed.version) {
+      throw new HttpError(409, "version_changed", `${listed.name} is now version ${listed.version} in the catalog, not ${input.version}. Reload the page and try again.`);
+    }
     const botIds: BotList = input.botIds === "all" ? "all" : [...new Set(input.botIds)].sort();
     if (botIds !== "all" && botIds.length > MAX_BOTS_PER_INSTALL) {
       throw new HttpError(400, "invalid_request", `An install can name at most ${MAX_BOTS_PER_INSTALL} bots; use "all" instead.`);
     }
     const changes = await this.commit(async (installs, bundles, now) => {
       const current = installs.get(itemId)?.data;
-      if (current && !mayManage(viewer, current.installedBy)) return this.takeOff(current, botIds, input.secrets, listed.name, viewer, now);
+      if (current && !mayManage(viewer, current.installedBy)) return this.takeOff(current, botIds, input, listed.name, viewer, now);
       if (botIds === "all" && viewer.role !== "admin") {
         throw new HttpError(403, "forbidden", `Only an admin can put ${listed.name} on every bot. Choose the bots you manage instead.`);
       }
       if (botIds !== "all" && botIds.length === 0) throw new HttpError(400, "invalid_request", 'Choose at least one bot, or "all".');
       await this.requireAddable(botIds, current?.botIds ?? [], listed.name, viewer);
-      const pinned = async (entry: MarketplaceItem): Promise<MarketplaceItem> => {
-        const current = installs.get(entry.id)?.data;
-        if (!current || current.version !== entry.version) return entry;
-        const snapshot = await readSnapshot(this.ctx.objects, entry.id, contentId(current));
-        if (!snapshot) throw new HttpError(409, "missing_snapshot", "The installed item snapshot could not be read.");
+      const installedCopy = async (id: string, name: string): Promise<MarketplaceItem> => {
+        const snapshot = await readSnapshot(this.ctx.objects, id, contentId(installs.get(id)!.data));
+        if (!snapshot) throw new HttpError(409, "missing_snapshot", `The installed copy of ${name} could not be read. Update it to the catalog version to repair it.`);
         return snapshot;
       };
-      const item = await pinned(listed);
+      // An existing install keeps the manifest it was installed with (even when the catalog republished the same
+      // version) until the request names a different version. A rollback is a version change like any other.
+      const switching = !current || (input.version !== undefined && input.version !== current.version);
+      const item = switching ? listed : await installedCopy(itemId, listed.name);
       const members = new Map<string, MarketplaceItem>();
+      /** Members installed on their own: the bundle leaves their records alone. */
+      const independent = new Set<string>();
       for (const id of item.bundle?.items ?? []) {
-        const member = await this.catalog.get(id);
-        if (!member) throw new HttpError(409, "bundle_incomplete", `${item.name} includes "${id}", which is not in the catalog.`);
-        if (member.source === BOT_SKILL_SOURCE || isAuthored(installs.get(id)?.data)) {
+        const record = installs.get(id)?.data;
+        if (isAuthored(record)) {
           throw new HttpError(409, "bundle_incomplete", `${item.name} includes a skill created by a workspace bot, which bundles cannot install.`);
         }
-        const entry = await pinned(member);
+        // A bundle extends its members to the bundle's bots. If a member is someone else's install, that would hand
+        // their stored credentials to bots they did not choose, with no way for them to take it back. Refuse.
+        if (record && !mayManage(viewer, record.installedBy)) {
+          const name = (await this.catalog.get(id))?.name ?? id;
+          throw new HttpError(403, "not_owner", `${item.name} includes ${name}, which someone else installed. Ask them or an admin to install ${item.name}.`);
+        }
+        if (record && !record.viaBundle) {
+          independent.add(id);
+          continue;
+        }
+        // Only an explicit version change of this bundle moves the members it owns; a member another bundle
+        // owns, or any member on an ordinary save, stays at its installed manifest.
+        const moves = !record || (switching && record.viaBundle === item.id);
+        let entry: MarketplaceItem;
+        if (moves) {
+          const member = await this.catalog.get(id);
+          if (!member) throw new HttpError(409, "bundle_incomplete", `${item.name} includes "${id}", which is not in the catalog.`);
+          if (member.source === BOT_SKILL_SOURCE) {
+            throw new HttpError(409, "bundle_incomplete", `${item.name} includes a skill created by a workspace bot, which bundles cannot install.`);
+          }
+          entry = record && record.version === member.version ? await installedCopy(id, member.name) : member;
+        } else {
+          entry = await installedCopy(id, id);
+        }
         if (entry.type === "bundle") throw new HttpError(409, "bundle_incomplete", `${item.name} includes another bundle, which is not supported.`);
         members.set(id, entry);
       }
@@ -171,14 +258,6 @@ export class InstallService {
         const problem = this.guard.urlProblem(entry);
         if (problem) throw new HttpError(400, "invalid_request", `${entry.name} cannot be installed. ${problem}`);
       }
-      // A bundle extends its members to the bundle's bots. If a member is someone else's install, that would hand
-      // their stored credentials to bots they did not choose, with no way for them to take it back. Refuse.
-      for (const [id, member] of members) {
-        const current = installs.get(id)?.data;
-        if (current && !mayManage(viewer, current.installedBy)) {
-          throw new HttpError(403, "not_owner", `${item.name} includes ${member.name}, which someone else installed. Ask them or an admin to install ${item.name}.`);
-        }
-      }
       const declared = new Set([item, ...members.values()].flatMap(entry => entry.secrets.map(secret => secret.name)));
       for (const name of Object.keys(input.secrets ?? {})) {
         if (!declared.has(name)) throw new HttpError(400, "invalid_request", `${item.name} has no secret named ${name}.`);
@@ -187,16 +266,11 @@ export class InstallService {
       plan.changes.set(item.id, this.buildRecord(item, current, botIds, input.secrets, undefined, now, viewer.userId));
       if (item.bundle) {
         bundles.set(item.id, item.bundle.items);
+        for (const id of independent) plan.reads.add(id);
         for (const [id, member] of members) {
           const current = installs.get(id)?.data;
-          if (current && !current.viaBundle) {
-            plan.reads.add(id);
-            continue;
-          }
-          // Another person's member keeps its stored secrets: a bundle install must not overwrite them.
-          const supplied = current && !mayManage(viewer, current.installedBy) ? undefined : input.secrets;
           // Bot list is a placeholder; normalisation sets the union over the bundles containing it.
-          plan.changes.set(id, this.buildRecord(member, current, botIds, supplied, current?.viaBundle ?? item.id, now, viewer.userId));
+          plan.changes.set(id, this.buildRecord(member, current, botIds, input.secrets, current?.viaBundle ?? item.id, now, viewer.userId));
           plan.materialize.push(member);
         }
       }
@@ -207,11 +281,17 @@ export class InstallService {
     return saved;
   }
 
+  /** The manifest an install was made from, or null when its snapshot cannot be read. */
+  async installedManifest(record: Install): Promise<MarketplaceItem | null> {
+    return readSnapshot(this.ctx.objects, record.itemId, contentId(record));
+  }
+
   /** A change by someone who did not install the item: only taking bots they manage off it. */
-  private async takeOff(current: StoredInstall, botIds: BotList, secrets: Record<string, string> | undefined, name: string, viewer: Viewer, now: number): Promise<Plan> {
+  private async takeOff(current: StoredInstall, botIds: BotList, input: InstallRequest, name: string, viewer: Viewer, now: number): Promise<Plan> {
     const notOwner = new HttpError(403, "not_owner",
       `Only the person who installed ${name} or an admin can change it. You can take it off the bots you manage.`);
-    if (Object.keys(secrets ?? {}).length || current.botIds === "all" || botIds === "all") throw notOwner;
+    const changesVersion = input.version !== undefined && input.version !== current.version;
+    if (Object.keys(input.secrets ?? {}).length || changesVersion || current.botIds === "all" || botIds === "all") throw notOwner;
     const kept = new Set(botIds);
     if (botIds.some((id) => !current.botIds.includes(id))) throw notOwner;
     const removed = current.botIds.filter((id) => !kept.has(id));
@@ -303,25 +383,77 @@ export class InstallService {
   }
 
   async remove(itemId: string, viewer: Viewer): Promise<void> {
-    await this.commit(async (installs, bundles, now) => {
-      const current = installs.get(itemId)?.data;
-      if (!current) throw notFound("Install");
-      if (!mayManage(viewer, current.installedBy)) {
-        const name = (await this.catalog.get(itemId))?.name ?? itemId;
-        throw new HttpError(403, "not_owner", `Only the person who installed ${name} or an admin can remove it.`);
+    await this.commit((installs, bundles, now) => this.planRemoval(itemId, installs, bundles, now, viewer));
+  }
+
+  /**
+   * What `remove` would do right now, computed from the same plan without
+   * writing it: every item whose bots or secrets change. Bundle membership
+   * comes from the installed snapshots, as for capabilities. A concurrent
+   * change can still make the real removal differ; callers re-read afterwards.
+   */
+  async previewRemoval(itemId: string, viewer: Viewer, read?: { installs: Installs; bundles: BundleIndex }): Promise<RemovalPreview> {
+    const installs = read?.installs ?? (await this.load());
+    const bundles = read?.bundles ?? (await this.bundleIndex(installs));
+    const now = this.ctx.now();
+    let plan: Plan;
+    try {
+      plan = await this.planRemoval(itemId, installs, bundles, now, viewer);
+    } catch (error) {
+      if (error instanceof HttpError && (error.status === 403 || error.status === 409)) return { allowed: false, code: error.code, message: error.message };
+      throw error;
+    }
+    this.normalize(plan, installs, bundles, now);
+    if (operationCount(plan, installs) > MAX_TRANSACT_OPS) return { allowed: false, code: "too_many_changes", message: TOO_MANY_CHANGES };
+    const after: Installs = new Map(installs);
+    for (const [id, record] of plan.changes) {
+      if (record === null) after.delete(id);
+      else after.set(id, { ...(installs.get(id) as Doc<StoredInstall>), data: record });
+    }
+    const afterBundles: BundleIndex = new Map([...bundles].filter(([id]) => after.get(id)?.data.type === "bundle"));
+    const beforeBots = effectiveBots(installs, bundles);
+    const afterBots = effectiveBots(after, afterBundles);
+    const effects: RemovalEffect[] = [];
+    for (const [id, doc] of installs) {
+      const next = after.get(id)?.data;
+      const before = doc.data.type === "bundle" ? doc.data.botIds : (beforeBots.get(id) ?? doc.data.botIds);
+      const reach = !next ? null : next.type === "bundle" ? next.botIds : (afterBots.get(id) ?? next.botIds);
+      if (next && !plan.changes.has(id) && sameBots(before, reach!)) continue;
+      const names = Object.keys(doc.data.secretsEnc).sort();
+      const kept = next ? Object.keys(next.secretsEnc).sort() : [];
+      effects.push({
+        itemId: id,
+        type: doc.data.type,
+        before,
+        after: reach,
+        grantsAfter: next ? grantsOf(after, afterBundles, id) : [],
+        secretsKept: kept,
+        secretsDeleted: names.filter((name) => !kept.includes(name)),
+      });
+    }
+    // The item itself first.
+    effects.sort((a, b) => Number(b.itemId === itemId) - Number(a.itemId === itemId) || a.itemId.localeCompare(b.itemId));
+    return { allowed: true, effects };
+  }
+
+  private async planRemoval(itemId: string, installs: Installs, bundles: BundleIndex, now: number, viewer: Viewer): Promise<Plan> {
+    const current = installs.get(itemId)?.data;
+    if (!current) throw notFound("Install");
+    if (!mayManage(viewer, current.installedBy)) {
+      const name = (await this.catalog.get(itemId))?.name ?? itemId;
+      throw new HttpError(403, "not_owner", `Only the person who installed ${name} or an admin can remove it.`);
+    }
+    const plan: Plan = { changes: new Map([[itemId, null]]), materialize: [], reads: new Set() };
+    if (current.type !== "bundle") {
+      const containing = [...bundles].filter(([, members]) => members.includes(itemId)).map(([bundleId]) => bundleId);
+      if (containing.length && current.viaBundle) {
+        const name = (await this.catalog.get(containing[0]!))?.name ?? containing[0]!;
+        throw new HttpError(409, "installed_by_bundle", `This item was installed by the ${name} bundle. Uninstall the bundle instead.`);
       }
-      const plan: Plan = { changes: new Map([[itemId, null]]), materialize: [], reads: new Set() };
-      if (current.type !== "bundle") {
-        const containing = [...bundles].filter(([, members]) => members.includes(itemId)).map(([bundleId]) => bundleId);
-        if (containing.length && current.viaBundle) {
-          const name = (await this.catalog.get(containing[0]!))?.name ?? containing[0]!;
-          throw new HttpError(409, "installed_by_bundle", `This item was installed by the ${name} bundle. Uninstall the bundle instead.`);
-        }
-        // Removing the direct install of an item a bundle also needs hands it back to the bundle.
-        if (containing.length) plan.changes.set(itemId, { ...current, viaBundle: containing[0]!, updatedAt: now });
-      }
-      return plan;
-    });
+      // Removing the direct install of an item a bundle also needs hands it back to the bundle.
+      if (containing.length) plan.changes.set(itemId, { ...current, viaBundle: containing[0]!, updatedAt: now });
+    }
+    return plan;
   }
 
   private buildRecord(
@@ -422,7 +554,7 @@ export class InstallService {
       if (ops.length === 0) return plan.changes;
       for (const [sk, version] of plan.checks ?? []) ops.push({ type: "check", sk, condition: { version } });
       ops.push({ type: "put", sk: REVISION_KEY, data: {}, condition: revision ? { version: revision.version } : "absent" });
-      if (ops.length > MAX_TRANSACT_OPS) throw new HttpError(400, "too_many_changes", "This change touches too many installs at once. Uninstall some bundles first.");
+      if (ops.length > MAX_TRANSACT_OPS) throw new HttpError(400, "too_many_changes", TOO_MANY_CHANGES);
       const staged: StoredInstall[] = [];
 
       for (const item of plan.materialize) {
