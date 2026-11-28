@@ -1,30 +1,33 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams } from "@tanstack/react-router";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { reviewSettings, type ModelPolicy, type ModelPolicyPatch, type ReviewSettings } from "@botyard/core";
-import { api, ApiError, errorMessage } from "../../lib/api.ts";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ModelPolicy, ModelPolicyPatch } from "@botyard/core";
+import { api, ApiError, errorMessage, request } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, Dialog, ErrorState, Field, Icon, IconButton, Input, ListSkeleton, Menu, PageHeader, Pill, Tabs, Textarea, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
-import { usePolicy, useProfiles } from "./hooks.ts";
-import { normalizeTasks } from "./logic.ts";
+import { usePolicies, usePolicy, useProfiles } from "./hooks.ts";
+import { effectivePolicy, normalizeTasks, withPolicy } from "./logic.ts";
+import { conflictLabel, conflictValue, mergeDrafts, pick, policyPatch, toDraft, type Conflict, type Draft } from "./merge.ts";
 import { BackToModels } from "./ModelsLayout.tsx";
 import { PolicyMatrix } from "./PolicyMatrix.tsx";
 import { PreviewPanel } from "./PreviewPanel.tsx";
-import { CompactionForm, ComplexityForm, ReviewForm } from "./SettingsForms.tsx";
+import { CompactionForm, ComplexityForm, FieldResets, ReviewForm } from "./SettingsForms.tsx";
 
 export function PolicyRoute() {
   const { policyId } = useParams({ from: "/models/policies/$policyId" });
   return <PolicyLoader key={policyId} id={policyId} />;
 }
 
-function PolicyLoader({ id }: { id: string }) {
+export function PolicyLoader({ id }: { id: string }) {
   const policy = usePolicy(id);
   const profiles = useProfiles();
-  if (policy.error || profiles.error) {
-    const err = policy.error ?? profiles.error;
-    const missing = err instanceof ApiError && err.isNotFound && policy.error;
+  // A failed background refresh keeps the last data; only a first load that failed replaces the editor,
+  // so a passing network error never throws away unsaved edits.
+  if ((policy.error && !policy.data) || (profiles.error && !profiles.data)) {
+    const err = (policy.data ? undefined : policy.error) ?? profiles.error;
+    const missing = err instanceof ApiError && err.isNotFound && !policy.data;
     return (
       <main className="flex min-w-0 flex-1 flex-col bg-ground">
         <PageHeader title="Policy" leading={<BackToModels />} />
@@ -47,26 +50,15 @@ function PolicyLoader({ id }: { id: string }) {
   return <PolicyEditor policy={policy.data} />;
 }
 
-type Draft = Pick<ModelPolicy, "tasks" | "complexity" | "compaction"> & { review: ReviewSettings };
-const toDraft = (p: ModelPolicy): Draft => ({
-  tasks: normalizeTasks(p.tasks),
-  complexity: structuredClone(p.complexity),
-  compaction: structuredClone(p.compaction),
-  // Policies saved before reviews existed have none stored; they run on the defaults.
-  review: structuredClone(reviewSettings(p)),
-});
 type TabKey = "models" | "complexity" | "compaction" | "review" | "try";
 
-/** Only the parts of the draft that differ from the stored policy. */
-export function policyPatch(base: ModelPolicy, draft: Draft): ModelPolicyPatch {
-  const b = toDraft(base);
-  const out: ModelPolicyPatch = {};
-  if (JSON.stringify(b.tasks) !== JSON.stringify(draft.tasks)) out.tasks = draft.tasks;
-  if (JSON.stringify(b.complexity) !== JSON.stringify(draft.complexity)) out.complexity = draft.complexity;
-  if (JSON.stringify(b.compaction) !== JSON.stringify(draft.compaction)) out.compaction = draft.compaction;
-  if (JSON.stringify(b.review) !== JSON.stringify(draft.review)) out.review = draft.review;
-  return out;
-}
+/** PATCH that the server refuses with 412 if the policy is no longer the version `base` read. */
+const savePolicyIfUnchanged = (base: ModelPolicy, patch: ModelPolicyPatch) =>
+  request<ModelPolicy>("PATCH", `/api/models/policies/${encodeURIComponent(base.id)}`, { query: { ifUpdatedAt: base.updatedAt }, body: patch });
+
+type SaveOutcome = { kind: "saved"; saved: ModelPolicy; submitted: Draft } | { kind: "conflict"; latest: ModelPolicy };
+
+const sameDraft = (a: Draft, b: Draft) => JSON.stringify(a) === JSON.stringify(b);
 
 export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelPolicy; initialTab?: TabKey }) {
   const client = useQueryClient();
@@ -74,17 +66,47 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
   const navigate = useNavigate();
   const profiles = useProfiles();
   const bots = useQuery({ queryKey: qk.bots.list, queryFn: api.bots.list });
+  const policies = usePolicies();
   const profileMap = useMemo(() => new Map((profiles.data?.items ?? []).map((p) => [p.id, p])), [profiles.data]);
 
-  const [baseline, setBaseline] = useState(policy);
-  const [draft, setDraft] = useState<Draft>(() => toDraft(policy));
+  // The newest server version seen, and the admin's edits on top of it. Refs mirror both so async
+  // handlers (a save resolving, a rename) rebase onto what is current, not what their closure saw.
+  const [baseline, setBaselineState] = useState(policy);
+  const [draft, setDraftState] = useState<Draft>(() => toDraft(policy));
+  const baselineRef = useRef(baseline);
+  const draftRef = useRef(draft);
+  const setBaseline = (p: ModelPolicy) => {
+    baselineRef.current = p;
+    setBaselineState(p);
+  };
+  const setDraft = (d: Draft) => {
+    draftRef.current = d;
+    setDraftState(d);
+  };
+  const edit = useCallback((change: (d: Draft) => Draft) => {
+    draftRef.current = change(draftRef.current);
+    setDraftState(draftRef.current);
+  }, []);
+
   const [tab, setTab] = useState<TabKey>(initialTab);
-  const [invalid, setInvalid] = useState<ReadonlySet<string>>(new Set());
-  const [changedElsewhere, setChangedElsewhere] = useState<ModelPolicy | null>(null);
+  /** Places both this admin and someone else changed; saving keeps this admin's value. */
+  const [conflicts, setConflicts] = useState<Conflict[]>([]);
+  /** Someone else's save was merged under unsaved edits. */
+  const [mergedElsewhere, setMergedElsewhere] = useState(false);
   const [renaming, setRenaming] = useState(false);
+  // Bumped whenever the draft is replaced wholesale, so the settings forms drop
+  // any half-typed text instead of keeping it over the value they now show.
+  const [formsKey, setFormsKey] = useState(0);
+  const [resets, setResets] = useState<Readonly<Record<string, number>>>({});
   const [deleting, setDeleting] = useState(false);
   const patch = policyPatch(baseline, draft);
   const dirty = Object.keys(patch).length > 0;
+  // Text in a field that cannot be saved yet is an edit too, even when the draft
+  // matches what is stored (pasted "999" never passes a valid value up).
+  const [invalid, setInvalid] = useState<ReadonlySet<string>>(new Set());
+  const edited = dirty || invalid.size > 0;
+  const invalidRef = useRef(invalid);
+  invalidRef.current = invalid;
 
   const onInvalid = useCallback((key: string, bad: boolean) => {
     setInvalid((cur) => {
@@ -96,56 +118,161 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
     });
   }, []);
 
-  // Follow changes made elsewhere when there is nothing to lose; otherwise say so.
+  // While a save is in flight the draft's edits are relative to what was submitted, not to the
+  // baseline, so newer versions wait until it settles (see `catchUp`).
+  const saving = useRef(false);
+
+  const addConflicts = (found: Conflict[]) => {
+    if (found.length) setConflicts((cur) => [...cur, ...found.filter((c) => !cur.some((o) => sameConflict(o, c)))]);
+  };
+
+  /**
+   * Moves onto a newer server version, keeping the edits made on top of `from`.
+   * Versions are strictly increasing, so anything not newer than the baseline
+   * (a slow refetch, a response overtaken by another) is ignored.
+   */
+  const rebase = (next: ModelPolicy, from: Draft, announce: boolean) => {
+    if (saving.current || next.updatedAt <= baselineRef.current.updatedAt) return;
+    const mine = draftRef.current;
+    const merged = mergeDrafts(from, mine, toDraft(next), invalidRef.current);
+    setBaseline(next);
+    setDraft(merged.draft);
+    addConflicts(merged.conflicts);
+    if (announce && !sameDraft(mine, from) && !sameDraft(merged.draft, mine)) setMergedElsewhere(true);
+  };
+
+  // Follow changes made elsewhere, merging them under any unsaved edits.
   useEffect(() => {
-    if (policy.updatedAt === baseline.updatedAt) return;
-    if (!dirty) {
-      setBaseline(policy);
-      setDraft(toDraft(policy));
-    } else setChangedElsewhere(policy);
+    rebase(policy, toDraft(baselineRef.current), true);
     // Only a new server version matters here.
   }, [policy.updatedAt]);
 
-  const { leaving, dialog } = useUnsavedChanges(dirty, `Your changes to ${baseline.name} will be lost.`);
+  const { leaving, dialog } = useUnsavedChanges(edited, `Your changes to ${baseline.name} will be lost.`);
 
-  const applySaved = (saved: ModelPolicy) => {
-    client.setQueryData(qk.models.policy(saved.id), saved);
+  const policyKey = qk.models.policy(policy.id);
+  /** Puts a newer version in the cache without replacing an even newer one a refetch already brought. */
+  const cache = (p: ModelPolicy) => {
+    client.setQueryData<ModelPolicy>(policyKey, (cur) => (cur && cur.updatedAt > p.updatedAt ? cur : p));
     void client.invalidateQueries({ queryKey: qk.models.policies });
-    setBaseline(saved);
-    setDraft(toDraft(saved));
-    setChangedElsewhere(null);
+  };
+  /** Takes in whatever newer version arrived while a save was in flight. */
+  const catchUp = () => {
+    const cached = client.getQueryData<ModelPolicy>(policyKey);
+    if (cached) rebase(cached, toDraft(baselineRef.current), true);
   };
 
   const save = useMutation({
-    mutationFn: () => api.models.updatePolicy(baseline.id, patch),
-    onSuccess: (saved) => {
-      applySaved(saved);
-      toast.success("Policy saved.");
+    mutationFn: async (): Promise<SaveOutcome> => {
+      const submitted = draftRef.current;
+      let base = baselineRef.current;
+      let mine = submitted;
+      // Someone may save between our read and our write; the server then refuses with 412. Merge
+      // their version in and try again, unless the two of us changed the same place.
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return { kind: "saved", saved: await savePolicyIfUnchanged(base, policyPatch(base, mine)), submitted };
+        } catch (err) {
+          if (!(err instanceof ApiError && err.status === 412) || attempt === 3) throw err;
+        }
+        const latest = await api.models.policy(base.id);
+        const merged = mergeDrafts(toDraft(base), mine, toDraft(latest));
+        if (merged.conflicts.length) return { kind: "conflict", latest };
+        base = latest;
+        mine = merged.draft;
+      }
+    },
+    onSuccess: (outcome) => {
+      saving.current = false;
+      if (outcome.kind === "conflict") {
+        cache(outcome.latest);
+        rebase(outcome.latest, toDraft(baselineRef.current), false);
+      } else {
+        const { saved, submitted } = outcome;
+        cache(saved);
+        // Edits made while the save was in flight are relative to what was submitted. Conflicts
+        // from before are settled by this save; only a clash with an in-flight edit is new.
+        const merged = mergeDrafts(submitted, draftRef.current, toDraft(saved), invalidRef.current);
+        setBaseline(saved);
+        setDraft(merged.draft);
+        setConflicts(merged.conflicts);
+        setMergedElsewhere(false);
+        toast.success("Policy saved.");
+      }
+      catchUp();
+    },
+    onError: () => {
+      saving.current = false;
+      catchUp();
     },
   });
+  const startSave = () => {
+    saving.current = true;
+    save.mutate();
+  };
 
   const makeDefault = useMutation({
     mutationFn: () => api.models.makeDefault(baseline.id),
     onSuccess: (saved) => {
       // Another policy just stopped being the default.
       void client.invalidateQueries({ queryKey: qk.models.all });
-      client.setQueryData(qk.models.policy(saved.id), saved);
-      // Keeps any unsaved edits: the draft is compared against the new baseline.
-      setBaseline(saved);
+      cache(saved);
+      // Keeps any unsaved edits.
+      rebase(saved, toDraft(baselineRef.current), true);
       toast.success(`${saved.name} is now the workspace default.`);
     },
     onError: (err) => toast.error(errorMessage(err)),
   });
 
-  const discard = () => {
-    const to = changedElsewhere ?? baseline;
-    setBaseline(to);
-    setDraft(toDraft(to));
-    setChangedElsewhere(null);
+  const onRenamed = (saved: ModelPolicy) => {
+    cache(saved);
+    rebase(saved, toDraft(baselineRef.current), true);
   };
 
-  const usedBy = (bots.data?.items ?? []).filter((b) => b.modelPolicyId === baseline.id || (baseline.isDefault && !b.modelPolicyId && !b.routing));
-  const subtitle = baseline.isDefault ? "Workspace default: bots without a policy or a pinned model use it" : baseline.description || "Bots set to this policy use it";
+  const discard = () => {
+    setDraft(toDraft(baselineRef.current));
+    setConflicts([]);
+    setMergedElsewhere(false);
+    setFormsKey((k) => k + 1);
+    save.reset();
+  };
+
+  /** Resolves every conflict in the other admin's favour, keeping the rest of the edits. */
+  const takeTheirs = () => {
+    const theirs = toDraft(baselineRef.current);
+    edit((d) => {
+      const next = structuredClone(d);
+      for (const c of conflicts) {
+        if (c.kind === "cell") {
+          const route = (next.tasks[c.task] ??= { simple: [], standard: [], complex: [] });
+          route[c.tier] = [...(theirs.tasks[c.task]?.[c.tier] ?? [])];
+        } else (next[c.group] as Record<string, unknown>)[c.field] = structuredClone((theirs[c.group] as Record<string, unknown>)[c.field]);
+      }
+      return { ...next, tasks: normalizeTasks(next.tasks) };
+    });
+    // A field holding text not yet valid shows theirs, even if the draft already held that value.
+    setResets((cur) => {
+      const next = { ...cur };
+      for (const c of conflicts) if (c.kind === "setting") next[c.field] = (next[c.field] ?? 0) + 1;
+      return next;
+    });
+    setConflicts([]);
+  };
+
+  const policyList = withPolicy(policies.data?.items ?? [], baseline);
+  const usedBy = policies.data ? (bots.data?.items ?? []).filter((b) => effectivePolicy(b, policyList)?.id === baseline.id) : [];
+  const subtitle = baseline.isDefault
+    ? "Workspace default: every bot without a policy of its own uses it, with any pinned model as the last resort"
+    : baseline.description || "Bots set to this policy use it";
+  // A conflict the admin settled by hand (their value matches the other admin's again) no longer counts,
+  // unless the field still holds text not yet valid: the draft's value there is not what was typed.
+  const baselineDraft = toDraft(baseline);
+  const conflictPlaces = [
+    ...new Set(
+      conflicts
+        .filter((c) => (c.kind === "setting" && invalid.has(c.field)) || !sameValue(conflictValue(draft, c), conflictValue(baselineDraft, c)))
+        .map(conflictLabel),
+    ),
+  ];
 
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-ground">
@@ -160,8 +287,8 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
         subtitle={subtitle}
         actions={
           <>
-            {dirty && <span className="hidden text-[12px] text-subtle wide:inline">Unsaved changes</span>}
-            {dirty && (
+            {edited && <span className="hidden text-[12px] text-subtle wide:inline">Unsaved changes</span>}
+            {edited && (
               <Button onClick={discard} className="max-shell:hidden">
                 Discard
               </Button>
@@ -184,7 +311,7 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
               ]}
             />
             <ActionHint reason={invalid.size ? "Fix the highlighted fields" : !dirty && "No changes"}>
-              <Button variant="primary" loading={save.isPending} disabled={!dirty || invalid.size > 0} onClick={() => save.mutate()}>
+              <Button variant="primary" loading={save.isPending} disabled={!dirty || invalid.size > 0} onClick={startSave}>
                 Save
               </Button>
             </ActionHint>
@@ -193,7 +320,7 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
       />
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex w-full max-w-[1240px] flex-col gap-4 p-4 shell:p-6">
-          {dirty && (
+          {edited && (
             <div className="flex items-center justify-between gap-3 rounded-panel border border-line bg-surface px-4 py-2.5 text-[13px] shell:hidden">
               <span className="text-subtle">Unsaved changes</span>
               <Button size="sm" onClick={discard}>
@@ -201,23 +328,38 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
               </Button>
             </div>
           )}
-          {changedElsewhere && (
-            <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-panel border border-line bg-surface px-4 py-3 text-[13px]">
-              <span className="flex items-center gap-2">
-                <Icon.Info size={16} className="text-accent" />
-                Someone else changed this policy while you were editing. Saving keeps your version of the parts you changed.
+          {conflictPlaces.length > 0 && (
+            <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-panel border border-danger bg-surface px-4 py-3 text-[13px]">
+              <span className="flex items-start gap-2">
+                <Icon.Alert size={16} className="mt-0.5 shrink-0 text-danger" />
+                <span>
+                  Someone else also changed {conflictPlaces.join(", ")} while you were editing. Saving replaces their version of {conflictPlaces.length === 1 ? "it" : "these"} with
+                  yours; their other changes are already included.
+                  {invalid.size > 0 && " What you typed is kept: fix the highlighted settings to save it."}
+                </span>
               </span>
-              <Button size="sm" onClick={discard}>
-                Load their version
+              <Button size="sm" onClick={takeTheirs}>
+                Use their version of {conflictPlaces.length === 1 ? "it" : "these"}
               </Button>
             </div>
+          )}
+          {mergedElsewhere && conflictPlaces.length === 0 && dirty && (
+            <div role="status" className="flex items-center gap-2 rounded-panel border border-line bg-surface px-4 py-3 text-[13px]">
+              <Icon.Info size={16} className="text-accent" />
+              Someone else changed this policy while you were editing. Their changes are included; yours are still unsaved.
+            </div>
+          )}
+          {profiles.error && profiles.data && (
+            <p role="status" className="m-0 text-[13px] text-subtle">
+              Couldn't refresh the list of models: {errorMessage(profiles.error)} Showing the last list loaded.
+            </p>
           )}
           {save.error && (
             <div role="alert" className="flex items-start gap-2.5 rounded-panel border border-danger bg-surface px-4 py-3 text-[13px]">
               <Icon.Alert size={16} className="mt-0.5 shrink-0 text-danger" />
               <span>
                 <strong className="font-semibold">Couldn't save. </strong>
-                {errorMessage(save.error)}
+                {errorMessage(save.error)} Your changes are still here.
               </span>
             </div>
           )}
@@ -226,51 +368,62 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
               Fix the highlighted {invalid.size === 1 ? "setting" : "settings"} to save.
             </p>
           )}
-          {bots.data && (
+          {bots.data && policies.data && (
             <p className="m-0 text-[13px] text-subtle">
               {usedBy.length === 0 ? "No bot uses this policy yet." : `Used by ${usedBy.map((b) => b.name).join(", ")}.`}
             </p>
           )}
-          <Tabs<TabKey>
-            label="Policy"
-            value={tab}
-            onChange={setTab}
-            items={[
-              {
-                key: "models",
-                label: "Models per task",
-                panel: <PolicyMatrix tasks={draft.tasks} onChange={(tasks) => setDraft((d) => ({ ...d, tasks }))} profiles={profiles.data?.items ?? []} />,
-              },
-              {
-                key: "complexity",
-                label: "Complexity",
-                panel: <ComplexityForm value={draft.complexity} onChange={(complexity) => setDraft((d) => ({ ...d, complexity }))} onInvalid={onInvalid} />,
-              },
-              {
-                key: "compaction",
-                label: "Compaction",
-                panel: (
-                  <CompactionForm
-                    value={draft.compaction}
-                    onChange={(compaction) => setDraft((d) => ({ ...d, compaction }))}
-                    onInvalid={onInvalid}
-                    tasks={draft.tasks}
-                    profiles={profileMap}
-                  />
-                ),
-              },
-              {
-                key: "review",
-                label: "Reviews",
-                panel: <ReviewForm value={draft.review} onChange={(review) => setDraft((d) => ({ ...d, review }))} onInvalid={onInvalid} />,
-              },
-              { key: "try", label: "Try it", panel: <PreviewPanel policy={baseline} profiles={profileMap} unsaved={dirty} /> },
-            ]}
-          />
+          <FieldResets.Provider value={resets}>
+            <Tabs<TabKey>
+              label="Policy"
+              value={tab}
+              onChange={(next) => {
+                // Leaving the tab would unmount a field holding text that cannot be saved, and the draft
+                // would keep the last valid value typed on the way to it. Stay until it is fixed.
+                if (invalid.size > 0) {
+                  document.querySelector<HTMLElement>('[role="tabpanel"] [aria-invalid="true"]')?.focus();
+                  return;
+                }
+                setTab(next);
+              }}
+              items={[
+                {
+                  key: "models",
+                  label: "Models per task",
+                  panel: <PolicyMatrix tasks={draft.tasks} onChange={(tasks) => edit((d) => ({ ...d, tasks }))} profiles={profiles.data?.items ?? []} />,
+                },
+                {
+                  key: "complexity",
+                  label: "Complexity",
+                  panel: <ComplexityForm key={formsKey} value={draft.complexity} onChange={(complexity) => edit((d) => ({ ...d, complexity }))} onInvalid={onInvalid} />,
+                },
+                {
+                  key: "compaction",
+                  label: "Compaction",
+                  panel: (
+                    <CompactionForm
+                      key={formsKey}
+                      value={draft.compaction}
+                      onChange={(compaction) => edit((d) => ({ ...d, compaction }))}
+                      onInvalid={onInvalid}
+                      tasks={draft.tasks}
+                      profiles={profileMap}
+                    />
+                  ),
+                },
+                {
+                  key: "review",
+                  label: "Reviews",
+                  panel: <ReviewForm key={formsKey} value={draft.review} onChange={(review) => edit((d) => ({ ...d, review }))} onInvalid={onInvalid} />,
+                },
+                { key: "try", label: "Try it", panel: <PreviewPanel policy={baseline} profiles={profileMap} unsaved={dirty} /> },
+              ]}
+            />
+          </FieldResets.Provider>
         </div>
       </div>
 
-      {renaming && <RenameDialog policy={baseline} onClose={() => setRenaming(false)} onSaved={applySaved} />}
+      {renaming && <RenameDialog policy={baseline} onClose={() => setRenaming(false)} onSaved={onRenamed} />}
       {deleting && (
         <DeletePolicyDialog
           policy={baseline}
@@ -286,16 +439,67 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
   );
 }
 
+const sameConflict = (a: Conflict, b: Conflict) => JSON.stringify(a) === JSON.stringify(b);
+const sameValue = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+type Naming = Pick<ModelPolicy, "name" | "description">;
+const NAMING_LABEL: Record<keyof Naming, string> = { name: "name", description: "description" };
+type RenameOutcome = { kind: "saved"; saved: ModelPolicy } | { kind: "conflict"; latest: ModelPolicy; mine: Naming; fields: (keyof Naming)[] };
+
+/**
+ * Sends only the fields the admin changed, guarded by the version the dialog
+ * opened on, so editing the description never puts back a name someone else
+ * just changed. Their change to a field this admin left alone is taken in;
+ * both changing the same field is shown, and saving again keeps this admin's.
+ */
 function RenameDialog({ policy, onClose, onSaved }: { policy: ModelPolicy; onClose: () => void; onSaved: (p: ModelPolicy) => void }) {
+  const [base, setBase] = useState(policy);
   const [name, setName] = useState(policy.name);
   const [description, setDescription] = useState(policy.description);
+  const [conflicts, setConflicts] = useState<(keyof Naming)[]>([]);
   const save = useMutation({
-    mutationFn: () => api.models.updatePolicy(policy.id, { name: name.trim(), description: description.trim() }),
-    onSuccess: (p) => {
-      onSaved(p);
+    mutationFn: async (): Promise<RenameOutcome> => {
+      let from = base;
+      let mine: Naming = { name: name.trim(), description: description.trim() };
+      for (let attempt = 1; ; attempt++) {
+        const delta: Partial<Naming> = {};
+        if (mine.name !== from.name) delta.name = mine.name;
+        if (mine.description !== from.description) delta.description = mine.description;
+        if (!Object.keys(delta).length) return { kind: "saved", saved: from };
+        try {
+          return { kind: "saved", saved: await savePolicyIfUnchanged(from, delta) };
+        } catch (err) {
+          if (!(err instanceof ApiError && err.status === 412) || attempt === 3) throw err;
+        }
+        const latest = await api.models.policy(from.id);
+        const n = pick(from.name, mine.name, latest.name);
+        const d = pick(from.description, mine.description, latest.description);
+        mine = { name: n.value, description: d.value };
+        const fields = [...(n.conflict ? (["name"] as const) : []), ...(d.conflict ? (["description"] as const) : [])];
+        if (fields.length) return { kind: "conflict", latest, mine, fields };
+        from = latest;
+      }
+    },
+    onSuccess: (outcome) => {
+      if (outcome.kind === "conflict") {
+        setBase(outcome.latest);
+        setName(outcome.mine.name);
+        setDescription(outcome.mine.description);
+        setConflicts(outcome.fields);
+        onSaved(outcome.latest);
+        return;
+      }
+      onSaved(outcome.saved);
       onClose();
     },
   });
+  const takeTheirs = () => {
+    if (conflicts.includes("name")) setName(base.name);
+    if (conflicts.includes("description")) setDescription(base.description);
+    setConflicts([]);
+  };
+  // A clash the admin settled by hand no longer counts.
+  const open = conflicts.filter((f) => (f === "name" ? name.trim() : description.trim()) !== base[f]);
   return (
     <Dialog
       open
@@ -316,6 +520,17 @@ function RenameDialog({ policy, onClose, onSaved }: { policy: ModelPolicy; onClo
       <div className="flex flex-col gap-4">
         <Field label="Name">{({ id }) => <Input id={id} value={name} maxLength={80} onChange={(e) => setName(e.target.value)} />}</Field>
         <Field label="Description">{({ id }) => <Textarea id={id} value={description} maxLength={500} onChange={(e) => setDescription(e.target.value)} />}</Field>
+        {open.length > 0 && (
+          <div role="alert" className="flex flex-col items-start gap-2 text-[13px]">
+            <span>
+              Someone else also changed the {open.map((f) => NAMING_LABEL[f]).join(" and ")} while you were editing
+              {open.includes("name") ? `: they named it “${base.name}”` : ""}. Saving replaces their version with yours.
+            </span>
+            <Button size="sm" onClick={takeTheirs}>
+              Use theirs
+            </Button>
+          </div>
+        )}
         {save.error && (
           <p role="alert" className="m-0 text-[13px] text-danger">
             {errorMessage(save.error)}

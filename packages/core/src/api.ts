@@ -55,7 +55,12 @@
  *   GET    /api/models/policies                      -> { items: ModelPolicy[] }
  *   POST   /api/models/policies      ModelPolicyInput -> ModelPolicy
  *   GET    /api/models/policies/:id                  -> ModelPolicy
- *   PATCH  /api/models/policies/:id  ModelPolicyPatch -> ModelPolicy
+ *   PATCH  /api/models/policies/:id  ModelPolicyPatch -> ModelPolicy                      (optional ?ifUpdatedAt=<the policy's updatedAt as read>:
+ *                                                       if the stored policy's updatedAt differs, nothing is written and the answer is
+ *                                                       412 { error: { code: "precondition_failed", message } }; GET the policy for the
+ *                                                       newer version. A value that is not an integer answers 400 `invalid_request`. Every
+ *                                                       write moves updatedAt forward, so it serves as the version. Without the parameter
+ *                                                       the last write wins)
  *   DELETE /api/models/policies/:id                  -> { ok: true }                      (409 for the default, or while a bot uses it)
  *   POST   /api/models/policies/:id/default          -> ModelPolicy                       (makes it the workspace default)
  *   POST   /api/models/policies/:id/preview PolicyPreviewInput -> PolicyPreview
@@ -171,6 +176,9 @@
  *   GET    /api/webhooks/:id/deliveries              -> { items: WebhookDelivery[], cursor? }   (newest first)
  *   GET    /api/webhooks/:id/deliveries/:deliveryId  -> WebhookDelivery
  *   POST   /api/webhooks/:id/deliveries/:deliveryId/retry -> WebhookDelivery
+ *          (optional `If-Match: "<attempts>-<processedAt>"` names the failure being retried; a repeat
+ *          of a retried failure starts nothing and answers 200 with `Idempotent-Replayed: true`;
+ *          a tag naming no failure of this delivery is 412)
  *   POST   /hooks/:endpointId                        -> WebhookAck   (public ingest; no API token)
  *
  * [marketplace]

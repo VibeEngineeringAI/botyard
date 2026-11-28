@@ -19,6 +19,7 @@ import { viewerOf } from "../../lib/auth.ts";
 import { queryAll, readJson } from "../../lib/http.ts";
 import {
   change,
+  changeIfPresent,
   type Delivery,
   enqueueDelivery,
   type Reference,
@@ -28,6 +29,7 @@ import {
 } from "./deliveries.ts";
 import { createIngest } from "./ingest.ts";
 import { deliveryView, mayTarget } from "./owners.ts";
+import { decide, parseIfMatch, recordRetry } from "./retry.ts";
 import { backoff, processDelivery } from "./worker.ts";
 
 type Endpoint = WebhookEndpoint & { defaultKeySource?: boolean };
@@ -54,26 +56,20 @@ export default {
         backoffMs: backoff,
         async onFailed(job) {
           const ref = job.payload as Reference;
-          try {
-            await change(ctx, ref, (d) =>
-              d.jobId === job.id && d.status !== "processed" && d.status !== "failed"
-                ? {
-                  ...d,
-                  status: "failed",
-                  error: job.lastError,
-                  nextAttemptAt: undefined,
-                  processedAt: ctx.now(),
-                  result: { ok: false },
-                  attempts: d.attempts + Math.max(0, job.attempts - d.jobAttempt),
-                  jobAttempt: job.attempts,
-                }
-                : null);
-          } catch (error) {
-            // The delivery is gone (expired, or its endpoint was deleted): nothing is left to record.
-            // The queue retries a handler that throws, so this one must end.
-            if (error instanceof HttpError && error.status === 404) return;
-            throw error;
-          }
+          // A delivery that is gone has nothing left to mark; throwing here would leave the job unsettled.
+          await changeIfPresent(ctx, ref, (d) =>
+            d.jobId === job.id && d.status !== "processed" && d.status !== "failed"
+              ? {
+                ...d,
+                status: "failed",
+                error: job.lastError,
+                nextAttemptAt: undefined,
+                processedAt: ctx.now(),
+                result: { ok: false },
+                attempts: d.attempts + Math.max(0, job.attempts - d.jobAttempt),
+                jobAttempt: job.attempts,
+              }
+              : null);
         },
       });
     }
@@ -252,17 +248,29 @@ export default {
       const hook = (await owned(c, c.req.param("id"))).data;
       const endpointId = hook.id;
       const deliveryId = c.req.param("deliveryId");
+      const tags = parseIfMatch(c.req.header("if-match"));
       const existing = await ctx.docs.get<Delivery>(keys.hookPartition(endpointId), keys.delivery(deliveryId));
       if (!existing) throw notFound("Webhook delivery");
       // Written first so a crash between the status change and the enqueue is recovered by the sweep.
-      if (existing.data.status === "failed" || existing.data.status === "received") {
-        const marker = pendingMarker(existing.data, ctx.now());
+      if ((existing.data.status === "failed" && decide(existing.data, tags) === "retry") || existing.data.status === "received") {
+        const marker = pendingMarker(existing.data, ctx.now(), deliveryId + "." + existing.data.attempts);
         await ctx.docs.put(keys.hookPartition(endpointId), marker.sk, marker.data, { expiresAt: marker.expiresAt });
       }
+      let replayed = false;
       const d = await change(ctx, { endpointId, deliveryId }, (current) => {
+        replayed = false;
         const jobId = deliveryId + "." + current.attempts;
-        if (current.status === "received" && current.jobId === jobId) return null;
-        if (current.status !== "failed") throw new HttpError(409, "conflict", "Only failed deliveries can be retried.");
+        const decision = decide(current, tags);
+        if (decision === "already-retried") {
+          replayed = true;
+          return null;
+        }
+        // An unconditional repeat while the retry it started is still queued.
+        if (tags === null && current.status === "received" && current.jobId === jobId) return null;
+        if (decision === "stale") {
+          if (tags === null) throw new HttpError(409, "conflict", "Only failed deliveries can be retried.");
+          throw new HttpError(412, "precondition_failed", "This delivery changed since it was shown. Refresh it to see where it stands.");
+        }
         return {
           ...current,
           status: "received",
@@ -271,10 +279,15 @@ export default {
           error: undefined,
           result: undefined,
           processedAt: undefined,
+          retriedFrom: recordRetry(current),
         };
       });
-      start();
-      await enqueueDelivery(ctx, d);
+      // A repeat still re-enqueues a queued retry (by its job id, so at most once) in case the first call stopped before it.
+      if (d.status === "received") {
+        start();
+        await enqueueDelivery(ctx, d);
+      }
+      if (replayed) c.header("Idempotent-Replayed", "true");
       return c.json(deliveryView(viewerOf(c), hook, WebhookDelivery.parse(d)));
     });
 
