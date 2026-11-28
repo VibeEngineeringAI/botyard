@@ -877,14 +877,32 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
 
 /**
  * Asks the turn running in a conversation to stop, whichever server process
- * runs it. False when no turn is running. The caller checks who may ask.
+ * runs it. False when no turn is running, or when `only` declines it. `only`
+ * is asked after the lock is read, about the turn holding it, and the request
+ * is written only while that turn still holds the lock, so a caller's check
+ * can never end up stopping a turn that began after it. The caller checks who may ask.
  */
-export async function requestStop(ctx: AppContext, conversationId: string, userId: string): Promise<boolean> {
+export async function requestStop(
+  ctx: AppContext,
+  conversationId: string,
+  userId: string,
+  only?: (turn: { botId?: string }) => boolean | Promise<boolean>,
+): Promise<boolean> {
   const pk = keys.messages(conversationId);
   const lock = await ctx.docs.get<LockRecord>(pk, LOCK_SK);
   if (!lock?.data.holder) return false;
+  if (only && !(await only(lock.data.botId ? { botId: lock.data.botId } : {}))) return false;
   const at = ctx.now();
-  await ctx.docs.put<StopRecord>(pk, STOP_SK, { holder: lock.data.holder, by: userId, at }, { expiresAt: at + STOP_TTL_MS });
+  const stop: StopRecord = { holder: lock.data.holder, by: userId, at };
+  try {
+    await ctx.docs.transact(pk, [
+      { type: "check", sk: lock.data.holder, condition: "exists" },
+      { type: "put", sk: STOP_SK, data: stop, expiresAt: at + STOP_TTL_MS },
+    ]);
+  } catch (error) {
+    if (error instanceof ConditionFailedError) return false;
+    throw error;
+  }
   // The holder reads the request when it hears this (see `tryLock`).
   ctx.events.publish({ type: "conversation.changed", conversationId });
   return true;
