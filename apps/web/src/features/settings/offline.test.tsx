@@ -323,3 +323,29 @@ describe("#50 council: Edit provider saved offline, then closed", () => {
     expect(srv.paths()).toEqual([]);
   });
 });
+
+describe("#50 council: Edit provider paused offline, question answered Keep editing / Escape", () => {
+  it("keeps the draft and the queued save, which goes out once on reconnect with the confirmed values", async () => {
+    const { srv, client, dialog } = await start(byName("Edit provider"));
+    const field = within(dialog).getByLabelText("Name");
+    await userEvent.clear(field);
+    await userEvent.type(field, "Router");
+    goOffline();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Save provider" }));
+    await within(dialog).findByRole("status");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    await userEvent.click(within(await screen.findByRole("dialog", { name: "Leave without saving?" })).getByRole("button", { name: "Keep editing" }));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    const ask = await screen.findByRole("dialog", { name: "Leave without saving?" });
+    act(() => void ask.dispatchEvent(new Event("cancel", { cancelable: true })));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Leave without saving?" })).toBeNull());
+    expect(within(dialog).getByLabelText("Name")).toHaveProperty("value", "Router");
+    expect(within(dialog).getByRole("status").textContent).toMatch(/You're offline/);
+    expect(srv.writes).toEqual([]);
+    await goOnline(client);
+    expect(srv.writes).toEqual([
+      { method: "PATCH", path: "/api/providers/prv_or", body: toProviderPatch(openRouter, { ...providerToDraft(openRouter), name: "Router" }) },
+    ]);
+    await gone();
+  });
+});
