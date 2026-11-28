@@ -163,6 +163,8 @@ export class UnkernelProvider implements ComputerProvider {
       exec: (command, options) => rpc<ExecResult>({ op: "exec", command, options }, (options.timeoutMs ?? 60_000) + 3000),
       readFile: path => rpc<Uint8Array>({ op: "read", path }),
       writeFile: (path, content) => rpc({ op: "write", path, content }),
+      exportFile: (path, target, { maxBytes, timeoutMs }) =>
+        rpc<{ bytes: number }>({ op: "export", path, target, maxBytes, timeoutMs }, timeoutMs + 3000),
       // Disk writes wait while the child copies the image. Without copy-on-write this takes as long as its data.
       sync: path => rpc({ op: "sync", path }, 120_000),
       async stop() {

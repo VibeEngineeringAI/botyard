@@ -91,6 +91,7 @@ const mailActions: Record<string, string> = {
 
 function describe(view: ToolView, botName: string, computerName?: string): { icon: ReactNode; title: string } {
   if (view.kind === "image") return { icon: <Icon.File size={18} />, title: `${botName} wants to show an image in this chat` };
+  if (view.kind === "shared-file") return { icon: <Icon.File size={18} />, title: `${botName} wants to share a file from ${computerName ?? "its computer"} in this chat` };
   if (view.name === "create_skill") return { icon: <Icon.Skill size={18} />, title: `${botName} wants to publish a skill everyone in this workspace can read` };
   if (view.name === "create_routine") {
     const action = view.input.cron ? "start a scheduled routine" : "create a manual routine";

@@ -1,0 +1,17 @@
+{
+  "id": "youtube",
+  "type": "skill",
+  "name": "YouTube and web video",
+  "publisher": "Botyard",
+  "description": "Finds, reads and downloads video from YouTube and other video sites on the bot's computer: search, a channel's most watched videos, transcripts, frames, and MP4 or MP3 files handed to you in the chat.",
+  "version": "1.0.0",
+  "categories": ["web", "research", "media"],
+  "icon": { "glyph": "triangle", "color": "#DC2626" },
+  "readme": "Ask the bot to find videos, tell you what one says, or download some for you. It works on its own computer with `yt-dlp` and `ffmpeg`, which it installs the first time, and gives you the files in the chat, where MP4 video and audio play directly.\n\nIt behaves like one person watching: one download at a time, with pauses between videos, and it stops and tells you if a site asks for a sign-in instead of trying again and again. That is what keeps a home connection from being treated as a bot.\n\nDownloading is your decision and your responsibility. A site's terms may not allow it, and what you may do with someone else's video depends on its licence and on the law where you live. The bot mentions that once and then does what you asked.\n\nThe bot needs a computer with network access. A 2 GiB disk holds roughly ten short videos at 720p; give the bot a larger disk for more.",
+  "permissions": [
+    "Runs yt-dlp and ffmpeg on the bot's computer and installs them there.",
+    "Reaches YouTube and other video sites from the server's network address.",
+    "Stores the files it shares with you in the conversation until the conversation is deleted."
+  ],
+  "tools": []
+}

@@ -2,10 +2,11 @@ import { createHash } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { lstat, mkdir, open, readdir, readFile, readlink, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { Readable } from "node:stream";
 import {
   ConditionFailedError, CoordinatorError, CoordinatorPolicy, DEFAULT_COMPUTER_DISK_MIB, computerIdForBot, keys, newId,
   type Bot, type Computer, type ComputerBackup, type ComputerBackups, type ComputerCoordinator, type ComputerEvent, type ComputerHandle, type ComputerUpdate,
-  type Doc, type Lease, type ObjectStore, type TransactOp,
+  type Doc, type Lease, type ObjectStore, type StoreFileOptions, type TransactOp,
 } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { queryAll, update } from "../../lib/http.ts";
@@ -49,6 +50,8 @@ const hostTimeout = 30_000;
 const maxKeptDisks = 3;
 /** Longest a single command may run. Longer work runs in the background inside the guest. */
 export const maxExecMs = 10 * 60_000;
+/** How long copying a file of up to `maxBytes` out of a guest may take: a minute, plus the time at 1 MiB a second. */
+export const exportTimeoutMs = (maxBytes: number) => 60_000 + Math.ceil(maxBytes / MiB) * 1000;
 /**
  * How long a guest gets to power off before it is killed. Unmounting writes out what the
  * guest still holds in memory, which with disks of gigabytes can be hundreds of megabytes
@@ -959,6 +962,7 @@ export class Coordinator implements ComputerCoordinator {
       exec: (command, options = {}) => activity(vm => vm.exec(command, { ...options, timeoutMs: Math.min(options.timeoutMs ?? 60_000, maxExecMs) })),
       readFile: path => activity(vm => vm.readFile(path)),
       writeFile: (path, content) => activity(vm => vm.writeFile(path, content)),
+      storeFile: (path, key, options) => activity(vm => this.storeFile(id, vm, path, key, options)),
       heartbeat: () => this.serial(id, async () => {
         const { doc } = await leased();
         const until = this.ctx.now() + ttl;
@@ -978,6 +982,31 @@ export class Coordinator implements ComputerCoordinator {
           leases.length ? [{ type: "released" }] : [{ type: "released" }, { type: "idle" }]);
       }),
     };
+  }
+  /**
+   * A guest file as an object. It is copied out to a file beside the disk first: the object
+   * store takes a stream of known good bytes, and a copy that fails half way stores nothing.
+   * A copy left by a killed process is one of the working copies cleared at the next start.
+   */
+  private async storeFile(id: string, guest: Guest, path: string, key: string, options: StoreFileOptions) {
+    const { maxBytes, contentType, metadata } = options;
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error("A stored file needs a size limit.");
+    // The copy and, where objects share the data volume, the object itself.
+    const release = await this.reserveSpace(2 * maxBytes, "Sharing a file");
+    const copy = `${this.path(id)}.export-${newId("exp", this.ctx.now())}`;
+    try {
+      await guest.exportFile(path, copy, { maxBytes, timeoutMs: exportTimeoutMs(maxBytes) });
+      const file = await open(copy, "r");
+      try {
+        const body = Readable.toWeb(file.createReadStream({ autoClose: false })) as ReadableStream<Uint8Array>;
+        return await this.ctx.objects.put(key, body, { ifAbsent: true, ...(contentType ? { contentType } : {}), ...(metadata ? { metadata } : {}) });
+      } finally {
+        await file.close();
+      }
+    } finally {
+      await rm(copy, { force: true });
+      release();
+    }
   }
   private async expire(doc: ComputerDoc, policy: CoordinatorPolicy) {
     const now = this.ctx.now();
