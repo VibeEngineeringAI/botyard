@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useState } from "react";
 import type { Bot } from "@botyard/core";
 import { useConfiguredProvider } from "../chat/FirstChat.tsx";
@@ -7,7 +7,7 @@ import { useViewer } from "../../lib/viewer.tsx";
 import { api } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { BotAvatar, Button, Dialog, Field, Input, useToast } from "../../ui/index.ts";
-import { BOT_COLORS, BOT_GLYPHS, newDraft, serverError, toInput, validate, type BotDraft } from "./botForm.ts";
+import { BOT_COLORS, BOT_GLYPHS, newDraft, quickDraftState, serverError, toInput, validate, type BotDraft } from "./botForm.ts";
 import { GlyphOption, Swatch } from "./Sections.tsx";
 
 /** Model fields are left to the workspace's default policy; an admin can change them in the bot's details. */
@@ -24,6 +24,8 @@ export function NewBotDialog({ open, onClose, bots }: { open: boolean; onClose: 
   const navigate = useNavigate();
   const client = useQueryClient();
   const toast = useToast();
+  // From the full form itself, start it over in place rather than stacking a second /chats/new for Back to step through.
+  const onNewPage = useRouterState({ select: (s) => s.location.pathname === "/chats/new" });
   const [draft, setDraft] = useState<BotDraft>(() => newDraft([], [...bots]));
   const [submitted, setSubmitted] = useState(false);
   const errors = submitted ? validate(draft, [], QUICK) : {};
@@ -71,7 +73,8 @@ export function NewBotDialog({ open, onClose, bots }: { open: boolean; onClose: 
       onSubmit={submit}
       footer={
         <>
-          <Link to="/chats/new" onClick={close} className="mr-auto self-center text-[13px]">
+          {/* Carries what's been chosen so far in history state, not the address. */}
+          <Link to="/chats/new" state={quickDraftState(draft)} replace={onNewPage} onClick={close} className="mr-auto self-center text-[13px]">
             More options
           </Link>
           <Button onClick={close}>Cancel</Button>
