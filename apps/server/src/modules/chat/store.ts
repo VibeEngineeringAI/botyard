@@ -6,8 +6,8 @@
  *   keys.directIndex(botId)          -> { conversationId }   legacy: the one direct chat with a bot from before accounts (read-only now)
  *   keys.botDmIndex(a, b)            -> { conversationId }   bot-to-bot chat
  *   keys.spendKey(botId, day)        -> { usd }              provider-reported spend per UTC day
- *   keys.turnLock, keys.turnHolder   -> { owner, at, holder, botId? }   one running turn per conversation (expires)
- *   STOP_SK                          -> { holder, by, at }   someone asked for the turn of that holder to stop (expires)
+ *   keys.turnLock, keys.turnHolder   -> { owner, at, holder, answer?, botId? }   one running turn per conversation (expires)
+ *   STOP_SK                          -> { holder, answer?, by, at }   someone asked that holder's turn (or one answer in it) to stop (expires)
  *   waitingKey(id)                   -> WaitingMessage       a message sent while a turn was running, until the turn takes it
  *   keys.messageParts(conv, id)      (object store)          parts of a message too large for a document
  *   GONE_SK                          -> who took part in a deleted conversation, for a few minutes (expires)
@@ -784,6 +784,8 @@ interface LockRecord {
   at: number;
   /** Absent on locks written by a server from before stop requests existed. */
   holder?: string;
+  /** Changes with each bot that answers under the lock, so a stop can name one answer. */
+  answer?: string;
   botId?: string;
   /** The person's choice about the computer the answering turn runs with; absent when no computers are set up. */
   computer?: boolean;
@@ -791,6 +793,8 @@ interface LockRecord {
 
 interface StopRecord {
   holder: string;
+  /** Absent: stop the whole turn. */
+  answer?: string;
   /** Who asked (a user id). */
   by: string;
   at: number;
@@ -811,12 +815,13 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
   // Document versions restart at one after expiry. A unique companion key
   // fences renewal and release even when the next holder has the same version.
   const holder = keys.turnHolder(newId("turn", ctx.now()));
+  let answer = newId("answer", ctx.now());
   let botId: string | undefined;
   let computer: boolean | undefined;
   const write = (initial: boolean) => {
     const at = ctx.now();
     const condition = initial ? "absent" : "exists";
-    const data: LockRecord = { owner, at, holder, ...(botId ? { botId } : {}), ...(botId && computer !== undefined ? { computer } : {}) };
+    const data: LockRecord = { owner, at, holder, answer, ...(botId ? { botId } : {}), ...(botId && computer !== undefined ? { computer } : {}) };
     return ctx.docs.transact(pk, [
       { type: "put", sk: LOCK_SK, data, condition, expiresAt: at + ttlMs },
       { type: "put", sk: holder, data: {}, condition, expiresAt: at + ttlMs },
@@ -833,7 +838,8 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
   const checkStop = () => {
     if (released || ended.signal.aborted) return;
     ctx.docs.get<StopRecord>(pk, STOP_SK).then((stop) => {
-      if (!released && stop?.data.holder === holder) ended.abort(new DOMException("The turn was stopped.", "AbortError"));
+      if (released || stop?.data.holder !== holder) return;
+      if (stop.data.answer === undefined || stop.data.answer === answer) ended.abort(new DOMException("The turn was stopped.", "AbortError"));
     }, (error) => ctx.log("chat", "could not look for a stop request", { conversationId, error: String(error) }));
   };
   const unsubscribe = ctx.events.subscribe((event) => {
@@ -854,6 +860,7 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
     async answering(id, uses) {
       const next = id ? uses : undefined;
       if (released || (botId === (id ?? undefined) && computer === next)) return;
+      if (botId !== (id ?? undefined)) answer = newId("answer", ctx.now());
       botId = id ?? undefined;
       computer = next;
       // The next renewal writes it again; a lost lock is reported there.
@@ -876,27 +883,27 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
 }
 
 /**
- * Asks the turn running in a conversation to stop, whichever server process
- * runs it. False when no turn is running, or when `only` declines it. `only`
- * is asked after the lock is read, about the turn holding it, and the request
- * is written only while that turn still holds the lock, so a caller's check
- * can never end up stopping a turn that began after it. The caller checks who may ask.
+ * Asks the turn running in a conversation to stop; false when none is running or `only` declines it.
+ * `only` is asked about the turn read from the lock, and the request is written only while that turn
+ * still holds it. A stop `only` approved applies only to the answer it was asked about.
  */
 export async function requestStop(
   ctx: AppContext,
   conversationId: string,
   userId: string,
-  only?: (turn: { botId?: string }) => boolean | Promise<boolean>,
+  only?: (turn: { botId?: string; answer?: string }) => boolean | Promise<boolean>,
 ): Promise<boolean> {
   const pk = keys.messages(conversationId);
   const lock = await ctx.docs.get<LockRecord>(pk, LOCK_SK);
-  if (!lock?.data.holder) return false;
-  if (only && !(await only(lock.data.botId ? { botId: lock.data.botId } : {}))) return false;
+  if (!lock) return false;
+  const { holder, botId, answer } = lock.data;
+  if (typeof holder !== "string" || !holder.startsWith(keys.turnHolder("")) || !KEY_PATTERN.test(holder)) return false;
+  if (only && !(await only({ ...(botId ? { botId } : {}), ...(answer ? { answer } : {}) }))) return false;
   const at = ctx.now();
-  const stop: StopRecord = { holder: lock.data.holder, by: userId, at };
+  const stop: StopRecord = { holder, ...(only && answer ? { answer } : {}), by: userId, at };
   try {
     await ctx.docs.transact(pk, [
-      { type: "check", sk: lock.data.holder, condition: "exists" },
+      { type: "check", sk: holder, condition: "exists" },
       { type: "put", sk: STOP_SK, data: stop, expiresAt: at + STOP_TTL_MS },
     ]);
   } catch (error) {

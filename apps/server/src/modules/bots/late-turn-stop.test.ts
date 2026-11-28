@@ -41,20 +41,20 @@ it("leaves the restored bot's new turn running when the restore lands after the 
     if (options?.prefix === keys.conversation("")) scanned = true;
     return query(partition, options);
   });
-  vi.spyOn(harness.ctx.docs, "get").mockImplementation(async (partition, sk) => {
-    const doc = await get(partition, sk);
+  vi.spyOn(harness.ctx.docs, "get").mockImplementation(async <T>(partition: string, sk: string) => {
+    const doc = await get<T>(partition, sk);
     if (scanned && !interleaved && sk === keys.bot(bot.id)) {
       interleaved = true;
       await harness.ctx.docs.transact(pk, [{ type: "delete", sk: before }, { type: "delete", sk: keys.turnLock }]);
       await harness.call("POST", `bots/${bot.id}/restore`, undefined, 200, alice);
       await holdLock(after);
     }
-    return doc as never;
+    return doc;
   });
 
   const res = await harness.app.request(`/api/bots/${bot.id}/archive`, { method: "POST", headers: { [TEST_VIEWER_HEADER]: JSON.stringify(alice) } });
   expect(res.status).toBe(200);
   expect(interleaved).toBe(true);
-  expect((await get<{ holder: string }>(pk, "stop#turn"))?.data.holder).not.toBe(after);
+  expect(await get(pk, "stop#turn")).toBeNull();
   expect(await get(pk, after)).not.toBeNull();
 });
