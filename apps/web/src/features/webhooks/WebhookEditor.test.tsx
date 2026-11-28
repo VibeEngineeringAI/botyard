@@ -60,6 +60,7 @@ describe("WebhookEditor", () => {
       idempotency: { source: "json-path", jsonPath: "id", ttlSeconds: 86_400 },
       maxAttempts: 3,
       enabled: true,
+      idempotencyKey: expect.stringMatching(/^hook-create-[0-9a-f]{32}$/),
     });
   });
 

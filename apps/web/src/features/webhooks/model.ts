@@ -172,6 +172,18 @@ export function peekSecret(endpointId: string): string | undefined {
 }
 export function forgetSecret(endpointId: string): void {
   fresh.delete(endpointId);
+  notShown.delete(endpointId);
+}
+/**
+ * New endpoints whose create was answered as a retry of an attempt whose
+ * answer was lost, so their secret cannot be shown. Handed over like `fresh`.
+ */
+const notShown = new Set<string>();
+export function stashSecretNotShown(endpointId: string): void {
+  notShown.add(endpointId);
+}
+export function peekSecretNotShown(endpointId: string): boolean {
+  return notShown.has(endpointId);
 }
 
 /**
@@ -193,4 +205,7 @@ export function isSignatureRejected(err: unknown): boolean {
 }
 
 // A secret still waiting to be shown belongs to whoever created the endpoint.
-onSignedOut(() => fresh.clear());
+onSignedOut(() => {
+  fresh.clear();
+  notShown.clear();
+});
