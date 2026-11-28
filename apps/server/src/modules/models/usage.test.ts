@@ -411,83 +411,102 @@ describe("usage totals", () => {
     expectSame(total(rows), sumOf(await storedDecisions(app)));
   });
 
-  it("count calls stored before prices had a default at today's price for the model", async () => {
+  it("never price a stored call that has no recorded cost: it is counted as unpriced, whatever the model costs today", async () => {
     const app = await setup();
     await app.ctx.docs.put(keys.workspace, keys.provider("prv_openai"), { id: "prv_openai", kind: "openai", name: "OpenAI" });
-    // As an install from before this change holds them: no cost, and no totals.
+    // Priced today, by its profile and by a published price. The calls below were stored without a cost.
+    await app.ctx.docs.put(keys.workspace, keys.modelProfile("pf_house"), { id: "pf_house", provider: "prv_openai", model: "house-model", price: { inputPerMTok: 2, outputPerMTok: 4 } });
     const old = [
       decision(START - 2 * DAY, { chosen: { provider: "prv_openai", model: "gpt-6.2-astra" }, inputTokens: 300_000, cacheReadTokens: 100_000, outputTokens: 10_000 }),
       decision(START - DAY, { chosen: { provider: "prv_openai", model: "gpt-6-luna" }, inputTokens: 50_000, outputTokens: 2_000, userId: "usr_ben" }),
-      decision(START - DAY, { chosen: { provider: "prv_openai", model: "house-model" } }),
+      decision(START - DAY, { chosen: { provider: "prv_openai", model: "house-model", profileId: "pf_house" } }),
     ];
     for (const d of old) await app.ctx.docs.put(keys.routingDay(new Date(idTime(d.id)).toISOString().slice(0, 10)), keys.routingDecision(d.id), d, { expiresAt: d.at + 30 * DAY });
 
     const store = usageStore(app.ctx, retentionDays(app.ctx));
     expect(await store.checkRecent()).toBe(3);
     const rows = Object.fromEntries((await usage(app, "from=2026-11-20&to=2026-11-25&bucket=all&by=model")).rows.map((row) => [row.model, row]));
-    // Past 272k input tokens the whole call is at the long-context prices: 200k at $16, 100k cached at $0.80, 10k out at $60.
-    expect(rows["gpt-6.2-astra"]!.costUsd).toBeCloseTo(3.2 + 0.08 + 0.6, 9);
-    expect(rows["gpt-6.2-astra"]!.estimatedUsd).toBeCloseTo(3.88, 9);
-    expect(rows["gpt-6-luna"]!.costUsd).toBeCloseTo(0.005 + 0.001, 9);
-    expect(rows["house-model"]).toMatchObject({ costUsd: 0, unpricedRequests: 1 });
-    // The stored calls themselves are left as they were.
+    expect(rows["gpt-6.2-astra"]).toMatchObject({ requests: 1, costUsd: 0, estimatedUsd: 0, unpricedRequests: 1, unpricedTokens: 310_000 });
+    expect(rows["gpt-6-luna"]).toMatchObject({ requests: 1, costUsd: 0, estimatedUsd: 0, unpricedRequests: 1, unpricedTokens: 52_000 });
+    expect(rows["house-model"]).toMatchObject({ requests: 1, costUsd: 0, estimatedUsd: 0, unpricedRequests: 1, unpricedTokens: 1_200 });
+    // What the markers booked says the same, and the stored calls are left as they were.
+    for (const d of old) {
+      const marker = await app.ctx.docs.get<{ booked?: Record<string, number> }>(keys.usageMonth("2026-11"), keys.usageCounted(new Date(idTime(d.id)).toISOString().slice(8, 10), d.id));
+      expect(marker?.data.booked).toMatchObject({ requests: 1, unpricedRequests: 1 });
+      expect(marker?.data.booked?.costNano).toBeUndefined();
+    }
     expect((await storedDecisions(app)).every((d) => d.costUsd === undefined)).toBe(true);
   });
 
-  it("do not charge a call stored without a cost at the price of a profile that now names another model", async () => {
+  it("leave a call unpriced for good when its price could not be looked up as it was recorded", async () => {
     const app = await setup();
-    await app.ctx.docs.put(keys.workspace, keys.provider("prv_gateway"), { id: "prv_gateway", kind: "openai-compatible", name: "Gateway" });
     await app.ctx.docs.put(keys.workspace, keys.provider("prv_openai"), { id: "prv_openai", kind: "openai", name: "OpenAI" });
-    // Both profiles were edited after the calls below: they name another model now, and have a price for it.
-    await app.ctx.docs.put(keys.workspace, keys.modelProfile("pf_moved"), { id: "pf_moved", provider: "prv_gateway", model: "new-model", price: { inputPerMTok: 100, outputPerMTok: 100 } });
-    await app.ctx.docs.put(keys.workspace, keys.modelProfile("pf_other"), { id: "pf_other", provider: "prv_openai", model: "gpt-6.2-astra", price: { inputPerMTok: 100, outputPerMTok: 100 } });
-    // This one still names the model its call went to.
-    await app.ctx.docs.put(keys.workspace, keys.modelProfile("pf_same"), { id: "pf_same", provider: "prv_gateway", model: "kept-model", price: { inputPerMTok: 2, outputPerMTok: 4 } });
-    const tokens = { inputTokens: 100_000, outputTokens: 10_000 };
-    const old = [
-      decision(START - DAY, { ...tokens, chosen: { provider: "prv_gateway", model: "house-model", profileId: "pf_moved" } }),
-      decision(START - DAY, { ...tokens, chosen: { provider: "prv_openai", model: "gpt-5.4-mini", profileId: "pf_other" } }),
-      decision(START - DAY, { ...tokens, chosen: { provider: "prv_gateway", model: "kept-model", profileId: "pf_same" } }),
-    ];
-    for (const d of old) await app.ctx.docs.put(keys.routingDay(new Date(idTime(d.id)).toISOString().slice(0, 10)), keys.routingDecision(d.id), d, { expiresAt: d.at + 30 * DAY });
-
-    expect(await usageStore(app.ctx, retentionDays(app.ctx)).checkRecent()).toBe(3);
-    const rows = Object.fromEntries((await usage(app, "from=2026-11-20&to=2026-11-25&bucket=all&by=model")).rows.map((row) => [row.model, row]));
-    // Nobody publishes a price for the gateway's model, and the profile's price is for another: no price.
-    expect(rows["house-model"]).toMatchObject({ costUsd: 0, unpricedRequests: 1, unpricedTokens: 110_000 });
-    // The published price of the model that was called (100k at $0.75, 10k at $4.50), not the profile's $100.
-    expect(rows["gpt-5.4-mini"]!.costUsd).toBeCloseTo(0.075 + 0.045, 9);
-    expect(rows["kept-model"]!.costUsd).toBeCloseTo(0.2 + 0.04, 9);
-  });
-
-  it("price a stored call from its profile as the profile is now, and without the provider when the profile settles it", async () => {
-    const app = await setup();
-    await app.ctx.docs.put(keys.workspace, keys.provider("prv_gateway"), { id: "prv_gateway", kind: "openai-compatible", name: "Gateway" });
-    const profile = (model: string) => app.ctx.docs.put(keys.workspace, keys.modelProfile("pf_house"), { id: "pf_house", provider: "prv_gateway", model, price: { inputPerMTok: 2, outputPerMTok: 4 } });
-    const store = usageStore(app.ctx, retentionDays(app.ctx));
-    const call = () => decision(START, { inputTokens: 100_000, outputTokens: 10_000, chosen: { provider: "prv_gateway", model: "house-model", profileId: "pf_house" } });
-    const put = (d: RoutingDecision) => app.ctx.docs.put(keys.routingDay(new Date(idTime(d.id)).toISOString().slice(0, 10)), keys.routingDecision(d.id), d, { expiresAt: d.at + 30 * DAY });
-    const row = async () => (await usage(app, "from=2026-11-25&to=2026-11-25&bucket=all&by=model")).rows.find((r) => r.model === "house-model")!;
-
-    // The profile's price settles it: the provider is not read, so a failing read of it cannot leave the call uncounted.
-    await profile("house-model");
-    await put(call());
+    const record = app.ctx.services.models!.record;
+    const row = async () => (await usage(app, "from=2026-11-25&to=2026-11-25&bucket=all&by=model")).rows.find((r) => r.model === "gpt-5.4-mini")!;
+    // The provider cannot be read for a moment, so the published price is out of reach.
     const query = app.ctx.docs.query.bind(app.ctx.docs);
     const reads = vi.spyOn(app.ctx.docs, "query").mockImplementation(async (pk, options) => {
       if (pk === keys.workspace && options?.prefix === keys.provider("")) throw new Error("the provider cannot be read");
       return query(pk, options) as never;
     });
-    expect(await store.checkRecent()).toBe(1);
+    const d = decision(START, { chosen: { provider: "prv_openai", model: "gpt-5.4-mini" }, inputTokens: 100_000, outputTokens: 10_000 });
+    await record(d);
     reads.mockRestore();
-    expect((await row()).costUsd).toBeCloseTo(0.2 + 0.04, 9);
+    expect((await storedDecisions(app)).find((s) => s.id === d.id)?.costUsd).toBeUndefined();
+    expect(await row()).toMatchObject({ requests: 1, costUsd: 0, unpricedRequests: 1 });
 
-    // The profile is pointed at another model, and a second old call is counted in the same moment:
-    // it is not charged at the price the profile had a moment ago.
-    await profile("new-model");
-    await put(call());
-    expect(await store.checkRecent()).toBe(1);
-    expect(await row()).toMatchObject({ requests: 2, unpricedRequests: 1 });
-    expect((await row()).costUsd).toBeCloseTo(0.2 + 0.04, 9);
+    // Later the price is readable, and the check passes over the day again: the call is not priced after the fact.
+    const store = usageStore(app.ctx, retentionDays(app.ctx));
+    const day = Math.floor(START / DAY);
+    expect(await store.check(day, day)).toBe(0);
+    // Even if it had been missed by the totals (its marker gone), counting it again would not price it.
+    await app.ctx.docs.delete(keys.usageMonth("2026-11"), keys.usageCounted("25", d.id));
+    expect(await store.count((await storedDecisions(app)).find((s) => s.id === d.id)!)).toBe(true);
+    expect(await row()).toMatchObject({ requests: 2, costUsd: 0, estimatedUsd: 0, unpricedRequests: 2 });
+  });
+
+  it("price a call as it is recorded from its profile only while the profile names the call's model", async () => {
+    const app = await setup();
+    const record = app.ctx.services.models!.record;
+    await app.ctx.docs.put(keys.workspace, keys.provider("prv_gateway"), { id: "prv_gateway", kind: "openai-compatible", name: "Gateway" });
+    await app.ctx.docs.put(keys.workspace, keys.provider("prv_openai"), { id: "prv_openai", kind: "openai", name: "OpenAI" });
+    // These profiles name another model than the calls below went to, and have a price for it.
+    await app.ctx.docs.put(keys.workspace, keys.modelProfile("pf_moved"), { id: "pf_moved", provider: "prv_gateway", model: "new-model", price: { inputPerMTok: 100, outputPerMTok: 100 } });
+    await app.ctx.docs.put(keys.workspace, keys.modelProfile("pf_other"), { id: "pf_other", provider: "prv_openai", model: "gpt-6.2-astra", price: { inputPerMTok: 100, outputPerMTok: 100 } });
+    // This one names the model its call went to.
+    await app.ctx.docs.put(keys.workspace, keys.modelProfile("pf_same"), { id: "pf_same", provider: "prv_gateway", model: "kept-model", price: { inputPerMTok: 2, outputPerMTok: 4 } });
+    const tokens = { inputTokens: 100_000, outputTokens: 10_000 };
+    await record(decision(START, { ...tokens, chosen: { provider: "prv_gateway", model: "house-model", profileId: "pf_moved" } }));
+    await record(decision(START, { ...tokens, chosen: { provider: "prv_openai", model: "gpt-5.4-mini", profileId: "pf_other" } }));
+    await record(decision(START, { ...tokens, chosen: { provider: "prv_gateway", model: "kept-model", profileId: "pf_same" } }));
+
+    const rows = Object.fromEntries((await usage(app, "from=2026-11-25&to=2026-11-25&bucket=all&by=model")).rows.map((row) => [row.model, row]));
+    // Nobody publishes a price for the gateway's model, and the profile's price is for another: no price.
+    expect(rows["house-model"]).toMatchObject({ costUsd: 0, unpricedRequests: 1, unpricedTokens: 110_000 });
+    // The published price of the model that was called (100k at $0.75, 10k at $4.50), not the profile's $100.
+    expect(rows["gpt-5.4-mini"]!.costUsd).toBeCloseTo(0.075 + 0.045, 9);
+    expect(rows["kept-model"]!.costUsd).toBeCloseTo(0.2 + 0.04, 9);
+    // Each estimate is stored with its call and marked as one.
+    const stored = await storedDecisions(app);
+    expect(stored.filter((d) => d.costUsd !== undefined).every((d) => d.costEstimated === true)).toBe(true);
+  });
+
+  it("price a call as it is recorded without reading the provider when its profile settles the price", async () => {
+    const app = await setup();
+    const record = app.ctx.services.models!.record;
+    await app.ctx.docs.put(keys.workspace, keys.provider("prv_gateway"), { id: "prv_gateway", kind: "openai-compatible", name: "Gateway" });
+    await app.ctx.docs.put(keys.workspace, keys.modelProfile("pf_house"), { id: "pf_house", provider: "prv_gateway", model: "house-model", price: { inputPerMTok: 2, outputPerMTok: 4 } });
+    const query = app.ctx.docs.query.bind(app.ctx.docs);
+    const reads = vi.spyOn(app.ctx.docs, "query").mockImplementation(async (pk, options) => {
+      if (pk === keys.workspace && options?.prefix === keys.provider("")) throw new Error("the provider cannot be read");
+      return query(pk, options) as never;
+    });
+    await record(decision(START, { inputTokens: 100_000, outputTokens: 10_000, chosen: { provider: "prv_gateway", model: "house-model", profileId: "pf_house" } }));
+    reads.mockRestore();
+    const row = (await usage(app, "from=2026-11-25&to=2026-11-25&bucket=all&by=model")).rows.find((r) => r.model === "house-model")!;
+    expect(row).toMatchObject({ requests: 1, unpricedRequests: 0 });
+    expect(row.costUsd).toBeCloseTo(0.2 + 0.04, 9);
+    expect(row.estimatedUsd).toBeCloseTo(0.2 + 0.04, 9);
   });
 
   it("are for admins only, and say what is wrong with a request", async () => {

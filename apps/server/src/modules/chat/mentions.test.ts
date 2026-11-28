@@ -43,7 +43,7 @@ describe("a bot picked with @ in a direct chat", () => {
     expect(streamedText(chunks)).toContain('Juno replied: "Juno here.');
 
     const [asked, note, answer] = await h.messages(id);
-    expect(asked!.parts).toContainEqual({ type: "data-botyard-handoff", data: { botIds: [juno.id] } });
+    expect(asked!.parts).toContainEqual({ type: "data-botyard-handoff", data: { botIds: [juno.id], useComputer: true } });
     expect(note).toMatchObject({ role: "system", author: { type: "system" } });
     expect(text(note!)).toMatch(/^The person picked Juno for their message above, so Botyard passed it on\. Juno replied:\n\nJuno here\./);
     const [dm] = await dms(h);

@@ -17,6 +17,10 @@
  *
  * Picking a bot is the person's own request to message it, so it does not wait
  * for the approval a bot may need before it calls message_bot by itself.
+ *
+ * It is not consent to more than the message itself allowed: the pick records the
+ * message's computer choice, and a picked bot answers without its computer when the
+ * person turned it off, whichever turn passes the message on.
  */
 import { differentCreators, type Bot, type Message } from "@botyard/core";
 import { HttpError } from "../../context.ts";
@@ -70,8 +74,8 @@ export function checkHandoffs(bot: Bot, allBots: Bot[], requested: readonly stri
   return ids;
 }
 
-export function handoffPart(botIds: readonly string[]): { type: typeof HANDOFF_PART; data: { botIds: string[] } }[] {
-  return botIds.length ? [{ type: HANDOFF_PART, data: { botIds: [...botIds] } }] : [];
+export function handoffPart(botIds: readonly string[], useComputer: boolean): { type: typeof HANDOFF_PART; data: { botIds: string[]; useComputer: boolean } }[] {
+  return botIds.length ? [{ type: HANDOFF_PART, data: { botIds: [...botIds], useComputer } }] : [];
 }
 
 type LoosePart = { type: string; data?: unknown; text?: string };
@@ -91,6 +95,8 @@ export interface OwedHandoff {
   messageId: string;
   botId: string;
   text: string;
+  /** The message's computer choice; absent on picks stored before it was recorded. */
+  useComputer?: boolean;
 }
 
 /**
@@ -114,7 +120,9 @@ export function owedHandoffs(messages: readonly Message[]): OwedHandoff[] {
     if (message.role !== "user") continue;
     const parts = message.parts as LoosePart[];
     const text = parts.filter((p) => p.type === "text" && typeof p.text === "string").map((p) => p.text).join("\n").trim();
-    for (const botId of handoffsOf(parts)) if (!done.has(`${message.id} ${botId}`)) owed.push({ messageId: message.id, botId, text });
+    const choice = (parts.find((p) => p.type === HANDOFF_PART)?.data as { useComputer?: unknown } | undefined)?.useComputer;
+    const useComputer = typeof choice === "boolean" ? { useComputer: choice } : {};
+    for (const botId of handoffsOf(parts)) if (!done.has(`${message.id} ${botId}`)) owed.push({ messageId: message.id, botId, text, ...useComputer });
   }
   return owed;
 }
