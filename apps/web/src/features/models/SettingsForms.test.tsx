@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -178,6 +178,24 @@ describe("ComplexityForm", () => {
       />
     );
   }
+
+  it("follows every later change of the stored value after passing one up itself", async () => {
+    let setStored: (v: ComplexitySettings) => void = () => {};
+    function Controlled() {
+      const [v, setV] = useState(complexity);
+      setStored = (next) => act(() => setV(next));
+      return <ComplexityForm value={v} onInvalid={() => {}} onChange={setV} />;
+    }
+    render(<Controlled />);
+    const recent = screen.getByRole("textbox", { name: "Recent messages looked at" }) as HTMLInputElement;
+    await userEvent.clear(recent);
+    await userEvent.type(recent, "10");
+    // Someone else's 15, then their 10 again: the field shows each, though 10 is what it once passed up.
+    setStored({ ...complexity, recentTurns: 15 });
+    expect(recent.value).toBe("15");
+    setStored({ ...complexity, recentTurns: 10 });
+    expect(recent.value).toBe("10");
+  });
 
   it("edits each setting with a plain explanation, and flags values out of range", async () => {
     const onValue = vi.fn();

@@ -261,6 +261,9 @@ describe("BotEditor", () => {
     renderEditor();
     const pinned = await screen.findByRole("radio", { name: /Pin a specific model/ });
     expect((pinned as HTMLInputElement).checked).toBe(true);
+    // A pinned bot still runs on the workspace default policy first; the pin is the fallback.
+    expect(screen.queryByText(/Always this model/)).toBeNull();
+    expect(screen.getByText(/The workspace default policy's models come first\./)).toBeTruthy();
     expect(screen.getByRole("combobox", { name: "Primary model" })).toBeTruthy();
     await userEvent.click(screen.getByRole("radio", { name: /Use a model policy/ }));
     expect(screen.getByText(/Saving removes the pinned model/)).toBeTruthy();

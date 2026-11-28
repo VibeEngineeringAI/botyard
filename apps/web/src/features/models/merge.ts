@@ -56,9 +56,13 @@ export function pick<T>(base: T, mine: T, theirs: T): { value: T; conflict: bool
   return { value: mine, conflict: true };
 }
 
-/** Like `pick`, for a value mine is still editing: mine always stays, and any different change of theirs clashes. */
+/**
+ * Like `pick`, for a value mine is still editing: mine always stays, and any
+ * change of theirs clashes, even one equal to the draft, since the draft only
+ * holds the last valid value typed on the way to the text in the field.
+ */
 function pickHeld<T>(base: T, mine: T, theirs: T): { value: T; conflict: boolean } {
-  return { value: mine, conflict: !same(theirs, base) && !same(theirs, mine) };
+  return { value: mine, conflict: !same(theirs, base) };
 }
 
 const cell = (tasks: ModelPolicy["tasks"], task: TaskKind, tier: ComplexityTier): string[] => tasks[task]?.[tier] ?? [];

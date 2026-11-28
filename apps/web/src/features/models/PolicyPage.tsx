@@ -13,7 +13,7 @@ import { conflictLabel, conflictValue, mergeDrafts, pick, policyPatch, toDraft, 
 import { BackToModels } from "./ModelsLayout.tsx";
 import { PolicyMatrix } from "./PolicyMatrix.tsx";
 import { PreviewPanel } from "./PreviewPanel.tsx";
-import { CompactionForm, ComplexityForm, ReviewForm } from "./SettingsForms.tsx";
+import { CompactionForm, ComplexityForm, FieldResets, ReviewForm } from "./SettingsForms.tsx";
 
 export function PolicyRoute() {
   const { policyId } = useParams({ from: "/models/policies/$policyId" });
@@ -97,6 +97,7 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
   // Bumped whenever the draft is replaced wholesale, so the settings forms drop
   // any half-typed text instead of keeping it over the value they now show.
   const [formsKey, setFormsKey] = useState(0);
+  const [resets, setResets] = useState<Readonly<Record<string, number>>>({});
   const [deleting, setDeleting] = useState(false);
   const patch = policyPatch(baseline, draft);
   const dirty = Object.keys(patch).length > 0;
@@ -232,6 +233,7 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
     setConflicts([]);
     setMergedElsewhere(false);
     setFormsKey((k) => k + 1);
+    save.reset();
   };
 
   /** Resolves every conflict in the other admin's favour, keeping the rest of the edits. */
@@ -247,6 +249,12 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
       }
       return { ...next, tasks: normalizeTasks(next.tasks) };
     });
+    // A field holding text not yet valid shows theirs, even if the draft already held that value.
+    setResets((cur) => {
+      const next = { ...cur };
+      for (const c of conflicts) if (c.kind === "setting") next[c.field] = (next[c.field] ?? 0) + 1;
+      return next;
+    });
     setConflicts([]);
   };
 
@@ -255,9 +263,16 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
   const subtitle = baseline.isDefault
     ? "Workspace default: every bot without a policy of its own uses it, with any pinned model as the last resort"
     : baseline.description || "Bots set to this policy use it";
-  // A conflict the admin settled by hand (their value matches the other admin's again) no longer counts.
+  // A conflict the admin settled by hand (their value matches the other admin's again) no longer counts,
+  // unless the field still holds text not yet valid: the draft's value there is not what was typed.
   const baselineDraft = toDraft(baseline);
-  const conflictPlaces = [...new Set(conflicts.filter((c) => !sameValue(conflictValue(draft, c), conflictValue(baselineDraft, c))).map(conflictLabel))];
+  const conflictPlaces = [
+    ...new Set(
+      conflicts
+        .filter((c) => (c.kind === "setting" && invalid.has(c.field)) || !sameValue(conflictValue(draft, c), conflictValue(baselineDraft, c)))
+        .map(conflictLabel),
+    ),
+  ];
 
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-ground">
@@ -358,51 +373,53 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
               {usedBy.length === 0 ? "No bot uses this policy yet." : `Used by ${usedBy.map((b) => b.name).join(", ")}.`}
             </p>
           )}
-          <Tabs<TabKey>
-            label="Policy"
-            value={tab}
-            onChange={(next) => {
-              // Leaving the tab would unmount a field holding text that cannot be saved, and the draft
-              // would keep the last valid value typed on the way to it. Stay until it is fixed.
-              if (invalid.size > 0) {
-                document.querySelector<HTMLElement>('[role="tabpanel"] [aria-invalid="true"]')?.focus();
-                return;
-              }
-              setTab(next);
-            }}
-            items={[
-              {
-                key: "models",
-                label: "Models per task",
-                panel: <PolicyMatrix tasks={draft.tasks} onChange={(tasks) => edit((d) => ({ ...d, tasks }))} profiles={profiles.data?.items ?? []} />,
-              },
-              {
-                key: "complexity",
-                label: "Complexity",
-                panel: <ComplexityForm key={formsKey} value={draft.complexity} onChange={(complexity) => edit((d) => ({ ...d, complexity }))} onInvalid={onInvalid} />,
-              },
-              {
-                key: "compaction",
-                label: "Compaction",
-                panel: (
-                  <CompactionForm
-                    key={formsKey}
-                    value={draft.compaction}
-                    onChange={(compaction) => edit((d) => ({ ...d, compaction }))}
-                    onInvalid={onInvalid}
-                    tasks={draft.tasks}
-                    profiles={profileMap}
-                  />
-                ),
-              },
-              {
-                key: "review",
-                label: "Reviews",
-                panel: <ReviewForm key={formsKey} value={draft.review} onChange={(review) => edit((d) => ({ ...d, review }))} onInvalid={onInvalid} />,
-              },
-              { key: "try", label: "Try it", panel: <PreviewPanel policy={baseline} profiles={profileMap} unsaved={dirty} /> },
-            ]}
-          />
+          <FieldResets.Provider value={resets}>
+            <Tabs<TabKey>
+              label="Policy"
+              value={tab}
+              onChange={(next) => {
+                // Leaving the tab would unmount a field holding text that cannot be saved, and the draft
+                // would keep the last valid value typed on the way to it. Stay until it is fixed.
+                if (invalid.size > 0) {
+                  document.querySelector<HTMLElement>('[role="tabpanel"] [aria-invalid="true"]')?.focus();
+                  return;
+                }
+                setTab(next);
+              }}
+              items={[
+                {
+                  key: "models",
+                  label: "Models per task",
+                  panel: <PolicyMatrix tasks={draft.tasks} onChange={(tasks) => edit((d) => ({ ...d, tasks }))} profiles={profiles.data?.items ?? []} />,
+                },
+                {
+                  key: "complexity",
+                  label: "Complexity",
+                  panel: <ComplexityForm key={formsKey} value={draft.complexity} onChange={(complexity) => edit((d) => ({ ...d, complexity }))} onInvalid={onInvalid} />,
+                },
+                {
+                  key: "compaction",
+                  label: "Compaction",
+                  panel: (
+                    <CompactionForm
+                      key={formsKey}
+                      value={draft.compaction}
+                      onChange={(compaction) => edit((d) => ({ ...d, compaction }))}
+                      onInvalid={onInvalid}
+                      tasks={draft.tasks}
+                      profiles={profileMap}
+                    />
+                  ),
+                },
+                {
+                  key: "review",
+                  label: "Reviews",
+                  panel: <ReviewForm key={formsKey} value={draft.review} onChange={(review) => edit((d) => ({ ...d, review }))} onInvalid={onInvalid} />,
+                },
+                { key: "try", label: "Try it", panel: <PreviewPanel policy={baseline} profiles={profileMap} unsaved={dirty} /> },
+              ]}
+            />
+          </FieldResets.Provider>
         </div>
       </div>
 

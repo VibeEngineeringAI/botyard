@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { CompactionSettings, ComplexitySettings, ModelPolicy, ModelProfile, ReviewSettings } from "@botyard/core";
 import { cn } from "../../lib/cn.ts";
 import { Card, Input, Switch } from "../../ui/index.ts";
@@ -7,6 +7,13 @@ import { ThresholdSlider } from "./ScoreTrack.tsx";
 
 /** Reports which number fields currently hold something that can't be saved. */
 export type InvalidReporter = (key: string, invalid: boolean) => void;
+
+/**
+ * A count per field key. Bumping a field's count makes its input drop whatever
+ * text it holds and show the stored value, even when that value did not change
+ * (taking the other admin's version of a field that holds text not yet valid).
+ */
+export const FieldResets = createContext<Readonly<Record<string, number>>>({});
 
 /** A setting: label and one plain line on the left, the control on the right (stacked when narrow). */
 function Row({ label, hint, children }: { label: string; hint: ReactNode; children: ReactNode }) {
@@ -71,6 +78,15 @@ function NumberField({
   if (value !== lastValue) {
     setLastValue(value);
     if (value !== committed) setText(shown);
+    // Only the change this field itself just passed up is skipped; any later one is followed.
+    setCommitted(null);
+  }
+  const reset = useContext(FieldResets)[fieldKey] ?? 0;
+  const [lastReset, setLastReset] = useState(reset);
+  if (reset !== lastReset) {
+    setLastReset(reset);
+    setText(shown);
+    setCommitted(null);
   }
   const valid = accepts(text, min, max, integer);
   useEffect(() => {
@@ -97,6 +113,7 @@ function NumberField({
             setText(e.target.value);
             if (!accepts(e.target.value, min, max, integer)) return;
             const n = toStored(Number(e.target.value), scale);
+            if (n === value) return;
             setCommitted(n);
             onChange(n);
           }}

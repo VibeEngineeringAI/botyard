@@ -73,6 +73,35 @@ describe("PolicyEditor", () => {
     expect(screen.queryByText("Fix the highlighted setting to save.")).toBeNull();
   });
 
+  it("reports their change to a field holding invalid text even when it equals a value typed on the way", async () => {
+    server();
+    renderWithProviders(<Live initial={fast} />);
+    const recent = (await screen.findByRole("textbox", { name: "Recent messages looked at" })) as HTMLInputElement;
+    // "1", "10", then "100": the draft holds 10, the field holds "100", which cannot be saved.
+    await userEvent.clear(recent);
+    await userEvent.type(recent, "100");
+    pushServerVersion(theirs);
+    expect(recent.value).toBe("100");
+    expect(screen.getByRole("alert").textContent).toMatch(/Someone else also changed Complexity settings/);
+    await userEvent.click(screen.getByRole("button", { name: "Use their version of it" }));
+    const fresh = screen.getByRole("textbox", { name: "Recent messages looked at" }) as HTMLInputElement;
+    expect(fresh.value).toBe("10");
+    expect(fresh.getAttribute("aria-invalid")).toBeNull();
+    expect(screen.queryByText(/Someone else/)).toBeNull();
+  });
+
+  it("clears a failed save's error on Discard", async () => {
+    server({ "PATCH /api/models/policies/pol_fast": () => apiError(500, "internal", "The server had a problem.") });
+    render(fast, "complexity");
+    const recent = (await screen.findByRole("textbox", { name: "Recent messages looked at" })) as HTMLInputElement;
+    await userEvent.clear(recent);
+    await userEvent.type(recent, "12");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText(/Couldn't save\./)).toBeTruthy();
+    await userEvent.click(screen.getAllByRole("button", { name: "Discard" })[0]!);
+    expect(screen.queryByText(/Couldn't save\./)).toBeNull();
+  });
+
   it("discards text that cannot be saved, even when the draft itself is unchanged", async () => {
     server();
     renderWithProviders(<Live initial={fast} />);

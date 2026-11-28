@@ -35,5 +35,8 @@ describe("mergeDrafts", () => {
     expect(draft.complexity.stepDownAfter).toBe(7);
     expect(conflicts).toEqual([{ kind: "setting", group: "complexity", field: "recentTurns" }]);
     expect(mergeDrafts(base, base, { ...base, review: { ...base.review, everyMessages: 42 } }, held).conflicts).toEqual([]);
+    // Theirs equal to a valid value typed on the way to the held text still clashes with what is typed.
+    const typed = { ...base, complexity: { ...base.complexity, recentTurns: 10 } };
+    expect(mergeDrafts(base, typed, theirs, held).conflicts).toEqual([{ kind: "setting", group: "complexity", field: "recentTurns" }]);
   });
 });
