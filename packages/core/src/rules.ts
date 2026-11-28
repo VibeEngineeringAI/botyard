@@ -14,6 +14,8 @@ export const DEFAULT_COMPUTER_DISK_MIB = 2048;
 
 /** How long an archived bot can be restored before it is deleted for good. */
 export const BOT_ARCHIVE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+/** Routine and webhook run conversations are deleted, with their messages, this long after their last activity. */
+export const RUN_CONVERSATION_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** True while a bot is archived (whether or not the purge has run yet). */
 export function isArchived(bot: { archived?: Bot["archived"] }): boolean {

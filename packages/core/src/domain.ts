@@ -257,11 +257,11 @@ export const InboxEntry = z.object({
   activitySk: z.string(),
   unread: z.number().int().min(0).max(99).default(0),
   readAt: z.number().optional(),
+  /** Outbox revision last applied to this entry; deliveries at or below it are skipped. */
+  revision: z.number().int().optional(),
 });
 export type InboxEntry = z.infer<typeof InboxEntry>;
 
-/** Routine and webhook run conversations are deleted, with their messages, this long after their last activity. */
-export const RUN_CONVERSATION_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 /** Default and largest page size of GET /api/conversations. */
 export const CONVERSATION_PAGE_SIZE = 100;
 export const CONVERSATION_PAGE_MAX = 200;
@@ -611,6 +611,8 @@ export type PublicInstall = Omit<Install, "secretsEnc"> & { secretNames: string[
 export type WorkspaceEvent =
   | { type: "bot.changed"; botId: string }
   | { type: "conversation.changed"; conversationId: string }
+  /** One person read a conversation in their inbox: delivered only to that person, so their other tabs clear the unread count. */
+  | { type: "inbox.read"; conversationId: string; userId: string }
   | { type: "message.created"; conversationId: string; messageId: string }
   /** A stored message changed in place (an approval was answered, a partial answer was extended). */
   | { type: "message.updated"; conversationId: string; messageId: string }

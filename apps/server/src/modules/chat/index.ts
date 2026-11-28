@@ -25,7 +25,7 @@ import { HttpError, notFound, type AppContext, type ServerModule } from "../../c
 import { viewerOf } from "../../lib/auth.ts";
 import { emailKey } from "../auth/users.ts";
 import { readJson } from "../../lib/http.ts";
-import { listInbox, markRead } from "./inbox.ts";
+import { inboxIdle, listInbox, markRead, watchMigrationList } from "./inbox.ts";
 import { startChatMaintenance } from "./maintenance.ts";
 import { adminRoutes } from "./admin.ts";
 import { ChatEngine, EXPIRED_DENIAL, type ChatOptions, type TurnOutcome } from "./engine.ts";
@@ -212,7 +212,7 @@ async function expirePendingApprovals(ctx: AppContext, conversationId: string, l
 export interface ChatModule extends ServerModule {
   /** The engine of the last `setup` (tests use it to wait for background turns). */
   engine?: ChatEngine;
-  /** Resolves when no background turn is running. */
+  /** Resolves when background turns and their inbox deliveries have finished. */
   idle(): Promise<void>;
 }
 
@@ -220,7 +220,11 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
   const chat: ChatModule = {
     name: "chat",
     async idle() {
-      await chat.engine?.idle();
+      const engine = chat.engine;
+      if (engine) {
+        await engine.idle();
+        await inboxIdle(engine.ctx);
+      }
     },
     setup(app, ctx) {
       const engine = new ChatEngine(ctx, options);
@@ -228,6 +232,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
       ctx.services.runner = engine.runner();
       ctx.services.conversationAccess = { visibleTo: (viewer, conversationId) => conversationVisibleTo(ctx, viewer, conversationId) };
       ctx.services.text = engine.text;
+      ctx.onShutdown(watchMigrationList(ctx));
       const maintenance = startChatMaintenance(ctx);
       const reviewer = startReviewer(ctx, engine);
       ctx.onShutdown(async () => {
@@ -235,6 +240,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         await maintenance.stop();
         await reviewer.stop();
         await engine.idle();
+        await inboxIdle(ctx);
       });
 
       /** Runs bot turns after the streamed one in a group chat, while the caller still holds the lock. */
@@ -406,7 +412,6 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             return c.json(shapeConversation(viewer, existing), 200);
           }
           const { conversation, created } = await findOrCreateDirect(ctx, viewer, botIds[0]!, input.title);
-          if (created) ctx.events.publish({ type: "conversation.changed", conversationId: conversation.id });
           return c.json(shapeConversation(viewer, conversation), created ? 201 : 200);
         }
         if (botIds.length < 2) throw new HttpError(400, "invalid_request", "A group conversation needs at least two different bots.");
@@ -419,7 +424,6 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           ...(input.title ? { title: input.title } : {}),
           ...(input.maxBotTurns ? { maxBotTurns: input.maxBotTurns } : {}),
         });
-        ctx.events.publish({ type: "conversation.changed", conversationId: conversation.id });
         return c.json(shapeConversation(viewer, conversation), 201);
       });
 
@@ -483,7 +487,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           ...(memberIds ? { memberIds } : {}),
           updatedAt: ctx.now(),
         }));
-        ctx.events.publish({ type: "conversation.changed", conversationId: id });
+        if (!memberIds) ctx.events.publish({ type: "conversation.changed", conversationId: id });
         return c.json(shapeConversation(viewer, conversation));
       });
 
@@ -504,7 +508,6 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         } finally {
           await lock.release();
         }
-        ctx.events.publish({ type: "conversation.changed", conversationId: id });
         return c.json({ ok: true });
       });
 

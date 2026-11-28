@@ -1184,7 +1184,6 @@ export class ChatEngine {
       const title = request.title ?? `${bot.name}: ${request.prompt.replace(/\s+/g, " ").trim().slice(0, 60)}`;
       // Without an owner the run is readable by nobody but the service token (see `mayRead`).
       conversation = await createConversation(ctx, { kind: "run", botIds: [bot.id], title: title.slice(0, 120), ...(request.ownerId ? { ownerId: request.ownerId } : {}) });
-      ctx.events.publish({ type: "conversation.changed", conversationId: conversation.id });
     }
     const trigger = `${request.trigger.type}${request.trigger.ref ? `:${request.trigger.ref}` : ""}`;
     // A run never joins a turn that is under way: it waits for its own.

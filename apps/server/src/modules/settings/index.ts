@@ -75,6 +75,7 @@ export function eventFilter(ctx: AppContext, viewer: Viewer): (event: WorkspaceE
     if (event.type === "webhook.delivery") {
       return cached(`hook:${event.endpointId}`, false, () => ownedBy(keys.hook(event.endpointId)));
     }
+    if (event.type === "inbox.read") return event.userId === viewer.userId;
     if (!CONVERSATION_EVENTS.has(event.type)) return true;
     const conversationId = (event as { conversationId: string }).conversationId;
     return cached(`conv:${conversationId}`, event.type === "conversation.changed", async () => {

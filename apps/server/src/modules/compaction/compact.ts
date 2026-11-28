@@ -4,7 +4,7 @@ import { acquire } from "./lease.ts";
 import { context, conversationDoc, messages } from "./store.ts";
 import { chooseCut, contextTokens, entryFor, summaryBudget, safeCuts, speakerNames, summarize } from "./summary.ts";
 
-const RETRY = "compaction#retry";
+const RETRY = keys.compactionRetry;
 const MAX_DELAY = 15 * 60_000;
 
 type Options = CompactOptions & { reason: Checkpoint["reason"]; force?: boolean; signal?: AbortSignal };
