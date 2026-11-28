@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { InstallInput, MarketplaceItemType, PublicInstall } from "@botyard/core";
 import { api } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useDiscardableMutation } from "../../lib/discardable.ts";
 
 export function useMarketplaceItems(filters: { type?: MarketplaceItemType; q?: string; category?: string }) {
   // Only defined keys go into the query key, so {} and {type: undefined} share a cache entry.
@@ -53,9 +54,23 @@ export function useInstallMutation(itemId: string) {
   });
 }
 
-export function useUninstallMutation(itemId: string) {
+/**
+ * Discardable: an uninstall confirmed offline can be taken back until it is sent (see lib/discardable.ts).
+ * `onSuccess`/`onError` run even after the component that started it is gone, unlike the per-call ones.
+ */
+export function useUninstallMutation(itemId: string, { onSuccess, onError }: { onSuccess?: () => void; onError?: (error: Error) => void } = {}) {
   const invalidate = useInvalidateInstalls();
-  return useMutation({ mutationFn: () => api.marketplace.uninstall(itemId), onSettled: invalidate });
+  return useDiscardableMutation({
+    mutationFn: (_: void) => api.marketplace.uninstall(itemId),
+    onSuccess: () => {
+      void invalidate();
+      onSuccess?.();
+    },
+    onError: (error) => {
+      void invalidate();
+      onError?.(error);
+    },
+  });
 }
 
 export function useRefreshRegistries() {

@@ -7,6 +7,8 @@ import { cn } from "../../lib/cn.ts";
 import { bytes, duration, shortWhen } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
+import { useDiscardableMutation } from "../../lib/discardable.ts";
+import { useTakeBack } from "../../lib/takeBack.ts";
 import {
   BotAvatar,
   Button,
@@ -545,7 +547,14 @@ function menuLabel(label: string, reason?: string) {
   return <span>{label}<small className="block text-subtle">{reason}</small></span>;
 }
 
-function StartDialog({ open, onClose, bots, computers }: { open: boolean; onClose: () => void; bots: Bot[]; computers: Computer[] }) {
+// Each opening of these dialogs gets its own instance, so an action already sent from an earlier opening reports as a
+// toast and never closes or changes a later one.
+
+function StartDialog({ open, ...props }: { open: boolean; onClose: () => void; bots: Bot[]; computers: Computer[] }) {
+  return open ? <StartDialogOpen {...props} /> : null;
+}
+
+function StartDialogOpen({ onClose, bots, computers }: { onClose: () => void; bots: Bot[]; computers: Computer[] }) {
   const client = useQueryClient();
   const toast = useToast();
   const byBot = useMemo(() => new Map(computers.map((c) => [c.botId, c])), [computers]);
@@ -553,27 +562,33 @@ function StartDialog({ open, onClose, bots, computers }: { open: boolean; onClos
   const startable = bots.filter((b) => !b.archived && b.computer.enabled && !isRunning(byBot.get(b.id) ?? { state: "stopped" }));
   const [botId, setBotId] = useState("");
   const chosen = startable.find((b) => b.id === botId) ?? startable[0];
-  const start = useMutation({
+  // A start confirmed offline is taken back by Cancel, closing or leaving (see lib/takeBack.ts).
+  const start = useDiscardableMutation({
     mutationFn: (id: string) => api.computers.start(id),
-    onSuccess: (c) => {
+    onSuccess: (c: Computer) => {
       void client.invalidateQueries({ queryKey: qk.computers.all });
       toast.success(`${c.name} is running.`);
-      onClose();
+      if (guard.shown.current) onClose();
     },
-    onError: () => void client.invalidateQueries({ queryKey: qk.computers.all }),
+    onError: (err) => {
+      void client.invalidateQueries({ queryKey: qk.computers.all });
+      if (!guard.shown.current) toast.error(`The computer did not start. ${errorMessage(err)}`);
+    },
   });
+  const guard = useTakeBack(true, [start], onClose);
+  const waitingFor = start.isPaused ? startable.find((b) => b.id === start.variables) : undefined;
   return (
     <Dialog
-      open={open}
-      onClose={() => (start.reset(), onClose())}
+      open
+      onClose={guard.close}
       title="Start a computer"
       description="Boots the bot's computer now, restoring its last snapshot, instead of waiting for it to need one."
       footer={
         <>
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" disabled={guard.sending} onClick={guard.close}>
             Cancel
           </Button>
-          <Button variant="primary" disabled={!chosen} loading={start.isPending} onClick={() => chosen && start.mutate(chosen.id)}>
+          <Button variant="primary" disabled={!chosen} loading={start.isPending} onClick={() => chosen && guard.once(() => start.mutate(chosen.id))}>
             Start
           </Button>
         </>
@@ -585,7 +600,7 @@ function StartDialog({ open, onClose, bots, computers }: { open: boolean; onClos
         <div className="flex flex-col gap-3">
           <Field label="Bot">
             {({ id }) => (
-              <Select id={id} value={chosen?.id ?? ""} onChange={(e) => setBotId(e.target.value)}>
+              <Select id={id} disabled={start.isPending} value={chosen?.id ?? ""} onChange={(e) => setBotId(e.target.value)}>
                 {startable.map((b) => (
                   <option key={b.id} value={b.id}>
                     {b.name} · {b.computer.memoryMiB} MiB {distroName(b.computer.distro)}
@@ -594,6 +609,11 @@ function StartDialog({ open, onClose, bots, computers }: { open: boolean; onClos
               </Select>
             )}
           </Field>
+          {start.isPaused && (
+            <p role="status" className="m-0 text-[13px] text-subtle">
+              You're offline. {waitingFor ? `${waitingFor.name}'s computer` : "The computer"} will start when you're back online. Cancel to leave it stopped.
+            </p>
+          )}
           {start.error && (
             <p role="alert" className="m-0 text-[13px] text-danger">
               {errorMessage(start.error)}
@@ -605,41 +625,67 @@ function StartDialog({ open, onClose, bots, computers }: { open: boolean; onClos
   );
 }
 
-function StopIdleDialog({ open, onClose, idle, snapshot }: { open: boolean; onClose: () => void; idle: Computer[]; snapshot: boolean }) {
+interface StopIdle {
+  targets: Pick<Computer, "id" | "name">[];
+  snapshot: boolean;
+}
+
+function StopIdleDialog({ open, ...props }: { open: boolean; onClose: () => void; idle: Computer[]; snapshot: boolean }) {
+  return open ? <StopIdleDialogOpen {...props} /> : null;
+}
+
+function StopIdleDialogOpen({ onClose, idle, snapshot }: { onClose: () => void; idle: Computer[]; snapshot: boolean }) {
   const client = useQueryClient();
   const toast = useToast();
-  const stopAll = useMutation({
-    mutationFn: async () => {
-      const results = await Promise.allSettled(idle.map((c) => api.computers.stop(c.id, { snapshot })));
-      return results.flatMap((r, i) => (r.status === "rejected" ? [`${idle[i]!.name}: ${errorMessage(r.reason)}`] : []));
+  // Confirmed offline, Cancel, closing or leaving takes it back (see lib/takeBack.ts). The computers and the snapshot
+  // choice are the ones on screen at confirmation: the list can change before the connection returns, and what is
+  // sent then must be what the person agreed to.
+  const stopAll = useDiscardableMutation({
+    mutationFn: async ({ targets, snapshot }: StopIdle) => {
+      const results = await Promise.allSettled(targets.map((c) => api.computers.stop(c.id, { snapshot })));
+      return results.flatMap((r, i) => (r.status === "rejected" ? [`${targets[i]!.name}: ${errorMessage(r.reason)}`] : []));
     },
-    onSuccess: (failures) => {
+    onSuccess: (failures: string[], { targets }) => {
       void client.invalidateQueries({ queryKey: qk.computers.all });
       if (failures.length) toast.error(`Some computers did not stop. ${failures.join(" ")}`);
-      else toast.success(`Stopped ${idle.length} idle computer${idle.length === 1 ? "" : "s"}.`);
-      onClose();
+      else toast.success(`Stopped ${targets.length} idle computer${targets.length === 1 ? "" : "s"}.`);
+      if (guard.shown.current) onClose();
     },
   });
+  const guard = useTakeBack(true, [stopAll], onClose);
+  // While a confirmed stop waits or runs, show what it will stop, not the live list.
+  const listed = stopAll.isPending && stopAll.variables ? stopAll.variables.targets : idle;
+  const snapshotShown = stopAll.isPending && stopAll.variables ? stopAll.variables.snapshot : snapshot;
   return (
     <Dialog
-      open={open}
-      onClose={onClose}
+      open
+      onClose={guard.close}
       title="Stop all idle computers?"
-      description={snapshot ? "Each one saves a snapshot first, as the policy says." : "The policy has snapshots off, so no snapshot is saved."}
+      description={snapshotShown ? "Each one saves a snapshot first, as the policy says." : "The policy has snapshots off, so no snapshot is saved."}
       footer={
         <>
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" disabled={guard.sending} onClick={guard.close}>
             Cancel
           </Button>
-          <Button variant="danger" loading={stopAll.isPending} disabled={idle.length === 0} onClick={() => stopAll.mutate()}>
-            Stop {idle.length}
+          <Button
+            variant="danger"
+            loading={stopAll.isPending}
+            disabled={listed.length === 0}
+            onClick={() => guard.once(() => stopAll.mutate({ targets: idle.map(({ id, name }) => ({ id, name })), snapshot }))}
+          >
+            Stop {listed.length}
           </Button>
         </>
       }
     >
-      {idle.length === 0 && <p className="text-[13px] text-subtle">No idle computers to stop.</p>}
+      {listed.length === 0 && <p className="text-[13px] text-subtle">No idle computers to stop.</p>}
+      {stopAll.isPaused && (
+        <p role="status" className="m-0 mb-2 text-[13px] text-subtle">
+          You're offline. They will stop when you're back online. Cancel to keep them running.
+        </p>
+      )}
       <ul className="m-0 flex list-none flex-col gap-1 p-0 font-mono text-[13px]">
-        {idle.map((c) => (
+        {listed.map((c) => (
           <li key={c.id}>{c.name}</li>
         ))}
       </ul>

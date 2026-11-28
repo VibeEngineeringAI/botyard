@@ -5,6 +5,8 @@ import type { PublicWebhookEndpoint, WebhookInput } from "@botyard/core";
 import { api, errorMessage, type List } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useDiscardableMutation } from "../../lib/discardable.ts";
+import { useTakeBack } from "../../lib/takeBack.ts";
 import { Button, Dialog, ErrorState, Field, Icon, Input, ListSkeleton, PageHeader, Pill, SectionLabel, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
@@ -97,25 +99,43 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
       }
     },
   });
-  const rotate = useMutation({
-    mutationFn: () => api.webhooks.rotateSecret(endpoint!.id),
-    onSuccess: (r) => {
-      setSecret(r.secret);
-      setConfirm(null);
+  // Rotate and Delete confirmed offline are taken back by Cancel, closing or leaving the page (see lib/takeBack.ts).
+  const rotate = useDiscardableMutation({
+    mutationFn: (_: void) => api.webhooks.rotateSecret(endpoint!.id),
+    onSuccess: (r: { secret: string }) => {
       void client.invalidateQueries({ queryKey: qk.webhooks.detail(endpoint!.id) });
+      if (rotateGuard.shown.current) {
+        setSecret(r.secret);
+        setConfirm(null);
+        return;
+      }
+      // The editor has gone: keep the new secret for the next time the endpoint is opened, its only chance to be seen.
+      stashSecret(endpoint!.id, r.secret);
+      toast.success(`The signing secret of “${endpoint!.name}” was rotated. Open the endpoint to copy the new one.`);
+    },
+    onError: (err) => {
+      if (!rotateGuard.shown.current) toast.error(`The signing secret of “${endpoint!.name}” was not rotated. ${errorMessage(err)}`);
     },
   });
-  const remove = useMutation({
-    mutationFn: () => api.webhooks.remove(endpoint!.id),
+  const remove = useDiscardableMutation({
+    mutationFn: (_: void) => api.webhooks.remove(endpoint!.id),
     onSuccess: () => {
       client.removeQueries({ queryKey: qk.webhooks.detail(endpoint!.id) });
       client.setQueryData<List<PublicWebhookEndpoint>>(qk.webhooks.list, (list) => list && ({ ...list, items: list.items.filter((item) => item.id !== endpoint!.id) }));
       void client.invalidateQueries({ queryKey: qk.webhooks.list });
       toast.success(`Deleted “${endpoint!.name}”.`);
+      if (!removeGuard.shown.current) return;
+      setConfirm(null);
       leaving.current = true;
       void navigate({ to: "/webhooks" });
     },
+    onError: (err) => {
+      if (!removeGuard.shown.current) toast.error(`“${endpoint!.name}” was not deleted. ${errorMessage(err)}`);
+    },
   });
+  const closeConfirm = () => setConfirm(null);
+  const rotateGuard = useTakeBack(confirm === "rotate", [rotate], closeConfirm);
+  const removeGuard = useTakeBack(confirm === "delete", [remove], closeConfirm);
   const test = useMutation({
     mutationFn: async () => {
       const key = `test-${crypto.randomUUID()}`;
@@ -415,41 +435,49 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
       {endpoint && (
         <Dialog
           open={confirm === "rotate"}
-          onClose={() => setConfirm(null)}
+          onClose={rotateGuard.close}
           title="Rotate the signing secret?"
           description="A new secret is made and shown once. Requests signed with the old one are rejected from now on, so update the sender right away."
           footer={
             <>
-              <Button variant="ghost" onClick={() => setConfirm(null)}>
+              <Button variant="ghost" disabled={rotateGuard.sending} onClick={rotateGuard.close}>
                 Cancel
               </Button>
-              <Button variant="danger" loading={rotate.isPending} onClick={() => rotate.mutate()}>
+              <Button variant="danger" loading={rotate.isPending} onClick={() => rotateGuard.once(() => rotate.mutate())}>
                 Rotate
               </Button>
             </>
           }
         >
-          {rotate.error ? <p role="alert" className="m-0 text-[13px] text-danger">{errorMessage(rotate.error)}</p> : <p className="m-0 text-[13px]">The old secret stops working immediately.</p>}
+          {rotate.isPaused ? (
+            <p role="status" className="m-0 text-[13px] text-subtle">
+              You're offline. The secret will be rotated when you're back online. Cancel to keep the current one.
+            </p>
+          ) : rotate.error ? <p role="alert" className="m-0 text-[13px] text-danger">{errorMessage(rotate.error)}</p> : <p className="m-0 text-[13px]">The old secret stops working immediately.</p>}
         </Dialog>
       )}
       {endpoint && (
         <Dialog
           open={confirm === "delete"}
-          onClose={() => setConfirm(null)}
+          onClose={removeGuard.close}
           title={`Delete “${endpoint.name}”?`}
           description="Its URL stops accepting requests and its delivery history is no longer shown."
           footer={
             <>
-              <Button variant="ghost" onClick={() => setConfirm(null)}>
+              <Button variant="ghost" disabled={removeGuard.sending} onClick={removeGuard.close}>
                 Cancel
               </Button>
-              <Button variant="danger" loading={remove.isPending} onClick={() => remove.mutate()}>
+              <Button variant="danger" loading={remove.isPending} onClick={() => removeGuard.once(() => remove.mutate())}>
                 Delete
               </Button>
             </>
           }
         >
-          {remove.error ? <p role="alert" className="m-0 text-[13px] text-danger">{errorMessage(remove.error)}</p> : <p className="m-0 text-[13px]">This can't be undone.</p>}
+          {remove.isPaused ? (
+            <p role="status" className="m-0 text-[13px] text-subtle">
+              You're offline. “{endpoint.name}” will be deleted when you're back online. Cancel to keep it.
+            </p>
+          ) : remove.error ? <p role="alert" className="m-0 text-[13px] text-danger">{errorMessage(remove.error)}</p> : <p className="m-0 text-[13px]">This can't be undone.</p>}
         </Dialog>
       )}
       {dialog}

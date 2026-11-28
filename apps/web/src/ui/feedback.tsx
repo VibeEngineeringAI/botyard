@@ -75,14 +75,19 @@ export type ToastTone = "info" | "success" | "error";
 export interface ToastOptions {
   /** A button in the toast, such as Undo. Pressing it runs `onSelect` and dismisses the toast. */
   action?: { label: string; onSelect: () => void };
-  /** How long it stays, in ms. Defaults: 8 s for errors, 4 s otherwise. */
-  durationMs?: number;
+  /**
+   * How long it stays, in ms. Defaults: 8 s for errors, 4 s otherwise. `null` keeps it until it is dismissed
+   * (by the person or with `dismiss`), and newer toasts never push it out. A sticky toast with an `action`
+   * has no Dismiss button: it goes when the action is pressed or the caller dismisses it.
+   */
+  durationMs?: number | null;
 }
 interface ToastItem {
   id: number;
   message: ReactNode;
   tone: ToastTone;
   action?: ToastOptions["action"];
+  sticky: boolean;
 }
 interface ToastApi {
   /** Returns the toast's id, for `dismiss`. */
@@ -101,8 +106,14 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const show = useCallback(
     (message: ReactNode, tone: ToastTone = "info", options: ToastOptions = {}) => {
       const id = next.current++;
-      setItems((xs) => [...xs.slice(-3), { id, message, tone, action: options.action }]);
-      setTimeout(() => dismiss(id), options.durationMs ?? (tone === "error" ? 8000 : 4000));
+      const sticky = options.durationMs === null;
+      // At most four passing toasts; sticky ones stay until dismissed.
+      setItems((xs) => {
+        const passing = xs.filter((x) => !x.sticky);
+        const drop = new Set(passing.slice(0, Math.max(0, passing.length - 3)).map((x) => x.id));
+        return [...xs.filter((x) => !drop.has(x.id)), { id, message, tone, action: options.action, sticky }];
+      });
+      if (!sticky) setTimeout(() => dismiss(id), options.durationMs ?? (tone === "error" ? 8000 : 4000));
       return id;
     },
     [dismiss],
@@ -145,9 +156,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 {t.action.label}
               </button>
             )}
-            <IconButton label="Dismiss" size="sm" onClick={() => dismiss(t.id)}>
-              <Icon.Close size={14} />
-            </IconButton>
+            {/* A sticky toast with an action is the only way back to that action (e.g. Cancel a waiting delete), so it can't be dismissed. */}
+            {!(t.sticky && t.action) && (
+              <IconButton label="Dismiss" size="sm" onClick={() => dismiss(t.id)}>
+                <Icon.Close size={14} />
+              </IconButton>
+            )}
           </div>
         ))}
       </div>

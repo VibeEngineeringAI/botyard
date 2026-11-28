@@ -8,6 +8,8 @@ import { api, errorMessage } from "../../lib/api.ts";
 import { countdown, duration } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
+import { useDiscardableMutation } from "../../lib/discardable.ts";
+import { useTakeBack } from "../../lib/takeBack.ts";
 import { BotAvatar, Button, DefinitionList, Icon, Input, Pill, Skeleton, StatusPill, UserAvatar, useToast } from "../../ui/index.ts";
 import { conversationPeople, parseEmails, useDirectory, usePeopleNames } from "./people.ts";
 import { AddressErrors } from "./NewGroupDialog.tsx";
@@ -274,34 +276,43 @@ export function GroupPanel({ conversation, bots, computersByBot }: { conversatio
   );
 }
 
-/** A member who did not start the group leaves it. The group goes on for everyone else. */
-function LeaveGroup({ conversationId }: { conversationId: string }) {
+/**
+ * A member who did not start the group leaves it. The group goes on for everyone else. A Leave confirmed offline is
+ * taken back by Cancel, closing the panel or going to another page (see lib/takeBack.ts).
+ */
+export function LeaveGroup({ conversationId }: { conversationId: string }) {
   const client = useQueryClient();
   const toast = useToast();
   const navigate = useNavigate();
   const [confirming, setConfirming] = useState(false);
-  const leave = useMutation({
-    mutationFn: () => api.conversations.leave(conversationId),
+  const leave = useDiscardableMutation({
+    mutationFn: (_: void) => api.conversations.leave(conversationId),
     onSuccess: () => {
       client.removeQueries({ queryKey: qk.conversations.detail(conversationId) });
       client.removeQueries({ queryKey: qk.conversations.messages(conversationId) });
       void client.invalidateQueries({ queryKey: qk.conversations.list });
       toast.success("You left the group.");
-      void navigate({ to: "/chats" });
+      if (guard.shown.current) void navigate({ to: "/chats" });
     },
     onError: (error) => toast.error(errorMessage(error)),
   });
+  const guard = useTakeBack(confirming, [leave], () => setConfirming(false));
   return (
     <div className="flex flex-wrap items-center gap-2 border-t border-line pt-4">
       {confirming ? (
         <>
           <span className="text-[13px]">You stop seeing this chat. Only the person who started it can add you again.</span>
-          <Button variant="danger" size="sm" loading={leave.isPending} onClick={() => leave.mutate()}>
+          <Button variant="danger" size="sm" loading={leave.isPending} onClick={() => guard.once(() => leave.mutate())}>
             Leave
           </Button>
-          <Button variant="ghost" size="sm" disabled={leave.isPending} onClick={() => setConfirming(false)}>
+          <Button variant="ghost" size="sm" disabled={guard.sending} onClick={guard.close}>
             Cancel
           </Button>
+          {leave.isPaused && (
+            <p role="status" className="m-0 basis-full text-[13px] text-subtle">
+              You're offline. You will leave the group when you're back online. Cancel to stay in it.
+            </p>
+          )}
         </>
       ) : (
         <Button variant="danger" size="sm" onClick={() => setConfirming(true)}>

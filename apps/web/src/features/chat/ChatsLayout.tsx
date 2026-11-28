@@ -31,7 +31,7 @@ import { InboxUnreadContext } from "./useMarkRead.ts";
 import { NewGroupDialog } from "./NewGroupDialog.tsx";
 import { NewBotDialog } from "../bots/NewBotDialog.tsx";
 import { ArchivedColumn } from "../bots/ArchivedBots.tsx";
-import { DeleteBotDialog, useBotArchive } from "../bots/archive.tsx";
+import { DeleteBotDialog, useBotArchive, useBotLifecycle } from "../bots/archive.tsx";
 
 /** Opens the new-chat dialog from anywhere under /chats. */
 const NewChatContext = createContext<() => void>(() => {});
@@ -268,7 +268,6 @@ function Sections({
     return `${c.title} ${names} ${c.lastMessagePreview ?? ""}`.toLowerCase().includes(q);
   };
   const { mayManage } = useViewer();
-  const { archive } = useBotArchive();
   const [deleting, setDeleting] = useState<Bot | null>(null);
   const navigate = useNavigate();
   // Not while searching: the archived list has its own rows.
@@ -294,40 +293,10 @@ function Sections({
         const bot = r.bot;
         const row = <BotRow row={r} computer={bot ? computers.get(bot.id) : undefined} pathname={pathname} />;
         if (!bot) return <div key={r.conversation!.id}>{row}</div>;
-        const manage = mayManage(bot.createdBy);
         return (
-          <div key={bot.id} className="flex items-center">
-            <SwipeRow
-              id={bot.id}
-              className="min-w-0 flex-1"
-              actions={
-                manage
-                  ? [
-                      { key: "delete", label: "Delete", tone: "delete", icon: <Icon.Trash size={20} strokeWidth={1.9} />, onSelect: () => setDeleting(bot) },
-                      { key: "archive", label: "Archive", tone: "archive", icon: <Icon.Archive size={20} strokeWidth={1.9} />, onSelect: () => archive.mutate(bot) },
-                    ]
-                  : []
-              }
-            >
-              {row}
-            </SwipeRow>
-            {manage && (
-              <div className="mr-1 shrink-0">
-                <Menu
-                  trigger={
-                    <IconButton label={`Actions for ${bot.name}`} size="sm" className="max-shell:size-11">
-                      <Icon.More size={16} />
-                    </IconButton>
-                  }
-                  items={[
-                    { label: "Bot details", onSelect: () => void navigate({ to: "/chats/bots/$botId", params: { botId: bot.id } }) },
-                    { label: "Archive", onSelect: () => archive.mutate(bot) },
-                    { label: "Delete permanently…", danger: true, separatorBefore: true, onSelect: () => setDeleting(bot) },
-                  ]}
-                />
-              </div>
-            )}
-          </div>
+          <ManagedBotRow key={bot.id} bot={bot} manage={mayManage(bot.createdBy)} onDelete={setDeleting}>
+            {row}
+          </ManagedBotRow>
         );
       })}
       {showArchived && <ArchivedLink count={archivedCount} />}
@@ -349,6 +318,46 @@ function Sections({
     </div>
     <DeleteBotDialog bot={deleting ?? undefined} open={!!deleting} onClose={() => setDeleting(null)} onDeleted={() => void navigate({ to: "/chats" })} />
     </SwipeList>
+  );
+}
+
+function ManagedBotRow({ bot, manage, onDelete, children }: { bot: Bot; manage: boolean; onDelete: (bot: Bot) => void; children: React.ReactNode }) {
+  const { archive } = useBotArchive();
+  const pending = useBotLifecycle(bot.id);
+  const navigate = useNavigate();
+  return (
+    <div className="flex items-center">
+      <SwipeRow
+        id={bot.id}
+        className="min-w-0 flex-1"
+        actions={
+          manage
+            ? [
+                { key: "delete", label: "Delete", tone: "delete", icon: <Icon.Trash size={20} strokeWidth={1.9} />, onSelect: () => onDelete(bot) },
+                { key: "archive", label: "Archive", tone: "archive", icon: <Icon.Archive size={20} strokeWidth={1.9} />, onSelect: () => archive.mutate(bot) },
+              ]
+            : []
+        }
+      >
+        {children}
+      </SwipeRow>
+      {manage && (
+        <div className="mr-1 shrink-0">
+          <Menu
+            trigger={
+              <IconButton label={`Actions for ${bot.name}`} size="sm" className="max-shell:size-11">
+                <Icon.More size={16} />
+              </IconButton>
+            }
+            items={[
+              { label: "Bot details", onSelect: () => void navigate({ to: "/chats/bots/$botId", params: { botId: bot.id } }) },
+              { label: "Archive", disabled: !!pending, onSelect: () => archive.mutate(bot) },
+              { label: "Delete permanently…", danger: true, separatorBefore: true, onSelect: () => onDelete(bot) },
+            ]}
+          />
+        </div>
+      )}
+    </div>
   );
 }
 

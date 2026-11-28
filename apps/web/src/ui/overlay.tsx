@@ -35,6 +35,23 @@ interface ModalProps {
 
 function useNativeDialog(open: boolean) {
   const ref = useRef<HTMLDialogElement>(null);
+  // What had focus before it opened. Closing returns focus there natively; a dialog removed while open (one that
+  // mounts per opening) does not, so the unmount below does it. Read during render, before an autoFocus field in
+  // the same commit takes focus.
+  const opener = useRef<Element | null>(null);
+  const wasOpen = useRef(false);
+  if (open && !wasOpen.current && typeof document !== "undefined") opener.current = document.activeElement;
+  useEffect(() => {
+    wasOpen.current = open;
+  }, [open]);
+  useEffect(
+    () => () => {
+      const back = opener.current;
+      const lost = document.activeElement === null || document.activeElement === document.body || !document.activeElement.isConnected;
+      if (back instanceof HTMLElement && back.isConnected && lost) back.focus();
+    },
+    [],
+  );
   useEffect(() => {
     const d = ref.current;
     if (!d) return;

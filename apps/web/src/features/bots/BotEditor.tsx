@@ -1,9 +1,11 @@
-import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import type { Bot, BotPatch, Computer, ModelPolicy, PublicProvider } from "@botyard/core";
+import type { Bot, BotInput, BotPatch, Computer, ModelPolicy, PublicProvider } from "@botyard/core";
 import { api, ApiError, errorMessage } from "../../lib/api.ts";
+import { useDiscardableMutation } from "../../lib/discardable.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useTakeBack } from "../../lib/takeBack.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { bytes } from "../../lib/format.ts";
 import { cn } from "../../lib/cn.ts";
@@ -11,7 +13,7 @@ import { BotAvatar, Button, Dialog, ErrorState, Icon, IconButton, ListSkeleton, 
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
 import { useConversations, useNow } from "../chat/hooks.ts";
-import { activeBots, agoLabel, archiverName, DeleteBotDialog, hasSavedFiles, purgeDate, restoreHint, RETENTION_DAYS, savedBytes, useBotArchive } from "./archive.tsx";
+import { activeBots, agoLabel, archiverName, DeleteBotDialog, hasSavedFiles, purgeDate, restoreHint, RETENTION_DAYS, savedBytes, useBotArchive, useBotLifecycle } from "./archive.tsx";
 import { isDirty, newDraft, serverError, toDraft, toInput, toPatch, validate, type BotDraft } from "./botForm.ts";
 import { WorkspaceDefaultHint } from "./RoutingSection.tsx";
 import { ModelSection } from "./ModelSection.tsx";
@@ -115,6 +117,7 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
   const archived = bot?.archived ? bot : undefined;
   const readOnly = !!bot && (!canManage || !!archived);
   const { archive } = useBotArchive();
+  const pendingLifecycle = useBotLifecycle(bot?.id);
   const scope = { models: isAdmin };
   const client = useQueryClient();
   const navigate = useNavigate();
@@ -130,6 +133,7 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
   const [saveError, setSaveError] = useState<{ message: string; field?: string } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmArchive, setConfirmArchive] = useState(false);
+  const [confirmRestart, setConfirmRestart] = useState(false);
   const [changedElsewhere, setChangedElsewhere] = useState<Bot | null>(null);
 
   const dirty = isDirty(baselineDraft, draft, providers, scope);
@@ -154,59 +158,86 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
   // Navigations we start ourselves after saving or deleting skip the guard.
   const { leaving, dialog } = useUnsavedChanges(dirty, baseline ? `Your changes to ${baseline.name} will be lost.` : "This bot hasn't been created yet.");
 
-  const save = useMutation({
-    mutationFn: () =>
-      baseline
-        ? // `null` clears a model field; see BotPatchBody.
-          api.bots.update(baseline.id, toPatch(baseline, draft, providers, scope) as BotPatch)
-        : api.bots.create(toInput(draft, providers, scope)),
-    onSuccess: async (saved) => {
+  type SaveVars = { kind: "create"; input: BotInput } | { kind: "update"; id: string; name: string; patch: BotPatch };
+  const save = useDiscardableMutation({
+    mutationFn: async (vars: SaveVars) => {
+      if (vars.kind === "create") {
+        const bot = await api.bots.create(vars.input);
+        // A new bot's first job is to ask what it is for: go straight to its chat, where it speaks first.
+        const chat = await api.conversations.create({ kind: "direct", botIds: [bot.id] }).catch(() => undefined);
+        return { kind: "create" as const, bot, chat };
+      }
+      return { kind: "update" as const, bot: await api.bots.update(vars.id, vars.patch) };
+    },
+    onSuccess: (result) => {
+      const saved = result.bot;
       client.setQueryData(qk.bots.detail(saved.id), saved);
       void client.invalidateQueries({ queryKey: qk.bots.list });
-      setSubmitted(false);
-      setChangedElsewhere(null);
-      if (!baseline) {
+      if (result.kind === "create") {
+        if (result.chat) void client.invalidateQueries({ queryKey: qk.conversations.list });
         toast.success(`${saved.name} created.`);
+        if (!pageGuard.shown.current) return;
+        setSubmitted(false);
+        setChangedElsewhere(null);
         leaving.current = true;
-        // A new bot's first job is to ask what it is for: go straight to its chat, where it speaks first.
-        try {
-          const chat = await api.conversations.create({ kind: "direct", botIds: [saved.id] });
-          void client.invalidateQueries({ queryKey: qk.conversations.list });
-          void navigate({ to: "/chats/$conversationId", params: { conversationId: chat.id } });
-        } catch {
-          void navigate({ to: "/chats/bots/$botId", params: { botId: saved.id } });
-        }
+        if (result.chat) void navigate({ to: "/chats/$conversationId", params: { conversationId: result.chat.id } });
+        else void navigate({ to: "/chats/bots/$botId", params: { botId: saved.id } });
         return;
       }
+      toast.success("Saved.");
+      if (!pageGuard.shown.current) return;
+      setSubmitted(false);
+      setChangedElsewhere(null);
       setBaseline(saved);
       setDraft(toDraft(saved));
-      toast.success("Saved.");
     },
-    onError: (err) => setSaveError(serverError(err)),
+    onError: (err, vars) => {
+      const failure = serverError(err);
+      if (!pageGuard.shown.current) {
+        toast.error(vars.kind === "create" ? `${vars.input.name} was not created. ${failure.message}` : `Changes to ${vars.name} were not saved. ${failure.message}`);
+        return;
+      }
+      setSaveError(failure);
+    },
   });
 
-  const restart = useMutation({
-    mutationFn: () => api.bots.restartSetup(baseline!.id),
+  const restart = useDiscardableMutation({
+    mutationFn: (target: { id: string; name: string }) => api.bots.restartSetup(target.id),
     onSuccess: (saved) => {
       client.setQueryData(qk.bots.detail(saved.id), saved);
       void client.invalidateQueries({ queryKey: qk.bots.list });
-      setBaseline(saved);
       toast.success(`${saved.name} will ask what it is for the next time you message it.`);
+      if (restartGuard.shown.current) {
+        setConfirmRestart(false);
+        setBaseline(saved);
+      }
     },
     onError: (err) => toast.error(errorMessage(err)),
   });
+  const canRestart = !!baseline && !readOnly && baseline.setup?.state !== "pending";
+  const restartGuard = useTakeBack(confirmRestart && canRestart, [restart], () => setConfirmRestart(false));
 
-  const message = useMutation({
+  const message = useDiscardableMutation({
     // The server returns the existing direct chat with this bot when there is one.
-    mutationFn: () => api.conversations.create({ kind: "direct", botIds: [baseline!.id] }),
+    mutationFn: (botId: string) => api.conversations.create({ kind: "direct", botIds: [botId] }),
     onSuccess: (c) => {
       void client.invalidateQueries({ queryKey: qk.conversations.list });
+      if (!pageGuard.shown.current) return;
       void navigate({ to: "/chats/$conversationId", params: { conversationId: c.id } });
     },
     onError: (err) => toast.error(errorMessage(err)),
   });
 
+  const pageGuard = useTakeBack(true, [save, message], () => {});
+  const saveSending = save.isPending && !save.isPaused;
+
+  const { discard: discardSave } = save;
+  useEffect(() => {
+    if (readOnly) discardSave();
+  }, [readOnly, discardSave]);
+
   const submit = () => {
+    if (save.busy()) return;
     setSubmitted(true);
     setSaveError(null);
     if (Object.keys(clientErrors).length) {
@@ -214,10 +245,20 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
       requestAnimationFrame(() => formRef.current?.querySelector<HTMLElement>("[aria-invalid=true]")?.focus());
       return;
     }
-    save.mutate();
+    const vars: SaveVars = baseline
+      ? // `null` clears a model field; see BotPatchBody.
+        { kind: "update", id: baseline.id, name: baseline.name, patch: toPatch(baseline, draft, providers, scope) as BotPatch }
+      : { kind: "create", input: toInput(draft, providers, scope) };
+    save.mutate(vars);
+  };
+
+  const openChat = () => {
+    if (!baseline || message.busy()) return;
+    message.mutate(baseline.id);
   };
 
   const discard = () => {
+    if (save.discard() === "sent") return;
     setDraft(changedElsewhere ? toDraft(changedElsewhere) : baselineDraft);
     if (changedElsewhere) setBaseline(changedElsewhere);
     setChangedElsewhere(null);
@@ -248,19 +289,19 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
             {baseline && !archived && (
               <span className="shell:hidden">
                 <ActionHint reason={message.isPending && "Opening…"}>
-                  <IconButton label={`Chat with ${name}`} variant="secondary" disabled={message.isPending} onClick={() => message.mutate()}>
+                  <IconButton label={`Chat with ${name}`} variant="secondary" disabled={message.isPending} onClick={openChat}>
                     <Icon.Chats size={16} />
                   </IconButton>
                 </ActionHint>
               </span>
             )}
             {baseline && !archived && (
-              <Button icon={<Icon.Chats size={16} />} loading={message.isPending} onClick={() => message.mutate()} className="max-shell:hidden">
+              <Button icon={<Icon.Chats size={16} />} loading={message.isPending} onClick={openChat} className="max-shell:hidden">
                 Open chat
               </Button>
             )}
             {dirty && baseline && !readOnly && (
-              <Button onClick={discard} className="max-shell:hidden">
+              <Button disabled={saveSending} onClick={discard} className="max-shell:hidden">
                 Discard
               </Button>
             )}
@@ -326,8 +367,34 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
           {dirty && baseline && !readOnly && (
             <div className="flex items-center justify-between gap-3 rounded-panel border border-line bg-surface px-4 py-2.5 text-[13px] shell:hidden">
               <span className="text-subtle">Unsaved changes</span>
-              <Button size="sm" onClick={discard}>
+              <Button size="sm" disabled={saveSending} onClick={discard}>
                 Discard
+              </Button>
+            </div>
+          )}
+          {save.isPaused && (
+            <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-panel border border-line bg-surface px-4 py-3 text-[13px]">
+              <span className="flex items-center gap-2">
+                <Icon.Info size={16} className="shrink-0 text-accent" />
+                <span>
+                  {save.variables?.kind === "create"
+                    ? `You're offline. ${save.variables.input.name} will be created when you're back online. Cancel to not create it.`
+                    : `You're offline. Your changes to ${save.variables?.name ?? name} will be saved when you're back online. Cancel to keep editing.`}
+                </span>
+              </span>
+              <Button size="sm" onClick={() => save.discard()}>
+                Cancel
+              </Button>
+            </div>
+          )}
+          {message.isPaused && (
+            <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-panel border border-line bg-surface px-4 py-3 text-[13px]">
+              <span className="flex items-center gap-2">
+                <Icon.Info size={16} className="shrink-0 text-accent" />
+                <span>You're offline. Chat with {name} will open when you're back online.</span>
+              </span>
+              <Button size="sm" onClick={() => message.discard()}>
+                Cancel
               </Button>
             </div>
           )}
@@ -337,7 +404,7 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
                 <Icon.Info size={16} className="text-accent" />
                 Someone else changed this bot while you were editing. Saving keeps your version of the fields you changed.
               </span>
-              <Button size="sm" onClick={discard}>
+              <Button size="sm" disabled={saveSending} onClick={discard}>
                 Load their version
               </Button>
             </div>
@@ -364,14 +431,25 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
           {/* A disabled fieldset turns every control inside read-only for people who may not change this bot. */}
           {baseline ? (
             <div className="mb-4 shell:mb-5">
-              <PurposeSection bot={baseline} canManage={!readOnly} showInstructions={isAdmin} onRestart={() => restart.mutate()} restarting={restart.isPending} />
+              <PurposeSection
+                bot={baseline}
+                canManage={!readOnly}
+                showInstructions={isAdmin}
+                confirming={confirmRestart}
+                onConfirm={() => setConfirmRestart(true)}
+                onRestart={() => restartGuard.once(() => restart.mutate({ id: baseline.id, name: baseline.name }))}
+                onCancelRestart={restartGuard.close}
+                restarting={restart.isPending}
+                restartPaused={restart.isPaused}
+                restartSending={restartGuard.sending}
+              />
             </div>
           ) : (
             <p className="m-0 mb-4 rounded-panel border border-line bg-surface px-4 py-3 text-[13px] text-subtle shell:mb-5">
               Each chat is its own bot. Give it a name; when you create it, its chat opens and it asks what you need. You don&rsquo;t write a prompt.
             </p>
           )}
-          <fieldset disabled={readOnly} className="m-0 min-w-0 border-0 p-0 @container">
+          <fieldset disabled={readOnly || save.isPending} className="m-0 min-w-0 border-0 p-0 @container">
             <div className="flex flex-col gap-4 shell:gap-5 @[900px]:grid @[900px]:grid-cols-2 @[900px]:items-start">
               <div className="contents @[900px]:flex @[900px]:flex-col @[900px]:gap-5">
                 <div className="order-1">
@@ -427,7 +505,8 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
                       </div>
                       <Button
                         icon={<Icon.Archive size={16} />}
-                        loading={archive.isPending}
+                        loading={archive.isPending || pendingLifecycle?.action === "archive"}
+                        disabled={!!pendingLifecycle}
                         onClick={() => (dirty ? setConfirmArchive(true) : archive.mutate(baseline))}
                       >
                         Archive {name}
@@ -484,10 +563,12 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
             <Button onClick={() => setConfirmArchive(false)}>Keep editing</Button>
             <Button
               variant="danger"
+              disabled={!!pendingLifecycle || saveSending}
               onClick={() => {
+                if (!baseline || pendingLifecycle || saveSending) return;
                 setConfirmArchive(false);
                 discard();
-                if (baseline) archive.mutate(baseline);
+                archive.mutate(baseline);
               }}
             >
               Discard and archive
@@ -539,6 +620,7 @@ function usePausedRoutines(botId: string) {
 function ArchivedBanner({ bot, canManage, computer, onDelete }: { bot: Bot; canManage: boolean; computer?: Computer; onDelete: () => void }) {
   const { user, isAdmin } = useViewer();
   const { restore } = useBotArchive();
+  const pending = useBotLifecycle(bot.id);
   const now = useNow(60_000);
   const paused = usePausedRoutines(bot.id);
   // Members see only their own routines, so they get no count.
@@ -563,7 +645,13 @@ function ArchivedBanner({ bot, canManage, computer, onDelete }: { bot: Bot; canM
       </div>
       {canManage && (
         <div className="flex flex-wrap gap-2">
-          <Button variant="primary" icon={<Icon.Restore size={16} />} loading={restore.isPending} onClick={() => restore.mutate({ bot })}>
+          <Button
+            variant="primary"
+            icon={<Icon.Restore size={16} />}
+            loading={restore.isPending || pending?.action === "restore"}
+            disabled={!!pending}
+            onClick={() => restore.mutate({ bot })}
+          >
             Restore {bot.name}
           </Button>
           <Button variant="danger" onClick={onDelete}>

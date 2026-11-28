@@ -5,6 +5,8 @@ import { api, errorMessage } from "../../lib/api.ts";
 import { shortWhen } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
+import { useDiscardableMutation } from "../../lib/discardable.ts";
+import { useTakeBack } from "../../lib/takeBack.ts";
 import { Button, Card, Dialog, Field, Icon, IconButton, Input, ListSkeleton, Menu, Pill, QueryState, Select, useToast, type MenuItem } from "../../ui/index.ts";
 import { PersonAvatar } from "../account/PersonAvatar.tsx";
 import { SettingsSection } from "./SettingsSection.tsx";
@@ -114,6 +116,11 @@ function UserRow({ user, onReset, onRemove }: { user: PublicUser; onReset: () =>
   );
 }
 
+/**
+ * Each dialog below takes back what it started offline when it is cancelled, closed or left (see lib/takeBack.ts). Each
+ * is rendered only while open and sends the values as confirmed, so an action already sent from an earlier opening
+ * never closes or changes a later one.
+ */
 function AddPersonDialog({ onClose }: { onClose: () => void }) {
   const client = useQueryClient();
   const toast = useToast();
@@ -122,31 +129,37 @@ function AddPersonDialog({ onClose }: { onClose: () => void }) {
   const [role, setRole] = useState<Role>("member");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const create = useMutation({
+  const create = useDiscardableMutation({
     mutationFn: (input: UserInput) => api.users.create(input),
-    onSuccess: (u) => {
+    onSuccess: (u: PublicUser) => {
       toast.success(`${u.name} added.`);
       void client.invalidateQueries({ queryKey: qk.users.all });
-      onClose();
+      if (guard.shown.current) onClose();
     },
-    onError: (err) => setError(errorMessage(err)),
+    onError: (err, input) => {
+      if (guard.shown.current) setError(errorMessage(err));
+      else toast.error(`${input.name} was not added. ${errorMessage(err)}`);
+    },
   });
+  const guard = useTakeBack(true, [create], onClose);
   const submit = () => {
     setError(null);
     if (!email.trim() || !name.trim()) return setError("Enter an email and a name.");
     if (password && password.length < MIN_PASSWORD) return setError(`Use at least ${MIN_PASSWORD} characters for the password, or leave it empty.`);
-    create.mutate({ email: email.trim(), name: name.trim(), role, ...(password ? { password } : {}) });
+    guard.once(() => create.mutate({ email: email.trim(), name: name.trim(), role, ...(password ? { password } : {}) }));
   };
   return (
     <Dialog
       open
-      onClose={onClose}
+      onClose={guard.close}
       title="Add person"
       description="They sign in with this email. Leave the password empty if they will use single sign-on."
       onSubmit={submit}
       footer={
         <>
-          <Button onClick={onClose}>Cancel</Button>
+          <Button disabled={guard.sending} onClick={guard.close}>
+            Cancel
+          </Button>
           <Button type="submit" variant="primary" loading={create.isPending}>
             Add person
           </Button>
@@ -154,20 +167,25 @@ function AddPersonDialog({ onClose }: { onClose: () => void }) {
       }
     >
       <div className="flex flex-col gap-4">
+        {create.isPaused && (
+          <p role="status" className="m-0 text-[13px] text-subtle">
+            You're offline. {create.variables?.name} will be added when you're back online. Cancel to not add them.
+          </p>
+        )}
         {error && (
           <p role="alert" className="m-0 text-[13px] text-danger">
             {error}
           </p>
         )}
         <Field label="Email">
-          {({ id }) => <Input id={id} type="email" autoComplete="off" value={email} onChange={(e) => setEmail(e.target.value)} autoFocus />}
+          {({ id }) => <Input id={id} type="email" autoComplete="off" disabled={create.isPending} value={email} onChange={(e) => setEmail(e.target.value)} autoFocus />}
         </Field>
         <Field label="Name">
-          {({ id }) => <Input id={id} maxLength={80} autoComplete="off" value={name} onChange={(e) => setName(e.target.value)} />}
+          {({ id }) => <Input id={id} maxLength={80} autoComplete="off" disabled={create.isPending} value={name} onChange={(e) => setName(e.target.value)} />}
         </Field>
         <Field label="Role" hint={role === "admin" ? "Can manage models, people and the server." : "Uses chats, bots, computers and routines. Never sees model settings."}>
           {({ id, describedBy }) => (
-            <Select id={id} aria-describedby={describedBy} value={role} onChange={(e) => setRole(e.target.value as Role)}>
+            <Select id={id} aria-describedby={describedBy} disabled={create.isPending} value={role} onChange={(e) => setRole(e.target.value as Role)}>
               <option value="member">Member</option>
               <option value="admin">Admin</option>
             </Select>
@@ -175,7 +193,7 @@ function AddPersonDialog({ onClose }: { onClose: () => void }) {
         </Field>
         <Field label="Password (optional)" hint={`At least ${MIN_PASSWORD} characters. Share it with them privately.`}>
           {({ id, describedBy }) => (
-            <Input id={id} aria-describedby={describedBy} type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+            <Input id={id} aria-describedby={describedBy} type="password" autoComplete="new-password" disabled={create.isPending} value={password} onChange={(e) => setPassword(e.target.value)} />
           )}
         </Field>
       </div>
@@ -188,29 +206,35 @@ function ResetPasswordDialog({ user, onClose }: { user: PublicUser; onClose: () 
   const toast = useToast();
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const reset = useMutation({
+  const reset = useDiscardableMutation({
     mutationFn: (pw: string) => api.users.update(user.id, { password: pw }),
     onSuccess: () => {
       toast.success(`Password for ${user.name} changed.`);
       void client.invalidateQueries({ queryKey: qk.users.all });
-      onClose();
+      if (guard.shown.current) onClose();
     },
-    onError: (err) => setError(errorMessage(err)),
+    onError: (err) => {
+      if (guard.shown.current) setError(errorMessage(err));
+      else toast.error(`The password for ${user.name} was not changed. ${errorMessage(err)}`);
+    },
   });
+  const guard = useTakeBack(true, [reset], onClose);
   return (
     <Dialog
       open
-      onClose={onClose}
+      onClose={guard.close}
       title={user.hasPassword ? `Reset password for ${user.name}` : `Set a password for ${user.name}`}
       description="Share the new password with them privately."
       onSubmit={() => {
         setError(null);
         if (password.length < MIN_PASSWORD) return setError(`Use at least ${MIN_PASSWORD} characters.`);
-        reset.mutate(password);
+        guard.once(() => reset.mutate(password));
       }}
       footer={
         <>
-          <Button onClick={onClose}>Cancel</Button>
+          <Button disabled={guard.sending} onClick={guard.close}>
+            Cancel
+          </Button>
           <Button type="submit" variant="primary" loading={reset.isPending}>
             Save password
           </Button>
@@ -218,6 +242,11 @@ function ResetPasswordDialog({ user, onClose }: { user: PublicUser; onClose: () 
       }
     >
       <div className="flex flex-col gap-4">
+        {reset.isPaused && (
+          <p role="status" className="m-0 text-[13px] text-subtle">
+            You're offline. {user.name}'s password will be changed when you're back online. Cancel to leave it as it is.
+          </p>
+        )}
         {error && (
           <p role="alert" className="m-0 text-[13px] text-danger">
             {error}
@@ -225,7 +254,7 @@ function ResetPasswordDialog({ user, onClose }: { user: PublicUser; onClose: () 
         )}
         <Field label="New password" hint={`At least ${MIN_PASSWORD} characters.`}>
           {({ id, describedBy }) => (
-            <Input id={id} aria-describedby={describedBy} type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} autoFocus />
+            <Input id={id} aria-describedby={describedBy} type="password" autoComplete="new-password" disabled={reset.isPending} value={password} onChange={(e) => setPassword(e.target.value)} autoFocus />
           )}
         </Field>
       </div>
@@ -237,25 +266,31 @@ function RemovePersonDialog({ user, onClose }: { user: PublicUser; onClose: () =
   const client = useQueryClient();
   const toast = useToast();
   const [error, setError] = useState<string | null>(null);
-  const remove = useMutation({
-    mutationFn: () => api.users.remove(user.id),
+  const remove = useDiscardableMutation({
+    mutationFn: (_: void) => api.users.remove(user.id),
     onSuccess: () => {
       toast.success(`${user.name} removed.`);
       void client.invalidateQueries({ queryKey: qk.users.all });
-      onClose();
+      if (guard.shown.current) onClose();
     },
-    onError: (err) => setError(errorMessage(err)),
+    onError: (err) => {
+      if (guard.shown.current) setError(errorMessage(err));
+      else toast.error(`${user.name} was not removed. ${errorMessage(err)}`);
+    },
   });
+  const guard = useTakeBack(true, [remove], onClose);
   return (
     <Dialog
       open
-      onClose={onClose}
+      onClose={guard.close}
       title={`Remove ${user.name}?`}
       description="This deletes their account. To keep the account but block sign-in, disable it instead."
       footer={
         <>
-          <Button onClick={onClose}>Cancel</Button>
-          <Button variant="danger" loading={remove.isPending} onClick={() => remove.mutate()}>
+          <Button disabled={guard.sending} onClick={guard.close}>
+            Cancel
+          </Button>
+          <Button variant="danger" loading={remove.isPending} onClick={() => guard.once(() => remove.mutate())}>
             Remove
           </Button>
         </>
@@ -267,6 +302,11 @@ function RemovePersonDialog({ user, onClose }: { user: PublicUser; onClose: () =
         </p>
       ) : (
         <p className="m-0 text-[13px]">{user.email}</p>
+      )}
+      {remove.isPaused && (
+        <p role="status" className="m-0 mt-3 text-[13px] text-subtle">
+          You're offline. {user.name} will be removed when you're back online. Cancel to keep them.
+        </p>
       )}
     </Dialog>
   );

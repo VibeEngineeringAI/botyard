@@ -5,6 +5,8 @@ import type { Routine, RoutineInput, RoutineTrigger } from "@botyard/core";
 import { api, errorMessage, type List } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useDiscardableMutation } from "../../lib/discardable.ts";
+import { useTakeBack } from "../../lib/takeBack.ts";
 import { Button, Dialog, ErrorState, Field, Icon, Input, ListSkeleton, PageHeader, Pill, SectionLabel, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
@@ -168,17 +170,24 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
     },
     onError: (e) => toast.error(errorMessage(e)),
   });
-  const remove = useMutation({
-    mutationFn: () => api.routines.remove(routine!.id),
+  // A Delete confirmed offline is taken back by Cancel, closing or leaving the page (see lib/takeBack.ts).
+  const remove = useDiscardableMutation({
+    mutationFn: (_: void) => api.routines.remove(routine!.id),
     onSuccess: () => {
       client.removeQueries({ queryKey: qk.routines.detail(routine!.id) });
       client.setQueryData<List<Routine>>(qk.routines.list, (list) => list && ({ ...list, items: list.items.filter((item) => item.id !== routine!.id) }));
       void client.invalidateQueries({ queryKey: qk.routines.list });
       toast.success(`Deleted “${routine!.name}”.`);
+      if (!removeGuard.shown.current) return;
+      setConfirmDelete(false);
       leaving.current = true;
       void navigate({ to: "/routines" });
     },
+    onError: (err) => {
+      if (!removeGuard.shown.current) toast.error(`“${routine!.name}” was not deleted. ${errorMessage(err)}`);
+    },
   });
+  const removeGuard = useTakeBack(confirmDelete, [remove], () => setConfirmDelete(false));
 
   const submit = () => {
     setShowErrors(true);
@@ -356,21 +365,25 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
       {routine && (
         <Dialog
           open={confirmDelete}
-          onClose={() => setConfirmDelete(false)}
+          onClose={removeGuard.close}
           title={`Delete “${routine.name}”?`}
           description="Its schedule stops and its run history is no longer shown. Conversations from past runs are kept."
           footer={
             <>
-              <Button variant="ghost" onClick={() => setConfirmDelete(false)}>
+              <Button variant="ghost" disabled={removeGuard.sending} onClick={removeGuard.close}>
                 Cancel
               </Button>
-              <Button variant="danger" loading={remove.isPending} onClick={() => remove.mutate()}>
+              <Button variant="danger" loading={remove.isPending} onClick={() => removeGuard.once(() => remove.mutate())}>
                 Delete
               </Button>
             </>
           }
         >
-          {remove.error ? <p role="alert" className="m-0 text-[13px] text-danger">{errorMessage(remove.error)}</p> : <p className="m-0 text-[13px]">This can't be undone.</p>}
+          {remove.isPaused ? (
+            <p role="status" className="m-0 text-[13px] text-subtle">
+              You're offline. “{routine.name}” will be deleted when you're back online. Cancel to keep it.
+            </p>
+          ) : remove.error ? <p role="alert" className="m-0 text-[13px] text-danger">{errorMessage(remove.error)}</p> : <p className="m-0 text-[13px]">This can't be undone.</p>}
         </Dialog>
       )}
       {dialog}
