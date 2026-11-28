@@ -122,6 +122,22 @@ spec:
                   key: aws-secret-access-key
                   optional: true
             {{- end }}
+            {{- $backupS3 := ((.Values.computers.updateBackup | default dict).s3 | default dict) }}
+            {{- if $backupS3.bucket }}
+            {{- /* With computers.updateBackup.s3.existingSecret, keys access-key-id and secret-access-key are required so a missing key stops the pod; with the chart's own Secret (or auth.existingSecret) they are optional so IRSA/default credentials work. */}}
+            - name: BOTYARD_COMPUTER_BACKUP_S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $backupS3.existingSecret | default $secret }}
+                  key: {{ ternary "access-key-id" "backup-s3-access-key-id" (not (empty $backupS3.existingSecret)) }}
+                  optional: {{ empty $backupS3.existingSecret }}
+            - name: BOTYARD_COMPUTER_BACKUP_S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $backupS3.existingSecret | default $secret }}
+                  key: {{ ternary "secret-access-key" "backup-s3-secret-access-key" (not (empty $backupS3.existingSecret)) }}
+                  optional: {{ empty $backupS3.existingSecret }}
+            {{- end }}
             {{- if eq $docs "cosmos" }}
             - name: BOTYARD_COSMOS_KEY
               valueFrom:

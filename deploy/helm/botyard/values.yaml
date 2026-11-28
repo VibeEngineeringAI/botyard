@@ -125,6 +125,29 @@ computers:
   # is the node's own disk (k3s local-path), set it to what the node must keep free.
   minFreeMiB: 1024
   maxRecords: 50
+  # Before an idle computer is restarted onto a newer base image, its disk is backed up to this
+  # S3-compatible bucket (SeaweedFS, MinIO or AWS S3), separate from storage.objects. Without a
+  # bucket, idle computers are not updated automatically; manual updates still work. Backups are
+  # deleted after retentionDays.
+  updateBackup:
+    retentionDays: 7
+    s3:
+      bucket: ""
+      prefix: ""
+      endpoint: ""      # e.g. http://s3.seaweedfs.svc:8333
+      region: ""
+      forcePathStyle: false
+      createBucket: false
+      # Credentials: preferably a Secret you create yourself with keys `access-key-id` and
+      # `secret-access-key`, so they never appear in Helm values:
+      #   kubectl -n botyard create secret generic botyard-update-backup \
+      #     --from-file=access-key-id=./id --from-file=secret-access-key=./secret
+      existingSecret: ""
+      # Or static values here (stored in the chart's Secret; with auth.existingSecret, keys
+      # `backup-s3-access-key-id` and `backup-s3-secret-access-key` are read from that one).
+      # With neither, the AWS SDK finds its own credentials (IRSA).
+      accessKeyId: ""
+      secretAccessKey: ""
   # Private hosts or CIDR ranges computers MAY reach. By default they can reach the public
   # internet only: loopback, link-local (cloud metadata) and private ranges, which include
   # the cluster's pod and service networks, are refused.

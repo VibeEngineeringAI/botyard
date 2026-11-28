@@ -25,7 +25,9 @@ import type {
   BotInput,
   BotPatch,
   Computer,
+  ComputerBackups,
   ComputerEvent,
+  ComputerUpdate,
   Conversation,
   ConversationListItem,
   ConversationInput,
@@ -378,6 +380,12 @@ export const api = {
     start: (botId: string) => post<Computer>(`/api/bots/${enc(botId)}/computer/start`),
     stop: (id: string, opts: { force?: boolean; snapshot?: boolean } = {}) => post<Computer>(`/api/computers/${enc(id)}/stop`, opts),
     snapshot: (id: string) => post<Computer>(`/api/computers/${enc(id)}/snapshot`),
+    /** Restarts a running computer onto the newest base image. 409 `leased` while in use, unless `force` (bot creator or admin). */
+    update: (id: string, opts: { force?: boolean } = {}) => post<ComputerUpdate>(`/api/computers/${enc(id)}/update`, opts),
+    /** Pre-update backups, newest first. `configured` is false when the server has no backup bucket. */
+    backups: (id: string) => get<ComputerBackups>(`/api/computers/${enc(id)}/backups`),
+    /** Makes a backup the stopped computer's saved disk (bot creator or admin). */
+    restoreBackup: (id: string, backupId: string) => post<Computer>(`/api/computers/${enc(id)}/backups/${enc(backupId)}/restore`),
     exec: (id: string, input: { command: string; timeoutMs?: number }) => post<ExecResult>(`/api/computers/${enc(id)}/exec`, input),
     events: (q?: { limit?: number; computerId?: string }) => get<List<ComputerEvent>>("/api/computers/events", q),
   },

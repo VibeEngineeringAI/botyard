@@ -155,6 +155,9 @@
  *   POST   /api/bots/:id/computer/start              -> Computer
  *   POST   /api/computers/:id/stop   { force?: boolean, snapshot?: boolean } -> Computer
  *   POST   /api/computers/:id/snapshot               -> Computer
+ *   POST   /api/computers/:id/update { force?: boolean } -> ComputerUpdate   (409 `leased` while in use unless force; force needs the bot's creator or an admin)
+ *   GET    /api/computers/:id/backups                -> ComputerBackups   ({ configured, retentionDays?, items } newest first)
+ *   POST   /api/computers/:id/backups/:backupId/restore -> Computer   (bot's creator or an admin; 409 `leased` unless stopped or failed)
  *   POST   /api/computers/:id/exec   { command: string, timeoutMs?: number } -> ExecResult   (takes a short lease)
  *   GET    /api/computers/events                     -> { items: ComputerEvent[] }   (newest first; ?limit, ?computerId)
  *   GET    /api/coordinator/policy                   -> CoordinatorPolicy
