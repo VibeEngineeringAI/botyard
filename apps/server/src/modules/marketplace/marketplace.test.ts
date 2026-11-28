@@ -591,7 +591,7 @@ describe("remote registries", () => {
     served = [];
     await h.api("POST", "/api/marketplace/refresh");
     expect((await h.api("GET", "/api/marketplace/items/remote-notes")).status).toBe(404);
-    expect((await h.docs.query(keys.catalog)).items).toEqual([]);
+    expect((await h.docs.query(keys.catalog, { prefix: keys.catalogItem("") })).items).toEqual([]);
     expect((await forBot(h, "bot_a")).skills[0]).toMatchObject({ itemId: "remote-notes", instructions: "Instructions for version 2.0.0." });
     // Updating needs the catalog entry; uninstalling does not.
     expect((await h.api("PUT", "/api/installs/remote-notes", { botIds: "all" })).status).toBe(404);

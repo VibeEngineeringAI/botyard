@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { MemoryDocumentStore, keys, type BotRunRequest, type Job, type JobQueue, type ProcessOptions, type Routine, type RoutineRun, type WorkspaceEvent } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import routines from "./index.ts";
+import { shelveBot, unshelveBot } from "../bots/retire.ts";
 
 function fakeQueue(jobs = new Map<string, Job>()) {
   let handler: (job: Job) => Promise<void>;
@@ -267,4 +268,100 @@ it("won't turn on a routine of an archived bot, and a person's choice outranks t
   // Renaming keeps the pause, even when the editor resends the unchanged `enabled: false`.
   expect(await (await req("PATCH", "/" + routine.id, { name: "Renamed" })).json()).toMatchObject({ pausedByArchive: true });
   expect(await (await req("PATCH", "/" + routine.id, { name: "Again", enabled: false })).json()).toMatchObject({ pausedByArchive: true });
+});
+
+it("keeps a due occurrence when a routine is edited before the scheduler polls, and reschedules only schedule changes", async () => {
+  vi.useFakeTimers();
+  const f = await fixture();
+  await f.docs.put(keys.workspace, keys.bot("other"), { id: "other" });
+  const { id } = await f.create({ trigger: { type: "schedule", cron: "* * * * *" } });
+  const path = "/" + id;
+  const patch = async (body: unknown) => {
+    const res = await f.req("PATCH", path, body);
+    expect(res.status).toBe(200);
+    return (await res.json()) as Routine;
+  };
+  // Due at 60s; the 5s poll has not run yet when each edit lands.
+  now = 61_000;
+  expect(await patch({ name: "Renamed" })).toMatchObject({ name: "Renamed", nextRunAt: 60_000 });
+  expect(await patch({ prompt: "New instructions", botId: "other" })).toMatchObject({ nextRunAt: 60_000 });
+  // An editor resending the unchanged schedule and switch is not a schedule change either.
+  expect(await patch({ trigger: { type: "schedule", cron: "* * * * *", timezone: "UTC" }, enabled: true })).toMatchObject({ nextRunAt: 60_000 });
+  vi.advanceTimersByTime(5000);
+  await vi.advanceTimersByTimeAsync(0);
+  const history = async () => (await f.docs.query<RoutineRun>(keys.routineRuns(id), { prefix: "run#" })).items.map(d => d.data);
+  expect((await history()).map(r => [r.dedupeKey, r.botId])).toEqual([[`sched:${id}:60000`, "other"]]);
+  expect(await patch({ name: "After the run" })).toMatchObject({ nextRunAt: 120_000 });
+
+  // A new cron, a new timezone or switching back on starts from now; past occurrences are not replayed.
+  now = 190_000;
+  expect(await patch({ trigger: { type: "schedule", cron: "*/2 * * * *" } })).toMatchObject({ nextRunAt: 240_000 });
+  now = 250_000;
+  expect(await patch({ trigger: { type: "schedule", cron: "*/2 * * * *", timezone: "Asia/Kolkata" } })).toMatchObject({ nextRunAt: 360_000 });
+  expect(await patch({ enabled: false })).not.toHaveProperty("nextRunAt");
+  now = 400_000;
+  expect(await patch({ enabled: true })).toMatchObject({ nextRunAt: 480_000 });
+  expect(await history()).toHaveLength(1);
+});
+
+it("applies two editors' simultaneous saves field by field instead of overwriting the other's", async () => {
+  const f = await fixture();
+  const routine = await f.create({ trigger: { type: "schedule", cron: "0 9 * * *" } });
+  const path = "/" + routine.id;
+  const transact = f.docs.transact.bind(f.docs);
+  // Editor B's save lands between editor A's read and A's write.
+  const spy = vi.spyOn(f.docs, "transact").mockImplementationOnce(async (pk, ops) => {
+    const current = (await f.docs.get<Routine>(keys.workspace, keys.routine(routine.id)))!;
+    await f.docs.put(keys.workspace, current.sk, { ...current.data, prompt: "B's prompt" }, { condition: { version: current.version } });
+    return transact(pk, ops);
+  });
+  const a = await f.req("PATCH", path, { name: "A's name" });
+  expect(a.status).toBe(200);
+  expect(spy).toHaveBeenCalledTimes(2);
+  expect(await a.json()).toMatchObject({ name: "A's name", prompt: "B's prompt", nextRunAt: routine.nextRunAt });
+  const [x, y] = await Promise.all([f.req("PATCH", path, { name: "Both" }), f.req("PATCH", path, { prompt: "Both prompt" })]);
+  expect([x.status, y.status]).toEqual([200, 200]);
+  expect(await (await f.req("GET", path)).json()).toMatchObject({ name: "Both", prompt: "Both prompt", enabled: true, nextRunAt: routine.nextRunAt });
+});
+
+it("drops the archive's pause when a paused routine moves to another bot, so restoring that bot leaves it off", async () => {
+  vi.useFakeTimers();
+  const f = await fixture();
+  const archived = { at: 0, by: "u", byName: "U", purgeAt: 1 };
+  await f.docs.put(keys.workspace, keys.bot("juno"), { id: "juno", name: "Juno" });
+  const { id } = await f.create({ trigger: { type: "schedule", cron: "* * * * *" } });
+  const path = "/" + id;
+  await f.docs.put(keys.workspace, keys.bot("bot"), { id: "bot", name: "Atlas", archived });
+  await shelveBot(f.ctx, "bot", "u");
+  expect(await (await f.req("GET", path)).json()).toMatchObject({ enabled: false, pausedByArchive: true });
+
+  // Moved to Juno and left off, as the editor sends it.
+  const moved = await (await f.req("PATCH", path, { botId: "juno", enabled: false })).json();
+  expect(moved).toMatchObject({ botId: "juno", enabled: false });
+  expect(moved).not.toHaveProperty("pausedByArchive");
+  await f.docs.put(keys.workspace, keys.bot("juno"), { id: "juno", name: "Juno", archived });
+  await shelveBot(f.ctx, "juno", "u");
+  await f.docs.put(keys.workspace, keys.bot("juno"), { id: "juno", name: "Juno" });
+  await unshelveBot(f.ctx, "juno");
+  // Restoring the bot it was paused for does not reach it either.
+  await f.docs.put(keys.workspace, keys.bot("bot"), { id: "bot", name: "Atlas" });
+  await unshelveBot(f.ctx, "bot");
+  expect(await (await f.req("GET", path)).json()).toMatchObject({ botId: "juno", enabled: false });
+
+  // The next scheduler polls start nothing.
+  for (const at of [60_000, 120_000]) {
+    now = at;
+    await vi.advanceTimersByTimeAsync(5000);
+  }
+  expect(f.jobs.size).toBe(0);
+  expect((await f.docs.query(keys.routineRuns(id), { prefix: "run#" })).items).toHaveLength(0);
+
+  // A routine that stays on its own bot is still turned back on by that bot's restore.
+  const kept = await f.create({ trigger: { type: "schedule", cron: "* * * * *" } });
+  await f.docs.put(keys.workspace, keys.bot("bot"), { id: "bot", name: "Atlas", archived });
+  await shelveBot(f.ctx, "bot", "u");
+  expect(await (await f.req("PATCH", "/" + kept.id, { name: "Renamed", enabled: false })).json()).toMatchObject({ pausedByArchive: true });
+  await f.docs.put(keys.workspace, keys.bot("bot"), { id: "bot", name: "Atlas" });
+  await unshelveBot(f.ctx, "bot");
+  expect(await (await f.req("GET", "/" + kept.id)).json()).toMatchObject({ enabled: true, nextRunAt: 180_000 });
 });
