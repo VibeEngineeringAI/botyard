@@ -1,10 +1,12 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import type { ListPrice, ModelProfile, ModelProfileInput, ModelProfilePatch, ModelTier, PublicProvider } from "@botyard/core";
 import { LIST_PRICES_AS_OF, listPrice } from "@botyard/core/rules";
 import { api, errorMessage, type List, type ProviderModel } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { Button, Checkbox, Dialog, Field, Input, Select, Switch, Textarea } from "../../ui/index.ts";
+import { useDiscardableMutation } from "../../lib/discardable.ts";
+import { useTakeBack } from "../../lib/takeBack.ts";
+import { Button, Checkbox, Dialog, Field, Input, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
 import { ModelCombobox } from "../bots/ModelCombobox.tsx";
 import { ProviderSelect } from "../bots/parts.tsx";
 import { MODEL_TIER_LABEL, perMTok, priceText } from "./logic.ts";
@@ -131,9 +133,14 @@ export function toProfilePatch(d: ProfileDraft): ModelProfilePatch {
   return input.price ? input : { ...input, price: null };
 }
 
-/** Create (no `profile`) or edit a model profile. */
+/**
+ * Create (no `profile`) or edit a model profile. Render it only while open, so a save already sent from an earlier
+ * opening never closes a later one. A save made offline is taken back by Cancel, closing or leaving (see
+ * lib/takeBack.ts). What is sent is the draft as confirmed; the fields are disabled until it answers.
+ */
 export function ProfileDialog({ open, onClose, profile, providers }: { open: boolean; onClose: () => void; profile?: ModelProfile; providers: PublicProvider[] }) {
   const client = useQueryClient();
+  const toast = useToast();
   const [draft, setDraft] = useState(() => profileDraft(profile, providers));
   const [submitted, setSubmitted] = useState(false);
   const errors = submitted ? validateProfile(draft) : {};
@@ -145,35 +152,42 @@ export function ProfileDialog({ open, onClose, profile, providers }: { open: boo
   const ownPrice = draft.priceIn.trim() !== "" || draft.priceOut.trim() !== "" || draft.priceCached.trim() !== "";
   const listed = useQuery<List<ProviderModel>>({ queryKey: qk.providers.models(draft.provider), queryFn: () => api.providers.models(draft.provider), enabled: false });
 
-  const save = useMutation({
-    mutationFn: () => (profile ? api.models.updateProfile(profile.id, toProfilePatch(draft)) : api.models.createProfile(toProfileInput(draft))),
-    onSuccess: () => {
+  const save = useDiscardableMutation({
+    mutationFn: (d: ProfileDraft) => (profile ? api.models.updateProfile(profile.id, toProfilePatch(d)) : api.models.createProfile(toProfileInput(d))),
+    onSuccess: (saved: ModelProfile) => {
       void client.invalidateQueries({ queryKey: qk.models.all });
-      onClose();
+      if (guard.shown.current) onClose();
+      else toast.success(profile ? `${saved.label} saved.` : `${saved.label} added.`);
+    },
+    onError: (err) => {
+      if (!guard.shown.current) toast.error(`${profile ? `${profile.label} was not saved.` : "The profile was not added."} ${errorMessage(err)}`);
     },
   });
+  const guard = useTakeBack(open, [save], onClose);
 
   return (
     <Dialog
       open={open}
-      onClose={onClose}
+      onClose={guard.close}
       title={profile ? `Edit ${profile.label}` : "New model profile"}
       description="A model the workspace may use. Policies decide which tasks get it."
       className="w-[min(640px,calc(100vw-32px))]"
       onSubmit={() => {
         setSubmitted(true);
-        if (Object.keys(validateProfile(draft)).length === 0) save.mutate();
+        if (Object.keys(validateProfile(draft)).length === 0) guard.once(() => save.mutate(draft));
       }}
       footer={
         <>
-          <Button onClick={onClose}>Cancel</Button>
+          <Button disabled={guard.sending} onClick={guard.close}>
+            Cancel
+          </Button>
           <Button type="submit" variant="primary" loading={save.isPending}>
             {profile ? "Save" : "Add profile"}
           </Button>
         </>
       }
     >
-      <div className="@container flex flex-col gap-4">
+      <fieldset disabled={save.isPending} className="@container m-0 flex min-w-0 flex-col gap-4 border-0 p-0">
         <Field label="Name" hint='What admins see, e.g. "Sonnet (OpenRouter)".' error={errors.label}>
           {({ id, describedBy, invalid }) => (
             <Input id={id} aria-describedby={describedBy} aria-invalid={invalid || undefined} value={draft.label} onChange={(e) => set("label", e.target.value)} />
@@ -274,12 +288,19 @@ export function ProfileDialog({ open, onClose, profile, providers }: { open: boo
           {({ id, describedBy }) => <Textarea id={id} aria-describedby={describedBy} maxLength={500} value={draft.notes} onChange={(e) => set("notes", e.target.value)} />}
         </Field>
         <Switch label="Enabled: policies may use it" checked={draft.enabled} onChange={(v) => set("enabled", v)} className="self-start" />
+        {save.isPaused && (
+          <p role="status" className="m-0 text-[13px] text-subtle">
+            {profile
+              ? `You're offline. ${profile.label} will be saved when you're back online. Cancel to leave it as it was.`
+              : "You're offline. The profile will be added when you're back online. Cancel to not add it."}
+          </p>
+        )}
         {save.error && (
           <p role="alert" className="m-0 text-[13px] text-danger">
             {errorMessage(save.error)}
           </p>
         )}
-      </div>
+      </fieldset>
     </Dialog>
   );
 }

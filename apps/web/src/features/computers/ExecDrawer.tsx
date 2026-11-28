@@ -26,21 +26,32 @@ export function ExecForm({ computer }: { computer: Computer }) {
   const [command, setCommand] = useState("");
   const [timeout, setTimeoutSec] = useState<number>(60);
   const [ran, setRan] = useState<Ran | null>(null);
+  const toast = useToast();
+  // False once the drawer has closed (unmounting this form): a command sent before then reports how it ended as a toast.
+  const shown = useRef(false);
   const exec = useMutation({
     ...oneShot,
     mutationFn: (c: string) => api.computers.exec(computer.id, { command: c, timeoutMs: timeout * 1000 }),
-    onSuccess: (result, c) => setRan({ command: c, result }),
+    onSuccess: (result, c) => {
+      if (shown.current) return setRan({ command: c, result });
+      const ended = result.timedOut ? "timed out" : result.exitCode === null ? "was killed by a signal" : `exited with code ${result.exitCode}`;
+      if (result.exitCode === 0 && !result.timedOut) toast.success(`“${c}” on ${computer.name} ${ended}.`);
+      else toast.error(`“${c}” on ${computer.name} ${ended}.`);
+    },
+    onError: (err, c) => {
+      if (!shown.current) toast.error(`“${c}” did not run on ${computer.name}. ${errorMessage(err)}`);
+    },
   });
   // Closing the drawer unmounts this form but cannot recall a command already sent.
-  const toast = useToast();
   const pending = useRef(false);
   pending.current = exec.isPending;
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
       if (pending.current) toast.show(`The command was already sent to ${computer.name}, so it may still run. Its output will not be shown.`, "info");
-    },
-    [toast, computer.name],
-  );
+    };
+  }, [toast, computer.name]);
   return (
     <div className="flex flex-col gap-4 p-4">
       <p className="m-0 text-[13px] text-subtle">

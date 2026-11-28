@@ -9,7 +9,7 @@
  * carries a ticket that `discard()` marks; the mutation function checks it at
  * the moment it would send, and a discarded call ends without a request.
  */
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient, type MutationKey } from "@tanstack/react-query";
 import { useCallback, useRef } from "react";
 
 /** The error a discarded call ends with. Never shown: `onError` is not called for it. */
@@ -22,6 +22,8 @@ export class Discarded extends Error {
 
 interface Ticket {
   state: "waiting" | "sent" | "discarded";
+  /** Stops watching the cache for this call's pause (see `onPause`). */
+  unwatch?: () => void;
 }
 
 interface Call<V> {
@@ -30,6 +32,8 @@ interface Call<V> {
 }
 
 export interface DiscardableOptions<D, V> {
+  /** Lets other components find these calls in the mutation cache (e.g. `useIsMutating`); each entry's variables are `{ vars, ticket }`. */
+  mutationKey?: MutationKey;
   mutationFn: (vars: V) => Promise<D>;
   onSuccess?: (data: D, vars: V) => void;
   onError?: (error: Error, vars: V) => void;
@@ -38,6 +42,17 @@ export interface DiscardableOptions<D, V> {
 export interface CallOptions<D, V> {
   onSuccess?: (data: D, vars: V) => void;
   onError?: (error: Error, vars: V) => void;
+  /**
+   * Called once if this call ends up waiting for the connection: offline when it starts, or the connection going
+   * between the click and the request. Not called once the request is sent.
+   */
+  onPause?: (call: CallHandle) => void;
+}
+
+/** One call, returned by `mutate`. */
+export interface CallHandle {
+  /** Takes back this call only, if it has not been sent: "discarded", "sent" (too late) or "idle" (already over). */
+  discard: () => DiscardResult;
 }
 
 /**
@@ -50,14 +65,18 @@ export interface CallOptions<D, V> {
  */
 export type DiscardResult = "discarded" | "sent" | "idle";
 
-export function useDiscardableMutation<D, V>({ mutationFn, onSuccess, onError }: DiscardableOptions<D, V>) {
+export function useDiscardableMutation<D, V>({ mutationKey, mutationFn, onSuccess, onError }: DiscardableOptions<D, V>) {
+  const client = useQueryClient();
   const live = useRef(new Set<Ticket>());
+  const latest = useRef<Ticket | undefined>(undefined);
   const m = useMutation<D, Error, Call<V>>({
     // A retry would send again after the ticket was settled, out of reach of discard().
     retry: false,
+    mutationKey,
     mutationFn: async ({ vars, ticket }) => {
       if (ticket.state === "discarded") throw new Discarded();
       ticket.state = "sent";
+      ticket.unwatch?.();
       try {
         return await mutationFn(vars);
       } finally {
@@ -71,10 +90,43 @@ export function useDiscardableMutation<D, V>({ mutationFn, onSuccess, onError }:
   });
   const { mutate: inner, reset } = m;
 
+  const settle = (ticket: Ticket) => {
+    ticket.state = "discarded";
+    ticket.unwatch?.();
+    live.current.delete(ticket);
+  };
+
   const mutate = useCallback(
-    (vars: V, options?: CallOptions<D, V>) => {
+    (vars: V, options?: CallOptions<D, V>): CallHandle => {
       const ticket: Ticket = { state: "waiting" };
       live.current.add(ticket);
+      latest.current = ticket;
+      const handle: CallHandle = {
+        discard: () => {
+          if (ticket.state === "sent") return live.current.has(ticket) ? "sent" : "idle";
+          if (ticket.state === "discarded") return "idle";
+          settle(ticket);
+          if (latest.current === ticket) reset();
+          return "discarded";
+        },
+      };
+      const onPause = options?.onPause;
+      if (onPause) {
+        // Watch before starting: an offline start is dispatched as a paused "pending" synchronously.
+        const unsubscribe = client.getMutationCache().subscribe((event) => {
+          if (event.type !== "updated" || (event.mutation.state.variables as Call<V> | undefined)?.ticket !== ticket) return;
+          const { action } = event;
+          if (action.type === "success" || action.type === "error") return ticket.unwatch?.();
+          if (ticket.state === "waiting" && (action.type === "pause" || (action.type === "pending" && action.isPaused))) {
+            ticket.unwatch?.();
+            onPause(handle);
+          }
+        });
+        ticket.unwatch = () => {
+          ticket.unwatch = undefined;
+          unsubscribe();
+        };
+      }
       inner(
         { vars, ticket },
         {
@@ -84,8 +136,9 @@ export function useDiscardableMutation<D, V>({ mutationFn, onSuccess, onError }:
           },
         },
       );
+      return handle;
     },
-    [inner],
+    [client, inner, reset],
   );
 
   const discard = useCallback((): DiscardResult => {
@@ -96,9 +149,8 @@ export function useDiscardableMutation<D, V>({ mutationFn, onSuccess, onError }:
         sent = true;
         continue;
       }
-      ticket.state = "discarded";
+      settle(ticket);
       discarded = true;
-      live.current.delete(ticket);
     }
     if (sent) return "sent";
     reset();
