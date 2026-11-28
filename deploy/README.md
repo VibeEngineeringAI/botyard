@@ -50,7 +50,7 @@ The step after this, if you outgrow one pod, is a computer provider that starts 
 
    `deploy/helm/values-k3s-tailscale.example.yaml` is a ready example for k3s with the Tailscale ingress controller.
 
-3. **Check it:** `helm -n botyard test botyard`.
+3. **Check it:** `helm -n botyard test botyard`. The test pod fetches the web client, `/api/health` and the sign-in settings through the Service and fails on the first one that does not answer as expected; `kubectl -n botyard logs botyard-test` says which. It uses the web image and the chart's `imagePullSecrets`.
 
 Without `auth.adminEmail` and `auth.adminPassword` the server prints a one-time setup code in its log, and the first visitor finishes setup in the browser.
 
@@ -74,6 +74,8 @@ Putting files on object storage is worth doing even with SQLite: computer snapsh
 - **Back up the secret key.** `kubectl -n botyard get secret botyard -o jsonpath='{.data.secret-key}' | base64 -d`. Without it, saved provider keys, webhook secrets and install secrets cannot be read. The chart generates it once and keeps it across upgrades.
 - **Upgrades** stop the old server pod before starting the new one (the volume and SQLite allow one writer), so expect a short gap. Running computers are snapshotted first; `server.terminationGracePeriodSeconds` is the time allowed, and the server itself gives up 30 seconds after the signal. A snapshot of a disk holding 1.5 GiB takes 5–9 seconds on an idle node; one that does not finish in time is not lost while the volume is kept, because the computer boots from its disk on the volume.
 - **Uninstall** keeps the Secret and the data claim. Delete them yourself to remove the data.
+- **Changing secrets.** The server reads its secrets from environment variables, which Kubernetes fills in only when a container starts. When the chart writes the Secret (no `auth.existingSecret`), changing any of its values in an upgrade restarts the server pod so it picks them up: the pod carries a `checksum/secret` annotation, a hash of the secret key followed by the Secret's contents, so it changes with them without giving away the values to someone who can only read pods. `auth.adminPassword` is used only on the first start, while no user exists, so changing it later restarts the pod but does not change anyone's password.
+- **A Secret you manage** (`auth.existingSecret`, or a Secret in `server.extraEnvFrom`) is not watched: after changing it, the running server keeps the old values until it restarts. Restart it yourself with `kubectl -n botyard rollout restart deployment/botyard-server`, or have the upgrade do it by changing a pod annotation along with the Secret, for example `--set-string server.podAnnotations.botyard/secret-version=2`. Do not change `secret-key` in it: stored secrets encrypted with the old key become unreadable.
 - **Webhooks from the internet** need the address reachable from the sender. Only `/hooks/` has to be public.
 - **Bot computers and the cluster network.** Computers can reach the public internet only. Private ranges, which include the pod and service networks, are refused. Allow specific hosts with `computers.netAllow`, for example a model server inside the cluster.
 - **Real client addresses.** `web.trustedProxies` lists the networks whose `X-Forwarded-For` nginx believes. The default covers the usual pod networks; narrow it to your ingress controller if other pods can reach the web Service.

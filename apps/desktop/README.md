@@ -13,7 +13,7 @@ pnpm --filter @botyard/desktop build
 pnpm --filter @botyard/desktop start
 ```
 
-In Settings → This device, enter the server's full HTTP(S) origin and its API token if required. The window remembers its bounds. Installed builds register links such as `botyard://settings` and `botyard://chats/conv_atlas`. The native process accepts known routes and opens them in the existing window.
+On first launch no server is set, so the app says it couldn't reach the server: choose **Change** next to the server address, enter the server's full HTTP(S) origin (for example `https://botyard.example.com`) and choose **Connect**, then sign in with your email and password or single sign-on (a new server first asks you to create the first account). There is no API token to paste; the app keeps the session from sign-in. After signing in you can change the server under Settings → This device → Server address. The window remembers its size and position, and moves back onto a visible display if that display has shrunk or been disconnected. Installed builds register links such as `botyard://settings` and `botyard://chats/conv_atlas`. The native process accepts known routes and opens them in the existing window.
 
 For live development, use two terminals.
 
