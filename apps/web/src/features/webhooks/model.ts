@@ -161,10 +161,14 @@ export function bodyPreviewView(request: Pick<WebhookDelivery["request"], "bodyP
   return { kind: "shown", text, cut: bodyBytes > most ? "yes" : bodyBytes === least ? "no" : "maybe" };
 }
 
-/** Secrets returned by create, handed from the "new" page to the detail page once and then forgotten. */
+/**
+ * Secrets returned by create, handed from the "new" page to the detail page once and then forgotten.
+ * An endpoint has a secret to hand over or is marked as having none to show, never both.
+ */
 const fresh = new Map<string, string>();
 export function stashSecret(endpointId: string, secret: string): void {
   fresh.set(endpointId, secret);
+  notShown.delete(endpointId);
 }
 /** Read during render (React may call an initializer twice), then `forgetSecret` from an effect. */
 export function peekSecret(endpointId: string): string | undefined {
@@ -172,6 +176,19 @@ export function peekSecret(endpointId: string): string | undefined {
 }
 export function forgetSecret(endpointId: string): void {
   fresh.delete(endpointId);
+  notShown.delete(endpointId);
+}
+/**
+ * New endpoints whose create was answered as a retry of an attempt whose
+ * answer was lost, so their secret cannot be shown. Handed over like `fresh`.
+ */
+const notShown = new Set<string>();
+export function stashSecretNotShown(endpointId: string): void {
+  // A secret another answer already handed over is still the endpoint's: keep it rather than ask for a rotation.
+  if (!fresh.has(endpointId)) notShown.add(endpointId);
+}
+export function peekSecretNotShown(endpointId: string): boolean {
+  return notShown.has(endpointId);
 }
 
 /**
@@ -193,4 +210,7 @@ export function isSignatureRejected(err: unknown): boolean {
 }
 
 // A secret still waiting to be shown belongs to whoever created the endpoint.
-onSignedOut(() => fresh.clear());
+onSignedOut(() => {
+  fresh.clear();
+  notShown.clear();
+});
