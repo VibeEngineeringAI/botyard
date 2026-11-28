@@ -173,17 +173,41 @@ it.each([
   await lock.release();
 });
 
-it.each([
-  ["the store fails", new Error("The store is unavailable.")],
-  ["the lock was lost", new ConditionFailedError("The lock is gone.")],
-])("ends the turn and refuses the answer when its lock write fails because %s", async (_name, failure) => {
+/** Fails the next `count` writes of the lock record with `failure`. */
+function failLockWrites(harness: Harness, failure: Error, count = 1) {
+  const transact = harness.ctx.docs.transact.bind(harness.ctx.docs);
+  let left = count;
+  vi.spyOn(harness.ctx.docs, "transact").mockImplementation(async (partition, ops) => {
+    if (left > 0 && partition === pk && ops.some((op) => op.type === "put" && op.sk === keys.turnLock)) {
+      left -= 1;
+      throw failure;
+    }
+    return transact(partition, ops);
+  });
+}
+const storedLock = async (harness: Harness) => (await harness.ctx.docs.get<{ botId?: string; answer: string }>(pk, keys.turnLock))!.data;
+
+it("refuses an answer whose start the store did not take, and keeps the lock with no bot answering", async () => {
   const harness = await start();
   const lock = await lockAnswering(harness, "bot_a");
-  const transact = harness.ctx.docs.transact.bind(harness.ctx.docs);
-  vi.spyOn(harness.ctx.docs, "transact").mockImplementation(async (partition, ops) =>
-    ops.some((op) => op.type === "put" && op.sk === keys.turnLock) ? Promise.reject(failure) : transact(partition, ops));
+  await lock.answering(null);
+  const failure = new Error("The store is unavailable.");
+  failLockWrites(harness, failure);
+  await expect(lock.answering("bot_b")).rejects.toBe(failure);
+  expect(lock.signal.aborted).toBe(false);
+  await lock.answering("bot_c");
+  expect((await storedLock(harness)).botId).toBe("bot_c");
+  await lock.release();
+});
+
+it("ends the turn and refuses the answer when the lock is gone", async () => {
+  const harness = await start();
+  const lock = await lockAnswering(harness, "bot_a");
+  const failure = new ConditionFailedError("The lock is gone.");
+  failLockWrites(harness, failure);
   await expect(lock.answering("bot_b")).rejects.toBe(failure);
   expect(lock.signal.aborted).toBe(true);
+  await expect(lock.answering("bot_b")).rejects.toThrow("lock was lost");
   await lock.release();
 });
 
@@ -295,15 +319,68 @@ it("gives each answer by the same bot its own id, so a late stop for the first s
   await lock.release();
 });
 
-it("ends the turn but does not throw when clearing the answer fails", async () => {
+it("keeps the lock when clearing the answer fails for a moment, and stores the clear with the next write", async () => {
   const harness = await start();
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+  const lock = await lockAnswering(harness, "bot_a");
+  failLockWrites(harness, new Error("The store is unavailable."));
+  await lock.answering(null);
+  expect(lock.signal.aborted).toBe(false);
+  expect((await storedLock(harness)).botId).toBe("bot_a");
+  harness.clock.time += 20_000;
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect((await storedLock(harness)).botId).toBeUndefined();
+  expect(lock.signal.aborted).toBe(false);
+  await lock.release();
+});
+
+it("never lets a renewal queued behind a refused start store the refused bot", async () => {
+  const harness = await start();
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+  const lock = await lockAnswering(harness, "bot_a");
+  await lock.answering(null);
+  const transact = harness.ctx.docs.transact.bind(harness.ctx.docs);
+  let fail!: () => void;
+  const failed = new Promise<void>((done) => { fail = done; });
+  const written: (string | undefined)[] = [];
+  let first = true;
+  vi.spyOn(harness.ctx.docs, "transact").mockImplementation(async (partition, ops) => {
+    const put = ops.find((op) => op.type === "put" && op.sk === keys.turnLock);
+    if (partition !== pk || !put || put.type !== "put") return transact(partition, ops);
+    if (first) {
+      first = false;
+      await failed;
+      throw new Error("The store is unavailable.");
+    }
+    written.push((put.data as { botId?: string }).botId);
+    return transact(partition, ops);
+  });
+  const starting = lock.answering("bot_b");
+  harness.clock.time += 20_000;
+  await vi.advanceTimersByTimeAsync(20_000);
+  fail();
+  await expect(starting).rejects.toThrow("unavailable");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(written).toEqual([undefined]);
+  expect((await storedLock(harness)).botId).toBeUndefined();
+  expect(lock.signal.aborted).toBe(false);
+  await lock.release();
+});
+
+it("settles an answer change queued behind a stalled write when the lock is released", async () => {
+  const harness = await start();
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
   const lock = await lockAnswering(harness, "bot_a");
   const transact = harness.ctx.docs.transact.bind(harness.ctx.docs);
   vi.spyOn(harness.ctx.docs, "transact").mockImplementation(async (partition, ops) =>
-    ops.some((op) => op.type === "put" && op.sk === keys.turnLock) ? Promise.reject(new Error("The store is unavailable.")) : transact(partition, ops));
-  await lock.answering(null);
-  expect(lock.signal.aborted).toBe(true);
+    partition === pk && ops.some((op) => op.type === "put" && op.sk === keys.turnLock) ? new Promise<never>(() => {}) : transact(partition, ops));
+  harness.clock.time += 20_000;
+  await vi.advanceTimersByTimeAsync(20_000);
+  const starting = lock.answering("bot_b");
+  const starts = expect(starting).rejects.toThrow("released");
   await lock.release();
+  await starts;
+  await expect(lock.answering(null)).resolves.toBeUndefined();
 });
 
 it("loses the lock when the confirmed lease runs out behind a stalled renewal, and writes nothing after", async () => {
