@@ -177,7 +177,8 @@ describe("WebhookEditor", () => {
 
       void router.navigate({ to: "/chats" });
       expect(await screen.findByText(/The secret is still being rotated/)).toBeTruthy();
-      await user.click(screen.getByRole("button", { name: "Keep editing" }));
+      // The dialog's text renders before its effect opens it, and its buttons are accessible only once open.
+      await user.click(await screen.findByRole("button", { name: "Keep editing" }));
       expect(router.state.location.pathname).toBe("/");
 
       await waitFor(() => expect(answer).toBeDefined());
