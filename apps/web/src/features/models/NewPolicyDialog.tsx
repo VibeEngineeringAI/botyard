@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import type { ModelPolicy } from "@botyard/core";
+import { reviewSettings, type ModelPolicy } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, Dialog, Field, Input, Select, Textarea } from "../../ui/index.ts";
@@ -23,7 +23,8 @@ export function NewPolicyDialog({ open, onClose, onCreated }: { open: boolean; o
         name: name.trim(),
         description: description.trim(),
         tasks: source ? structuredClone(source.tasks) : {},
-        ...(source && { complexity: structuredClone(source.complexity), compaction: structuredClone(source.compaction) }),
+        // A copy takes every setting, including reviews (switched off, or on their own interval).
+        ...(source && { complexity: structuredClone(source.complexity), compaction: structuredClone(source.compaction), review: structuredClone(reviewSettings(source)) }),
       });
     },
     onSuccess: (p) => {

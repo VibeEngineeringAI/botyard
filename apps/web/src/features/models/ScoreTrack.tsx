@@ -74,23 +74,33 @@ export function ScoreTrack({ score, thresholds, band, label = "Complexity score"
 
 const STEP = 0.01;
 const BIG_STEP = 0.1;
-const GAP = 0.01;
 const round = (v: number) => Math.round(v * 100) / 100;
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
-/** Moves one threshold, keeping simple < standard < complex with at least GAP between. */
+/**
+ * The range one handle may move in: anywhere from 0 to 1 that does not pass the
+ * other handle (they may meet, which leaves the tier between them empty, as the
+ * API allows). Stored thresholds that are already crossed keep the handle's own
+ * value inside its range, so a key press never jumps it.
+ */
+export function thresholdRange(t: Thresholds, which: keyof Thresholds): [number, number] {
+  if (which === "standard") return [0, clamp(Math.max(t.complex, t.standard), 0, 1)];
+  return [clamp(Math.min(t.standard, t.complex), 0, 1), 1];
+}
+
+/** Moves one threshold within its range (see `thresholdRange`); the other is never changed. */
 export function setThreshold(t: Thresholds, which: keyof Thresholds, value: number): Thresholds {
-  const v = round(value);
-  if (which === "standard") return { ...t, standard: Math.min(Math.max(GAP, v), round(t.complex - GAP)) };
-  return { ...t, complex: Math.max(Math.min(1, v), round(t.standard + GAP)) };
+  const [lo, hi] = thresholdRange(t, which);
+  return { ...t, [which]: clamp(round(value), lo, hi) };
 }
 
 /**
- * Both thresholds on one track: two sliders (`role="slider"`) that cannot
- * cross. Arrow keys move by 0.01, Page Up/Down by 0.1, Home/End to the limits.
+ * Both thresholds on one track: two sliders (`role="slider"`) that may meet
+ * but not cross. Arrow keys move by 0.01, Page Up/Down by 0.1, Home/End to the limits.
  */
 export function ThresholdSlider({ value, onChange, band, labelledBy }: { value: Thresholds; onChange: (t: Thresholds) => void; band?: number; labelledBy?: string }) {
   const trackRef = useRef<HTMLDivElement>(null);
-  const dragging = useRef<keyof Thresholds | null>(null);
+  const dragging = useRef<keyof Thresholds | "either" | null>(null);
 
   const fromPointer = (clientX: number) => {
     const r = trackRef.current?.getBoundingClientRect();
@@ -109,29 +119,57 @@ export function ThresholdSlider({ value, onChange, band, labelledBy }: { value: 
     else if (e.key === "End") next = 1;
     else return;
     e.preventDefault();
-    onChange(setThreshold(value, which, next));
+    const moved = setThreshold(value, which, next);
+    // A key that cannot move the handle changes nothing, so an untouched value is saved as it was.
+    if (moved[which] !== cur) onChange(moved);
+  };
+
+  /** Moves `which` toward `v`, reporting only a real change. */
+  const moveTo = (which: keyof Thresholds, v: number) => {
+    const moved = setThreshold(value, which, v);
+    if (moved[which] !== value[which]) onChange(moved);
   };
 
   const onTrackDown = (e: ReactPointerEvent) => {
     const v = fromPointer(e.clientX);
     if (v === undefined) return;
-    // Grab whichever handle is closer.
-    const which: keyof Thresholds = Math.abs(v - value.standard) <= Math.abs(v - value.complex) ? "standard" : "complex";
-    dragging.current = which;
     (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
-    onChange(setThreshold(value, which, v));
+    const pressed = (e.target as HTMLElement).closest<HTMLElement>("[data-handle]")?.dataset.handle as keyof Thresholds | undefined;
+    const together = value.standard === value.complex;
+    if (pressed && !together) {
+      // Pressing a handle grabs it where it is: focusing it must not nudge its value.
+      dragging.current = pressed;
+      trackRef.current?.querySelector<HTMLElement>(`[data-handle="${pressed}"]`)?.focus();
+      return;
+    }
+    if (together && (pressed || v === value.standard)) {
+      // Handles on top of each other: which one moves is decided by the drag's direction.
+      dragging.current = "either";
+      trackRef.current?.querySelector<HTMLElement>(`[data-handle="standard"]`)?.focus();
+      return;
+    }
+    // Grab whichever handle is closer; when they sit together, the one on the pointer's side.
+    const which: keyof Thresholds = v < value.standard || (value.standard !== value.complex && Math.abs(v - value.standard) <= Math.abs(v - value.complex)) ? "standard" : "complex";
+    dragging.current = which;
+    moveTo(which, v);
     trackRef.current?.querySelector<HTMLElement>(`[data-handle="${which}"]`)?.focus();
   };
   const onTrackMove = (e: ReactPointerEvent) => {
     if (!dragging.current) return;
     const v = fromPointer(e.clientX);
-    if (v !== undefined) onChange(setThreshold(value, dragging.current, v));
+    if (v === undefined) return;
+    if (dragging.current === "either") {
+      if (v === value.standard) return;
+      dragging.current = v > value.standard ? "complex" : "standard";
+      trackRef.current?.querySelector<HTMLElement>(`[data-handle="${dragging.current}"]`)?.focus();
+    }
+    moveTo(dragging.current, v);
   };
   const stop = () => {
     dragging.current = null;
   };
 
-  const handle = (which: keyof Thresholds, label: string, min: number, max: number) => (
+  const handle = (which: keyof Thresholds, label: string, [min, max]: [number, number]) => (
     <span
       data-handle={which}
       role="slider"
@@ -153,8 +191,8 @@ export function ThresholdSlider({ value, onChange, band, labelledBy }: { value: 
     <div role="group" aria-labelledby={labelledBy} className="flex flex-col gap-1">
       <div ref={trackRef} className="touch-none select-none" onPointerDown={onTrackDown} onPointerMove={onTrackMove} onPointerUp={stop} onPointerCancel={stop}>
         <Track thresholds={value} band={band}>
-          {handle("standard", "Standard starts at", GAP, round(value.complex - GAP))}
-          {handle("complex", "Complex starts at", round(value.standard + GAP), 1)}
+          {handle("standard", "Standard starts at", thresholdRange(value, "standard"))}
+          {handle("complex", "Complex starts at", thresholdRange(value, "complex"))}
         </Track>
       </div>
       <div className="flex justify-between font-mono text-[12px] text-subtle">

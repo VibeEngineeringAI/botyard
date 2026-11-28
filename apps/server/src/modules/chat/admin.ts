@@ -8,7 +8,6 @@ import type { Hono } from "hono";
 import { z } from "zod";
 import {
   ComplexityTier,
-  COMPLEXITY_ORDER,
   ModelPolicy,
   PolicyPreviewInput,
   keys,
@@ -19,10 +18,11 @@ import {
 import { notFound, type AppContext } from "../../context.ts";
 import { requireAdmin } from "../../lib/auth.ts";
 import { readJson } from "../../lib/http.ts";
-import { assess, conversationState, extractSignals, scoreSignals, tierIndex, wantsJudge, type ComplexityHistory } from "./complexity.ts";
+import { providerAvailability, routeCandidates } from "../models/directory.ts";
+import { assess, conversationState, extractSignals, scoreSignals, wantsJudge, type ComplexityHistory } from "./complexity.ts";
 import type { ChatEngine } from "./engine.ts";
 import { choiceOf } from "./router.ts";
-import { isTiered, loadProfiles, pinnedCandidates, policyCandidates, stepUpOrder } from "./routing.ts";
+import { isTiered, loadProfiles, pinnedCandidates, planWith } from "./routing.ts";
 import { changeConversation, getBot, getConversation, recentMessages } from "./store.ts";
 
 const TierInput = z.object({ tier: ComplexityTier.nullable() });
@@ -40,13 +40,13 @@ export function adminRoutes(app: Hono, ctx: AppContext, engine: ChatEngine): voi
     const conversation: Conversation | null = input.conversationId ? await getConversation(ctx, input.conversationId) : null;
     if (input.conversationId && !conversation) throw notFound("Conversation");
 
+    // The same rule a real turn follows (`planFor` over the directory), with this policy in place of the bot's.
     const profileIds = Object.values(policy.tasks).flatMap(route => [...route.simple, ...route.standard, ...route.complex]);
-    const profiles = await loadProfiles(ctx, profileIds);
+    const [profiles, availability] = await Promise.all([loadProfiles(ctx, profileIds), providerAvailability(ctx)]);
     async function candidatesFor(task: TaskKind, tier: ComplexityTier) {
-      const tiers = isTiered(task) ? COMPLEXITY_ORDER.slice(tierIndex(tier)) : (["standard"] as const);
-      const lists = tiers.map(level => ({ tier: level, candidates: policyCandidates(policy, task, level, profiles) }));
-      lists.push({ tier, candidates: await pinnedCandidates(ctx, bot, task, true) });
-      return stepUpOrder(lists);
+      const plan = await planWith(bot, task, tier, async (t, level) => ({ policy, candidates: routeCandidates(profiles, policy, bot ?? undefined, t, level, availability) }));
+      // As `planFor`: with nothing at all, the bot's pinned routing as a last resort (empty means the turn fails).
+      return plan.candidates.length ? plan.candidates : pinnedCandidates(ctx, bot, task);
     }
 
     const settings = policy.complexity;
@@ -59,7 +59,8 @@ export function adminRoutes(app: Hono, ctx: AppContext, engine: ChatEngine): voi
     const signals = extractSignals({ request, recent, ...(history ? { history } : {}), conversationId: conversation?.id ?? "", settings });
     const pinned = conversation?.pinnedTier ?? bot?.pinnedTier;
     let judgeScore: number | undefined;
-    if (bot && !pinned && settings.enabled && input.text.trim()) {
+    // Light work is never assessed on a real turn (it always uses `standard`), so it never asks the judge here either.
+    if (bot && isTiered(input.task) && !pinned && settings.enabled && input.text.trim()) {
       // Asked without recording a decision: a preview stores nothing.
       if (wantsJudge(scoreSignals(signals).score, settings, input.text)) {
         const candidates = await candidatesFor("classify", "standard");

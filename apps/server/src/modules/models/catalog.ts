@@ -19,6 +19,13 @@ function remove(doc: Doc<unknown>): TransactOp {
   return { type: "delete", sk: doc.sk, condition: { version: doc.version } };
 }
 
+/**
+ * `updatedAt` doubles as the policy's version for `ifUpdatedAt`, so it must
+ * move forward on every write even when two writes land in the same
+ * millisecond or a server's clock lags behind the one that wrote last.
+ */
+const nextVersion = (now: number, old?: { updatedAt: number }) => Math.max(now, old ? old.updatedAt + 1 : now);
+
 function invalid(message: string): never {
   throw new HttpError(400, "invalid_request", message);
 }
@@ -69,13 +76,17 @@ export function catalog(ctx: AppContext) {
     });
   }
 
-  async function savePolicy(input: ModelPolicyInput | ModelPolicyPatch, id?: string) {
+  /** `ifUpdatedAt`: refuse with 412 unless the stored policy is still that version (the put below is conditioned on it). */
+  async function savePolicy(input: ModelPolicyInput | ModelPolicyPatch, id?: string, ifUpdatedAt?: number) {
     return mutate(async defaultId => {
       const old = id ? await get<ModelPolicy>(keys.modelPolicy(id), "Model policy") : undefined;
+      if (old && ifUpdatedAt !== undefined && old.data.updatedAt !== ifUpdatedAt) {
+        throw new HttpError(412, "precondition_failed", "Someone else changed this policy since you opened it.");
+      }
       const now = ctx.now();
       const policy = ModelPolicy.parse({
         createdAt: now, id: id ?? newId("mpl", now), complexity: ComplexitySettings.parse({}),
-        compaction: CompactionSettings.parse({}), review: ReviewSettings.parse({}), ...old?.data, ...input, updatedAt: now, isDefault: !defaultId || defaultId === id,
+        compaction: CompactionSettings.parse({}), review: ReviewSettings.parse({}), ...old?.data, ...input, updatedAt: nextVersion(now, old?.data), isDefault: !defaultId || defaultId === id,
       });
       const available = new Set((await profiles()).map(doc => doc.data.id));
       for (const task of TaskKind.options) {
@@ -101,12 +112,12 @@ export function catalog(ctx: AppContext) {
     return mutate(async defaultId => {
       const target = await get<ModelPolicy>(keys.modelPolicy(id), "Model policy");
       if (id === defaultId) return { ops: [], result: target.data };
-      const updatedAt = ctx.now();
-      const next = { ...target.data, isDefault: true, updatedAt };
+      const now = ctx.now();
+      const next = { ...target.data, isDefault: true, updatedAt: nextVersion(now, target.data) };
       const ops = [put(target.sk, next, target)];
       if (defaultId) {
         const old = await get<ModelPolicy>(keys.modelPolicy(defaultId), "Model policy");
-        ops.push(put(old.sk, { ...old.data, isDefault: false, updatedAt }, old));
+        ops.push(put(old.sk, { ...old.data, isDefault: false, updatedAt: nextVersion(now, old.data) }, old));
       }
       return { ops, defaultId: id, result: next };
     });
