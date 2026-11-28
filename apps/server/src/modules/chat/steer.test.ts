@@ -1,6 +1,6 @@
 /** Messages sent while a bot is answering (PROTOCOL.md §15). */
-import { afterEach, describe, expect, it } from "vitest";
-import { ComputerSpec, type Bot, type Message, type ModelRef, type Viewer } from "@botyard/core";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ComputerSpec, keys, type Bot, type Message, type ModelRef, type Viewer } from "@botyard/core";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import { splitAtSteering } from "./engine.ts";
 import { timeStamp } from "./prompt.ts";
@@ -11,6 +11,7 @@ import type { ChatOptions } from "./engine.ts";
 let h: Harness | undefined;
 let second: Harness | undefined;
 afterEach(async () => {
+  vi.restoreAllMocks();
   await second?.close();
   await h?.close();
   h = second = undefined;
@@ -181,6 +182,32 @@ describe("steering a direct chat", () => {
     expect((await listed(h, id)).waiting).toBeUndefined();
     // The conversation is free again.
     expect((await post(h, id, "thanks", "client-3", { whenBusy: "refuse" })).status).toBe(200);
+  });
+
+  it("still answers a waiting message when recording that the first answer ended fails for a moment", async () => {
+    const play = gated([PAGE, { text: "Now for Texas." }]);
+    h = await start(play.model, { maxSteps: 1 });
+    const bot = await h.addBot("Atlas", { routing: ROUTING });
+    const id = await direct(h, bot);
+    const res = await h.send(id, "weather in Paris?");
+    await play.reached(0);
+    await steer(h, id, "I meant Paris, Texas");
+    // The lock write that records no bot answering any more fails once, as a store might for a moment.
+    const transact = h.ctx.docs.transact.bind(h.ctx.docs);
+    let failed = false;
+    vi.spyOn(h.ctx.docs, "transact").mockImplementation(async (partition, ops) => {
+      const put = ops.find((op) => op.type === "put" && op.sk === keys.turnLock);
+      if (!failed && partition === keys.messages(id) && put?.type === "put" && put.condition === "exists" && !(put.data as { botId?: string }).botId) {
+        failed = true;
+        throw new Error("The store is unavailable.");
+      }
+      return transact(partition, ops);
+    });
+    play.openAll();
+    await readChunks(res);
+    await h.idle();
+    expect(failed).toBe(true);
+    expect(shape(await h.messages(id))).toEqual(["user:weather in Paris?", "assistant:", "user:I meant Paris, Texas", "assistant:Now for Texas."]);
   });
 
   it("counts the step limit from the person's last message", async () => {
