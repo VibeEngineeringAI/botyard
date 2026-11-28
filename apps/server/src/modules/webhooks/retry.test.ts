@@ -58,6 +58,7 @@ async function setup(processes = 1) {
     delivery: async () => await (await api(path)).json() as WebhookDelivery,
     retry: (tag?: string, via = app) => api(path + "/retry", "POST", tag === undefined ? {} : { "if-match": tag }, via),
     retryRoute: "/api/webhooks" + path + "/retry",
+    marker: () => ctx.docs.get<{ jobId?: string }>(keys.hookPartition(endpoint.id), keys.deliveryPending(ack.deliveryId)),
     jobs: async () => (await ctx.docs.query(keys.queue("webhooks"), { prefix: "job#" })).items.length,
   };
 }
@@ -282,6 +283,74 @@ describe("manual retry with If-Match", () => {
     const marker = await ctx.docs.get(keys.hookPartition(failedAgain.endpointId), keys.deliveryPending(failedAgain.id));
     expect(marker).not.toBeNull();
     expect(await sweepPending(ctx, { graceMs: 0 })).toBe(1);
+    expect(await jobs()).toBe(3);
+    expect(await drain()).toBe(1);
+    expect(run).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("the pending marker of a manual retry", () => {
+  it("is not written for a retry that is refused", async () => {
+    const { retry, marker, jobs } = await setup();
+    // Just received and queued by ingest, which removed its own marker.
+    expect(await marker()).toBeNull();
+    expect((await retry(`"1-999"`)).status).toBe(412);
+    expect((await retry()).status).toBe(409);
+    expect(await marker()).toBeNull();
+    expect(await jobs()).toBe(1);
+  });
+
+  it("names the accepted retry's job, so the sweep recovers a stop before the enqueue", async () => {
+    const { retry, ctx, drain, run, jobs, marker, seen, delivery } = await failed();
+    const { id } = await delivery();
+    vi.spyOn(ctx.services.queue!, "enqueue").mockRejectedValueOnce(Error("Process stopped"));
+    expect((await retry(seen)).status).toBe(500);
+    expect((await marker())?.data.jobId).toBe(id + ".1");
+    expect(await sweepPending(ctx, { graceMs: 0 })).toBe(1);
+    expect(await marker()).toBeNull();
+    expect(await jobs()).toBe(2);
+    expect(await drain()).toBe(1);
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it("is not replaced by a request that read the delivery before a newer retry committed", async () => {
+    const { apps, retry, drain, delivery, ctx, run, jobs, marker, seen } = await failed(2);
+    const { id, endpointId } = await delivery();
+    run.mockRejectedValueOnce(Error("Still unavailable"));
+    // The second process reads the failed delivery, then stalls before acting on what it read.
+    const docs = apps[1]!.ctx.docs;
+    const get = docs.get.bind(docs);
+    let resume!: () => void;
+    const paused = new Promise<void>((resolve) => (resume = resolve));
+    let reached!: () => void;
+    const read = new Promise<void>((resolve) => (reached = resolve));
+    let stalled = false;
+    vi.spyOn(docs, "get").mockImplementation(async (pk, sk) => {
+      const doc = await get(pk, sk);
+      if (!stalled && pk === keys.hookPartition(endpointId) && sk === keys.delivery(id)) {
+        stalled = true;
+        reached();
+        await paused;
+      }
+      return doc as never;
+    });
+    const slow = retry(seen, apps[1]!.app);
+    await read;
+    // Meanwhile the first process retries that failure, the run fails again, and a retry of the new
+    // failure commits but stops before its enqueue.
+    expect((await retry(seen)).status).toBe(200);
+    await drain();
+    const failedAgain = await delivery();
+    expect(failedAgain).toMatchObject({ status: "failed", attempts: 2 });
+    vi.spyOn(ctx.services.queue!, "enqueue").mockRejectedValueOnce(Error("Process stopped"));
+    expect((await retry(failureTag(failedAgain))).status).toBe(500);
+    expect((await marker())?.data.jobId).toBe(id + ".2");
+    resume();
+    const late = await slow;
+    expect(late.status).toBe(200);
+    expect(late.headers.get("idempotent-replayed")).toBe("true");
+    // The late request finished the newer retry's enqueue, and that retry's marker went with it.
+    expect(await marker()).toBeNull();
     expect(await jobs()).toBe(3);
     expect(await drain()).toBe(1);
     expect(run).toHaveBeenCalledTimes(3);
