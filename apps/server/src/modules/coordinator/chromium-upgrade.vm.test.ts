@@ -5,7 +5,7 @@ import { ComputerSpec, computerIdForBot, keys } from "@botyard/core";
 import { createKernel, fetchDistro } from "unkernel/node";
 import { expect, it } from "vitest";
 import { createTestApp } from "../../app.ts";
-import { chromiumInstalledSha256 } from "./alpine-build-inputs.ts";
+import { reconcileRevision } from "./chromium-upgrade.ts";
 import { requireChromiumImage } from "./alpine-image.ts";
 import { prepareDisk } from "./disk.ts";
 import coordinator from "./index.ts";
@@ -146,7 +146,7 @@ it.skipIf(process.env.BOTYARD_TEST_CHROMIUM !== "1")("upgrades a customized stoc
         lower=/run/kw-lower/kw/distro
         version=$(apk --root "$lower" list --installed --manifest chromium | awk '{print $2}')
         apk info --installed "chromium=$version" my-tools libpng
-        grep -qxF '${chromiumInstalledSha256}' "${marker}"
+        grep -qxF '${reconcileRevision}' "${marker}"
         grep -qxF font-dejavu /etc/apk/world && exit 1
         apk info --installed font-dejavu && exit 1
         grep -qxF preserved /home/user/note
@@ -161,12 +161,30 @@ it.skipIf(process.env.BOTYARD_TEST_CHROMIUM !== "1")("upgrades a customized stoc
         apk info --installed 'chromium=1.0-r0'
         grep -qxF 'chromium=1.0-r0' /etc/apk/world
         grep -qxF '!font-dejavu' /etc/apk/world
-        grep -qxF '${chromiumInstalledSha256}' "${marker}"
+        grep -qxF '${reconcileRevision}' "${marker}"
       `);
       await installBrowser("999.0-r0", false);
       await root(`echo previous > "${marker}"`);
       await reboot();
       await root("apk info --installed 'chromium=999.0-r0' my-tools && grep -qxF preserved /home/user/note");
+      // A base package added to the image after the bot's last reconcile is installed,
+      // while one it was offered before and removed stays removed.
+      await root(`set -e
+        sed -i '/^!font-dejavu$/d' /etc/apk/world
+        apk info --installed font-dejavu && exit 1
+        printf '%s\\n' previous chromium > "${marker}"
+      `);
+      await reboot();
+      await root(`set -e
+        apk info --installed font-dejavu 'chromium=999.0-r0' my-tools
+        grep -qxF font-dejavu /etc/apk/world
+        [ "$(head -n 1 "${marker}")" = '${reconcileRevision}' ]
+        grep -qxF font-dejavu "${marker}"
+        apk --no-network --no-cache --repositories-file /dev/null del font-dejavu
+        printf '%s\\n' previous chromium font-dejavu > "${marker}"
+      `);
+      await reboot();
+      await root("apk info --installed font-dejavu && exit 1; grep -qxF preserved /home/user/note");
       // A stock disk can also explicitly exclude both packages before its first migration.
       await root(`set -e
         apk --no-network --no-cache --repositories-file /dev/null del chromium
@@ -179,7 +197,7 @@ it.skipIf(process.env.BOTYARD_TEST_CHROMIUM !== "1")("upgrades a customized stoc
         apk info --installed font-dejavu && exit 1
         grep -qxF '!chromium' /etc/apk/world
         grep -qxF '!font-dejavu' /etc/apk/world
-        grep -qxF '${chromiumInstalledSha256}' "${marker}"
+        grep -qxF '${reconcileRevision}' "${marker}"
       `);
       await lease.release();
     } finally { await server.close(); }

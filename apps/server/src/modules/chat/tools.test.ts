@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ComputerSpec, type InstalledMcpServer, type ModelRef } from "@botyard/core";
 import botsModule from "../bots/index.ts";
 import { UNATTENDED_DENIAL, EXPIRED_DENIAL } from "./engine.ts";
@@ -103,6 +103,111 @@ describe("computer tools", () => {
     ]);
     expect(computer.log.filter((l) => l.startsWith("acquire"))).toHaveLength(1);
     expect(computer.leasesHeld).toBe(0);
+  });
+
+  it("gives the turn's lease back before updating the computer, and takes a new one afterwards", async () => {
+    const model = scripted([
+      { tool: "computer_exec", input: { command: "cat /usr/lib/kw-image" } },
+      { tool: "computer_update", input: {} },
+      { tool: "computer_exec", input: { command: "cat /usr/lib/kw-image" } },
+      { text: "done" },
+    ]);
+    h = await startHarness({ resolveModel: () => model as LanguageModelV4 });
+    const computer = fakeCoordinator();
+    h.ctx.services.coordinator = computer;
+    const bot = await h.addBot("Atlas", withComputer);
+    const id = await direct(h, bot.id);
+    const chunks = await readChunks(await h.send(id, "update your computer"));
+    expect(chunks.filter((c) => c.type === "tool-output-available").map((c) => c.output)[1]).toEqual({
+      outcome: "updated", message: "The computer restarted onto the newest base image.", image: "mock-alpine:2",
+    });
+    expect(computer.log).toEqual([
+      `acquire ${bot.id} chat:${id}`, "exec cat /usr/lib/kw-image", `release ${bot.id}`,
+      `update cmp_${bot.id} with 0 leases held`,
+      `acquire ${bot.id} chat:${id}`, "exec cat /usr/lib/kw-image", `release ${bot.id}`,
+    ]);
+    expect(computer.leasesHeld).toBe(0);
+  });
+
+  it("waits for an in-flight exec to finish before updating, and queues later calls behind the update", async () => {
+    h = await startHarness();
+    const { LeaseManager, computerTools } = await import("./tools.ts");
+    const computer = fakeCoordinator();
+    let execStarted!: () => void;
+    const execEntered = new Promise<void>((resolve) => { execStarted = resolve; });
+    let finishExec!: () => void;
+    const execGate = new Promise<void>((resolve) => { finishExec = resolve; });
+    let updateStarted!: () => void;
+    const updateEntered = new Promise<void>((resolve) => { updateStarted = resolve; });
+    let finishUpdate!: () => void;
+    const updateGate = new Promise<void>((resolve) => { finishUpdate = resolve; });
+
+    computer.exec = async (command) => {
+      if (command === "slow") {
+        execStarted();
+        await execGate;
+        computer.log.push("exec-done slow");
+      }
+      return { stdout: `ran: ${command}\n`, stderr: "", exitCode: 0, timedOut: false };
+    };
+    const originalUpdate = computer.update!;
+    computer.update = async (computerId) => {
+      updateStarted();
+      await updateGate;
+      return originalUpdate(computerId);
+    };
+
+    const lease = new LeaseManager(h.ctx, computer, "bot", "turn", 1_000);
+    const tools = computerTools(lease);
+    const opts = { toolCallId: "t", messages: [], context: undefined };
+    const exec1 = tools.computer_exec!.execute!({ command: "slow" } as never, opts);
+    await execEntered;
+
+    // Start update while slow exec is still running, and a second exec while update is pending.
+    const updating = tools.computer_update!.execute!({} as never, opts);
+    const exec2 = tools.computer_exec!.execute!({ command: "after" } as never, opts);
+    await Promise.resolve();
+    expect(computer.leasesHeld).toBe(1);
+    expect(computer.log).toEqual(["acquire bot turn", "exec slow"]);
+
+    finishExec();
+    await exec1;
+    await updateEntered;
+    expect(computer.leasesHeld).toBe(0);
+    expect(computer.log).toEqual(["acquire bot turn", "exec slow", "exec-done slow", "release bot"]);
+
+    finishUpdate();
+    await updating;
+    await exec2;
+    await lease.release();
+    expect(computer.leasesHeld).toBe(0);
+    expect(computer.log).toEqual([
+      "acquire bot turn", "exec slow", "exec-done slow", "release bot",
+      "update cmp_bot with 0 leases held",
+      "acquire bot turn", "exec after", "release bot",
+    ]);
+  });
+
+  it("leaves no heartbeat timer running when giveBack happens while acquire is pending", async () => {
+    h = await startHarness();
+    const { LeaseManager } = await import("./tools.ts");
+    const coordinator = fakeCoordinator();
+    coordinator.acquireDelayMs = 50;
+    vi.useFakeTimers();
+    try {
+      const lease = new LeaseManager(h.ctx, coordinator, "bot", "turn", 10);
+      const acquiring = lease.get();
+      const updating = lease.update();
+      await vi.advanceTimersByTimeAsync(50);
+      await updating;
+      await acquiring.catch(() => {});
+      await vi.advanceTimersByTimeAsync(200);
+      expect(coordinator.heartbeats).toBe(0);
+      expect(coordinator.leasesHeld).toBe(0);
+      expect(coordinator.log).toEqual(["acquire bot turn", "release bot", "update cmp_bot with 0 leases held"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

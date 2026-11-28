@@ -38,12 +38,14 @@ export function computerImageTool(ctx: AppContext, lease: LeaseManager, conversa
       description: "Show a static PNG screenshot or plot from your computer to everyone in this conversation. The computer is shared across your chats. Choose a file intended for this audience.",
       inputSchema: z.object({ path: z.string().min(1).max(4096), alt: z.string().trim().min(1).max(500) }),
       execute: async ({ path, alt }, { abortSignal }) => {
-        const computer = await lease.get();
         abortSignal?.throwIfAborted();
         if (activeImages >= 2) throw new Error("The image processor is busy. Try again shortly.");
         activeImages++;
         try {
-          const { png, width, height } = await normalize(await computer.readFile(path));
+          // Read under the turn's lease, so a computer update in the same turn waits for it.
+          const file = await lease.run(computer => computer.readFile(path));
+          abortSignal?.throwIfAborted();
+          const { png, width, height } = await normalize(file);
           abortSignal?.throwIfAborted();
           const imageId = newId("img", ctx.now());
           const key = keys.messageParts(conversationId, imageId);

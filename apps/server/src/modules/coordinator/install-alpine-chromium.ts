@@ -1,6 +1,6 @@
 // Spawned by the image builder so even a stalled emulator can be killed and cleaned up.
 import { createKernel } from "unkernel/node";
-import { chromiumInstalledSha256 } from "./alpine-build-inputs.ts";
+import { basePackages, chromiumInstalledSha256 } from "./alpine-build-inputs.ts";
 
 const [base, image] = process.argv.slice(2);
 if (!base || !image) throw new Error("The builder must supply the Alpine base and target disk.");
@@ -16,7 +16,7 @@ try {
     r=/usr/lib/botyard/chromium-apks
     chown -R 0:0 "/mnt/usr/lib/botyard"
     printf '%s\\n' "$r/main" "$r/community" > /mnt/tmp/chromium-repositories
-    chroot /mnt apk --no-network --repositories-file /tmp/chromium-repositories add chromium font-dejavu
+    chroot /mnt apk --no-network --repositories-file /tmp/chromium-repositories add ${basePackages.join(" ")}
     chroot /mnt /etc/kw-apk-enable
     rm /mnt/tmp/chromium-repositories
     db=/mnt/lib/apk/db/installed

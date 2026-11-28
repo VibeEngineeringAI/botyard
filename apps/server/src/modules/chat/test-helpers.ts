@@ -7,6 +7,7 @@ import {
   ComputerSpec,
   keys,
   type BotCapabilities,
+  type Computer,
   type ComputerCoordinator,
   type ComputerHandle,
   type ExecResult,
@@ -203,6 +204,10 @@ export function fakeCoordinator(): FakeComputer {
     },
     snapshot: async () => {
       throw new Error("not used");
+    },
+    update: async (computerId: string) => {
+      fake.log.push(`update ${computerId} with ${fake.leasesHeld} leases held`);
+      return { outcome: "updated" as const, computer: { id: computerId, image: "mock-alpine:2" } as Computer };
     },
     events: async () => [],
     getPolicy: async () => {
