@@ -6,8 +6,9 @@
  *   keys.directIndex(botId)          -> { conversationId }   legacy: the one direct chat with a bot from before accounts (read-only now)
  *   keys.botDmIndex(a, b)            -> { conversationId }   bot-to-bot chat
  *   keys.spendKey(botId, day)        -> { usd }              provider-reported spend per UTC day
- *   keys.turnLock, keys.turnHolder   -> { owner, at, holder, botId? }   one running turn per conversation (expires)
- *   STOP_SK                          -> { holder, by, at }   someone asked for the turn of that holder to stop (expires)
+ *   keys.turnLock, keys.turnHolder   -> { owner, at, holder, answer?, botId? }   one running turn per conversation (expires)
+ *   STOP_SK                          -> { holder, by, at }   someone asked that holder's whole turn to stop (expires)
+ *   answerStopKey(answer)            -> { holder, answer, by, at }   someone asked one answer in that holder's turn to stop (expires)
  *   waitingKey(id)                   -> WaitingMessage       a message sent while a turn was running, until the turn takes it
  *   keys.messageParts(conv, id)      (object store)          parts of a message too large for a document
  *   GONE_SK                          -> who took part in a deleted conversation, for a few minutes (expires)
@@ -34,6 +35,10 @@ import { queryAll } from "../../lib/http.ts";
 
 export const MESSAGE_PREFIX = "msg#";
 export const { retentionClaim: RETIREMENT, waitingPrefix: WAITING_PREFIX, turnStop: STOP_SK } = keys;
+/** Stops for one answer each have their own record, so none overwrites another or a whole-turn stop. */
+export const answerStopKey = (answer: string) => `stop#answer#${answer}`;
+const HOLDER_ID = /^holder#turn_[0-9a-hjkmnp-tv-z]{26}$/;
+const ANSWER_ID = /^answer_[0-9a-hjkmnp-tv-z]{26}$/;
 const { directIndex, directIndexFor, botDmIndex, spendKey, turnLock: LOCK_SK, waiting: waitingKey } = keys;
 
 export async function getBot(ctx: AppContext, id: string): Promise<Bot | null> {
@@ -765,8 +770,12 @@ export interface TurnLock {
   /** Aborts when the lock is lost, or when someone asked for the turn to stop (`requestStop`). */
   readonly signal: AbortSignal;
   readonly holder: string;
-  /** Records which bot is answering under this lock (null: none right now), for `turnState`. Resolves once stored. */
-  /** `computer`: the person's choice about the computer the turn runs with; absent when no computers are set up. */
+  /**
+   * Records which bot is answering under this lock (null: none right now), for `turnState`. Resolves once
+   * stored. Each change, to another bot or to none, starts a new answer id. If the write fails or the lock
+   * is lost first, `signal` aborts, and the call rejects when it was starting an answer.
+   * @param computer the person's choice about the computer the turn runs with; absent when no computers are set up.
+   */
   answering(botId: string | null, computer?: boolean): Promise<void>;
   release(): Promise<void>;
 }
@@ -784,6 +793,8 @@ interface LockRecord {
   at: number;
   /** Absent on locks written by a server from before stop requests existed. */
   holder?: string;
+  /** Changes with each answer under the lock, so a stop can name one answer. */
+  answer?: string;
   botId?: string;
   /** The person's choice about the computer the answering turn runs with; absent when no computers are set up. */
   computer?: boolean;
@@ -791,6 +802,8 @@ interface LockRecord {
 
 interface StopRecord {
   holder: string;
+  /** Only on answer stops (`answerStopKey`). */
+  answer?: string;
   /** Who asked (a user id). */
   by: string;
   at: number;
@@ -811,16 +824,43 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
   // Document versions restart at one after expiry. A unique companion key
   // fences renewal and release even when the next holder has the same version.
   const holder = keys.turnHolder(newId("turn", ctx.now()));
+  let answer = newId("answer", ctx.now());
   let botId: string | undefined;
   let computer: boolean | undefined;
-  const write = (initial: boolean) => {
+  const ended = new AbortController();
+  let released = false;
+  let lost = false;
+  let expiry: ReturnType<typeof setTimeout> | undefined;
+  const lockLost = () => new Error("The conversation lock was lost.");
+  // Settles pending `answering` calls as soon as the lock is lost, whatever write they wait behind.
+  let onLost!: (error: Error) => void;
+  const whenLost = new Promise<never>((_resolve, reject) => { onLost = reject; });
+  whenLost.catch(() => undefined);
+  const loseLock = () => {
+    if (lost) return;
+    lost = true;
+    clearInterval(renew);
+    clearTimeout(expiry);
+    ended.abort(new DOMException("The conversation lock was lost.", "AbortError"));
+    onLost(lockLost());
+  };
+  const write = async (initial: boolean) => {
     const at = ctx.now();
     const condition = initial ? "absent" : "exists";
-    const data: LockRecord = { owner, at, holder, ...(botId ? { botId } : {}), ...(botId && computer !== undefined ? { computer } : {}) };
-    return ctx.docs.transact(pk, [
+    const data: LockRecord = { owner, at, holder, answer, ...(botId ? { botId } : {}), ...(botId && computer !== undefined ? { computer } : {}) };
+    await ctx.docs.transact(pk, [
       { type: "put", sk: LOCK_SK, data, condition, expiresAt: at + ttlMs },
       { type: "put", sk: holder, data: {}, condition, expiresAt: at + ttlMs },
     ]);
+    if (released || lost) return;
+    // Past the lease the store last confirmed, another server may hold the lock, whatever this one still waits on.
+    clearTimeout(expiry);
+    expiry = setTimeout(() => {
+      if (released) return;
+      ctx.log("chat", "a conversation lock ran out before it was renewed", { conversationId });
+      loseLock();
+    }, Math.max(0, at + ttlMs - ctx.now()));
+    expiry.unref?.();
   };
   try {
     await write(true);
@@ -828,23 +868,42 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
     if (error instanceof ConditionFailedError) return null;
     throw error;
   }
-  const ended = new AbortController();
-  let released = false;
+  // Renewals and answering writes go one at a time, so an older answer never lands after a newer one.
+  let writes: Promise<unknown> = Promise.resolve();
+  const rewrite = () => {
+    if (lost) return Promise.reject(lockLost());
+    const run = writes.then(() => {
+      if (lost) throw lockLost();
+      return released ? undefined : write(false);
+    });
+    writes = run.catch(() => undefined);
+    return run;
+  };
+  const abortTurn = () => ended.abort(new DOMException("The turn was stopped.", "AbortError"));
+  // Each record is looked at on its own, so one failed read never hides a stop the other found.
   const checkStop = () => {
     if (released || ended.signal.aborted) return;
-    ctx.docs.get<StopRecord>(pk, STOP_SK).then((stop) => {
-      if (!released && stop?.data.holder === holder) ended.abort(new DOMException("The turn was stopped.", "AbortError"));
-    }, (error) => ctx.log("chat", "could not look for a stop request", { conversationId, error: String(error) }));
+    const asked = answer;
+    const failed = (error: unknown) => ctx.log("chat", "could not look for a stop request", { conversationId, error: String(error) });
+    ctx.docs.get<StopRecord>(pk, STOP_SK).then((turn) => {
+      if (!released && turn?.data.holder === holder) abortTurn();
+    }, failed);
+    ctx.docs.get<StopRecord>(pk, answerStopKey(asked)).then((one) => {
+      if (!released && answer === asked && one?.data.holder === holder) abortTurn();
+    }, failed);
   };
   const unsubscribe = ctx.events.subscribe((event) => {
     if (event.type === "conversation.changed" && event.conversationId === conversationId && !event.messageOnly) checkStop();
   });
+  let renewing = false;
   const renew = setInterval(() => {
-    write(false).then(checkStop, (error) => {
-      clearInterval(renew);
-      ended.abort(new DOMException("The conversation lock was lost.", "AbortError"));
+    if (renewing || released || lost) return;
+    renewing = true;
+    rewrite().then(checkStop, (error) => {
+      if (released || lost) return;
       ctx.log("chat", "could not renew a conversation lock", { conversationId, error: String(error) });
-    });
+      loseLock();
+    }).finally(() => { renewing = false; });
   }, Math.max(1, Math.floor(ttlMs / 3)));
   renew.unref?.();
   return {
@@ -854,16 +913,22 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
     async answering(id, uses) {
       const next = id ? uses : undefined;
       if (released || (botId === (id ?? undefined) && computer === next)) return;
+      if (botId !== (id ?? undefined)) answer = newId("answer", ctx.now());
       botId = id ?? undefined;
       computer = next;
-      // The next renewal writes it again; a lost lock is reported there.
-      await write(false).catch((error) => {
-        if (!(error instanceof ConditionFailedError)) ctx.log("chat", "could not record the answering bot", { conversationId, error: String(error) });
-      });
+      try {
+        await Promise.race([rewrite(), whenLost]);
+      } catch (error) {
+        // As with a failed renewal: an answer the lock does not show could not be stopped by its id.
+        if (!lost && !(error instanceof ConditionFailedError)) ctx.log("chat", "could not record the answering bot", { conversationId, error: String(error) });
+        loseLock();
+        if (id) throw error;
+      }
     },
     async release() {
       released = true;
       clearInterval(renew);
+      clearTimeout(expiry);
       unsubscribe();
       await ctx.docs.transact(pk, [
         { type: "delete", sk: holder, condition: "exists" },
@@ -876,28 +941,36 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
 }
 
 /**
- * Asks the turn running in a conversation to stop, whichever server process
- * runs it. False when no turn is running, or when `only` declines it. `only`
- * is asked after the lock is read, about the turn holding it, and the request
- * is written only while that turn still holds the lock, so a caller's check
- * can never end up stopping a turn that began after it. The caller checks who may ask.
+ * Asks the turn running in a conversation to stop; false when none is running or `only` declines it.
+ * `only` is asked about the turn read from the lock, and the request is written only while that turn
+ * still holds the lock. A stop `only` approved is acted on only while that answer runs (it then ends
+ * the turn), and is declined on locks without an answer id (written by older servers). The caller
+ * checks who may ask.
  */
 export async function requestStop(
   ctx: AppContext,
   conversationId: string,
   userId: string,
-  only?: (turn: { botId?: string }) => boolean | Promise<boolean>,
+  only?: (turn: { botId?: string; answer: string }) => boolean | Promise<boolean>,
 ): Promise<boolean> {
   const pk = keys.messages(conversationId);
   const lock = await ctx.docs.get<LockRecord>(pk, LOCK_SK);
-  if (!lock?.data.holder) return false;
-  if (only && !(await only(lock.data.botId ? { botId: lock.data.botId } : {}))) return false;
+  if (!lock) return false;
+  const { holder, botId, answer } = lock.data;
+  if (typeof holder !== "string" || !HOLDER_ID.test(holder)) return false;
+  let sk: string = STOP_SK;
+  let stop: Omit<StopRecord, "by" | "at"> = { holder };
+  if (only) {
+    if (typeof answer !== "string" || !ANSWER_ID.test(answer)) return false;
+    if (!(await only({ ...(typeof botId === "string" && botId ? { botId } : {}), answer }))) return false;
+    sk = answerStopKey(answer);
+    stop = { holder, answer };
+  }
   const at = ctx.now();
-  const stop: StopRecord = { holder: lock.data.holder, by: userId, at };
   try {
     await ctx.docs.transact(pk, [
-      { type: "check", sk: lock.data.holder, condition: "exists" },
-      { type: "put", sk: STOP_SK, data: stop, expiresAt: at + STOP_TTL_MS },
+      { type: "check", sk: holder, condition: "exists" },
+      { type: "put", sk, data: { ...stop, by: userId, at } satisfies StopRecord, expiresAt: at + STOP_TTL_MS },
     ]);
   } catch (error) {
     if (error instanceof ConditionFailedError) return false;
