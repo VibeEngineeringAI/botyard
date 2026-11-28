@@ -6,7 +6,7 @@ import type { PublicWebhookEndpoint } from "@botyard/core";
 import { setFetch } from "../../lib/api.ts";
 import { renderWithProviders } from "../../test/render.tsx";
 import { apiError, fakeApi } from "../computers/testApi.ts";
-import { forgetSecret, stashSecret } from "./model.ts";
+import { forgetSecret, peekSecret, peekSecretNotShown, stashSecret, stashSecretNotShown } from "./model.ts";
 import { resetSecretStatesForTests } from "./secretState.ts";
 import { WebhookEditor } from "./WebhookEditor.tsx";
 
@@ -74,6 +74,28 @@ describe("WebhookEditor", () => {
     expect((button as HTMLButtonElement).disabled).toBe(true);
     expect(within(button.parentElement!).getByText(reason)).toBeTruthy();
   });
+
+  it.each(["secret first", "not-shown first"] as const)(
+    "when two creates hand over both a secret and a not-shown mark (%s), the secret wins and no rotate prompt follows it",
+    async (order) => {
+      if (order === "secret first") {
+        stashSecret("hook_1", "whsec_handed_over");
+        stashSecretNotShown("hook_1");
+      } else {
+        stashSecretNotShown("hook_1");
+        stashSecret("hook_1", "whsec_handed_over");
+      }
+      expect([peekSecret("hook_1"), peekSecretNotShown("hook_1")]).toEqual(["whsec_handed_over", false]);
+      fakeApi({ ...base, "GET /api/webhooks/hook_1": endpoint });
+      const user = userEvent.setup();
+      renderWithProviders(<WebhookEditor endpoint={endpoint} />);
+      const once = await screen.findByRole("region", { name: "New signing secret" });
+      expect((within(once).getByLabelText("Signing secret") as HTMLInputElement).value).toBe("whsec_handed_over");
+      await user.click(within(once).getByRole("button", { name: "I've saved it" }));
+      expect(screen.queryByRole("region", { name: "New signing secret" })).toBeNull();
+      expect(screen.queryByRole("region", { name: "Signing secret not shown" })).toBeNull();
+    },
+  );
 
   it("shows a rotated secret once, with a curl signed by it", async () => {
     fakeApi({ ...base, "POST /api/webhooks/hook_1/rotate-secret": { secret: "whsec_new_secret" }, "GET /api/webhooks/hook_1": endpoint });

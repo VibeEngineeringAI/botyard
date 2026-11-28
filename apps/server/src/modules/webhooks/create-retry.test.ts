@@ -209,8 +209,12 @@ it("accepts the key in the body, bounds it, and refuses it for a different endpo
     expect(refused.status).toBe(400);
     expect((await refused.json()).error.code).toBe("invalid_idempotency_key");
   }
-  // A body field that breaks the rules fails the body's own validation.
-  for (const idempotencyKey of ["", "k".repeat(256), "has space"]) expect((await f.create({ ...input, idempotencyKey })).status).toBe(400);
+  // A body field that breaks the rules fails the body's own validation, as api.ts documents.
+  for (const idempotencyKey of ["", "k".repeat(256), "has space"]) {
+    const refused = await f.create({ ...input, idempotencyKey });
+    expect(refused.status).toBe(400);
+    expect((await refused.json()).error).toMatchObject({ code: "invalid_request", message: expect.stringMatching(/^idempotencyKey: /) });
+  }
   expect((await f.create(input, { key: "k".repeat(255) })).status).toBe(201);
   expect(await f.endpoints()).toHaveLength(2);
 });
