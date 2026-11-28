@@ -5,6 +5,8 @@ import type { ModelPolicy, ModelProfile, PublicProvider } from "@botyard/core";
 import { listPrice } from "@botyard/core/rules";
 import { api, errorMessage, type List } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useDiscardableMutation } from "../../lib/discardable.ts";
+import { useTakeBack } from "../../lib/takeBack.ts";
 import { Button, Card, Dialog, EmptyState, Icon, IconButton, Menu, Mono, PageHeader, Pill, QueryState, Switch, Table, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { ModelsIcon } from "../../ui/modelIcons.tsx";
@@ -246,27 +248,34 @@ function RowMenu({ profile, onEdit, onDelete }: { profile: ModelProfile; onEdit:
   );
 }
 
+/** A Delete confirmed offline is taken back by Cancel, closing or leaving (see lib/takeBack.ts). */
 function DeleteProfileDialog({ profile, onClose }: { profile: ModelProfile; onClose: () => void }) {
   const client = useQueryClient();
   const toast = useToast();
-  const remove = useMutation({
-    mutationFn: () => api.models.removeProfile(profile.id),
+  const remove = useDiscardableMutation({
+    mutationFn: (_: void) => api.models.removeProfile(profile.id),
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: qk.models.all });
       toast.success(`${profile.label} deleted.`);
-      onClose();
+      if (guard.shown.current) onClose();
+    },
+    onError: (err) => {
+      if (!guard.shown.current) toast.error(`${profile.label} was not deleted. ${errorMessage(err)}`);
     },
   });
+  const guard = useTakeBack(true, [remove], onClose);
   return (
     <Dialog
       open
-      onClose={onClose}
+      onClose={guard.close}
       title={`Delete ${profile.label}?`}
       description="This can't be undone."
       footer={
         <>
-          <Button onClick={onClose}>Cancel</Button>
-          <Button variant="danger" loading={remove.isPending} onClick={() => remove.mutate()}>
+          <Button disabled={guard.sending} onClick={guard.close}>
+            Cancel
+          </Button>
+          <Button variant="danger" loading={remove.isPending} onClick={() => guard.once(() => remove.mutate())}>
             Delete profile
           </Button>
         </>
@@ -275,6 +284,11 @@ function DeleteProfileDialog({ profile, onClose }: { profile: ModelProfile; onCl
       <p className="m-0 text-[14px]">
         Past routing decisions keep the model slug. A profile that a policy still lists can't be deleted: remove it from those policies first, or switch it off instead.
       </p>
+      {remove.isPaused && (
+        <p role="status" className="m-0 mt-3 text-[13px] text-subtle">
+          You're offline. {profile.label} will be deleted when you're back online. Cancel to keep it.
+        </p>
+      )}
       {remove.error && (
         <p role="alert" className="m-0 mt-3 text-[13px] text-danger">
           {errorMessage(remove.error)}

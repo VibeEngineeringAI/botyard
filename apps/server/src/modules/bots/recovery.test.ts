@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { keys, Routine, type Bot, type ComputerCoordinator, type DocumentStore } from "@botyard/core";
+import { keys, newId, Routine, type Bot, type ComputerCoordinator, type DocumentStore } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import { fakeCoordinator, startHarness, T0, type Harness } from "../chat/test-helpers.ts";
@@ -179,13 +179,15 @@ describe("an archive cleanup that runs after a restore", () => {
     h.clock.time += 1000;
     await h.call("POST", `bots/${bot.id}/restore`, undefined, 200, alice);
     // A new turn starts in the restored bot's chat.
-    await h.ctx.docs.put(keys.messages(chat), keys.turnLock, { owner: "elsewhere", at: h.clock.time, holder: "holder#turn_new", botId: bot.id });
+    const holder = keys.turnHolder(newId("turn", h.clock.time));
+    await h.ctx.docs.put(keys.messages(chat), keys.turnLock, { owner: "elsewhere", at: h.clock.time, holder, answer: newId("answer", h.clock.time), botId: bot.id });
+    await h.ctx.docs.put(keys.messages(chat), holder, {});
     held.open();
 
     const res = await archiving;
     expect(res.status).toBe(200);
     expect(await res.json()).not.toHaveProperty("archived");
-    expect(await h.ctx.docs.get(keys.messages(chat), "stop#turn")).toBeNull();
+    expect((await h.ctx.docs.query(keys.messages(chat), { prefix: "stop#" })).items).toEqual([]);
     expect(stops).toEqual([]);
     expect(await routine(h, "rtn_on")).toMatchObject({ enabled: true });
     expect(await routine(h, "rtn_on")).not.toHaveProperty("pausedByArchive");

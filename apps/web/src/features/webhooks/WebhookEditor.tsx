@@ -5,6 +5,8 @@ import type { PublicWebhookEndpoint } from "@botyard/core";
 import { api, errorMessage, type List } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useDiscardableMutation } from "../../lib/discardable.ts";
+import { useTakeBack } from "../../lib/takeBack.ts";
 import { Button, Dialog, Field, Icon, Input, PageHeader, Pill, SectionLabel, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
@@ -138,15 +140,18 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
     },
     onError: () => guard.failed(),
   });
-  const rotate = useMutation({
-    mutationFn: async () => {
-      const r = await api.webhooks.rotateSecret(endpoint!.id);
+  // Rotate and Delete confirmed offline wait for the connection; Cancel, closing or leaving the page takes them back
+  // (see lib/takeBack.ts). A rotation is recorded as in flight only once it is actually sent.
+  const rotate = useDiscardableMutation({
+    mutationFn: async (at: { userId: string; endpointId: string; flight?: number }) => {
+      at.flight = beginRotation(at.endpointId);
+      const r = await api.webhooks.rotateSecret(at.endpointId);
       // A 2xx without a usable secret means the rotation probably committed but its only copy was lost.
       if (typeof r?.secret !== "string" || !r.secret) throw new Error("The server answered without the new secret.");
       return r;
     },
-    onMutate: () => ({ userId, endpointId: endpoint!.id, flight: beginRotation(endpoint!.id) }),
-    onSuccess: (r, _, at) => {
+    onSuccess: (r, at) => {
+      if (at.flight === undefined) return;
       void client.invalidateQueries({ queryKey: qk.webhooks.detail(at.endpointId) });
       const here = live.current.mounted && live.current.userId === at.userId && live.current.endpointId === at.endpointId;
       const generation = endRotation(at.userId, at.endpointId, at.flight, here ? "shown" : "unseen");
@@ -155,8 +160,8 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
       setSecretNotShown(false);
       setConfirm(null);
     },
-    onError: (e, _, at) => {
-      if (!at) return;
+    onError: (e, at) => {
+      if (at.flight === undefined) return;
       // A definite refusal leaves the old secret in force. Otherwise the server may hold a secret nobody has seen.
       const unknown = rotateOutcome(e) === "unknown";
       if (unknown) void client.invalidateQueries({ queryKey: qk.webhooks.detail(at.endpointId) });
@@ -169,13 +174,13 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
     !!endpoint && !!shown && shown.userId === userId && shown.endpointId === endpoint.id && known.pending === 0 && !known.doubt && shown.generation === known.generation;
   const secret = usable ? shown.value : undefined;
   const { leaving, dialog } = useUnsavedChanges(
-    !same(draft, base) || rotate.isPending,
-    rotate.isPending
+    !same(draft, base) || (rotate.isPending && !rotate.isPaused),
+    rotate.isPending && !rotate.isPaused
       ? "The secret is still being rotated. If you leave now, the new secret can't be shown and you will have to rotate it again."
       : "Your unsaved endpoint changes will be lost.",
   );
-  const remove = useMutation({
-    mutationFn: () => api.webhooks.remove(endpoint!.id),
+  const remove = useDiscardableMutation({
+    mutationFn: (_: void) => api.webhooks.remove(endpoint!.id),
     onSuccess: () => {
       client.removeQueries({ queryKey: qk.webhooks.detail(endpoint!.id) });
       client.setQueryData<List<PublicWebhookEndpoint>>(qk.webhooks.list, (list) => list && ({ ...list, items: list.items.filter((item) => item.id !== endpoint!.id) }));
@@ -185,6 +190,9 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
       void navigate({ to: "/webhooks" });
     },
   });
+  const closeConfirm = () => setConfirm(null);
+  const rotateGuard = useTakeBack(confirm === "rotate", [rotate], closeConfirm);
+  const removeGuard = useTakeBack(confirm === "delete", [remove], closeConfirm);
   const test = useMutation({
     mutationFn: async ({ secret }: { secret: string | undefined; signedAs?: { userId: string; endpointId: string; generation: number } }) => {
       const key = `test-${crypto.randomUUID()}`;
@@ -516,21 +524,25 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
       {endpoint && (
         <Dialog
           open={confirm === "rotate"}
-          onClose={() => setConfirm(null)}
+          onClose={rotateGuard.close}
           title="Rotate the signing secret?"
           description="A new secret is made and shown once. Requests signed with the old one are rejected from now on, so update the sender right away."
           footer={
             <>
-              <Button variant="ghost" onClick={() => setConfirm(null)}>
+              <Button variant="ghost" disabled={rotateGuard.sending} onClick={rotateGuard.close}>
                 Cancel
               </Button>
-              <Button variant="danger" loading={rotate.isPending} onClick={() => rotate.mutate()}>
+              <Button variant="danger" loading={rotate.isPending} onClick={() => rotateGuard.once(() => rotate.mutate({ userId, endpointId: endpoint.id }))}>
                 {rotate.error && rotateOutcome(rotate.error) === "unknown" ? "Rotate again" : "Rotate"}
               </Button>
             </>
           }
         >
-          {!rotate.error ? (
+          {rotate.isPaused ? (
+            <p role="status" className="m-0 text-[13px] text-subtle">
+              You're offline. The secret will be rotated when you're back online. Cancel to keep the current one.
+            </p>
+          ) : !rotate.error ? (
             <p className="m-0 text-[13px]">The old secret stops working immediately.</p>
           ) : rotateOutcome(rotate.error) === "not-rotated" ? (
             <p role="alert" className="m-0 text-[13px] text-danger">
@@ -547,21 +559,25 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
       {endpoint && (
         <Dialog
           open={confirm === "delete"}
-          onClose={() => setConfirm(null)}
+          onClose={removeGuard.close}
           title={`Delete “${endpoint.name}”?`}
           description="Its URL stops accepting requests and its delivery history is no longer shown."
           footer={
             <>
-              <Button variant="ghost" onClick={() => setConfirm(null)}>
+              <Button variant="ghost" disabled={removeGuard.sending} onClick={removeGuard.close}>
                 Cancel
               </Button>
-              <Button variant="danger" loading={remove.isPending} onClick={() => remove.mutate()}>
+              <Button variant="danger" loading={remove.isPending} onClick={() => removeGuard.once(() => remove.mutate())}>
                 Delete
               </Button>
             </>
           }
         >
-          {remove.error ? <p role="alert" className="m-0 text-[13px] text-danger">{errorMessage(remove.error)}</p> : <p className="m-0 text-[13px]">This can't be undone.</p>}
+          {remove.isPaused ? (
+            <p role="status" className="m-0 text-[13px] text-subtle">
+              You're offline. “{endpoint.name}” will be deleted when you're back online. Cancel to keep it.
+            </p>
+          ) : remove.error ? <p role="alert" className="m-0 text-[13px] text-danger">{errorMessage(remove.error)}</p> : <p className="m-0 text-[13px]">This can't be undone.</p>}
         </Dialog>
       )}
       {dialog}

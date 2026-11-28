@@ -32,7 +32,7 @@ import { InboxUnreadContext } from "./useMarkRead.ts";
 import { NewGroupDialog } from "./NewGroupDialog.tsx";
 import { NewBotDialog } from "../bots/NewBotDialog.tsx";
 import { ArchivedColumn } from "../bots/ArchivedBots.tsx";
-import { DeleteBotDialog, useBotArchive } from "../bots/archive.tsx";
+import { DeleteBotDialog, useBotArchive, useBotLifecycles } from "../bots/archive.tsx";
 
 /** Opens the new-chat dialog from anywhere under /chats. */
 const NewChatContext = createContext<() => void>(() => {});
@@ -343,6 +343,7 @@ function Sections({
   }, [others, shared, chatInfo, q]);
   const { mayManage } = useViewer();
   const { archive } = useBotArchive();
+  const pendingLifecycles = useBotLifecycles();
   const [deleting, setDeleting] = useState<Bot | null>(null);
   const navigate = useNavigate();
   const openDetails = useCallback((bot: Bot) => void navigate({ to: "/chats/bots/$botId", params: { botId: bot.id } }), [navigate]);
@@ -376,6 +377,7 @@ function Sections({
           computer={r.bot ? computers.get(r.bot.id) : undefined}
           active={(!!r.conversation && pathname === `/chats/${r.conversation.id}`) || (!!r.bot && pathname === `/chats/bots/${r.bot.id}`)}
           manage={!!r.bot && mayManage(r.bot.createdBy)}
+          lifecycleBusy={!!r.bot && pendingLifecycles.has(r.bot.id)}
           onDetails={openDetails}
           onArchive={archive.mutate}
           onDelete={setDeleting}
@@ -431,6 +433,7 @@ interface BotListItemProps {
   computer?: Computer;
   active: boolean;
   manage: boolean;
+  lifecycleBusy: boolean;
   onDetails: (bot: Bot) => void;
   onArchive: (bot: Bot) => void;
   onDelete: (bot: Bot) => void;
@@ -442,7 +445,7 @@ interface BotListItemProps {
  * bot, chat, computer, request count, highlight or permission changes.
  * The "Working" indicator comes from its own subscription (useWorkingBots).
  */
-const BotListItem = memo(function BotListItem({ botsKnown, bot, conversation, requests, computer, active, manage, onDetails, onArchive, onDelete }: BotListItemProps) {
+const BotListItem = memo(function BotListItem({ botsKnown, bot, conversation, requests, computer, active, manage, lifecycleBusy, onDetails, onArchive, onDelete }: BotListItemProps) {
   const row = <BotRow botsKnown={botsKnown} bot={bot} conversation={conversation} requests={requests} computer={computer} active={active} />;
   if (!bot) return <div>{row}</div>;
   return (
@@ -471,7 +474,7 @@ const BotListItem = memo(function BotListItem({ botsKnown, bot, conversation, re
             }
             items={[
               { label: "Bot details", onSelect: () => onDetails(bot) },
-              { label: "Archive", onSelect: () => onArchive(bot) },
+              { label: "Archive", disabled: lifecycleBusy, onSelect: () => onArchive(bot) },
               { label: "Delete permanently…", danger: true, separatorBefore: true, onSelect: () => onDelete(bot) },
             ]}
           />

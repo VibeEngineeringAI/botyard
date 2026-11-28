@@ -1,10 +1,12 @@
 import { Link, useNavigate } from "@tanstack/react-router";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import type { Bot, ConversationInput } from "@botyard/core";
+import type { Bot, Conversation, ConversationInput } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
+import { useDiscardableMutation } from "../../lib/discardable.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useTakeBack } from "../../lib/takeBack.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { BotAvatar, Button, Checkbox, Dialog, EmptyState, Field, Icon, Input, QueryState, useToast } from "../../ui/index.ts";
 import { checkRecipients, parseEmails, recipientProblem, unknownAddresses, useDirectory } from "./people.ts";
@@ -26,8 +28,14 @@ export { parseEmails };
 /**
  * Start a group chat with several bots (and, optionally, other people). A chat
  * with one bot is that bot: it is started from the chat list, not from here.
+ * Each opening gets its own instance, so a create already sent from an earlier
+ * opening reports as a toast and never closes a later draft or navigates.
  */
 export function NewGroupDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  return open ? <NewGroupDialogOpen onClose={onClose} /> : null;
+}
+
+function NewGroupDialogOpen({ onClose }: { onClose: () => void }) {
   const bots = useBots();
   const navigate = useNavigate();
   const client = useQueryClient();
@@ -41,35 +49,32 @@ export function NewGroupDialog({ open, onClose }: { open: boolean; onClose: () =
   const emailField = useRef<HTMLInputElement>(null);
   const { user, isAdmin } = useViewer();
   // Only admins pick from the user list, and only once the dialog is open.
-  const directory = useDirectory(open);
+  const directory = useDirectory(true);
   const toast = useToast();
 
-  const reset = () => {
-    setPeopleIds([]);
-    setPeopleEmails("");
-    setCheckShown(false);
-    setPicked([]);
-    setName("");
-    setTurns(3);
-  };
-  const close = () => {
-    create.reset();
-    reset();
-    onClose();
-  };
-
-  const create = useMutation({
+  // A group created offline is taken back by Cancel, closing or leaving the page (see lib/takeBack.ts).
+  const create = useDiscardableMutation({
     mutationFn: (input: NewConversation) => api.conversations.create(input),
-    onSuccess: (c, input) => {
+    onSuccess: (c: Conversation, input) => {
       const asked = (input.memberIds?.length ?? 0) + (input.memberEmails?.length ?? 0);
       if (asked > 0 && (c.memberIds?.length ?? 0) < asked) {
         toast.error("The group was created, but not everyone you listed was added. Add them from the group's side panel.");
       }
       void client.invalidateQueries({ queryKey: qk.conversations.list });
-      close();
+      if (!guard.shown.current) {
+        toast.success(`${c.title || "The group"} was created.`);
+        return;
+      }
+      done();
       void navigate({ to: "/chats/$conversationId", params: { conversationId: c.id } });
     },
+    onError: (err) => {
+      if (!guard.shown.current) toast.error(`The group was not created. ${errorMessage(err)}`);
+    },
   });
+  const done = () => onClose();
+  const guard = useTakeBack(true, [create], done);
+  const close = guard.close;
 
   const toggle = (id: string) => setPicked((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
   // A bot archived while the dialog is open drops out of the list: it no longer counts, and isn't sent.
@@ -95,25 +100,28 @@ export function NewGroupDialog({ open, onClose }: { open: boolean; onClose: () =
       emailField.current?.focus();
       return;
     }
-    create.mutate({ kind: "group", botIds: chosen, title: name.trim() || undefined, maxBotTurns: turns, ...peopleInput() });
+    guard.once(() => create.mutate({ kind: "group", botIds: chosen, title: name.trim() || undefined, maxBotTurns: turns, ...peopleInput() }));
   };
 
   return (
     <Dialog
-      open={open}
+      open
       onClose={close}
       title="New group"
       onSubmit={submit}
       footer={
         <>
-          <Button onClick={close}>Cancel</Button>
+          <Button disabled={guard.sending} onClick={close}>
+            Cancel
+          </Button>
           <Button type="submit" variant="primary" disabled={!valid} loading={create.isPending}>
             Create group
           </Button>
         </>
       }
     >
-      <div className="flex flex-col gap-4">
+      {/* What was confirmed is what is sent: the draft is locked while it waits or is on its way. Cancel is in the footer. */}
+      <fieldset disabled={create.isPending} className="m-0 flex min-w-0 flex-col gap-4 border-0 p-0">
         <fieldset className="m-0 flex flex-col gap-1 border-0 p-0">
           <legend className="mb-1.5 text-[13px] font-medium">Pick two or more bots</legend>
           <QueryState
@@ -226,8 +234,13 @@ export function NewGroupDialog({ open, onClose }: { open: boolean; onClose: () =
             )}
         </fieldset>
 
+        {create.isPaused && (
+          <p role="status" className="m-0 text-[13px] text-subtle">
+            You're offline. The group will be created when you're back online. Cancel to not create it.
+          </p>
+        )}
         {create.error && <AddressErrors error={create.error} emails={create.variables?.memberEmails ?? []} />}
-      </div>
+      </fieldset>
     </Dialog>
   );
 }

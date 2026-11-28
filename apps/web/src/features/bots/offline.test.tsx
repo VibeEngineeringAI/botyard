@@ -16,7 +16,7 @@ import { testAdmin } from "../../test/viewers.ts";
 import { ToastProvider } from "../../ui/index.ts";
 import { atlas } from "../models/testkit.ts";
 import { DeleteBotDialog } from "./archive.tsx";
-import { useDiscardableMutation } from "./discardable.ts";
+import { useDiscardableMutation } from "../../lib/discardable.ts";
 import { resetFetch } from "./testApi.ts";
 
 interface World {
@@ -500,6 +500,114 @@ describe("Already sent", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(await screen.findByRole("button", { name: "Undo" })).toBeTruthy();
     expect(srv.writes).toEqual([`POST /api/bots/${atlas.id}/archive`]);
+  });
+
+  it("B5: a Delete already sent for bot A does not close bot B's dialog or call onDeleted", async () => {
+    const quill: Bot = { ...atlas, id: "bot_quill", name: "Quill", glyph: "triangle", color: "#16856B" };
+    const srv = server();
+    const deleted: string[] = [];
+    function Page() {
+      const [target, setTarget] = useState<Bot | null>(null);
+      return (
+        <>
+          <button type="button" onClick={() => setTarget(atlas)}>
+            Delete Atlas…
+          </button>
+          <button type="button" onClick={() => setTarget(quill)}>
+            Delete Quill…
+          </button>
+          <button type="button" onClick={() => setTarget(null)}>
+            Hide
+          </button>
+          <DeleteBotDialog bot={target ?? undefined} open={!!target} onClose={() => setTarget(null)} onDeleted={(b) => deleted.push(b.id)} />
+        </>
+      );
+    }
+    const root = createRootRoute({ component: () => <Outlet /> });
+    const router = createRouter({
+      routeTree: root.addChildren([createRoute({ getParentRoute: () => root, path: "/", component: Page })]),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ToastProvider>
+          <ViewerProvider user={testAdmin}>
+            <RouterProvider router={router as never} />
+          </ViewerProvider>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = await openDialog();
+    srv.hold(`DELETE /api/bots/${atlas.id}`);
+    await userEvent.click(within(dialog).getByRole("button", { name: "Delete Atlas" }));
+    await waitFor(() => expect(srv.writes).toEqual([`DELETE /api/bots/${atlas.id}`]));
+
+    await userEvent.click(screen.getByRole("button", { name: "Hide" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await userEvent.click(screen.getByRole("button", { name: "Delete Quill…" }));
+    const quillDialog = await screen.findByRole("dialog", { name: "Delete Quill permanently?" });
+
+    await act(async () => srv.release());
+    expect(await screen.findByText("Atlas deleted. Its computer and saved files are gone.")).toBeTruthy();
+    expect(screen.queryByRole("dialog", { name: "Delete Quill permanently?" })).toBe(quillDialog);
+    expect(deleted).toEqual([]);
+    expect(srv.writes).toEqual([`DELETE /api/bots/${atlas.id}`]);
+    gone(srv.world);
+  });
+
+  it("B5: a failing Delete for bot A shows a toast instead of an alert inside bot B's dialog", async () => {
+    const quill: Bot = { ...atlas, id: "bot_quill", name: "Quill", glyph: "triangle", color: "#16856B" };
+    const srv = server();
+    function Page() {
+      const [target, setTarget] = useState<Bot | null>(null);
+      return (
+        <>
+          <button type="button" onClick={() => setTarget(atlas)}>
+            Delete Atlas…
+          </button>
+          <button type="button" onClick={() => setTarget(quill)}>
+            Delete Quill…
+          </button>
+          <button type="button" onClick={() => setTarget(null)}>
+            Hide
+          </button>
+          <DeleteBotDialog bot={target ?? undefined} open={!!target} onClose={() => setTarget(null)} />
+        </>
+      );
+    }
+    const root = createRootRoute({ component: () => <Outlet /> });
+    const router = createRouter({
+      routeTree: root.addChildren([createRoute({ getParentRoute: () => root, path: "/", component: Page })]),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ToastProvider>
+          <ViewerProvider user={testAdmin}>
+            <RouterProvider router={router as never} />
+          </ViewerProvider>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = await openDialog();
+    srv.hold(`DELETE /api/bots/${atlas.id}`, true);
+    await userEvent.click(within(dialog).getByRole("button", { name: "Delete Atlas" }));
+    await waitFor(() => expect(srv.writes).toEqual([`DELETE /api/bots/${atlas.id}`]));
+
+    await userEvent.click(screen.getByRole("button", { name: "Hide" }));
+    await userEvent.click(screen.getByRole("button", { name: "Delete Quill…" }));
+    const quillDialog = await screen.findByRole("dialog", { name: "Delete Quill permanently?" });
+
+    await act(async () => srv.release());
+    await act(async () => new Promise((r) => setTimeout(r, 20)));
+    expect(within(quillDialog).queryByRole("alert")).toBeNull();
+    expect(await screen.findByText("Atlas was not deleted. The server is busy.")).toBeTruthy();
+    expect(screen.queryByRole("dialog", { name: "Delete Quill permanently?" })).toBe(quillDialog);
+    intact(srv.world);
   });
 });
 

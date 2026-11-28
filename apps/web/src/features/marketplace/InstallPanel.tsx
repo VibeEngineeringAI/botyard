@@ -4,6 +4,7 @@ import { errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { BotAvatar, Button, Dialog, Field, Icon, Input, SectionLabel, useToast } from "../../ui/index.ts";
 import { useViewer } from "../../lib/viewer.tsx";
+import { useTakeBack } from "../../lib/takeBack.ts";
 import { useInstallGrants, useInstallMutation, useUninstallMutation } from "./hooks.ts";
 import { afterRemovalMessage, GrantList, installedIds, RemovalDetails } from "./Removal.tsx";
 import { activeBots } from "../bots/archive.tsx";
@@ -22,10 +23,11 @@ import {
   versionActionLabel,
   versionChange,
   type InstallFormState,
+  type InstallGrants,
   type ItemDetail,
   type MemberState,
 } from "./logic.ts";
-import type { Bot } from "@botyard/core";
+import type { Bot, PublicInstall } from "@botyard/core";
 
 export interface InstallPanelProps {
   item: ItemDetail;
@@ -62,7 +64,27 @@ export function InstallPanel({ item, members, bots, viaBundleName, delisted = fa
   const targetVersion = usingCatalog ? item.version : undefined;
   const view = useMemo(() => formView(item, usingCatalog), [item, usingCatalog]);
   const save = useInstallMutation(item.id);
-  const remove = useUninstallMutation(item.id);
+  // The outcome is reported from the mutation itself, so an uninstall already sent when the panel goes away still
+  // says how it ended. The confirmation stays open until it answers, so one confirmed offline can still be cancelled;
+  // closing it or leaving the page takes it back (see lib/takeBack.ts).
+  const remove = useUninstallMutation(item.id, {
+    // Read just before the request goes out, not when it was confirmed: it may have waited for the connection.
+    prepare: async ({ before }: { before: PublicInstall; shown: InstallGrants | undefined }) =>
+      !authored && before.type === "bundle" ? await installedIds() : undefined,
+    onSuccess: (listedBefore, { before, shown }) => {
+      setConfirmUninstall(false);
+      void (async () => {
+        toast.success(authored ? `${item.name} removed from Marketplace.` : await afterRemovalMessage(item.name, before, shown, botName, listedBefore));
+        onDone?.();
+        if (authored) void navigate({ to: "/marketplace", search: { tab: "skill" } });
+      })();
+    },
+    // While the confirmation is open the error is shown there.
+    onError: (err) => {
+      if (!removeGuard.shown.current) toast.error(`${item.name} was not ${authored ? "removed" : "uninstalled"}. ${errorMessage(err)}`);
+    },
+  });
+  const removeGuard = useTakeBack(confirmUninstall, [remove], () => setConfirmUninstall(false));
   // Members put items only on the bots they manage and never on all bots; only an admin decides for other people's
   // bots. A skill published by a workspace bot stays published with no bots; removing it unpublishes it.
   const authored = item.source === BOT_SOURCE;
@@ -182,7 +204,7 @@ export function InstallPanel({ item, members, bots, viaBundleName, delisted = fa
         ? `Fill in ${joinNames(missing.map((s) => s.label))} to install ${item.name}.`
         : null
     : null;
-  const serverError = save.error ? errorMessage(save.error) : remove.error ? errorMessage(remove.error) : null;
+  const serverError = save.error ? errorMessage(save.error) : null;
 
   // Uninstall needs the server's preview, so the confirmation says what will remain. Authored skills keep their own flow.
   const preview = report?.uninstall;
@@ -504,35 +526,24 @@ export function InstallPanel({ item, members, bots, viaBundleName, delisted = fa
 
       <Dialog
         open={confirmUninstall}
-        onClose={() => setConfirmUninstall(false)}
+        onClose={removeGuard.close}
         title={authored ? `Remove ${item.name} from Marketplace?` : keepsOthers ? `Remove ${item.name}'s own install?` : `Uninstall ${item.name}?`}
         footer={
           <>
-            <Button onClick={() => setConfirmUninstall(false)}>Cancel</Button>
+            <Button disabled={removeGuard.sending} onClick={removeGuard.close}>
+              Cancel
+            </Button>
             <Button
               variant="primary"
               className="border-danger bg-danger"
               loading={remove.isPending}
               disabled={!removalReady || (!authored && !preview?.allowed)}
-              onClick={() => {
-                setConfirmUninstall(false);
-                save.reset();
-                const before = install!;
-                const shown = report;
-                // mutateAsync, not per-call callbacks: the page may unmount this panel when the install disappears,
-                // and the outcome must still be reported.
-                void (async () => {
-                  const listedBefore = !authored && before.type === "bundle" ? await installedIds() : undefined;
-                  try {
-                    await remove.mutateAsync();
-                  } catch {
-                    return; // Shown as `remove.error`.
-                  }
-                  toast.success(authored ? `${item.name} removed from Marketplace.` : await afterRemovalMessage(item.name, before, shown, botName, listedBefore));
-                  onDone?.();
-                  if (item.source === BOT_SOURCE) void navigate({ to: "/marketplace", search: { tab: "skill" } });
-                })();
-              }}
+              onClick={() =>
+                removeGuard.once(() => {
+                  save.reset();
+                  remove.mutate({ before: install!, shown: report });
+                })
+              }
             >
               {authored || keepsOthers ? "Remove" : "Uninstall"}
             </Button>
@@ -558,6 +569,16 @@ export function InstallPanel({ item, members, bots, viaBundleName, delisted = fa
               <RemovalDetails report={report} itemId={item.id} botName={botName} onNavigate={() => setConfirmUninstall(false)} />
             )}
           </div>
+        )}
+        {remove.isPaused && (
+          <p role="status" className="m-0 mt-3 text-[13px] text-subtle">
+            You're offline. {item.name} will be {authored ? "removed" : "uninstalled"} when you're back online. Cancel to keep it.
+          </p>
+        )}
+        {remove.error && (
+          <p role="alert" className="m-0 mt-3 text-[13px] text-danger">
+            {errorMessage(remove.error)}
+          </p>
         )}
       </Dialog>
     </form>
