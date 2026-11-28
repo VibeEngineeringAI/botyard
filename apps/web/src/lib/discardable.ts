@@ -31,10 +31,15 @@ interface Call<V> {
   ticket: Ticket;
 }
 
-export interface DiscardableOptions<D, V> {
+export interface DiscardableOptions<D, V, P = undefined> {
   /** Lets other components find these calls in the mutation cache (e.g. `useIsMutating`); each entry's variables are `{ vars, ticket }`. */
   mutationKey?: MutationKey;
-  mutationFn: (vars: V) => Promise<D>;
+  /**
+   * Work done once the call starts but before its request (e.g. a read it needs). The call can still be discarded
+   * while this runs; if it is, `mutationFn` is never called. Its result is passed to `mutationFn`.
+   */
+  prepare?: (vars: V) => Promise<P>;
+  mutationFn: (vars: V, prepared: P) => Promise<D>;
   onSuccess?: (data: D, vars: V) => void;
   onError?: (error: Error, vars: V) => void;
 }
@@ -65,7 +70,7 @@ export interface CallHandle {
  */
 export type DiscardResult = "discarded" | "sent" | "idle";
 
-export function useDiscardableMutation<D, V>({ mutationKey, mutationFn, onSuccess, onError }: DiscardableOptions<D, V>) {
+export function useDiscardableMutation<D, V, P = undefined>({ mutationKey, prepare, mutationFn, onSuccess, onError }: DiscardableOptions<D, V, P>) {
   const client = useQueryClient();
   const live = useRef(new Set<Ticket>());
   const latest = useRef<Ticket | undefined>(undefined);
@@ -74,11 +79,17 @@ export function useDiscardableMutation<D, V>({ mutationKey, mutationFn, onSucces
     retry: false,
     mutationKey,
     mutationFn: async ({ vars, ticket }) => {
-      if (ticket.state === "discarded") throw new Discarded();
-      ticket.state = "sent";
-      ticket.unwatch?.();
+      // A function, so the check after `prepare` is not narrowed away: discard() can change the state meanwhile.
+      const check = () => {
+        if (ticket.state === "discarded") throw new Discarded();
+      };
       try {
-        return await mutationFn(vars);
+        check();
+        const prepared = prepare ? await prepare(vars) : (undefined as P);
+        check();
+        ticket.state = "sent";
+        ticket.unwatch?.();
+        return await mutationFn(vars, prepared);
       } finally {
         live.current.delete(ticket);
       }

@@ -12,7 +12,7 @@ import { setFetch } from "../../lib/api.ts";
 import { goOffline, goOnline, leave, renderWithPages } from "../../test/offline.tsx";
 import { InstallPanel } from "./InstallPanel.tsx";
 import type { InstallGrants } from "./logic.ts";
-import { bots, detail, install } from "./testkit.ts";
+import { bots, detail, install, loadedMembers } from "./testkit.ts";
 
 const record = install({ itemId: "example-mcp", type: "mcp", botIds: ["bot_atlas"], installedBy: "u_admin" });
 const item = detail({ id: "example-mcp", name: "Example MCP", type: "mcp", install: record });
@@ -228,5 +228,80 @@ describe("#50 council: a slow read-back after an uninstall", () => {
     expect(screen.getByRole("region", { name: "Sheet 2" })).toBeTruthy();
     expect(closed).not.toContain(2);
     expect(writes).toEqual(["DELETE /api/installs/example-mcp"]);
+  });
+});
+
+describe("#50 review: a bundle uninstall still reading what is installed", () => {
+  const kitRecord = install({ itemId: "dev-kit", type: "bundle", botIds: "all", installedBy: "u_admin" });
+  const kit = detail({ id: "dev-kit", name: "Dev kit", type: "bundle", bundle: { items: ["example-mcp"] }, install: kitRecord });
+  const kitGrants: InstallGrants = {
+    install: kitRecord, grants: [], reach: "all", names: { "dev-kit": "Dev kit", "example-mcp": "Example MCP" },
+    uninstall: { allowed: true, effects: [{ itemId: "dev-kit", type: "bundle", before: "all", after: null, grantsAfter: [], secretsKept: [], secretsDeleted: [] }] },
+  };
+
+  /** The server: GET /api/installs is held while `held` is set, until `release()`; every DELETE is counted. */
+  function bundleServer() {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const state = { held: false, listReads: 0, deletes: 0 };
+    setFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!onlineManager.isOnline()) throw new TypeError("Failed to fetch");
+      const method = init?.method ?? "GET";
+      const path = new URL(String(input), "http://test").pathname;
+      if (method === "DELETE" && path === "/api/installs/dev-kit") {
+        state.deletes++;
+        return Response.json({ ok: true });
+      }
+      if (path === "/api/installs/dev-kit/grants") return Response.json(kitGrants);
+      if (path === "/api/installs") {
+        state.listReads++;
+        if (state.held) await gate;
+        return Response.json({ items: state.deletes ? [] : [kitRecord] });
+      }
+      return Response.json({ items: [] });
+    }) as typeof fetch);
+    return { state, release };
+  }
+
+  const renderKit = () => {
+    const r = renderWithPages(<InstallPanel item={kit} members={loadedMembers([item])} bots={bots} />);
+    clients.push(r.client);
+    return r;
+  };
+  async function confirmKitOffline() {
+    const button = (await screen.findByRole("button", { name: "Uninstall" })) as HTMLButtonElement;
+    await waitFor(() => expect(button.disabled).toBe(false));
+    await userEvent.click(button);
+    const dialog = await screen.findByRole("dialog", { name: "Uninstall Dev kit?" });
+    await waitFor(() => expect(within(dialog).queryByText("Checking what else installs it…")).toBeNull());
+    goOffline();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Uninstall" }));
+    return dialog;
+  }
+
+  it("leaving before the DELETE is sent takes it back, even while the pre-delete read is pending", async () => {
+    const srv = bundleServer();
+    const { router } = renderKit();
+    await confirmKitOffline();
+    srv.state.held = true;
+    const readsBefore = srv.state.listReads;
+    await act(async () => onlineManager.setOnline(true));
+    await waitFor(() => expect(srv.state.listReads).toBe(readsBefore + 1));
+    await leave(router);
+    await screen.findByText("Somewhere else");
+    await act(async () => {
+      srv.release();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(srv.state.deletes).toBe(0);
+  });
+
+  it("left alone, it is sent once and reported", async () => {
+    const srv = bundleServer();
+    const { client } = renderKit();
+    await confirmKitOffline();
+    await goOnline(client);
+    expect(srv.state.deletes).toBe(1);
+    expect(await screen.findByText(/^Dev kit uninstalled\./)).toBeTruthy();
   });
 });

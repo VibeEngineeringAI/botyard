@@ -386,12 +386,8 @@ describe("MarketplaceItemRoute narrow-screen non-authored uninstall", () => {
     await waitFor(() => expect(srv.detailGets("example-mcp")).toBeGreaterThanOrEqual(2));
     expect(screen.queryByText(/Example MCP uninstalled/)).toBeNull();
 
-    // Close the previous sheet if it stayed open while awaiting readback, then open a fresh sheet.
-    const lingeringSheet = screen.queryByRole("dialog");
-    if (lingeringSheet) {
-      await userEvent.click(within(lingeringSheet).getByRole("button", { name: "Close" }));
-      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    }
+    // The sheet that asked closed when the DELETE answered, before the readback; then a fresh sheet is opened.
+    expect(screen.queryByRole("dialog")).toBeNull();
 
     await userEvent.click(await screen.findByRole("button", { name: "Install" }));
     const freshSheet = (await screen.findByRole("dialog", { name: "Install on bots" })) as HTMLDialogElement;
