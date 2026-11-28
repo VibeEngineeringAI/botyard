@@ -99,8 +99,10 @@ describe("RoutineEditor", () => {
     renderWithProviders(<RoutineEditor routine={routine} />);
     const runs = await screen.findByRole("table", { name: "Runs" });
     expect(await within(runs).findByText("Three PRs merged.")).toBeTruthy();
-    expect(within(runs).getAllByRole("link", { name: "Open conversation" })).toHaveLength(1);
-    expect(within(runs).getByText("Conversation deleted after 30 days")).toBeTruthy();
+    // Past 30 days the server may not have swept it yet: keep the link, only warn.
+    expect(within(runs).getAllByRole("link", { name: "Open conversation" })).toHaveLength(2);
+    expect(within(runs).getByText("May be deleted (kept 30 days)")).toBeTruthy();
+    expect(within(runs).queryByText("Conversation deleted after 30 days")).toBeNull();
     expect(within(runs).getAllByText("1m 52s").length).toBe(2);
     await user.click(screen.getByRole("button", { name: "Load older runs" }));
     expect(await within(runs).findByText("The model timed out.")).toBeTruthy();
@@ -116,6 +118,7 @@ describe("RoutineEditor", () => {
     renderWithProviders(<RoutineEditor routine={routine} />);
     await user.click(await screen.findByRole("button", { name: "Delete routine" }));
     expect(api.calls.some((c) => c.method === "DELETE")).toBe(false);
+    expect(within(screen.getByRole("dialog")).getByText(/Conversations from past runs are kept, under Run conversations/)).toBeTruthy();
     await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
     expect(await screen.findByText("Deleted “Morning brief”.")).toBeTruthy();
   });
