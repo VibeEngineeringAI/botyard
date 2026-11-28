@@ -8,6 +8,7 @@ import { clickableUrl } from "../../lib/remoteMedia.ts";
 import { BotAvatar, Button, Drawer, Icon, IconButton, Menu, SafeImage, Spinner, useToast, UserAvatar } from "../../ui/index.ts";
 import { ImageInsideLink } from "../../ui/SafeImage.tsx";
 import { DetailKey, useDetailOpen } from "./detailState.ts";
+import { ApprovalAnchor } from "./ApprovalAnchor.tsx";
 import { ApprovalCard } from "./ApprovalCard.tsx";
 import { answerModel } from "./modelInfo.ts";
 import { ToolCall, type ToolContext } from "./ToolCall.tsx";
@@ -444,18 +445,24 @@ function PartView({
     default: {
       const view = toToolView(part);
       if (!view) return null; // data-* and future part types are not shown.
-      if (view.approval && (view.state === "approval-requested" || view.state === "approval-responded")) {
-        return (
-          <ApprovalCard
-            view={view}
-            botName={botName}
-            computerName={ctx.computerName}
-            blockedReason={ctx.bot?.archived ? `Restore ${ctx.bot.name} to answer this.` : ctx.approvalsBlocked}
-            onRespond={(ok) => (onApproval ? onApproval(view, ok) : Promise.reject(new Error("Approvals aren't available here.")))}
-          />
-        );
-      }
-      return <ToolCall view={view} ctx={ctx} />;
+      if (!view.approval) return <ToolCall view={view} ctx={ctx} />;
+      const deciding = view.state === "approval-requested" || view.state === "approval-responded";
+      // The anchor stays for the call's whole life, so keyboard focus survives the card becoming the finished call.
+      return (
+        <ApprovalAnchor label={`Approval for ${view.title ?? view.name}`} resolved={!deciding}>
+          {deciding ? (
+            <ApprovalCard
+              view={view}
+              botName={botName}
+              computerName={ctx.computerName}
+              blockedReason={ctx.bot?.archived ? `Restore ${ctx.bot.name} to answer this.` : ctx.approvalsBlocked}
+              onRespond={(ok) => (onApproval ? onApproval(view, ok) : Promise.reject(new Error("Approvals aren't available here.")))}
+            />
+          ) : (
+            <ToolCall view={view} ctx={ctx} />
+          )}
+        </ApprovalAnchor>
+      );
     }
   }
 }

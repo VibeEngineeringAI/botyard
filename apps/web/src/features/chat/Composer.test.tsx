@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ViewerProvider } from "../../lib/viewer.tsx";
@@ -83,6 +83,137 @@ describe("Composer", () => {
     await userEvent.keyboard("{Tab}");
     await userEvent.type(box, "{Enter}");
     expect(onSend).toHaveBeenCalledWith({ text: "@Wren ask @Atlas", mentions: [wren.id, atlas.id], useComputer: undefined });
+  });
+
+  it("picks a bot with the mouse, keeps the caret in the box, and sends with the Send button", async () => {
+    const onSend = vi.fn();
+    render(<Composer targetName="Launch room" group mentionable={[atlas, juno, wren]} busy={false} onSend={onSend} onStop={vi.fn()} />);
+    const box = screen.getByLabelText<HTMLTextAreaElement>("Message Launch room");
+    await userEvent.type(box, "ask @j");
+    await userEvent.click(screen.getByRole("option", { name: /Juno/ }));
+    expect(box.value).toBe("ask @Juno ");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(document.activeElement).toBe(box);
+    await userEvent.type(box, "now");
+    expect(box.value).toBe("ask @Juno now");
+    await userEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(onSend).toHaveBeenCalledWith({ text: "ask @Juno now", mentions: [juno.id], useComputer: undefined });
+  });
+
+  it("leaves the caret right after a name picked in the middle of the text", async () => {
+    render(<Composer targetName="Launch room" group mentionable={[atlas, juno, wren]} busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
+    const box = screen.getByLabelText<HTMLTextAreaElement>("Message Launch room");
+    await userEvent.type(box, "ask  please");
+    await userEvent.type(box, "@j", { initialSelectionStart: 4, initialSelectionEnd: 4 });
+    // Checked in the same task as the click: nothing may be typed at the end before the caret moves.
+    const option = screen.getByRole("option", { name: /Juno/ });
+    fireEvent.mouseDown(option);
+    fireEvent.click(option);
+    expect(document.activeElement).toBe(box);
+    expect(box.selectionStart).toBe("ask @Juno ".length);
+    await userEvent.keyboard("now");
+    expect(box.value).toBe("ask @Juno now please");
+  });
+
+  it.each(["Ops $&", "Ops $1", "Ops $$", "Ops $`", "Ops $'", "Équipe $<x>"])("inserts the picked name %s exactly as written", async (name) => {
+    const odd = { ...juno, id: "b_odd", name };
+    const onSend = vi.fn();
+    render(<Composer targetName="Launch room" group mentionable={[atlas, odd]} busy={false} onSend={onSend} onStop={vi.fn()} />);
+    const box = screen.getByLabelText<HTMLTextAreaElement>("Message Launch room");
+    const prefix = name.slice(0, 2).toLowerCase();
+    await userEvent.type(box, "hi  there");
+    await userEvent.type(box, `@${prefix}`, { initialSelectionStart: 3, initialSelectionEnd: 3 });
+    const option = screen.getByRole("option", { name: new RegExp(name.slice(0, 3)) });
+    fireEvent.mouseDown(option);
+    fireEvent.click(option);
+    expect(box.value).toBe(`hi @${name}  there`);
+    expect(box.selectionStart).toBe(`hi @${name} `.length);
+    await userEvent.keyboard("go{Enter}");
+    expect(onSend).toHaveBeenCalledWith({ text: `hi @${name} go there`, mentions: [odd.id], useComputer: undefined });
+  });
+
+  it("picks a bot on a click that comes without a mousedown, as from a screen reader or voice control", async () => {
+    render(<Composer targetName="Atlas" mentionable={[juno, wren]} bot={atlas} busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
+    const box = screen.getByLabelText<HTMLTextAreaElement>("Message Atlas");
+    await userEvent.type(box, "@j");
+    fireEvent.click(screen.getByRole("option", { name: /Juno/ }));
+    expect(box.value).toBe("@Juno ");
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
+  it("leaves Enter, Tab, arrows and Escape to an input method while it composes", async () => {
+    const onSend = vi.fn();
+    render(<Composer targetName="Atlas" mentionable={[juno, wren]} bot={atlas} busy={false} onSend={onSend} onStop={vi.fn()} />);
+    const box = screen.getByLabelText<HTMLTextAreaElement>("Message Atlas");
+    await userEvent.type(box, "@j");
+    fireEvent.compositionStart(box);
+    for (const key of ["ArrowDown", "Tab", "Enter", "Escape"]) {
+      expect(fireEvent.keyDown(box, { key, isComposing: true })).toBe(true);
+    }
+    // Safari sends the confirming Enter after compositionend, marked only by keyCode 229.
+    fireEvent.compositionEnd(box);
+    expect(fireEvent.keyDown(box, { key: "Enter", keyCode: 229 })).toBe(true);
+    expect(box.value).toBe("@j");
+    expect(screen.getByRole("listbox")).toBeTruthy();
+    expect(onSend).not.toHaveBeenCalled();
+
+    // Once the text is confirmed, the keys work the list again.
+    await userEvent.keyboard("{Enter}");
+    expect(box.value).toBe("@Juno ");
+    await userEvent.type(box, "日本");
+    fireEvent.keyDown(box, { key: "Enter", isComposing: true });
+    expect(onSend).not.toHaveBeenCalled();
+    await userEvent.keyboard("{Enter}");
+    expect(onSend).toHaveBeenCalledWith({ text: "@Juno 日本", mentions: [juno.id], useComputer: true });
+  });
+
+  describe("names outside ASCII", () => {
+    const equipe = { ...juno, id: "b_equipe", name: "Équipe" };
+    const kana = { ...wren, id: "b_kana", name: "ジュノ" };
+    const setup = () => {
+      const onSend = vi.fn();
+      render(<Composer targetName="Launch room" group mentionable={[atlas, equipe, kana]} busy={false} onSend={onSend} onStop={vi.fn()} />);
+      return { onSend, box: screen.getByLabelText<HTMLTextAreaElement>("Message Launch room") };
+    };
+    // What an input method does: the text arrives while composing, and the Enter that confirms it is the IME's.
+    const compose = (box: HTMLTextAreaElement, value: string) => {
+      fireEvent.compositionStart(box);
+      fireEvent.change(box, { target: { value } });
+      box.setSelectionRange(value.length, value.length);
+      fireEvent.select(box);
+      fireEvent.keyDown(box, { key: "Enter", isComposing: true });
+      fireEvent.compositionEnd(box);
+    };
+
+    it.each([
+      ["precomposed", "@\u00c9"],
+      ["decomposed", "@E\u0301"],
+    ])("keeps offering Équipe at @É typed %s through an input method, and picks it after", async (_, typed) => {
+      const { box, onSend } = setup();
+      await userEvent.type(box, "@");
+      expect(screen.getByRole("option", { name: /Équipe/ })).toBeTruthy();
+      compose(box, typed);
+      expect(box.value).toBe(typed);
+      expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["ÉquipeOps"]);
+      await userEvent.keyboard("{Enter}");
+      expect(box.value).toBe("@Équipe ");
+      await userEvent.type(box, "go{Enter}");
+      expect(onSend).toHaveBeenCalledWith({ text: "@Équipe go", mentions: [equipe.id], useComputer: undefined });
+    });
+
+    it("matches a lowercase accented prefix and replaces the whole prefix when picked by mouse", async () => {
+      const { box } = setup();
+      await userEvent.type(box, "ask @équ");
+      await userEvent.click(screen.getByRole("option", { name: /Équipe/ }));
+      expect(box.value).toBe("ask @Équipe ");
+    });
+
+    it("offers a name in kana from its first character", async () => {
+      const { box } = setup();
+      compose(box, "@ジ");
+      await userEvent.keyboard("{Tab}");
+      expect(box.value).toBe("@ジュノ ");
+    });
   });
 
   it("offers the other bots in a direct chat and sends only the ones picked from the list", async () => {

@@ -88,7 +88,12 @@ export function findMentions(text: string, bots: Bot[]): string[] {
   return found;
 }
 
-const MENTION_QUERY = /(^|\s)@([\w-]*)$/;
+// The name typed so far after an @. Letters, digits and combining marks in any script, so "@É" (typed
+// precomposed or as E plus an accent, as some input methods send it) still finds "Équipe".
+const MENTION_QUERY = /(^|\s)@([\p{L}\p{M}\p{N}_-]*)$/u;
+const MENTION_TAIL = /@[\p{L}\p{M}\p{N}_-]*$/u;
+/** Compares typed text with bot names whatever form the accents arrived in. */
+const fold = (s: string) => s.normalize("NFC").toLowerCase();
 
 /** Round icon buttons in the composer's toolbar. Their own class list, so nothing fights over the radius. */
 const roundButton =
@@ -159,10 +164,10 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
   const query = useMemo(() => {
     if (!mentionable.length) return null;
     const m = MENTION_QUERY.exec(text.slice(0, caret));
-    return m ? m[2]!.toLowerCase() : null;
+    return m ? fold(m[2]!) : null;
   }, [text, caret, mentionable.length]);
   const options = useMemo(
-    () => (query === null || dismissed === text ? [] : mentionable.filter((b) => b.name.toLowerCase().startsWith(query))),
+    () => (query === null || dismissed === text ? [] : mentionable.filter((b) => fold(b.name).startsWith(query))),
     [query, mentionable, dismissed, text],
   );
   const open = options.length > 0;
@@ -170,16 +175,27 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
 
   const pick = (b: Bot) => {
     setPicked((p) => (p.includes(b.id) ? p : [...p, b.id]));
-    const before = text.slice(0, caret).replace(/@([\w-]*)$/, `@${b.name} `);
+    // Spliced rather than String.replace, so a name holding "$&" or "$1" goes in as written.
+    const head = text.slice(0, caret);
+    const before = head.slice(0, MENTION_TAIL.exec(head)?.index ?? head.length) + `@${b.name} `;
     const next = before + text.slice(caret);
     setText(next);
     setActive(0);
-    requestAnimationFrame(() => {
-      ref.current?.focus();
-      ref.current?.setSelectionRange(before.length, before.length);
-      setCaret(before.length);
-    });
+    // Set now so the list closes on this render whatever activated the pick.
+    setCaret(before.length);
+    pendingCaret.current = before.length;
   };
+  // Put the caret after the picked name before the browser paints the new text. Waiting a frame
+  // would leave the caret at the end, where anything typed in between would land.
+  const pendingCaret = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const at = pendingCaret.current;
+    const el = ref.current;
+    if (at === null || !el) return;
+    pendingCaret.current = null;
+    el.focus();
+    el.setSelectionRange(at, at);
+  });
 
   const addFiles = (files: readonly File[]) => {
     if (!files.length || disabled) return;
@@ -253,6 +269,9 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    // While an input method is composing, Enter, Tab, arrows and Escape belong to its candidate list.
+    // Safari sends the confirming Enter after compositionend, flagged only by keyCode 229.
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (open) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
@@ -272,7 +291,7 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
       }
     }
     // On-screen keyboards have no Shift+Enter, so on touch screens Enter is a new line and the Send button sends.
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !window.matchMedia?.("(hover: none) and (pointer: coarse)").matches) {
+    if (e.key === "Enter" && !e.shiftKey && !window.matchMedia?.("(hover: none) and (pointer: coarse)").matches) {
       e.preventDefault();
       submit();
     }
@@ -367,10 +386,10 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
               id={`${listId}-${b.id}`}
               role="option"
               aria-selected={i === activeIndex}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                pick(b);
-              }}
+              // Keep focus and the caret in the textarea; the pick happens on click, which every
+              // pointer, screen reader and voice control sends, and which mousedown alone is not.
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => pick(b)}
               onMouseEnter={() => setActive(i)}
               className={cn("flex cursor-pointer items-center gap-2.5 rounded-[10px] px-2 py-1.5 touch-target", i === activeIndex && "bg-sunken")}
             >

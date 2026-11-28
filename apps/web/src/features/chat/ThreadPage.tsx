@@ -139,7 +139,7 @@ function Thread({
   const wide = useMediaQuery(BREAKPOINTS.wide);
   const [panelOpen, setPanelOpen] = useState(false);
   const computers = useComputersByBot();
-  const { chat, historyQuery, messages, pending, working, answering, assumed, busy, liveFinished, error, send, stop, retrySend, discardSend, respondToApproval } = useConversationChat(conversation.id);
+  const { chat, historyQuery, messages, pending, working, answering, assumed, busy, liveFinished, error, send, retry, stop, retrySend, discardSend, respondToApproval } = useConversationChat(conversation.id);
   // Not before the server has answered for the conversation: it may since have been closed to this person.
   // A failed older page leaves the newest messages on screen: they still count as read.
   useMarkRead(conversation.id, confirmed && (historyQuery.isSuccess || historyQuery.isFetchNextPageError));
@@ -392,7 +392,7 @@ function Thread({
               <div role="alert" className="flex flex-wrap items-center gap-2.5 rounded-panel border border-line bg-surface px-3.5 py-2.5 text-[13px]">
                 <Icon.Alert size={16} className="text-danger" />
                 <span className="flex-1">{chatErrorText(error)}</span>
-                <Button size="sm" icon={<Icon.Retry size={14} />} onClick={() => void chat.regenerate()}>
+                <Button size="sm" icon={<Icon.Retry size={14} />} onClick={retry}>
                   Retry
                 </Button>
                 <Button size="sm" variant="ghost" onClick={() => chat.clearError()}>
