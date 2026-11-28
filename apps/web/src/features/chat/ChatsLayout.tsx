@@ -1,7 +1,8 @@
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { createContext, useContext, useMemo, useState } from "react";
+import { createContext, memo, useCallback, useContext, useMemo, useState } from "react";
 import type { Bot, Computer, Conversation, ConversationListItem } from "@botyard/core";
+import { mayManage as mayManageRule } from "@botyard/core/rules";
 import { api, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { shortWhen } from "../../lib/format.ts";
@@ -67,11 +68,12 @@ export function ChatsLayout() {
   const onArchived = pathname === "/chats/archived" || (!!detailBotId && !!bots.byId.get(decodeURIComponent(detailBotId))?.archived);
   const inDetail = /^\/chats\/[^/]+/.test(pathname) && pathname !== "/chats/archived";
   const [newOpen, setNewOpen] = useState(false);
+  const openNew = useCallback(() => setNewOpen(true), []);
   return (
-    <NewChatContext.Provider value={() => setNewOpen(true)}>
+    <NewChatContext.Provider value={openNew}>
     {firstRun ? <main className="flex min-w-0 flex-1 flex-col bg-ground">
       <ColumnHeader title="Chats" />
-      <div className="flex flex-1 items-start shell:items-center"><FirstChat onCreate={() => setNewOpen(true)} /></div>
+      <div className="flex flex-1 items-start shell:items-center"><FirstChat onCreate={openNew} /></div>
     </main> : <div className="flex min-w-0 flex-1">
       <div className={cn("w-full shrink-0 border-line shell:flex shell:w-[280px] shell:border-r", inDetail ? "hidden" : "flex")}>
         {onArchived ? <ArchivedColumn /> : <ChatList pathname={pathname} lists={lists} />}
@@ -143,14 +145,30 @@ export function botChats(
   const known = new Set(bots.map((b) => b.id));
   // Archived bots leave the list (they are under "Archived"); their chats are reached from there.
   const listed = bots.filter((bot) => !bot.archived && (bot.createdBy === viewerId || bot.createdBy === undefined || direct.has(bot.id)));
-  const requestsFor = (bot: Bot) =>
-    manages(bot)
-      ? bots.filter((other) => !other.archived && other.createdBy !== bot.createdBy && other.connectedBots?.includes(bot.id) && !bot.connectedBots?.includes(other.id)).length
-      : 0;
-  const rows: BotChat[] = listed.map((bot) => ({ bot, conversation: direct.get(bot.id), requests: requestsFor(bot) || undefined }));
+  const incoming = incomingRequests(bots);
+  const rows: BotChat[] = listed.map((bot) => ({ bot, conversation: direct.get(bot.id), requests: (manages(bot) && incoming.get(bot.id)) || undefined }));
   for (const [botId, conversation] of direct) if (!known.has(botId)) rows.push({ conversation });
   const active = (r: BotChat) => r.conversation?.lastMessageAt ?? 0;
   return rows.sort((a, b) => active(b) - active(a) || (b.bot?.createdAt ?? 0) - (a.bot?.createdAt ?? 0));
+}
+
+/**
+ * For each bot, how many other people's bots ask to talk with it: an active bot
+ * of a different creator lists it, and it does not list that bot back. One pass
+ * over every bot's `connectedBots` instead of comparing every pair.
+ */
+function incomingRequests(bots: readonly Bot[]): Map<string, number> {
+  const byId = new Map(bots.map((b) => [b.id, b]));
+  const counts = new Map<string, number>();
+  for (const other of bots) {
+    if (other.archived || !other.connectedBots?.length) continue;
+    for (const id of new Set(other.connectedBots)) {
+      const bot = byId.get(id);
+      if (!bot || bot.createdBy === other.createdBy || bot.connectedBots?.includes(other.id)) continue;
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+  }
+  return counts;
 }
 
 /** Direct chats you can read but do not own: ownerless ones from before accounts existed. */
@@ -166,16 +184,30 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
   const bots = useBots();
   const computers = useComputersByBot();
   const sections = Object.values(lists);
-  const { user, mayManage } = useViewer();
+  const { user } = useViewer();
   const [search, setSearch] = useState("");
   const [groupOpen, setGroupOpen] = useState(false);
   const newChat = useNewChat();
 
+  // Everything below is derived once per change of the data it reads, not per
+  // keystroke, so the rows get the same objects and skip redrawing.
+  const botsById = bots.byId;
   // A deleted bot may leave an empty direct chat or an empty, ownerless demo room behind.
-  const listed = (chat: Conversation) =>
-    chat.lastMessageAt !== undefined || !!chat.lastMessagePreview ||
-    (chat.kind === "group" && chat.ownerId !== undefined) || chat.botIds.some((id) => bots.byId.has(id));
-  const listedChats = (conversations.data?.items ?? []).filter(listed);
+  const listed = useCallback(
+    (chat: Conversation) =>
+      chat.lastMessageAt !== undefined || !!chat.lastMessagePreview ||
+      (chat.kind === "group" && chat.ownerId !== undefined) || chat.botIds.some((id) => botsById.has(id)),
+    [botsById],
+  );
+  const listedChats = useMemo(() => (conversations.data?.items ?? []).filter(listed), [conversations.data, listed]);
+  // The viewer's own rule (useViewer().mayManage), keyed on who they are rather than on a function that may be remade.
+  const rows = useMemo(
+    () => (bots.data ? botChats(bots.data.items, listedChats, user.id, (bot) => mayManageRule({ userId: user.id, role: user.role }, bot.createdBy)) : []),
+    [bots.data, listedChats, user.id, user.role],
+  );
+  const olderChats = useMemo(() => shared.data?.items.filter((item) => !item.ownerId && listed(item)) ?? [], [shared.data, listed]);
+  const others = useMemo(() => [...listedChats.filter((c) => c.kind === "group"), ...(betweenBots.data?.items ?? [])], [listedChats, betweenBots.data]);
+  const archivedCount = useMemo(() => bots.data?.items.filter((b) => b.archived).length ?? 0, [bots.data]);
 
   return (
     <aside aria-label="Chats" className="flex min-w-0 flex-1 flex-col bg-surface">
@@ -216,14 +248,14 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
             </EmptyState>
           }
         >
-          {(data) => (
+          {() => (
             <Sections
-              rows={botChats(data.items, listedChats, user.id, (bot) => mayManage(bot.createdBy))}
-              shared={shared.data?.items.filter((item) => !item.ownerId && listed(item)) ?? []}
+              rows={rows}
+              shared={olderChats}
               lists={lists}
-              others={[...listedChats.filter((c) => c.kind === "group"), ...(betweenBots.data?.items ?? [])]}
-              archivedCount={data.items.filter((b) => b.archived).length}
-              bots={bots.byId}
+              others={others}
+              archivedCount={archivedCount}
+              bots={botsById}
               computers={computers.byBot}
               search={search}
               pathname={pathname}
@@ -258,24 +290,35 @@ function Sections({
   pathname: string;
 }) {
   const q = search.trim().toLowerCase();
-  const shownRows = useMemo(
-    () => (q ? rows.filter((r) => `${r.bot?.name ?? r.conversation?.title ?? ""} ${r.bot?.role ?? ""} ${r.conversation?.lastMessagePreview ?? ""}`.toLowerCase().includes(q)) : rows),
-    [rows, q],
+  // What search looks in, lower-cased once per data change rather than per keystroke and row.
+  const rowText = useMemo(
+    () => new Map(rows.map((r) => [r, `${r.bot?.name ?? r.conversation?.title ?? ""} ${r.bot?.role ?? ""} ${r.conversation?.lastMessagePreview ?? ""}`.toLowerCase()])),
+    [rows],
   );
-  const matches = (c: Conversation) => {
-    if (!q) return true;
-    const names = c.botIds.map((id) => bots.get(id)?.name ?? "").join(" ");
-    return `${c.title} ${names} ${c.lastMessagePreview ?? ""}`.toLowerCase().includes(q);
-  };
+  const chatInfo = useMemo(() => {
+    const info = new Map<string, { names: string; text: string }>();
+    for (const c of [...others, ...shared]) {
+      const names = c.botIds.map((id) => bots.get(id)?.name ?? "");
+      info.set(c.id, { names: names.filter(Boolean).join(", "), text: `${c.title} ${names.join(" ")} ${c.lastMessagePreview ?? ""}`.toLowerCase() });
+    }
+    return info;
+  }, [others, shared, bots]);
+  const shownRows = useMemo(() => (q ? rows.filter((r) => rowText.get(r)!.includes(q)) : rows), [rows, rowText, q]);
+  const { groups, between, older } = useMemo(() => {
+    const matches = (c: Conversation) => !q || chatInfo.get(c.id)!.text.includes(q);
+    return {
+      groups: others.filter((c) => c.kind === "group" && matches(c)),
+      between: others.filter((c) => c.kind === "bot-dm" && matches(c)),
+      older: shared.filter(matches),
+    };
+  }, [others, shared, chatInfo, q]);
   const { mayManage } = useViewer();
   const { archive } = useBotArchive();
   const [deleting, setDeleting] = useState<Bot | null>(null);
   const navigate = useNavigate();
+  const openDetails = useCallback((bot: Bot) => void navigate({ to: "/chats/bots/$botId", params: { botId: bot.id } }), [navigate]);
   // Not while searching: the archived list has its own rows.
   const showArchived = archivedCount > 0 && !q;
-  const groups = others.filter((c) => c.kind === "group" && matches(c));
-  const between = others.filter((c) => c.kind === "bot-dm" && matches(c));
-  const older = shared.filter(matches);
   const nothing = !shownRows.length && !groups.length && !between.length && !older.length;
   const noMatches = q && nothing;
   const more = (list: InboxQuery, name: string) => {
@@ -290,60 +333,34 @@ function Sections({
     <div className="flex flex-col gap-0.5 px-2 pb-4 pt-2 max-shell:px-0">
       {noMatches && <p className="px-4 text-sm text-subtle">No chats match “{search}”.{Object.values(lists).some((list) => list.hasNextPage) && " Search covers loaded chats only."}</p>}
       {(shownRows.length > 0 || showArchived) && groups.length + between.length + older.length > 0 && <SectionTitle first>Bots</SectionTitle>}
-      {shownRows.map((r) => {
-        const bot = r.bot;
-        const row = <BotRow row={r} computer={bot ? computers.get(bot.id) : undefined} pathname={pathname} />;
-        if (!bot) return <div key={r.conversation!.id}>{row}</div>;
-        const manage = mayManage(bot.createdBy);
-        return (
-          <div key={bot.id} className="flex items-center">
-            <SwipeRow
-              id={bot.id}
-              className="min-w-0 flex-1"
-              actions={
-                manage
-                  ? [
-                      { key: "delete", label: "Delete", tone: "delete", icon: <Icon.Trash size={20} strokeWidth={1.9} />, onSelect: () => setDeleting(bot) },
-                      { key: "archive", label: "Archive", tone: "archive", icon: <Icon.Archive size={20} strokeWidth={1.9} />, onSelect: () => archive.mutate(bot) },
-                    ]
-                  : []
-              }
-            >
-              {row}
-            </SwipeRow>
-            {manage && (
-              <div className="mr-1 shrink-0">
-                <Menu
-                  trigger={
-                    <IconButton label={`Actions for ${bot.name}`} size="sm" className="max-shell:size-11">
-                      <Icon.More size={16} />
-                    </IconButton>
-                  }
-                  items={[
-                    { label: "Bot details", onSelect: () => void navigate({ to: "/chats/bots/$botId", params: { botId: bot.id } }) },
-                    { label: "Archive", onSelect: () => archive.mutate(bot) },
-                    { label: "Delete permanently…", danger: true, separatorBefore: true, onSelect: () => setDeleting(bot) },
-                  ]}
-                />
-              </div>
-            )}
-          </div>
-        );
-      })}
+      {shownRows.map((r) => (
+        <BotListItem
+          key={r.bot?.id ?? r.conversation!.id}
+          bot={r.bot}
+          conversation={r.conversation}
+          requests={r.requests}
+          computer={r.bot ? computers.get(r.bot.id) : undefined}
+          active={(!!r.conversation && pathname === `/chats/${r.conversation.id}`) || (!!r.bot && pathname === `/chats/bots/${r.bot.id}`)}
+          manage={!!r.bot && mayManage(r.bot.createdBy)}
+          onDetails={openDetails}
+          onArchive={archive.mutate}
+          onDelete={setDeleting}
+        />
+      ))}
       {showArchived && <ArchivedLink count={archivedCount} />}
       {groups.length > 0 && <SectionTitle first={shownRows.length === 0}>Groups</SectionTitle>}
       {groups.map((c) => (
-        <GroupRow key={c.id} c={c} bots={bots} />
+        <GroupRow key={c.id} c={c} names={chatInfo.get(c.id)!.names} />
       ))}
       {more(lists.personal, "chats")}
       {(between.length > 0 || lists.between.hasNextPage) && <SectionTitle>Between bots</SectionTitle>}
       {between.map((c) => (
-        <GroupRow key={c.id} c={c} bots={bots} />
+        <GroupRow key={c.id} c={c} names={chatInfo.get(c.id)!.names} />
       ))}
       {more(lists.between, "chats between bots")}
       {(older.length > 0 || lists.shared.hasNextPage) && <SectionTitle first={shownRows.length + groups.length === 0}>Shared, from before accounts</SectionTitle>}
       {older.map((c) => (
-        <GroupRow key={c.id} c={c} bots={bots} />
+        <GroupRow key={c.id} c={c} names={chatInfo.get(c.id)!.names} />
       ))}
       {more(lists.shared, "shared chats")}
     </div>
@@ -351,6 +368,63 @@ function Sections({
     </SwipeList>
   );
 }
+
+interface BotListItemProps {
+  bot?: Bot;
+  conversation?: RowConversation;
+  requests?: number;
+  computer?: Computer;
+  active: boolean;
+  manage: boolean;
+  onDetails: (bot: Bot) => void;
+  onArchive: (bot: Bot) => void;
+  onDelete: (bot: Bot) => void;
+}
+
+/**
+ * A bot's row with its swipe and menu actions. Memoized: every prop is a stored
+ * object, a primitive or a stable callback, so a row redraws only when its own
+ * bot, chat, computer, request count, highlight or permission changes.
+ * The "Working" indicator comes from its own subscription (useWorkingBots).
+ */
+const BotListItem = memo(function BotListItem({ bot, conversation, requests, computer, active, manage, onDetails, onArchive, onDelete }: BotListItemProps) {
+  const row = <BotRow bot={bot} conversation={conversation} requests={requests} computer={computer} active={active} />;
+  if (!bot) return <div>{row}</div>;
+  return (
+    <div className="flex items-center">
+      <SwipeRow
+        id={bot.id}
+        className="min-w-0 flex-1"
+        actions={
+          manage
+            ? [
+                { key: "delete", label: "Delete", tone: "delete", icon: <Icon.Trash size={20} strokeWidth={1.9} />, onSelect: () => onDelete(bot) },
+                { key: "archive", label: "Archive", tone: "archive", icon: <Icon.Archive size={20} strokeWidth={1.9} />, onSelect: () => onArchive(bot) },
+              ]
+            : []
+        }
+      >
+        {row}
+      </SwipeRow>
+      {manage && (
+        <div className="mr-1 shrink-0">
+          <Menu
+            trigger={
+              <IconButton label={`Actions for ${bot.name}`} size="sm" className="max-shell:size-11">
+                <Icon.More size={16} />
+              </IconButton>
+            }
+            items={[
+              { label: "Bot details", onSelect: () => onDetails(bot) },
+              { label: "Archive", onSelect: () => onArchive(bot) },
+              { label: "Delete permanently…", danger: true, separatorBefore: true, onSelect: () => onDelete(bot) },
+            ]}
+          />
+        </div>
+      )}
+    </div>
+  );
+});
 
 /** The last row of the bot section: how many bots are archived, opening their list. */
 function ArchivedLink({ count }: { count: number }) {
@@ -370,9 +444,12 @@ function SectionTitle({ children, first }: { children: React.ReactNode; first?: 
   return <p className={cn("m-0 px-2.5 pb-1 label-caps max-shell:px-4", first ? "pt-2" : "pt-4")}>{children}</p>;
 }
 
-const rowClass =
-  "flex w-full items-center gap-2.5 rounded-control px-2.5 py-2 text-left text-ink hover:bg-sunken hover:no-underline " +
-  "max-shell:min-h-[68px] max-shell:gap-3 max-shell:rounded-none max-shell:border-b max-shell:border-line max-shell:px-4";
+/** A row's layout; `rowFrame` adds its hover and phone divider, which a row with a side link gets from its wrapper. */
+const rowLayout =
+  "flex w-full items-center gap-2.5 rounded-control px-2.5 py-2 text-left text-ink hover:no-underline " +
+  "max-shell:min-h-[68px] max-shell:gap-3 max-shell:rounded-none max-shell:px-4";
+const rowFrame = "hover:bg-sunken max-shell:border-b max-shell:border-line";
+const rowClass = `${rowLayout} ${rowFrame}`;
 
 function Badges({ chat }: { chat?: RowConversation }) {
   return <>
@@ -386,9 +463,8 @@ function Badges({ chat }: { chat?: RowConversation }) {
  * chat (the server returns the existing one if another tab just made it).
  * It stays highlighted while that bot's settings are open.
  */
-function BotRow({ row: { bot, conversation, requests }, computer, pathname }: { row: BotChat; computer?: Computer; pathname: string }) {
+function BotRow({ bot, conversation, requests, computer, active }: BotChat & { computer?: Computer; active: boolean }) {
   const view = bot?.computer.enabled ? computerStateView[computer?.state ?? "stopped"] : null;
-  const active = (!!conversation && pathname === `/chats/${conversation.id}`) || (!!bot && pathname === `/chats/bots/${bot.id}`);
   const working = useWorkingBots(conversation?.id ?? "").size > 0;
   const body = (
     <>
@@ -406,33 +482,55 @@ function BotRow({ row: { bot, conversation, requests }, computer, pathname }: { 
         </span>
         <span className="flex items-baseline justify-between gap-2">
           <span className="truncate text-[13px] text-subtle max-shell:text-[14px]">{conversation?.lastMessagePreview ?? bot?.role}</span>
-          {requests && (
-            <span className="shrink-0 text-[12px] font-medium text-accent" title="Other people's bots want to talk with it. Answer in its details.">
-              {requests === 1 ? "1 request" : `${requests} requests`}
-            </span>
-          )}
           {view && <span role="img" title={`Computer: ${view.label}`} aria-label={`Computer: ${view.label}`} className={toneText[view.tone]}><Icon.Computers size={13} /></span>}
           {conversation?.lastMessageAt && <time className="shrink-0 font-mono text-[12px] text-subtle">{shortWhen(conversation.lastMessageAt)}</time>}
         </span>
       </span>
     </>
   );
-  if (conversation) {
-    return (
-      <Link
-        to="/chats/$conversationId"
-        params={{ conversationId: conversation.id }}
-        className={cn(rowClass, active && "bg-sunken")}
-        aria-current={active ? "page" : undefined}
-      >
-        {body}
-      </Link>
-    );
-  }
-  return <StartChatRow bot={bot!} active={active}>{body}</StartChatRow>;
+  const framed = !!bot && !!requests;
+  const className = framed ? rowLayout : cn(rowClass, active && "bg-sunken");
+  const row = conversation ? (
+    <Link
+      to="/chats/$conversationId"
+      params={{ conversationId: conversation.id }}
+      className={className}
+      aria-current={active ? "page" : undefined}
+    >
+      {body}
+    </Link>
+  ) : (
+    <StartChatRow bot={bot!} active={active} className={className}>{body}</StartChatRow>
+  );
+  if (!framed) return row;
+  // A sibling of the row, not inside it: choosing the row opens (or starts) the chat,
+  // while the requests go straight to where they are answered, without starting one.
+  // The wrapper carries the row's divider and highlight so both read as one row.
+  return (
+    <div className={cn("flex min-w-0 items-center rounded-control max-shell:rounded-none", rowFrame, active && "bg-sunken")}>
+      <div className="min-w-0 flex-1">{row}</div>
+      <RequestsLink bot={bot} count={requests} />
+    </div>
+  );
 }
 
-function StartChatRow({ bot, active, children }: { bot: Bot; active: boolean; children: React.ReactNode }) {
+function RequestsLink({ bot, count }: { bot: Bot; count: number }) {
+  const label = count === 1 ? "1 request" : `${count} requests`;
+  return (
+    <Link
+      to="/chats/bots/$botId"
+      params={{ botId: bot.id }}
+      hash="connections"
+      aria-label={`${label} to talk with ${bot.name}. Answer in its details.`}
+      title="Other people's bots want to talk with it. Answer in its details."
+      className="flex min-h-11 shrink-0 items-center rounded-control px-2 text-[12px] font-medium text-accent hover:bg-sunken hover:underline"
+    >
+      {label}
+    </Link>
+  );
+}
+
+function StartChatRow({ bot, active, className, children }: { bot: Bot; active: boolean; className: string; children: React.ReactNode }) {
   const navigate = useNavigate();
   const client = useQueryClient();
   const toast = useToast();
@@ -448,7 +546,7 @@ function StartChatRow({ bot, active, children }: { bot: Bot; active: boolean; ch
   return (
     <button
       type="button"
-      className={cn(rowClass, "cursor-pointer border-0 bg-transparent font-[inherit]", active && "bg-sunken")}
+      className={cn(className, "cursor-pointer border-0 bg-transparent font-[inherit]")}
       aria-current={active ? "page" : undefined}
       aria-busy={open.isPending || undefined}
       disabled={open.isPending}
@@ -459,8 +557,8 @@ function StartChatRow({ bot, active, children }: { bot: Bot; active: boolean; ch
   );
 }
 
-function GroupRow({ c, bots }: { c: Conversation; bots: ReadonlyMap<string, Bot> }) {
-  const names = c.botIds.map((id) => bots.get(id)?.name).filter(Boolean).join(", ");
+/** A group, a chat between bots or a shared chat. `names`: its bots' names, joined. */
+const GroupRow = memo(function GroupRow({ c, names }: { c: Conversation; names: string }) {
   return (
     <Link to="/chats/$conversationId" params={{ conversationId: c.id }} className={rowClass} activeProps={{ className: "bg-sunken", "aria-current": "page" }}>
       <GroupAvatar className="max-shell:size-10 max-shell:rounded-panel" />
@@ -474,4 +572,4 @@ function GroupRow({ c, bots }: { c: Conversation; bots: ReadonlyMap<string, Bot>
       </span>
     </Link>
   );
-}
+});
