@@ -1,5 +1,6 @@
 /** Tabs and toasts. */
-import { createContext, useCallback, useContext, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { cn } from "../lib/cn.ts";
 import { IconButton } from "./controls.tsx";
 import { Icon } from "./icons.tsx";
@@ -15,8 +16,23 @@ export interface TabItem<K extends string> {
 /** WAI-ARIA tabs with roving focus (arrow keys, Home/End). */
 export function Tabs<K extends string>({ items, value, onChange, label, className }: { items: TabItem<K>[]; value: K; onChange: (k: K) => void; label: string; className?: string }) {
   const base = useId();
-  const refs = useRef<(HTMLButtonElement | null)[]>([]);
+  const listRef = useRef<HTMLDivElement>(null);
   const idx = Math.max(0, items.findIndex((t) => t.key === value));
+  // Focus follows the selected tab, not the key press or click: the parent may refuse a change (and may
+  // move focus elsewhere, such as to a field that must be fixed first), and focus must never rest on an
+  // unselected tab. Only act while focus is inside the strip so changes made elsewhere don't steal it.
+  const focusSelected = () => {
+    const list = listRef.current;
+    if (list?.contains(document.activeElement)) list.querySelector<HTMLElement>(':scope > [aria-selected="true"]')?.focus();
+  };
+  // Commit the parent's answer before looking at it; a refused change leaves nothing to re-render.
+  const choose = (k: K) => {
+    flushSync(() => onChange(k));
+    focusSelected();
+  };
+  // A parent that accepts later (after async work) still gets focus moved to the new selection.
+  const activeKey = items[idx]?.key;
+  useLayoutEffect(focusSelected, [activeKey]);
   const onKey = (e: KeyboardEvent) => {
     let n = idx;
     if (e.key === "ArrowRight") n = (idx + 1) % items.length;
@@ -26,32 +42,26 @@ export function Tabs<K extends string>({ items, value, onChange, label, classNam
     else return;
     e.preventDefault();
     const next = items[n];
-    if (next) {
-      onChange(next.key);
-      refs.current[n]?.focus();
-    }
+    if (next) choose(next.key);
   };
   const active = items[idx];
   return (
     <div className={cn("flex flex-col", className)}>
-      <div role="tablist" aria-label={label} onKeyDown={onKey} className="flex gap-1 overflow-x-auto border-b border-line">
+      <div ref={listRef} role="tablist" aria-label={label} onKeyDown={onKey} className="flex gap-1 overflow-x-auto border-b border-line">
         {items.map((t, i) => {
           const selected = i === idx;
           return (
             <button
               key={t.key}
-              ref={(el) => {
-                refs.current[i] = el;
-              }}
               id={`${base}-tab-${t.key}`}
               role="tab"
               type="button"
               aria-selected={selected}
               aria-controls={`${base}-panel-${t.key}`}
               tabIndex={selected ? 0 : -1}
-              onClick={() => onChange(t.key)}
+              onClick={() => choose(t.key)}
               className={cn(
-                "-mb-px h-10 whitespace-nowrap border-b-2 px-3 text-[13px] font-medium touch-target",
+                "-mb-px h-10 shrink-0 whitespace-nowrap border-b-2 px-3 text-[13px] font-medium touch-target",
                 selected ? "border-accent text-ink" : "border-transparent text-subtle hover:text-ink",
               )}
             >

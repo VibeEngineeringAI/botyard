@@ -3,7 +3,7 @@ import { tool, type ToolSet } from "ai";
 import { createMCPClient, type MCPClient, type MCPClientConfig } from "@ai-sdk/mcp";
 import { Experimental_StdioMCPTransport } from "@ai-sdk/mcp/mcp-stdio";
 import { z } from "zod";
-import { differentCreators, mayMessage, type Bot, type ComputerCoordinator, type ComputerHandle, type InstalledMcpServer, type InstalledSkill } from "@botyard/core";
+import { computerIdForBot, differentCreators, mayMessage, type Bot, type ComputerCoordinator, type ComputerHandle, type ComputerUpdate, type InstalledMcpServer, type InstalledSkill } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { toolServerFetch } from "../marketplace/toolservers.ts";
 
@@ -61,6 +61,11 @@ export class LeaseManager {
   private handle?: Promise<ComputerHandle>;
   private timer?: ReturnType<typeof setInterval>;
   private closed = false;
+  private inFlight = 0;
+  private idleWaiters: (() => void)[] = [];
+  private updating?: Promise<void>;
+  /** The give-backs started so far, in order: a release waits for one an update began. */
+  private givingBack: Promise<void> = Promise.resolve();
   private readonly ctx: AppContext;
   private readonly coordinator: ComputerCoordinator;
   private readonly botId: string;
@@ -75,35 +80,95 @@ export class LeaseManager {
     this.heartbeatMs = heartbeatMs;
   }
 
-  get(): Promise<ComputerHandle> {
+  private acquire(): Promise<ComputerHandle> {
     if (this.closed) return Promise.reject(new Error("This turn has ended, so the computer is no longer available to it."));
-    this.handle ??= this.coordinator.acquire(this.botId, { holder: this.holder }).then(
-      async (handle) => {
-        if (this.closed) {
-          await handle.release();
-          throw new Error("The turn ended while waiting for its computer.");
-        }
-        this.timer = setInterval(() => {
-          handle.heartbeat().catch((error) => this.ctx.log("chat", "computer lease heartbeat failed", { botId: this.botId, error: String(error) }));
-        }, this.heartbeatMs);
-        this.timer.unref?.();
-        return handle;
-      },
-      (error) => {
-        this.handle = undefined; // a later tool call may try again
-        throw error;
-      },
-    );
+    if (!this.handle) {
+      const pending = this.coordinator.acquire(this.botId, { holder: this.holder }).then(
+        async (handle) => {
+          if (this.closed || this.handle !== pending) {
+            await handle.release().catch((error) => this.ctx.log("chat", "computer lease release failed", { botId: this.botId, error: String(error) }));
+            throw new Error(this.closed ? "The turn ended while waiting for its computer." : "The computer lease was given back while waiting for it.");
+          }
+          this.timer = setInterval(() => {
+            handle.heartbeat().catch((error) => this.ctx.log("chat", "computer lease heartbeat failed", { botId: this.botId, error: String(error) }));
+          }, this.heartbeatMs);
+          this.timer.unref?.();
+          return handle;
+        },
+        (error) => {
+          if (this.handle === pending) this.handle = undefined; // a later tool call may try again
+          throw error;
+        },
+      );
+      this.handle = pending;
+    }
     return this.handle;
+  }
+
+  /** Runs a tool operation under the turn's lease so an update cannot restart the computer mid-call. */
+  async run<T>(fn: (handle: ComputerHandle) => Promise<T>): Promise<T> {
+    while (this.updating) await this.updating;
+    if (this.closed) throw new Error("This turn has ended, so the computer is no longer available to it.");
+    this.inFlight++;
+    try {
+      const handle = await this.acquire();
+      return await fn(handle);
+    } finally {
+      this.inFlight--;
+      if (this.inFlight === 0) {
+        const waiters = this.idleWaiters.splice(0);
+        for (const wake of waiters) wake();
+      }
+    }
   }
 
   async release(): Promise<void> {
     this.closed = true;
-    clearInterval(this.timer);
-    const handle = await this.handle?.catch(() => null);
+    // An update waiting for calls to finish gives up now; the turn is over.
+    for (const wake of this.idleWaiters.splice(0)) wake();
+    await this.giveBack();
+  }
+
+  /** Gives the current lease back. A later tool call in the turn takes a new one. */
+  private giveBack(): Promise<void> {
+    const pending = this.handle;
     this.handle = undefined;
-    if (handle) {
-      await handle.release().catch((error) => this.ctx.log("chat", "computer lease release failed", { botId: this.botId, error: String(error) }));
+    clearInterval(this.timer);
+    this.timer = undefined;
+    this.givingBack = this.givingBack.then(async () => {
+      const handle = await pending?.catch(() => null);
+      clearInterval(this.timer);
+      this.timer = undefined;
+      if (handle) {
+        await handle.release().catch((error) => this.ctx.log("chat", "computer lease release failed", { botId: this.botId, error: String(error) }));
+      }
+    });
+    return this.givingBack;
+  }
+
+  private waitIdle(): Promise<void> {
+    if (this.inFlight === 0 || this.closed) return Promise.resolve();
+    return new Promise((resolve) => this.idleWaiters.push(resolve));
+  }
+
+  /** Restarts the bot's computer onto the newest base image. This turn's own lease would keep it from restarting, so it is given back first. */
+  async update(): Promise<ComputerUpdate> {
+    if (this.closed) throw new Error("This turn has ended, so the computer is no longer available to it.");
+    if (!this.coordinator.update) throw new Error("This server cannot update computers.");
+    const previous = this.updating;
+    let done!: () => void;
+    const current = new Promise<void>((resolve) => { done = resolve; });
+    this.updating = current;
+    try {
+      if (previous) await previous;
+      await this.waitIdle();
+      if (this.closed) throw new Error("This turn has ended, so the computer is no longer available to it.");
+      await this.giveBack();
+      if (this.closed) throw new Error("This turn has ended, so the computer is no longer available to it.");
+      return await this.coordinator.update(computerIdForBot(this.botId));
+    } finally {
+      if (this.updating === current) this.updating = undefined;
+      done();
     }
   }
 }
@@ -117,33 +182,41 @@ export function computerTools(lease: LeaseManager): ToolSet {
         cwd: z.string().optional().describe("Working directory."),
         timeoutMs: z.number().int().min(1_000).max(600_000).optional().describe("Default 60000."),
       }),
-      execute: async ({ command, cwd, timeoutMs }) => {
-        const computer = await lease.get();
+      execute: ({ command, cwd, timeoutMs }) => lease.run(async (computer) => {
         const result = await computer.exec(command, { ...(cwd ? { cwd } : {}), timeoutMs: timeoutMs ?? 60_000 });
         const stdout = cap(result.stdout);
         const stderr = cap(result.stderr, OUTPUT_CHARS / 2);
         return { exitCode: result.exitCode, stdout: stdout.text, stderr: stderr.text, timedOut: result.timedOut, truncated: stdout.truncated || stderr.truncated };
-      },
+      }),
     }),
     computer_write_file: tool({
       description: "Write a text file on your computer, replacing it if it exists.",
       inputSchema: z.object({ path: z.string().min(1), content: z.string().max(1_000_000) }),
-      execute: async ({ path, content }) => {
-        const computer = await lease.get();
+      execute: ({ path, content }) => lease.run(async (computer) => {
         await computer.writeFile(path, content);
         return { ok: true as const, path, bytes: Buffer.byteLength(content) };
+      }),
+    }),
+    computer_update: tool({
+      description: "Restart your computer onto the newest base image when the server has a newer one than it is running. Its files and the packages you installed are kept; programs running on it stop. It does nothing when the computer is already up to date, and fails while another conversation is using the computer.",
+      inputSchema: z.object({}),
+      execute: async () => {
+        const { outcome, computer } = await lease.update();
+        const message = outcome === "updated" ? "The computer restarted onto the newest base image."
+          : outcome === "current" ? "The computer already runs the newest base image."
+          : "The computer is off. It starts on the newest base image when it is next used.";
+        return { outcome, message, ...(computer.image ? { image: computer.image } : {}) };
       },
     }),
     computer_read_file: tool({
       description: "Read a text file from your computer.",
       inputSchema: z.object({ path: z.string().min(1) }),
-      execute: async ({ path }) => {
-        const computer = await lease.get();
+      execute: ({ path }) => lease.run(async (computer) => {
         const bytes = await computer.readFile(path);
         if (bytes.includes(0)) return { path, content: `(binary file, ${bytes.byteLength} bytes)`, bytes: bytes.byteLength, truncated: false };
         const content = cap(new TextDecoder().decode(bytes), FILE_CHARS);
         return { path, content: content.text, bytes: bytes.byteLength, truncated: content.truncated };
-      },
+      }),
     }),
   };
 }

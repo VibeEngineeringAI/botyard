@@ -1,7 +1,7 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { CoordinatorError, type ComputerSpec, type ExecResult } from "@botyard/core";
-import { preparedChromiumImage, requireChromiumImage } from "./alpine-image.ts";
+import { chromiumImageId, preparedChromiumImage, requireChromiumImage, stockImageId } from "./alpine-image.ts";
 import type { Request } from "./kernel-child.ts";
 import type { NetPolicySpec } from "./netfilter.ts";
 import type { PreparedDisk } from "./disk.ts";
@@ -52,14 +52,20 @@ export class UnkernelProvider implements ComputerProvider {
       if (child.connected) child.send({ op: "watchdog", expiresAt: this.hostLeaseExpiresAt });
     }
   }
+  /** The read-only root a boot of `distro` gets: the prepared Chromium image for Alpine when there is one, else unkernel's stock image. */
+  private async image(distro: string) {
+    if (distro === "none") return {};
+    const alpineImage = distro === "alpine"
+      ? this.requireChromium ? await requireChromiumImage() : await preparedChromiumImage()
+      : undefined;
+    return { alpineImage, id: alpineImage ? chromiumImageId(alpineImage) : stockImageId(distro) };
+  }
+  async currentImage(distro: string) { return (await this.image(distro)).id; }
   async boot(spec: ComputerSpec, disk: string, signal: AbortSignal, options: { keepFreeBytes?: number } = {}): Promise<Guest> {
     signal.throwIfAborted();
     const net = await this.network();
     signal.throwIfAborted();
-    let alpineImage: string | undefined;
-    if (spec.distro === "alpine") {
-      alpineImage = this.requireChromium ? await requireChromiumImage() : await preparedChromiumImage();
-    }
+    const { alpineImage, id: image } = await this.image(spec.distro);
     signal.throwIfAborted();
     const env = childEnvironment();
     if (this.launcher) {
@@ -154,7 +160,7 @@ export class UnkernelProvider implements ComputerProvider {
     } catch (error) { await kill(); throw error; }
     finally { signal.removeEventListener("abort", cancelBoot); }
     return {
-      disk: prepared, exited, kill,
+      disk: prepared, image, exited, kill,
       exec: (command, options) => rpc<ExecResult>({ op: "exec", command, options }, (options.timeoutMs ?? 60_000) + 3000),
       readFile: path => rpc<Uint8Array>({ op: "read", path }),
       writeFile: (path, content) => rpc({ op: "write", path, content }),

@@ -5,6 +5,7 @@ import { api, errorMessage } from "../../lib/api.ts";
 import { Button, ErrorState, Field, Input, ListSkeleton } from "../../ui/index.ts";
 import { AuthLayout, FormNotice } from "./AuthLayout.tsx";
 import { ServerAddress } from "./ServerAddress.tsx";
+import { withinSession } from "../../lib/session.ts";
 import { completeSignIn, signInError } from "./session.ts";
 import { useAuthConfig } from "./SignInPage.tsx";
 
@@ -18,7 +19,7 @@ export function SetupPage() {
   const [error, setError] = useState<string | null>(null);
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const setup = useMutation({
-    mutationFn: api.auth.setup,
+    mutationFn: (input: Parameters<typeof api.auth.setup>[0]) => withinSession(() => api.auth.setup(input)),
     onSuccess: (result) => {
       completeSignIn(client, result);
       router.history.replace("/chats");

@@ -120,6 +120,10 @@ describe("bot-created skills", () => {
     expect(await skillsOf("bot_b")).toEqual([SKILL]);
     await docs.put(keys.workspace, keys.bot("bot_b"), bot("bot_b", "carol"));
     expect(await skillsOf("bot_b")).toEqual([]);
+    // What the item page shows as its reach follows the same rule, not the stored list.
+    const report = (await call("GET", `installs/${SKILL}/grants`, undefined, bob)).body;
+    expect(report.install.botIds).toEqual(["bot_a", "bot_a2"]);
+    expect(report.reach).toEqual(["bot_a", "bot_a2"]);
 
     // An admin's assignment stops counting once they are no longer an admin.
     await docs.put(keys.workspace, keys.install(SKILL), { ...older, botIds: "all", allAssignedBy: "boss" });

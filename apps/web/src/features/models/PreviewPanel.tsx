@@ -1,23 +1,76 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
-import type { ComplexityAssessment, ModelChoice, ModelPolicy, ModelProfile, TaskKind } from "@botyard/core";
+import type { Bot, ComplexityAssessment, ModelChoice, ModelPolicy, ModelProfile, TaskKind } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
+import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, Card, DefinitionList, Field, Icon, Mono, Pill, Select, Textarea } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
-import { COMPLEXITY_LABEL, METHOD_TEXT, TASKS, TASK_INFO, reasonText, signalFacts } from "./logic.ts";
+import { usePolicies } from "./hooks.ts";
+import { COMPLEXITY_LABEL, METHOD_TEXT, TASKS, TASK_INFO, effectivePolicy, isTiered, reasonText, withPolicy, signalFacts } from "./logic.ts";
 import { ScoreTrack, type Thresholds } from "./ScoreTrack.tsx";
 import { activeBots } from "../bots/archive.tsx";
+
+/** Everything a preview result depends on. A result is shown as current only while all of it still matches. */
+interface PreviewRun {
+  text: string;
+  task: TaskKind;
+  botId: string;
+  /** The saved policy version it was asked of. */
+  policyVersion: number;
+  /** The profiles, and the chosen bot's model settings, as they were. */
+  profiles: string;
+  bot: string;
+  /** The complexity settings the score was worked out with, drawn with the result even after they change. */
+  complexity: ModelPolicy["complexity"];
+}
+
+function profilesFingerprint(profiles: ReadonlyMap<string, ModelProfile>): string {
+  return JSON.stringify([...profiles.values()].map((p) => [p.id, p.updatedAt, p.enabled, p.provider, p.model]).sort());
+}
+
+function botFingerprint(bot: Bot | undefined): string {
+  return bot ? JSON.stringify([bot.id, bot.modelPolicyId ?? null, bot.routing ?? null, bot.pinnedTier ?? null]) : "";
+}
+
+/** What changed since a result was worked out, in words; empty when it is current. */
+export function staleReasons(ran: PreviewRun, now: PreviewRun): string[] {
+  const out: string[] = [];
+  if (ran.text !== now.text) out.push("the request");
+  if (ran.task !== now.task) out.push("the task");
+  if (ran.botId !== now.botId) out.push("the bot");
+  else if (ran.bot !== now.bot) out.push("the bot's model settings");
+  if (ran.policyVersion !== now.policyVersion) out.push("the saved policy");
+  if (ran.profiles !== now.profiles) out.push("the model profiles");
+  return out;
+}
+
+function joinWords(words: string[]): string {
+  return words.length < 2 ? (words[0] ?? "") : `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`;
+}
 
 /** POST /api/models/policies/:id/preview: what this (saved) policy would pick for a pasted request. */
 export function PreviewPanel({ policy, profiles, unsaved }: { policy: ModelPolicy; profiles: ReadonlyMap<string, ModelProfile>; unsaved: boolean }) {
   const bots = useQuery({ queryKey: qk.bots.list, queryFn: api.bots.list });
+  const policies = usePolicies();
   const [text, setText] = useState("");
   const [task, setTask] = useState<TaskKind>("chat");
   const [botId, setBotId] = useState("");
+  const bot = botId ? bots.data?.items.find((b) => b.id === botId) : undefined;
+  const current: PreviewRun = { text, task, botId, policyVersion: policy.updatedAt, profiles: profilesFingerprint(profiles), bot: botFingerprint(bot), complexity: policy.complexity };
   const preview = useMutation({
-    mutationFn: () => api.models.preview(policy.id, { text, task, ...(botId && { botId }) }),
+    mutationFn: (run: PreviewRun) => api.models.preview(policy.id, { text: run.text, task: run.task, ...(run.botId && { botId: run.botId }) }),
   });
+  // `variables` is the run that produced `data` (a new run clears the old data until it answers).
+  const ran = preview.data ? preview.variables : undefined;
+  const stale = ran ? staleReasons(ran, current) : [];
+  const ranBot = ran?.botId ? bots.data?.items.find((b) => b.id === ran.botId) : undefined;
+  // Which policy the chosen bot really runs on.
+  const list = withPolicy(policies.data?.items ?? [], policy);
+  const actual = ranBot && policies.data ? effectivePolicy(ranBot, list) : undefined;
+  const run = () => {
+    if (text.trim()) preview.mutate(current);
+  };
 
   return (
     <div className="@container flex flex-col gap-4">
@@ -30,7 +83,7 @@ export function PreviewPanel({ policy, profiles, unsaved }: { policy: ModelPolic
           className="flex flex-col gap-4"
           onSubmit={(e) => {
             e.preventDefault();
-            if (text.trim()) preview.mutate();
+            run();
           }}
         >
           <Field label="Request">
@@ -75,7 +128,35 @@ export function PreviewPanel({ policy, profiles, unsaved }: { policy: ModelPolic
           </p>
         )}
       </Card>
-      {preview.data && <AssessmentView assessment={preview.data.assessment} thresholds={policy.complexity.thresholds} candidates={preview.data.candidates} profiles={profiles} />}
+      {preview.data && ran && (
+        <>
+          {stale.length > 0 && (
+            <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-panel border border-line bg-surface px-4 py-3 text-[13px]">
+              <span className="flex items-start gap-2">
+                <Icon.Alert size={16} className="mt-0.5 shrink-0 text-danger" />
+                <span>Out of date: {joinWords(stale)} changed since this result. Try it again to see what happens now.</span>
+              </span>
+              <Button size="sm" onClick={run} disabled={!text.trim()} loading={preview.isPending}>
+                Try again
+              </Button>
+            </div>
+          )}
+          <div data-testid="preview-result" data-stale={stale.length > 0 || undefined} className={cn("flex flex-col gap-4", stale.length > 0 && "opacity-60")}>
+            <p className="m-0 text-[13px] text-subtle">
+              {TASK_INFO[ran.task].label} · {ranBot ? `as ${ranBot.name}` : ran.botId ? "as a bot that no longer exists" : "no bot"} · {policy.name}
+              {actual && actual.id !== policy.id && `. ${ranBot!.name} actually runs on ${actual.name}; this shows what it would get on ${policy.name}.`}
+              {ranBot && policies.data && !actual && `. ${ranBot.name} has no policy in force today; this shows what it would get on ${policy.name}.`}
+            </p>
+            {!isTiered(ran.task) && (
+              <p className="m-0 text-[13px] text-subtle">{TASK_INFO[ran.task].label} is light work: it always uses its Standard list, whatever the tier below says.</p>
+            )}
+            {isTiered(ran.task) && !ran.botId && ran.complexity.enabled && ran.complexity.judge !== "off" && preview.data.assessment.method === "heuristic" && (
+              <p className="m-0 text-[13px] text-subtle">Without a bot the judge model is not asked, so a real turn may score this differently. Pick a bot to include it.</p>
+            )}
+            <AssessmentView assessment={preview.data.assessment} thresholds={ran.complexity.thresholds} candidates={preview.data.candidates} profiles={profiles} />
+          </div>
+        </>
+      )}
     </div>
   );
 }
@@ -119,7 +200,15 @@ export function AssessmentView({
           </div>
         )}
       </Card>
-      {candidates && (
+      {candidates && candidates.length === 0 && (
+        <Card className="flex flex-col gap-2 p-4 shell:p-5">
+          <h3 className="m-0 label-caps">Models it would try, in order</h3>
+          <p role="status" className="m-0 text-[13px]">
+            None. This policy has no enabled model for this task and there is no pinned model to fall back on, so the turn would fail.
+          </p>
+        </Card>
+      )}
+      {candidates && candidates.length > 0 && (
         <Card className="flex flex-col gap-2 p-4 shell:p-5">
           <h3 className="m-0 label-caps">Models it would try, in order</h3>
           <ol className="m-0 flex list-none flex-col gap-1.5 p-0">

@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   ConditionFailedError,
   KEY_PATTERN,
@@ -17,8 +17,10 @@ import type { Context } from "hono";
 import { HttpError, need, notFound, type ServerModule } from "../../context.ts";
 import { viewerOf } from "../../lib/auth.ts";
 import { queryAll, readJson } from "../../lib/http.ts";
+import { fingerprint, IDEMPOTENCY_TTL_MS, IdempotencyKey, idempotencyKeyOf, idempotencySk } from "../routines/idempotency.ts";
 import {
   change,
+  changeIfPresent,
   type Delivery,
   enqueueDelivery,
   type Reference,
@@ -28,10 +30,21 @@ import {
 } from "./deliveries.ts";
 import { createIngest } from "./ingest.ts";
 import { deliveryView, mayTarget } from "./owners.ts";
+import { decide, parseIfMatch, recordRetry } from "./retry.ts";
 import { backoff, processDelivery } from "./worker.ts";
 
 type Endpoint = WebhookEndpoint & { defaultKeySource?: boolean };
 const secret = () => randomBytes(32).toString("hex");
+/**
+ * Remembers which endpoint a create with an idempotency key made, written in
+ * the same transaction as the endpoint. Not under `hook#`, so endpoint
+ * listings never see it. It holds nothing derived from the signing secret.
+ */
+type CreateRecord = { endpointId: string; requestSha256: string };
+const createRecordKey = (userId: string, key: string) => idempotencySk("hookcreate", userId, key);
+/** The create body: an endpoint, and optionally the idempotency key for browsers that cannot send the header. */
+const CreateBody = WebhookInput.extend({ idempotencyKey: IdempotencyKey.optional() });
+const digest = (text: string) => createHash("sha256").update(text).digest();
 const base = "/api/webhooks";
 const route = `${base}/:id` as const;
 const deliveries = `${route}/deliveries` as const;
@@ -54,7 +67,8 @@ export default {
         backoffMs: backoff,
         async onFailed(job) {
           const ref = job.payload as Reference;
-          await change(ctx, ref, (d) =>
+          // A delivery that is gone has nothing left to mark; throwing here would leave the job unsettled.
+          await changeIfPresent(ctx, ref, (d) =>
             d.jobId === job.id && d.status !== "processed" && d.status !== "failed"
               ? {
                 ...d,
@@ -147,15 +161,47 @@ export default {
     );
     app.post(base, async (c) => {
       const viewer = viewerOf(c);
-      const { secret: supplied, ...input } = await readJson(c, WebhookInput);
+      const { secret: supplied, idempotencyKey: bodyKey, ...input } = await readJson(c, CreateBody);
+      const raw = await c.req.json<WebhookInput>();
+      const defaultKeySource = raw.idempotency?.source === undefined;
+      // A retry after a lost response, sent with the same key, gets the endpoint the first request made.
+      // Without a key every request is a new endpoint, as before.
+      const key = idempotencyKeyOf(c, bodyKey);
+      const record = key === undefined
+        ? undefined
+        : {
+          sk: createRecordKey(viewer.userId, key),
+          // A supplied secret is compared with the endpoint's own on replay instead, so no copy or hash of it is kept.
+          requestSha256: fingerprint({ ...input, defaultKeySource, secretSupplied: supplied !== undefined }),
+        };
+      /**
+       * The answer to a retry: the endpoint this key already made, or undefined if it made none.
+       * Its secret went out once, in the first answer, and is never sent again.
+       */
+      const replay = async () => {
+        if (!record) return undefined;
+        const earlier = await ctx.docs.get<CreateRecord>(keys.workspace, record.sk);
+        if (!earlier) return undefined;
+        const conflict = () => new HttpError(409, "idempotency_key_conflict", "This idempotency key was already used to create a different webhook endpoint.");
+        if (earlier.data.requestSha256 !== record.requestSha256) throw conflict();
+        const created = await ctx.docs.get<Endpoint>(keys.workspace, keys.hook(earlier.data.endpointId));
+        if (!created) throw new HttpError(409, "idempotency_key_used", "The webhook endpoint this request created has since been deleted.");
+        if (supplied !== undefined) {
+          const current = created.data.secretEnc ? ctx.secrets.decrypt(created.data.secretEnc) : "";
+          if (!timingSafeEqual(digest(current), digest(supplied))) throw conflict();
+        }
+        c.header("Idempotent-Replayed", "true");
+        return c.json({ ...view(created.data), secretShown: false }, 201);
+      };
+      // Before the checks below: what the first request made stands even if, say, its routine was deleted since.
+      const replayed = await replay();
+      if (replayed) return replayed;
       validateHeader(input.signature?.header);
       validateHeader(input.idempotency?.header);
       requireSigned(viewer, input.signature?.scheme ?? "none");
       await validateTarget(viewer, input.target);
       const plain = supplied ?? secret();
       const time = ctx.now();
-      const raw = await c.req.json<WebhookInput>();
-      const defaultKeySource = raw.idempotency?.source === undefined;
       const data = WebhookEndpoint.parse({
         ...input,
         id: newId("hook", time),
@@ -171,8 +217,28 @@ export default {
             : input.idempotency?.source ?? "header",
         },
       });
-      await ctx.docs.put(keys.workspace, keys.hook(data.id), { ...data, defaultKeySource }, { condition: "absent" });
-      return c.json({ ...view(data), secret: plain }, 201);
+      const stored: Endpoint = { ...data, defaultKeySource };
+      if (!record) {
+        await ctx.docs.put(keys.workspace, keys.hook(data.id), stored, { condition: "absent" });
+        return c.json({ ...view(data), secret: plain }, 201);
+      }
+      try {
+        await ctx.docs.transact(keys.workspace, [
+          { type: "put", sk: keys.hook(data.id), data: stored, condition: "absent" },
+          {
+            type: "put", sk: record.sk, condition: "absent", expiresAt: time + IDEMPOTENCY_TTL_MS,
+            data: { endpointId: data.id, requestSha256: record.requestSha256 } satisfies CreateRecord,
+          },
+        ]);
+      } catch (error) {
+        // The same key got in first: this very request sent twice at once, perhaps to another process.
+        if (error instanceof ConditionFailedError) {
+          const replayed = await replay();
+          if (replayed) return replayed;
+        }
+        throw error;
+      }
+      return c.json({ ...view(data), secret: plain, secretShown: true }, 201);
     });
     app.get(route, async (c) => c.json(view((await owned(c, c.req.param("id"))).data)));
     app.patch(route, async (c) => {
@@ -245,17 +311,24 @@ export default {
       const hook = (await owned(c, c.req.param("id"))).data;
       const endpointId = hook.id;
       const deliveryId = c.req.param("deliveryId");
-      const existing = await ctx.docs.get<Delivery>(keys.hookPartition(endpointId), keys.delivery(deliveryId));
-      if (!existing) throw notFound("Webhook delivery");
-      // Written first so a crash between the status change and the enqueue is recovered by the sweep.
-      if (existing.data.status === "failed" || existing.data.status === "received") {
-        const marker = pendingMarker(existing.data, ctx.now());
-        await ctx.docs.put(keys.hookPartition(endpointId), marker.sk, marker.data, { expiresAt: marker.expiresAt });
-      }
+      const tags = parseIfMatch(c.req.header("if-match"));
+      let replayed = false;
+      // An accepted retry commits with its pending marker, naming its job, so a stop before the
+      // enqueue is recovered by the sweep. A refused or replayed request writes no marker.
       const d = await change(ctx, { endpointId, deliveryId }, (current) => {
+        replayed = false;
         const jobId = deliveryId + "." + current.attempts;
-        if (current.status === "received" && current.jobId === jobId) return null;
-        if (current.status !== "failed") throw new HttpError(409, "conflict", "Only failed deliveries can be retried.");
+        const decision = decide(current, tags);
+        if (decision === "already-retried") {
+          replayed = true;
+          return null;
+        }
+        // An unconditional repeat while the retry it started is still queued.
+        if (tags === null && current.status === "received" && current.jobId === jobId) return null;
+        if (decision === "stale") {
+          if (tags === null) throw new HttpError(409, "conflict", "Only failed deliveries can be retried.");
+          throw new HttpError(412, "precondition_failed", "This delivery changed since it was shown. Refresh it to see where it stands.");
+        }
         return {
           ...current,
           status: "received",
@@ -264,10 +337,15 @@ export default {
           error: undefined,
           result: undefined,
           processedAt: undefined,
+          retriedFrom: recordRetry(current),
         };
-      });
-      start();
-      await enqueueDelivery(ctx, d);
+      }, (next) => [pendingMarker(next, ctx.now(), next.jobId)]);
+      // A repeat still re-enqueues a queued retry (by its job id, so at most once) in case the first call stopped before it.
+      if (d.status === "received") {
+        start();
+        await enqueueDelivery(ctx, d);
+      }
+      if (replayed) c.header("Idempotent-Replayed", "true");
       return c.json(deliveryView(viewerOf(c), hook, WebhookDelivery.parse(d)));
     });
 

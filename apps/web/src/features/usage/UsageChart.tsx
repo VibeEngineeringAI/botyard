@@ -21,8 +21,15 @@ export interface UsageChartProps {
   /** The value of one series in one period. */
   value: (seriesKey: string, period: string) => number;
   format: (n: number) => string;
+  /**
+   * The words for a zero: for the whole chart (no period) and for one column.
+   * Spend and tokens can be zero where calls were made, so they must not say "No calls" then.
+   */
+  zero?: (period?: string) => string;
   className?: string;
 }
+
+const noCalls = (period?: string) => (period === undefined ? "No calls in this period" : "No calls");
 
 export function UsageChart(props: UsageChartProps) {
   const [open, setOpen] = useState(false);
@@ -46,7 +53,7 @@ export function UsageChart(props: UsageChartProps) {
  * a readout of every series for the column under the pointer (or reached with
  * the arrow keys). The table below the charts has the same figures.
  */
-function ChartPlot({ label, periods, series, value, format, className, onExpand }: UsageChartProps & { onExpand?: () => void }) {
+function ChartPlot({ label, periods, series, value, format, zero = noCalls, className, onExpand }: UsageChartProps & { onExpand?: () => void }) {
   const [active, setActive] = useState<number | null>(null);
   const readoutId = useId();
   const columns = useMemo(() => periods.map((period) => {
@@ -116,7 +123,7 @@ function ChartPlot({ label, periods, series, value, format, className, onExpand 
             </div>
           ))}
         </div>
-        {empty && <p className="pointer-events-none absolute inset-0 m-0 flex items-center justify-center text-[12.5px] text-subtle">No calls in this period</p>}
+        {empty && <p className="pointer-events-none absolute inset-0 m-0 flex items-center justify-center text-[12.5px] text-subtle">{zero()}</p>}
         {shown && active !== null && (
           <div
             id={readoutId}
@@ -126,7 +133,7 @@ function ChartPlot({ label, periods, series, value, format, className, onExpand 
           >
             <span className="font-medium">{periodLabel(shown.period, true)}</span>
             {shown.total === 0 ? (
-              <span className="text-subtle">No calls</span>
+              <span className="text-subtle">{zero(shown.period)}</span>
             ) : (
               <>
                 {series.map((s, at) => ({ s, v: shown.values[at]! })).filter(({ v }) => v > 0).reverse().map(({ s, v }) => (

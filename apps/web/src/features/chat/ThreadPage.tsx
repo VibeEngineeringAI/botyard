@@ -1,4 +1,5 @@
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { usePrefetchInfiniteQuery, usePrefetchQuery } from "@tanstack/react-query";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type { Bot, Computer, Conversation } from "@botyard/core";
 import { mayMessage } from "@botyard/core/rules";
@@ -22,12 +23,12 @@ import {
 import { useViewer } from "../../lib/viewer.tsx";
 import { archivedDivider, hasSavedFiles } from "../bots/archive.tsx";
 import { ArchivedBar, ArchivedGroupBar, DeletedGroupBar, groupClosedByDeletion } from "./ArchivedBar.tsx";
-import { CheckpointMarker, markerPlacement, useCheckpoints, useCompactNow, usePinMessage } from "./checkpoints.tsx";
+import { CheckpointMarker, latestCheckpointOptions, markerPlacement, UnavailableCheckpointMarker, useCompactNow, useLatestCheckpoint, usePinMessage } from "./checkpoints.tsx";
 import { botSubtitle } from "./modelInfo.ts";
-import { conversationPeople, peopleLabel, useDirectory, usePeopleNames } from "./people.ts";
+import { conversationPeople, namesMissing, peopleLabel, personLabel, useDirectory, usePeopleNames } from "./people.ts";
 import { ChoiceContext, choiceAnswers, choicesIn, type ChoiceState } from "./choices.tsx";
 import { Composer } from "./Composer.tsx";
-import { useBots, useComputersByBot, useConversation } from "./hooks.ts";
+import { messageHistoryOptions, useBots, useComputersByBot, useConversation } from "./hooks.ts";
 import { handoffResultOf, MessageView, Thinking } from "./MessageView.tsx";
 import { DirectPanel, GroupPanel } from "./SidePanel.tsx";
 import { pendingLabel, streamingRowId, type PendingMessage } from "./steer.ts";
@@ -36,11 +37,18 @@ import { ThreadScroller } from "./Thread.tsx";
 import { resolveAuthor, type ChatMessage } from "./types.ts";
 import { useMarkRead } from "./useMarkRead.ts";
 import { useConversationChat } from "./useConversationChat.ts";
+import { RetryMessageContext } from "./unavailable.tsx";
+import { FocusHandoffContext, useFocusHandoff } from "./focusHandoff.ts";
 
 export function ThreadPage() {
   const { conversationId } = useParams({ from: "/chats/$conversationId" });
   const conversation = useConversation(conversationId);
   const bots = useBots();
+  // The thread needs the bots and the conversation before it can show anything; ask for its
+  // messages and newest summary alongside them rather than after. The server checks each request
+  // the same way, and the thread's own queries pick these up (or retry them) when it mounts.
+  usePrefetchInfiniteQuery(messageHistoryOptions(conversationId));
+  usePrefetchQuery(latestCheckpointOptions(conversationId));
 
   if (conversation.isPending || bots.isPending) return <ThreadSkeleton />;
   if (conversation.error || !conversation.data) {
@@ -58,7 +66,34 @@ export function ThreadPage() {
       </main>
     );
   }
-  return <Thread key={conversationId} conversation={conversation.data} bots={bots.byId} />;
+  // Without the bot list, a missing bot is unknown, not deleted: the chat stays open and offers a retry.
+  // A failed refresh keeps the last answer, so a deletion already confirmed stays confirmed.
+  const botsLookup: BotsLookup = { known: bots.data !== undefined, failed: bots.isError, retry: () => void bots.refetch() };
+  return <Thread key={conversationId} conversation={conversation.data} confirmed={!conversation.isPlaceholderData} bots={bots.byId} botsLookup={botsLookup} />;
+}
+
+/** Whether the bot list ever answered; only then is a bot missing from it deleted. */
+export interface BotsLookup {
+  known: boolean;
+  failed: boolean;
+  retry: () => void;
+}
+
+/**
+ * Says which details couldn't be loaded, with a retry. The chat itself stays
+ * usable: nothing missing is called deleted or gone until a lookup answers.
+ */
+function LookupNotice({ failed, canPost, onRetry }: { failed: string[]; canPost: boolean; onRetry: () => void }) {
+  if (failed.length === 0) return null;
+  return (
+    <div role="alert" className="flex flex-wrap items-center gap-2.5 border-b border-line bg-surface px-4 py-2 text-[13px] shell:px-6">
+      <Icon.Alert size={16} className="text-danger" />
+      <span className="flex-1">Couldn't load {failed.join(" or ")}.{canPost && " You can keep chatting."}</span>
+      <Button size="sm" icon={<Icon.Retry size={14} />} onClick={onRetry}>
+        Try again
+      </Button>
+    </div>
+  );
 }
 
 function MobileBackBar() {
@@ -89,24 +124,57 @@ function ThreadSkeleton() {
   );
 }
 
-function Thread({ conversation, bots }: { conversation: Conversation; bots: ReadonlyMap<string, Bot> }) {
+/** `confirmed`: false while `conversation` is still its inbox row and the server has not answered for it yet. */
+function Thread({
+  conversation,
+  confirmed,
+  bots,
+  botsLookup,
+}: {
+  conversation: Conversation;
+  confirmed: boolean;
+  bots: ReadonlyMap<string, Bot>;
+  botsLookup: BotsLookup;
+}) {
   const wide = useMediaQuery(BREAKPOINTS.wide);
   const [panelOpen, setPanelOpen] = useState(false);
   const computers = useComputersByBot();
-  const { chat, historyQuery, messages, pending, working, answering, assumed, busy, liveFinished, error, send, stop, retrySend, discardSend, respondToApproval } = useConversationChat(conversation.id);
-  useMarkRead(conversation.id, historyQuery.isSuccess);
-  const checkpoints = useCheckpoints(conversation.id);
+  const { chat, historyQuery, messages, pending, working, answering, assumed, busy, liveFinished, error, send, retry, stop, retrySend, discardSend, respondToApproval } = useConversationChat(conversation.id);
+  // Not before the server has answered for the conversation: it may since have been closed to this person.
+  // A failed older page leaves the newest messages on screen: they still count as read.
+  useMarkRead(conversation.id, confirmed && (historyQuery.isSuccess || historyQuery.isFetchNextPageError));
+  const handFocus = useFocusHandoff();
+  const historyError = useRef<HTMLDivElement>(null);
+  /**
+   * The error's "Try again" goes away once the page loads. Focus then moves to the newest message
+   * of what loaded, just above the oldest one already shown, so reading carries on from there.
+   */
+  const retryHistory = () => {
+    const from = document.activeElement;
+    if (from instanceof HTMLElement && historyError.current?.contains(from)) {
+      const boundary = historyQuery.history[0]?.id;
+      handFocus(from, () => {
+        const rows = [...document.querySelectorAll<HTMLElement>("[data-message-id]")];
+        const at = boundary ? rows.findIndex((row) => row.dataset.messageId === boundary) : -1;
+        return at > 0 ? rows[at - 1]! : at === 0 ? rows[0]! : (rows[rows.length - 1] ?? null);
+      });
+    }
+    historyQuery.retry();
+  };
+  const latestCheckpoint = useLatestCheckpoint(conversation.id);
   const { mutate: togglePin } = usePinMessage(conversation.id);
   const storedIds = useMemo(() => new Set(historyQuery.history.map((m) => m.id)), [historyQuery.history]);
   const { user: me, mayManage } = useViewer();
-  const directory = useDirectory();
   const names = usePeopleNames(conversation);
+  // The user list only names people the people route does not: authors in old shared direct chats, and former members.
+  const directory = useDirectory(
+    namesMissing([...messages, ...pending.map((p) => p.message)].map((m) => m.metadata?.userId), me.id, names, conversation.kind === "group"),
+  );
   /** Another person's name for their messages in a group; undefined for yours. */
   const personName = (m: ChatMessage) => {
     const id = m.metadata?.userId;
     if (!id || id === me.id) return undefined;
-    // Someone who has left the group is no longer listed by the people route.
-    return names.get(id) ?? directory?.get(id)?.name ?? (names.loaded ? "A former member" : "…");
+    return personLabel(id, names, directory);
   };
 
   const isGroup = conversation.kind === "group";
@@ -115,9 +183,9 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const directBot = conversation.kind === "direct" ? members[0] : undefined;
   // An archived bot answers nobody: no composer in its direct chat, and no @mention in a group.
   const archivedBot = directBot?.archived ? directBot : undefined;
-  const deletedBot = conversation.kind === "direct" && !directBot;
+  const deletedBot = botsLookup.known && conversation.kind === "direct" && !directBot;
   // A group one of whose bots was deleted is read-only, for the bots left in it too.
-  const closedGroup = groupClosedByDeletion(conversation, bots);
+  const closedGroup = botsLookup.known && groupClosedByDeletion(conversation, bots);
   // In a direct chat, @Name asks this chat's bot to bring in another bot it may message
   // (`mayMessage` is false when either bot is archived).
   const mentionable = useMemo(
@@ -125,15 +193,16 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
     [isGroup, closedGroup, members, directBot, bots],
   );
   // A group goes on while any of its bots can answer; with all of them archived or deleted, nobody can.
-  const groupArchived = isGroup && !closedGroup && mentionable.length === 0;
+  const groupArchived = isGroup && botsLookup.known && !closedGroup && mentionable.length === 0;
   const knownBots = useMemo(() => [...bots.values()], [bots]);
   const mentionNames = useMemo(() => [...new Set([...members, ...mentionable].map((b) => b.name))], [members, mentionable]);
   const directComputer = directBot ? computers.byBot.get(directBot.id) : undefined;
-  const title = isGroup ? conversation.title || "Group chat" : (directBot?.name ?? conversation.title ?? "Chat");
+  // `||`: a direct chat nobody named is stored with an empty title.
+  const title = isGroup ? conversation.title || "Group chat" : directBot?.name || conversation.title || "Chat";
   const panel = directBot ? (
     <DirectPanel bot={directBot} computer={directComputer} computerLoading={computers.isPending} conversationId={conversation.id} />
   ) : isGroup ? (
-    <GroupPanel conversation={conversation} bots={bots} computersByBot={computers.byBot} />
+    <GroupPanel conversation={conversation} bots={bots} botsKnown={botsLookup.known} computersByBot={computers.byBot} />
   ) : null;
 
   const lastLive = chat.messages[chat.messages.length - 1];
@@ -148,9 +217,15 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   );
 
   const rows = buildRows(messages, conversation, bots, directBot?.id);
-  const checkpointList = checkpoints.data ?? [];
-  const marker = markerPlacement(checkpointList[0], messages.map((m) => m.id));
-  const markerView = <CheckpointMarker checkpoints={checkpointList} />;
+  const checkpoint = latestCheckpoint.data ?? undefined;
+  // A failed read is not "never summarised" when the conversation points at a checkpoint.
+  const checkpointUnavailable = !checkpoint && latestCheckpoint.isError && !!conversation.latestCheckpointId;
+  const marker = checkpointUnavailable ? { atTop: true } : markerPlacement(checkpoint, messages.map((m) => m.id));
+  const markerView = checkpoint ? (
+    <CheckpointMarker conversationId={conversation.id} checkpoint={checkpoint} />
+  ) : checkpointUnavailable ? (
+    <UnavailableCheckpointMarker onRetry={() => void latestCheckpoint.refetch()} retrying={latestCheckpoint.isFetching} />
+  ) : null;
   // Outstanding handoffs already explain what the running turn is waiting for.
   const handoffs = new Map<string, string>();
   if (answering) {
@@ -219,9 +294,19 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
           canOpenPanel={!!panel && !wide}
           onOpenPanel={() => setPanelOpen(true)}
         />
+        <LookupNotice
+          failed={[...(botsLookup.failed ? ["bot details"] : []), ...(isGroup && names.failed ? ["people's names"] : [])]}
+          canPost={!readOnly && !archivedBot && !closedGroup && !groupArchived && !deletedBot}
+          onRetry={() => {
+            if (botsLookup.failed) botsLookup.retry();
+            if (names.failed) names.retry();
+          }}
+        />
         {historyQuery.isPending ? (
           <ListSkeleton rows={4} label="Loading messages" />
         ) : (
+          <FocusHandoffContext.Provider value={handFocus}>
+          <RetryMessageContext.Provider value={historyQuery.retryPageOf}>
           <ChoiceContext.Provider value={choiceState}>
           <TurnAnnouncements history={historyQuery.history} live={lastLive} finished={liveFinished} bots={bots} fallbackBotId={directBot?.id} />
           <ThreadScroller
@@ -230,10 +315,14 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
             hasOlder={!!historyQuery.hasNextPage}
             loadingOlder={historyQuery.isFetchingNextPage}
             onLoadOlder={() => void historyQuery.fetchNextPage()}
+            notice={
+              historyQuery.error && (
+                <div ref={historyError}>
+                  <ErrorState title="Couldn't load earlier messages" message={errorMessage(historyQuery.error)} onRetry={retryHistory} />
+                </div>
+              )
+            }
           >
-            {historyQuery.error && (
-              <ErrorState title="Couldn't load earlier messages" message={errorMessage(historyQuery.error)} onRetry={() => void historyQuery.refetch()} />
-            )}
             {!historyQuery.error && messages.length === 0 && (
               <EmptyState
                 icon={directBot ? <BotAvatar color={directBot.color} glyph={directBot.glyph} size="lg" /> : <GroupAvatar size="lg" />}
@@ -245,13 +334,17 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
                   ? inSetup
                     ? `${directBot.name} is new. It will ask what you need in a moment; you can also just tell it.`
                     : directBot.role || "Ask anything. It can use its computer, skills and other bots."
-                  : "Mention a bot with @ to have it answer first, or just write and the right bot picks it up."}
+                  : isGroup
+                  ? "Mention a bot with @ to have it answer first, or just write and the right bot picks it up."
+                  : "There are no messages in this chat yet."}
               </EmptyState>
             )}
             {marker?.atTop && messages.length > 0 && markerView}
             {rows.map(({ message, author, turnLabel }) => (
               <Fragment key={message.id}>
                 {!handoffs.has(message.id) && (
+                  // `contents`: a marker for focus handoff (focusHandoff.ts) that adds no box to the layout.
+                  <div data-message-id={message.id} className="contents">
                   <MessageView
                     conversationId={conversation.id}
                     message={message}
@@ -268,6 +361,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
                     personName={author.type === "user" ? personName(message) : undefined}
                     onTogglePin={storedIds.has(message.id) ? togglePin : undefined}
                   />
+                  </div>
                 )}
                 {marker?.afterId === message.id && markerView}
               </Fragment>
@@ -298,7 +392,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
               <div role="alert" className="flex flex-wrap items-center gap-2.5 rounded-panel border border-line bg-surface px-3.5 py-2.5 text-[13px]">
                 <Icon.Alert size={16} className="text-danger" />
                 <span className="flex-1">{chatErrorText(error)}</span>
-                <Button size="sm" icon={<Icon.Retry size={14} />} onClick={() => void chat.regenerate()}>
+                <Button size="sm" icon={<Icon.Retry size={14} />} onClick={retry}>
                   Retry
                 </Button>
                 <Button size="sm" variant="ghost" onClick={() => chat.clearError()}>
@@ -308,6 +402,8 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
             )}
           </ThreadScroller>
           </ChoiceContext.Provider>
+          </RetryMessageContext.Provider>
+          </FocusHandoffContext.Provider>
         )}
         <div className="mx-auto w-full max-w-[840px] shell:px-6 shell:pb-6">
           {archivedBot ? (
@@ -465,8 +561,8 @@ function ThreadHeader({
   const isGroup = conversation.kind === "group";
   const state = computer?.state ?? "stopped";
   const { user } = useViewer();
-  const directory = useDirectory();
   const names = usePeopleNames(conversation);
+  const directory = useDirectory(isGroup && namesMissing([conversation.ownerId, ...(conversation.memberIds ?? [])], user.id, names, true));
   const compact = useCompactNow(conversation.id);
   const navigate = useNavigate();
   const people = peopleLabel(conversationPeople(conversation, user.id, directory, names));

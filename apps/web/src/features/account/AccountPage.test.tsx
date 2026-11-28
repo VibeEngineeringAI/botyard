@@ -7,6 +7,7 @@ import { renderWithProviders, testAdmin, testMember } from "../../test/render.ts
 import { initialsOf } from "../../ui/index.ts";
 import { MorePage } from "../more/MorePage.tsx";
 import { AccountPage } from "./AccountPage.tsx";
+import { passwordAndSso, passwordOnly } from "./testAuthConfig.ts";
 
 // jsdom has no image decoder or canvas; the page only needs "a prepared image".
 vi.mock("./picture.ts", async (original) => ({
@@ -22,7 +23,7 @@ const png = () => new Response(new Blob([new Uint8Array([1, 2, 3])], { type: "im
 describe("Account page", () => {
   it("shows a member who they are, what their role allows and how they sign in", async () => {
     const mo: PublicUser = { ...testMember, lastLoginAt: Date.UTC(2026, 10, 20, 9, 30) };
-    const api = mockApi({});
+    const api = mockApi({ "GET /api/auth/config": passwordOnly });
     renderWithProviders(<AccountPage />, undefined, { viewer: mo });
     expect(await screen.findByRole("heading", { name: "Mo Member" })).toBeTruthy();
     expect(screen.getAllByText("mo@example.com").length).toBeGreaterThan(0);
@@ -32,22 +33,23 @@ describe("Account page", () => {
     expect(within(role).getByText("An admin can change your role.")).toBeTruthy();
     expect(within(role).getByText(/Only admins choose the models bots use/)).toBeTruthy();
     expect(within(role).queryByText(/Add and remove people/)).toBeNull();
-    expect(screen.getByText("Signs in with").nextElementSibling!.textContent).toBe("Password");
+    await waitFor(() => expect(screen.getByText("Signs in with").nextElementSibling!.textContent).toBe("Password"));
     expect(screen.getByText("Last signed in").nextElementSibling!.textContent).toContain("2026");
     // No picture: initials, and nothing is fetched for one.
     expect(screen.getByText("MM")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Add a picture" })).toBeTruthy();
-    expect(api.calls).toEqual([]);
+    // Only the server's sign-in options (for the password card) are read.
+    expect(api.calls.map((c) => c.path)).toEqual(["/api/auth/config"]);
   });
 
   it("tells an admin what admins can do, and names single sign-on when that is how they sign in", async () => {
-    mockApi({});
+    mockApi({ "GET /api/auth/config": passwordAndSso });
     renderWithProviders(<AccountPage />, undefined, { viewer: { ...testAdmin, hasPassword: false, oidc: { issuer: "https://id.example.com", subject: "abc" } } });
     const role = await screen.findByRole("region", { name: "Your role" });
     expect(within(role).getByText("Admin.")).toBeTruthy();
     expect(within(role).getByText(/Add and remove people/)).toBeTruthy();
     expect(within(role).getByText(/not the text of other people's chats/)).toBeTruthy();
-    expect(screen.getByText("Signs in with").nextElementSibling!.textContent).toBe("Single sign-on");
+    await waitFor(() => expect(screen.getByText("Signs in with").nextElementSibling!.textContent).toBe("Pocket ID"));
     expect(screen.getByText("Last signed in").nextElementSibling!.textContent).toBe("Never");
   });
 

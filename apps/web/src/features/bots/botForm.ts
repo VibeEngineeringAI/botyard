@@ -8,6 +8,7 @@
  * members (`{ models: false }`) they are never read from the bot nor sent.
  */
 import { DEFAULT_COMPUTER_DISK_MIB } from "@botyard/core/rules";
+import type { HistoryState } from "@tanstack/react-router";
 import type { Bot, BotGlyph, BotInput, BotPatch, ComplexityTier, MemberBot, ModelRef, OpenRouterRouting, PublicProvider } from "@botyard/core";
 import { ApiError, errorMessage } from "../../lib/api.ts";
 
@@ -25,6 +26,7 @@ export const KNOWN_TOOLS: { name: string; description: string }[] = [
   { name: "computer_write_file", description: "Create or overwrite a file on its computer" },
   { name: "computer_show_image", description: "Show a screenshot or plot from its computer in the chat" },
   { name: "computer_read_file", description: "Read a file from its computer" },
+  { name: "computer_update", description: "Restart its computer onto a newer base image" },
   { name: "message_bot", description: "Send a message to another bot" },
 ];
 
@@ -177,6 +179,35 @@ export function newDraft(providers: PublicProvider[], existing: (Bot | MemberBot
     connectedBots: [],
     requireApprovalFor: [],
   };
+}
+
+/** What the quick New chat dialog hands to the full form when someone picks "More options". */
+export type QuickDraft = Pick<BotDraft, "name" | "color" | "glyph">;
+
+/** The history-state key the quick draft travels under, so it never appears in the address or the server's logs. */
+const QUICK_DRAFT_KEY = "newBotDraft";
+
+export function quickDraftState(draft: BotDraft): HistoryState {
+  const state: HistoryState & { [QUICK_DRAFT_KEY]: QuickDraft } = { [QUICK_DRAFT_KEY]: { name: draft.name, color: draft.color, glyph: draft.glyph } };
+  return state;
+}
+
+/**
+ * Reads a quick draft back out of history state. History state outlives the page
+ * (reloads, restored sessions, older app versions), so anything unexpected is dropped
+ * field by field rather than trusted.
+ */
+export function readQuickDraft(state: unknown): Partial<QuickDraft> | undefined {
+  if (!state || typeof state !== "object") return undefined;
+  const raw = (state as Record<string, unknown>)[QUICK_DRAFT_KEY];
+  if (!raw || typeof raw !== "object") return undefined;
+  const { name, color, glyph } = raw as Record<string, unknown>;
+  const out: Partial<QuickDraft> = {};
+  if (typeof name === "string") out.name = name.slice(0, 40);
+  const knownColor = typeof color === "string" ? BOT_COLORS.find((c) => c === color.toUpperCase()) : undefined;
+  if (knownColor) out.color = knownColor;
+  if (typeof glyph === "string" && (BOT_GLYPHS as string[]).includes(glyph)) out.glyph = glyph as BotGlyph;
+  return Object.keys(out).length ? out : undefined;
 }
 
 /** True when any model in the draft routes through an OpenRouter provider. */
