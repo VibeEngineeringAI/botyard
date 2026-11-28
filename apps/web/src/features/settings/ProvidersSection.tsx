@@ -4,10 +4,10 @@ import type { PublicProvider } from "@botyard/core";
 import { api, ApiError, errorMessage } from "../../lib/api.ts";
 import { clockTime } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { Button, Card, Dialog, EmptyState, Icon, ListSkeleton, Mono, Pill, QueryState, useToast } from "../../ui/index.ts";
+import { Button, Card, Dialog, EmptyState, Icon, ListSkeleton, Mono, PageHeader, Pill, QueryState, useToast } from "../../ui/index.ts";
 import { ProviderDialog } from "./ProviderDialog.tsx";
 import { DEFAULT_URL, kindLabel } from "./providerForm.ts";
-import { SettingsSection } from "./SettingsSection.tsx";
+import { BackToModels } from "../models/ModelsLayout.tsx";
 
 export function ProvidersSection() {
   const providers = useQuery({ queryKey: qk.providers.all, queryFn: api.providers.list });
@@ -15,41 +15,44 @@ export function ProvidersSection() {
   const [deleting, setDeleting] = useState<PublicProvider | null>(null);
 
   return (
-    <SettingsSection
-      id="providers"
-      title="Model providers"
-      description="Where bots send model calls. Each bot picks a primary model and fallbacks from these."
-      action={
-        <Button icon={<Icon.Plus size={14} />} onClick={() => setEditing("new")}>
-          Add provider
-        </Button>
-      }
-    >
-      <QueryState
-        query={providers}
-        loading={<ListSkeleton rows={2} label="Loading providers" />}
-        isEmpty={(d) => d.items.length === 0}
-        empty={
-          <Card>
-            <EmptyState icon={<Icon.Plug />} title="No providers yet" action={<Button variant="primary" onClick={() => setEditing("new")}>Add provider</Button>}>
-              Add OpenRouter or any OpenAI-compatible server so your bots have a model to talk to.
-            </EmptyState>
-          </Card>
+    <main className="flex min-w-0 flex-1 flex-col bg-ground">
+      <PageHeader
+        leading={<BackToModels />}
+        title="Providers"
+        subtitle="Model API connections"
+        actions={
+          <Button icon={<Icon.Plus size={14} />} onClick={() => setEditing("new")}>
+            Add provider
+          </Button>
         }
-      >
-        {(data) => (
-          <ul className="m-0 flex list-none flex-col gap-3 p-0">
-            {data.items.map((p) => (
-              <li key={p.id}>
-                <ProviderCard provider={p} onEdit={() => setEditing(p)} onDelete={() => setDeleting(p)} />
-              </li>
-            ))}
-          </ul>
-        )}
-      </QueryState>
+      />
+      <div className="min-h-0 flex-1 overflow-y-auto p-4 shell:p-6">
+        <QueryState
+          query={providers}
+          loading={<ListSkeleton rows={2} label="Loading providers" />}
+          isEmpty={(d) => d.items.length === 0}
+          empty={
+            <Card>
+              <EmptyState icon={<Icon.Plug />} title="No providers yet" action={<Button variant="primary" onClick={() => setEditing("new")}>Add provider</Button>}>
+                Add OpenRouter or any OpenAI-compatible server so your bots have a model to talk to.
+              </EmptyState>
+            </Card>
+          }
+        >
+          {(data) => (
+            <ul className="m-0 flex list-none flex-col gap-3 p-0">
+              {data.items.map((p) => (
+                <li key={p.id}>
+                  <ProviderCard provider={p} onEdit={() => setEditing(p)} onDelete={() => setDeleting(p)} />
+                </li>
+              ))}
+            </ul>
+          )}
+        </QueryState>
+      </div>
       {editing && <ProviderDialog provider={editing === "new" ? undefined : editing} onClose={() => setEditing(null)} />}
       {deleting && <DeleteProviderDialog provider={deleting} onClose={() => setDeleting(null)} />}
-    </SettingsSection>
+    </main>
   );
 }
 

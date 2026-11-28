@@ -1,5 +1,6 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { callPrice, tokenCharge, type ListPrice, type ModelProfile, type PublicProvider, type RoutingDecision, type UsageCounters, type UsageDimension } from "@botyard/core";
+import type { ListPrice, ModelProfile, PublicProvider, RoutingDecision, UsageCounters, UsageDimension } from "@botyard/core";
+import { callPrice, tokenCharge } from "@botyard/core/rules";
 import { api, type UsageQuery } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, DefinitionList, Drawer, Icon, QueryState, SectionLabel } from "../../ui/index.ts";

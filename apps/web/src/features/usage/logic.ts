@@ -3,7 +3,8 @@
  * rows fold into the groups the charts and the table show, and how a figure is
  * worded so an estimate or an unknown cost is never shown as a plain amount.
  */
-import { TaskKind, USAGE_DIMENSIONS, type UsageBucket, type UsageCounters, type UsageDimension, type UsageRow } from "@botyard/core";
+import type { TaskKind, UsageBucket, UsageCounters, UsageDimension, UsageRow } from "@botyard/core";
+import { TASK_KINDS, USAGE_DIMENSIONS } from "@botyard/core/rules";
 import { tokens } from "../models/logic.ts";
 
 const HOUR = 3_600_000;
@@ -49,9 +50,9 @@ export function parseUsageSearch(raw: Record<string, unknown>): UsageSearch {
   const text = (value: unknown) => (typeof value === "string" && value ? value : typeof value === "number" ? String(value) : undefined);
   const range = RANGES.find((r) => r.id === raw.range)?.id ?? "30d";
   const by = USAGE_DIMENSIONS.find((d) => d === raw.by) ?? "user";
-  const task = TaskKind.safeParse(raw.task);
+  const task = TASK_KINDS.find((kind) => kind === raw.task);
   const filters: [keyof UsageSearch, string | undefined][] = [["userId", text(raw.userId)], ["botId", text(raw.botId)], ["provider", text(raw.provider)], ["model", text(raw.model)], ["open", text(raw.open)]];
-  return { range, by, ...(task.success ? { task: task.data } : {}), ...Object.fromEntries(filters.filter(([, value]) => value !== undefined)) };
+  return { range, by, ...(task ? { task } : {}), ...Object.fromEntries(filters.filter(([, value]) => value !== undefined)) };
 }
 
 export interface Span {

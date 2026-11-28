@@ -53,6 +53,26 @@ function renderEditor(bot: Bot | null = atlas, bots: Bot[] = [atlas, juno]) {
 }
 
 describe("BotEditor", () => {
+  it.each([
+    [[], "No provider yet."],
+    [[providers[2]!], "built-in demo model"],
+    [providers, "Set a default policy or pin a model"],
+  ] as const)("explains workspace routing without a default policy", async (available, explanation) => {
+    mockApi({});
+    renderWithProviders(<BotEditor bot={{ ...atlas, routing: undefined }} providers={[...available]} policies={[]} bots={[atlas]} />);
+    expect(await screen.findByText((text) => text.includes(explanation))).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Manage policies" }).getAttribute("href")).toBe("/models/policies");
+  });
+
+  it("puts the bot ID inside a collapsed disclosure", async () => {
+    mockApi({});
+    renderEditor();
+    const details = (await screen.findByText("Bot ID")).closest("details");
+    expect(details?.open).toBe(false);
+    expect(details?.textContent).toContain(atlas.id);
+    expect(screen.getByRole("heading", { name: "Edit Atlas" }).closest("header")?.textContent).not.toContain(atlas.id);
+  });
+
   it("saves only the changed fields", async () => {
     const server = mockApi({ "PATCH /api/bots/bot_atlas": (body) => ({ ...atlas, ...(body as object), updatedAt: 3 }) });
     renderEditor();

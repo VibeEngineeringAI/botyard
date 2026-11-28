@@ -176,8 +176,8 @@ function CellEditor({ task, tier, tasks, profiles, byId, onChange, announce }: C
                 onKeyDown={onRowKey(i)}
                 className={cn("flex items-center gap-1.5 rounded-control border border-line bg-surface py-1 pl-2 pr-0.5", (!p || !p.enabled) && "text-subtle")}
               >
-                <span className="w-4 shrink-0 text-center font-mono text-[11.5px] text-subtle" aria-hidden="true">
-                  {i + 1}
+                <span className="shrink-0 text-center font-mono text-[11.5px] text-subtle" aria-hidden="true">
+                  {i + 1}/{ids.length}
                 </span>
                 <span className="flex min-w-0 flex-1 flex-col">
                   <span className="truncate text-[13px] font-medium">{p?.label ?? "Missing profile"}</span>

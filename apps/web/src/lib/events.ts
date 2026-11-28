@@ -13,8 +13,10 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { hashKey, useQueryClient, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import type { Computer, WorkspaceEvent } from "@botyard/core";
-import { authedFetch, type List } from "./api.ts";
+import { api, authedFetch, type List } from "./api.ts";
 import { apiUrl } from "./connection.ts";
+import { clearInboxUnread, refreshInbox } from "../features/chat/inbox.ts";
+import { refreshHistory } from "./history.ts";
 import { qk } from "./queryKeys.ts";
 import { endSession } from "./session.ts";
 
@@ -33,21 +35,61 @@ export function dispatchWorkspaceEvent(e: WorkspaceEvent): void {
 
 // --- Query invalidation ------------------------------------------------------
 
-const pendingKeys = new WeakMap<QueryClient, Map<string, QueryKey>>();
+type Batch = { keys: Map<string, QueryKey>; conversations: Set<string> };
+const pendingKeys = new WeakMap<QueryClient, Batch>();
 
-function queueInvalidation(client: QueryClient, key: QueryKey): void {
+function queueInvalidation(client: QueryClient, key: QueryKey, conversationId?: string): void {
   const pending = pendingKeys.get(client);
-  if (pending) {
-    pending.set(hashKey(key), key);
-    return;
-  }
-
-  const batch = new Map([[hashKey(key), key]]);
+  const batch = pending ?? { keys: new Map<string, QueryKey>(), conversations: new Set<string>() };
+  batch.keys.set(hashKey(key), key);
+  if (conversationId) batch.conversations.add(conversationId);
+  if (pending) return;
   pendingKeys.set(client, batch);
   setTimeout(() => {
     pendingKeys.delete(client);
-    for (const queryKey of batch.values()) void client.invalidateQueries({ queryKey });
+    const details = new Map<string, Promise<unknown>>();
+    for (const queryKey of batch.keys.values()) {
+      if (queryKey === qk.conversations.list) {
+        const checks = new Map([...batch.conversations].map(id => [id, () => {
+          const request = details.get(id) ?? api.conversations.get(id);
+          details.set(id, request);
+          return request;
+        }]));
+        for (const section of ["personal", "bot-dm", "shared"] as const) void refreshInbox(client, section, checks);
+        void client.invalidateQueries({ queryKey, predicate: query => query.queryKey[2] !== "pages" });
+      } else {
+        void client.invalidateQueries({ queryKey });
+        // Reuse the detail refetch if the changed conversation is open.
+        if (queryKey[0] === "conversations" && queryKey[1] === "detail") {
+          const query = client.getQueryCache().find({ queryKey, exact: true });
+          if (query?.promise) details.set(String(queryKey[2]), query.promise);
+        }
+      }
+    }
   }, 100);
+}
+
+const pendingHistory = new WeakMap<QueryClient, Map<string, { newest: boolean; updates: Set<string> }>>();
+
+function queueHistory(client: QueryClient, event: Extract<WorkspaceEvent, { type: "message.created" | "message.updated" }>) {
+  const id = event.conversationId;
+  let batch = pendingHistory.get(client);
+  if (!batch) {
+    batch = new Map();
+    pendingHistory.set(client, batch);
+  }
+  let change = batch.get(id);
+  if (!change) {
+    change = { newest: false, updates: new Set() };
+    batch.set(id, change);
+    const queued = change;
+    setTimeout(() => {
+      batch.delete(id);
+      void refreshHistory(client, id, queued.updates, queued.newest);
+    }, 100);
+  }
+  change.updates.add(event.messageId);
+  if (event.type === "message.created") change.newest = true;
 }
 
 /** Which queries an event makes stale. Exported for tests. */
@@ -57,19 +99,17 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
       queueInvalidation(client, qk.bots.list);
       queueInvalidation(client, qk.bots.detail(e.botId));
       return;
+    case "inbox.read":
+      clearInboxUnread(client, e.conversationId);
+      return;
     case "conversation.changed":
-      queueInvalidation(client, qk.conversations.list);
+      queueInvalidation(client, qk.conversations.list, e.conversationId);
       queueInvalidation(client, qk.conversations.detail(e.conversationId));
       return;
     case "message.created":
-      // Stored messages also publish conversation.changed. Waiting entries publish only this event.
-      queueInvalidation(client, qk.conversations.messages(e.conversationId));
-      if (e.messageId.startsWith("wait_")) queueInvalidation(client, qk.conversations.list);
-      return;
     case "message.updated":
-      // Approval and compaction updates can arrive without conversation.changed.
-      queueInvalidation(client, qk.conversations.messages(e.conversationId));
-      queueInvalidation(client, qk.conversations.list);
+      queueHistory(client, e);
+      queueInvalidation(client, qk.conversations.list, e.conversationId);
       return;
     case "bot.working":
       // Not cached data; see useWorkingBots().
@@ -181,6 +221,11 @@ function setStatus(s: StreamStatus) {
   if (s === status) return;
   status = s;
   for (const l of statusListeners) l();
+}
+
+/** Whether live events are arriving, so their refreshes can be relied on. */
+export function eventStreamOpen(): boolean {
+  return status === "open";
 }
 
 export function useEventStreamStatus(): StreamStatus {

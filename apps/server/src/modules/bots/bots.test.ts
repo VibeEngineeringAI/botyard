@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotGlyph, ComputerSpec, MemoryDocumentStore, keys, type Bot, type Conversation, type Provider } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
+import { providersFor } from "./provider-store.ts";
 import botsModule from "./index.ts";
 
 const apps: BotyardApp[] = [];
@@ -51,6 +52,19 @@ describe("providers", () => {
     expect(await stored()).not.toHaveProperty("apiKeyEnc");
     expect(await call("DELETE", path)).toEqual({ ok: true });
     expect(await call("GET", "providers")).toEqual({ items: [] });
+  });
+
+  it("refreshes cached provider credentials on a peer event with the cache clock frozen", async () => {
+    const docs = new MemoryDocumentStore({ now: () => time });
+    const writer = await start(undefined, docs);
+    const reader = await start(undefined, docs);
+    const { id } = await writer.call("POST", "providers", { name: "Router", kind: "openrouter", apiKey: "first" }, 201);
+    const cachedKey = async () => (await providersFor(reader.ctx)).get(id)?.apiKeyEnc;
+    expect(reader.ctx.secrets.decrypt((await cachedKey())!)).toBe("first");
+    await writer.call("PATCH", "providers/" + id, { apiKey: "second" });
+    await vi.waitFor(async () => expect(reader.ctx.secrets.decrypt((await cachedKey())!)).toBe("second"), { timeout: 3000 });
+    await writer.call("DELETE", "providers/" + id);
+    await vi.waitFor(async () => expect(await cachedKey()).toBeUndefined(), { timeout: 3000 });
   });
 
   it("validates URLs on creation and merged updates", async () => {
@@ -150,7 +164,8 @@ describe("bots", () => {
     expect(await call("GET", path)).toEqual(bots[0]);
     expect(await call("PATCH", path, { glyph: "ring", color: "#F0A020" })).toMatchObject({ glyph: "ring", color: "#F0A020" });
     expect(await call("DELETE", path)).toEqual({ ok: true });
-    expect(events).toHaveLength(10);
+    expect(events[0]).toEqual({ type: "models.changed" });
+    expect(events).toHaveLength(12);
     expect(events.slice(-2)).toEqual(Array(2).fill({ type: "bot.changed", botId: bots[0].id }));
   });
 

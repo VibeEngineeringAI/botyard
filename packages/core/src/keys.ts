@@ -13,6 +13,12 @@
  * ws#default                 chatidx#botdm#<a>#<b>       -> the conversation between two bots
  * ws#default                 spend#<botId>#<day>         a bot's model spend for one day
  * conv#<conversationId>      lock#turn, holder#<id>      one-turn-at-a-time lock
+ * conv#<conversationId>      stop#turn                   request to stop the turn that holds the lock
+ * conv#<conversationId>      retention#claimed           the run sweep's claim on the lock while it deletes a run conversation
+ * conv#<conversationId>      waiting#<messageId>         a message sent while a bot was answering, not yet placed in the transcript
+ * conv#<conversationId>      ordered-message#<id>        -> the stored id of a message whose id was moved forward to keep order
+ * conv#<conversationId>      inbox-pending#<messageId>   marker: message stored, unread increment not yet claimed (with its readers)
+ * conv#<conversationId>      compaction#retry            cooldown after a failed compaction
  * ws#default                 computer#<id>               Computer (id = `cmp_<botId>`: one per bot)
  * computer-events            evt#<eventId>               ComputerEvent (ids sort by time)
  * workspace-events           evt#<eventId>               WorkspaceEvent fan-out between server processes (expires within minutes)
@@ -40,6 +46,14 @@
  * ws#default                 usage#state                 since when usage is counted, and how far it has been checked against the decisions
  * ws#default                 cxh#<userId>#<botId>        recent complexity history
  * conv#<conversationId>      ckpt#<checkpointId>         Checkpoint
+ * inbox#<userId>             entry#<conversationId>      InboxEntry: one person's unread count and current activity row
+ * inbox#<userId>             act#<group>#<at>#<convId>   activity row, newest last; group is chat (direct, group), botdm or run
+ * inbox#_workspace           (same)                      ownerless direct and group chats from before accounts, readable by everyone
+ * inbox#<userId>             membership                  generation record, bumped on each removal so stale deliveries fail
+ * ws#default                 inbox-work#<convId>#<rev>   outbox: an inbox update written with the conversation change, deleted once delivered
+ * ws#default                 inbox-counting#<convId>#<messageId>  receipt: this message's unread increment was claimed
+ * ws#default                 inbox#backfill              one-time backfill of inboxes from the conversation records
+ * ws#default                 inbox#run-sweep             progress of the run-conversation retention sweep
  * catalog                    item#<itemId>               MarketplaceItem
  * ws#default                 install#<itemId>            Install
  * queue#<name>               job#<jobId>                 Job
@@ -76,6 +90,17 @@ export const keys = {
   /** The one-turn-at-a-time lock of a conversation, and its expiring holder record (conversation partition). */
   turnLock: "lock#turn",
   turnHolder: (id: string) => `holder#${id}`,
+  /** A request to stop the turn that holds the lock; it names the holder, so a late one cannot stop the next turn. */
+  turnStop: "stop#turn",
+  /** The run sweep's claim on the turn lock while it deletes a run conversation (conversation partition). */
+  retentionClaim: "retention#claimed",
+  /** Messages sent while a bot was answering, waiting for the turn to place them (conversation partition). */
+  waitingPrefix: "waiting#",
+  waiting: (messageId: string) => `waiting#${messageId}`,
+  /** A message stored under a later id to keep the transcript in order -> that id, so a retry finds it (conversation partition). */
+  orderedMessage: (requestedId: string) => `ordered-message#${requestedId}`,
+  /** Cooldown after a failed compaction (conversation partition). */
+  compactionRetry: "compaction#retry",
   /** Object store: message parts too large for a document. */
   messagePartsPrefix: (conversationId: string) => `chat/${conversationId}/parts/`,
   messageParts: (conversationId: string, id: string) => `chat/${conversationId}/parts/${id}`,
@@ -134,6 +159,28 @@ export const keys = {
   usageCheckLease: "usage#check",
   /** Recent complexity history of one person with one bot (workspace partition). */
   complexityHistory: (userId: string, botId: string) => `cxh#${userId}#${botId}`,
+  /**
+   * One person's inbox (see InboxEntry). Readers of a conversation each get an entry: the owner and members of a direct or
+   * group chat, the owner of the source chat of a bot-to-bot chat, and the owner of a run. Ownerless direct and group chats
+   * go in `inbox(INBOX_WORKSPACE)`, which everyone reads. Conversations nobody may read get no entry.
+   */
+  inbox: (userId: string) => `inbox#${userId}`,
+  inboxEntry: (conversationId: string) => `entry#${conversationId}`,
+  /** `at` is the conversation's last activity (lastMessageAt, else createdAt). Query `inboxActivityPrefix(group)` reversed for newest first. */
+  inboxActivity: (group: InboxGroup, at: number, conversationId: string) => `act#${group}#${String(at).padStart(15, "0")}#${conversationId}`,
+  inboxActivityPrefix: (group: InboxGroup) => `act#${group}#`,
+  /** Bumped on every removal from this inbox; deliveries check it, so one from before a removal cannot recreate the entry. */
+  inboxMembership: "membership",
+  /** Outbox of inbox updates (workspace partition), written in the conversation change's transaction. */
+  inboxWorkPrefix: (conversationId: string) => `inbox-work#${conversationId}#`,
+  inboxWork: (conversationId: string, revision: number) => `inbox-work#${conversationId}#${String(revision).padStart(16, "0")}`,
+  /** A stored message whose unread increment is not yet claimed (conversation partition); holds the readers at the time. */
+  inboxPendingPrefix: "inbox-pending#",
+  inboxPending: (messageId: string) => `inbox-pending#${messageId}`,
+  /** Receipt that a message's unread increment was claimed (workspace partition). */
+  inboxCounting: (conversationId: string, messageId: string) => `inbox-counting#${conversationId}#${messageId}`,
+  inboxBackfill: "inbox#backfill",
+  inboxRunSweep: "inbox#run-sweep",
   /** Compaction checkpoints live in the conversation's partition. */
   checkpoint: (id: string) => `ckpt#${id}`,
   catalog: "catalog",
@@ -143,6 +190,15 @@ export const keys = {
   job: (id: string) => `job#${id}`,
   jobDue: (availableAt: number, id: string) => `due#${String(availableAt).padStart(15, "0")}#${id}`,
 } as const;
+
+/** Pseudo user id of the shared inbox for ownerless direct and group chats. */
+export const INBOX_WORKSPACE = "_workspace";
+
+/** Which inbox listing a conversation appears in: `chat` (direct and group), `botdm` or `run`. */
+export type InboxGroup = "chat" | "botdm" | "run";
+export function inboxGroup(kind: "direct" | "group" | "bot-dm" | "run"): InboxGroup {
+  return kind === "bot-dm" ? "botdm" : kind === "run" ? "run" : "chat";
+}
 
 /** The computer id for a bot. One computer per bot. */
 export function computerIdForBot(botId: string): string {

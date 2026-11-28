@@ -1,9 +1,10 @@
 /** Archiving a bot: recoverable for 30 days, then deleted for good. Deleting is immediate. */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BOT_ARCHIVE_RETENTION_MS, keys, Routine, type Bot, type ComputerCoordinator } from "@botyard/core";
-import { fakeCoordinator, readChunks, startHarness, T0, type Harness } from "../chat/test-helpers.ts";
+import { fakeCoordinator, readChunks, scripted, startHarness, streamedText, T0, type Harness } from "../chat/test-helpers.ts";
 import { messageableBots } from "../chat/tools.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
+import models from "../models/index.ts";
 import botsModule from "./index.ts";
 import { purgeArchivedBots } from "./retire.ts";
 
@@ -90,6 +91,33 @@ describe("archiving a bot", () => {
     await h.idle();
     // Restoring a bot that is not archived is a no-op.
     expect(await h.call("POST", `bots/${bot.id}/restore`, undefined, 200, alice)).not.toHaveProperty("archived");
+  });
+
+  it("checks archive, restore and deletion on a peer before cache invalidations arrive", async () => {
+    const { h, alice, bot } = await setup();
+    const conversation = await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201, alice);
+    const model = scripted([{ text: "Ready." }]);
+    const peer = await startHarness({ resolveModel: () => model }, { BOTYARD_SEED: "off" }, h, [models]);
+    try {
+      await peer.ctx.services.models!.resolve(bot.id, "chat", "simple");
+      // Simulate a lost fan-out write. Both clocks stay fixed throughout.
+      const publish = vi.spyOn(h.ctx.events, "publish").mockImplementation(() => {});
+      try {
+        await h.call("POST", `bots/${bot.id}/archive`, undefined, 200, alice);
+        expect((await peer.send(conversation.id, "hello", {}, alice)).status).toBe(409);
+        expect(model.doStreamCalls).toHaveLength(0);
+        await h.call("POST", `bots/${bot.id}/restore`, undefined, 200, alice);
+        expect(streamedText(await readChunks(await peer.send(conversation.id, "hello", {}, alice)))).toBe("Ready.");
+        await peer.idle();
+        await h.call("DELETE", `bots/${bot.id}`, undefined, 200, alice);
+        expect((await peer.send(conversation.id, "hello", {}, alice)).status).toBe(404);
+        expect(model.doStreamCalls).toHaveLength(1);
+      } finally {
+        publish.mockRestore();
+      }
+    } finally {
+      await peer.close();
+    }
   });
 
   it("leaves an archived bot out of a group chat's answers", async () => {

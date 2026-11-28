@@ -25,6 +25,8 @@ import { HttpError, notFound, type AppContext, type ServerModule } from "../../c
 import { viewerOf } from "../../lib/auth.ts";
 import { emailKey } from "../auth/users.ts";
 import { readJson } from "../../lib/http.ts";
+import { inboxIdle, listInbox, markRead, watchMigrationList } from "./inbox.ts";
+import { startChatMaintenance } from "./maintenance.ts";
 import { adminRoutes } from "./admin.ts";
 import { ChatEngine, EXPIRED_DENIAL, type ChatOptions, type TurnOutcome } from "./engine.ts";
 import { startReviewer } from "./review.ts";
@@ -44,9 +46,7 @@ import {
   getConversation,
   getMessage,
   listBots,
-  listConversations,
   listWaiting,
-  mayRead,
   ownerOf,
   readableConversation,
   messageText,
@@ -229,7 +229,7 @@ async function expirePendingApprovals(ctx: AppContext, conversationId: string, l
 export interface ChatModule extends ServerModule {
   /** The engine of the last `setup` (tests use it to wait for background turns). */
   engine?: ChatEngine;
-  /** Resolves when no background turn is running. */
+  /** Resolves when background turns and their inbox deliveries have finished. */
   idle(): Promise<void>;
 }
 
@@ -237,7 +237,11 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
   const chat: ChatModule = {
     name: "chat",
     async idle() {
-      await chat.engine?.idle();
+      const engine = chat.engine;
+      if (engine) {
+        await engine.idle();
+        await inboxIdle(engine.ctx);
+      }
     },
     setup(app, ctx) {
       const engine = new ChatEngine(ctx, options);
@@ -245,11 +249,15 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
       ctx.services.runner = engine.runner();
       ctx.services.conversationAccess = { visibleTo: (viewer, conversationId) => conversationVisibleTo(ctx, viewer, conversationId) };
       ctx.services.text = engine.text;
+      ctx.onShutdown(watchMigrationList(ctx));
+      const maintenance = startChatMaintenance(ctx);
       const reviewer = startReviewer(ctx, engine);
       ctx.onShutdown(async () => {
         engine.shutdown.abort(new DOMException("The server is shutting down.", "AbortError"));
+        await maintenance.stop();
         await reviewer.stop();
         await engine.idle();
+        await inboxIdle(ctx);
       });
 
       /** Runs bot turns after the streamed one in a group chat, while the caller still holds the lock. */
@@ -397,17 +405,15 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
 
       app.get("/api/conversations", async (c) => {
         const viewer = viewerOf(c);
-        const kind = c.req.query("kind");
-        const all = await listConversations(ctx);
-        const byId = new Map(all.map((conversation) => [conversation.id, conversation]));
-        const load = async (id: string) => byId.get(id) ?? null;
-        const wanted = all.filter((conversation) => (kind ? conversation.kind === kind : conversation.kind === "direct" || conversation.kind === "group"));
-        const readable = await Promise.all(wanted.map((conversation) => mayRead(conversation, viewer, load)));
-        const items = wanted
-          .filter((_, i) => readable[i])
-          .sort((a, b) => (b.lastMessageAt ?? b.createdAt) - (a.lastMessageAt ?? a.createdAt) || (b.id < a.id ? -1 : 1))
-          .map((conversation) => shapeConversation(viewer, conversation));
-        return c.json({ items });
+        const page = await listInbox(ctx, viewer, c.req.query());
+        return c.json({ ...page, items: page.items.map(item => ({ ...shapeConversation(viewer, item), unread: item.unread })) });
+      });
+
+      app.post("/api/conversations/:id/read", async c => {
+        const viewer = viewerOf(c);
+        const conversation = await readableConversation(ctx, viewer, c.req.param("id"));
+        await markRead(ctx, conversation, viewer);
+        return c.json({ ok: true });
       });
 
       app.post("/api/conversations", async (c) => {
@@ -425,7 +431,6 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             return c.json(shapeConversation(viewer, existing), 200);
           }
           const { conversation, created } = await findOrCreateDirect(ctx, viewer, botIds[0]!, input.title);
-          if (created) ctx.events.publish({ type: "conversation.changed", conversationId: conversation.id });
           return c.json(shapeConversation(viewer, conversation), created ? 201 : 200);
         }
         if (botIds.length < 2) throw new HttpError(400, "invalid_request", "A group conversation needs at least two different bots.");
@@ -438,7 +443,6 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           ...(input.title ? { title: input.title } : {}),
           ...(input.maxBotTurns ? { maxBotTurns: input.maxBotTurns } : {}),
         });
-        ctx.events.publish({ type: "conversation.changed", conversationId: conversation.id });
         return c.json(shapeConversation(viewer, conversation), 201);
       });
 
@@ -504,7 +508,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           ...(memberIds ? { memberIds } : {}),
           updatedAt: ctx.now(),
         }));
-        ctx.events.publish({ type: "conversation.changed", conversationId: id });
+        if (!memberIds) ctx.events.publish({ type: "conversation.changed", conversationId: id });
         return c.json(shapeConversation(viewer, conversation));
       });
 
@@ -525,7 +529,6 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         } finally {
           await lock.release();
         }
-        ctx.events.publish({ type: "conversation.changed", conversationId: id });
         return c.json({ ok: true });
       });
 
@@ -753,8 +756,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             approval: { ...(part.approval as object), approved: input.approved, ...(input.reason ? { reason: input.reason } : {}) },
           };
           const updated: Message = { ...message, parts: message.parts.map((p) => (p === part ? answered : p)) };
-          await putMessage(ctx, updated, { lock, version });
-          ctx.events.publish({ type: "message.updated", conversationId: conversation.id, messageId: message.id });
+          await recordMessage(ctx, updated, { lock, version, touch: false, updated: true });
           if (updated.parts.some((p) => p.state === "approval-requested")) return c.json({ ok: true });
 
           const bot = await getBot(ctx, message.author.botId);

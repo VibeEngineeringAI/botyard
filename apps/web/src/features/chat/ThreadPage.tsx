@@ -1,6 +1,7 @@
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import { mayMessage, type Bot, type Computer, type Conversation } from "@botyard/core";
+import type { Bot, Computer, Conversation } from "@botyard/core";
+import { mayMessage } from "@botyard/core/rules";
 import { api, errorMessage, ApiError } from "../../lib/api.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import {
@@ -27,12 +28,13 @@ import { conversationPeople, peopleLabel, useDirectory, usePeopleNames } from ".
 import { ChoiceContext, choiceAnswers, choicesIn, type ChoiceState } from "./choices.tsx";
 import { Composer } from "./Composer.tsx";
 import { useBots, useComputersByBot, useConversation } from "./hooks.ts";
-import { MessageView, Thinking } from "./MessageView.tsx";
+import { handoffResultOf, MessageView, Thinking } from "./MessageView.tsx";
 import { DirectPanel, GroupPanel } from "./SidePanel.tsx";
 import { pendingLabel, streamingRowId, type PendingMessage } from "./steer.ts";
 import { TurnAnnouncements } from "./TurnAnnouncements.tsx";
 import { ThreadScroller } from "./Thread.tsx";
 import { resolveAuthor, type ChatMessage } from "./types.ts";
+import { useMarkRead } from "./useMarkRead.ts";
 import { useConversationChat } from "./useConversationChat.ts";
 
 export function ThreadPage() {
@@ -92,6 +94,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const [panelOpen, setPanelOpen] = useState(false);
   const computers = useComputersByBot();
   const { chat, historyQuery, messages, pending, working, answering, assumed, busy, liveFinished, error, send, stop, retrySend, discardSend, respondToApproval } = useConversationChat(conversation.id);
+  useMarkRead(conversation.id, historyQuery.isSuccess);
   const checkpoints = useCheckpoints(conversation.id);
   const { mutate: togglePin } = usePinMessage(conversation.id);
   const storedIds = useMemo(() => new Set(historyQuery.history.map((m) => m.id)), [historyQuery.history]);
@@ -148,7 +151,18 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const checkpointList = checkpoints.data ?? [];
   const marker = markerPlacement(checkpointList[0], messages.map((m) => m.id));
   const markerView = <CheckpointMarker checkpoints={checkpointList} />;
-  const lastIsUser = messages[messages.length - 1]?.role === "user";
+  // Outstanding handoffs already explain what the running turn is waiting for.
+  const handoffs = new Map<string, string>();
+  if (answering) {
+    for (const message of messages) {
+      const result = message.role === "system" && handoffResultOf(message.parts);
+      if (result && result.state === "asking") handoffs.set(message.id, bots.get(result.botId)?.name ?? "another bot");
+    }
+  }
+  const askedNames = [...new Set(handoffs.values())];
+  const workingLabel = askedNames.length ? `Asking ${askedNames.join(", ")}`
+    : answeringBots.length > 1 ? `${answeringBots.map((bot) => bot.name).join(", ")} are working`
+    : undefined;
 
   // A question with answers to pick stays open only while it is the newest thing in an idle chat.
   const lastMessage = messages[messages.length - 1];
@@ -237,22 +251,25 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
             {marker?.atTop && messages.length > 0 && markerView}
             {rows.map(({ message, author, turnLabel }) => (
               <Fragment key={message.id}>
-              <MessageView
-                conversationId={conversation.id}
-                message={message}
-                author={author}
-                bots={bots}
-                computerName={author.type === "bot" && author.botId ? computers.byBot.get(author.botId)?.name : undefined}
-                streaming={message.id === streamingId}
-                turnLabel={turnLabel}
-                showRole={isGroup}
-                mentionNames={mentionNames}
-                onApproval={respondToApproval}
-                approvalsBlocked={closedGroup ? "This chat is read-only because a bot in it was deleted." : undefined}
-                personName={author.type === "user" ? personName(message) : undefined}
-                onTogglePin={storedIds.has(message.id) ? togglePin : undefined}
-              />
-              {marker?.afterId === message.id && markerView}
+                {!handoffs.has(message.id) && (
+                  <MessageView
+                    conversationId={conversation.id}
+                    message={message}
+                    author={author}
+                    bots={bots}
+                    computerName={author.type === "bot" && author.botId ? computers.byBot.get(author.botId)?.name : undefined}
+                    showThinking={!handoffs.size}
+                    streaming={message.id === streamingId}
+                    turnLabel={turnLabel}
+                    showRole={isGroup}
+                    mentionNames={mentionNames}
+                    onApproval={respondToApproval}
+                    approvalsBlocked={closedGroup ? "This chat is read-only because a bot in it was deleted." : undefined}
+                    personName={author.type === "user" ? personName(message) : undefined}
+                    onTogglePin={storedIds.has(message.id) ? togglePin : undefined}
+                  />
+                )}
+                {marker?.afterId === message.id && markerView}
               </Fragment>
             ))}
             {archivedBot && messages.length > 0 && (
@@ -274,13 +291,9 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
                 onDiscard={p.clientId ? () => discardSend(p.clientId!) : undefined}
               />
             ))}
-            {chat.status === "submitted" && lastIsUser && <WorkingRow bot={directBot} label={directBot ? undefined : "The bots are reading"} />}
-            {starting && !busy && directBot && !working.has(directBot.id) && <WorkingRow bot={directBot} />}
-            {/* While this client reads the answer, the stream itself shows the bot at work; a bot it brought in
-                with @ works in its own chat and is shown here. */}
-            {[...working].filter((id) => !busy || (directBot !== undefined && id !== directBot.id)).map((id) => <WorkingRow key={id} bot={bots.get(id)} />)}
-            {/* A stream was lost and the server has not said yet who is answering. */}
-            {assumed && working.size === 0 && <WorkingRow bot={directBot} />}
+            {(answering || starting) && (!streamingId || handoffs.size > 0) && (
+              <WorkingRow bot={directBot ?? answeringBots[0]} label={workingLabel} />
+            )}
             {error && (
               <div role="alert" className="flex flex-wrap items-center gap-2.5 rounded-panel border border-line bg-surface px-3.5 py-2.5 text-[13px]">
                 <Icon.Alert size={16} className="text-danger" />
@@ -319,6 +332,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
               knownBots={knownBots}
               group={isGroup}
               bot={directBot}
+              mayManageBot={!!directBot && mayManage(directBot.createdBy)}
               computerName={directComputer?.name}
               busy={answering}
               answering={answeringBots.length ? answeringBots : answering && directBot ? [directBot] : undefined}

@@ -31,7 +31,6 @@ import {
   type Conversation,
   type Doc,
   type ModelProfile,
-  type Provider,
   type RoutingDecision,
   type TransactOp,
   type UsageBucket,
@@ -43,6 +42,7 @@ import {
 } from "@botyard/core";
 import { HttpError, type AppContext } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
+import { providersFor } from "../bots/provider-store.ts";
 
 const DAY = 86_400_000;
 /** Hourly figures are kept for the last week; older days keep their day and month figures. */
@@ -189,7 +189,7 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
     return undefined;
   });
 
-  const providerKind = remembered(ctx, async (providerId) => (await ctx.docs.get<Provider>(keys.workspace, keys.provider(providerId)))?.data.kind);
+  const providerKind = async (providerId: string) => (await providersFor(ctx)).kindOf(providerId);
   // Read each time, not remembered: a profile can be given another model or price at any moment,
   // and a call is counted once, at whatever this returns.
   const profileOf = async (profileId: string) => (await ctx.docs.get<ModelProfile>(keys.workspace, keys.modelProfile(profileId)))?.data;

@@ -65,6 +65,7 @@ function EndpointList() {
       >
         {(d) => (
           <OwnedList
+            base="/webhooks"
             label="Endpoints"
             items={[...d.items].sort((a, b) => a.name.localeCompare(b.name))}
             render={(e) => (

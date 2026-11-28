@@ -1,6 +1,7 @@
 import { Link, Outlet, useRouter, useRouterState } from "@tanstack/react-router";
 import { useEffect } from "react";
 import { restartEventStream, useWorkspaceEvents } from "../lib/events.ts";
+import { useConversations } from "../features/chat/hooks.ts";
 import { cn } from "../lib/cn.ts";
 import { onAppWake, trackVisualViewport, useHardwareBack } from "../lib/native.ts";
 import { Icon } from "../ui/index.ts";
@@ -21,6 +22,12 @@ import { accountSection, railSectionFor, sections, settingsSection, tabSectionFo
 export function Shell() {
   useWorkspaceEvents();
   useNativeIntegration();
+  const inbox = useConversations();
+  const attention = inbox.data?.firstPage.filter((row) => row.unread > 0 || row.awaitingApproval).length ?? 0;
+  useEffect(() => {
+    document.title = attention ? `(${attention}) Botyard` : "Botyard";
+    return () => { document.title = "Botyard"; };
+  }, [attention]);
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   // A bot's details and the new-chat form are pages with the tab bar; only a thread hides it.
   const inThread = /^\/chats\/(?!new$|bots\/)[^/]+/.test(pathname);
@@ -32,12 +39,12 @@ export function Shell() {
       >
         Skip to content
       </a>
-      <Rail active={railSectionFor(pathname)} />
+      <Rail attention={attention} active={railSectionFor(pathname)} />
       <div className="flex min-w-0 flex-1 flex-col">
         <div id="main" className="flex min-h-0 flex-1">
           <Outlet />
         </div>
-        {!inThread && <TabBar active={tabSectionFor(pathname)} />}
+        {!inThread && <TabBar attention={attention} active={tabSectionFor(pathname)} />}
       </div>
     </div>
   );
@@ -51,7 +58,7 @@ function useNativeIntegration() {
   useEffect(() => onAppWake(() => restartEventStream()), []);
 }
 
-function Rail({ active }: { active: string | null }) {
+function Rail({ active, attention }: { active: string | null; attention: number }) {
   const { isAdmin, user } = useViewer();
   return (
     <nav aria-label="Primary" className="hidden w-16 shrink-0 flex-col items-center gap-1 border-r border-line bg-surface px-2.5 py-3 shell:flex">
@@ -63,7 +70,7 @@ function Rail({ active }: { active: string | null }) {
         B
       </div>
       {visibleNav(sections, isAdmin).map((s) => (
-        <RailLink key={s.to} to={s.to} label={s.label} icon={<s.icon />} active={active === s.to} />
+        <RailLink key={s.to} to={s.to} label={s.to === "/chats" && attention ? `Chats, ${attention} needing attention` : s.label} icon={<span className="relative"><s.icon />{s.to === "/chats" && <AttentionCount count={attention} />}</span>} active={active === s.to} />
       ))}
       <div className="flex-1" />
       <RailLink to={settingsSection.to} label={settingsSection.label} icon={<settingsSection.icon />} active={active === settingsSection.to} />
@@ -94,14 +101,14 @@ function RailLink({ to, label, icon, active }: { to: string; label: string; icon
   );
 }
 
-function TabBar({ active }: { active: string | null }) {
+function TabBar({ active, attention }: { active: string | null; attention: number }) {
   const { isAdmin } = useViewer();
   return (
     <nav aria-label="Primary" className="flex shrink-0 border-t border-line bg-surface px-2 pb-[max(8px,env(safe-area-inset-bottom))] pt-1 shell:hidden">
       {visibleNav(sections, isAdmin)
         .filter((s) => s.tab)
         .map((s) => (
-          <TabLink key={s.to} to={s.to} label={s.label} icon={<s.icon />} active={active === s.to} />
+          <TabLink key={s.to} to={s.to} label={s.label} icon={<span className="relative"><s.icon />{s.to === "/chats" && <AttentionCount count={attention} />}</span>} active={active === s.to} />
         ))}
       <TabLink to="/more" label="More" icon={<Icon.More />} active={active === "/more"} />
     </nav>
@@ -122,4 +129,11 @@ function TabLink({ to, label, icon, active }: { to: string; label: string; icon:
       {label}
     </Link>
   );
+}
+
+function AttentionCount({ count }: { count: number }) {
+  if (!count) return null;
+  return <span className="absolute -right-2.5 -top-1.5 min-w-4 rounded-full bg-accent px-1 text-center font-mono text-[10px] leading-4 text-on-accent">
+    {count}<span className="sr-only"> chats needing attention</span>
+  </span>;
 }

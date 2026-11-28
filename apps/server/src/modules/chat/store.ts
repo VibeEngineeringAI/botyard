@@ -26,16 +26,12 @@ import {
   type Viewer,
 } from "@botyard/core";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
-import { queryAll, update } from "../../lib/http.ts";
+import { inboxWork, readers, scheduleInbox } from "./inbox.ts";
+import { queryAll } from "../../lib/http.ts";
 
 export const MESSAGE_PREFIX = "msg#";
-const { directIndex, botDmIndex, spendKey, turnLock: LOCK_SK } = keys;
-
-/**
- * A person's direct conversation with a bot (workspace partition). Lives here
- * until keys.ts has it (contract request: `keys.directIndexFor(userId, botId)`).
- */
-export const directIndexFor = (userId: string, botId: string) => `chatidx#direct#${userId}#${botId}`;
+export const { retentionClaim: RETIREMENT, waitingPrefix: WAITING_PREFIX, turnStop: STOP_SK } = keys;
+const { directIndex, directIndexFor, botDmIndex, spendKey, turnLock: LOCK_SK, waiting: waitingKey } = keys;
 
 export async function getBot(ctx: AppContext, id: string): Promise<Bot | null> {
   return (await ctx.docs.get<Bot>(keys.workspace, keys.bot(id)))?.data ?? null;
@@ -77,7 +73,9 @@ async function createIndexed(ctx: AppContext, indexSk: string | null, conversati
   const ops: TransactOp[] = [{ type: "put", sk: keys.conversation(conversation.id), data: conversation, condition: "absent" }];
   if (indexSk) ops.push({ type: "put", sk: indexSk, data: { conversationId: conversation.id }, condition: "absent" });
   try {
+    ops.push(inboxWork(1, conversation));
     await ctx.docs.transact(keys.workspace, ops);
+    scheduleInbox(ctx, conversation.id, conversation);
     return { conversation, created: true };
   } catch (error) {
     if (!(error instanceof ConditionFailedError) || !indexSk) throw error;
@@ -176,6 +174,8 @@ const botDmIndexFor = (from: string, to: string, sourceId: string) => `${botDmIn
 /** How deep a chain of bot-to-bot chats is followed back to the conversation people take part in. */
 const MAX_SOURCE_DEPTH = 8;
 
+export type Participants = Pick<Conversation, "kind" | "ownerId" | "memberIds" | "sourceConversationId">;
+
 const takesPart = (conversation: Pick<Conversation, "ownerId" | "memberIds">, viewer: Viewer) =>
   conversation.ownerId === viewer.userId || (conversation.memberIds ?? []).includes(viewer.userId);
 
@@ -188,7 +188,7 @@ const takesPart = (conversation: Pick<Conversation, "ownerId" | "memberIds">, vi
  * - Ownerless runs and source-less ownerless bot-to-bot chats: nobody but the service token.
  */
 export async function mayRead(
-  conversation: Conversation,
+  conversation: Participants,
   viewer: Viewer,
   load: (id: string) => Promise<Conversation | null>,
   depth = 0,
@@ -211,8 +211,9 @@ export async function mayRead(
 }
 
 /** The person who may delete a conversation: its owner, or for a bot-to-bot chat the owner of the conversation it came from. */
-export async function ownerOf(conversation: Conversation, load: (id: string) => Promise<Conversation | null>, depth = 0): Promise<string | undefined> {
-  if (conversation.kind !== "bot-dm" || !conversation.sourceConversationId || depth >= MAX_SOURCE_DEPTH) return conversation.ownerId;
+export async function ownerOf(conversation: Participants, load: (id: string) => Promise<Conversation | null>, depth = 0): Promise<string | undefined> {
+  if (conversation.kind !== "bot-dm" || !conversation.sourceConversationId) return conversation.ownerId;
+  if (depth >= MAX_SOURCE_DEPTH) return undefined;
   const source = await load(conversation.sourceConversationId);
   return source ? ownerOf(source, load, depth + 1) : undefined;
 }
@@ -234,30 +235,116 @@ export async function createConversation(ctx: AppContext, input: Pick<Conversati
   return (await createIndexed(ctx, null, newConversation(ctx, input))).conversation;
 }
 
-export async function changeConversation(ctx: AppContext, id: string, change: (current: Conversation) => Conversation | null): Promise<Conversation> {
-  const result = await update<Conversation>(ctx.docs, keys.workspace, keys.conversation(id), (current) => (current ? change(current) : null));
-  if (!result) throw notFound("Conversation");
-  return result;
+type ConversationChange = (current: Conversation) => Conversation | null;
+
+export async function changeConversation(ctx: AppContext, id: string, change: ConversationChange, message?: Message): Promise<Conversation> {
+  const prefix = keys.inboxPendingPrefix;
+  // Oldest first and bounded: while a delivery keeps failing, markers pile up,
+  // and every change would otherwise read them all. Later changes take the rest.
+  const { items: pending } = await ctx.docs.query(keys.messages(id), { prefix, limit: 25 });
+  for (const marker of pending) {
+    const messageId = marker.sk.slice(prefix.length);
+    if (messageId !== message?.id) await commitChange(ctx, id, () => null, messageId);
+  }
+  return commitChange(ctx, id, change, message?.id, message);
 }
 
-export async function deleteConversation(ctx: AppContext, conversation: Conversation): Promise<void> {
-  const pk = keys.messages(conversation.id);
+// One revision and receipt per claimed message keeps recovery within the
+// single-partition transaction limit, however many messages accumulated.
+async function commitChange(ctx: AppContext, id: string, change: ConversationChange, messageId?: string, message?: Message): Promise<Conversation> {
+  const sk = keys.conversation(id);
   for (;;) {
-    const page = await ctx.docs.query(pk, { prefix: MESSAGE_PREFIX, limit: 25 });
-    if (page.items.length === 0) break;
-    await ctx.docs.transact(pk, page.items.map((doc) => ({ type: "delete" as const, sk: doc.sk })));
+    const doc = await ctx.docs.get<Conversation>(keys.workspace, sk);
+    if (!doc) throw notFound("Conversation");
+    let current = doc.data;
+    const ops: TransactOp[] = [];
+    let increment;
+    let delivering = false;
+    if (messageId) {
+      // Delivery removes the transcript marker before releasing the receipt.
+      // Read the receipt first, then recheck the marker even on a stale scan.
+      const receipt = keys.inboxCounting(id, messageId);
+      delivering = !!await ctx.docs.get(keys.workspace, receipt);
+      if (!delivering) {
+        const marker = await ctx.docs.get<{ readers?: string[]; touch?: boolean }>(keys.messages(id), keys.inboxPending(messageId));
+        if (marker) {
+          const saved = message ?? (await getMessage(ctx, id, messageId))?.message;
+          if (saved) {
+            increment = { id: saved.id, authorId: saved.author.type === "user" ? saved.userId : undefined, readers: marker.data.readers };
+            ops.push({ type: "put", sk: receipt, data: {}, condition: "absent" });
+            if (marker.data.touch !== false && saved.createdAt >= (current.lastMessageAt ?? 0)) {
+              const summary = preview(messageText(saved));
+              current = { ...current, lastMessageAt: saved.createdAt, ...(summary && { lastMessagePreview: summary }) };
+            }
+            // The stored copy is current: an answered request no longer asks.
+            const approval = !message && approvalOf(saved);
+            if (approval && approval.since >= (current.awaitingApproval?.since ?? 0)) current = { ...current, awaitingApproval: approval };
+          }
+        }
+      }
+    }
+    const next = change(current) ?? (increment ? current : null);
+    if (!next) return doc.data;
+    ops.push({ type: "put", sk, data: next, condition: { version: doc.version } });
+    if (increment || next.lastMessageAt !== doc.data.lastMessageAt || next.memberIds !== doc.data.memberIds) {
+      ops.push(inboxWork(doc.version + 1, next, doc.data, increment));
+    }
+    try {
+      await ctx.docs.transact(keys.workspace, ops);
+    } catch (error) {
+      if (error instanceof ConditionFailedError) continue;
+      throw error;
+    }
+    if (ops.length > 1 || delivering) scheduleInbox(ctx, id);
+    else if (message) ctx.events.publish({ type: "conversation.changed", conversationId: id });
+    return next;
   }
+}
+
+export async function deleteTranscript(ctx: AppContext, id: string) {
+  const pk = keys.messages(id);
+  let cursor: string | undefined;
+  do {
+    const page = await ctx.docs.query(pk, { limit: 25, cursor });
+    const content = page.items.filter(doc => doc.sk !== LOCK_SK && doc.sk !== RETIREMENT && !doc.sk.startsWith(keys.turnHolder("")));
+    if (content.length) await ctx.docs.transact(pk, content.map(doc => ({ type: "delete", sk: doc.sk })));
+    cursor = page.cursor;
+  } while (cursor);
   for (;;) {
-    const page = await ctx.docs.query(pk, { prefix: WAITING_PREFIX, limit: 25 });
-    if (page.items.length === 0) break;
-    await ctx.docs.transact(pk, page.items.map((doc) => ({ type: "delete" as const, sk: doc.sk })));
-  }
-  for (;;) {
-    const { items } = await ctx.objects.list(keys.messagePartsPrefix(conversation.id), { limit: 100 });
+    const { items } = await ctx.objects.list(keys.messagePartsPrefix(id), { limit: 100 });
     if (!items.length) break;
     await Promise.all(items.map(item => ctx.objects.delete(item.key)));
   }
-  await ctx.docs.delete(keys.workspace, keys.conversation(conversation.id));
+}
+
+/** Release only a retention lock. A late worker cannot release a normal turn's lock. */
+export async function finishRunRetirement(ctx: AppContext, id: string) {
+  try {
+    await ctx.docs.transact(keys.messages(id), [
+      { type: "delete", sk: RETIREMENT, condition: "exists" },
+      { type: "delete", sk: LOCK_SK },
+    ]);
+  } catch (error) {
+    if (!(error instanceof ConditionFailedError)) throw error;
+  }
+}
+
+export async function deleteConversation(ctx: AppContext, conversation: Conversation): Promise<void> {
+  if (conversation.kind !== "run") await deleteTranscript(ctx, conversation.id);
+  for (;;) {
+    const doc = await ctx.docs.get<Conversation>(keys.workspace, keys.conversation(conversation.id));
+    if (!doc) break;
+    try {
+      await ctx.docs.transact(keys.workspace, [
+        { type: "delete", sk: doc.sk, condition: { version: doc.version } },
+        inboxWork(doc.version + 1, null, doc.data),
+      ]);
+      break;
+    } catch (error) {
+      if (!(error instanceof ConditionFailedError)) throw error;
+    }
+  }
+  scheduleInbox(ctx, conversation.id);
   const indexKeys: string[] = [];
   if (conversation.kind === "direct" && conversation.botIds.length === 1) {
     const botId = conversation.botIds[0]!;
@@ -281,7 +368,7 @@ export async function deleteConversation(ctx: AppContext, conversation: Conversa
 
 type StoredMessage = Message & { partsObject?: string };
 
-export async function putMessage(ctx: AppContext, message: Message, options: { lock?: TurnLock; version?: number; with?: TransactOp[] } = {}): Promise<void> {
+export async function putMessage(ctx: AppContext, message: Message, options: { lock?: TurnLock; updated?: boolean; touch?: boolean; version?: number; with?: TransactOp[] } = {}) {
   let stored: StoredMessage = message;
   if (Buffer.byteLength(JSON.stringify(message)) > MAX_DOC_BYTES) {
     const partsObject = keys.messageParts(message.conversationId, newId("parts", ctx.now()));
@@ -296,14 +383,21 @@ export async function putMessage(ctx: AppContext, message: Message, options: { l
     const data = current ? { ...stored, pinned: current.data.pinned } : stored;
     const write = { type: "put" as const, sk, data, condition: version === undefined ? "absent" as const : { version }, expiresAt: current?.expiresAt };
     try {
-      if (options.lock) {
-        await ctx.docs.transact(pk, [{ type: "check", sk: options.lock.holder, condition: "exists" }, write, ...(options.with ?? [])]);
-      } else if (options.with?.length) {
-        await ctx.docs.transact(pk, [write, ...options.with]);
-      } else {
-        await ctx.docs.put(pk, sk, data, write);
+      const ops: TransactOp[] = [write, ...(options.with ?? [])];
+      if (!current && !options.updated) {
+        const conversation = await getConversation(ctx, message.conversationId);
+        const audience = conversation ? await readers(conversation, id => getConversation(ctx, id)) : [];
+        ops.push({ type: "put", sk: keys.inboxPending(message.id), data: { readers: audience, touch: options.touch }, condition: "absent" });
       }
-      return;
+      if (options.lock) ops.push({ type: "check", sk: options.lock.holder, condition: "exists" });
+      if (ops.length > 1) await ctx.docs.transact(pk, ops);
+      else await ctx.docs.put(pk, sk, data, write);
+      // An older oversized answer keeps its approval parts in object storage.
+      // Reconcile against the remaining transcript when that answer is replaced.
+      const replacedApproval = current?.data.partsObject
+        ? current.data.role === "assistant"
+        : !!current && !!approvalOf(current.data);
+      return { inserted: !current, replacedApproval };
     } catch (error) {
       if (!(error instanceof ConditionFailedError) || options.version !== undefined || attempt >= 7) throw error;
       // The lock check also uses ConditionFailedError. Retry only a message race.
@@ -385,43 +479,79 @@ export async function nextMessageId(ctx: AppContext, lock: TurnLock, proposed = 
   return "msg_" + idTimePart(idTime(last) + 1) + proposed.slice(-16);
 }
 
+function approvalOf(message: Message): Conversation["awaitingApproval"] {
+  const requested = message.parts.some(part => part.state === "approval-requested" &&
+    typeof part.type === "string" && (part.type === "dynamic-tool" || part.type.startsWith("tool-")));
+  if (!requested) return undefined;
+  return { since: message.createdAt, ...(message.author.type === "bot" && { botId: message.author.botId }) };
+}
+
+/**
+ * The newest approval still open, looked for among recent messages only. A new user message denies the
+ * open approvals in the last few messages (expirePendingApprovals), so an older one cannot be waiting.
+ */
+export async function newestApproval(ctx: AppContext, id: string) {
+  const page = await ctx.docs.query<StoredMessage>(keys.messages(id), { prefix: MESSAGE_PREFIX, reverse: true, limit: 50 });
+  for (const { data } of page.items) {
+    if (data.role !== "assistant") continue;
+    const approval = approvalOf(await hydrate(ctx, data));
+    if (approval) return approval;
+  }
+  return undefined;
+}
+
 /**
  * Stores a message, moves the conversation's activity marker, and publishes the events:
  * `message.created` for a new message, `message.updated` when `updated` says it replaces a stored one.
  */
-export async function recordMessage(ctx: AppContext, message: Message, options: { touch?: boolean; lock?: TurnLock; updated?: boolean; with?: TransactOp[] } = {}): Promise<Message> {
+export async function recordMessage(ctx: AppContext, message: Message, options: { touch?: boolean; lock?: TurnLock; updated?: boolean; version?: number; with?: TransactOp[] } = {}): Promise<Message> {
   // Assistant IDs are allocated before streaming so the client sees the same ID.
   if (options.lock && !options.updated && message.role !== "assistant") {
-    message = { ...message, id: await nextMessageId(ctx, options.lock, message.id) };
+    const ordered = await nextMessageId(ctx, options.lock, message.id);
+    if (ordered !== message.id && !await ctx.docs.get(keys.messages(message.conversationId), keys.message(message.id))) {
+      // A client can retry the proposed ID even after successful delivery.
+      // Keep the alias for the transcript's lifetime. deleteTranscript removes both.
+      const aliasKey = keys.orderedMessage(message.id);
+      const alias = await ctx.docs.get<{ id: string }>(keys.messages(message.conversationId), aliasKey);
+      if (!alias) {
+        options = { ...options, with: [...(options.with ?? []),
+          { type: "put", sk: aliasKey, data: { id: ordered }, condition: "absent" }] };
+      }
+      message = { ...message, id: alias?.data.id ?? ordered };
+    }
   }
-  await putMessage(ctx, message, options);
-  if (options.touch !== false) {
-    const text = messageText(message);
-    await changeConversation(ctx, message.conversationId, (current) => ({
-      ...current,
-      lastMessageAt: Math.max(current.lastMessageAt ?? 0, message.createdAt),
-      ...(text ? { lastMessagePreview: preview(text) } : {}),
-      // New messages count toward the next periodic review (see review.ts).
-      ...(options.updated ? {} : { review: { ...current.review, pending: (current.review?.pending ?? 0) + 1 } }),
-      updatedAt: ctx.now(),
-    })).catch((error) => {
-      // The conversation was deleted while the bot was answering; the message is orphaned but harmless.
-      if (!(error instanceof HttpError && error.status === 404)) throw error;
-    });
-  }
+  const { replacedApproval } = await putMessage(ctx, message, options);
+  const pending = approvalOf(message);
+  // Approval decisions and continuations hold the conversation turn lock.
+  // On resolution an older message, including one from before inboxes existed,
+  // may still need a decision.
+  const resolving = replacedApproval && !pending;
+  const approval = resolving ? await newestApproval(ctx, message.conversationId) : pending;
+  const touch = options.touch !== false;
+  const text = messageText(message);
+  await changeConversation(ctx, message.conversationId, current => {
+    const next = { ...current };
+    if (approval) {
+      if (resolving || !next.awaitingApproval || approval.since >= next.awaitingApproval.since) next.awaitingApproval = approval;
+    } else if (resolving) {
+      delete next.awaitingApproval;
+    }
+    if (touch) {
+      next.lastMessageAt = Math.max(current.lastMessageAt ?? 0, message.createdAt);
+      if (text && message.createdAt >= (current.lastMessageAt ?? 0)) next.lastMessagePreview = preview(text);
+      if (!options.updated) next.review = { ...current.review, pending: (current.review?.pending ?? 0) + 1 };
+      next.updatedAt = ctx.now();
+    }
+    return next;
+  }, message).catch(error => {
+    if (!(error instanceof HttpError && error.status === 404)) throw error;
+  });
   ctx.events.publish({ type: options.updated ? "message.updated" : "message.created", conversationId: message.conversationId, messageId: message.id });
-  ctx.events.publish({ type: "conversation.changed", conversationId: message.conversationId });
   return message;
 }
 
 // --- Messages sent while a turn is running -------------------------------------
 
-/**
- * Sort keys of waiting messages (in the conversation's message partition, next
- * to the turn lock). Lives here until keys.ts has it (contract request).
- */
-export const WAITING_PREFIX = "waiting#";
-const waitingKey = (id: string) => `${WAITING_PREFIX}${id}`;
 
 /**
  * A message a person sent while a bot was answering. It waits here, in the
@@ -518,12 +648,6 @@ export class TurnInProgressError extends HttpError {
   }
 }
 
-/**
- * A request to stop the turn that holds the lock (conversation partition). It names
- * the holder, so one that arrives late cannot stop the next turn.
- * Lives here until keys.ts has it (contract request: `keys.turnStop`).
- */
-export const STOP_SK = "stop#turn";
 const STOP_TTL_MS = 10 * 60_000;
 
 interface LockRecord {

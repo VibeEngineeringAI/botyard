@@ -7,7 +7,7 @@
  */
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { Bot, Computer } from "@botyard/core";
-import { BOT_ARCHIVE_RETENTION_MS, isArchived } from "@botyard/core";
+import { BOT_ARCHIVE_RETENTION_MS, isArchived } from "@botyard/core/rules";
 import { api, ApiError, errorMessage, type List } from "../../lib/api.ts";
 import { bytes, clockTime, shortWhen } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";

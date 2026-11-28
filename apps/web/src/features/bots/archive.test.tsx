@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Bot, Computer, Routine } from "@botyard/core";
-import { BOT_ARCHIVE_RETENTION_MS } from "@botyard/core";
+import { BOT_ARCHIVE_RETENTION_MS } from "@botyard/core/rules";
 import { renderWithProviders, testAdmin, testMember } from "../../test/render.tsx";
 import { ArchivedBar, ArchivedGroupBar } from "../chat/ArchivedBar.tsx";
 import { qk } from "../../lib/queryKeys.ts";

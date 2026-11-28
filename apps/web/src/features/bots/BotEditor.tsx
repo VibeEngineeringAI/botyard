@@ -1,5 +1,5 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useBlocker, useNavigate, useParams } from "@tanstack/react-router";
+import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Bot, BotPatch, Computer, ModelPolicy, PublicProvider } from "@botyard/core";
 import { api, ApiError, errorMessage } from "../../lib/api.ts";
@@ -8,9 +8,12 @@ import { useViewer } from "../../lib/viewer.tsx";
 import { bytes } from "../../lib/format.ts";
 import { cn } from "../../lib/cn.ts";
 import { BotAvatar, Button, Dialog, ErrorState, Icon, IconButton, ListSkeleton, Mono, PageHeader, useToast } from "../../ui/index.ts";
+import { ActionHint } from "../settings/ActionHint.tsx";
+import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
 import { useConversations, useNow } from "../chat/hooks.ts";
 import { activeBots, agoLabel, archiverName, DeleteBotDialog, hasSavedFiles, purgeDate, restoreHint, RETENTION_DAYS, savedBytes, useBotArchive } from "./archive.tsx";
 import { isDirty, newDraft, serverError, toDraft, toInput, toPatch, validate, type BotDraft } from "./botForm.ts";
+import { WorkspaceDefaultHint } from "./RoutingSection.tsx";
 import { ModelSection } from "./ModelSection.tsx";
 import { ApprovalsSection, ComputerSection, IdentitySection, MessagingSection, PurposeSection } from "./Sections.tsx";
 
@@ -149,14 +152,7 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
   };
 
   // Navigations we start ourselves after saving or deleting skip the guard.
-  const leaving = useRef(false);
-  const dirtyRef = useRef(dirty);
-  dirtyRef.current = dirty;
-  const blocker = useBlocker({
-    shouldBlockFn: ({ current, next }) => dirtyRef.current && !leaving.current && current.pathname !== next.pathname,
-    enableBeforeUnload: () => dirtyRef.current && !leaving.current,
-    withResolver: true,
-  });
+  const { leaving, dialog } = useUnsavedChanges(dirty, baseline ? `Your changes to ${baseline.name} will be lost.` : "This bot hasn't been created yet.");
 
   const save = useMutation({
     mutationFn: () =>
@@ -244,15 +240,19 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
           </>
         }
         title={baseline ? (readOnly ? name : `Edit ${name}`) : "New chat"}
-        subtitle={baseline ? <Mono>{baseline.id}</Mono> : "Not saved yet"}
+        subtitle={baseline ? undefined : "Not saved yet"}
         actions={
           <>
             {dirty && <span className="hidden text-[12px] text-subtle wide:inline">Unsaved changes</span>}
             {archived && <OpenChatLink bot={archived} />}
             {baseline && !archived && (
-              <IconButton label={`Chat with ${name}`} variant="secondary" disabled={message.isPending} onClick={() => message.mutate()} className="shell:hidden">
-                <Icon.Chats size={16} />
-              </IconButton>
+              <span className="shell:hidden">
+                <ActionHint reason={message.isPending && "Opening…"}>
+                  <IconButton label={`Chat with ${name}`} variant="secondary" disabled={message.isPending} onClick={() => message.mutate()}>
+                    <Icon.Chats size={16} />
+                  </IconButton>
+                </ActionHint>
+              </span>
             )}
             {baseline && !archived && (
               <Button icon={<Icon.Chats size={16} />} loading={message.isPending} onClick={() => message.mutate()} className="max-shell:hidden">
@@ -265,9 +265,11 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
               </Button>
             )}
             {!readOnly && (
-              <Button type="submit" form={formId} variant="primary" loading={save.isPending} disabled={!!baseline && !dirty}>
-                {baseline ? "Save" : "Create"}
-              </Button>
+              <ActionHint reason={!!baseline && !dirty && "No changes"}>
+                <Button type="submit" form={formId} variant="primary" loading={save.isPending} disabled={!!baseline && !dirty}>
+                  {baseline ? "Save" : "Create"}
+                </Button>
+              </ActionHint>
             )}
           </>
         }
@@ -393,6 +395,9 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
                       policies={policies}
                       storedMode={baseline ? baselineDraft.modelMode : undefined}
                     />
+                    {draft.modelMode === "policy" && !draft.modelPolicyId && policies && !policies.some((p) => p.isDefault) && (
+                      <WorkspaceDefaultHint providers={providers} pinnedModel={baselineDraft.modelMode === "policy" ? baseline?.routing?.primary.model : undefined} />
+                    )}
                   </div>
                 )}
                 <div className="order-4">
@@ -450,6 +455,12 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
               </div>
             </div>
           </fieldset>
+          {baseline && (
+            <details className="self-start text-[12px] text-subtle">
+              <summary className="cursor-pointer">Bot ID</summary>
+              <Mono>{baseline.id}</Mono>
+            </details>
+          )}
         </form>
       </div>
 
@@ -487,22 +498,7 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
         <p className="m-0 text-[14px]">An archived bot can't be changed. Save first if you want to keep them, then archive it.</p>
       </Dialog>
 
-      <Dialog
-        open={blocker.status === "blocked"}
-        onClose={() => blocker.reset?.()}
-        title="Leave without saving?"
-        description={baseline ? `Your changes to ${name} will be lost.` : "This bot hasn't been created yet."}
-        footer={
-          <>
-            <Button onClick={() => blocker.reset?.()}>Keep editing</Button>
-            <Button variant="danger" onClick={() => blocker.proceed?.()}>
-              Discard changes
-            </Button>
-          </>
-        }
-      >
-        <p className="m-0 text-[14px]">Save first if you want to keep them.</p>
-      </Dialog>
+      {dialog}
     </main>
   );
 }

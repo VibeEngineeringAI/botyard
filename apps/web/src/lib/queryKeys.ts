@@ -34,6 +34,8 @@ export const qk = {
   conversations: {
     all: ["conversations"] as const,
     list: ["conversations", "list"] as const,
+    inboxPages: ["conversations", "list", "pages"] as const,
+    inbox: (section: "personal" | "bot-dm" | "shared") => ["conversations", "list", "pages", section] as const,
     detail: (id: string) => ["conversations", "detail", id] as const,
     messages: (id: string) => ["conversations", "messages", id] as const,
     checkpoints: (id: string) => ["conversations", "checkpoints", id] as const,

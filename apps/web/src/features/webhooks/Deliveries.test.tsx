@@ -11,7 +11,7 @@ import { deliveryStatusView } from "./model.ts";
 afterEach(() => setFetch((...a) => globalThis.fetch(...a)));
 
 const dlv = (id: string, over: Partial<WebhookDelivery>): WebhookDelivery => ({
-  id, endpointId: "hook_1", idempotencyKey: `key-${id}`, status: "processed", duplicateCount: 0, attempts: 1, maxAttempts: 5, receivedAt: Date.UTC(2026, 10, 25, 14, 21, 7),
+  id, endpointId: "hook_1", idempotencyKey: `key-${id}`, status: "processed", duplicateCount: 0, attempts: 1, maxAttempts: 5, receivedAt: Date.now(),
   request: { headers: { "content-type": "application/json", "x-github-delivery": `key-${id}`, "x-hub-signature-256": "[redacted]" }, contentType: "application/json", bodyBytes: 40, bodySha256: "x", bodyPreview: '{"action":"published"}' },
   ...over,
 });
@@ -31,7 +31,7 @@ describe("Deliveries", () => {
     const api = fakeApi({
       "GET /api/webhooks/hook_1/deliveries": (r: { query: URLSearchParams }) =>
         r.query.get("cursor") === "c2"
-          ? { items: [dlv("old", { status: "processed" })] }
+          ? { items: [dlv("old", { receivedAt: 1, result: { ok: true, conversationId: "expired" } })] }
           : {
               items: [
                 dlv("dup", { duplicateCount: 2, result: { ok: true, runId: "run_9", conversationId: "conv_9", summary: "Drafted the notes." } }),
@@ -69,7 +69,10 @@ describe("Deliveries", () => {
     expect(api.calls.some((c) => c.method === "POST" && c.path.endsWith("/bad/retry"))).toBe(true);
 
     await user.click(screen.getByRole("button", { name: "Load older deliveries" }));
-    expect(await within(table).findByText("key-old")).toBeTruthy();
+    await within(table).findByText("key-old");
+    await user.click(within(row("key-old")).getByRole("button", { name: "Details" }));
+    expect(screen.getByText("Conversation deleted after 30 days")).toBeTruthy();
+    expect(within(screen.getByText("Conversation deleted after 30 days").closest("tr")!).queryByRole("link")).toBeNull();
   });
 
   it("filters to deliveries that had duplicates", async () => {

@@ -2,7 +2,8 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BOT_ARCHIVE_RETENTION_MS, type Bot, type Conversation } from "@botyard/core";
+import type { Bot, Conversation } from "@botyard/core";
+import { BOT_ARCHIVE_RETENTION_MS } from "@botyard/core/rules";
 import { fixtureBots, fixtureConversations } from "../../dev/fixtures.ts";
 import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
 import { renderWithProviders, testAdmin, testMember } from "../../test/render.tsx";
