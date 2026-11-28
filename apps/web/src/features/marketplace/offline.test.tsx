@@ -6,6 +6,7 @@
 import { onlineManager, type QueryClient } from "@tanstack/react-query";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { setFetch } from "../../lib/api.ts";
 import { goOffline, goOnline, leave, renderWithPages } from "../../test/offline.tsx";
@@ -160,5 +161,72 @@ describe("#49 review: an uninstall already sent when the panel goes away", () =>
     expect(await screen.findByText(/^Example MCP uninstalled/)).toBeTruthy();
     expect(done).toBe(0);
     expect(r.router.state.location.pathname).toBe("/elsewhere");
+  });
+});
+
+describe("#50 council: a slow read-back after an uninstall", () => {
+  it("reports as a toast but never closes a sheet opened again in the meantime", async () => {
+    // The DELETE answers at once; the grants read-back that words the toast is held until the test lets it go.
+    let readBack!: () => void;
+    const slow = new Promise<void>((r) => (readBack = r));
+    const world = { installed: true };
+    const writes: string[] = [];
+    setFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      const path = new URL(String(input), "http://test").pathname;
+      if (method === "GET") {
+        if (path === "/api/installs/example-mcp/grants") {
+          if (world.installed) return Response.json(grants);
+          await slow;
+          return Response.json({ error: { code: "not_found", message: "Install not found." } }, { status: 404 });
+        }
+        return Response.json({ items: [] });
+      }
+      writes.push(`${method} ${path}`);
+      world.installed = false;
+      return Response.json({ ok: true });
+    }) as typeof fetch);
+    const closed: number[] = [];
+    function Host() {
+      const [opening, setOpening] = useState<number | null>(null);
+      const [count, setCount] = useState(0);
+      return (
+        <>
+          <button type="button" onClick={() => (setCount(count + 1), setOpening(count + 1))}>
+            Open sheet
+          </button>
+          <button type="button" onClick={() => setOpening(null)}>
+            Close sheet
+          </button>
+          {opening !== null && (
+            <section aria-label={`Sheet ${opening}`}>
+              <InstallPanel
+                key={opening}
+                item={item}
+                bots={bots}
+                onDone={() => {
+                  closed.push(opening);
+                  setOpening(null);
+                }}
+              />
+            </section>
+          )}
+        </>
+      );
+    }
+    const r = renderWithPages(<Host />);
+    clients.push(r.client);
+    await userEvent.click(await screen.findByRole("button", { name: "Open sheet" }));
+    await confirm(await openConfirm());
+    await waitFor(() => expect(writes).toEqual(["DELETE /api/installs/example-mcp"]));
+    // The person closes the first sheet (if it is still open) and opens another while the read-back is slow.
+    if (screen.queryByRole("region", { name: "Sheet 1" })) await userEvent.click(screen.getByRole("button", { name: "Close sheet" }));
+    await userEvent.click(screen.getByRole("button", { name: "Open sheet" }));
+    expect(await screen.findByRole("region", { name: "Sheet 2" })).toBeTruthy();
+    await act(async () => readBack());
+    expect(await screen.findByText(/^Example MCP uninstalled from every bot/)).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Sheet 2" })).toBeTruthy();
+    expect(closed).not.toContain(2);
+    expect(writes).toEqual(["DELETE /api/installs/example-mcp"]);
   });
 });
