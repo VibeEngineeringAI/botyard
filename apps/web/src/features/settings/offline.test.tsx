@@ -349,3 +349,61 @@ describe("#50 council: Edit provider paused offline, question answered Keep edit
     await gone();
   });
 });
+
+describe("#50 review: Edit provider saved offline, then navigating away", () => {
+  const confirmOfflineThenNavigate = async (hold?: Promise<Response>) => {
+    const app = await start(byName("Edit provider"), hold);
+    const field = within(app.dialog).getByLabelText("Name");
+    await userEvent.clear(field);
+    await userEvent.type(field, "Router");
+    goOffline();
+    await userEvent.click(within(app.dialog).getByRole("button", { name: "Save provider" }));
+    await within(app.dialog).findByRole("status");
+    const navigate = app.router.navigate as (o: { to: string }) => Promise<void>;
+    act(() => void navigate({ to: "/elsewhere" }));
+    const ask = await screen.findByRole("dialog", { name: "Leave without saving?" });
+    return { ...app, ask };
+  };
+
+  it("the route question goes away once the save is sent, and the dialog waits for the answer", async () => {
+    const reply = held();
+    const { srv, router, dialog } = await confirmOfflineThenNavigate(reply.promise);
+    await act(async () => onlineManager.setOnline(true));
+    await waitFor(() => expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Leave without saving?" })).toBeNull());
+    expect(router.state.location.pathname).toBe("/");
+    expect(screen.getByRole("dialog", { name: "Edit OpenRouter" })).toBe(dialog);
+    expect(screen.queryByText("Somewhere else")).toBeNull();
+    await reply.answer(Response.json({ ...openRouter, name: "Router" }));
+    await gone();
+    expect(await screen.findByText("Router saved.")).toBeTruthy();
+    expect(router.state.location.pathname).toBe("/");
+    expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]);
+  });
+
+  it("while it still waits, Keep editing keeps the draft and the queued save for reconnect", async () => {
+    const { srv, client, router, dialog, ask } = await confirmOfflineThenNavigate();
+    await userEvent.click(within(ask).getByRole("button", { name: "Keep editing" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Leave without saving?" })).toBeNull());
+    expect(router.state.location.pathname).toBe("/");
+    expect(screen.getByRole("dialog", { name: "Edit OpenRouter" })).toBe(dialog);
+    expect(within(dialog).getByLabelText("Name")).toHaveProperty("value", "Router");
+    expect(within(dialog).getByRole("status").textContent).toMatch(/You're offline/);
+    expect(srv.writes).toEqual([]);
+    await goOnline(client);
+    expect(srv.writes).toEqual([
+      { method: "PATCH", path: "/api/providers/prv_or", body: toProviderPatch(openRouter, { ...providerToDraft(openRouter), name: "Router" }) },
+    ]);
+    await gone();
+  });
+
+  it("while it still waits, Discard leaves the page and takes the queued save back", async () => {
+    const { srv, client, router, ask } = await confirmOfflineThenNavigate();
+    await userEvent.click(within(ask).getByRole("button", { name: "Discard changes" }));
+    await screen.findByText("Somewhere else");
+    expect(router.state.location.pathname).toBe("/elsewhere");
+    await gone();
+    await goOnline(client);
+    expect(srv.paths()).toEqual([]);
+  });
+});

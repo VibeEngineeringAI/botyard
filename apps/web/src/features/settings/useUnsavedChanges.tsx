@@ -13,6 +13,8 @@ export function useUnsavedChanges(dirty: boolean, description: string) {
     enableBeforeUnload: () => dirtyRef.current && !leaving.current,
     withResolver: true,
   });
+  const resetRef = useRef(blocker.reset);
+  resetRef.current = blocker.reset;
   const keep = () => {
     setClose(null);
     blocker.reset?.();
@@ -38,5 +40,7 @@ export function useUnsavedChanges(dirty: boolean, description: string) {
   };
   /** Takes away a question `requestClose` opened, e.g. once there is nothing left to discard. Route changes keep theirs. */
   const cancelClose = useCallback(() => setClose(null), []);
-  return { leaving, dialog, requestClose, cancelClose };
+  /** Resets a blocked route change and takes away its question, e.g. once a save is already on its way. */
+  const resetBlocker = useCallback(() => resetRef.current?.(), []);
+  return { leaving, dialog, requestClose, cancelClose, resetBlocker };
 }

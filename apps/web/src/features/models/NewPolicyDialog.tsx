@@ -48,7 +48,7 @@ function NewPolicyDialogOpen({ onClose, onCreated, draft, setDraft }: Omit<Props
   // The policy is built when it is confirmed; the fields are disabled until it answers.
   const create = useDiscardableMutation({
     mutationFn: (input: ModelPolicyInput) => api.models.createPolicy(input),
-    onSuccess: (p: ModelPolicy, input) => {
+    onSuccess: (p: ModelPolicy) => {
       client.setQueryData(qk.models.policy(p.id), p);
       void client.invalidateQueries({ queryKey: qk.models.policies });
       // The draft that was created is done with; one edited since (in a later opening) is a new object and is kept.
