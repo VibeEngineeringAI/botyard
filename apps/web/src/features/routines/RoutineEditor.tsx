@@ -14,6 +14,7 @@ import { BackToList } from "./AutomationColumn.tsx";
 import { CronField, type CronValidity } from "./CronField.tsx";
 import { DetailQueryState } from "./DetailQueryState.tsx";
 import { createKeys, createRoutine } from "./createRoutine.ts";
+import { saveScope, useSaveGuard } from "./saveGuard.ts";
 import { browserTimeZone, newIdempotencyKey, outcomeUnknown, runRoutineNow, unconfirmedRuns, updateRoutine, useRoutineDetail, useUnconfirmedRuns, type RunPress } from "./model.ts";
 import { OthersItemNote, useOwnership } from "./ownership.tsx";
 import { RunHistory } from "./RunHistory.tsx";
@@ -190,35 +191,43 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
   // One idempotency key per new-routine form, so a retry after a lost answer cannot make a second routine.
   // It lives and dies with this form: discarding the draft and leaving drops it with the draft.
   const [createKey] = useState(createKeys);
+  const guard = useSaveGuard();
   const save = useMutation({
     // Sent now or failed now, never queued: a save paused while offline would replay on reconnect over
     // edits made since, or after the author discarded the draft and left.
     networkMode: "always",
-    mutationFn: async ({ draft: sent, base: from }: { draft: RoutineDraft; base: RoutineDraft }) => {
+    scope: saveScope("routine", routine?.id),
+    mutationFn: async ({ draft: sent, edits: mine, press }: { draft: RoutineDraft; edits: RoutineEdits; press: number }) => {
+      guard.check(press);
       if (!routine) {
         const input = toInput(sent);
         return createRoutine(input, createKey.keyFor(input));
       }
-      const { prompt, ...rest } = patchFrom(from, sent);
+      // Diffed now, when it is sent, against the routine as the cache has it: for a save that waited its
+      // turn, that is the answer of the save ahead of it, not the copy shown when it was pressed. An edit
+      // that put a field back to its value from before that save is then still sent.
+      const now = draftFrom(client.getQueryData<Routine>(qk.routines.detail(routine.id)) ?? routine);
+      const { prompt, ...rest } = patchFrom(now, { ...now, ...mine });
       return (await updateRoutine(client, routine.id, promptHidden || prompt === undefined ? rest : { ...rest, prompt })).saved;
     },
-    onSuccess: (saved, { draft: sent, base: from }) => {
+    onSuccess: (saved, { draft: sent, edits: mine }) => {
       void client.invalidateQueries({ queryKey: qk.routines.list });
       setShowErrors(false);
       if (routine) {
         // Until the cache moves past the copy shown now (to this answer, or to a re-read when another
-        // answer overlapped it), show the saved values for the fields this save changed.
+        // answer overlapped it), show the saved values for the fields this save carried.
         const savedDraft = draftFrom(saved);
         const values: RoutineEdits = {};
-        for (const k of Object.keys(savedDraft) as (keyof RoutineDraft)[]) {
-          if (sent[k] !== from[k]) (values as Record<string, unknown>)[k] = savedDraft[k];
-        }
+        for (const k of Object.keys(mine) as (keyof RoutineDraft)[]) (values as Record<string, unknown>)[k] = savedDraft[k];
         setJustSaved({ over: routine, values });
         // Edits made while the save was in flight stay in the form.
         setEdits((current) => editsAfterSave(current, sent));
       }
     },
-    onError: (error, { draft: sent }) => createKey.failed(error, toInput(sent)),
+    onError: (error, { draft: sent }) => {
+      guard.failed();
+      createKey.failed(error, toInput(sent));
+    },
   });
   // Presses of Run now whose outcome is unknown (see `unconfirmedRuns`). Each keeps its
   // idempotency key and the routine version it was pressed for. Run now repeats one only
@@ -296,10 +305,13 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
   const submit = () => {
     setShowErrors(true);
     if (Object.keys(errors).length === 0) {
-      // Per-call callbacks: TanStack drops them once this editor has unmounted, so a save that answers after
-      // the author left neither toasts nor pulls them back to the routine.
-      save.mutate({ draft, base }, {
+      const press = guard.press(!routine);
+      if (press === undefined) return;
+      // A save that answers after the author left neither toasts nor pulls them back to the routine.
+      // (TanStack also drops per-call callbacks after unmount; `closed` does not depend on that.)
+      save.mutate({ draft, edits, press }, {
         onSuccess: (saved) => {
+          if (guard.closed.current) return;
           if (routine) {
             toast.success("Routine saved.");
             return;

@@ -33,12 +33,15 @@ type Body = { idempotencyKey?: string; name: string; secret?: string };
  * A fake server that, like the real one, remembers which endpoint each idempotency key made: the same key
  * with the same input gets that endpoint back without its secret, with other input 409. `next` decides how
  * the next create goes: "lose" applies it and loses the answer (fetch throws, as a browser's does), "503"
- * applies it and answers a gateway error, a Response refuses it without applying it.
+ * applies it and answers a gateway error, "hold" keeps it on the wire until `release()`, a Response refuses
+ * it without applying it.
  */
 function server() {
   const endpoints: PublicWebhookEndpoint[] = [];
   const byKey = new Map<string, { id: string; input: string }>();
-  const net = { next: undefined as "lose" | "503" | Response | undefined, posts: [] as Body[], endpoints, rotations: 0 };
+  let release = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  const net = { next: undefined as "lose" | "503" | "hold" | Response | undefined, posts: [] as Body[], handled: 0, endpoints, rotations: 0, release: () => release() };
   const template: Omit<PublicWebhookEndpoint, "id" | "name" | "url"> = {
     hasSecret: true, enabled: true, maxAttempts: 5, createdAt: 0, updatedAt: 0, createdBy: testAdmin.id,
     signature: { scheme: "github", toleranceSeconds: 300 }, idempotency: { source: "header", ttlSeconds: 86_400 }, target: { type: "routine", routineId: "rtn_1" },
@@ -48,6 +51,7 @@ function server() {
     "GET /api/routines": { items: [{ id: "rtn_1", name: "Draft release notes", botId: "b_atlas" }] },
     "GET /api/webhooks": () => ({ items: endpoints }),
     "POST /api/webhooks": ({ body }: { body: Body }) => {
+      net.handled++;
       const { idempotencyKey, ...input } = body;
       const earlier = idempotencyKey === undefined ? undefined : byKey.get(idempotencyKey);
       if (earlier) {
@@ -69,7 +73,8 @@ function server() {
       const next = net.next;
       net.next = undefined;
       if (next instanceof Response) return next;
-      if (next) {
+      if (next === "hold") await held;
+      else if (next) {
         await (await api.fetch(input, init)).body?.cancel();
         if (next === "lose") throw new TypeError("Failed to fetch");
         return apiError(503, "unavailable", "The server did not answer in time.");
@@ -89,7 +94,11 @@ function renderApp(path: string) {
   const root = createRootRoute({ component: () => <Outlet /> });
   const route = (p: string, component: () => ReactNode) => createRoute({ getParentRoute: () => root, path: p, component });
   const router = createRouter({
-    routeTree: root.addChildren([route("/webhooks/new", NewWebhookPage), route("/webhooks/$endpointId", WebhookDetailPage)]),
+    routeTree: root.addChildren([
+      route("/webhooks/new", NewWebhookPage),
+      route("/webhooks/$endpointId", WebhookDetailPage),
+      route("/computers", () => <p>Computers</p>),
+    ]),
     history: createMemoryHistory({ initialEntries: [path] }),
   });
   render(
@@ -210,4 +219,32 @@ it("after a lost answer, a pasted secret is still the one in use: no rotation is
   const once = await screen.findByRole("region", { name: "New signing secret" });
   expect((within(once).getByLabelText("Signing secret") as HTMLInputElement).value).toBe("whsec_from_sender");
   expect(screen.queryByRole("region", { name: "Signing secret not shown" })).toBeNull();
+});
+
+it("a retry that answers after Discard moves nobody and leaves no rotate prompt for a later visit", async () => {
+  const net = server();
+  const user = userEvent.setup();
+  const router = renderApp("/webhooks/new");
+  await fill(user);
+  net.next = "lose";
+  await create(user);
+  await screen.findByRole("alert");
+  net.next = "hold";
+  await create(user);
+  await waitFor(() => expect(net.posts).toHaveLength(2));
+  void router.navigate({ to: "/computers" });
+  await user.click(await screen.findByRole("button", { name: "Discard changes" }));
+  await screen.findByText("Computers");
+
+  net.release();
+  // The server answers the held retry as a replay of the first press.
+  await waitFor(() => expect(net.handled).toBe(2));
+  await new Promise((r) => setTimeout(r, 30));
+  expect(router.state.location.pathname).toBe("/computers");
+  expect(net.endpoints).toHaveLength(1);
+
+  void router.navigate({ to: "/webhooks/$endpointId", params: { endpointId: "hook_new1" } });
+  await screen.findByLabelText("Endpoint URL");
+  expect(screen.queryByRole("region", { name: "Signing secret not shown" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "New signing secret" })).toBeNull();
 });
