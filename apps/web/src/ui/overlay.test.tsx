@@ -218,3 +218,27 @@ it("gives focus back to the opener when a dialog that mounts per opening is remo
   await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
   await waitFor(() => expect(document.activeElement).toBe(opener));
 });
+
+it("#49 review: a dialog closed earlier does not take focus when it is later removed", async () => {
+  function Page({ show }: { show: boolean }) {
+    const [open, setOpen] = useState(false);
+    return (
+      <>
+        <Button onClick={() => setOpen(true)}>Open</Button>
+        {show && (
+          <Dialog open={open} onClose={() => setOpen(false)} title="Kept mounted" footer={<Button onClick={() => setOpen(false)}>Cancel</Button>}>
+            <p>Body</p>
+          </Dialog>
+        )}
+      </>
+    );
+  }
+  const { rerender } = render(<Page show />);
+  const opener = screen.getByRole("button", { name: "Open" });
+  await userEvent.click(opener);
+  await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  (document.activeElement as HTMLElement | null)?.blur();
+  expect(document.activeElement).toBe(document.body);
+  rerender(<Page show={false} />);
+  expect(document.activeElement).toBe(document.body);
+});

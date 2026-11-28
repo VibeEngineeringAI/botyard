@@ -98,8 +98,8 @@ export function useInstallMutation(itemId: string) {
 }
 
 /**
- * Discardable: an uninstall confirmed offline can be taken back until it is sent (see lib/discardable.ts).
- * `prepare` runs just before the request is sent and its result is passed to `onSuccess`. `onSuccess` and `onError`
+ * Discardable: an uninstall confirmed offline can be taken back until it is sent (see lib/discardable.ts), including
+ * while `prepare` runs. `prepare` runs just before the request is sent and its result is passed to `onSuccess`. `onSuccess` and `onError`
  * run even after the component that started the uninstall has gone.
  */
 export function useUninstallMutation<V, C>(
@@ -108,8 +108,8 @@ export function useUninstallMutation<V, C>(
 ) {
   const invalidate = useInvalidateInstalls();
   return useDiscardableMutation({
-    mutationFn: async (vars: V) => {
-      const prepared = await prepare(vars);
+    prepare,
+    mutationFn: async (_vars: V, prepared: C) => {
       await api.marketplace.uninstall(itemId);
       return prepared;
     },

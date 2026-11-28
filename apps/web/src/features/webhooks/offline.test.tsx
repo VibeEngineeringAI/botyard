@@ -3,14 +3,18 @@
  * and then cancelled or navigated away from never reaches the server. The fake network refuses every request while
  * offline, as a browser does.
  */
-import { onlineManager } from "@tanstack/react-query";
-import { act, screen, waitFor, within } from "@testing-library/react";
-import type { QueryClient } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from "@tanstack/react-router";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { PublicWebhookEndpoint } from "@botyard/core";
 import { setFetch } from "../../lib/api.ts";
-import { goOffline, goOnline, renderWithPages as renderPages } from "../../test/offline.tsx";
+import { ViewerProvider } from "../../lib/viewer.tsx";
+import { goOffline, goOnline } from "../../test/offline.tsx";
+import { testAdmin } from "../../test/viewers.ts";
+import { ToastProvider } from "../../ui/index.ts";
 import { resetSecretStatesForTests } from "./secretState.ts";
 import { WebhookEditor } from "./WebhookEditor.tsx";
 
@@ -20,7 +24,7 @@ const endpoint: PublicWebhookEndpoint = {
 };
 
 /** The server: the endpoint and its secret in memory, every write that reached it counted. */
-function server() {
+function server(hold?: Promise<Response>) {
   const world = { endpoint: true, secret: "whsec_old" };
   const writes: string[] = [];
   setFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -38,6 +42,10 @@ function server() {
       return Response.json({ secret: world.secret });
     }
     if (method === "DELETE" && path === "/api/webhooks/hook_1") {
+      if (hold) {
+        const answer = await hold;
+        if (!answer.ok) return answer;
+      }
       world.endpoint = false;
       return Response.json({ ok: true });
     }
@@ -61,10 +69,26 @@ const confirmOffline = async (a: Action) => {
 };
 // A failed test must not leave a paused mutation to be resumed into the next one.
 const clients: QueryClient[] = [];
-const renderWithPages = (ui: Parameters<typeof renderPages>[0]) => {
-  const r = renderPages(ui);
-  clients.push(r.client);
-  return r;
+const renderWithPages = (ui: ReactNode) => {
+  const root = createRootRoute({ component: () => <Outlet /> });
+  const routeTree = root.addChildren([
+    createRoute({ getParentRoute: () => root, path: "/", component: () => <>{ui}</> }),
+    createRoute({ getParentRoute: () => root, path: "/elsewhere", component: () => <p>Somewhere else</p> }),
+    createRoute({ getParentRoute: () => root, path: "/webhooks", component: () => <p>All webhooks</p> }),
+  ]);
+  const router = createRouter({ routeTree, history: createMemoryHistory({ initialEntries: ["/"] }) });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  clients.push(client);
+  const result = render(
+    <QueryClientProvider client={client}>
+      <ToastProvider>
+        <ViewerProvider user={testAdmin}>
+          <RouterProvider router={router as never} />
+        </ViewerProvider>
+      </ToastProvider>
+    </QueryClientProvider>,
+  );
+  return { ...result, client, router };
 };
 /** Navigate to "/elsewhere", confirming the editor's "Leave without saving?" if it asks. */
 async function leave(router: { navigate: (o: { to: string }) => Promise<void> }) {
@@ -115,7 +139,10 @@ describe.each(["rotate", "delete"] as const)("%s while offline", (a) => {
     expect(srv.writes).toEqual([actions[a].write]);
     await gone();
     if (a === "rotate") expect(await screen.findByDisplayValue("whsec_new")).toBeTruthy();
-    else expect(await screen.findByText("Deleted “GitHub releases”.")).toBeTruthy();
+    else {
+      expect(await screen.findByText("Deleted “GitHub releases”.")).toBeTruthy();
+      expect(await screen.findByText("All webhooks")).toBeTruthy();
+    }
   });
 
   it("online, it works", async () => {
@@ -127,6 +154,30 @@ describe.each(["rotate", "delete"] as const)("%s while offline", (a) => {
     await gone();
     expect(srv.writes).toEqual([actions[a].write]);
     if (a === "rotate") expect(await screen.findByDisplayValue("whsec_new")).toBeTruthy();
-    else expect(await screen.findByText("Deleted “GitHub releases”.")).toBeTruthy();
+    else {
+      expect(await screen.findByText("Deleted “GitHub releases”.")).toBeTruthy();
+      expect(await screen.findByText("All webhooks")).toBeTruthy();
+    }
   });
+});
+
+describe("#49 review: Delete endpoint already sent when the editor goes away", () => {
+  for (const outcome of ["success", "failure"] as const) {
+    it(`reports its ${outcome} and does not take you back`, async () => {
+      let answer!: (r: Response) => void;
+      const srv = server(new Promise((r) => (answer = r)));
+      const { router } = renderWithPages(<WebhookEditor endpoint={endpoint} />);
+      await userEvent.click(await screen.findByRole("button", { name: actions.delete.open }));
+      const dialog = await screen.findByRole("dialog", { name: actions.delete.title });
+      await userEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+      await waitFor(() => expect(srv.writes).toEqual([actions.delete.write]));
+      await leave(router);
+      await act(async () =>
+        answer(outcome === "success" ? Response.json({ ok: true }) : Response.json({ error: { code: "unavailable", message: "The server is busy." } }, { status: 503 })),
+      );
+      expect(await screen.findByText(outcome === "success" ? "Deleted “GitHub releases”." : "“GitHub releases” was not deleted. The server is busy.")).toBeTruthy();
+      expect(router.state.location.pathname).toBe("/elsewhere");
+      expect(srv.writes).toEqual([actions.delete.write]);
+    });
+  }
 });

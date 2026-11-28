@@ -10,7 +10,7 @@
  * the moment it would send, and a discarded call ends without a request.
  */
 import { useMutation, useQueryClient, type MutationKey } from "@tanstack/react-query";
-import { useCallback, useRef } from "react";
+import { useCallback, useRef, useState } from "react";
 
 /** The error a discarded call ends with. Never shown: `onError` is not called for it. */
 export class Discarded extends Error {
@@ -31,10 +31,15 @@ interface Call<V> {
   ticket: Ticket;
 }
 
-export interface DiscardableOptions<D, V> {
+export interface DiscardableOptions<D, V, P = undefined> {
   /** Lets other components find these calls in the mutation cache (e.g. `useIsMutating`); each entry's variables are `{ vars, ticket }`. */
   mutationKey?: MutationKey;
-  mutationFn: (vars: V) => Promise<D>;
+  /**
+   * Work done once the call starts but before its request (e.g. a read it needs). The call can still be discarded
+   * while this runs; if it is, `mutationFn` is never called. Its result is passed to `mutationFn`.
+   */
+  prepare?: (vars: V) => Promise<P>;
+  mutationFn: (vars: V, prepared: P) => Promise<D>;
   onSuccess?: (data: D, vars: V) => void;
   onError?: (error: Error, vars: V) => void;
 }
@@ -65,20 +70,40 @@ export interface CallHandle {
  */
 export type DiscardResult = "discarded" | "sent" | "idle";
 
-export function useDiscardableMutation<D, V>({ mutationKey, mutationFn, onSuccess, onError }: DiscardableOptions<D, V>) {
+export function useDiscardableMutation<D, V, P = undefined>({ mutationKey, prepare, mutationFn, onSuccess, onError }: DiscardableOptions<D, V, P>) {
   const client = useQueryClient();
   const live = useRef(new Set<Ticket>());
   const latest = useRef<Ticket | undefined>(undefined);
+  // Requests actually on their way: TanStack's pending-and-not-paused also covers `prepare`, which can still be discarded.
+  const [sending, setSending] = useState(0);
   const m = useMutation<D, Error, Call<V>>({
     // A retry would send again after the ticket was settled, out of reach of discard().
     retry: false,
     mutationKey,
     mutationFn: async ({ vars, ticket }) => {
-      if (ticket.state === "discarded") throw new Discarded();
-      ticket.state = "sent";
-      ticket.unwatch?.();
+      // A function, so the check after `prepare` is not narrowed away: discard() can change the state meanwhile.
+      const check = () => {
+        if (ticket.state === "discarded") throw new Discarded();
+      };
       try {
-        return await mutationFn(vars);
+        check();
+        let prepared: P;
+        try {
+          prepared = prepare ? await prepare(vars) : (undefined as P);
+        } catch (error) {
+          // Taken back while preparing: it ends as discarded, whatever `prepare` did.
+          check();
+          throw error;
+        }
+        check();
+        ticket.state = "sent";
+        ticket.unwatch?.();
+        setSending((n) => n + 1);
+        try {
+          return await mutationFn(vars, prepared);
+        } finally {
+          setSending((n) => n - 1);
+        }
       } finally {
         live.current.delete(ticket);
       }
@@ -170,6 +195,8 @@ export function useDiscardableMutation<D, V>({ mutationKey, mutationFn, onSucces
     isPending: m.isPending,
     /** Started while offline: waiting for the connection, not sent, can still be discarded. */
     isPaused: m.isPaused,
+    /** A request is on its way and can't be taken back (unlike `isPending`, false while `prepare` runs). */
+    isSending: sending > 0,
     isSuccess: m.isSuccess,
     isError: m.isError,
   };

@@ -244,3 +244,219 @@ describe("An answer to an earlier opening", () => {
     expect(srv.paths()).toEqual(["DELETE /api/providers/prv_or"]);
   });
 });
+
+const byName = (name: string) => cases.find((c) => c.name === name)!;
+
+describe("#49 review: settings dialogs", () => {
+  it("Edit provider: closing while a save is on its way asks nothing and waits for the answer", async () => {
+    const reply = held();
+    const { srv, dialog } = await start(byName("Edit provider"), reply.promise);
+    const field = within(dialog).getByLabelText("Name");
+    await userEvent.clear(field);
+    await userEvent.type(field, "Router");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Save provider" }));
+    await waitFor(() => expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]));
+    act(() => void dialog.dispatchEvent(new Event("cancel", { cancelable: true })));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog", { name: "Leave without saving?" })).toBeNull();
+    expect(screen.getByRole("dialog", { name: "Edit OpenRouter" })).toBe(dialog);
+    await reply.answer(Response.json({ ...openRouter, name: "Router" }));
+    await gone();
+    expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]);
+  });
+
+  for (const c of ["Add person", "Reset password"]) {
+    it(`${c}: the fields are locked while it waits for the connection`, async () => {
+      const { client, dialog } = await start(byName(c));
+      goOffline();
+      await userEvent.click(within(dialog).getByRole("button", { name: byName(c).confirm }));
+      await within(dialog).findByRole("status");
+      const field = within(dialog).getByLabelText(c === "Add person" ? "Email" : "New password");
+      expect((field.closest("fieldset") as HTMLFieldSetElement | null)?.disabled).toBe(true);
+      await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      await gone();
+      await goOnline(client);
+    });
+  }
+});
+
+describe("#50 council: Edit provider saved offline, then closed", () => {
+  const confirmOfflineThenClose = async (hold?: Promise<Response>) => {
+    const app = await start(byName("Edit provider"), hold);
+    const field = within(app.dialog).getByLabelText("Name");
+    await userEvent.clear(field);
+    await userEvent.type(field, "Router");
+    goOffline();
+    await userEvent.click(within(app.dialog).getByRole("button", { name: "Save provider" }));
+    await within(app.dialog).findByRole("status");
+    await userEvent.click(within(app.dialog).getByRole("button", { name: "Close" }));
+    const ask = await screen.findByRole("dialog", { name: "Leave without saving?" });
+    return { ...app, ask };
+  };
+
+  it("the question goes away once the save is sent, and the dialog waits for the answer", async () => {
+    const reply = held();
+    const { srv, dialog } = await confirmOfflineThenClose(reply.promise);
+    await act(async () => onlineManager.setOnline(true));
+    await waitFor(() => expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Leave without saving?" })).toBeNull());
+    expect(screen.getByRole("dialog", { name: "Edit OpenRouter" })).toBe(dialog);
+    await reply.answer(Response.json({ ...openRouter, name: "Router" }));
+    await gone();
+    expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]);
+  });
+
+  it("while it still waits, Keep editing and Escape keep the dialog, and Discard takes the save back", async () => {
+    const { srv, client, dialog, ask } = await confirmOfflineThenClose();
+    await userEvent.click(within(ask).getByRole("button", { name: "Keep editing" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Leave without saving?" })).toBeNull());
+    expect(screen.getByRole("dialog", { name: "Edit OpenRouter" })).toBe(dialog);
+    await userEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    let again = await screen.findByRole("dialog", { name: "Leave without saving?" });
+    act(() => void again.dispatchEvent(new Event("cancel", { cancelable: true })));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Leave without saving?" })).toBeNull());
+    await userEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    again = await screen.findByRole("dialog", { name: "Leave without saving?" });
+    await userEvent.click(within(again).getByRole("button", { name: "Discard changes" }));
+    await gone();
+    await goOnline(client);
+    expect(srv.paths()).toEqual([]);
+  });
+});
+
+describe("#50 council: Edit provider paused offline, question answered Keep editing / Escape", () => {
+  it("keeps the draft and the queued save, which goes out once on reconnect with the confirmed values", async () => {
+    const { srv, client, dialog } = await start(byName("Edit provider"));
+    const field = within(dialog).getByLabelText("Name");
+    await userEvent.clear(field);
+    await userEvent.type(field, "Router");
+    goOffline();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Save provider" }));
+    await within(dialog).findByRole("status");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    await userEvent.click(within(await screen.findByRole("dialog", { name: "Leave without saving?" })).getByRole("button", { name: "Keep editing" }));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    const ask = await screen.findByRole("dialog", { name: "Leave without saving?" });
+    act(() => void ask.dispatchEvent(new Event("cancel", { cancelable: true })));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Leave without saving?" })).toBeNull());
+    expect(within(dialog).getByLabelText("Name")).toHaveProperty("value", "Router");
+    expect(within(dialog).getByRole("status").textContent).toMatch(/You're offline/);
+    expect(srv.writes).toEqual([]);
+    await goOnline(client);
+    expect(srv.writes).toEqual([
+      { method: "PATCH", path: "/api/providers/prv_or", body: toProviderPatch(openRouter, { ...providerToDraft(openRouter), name: "Router" }) },
+    ]);
+    await gone();
+  });
+});
+
+describe("#50 review: Edit provider saved offline, then navigating away", () => {
+  const confirmOfflineThenNavigate = async (hold?: Promise<Response>) => {
+    const app = await start(byName("Edit provider"), hold);
+    const field = within(app.dialog).getByLabelText("Name");
+    await userEvent.clear(field);
+    await userEvent.type(field, "Router");
+    goOffline();
+    await userEvent.click(within(app.dialog).getByRole("button", { name: "Save provider" }));
+    await within(app.dialog).findByRole("status");
+    const navigate = app.router.navigate as (o: { to: string }) => Promise<void>;
+    act(() => void navigate({ to: "/elsewhere" }));
+    const ask = await screen.findByRole("dialog", { name: "Leave without saving?" });
+    return { ...app, ask };
+  };
+
+  it("the route question goes away once the save is sent, and the dialog waits for the answer", async () => {
+    const reply = held();
+    const { srv, router, dialog } = await confirmOfflineThenNavigate(reply.promise);
+    await act(async () => onlineManager.setOnline(true));
+    await waitFor(() => expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Leave without saving?" })).toBeNull());
+    expect(router.state.location.pathname).toBe("/");
+    expect(screen.getByRole("dialog", { name: "Edit OpenRouter" })).toBe(dialog);
+    expect(screen.queryByText("Somewhere else")).toBeNull();
+    await reply.answer(Response.json({ ...openRouter, name: "Router" }));
+    await gone();
+    expect(await screen.findByText("Router saved.")).toBeTruthy();
+    expect(router.state.location.pathname).toBe("/");
+    expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]);
+  });
+
+  it("while it still waits, Keep editing keeps the draft and the queued save for reconnect", async () => {
+    const { srv, client, router, dialog, ask } = await confirmOfflineThenNavigate();
+    await userEvent.click(within(ask).getByRole("button", { name: "Keep editing" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Leave without saving?" })).toBeNull());
+    expect(router.state.location.pathname).toBe("/");
+    expect(screen.getByRole("dialog", { name: "Edit OpenRouter" })).toBe(dialog);
+    expect(within(dialog).getByLabelText("Name")).toHaveProperty("value", "Router");
+    expect(within(dialog).getByRole("status").textContent).toMatch(/You're offline/);
+    expect(srv.writes).toEqual([]);
+    await goOnline(client);
+    expect(srv.writes).toEqual([
+      { method: "PATCH", path: "/api/providers/prv_or", body: toProviderPatch(openRouter, { ...providerToDraft(openRouter), name: "Router" }) },
+    ]);
+    await gone();
+  });
+
+  it("while it still waits, Discard leaves the page and takes the queued save back", async () => {
+    const { srv, client, router, ask } = await confirmOfflineThenNavigate();
+    await userEvent.click(within(ask).getByRole("button", { name: "Discard changes" }));
+    await screen.findByText("Somewhere else");
+    expect(router.state.location.pathname).toBe("/elsewhere");
+    await gone();
+    await goOnline(client);
+    expect(srv.paths()).toEqual([]);
+  });
+});
+
+describe("#50 review: Edit provider save already in flight, then navigating away", () => {
+  const triggerLeave = async (router: { navigate: unknown }) => {
+    const navigate = router.navigate as (o: { to: string }) => Promise<void>;
+    await act(async () => {
+      void navigate({ to: "/elsewhere" });
+      await Promise.resolve();
+    });
+  };
+
+  it("online save in flight: navigating away is not blocked and toasts once it answers", async () => {
+    const reply = held();
+    const { srv, router, dialog } = await start(byName("Edit provider"), reply.promise);
+    const field = within(dialog).getByLabelText("Name");
+    await userEvent.clear(field);
+    await userEvent.type(field, "Router");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Save provider" }));
+    await waitFor(() => expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]));
+    await triggerLeave(router);
+    expect(screen.queryByRole("dialog", { name: "Leave without saving?" })).toBeNull();
+    await screen.findByText("Somewhere else");
+    expect(router.state.location.pathname).toBe("/elsewhere");
+    await gone();
+    expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]);
+    await reply.answer(Response.json({ ...openRouter, name: "Router" }));
+    expect(await screen.findByText("Router saved.")).toBeTruthy();
+    expect(router.state.location.pathname).toBe("/elsewhere");
+    expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]);
+  });
+
+  it("reconnect-dispatched offline save in flight: navigating away is not blocked and toasts once it answers", async () => {
+    const reply = held();
+    const { srv, router, dialog } = await start(byName("Edit provider"), reply.promise);
+    const field = within(dialog).getByLabelText("Name");
+    await userEvent.clear(field);
+    await userEvent.type(field, "Router");
+    goOffline();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Save provider" }));
+    await within(dialog).findByRole("status");
+    await act(async () => onlineManager.setOnline(true));
+    await waitFor(() => expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]));
+    await triggerLeave(router);
+    expect(screen.queryByRole("dialog", { name: "Leave without saving?" })).toBeNull();
+    await screen.findByText("Somewhere else");
+    expect(router.state.location.pathname).toBe("/elsewhere");
+    await gone();
+    expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]);
+    await reply.answer(Response.json({ ...openRouter, name: "Router" }));
+    expect(await screen.findByText("Router saved.")).toBeTruthy();
+    expect(router.state.location.pathname).toBe("/elsewhere");
+    expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]);
+  });
+});

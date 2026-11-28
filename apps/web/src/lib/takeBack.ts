@@ -13,6 +13,8 @@ export interface TakeBackable {
   busy: () => boolean;
   isPending: boolean;
   isPaused: boolean;
+  /** A request is really on its way; without it, pending and not paused counts as sending. */
+  isSending?: boolean;
 }
 
 /**
@@ -76,6 +78,6 @@ export function useTakeBack(visible: boolean, actions: readonly TakeBackable[], 
     close,
     once,
     paused: actions.some((a) => a.isPaused),
-    sending: actions.some((a) => a.isPending && !a.isPaused),
+    sending: actions.some((a) => a.isSending ?? (a.isPending && !a.isPaused)),
   };
 }

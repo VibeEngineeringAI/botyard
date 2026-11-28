@@ -1,5 +1,5 @@
 import { useBlocker } from "@tanstack/react-router";
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { Button, Dialog } from "../../ui/index.ts";
 
 /** Guard route changes, browser unload, and dismissal of an editor in a dialog. */
@@ -13,6 +13,8 @@ export function useUnsavedChanges(dirty: boolean, description: string) {
     enableBeforeUnload: () => dirtyRef.current && !leaving.current,
     withResolver: true,
   });
+  const resetRef = useRef(blocker.reset);
+  resetRef.current = blocker.reset;
   const keep = () => {
     setClose(null);
     blocker.reset?.();
@@ -36,5 +38,9 @@ export function useUnsavedChanges(dirty: boolean, description: string) {
     if (dirty) setClose(() => onClose);
     else onClose();
   };
-  return { leaving, dialog, requestClose };
+  /** Takes away a question `requestClose` opened, e.g. once there is nothing left to discard. Route changes keep theirs. */
+  const cancelClose = useCallback(() => setClose(null), []);
+  /** Resets a blocked route change and takes away its question, e.g. once a save is already on its way. */
+  const resetBlocker = useCallback(() => resetRef.current?.(), []);
+  return { leaving, dialog, requestClose, cancelClose, resetBlocker };
 }

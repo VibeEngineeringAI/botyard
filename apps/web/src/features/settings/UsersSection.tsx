@@ -216,27 +216,30 @@ function AddPersonDialog({ config, signIn, onClose }: { config: UseQueryResult<A
             {error}
           </p>
         )}
-        <Field label="Email">
-          {({ id }) => <Input id={id} type="email" autoComplete="off" value={email} onChange={(e) => setEmail(e.target.value)} autoFocus />}
-        </Field>
-        <Field label="Name">
-          {({ id }) => <Input id={id} maxLength={80} autoComplete="off" value={name} onChange={(e) => setName(e.target.value)} />}
-        </Field>
-        <Field label="Role" hint={role === "admin" ? "Can manage models, people and the server." : "Uses chats, bots, computers and routines. Never sees model settings."}>
-          {({ id, describedBy }) => (
-            <Select id={id} aria-describedby={describedBy} value={role} onChange={(e) => setRole(e.target.value as Role)}>
-              <option value="member">Member</option>
-              <option value="admin">Admin</option>
-            </Select>
-          )}
-        </Field>
-        {askPassword && (
-          <Field label={needPassword ? "Password" : "Password (optional)"} hint={`At least ${MIN_PASSWORD} characters. Share it with them privately.`}>
+        {/* What was confirmed is what is sent: the fields are locked while it waits or is on its way. */}
+        <fieldset disabled={create.isPending} className="m-0 flex min-w-0 flex-col gap-4 border-0 p-0">
+          <Field label="Email">
+            {({ id }) => <Input id={id} type="email" autoComplete="off" value={email} onChange={(e) => setEmail(e.target.value)} autoFocus />}
+          </Field>
+          <Field label="Name">
+            {({ id }) => <Input id={id} maxLength={80} autoComplete="off" value={name} onChange={(e) => setName(e.target.value)} />}
+          </Field>
+          <Field label="Role" hint={role === "admin" ? "Can manage models, people and the server." : "Uses chats, bots, computers and routines. Never sees model settings."}>
             {({ id, describedBy }) => (
-              <Input id={id} aria-describedby={describedBy} type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+              <Select id={id} aria-describedby={describedBy} value={role} onChange={(e) => setRole(e.target.value as Role)}>
+                <option value="member">Member</option>
+                <option value="admin">Admin</option>
+              </Select>
             )}
           </Field>
-        )}
+          {askPassword && (
+            <Field label={needPassword ? "Password" : "Password (optional)"} hint={`At least ${MIN_PASSWORD} characters. Share it with them privately.`}>
+              {({ id, describedBy }) => (
+                <Input id={id} aria-describedby={describedBy} type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+              )}
+            </Field>
+          )}
+        </fieldset>
       </div>
     </Dialog>
   );
@@ -300,11 +303,13 @@ function ResetPasswordDialog({ config, signIn, user, onClose }: { config: UseQue
         )}
         <SignInCheck config={config} />
         {allowed && (
-          <Field label="New password" hint={`At least ${MIN_PASSWORD} characters.`}>
-            {({ id, describedBy }) => (
-              <Input id={id} aria-describedby={describedBy} type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} autoFocus />
-            )}
-          </Field>
+          <fieldset disabled={reset.isPending} className="m-0 flex min-w-0 flex-col border-0 p-0">
+            <Field label="New password" hint={`At least ${MIN_PASSWORD} characters.`}>
+              {({ id, describedBy }) => (
+                <Input id={id} aria-describedby={describedBy} type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} autoFocus />
+              )}
+            </Field>
+          </fieldset>
         )}
       </div>
     </Dialog>

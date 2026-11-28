@@ -1,4 +1,4 @@
-import { Link, useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate, useRouter, type RouterHistory } from "@tanstack/react-router";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
@@ -29,6 +29,29 @@ import {
 } from "./logic.ts";
 import type { Bot, PublicInstall } from "@botyard/core";
 
+/** Navigations seen per history, counted from the first uninstall a page sends. */
+const navigations = new WeakMap<RouterHistory, { count: number }>();
+
+/**
+ * The route visit current now: `current()` stays true until any navigation (another page, another item, or coming
+ * back to this one). It says whether the person is still where they asked, which the panel being on screen does not:
+ * the answer can take the panel away (a removed item's page 404s) while they never left.
+ */
+function routeVisit(history: RouterHistory): { current: () => boolean } {
+  let seen = navigations.get(history);
+  if (!seen) {
+    const counter = { count: 0 };
+    history.subscribe(() => {
+      counter.count++;
+    });
+    navigations.set(history, counter);
+    seen = counter;
+  }
+  const counter = seen;
+  const at = counter.count;
+  return { current: () => counter.count === at };
+}
+
 export interface InstallPanelProps {
   item: ItemDetail;
   /** Bundle members' details (with their installs), for both the catalog's and the installed member list. Bundles only. */
@@ -46,6 +69,7 @@ export interface InstallPanelProps {
 export function InstallPanel({ item, members, bots, viaBundleName, delisted = false, onDone }: InstallPanelProps) {
   const toast = useToast();
   const navigate = useNavigate();
+  const router = useRouter();
   const install = item.install;
   const { isAdmin, mayManage } = useViewer();
   // Members never pick "All bots", so their form starts from specific bots.
@@ -69,15 +93,22 @@ export function InstallPanel({ item, members, bots, viaBundleName, delisted = fa
   // closing it or leaving the page takes it back (see lib/takeBack.ts).
   const remove = useUninstallMutation(item.id, {
     // Read just before the request goes out, not when it was confirmed: it may have waited for the connection.
-    prepare: async ({ before }: { before: PublicInstall; shown: InstallGrants | undefined }) =>
+    prepare: async ({ before }: { before: PublicInstall; shown: InstallGrants | undefined; visit: { current: () => boolean } }) =>
       !authored && before.type === "bundle" ? await installedIds() : undefined,
-    onSuccess: (listedBefore, { before, shown }) => {
+    onSuccess: (listedBefore, { before, shown, visit }) => {
+      // The confirmation still on screen is the UI that asked: it closes now, and the sheet with it. Nothing later
+      // may close a sheet, since by then it can be one the person opened again.
+      if (removeGuard.shown.current) onDone?.();
       setConfirmUninstall(false);
-      void (async () => {
-        toast.success(authored ? `${item.name} removed from Marketplace.` : await afterRemovalMessage(item.name, before, shown, botName, listedBefore));
-        onDone?.();
-        if (authored) void navigate({ to: "/marketplace", search: { tab: "skill" } });
-      })();
+      if (authored) {
+        toast.success(`${item.name} removed from Marketplace.`);
+        // Its page is gone, and may already show "not found". Only someone still on the visit that asked is taken
+        // to the catalog; anyone who went elsewhere, or came back since, stays where they are.
+        if (visit.current()) void navigate({ to: "/marketplace", search: { tab: "skill" } });
+        return;
+      }
+      // Reading back what is left can be slow, so it only reports.
+      void afterRemovalMessage(item.name, before, shown, botName, listedBefore).then((message) => toast.success(message));
     },
     // While the confirmation is open the error is shown there.
     onError: (err) => {
@@ -541,7 +572,7 @@ export function InstallPanel({ item, members, bots, viaBundleName, delisted = fa
               onClick={() =>
                 removeGuard.once(() => {
                   save.reset();
-                  remove.mutate({ before: install!, shown: report });
+                  remove.mutate({ before: install!, shown: report, visit: routeVisit(router.history) });
                 })
               }
             >

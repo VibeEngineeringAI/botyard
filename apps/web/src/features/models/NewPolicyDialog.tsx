@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useState, type Dispatch, type SetStateAction } from "react";
+import { useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { reviewSettings, type ModelPolicy, type ModelPolicyInput } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
@@ -41,16 +41,18 @@ function NewPolicyDialogOpen({ onClose, onCreated, draft, setDraft }: Omit<Props
   const setDescription = (description: string) => setDraft((d) => ({ ...d, description }));
   const setCopyFrom = (copyFrom: string) => setDraft((d) => ({ ...d, copyFrom }));
   const [submitted, setSubmitted] = useState(false);
+  // The draft object that was last submitted; edits replace the object, so identity says whether it changed since.
+  const sent = useRef<Draft | null>(null);
   const nameError = submitted && !name.trim() ? "Give the policy a name." : undefined;
 
   // The policy is built when it is confirmed; the fields are disabled until it answers.
   const create = useDiscardableMutation({
     mutationFn: (input: ModelPolicyInput) => api.models.createPolicy(input),
-    onSuccess: (p: ModelPolicy, input) => {
+    onSuccess: (p: ModelPolicy) => {
       client.setQueryData(qk.models.policy(p.id), p);
       void client.invalidateQueries({ queryKey: qk.models.policies });
-      // The draft that was created is done with; one edited since (in a later opening) is kept.
-      setDraft((d) => (d.name.trim() === input.name && d.description.trim() === input.description ? emptyDraft : d));
+      // The draft that was created is done with; one edited since (in a later opening) is a new object and is kept.
+      setDraft((d) => (d === sent.current ? emptyDraft : d));
       if (guard.shown.current) onCreated(p);
       else toast.success(`${p.name} created.`);
     },
@@ -71,7 +73,10 @@ function NewPolicyDialogOpen({ onClose, onCreated, draft, setDraft }: Omit<Props
       // A copy takes every setting, including reviews (switched off, or on their own interval).
       ...(source && { complexity: structuredClone(source.complexity), compaction: structuredClone(source.compaction), review: structuredClone(reviewSettings(source)) }),
     };
-    guard.once(() => create.mutate(input));
+    guard.once(() => {
+      sent.current = draft;
+      create.mutate(input);
+    });
   };
 
   return (
