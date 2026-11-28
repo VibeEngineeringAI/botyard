@@ -1,4 +1,4 @@
-import { ConditionFailedError, StorageError } from "@botyard/core";
+import { ConditionFailedError, decodeCursor, StorageError } from "@botyard/core";
 import { describeDocumentStore } from "@botyard/core/testing";
 import { FieldValue, type Firestore, Timestamp } from "@google-cloud/firestore";
 import { expect, it, vi } from "vitest";
@@ -144,7 +144,69 @@ it("fetches only the shortfall after filtering expired rows", async () => {
   const store = new FirestoreDocumentStore({ firestore, now: () => 100 });
   for (const sk of ["a", "b", "c", "d", "e"]) await store.put("p", sk, {}, { expiresAt: sk === "a" ? 100 : 101 });
   expect((await store.query("p", { limit: 3 })).items.map(row => row.sk)).toEqual(["b", "c", "d"]);
-  expect(limits).toEqual([4, 1]);
+  expect(limits).toEqual([4, 2]);
+});
+
+async function expiredGap(live: number, expired: number, tail: number) {
+  const env = memoryFirestore();
+  let clock = 0;
+  const store = new FirestoreDocumentStore({ firestore: env.firestore, now: () => clock });
+  const sk = (i: number) => String(i).padStart(5, "0");
+  let i = 0;
+  for (let n = 0; n < live; n++) await store.put("p", sk(i++), {});
+  for (let n = 0; n < expired; n++) await store.put("p", sk(i++), {}, { expiresAt: 50 });
+  for (let n = 0; n < tail; n++) await store.put("p", sk(i++), {});
+  clock = 100;
+  env.limits.length = 0;
+  return { ...env, store, sk };
+}
+
+it("crosses a long run of expired rows with geometrically growing fetches", async () => {
+  const { store, limits, sk } = await expiredGap(100, 2000, 1);
+  const first = await store.query("p");
+  expect(first.items.map(d => d.sk)).toEqual(Array.from({ length: 100 }, (_, i) => sk(i)));
+  expect(decodeCursor(first.cursor!)).toBe(sk(99));
+  expect(limits).toEqual([101, 2, 4, 8, 16, 32, 64, 128, 256, 512, 512, 512]);
+  limits.length = 0;
+  const second = await store.query("p", { cursor: first.cursor });
+  expect(second.items.map(d => d.sk)).toEqual([sk(2100)]);
+  expect(second.cursor).toBeUndefined();
+  expect(limits.length).toBeLessThanOrEqual(12);
+});
+
+it("returns no cursor when only expired rows follow a full page", async () => {
+  const { store, limits } = await expiredGap(100, 2000, 0);
+  const page = await store.query("p");
+  expect(page.items).toHaveLength(100);
+  expect(page.cursor).toBeUndefined();
+  expect(limits.length).toBeLessThanOrEqual(12);
+});
+
+it.each([1, 7, 1000])("pages through interleaved expired rows with limit %i, forwards and backwards", async limit => {
+  const env = memoryFirestore();
+  let clock = 0;
+  const store = new FirestoreDocumentStore({ firestore: env.firestore, now: () => clock });
+  const expected: string[] = [];
+  for (let i = 0; i < 1500; i++) {
+    const sk = String(i).padStart(4, "0");
+    const dead = i % 5 !== 0 || (i > 300 && i < 1200);
+    if (!dead) expected.push(sk);
+    await store.put("p", sk, {}, dead ? { expiresAt: 50 } : {});
+  }
+  clock = 100;
+  for (const reverse of [false, true]) {
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await store.query("p", { limit, reverse, cursor });
+      expect(page.items.length).toBeLessThanOrEqual(limit);
+      if (page.cursor) expect(page.items).toHaveLength(limit);
+      seen.push(...page.items.map(d => d.sk));
+      cursor = page.cursor;
+    } while (cursor);
+    expect(seen).toEqual(reverse ? [...expected].reverse() : expected);
+  }
+  expect(Math.max(...env.limits)).toBeLessThanOrEqual(1001);
 });
 
 it("uses one preconditioned RPC and rechecks stale observations across writers", async () => {

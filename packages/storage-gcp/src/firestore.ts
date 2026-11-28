@@ -37,6 +37,14 @@ function liveDoc<T>(pk: string, snapshot: DocumentSnapshot, now: number): Doc<T>
   };
 }
 
+// Fetch the live rows still needed (plus the lookahead). When the last fetch skipped
+// expired rows, more probably follow: fetch twice that many, up to 512, so a run of
+// n expired rows costs about log2(512) + n / 512 fetches instead of n. The growth is
+// capped because the SDK buffers a whole fetch in memory and bills every document.
+function fetchSize(needed: number, expiredInLastFetch: number) {
+  return Math.max(needed, Math.min(512, 2 * expiredInLastFetch));
+}
+
 type Observation = { version: number; expiresAt?: number; time: Timestamp };
 
 function matches(version: number, condition?: Condition) {
@@ -233,13 +241,18 @@ export class FirestoreDocumentStore implements DocumentStore {
       if (low !== undefined) query = query.where("sk", ">=", low);
       if (high !== undefined) query = query.where("sk", "<", high);
       let after = options.cursor && decodeCursor(options.cursor);
+      let expired = 0;
       for (;;) {
-        const count = limit + 1 - items.length;
+        const count = fetchSize(limit + 1 - items.length, expired);
         const page = await (after ? query.startAfter(after) : query).limit(count).get();
         const now = this.now();
+        expired = 0;
         for (const snapshot of page.docs) {
           const doc = liveDoc<T>(pk, snapshot, now);
-          if (!doc) continue;
+          if (!doc) {
+            expired++;
+            continue;
+          }
           if (items.length === limit) return { items, cursor: encodeCursor(items.at(-1)!.sk) };
           if (snapshot.updateTime) this.remember(snapshot.ref.path, doc.version, snapshot.updateTime, doc.expiresAt);
           items.push(doc);
