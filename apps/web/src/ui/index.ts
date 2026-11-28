@@ -28,3 +28,4 @@ export { SwipeList, SwipeRow, type SwipeAction } from "./SwipeRow.tsx";
 export { BotAvatar, GroupAvatar, UserAvatar, glyphPaths, initialsOf, type AvatarSize } from "./Avatar.tsx";
 export { QueryState } from "./QueryState.tsx";
 export { SafeImage } from "./SafeImage.tsx";
+export { SkipLink } from "./SkipLink.tsx";
