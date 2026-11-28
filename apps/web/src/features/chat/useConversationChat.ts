@@ -76,7 +76,7 @@ export function useConversationChat(conversationId: string) {
   const toast = useToast();
   const historyQuery = useMessageHistory(conversationId);
   const working = useWorkingBots(conversationId);
-  const messagesKey = qk.conversations.messages(conversationId);
+  const messagesKey = useMemo(() => qk.conversations.messages(conversationId), [conversationId]);
   const [outbox, setOutbox] = useState<Outgoing[]>([]);
   const outboxRef = useRef(outbox);
   outboxRef.current = outbox;
@@ -120,6 +120,7 @@ export function useConversationChat(conversationId: string) {
   const chat = useChat<ChatMessage>({
     id: conversationId,
     transport,
+    throttle: 50,
     onFinish: async ({ isError }) => {
       // The connection failed, which says nothing about the turn. If the server never started
       // answering, find out whether it has the message before calling the send failed.
@@ -155,6 +156,8 @@ export function useConversationChat(conversationId: string) {
 
   /** A bot is answering: in this tab's stream, or on the server (follow-ups, continuations, another tab's turn, a turn whose stream was lost). */
   const answering = busy || working.size > 0 || assumed;
+  const answeringRef = useRef(answering);
+  answeringRef.current = answering;
   const waiting = useMemo(() => waitingIn(historyQuery.data?.pages[0]), [historyQuery.data]);
   // A message the server took as waiting is shown as pending, not as an optimistic chat message.
   const live = useMemo(() => (outbox.length ? chat.messages.filter((m) => !outbox.some((entry) => entry.clientId === m.id)) : chat.messages), [chat.messages, outbox]);
@@ -249,7 +252,7 @@ export function useConversationChat(conversationId: string) {
 
   const send = useCallback(
     ({ text, mentions, useComputer, whenBusy, files }: ComposerSend) => {
-      if (answering) {
+      if (answeringRef.current) {
         const entry: Outgoing = { clientId: `c_${generateId()}`, text, ...(files?.length ? { files } : {}), mentions, useComputer, whenBusy: whenBusy ?? "steer", createdAt: Date.now(), state: "sending" };
         setOutbox((all) => [...all, entry]);
         void deliver(entry);
@@ -258,9 +261,9 @@ export function useConversationChat(conversationId: string) {
       const body: Record<string, unknown> = {};
       if (mentions.length) body.mentions = mentions;
       if (useComputer !== undefined) body.useComputer = useComputer;
-      void chat.sendMessage({ text, ...(files?.length ? { files } : {}), metadata: { author: { type: "user" }, createdAt: Date.now() } }, { body });
+      void chatRef.current.sendMessage({ text, ...(files?.length ? { files } : {}), metadata: { author: { type: "user" }, createdAt: Date.now() } }, { body });
     },
-    [chat, answering, deliver],
+    [deliver],
   );
 
   /** Sends a message that failed to reach the server again, or drops it. */
@@ -301,8 +304,9 @@ export function useConversationChat(conversationId: string) {
       const decision = approvalDecision(view, approved);
       const approvalId = decision.approvalId;
       await api.conversations.answerApproval(conversationId, decision);
-      if (approvalId && chat.messages.some((m) => m.parts.some((p) => (p as { toolCallId?: string }).toolCallId === view.toolCallId))) {
-        void chat.addToolApprovalResponse({ id: approvalId, approved });
+      const latest = chatRef.current;
+      if (approvalId && latest.messages.some((m) => m.parts.some((p) => (p as { toolCallId?: string }).toolCallId === view.toolCallId))) {
+        void latest.addToolApprovalResponse({ id: approvalId, approved });
       } else {
         queryClient.setQueryData<InfiniteData<List<Message>>>(messagesKey, (old) =>
           old ? { ...old, pages: old.pages.map((pg) => ({ ...pg, items: pg.items.map((m) => markAnswered(m, view.toolCallId, approved)) })) } : old,
@@ -310,7 +314,7 @@ export function useConversationChat(conversationId: string) {
       }
       void queryClient.invalidateQueries({ queryKey: messagesKey });
     },
-    [chat, conversationId, messagesKey, queryClient],
+    [conversationId, messagesKey, queryClient],
   );
 
   return {
@@ -325,6 +329,7 @@ export function useConversationChat(conversationId: string) {
     assumed,
     /** True while this client reads the answer as it is written. */
     busy,
+    liveFinished: chat.status === "ready" && watch.current.state === "ended",
     /** What to show as the chat's error: nothing while a broken stream is being looked into. */
     error: checking || lostStream ? undefined : chat.error,
     send,

@@ -4,14 +4,14 @@ import { Streamdown, defaultComponents, type Components } from "streamdown";
 import type { Bot } from "@botyard/core";
 import { clockTime } from "../../lib/format.ts";
 import { clickableUrl } from "../../lib/remoteMedia.ts";
-import { BotAvatar, Icon, IconButton, Menu, SafeImage, Spinner, UserAvatar } from "../../ui/index.ts";
+import { BotAvatar, Icon, IconButton, Menu, SafeImage, Spinner, useToast, UserAvatar } from "../../ui/index.ts";
 import { ImageInsideLink } from "../../ui/SafeImage.tsx";
 import { DetailKey, useDetailOpen } from "./detailState.ts";
 import { ApprovalCard } from "./ApprovalCard.tsx";
 import { answerModel } from "./modelInfo.ts";
 import { ToolCall, type ToolContext } from "./ToolCall.tsx";
 import { botyardDataPart, isToolPart, toToolView, type ToolView } from "./tools.ts";
-import type { ChatMessage, ChatPart, ResolvedAuthor } from "./types.ts";
+import { messageText, type ChatMessage, type ChatPart, type ResolvedAuthor } from "./types.ts";
 
 export interface MessageViewProps {
   conversationId?: string;
@@ -34,7 +34,7 @@ export interface MessageViewProps {
   /** Group chats: the name of the other person who wrote this user message (absent for your own). */
   personName?: string;
   /** Stored messages only: pins or unpins the message in the bot's memory. */
-  onTogglePin?: (pinned: boolean) => void;
+  onTogglePin?: (update: { messageId: string; pinned: boolean }) => void;
 }
 
 export const MessageView = memo(function MessageView(props: MessageViewProps) {
@@ -118,7 +118,7 @@ function UserMessage({ message, mentionNames = [], onTogglePin, personName }: Me
   if (personName) return <OtherPersonMessage message={message} mentionNames={mentionNames} onTogglePin={onTogglePin} personName={personName} />;
   return (
     <div className="group flex items-start justify-end gap-1.5">
-      <MessageMenu pinned={!!message.metadata?.pinned} onTogglePin={onTogglePin} label="your message" />
+      <MessageMenu message={message} onTogglePin={onTogglePin} label="your message" />
       <div className="flex max-w-[min(560px,85%)] flex-col items-end gap-2">
         {message.metadata?.pinned && <PinMarker />}
         {message.parts.map((p, i) =>
@@ -146,7 +146,7 @@ function OtherPersonMessage({ message, mentionNames = [], onTogglePin, personNam
           <strong className="font-semibold">{personName}</strong>
           {at && <span className="font-mono text-[12px] text-subtle">{clockTime(at)}</span>}
           {message.metadata?.pinned && <PinMarker />}
-          <MessageMenu pinned={!!message.metadata?.pinned} onTogglePin={onTogglePin} label={`${personName}'s message`} />
+          <MessageMenu message={message} onTogglePin={onTogglePin} label={`${personName}'s message`} />
         </div>
         {message.parts.map((p, i) =>
           p.type === "text" ? (
@@ -246,7 +246,7 @@ function BotMessage({ message, bot, bots, conversationId, computerName, streamin
           {message.metadata?.pinned && <PinMarker />}
           <span className="ml-auto flex items-center gap-1.5">
             {turnLabel && <span className="font-mono text-[12px] text-subtle">{turnLabel}</span>}
-            {!streaming && <MessageMenu pinned={!!message.metadata?.pinned} onTogglePin={onTogglePin} label={`${name}'s message`} />}
+            {!streaming && <MessageMenu message={message} onTogglePin={onTogglePin} label={`${name}'s message`} />}
           </span>
         </div>
         {message.parts.map((p, i) => {
@@ -277,8 +277,19 @@ function PinMarker() {
 }
 
 /** The per-message menu. Hidden until hover or focus on pointer devices; always shown on touch screens. */
-function MessageMenu({ pinned, onTogglePin, label }: { pinned: boolean; onTogglePin?: (pinned: boolean) => void; label: string }) {
-  if (!onTogglePin) return null;
+function MessageMenu({ message, onTogglePin, label }: Pick<MessageViewProps, "message" | "onTogglePin"> & { label: string }) {
+  const toast = useToast();
+  const hasText = message.parts.some((part) => part.type === "text" && part.text.length > 0);
+  if (!onTogglePin && !hasText) return null;
+  const pinned = !!message.metadata?.pinned;
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(messageText(message));
+      toast.success("Text copied.");
+    } catch {
+      toast.error("Couldn’t copy the text.");
+    }
+  };
   return (
     <span className="opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
       <Menu
@@ -288,9 +299,11 @@ function MessageMenu({ pinned, onTogglePin, label }: { pinned: boolean; onToggle
           </IconButton>
         }
         items={[
-          pinned
-            ? { label: "Stop always keeping in the bot's memory", onSelect: () => onTogglePin(false) }
-            : { label: "Always keep in the bot's memory", onSelect: () => onTogglePin(true) },
+          ...(onTogglePin ? [{
+            label: pinned ? "Stop always keeping in the bot's memory" : "Always keep in the bot's memory",
+            onSelect: () => onTogglePin({ messageId: message.id, pinned: !pinned }),
+          }] : []),
+          ...(hasText ? [{ label: "Copy text", onSelect: copy }] : []),
         ]}
       />
     </span>

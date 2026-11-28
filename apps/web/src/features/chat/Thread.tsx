@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import type { ChatMessage } from "./types.ts";
 import { Button, Icon } from "../../ui/index.ts";
 
 /**
@@ -9,14 +10,17 @@ import { Button, Icon } from "../../ui/index.ts";
 export function ThreadScroller({
   children,
   contentKey,
+  liveMessage,
   hasOlder,
   loadingOlder,
   onLoadOlder,
   header,
 }: {
   children: ReactNode;
-  /** Changes whenever content grows (message count + streamed length). */
+  /** Changes when rows are added or their status changes. */
   contentKey: string | number;
+  /** Immutable SDK snapshot, replaced as parts stream in. */
+  liveMessage?: ChatMessage;
   hasOlder: boolean;
   loadingOlder: boolean;
   onLoadOlder: () => void;
@@ -47,7 +51,7 @@ export function ThreadScroller({
     }
     if (stick.current) el.scrollTop = el.scrollHeight;
     else setShowJump(true);
-  }, [contentKey]);
+  }, [contentKey, liveMessage]);
 
   // Images and late layout can grow the content without a new key.
   useEffect(() => {

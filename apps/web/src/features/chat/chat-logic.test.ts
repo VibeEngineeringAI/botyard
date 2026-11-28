@@ -111,3 +111,13 @@ describe("approvalDecision", () => {
     expect(approvalDecision({ toolCallId: "t2", approval: undefined }, false)).toEqual({ toolCallId: "t2", approved: false });
   });
 });
+
+it("reuses converted history until the stored message changes", () => {
+  const original = { id: "a", conversationId: "c", role: "assistant", author: { type: "bot", botId: "b" }, parts: [], meta: {}, createdAt: 1 } as const;
+  const message = { ...original, parts: [] };
+  const first = toChatMessage(message);
+  expect(toChatMessage(message)).toBe(first);
+  const pinned = toChatMessage({ ...message, pinned: true });
+  expect(pinned).not.toBe(first);
+  expect(pinned.metadata?.pinned).toBe(true);
+});

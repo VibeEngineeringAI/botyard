@@ -186,18 +186,27 @@ describe("session end", () => {
     mockApi({ "GET /api/auth/config": () => config(), "GET /api/auth/me": () => testMember });
     const { router } = renderApp("/chats?x=1");
     expect(await screen.findByText("Signed in as Mo Member")).toBeTruthy();
+    sessionStorage.setItem("botyard.chat.draft.kept", "half-written");
     act(() => endSession("expired"));
     expect(await screen.findByText(/Your session ended/)).toBeTruthy();
     expect(router.state.location.pathname).toBe("/sign-in");
     expect(router.state.location.search).toMatchObject({ redirect: "/chats?x=1", reason: "expired" });
+    // The same person signs back in and comes back to it.
+    expect(sessionStorage.getItem("botyard.chat.draft.kept")).toBe("half-written");
+    sessionStorage.clear();
   });
 
   it("says you're signed out after signing out", async () => {
     mockApi({ "GET /api/auth/config": () => config(), "GET /api/auth/me": () => testMember });
     renderApp("/chats");
     expect(await screen.findByText("Signed in as Mo Member")).toBeTruthy();
+    sessionStorage.setItem("botyard.chat.draft.legacy", "old draft");
+    sessionStorage.setItem("botyard.chat.draft.another", "another draft");
+    sessionStorage.setItem("unrelated", "keep");
     act(() => endSession("signed-out"));
     expect(await screen.findByText("You're signed out.")).toBeTruthy();
+    await waitFor(() => expect(sessionStorage.length).toBe(1));
+    expect(sessionStorage.getItem("unrelated")).toBe("keep");
   });
 
   it("keeps the app usable when the server is down", async () => {

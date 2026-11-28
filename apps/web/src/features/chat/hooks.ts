@@ -12,7 +12,7 @@ export function useBots() {
 }
 
 export function useConversations() {
-  return useQuery({ queryKey: qk.conversations.list, queryFn: () => api.conversations.list() });
+  return useQuery({ queryKey: qk.conversations.list, queryFn: ({ signal }) => api.conversations.list(undefined, signal) });
 }
 
 /**
@@ -20,7 +20,7 @@ export function useConversations() {
  * out; this key sits under the list's, so the live events that refresh the list refresh it too.
  */
 export function useBotToBotChats() {
-  return useQuery({ queryKey: [...qk.conversations.list, "bot-dm"], queryFn: () => api.conversations.list({ kind: "bot-dm" }), retry: false });
+  return useQuery({ queryKey: [...qk.conversations.list, "bot-dm"], queryFn: ({ signal }) => api.conversations.list({ kind: "bot-dm" }, signal), retry: false });
 }
 
 export function useConversation(id: string) {

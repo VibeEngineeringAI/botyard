@@ -2,14 +2,9 @@
 import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { BrowsePage } from "./BrowsePage.tsx";
 import { ItemPage } from "./ItemPage.tsx";
-import { parseBrowseSearch, type BrowseSearch } from "./logic.ts";
+import { parseBrowseSearch, parseItemSearch, type BrowseSearch } from "./logic.ts";
 
-export { parseBrowseSearch };
-
-/** `validateSearch` for /marketplace/$itemId: `?install=true` opens the install sheet on arrival. */
-export function parseItemSearch(raw: Record<string, unknown>): { install?: boolean } {
-  return raw.install === true || raw.install === "true" ? { install: true } : {};
-}
+export { parseBrowseSearch, parseItemSearch };
 
 export function MarketplaceBrowseRoute() {
   const search = parseBrowseSearch(useSearch({ strict: false }) as Record<string, unknown>);

@@ -461,13 +461,13 @@ function message(id: string, author: Message["author"], role: Message["role"], t
 }
 
 describe("context", () => {
-  async function withCompactor(contextTokens = 128_000, compaction: Record<string, unknown> = {}) {
+  async function withCompactor(contextTokens = 128_000, compaction: Record<string, unknown> = {}, answer: string | ((prompt: any[]) => Step) = "ok", options: Record<string, unknown> = {}) {
     const prompts: any[][] = [];
     const model = scripted((prompt) => {
       prompts.push(prompt);
-      return { text: "ok" };
+      return typeof answer === "string" ? { text: answer } : answer(prompt);
     });
-    h = await policyHarness({ m: model });
+    h = await policyHarness({ m: model }, options);
     const models = await fakeModels(h, policy({ chat: { simple: ["p"], standard: ["p"], complex: ["p"] } }, { compaction }), [profile("p", "m", "small", { contextTokens })]);
     const atlas = await h.addBot("Atlas");
     const juno = await h.addBot("Juno");
@@ -531,7 +531,77 @@ describe("context", () => {
     expect(flat[at("JUNO-SAID")]![1]).toContain("Juno: JUNO-SAID");
     expect(flat[at("ATLAS-SAID")]![0]).toBe("assistant");
     expect(JSON.stringify(prompt)).not.toMatch(/NOTE|data-botyard/);
-    // After the turn a background check is queued, with the budget from the smallest window.
+    expect(compactor.calls.schedule).toEqual([]);
+    expect(compactor.calls.compact).toEqual([]);
+  });
+
+  it("schedules as soon as the stored answer takes the conversation over budget", async () => {
+    const { compactor, atlas } = await withCompactor(8192, {}, "手".repeat(3000));
+    const id = await direct(h!, atlas.id);
+    await readChunks(await h!.send(id, "next?"));
+    await h!.idle();
+    expect(compactor.calls.compact).toEqual([]);
+    expect(compactor.calls.schedule).toEqual([expect.objectContaining({ conversationId: id })]);
+  });
+
+  it("counts a continued answer once, not as well as the message it replaces", async () => {
+    // About 50k tokens: under the 128k window's budget once, over it twice.
+    const command = `echo ${"手".repeat(25_000)}`;
+    const answered = (prompt: any[]) => prompt.some((m) => m.role === "tool");
+    const { compactor, prompts } = await withCompactor(128_000, {}, (prompt) => (answered(prompt) ? { text: "Done." } : { tool: "computer_exec", input: { command } }));
+    const computer = fakeCoordinator();
+    computer.exec = () => ({ stdout: "ok\n", stderr: "", exitCode: 0, timedOut: false });
+    h!.ctx.services.coordinator = computer;
+    const gated = await h!.addBot("Gated", { computer: ComputerSpec.parse({ enabled: true }), requireApprovalFor: ["computer_exec"] });
+    const id = await direct(h!, gated.id);
+    await readChunks(await h!.send(id, "run the long `echo`"));
+    await h!.idle();
+    const pending = (await h!.messages(id))[1]!.parts.find((p) => p.state === "approval-requested")!;
+    await h!.call("POST", `conversations/${id}/approvals`, { toolCallId: pending.toolCallId, approved: true });
+    await h!.idle();
+    const [, done] = await h!.messages(id);
+    expect(done!.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Done." }));
+    expect(prompts).toHaveLength(2);
+    expect(compactor.calls.schedule).toEqual([]);
+  });
+
+  it("counts the messages a person steered into the turn", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let reached!: () => void;
+    const running = new Promise<void>((resolve) => (reached = resolve));
+    const { compactor } = await withCompactor(8192, {}, (prompt) => (prompt.some((m) => m.role === "tool") ? { text: "Noted." } : { tool: "computer_exec", input: { command: "ls" } }), { busyGraceMs: 0 });
+    const computer = fakeCoordinator();
+    computer.exec = async () => {
+      reached();
+      await held;
+      return { stdout: "ok\n", stderr: "", exitCode: 0, timedOut: false };
+    };
+    h!.ctx.services.coordinator = computer;
+    const worker = await h!.addBot("Worker", { computer: ComputerSpec.parse({ enabled: true }) });
+    const id = await direct(h!, worker.id);
+    const turn = h!.send(id, "run `ls`");
+    await running;
+    const steered = await h!.app.request("/api/chat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id, message: { id: "client-steer", role: "user", parts: [{ type: "text", text: "手".repeat(3000) }] } }),
+    });
+    expect(steered.status).toBe(202);
+    release();
+    await readChunks(await turn);
+    await h!.idle();
+    expect((await h!.messages(id)).map((m) => m.role)).toEqual(["user", "assistant", "user", "assistant"]);
+    expect(compactor.calls.compact).toEqual([]);
+    expect(compactor.calls.schedule).toEqual([expect.objectContaining({ conversationId: id })]);
+  });
+
+  it("schedules above the compaction threshold before the prompt overflows", async () => {
+    const { compactor, atlas } = await withCompactor();
+    compactor.set({ pinned: [], messages: [message("m1", { type: "user" }, "user", "手".repeat(44_000))] });
+    const id = await direct(h!, atlas.id);
+    await readChunks(await h!.send(id, "next?"));
+    await h!.idle();
     expect(compactor.calls.schedule).toEqual([expect.objectContaining({ conversationId: id, botId: atlas.id, budgetTokens: expect.any(Number) })]);
     expect(compactor.calls.schedule[0].budgetTokens).toBeLessThan(Math.floor(128_000 * 0.7) - 4096);
     expect(compactor.calls.compact).toEqual([]);

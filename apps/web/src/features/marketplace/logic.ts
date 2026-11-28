@@ -22,6 +22,11 @@ export interface BrowseSearch {
 
 const TABS = new Set<string>(["all", "skill", "mcp", "bundle", "installed", "updates"]);
 
+/** `validateSearch` for /marketplace/$itemId: `?install=true` opens the install sheet on arrival. */
+export function parseItemSearch(raw: Record<string, unknown>): { install?: boolean } {
+  return raw.install === true || raw.install === "true" ? { install: true } : {};
+}
+
 /** `validateSearch` for /marketplace: keeps only known keys and drops defaults so URLs stay short. */
 export function parseBrowseSearch(raw: Record<string, unknown>): BrowseSearch {
   const out: BrowseSearch = {};

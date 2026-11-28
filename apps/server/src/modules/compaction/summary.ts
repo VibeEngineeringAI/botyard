@@ -148,11 +148,16 @@ export async function summarize(ctx: AppContext, conversationId: string, options
   original: Entry[], allowance: number, maxOutputTokens: number, signal: AbortSignal, rebuilding: boolean) {
   const model = need(ctx, "text");
   const wrap = (body: string) => "<material>\n" + body + "</material>";
-  const material = original.slice();
+  const prepare = (entry: Entry) => {
+    const serialized = line(entry) + "\n";
+    return { entry, serialized, tokens: model.estimateTokens(serialized) };
+  };
+  signal.throwIfAborted();
+  const material = original.map(prepare);
   // A requested rebuild can span many rolls. Bound its calls by the original input
   // size, allowing two partially filled chunks per window at message boundaries.
   const callLimit = rebuilding ? MAX_CALLS + 2 * Math.ceil(
-    original.reduce((sum, entry) => sum + model.estimateTokens(line(entry) + "\n"), 0) / Math.max(1, allowance - maxOutputTokens)
+    material.reduce((sum, item) => sum + item.tokens, 0) / Math.max(1, allowance - maxOutputTokens)
   ) : MAX_CALLS;
   let index = 0;
   let result: Awaited<ReturnType<TextModel["generate"]>> | undefined;
@@ -160,18 +165,42 @@ export async function summarize(ctx: AppContext, conversationId: string, options
     signal.throwIfAborted();
     let body = result ? line({ speaker: "Previous summary", text: result.text }) + "\n" : "";
     let inputLength = result?.text.length ?? 0;
-    let added = false;
-    while (index < material.length) {
-      const entry = material[index]!;
-      const candidate = body + line(entry) + "\n";
-      if (model.estimateTokens(wrap(candidate)) <= allowance) {
-        body = candidate;
-        inputLength += entry.text.length;
-        index++;
-        added = true;
-        continue;
+    const start = index;
+    const promptThrough = (end: number) => wrap(body + material.slice(start, end).map(item => item.serialized).join(""));
+    const fits = (end: number) => model.estimateTokens(promptThrough(end)) <= allowance;
+
+    let tokens = model.estimateTokens(wrap(body));
+    while (index < material.length && tokens + material[index]!.tokens <= allowance) {
+      tokens += material[index]!.tokens;
+      index++;
+    }
+    // Per-line rounding can move the cut. Bracket the actual boundary near
+    // the estimate, then search it without rescanning each growing prefix.
+    let low = start;
+    let high = index;
+    if (index === start || fits(index)) {
+      low = index;
+      let step = 1;
+      while (low < material.length) {
+        high = Math.min(material.length, low + step);
+        if (!fits(high)) break;
+        low = high;
+        step *= 2;
       }
-      if (added) break;
+    }
+    while (high - low > 1) {
+      const mid = Math.floor((low + high) / 2);
+      if (fits(mid)) low = mid;
+      else high = mid;
+    }
+    index = low;
+    if (index > start) {
+      for (const item of material.slice(start, index)) {
+        body += item.serialized;
+        inputLength += item.entry.text.length;
+      }
+    } else {
+      const { entry } = material[index]!;
       // Even a single message can exceed the window. Keep speaker attribution
       // on both fragments and carry the accumulated summary into the next call.
       let low = 0;
@@ -188,9 +217,8 @@ export async function summarize(ctx: AppContext, conversationId: string, options
       if (!low) throw invalid("The summary model has too little context for the material.");
       const text = entry.text.slice(0, low);
       body += line({ ...entry, text }) + "\n";
-      material[index] = { ...entry, text: entry.text.slice(low) };
+      material[index] = prepare({ ...entry, text: entry.text.slice(low) });
       inputLength += text.length;
-      break;
     }
     try {
       result = await model.generate({ botId: options.botId, conversationId, task: "summarize",

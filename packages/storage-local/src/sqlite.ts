@@ -1,4 +1,4 @@
-import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
+import { DatabaseSync, type StatementSync, type SQLOutputValue } from "node:sqlite";
 import {
   assertKey, assertTransact, clampLimit, ConditionFailedError, decodeCursor, encodeCursor, encodeData,
   type Condition, type DeleteOptions, type Doc, type DocumentStore, type PutOptions,
@@ -33,6 +33,7 @@ function document<T>(row: Record<string, SQLOutputValue>): Doc<T> {
 export class SqliteDocumentStore implements DocumentStore {
   private readonly db: DatabaseSync;
   private readonly now: () => number;
+  private readonly statements = new Map<string, StatementSync>();
   private nextSweep = -Infinity;
 
   constructor(options: { path: string; now?: () => number }) {
@@ -56,12 +57,26 @@ export class SqliteDocumentStore implements DocumentStore {
     }
   }
 
+  private prepare(sql: string): StatementSync {
+    const cached = this.statements.get(sql);
+    if (cached) {
+      this.statements.delete(sql);
+      this.statements.set(sql, cached);
+      return cached;
+    }
+    const statement = this.db.prepare(sql);
+    // All query parameters are bound. The current query builder has at most 32 shapes.
+    if (this.statements.size >= 64) this.statements.delete(this.statements.keys().next().value!);
+    this.statements.set(sql, statement);
+    return statement;
+  }
+
   private transaction<T>(action: (now: number) => T): T {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const now = this.now();
       const sweep = now >= this.nextSweep;
-      if (sweep) this.db.prepare("DELETE FROM documents WHERE expires_at <= ?").run(now);
+      if (sweep) this.prepare("DELETE FROM documents WHERE expires_at <= ?").run(now);
       const result = action(now);
       this.db.exec("COMMIT");
       if (sweep) this.nextSweep = now + 60_000;
@@ -73,7 +88,7 @@ export class SqliteDocumentStore implements DocumentStore {
   }
 
   private checkedVersion(pk: string, sk: string, condition: Condition | undefined, now: number): number {
-    const row = this.db.prepare(`SELECT version FROM documents WHERE pk = ? AND sk = ? AND ${live}`).get(pk, sk, now);
+    const row = this.prepare(`SELECT version FROM documents WHERE pk = ? AND sk = ? AND ${live}`).get(pk, sk, now);
     const version = row ? Number(row.version) : 0;
     if ((condition === "absent" && version !== 0) || (condition === "exists" && version === 0) ||
         (typeof condition === "object" && (!version || condition.version !== version))) {
@@ -83,18 +98,18 @@ export class SqliteDocumentStore implements DocumentStore {
   }
 
   private write(pk: string, sk: string, json: string, version: number, now: number, expiresAt?: number): void {
-    this.db.prepare("INSERT OR REPLACE INTO documents (pk, sk, json, version, updated_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)")
+    this.prepare("INSERT OR REPLACE INTO documents (pk, sk, json, version, updated_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)")
       .run(pk, sk, json, version, now, expiresAt ?? null);
   }
 
   private remove(pk: string, sk: string): void {
-    this.db.prepare("DELETE FROM documents WHERE pk = ? AND sk = ?").run(pk, sk);
+    this.prepare("DELETE FROM documents WHERE pk = ? AND sk = ?").run(pk, sk);
   }
 
   async get<T = unknown>(pk: string, sk: string): Promise<Doc<T> | null> {
     assertKey(pk, "pk");
     assertKey(sk, "sk");
-    const row = this.db.prepare(`SELECT * FROM documents WHERE pk = ? AND sk = ? AND ${live}`).get(pk, sk, this.now());
+    const row = this.prepare(`SELECT * FROM documents WHERE pk = ? AND sk = ? AND ${live}`).get(pk, sk, this.now());
     return row ? document<T>(row) : null;
   }
 
@@ -155,7 +170,7 @@ export class SqliteDocumentStore implements DocumentStore {
       clauses.push(options.reverse ? "sk < ?" : "sk > ?");
       params.push(decodeCursor(options.cursor));
     }
-    const rows = this.db.prepare(`SELECT * FROM documents WHERE ${clauses.join(" AND ")}
+    const rows = this.prepare(`SELECT * FROM documents WHERE ${clauses.join(" AND ")}
       ORDER BY sk ${options.reverse ? "DESC" : "ASC"} LIMIT ?`).all(...params, limit + 1);
     const more = rows.length > limit;
     if (more) rows.pop();
@@ -168,6 +183,7 @@ export class SqliteDocumentStore implements DocumentStore {
   }
 
   async close(): Promise<void> {
+    this.statements.clear();
     if (this.db.isOpen) this.db.close();
   }
 }

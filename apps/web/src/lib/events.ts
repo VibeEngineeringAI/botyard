@@ -11,7 +11,7 @@
  * (e.g. the "Wren is working…" rows come from `useWorkingBots()`).
  */
 import { useEffect, useSyncExternalStore } from "react";
-import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { hashKey, useQueryClient, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import type { Computer, WorkspaceEvent } from "@botyard/core";
 import { authedFetch, type List } from "./api.ts";
 import { apiUrl } from "./connection.ts";
@@ -33,21 +33,43 @@ export function dispatchWorkspaceEvent(e: WorkspaceEvent): void {
 
 // --- Query invalidation ------------------------------------------------------
 
+const pendingKeys = new WeakMap<QueryClient, Map<string, QueryKey>>();
+
+function queueInvalidation(client: QueryClient, key: QueryKey): void {
+  const pending = pendingKeys.get(client);
+  if (pending) {
+    pending.set(hashKey(key), key);
+    return;
+  }
+
+  const batch = new Map([[hashKey(key), key]]);
+  pendingKeys.set(client, batch);
+  setTimeout(() => {
+    pendingKeys.delete(client);
+    for (const queryKey of batch.values()) void client.invalidateQueries({ queryKey });
+  }, 100);
+}
+
 /** Which queries an event makes stale. Exported for tests. */
 export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void {
   switch (e.type) {
     case "bot.changed":
-      void client.invalidateQueries({ queryKey: qk.bots.list });
-      void client.invalidateQueries({ queryKey: qk.bots.detail(e.botId) });
+      queueInvalidation(client, qk.bots.list);
+      queueInvalidation(client, qk.bots.detail(e.botId));
       return;
     case "conversation.changed":
-      void client.invalidateQueries({ queryKey: qk.conversations.list });
-      void client.invalidateQueries({ queryKey: qk.conversations.detail(e.conversationId) });
+      queueInvalidation(client, qk.conversations.list);
+      queueInvalidation(client, qk.conversations.detail(e.conversationId));
       return;
     case "message.created":
+      // Stored messages also publish conversation.changed. Waiting entries publish only this event.
+      queueInvalidation(client, qk.conversations.messages(e.conversationId));
+      if (e.messageId.startsWith("wait_")) queueInvalidation(client, qk.conversations.list);
+      return;
     case "message.updated":
-      void client.invalidateQueries({ queryKey: qk.conversations.messages(e.conversationId) });
-      void client.invalidateQueries({ queryKey: qk.conversations.list });
+      // Approval and compaction updates can arrive without conversation.changed.
+      queueInvalidation(client, qk.conversations.messages(e.conversationId));
+      queueInvalidation(client, qk.conversations.list);
       return;
     case "bot.working":
       // Not cached data; see useWorkingBots().
@@ -57,39 +79,39 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
       client.setQueryData<List<Computer>>(qk.computers.list, (old) =>
         old ? { ...old, items: old.items.map((c) => (c.id === e.computerId ? { ...c, state: e.state } : c)) } : old,
       );
-      void client.invalidateQueries({ queryKey: qk.computers.list });
-      void client.invalidateQueries({ queryKey: qk.computers.detail(e.computerId) });
+      queueInvalidation(client, qk.computers.list);
+      queueInvalidation(client, qk.computers.detail(e.computerId));
       return;
     case "computer.event":
-      void client.invalidateQueries({ queryKey: qk.computers.events });
+      queueInvalidation(client, qk.computers.events);
       return;
     case "routine.changed":
-      void client.invalidateQueries({ queryKey: qk.routines.list });
-      void client.invalidateQueries({ queryKey: qk.routines.detail(e.routineId) });
+      queueInvalidation(client, qk.routines.list);
+      queueInvalidation(client, qk.routines.detail(e.routineId));
       return;
     case "routine.run":
-      void client.invalidateQueries({ queryKey: qk.routines.runs(e.routineId) });
-      void client.invalidateQueries({ queryKey: qk.routines.list });
-      void client.invalidateQueries({ queryKey: qk.routines.detail(e.routineId) });
+      queueInvalidation(client, qk.routines.runs(e.routineId));
+      queueInvalidation(client, qk.routines.list);
+      queueInvalidation(client, qk.routines.detail(e.routineId));
       return;
     case "webhook.delivery":
-      void client.invalidateQueries({ queryKey: qk.webhooks.deliveries(e.endpointId) });
+      queueInvalidation(client, qk.webhooks.deliveries(e.endpointId));
       return;
     case "checkpoint.created":
-      void client.invalidateQueries({ queryKey: qk.conversations.checkpoints(e.conversationId) });
-      void client.invalidateQueries({ queryKey: qk.conversations.detail(e.conversationId) });
+      queueInvalidation(client, qk.conversations.checkpoints(e.conversationId));
+      queueInvalidation(client, qk.conversations.detail(e.conversationId));
       return;
     // Admin-only events (the server never sends them to members).
     case "models.changed":
-      void client.invalidateQueries({ queryKey: qk.models.all });
+      queueInvalidation(client, qk.models.all);
       return;
     case "routing.decision":
-      void client.invalidateQueries({ queryKey: qk.routing.all });
-      void client.invalidateQueries({ queryKey: qk.usage.all });
+      queueInvalidation(client, qk.routing.all);
+      queueInvalidation(client, qk.usage.all);
       return;
     case "install.changed":
-      void client.invalidateQueries({ queryKey: qk.marketplace.all });
-      void client.invalidateQueries({ queryKey: qk.bots.capabilitiesAll });
+      queueInvalidation(client, qk.marketplace.all);
+      queueInvalidation(client, qk.bots.capabilitiesAll);
       return;
   }
 }

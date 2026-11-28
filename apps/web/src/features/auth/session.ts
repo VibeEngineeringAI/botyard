@@ -14,6 +14,23 @@ export function dropSessionData(client: QueryClient): void {
   client.removeQueries({ predicate: (q) => !isConfig(q.queryKey) });
 }
 
+/**
+ * Removes unsent composer drafts from this tab. Only for a deliberate sign-out:
+ * after an expired session the same person signs back in and expects their draft.
+ * Drafts are keyed by user, so they never show up for someone else either way.
+ */
+export function clearDrafts(): void {
+  try {
+    const storage = window.sessionStorage;
+    const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index));
+    for (const key of keys) {
+      if (key?.startsWith("botyard.chat.draft.")) storage.removeItem(key);
+    }
+  } catch {
+    // Blocked storage must still allow sign-out.
+  }
+}
+
 /** Starts a fresh session in this tab: nothing cached from before survives. */
 export function completeSignIn(client: QueryClient, result: LoginResult): void {
   rememberSession(result.token);
