@@ -25,7 +25,7 @@ const bot = (id: string, name: string) =>
  * leaves the computer `failed` and the request errors.
  */
 function coordinator({ snapshotOnShutdown = false, uploadFails = false } = {}) {
-  const policy: CoordinatorPolicy = { maxConcurrent: 4, idleTimeoutSeconds: 600, evictLruWhenFull: true, snapshotOnShutdown, maxLifetimeSeconds: 0, leaseTtlSeconds: 120 };
+  const policy: CoordinatorPolicy = { maxConcurrent: 4, idleTimeoutSeconds: 600, evictLruWhenFull: true, snapshotOnShutdown, maxLifetimeSeconds: 0, leaseTtlSeconds: 120, autoUpdateIdle: true, autoUpdateMaxDiskMiB: 2048 };
   const fleet = new Map<string, Computer>([
     ["cmp_pike", { id: "cmp_pike", botId: "b_pike", name: "pike-01", state: "idle", provider: "mock", memoryMiB: 256, distro: "alpine", leases: [], startedAt: 0, createdAt: 0, updatedAt: 0 }],
   ]);

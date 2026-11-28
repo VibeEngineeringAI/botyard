@@ -75,7 +75,8 @@ show those only when present (`features/chat/modelInfo.ts`), never a placeholder
 - Marketplace: changing an install (bots, secrets, version) or uninstalling needs `mayManage(install.installedBy)`.
   Items that run on the server host (`mcp.runsOn: "host"`, or a bundle with one) say "Admin install only" to members.
 - Group chats: names come from `GET /api/conversations/:id/people`; the group's owner adds people by email
-  (`memberEmails`), and each address the server could not find is listed.
+  (`addMemberEmails`, which adds to the list as the server has it rather than replacing it), and each address the
+  server could not find is listed.
 
 ## Layout
 

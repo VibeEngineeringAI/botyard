@@ -31,7 +31,7 @@ export function errorResponse(error: unknown): { status: number; body: { error: 
   }
   const coded = error as { name?: string; code?: unknown; message?: string };
   if (coded?.name === "CoordinatorError" && typeof coded.code === "string") {
-    const status = coded.code === "not_found" ? 404 : coded.code === "capacity" ? 503 : 409;
+    const status = coded.code === "not_found" ? 404 : coded.code === "capacity" ? 503 : coded.code === "backup_failed" ? 502 : 409;
     return { status, body: { error: { code: coded.code, message: coded.message ?? "Computer error" } } };
   }
   return { status: 500, body: { error: { code: "internal", message: "Something went wrong on the server." } } };

@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { KernelHandle } from "unkernel/node";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { upgradeAlpineDisk } from "./chromium-upgrade.ts";
+import { basePackages, chromiumInstalledSha256 } from "./alpine-build-inputs.ts";
+import { reconcileRevision, upgradeAlpineDisk } from "./chromium-upgrade.ts";
 
 let dir: string;
 beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), "botyard-upgrade-")); });
@@ -55,4 +56,21 @@ it("keeps the original disk when the staged copy would eat into the room the ser
   expect(started).toBe(false);
   expect(booted).toHaveLength(1);
   expect(await readFile(disk, "utf8")).toBe("before");
+});
+
+it("includes both the installed package digest and basePackages in the reconcile revision", async () => {
+  expect(reconcileRevision).toBe(`${chromiumInstalledSha256}+${basePackages.join(",")}`);
+  const disk = join(dir, "data.img");
+  await writeFile(disk, "before");
+  const scripts: string[] = [];
+  const boot = async () => ({
+    exited: new Promise(() => {}),
+    write: () => {},
+    exec: async (_command: string, args: string[]) => {
+      scripts.push(args[1] ?? "");
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  }) as unknown as KernelHandle;
+  await upgradeAlpineDisk(disk, boot, () => {});
+  expect(scripts[0]).toContain(`revision="${reconcileRevision}"`);
 });

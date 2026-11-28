@@ -25,7 +25,9 @@ import type {
   BotInput,
   BotPatch,
   Computer,
+  ComputerBackups,
   ComputerEvent,
+  ComputerUpdate,
   Conversation,
   ConversationListItem,
   ConversationInput,
@@ -74,7 +76,7 @@ import type {
   UsageReport,
   UsageSubjectMonth,
 } from "@botyard/core";
-import { apiUrl, authHeaders, fetchCredentials } from "./connection.ts";
+import { apiUrl, authHeaders, captureSession, fetchCredentials } from "./connection.ts";
 import { endSession } from "./session.ts";
 
 export interface List<T> {
@@ -172,6 +174,8 @@ function withQuery(path: string, query?: Query): string {
 const enc = encodeURIComponent;
 
 export async function request<T>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
+  // The session these credentials belong to: a 401 for it must not end a newer one.
+  const session = captureSession();
   const headers: Record<string, string> = {
     Accept: "application/json",
     ...(opts.auth === false || opts.signIn ? {} : authHeaders()),
@@ -208,7 +212,7 @@ export async function request<T>(method: string, path: string, opts: RequestOpti
     }
   }
   if (!res.ok) {
-    if (res.status === 401 && opts.auth !== false && !opts.signIn) endSession("expired");
+    if (res.status === 401 && opts.auth !== false && !opts.signIn) endSession("expired", session);
     throw toApiError(res.status, data);
   }
   return data as T;
@@ -219,10 +223,11 @@ export async function request<T>(method: string, path: string, opts: RequestOpti
  * stream (which need the raw Response). A 401 ends the session like `request`.
  */
 export async function authedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  const session = captureSession();
   const headers = new Headers(init.headers);
   for (const [k, v] of Object.entries(authHeaders())) headers.set(k, v);
   const res = await fetchImpl(input, { ...init, headers, credentials: fetchCredentials() });
-  if (res.status === 401) endSession("expired");
+  if (res.status === 401) endSession("expired", session);
   return res;
 }
 
@@ -375,6 +380,12 @@ export const api = {
     start: (botId: string) => post<Computer>(`/api/bots/${enc(botId)}/computer/start`),
     stop: (id: string, opts: { force?: boolean; snapshot?: boolean } = {}) => post<Computer>(`/api/computers/${enc(id)}/stop`, opts),
     snapshot: (id: string) => post<Computer>(`/api/computers/${enc(id)}/snapshot`),
+    /** Restarts a running computer onto the newest base image. 409 `leased` while in use, unless `force` (bot creator or admin). */
+    update: (id: string, opts: { force?: boolean } = {}) => post<ComputerUpdate>(`/api/computers/${enc(id)}/update`, opts),
+    /** Pre-update backups, newest first. `configured` is false when the server has no backup bucket. */
+    backups: (id: string) => get<ComputerBackups>(`/api/computers/${enc(id)}/backups`),
+    /** Makes a backup the stopped computer's saved disk (bot creator or admin). */
+    restoreBackup: (id: string, backupId: string) => post<Computer>(`/api/computers/${enc(id)}/backups/${enc(backupId)}/restore`),
     exec: (id: string, input: { command: string; timeoutMs?: number }) => post<ExecResult>(`/api/computers/${enc(id)}/exec`, input),
     events: (q?: { limit?: number; computerId?: string }) => get<List<ComputerEvent>>("/api/computers/events", q),
   },

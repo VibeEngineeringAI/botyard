@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { Field, Input, Select, Spinner } from "../../ui/index.ts";
-import { CRON_PRESETS, formatRunTime, timeZones, useCronDescription } from "./model.ts";
+import { CRON_PRESETS, formatRunTime, timeZones, useCronPreview } from "./model.ts";
 
 /** "valid" once the server has accepted the expression, "invalid" when it rejected it, "pending" while asking. */
 export type CronValidity = "valid" | "invalid" | "pending";
@@ -19,7 +19,8 @@ function useDebounced<T>(value: T, ms: number): T {
 /**
  * Cron expression + time zone, validated live through POST /api/routines/describe-cron:
  * the plain-English description and the next five run times come from the server,
- * so what you see is exactly what the scheduler will do.
+ * so what you see is exactly what the scheduler will do. The run times are kept current by `useCronPreview`;
+ * refreshing them never makes the expression "pending" again.
  */
 export function CronField({
   cron,
@@ -34,18 +35,22 @@ export function CronField({
   onValidity?: (v: CronValidity) => void;
   showErrors?: boolean;
 }) {
-  const debounced = useDebounced(cron.trim(), 300);
-  const settled = debounced === cron.trim();
-  const described = useCronDescription(debounced, timezone);
+  // Expression and zone settle together, so flicking through zones asks once and the times shown are never
+  // formatted in a zone they were not computed for.
+  const current = `${timezone}\n${cron.trim()}`;
+  const debounced = useDebounced(current, 300);
+  const settled = debounced === current;
+  const cut = debounced.indexOf("\n");
+  const { query: described, upcoming, refreshFailed } = useCronPreview(debounced.slice(cut + 1), debounced.slice(0, cut));
   const d = settled ? described.data : undefined;
-  const validity: CronValidity = !cron.trim() ? "invalid" : !settled || described.isFetching ? "pending" : d?.valid ? "valid" : "invalid";
+  const validity: CronValidity = !cron.trim() ? "invalid" : !settled || (!described.data && described.isFetching) ? "pending" : d?.valid ? "valid" : "invalid";
   useEffect(() => onValidity?.(validity), [validity, onValidity]);
 
   const error = !cron.trim()
     ? showErrors
       ? "Enter a cron expression, or pick a preset."
       : undefined
-    : described.error
+    : described.error && !described.data
       ? errorMessage(described.error)
       : d && !d.valid
         ? d.description
@@ -107,7 +112,7 @@ export function CronField({
             <span className="font-medium">{d.description}</span>
             <span className="label-caps mt-1">Next runs</span>
             <ol className="m-0 flex list-none flex-col gap-0.5 p-0">
-              {d.next.slice(0, 5).map((t, i) => (
+              {upcoming.slice(0, 5).map((t, i) => (
                 <li key={t} className="flex justify-between gap-3">
                   <span className="text-subtle">{i === 0 ? "Next" : "Then"}</span>
                   <time className="font-mono" dateTime={new Date(t).toISOString()}>
@@ -116,6 +121,15 @@ export function CronField({
                 </li>
               ))}
             </ol>
+            {refreshFailed ? (
+              <span className="text-[12px] text-subtle">Couldn't refresh the run times. Trying again shortly.</span>
+            ) : (
+              upcoming.length === 0 && (
+                <span className="flex items-center gap-2 text-subtle">
+                  <Spinner size={12} /> Updating the run times…
+                </span>
+              )
+            )}
           </>
         ) : (
           <span className="text-subtle">The schedule and its next run times appear here once the expression is valid.</span>

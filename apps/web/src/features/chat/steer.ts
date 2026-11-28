@@ -40,6 +40,8 @@ export interface PendingMessage {
   whenBusy: WhenBusy;
   /** Bots the server resolved the message to (group chats). */
   addressed: string[];
+  /** The running turn will not take it (it chose differently about the computer): it gets a turn of its own afterwards. */
+  ownTurn?: boolean;
   error?: string;
   /** Set for this tab's own failed message: the outbox entry to retry or drop. */
   clientId?: string;
@@ -53,9 +55,13 @@ export const clientIdOf = (parts: readonly unknown[]): string | undefined => {
   const data = dataOf(parts, "data-botyard-client-id");
   return typeof data === "string" ? data : undefined;
 };
-function waitingInfo(message: Message): { mode: WhenBusy; addressed: string[] } {
-  const data = dataOf(message.parts, "data-botyard-waiting") as { mode?: string; addressed?: unknown } | undefined;
-  return { mode: data?.mode === "queue" ? "queue" : "steer", addressed: Array.isArray(data?.addressed) ? data.addressed.filter((id): id is string => typeof id === "string") : [] };
+function waitingInfo(message: Message): { mode: WhenBusy; addressed: string[]; ownTurn: boolean } {
+  const data = dataOf(message.parts, "data-botyard-waiting") as { mode?: string; addressed?: unknown; ownTurn?: unknown } | undefined;
+  return {
+    mode: data?.mode === "queue" ? "queue" : "steer",
+    addressed: Array.isArray(data?.addressed) ? data.addressed.filter((id): id is string => typeof id === "string") : [],
+    ownTurn: data?.ownTurn === true,
+  };
 }
 
 /** `waiting` from the newest page of the messages route. */
@@ -137,7 +143,7 @@ export function pendingMessages(waiting: Message[], outbox: Outgoing[], live: Ch
     if (clientId && stored.has(clientId)) return;
     listed.add(message.id);
     const info = waitingInfo(message);
-    out.push({ key: message.id, message: toChatMessage(message), state: "waiting", whenBusy: info.mode, addressed: info.addressed });
+    out.push({ key: message.id, message: toChatMessage(message), state: "waiting", whenBusy: info.mode, addressed: info.addressed, ...(info.ownTurn ? { ownTurn: true } : {}) });
   };
   for (const message of waiting) add(message);
   for (const entry of outbox) {
@@ -219,7 +225,7 @@ export function steersInGroup(mentions: readonly string[], answering: readonly P
 
 /** One line under a message that no bot has read yet. */
 export function pendingLabel(
-  pending: Pick<PendingMessage, "state" | "whenBusy" | "addressed" | "error">,
+  pending: Pick<PendingMessage, "state" | "whenBusy" | "addressed" | "error" | "ownTurn">,
   context: { group: boolean; answering: readonly Pick<Bot, "id" | "name">[]; botName?: string | undefined; nameOf: (botId: string) => string | undefined; approvalOpen: boolean },
 ): string {
   if (pending.state === "sending") return "Sending…";
@@ -228,6 +234,8 @@ export function pendingLabel(
   const reader = context.group ? (one ?? "The bots") : (context.botName ?? "The bot");
   if (context.approvalOpen) return `${reader} ${reader === "The bots" ? "read" : "reads"} this once you have answered the request above.`;
   if (!context.answering.length) return `Not read yet. ${reader} ${reader === "The bots" ? "read" : "reads"} it with your next message.`;
+  // Its computer choice differs from the running turn's, so that turn will not take it (PROTOCOL.md §15).
+  if (pending.ownTurn) return `${one ?? reader} ${one || reader !== "The bots" ? "answers" : "answer"} this in a turn of its own after the current answer.`;
   if (context.group) {
     if (one && steersInGroup(pending.addressed, context.answering)) return pending.whenBusy === "queue" ? `${one} reads this after its current answer.` : `${one} reads this at its next step.`;
     if (one) return `${one} reads this when its turn comes.`;

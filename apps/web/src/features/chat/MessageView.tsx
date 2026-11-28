@@ -8,10 +8,12 @@ import { clickableUrl } from "../../lib/remoteMedia.ts";
 import { BotAvatar, Button, Drawer, Icon, IconButton, Menu, SafeImage, Spinner, useToast, UserAvatar } from "../../ui/index.ts";
 import { ImageInsideLink } from "../../ui/SafeImage.tsx";
 import { DetailKey, useDetailOpen } from "./detailState.ts";
+import { ApprovalAnchor } from "./ApprovalAnchor.tsx";
 import { ApprovalCard } from "./ApprovalCard.tsx";
 import { answerModel } from "./modelInfo.ts";
 import { ToolCall, type ToolContext } from "./ToolCall.tsx";
 import { botyardDataPart, isToolPart, toToolView, type ToolView } from "./tools.ts";
+import { UnavailableContent, unavailableReason } from "./unavailable.tsx";
 import { messageText, type ChatMessage, type ChatPart, type ResolvedAuthor } from "./types.ts";
 
 export interface MessageViewProps {
@@ -43,6 +45,9 @@ export const MessageView = memo(function MessageView(props: MessageViewProps) {
   const { message, author } = props;
   if (author.type === "user") return <UserMessage {...props} />;
   if (author.type === "system") {
+    // The server could not read this note's stored content: say so, as for any other message.
+    const lost = message.parts.map(unavailableReason).find((reason) => reason !== null);
+    if (lost) return <UnavailableContent messageId={message.id} reason={lost} />;
     const handoff = handoffResultOf(message.parts);
     if (handoff) return <HandoffNote result={handoff} text={textOf(message.parts)} bots={props.bots} at={message.metadata?.createdAt} />;
     return <SystemNotice text={textOf(message.parts)} at={message.metadata?.createdAt} />;
@@ -130,6 +135,8 @@ function UserMessage({ message, mentionNames = [], onTogglePin, personName }: Me
             </div>
           ) : p.type === "file" ? (
             <FileCard key={i} part={p} />
+          ) : unavailableReason(p) ? (
+            <UnavailableContent key={i} messageId={message.id} reason={unavailableReason(p)!} />
           ) : null,
         )}
       </div>
@@ -157,6 +164,8 @@ function OtherPersonMessage({ message, mentionNames = [], onTogglePin, personNam
             </div>
           ) : p.type === "file" ? (
             <FileCard key={i} part={p} />
+          ) : unavailableReason(p) ? (
+            <UnavailableContent key={i} messageId={message.id} reason={unavailableReason(p)!} />
           ) : null,
         )}
       </div>
@@ -271,7 +280,11 @@ function BotMessage({ message, bot, bots, conversationId, computerName, streamin
           const key = `botyard.chat.detail.${JSON.stringify([detailRow, partId])}`;
           return (
             <DetailKey key={key} value={key}>
-              <PartView part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} />
+              {unavailableReason(p) ? (
+                <UnavailableContent messageId={message.id} reason={unavailableReason(p)!} />
+              ) : (
+                <PartView part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} />
+              )}
             </DetailKey>
           );
         })}
@@ -358,7 +371,7 @@ function partKey(p: ChatPart, i: number): string {
  */
 function showsNothing(part: ChatPart): boolean {
   if (part.type === "text" || part.type === "reasoning") return !part.text.trim();
-  if (part.type === "file" || part.type === "source-url" || part.type === "data-botyard-status" || part.type === "data-botyard-note") return false;
+  if (part.type === "file" || part.type === "source-url" || part.type === "data-botyard-status" || part.type === "data-botyard-note" || unavailableReason(part)) return false;
   return !isToolPart(part);
 }
 
@@ -432,18 +445,24 @@ function PartView({
     default: {
       const view = toToolView(part);
       if (!view) return null; // data-* and future part types are not shown.
-      if (view.approval && (view.state === "approval-requested" || view.state === "approval-responded")) {
-        return (
-          <ApprovalCard
-            view={view}
-            botName={botName}
-            computerName={ctx.computerName}
-            blockedReason={ctx.bot?.archived ? `Restore ${ctx.bot.name} to answer this.` : ctx.approvalsBlocked}
-            onRespond={(ok) => (onApproval ? onApproval(view, ok) : Promise.reject(new Error("Approvals aren't available here.")))}
-          />
-        );
-      }
-      return <ToolCall view={view} ctx={ctx} />;
+      if (!view.approval) return <ToolCall view={view} ctx={ctx} />;
+      const deciding = view.state === "approval-requested" || view.state === "approval-responded";
+      // The anchor stays for the call's whole life, so keyboard focus survives the card becoming the finished call.
+      return (
+        <ApprovalAnchor label={`Approval for ${view.title ?? view.name}`} resolved={!deciding}>
+          {deciding ? (
+            <ApprovalCard
+              view={view}
+              botName={botName}
+              computerName={ctx.computerName}
+              blockedReason={ctx.bot?.archived ? `Restore ${ctx.bot.name} to answer this.` : ctx.approvalsBlocked}
+              onRespond={(ok) => (onApproval ? onApproval(view, ok) : Promise.reject(new Error("Approvals aren't available here.")))}
+            />
+          ) : (
+            <ToolCall view={view} ctx={ctx} />
+          )}
+        </ApprovalAnchor>
+      );
     }
   }
 }

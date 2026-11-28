@@ -18,6 +18,8 @@ export function validatePolicy(p: CoordinatorPolicy): Errors {
     e.idleTimeoutSeconds = "Enter a time from 10 seconds to 1 day.";
   if (!whole(p.maxLifetimeSeconds) || p.maxLifetimeSeconds < 0) e.maxLifetimeSeconds = "Enter a whole number of seconds, or 0 for no limit.";
   if (!whole(p.leaseTtlSeconds) || p.leaseTtlSeconds < 5 || p.leaseTtlSeconds > 3600) e.leaseTtlSeconds = "Enter a time from 5 seconds to 1 hour.";
+  if (!whole(p.autoUpdateMaxDiskMiB) || p.autoUpdateMaxDiskMiB < 0 || p.autoUpdateMaxDiskMiB > 65_536)
+    e.autoUpdateMaxDiskMiB = "Enter a whole number of MiB from 0 to 65536.";
   return e;
 }
 
@@ -125,6 +127,33 @@ export function PolicyForm({ saved }: { saved: CoordinatorPolicy }) {
       <Field label="Lease length" hint="How long a chat or routine holds a computer between heartbeats before the hold lapses." error={err("leaseTtlSeconds")}>
         {({ id, describedBy, invalid }) => (
           <DurationInput id={id} describedBy={describedBy} invalid={invalid} units={["seconds", "minutes"]} value={draft.leaseTtlSeconds} onChange={(v) => set("leaseTtlSeconds", v)} />
+        )}
+      </Field>
+      <ToggleRow
+        label="Update idle computers to a new image"
+        hint="When this server gets a newer base image, restart idle computers onto it instead of waiting for them to stop. Each disk is first backed up to the server's backup bucket; without a bucket (BOTYARD_COMPUTER_BACKUP_S3_BUCKET) nothing is updated automatically."
+        checked={draft.autoUpdateIdle}
+        onChange={(v) => set("autoUpdateIdle", v)}
+      />
+      <Field
+        label="Largest disk to update automatically"
+        hint="Idle computers whose disk takes more than this on the host are left to move to the new image on their next restart, because their snapshot would be slow."
+        error={err("autoUpdateMaxDiskMiB")}
+      >
+        {({ id, describedBy, invalid }) => (
+          <span className="flex items-center gap-2">
+            <Input
+              id={id}
+              inputMode="numeric"
+              className="font-mono"
+              disabled={!draft.autoUpdateIdle}
+              aria-describedby={describedBy}
+              aria-invalid={invalid || undefined}
+              value={Number.isNaN(draft.autoUpdateMaxDiskMiB) ? "" : String(draft.autoUpdateMaxDiskMiB)}
+              onChange={(e) => set("autoUpdateMaxDiskMiB", /^\d+$/.test(e.target.value) ? Number(e.target.value) : NaN)}
+            />
+            <span className="text-[13px] text-subtle">MiB</span>
+          </span>
         )}
       </Field>
       {showErrors && invalid && (

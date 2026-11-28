@@ -18,6 +18,7 @@ import {
   IconButton,
   Menu,
   PageHeader,
+  Pill,
   QueryState,
   SectionLabel,
   Select,
@@ -35,11 +36,13 @@ import { ActionHint } from "../settings/ActionHint.tsx";
 import { EventLog } from "./EventLog.tsx";
 import { ExecDrawer } from "./ExecDrawer.tsx";
 import { useBotMap, useConversationRefs } from "./hooks.ts";
-import { canOperate, holderView, humanSpan, isRunning, SHARED_COMPUTER_NOTE, shutdownCountdown, type ConversationRef } from "./model.ts";
+import { canOperate, holderView, humanSpan, imageLabel, isRunning, SHARED_COMPUTER_NOTE, shutdownCountdown, type ConversationRef } from "./model.ts";
 import { PolicyPanel } from "./PolicyPanel.tsx";
 import { oneShot } from "./oneShot.ts";
 import { StopDialog } from "./StopDialog.tsx";
 import { policyChangedNotice, stopShortfall } from "./stopOutcome.ts";
+import { UpdateDialog } from "./UpdateDialog.tsx";
+import { BackupsDialog } from "./BackupsDialog.tsx";
 import { useNow } from "./time.ts";
 
 type StateFilter = "all" | "busy" | "ready" | "idle" | "transition" | "stopped" | "failed";
@@ -248,14 +251,15 @@ function FilterColumn({ computers, bots, filter, onChange }: { computers: Comput
 
 // --- The list ----------------------------------------------------------------
 
-type Overlay = { kind: "stop" | "exec"; computer: Computer } | null;
+type OverlayKind = "stop" | "exec" | "update" | "backups";
+type Overlay = { kind: OverlayKind; computer: Computer } | null;
 
 function ComputerList({ computers, bots, snapshotOnShutdown }: { computers: Computer[]; bots: ReadonlyMap<string, Bot>; snapshotOnShutdown: boolean }) {
   const { mayManage } = useViewer();
   const now = useNow();
   const conversations = useConversationRefs(computers);
   const [overlay, setOverlay] = useState<Overlay>(null);
-  const open = (kind: "stop" | "exec") => (computer: Computer) => setOverlay({ kind, computer });
+  const open = (kind: OverlayKind) => (computer: Computer) => setOverlay({ kind, computer });
   // Keep the overlay pointed at the freshest copy of its computer.
   const current = overlay && (computers.find((c) => c.id === overlay.computer.id) ?? overlay.computer);
   return (
@@ -281,14 +285,14 @@ function ComputerList({ computers, bots, snapshotOnShutdown }: { computers: Comp
           </thead>
           <tbody>
             {computers.map((c) => (
-              <ComputerRow key={c.id} c={c} bot={bots.get(c.botId)} now={now} conversations={conversations} onStop={open("stop")} onExec={open("exec")} />
+              <ComputerRow key={c.id} c={c} bot={bots.get(c.botId)} now={now} conversations={conversations} onStop={open("stop")} onExec={open("exec")} onUpdate={open("update")} onBackups={open("backups")} />
             ))}
           </tbody>
         </Table>
       </div>
       <ul aria-label="Computers" className="m-0 flex list-none flex-col gap-3 p-0 shell:hidden">
         {computers.map((c) => (
-          <ComputerCard key={c.id} c={c} bot={bots.get(c.botId)} now={now} conversations={conversations} onStop={open("stop")} onExec={open("exec")} />
+          <ComputerCard key={c.id} c={c} bot={bots.get(c.botId)} now={now} conversations={conversations} onStop={open("stop")} onExec={open("exec")} onUpdate={open("update")} onBackups={open("backups")} />
         ))}
       </ul>
       {current && (
@@ -303,6 +307,25 @@ function ComputerList({ computers, bots, snapshotOnShutdown }: { computers: Comp
         />
       )}
       {current && <ExecDrawer computer={current} open={overlay.kind === "exec"} onClose={() => setOverlay(null)} />}
+      {current && (
+        <UpdateDialog
+          key={`update-${current.id}`}
+          computer={current}
+          mayForce={mayManage(bots.get(current.botId)?.createdBy)}
+          conversations={conversations}
+          open={overlay.kind === "update"}
+          onClose={() => setOverlay(null)}
+        />
+      )}
+      {current && (
+        <BackupsDialog
+          key={`backups-${current.id}`}
+          computer={current}
+          mayRestore={mayManage(bots.get(current.botId)?.createdBy)}
+          open={overlay.kind === "backups"}
+          onClose={() => setOverlay(null)}
+        />
+      )}
     </>
   );
 }
@@ -314,6 +337,8 @@ interface RowProps {
   conversations: ReadonlyMap<string, ConversationRef>;
   onStop: (c: Computer) => void;
   onExec: (c: Computer) => void;
+  onUpdate: (c: Computer) => void;
+  onBackups: (c: Computer) => void;
 }
 
 function Identity({ c, bot }: { c: Computer; bot?: Bot }) {
@@ -322,8 +347,8 @@ function Identity({ c, bot }: { c: Computer; bot?: Bot }) {
       {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} size="sm" /> : <span className="size-7 shrink-0 rounded-[7px] bg-sunken" />}
       <span className="flex min-w-0 flex-col">
         <span className="truncate font-mono text-[13px]">{c.name}</span>
-        <span className="truncate text-[12px] text-subtle">
-          {bot?.name ?? "Deleted bot"} · {c.memoryMiB} MiB · {distroName(c.distro)}
+        <span className="truncate text-[12px] text-subtle" title={c.image}>
+          {bot?.name ?? "Deleted bot"} · {c.memoryMiB} MiB · {c.image ? imageLabel(c.image) : distroName(c.distro)}
         </span>
       </span>
     </div>
@@ -402,14 +427,19 @@ function stateLabel(c: Computer): ReactNode {
   return <StatusPill state={c.state} />;
 }
 
-function ComputerRow({ c, bot, now, conversations, onStop, onExec }: RowProps) {
+function ComputerRow({ c, bot, now, conversations, onStop, onExec, onUpdate, onBackups }: RowProps) {
   return (
     <>
       <tr className={c.error && c.state === "failed" ? "[&>td]:!border-b-0" : undefined}>
         <td>
           <Identity c={c} bot={bot} />
         </td>
-        <td>{stateLabel(c)}</td>
+        <td>
+          <span className="inline-flex items-center gap-1.5">
+            {stateLabel(c)}
+            <UpdateBadge c={c} />
+          </span>
+        </td>
         <td className="!whitespace-normal">
           <Leases c={c} now={now} conversations={conversations} />
         </td>
@@ -423,7 +453,7 @@ function ComputerRow({ c, bot, now, conversations, onStop, onExec }: RowProps) {
           <Snapshot c={c} />
         </td>
         <td className="text-right">
-          <Actions c={c} bot={bot} onStop={onStop} onExec={onExec} />
+          <Actions c={c} bot={bot} onStop={onStop} onExec={onExec} onUpdate={onUpdate} onBackups={onBackups} />
         </td>
       </tr>
       {c.error && c.state === "failed" && (
@@ -437,6 +467,16 @@ function ComputerRow({ c, bot, now, conversations, onStop, onExec }: RowProps) {
   );
 }
 
+/** The server answering this page has a newer base image than the one the computer booted. */
+function UpdateBadge({ c }: { c: Computer }) {
+  if (!c.updateAvailable || !canOperate(c)) return null;
+  return (
+    <Pill tone="accent" title="A newer base image is available. It moves onto it when it next restarts, or by itself once it is idle if the policy allows.">
+      New image
+    </Pill>
+  );
+}
+
 function ErrorLine({ message }: { message: string }) {
   return (
     <p className="m-0 flex items-start gap-1.5 text-[13px] text-danger">
@@ -446,7 +486,7 @@ function ErrorLine({ message }: { message: string }) {
   );
 }
 
-function ComputerCard({ c, bot, now, conversations, onStop, onExec }: RowProps) {
+function ComputerCard({ c, bot, now, conversations, onStop, onExec, onUpdate, onBackups }: RowProps) {
   const cd = c.state === "idle" ? shutdownCountdown(c.shutdownAt, now) : null;
   return (
     <li>
@@ -455,7 +495,10 @@ function ComputerCard({ c, bot, now, conversations, onStop, onExec }: RowProps) 
           <div className="min-w-0 flex-1">
             <Identity c={c} bot={bot} />
           </div>
-          {stateLabel(c)}
+          <span className="inline-flex flex-col items-end gap-1">
+            {stateLabel(c)}
+            <UpdateBadge c={c} />
+          </span>
         </div>
         <dl className="m-0 grid grid-cols-2 gap-x-4 gap-y-2 text-[13px]">
           <CardFact label="Lease holder" wide>
@@ -471,7 +514,7 @@ function ComputerCard({ c, bot, now, conversations, onStop, onExec }: RowProps) 
         </dl>
         {c.error && c.state === "failed" && <ErrorLine message={c.error} />}
         <div className="flex justify-end">
-          <Actions c={c} bot={bot} onStop={onStop} onExec={onExec} />
+          <Actions c={c} bot={bot} onStop={onStop} onExec={onExec} onUpdate={onUpdate} onBackups={onBackups} />
         </div>
       </Card>
     </li>
@@ -487,7 +530,7 @@ function CardFact({ label, children, wide }: { label: string; children: ReactNod
   );
 }
 
-function Actions({ c, bot, onStop, onExec }: { c: Computer; bot?: Bot; onStop: (c: Computer) => void; onExec: (c: Computer) => void }) {
+function Actions({ c, bot, onStop, onExec, onUpdate, onBackups }: Pick<RowProps, "c" | "bot" | "onStop" | "onExec" | "onUpdate" | "onBackups">) {
   const client = useQueryClient();
   const toast = useToast();
   const refresh = () => void client.invalidateQueries({ queryKey: qk.computers.all });
@@ -510,9 +553,12 @@ function Actions({ c, bot, onStop, onExec }: { c: Computer; bot?: Bot; onStop: (
   const commandReason = archived ? "Restore the archived bot first" : c.state === "stopping" ? "Shutdown in progress" : unavailable;
   const runningReason = canOperate(c) ? undefined : `Computer is ${c.state}`;
   const snapshotReason = snapshot.isPending ? "Saving snapshot…" : runningReason;
+  const updateReason = runningReason ?? (c.updateAvailable ? undefined : "Already on the current image");
   const items: MenuItem[] = [
     { label: menuLabel("Run a command…", commandReason), onSelect: () => onExec(c), disabled: !!commandReason },
     { label: menuLabel("Snapshot now", snapshotReason), onSelect: () => snapshot.mutate(), disabled: !!snapshotReason },
+    { label: menuLabel("Update to the new image…", updateReason), onSelect: () => onUpdate(c), disabled: !!updateReason },
+    { label: "Backups…", onSelect: () => onBackups(c) },
     { label: menuLabel("Stop…", runningReason), onSelect: () => onStop(c), disabled: !!runningReason, danger: true },
   ];
   return (
@@ -526,9 +572,16 @@ function Actions({ c, bot, onStop, onExec }: { c: Computer; bot?: Bot; onStop: (
           </Button>
         </ActionHint>
       ) : canOperate(c) ? (
-        <Button size="sm" onClick={() => onStop(c)}>
-          Stop
-        </Button>
+        <>
+          {c.updateAvailable && (
+            <Button size="sm" onClick={() => onUpdate(c)}>
+              Update
+            </Button>
+          )}
+          <Button size="sm" onClick={() => onStop(c)}>
+            Stop
+          </Button>
+        </>
       ) : null}
       <Menu
         trigger={

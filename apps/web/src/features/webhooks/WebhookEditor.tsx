@@ -1,21 +1,23 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { PublicWebhookEndpoint, WebhookInput } from "@botyard/core";
 import { api, errorMessage, type List } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { Button, Dialog, ErrorState, Field, Icon, Input, ListSkeleton, PageHeader, Pill, SectionLabel, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
+import { Button, Dialog, Field, Icon, Input, PageHeader, Pill, SectionLabel, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
 import { CopyButton } from "../../ui/CopyButton.tsx";
 import { DurationInput } from "../../ui/DurationInput.tsx";
 import { useBotMap } from "../computers/hooks.ts";
 import { BackToList } from "../routines/AutomationColumn.tsx";
+import { DetailQueryState } from "../routines/DetailQueryState.tsx";
 import { CurlExample } from "./CurlExample.tsx";
 import { Deliveries } from "./Deliveries.tsx";
-import { SCHEMES, draftFrom, forgetSecret, peekSecret, stashSecret, toInput, validateEndpoint, type EndpointDraft, type KeySource, type Scheme } from "./model.ts";
+import { SCHEMES, draftFrom, forgetSecret, isSignatureRejected, peekSecret, rotateOutcome, stashSecret, toInput, validateEndpoint, type EndpointDraft, type KeySource, type Scheme } from "./model.ts";
 import { idempotencyHeader, signatureHeaders } from "./signing.ts";
+import { NO_SECRET_STATE, beginRotation, endRotation, markSecretRejected, secretState, subscribeSecretState } from "./secretState.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { OthersItemNote, useOwnership } from "../routines/ownership.tsx";
 import { activeBots } from "../bots/archive.tsx";
@@ -24,15 +26,11 @@ import { activeBots } from "../bots/archive.tsx";
 export function WebhookDetailPage() {
   const { endpointId } = useParams({ strict: false }) as { endpointId: string };
   const query = useQuery({ queryKey: qk.webhooks.detail(endpointId), queryFn: () => api.webhooks.get(endpointId) });
-  if (query.isPending || query.error || !query.data) {
-    return (
-      <main className="flex min-w-0 flex-1 flex-col bg-ground">
-        <PageHeader title="Webhook endpoint" leading={<BackToList to="/webhooks" label="All endpoints" />} />
-        {query.isPending ? <ListSkeleton rows={3} /> : <ErrorState message={errorMessage(query.error)} onRetry={() => void query.refetch()} />}
-      </main>
-    );
-  }
-  return <WebhookEditor key={query.data.id} endpoint={query.data} />;
+  return (
+    <DetailQueryState query={query} title="Webhook endpoint" back={{ to: "/webhooks", label: "All endpoints" }} noun="endpoint">
+      {(endpoint) => <WebhookEditor key={endpoint.id} endpoint={endpoint} />}
+    </DetailQueryState>
+  );
 }
 
 /** /webhooks/new */
@@ -41,6 +39,9 @@ export function NewWebhookPage() {
 }
 
 const same = (a: EndpointDraft, b: EndpointDraft) => JSON.stringify(a) === JSON.stringify(b);
+
+/** A plain secret this page was handed (after create or rotate), with the generation it is valid under. Never stored anywhere else. */
+type ShownSecret = { userId: string; endpointId: string; value: string; generation: number };
 
 export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }) {
   const client = useQueryClient();
@@ -51,11 +52,27 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
   const [draft, setDraft] = useState(() => draftFrom(endpoint));
   const [base, setBase] = useState(() => draftFrom(endpoint));
   const [showErrors, setShowErrors] = useState(false);
-  // The plain secret, only right after create or rotate. Never stored anywhere else.
-  const [secret, setSecret] = useState<string | undefined>(() => (endpoint ? peekSecret(endpoint.id) : undefined));
+  const { user, isAdmin } = useViewer();
+  const userId = user.id;
+  // Shared by every view of this endpoint and kept across navigation; see secretState.ts.
+  const known = useSyncExternalStore(subscribeSecretState, () => (endpoint ? secretState(userId, endpoint.id) : NO_SECRET_STATE));
+  const [shown, setShown] = useState<ShownSecret | null>(() => {
+    const value = endpoint ? peekSecret(endpoint.id) : undefined;
+    return endpoint && value ? { userId, endpointId: endpoint.id, value, generation: secretState(userId, endpoint.id).generation } : null;
+  });
+  // Mutation callbacks run with the options from when they started; this lets them see the page as it is now.
+  const live = useRef({ mounted: false, userId, endpointId: endpoint?.id });
+  live.current.userId = userId;
+  live.current.endpointId = endpoint?.id;
+  useEffect(() => {
+    const state = live.current;
+    state.mounted = true;
+    return () => {
+      state.mounted = false;
+    };
+  }, []);
   const [confirm, setConfirm] = useState<"rotate" | "delete" | null>(null);
   const [keyTouched, setKeyTouched] = useState(false);
-  const { isAdmin } = useViewer();
   const owner = useOwnership(endpoint?.createdBy, !!endpoint);
   useEffect(() => {
     if (endpoint) forgetSecret(endpoint.id);
@@ -72,7 +89,6 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
   const creating = !endpoint;
   const errors = validateEndpoint(draft, creating);
   const dirty = creating || !same(draft, base);
-  const { leaving, dialog } = useUnsavedChanges(!same(draft, base), "Your unsaved endpoint changes will be lost.");
   const set = <K extends keyof EndpointDraft>(k: K, v: EndpointDraft[K]) => setDraft((d) => ({ ...d, [k]: v }));
   const err = (k: keyof EndpointDraft) => (showErrors ? errors[k] : undefined);
 
@@ -98,13 +114,40 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
     },
   });
   const rotate = useMutation({
-    mutationFn: () => api.webhooks.rotateSecret(endpoint!.id),
-    onSuccess: (r) => {
-      setSecret(r.secret);
+    mutationFn: async () => {
+      const r = await api.webhooks.rotateSecret(endpoint!.id);
+      // A 2xx without a usable secret means the rotation probably committed but its only copy was lost.
+      if (typeof r?.secret !== "string" || !r.secret) throw new Error("The server answered without the new secret.");
+      return r;
+    },
+    onMutate: () => ({ userId, endpointId: endpoint!.id, flight: beginRotation(endpoint!.id) }),
+    onSuccess: (r, _, at) => {
+      void client.invalidateQueries({ queryKey: qk.webhooks.detail(at.endpointId) });
+      const here = live.current.mounted && live.current.userId === at.userId && live.current.endpointId === at.endpointId;
+      const generation = endRotation(at.userId, at.endpointId, at.flight, here ? "shown" : "unseen");
+      if (!here) return;
+      setShown(generation === null ? null : { userId: at.userId, endpointId: at.endpointId, value: r.secret, generation });
       setConfirm(null);
-      void client.invalidateQueries({ queryKey: qk.webhooks.detail(endpoint!.id) });
+    },
+    onError: (e, _, at) => {
+      if (!at) return;
+      // A definite refusal leaves the old secret in force. Otherwise the server may hold a secret nobody has seen.
+      const unknown = rotateOutcome(e) === "unknown";
+      if (unknown) void client.invalidateQueries({ queryKey: qk.webhooks.detail(at.endpointId) });
+      endRotation(at.userId, at.endpointId, at.flight, unknown ? "unknown" : "refused");
     },
   });
+  // The secret shown and used for signing: none while a rotate is in flight or after it may have replaced it.
+  // Also none while any rotation of this endpoint from this tab is unanswered, even one started from an earlier visit.
+  const usable =
+    !!endpoint && !!shown && shown.userId === userId && shown.endpointId === endpoint.id && known.pending === 0 && !known.doubt && shown.generation === known.generation;
+  const secret = usable ? shown.value : undefined;
+  const { leaving, dialog } = useUnsavedChanges(
+    !same(draft, base) || rotate.isPending,
+    rotate.isPending
+      ? "The secret is still being rotated. If you leave now, the new secret can't be shown and you will have to rotate it again."
+      : "Your unsaved endpoint changes will be lost.",
+  );
   const remove = useMutation({
     mutationFn: () => api.webhooks.remove(endpoint!.id),
     onSuccess: () => {
@@ -117,7 +160,7 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
     },
   });
   const test = useMutation({
-    mutationFn: async () => {
+    mutationFn: async ({ secret }: { secret: string | undefined; signedAs?: { userId: string; endpointId: string; generation: number } }) => {
       const key = `test-${crypto.randomUUID()}`;
       const body = JSON.stringify({ id: key, event: "botyard.test", sentAt: new Date().toISOString() });
       const headers = await signatureHeaders(endpoint!.signature, secret, body);
@@ -129,7 +172,11 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
       void client.invalidateQueries({ queryKey: qk.webhooks.deliveries(endpoint!.id) });
       toast.success(ack.status === "duplicate" ? "Sent. The server saw it as a duplicate." : "Test delivery accepted.");
     },
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e, sent) => {
+      // Refused for its signature: the secret it was signed with is stale (rotated elsewhere, or by a rotate whose answer was lost).
+      if (sent.signedAs && isSignatureRejected(e)) markSecretRejected(sent.signedAs.userId, sent.signedAs.endpointId, sent.signedAs.generation);
+      toast.error(errorMessage(e));
+    },
   });
 
   const submit = () => {
@@ -144,6 +191,10 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
       ...(creating && !keyTouched ? (s === "stripe" ? { keySource: "json-path" as const, jsonPath: "id" } : { keySource: "header" as const, jsonPath: "" }) : {}),
     }));
   const canTest = !!endpoint && endpoint.enabled && (endpoint.signature.scheme === "none" || !!secret);
+  const openRotate = () => {
+    if (!rotate.isPending) rotate.reset();
+    setConfirm("rotate");
+  };
   // Unsigned endpoints are admin-only (403 `forbidden_field`); a member keeps seeing "None" only on one an admin set up.
   const schemes = SCHEMES.filter((x) => x.key !== "none" || isAdmin || endpoint?.signature.scheme === "none");
   const routineList = routines.data?.items ?? [];
@@ -173,17 +224,24 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
         {endpoint && owner.othersItem && <OthersItemNote creator={owner.creator} kind="endpoint" />}
         {endpoint && (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <Button loading={test.isPending} disabled={!canTest} aria-describedby={canTest ? undefined : "test-delivery-hint"} onClick={() => test.mutate()}>
+            <Button loading={test.isPending} disabled={!canTest} aria-describedby={canTest ? undefined : "test-delivery-hint"} onClick={() => test.mutate({ secret, signedAs: secret ? { userId, endpointId: shown!.endpointId, generation: shown!.generation } : undefined })}>
               Send test delivery
             </Button>
             {!canTest && (
               <span id="test-delivery-hint" className="text-[12px] text-subtle">
-                {endpoint.enabled ? "Rotate the signing secret to sign a test delivery." : "Enable the endpoint to send a test delivery."}
+                {!endpoint.enabled
+                  ? "Enable the endpoint to send a test delivery."
+                  : known.pending > 0
+                    ? "Wait for the secret rotation to finish."
+                    : "Rotate the signing secret to sign a test delivery."}
               </span>
             )}
           </div>
         )}
-        {secret && <SecretOnce secret={secret} onDismiss={() => setSecret(undefined)} />}
+        {secret && <SecretOnce secret={secret} onDismiss={() => setShown(null)} />}
+        {endpoint?.signature.scheme !== "none" && !rotate.isPending && (known.pending > 0 || known.doubt) && (
+          <SecretNotCurrent reason={known.pending > 0 ? "pending" : known.doubt!} onRotate={openRotate} />
+        )}
         <form
           noValidate
           onSubmit={(e) => {
@@ -247,7 +305,7 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
                 {endpoint && endpoint.signature.scheme !== "none" && (
                   <div className="mt-1 flex flex-wrap items-center gap-2 text-[13px]">
                     <span className="text-subtle">{endpoint.hasSecret ? "Secret is set. It is shown only when created or rotated." : "No secret is set."}</span>
-                    <Button size="sm" onClick={() => setConfirm("rotate")}>
+                    <Button size="sm" loading={rotate.isPending} onClick={openRotate}>
                       Rotate secret
                     </Button>
                   </div>
@@ -424,12 +482,23 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
                 Cancel
               </Button>
               <Button variant="danger" loading={rotate.isPending} onClick={() => rotate.mutate()}>
-                Rotate
+                {rotate.error && rotateOutcome(rotate.error) === "unknown" ? "Rotate again" : "Rotate"}
               </Button>
             </>
           }
         >
-          {rotate.error ? <p role="alert" className="m-0 text-[13px] text-danger">{errorMessage(rotate.error)}</p> : <p className="m-0 text-[13px]">The old secret stops working immediately.</p>}
+          {!rotate.error ? (
+            <p className="m-0 text-[13px]">The old secret stops working immediately.</p>
+          ) : rotateOutcome(rotate.error) === "not-rotated" ? (
+            <p role="alert" className="m-0 text-[13px] text-danger">
+              {errorMessage(rotate.error)} The secret was not changed{known.doubt || known.pending > 0 ? " by this attempt." : ", so the current one keeps working."}
+            </p>
+          ) : (
+            <p role="alert" className="m-0 text-[13px] text-danger">
+              {errorMessage(rotate.error)} The secret may have been rotated before the answer was lost, so treat the old secret as no longer
+              working. Rotate again to get a new secret you can see and use.
+            </p>
+          )}
         </Dialog>
       )}
       {endpoint && (
@@ -482,6 +551,44 @@ function Segmented<V extends string>({ name, value, onChange, options }: { name:
         </label>
       ))}
     </div>
+  );
+}
+
+/** Shown instead of a secret when the one this page knew may no longer be the endpoint's. */
+function SecretNotCurrent({ reason, onRotate }: { reason: "pending" | "unknown" | "rejected"; onRotate: () => void }) {
+  if (reason === "pending") {
+    return (
+      <section role="region" aria-label="Signing secret needs rotating" className="flex flex-col gap-2 rounded-panel border border-line bg-surface p-4">
+        <div className="flex items-start gap-2">
+          <Icon.Alert size={18} className="mt-0.5 shrink-0 text-subtle" />
+          <div className="flex flex-col gap-0.5">
+            <strong className="text-[14px] font-semibold">A secret rotation is still waiting for an answer</strong>
+            <span className="text-[13px] text-subtle">
+              It was started earlier from this tab. Until it answers, no secret on this page is used, because it may replace any secret shown before.
+            </span>
+          </div>
+        </div>
+      </section>
+    );
+  }
+  return (
+    <section role="region" aria-label="Signing secret needs rotating" className="flex flex-col gap-2 rounded-panel border border-danger bg-surface p-4">
+      <div className="flex items-start gap-2">
+        <Icon.Alert size={18} className="mt-0.5 shrink-0 text-danger" />
+        <div className="flex flex-col gap-0.5">
+          <strong className="text-[14px] font-semibold">{reason === "unknown" ? "The secret may have changed" : "The secret shown here is no longer current"}</strong>
+          <span className="text-[13px] text-subtle">
+            {reason === "unknown"
+              ? "The last rotation's answer was lost, so the server may already hold a new secret that was never shown. Requests signed with an earlier secret may be rejected."
+              : "A test signed with it was rejected, so the secret was probably rotated elsewhere."}{" "}
+            Rotate again to get a secret you can see, then update the sender.
+          </span>
+        </div>
+      </div>
+      <Button size="sm" className="self-end" onClick={onRotate}>
+        Rotate again
+      </Button>
+    </section>
   );
 }
 

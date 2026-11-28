@@ -331,6 +331,18 @@ export const Computer = z.object({
   /** Size of the data disk as of the last boot. Unset on computers last booted before disks had a size setting (64 MiB then). */
   diskMiB: z.number().optional(),
   distro: z.string(),
+  /**
+   * The base image the computer last booted, as the provider names it, e.g.
+   * `alpine-chromium:<sha256>` or `debian:v<unkernel version>`. Unset for `distro: "none"`
+   * and for computers last booted before images were recorded.
+   */
+  image: z.string().optional(),
+  /**
+   * Set on responses only, for a computer running on the server that answered: true when
+   * that server now has a newer base image than the one it booted. Restarting it, or
+   * `POST /api/computers/:id/update`, moves it onto the new image with its files kept.
+   */
+  updateAvailable: z.boolean().optional(),
   leases: z.array(Lease).default([]),
   /** Which coordinator process hosts the running VM. Unset when stopped. */
   hostId: z.string().optional(),
@@ -367,6 +379,17 @@ export const CoordinatorPolicy = z.object({
   maxLifetimeSeconds: z.number().int().min(0).default(0),
   /** Default lease length; holders renew with a heartbeat. */
   leaseTtlSeconds: z.number().int().min(5).max(3600).default(120),
+  /**
+   * Restart an idle computer onto a newer base image without waiting for its idle shutdown.
+   * Only on servers with a pre-update backup bucket (BOTYARD_COMPUTER_BACKUP_S3_BUCKET): its disk
+   * is backed up there first, and the update is skipped while that backup fails.
+   */
+  autoUpdateIdle: z.boolean().default(true),
+  /**
+   * Idle computers whose disk takes more than this on the host are not updated automatically,
+   * because their snapshot would be slow: they move to the new image when they next stop and start.
+   */
+  autoUpdateMaxDiskMiB: z.number().int().min(0).max(65_536).default(2048),
 });
 export type CoordinatorPolicy = z.infer<typeof CoordinatorPolicy>;
 
@@ -382,6 +405,9 @@ export const ComputerEventType = z.enum([
   "stopping",
   "stopped",
   "evicted",
+  "backed-up",
+  "updating",
+  "updated",
   "failed",
 ]);
 export type ComputerEventType = z.infer<typeof ComputerEventType>;
@@ -395,6 +421,46 @@ export const ComputerEvent = z.object({
   detail: z.string().optional(),
 });
 export type ComputerEvent = z.infer<typeof ComputerEvent>;
+
+/**
+ * What `POST /api/computers/:id/update` did: `updated` restarted it onto the newest base image,
+ * `current` found it already on it, `next-boot` found it stopped (it boots the newest image anyway).
+ */
+export const ComputerUpdateOutcome = z.enum(["updated", "current", "next-boot"]);
+export type ComputerUpdateOutcome = z.infer<typeof ComputerUpdateOutcome>;
+
+/** A copy of a computer's disk saved to the pre-update backup bucket before an update. Kept for a number of days. */
+export const ComputerBackup = z.object({
+  id: z.string(),
+  computerId: z.string(),
+  /** When it was taken. */
+  at: z.number(),
+  /** The base image the computer was running then (see `Computer.image`). */
+  image: z.string().optional(),
+  /** Size of the disk image it holds. */
+  bytes: z.number(),
+  /** Size of the stored, compressed object. */
+  storedBytes: z.number(),
+});
+export type ComputerBackup = z.infer<typeof ComputerBackup>;
+
+export const ComputerBackups = z.object({
+  /** False on a server without a backup bucket: it takes no backups and updates no idle computer by itself. */
+  configured: z.boolean(),
+  /** How many days backups are kept, when `configured`. */
+  retentionDays: z.number().int().positive().optional(),
+  /** Newest first. */
+  items: z.array(ComputerBackup),
+});
+export type ComputerBackups = z.infer<typeof ComputerBackups>;
+
+export const ComputerUpdate = z.object({
+  outcome: ComputerUpdateOutcome,
+  computer: Computer,
+  /** The backup taken before the update, on servers with a backup bucket. */
+  backup: ComputerBackup.optional(),
+});
+export type ComputerUpdate = z.infer<typeof ComputerUpdate>;
 
 // --- Routines ---------------------------------------------------------------
 

@@ -125,6 +125,12 @@ aws-access-key-id: {{ . | quote }}
 {{- with .Values.storage.objects.s3.secretAccessKey }}
 aws-secret-access-key: {{ . | quote }}
 {{- end }}
+{{- with ((.Values.computers.updateBackup | default dict).s3 | default dict).accessKeyId }}
+backup-s3-access-key-id: {{ . | quote }}
+{{- end }}
+{{- with ((.Values.computers.updateBackup | default dict).s3 | default dict).secretAccessKey }}
+backup-s3-secret-access-key: {{ . | quote }}
+{{- end }}
 {{- with .Values.storage.documents.cosmos.key }}
 cosmos-key: {{ . | quote }}
 {{- end }}
