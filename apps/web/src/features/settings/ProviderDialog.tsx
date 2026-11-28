@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import type { ProviderKind, PublicProvider } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
@@ -39,7 +39,7 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
   const formId = useId();
   const [base] = useState<ProviderDraft>(() => (provider ? providerToDraft(provider) : emptyProviderDraft()));
   const [draft, setDraft] = useState(base);
-  const { dialog, requestClose } = useUnsavedChanges(JSON.stringify(draft) !== JSON.stringify(base), "Your unsaved provider changes will be lost.");
+  const { dialog, requestClose, cancelClose } = useUnsavedChanges(JSON.stringify(draft) !== JSON.stringify(base), "Your unsaved provider changes will be lost.");
   // A save already on its way can't be called back, so the dialog (and the unsaved-changes question) waits for it.
   const dismiss = () => {
     if (!guard.sending) requestClose(guard.close);
@@ -63,6 +63,11 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
     },
   });
   const guard = useTakeBack(true, [save], onClose);
+  // A save confirmed offline goes out when the connection returns. If "Leave without saving?" is open then, its
+  // Discard could no longer take the save back, so the question goes and the dialog waits for the answer.
+  useEffect(() => {
+    if (guard.sending) cancelClose();
+  }, [guard.sending, cancelClose]);
 
   const submit = () => {
     setSubmitted(true);

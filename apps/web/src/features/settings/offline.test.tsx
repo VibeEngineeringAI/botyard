@@ -279,3 +279,47 @@ describe("#49 review: settings dialogs", () => {
     });
   }
 });
+
+describe("#50 council: Edit provider saved offline, then closed", () => {
+  const confirmOfflineThenClose = async (hold?: Promise<Response>) => {
+    const app = await start(byName("Edit provider"), hold);
+    const field = within(app.dialog).getByLabelText("Name");
+    await userEvent.clear(field);
+    await userEvent.type(field, "Router");
+    goOffline();
+    await userEvent.click(within(app.dialog).getByRole("button", { name: "Save provider" }));
+    await within(app.dialog).findByRole("status");
+    await userEvent.click(within(app.dialog).getByRole("button", { name: "Close" }));
+    const ask = await screen.findByRole("dialog", { name: "Leave without saving?" });
+    return { ...app, ask };
+  };
+
+  it("the question goes away once the save is sent, and the dialog waits for the answer", async () => {
+    const reply = held();
+    const { srv, dialog } = await confirmOfflineThenClose(reply.promise);
+    await act(async () => onlineManager.setOnline(true));
+    await waitFor(() => expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Leave without saving?" })).toBeNull());
+    expect(screen.getByRole("dialog", { name: "Edit OpenRouter" })).toBe(dialog);
+    await reply.answer(Response.json({ ...openRouter, name: "Router" }));
+    await gone();
+    expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]);
+  });
+
+  it("while it still waits, Keep editing and Escape keep the dialog, and Discard takes the save back", async () => {
+    const { srv, client, dialog, ask } = await confirmOfflineThenClose();
+    await userEvent.click(within(ask).getByRole("button", { name: "Keep editing" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Leave without saving?" })).toBeNull());
+    expect(screen.getByRole("dialog", { name: "Edit OpenRouter" })).toBe(dialog);
+    await userEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    let again = await screen.findByRole("dialog", { name: "Leave without saving?" });
+    act(() => void again.dispatchEvent(new Event("cancel", { cancelable: true })));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Leave without saving?" })).toBeNull());
+    await userEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    again = await screen.findByRole("dialog", { name: "Leave without saving?" });
+    await userEvent.click(within(again).getByRole("button", { name: "Discard changes" }));
+    await gone();
+    await goOnline(client);
+    expect(srv.paths()).toEqual([]);
+  });
+});
