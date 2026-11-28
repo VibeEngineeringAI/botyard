@@ -1046,13 +1046,15 @@ export class Coordinator implements ComputerCoordinator {
     catch (error) {
       if (!(error instanceof CoordinatorError) || error.code !== "boot_failed") throw error;
       const failed = await this.required(id);
-      // Another server may have started it since this boot failed: that record is not this rollback's.
-      if (failed.data.state !== "failed" || failed.data.hostId) throw error;
       const saved = failed.data.lastSnapshot;
       if (saved && saved.bytes <= this.limits.maxDiskMiB * MiB) {
+        // This host's copy is dropped whoever holds the record now: the new image may have changed it.
         await this.dropLocalDisk(id);
-        await this.save(failed, { error: `${failed.data.error} Its disk goes back to the snapshot taken before the update when it next starts.` })
-          .catch((note: unknown) => { if (!(note instanceof ConditionFailedError)) throw note; });
+        // Another server may have started it since this boot failed: that record is not this rollback's to annotate.
+        if (failed.data.state === "failed" && !failed.data.hostId) {
+          await this.save(failed, { error: `${failed.data.error} Its disk goes back to the snapshot taken before the update when it next starts.` })
+            .catch((note: unknown) => { if (!(note instanceof ConditionFailedError)) throw note; });
+        }
         this.ctx.log("coordinator", "a computer failed to boot its new image; its next boot restores the snapshot from before", { computerId: id });
       } else {
         // That snapshot could not be restored here, so the local disk is all there is.
