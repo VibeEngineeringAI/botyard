@@ -267,3 +267,103 @@ it("keeps the newer answer on the lock when a renewal carrying the older one lan
   expect(lock.signal.aborted).toBe(false);
   await lock.release();
 });
+
+it("gives each answer by the same bot its own id, so a late stop for the first spares the second", async () => {
+  const harness = await start();
+  const lock = await lockAnswering(harness, "bot_a");
+  let first = "";
+  let pause!: () => void;
+  let resume!: () => void;
+  const paused = new Promise<void>((done) => { pause = done; });
+  const resumed = new Promise<void>((done) => { resume = done; });
+  const late = requestStop(harness.ctx, CONV, "alice", async (turn) => {
+    first = turn.answer;
+    pause();
+    await resumed;
+    return true;
+  });
+  await paused;
+  await lock.answering(null);
+  await lock.answering("bot_a");
+  const reads = holdStopReads(harness);
+  resume();
+  expect(await late).toBe(true);
+  await reads.reached;
+  await reads.settled();
+  expect(lock.signal.aborted).toBe(false);
+  expect((await harness.ctx.docs.get<{ answer: string }>(pk, keys.turnLock))!.data.answer).not.toBe(first);
+  await lock.release();
+});
+
+it("ends the turn but does not throw when clearing the answer fails", async () => {
+  const harness = await start();
+  const lock = await lockAnswering(harness, "bot_a");
+  const transact = harness.ctx.docs.transact.bind(harness.ctx.docs);
+  vi.spyOn(harness.ctx.docs, "transact").mockImplementation(async (partition, ops) =>
+    ops.some((op) => op.type === "put" && op.sk === keys.turnLock) ? Promise.reject(new Error("The store is unavailable.")) : transact(partition, ops));
+  await lock.answering(null);
+  expect(lock.signal.aborted).toBe(true);
+  await lock.release();
+});
+
+it("loses the lock when the confirmed lease runs out behind a stalled renewal, and writes nothing after", async () => {
+  const harness = await start();
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+  const lock = await lockAnswering(harness, "bot_a");
+  const transact = harness.ctx.docs.transact.bind(harness.ctx.docs);
+  let open!: () => void;
+  const gate = new Promise<void>((done) => { open = done; });
+  const lockWrites: unknown[] = [];
+  vi.spyOn(harness.ctx.docs, "transact").mockImplementation(async (partition, ops) => {
+    if (partition !== pk || !ops.some((op) => op.type === "put" && op.sk === keys.turnLock)) return transact(partition, ops);
+    lockWrites.push(ops);
+    await gate;
+    return transact(partition, ops);
+  });
+  const advance = async (ms: number) => {
+    harness.clock.time += ms;
+    await vi.advanceTimersByTimeAsync(ms);
+  };
+  await advance(20_000);
+  expect(lockWrites).toHaveLength(1);
+  await advance(20_000);
+  expect(lockWrites).toHaveLength(1);
+  expect(lock.signal.aborted).toBe(false);
+  await advance(20_000);
+  expect(lock.signal.aborted).toBe(true);
+  expect(String(lock.signal.reason)).toContain("lock was lost");
+  await expect(lock.answering("bot_b")).rejects.toThrow("lock was lost");
+  open();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(lockWrites).toHaveLength(1);
+  await lock.release();
+});
+
+it("queues no second renewal behind one the store is still holding", async () => {
+  const harness = await start();
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+  const lock = await lockAnswering(harness, "bot_a");
+  const transact = harness.ctx.docs.transact.bind(harness.ctx.docs);
+  let open!: () => void;
+  const gate = new Promise<void>((done) => { open = done; });
+  let lockWrites = 0;
+  vi.spyOn(harness.ctx.docs, "transact").mockImplementation(async (partition, ops) => {
+    if (partition === pk && ops.some((op) => op.type === "put" && op.sk === keys.turnLock)) {
+      lockWrites += 1;
+      if (lockWrites === 1) await gate;
+    }
+    return transact(partition, ops);
+  });
+  const advance = async (ms: number) => {
+    harness.clock.time += ms;
+    await vi.advanceTimersByTimeAsync(ms);
+  };
+  await advance(40_000);
+  open();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(lockWrites).toBe(1);
+  await advance(20_000);
+  expect(lockWrites).toBe(2);
+  expect(lock.signal.aborted).toBe(false);
+  await lock.release();
+});

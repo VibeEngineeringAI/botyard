@@ -770,7 +770,10 @@ export interface TurnLock {
   /** Aborts when the lock is lost, or when someone asked for the turn to stop (`requestStop`). */
   readonly signal: AbortSignal;
   readonly holder: string;
-  /** Records which bot is answering under this lock (null: none right now), for `turnState`. Resolves once stored. */
+  /**
+   * Records which bot is answering under this lock (null: none right now), for `turnState`. Resolves once stored.
+   * A failed write loses the lock (`signal` aborts), and rejects when it was starting an answer.
+   */
   /** `computer`: the person's choice about the computer the turn runs with; absent when no computers are set up. */
   answering(botId: string | null, computer?: boolean): Promise<void>;
   release(): Promise<void>;
@@ -823,14 +826,33 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
   let answer = newId("answer", ctx.now());
   let botId: string | undefined;
   let computer: boolean | undefined;
-  const write = (initial: boolean) => {
+  const ended = new AbortController();
+  let released = false;
+  let lost = false;
+  let expiry: ReturnType<typeof setTimeout> | undefined;
+  const loseLock = () => {
+    if (lost) return;
+    lost = true;
+    clearInterval(renew);
+    clearTimeout(expiry);
+    ended.abort(new DOMException("The conversation lock was lost.", "AbortError"));
+  };
+  const write = async (initial: boolean) => {
     const at = ctx.now();
     const condition = initial ? "absent" : "exists";
     const data: LockRecord = { owner, at, holder, answer, ...(botId ? { botId } : {}), ...(botId && computer !== undefined ? { computer } : {}) };
-    return ctx.docs.transact(pk, [
+    await ctx.docs.transact(pk, [
       { type: "put", sk: LOCK_SK, data, condition, expiresAt: at + ttlMs },
       { type: "put", sk: holder, data: {}, condition, expiresAt: at + ttlMs },
     ]);
+    // Past the lease the store last confirmed, another server may hold the lock, whatever this one still waits on.
+    clearTimeout(expiry);
+    expiry = setTimeout(() => {
+      if (released) return;
+      ctx.log("chat", "a conversation lock ran out before it was renewed", { conversationId });
+      loseLock();
+    }, Math.max(0, at + ttlMs - ctx.now()));
+    expiry.unref?.();
   };
   try {
     await write(true);
@@ -838,12 +860,15 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
     if (error instanceof ConditionFailedError) return null;
     throw error;
   }
-  const ended = new AbortController();
-  let released = false;
   // Renewals and answering writes go one at a time, so an older answer never lands after a newer one.
   let writes: Promise<unknown> = Promise.resolve();
+  const lockLost = () => new Error("The conversation lock was lost.");
   const rewrite = () => {
-    const run = writes.then(() => released ? undefined : write(false));
+    if (lost) return Promise.reject(lockLost());
+    const run = writes.then(() => {
+      if (lost) throw lockLost();
+      return released ? undefined : write(false);
+    });
     writes = run.catch(() => undefined);
     return run;
   };
@@ -863,13 +888,15 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
   const unsubscribe = ctx.events.subscribe((event) => {
     if (event.type === "conversation.changed" && event.conversationId === conversationId && !event.messageOnly) checkStop();
   });
+  let renewing = false;
   const renew = setInterval(() => {
+    if (renewing || released || lost) return;
+    renewing = true;
     rewrite().then(checkStop, (error) => {
       if (released) return;
-      clearInterval(renew);
-      ended.abort(new DOMException("The conversation lock was lost.", "AbortError"));
       ctx.log("chat", "could not renew a conversation lock", { conversationId, error: String(error) });
-    });
+      loseLock();
+    }).finally(() => { renewing = false; });
   }, Math.max(1, Math.floor(ttlMs / 3)));
   renew.unref?.();
   return {
@@ -879,22 +906,22 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
     async answering(id, uses) {
       const next = id ? uses : undefined;
       if (released || (botId === (id ?? undefined) && computer === next)) return;
-      if (botId !== (id ?? undefined)) answer = newId("answer", ctx.now());
+      if (id && botId !== id) answer = newId("answer", ctx.now());
       botId = id ?? undefined;
       computer = next;
       try {
         await rewrite();
       } catch (error) {
         // As with a failed renewal: an answer the lock does not show could not be stopped by its id.
-        if (!(error instanceof ConditionFailedError)) ctx.log("chat", "could not record the answering bot", { conversationId, error: String(error) });
-        clearInterval(renew);
-        ended.abort(new DOMException("The conversation lock was lost.", "AbortError"));
+        if (!lost && !(error instanceof ConditionFailedError)) ctx.log("chat", "could not record the answering bot", { conversationId, error: String(error) });
+        loseLock();
         if (id) throw error;
       }
     },
     async release() {
       released = true;
       clearInterval(renew);
+      clearTimeout(expiry);
       unsubscribe();
       await ctx.docs.transact(pk, [
         { type: "delete", sk: holder, condition: "exists" },
