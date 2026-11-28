@@ -111,20 +111,29 @@ function RoutineRow({ r, bot, endpoint }: { r: Routine; bot?: Bot; endpoint?: Pu
   );
 }
 
+/**
+ * The switch shows what the server has, never the request: until the server
+ * answers, the scheduler still runs (or still does not run) the routine. The
+ * request is sent at once, also offline, so a lost connection fails it with a
+ * message instead of holding it back to apply later.
+ */
 export function EnabledSwitch({ r, withLabel }: { r: Routine; withLabel?: boolean }) {
   const client = useQueryClient();
   const toast = useToast();
   const toggle = useMutation({
+    networkMode: "always",
     // Through updateRoutine so a slow answer cannot replace a newer copy of the routine in the cache.
-    mutationFn: (enabled: boolean) => updateRoutine(client, r.id, { enabled }),
-    onMutate: (enabled) => {
-      client.setQueryData<List<Routine>>(qk.routines.list, (old) => old && { ...old, items: old.items.map((x) => (x.id === r.id ? { ...x, enabled } : x)) });
+    mutationFn: async (enabled: boolean) => (await updateRoutine(client, r.id, { enabled })).saved,
+    onSuccess: (updated) => {
+      client.setQueryData<List<Routine>>(qk.routines.list, (old) => old && { ...old, items: old.items.map((x) => (x.id === updated.id ? updated : x)) });
     },
-    onError: (err) => toast.error(errorMessage(err)),
+    onError: (err, enabled) =>
+      toast.error(`${r.name} was not ${enabled ? "turned on" : "paused"}: ${errorMessage(err)} It is still ${r.enabled ? "enabled" : "paused"}.`),
     onSettled: () => void client.invalidateQueries({ queryKey: qk.routines.all }),
   });
+  const pending = toggle.isPending && (toggle.variables ? "Turning on…" : "Pausing…");
   return (
-    <ActionHint reason={toggle.isPending && "Saving…"}>
+    <ActionHint reason={pending}>
       <Switch
         checked={r.enabled}
         disabled={toggle.isPending}
@@ -135,4 +144,3 @@ export function EnabledSwitch({ r, withLabel }: { r: Routine; withLabel?: boolea
     </ActionHint>
   );
 }
-

@@ -229,3 +229,22 @@ export function outcomeUnknown(error: unknown): boolean {
   // 408 is a timeout (often from a proxy), not a refusal.
   return !(error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408);
 }
+
+/**
+ * What a run is doing, read from the fields the server stores; the status
+ * alone does not say it all. A queued run that has started before (or carries
+ * an error) is a failed attempt the queue will retry. The server does not say
+ * when, so nothing here claims a time for it.
+ */
+export function runPhase(run: RoutineRun): { label: string; tone: Tone; hollow: boolean; note?: string } {
+  if (run.status === "queued" && (run.startedAt !== undefined || run.error !== undefined)) {
+    return {
+      label: "Retry pending", tone: "danger", hollow: true,
+      note: run.error ? "An attempt failed. It will be run again when a worker is free; nothing is running now." : "An attempt stopped before it finished. It will be run again when a worker is free; nothing is running now.",
+    };
+  }
+  if (run.status === "running" && run.error !== undefined) {
+    return { label: "Running again", tone: "busy", hollow: false, note: "Running again after a failed attempt." };
+  }
+  return runStatusView[run.status];
+}

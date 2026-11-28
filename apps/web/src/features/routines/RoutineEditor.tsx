@@ -194,6 +194,8 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
   const set = <K extends keyof RoutineDraft>(k: K, v: RoutineDraft[K]) => setEdits((e) => editField(e, { ...base, ...e }, k, v));
   const err = (k: keyof RoutineDraft) => (showErrors ? errors[k] : undefined);
 
+  // Save, Run now and Delete are sent at once, also offline: one held back until the
+  // connection returns would happen later than the person thinks it did.
   // One idempotency key per new-routine form, so a retry after a lost answer cannot make a second routine.
   // It lives and dies with this form: discarding the draft and leaving drops it with the draft.
   const [createKey] = useState(createKeys);
@@ -242,6 +244,7 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
     return () => void (at.current = undefined);
   }, []);
   const run = useMutation({
+    networkMode: "always",
     mutationFn: ({ press }: { press: RunPress; check: boolean }) => runRoutineNow(press),
     // Same variables, so automatic retries carry the same key.
     retry: (count, e) => outcomeUnknown(e) && count < 2,
@@ -287,6 +290,7 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
   const settled = unconfirmed.filter((press) => press.key !== sending);
   const earlier = settled.filter((press) => !isCurrent(press));
   const remove = useMutation({
+    networkMode: "always",
     mutationFn: () => api.routines.remove(routine!.id),
     onSuccess: () => {
       client.removeQueries({ queryKey: qk.routines.detail(routine!.id) });
@@ -502,7 +506,7 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
         {routine && (
           <>
             <div className="min-[1100px]:col-span-2">
-              <RunHistory routineId={routine.id} othersItem={owner.othersItem} />
+              <RunHistory routineId={routine.id} othersItem={owner.othersItem} scheduleTimeZone={routine.trigger.type === "schedule" ? routine.trigger.timezone : undefined} />
             </div>
             <div className="flex justify-end min-[1100px]:col-span-2">
               <Button variant="danger" onClick={() => setConfirmDelete(true)}>

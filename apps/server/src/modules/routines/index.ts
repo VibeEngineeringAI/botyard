@@ -449,7 +449,8 @@ const routines: ServerModule = {
       const page = await ctx.docs.query(keys.routineRuns(data.id), {
         prefix: keys.routineRun(""), reverse: true, cursor: c.req.query("cursor"), limit: limit === undefined ? 100 : Number(limit),
       });
-      return c.json({ items: page.items.map((doc) => runView(viewer, data, RoutineRun.parse(doc.data))), cursor: page.cursor });
+      const items = await Promise.all(page.items.map(async (doc) => runView(viewer, data, await runs.present(RoutineRun.parse(doc.data)))));
+      return c.json({ items, cursor: page.cursor });
     });
   },
 };

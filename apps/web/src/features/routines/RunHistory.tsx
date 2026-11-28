@@ -9,7 +9,7 @@ import { shortDuration } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, EmptyState, Pill, QueryState, SectionLabel, Table } from "../../ui/index.ts";
 import { useNow } from "../computers/time.ts";
-import { formatRunTime, runStatusView, triggerLabel } from "./model.ts";
+import { browserTimeZone, formatRunTime, runPhase, runStatusView, triggerLabel } from "./model.ts";
 
 export const RUN_PAGE_SIZE = 20;
 
@@ -18,8 +18,11 @@ export const RUN_PAGE_SIZE = 20;
  * `qk.routines.runs(id)`, which every `routine.run` event invalidates, so
  * statuses move from queued to running to done on their own.
  */
-/** `othersItem`: an admin viewing someone else's routine. Results and run conversations belong to its creator. */
-export function RunHistory({ routineId, othersItem = false }: { routineId: string; othersItem?: boolean }) {
+/**
+ * `othersItem`: an admin viewing someone else's routine. Results and run conversations belong to its creator.
+ * `scheduleTimeZone`: the zone a schedule runs in, named when it is not the one times are shown in.
+ */
+export function RunHistory({ routineId, othersItem = false, scheduleTimeZone }: { routineId: string; othersItem?: boolean; scheduleTimeZone?: string }) {
   const query = useInfiniteQuery({
     queryKey: qk.routines.runs(routineId),
     queryFn: ({ pageParam }) => api.routines.runs(routineId, { cursor: pageParam, limit: RUN_PAGE_SIZE }),
@@ -27,12 +30,17 @@ export function RunHistory({ routineId, othersItem = false }: { routineId: strin
     getNextPageParam: (last) => last.cursor || undefined,
   });
   const runs = query.data?.pages.flatMap((p) => p.items) ?? [];
+  const zone = browserTimeZone();
   return (
     <section aria-labelledby="runs-h" className="rounded-panel border border-line bg-surface">
       <div className="flex items-center justify-between border-b border-line px-4 py-3">
         <SectionLabel>
           <span id="runs-h">Run history</span>
         </SectionLabel>
+        <span className="text-[12px] text-subtle">
+          Times in {zone}
+          {scheduleTimeZone && scheduleTimeZone !== zone && ` · the schedule runs in ${scheduleTimeZone}`}
+        </span>
       </div>
       <QueryState
         query={query}
@@ -82,6 +90,16 @@ export function RunHistory({ routineId, othersItem = false }: { routineId: strin
   );
 }
 
+/** The run's phase: a queued retry and a first queueing look different, though both are stored as "queued". */
+function RunPhase({ run }: { run: RoutineRun }) {
+  const v = runPhase(run);
+  return (
+    <Pill tone={v.tone} dot={v.hollow ? "hollow" : true}>
+      {v.label}
+    </Pill>
+  );
+}
+
 export function RunStatus({ status }: { status: RoutineRun["status"] }) {
   const v = runStatusView[status];
   return (
@@ -91,24 +109,35 @@ export function RunStatus({ status }: { status: RoutineRun["status"] }) {
   );
 }
 
+/**
+ * Running: time since this attempt started. Finished: how long it ran.
+ * Waiting for its first attempt: how long it has waited. A retry waiting for
+ * a worker is not running, so it has no duration.
+ */
 function RunDuration({ run }: { run: RoutineRun }) {
-  const now = useNow(run.status === "running" && run.startedAt !== undefined && run.finishedAt === undefined);
-  if (!run.startedAt) return <span className="text-subtle">—</span>;
+  const waiting = run.status === "queued" && run.startedAt === undefined && run.error === undefined;
+  const now = useNow((run.status === "running" && run.startedAt !== undefined) || waiting);
+  if (waiting) return <span className="text-subtle">waiting {shortDuration(Math.max(0, now - run.queuedAt))}</span>;
+  if (run.startedAt === undefined || run.status === "queued") return <span className="text-subtle">—</span>;
   const end = run.finishedAt ?? (run.status === "running" ? now : undefined);
   if (end === undefined) return <span className="text-subtle">—</span>;
-  return <span>{shortDuration(end - run.startedAt)}</span>;
+  const finished = run.finishedAt !== undefined ? `Finished ${formatRunTime(run.finishedAt)}` : undefined;
+  return <span title={finished}>{shortDuration(Math.max(0, end - run.startedAt))}</span>;
 }
 
 function RunResult({ run, othersItem }: { run: RoutineRun; othersItem: boolean }) {
   const [open, setOpen] = useState(false);
   const text = run.error ?? run.resultPreview;
+  const note = runPhase(run).note;
   if (!text) {
+    if (note) return <span className="text-[13px] text-subtle">{note}</span>;
     if (run.status === "queued" || run.status === "running") return <span className="text-subtle">…</span>;
     return <span className="text-subtle">{othersItem && run.status === "succeeded" ? "Visible to its creator only" : "—"}</span>;
   }
   const long = text.length > 140;
   return (
     <div className="flex max-w-[52ch] flex-col items-start gap-1">
+      {note && <span className="text-[12px] text-subtle">{note}</span>}
       <p className={cn("m-0 whitespace-pre-wrap break-words text-[13px]", run.error && "text-danger", !open && long && "line-clamp-2")}>{text}</p>
       {long && (
         <button type="button" className="text-[12px] font-medium text-accent hover:underline" aria-expanded={open} onClick={() => setOpen(!open)}>
@@ -156,7 +185,7 @@ function RunRow({ run, othersItem }: { run: RoutineRun; othersItem: boolean }) {
   return (
     <tr>
       <td>
-        <RunStatus status={run.status} />
+        <RunPhase run={run} />
       </td>
       <td>{triggerLabel[run.trigger]}</td>
       <td className="whitespace-nowrap font-mono">{formatRunTime(run.queuedAt)}</td>
@@ -178,7 +207,7 @@ function RunCard({ run, othersItem }: { run: RoutineRun; othersItem: boolean }) 
   return (
     <li className="flex flex-col gap-2 border-b border-line px-4 py-3 last:border-b-0">
       <div className="flex flex-wrap items-center gap-2">
-        <RunStatus status={run.status} />
+        <RunPhase run={run} />
         <span className="text-[13px]">{triggerLabel[run.trigger]}</span>
         <span className="ml-auto font-mono text-[12px] text-subtle">
           {formatRunTime(run.startedAt ?? run.queuedAt)} · <RunDuration run={run} />

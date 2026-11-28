@@ -143,8 +143,31 @@ export function createRuns(ctx: AppContext) {
     return { run: RoutineRun.parse(doc.data), created: runId === id };
   }
 
+  /**
+   * The run as its queue job says it stands, for a run document that has not
+   * caught up (old data, or a process that died between the queue's write and
+   * the run's). Nothing is written; the next attempt or failure handler does that.
+   * - The job went back to the queue: a failed attempt waits for its retry and nobody runs it.
+   * - The lease of a running job expired: its worker stopped. With attempts left
+   *   it waits for a worker; on its last attempt the queue fails it when it next looks.
+   * - The job failed: so did the run.
+   */
+  async function present(run: RoutineRun): Promise<RoutineRun> {
+    if (terminal(run)) return run;
+    const job = await need(ctx, "queue").get("routines", run.id);
+    if (!job) return run;
+    const failed = (fallback: string): RoutineRun => ({ ...run, status: "failed", error: run.error ?? job.lastError ?? fallback });
+    if (job.status === "failed") return failed("The run stopped without recording a result.");
+    if (run.status !== "running") return run;
+    if (job.status === "queued") return { ...run, status: "queued", ...(run.error ?? job.lastError ? { error: run.error ?? job.lastError } : {}) };
+    if (job.status === "running" && job.availableAt <= ctx.now()) {
+      return job.attempts >= job.maxAttempts ? failed("The worker stopped before the run finished.") : { ...run, status: "queued" };
+    }
+    return run;
+  }
+
   return {
-    submit, startWorker, stop: async () => { await worker?.stop(); },
+    submit, startWorker, present, stop: async () => { await worker?.stop(); },
     async trigger(id: string, request: RoutineTriggerRequest, scheduledVersion?: number) {
       const { data, version } = await getRoutine(ctx, id);
       if (scheduledVersion !== undefined && scheduledVersion !== version) throw new ConditionFailedError();
@@ -198,19 +221,40 @@ async function summarize(ctx: AppContext, doc: Doc<StoredRun>) {
 
 async function finish(ctx: AppContext, doc: Doc<StoredRun>, outcome:
   { status: "failed"; error: string } | { status: "succeeded"; conversationId: string; resultPreview: string }) {
-  const run = { ...doc.data, ...outcome, finishedAt: ctx.now(), summaryPending: true };
+  // A retry that succeeds drops the earlier attempt's error.
+  const { error: _earlier, ...rest } = doc.data;
+  const run = { ...(outcome.status === "succeeded" ? rest : doc.data), ...outcome, finishedAt: ctx.now(), summaryPending: true };
   // A reclaimed job owns a newer version. Its predecessor cannot overwrite it.
   const finished = await ctx.docs.put(doc.pk, doc.sk, run, { condition: { version: doc.version }, expiresAt: doc.expiresAt });
   publish(ctx, run);
   await summarize(ctx, finished);
 }
 
+/**
+ * After a failed attempt the queue holds the job until its retry is due, and
+ * no worker is running it: the run says so (queued again, with the attempt's
+ * error) instead of "running" until a worker takes it again.
+ */
+async function awaitRetry(ctx: AppContext, doc: Doc<StoredRun>, error: unknown) {
+  const run: StoredRun = { ...doc.data, status: "queued", error: failureText(error) };
+  try {
+    await ctx.docs.put(doc.pk, doc.sk, run, { condition: { version: doc.version }, expiresAt: doc.expiresAt });
+  } catch (writeError) {
+    // A reclaimed job owns a newer version. Otherwise the retry still happens; only the history is behind.
+    if (writeError instanceof ConditionFailedError) return;
+    ctx.log("routines", "Could not record a routine run's failed attempt.", { routineId: run.routineId, runId: run.id, error: String(writeError) });
+    return;
+  }
+  publish(ctx, run);
+}
+
 async function execute(ctx: AppContext, job: Job<RunJob>) {
   const doc = await admit(ctx, job.payload);
   if (terminal(doc.data)) return summarize(ctx, doc);
-  // Redelivery of a running job repeats the bot call (at least once).
+  // Redelivery of a running job repeats the bot call (at least once). Every
+  // attempt, a retry or a reclaim after a worker died, starts now: startedAt is this attempt's start.
   const active = await ctx.docs.put(doc.pk, doc.sk, {
-    ...doc.data, status: "running" as const, startedAt: doc.data.startedAt ?? ctx.now(),
+    ...doc.data, status: "running" as const, startedAt: ctx.now(),
   }, { condition: { version: doc.version }, expiresAt: doc.expiresAt });
   const run = active.data;
   publish(ctx, run);
@@ -237,6 +281,8 @@ async function execute(ctx: AppContext, job: Job<RunJob>) {
   } catch (error) {
     if (job.attempts >= job.maxAttempts) {
       await finish(ctx, active, { status: "failed", error: failureText(error) });
+    } else {
+      await awaitRetry(ctx, active, error);
     }
     throw error;
   }
