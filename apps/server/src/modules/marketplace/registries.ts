@@ -15,12 +15,15 @@ export interface RegistrySettings {
   timeoutMs: number;
   maxBytes: number;
   maxItems: number;
+  /** Why a valid item may still not be listed (its tool server's address), or null. */
+  itemProblem: (item: MarketplaceItem) => string | null;
 }
 
 /** Largest cached item; the document store takes 256 KiB per document. */
 const MAX_CACHED_ITEM_BYTES = 200 * 1024;
 
 export interface RegistryReport {
+  /** The registry's address without user info or query, which may carry credentials. */
   url: string;
   /** The registry's host; items from it carry this as `source`. */
   source: string;
@@ -39,8 +42,12 @@ export interface RegistryReport {
 
 export interface ConfiguredRegistry {
   url: string;
+  /** What logs and reports show: scheme, host and path. */
+  shown: string;
   host: string;
 }
+
+const shown = (url: URL) => `${url.protocol}//${url.host}${url.pathname}`;
 
 /** Parses the env value. Entries that are not https URLs are returned as errors. */
 export function parseRegistryList(value: string | undefined): { registries: ConfiguredRegistry[]; rejected: RegistryReport[] } {
@@ -54,11 +61,11 @@ export function parseRegistryList(value: string | undefined): { registries: Conf
       url = null;
     }
     if (!url || url.protocol !== "https:") {
-      rejected.push({ url: entry, source: "", ok: false, items: 0, invalid: 0, shadowed: 0, error: "Registry URLs must start with https://.", problems: [] });
+      rejected.push({ url: url ? shown(url) : "(not a URL)", source: "", ok: false, items: 0, invalid: 0, shadowed: 0, error: "Registry URLs must start with https://.", problems: [] });
       continue;
     }
     if (registries.some((registry) => registry.url === url.href)) continue;
-    registries.push({ url: url.href, host: url.host });
+    registries.push({ url: url.href, shown: shown(url), host: url.host });
   }
   return { registries, rejected };
 }
@@ -151,7 +158,7 @@ export async function refreshRegistries(
 
   for (const result of results) {
     const { registry } = result;
-    const report: RegistryReport = { url: registry.url, source: registry.host, ok: result.error === undefined, items: 0, invalid: 0, shadowed: 0, problems: [] };
+    const report: RegistryReport = { url: registry.shown, source: registry.host, ok: result.error === undefined, items: 0, invalid: 0, shadowed: 0, problems: [] };
     if (result.error !== undefined) report.error = result.error;
     reports.push(report);
     // Two URLs on one host share a source; if either failed, keep that host's cache as it is.
@@ -161,6 +168,12 @@ export async function refreshRegistries(
       if (!parsed.ok) {
         report.invalid++;
         if (report.problems.length < 5) report.problems.push(describe(raw, parsed.reason));
+        continue;
+      }
+      const problem = settings.itemProblem(parsed.item);
+      if (problem) {
+        report.invalid++;
+        if (report.problems.length < 5) report.problems.push(describe(raw, problem));
         continue;
       }
       if (Buffer.byteLength(JSON.stringify(parsed.item)) > MAX_CACHED_ITEM_BYTES) {

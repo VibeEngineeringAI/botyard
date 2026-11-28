@@ -34,6 +34,7 @@ export const qk = {
   conversations: {
     all: ["conversations"] as const,
     list: ["conversations", "list"] as const,
+    holder: (id: string) => ["conversations", "holder", id] as const,
     inboxPages: ["conversations", "list", "pages"] as const,
     inbox: (section: "personal" | "bot-dm" | "shared") => ["conversations", "list", "pages", section] as const,
     detail: (id: string) => ["conversations", "detail", id] as const,
@@ -83,6 +84,7 @@ export const qk = {
   /** Admin only. The `routing.decision` live event refreshes `qk.routing.all` (lib/events.ts). */
   routing: {
     all: ["routing"] as const,
+    history: (key: readonly unknown[]) => ["routing", "history", key] as const,
     decisions: (filters: { botId?: string; tier?: string; task?: string; profileId?: string } = {}) => ["routing", "decisions", filters] as const,
     decision: (id: string) => ["routing", "decision", id] as const,
     summary: (days: number) => ["routing", "summary", days] as const,

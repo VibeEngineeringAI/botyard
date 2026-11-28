@@ -154,7 +154,7 @@ describe("restartEventStream", () => {
     const { setFetch, getFetch } = await import("./api.ts");
     const { QueryClientProvider } = await import("@tanstack/react-query");
     const { createElement } = await import("react");
-    const { restartEventStream, useWorkspaceEvents } = await import("./events.ts");
+    const { restartEventStream, shouldRefetchOnFocus, useWorkspaceEvents } = await import("./events.ts");
     const original = getFetch();
     const signals: AbortSignal[] = [];
     setFetch(async (_input, init) => {
@@ -174,9 +174,10 @@ describe("restartEventStream", () => {
       wrapper: ({ children }) => createElement(QueryClientProvider, { client }, children),
     });
     try {
-      await vi.waitFor(() => expect(signals).toHaveLength(1));
+      await vi.waitFor(() => expect(shouldRefetchOnFocus()).toBe(false));
+      expect(signals).toHaveLength(1);
       const before = invalidate.mock.calls.filter((c) => c.length === 0).length;
-      restartEventStream();
+      restartEventStream(true);
       await vi.waitFor(() => expect(signals).toHaveLength(2));
       expect(signals[0]!.aborted).toBe(true);
       expect(signals[1]!.aborted).toBe(false);
@@ -193,9 +194,15 @@ describe("admin-only events and the end of a session", () => {
   it("handles models.changed and routing.decision centrally", async () => {
     const client = new QueryClient();
     const spy = vi.spyOn(client, "invalidateQueries");
-    applyEventToCache(client, { type: "models.changed" });
-    applyEventToCache(client, { type: "routing.decision", decisionId: "d1" });
-    await vi.waitFor(() => expect(spy.mock.calls.map((c) => c[0]?.queryKey)).toEqual([qk.models.all, qk.routing.all, qk.usage.all]));
+    vi.useFakeTimers();
+    try {
+      applyEventToCache(client, { type: "models.changed" });
+      applyEventToCache(client, { type: "routing.decision", decisionId: "d1" });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(spy.mock.calls.map((c) => c[0]?.queryKey)).toEqual([qk.models.all, qk.routing.all, qk.usage.all]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("passes the event name along", async () => {

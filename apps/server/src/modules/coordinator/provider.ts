@@ -18,7 +18,8 @@ export interface ComputerProvider {
   name: "unkernel" | "mock";
   /** Extend child watchdogs only after the store acknowledges this host's heartbeat. */
   renewHostLease?(remainingMs: number): void;
-  boot(spec: ComputerSpec, disk: string, signal: AbortSignal): Promise<Guest>;
+  /** `keepFreeBytes`: what a copy made during boot (beyond growing the disk) must leave free on the data volume. */
+  boot(spec: ComputerSpec, disk: string, signal: AbortSignal, options?: { keepFreeBytes?: number }): Promise<Guest>;
 }
 
 /** Maximum bytes returned by one guest file read, including binary chat images. */

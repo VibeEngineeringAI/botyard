@@ -33,6 +33,8 @@ interface Work {
   authorId?: string;
   messageId?: string;
   messageReaders?: string[];
+  /** A change of an existing conversation that leaves who may read it as it was (a message, a title). */
+  sameReaders?: boolean;
 }
 
 function participants({ kind, ownerId, memberIds, sourceConversationId }: Conversation): Participants {
@@ -45,6 +47,7 @@ export function inboxWork(revision: number, current: Conversation | null, previo
     id, revision, increment: !!message, authorId: message?.authorId, messageId: message?.id, messageReaders: message?.readers,
     ...(current && { current: participants(current), activitySk: activity(current) }),
     ...(previous && (!current || current.memberIds !== previous.memberIds) && { previous: participants(previous) }),
+    ...(previous && current && !participantsChanged(participants(previous), participants(current)) && { sameReaders: true }),
   };
   return { type: "put", sk: keys.inboxWork(id, revision), data, condition: "absent" };
 }
@@ -90,13 +93,23 @@ async function deliver(ctx: AppContext, work: Doc<Work>, person: string, remove:
 }
 
 
+/** Whether who may read the conversation can have changed between two of its states. */
+function participantsChanged(previous: Participants | undefined, current: Participants | undefined): boolean {
+  if (!previous || !current) return true;
+  return previous.kind !== current.kind || previous.ownerId !== current.ownerId || previous.sourceConversationId !== current.sourceConversationId
+    || [...previous.memberIds].sort().join() !== [...current.memberIds].sort().join();
+}
+
 async function drainInbox(ctx: AppContext, id: string) {
   let applied = false;
+  let membersChanged = false;
   try {
     for (;;) {
       const [work] = (await ctx.docs.query<Work>(keys.workspace, { prefix: prefixFor(id), limit: 1 })).items;
       if (!work) return;
       const { current, previous } = work.data;
+      // Work written before `sameReaders` existed says nothing about it unless it carries both states.
+      if (!(work.data.sameReaders ?? !participantsChanged(previous, current))) membersChanged = true;
       if (!current && previous?.kind === "run") {
         await deleteTranscript(ctx, id);
         await finishRunRetirement(ctx, id);
@@ -133,7 +146,8 @@ async function drainInbox(ctx: AppContext, id: string) {
       }
     }
   } finally {
-    if (applied) ctx.events.publish({ type: "conversation.changed", conversationId: id });
+    // Only activity: live-event filters need not check who may see it again.
+    if (applied) ctx.events.publish({ type: "conversation.changed", conversationId: id, ...(membersChanged ? {} : { messageOnly: true as const }) });
   }
 }
 

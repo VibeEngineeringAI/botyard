@@ -157,6 +157,30 @@ describe("InstallPanel", () => {
       expect(server.calls.filter((c) => c.method !== "GET")).toEqual([]);
     });
 
+    it("offers a member only the bots they manage, never All bots", async () => {
+      const server = fakeServer(okPut());
+      const mine = bots.map((b) => ({ ...b, createdBy: b.id === "bot_juno" ? testMember.id : "u_other" }));
+      renderWithProviders(<InstallPanel item={detail({ id: "pr-review", name: "PR review" })} bots={mine} />, undefined, { viewer: testMember });
+      const list = await screen.findByRole("list", { name: "Choose bots" });
+      expect(screen.queryByRole("radio", { name: "All bots" })).toBeNull();
+      expect((within(list).getByLabelText(/^Atlas/) as HTMLInputElement).checked).toBe(false);
+      expect((within(list).getByLabelText(/^Atlas/) as HTMLInputElement).disabled).toBe(true);
+      await userEvent.click(within(list).getByLabelText(/^Juno/));
+      await userEvent.click(screen.getByRole("button", { name: /^Install/ }));
+      await waitFor(() => expect(server.calls.at(-1)?.body).toEqual({ botIds: ["bot_juno"] }));
+    });
+
+    it("lets a member take someone else's install off a bot they manage, and nothing else", async () => {
+      const server = fakeServer(okPut());
+      const mine = bots.map((b) => ({ ...b, createdBy: b.id === "bot_juno" ? testMember.id : "u_other" }));
+      const item = { ...github, install: install({ itemId: "github-mcp", type: "mcp", installedBy: "u_other", botIds: ["bot_atlas", "bot_juno"] }) };
+      renderWithProviders(<InstallPanel item={item} bots={mine} />, undefined, { viewer: testMember });
+      const list = await screen.findByRole("list", { name: "Your bots with this installed" });
+      expect(within(list).queryByText("Atlas")).toBeNull();
+      await userEvent.click(within(list).getByRole("button", { name: "Take off" }));
+      await waitFor(() => expect(server.calls.at(-1)).toMatchObject({ method: "PUT", body: { botIds: ["bot_atlas"] } }));
+    });
+
     it("lets whoever installed it change and remove it", async () => {
       fakeServer(okPut());
       asMember({ ...github, install: install({ itemId: "github-mcp", type: "mcp", installedBy: testMember.id }) });
@@ -191,7 +215,7 @@ describe("InstallPanel", () => {
       it("lets a member opt only their own bots in, without All bots or removal", async () => {
         const server = fakeServer(okPut());
         asMemberWithOwners(skill(["bot_atlas"]));
-        expect(await screen.findByText(/You can add this skill to the bots you manage/)).toBeTruthy();
+        expect(await screen.findByText(/You can add this to the bots you manage/)).toBeTruthy();
         expect(screen.queryByRole("radio", { name: "All bots" })).toBeNull();
         expect(screen.queryByRole("button", { name: "Remove from Marketplace" })).toBeNull();
         const list = screen.getByRole("list", { name: "Choose bots" });

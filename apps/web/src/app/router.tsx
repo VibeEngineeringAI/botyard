@@ -28,8 +28,8 @@ const WebhooksIndex = lazyRouteComponent(() => import("../features/webhooks/Webh
 const NewWebhookPage = lazyRouteComponent(() => import("../features/webhooks/WebhookEditor.tsx"), "NewWebhookPage");
 const WebhookDetailPage = lazyRouteComponent(() => import("../features/webhooks/WebhookEditor.tsx"), "WebhookDetailPage");
 const MarketplacePage = lazyRouteComponent(() => import("../features/marketplace/MarketplacePage.tsx"), "MarketplacePage");
-const MarketplaceBrowseRoute = lazyRouteComponent(() => import("../features/marketplace/routes.tsx"), "MarketplaceBrowseRoute");
-const MarketplaceItemRoute = lazyRouteComponent(() => import("../features/marketplace/routes.tsx"), "MarketplaceItemRoute");
+const MarketplaceBrowseRoute = lazyRouteComponent(() => import("../features/marketplace/BrowseRoute.tsx"), "MarketplaceBrowseRoute");
+const MarketplaceItemRoute = lazyRouteComponent(() => import("../features/marketplace/ItemRoute.tsx"), "MarketplaceItemRoute");
 const SettingsPage = lazyRouteComponent(() => import("../features/settings/SettingsPage.tsx"), "SettingsPage");
 const AccountPage = lazyRouteComponent(() => import("../features/account/AccountPage.tsx"), "AccountPage");
 const MorePage = lazyRouteComponent(() => import("../features/more/MorePage.tsx"), "MorePage");

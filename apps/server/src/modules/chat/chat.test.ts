@@ -263,7 +263,11 @@ describe("conversations", () => {
     }
     expect(await h.call("DELETE", `conversations/${a.id}`)).toEqual({ ok: true });
     await h.call("GET", `conversations/${a.id}`, undefined, 404);
-    expect((await h.ctx.docs.query(keys.messages(a.id))).items).toEqual([]);
+    // Only who took part is left, for a few minutes, so they hear of the deletion (store.ts GONE_SK).
+    const left = (await h.ctx.docs.query(keys.messages(a.id))).items;
+    expect(left.map((doc) => doc.sk)).toEqual(["gone#conversation"]);
+    expect(left[0]!.expiresAt).toBeGreaterThan(0);
+    expect(Object.keys(left[0]!.data as object).sort()).toEqual(["kind", "memberIds", "ownerId"]);
     expect(h.events).toContainEqual({ type: "conversation.changed", conversationId: a.id });
     // The direct index was cleared, so a new direct conversation is made.
     const again = await h.call("POST", "conversations", { kind: "direct", botIds: [atlas.id] }, 201);

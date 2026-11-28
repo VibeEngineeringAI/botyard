@@ -92,7 +92,7 @@ export function RunStatus({ status }: { status: RoutineRun["status"] }) {
 }
 
 function RunDuration({ run }: { run: RoutineRun }) {
-  const now = useNow();
+  const now = useNow(run.status === "running" && run.startedAt !== undefined && run.finishedAt === undefined);
   if (!run.startedAt) return <span className="text-subtle">—</span>;
   const end = run.finishedAt ?? (run.status === "running" ? now : undefined);
   if (end === undefined) return <span className="text-subtle">—</span>;

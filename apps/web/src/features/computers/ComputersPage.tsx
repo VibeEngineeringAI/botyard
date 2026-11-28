@@ -251,7 +251,7 @@ type Overlay = { kind: "stop" | "exec"; computer: Computer } | null;
 function ComputerList({ computers, bots, snapshotOnShutdown }: { computers: Computer[]; bots: ReadonlyMap<string, Bot>; snapshotOnShutdown: boolean }) {
   const { mayManage } = useViewer();
   const now = useNow();
-  const conversations = useConversationRefs();
+  const conversations = useConversationRefs(computers);
   const [overlay, setOverlay] = useState<Overlay>(null);
   const open = (kind: "stop" | "exec") => (computer: Computer) => setOverlay({ kind, computer });
   // Keep the overlay pointed at the freshest copy of its computer.

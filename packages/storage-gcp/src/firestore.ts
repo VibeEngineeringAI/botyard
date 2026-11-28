@@ -1,10 +1,11 @@
-import { type DocumentSnapshot, Firestore, type Query, type Settings, Timestamp } from "@google-cloud/firestore";
+import { type DocumentSnapshot, FieldValue, Firestore, type Query, type Settings, Timestamp } from "@google-cloud/firestore";
 import {
   assertKey,
   assertTransact,
   clampLimit,
   ConditionFailedError,
   decodeCursor,
+  type Condition,
   type DeleteOptions,
   type Doc,
   type DocumentStore,
@@ -36,6 +37,15 @@ function liveDoc<T>(pk: string, snapshot: DocumentSnapshot, now: number): Doc<T>
   };
 }
 
+type Observation = { version: number; expiresAt?: number; time: Timestamp };
+
+function matches(version: number, condition?: Condition) {
+  if (condition === undefined) return true;
+  if (condition === "absent") return version === 0;
+  if (condition === "exists") return version > 0;
+  return version > 0 && condition.version === version;
+}
+
 interface Options {
   firestore?: Firestore;
   settings?: Settings;
@@ -50,6 +60,7 @@ export class FirestoreDocumentStore implements DocumentStore {
   private readonly ownsClient: boolean;
   private readonly collection: string;
   private readonly now: () => number;
+  private readonly observed = new Map<string, Observation>();
 
   constructor(options: Options = {}) {
     this.collection = options.collection ?? "botyard";
@@ -77,7 +88,9 @@ export class FirestoreDocumentStore implements DocumentStore {
     assertKey(sk, "sk");
     try {
       const snapshot = await this.rows(pk).doc(keyId(sk)).get();
-      return liveDoc<T>(pk, snapshot, this.now());
+      const result = liveDoc<T>(pk, snapshot, this.now());
+      if (result && snapshot.updateTime) this.remember(snapshot.ref.path, result.version, snapshot.updateTime, result.expiresAt);
+      return result;
     } catch (error) {
       storageFailure("Firestore read", error);
     }
@@ -100,13 +113,7 @@ export class FirestoreDocumentStore implements DocumentStore {
         });
         for (const [i, op] of ops.entries()) {
           const previous = versions[i]!;
-          const cond = op.condition;
-          if (
-            (cond === "absent" && previous) || (cond === "exists" && !previous) ||
-            (typeof cond === "object" && (!previous || previous !== cond.version))
-          ) {
-            throw new ConditionFailedError();
-          }
+          if (!matches(previous, op.condition)) throw new ConditionFailedError();
           if (op.type === "delete") tx.delete(refs[i]!);
           if (op.type === "put") {
             tx.set(refs[i]!, {
@@ -120,7 +127,7 @@ export class FirestoreDocumentStore implements DocumentStore {
             });
           }
         }
-        return { versions, now, json };
+        return { versions, now };
       }, { maxAttempts: 5 });
     } catch (error) {
       // Conditions fail inside the callback with ConditionFailedError. ABORTED here means the
@@ -132,21 +139,78 @@ export class FirestoreDocumentStore implements DocumentStore {
     }
   }
 
+  private remember(path: string, version: number, time: Timestamp, expiresAt?: number) {
+    this.observed.delete(path);
+    if (this.observed.size >= 256) this.observed.delete(this.observed.keys().next().value!);
+    this.observed.set(path, { version, expiresAt, time });
+  }
+
+  private async mutate(pk: string, sk: string, json: string | undefined, options: PutOptions) {
+    assertKey(sk, "sk");
+    const ref = this.rows(pk).doc(keyId(sk));
+    let seen = this.observed.get(ref.path);
+    let readFirst = !seen && options.condition !== "absent";
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (readFirst) {
+          const [snap] = await this.db.getAll(ref, { fieldMask: ["version", "expiresAt"] });
+          const row = snap!.data();
+          seen = row && { version: row.version, expiresAt: row.expiresAt, time: snap!.updateTime! };
+        }
+        const now = this.now();
+        const previous = seen && (seen.expiresAt === undefined || seen.expiresAt > now) ? seen.version : 0;
+        const allowed = matches(previous, options.condition);
+        if (!allowed || (json === undefined && !previous)) {
+          // A stale observation can only authorize a conditional write, never a rejection.
+          if (!readFirst) {
+            readFirst = true;
+            continue;
+          }
+          if (!allowed) throw new ConditionFailedError();
+          return { version: 0, now };
+        }
+        try {
+          if (json === undefined) {
+            await ref.delete({ lastUpdateTime: seen!.time });
+            this.observed.delete(ref.path);
+            return { version: previous, now };
+          }
+          const { expiresAt } = options;
+          const version = previous + 1;
+          const row = { sk, json, updatedAt: now, version,
+            ...(expiresAt !== undefined && { expiresAt, ttl: Timestamp.fromMillis(expiresAt) }) };
+          const result = seen
+            ? await ref.update({ ...row, ...(expiresAt === undefined && { expiresAt: FieldValue.delete(), ttl: FieldValue.delete() }) },
+              { lastUpdateTime: seen.time })
+            : await ref.create(row);
+          this.remember(ref.path, version, result.writeTime, expiresAt);
+          return { version, now };
+        } catch (error) {
+          if (![5, 6, 9].includes(status(error))) throw error;
+          this.observed.delete(ref.path);
+          readFirst = true;
+        }
+      }
+      // Let the SDK serialize heavily contended writes after optimistic retries.
+      const result = await this.commit(pk, [json === undefined
+        ? { type: "delete", sk, condition: options.condition as DeleteOptions["condition"] }
+        : { type: "put", sk, data: JSON.parse(json), ...options }]);
+      const previous = result.versions[0]!;
+      return { version: json === undefined ? previous : previous + 1, now: result.now };
+    } catch (error) {
+      storageFailure("Firestore write", error);
+    }
+  }
+
   async put<T>(pk: string, sk: string, data: T, options: PutOptions = {}): Promise<Doc<T>> {
-    const { versions, now, json } = await this.commit(pk, [{ type: "put", sk, data, ...options }]);
-    return {
-      pk,
-      sk,
-      data: JSON.parse(json[0]!),
-      version: versions[0]! + 1,
-      updatedAt: now,
-      ...(options.expiresAt === undefined ? {} : { expiresAt: options.expiresAt }),
-    };
+    const json = encodeData(data);
+    const { version, now } = await this.mutate(pk, sk, json, options);
+    return { pk, sk, data: JSON.parse(json), version, updatedAt: now,
+      ...(options.expiresAt !== undefined && { expiresAt: options.expiresAt }) };
   }
 
   async delete(pk: string, sk: string, options: DeleteOptions = {}) {
-    const { versions } = await this.commit(pk, [{ type: "delete", sk, ...options }]);
-    return versions[0]! > 0;
+    return (await this.mutate(pk, sk, undefined, options)).version !== 0;
   }
 
   async transact(pk: string, ops: TransactOp[]) {
@@ -170,13 +234,14 @@ export class FirestoreDocumentStore implements DocumentStore {
       if (high !== undefined) query = query.where("sk", "<", high);
       let after = options.cursor && decodeCursor(options.cursor);
       for (;;) {
-        const count = Math.min(64, limit + 1);
+        const count = limit + 1 - items.length;
         const page = await (after ? query.startAfter(after) : query).limit(count).get();
         const now = this.now();
         for (const snapshot of page.docs) {
           const doc = liveDoc<T>(pk, snapshot, now);
           if (!doc) continue;
           if (items.length === limit) return { items, cursor: encodeCursor(items.at(-1)!.sk) };
+          if (snapshot.updateTime) this.remember(snapshot.ref.path, doc.version, snapshot.updateTime, doc.expiresAt);
           items.push(doc);
         }
         if (page.size < count) return { items };

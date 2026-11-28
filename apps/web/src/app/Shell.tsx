@@ -3,7 +3,7 @@ import { useEffect } from "react";
 import { restartEventStream, useWorkspaceEvents } from "../lib/events.ts";
 import { useConversations } from "../features/chat/hooks.ts";
 import { cn } from "../lib/cn.ts";
-import { onAppWake, trackVisualViewport, useHardwareBack } from "../lib/native.ts";
+import { capacitorApp, onAppWake, trackVisualViewport, useHardwareBack } from "../lib/native.ts";
 import { Icon } from "../ui/index.ts";
 import { useViewer } from "../lib/viewer.tsx";
 import { PersonAvatar } from "../features/account/PersonAvatar.tsx";
@@ -55,7 +55,7 @@ function useNativeIntegration() {
   useHardwareBack(router.history);
   useEffect(() => trackVisualViewport(), []);
   // A stream the OS suspended in the background can look open while delivering nothing.
-  useEffect(() => onAppWake(() => restartEventStream()), []);
+  useEffect(() => onAppWake(() => restartEventStream(Boolean(capacitorApp()))), []);
 }
 
 function Rail({ active, attention }: { active: string | null; attention: number }) {

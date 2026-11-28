@@ -1,3 +1,5 @@
+import { once } from "node:events";
+import type { IncomingMessage } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { type Bucket, type FileMetadata, Storage } from "@google-cloud/storage";
@@ -28,11 +30,25 @@ interface Options {
   now?: () => number;
 }
 
+function downloadBody(stream: Readable) {
+  async function* chunks(): AsyncGenerator<Uint8Array> {
+    try {
+      yield* stream;
+    } catch (error) {
+      storageFailure("Cloud Storage download", error);
+    }
+  }
+  const body = Readable.toWeb(Readable.from(chunks(), { highWaterMark: 1 })) as ReadableStream<Uint8Array>;
+  return { body, bytes: () => readAll(body) };
+}
+
 export class GcsObjectStore implements ObjectStore {
   private readonly bucket: Bucket;
   private readonly prefix: string;
   private readonly now: () => number;
   private readonly unsigned: boolean;
+  private readonly xmlEndpoint?: string;
+  private readonly recent = new Map<string, { metageneration: string; info: ObjectInfo }>();
 
   constructor(options: Options) {
     if (!options.bucket) throw new StorageError("invalid_bucket", "Set the Cloud Storage bucket name.");
@@ -45,6 +61,7 @@ export class GcsObjectStore implements ObjectStore {
       storage.baseUrl = storage.apiEndpoint + "/storage/v1";
     }
     this.bucket = storage.bucket(options.bucket);
+    if (!storage.customEndpoint) this.xmlEndpoint = storage.apiEndpoint;
     const prefix = options.prefix?.replace(/\/+$/, "");
     this.prefix = prefix ? prefix + "/" : "";
     this.now = options.now ?? Date.now;
@@ -57,7 +74,7 @@ export class GcsObjectStore implements ObjectStore {
   }
 
   private info(key: string, m: FileMetadata): ObjectInfo {
-    return {
+    const info = {
       key,
       size: Number(m.size),
       etag: String(m.generation ?? m.etag),
@@ -65,6 +82,12 @@ export class GcsObjectStore implements ObjectStore {
       contentType: m.contentType,
       metadata: Object.fromEntries(Object.entries(m.metadata ?? {}).map(([k, v]) => [k, String(v)])),
     };
+    if (m.generation && m.metageneration) {
+      this.recent.delete(key);
+      if (this.recent.size >= 128) this.recent.delete(this.recent.keys().next().value!);
+      this.recent.set(key, { metageneration: String(m.metageneration), info: { ...info, metadata: { ...info.metadata } } });
+    }
+    return info;
   }
 
   async put(key: string, body: Uint8Array | ReadableStream<Uint8Array>, options: ObjectPutOptions = {}) {
@@ -99,19 +122,61 @@ export class GcsObjectStore implements ObjectStore {
   }
 
   async get(key: string): Promise<ObjectBody | null> {
+    if (this.xmlEndpoint) {
+      const file = this.file(key);
+      // XML GET includes object headers and custom metadata alongside the bytes.
+      // Keep the SDK's authenticated, checksum-verified streaming download.
+      const uri = `${this.xmlEndpoint}/${encodeURIComponent(this.bucket.name)}/${encodeURIComponent(file.name)}`;
+      file.interceptors.push({ request: opts => {
+        const { alt, ...qs } = opts.qs ?? {};
+        return { ...opts, uri, qs, gzip: false };
+      } });
+      const stream = file.createReadStream({ decompress: false });
+      const response = once(stream, "response");
+      const download = downloadBody(stream);
+      try {
+        const [res] = await response as [IncomingMessage];
+        if (res.statusCode === 404) {
+          stream.destroy();
+          return null;
+        }
+        if (res.statusCode !== 200) throw new Error("Unexpected Cloud Storage download response.");
+        const headers = res.headers;
+        const generation = headers["x-goog-generation"];
+        if (typeof generation !== "string") throw new Error("Cloud Storage omitted the object generation.");
+        const metageneration = headers["x-goog-metageneration"];
+        const cached = this.recent.get(key);
+        let info: ObjectInfo;
+        if (cached && cached.info.etag === generation && cached.metageneration === metageneration) {
+          info = { ...cached.info, metadata: { ...cached.info.metadata } };
+        } else {
+          const size = Number(headers["content-length"]);
+          const updatedAt = Date.parse(headers["last-modified"] ?? "");
+          // HTTP strips surrounding whitespace from metadata values. For a cold
+          // object with custom metadata use the exact values from that generation.
+          if (Object.keys(headers).some(k => k.startsWith("x-goog-meta-")) || headers["x-goog-missing-meta"] ||
+            !Number.isFinite(size) || !Number.isFinite(updatedAt)) {
+            const pinned = this.bucket.file(file.name, { generation });
+            const metadata = await pinned.getMetadata({ generation, ...(metageneration && { ifMetagenerationMatch: metageneration }) })
+              .catch(error => storageFailure("Cloud Storage metadata read", error));
+            info = this.info(key, metadata[0]);
+          } else {
+            info = { key, size, updatedAt, etag: generation, contentType: headers["content-type"], metadata: {} };
+          }
+        }
+        return { ...info, ...download };
+      } catch (error) {
+        stream.destroy();
+        if (status(error) === 404) return null;
+        storageFailure("Cloud Storage download", error);
+      }
+    }
+    // Custom JSON endpoints, including the emulator, need a generation-pinned media read.
     const info = await this.head(key);
     if (!info) return null;
     // Pin the download so a concurrent overwrite cannot mix metadata and bytes.
     const file = this.bucket.file(this.prefix + key, { generation: info.etag });
-    async function* chunks(): AsyncGenerator<Uint8Array> {
-      try {
-        yield* file.createReadStream({ decompress: false });
-      } catch (error) {
-        storageFailure("Cloud Storage download", error);
-      }
-    }
-    const body = Readable.toWeb(Readable.from(chunks(), { highWaterMark: 1 })) as ReadableStream<Uint8Array>;
-    return { ...info, body, bytes: () => readAll(body) };
+    return { ...info, ...downloadBody(file.createReadStream({ decompress: false })) };
   }
 
   async delete(key: string) {

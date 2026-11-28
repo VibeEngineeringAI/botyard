@@ -18,6 +18,7 @@ import {
   type User,
   type Viewer,
   KEY_PATTERN,
+  MAX_CONVERSATION_BOTS,
   mayManage,
   mayMessage,
 } from "@botyard/core";
@@ -35,6 +36,7 @@ import { chooseResponders, mentionedBots } from "./group.ts";
 import { checkHandoffs, handoffPart } from "./handoff.ts";
 import { notAllowedToMessage } from "./tools.ts";
 import { isMemberViewer, memberConversation, memberMessage } from "./member.ts";
+import { readableInlineFile } from "./prompt.ts";
 import {
   acceptWaiting,
   changeConversation,
@@ -47,6 +49,7 @@ import {
   getMessage,
   listBots,
   listWaiting,
+  mayRead,
   ownerOf,
   readableConversation,
   messageText,
@@ -123,26 +126,23 @@ async function requestedMembers(ctx: AppContext, viewer: Viewer, input: { member
   return [...(input.memberIds ?? []), ...(input.memberEmails?.length ? await idsForEmails(ctx, input.memberEmails, viewer) : [])];
 }
 
-/** A big enough cap for any image the size limit allows; keeps the check cheap. */
-const MAX_URL_CHARS = MAX_USER_MESSAGE_CHARS;
+/** The most files one message can carry. Their total size is capped with the message (MAX_USER_MESSAGE_CHARS). */
+export const MAX_ATTACHMENTS = 10;
 
 /**
- * Attachments may be inline (`data:`) or on a public https address. Anything
- * else (http, file, javascript, relative or protocol-relative addresses) would
- * make every reader's client fetch something the sender chose.
+ * Attachments travel inside the message as `data:` URLs (that is all the web client sends).
+ * A link would make the server, or every reader's client, fetch something the sender chose.
  */
 function checkAttachments(parts: Record<string, unknown>[]): void {
-  for (const part of parts) {
-    if (part.type !== "file") continue;
-    const url = part.url;
-    if (typeof url !== "string" || url.length > MAX_URL_CHARS) throw new HttpError(400, "invalid_attachment", "An attachment needs a data: or https: address.");
-    let protocol: string;
-    try {
-      protocol = new URL(url).protocol;
-    } catch {
-      throw new HttpError(400, "invalid_attachment", "An attachment needs a data: or https: address.");
+  const files = parts.filter((part) => part.type === "file");
+  if (files.length > MAX_ATTACHMENTS) throw new HttpError(400, "invalid_attachment", `A message can carry at most ${MAX_ATTACHMENTS} files.`);
+  for (const part of files) {
+    if (typeof part.url !== "string" || !part.url.startsWith("data:")) {
+      throw new HttpError(400, "invalid_attachment", "Attach the file itself. Links can't be sent as attachments.");
     }
-    if (protocol !== "data:" && protocol !== "https:") throw new HttpError(400, "invalid_attachment", "An attachment needs a data: or https: address.");
+    if (!readableInlineFile(part)) {
+      throw new HttpError(400, "invalid_attachment", `${typeof part.filename === "string" && part.filename ? part.filename : "An attachment"} could not be read. Attach it again.`);
+    }
   }
 }
 
@@ -169,6 +169,9 @@ function waitingView(conversationId: string, waiting: WaitingMessage): Message {
 const approvalPending = async (ctx: AppContext, conversationId: string) =>
   (await recentMessages(ctx, conversationId, 5)).some((message) => message.parts.some((part) => part.state === "approval-requested"));
 
+/** The bots a conversation holds. Conversations stored before the cap may name more; the rest are ignored. */
+const botIdsOf = (conversation: Conversation) => conversation.botIds.slice(0, MAX_CONVERSATION_BOTS);
+
 /** Deleted, or archived with its time up: a DELETE sets that first, and the purge is on its way. */
 const deletedBot = (ctx: AppContext, bot: Bot | null) => !bot || (bot.archived !== undefined && bot.archived.purgeAt <= ctx.now());
 
@@ -180,19 +183,19 @@ const readOnlyGroup = () => new HttpError(409, "read_only", "A bot in this group
 
 async function requireOpenGroup(ctx: AppContext, conversation: Conversation): Promise<void> {
   if (conversation.kind !== "group") return;
-  if (groupClosed(ctx, conversation, await Promise.all(conversation.botIds.map((id) => getBot(ctx, id))))) throw readOnlyGroup();
+  if (groupClosed(ctx, conversation, await Promise.all(botIdsOf(conversation).map((id) => getBot(ctx, id))))) throw readOnlyGroup();
 }
 
 /** The conversation's bots that can answer: archived and deleted ones are left out, and nobody answers in a closed group. */
 async function membersOf(ctx: AppContext, conversation: Conversation): Promise<Bot[]> {
-  const bots = await Promise.all(conversation.botIds.map((id) => getBot(ctx, id)));
+  const bots = await Promise.all(botIdsOf(conversation).map((id) => getBot(ctx, id)));
   if (groupClosed(ctx, conversation, bots)) return [];
   return bots.filter((bot): bot is Bot => Boolean(bot) && !bot!.archived);
 }
 
 /** Why nobody can answer in a conversation whose bots are all archived or deleted, or a group one of whose bots was deleted. */
 async function noOneAnswers(ctx: AppContext, conversation: Conversation): Promise<HttpError> {
-  const all = await Promise.all(conversation.botIds.map((id) => getBot(ctx, id)));
+  const all = await Promise.all(botIdsOf(conversation).map((id) => getBot(ctx, id)));
   if (groupClosed(ctx, conversation, all)) return readOnlyGroup();
   const bots = all.filter((bot): bot is Bot => Boolean(bot));
   if (!bots.length) return notFound("Bot");
@@ -207,7 +210,10 @@ const botArchived = (bot: Bot) => new HttpError(409, "bot_archived", `${bot.name
 async function requireBots(ctx: AppContext, ids: string[], kept: string[] = []): Promise<Bot[]> {
   const bots = await Promise.all(ids.map((id) => getBot(ctx, id)));
   const missing = ids.filter((_, i) => !bots[i]);
-  if (missing.length) throw new HttpError(400, "invalid_request", `Unknown bot: ${missing.join(", ")}`);
+  if (missing.length) {
+    const named = missing.slice(0, 3).join(", ");
+    throw new HttpError(400, "invalid_request", missing.length > 3 ? `Unknown bots: ${named} and ${missing.length - 3} more.` : `Unknown bot: ${named}`);
+  }
   const archived = (bots as Bot[]).find((bot) => bot.archived && !kept.includes(bot.id));
   if (archived) throw new HttpError(409, "bot_archived", `${archived.name} is archived. Restore it before adding it to a chat.`);
   return bots as Bot[];
@@ -284,7 +290,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           delete from[id];
           // A bot of the group was deleted meanwhile: the chat is read-only, so nobody else answers either.
           if ((await membersOf(ctx, conversation)).length === 0) return;
-          const bot = conversation.botIds.includes(id) ? await getBot(ctx, id) : null;
+          const bot = botIdsOf(conversation).includes(id) ? await getBot(ctx, id) : null;
           // Archived after it was queued: the bots after it still answer.
           if (!bot || bot.archived) continue;
           // A bot that mentions another hands it the conversation: only where it may message that bot.
@@ -334,7 +340,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           await engine.checkBudget(first);
           const turn = await engine.startTurn({
             conversation, bot: first, mode: "interactive", attached: false, useComputer: newest.useComputer, lock,
-            ...(group ? { group: { queue, used: 1 } } : {}), chain: [first.id], viewer,
+            ...(group ? { group: { queue, used: 1 } } : {}), chain: [first.id], viewer, waitingTaken: true,
           });
           outcome = await turn.done;
         } catch (error) {
@@ -515,10 +521,15 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
       app.delete("/api/conversations/:id", async (c) => {
         const id = c.req.param("id");
         const viewer = viewerOf(c);
-        const conversation = await readableConversation(ctx, viewer, id);
-        const owner = await ownerOf(conversation, (sourceId) => getConversation(ctx, sourceId));
+        const conversation = KEY_PATTERN.test(keys.conversation(id)) ? await getConversation(ctx, id) : null;
+        if (!conversation) throw notFound("Conversation");
+        const load = (sourceId: string) => getConversation(ctx, sourceId);
+        const owner = await ownerOf(conversation, load);
+        // Nobody else could ever delete a chat whose owner's account is gone, so an admin may: delete it, never read it.
+        const orphaned = viewer.role === "admin" && owner !== undefined && owner !== viewer.userId && !(await ctx.docs.get(keys.workspace, keys.user(owner)));
+        if (!orphaned && !(await mayRead(conversation, viewer, load))) throw notFound("Conversation");
         // Ownerless direct and group chats (older data) stay deletable by anyone who can read them, as before.
-        const allowed = owner ? owner === viewer.userId : conversation.kind === "direct" || conversation.kind === "group" || viewer.via === "service";
+        const allowed = orphaned || (owner ? owner === viewer.userId : conversation.kind === "direct" || conversation.kind === "group" || viewer.via === "service");
         if (!allowed) {
           throw new HttpError(403, "forbidden", "Only the person who started this conversation can delete it.");
         }
@@ -529,6 +540,23 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         } finally {
           await lock.release();
         }
+        return c.json({ ok: true });
+      });
+
+      /** A person leaves a group chat someone else started. Only they are removed; the chat goes on. */
+      app.post("/api/conversations/:id/leave", async (c) => {
+        const viewer = viewerOf(c);
+        const conversation = await readableConversation(ctx, viewer, c.req.param("id"));
+        if (conversation.ownerId === viewer.userId) {
+          throw new HttpError(409, "owner_cannot_leave", "You started this chat, so you can't leave it. Delete it instead.");
+        }
+        if (conversation.kind !== "group" || !conversation.memberIds.includes(viewer.userId)) throw notFound("Conversation");
+        await changeConversation(ctx, conversation.id, (current) =>
+          current.memberIds.includes(viewer.userId)
+            ? { ...current, memberIds: current.memberIds.filter((id) => id !== viewer.userId), updatedAt: ctx.now() }
+            : null,
+        );
+        ctx.events.publish({ type: "conversation.changed", conversationId: conversation.id });
         return c.json({ ok: true });
       });
 
@@ -639,6 +667,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             ...(conversation.kind === "group" ? { group: { queue, used: 1 } } : {}),
             chain: [first.id],
             viewer,
+            waitingTaken: true,
           });
           handedOff = true;
           engine.track(async () => {

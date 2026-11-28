@@ -1,6 +1,6 @@
 /** Right panel: the bot's computer, capabilities and routines (direct), or members (group). */
 import { BotSubtitleLine } from "./BotSubtitle.tsx";
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { Bot, Computer, Conversation, Routine } from "@botyard/core";
@@ -269,6 +269,45 @@ export function GroupPanel({ conversation, bots, computersByBot }: { conversatio
           <dd className="m-0">Shown as links</dd>
         </dl>
       </PanelSection>
+      {conversation.ownerId && conversation.ownerId !== user.id && conversation.memberIds.includes(user.id) && <LeaveGroup conversationId={conversation.id} />}
+    </div>
+  );
+}
+
+/** A member who did not start the group leaves it. The group goes on for everyone else. */
+function LeaveGroup({ conversationId }: { conversationId: string }) {
+  const client = useQueryClient();
+  const toast = useToast();
+  const navigate = useNavigate();
+  const [confirming, setConfirming] = useState(false);
+  const leave = useMutation({
+    mutationFn: () => api.conversations.leave(conversationId),
+    onSuccess: () => {
+      client.removeQueries({ queryKey: qk.conversations.detail(conversationId) });
+      client.removeQueries({ queryKey: qk.conversations.messages(conversationId) });
+      void client.invalidateQueries({ queryKey: qk.conversations.list });
+      toast.success("You left the group.");
+      void navigate({ to: "/chats" });
+    },
+    onError: (error) => toast.error(errorMessage(error)),
+  });
+  return (
+    <div className="flex flex-wrap items-center gap-2 border-t border-line pt-4">
+      {confirming ? (
+        <>
+          <span className="text-[13px]">You stop seeing this chat. Only the person who started it can add you again.</span>
+          <Button variant="danger" size="sm" loading={leave.isPending} onClick={() => leave.mutate()}>
+            Leave
+          </Button>
+          <Button variant="ghost" size="sm" disabled={leave.isPending} onClick={() => setConfirming(false)}>
+            Cancel
+          </Button>
+        </>
+      ) : (
+        <Button variant="danger" size="sm" onClick={() => setConfirming(true)}>
+          Leave group
+        </Button>
+      )}
     </div>
   );
 }

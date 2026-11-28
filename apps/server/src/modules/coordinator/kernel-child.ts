@@ -2,12 +2,12 @@
 import { createKernel, fetchDistro, type KernelHandle, type Subprocess } from "unkernel/node";
 import type { ComputerSpec, ExecOptions, ExecResult } from "@botyard/core";
 import { upgradeAlpineDisk } from "./chromium-upgrade.ts";
-import { copyImageSync, DiskError, prepareDisk } from "./disk.ts";
+import { copyImageSync, DiskError, killTools, prepareDisk } from "./disk.ts";
 import { createNetPolicy, filteredBackend, type NetPolicySpec } from "./netfilter.ts";
 import { guestFileLimit, outputLimit, truncated } from "./provider.ts";
 
 export type Request =
-  | { op: "boot"; alpineImage?: string; spec: ComputerSpec; disk: string; net: NetPolicySpec; cpus: 1 | 2 }
+  | { op: "boot"; alpineImage?: string; spec: ComputerSpec; disk: string; net: NetPolicySpec; cpus: 1 | 2; keepFreeBytes?: number }
   | { op: "exec"; command: string; options: ExecOptions }
   | { op: "read"; path: string }
   | { op: "write"; path: string; content: Uint8Array | string }
@@ -111,11 +111,11 @@ async function handle(request: Request & { id: number }) {
       // The staged installer has a dedicated thread and no network. Its synchronous
       // APK writes and disk flushes leave the lease watchdog responsive.
       const result = request.alpineImage
-        ? await upgradeAlpineDisk(disk, boot, () => process.send?.({ id: request.id, phase: "upgrading" }))
+        ? await upgradeAlpineDisk(disk, boot, () => process.send?.({ id: request.id, phase: "upgrading" }), request.keepFreeBytes)
         : { kernel: await boot(disk) };
       vm = result.kernel;
       void vm.exited.then(exit => process.exit(exit.code));
-      return { ...prepared, warning: result.warning };
+      return { ...prepared, warning: result.warning, ...(result.upgraded ? { upgraded: true } : {}) };
     }
     case "sync":
       // This thread serves all host block writes, including for SMP guests.
@@ -147,6 +147,10 @@ function armWatchdog(expiresAt: number) {
 }
 armWatchdog(Date.now() + 25_000);
 process.on("disconnect", () => process.exit(73));
+// Whichever way this process exits (the watchdog, a lost parent), a file system tool it
+// started goes with it rather than running on against the disk image. A SIGKILL from the
+// parent cannot run this: the parent kills the whole process group then (see unkernel.ts).
+process.on("exit", killTools);
 process.on("message", async (message: (Request & { id: number }) | { op: "watchdog"; expiresAt: number }) => {
   if (message.op === "watchdog") {
     // An old renewal received after a blocking disk operation cannot extend the lease.

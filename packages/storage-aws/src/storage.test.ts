@@ -71,3 +71,56 @@ it("requires the configured table or bucket", async () => {
   await expect(plugin.documentStores.dynamodb({})).rejects.toThrow("BOTYARD_DYNAMODB_TABLE");
   await expect(plugin.objectStores.s3({})).rejects.toThrow("BOTYARD_S3_BUCKET");
 });
+
+it("lists a populated S3 page in one request", async () => {
+  const client = new S3Client({});
+  const send = vi.fn().mockResolvedValue({ Contents: ["a", "b"].map(k => ({
+    Key: "root/" + k, Size: 9, LastModified: new Date(1000), ETag: k,
+  })) });
+  vi.spyOn(client, "send").mockImplementation(send);
+  const store = new S3ObjectStore({ bucket: "objects", prefix: "root", client });
+  expect((await store.list("")).items).toEqual(["a", "b"].map(key => ({ key, size: 9, updatedAt: 1000, etag: key })));
+  expect(send).toHaveBeenCalledTimes(1);
+  client.destroy();
+});
+
+it.each([false, true])("counts delete requests and preserves missing-key results (custom endpoint %s)", async custom => {
+  const client = new S3Client(custom ? { endpoint: "https://example.invalid" } : {});
+  const send = vi.fn().mockResolvedValue({});
+  if (custom) send.mockResolvedValueOnce({ LastModified: new Date(), ContentLength: 1, ETag: "e" });
+  vi.spyOn(client, "send").mockImplementation(send);
+  const store = new S3ObjectStore({ bucket: "objects", client });
+  expect(await store.delete("a")).toBe(true);
+  expect(send.mock.calls.map(([cmd]) => cmd.constructor.name)).toEqual(custom
+    ? ["HeadObjectCommand", "DeleteObjectCommand"] : ["DeleteObjectCommand"]);
+  expect(send.mock.calls.at(-1)![0].input.IfMatch).toBe("*");
+  send.mockClear().mockRejectedValue({ $metadata: { httpStatusCode: custom ? 404 : 412 } });
+  expect(await store.delete("a")).toBe(false);
+  expect(send).toHaveBeenCalledTimes(1);
+  client.destroy();
+});
+
+it("uploads an unknown-length stream with snapshot-sized parts", async () => {
+  const client = new S3Client({ region: "us-east-1" });
+  const sizes: number[] = [];
+  let inFlight = 0;
+  let peak = 0;
+  const send = vi.fn().mockImplementation(async cmd => {
+    if (cmd.constructor.name === "UploadPartCommand") {
+      sizes.push(cmd.input.Body.byteLength);
+      peak = Math.max(peak, ++inFlight);
+      await new Promise(resolve => setImmediate(resolve));
+      inFlight--;
+    }
+    return { UploadId: "upload", ETag: "etag" };
+  });
+  vi.spyOn(client, "send").mockImplementation(send);
+  const store = new S3ObjectStore({ bucket: "objects", client });
+  const mib = 1024 * 1024;
+  const body = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new Uint8Array(33 * mib)); c.close(); } });
+  expect((await store.put("snapshot", body)).size).toBe(33 * mib);
+  expect(sizes.sort((a, b) => a - b)).toEqual([mib, 16 * mib, 16 * mib]);
+  expect(send).toHaveBeenCalledTimes(5);
+  expect(peak).toBeLessThanOrEqual(2);
+  client.destroy();
+});

@@ -111,7 +111,7 @@ export class S3ObjectStore implements ObjectStore {
             controller.enqueue(chunk);
           },
         }));
-        etag = (await new Upload({ client: this.client, params: { ...params, Body: counted } }).done()).ETag;
+        etag = (await new Upload({ client: this.client, partSize: 16 * 1024 * 1024, queueSize: 2, params: { ...params, Body: counted } }).done()).ETag;
       }
       if (!etag) throw new StorageError("aws_error", "S3 omitted the upload ETag.");
       return { key, etag, size, updatedAt: this.now(), contentType, metadata };
@@ -139,7 +139,9 @@ export class S3ObjectStore implements ObjectStore {
   async delete(key: string) {
     const location = this.location(key);
     // Some S3-compatible servers acknowledge DELETE even when the key was missing.
-    if (!await this.head(key)) return false;
+    await this.ready();
+    const customEndpoint = this.client.config.isCustomEndpoint || await this.client.config.serviceConfiguredEndpoint?.();
+    if (customEndpoint && !await this.head(key)) return false;
     return aws("delete the S3 object", async () => {
       try {
         return !!(await nullable(this.client.send(new DeleteObjectCommand({ ...location, IfMatch: "*" }))));
@@ -157,13 +159,9 @@ export class S3ObjectStore implements ObjectStore {
     const page = await aws("list S3 objects", () => this.client.send(new ListObjectsV2Command({
       Bucket: this.bucket, Prefix: this.prefix + prefix, MaxKeys: limit, ContinuationToken: token,
     })));
-    // ListObjectsV2 omits user metadata and content type. Bound concurrent HEADs.
-    const rows = page.Contents ?? [];
-    const items: ObjectInfo[] = [];
-    for (let i = 0; i < rows.length; i += 16) {
-      const batch = await Promise.all(rows.slice(i, i + 16).map(row => this.head(row.Key!.slice(this.prefix.length))));
-      for (const entry of batch) if (entry) items.push(entry);
-    }
+    const items = (page.Contents ?? []).map(row => ({
+      key: row.Key!.slice(this.prefix.length), size: row.Size!, etag: row.ETag!, updatedAt: row.LastModified!.getTime(),
+    }));
     return { items, ...(page.NextContinuationToken && { cursor: encodeCursor(page.NextContinuationToken) }) };
   }
 

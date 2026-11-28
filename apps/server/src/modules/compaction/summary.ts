@@ -1,4 +1,4 @@
-import type { CompactOptions, Message, TextModel } from "@botyard/core";
+import { MAX_CONVERSATION_BOTS, type CompactOptions, type Message, type TextModel } from "@botyard/core";
 import { HttpError, need, type AppContext } from "../../context.ts";
 import { getBot, messageText } from "../chat/store.ts";
 import { attachmentTokens } from "../chat/attachmentCost.ts";
@@ -35,7 +35,8 @@ interface Entry { speaker: string; text: string }
 
 export async function speakerNames(ctx: AppContext, ids: string[]) {
   const names = new Map<string, string>();
-  await Promise.all(ids.map(async id => {
+  // A conversation stored before the cap may name more bots; one read each is enough for the cap.
+  await Promise.all(ids.slice(0, MAX_CONVERSATION_BOTS).map(async id => {
     const bot = await getBot(ctx, id);
     if (bot) names.set(id, bot.name);
   }));

@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, it } from "vitest";
-import { createTestApp } from "./app.ts";
+import { API_BODY_LIMIT, createTestApp } from "./app.ts";
+import { createAuthModule } from "./modules/auth/index.ts";
 
 describe("server skeleton", async () => {
   const { app, close } = await createTestApp();
@@ -78,5 +79,41 @@ describe("hardening", () => {
     const memory = await createApp({ ...stores(), config: { documents: "memory", secretKey: "", env: {} } });
     expect(memory.ctx.config.secretKey).toBe("botyard-development-secret-key-do-not-use-in-production");
     await memory.close();
+  });
+});
+
+describe("request bodies", () => {
+  /** A stream of `total` bytes with no Content-Length; counts how much the server pulled. */
+  function stream(total: number) {
+    const chunk = new Uint8Array(64 * 1024).fill(0x20);
+    const counter = { pulled: 0 };
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (counter.pulled >= total) return controller.close();
+        controller.enqueue(chunk);
+        counter.pulled += chunk.length;
+      },
+    });
+    return { body, counter };
+  }
+
+  it("refuses an /api body over 1 MiB before sign-in, without reading the rest", async () => {
+    const { app, close } = await createTestApp({ modules: [createAuthModule({ passwordCost: 2 ** 10 })], testDefaultViewer: null });
+    try {
+      const { body, counter } = stream(64 * 1024 * 1024);
+      // @ts-expect-error Node's fetch needs `duplex` for a streamed body
+      const streamed = await app.request("/api/auth/login", { method: "POST", headers: { "content-type": "application/json" }, body, duplex: "half" });
+      expect(streamed.status).toBe(413);
+      expect(await streamed.json()).toEqual({ error: { code: "body_too_large", message: "The request is too large. The server accepts at most 1 MiB." } });
+      expect(counter.pulled).toBeLessThan(2 * 1024 * 1024);
+      const declared = await app.request("/api/users", { method: "POST", headers: { "content-type": "application/json", "content-length": String(API_BODY_LIMIT + 1) }, body: "x".repeat(API_BODY_LIMIT + 1) });
+      expect(declared.status).toBe(413);
+      // Anything up to the limit reaches the route.
+      const small = await app.request("/api/auth/login", { method: "POST", headers: { "content-type": "application/json" }, body: "{" + " ".repeat(API_BODY_LIMIT - 2) + "}" });
+      expect(small.status).toBe(400);
+      expect((await small.json()).error.code).toBe("invalid_request");
+    } finally {
+      await close();
+    }
   });
 });

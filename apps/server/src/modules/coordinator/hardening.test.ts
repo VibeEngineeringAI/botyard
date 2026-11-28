@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
-import { afterEach, expect, it } from "vitest";
-import { ComputerSpec, CoordinatorPolicy, MemoryObjectStore, keys, type Computer, type ComputerEvent } from "@botyard/core";
+import { afterEach, expect, it, vi } from "vitest";
+import { ComputerSpec, CoordinatorPolicy, MemoryDocumentStore, MemoryObjectStore, keys, type Computer, type ComputerEvent } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
+import { Coordinator, coordinatorLimits, maxLeases } from "./coordinator.ts";
 import { coordinatorModule } from "./index.ts";
 import { MockProvider } from "./mock.ts";
 
@@ -101,8 +102,10 @@ it("stores snapshots compressed with a checksum and refuses a tampered, oversize
   const saved = (await objects.head(key))!;
   const original = Buffer.from(await (await objects.get(key))!.bytes());
   const image = zstdDecompressSync(original);
-  // The checksum is the image's, whatever way it is stored.
-  expect(saved.metadata).toEqual({ encoding: "zstd", sha256: sha256(image) });
+  // The checksum is of the stored bytes, and is kept on the record that names the object.
+  expect(saved.metadata).toEqual({ encoding: "zstd" });
+  const record = await t.server.ctx.docs.get<{ lastSnapshot: { storedSha256?: string } }>(keys.workspace, keys.computer(lease.computerId));
+  expect(record!.data.lastSnapshot.storedSha256).toBe(sha256(original));
   expect(stopped.lastSnapshot).toMatchObject({ bytes: image.length, storedBytes: original.length });
   const folder = join(t.server.ctx.config.dataDir, "computers", lease.computerId);
   const refused = async (message: string) => {
@@ -138,6 +141,10 @@ it("stores snapshots compressed with a checksum and refuses a tampered, oversize
   expect(Buffer.from(await again.readFile("note")).toString()).toBe("original");
   await again.release();
   await t.service.stop(lease.computerId, { snapshot: false });
+  // A snapshot from before: the image's checksum in the object's metadata, none on the record.
+  const { storedSha256: _recorded, ...legacySnapshot } = record!.data.lastSnapshot;
+  const current = (await t.server.ctx.docs.get<Record<string, unknown>>(keys.workspace, keys.computer(lease.computerId)))!;
+  await t.server.ctx.docs.put(keys.workspace, current.sk, { ...current.data, lastSnapshot: legacySnapshot });
   await put(image, { sha256: sha256(image) });
   await rm(folder, { recursive: true });
   const legacy = await t.service.acquire("a", { holder: "test" });
@@ -215,9 +222,10 @@ it("hides lease holders, hosts and other people's ids from members, and lets onl
   const t = await setup();
   await t.bot("owned", {}, "usr_owner");
   const lease = await t.service.acquire("owned", { holder: "chat:conv_secret123" });
-  await t.server.ctx.docs.put(keys.computerEvents, keys.computerEvent("evt_zzzz"), {
+  const planted = {
     id: "evt_zzzz", computerId: lease.computerId, botId: "owned", type: "lease-expired", at: t.now(), detail: "chat:conv_secret123",
-  } satisfies ComputerEvent);
+  } satisfies ComputerEvent;
+  for (const pk of [keys.computerEvents, keys.computerEventsOf(lease.computerId)]) await t.server.ctx.docs.put(pk, keys.computerEvent(planted.id), planted);
 
   const member = t.as("usr_other");
   const list = await (await t.call("computers", { headers: member })).json() as { items: Computer[] };
@@ -227,6 +235,7 @@ it("hides lease holders, hosts and other people's ids from members, and lets onl
   expect(list.items[0]!.leases[0]!.holder).toBe("in-use");
   expect(JSON.stringify(await (await t.call(`computers/${lease.computerId}`, { headers: member })).json())).not.toContain("conv_secret123");
   const events = JSON.stringify(await (await t.call(`computers/events?computerId=${lease.computerId}`, { headers: member })).json());
+  expect(events).toContain("evt_zzzz");
   expect(events).not.toContain("conv_secret123");
   expect(events).not.toContain("lease_");
   // Admins still see everything.
@@ -250,4 +259,162 @@ it("hides lease holders, hosts and other people's ids from members, and lets onl
   const unowned = await t.service.acquire("shared", { holder: "test" });
   expect((await t.call(`computers/${unowned.computerId}/stop`, { method: "POST", headers: member, body: { force: true } })).status).toBe(403);
   expect((await t.call(`computers/${unowned.computerId}/stop`, { method: "POST", headers: t.as("usr_admin", "admin"), body: { force: true, snapshot: false } })).status).toBe(200);
+});
+
+it("lets only the bot's creator or an admin save a running computer's disk", async () => {
+  const t = await setup();
+  await t.bot("owned", {}, "usr_owner");
+  const computer = await t.service.start("owned");
+  const snapshot = (userId: string, role: "admin" | "member" = "member") =>
+    t.call(`computers/${computer.id}/snapshot`, { method: "POST", headers: t.as(userId, role) });
+  const denied = await snapshot("usr_other");
+  expect(denied.status).toBe(403);
+  expect(await denied.json()).toEqual({ error: { code: "not_owner", message: "Only the bot's creator or an admin can save a running computer's disk." } });
+  expect((await t.service.get(computer.id))?.lastSnapshot).toBeUndefined();
+  expect((await snapshot("usr_owner")).status).toBe(200);
+  expect((await snapshot("usr_admin", "admin")).status).toBe(200);
+});
+
+it("copies a running computer's disk only when the copy leaves the free-space floor", async () => {
+  // The mock stands in for a provider with real disks; only those are held to the floor.
+  const real = Object.assign(new MockProvider(), { name: "unkernel" as const });
+  const dataDir = await mkdtemp(join(tmpdir(), "botyard-hardening-"));
+  dirs.push(dataDir);
+  const server = await createTestApp({ modules: [], config: { dataDir, hostId: "one", env: {} } });
+  apps.push(server);
+  const limits = { ...coordinatorLimits({}), minFreeMiB: 0 };
+  const service = new Coordinator(server.ctx, real, limits);
+  await service.initialize();
+  try {
+    await server.ctx.docs.put(keys.workspace, keys.bot("a"), { id: "a", name: "a", computer: ComputerSpec.parse({}) });
+    const lease = await service.acquire("a", { holder: "test" });
+    await lease.writeFile("note", "x".repeat(4096));
+    // More than any volume has free.
+    limits.minFreeMiB = 2 ** 40;
+    await expect(service.snapshot(lease.computerId)).rejects.toMatchObject({
+      code: "capacity", message: expect.stringMatching(/^Saving the disk of a running computer needs \d+ MiB of disk space, and the server has \d+ MiB left and keeps 1099511627776 MiB free\. An admin needs/),
+    });
+    expect(await readdir(join(dataDir, "computers", lease.computerId))).toEqual(["data.img"]);
+    limits.minFreeMiB = 0;
+    expect((await service.snapshot(lease.computerId)).lastSnapshot).toBeDefined();
+    await lease.release();
+  } finally { await service.shutdown(); }
+});
+
+it("keeps the newer local disk when the record of its snapshot could not be saved", async () => {
+  const objects = new MemoryObjectStore();
+  const t = await setup({}, objects);
+  await t.bot("a");
+  const docs = t.server.ctx.docs;
+  let lease = await t.service.acquire("a", { holder: "test" });
+  await lease.writeFile("note", "[1]");
+  await lease.release();
+  await t.service.stop(lease.computerId);
+  lease = await t.service.acquire("a", { holder: "test" });
+  await lease.writeFile("note", "[2]");
+  await lease.release();
+  // The store refuses the write that would name the new snapshot.
+  const first = (await t.service.get(lease.computerId))!.lastSnapshot!.key;
+  const transact = docs.transact.bind(docs);
+  const spy = vi.spyOn(docs, "transact").mockImplementation(async (pk, ops) => {
+    const naming = ops.some(op => op.type === "put" && ((op.data as Partial<Computer>).lastSnapshot?.key ?? first) !== first);
+    if (naming) throw new Error("The store is unavailable.");
+    return transact(pk, ops);
+  });
+  await expect(t.service.stop(lease.computerId)).rejects.toThrow("snapshot failed");
+  spy.mockRestore();
+  const again = await t.service.acquire("a", { holder: "test" });
+  expect(Buffer.from(await again.readFile("note")).toString()).toBe("[2]");
+  await again.release();
+});
+
+it("reserves room for a restored disk before restoring it", async () => {
+  // The mock stands in for a provider with real disks; only those are held to the floor.
+  const real = Object.assign(new MockProvider(), { name: "unkernel" as const });
+  const dataDir = await mkdtemp(join(tmpdir(), "botyard-hardening-"));
+  dirs.push(dataDir);
+  const server = await createTestApp({ modules: [], config: { dataDir, hostId: "one", env: {} } });
+  apps.push(server);
+  const limits = { ...coordinatorLimits({}), minFreeMiB: 0, maxDiskMiB: 2 ** 40 };
+  const service = new Coordinator(server.ctx, real, limits);
+  await service.initialize();
+  try {
+    const docs = server.ctx.docs;
+    await docs.put(keys.workspace, keys.bot("a"), { id: "a", name: "a", computer: ComputerSpec.parse({}) });
+    const lease = await service.acquire("a", { holder: "test" });
+    await lease.writeFile("note", "kept");
+    await lease.release();
+    await service.stop(lease.computerId);
+    await rm(join(dataDir, "computers", lease.computerId), { recursive: true });
+    // The record says the image is larger than any volume has free.
+    const record = (await docs.get<Computer>(keys.workspace, keys.computer(lease.computerId)))!;
+    await docs.put(keys.workspace, record.sk, { ...record.data, lastSnapshot: { ...record.data.lastSnapshot!, bytes: 2 ** 60 } });
+    await expect(service.acquire("a", { holder: "test" })).rejects.toMatchObject({
+      code: "boot_failed", message: expect.stringContaining("Restoring this computer's disk needs"),
+    });
+    const failed = (await docs.get<Computer>(keys.workspace, keys.computer(lease.computerId)))!;
+    await docs.put(keys.workspace, failed.sk, { ...failed.data, lastSnapshot: record.data.lastSnapshot });
+    const again = await service.acquire("a", { holder: "test" });
+    expect(Buffer.from(await again.readFile("note")).toString()).toBe("kept");
+    await again.release();
+  } finally { await service.shutdown(); }
+});
+
+it("caps the commands one person, and one computer, runs at once through the exec route", async () => {
+  const t = await setup({ BOTYARD_COMPUTER_EXEC_PER_PERSON: "2", BOTYARD_COMPUTER_EXEC_PER_COMPUTER: "3" });
+  await t.bot("a");
+  await t.bot("b");
+  const computer = (await t.service.start("a")).id;
+  const exec = (userId: string, command = "sleep 0.3", id = computer) =>
+    t.call(`computers/${id}/exec`, { method: "POST", headers: t.as(userId), body: { command } });
+  const running = [exec("usr_x"), exec("usr_x")];
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const third = await exec("usr_x", "true", (await t.service.start("b")).id);
+  expect(third.status).toBe(429);
+  expect((await third.json()).error.message).toBe("You already have 2 commands running. Wait for one to finish.");
+  // The lease names the person, for admins.
+  expect((await t.service.get(computer))!.leases.map(lease => lease.holder)).toEqual(["api:exec:usr_x", "api:exec:usr_x"]);
+  running.push(exec("usr_y"));
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const full = await exec("usr_z", "true");
+  expect(full.status).toBe(429);
+  expect((await full.json()).error.message).toBe("This computer is already running 3 commands. Wait for one to finish.");
+  for (const response of await Promise.all(running)) expect(response.status).toBe(200);
+  // Finished commands free their places.
+  expect((await exec("usr_x", "true")).status).toBe(200);
+  expect((await exec("usr_z", "true")).status).toBe(200);
+});
+
+it("holds at most a fixed number of leases on one computer", async () => {
+  const t = await setup();
+  await t.bot("a");
+  const leases = [];
+  for (let i = 0; i < maxLeases; i++) leases.push(await t.service.acquire("a", { holder: "test" }));
+  await expect(t.service.acquire("a", { holder: "test" })).rejects.toMatchObject({ code: "capacity", message: expect.stringContaining(`${maxLeases} times over`) });
+  await leases[0]!.release();
+  await (await t.service.acquire("a", { holder: "test" })).release();
+  for (const lease of leases.slice(1)) await lease.release();
+});
+
+it("clears the working copies a killed process left behind when the server starts, but not those of another host's computer", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "botyard-hardening-"));
+  dirs.push(dataDir);
+  const docs = new MemoryDocumentStore();
+  for (const id of ["cmp_here", "cmp_there", "cmp_gone"]) {
+    await mkdir(join(dataDir, "computers", id), { recursive: true });
+    for (const name of ["mock-disk.json", "mock-disk.json.etag", "mock-disk.json.snap_123", "mock-disk.json.new-77", "mock-disk.json.host_9"]) {
+      await writeFile(join(dataDir, "computers", id, name), "x");
+    }
+  }
+  const at = Date.now();
+  await docs.put(keys.workspace, "host#two", { session: "host_two", at });
+  await docs.put(keys.workspace, keys.computer("cmp_there"), {
+    id: "cmp_there", botId: "there", name: "there-01", state: "ready", provider: "mock", memoryMiB: 256, distro: "alpine",
+    leases: [], hostId: "two", createdAt: at, updatedAt: at,
+  } satisfies Computer);
+  const server = await createTestApp({ modules: [coordinatorModule(new MockProvider())], docs,
+    config: { dataDir, hostId: "one", env: { BOTYARD_COMPUTERS: "mock" } } });
+  apps.push(server);
+  for (const id of ["cmp_here", "cmp_gone"]) expect((await readdir(join(dataDir, "computers", id))).sort()).toEqual(["mock-disk.json", "mock-disk.json.etag"]);
+  expect(await readdir(join(dataDir, "computers", "cmp_there"))).toHaveLength(5);
 });

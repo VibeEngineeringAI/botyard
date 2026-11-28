@@ -217,6 +217,13 @@ export interface ObjectPutOptions {
   ifAbsent?: boolean;
 }
 
+/**
+ * A listed object. Listing gives what the backend returns in one listing call;
+ * `contentType` and `metadata` may be missing (S3 needs a request per object
+ * for them). Use `head` when they are needed.
+ */
+export type ObjectListItem = Pick<ObjectInfo, "key" | "size" | "etag" | "updatedAt"> & Partial<Pick<ObjectInfo, "contentType" | "metadata">>;
+
 export interface ObjectListOptions {
   limit?: number;
   cursor?: string;
@@ -230,7 +237,7 @@ export interface ObjectStore {
   /** Resolves true when an object was removed, false when there was none. */
   delete(key: string): Promise<boolean>;
   /** Keys starting with `prefix`, in ascending key order. */
-  list(prefix: string, options?: ObjectListOptions): Promise<{ items: ObjectInfo[]; cursor?: string }>;
+  list(prefix: string, options?: ObjectListOptions): Promise<{ items: ObjectListItem[]; cursor?: string }>;
   /** A time-limited URL for direct download or upload. Null when the backend cannot make one. */
   signedUrl(key: string, options: { method: "GET" | "PUT"; expiresInSeconds: number }): Promise<string | null>;
   ping(): Promise<void>;

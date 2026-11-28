@@ -10,6 +10,7 @@
  *   STOP_SK                          -> { holder, by, at }   someone asked for the turn of that holder to stop (expires)
  *   waitingKey(id)                   -> WaitingMessage       a message sent while a turn was running, until the turn takes it
  *   keys.messageParts(conv, id)      (object store)          parts of a message too large for a document
+ *   GONE_SK                          -> who took part in a deleted conversation, for a few minutes (expires)
  */
 import {
   ConditionFailedError,
@@ -218,9 +219,20 @@ export async function ownerOf(conversation: Participants, load: (id: string) => 
   return source ? ownerOf(source, load, depth + 1) : undefined;
 }
 
-/** Live events and anything else that needs the same rule by id. Missing conversations are visible to nobody. */
+/**
+ * Who took part in a deleted conversation (conversation partition), kept for a few minutes so the
+ * live event that announces the deletion still reaches them (`conversationVisibleTo`). Nothing they wrote is kept.
+ */
+const GONE_SK = "gone#conversation";
+const GONE_TTL_MS = 5 * 60_000;
+
+/**
+ * Live events and anything else that needs the same rule by id. A conversation deleted in the last
+ * few minutes stays visible to whoever could read it, so they hear that it is gone; it is never readable.
+ */
 export async function conversationVisibleTo(ctx: AppContext, viewer: Viewer, conversationId: string): Promise<boolean> {
-  const conversation = await getConversation(ctx, conversationId);
+  const conversation: Participants | null =
+    (await getConversation(ctx, conversationId)) ?? (await ctx.docs.get<Participants>(keys.messages(conversationId), GONE_SK))?.data ?? null;
   return Boolean(conversation && (await mayRead(conversation, viewer, (id) => getConversation(ctx, id))));
 }
 
@@ -296,7 +308,8 @@ async function commitChange(ctx: AppContext, id: string, change: ConversationCha
       throw error;
     }
     if (ops.length > 1 || delivering) scheduleInbox(ctx, id);
-    else if (message) ctx.events.publish({ type: "conversation.changed", conversationId: id });
+    // Only activity: who takes part did not change, so live-event filters need not check again.
+    else if (message) ctx.events.publish({ type: "conversation.changed", conversationId: id, messageOnly: true });
     return next;
   }
 }
@@ -331,6 +344,9 @@ export async function finishRunRetirement(ctx: AppContext, id: string) {
 
 export async function deleteConversation(ctx: AppContext, conversation: Conversation): Promise<void> {
   if (conversation.kind !== "run") await deleteTranscript(ctx, conversation.id);
+  const { kind, ownerId, memberIds, sourceConversationId } = conversation;
+  const gone: Participants = { kind, memberIds, ...(ownerId ? { ownerId } : {}), ...(sourceConversationId ? { sourceConversationId } : {}) };
+  await ctx.docs.put(keys.messages(conversation.id), GONE_SK, gone, { expiresAt: ctx.now() + GONE_TTL_MS });
   for (;;) {
     const doc = await ctx.docs.get<Conversation>(keys.workspace, keys.conversation(conversation.id));
     if (!doc) break;
@@ -368,7 +384,11 @@ export async function deleteConversation(ctx: AppContext, conversation: Conversa
 
 type StoredMessage = Message & { partsObject?: string };
 
-export async function putMessage(ctx: AppContext, message: Message, options: { lock?: TurnLock; updated?: boolean; touch?: boolean; version?: number; with?: TransactOp[] } = {}) {
+/**
+ * `fresh`: the message's id was just made, so it is written as new without first reading it
+ * (when it does exist after all, the write fails its condition and is retried the usual way).
+ */
+export async function putMessage(ctx: AppContext, message: Message, options: { lock?: TurnLock; updated?: boolean; touch?: boolean; version?: number; with?: TransactOp[]; fresh?: boolean } = {}) {
   let stored: StoredMessage = message;
   if (Buffer.byteLength(JSON.stringify(message)) > MAX_DOC_BYTES) {
     const partsObject = keys.messageParts(message.conversationId, newId("parts", ctx.now()));
@@ -378,7 +398,7 @@ export async function putMessage(ctx: AppContext, message: Message, options: { l
   const pk = keys.messages(message.conversationId);
   const sk = keys.message(message.id);
   for (let attempt = 0; ; attempt++) {
-    const current = await ctx.docs.get<StoredMessage>(pk, sk);
+    const current = attempt === 0 && options.fresh && options.version === undefined ? null : await ctx.docs.get<StoredMessage>(pk, sk);
     const version = options.version ?? current?.version;
     const data = current ? { ...stored, pinned: current.data.pinned } : stored;
     const write = { type: "put" as const, sk, data, condition: version === undefined ? "absent" as const : { version }, expiresAt: current?.expiresAt };
@@ -520,7 +540,7 @@ export async function recordMessage(ctx: AppContext, message: Message, options: 
       message = { ...message, id: alias?.data.id ?? ordered };
     }
   }
-  const { replacedApproval } = await putMessage(ctx, message, options);
+  const { replacedApproval } = await putMessage(ctx, message, { ...options, fresh: !options.updated });
   const pending = approvalOf(message);
   // Approval decisions and continuations hold the conversation turn lock.
   // On resolution an older message, including one from before inboxes existed,
@@ -705,7 +725,7 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
     }, (error) => ctx.log("chat", "could not look for a stop request", { conversationId, error: String(error) }));
   };
   const unsubscribe = ctx.events.subscribe((event) => {
-    if (event.type === "conversation.changed" && event.conversationId === conversationId) checkStop();
+    if (event.type === "conversation.changed" && event.conversationId === conversationId && !event.messageOnly) checkStop();
   });
   const renew = setInterval(() => {
     write(false).then(checkStop, (error) => {

@@ -267,6 +267,15 @@ describe("Composer attachments", () => {
     expect((await screen.findByRole("alert")).textContent).toMatch(/^big\.pdf is too big to attach \(\d+ KB\)\. Messages can carry about \d+ KB more\.$/);
   });
 
+  it("attaches at most the files the server takes in one message", async () => {
+    render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
+    const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+    await userEvent.upload(input, Array.from({ length: 11 }, (_, i) => textFile(`f${i}.txt`, "x")));
+    expect((await screen.findByRole("alert")).textContent).toBe("f10.txt wasn't attached. A message can carry at most 10 files.");
+    expect(screen.getByText("f9.txt")).toBeTruthy();
+    expect(screen.queryByText("f10.txt")).toBeNull();
+  });
+
   it("measures files added at the same time against one budget", async () => {
     render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
     const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;

@@ -13,12 +13,12 @@ export const PICTURE_ACCEPT = "image/png,image/jpeg,image/webp";
  * they have none. `own` reads the signed-in person's picture; anyone else's
  * is admin-only on the server.
  */
-export function usePicture(user: Pick<PublicUser, "id" | "picture">, own: boolean): string | undefined {
+export function usePicture(user: Pick<PublicUser, "id" | "picture">, own: boolean, cachedOnly = false): string | undefined {
   const pictureId = user.picture?.id;
   const picture = useQuery({
     queryKey: qk.auth.picture(user.id, pictureId ?? "none"),
     queryFn: () => (own ? api.auth.picture(pictureId!) : api.users.picture(user.id, pictureId!)),
-    enabled: Boolean(pictureId),
+    enabled: Boolean(pictureId) && !cachedOnly,
     // A picture never changes under its id.
     staleTime: Infinity,
     retry: false,

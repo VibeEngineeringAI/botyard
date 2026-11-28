@@ -45,7 +45,7 @@ function renderBrowse(search: BrowseSearch = {}) {
 
 describe("BrowsePage", () => {
   it("shows cards with install state, type, and a marker on third-party items", async () => {
-    serve();
+    const server = serve();
     renderBrowse();
     const grid = await screen.findByRole("list", { name: "Marketplace items" });
     const card = (name: string) => within(grid).getByRole("link", { name }).closest("article") as HTMLElement;
@@ -56,8 +56,8 @@ describe("BrowsePage", () => {
     expect(within(card("Code review kit")).getByRole("link", { name: "Install Code review kit" }).textContent).toBe("Install bundle");
     expect(within(card("Remote thing")).getByText("registry.example.com")).toBeTruthy();
     expect(within(card("GitHub")).queryByText(/^from/)).toBeNull();
-    // The list summary has no member count, so a bundle card reads it from the item's detail.
-    expect(await within(card("Code review kit")).findByText("Bundle · 3")).toBeTruthy();
+    expect(within(card("Code review kit")).getByText("Bundle")).toBeTruthy();
+    expect(server.calls.filter((call) => call.url.pathname.startsWith("/api/marketplace/items/"))).toHaveLength(0);
   });
 
   it("builds category chips from the items and puts the choice in the URL", async () => {

@@ -26,7 +26,11 @@ function subscribe(l: () => void) {
   };
 }
 
-/** The current time, re-rendering every second while mounted. */
-export function useNow(): number {
-  return useSyncExternalStore(subscribe, () => (timer ? now : Date.now()));
+const idleSubscribe = () => () => {};
+const idleSnapshot = () => 0;
+const clockSnapshot = () => now;
+
+/** Idle rows do not subscribe to the clock. */
+export function useNow(active = true): number {
+  return useSyncExternalStore(active ? subscribe : idleSubscribe, active ? clockSnapshot : idleSnapshot);
 }

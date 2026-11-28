@@ -20,6 +20,8 @@
  * grain, so a year is twelve small queries rather than every day of it.
  */
 import {
+  assertTransact,
+  MAX_TRANSACT_OPS,
   callPrice,
   ConditionFailedError,
   idTime,
@@ -29,7 +31,7 @@ import {
   USAGE_BUCKETS,
   USAGE_DIMENSIONS,
   type Conversation,
-  type Doc,
+  type Condition,
   type ModelProfile,
   type RoutingDecision,
   type TransactOp,
@@ -222,6 +224,99 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
     return ownerId ? { ...decision, ownerId } : decision;
   }
 
+  type Contribution = {
+    marker: string;
+    at: number;
+    day: string;
+    delta: Tally;
+    owner: Pick<CellDoc, "userId" | "botId">;
+    cells: { sk: string; key: CellKey; expiresAt?: number }[];
+    subjects: string[];
+    resolve: (added: boolean) => void;
+    reject: (error: unknown) => void;
+  };
+  const queues = new Map<string, Contribution[]>();
+
+  async function commit(pk: string, batch: Contribution[]) {
+    try {
+      for (let attempt = 1; batch.length; attempt++) {
+        const cellKeys = new Set(batch.flatMap(item => item.cells.map(cell => cell.sk)));
+        const subjectKeys = new Set(batch.flatMap(item => item.subjects));
+        const cells = new Map<string, CellDoc>();
+        const subjects = new Map<string, SubjectDoc>();
+        const conditions = new Map<string, Condition>();
+        async function read<T>(sk: string, into: Map<string, T>) {
+          const doc = await ctx.docs.get<T>(pk, sk);
+          conditions.set(sk, doc ? { version: doc.version } : "absent");
+          if (doc) into.set(sk, doc.data);
+        }
+        await Promise.all([...Array.from(cellKeys, sk => read(sk, cells)), ...Array.from(subjectKeys, sk => read(sk, subjects))]);
+        const puts = new Map<string, TransactOp>();
+        for (const item of batch) {
+          puts.set(item.marker, { type: "put", sk: item.marker, data: { at: item.at }, condition: "absent", expiresAt: item.at + retentionDays * DAY });
+          for (const { sk, key, expiresAt } of item.cells) {
+            const data = withCell(cells.get(sk), item.owner, key, item.delta);
+            cells.set(sk, data);
+            puts.set(sk, { type: "put", sk, data, condition: conditions.get(sk)!, ...(expiresAt !== undefined && { expiresAt }) });
+          }
+          for (const sk of item.subjects) {
+            const data = withDay(subjects.get(sk), item.day, item.delta);
+            subjects.set(sk, data);
+            puts.set(sk, { type: "put", sk, data, condition: conditions.get(sk)! });
+          }
+        }
+        const ops = [...puts.values()];
+        try {
+          assertTransact(ops);
+        } catch (error) {
+          // Existing cells can be large. Split before sending any oversized write,
+          // isolating a single invalid contribution from its neighbours.
+          if (batch.length === 1) throw error;
+          const half = Math.floor(batch.length / 2);
+          await commit(pk, batch.slice(0, half));
+          await commit(pk, batch.slice(half));
+          return;
+        }
+        try {
+          await ctx.docs.transact(pk, ops);
+          for (const item of batch) item.resolve(true);
+          return;
+        } catch (error) {
+          if (!(error instanceof ConditionFailedError)) throw error;
+          const markers = await Promise.all(batch.map(item => ctx.docs.get(pk, item.marker)));
+          batch = batch.filter((item, i) => {
+            if (!markers[i]) return true;
+            item.resolve(false);
+            return false;
+          });
+          if (attempt >= COUNT_ATTEMPTS) throw error;
+          if (batch.length) await new Promise(resolve => setTimeout(resolve, Math.min(250, 4 * 2 ** attempt) * Math.random()));
+        }
+      }
+    } catch (error) {
+      for (const item of batch) item.reject(error);
+    }
+  }
+
+  async function flush(pk: string, pending: Contribution[]) {
+    while (pending.length) {
+      const keys = new Set<string>();
+      let size = 0;
+      for (const item of pending) {
+        // A repeated id needs its own result: its marker will already exist
+        // if the preceding batch commits.
+        if (keys.has(item.marker)) break;
+        keys.add(item.marker);
+        for (const cell of item.cells) keys.add(cell.sk);
+        for (const subject of item.subjects) keys.add(subject);
+        if (keys.size > MAX_TRANSACT_OPS) break;
+        size++;
+      }
+      await commit(pk, pending.splice(0, size));
+    }
+    queues.delete(pk);
+  }
+
   /**
    * Adds a stored decision to the totals. Resolves false when it was already
    * counted. Safe to call for the same decision from any number of processes.
@@ -249,34 +344,17 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
     ];
     const subjectTargets = [keys.usageBot(decision.botId), ...(userId ? [keys.usageUser(userId)] : [])];
 
-    for (let attempt = 1; ; attempt++) {
-      const [cellDocs, subjectDocs] = await Promise.all([
-        Promise.all(cellTargets.map((target) => ctx.docs.get<CellDoc>(pk, target.sk))),
-        Promise.all(subjectTargets.map((sk) => ctx.docs.get<SubjectDoc>(pk, sk))),
-      ]);
-      const unchanged = (doc: Doc | null) => (doc ? { version: doc.version } : ("absent" as const));
-      const ops: TransactOp[] = [
-        { type: "put", sk: marker, data: { at: decision.at }, condition: "absent", expiresAt: decision.at + retentionDays * DAY },
-        ...cellTargets.map((target, index): TransactOp => ({
-          type: "put",
-          sk: target.sk,
-          data: withCell(cellDocs[index]?.data, owner, target.key, delta),
-          condition: unchanged(cellDocs[index]!),
-          ...("expiresAt" in target ? { expiresAt: target.expiresAt } : {}),
-        })),
-        ...subjectTargets.map((sk, index): TransactOp => ({ type: "put", sk, data: withDay(subjectDocs[index]?.data, day, delta), condition: unchanged(subjectDocs[index]!) })),
-      ];
-      try {
-        await ctx.docs.transact(pk, ops);
-        return true;
-      } catch (error) {
-        if (!(error instanceof ConditionFailedError)) throw error;
-        // Either someone counted this decision, or another call changed one of the totals first.
-        if (await ctx.docs.get(pk, marker)) return false;
-        if (attempt >= COUNT_ATTEMPTS) throw error;
-        await new Promise((resolve) => setTimeout(resolve, Math.min(250, 4 * 2 ** attempt) * Math.random()));
+    return new Promise<boolean>((resolve, reject) => {
+      let pending = queues.get(pk);
+      if (!pending) {
+        const queue: Contribution[] = [];
+        queues.set(pk, queue);
+        pending = queue;
+        // Coalesce this turn's arrivals and those received during each commit.
+        setImmediate(() => { void flush(pk, queue); });
       }
-    }
+      pending.push({ marker, at: decision.at, day, delta, owner, cells: cellTargets, subjects: subjectTargets, resolve, reject });
+    });
   }
 
   /** Counts every stored decision of these UTC days that is not in the totals yet. Returns how many it added. */

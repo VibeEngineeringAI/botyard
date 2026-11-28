@@ -248,8 +248,15 @@ it("coalesces delivery while messages commit and announces completion after read
     expect(h.events.filter(e => e.type === "conversation.changed")).toHaveLength(0);
   } finally { unblock(); }
   await inboxIdle(h.ctx);
-  expect(h.events.filter(e => e.type === "conversation.changed")).toEqual([{ type: "conversation.changed", conversationId: id }]);
+  // Messages only: who may read it is as it was, so event filters keep what they know.
+  expect(h.events.filter(e => e.type === "conversation.changed")).toEqual([{ type: "conversation.changed", conversationId: id, messageOnly: true }]);
   expect(await entry("a", id)).toMatchObject({ unread: 3 });
+
+  // A change of members is announced without the flag, so every filter checks again.
+  h.events.length = 0;
+  await changeConversation(h.ctx, id, current => ({ ...current, memberIds: ["b"] }));
+  await inboxIdle(h.ctx);
+  expect(h.events.filter(e => e.type === "conversation.changed")).toEqual([{ type: "conversation.changed", conversationId: id }]);
 });
 
 it("announces completed retry delivery even when the originating request has finished", async () => {
@@ -268,7 +275,7 @@ it("announces completed retry delivery even when the originating request has fin
   await retryDeliveries(h.ctx);
   await retryDeliveries(h.ctx);
   expect(await entry("service", id)).toMatchObject({ unread: 1 });
-  expect(h.events).toEqual([{ type: "conversation.changed", conversationId: id }]);
+  expect(h.events).toEqual([{ type: "conversation.changed", conversationId: id, messageOnly: true }]);
 });
 
 it("recovers a transcript-only write through a replay or approval edit, independent of message order", async () => {

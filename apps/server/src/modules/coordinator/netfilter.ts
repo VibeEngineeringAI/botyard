@@ -49,6 +49,11 @@ const BLOCKED_V4 = [
   "203.0.113.0/24",
   "224.0.0.0/4", // multicast
   "240.0.0.0/4", // reserved, broadcast
+  // Cloud host services on public addresses. Metadata services elsewhere already fall in the
+  // ranges above: 169.254.169.254 (AWS, GCP, Azure IMDS, Oracle, DigitalOcean, Hetzner),
+  // 169.254.170.2 (AWS ECS credentials), 169.254.0.23 (Tencent), 100.100.100.200 (Alibaba, in
+  // carrier-grade NAT) and fd00:ec2::254 (AWS over IPv6, in unique-local).
+  "168.63.129.16/32", // Azure WireServer: VM agent, extension settings and health probes
 ];
 const BLOCKED_V6 = [
   "::/128", // unspecified
@@ -147,6 +152,8 @@ function embeddedV4(bytes: Bytes): Bytes | null {
 export interface NetPolicy {
   /** Why the address may not be reached, or null when it may. */
   check(address: string): string | null;
+  /** Whether the admin opened this address (by range, or as an allowed host's resolved address). */
+  allowed(address: string): boolean;
   /** Records the addresses an allowed host name resolved to. */
   noteResolved(name: string, addresses: string[]): void;
 }
@@ -177,6 +184,10 @@ export function createNetPolicy(spec: NetPolicySpec): NetPolicy {
       if (!bytes) return "not an IP address";
       return classify(bytes);
     },
+    allowed(address) {
+      const bytes = parseAddress(address);
+      return bytes !== null && allowed(bytes);
+    },
     noteResolved(name, addresses) {
       if (!hosts.has(name.toLowerCase().replace(/\.$/, ""))) return;
       for (const address of addresses) {
@@ -187,8 +198,8 @@ export function createNetPolicy(spec: NetPolicySpec): NetPolicy {
   };
 }
 
-/** Splits BOTYARD_COMPUTER_NET_ALLOW into ranges and host names, rejecting anything else. */
-export function parseNetAllow(value: string | undefined): Pick<NetPolicySpec, "allowRanges" | "allowHosts"> {
+/** Splits BOTYARD_COMPUTER_NET_ALLOW (or another allow-list in its syntax, named `name`) into ranges and host names, rejecting anything else. */
+export function parseNetAllow(value: string | undefined, name = "BOTYARD_COMPUTER_NET_ALLOW"): Pick<NetPolicySpec, "allowRanges" | "allowHosts"> {
   const allowRanges: string[] = [];
   const allowHosts: string[] = [];
   for (const raw of (value ?? "").split(",")) {
@@ -199,12 +210,12 @@ export function parseNetAllow(value: string | undefined): Pick<NetPolicySpec, "a
       // A range this wide would switch the filter off, cloud metadata and this server included.
       const narrowest = range.bytes.length === 4 ? 8 : 32;
       if (range.prefix < narrowest) {
-        throw new Error(`BOTYARD_COMPUTER_NET_ALLOW: ${entry} is too broad. Use /${narrowest} or narrower, and list only the hosts bots need.`);
+        throw new Error(`${name}: ${entry} is too broad. Use /${narrowest} or narrower, and list only the hosts bots need.`);
       }
       allowRanges.push(entry);
     }
     else if (/^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.?$/i.test(entry)) allowHosts.push(entry);
-    else throw new Error(`BOTYARD_COMPUTER_NET_ALLOW must list host names, addresses or CIDR ranges (got ${entry}).`);
+    else throw new Error(`${name} must list host names, addresses or CIDR ranges (got ${entry}).`);
   }
   return { allowRanges, allowHosts };
 }

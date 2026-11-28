@@ -36,6 +36,13 @@ const base = "/api/webhooks";
 const route = `${base}/:id` as const;
 const deliveries = `${route}/deliveries` as const;
 const detail = `${deliveries}/:deliveryId` as const;
+/**
+ * How often acknowledged deliveries whose enqueue was lost (the process
+ * stopped in between) are looked for. Each pass costs a query per endpoint.
+ * A sender that got an error retries and is enqueued by that retry, so this
+ * only covers a crash after the answer, where five minutes' delay is fine.
+ */
+export const RECOVERY_SWEEP_MS = 5 * 60_000;
 
 export default {
   name: "webhooks",
@@ -81,7 +88,7 @@ export default {
         .finally(() => {
           recovering = undefined;
         });
-    }, 30_000).unref();
+    }, RECOVERY_SWEEP_MS).unref();
     ctx.onShutdown(async () => {
       clearImmediate(startup);
       clearInterval(sweeper);

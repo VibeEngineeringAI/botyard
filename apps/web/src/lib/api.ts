@@ -344,6 +344,8 @@ export const api = {
     create: (input: ConversationInput) => post<Conversation>("/api/conversations", input),
     update: (id: string, input: ConversationPatch) => patch<Conversation>(`/api/conversations/${enc(id)}`, input),
     remove: (id: string) => del(`/api/conversations/${enc(id)}`),
+    /** A group member who did not start the chat leaves it. 409 for its owner, who deletes it instead. */
+    leave: (id: string) => post<Ok>(`/api/conversations/${enc(id)}/leave`),
     /**
      * Oldest first within a page. With `latest: true` the first page is the
      * newest messages and `cursor` pages older ones; without it `cursor` pages newer.

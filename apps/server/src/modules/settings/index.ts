@@ -37,13 +37,19 @@ export interface SettingsOptions {
   /** How often an open event stream re-checks that its session is still valid. */
   sessionCheckMs?: number;
   pingMs?: number;
+  /** A stream whose reader has fallen this many events behind is closed (the client reconnects and refetches). */
+  maxPendingEvents?: number;
+  /** Open event streams per session in one server process; opening one more closes the oldest. */
+  maxStreamsPerSession?: number;
 }
+
 
 /**
  * Decides which live events a viewer receives. Members never get admin-only
  * events; nobody but the service token gets another person's conversation
- * events. Participation is cached briefly; `conversation.changed` always
- * re-reads, because it is how a change of members is announced.
+ * events. Participation is cached briefly; `conversation.changed` re-reads,
+ * because it is how a change of members (or a deletion) is announced, unless
+ * it says it only announces a stored message (`messageOnly`).
  */
 export function eventFilter(ctx: AppContext, viewer: Viewer): (event: WorkspaceEvent) => Promise<boolean> {
   if (viewer.via === "service") return async () => true;
@@ -78,7 +84,7 @@ export function eventFilter(ctx: AppContext, viewer: Viewer): (event: WorkspaceE
     if (event.type === "inbox.read") return event.userId === viewer.userId;
     if (!CONVERSATION_EVENTS.has(event.type)) return true;
     const conversationId = (event as { conversationId: string }).conversationId;
-    return cached(`conv:${conversationId}`, event.type === "conversation.changed", async () => {
+    return cached(`conv:${conversationId}`, event.type === "conversation.changed" && !event.messageOnly, async () => {
       // The chat module owns the read rule (owners, members, runs, bot-to-bot chats). Without it, fall back to plain participation.
       const access = ctx.services.conversationAccess;
       if (access) return access.visibleTo(viewer, conversationId);
@@ -97,9 +103,13 @@ function forViewer(viewer: Viewer, event: WorkspaceEvent): WorkspaceEvent {
 export function createSettingsModule(options: SettingsOptions = {}): ServerModule {
   const sessionCheckMs = options.sessionCheckMs ?? 10_000;
   const pingMs = options.pingMs ?? 20_000;
+  const maxPending = options.maxPendingEvents ?? 100;
+  const maxStreams = options.maxStreamsPerSession ?? 8;
   return {
   name: "settings",
   setup(app, ctx) {
+    /** Open event streams by session, oldest first: each entry closes its stream. */
+    const streams = new Map<string, Set<() => void>>();
     // Public, so it answers load balancers; only admins learn how the server is built.
     app.get("/api/health", (c) => {
       if (optionalViewer(c)?.role !== "admin") return c.json({ ok: true, version: VERSION } satisfies Pick<Health, "ok" | "version">);
@@ -156,6 +166,23 @@ export function createSettingsModule(options: SettingsOptions = {}): ServerModul
           open = false;
           wake?.();
         };
+        /** Ends the response too: a write the reader never takes would otherwise wait forever. */
+        const drop = () => {
+          close();
+          stream.abort();
+        };
+        // The API token has no session; each signed-in session gets a few streams (a tab each).
+        let mine: Set<() => void> | undefined;
+        if (sessionId) {
+          mine = streams.get(sessionId);
+          if (!mine) streams.set(sessionId, (mine = new Set()));
+          mine.add(drop);
+          // A Set keeps insertion order: the first entries are the oldest streams.
+          for (const oldest of [...mine].slice(0, Math.max(0, mine.size - maxStreams))) {
+            mine.delete(oldest);
+            oldest();
+          }
+        }
         const sleep = (ms: number) =>
           new Promise<void>((resolve) => {
             const timer = setTimeout(resolve, ms);
@@ -166,10 +193,19 @@ export function createSettingsModule(options: SettingsOptions = {}): ServerModul
           });
         // Events are checked one at a time so they reach the client in the order they happened.
         let queue = Promise.resolve();
+        let pending = 0;
         const unsubscribe = ctx.events.subscribe((event) => {
+          if (!open) return;
+          // A reader that stopped reading would keep every later event here.
+          if (pending >= maxPending) return drop();
+          pending++;
           queue = queue.then(async () => {
-            if (!open || !(await allowed(event))) return;
-            await stream.writeSSE({ data: JSON.stringify(forViewer(viewer, event)) }).catch(close);
+            try {
+              if (!open || !(await allowed(event))) return;
+              await stream.writeSSE({ data: JSON.stringify(forViewer(viewer, event)) }).catch(close);
+            } finally {
+              pending--;
+            }
           });
         });
         let signedOut = false;
@@ -199,6 +235,10 @@ export function createSettingsModule(options: SettingsOptions = {}): ServerModul
         open = false;
         unsubscribe();
         stopWatching?.();
+        if (sessionId && mine) {
+          mine.delete(drop);
+          if (!mine.size && streams.get(sessionId) === mine) streams.delete(sessionId);
+        }
         await queue;
         // Tells the client to sign in again instead of reconnecting in a loop.
         if (signedOut) await stream.writeSSE({ event: "signed-out", data: "{}" }).catch(() => undefined);

@@ -80,8 +80,12 @@ describe("onAppWake", () => {
     setVisibility("visible");
     expect(wake).toHaveBeenLastCalledWith("visible");
 
+    resume?.();
+    expect(wake).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(2000);
     window.dispatchEvent(new Event("online"));
     expect(wake).toHaveBeenLastCalledWith("online");
+    vi.advanceTimersByTime(2000);
 
     resume?.();
     expect(wake).toHaveBeenLastCalledWith("resume");

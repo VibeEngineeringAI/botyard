@@ -22,11 +22,11 @@ import { HttpError, notFound, type AppContext, type ServerModule } from "../../c
 import { requireAdmin, sessionIdOf, viewerOf } from "../../lib/auth.ts";
 import { readJson, update } from "../../lib/http.ts";
 import { clearCookie, cookieValue, sessionCookie } from "../../lib/cookies.ts";
-import { clientAddress, loadAuthSettings, type AuthSettings } from "../../lib/security.ts";
+import { clientBucket, loadAuthSettings, type AuthSettings } from "../../lib/security.ts";
 import { createOidc, OidcError, type Identity, type Oidc } from "./oidc.ts";
 import { createHash } from "node:crypto";
 import { readPicture } from "./pictures.ts";
-import { DEFAULT_COST, hashPassword, needsRehash, randomToken, secretEquals, sha256, verifyPassword } from "./passwords.ts";
+import { configureHashing, DEFAULT_COST, hashPassword, needsRehash, randomToken, secretEquals, sha256, verifyPassword } from "./passwords.ts";
 import { createSessionStore, type SessionStore } from "./sessions.ts";
 import { countAttempt, countPasswordAttempt, resetPasswordAttempts } from "./throttle.ts";
 import {
@@ -95,6 +95,7 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
     async setup(app, ctx) {
       const settings = loadAuthSettings(ctx.config);
       const cost = options.passwordCost ?? DEFAULT_COST;
+      configureHashing(ctx.config.env);
       const sessions = createSessionStore(ctx, settings);
       ctx.services.auth = sessions;
       const oidc = settings.oidc ? createOidc(settings.oidc, ctx.now, options.fetch) : undefined;
@@ -134,7 +135,20 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
 
       app.post("/api/auth/setup", async (c) => {
         const input = await readJson(c, SetupInput);
-        await countAttempt(ctx, [{ kind: "setup-ip", value: clientAddress(c, settings), max: SETUP_ADDRESS_LIMIT }]);
+        await countAttempt(ctx, [{ kind: "setup-ip", value: clientBucket(c, settings), max: SETUP_ADDRESS_LIMIT }]);
+        const code = sha256(normalizeCode(input.code));
+        /** Throws unless setup is still open and `code` is one of its codes. */
+        const checkSetup = <D extends { data: SetupDoc }>(setup: D | null, anyUser: boolean): D => {
+          if (anyUser || !setup || setup.data.state !== "pending") {
+            throw new HttpError(409, "setup_done", "This workspace is already set up. Sign in instead.");
+          }
+          // Compare against every stored code without stopping at the first match.
+          const matches = setup.data.codes.map((entry) => secretEquals(code, entry.hash));
+          if (!matches.includes(true)) throw new HttpError(403, "invalid_setup_code", "The setup code is wrong. Use the code printed in the server log.");
+          return setup;
+        };
+        // Checked before hashing, so a caller without the code cannot make the server compute one.
+        checkSetup(await ctx.docs.get<SetupDoc>(keys.workspace, keys.authSetup), await anyUserExists(ctx));
         const now = ctx.now();
         const user: User = {
           id: newId("usr", now),
@@ -146,15 +160,8 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
           createdAt: now,
           updatedAt: now,
         };
-        const code = sha256(normalizeCode(input.code));
         await changeUsers(ctx, async (users) => {
-          const setup = await ctx.docs.get<SetupDoc>(keys.workspace, keys.authSetup);
-          if (users.length || !setup || setup.data.state !== "pending") {
-            throw new HttpError(409, "setup_done", "This workspace is already set up. Sign in instead.");
-          }
-          // Compare against every stored code without stopping at the first match.
-          const matches = setup.data.codes.map((entry) => secretEquals(code, entry.hash));
-          if (!matches.includes(true)) throw new HttpError(403, "invalid_setup_code", "The setup code is wrong. Use the code printed in the server log.");
+          const setup = checkSetup(await ctx.docs.get<SetupDoc>(keys.workspace, keys.authSetup), users.length > 0);
           return {
             ops: [{ type: "put", sk: keys.authSetup, data: { state: "done" } satisfies SetupDoc, condition: { version: setup.version } }, ...createUserOps(user)],
             result: true,
@@ -168,7 +175,7 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         if (!settings.localLogin) throw new HttpError(403, "local_login_disabled", `Sign in with ${settings.oidc?.name ?? "single sign-on"}.`);
         const input = await readJson(c, LoginInput);
         const email = normalizeEmail(input.email);
-        const address = clientAddress(c, settings);
+        const address = clientBucket(c, settings);
         await countPasswordAttempt(ctx, email, address);
         const doc = await findByEmail(ctx, email);
         let user = doc?.data;
@@ -226,7 +233,7 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
           if (!current.data.passwordHash) {
             throw new HttpError(400, "no_password", "Your account signs in through single sign-on. Ask an admin to set a password.");
           }
-          await countPasswordAttempt(ctx, current.data.email, clientAddress(c, settings));
+          await countPasswordAttempt(ctx, current.data.email, clientBucket(c, settings));
           if (!patch.currentPassword || !(await verifyPassword(patch.currentPassword, current.data.passwordHash))) {
             throw new HttpError(403, "wrong_password", "Your current password is wrong.");
           }
@@ -351,7 +358,7 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         if (redirect.kind === "app" && (challenge === undefined || !CHALLENGE.test(challenge))) {
           throw new HttpError(400, "challenge_required", "App sign-in needs a challenge: the base64url SHA-256 of a random verifier.");
         }
-        await countAttempt(ctx, [{ kind: "oidc-start-ip", value: clientAddress(c, settings), max: OIDC_START_ADDRESS_LIMIT }]);
+        await countAttempt(ctx, [{ kind: "oidc-start-ip", value: clientBucket(c, settings), max: OIDC_START_ADDRESS_LIMIT }]);
         let request;
         try {
           request = await provider.begin(callbackUrl);
@@ -560,6 +567,8 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
           return { ops, result: { before: doc.data, after: next } };
         });
         if (passwordHash || before.role !== after.role || (!before.disabled && after.disabled)) await sessions.endAllFor(id);
+        // A disabled person's routines and webhooks stop like a deleted person's. Enabling the account again does not restart them.
+        if (!before.disabled && after.disabled) await stopOwnedBy(id, "disabling");
         return c.json(publicUser(after));
       });
 
@@ -591,15 +600,20 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         // Their conversations stay (owner id kept); only the ability to sign in goes.
         await sessions.endAllFor(id);
         await dropPicture(id, removed.picture);
-        for (const hook of ctx.userDeletedHooks) {
-          try {
-            await hook(id);
-          } catch (error) {
-            ctx.log("auth", "Cleanup after deleting a user failed; their routines or webhooks may still be enabled.", { error: String(error) });
-          }
-        }
+        await stopOwnedBy(id, "deleting");
         return c.json({ ok: true });
       });
+
+      /** Runs the modules' hooks that stop what a person owns (routines, webhooks). One failing does not stop the others. */
+      async function stopOwnedBy(userId: string, after: "disabling" | "deleting") {
+        for (const hook of ctx.userDeletedHooks) {
+          try {
+            await hook(userId);
+          } catch (error) {
+            ctx.log("auth", `Cleanup after ${after} a user failed; their routines or webhooks may still be enabled.`, { error: String(error) });
+          }
+        }
+      }
     },
   };
 }

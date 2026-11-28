@@ -87,15 +87,16 @@ const spaceWarning = "The computer booted with its original data disk. Chromium 
 
 type BootKernel = (path: string, staged?: boolean) => Promise<KernelHandle>;
 
-async function checkOriginal(disk: string, boot: BootKernel, onUpgrade: () => void) {
+async function checkOriginal(disk: string, boot: BootKernel, onUpgrade: () => void, keepFreeBytes: number) {
   const kernel = await boot(disk);
   const check = await kernel.exec("sh", ["-ec", reconcile, "sh", "check"], { user: "root" });
   if (check.exitCode === 0) return { kernel };
   if (check.exitCode !== 42) return { kernel, warning: packageWarning };
 
   const [file, volume] = await Promise.all([stat(disk), statfs(disk)]);
-  // A sparse copy needs its allocated blocks plus room for the guest package writes.
-  const needed = Math.min(file.size, file.blocks * 512 + 900 * MiB);
+  // A sparse copy needs its allocated blocks plus room for the guest package writes, on top of
+  // what the server keeps free and has promised to other disk copies.
+  const needed = Math.min(file.size, file.blocks * 512 + 900 * MiB) + keepFreeBytes;
   if (volume.bavail * volume.bsize < needed) return { kernel, warning: spaceWarning };
   onUpgrade();
   await shutdown(kernel);
@@ -117,21 +118,24 @@ async function installOnCopy(kernel: KernelHandle) {
   return applied;
 }
 
-export async function upgradeAlpineDisk(disk: string, boot: BootKernel, onUpgrade: () => void) {
-  const original = await checkOriginal(disk, boot, onUpgrade);
+export async function upgradeAlpineDisk(disk: string, boot: BootKernel, onUpgrade: () => void, keepFreeBytes = 0): Promise<{ kernel: KernelHandle; warning?: string; upgraded?: boolean }> {
+  const original = await checkOriginal(disk, boot, onUpgrade, keepFreeBytes);
   if (original) return original;
 
   // The host lease covers the staged transaction. No failed transaction replaces the original.
   const staged = disk + ".chromium-upgrade";
   let warning: string | undefined;
+  let upgraded = false;
   try {
     await copyImage(disk, staged);
-    if (await installOnCopy(await boot(staged, true))) await rename(staged, disk);
-    else warning = packageWarning;
+    if (await installOnCopy(await boot(staged, true))) {
+      await rename(staged, disk);
+      upgraded = true;
+    } else warning = packageWarning;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "ENOSPC" && code !== "EDQUOT") throw error;
     warning = spaceWarning;
   } finally { await rm(staged, { force: true }); }
-  return { kernel: await boot(disk), warning };
+  return { kernel: await boot(disk), ...(warning ? { warning } : {}), ...(upgraded ? { upgraded } : {}) };
 }

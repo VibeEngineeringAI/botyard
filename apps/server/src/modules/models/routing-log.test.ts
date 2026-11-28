@@ -114,6 +114,9 @@ it("summarizes calls by tier and model and reuses the cached totals", async () =
   expect(await summary()).toEqual(totals);
   expect(query).not.toHaveBeenCalled();
   await service.record(decision(now - 10));
+  expect(await summary()).toEqual(totals);
+  expect(query.mock.calls.filter(([pk]) => pk.startsWith("routing#"))).toHaveLength(0);
+  now += 5000;
   expect((await summary()).decisions).toBe(7);
   expect((await app.app.request("/api/routing/summary?days=0")).status).toBe(400);
 });

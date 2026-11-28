@@ -345,7 +345,8 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
               Senders retry when they don't hear back in time, so the same event can arrive more than once. Each request carries a key that
               identifies the event. The first request with a key is stored and processed; any later request with the same key, within the
               time below, is answered with the first one's status and is <strong>not processed again</strong>, so the routine runs once per
-              event. Those repeats are counted on the delivery as duplicates.
+              event. Those repeats are counted on the delivery as duplicates. On an endpoint signed with HMAC or GitHub, a body that was
+              already accepted is also a duplicate within that time, whatever key it carries, so a copied request cannot be replayed.
             </p>
             <div className="grid grid-cols-1 gap-x-6 gap-y-5 min-[1000px]:grid-cols-2">
               <fieldset className="m-0 flex min-w-0 flex-col gap-2 border-0 p-0">

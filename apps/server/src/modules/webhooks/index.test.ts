@@ -630,3 +630,94 @@ it("stores only allow-listed headers and redacts anything that looks like a cred
   expect(JSON.stringify(request)).not.toContain("k-secret");
   expect(JSON.stringify(request)).not.toContain("k-dropped");
 });
+
+it.each(["hmac-sha256", "github"] as const)("refuses a captured %s request replayed with a fresh key within the duplicate window", async (scheme) => {
+  const { create, send, drain, run, advance } = await setup();
+  const endpoint = await create({ signature: { scheme }, secret: signingKey });
+  const body = '{"action":"deploy production"}';
+  const mac = createHmac("sha256", signingKey).update(body).digest("hex");
+  const signature: Record<string, string> = scheme === "github" ? { "x-hub-signature-256": `sha256=${mac}` } : { "x-signature": mac };
+  const keyHeader = scheme === "github" ? "x-github-delivery" : "idempotency-key";
+  const first = await send(endpoint.id, body, { ...signature, [keyHeader]: "original" });
+  expect(first.status).toBe(202);
+  const original = await first.json() as WebhookAck;
+  for (const key of ["replay-1", "replay-2"]) {
+    const replay = await send(endpoint.id, body, { ...signature, [keyHeader]: key });
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({ status: "duplicate", deliveryId: original.deliveryId, idempotencyKey: "original" });
+  }
+  expect((await send(endpoint.id, body, signature)).status).toBe(200);
+  await drain();
+  expect(run).toHaveBeenCalledTimes(1);
+  // A different event is accepted as usual.
+  const other = '{"action":"deploy staging"}';
+  const otherMac = createHmac("sha256", signingKey).update(other).digest("hex");
+  expect((await send(endpoint.id, other, scheme === "github" ? { "x-hub-signature-256": `sha256=${otherMac}`, [keyHeader]: "next" } : { "x-signature": otherMac, [keyHeader]: "next" })).status).toBe(202);
+  // After the endpoint's duplicate window (a day by default), the same body is a new event: a sender that posts a
+  // fixed signed body for each deploy keeps working.
+  advance(25 * 3_600_000);
+  expect((await send(endpoint.id, body, { ...signature, [keyHeader]: "next-day" })).status).toBe(202);
+});
+
+it("remembers a signed body for as long as the endpoint's duplicate window says", async () => {
+  const { create, send, advance } = await setup();
+  const endpoint = await create({ signature: { scheme: "hmac-sha256" }, secret: signingKey, idempotency: { source: "header", ttlSeconds: 30 * 86_400 } });
+  const body = '{"action":"deploy production"}';
+  const signature = { "x-signature": createHmac("sha256", signingKey).update(body).digest("hex") };
+  expect((await send(endpoint.id, body, { ...signature, "idempotency-key": "original" })).status).toBe(202);
+  advance(25 * 86_400_000);
+  expect((await send(endpoint.id, body, { ...signature, "idempotency-key": "replay" })).status).toBe(200);
+});
+
+it("accepts one of several concurrent replays of a signed body with different keys", async () => {
+  const { signed, sendSigned, drain, run } = await setup();
+  const endpoint = await signed();
+  const answers = await Promise.all(Array.from({ length: 8 }, (_, i) => sendSigned(endpoint.id, '{"id":"same"}', { "idempotency-key": `key-${i}` })));
+  const statuses = answers.map((res) => res.status).sort();
+  expect(statuses).toEqual([200, 200, 200, 200, 200, 200, 200, 202]);
+  const ids = new Set(await Promise.all(answers.map(async (res) => (await res.json() as WebhookAck).deliveryId)));
+  expect(ids.size).toBe(1);
+  await drain();
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+it("answers 404 for an endpoint whose creator is disabled or deleted, and refuses its queued deliveries", async () => {
+  const { ctx, signed, sendSigned, drain, run, delivery } = await setup();
+  const now = ctx.now();
+  const member = (disabled: boolean) => ({ id: "usr_m", email: "m@example.test", name: "M", role: "member", disabled, createdAt: now, updatedAt: now });
+  await ctx.docs.put(keys.workspace, keys.user("usr_m"), member(false));
+  const endpoint = await signed();
+  // Owned by the member, as if they had created it.
+  const doc = await ctx.docs.get<Record<string, unknown>>(keys.workspace, keys.hook(endpoint.id));
+  await ctx.docs.put(keys.workspace, keys.hook(endpoint.id), { ...doc!.data, createdBy: "usr_m" });
+  const queued = await sendSigned(endpoint.id, '{"id":"queued"}');
+  expect(queued.status).toBe(202);
+  const { deliveryId } = await queued.json() as WebhookAck;
+  await ctx.docs.put(keys.workspace, keys.user("usr_m"), member(true));
+  expect((await sendSigned(endpoint.id, '{"id":"later"}')).status).toBe(404);
+  await drain();
+  expect(run).not.toHaveBeenCalled();
+  expect(await delivery(endpoint.id, deliveryId)).toMatchObject({ status: "failed", error: "The account of the person who created this webhook is disabled." });
+  await ctx.docs.delete(keys.workspace, keys.user("usr_m"));
+  expect((await sendSigned(endpoint.id, '{"id":"gone"}')).status).toBe(404);
+});
+
+it("looks for lost enqueues every five minutes, not every thirty seconds", async () => {
+  vi.useFakeTimers();
+  try {
+    const { ctx, signed } = await setup();
+    await signed();
+    let queries = 0;
+    const query = ctx.docs.query.bind(ctx.docs);
+    // Only the webhook module's own reads (the event bus and the queue poll the store too).
+    ctx.docs.query = ((...args: Parameters<typeof query>) => {
+      if (args[0].startsWith("hook#") || args[1]?.prefix === keys.hook("")) queries++;
+      return query(...args);
+    }) as typeof ctx.docs.query;
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    // One endpoint: the endpoint list plus its pending markers, 12 times an hour (was 120 times).
+    expect(queries).toBe(24);
+  } finally {
+    vi.useRealTimers();
+  }
+});

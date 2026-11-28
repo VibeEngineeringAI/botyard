@@ -1,6 +1,6 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQueries, useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
-import type { Bot } from "@botyard/core";
+import type { Bot, Computer } from "@botyard/core";
 import { api } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import type { ConversationRef } from "./model.ts";
@@ -12,17 +12,22 @@ export function useBotMap() {
   return { ...query, bots: query.data?.items ?? [], byId };
 }
 
-/**
- * Conversation titles and kinds by id, including routine-run conversations, so lease
- * holders like `chat:<id>` can be shown by name. The keys sit under
- * `qk.conversations.list`, so live events refresh them.
- */
-export function useConversationRefs(): ReadonlyMap<string, ConversationRef> {
-  const chats = useQuery({ queryKey: qk.conversations.list, queryFn: () => api.conversations.list() });
-  const runs = useQuery({ queryKey: [...qk.conversations.list, "run"], queryFn: () => api.conversations.list({ kind: "run" }) });
-  return useMemo(() => {
-    const m = new Map<string, ConversationRef>();
-    for (const c of [...(chats.data?.items ?? []), ...(runs.data?.items ?? [])]) m.set(c.id, { title: c.title, kind: c.kind });
-    return m;
-  }, [chats.data, runs.data]);
+/** Only named chat leases need a title. Several leases can refer to the same chat. */
+export function useConversationRefs(computers: Computer[]): ReadonlyMap<string, ConversationRef> {
+  const ids = useMemo(() => {
+    const holders = computers.flatMap((computer) => computer.leases.map((lease) => lease.holder));
+    return [...new Set(holders.filter((holder) => holder.startsWith("chat:") && holder.length > 5).map((holder) => holder.slice(5)))];
+  }, [computers]);
+  const refs = useQueries({
+    queries: ids.map((id) => ({
+      queryKey: qk.conversations.holder(id),
+      queryFn: () => api.conversations.get(id),
+      staleTime: 5 * 60_000,
+    })),
+  });
+  const byId = new Map<string, ConversationRef>();
+  for (const { data } of refs) {
+    if (data) byId.set(data.id, data);
+  }
+  return byId;
 }

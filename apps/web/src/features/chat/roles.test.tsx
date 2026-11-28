@@ -392,5 +392,32 @@ describe("adding people to a group", () => {
     await userEvent.click(within(header).getByRole("button", { name: "Members" }));
     const drawer = await screen.findByRole("dialog", { name: "Members" });
     expect(within(drawer).queryByLabelText("Add people by email")).toBeNull();
+  });});
+
+describe("leaving a group", () => {
+  const openMembers = async () => {
+    const header = await screen.findByRole("banner");
+    await userEvent.click(within(header).getByRole("button", { name: "Members" }));
+    return screen.findByRole("dialog", { name: "Members" });
+  };
+
+  it("lets a member leave after confirming", async () => {
+    const api = serve(testMember, { "POST /api/conversations/g_launch/leave": () => ({ ok: true }) });
+    renderThread("g_launch", testMember);
+    const drawer = await openMembers();
+    await userEvent.click(within(drawer).getByRole("button", { name: "Leave group" }));
+    expect(api.writes()).toEqual([]);
+    await userEvent.click(within(drawer).getByRole("button", { name: "Cancel" }));
+    await userEvent.click(within(drawer).getByRole("button", { name: "Leave group" }));
+    await userEvent.click(within(drawer).getByRole("button", { name: "Leave" }));
+    expect(await screen.findByText("You left the group.")).toBeTruthy();
+    expect(api.writes().map((w) => `${w.method} ${w.path}`)).toEqual(["POST /api/conversations/g_launch/leave"]);
+  });
+
+  it("is not offered to the person who started the group", async () => {
+    serve(testAdmin);
+    renderThread("g_launch", testAdmin);
+    const drawer = await openMembers();
+    expect(within(drawer).queryByRole("button", { name: "Leave group" })).toBeNull();
   });
 });

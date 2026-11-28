@@ -8,6 +8,8 @@ import type { FileUIPart } from "ai";
 export const ATTACHMENT_BUDGET = 150_000;
 /** The server refuses a message whose parts, as JSON, are over this many bytes (MAX_USER_MESSAGE_CHARS). */
 export const MESSAGE_LIMIT_BYTES = 200_000;
+/** The most files the server takes in one message (MAX_ATTACHMENTS). */
+export const MAX_ATTACHMENTS = 10;
 
 /**
  * Bytes the server counts for a message: its text and attachment parts as JSON,

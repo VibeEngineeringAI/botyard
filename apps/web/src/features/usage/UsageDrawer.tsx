@@ -1,7 +1,8 @@
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import type { ListPrice, ModelProfile, PublicProvider, RoutingDecision, UsageCounters, UsageDimension } from "@botyard/core";
 import { callPrice, tokenCharge } from "@botyard/core/rules";
-import { api, type UsageQuery } from "../../lib/api.ts";
+import { api, errorMessage, type UsageQuery } from "../../lib/api.ts";
+import { useDecisionPages } from "../routing/useDecisionPages.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, DefinitionList, Drawer, Icon, QueryState, SectionLabel } from "../../ui/index.ts";
 import { useProfileMap } from "../models/hooks.ts";
@@ -50,13 +51,8 @@ export function UsageDrawer({ group, dimension, span, rangeLabel, filters, named
   const month = useQuery({ queryKey: qk.usage.subject(subject?.kind ?? "none", subject?.id ?? ""), queryFn: () => api.usage.subject(subject!.kind, subject!.id), enabled: subject !== undefined });
 
   const callFilters = { ...filters, ...own, since: span.since, until: span.until };
-  const calls = useInfiniteQuery({
-    queryKey: qk.usage.calls(callFilters),
-    queryFn: ({ pageParam }) => api.routing.decisions({ ...callFilters, limit: CALLS_PAGE, cursor: pageParam }),
-    initialPageParam: undefined as string | undefined,
-    getNextPageParam: (last) => last.cursor,
-  });
-  const items = calls.data?.pages.flatMap((page) => page.items) ?? [];
+  const calls = useDecisionPages(qk.usage.calls(callFilters), { ...callFilters, limit: CALLS_PAGE });
+  const { items } = calls;
   const priceOf = usePriceOf();
   const t = group.total;
 
@@ -130,7 +126,7 @@ export function UsageDrawer({ group, dimension, span, rangeLabel, filters, named
         <section aria-label="Calls" className="flex flex-col gap-2">
           <SectionLabel as="h3">Calls, newest first</SectionLabel>
           <QueryState
-            query={calls}
+            query={calls.query}
             isEmpty={() => items.length === 0}
             empty={<p className="m-0 text-[13px] text-subtle">No single calls are stored for this period. The server keeps each call for a limited time; the totals above stay.</p>}
           >
@@ -160,6 +156,7 @@ export function UsageDrawer({ group, dimension, span, rangeLabel, filters, named
               </ul>
             )}
           </QueryState>
+          {calls.historyError && <p role="alert" className="text-danger">{errorMessage(calls.historyError)}</p>}
           {calls.hasNextPage && (
             <Button size="sm" className="self-center" loading={calls.isFetchingNextPage} onClick={() => void calls.fetchNextPage()}>
               Load older calls

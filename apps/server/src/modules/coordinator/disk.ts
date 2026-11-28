@@ -1,11 +1,31 @@
 // A computer's data disk on the host: one sparse ext4 image file, labelled kwdata.
-import { execFile } from "node:child_process";
+import { execFile, type ChildProcess } from "node:child_process";
 import { closeSync, constants, copyFileSync, ftruncateSync, openSync, readSync, rmSync, writeSync } from "node:fs";
 import { copyFile, open, rename, rm, stat, type FileHandle } from "node:fs/promises";
-import { promisify } from "node:util";
 
 export const MiB = 1024 ** 2;
-const run = promisify(execFile);
+/**
+ * Longest one file system tool may run. A check or resize of a few gigabytes takes
+ * seconds; one that hangs is killed rather than left holding the disk image.
+ */
+export const toolTimeoutMs = 150_000;
+const tools = new Set<ChildProcess>();
+
+/** Kills the file system tools still running, for a process that is about to exit. */
+export function killTools() {
+  for (const tool of tools) tool.kill("SIGKILL");
+}
+
+function runTool(tool: string, args: string[], env: NodeJS.ProcessEnv | undefined, timeoutMs: number) {
+  return new Promise<void>((resolve, reject) => {
+    const child = execFile(tool, args, { env, timeout: timeoutMs, killSignal: "SIGKILL" }, error => {
+      tools.delete(child);
+      if (error) reject(error);
+      else resolve();
+    });
+    tools.add(child);
+  });
+}
 const chunkBytes = MiB;
 const pieceBytes = 64 * 1024;
 const zeros = Buffer.alloc(chunkBytes);
@@ -120,6 +140,8 @@ async function setLength(path: string, bytes: number) {
 
 export interface PreparedDisk {
   warning?: string;
+  /** The boot replaced the disk with a copy that had software installed (see chromium-upgrade.ts). */
+  upgraded?: boolean;
   bytes: number;
   change: "created" | "grown" | "unchanged" | "grow-failed";
 }
@@ -134,7 +156,8 @@ export interface PreparedDisk {
  * If the file system cannot be checked or resized, the computer still boots at
  * its old size (`grow-failed`) and the next boot tries again.
  */
-export async function prepareDisk(disk: string, sizeMiB: number, env?: NodeJS.ProcessEnv): Promise<PreparedDisk> {
+export async function prepareDisk(disk: string, sizeMiB: number, env?: NodeJS.ProcessEnv, timeoutMs = toolTimeoutMs): Promise<PreparedDisk> {
+  const run = (tool: string, args: string[]) => runTool(tool, args, env, timeoutMs);
   const wanted = sizeMiB * MiB;
   const tmp = `${disk}.new-${process.pid}`;
   const current = await stat(disk, { throwIfNoEntry: false });
@@ -149,7 +172,7 @@ export async function prepareDisk(disk: string, sizeMiB: number, env?: NodeJS.Pr
       try { await file.truncate(wanted); } finally { await file.close(); }
       // mkfs would write the journal out as zeros (64 MiB on a 2 GiB disk). The new file reads
       // as zeros already, so leaving that out is safe and a disk starts at under 2 MiB on the host.
-      await run("mkfs.ext4", ["-q", "-L", "kwdata", "-E", "lazy_journal_init=1", tmp], { env });
+      await run("mkfs.ext4", ["-q", "-L", "kwdata", "-E", "lazy_journal_init=1", tmp]);
       await rename(tmp, disk);
       return { bytes: wanted, change: "created" };
     }
@@ -157,11 +180,11 @@ export async function prepareDisk(disk: string, sizeMiB: number, env?: NodeJS.Pr
     try {
       // resize2fs wants a file system that was just checked. -p replays the journal of an
       // image copied from a running guest and repairs only what is safe; exit code 1 means it did.
-      await run("e2fsck", ["-f", "-p", tmp], { env }).catch(error => {
+      await run("e2fsck", ["-f", "-p", tmp]).catch(error => {
         if ((error as { code?: unknown }).code !== 1) throw error;
       });
       await setLength(tmp, wanted);
-      await run("resize2fs", [tmp], { env });
+      await run("resize2fs", [tmp]);
     } catch {
       return { bytes: current.size, change: "grow-failed" };
     }

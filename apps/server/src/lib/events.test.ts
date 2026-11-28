@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { keys, MemoryDocumentStore, newId, type WorkspaceEvent } from "@botyard/core";
+import { idTimePart, keys, MemoryDocumentStore, newId, type WorkspaceEvent } from "@botyard/core";
 import { createSharedEventBus, type SharedEventBus } from "./events.ts";
 
 const buses: SharedEventBus[] = [];
@@ -73,4 +73,27 @@ it("stops polling on stop and waits for pending writes", async () => {
   const query = vi.spyOn(docs, "query");
   await new Promise((resolve) => setTimeout(resolve, 60));
   expect(query).not.toHaveBeenCalled();
+});
+
+it("retires the idle lookback after collecting late writes and still tails new keys", async () => {
+  vi.useFakeTimers();
+  try {
+    const docs = new MemoryDocumentStore();
+    const query = vi.spyOn(docs, "query");
+    const b = bus(docs, "reader");
+    const at = Date.now();
+    const write = (id: string, value: string) => docs.put(keys.workspaceEvents, keys.workspaceEvent(id),
+      { host: "writer", event: changed(value) });
+    // Fixed, ordered ids at the same millisecond.
+    const prefix = "evt_" + idTimePart(at);
+    await write(prefix + "b", "second");
+    await vi.advanceTimersByTimeAsync(4995);
+    await write(prefix + "a", "first");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(b.got).toEqual([changed("second"), changed("first")]);
+    expect(query.mock.calls.at(-1)?.[1]?.from).toBe(keys.workspaceEvent(prefix + "b") + "#");
+    await write(prefix + "c", "third");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(b.got).toEqual([changed("second"), changed("first"), changed("third")]);
+  } finally { vi.useRealTimers(); }
 });

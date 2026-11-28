@@ -54,7 +54,8 @@ async function harness(
   if (options.registries) env.BOTYARD_REGISTRIES = options.registries;
   const { registries: _r, docs: _d, objects: _o, clock: _c, ...moduleOptions } = options;
   const app = await createTestApp({
-    modules: [createMarketplaceModule({ refreshOnStartup: "await", registryTimeoutMs: 100, ...moduleOptions })],
+    // Registry tool server names resolve to a public address unless a test says otherwise; no test asks real DNS.
+    modules: [createMarketplaceModule({ refreshOnStartup: "await", registryTimeoutMs: 100, resolve: async () => ["93.184.215.14"], ...moduleOptions })],
     now,
     docs,
     objects,
@@ -680,6 +681,55 @@ describe("remote registries", () => {
       ["registry.example.com", 1, 0],
       ["other.example.org", 1, 1],
     ]);
+  });
+
+  it("lists, installs and hands to bots only registry tool servers on public https addresses, unless an admin allows them", async () => {
+    const servers = {
+      "plain-http": "http://mcp.acme.test/mcp", loopback: "https://127.0.0.1/mcp", "mapped-loopback": "https://[::ffff:127.0.0.1]/mcp",
+      metadata: "https://169.254.169.254/latest", "private-net": "https://10.1.2.3/mcp", localhost: "https://localhost:8080/mcp",
+      "azure-wire": "https://168.63.129.16/", "lan-allowed": "http://models.lan:8080/mcp", "public-https": "https://mcp.acme.test/mcp",
+      "rebinds-inside": "https://inside.acme.test/mcp",
+    };
+    const items = Object.entries(servers).map(([id, url]) => mcpItem(id, { secrets: [], mcp: { transport: "http", url, headers: {} } }));
+    const resolve = async (host: string) => (host === "inside.acme.test" ? ["93.184.215.14", "192.168.1.20"] : ["93.184.215.14"]);
+    const h = await harness({ registries: REGISTRY, fetch: mockFetch({ [REGISTRY]: json({ items }) }), resolve });
+    const listed = (await h.api("GET", "/api/marketplace/items?type=mcp")).body.items.map((item: { id: string }) => item.id);
+    expect(listed.filter((id: string) => id in servers).sort()).toEqual(["public-https", "rebinds-inside"]);
+    const report = (await h.api("POST", "/api/marketplace/refresh")).body.registries[0];
+    expect(report).toMatchObject({ items: 2, invalid: 8 });
+    expect(report.problems.join(" ")).toMatch(/plain http/);
+
+    // A name that resolves inside is refused when the server would be handed to a bot.
+    expect((await h.api("PUT", "/api/installs/rebinds-inside", { botIds: ["bot_a"] })).status).toBe(200);
+    expect((await h.api("PUT", "/api/installs/public-https", { botIds: ["bot_a"] })).status).toBe(200);
+    expect((await forBot(h, "bot_a")).mcpServers.map((server) => server.itemId)).toEqual(["public-https"]);
+
+    // Cached before the check existed: refused at install time too.
+    await h.docs.put(keys.catalog, keys.catalogItem("metadata"), { ...mcpItem("metadata", { secrets: [], mcp: { transport: "http", url: servers.metadata, headers: {} } }), source: "registry.example.com" });
+    const refused = await h.api("PUT", "/api/installs/metadata", { botIds: ["bot_a"] });
+    expect(refused).toMatchObject({ status: 400, body: { error: { code: "invalid_request", message: expect.stringContaining("private or reserved address") } } });
+
+    // An admin can open a host on the local network, plain http included.
+    const allowed = await createTestApp({
+      modules: [createMarketplaceModule({ refreshOnStartup: "await", registryTimeoutMs: 100, fetch: mockFetch({ [REGISTRY]: json({ items }) }), resolve: async () => ["192.168.1.30"] })],
+      config: { env: { NODE_ENV: "test", BOTYARD_REGISTRIES: REGISTRY, BOTYARD_MCP_ALLOW: "models.lan" } },
+    });
+    opened.push(allowed);
+    await allowed.ctx.docs.put(keys.workspace, keys.bot("bot_a"), bot("bot_a"));
+    expect((await allowed.app.request("/api/installs/lan-allowed", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ botIds: ["bot_a"] }) })).status).toBe(200);
+    expect((await allowed.ctx.services.capabilities!.forBot("bot_a")).mcpServers.map((server) => server.itemId)).toEqual(["lan-allowed"]);
+  });
+
+  it("never reports or logs the user info or query of a registry URL", async () => {
+    const secret = "https://reader:hunter2@registry.example.com/items.json?token=s3cr3t";
+    const lines: string[] = [];
+    const h = await harness({ registries: `${secret}, http://user:pw@insecure.example.com/x.json?key=k`, fetch: mockFetch({}) });
+    const spy = vi.spyOn(h.app.ctx, "log").mockImplementation((...args: unknown[]) => { lines.push(JSON.stringify(args)); });
+    const reports = (await h.api("POST", "/api/marketplace/refresh")).body.registries;
+    expect(reports.map((report: { url: string }) => report.url)).toEqual(["http://insecure.example.com/x.json", "https://registry.example.com/items.json"]);
+    expect(lines.length).toBeGreaterThan(0);
+    for (const text of [JSON.stringify(reports), ...lines]) expect(text).not.toMatch(/hunter2|s3cr3t|reader|pw@|key=k/);
+    spy.mockRestore();
   });
 
   it("answers refresh with an empty list when no registries are configured", async () => {

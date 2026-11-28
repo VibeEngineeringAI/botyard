@@ -114,7 +114,9 @@ it.skipIf(!vm)("restores a 64 MiB image saved before disks had a size, grows it 
     expect(live.lastSnapshot!.bytes).toBe(2048 * MiB);
     expect(live.lastSnapshot!.storedBytes).toBeGreaterThan(300_000_000);
     expect(live.lastSnapshot!.storedBytes).toBeLessThan(420_000_000);
-    expect((await objects.head(key))!).toMatchObject({ size: live.lastSnapshot!.storedBytes, metadata: { encoding: "zstd" } });
+    expect((await objects.head(live.lastSnapshot!.key))!).toMatchObject({ size: live.lastSnapshot!.storedBytes, metadata: { encoding: "zstd" } });
+    // Each snapshot is a new object; the one it replaced (here the plain image from before) is gone.
+    expect(await objects.head(key)).toBeNull();
     await lease.release();
     const stopped = await timed("stop with a snapshot", () => service.stop(id, { snapshot: true }));
     expect(stopped.lastSnapshot!.bytes).toBe(2048 * MiB);

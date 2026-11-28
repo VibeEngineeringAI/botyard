@@ -1,11 +1,11 @@
-import { ConditionFailedError, RoutineInput, RoutinePatch, RoutineRun, keys, mayManage, newId, type Bot, type Routine, type TransactOp, type Viewer } from "@botyard/core";
+import { ConditionFailedError, RoutineInput, RoutinePatch, RoutineRun, keys, mayManage, newId, type Bot, type Doc, type Routine, type TransactOp, type Viewer } from "@botyard/core";
 import type { Context } from "hono";
 import { z } from "zod";
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { viewerOf } from "../../lib/auth.ts";
 import { queryAll, readJson, update } from "../../lib/http.ts";
 import { disableWebhooksOwnedBy } from "../webhooks/owners.ts";
-import { describeCron, nextTime, schedule } from "./cron.ts";
+import { checkFrequency, describeCron, MIN_INTERVAL_MS, nextTime, schedule } from "./cron.ts";
 import { createRuns, getRoutine } from "./runs.ts";
 
 /**
@@ -24,6 +24,7 @@ async function validate(ctx: AppContext, routine: Routine): Promise<{ routine: R
   delete routine.nextRunAt;
   if (routine.trigger.type === "schedule") {
     const cron = schedule(routine.trigger.cron, routine.trigger.timezone);
+    checkFrequency(routine.trigger.cron);
     const next = nextTime(cron, ctx.now());
     if (routine.enabled) routine.nextRunAt = next;
   }
@@ -56,10 +57,11 @@ function runView(viewer: Viewer, routine: Routine, run: RoutineRun): RoutineRun 
 }
 
 /**
- * Called when a person's account is deleted: their routines and webhook
- * endpoints stop (routines are disabled, endpoints answer 404) and stay
- * visible to admins, who can delete them or take them over by re-creating
- * them. Queued runs then fail because the creator no longer has an account.
+ * Called when a person's account is deleted or disabled: their routines and
+ * webhook endpoints stop (routines are disabled, endpoints answer 404) and
+ * stay visible to admins, who can delete them or take them over by
+ * re-creating them. Queued runs then fail because the creator has no usable
+ * account. Enabling the account again does not turn them back on.
  */
 export async function disableOwnedBy(ctx: AppContext, userId: string): Promise<{ routines: number; webhooks: number }> {
   let routines = 0;
@@ -81,41 +83,129 @@ export async function disableOwnedBy(ctx: AppContext, userId: string): Promise<{
   return { routines, webhooks: await disableWebhooksOwnedBy(ctx, userId) };
 }
 
-async function tick(ctx: AppContext, runs: ReturnType<typeof createRuns>) {
-  runs.startWorker();
-  for (const doc of await list(ctx)) {
+/** How often the scheduler re-reads every routine, in case it missed a change published by another process. */
+export const SCHEDULE_REFRESH_MS = 5 * 60_000;
+const POLL_MS = 5000;
+
+/** When an enabled scheduled routine is next due; undefined for every other routine. */
+const dueAt = (routine: Routine) =>
+  routine.enabled && routine.trigger.type === "schedule" ? routine.nextRunAt : undefined;
+
+/**
+ * Starts due scheduled routines. Every process polls, but it keeps the next
+ * due time of each routine in memory, so a poll with nothing due reads
+ * nothing: a routine is read only when it is due or a `routine.changed` event
+ * (from any process) says it changed, and all routines are re-read every
+ * SCHEDULE_REFRESH_MS in case an event was lost. Starting a run is
+ * conditional on the routine's version, so processes never start one twice.
+ */
+function createScheduler(ctx: AppContext, runs: ReturnType<typeof createRuns>) {
+  let due: Map<string, number> | undefined;
+  let loadedAt = 0;
+  const changed = new Set<string>();
+  const unsubscribe = ctx.events.subscribe((event) => {
+    if (event.type === "routine.changed") changed.add(event.routineId);
+  });
+
+  async function fire(doc: Doc<Routine>, now: number): Promise<number> {
     const routine = doc.data;
+    if (routine.trigger.type !== "schedule" || routine.nextRunAt === undefined) throw new Error("The routine is not scheduled.");
+    const cron = schedule(routine.trigger.cron, routine.trigger.timezone);
+    // After downtime run only the most recent missed occurrence, then resume from now.
+    const end = new Date(Math.floor(now / 1000) * 1000 + 1000);
+    const latest = cron.previousRuns(1, end)[0]?.getTime() ?? routine.nextRunAt;
+    const scheduled = Math.max(latest, routine.nextRunAt);
+    await runs.trigger(routine.id, { trigger: "schedule", dedupeKey: `sched:${routine.id}:${scheduled}` }, doc.version);
+    // At most one run a minute, also for routines saved before the API refused faster schedules.
+    const nextRunAt = nextTime(cron, Math.max(now, scheduled + MIN_INTERVAL_MS - 1));
+    await ctx.docs.put(doc.pk, doc.sk, { ...routine, nextRunAt }, { condition: { version: doc.version } });
+    ctx.events.publish({ type: "routine.changed", routineId: routine.id });
+    // That event is this write; reading it back would tell nothing new.
+    changed.delete(routine.id);
+    return nextRunAt;
+  }
+
+  async function tick() {
+    runs.startWorker();
     const now = ctx.now();
-    if (!routine.enabled || routine.trigger.type !== "schedule" || routine.nextRunAt === undefined || routine.nextRunAt > now) continue;
-    try {
-      const cron = schedule(routine.trigger.cron, routine.trigger.timezone);
-      // After downtime run only the most recent missed occurrence, then resume from now.
-      const end = new Date(Math.floor(now / 1000) * 1000 + 1000);
-      const latest = cron.previousRuns(1, end)[0]?.getTime() ?? routine.nextRunAt;
-      const scheduled = Math.max(latest, routine.nextRunAt);
-      await runs.trigger(routine.id, { trigger: "schedule", dedupeKey: `sched:${routine.id}:${scheduled}` }, doc.version);
-      await ctx.docs.put(doc.pk, doc.sk, { ...routine, nextRunAt: nextTime(cron, now) }, { condition: { version: doc.version } });
-      ctx.events.publish({ type: "routine.changed", routineId: routine.id });
-    } catch (error) {
-      if (!(error instanceof ConditionFailedError)) ctx.log("routines", "Could not schedule a routine.", { routineId: routine.id });
+    if (!due || now - loadedAt >= SCHEDULE_REFRESH_MS || now < loadedAt) {
+      const fresh = new Map<string, number>();
+      for (const doc of await list(ctx)) {
+        const at = dueAt(doc.data);
+        if (at !== undefined) fresh.set(doc.data.id, at);
+      }
+      due = fresh;
+      loadedAt = now;
+    }
+    // Changed routines are read again below. (A change the list above already saw costs one extra read.)
+    for (const id of changed) due.set(id, -Infinity);
+    changed.clear();
+    for (const [id, at] of due) {
+      const now = ctx.now();
+      if (at > now) continue;
+      const doc = await ctx.docs.get<Routine>(keys.workspace, keys.routine(id));
+      const next = doc ? dueAt(doc.data) : undefined;
+      if (next === undefined) {
+        due.delete(id);
+        continue;
+      }
+      due.set(id, next);
+      if (next > now) continue;
+      try {
+        due.set(id, await fire(doc!, now));
+      } catch (error) {
+        if (error instanceof ConditionFailedError) {
+          // Another process started it or the routine changed: read it again at the next poll.
+          due.set(id, -Infinity);
+          continue;
+        }
+        ctx.log("routines", "Could not schedule a routine.", { routineId: id, error: String(error) });
+        due.set(id, now + MIN_INTERVAL_MS);
+      }
     }
   }
+
+  let active: Promise<void> | undefined;
+  const timer = setInterval(() => {
+    active ??= tick().catch((error) => ctx.log("routines", "Could not poll scheduled routines.", { error: String(error) })).finally(() => { active = undefined; });
+  }, POLL_MS).unref();
+  return {
+    async stop() {
+      clearInterval(timer);
+      unsubscribe();
+      await active;
+    },
+  };
 }
+
+/** Routines one person may have. Each enabled schedule costs a poll and a bot run per occurrence. */
+function routineLimit(env: Record<string, string | undefined>): number {
+  const raw = env.BOTYARD_MAX_ROUTINES_PER_PERSON;
+  if (raw === undefined || raw === "") return 50;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1) throw new Error("BOTYARD_MAX_ROUTINES_PER_PERSON must be a positive whole number.");
+  return value;
+}
+
+/**
+ * Serializes one person's routine creations: each create rewrites this
+ * document conditionally in the same transaction as the routine, so two
+ * creates that both counted 49 cannot both succeed. It expires; an absent
+ * document is claimed with an "absent" condition just the same.
+ */
+const quotaKey = (userId: string) => `routinequota#${userId}`;
 
 const routines: ServerModule = {
   name: "routines",
   setup(app, ctx) {
     const runs = createRuns(ctx);
+    const maxPerPerson = routineLimit(ctx.config.env);
     ctx.services.routines = { trigger: runs.trigger, waitFor: runs.waitFor };
-    // When a person's account is deleted, their routines and webhooks stop running (admins can still see them).
+    // When a person's account is deleted or disabled, their routines and webhooks stop running (admins can still see them).
     ctx.userDeletedHooks.push(async (userId) => void (await disableOwnedBy(ctx, userId)));
-    let active: Promise<void> | undefined;
-    const timer = setInterval(() => {
-      active ??= tick(ctx, runs).catch(() => ctx.log("routines", "Could not poll scheduled routines.")).finally(() => { active = undefined; });
-    }, 5000).unref();
+    const scheduler = createScheduler(ctx, runs);
     ctx.onShutdown(async () => {
-      clearInterval(timer);
-      await active;
+      await scheduler.stop();
       await runs.stop();
     });
 
@@ -130,11 +220,29 @@ const routines: ServerModule = {
     });
     app.post("/api/routines", async (c) => {
       const input = await readJson(c, RoutineInput);
-      const now = ctx.now();
-      const { routine, botCheck } = await validate(ctx, { ...input, enabled: input.enabled ?? true, id: newId("rtn", now), createdBy: viewerOf(c).userId, createdAt: now, updatedAt: now });
-      await ctx.docs.transact(keys.workspace, [botCheck, { type: "put", sk: keys.routine(routine.id), data: routine, condition: "absent" }]);
-      changed(routine.id);
-      return c.json(routine, 201);
+      const userId = viewerOf(c).userId;
+      for (let attempt = 0; ; attempt++) {
+        const now = ctx.now();
+        const { routine, botCheck } = await validate(ctx, { ...input, enabled: input.enabled ?? true, id: newId("rtn", now), createdBy: userId, createdAt: now, updatedAt: now });
+        const quota = await ctx.docs.get(keys.workspace, quotaKey(userId));
+        const owned = (await list(ctx)).filter((doc) => doc.data.createdBy === userId).length;
+        if (owned >= maxPerPerson) {
+          throw new HttpError(409, "too_many_routines", `You already have ${owned} routines, the most one person can have. Delete one you no longer need first.`);
+        }
+        try {
+          await ctx.docs.transact(keys.workspace, [
+            botCheck,
+            { type: "put", sk: keys.routine(routine.id), data: routine, condition: "absent" },
+            { type: "put", sk: quotaKey(userId), data: { at: now }, condition: quota ? { version: quota.version } : "absent", expiresAt: now + 3_600_000 },
+          ]);
+        } catch (error) {
+          // Another create by the same person (or a change to the bot) got in first: count again.
+          if (error instanceof ConditionFailedError && attempt < 5) continue;
+          throw error;
+        }
+        changed(routine.id);
+        return c.json(routine, 201);
+      }
     });
     app.get("/api/routines/:id", async (c) => c.json((await ownedRoutine(ctx, c, c.req.param("id"))).data));
     app.patch("/api/routines/:id", async (c) => {

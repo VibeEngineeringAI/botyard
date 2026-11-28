@@ -35,38 +35,53 @@ export function dispatchWorkspaceEvent(e: WorkspaceEvent): void {
 
 // --- Query invalidation ------------------------------------------------------
 
-type Batch = { keys: Map<string, QueryKey>; conversations: Set<string> };
+type Batch = { keys: Map<string, QueryKey>; conversations: Set<string>; timer: ReturnType<typeof setTimeout> };
 const pendingKeys = new WeakMap<QueryClient, Batch>();
+/** Keys that change with every model call (routing, usage): refetched at most once per 30 s. */
+const slowBatches = new WeakMap<QueryClient, Batch>();
 
-function queueInvalidation(client: QueryClient, key: QueryKey, conversationId?: string): void {
-  const pending = pendingKeys.get(client);
-  const batch = pending ?? { keys: new Map<string, QueryKey>(), conversations: new Set<string>() };
+function queueInvalidation(client: QueryClient, key: QueryKey, options: { slow?: boolean; conversationId?: string } = {}): void {
+  const batches = options.slow ? slowBatches : pendingKeys;
+  let batch = batches.get(client);
+  if (!batch) {
+    const created: Batch = { keys: new Map(), conversations: new Set(), timer: setTimeout(() => {
+      batches.delete(client);
+      flushInvalidations(client, created);
+    }, options.slow ? 30_000 : 100) };
+    batches.set(client, created);
+    batch = created;
+  }
   batch.keys.set(hashKey(key), key);
-  if (conversationId) batch.conversations.add(conversationId);
-  if (pending) return;
-  pendingKeys.set(client, batch);
-  setTimeout(() => {
-    pendingKeys.delete(client);
-    const details = new Map<string, Promise<unknown>>();
-    for (const queryKey of batch.keys.values()) {
-      if (queryKey === qk.conversations.list) {
-        const checks = new Map([...batch.conversations].map(id => [id, () => {
-          const request = details.get(id) ?? api.conversations.get(id);
-          details.set(id, request);
-          return request;
-        }]));
-        for (const section of ["personal", "bot-dm", "shared"] as const) void refreshInbox(client, section, checks);
-        void client.invalidateQueries({ queryKey, predicate: query => query.queryKey[2] !== "pages" });
-      } else {
-        void client.invalidateQueries({ queryKey });
-        // Reuse the detail refetch if the changed conversation is open.
-        if (queryKey[0] === "conversations" && queryKey[1] === "detail") {
-          const query = client.getQueryCache().find({ queryKey, exact: true });
-          if (query?.promise) details.set(String(queryKey[2]), query.promise);
-        }
+  if (options.conversationId) batch.conversations.add(options.conversationId);
+}
+
+function flushInvalidations(client: QueryClient, batch: Batch): void {
+  const details = new Map<string, Promise<unknown>>();
+  for (const queryKey of batch.keys.values()) {
+    if (queryKey === qk.conversations.list) {
+      const checks = new Map([...batch.conversations].map(id => [id, () => {
+        const request = details.get(id) ?? api.conversations.get(id);
+        details.set(id, request);
+        return request;
+      }]));
+      for (const section of ["personal", "bot-dm", "shared"] as const) void refreshInbox(client, section, checks);
+      void client.invalidateQueries({ queryKey, predicate: query => query.queryKey[2] !== "pages" });
+    } else {
+      void client.invalidateQueries({ queryKey });
+      // Reuse the detail refetch if the changed conversation is open.
+      if (queryKey[0] === "conversations" && queryKey[1] === "detail") {
+        const query = client.getQueryCache().find({ queryKey, exact: true });
+        if (query?.promise) details.set(String(queryKey[2]), query.promise);
       }
     }
-  }, 100);
+  }
+}
+
+function clearInvalidations(client: QueryClient) {
+  for (const batches of [pendingKeys, slowBatches]) {
+    clearTimeout(batches.get(client)?.timer);
+    batches.delete(client);
+  }
 }
 
 const pendingHistory = new WeakMap<QueryClient, Map<string, { newest: boolean; updates: Set<string> }>>();
@@ -103,13 +118,13 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
       clearInboxUnread(client, e.conversationId);
       return;
     case "conversation.changed":
-      queueInvalidation(client, qk.conversations.list, e.conversationId);
+      queueInvalidation(client, qk.conversations.list, { conversationId: e.conversationId });
       queueInvalidation(client, qk.conversations.detail(e.conversationId));
       return;
     case "message.created":
     case "message.updated":
       queueHistory(client, e);
-      queueInvalidation(client, qk.conversations.list, e.conversationId);
+      queueInvalidation(client, qk.conversations.list, { conversationId: e.conversationId });
       return;
     case "bot.working":
       // Not cached data; see useWorkingBots().
@@ -146,8 +161,8 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
       queueInvalidation(client, qk.models.all);
       return;
     case "routing.decision":
-      queueInvalidation(client, qk.routing.all);
-      queueInvalidation(client, qk.usage.all);
+      queueInvalidation(client, qk.routing.all, { slow: true });
+      queueInvalidation(client, qk.usage.all, { slow: true });
       return;
     case "install.changed":
       queueInvalidation(client, qk.marketplace.all);
@@ -282,12 +297,20 @@ export async function readEventStream(body: ReadableStream<Uint8Array>, onData: 
   }
 }
 
+let lastActivity: number | undefined;
 let refCount = 0;
+
+/** Focus and reconnect can arrive together. The open stream owns the refresh. */
+export function shouldRefetchOnFocus(): boolean {
+  return refCount === 0 || lastActivity === undefined || status === "offline";
+}
+
 let abort: AbortController | null = null;
 /** Ends the current attempt (or backoff wait) and reconnects at once. Set while the stream runs. */
 let kick: (() => void) | null = null;
 
 function start(onOpen: () => void) {
+  lastActivity = undefined;
   const ac = new AbortController();
   abort = ac;
   let attempt = 0;
@@ -310,11 +333,15 @@ function start(onOpen: () => void) {
           signal: attemptAc.signal,
         });
         if (!res.ok || !res.body) throw new Error(`events: HTTP ${res.status}`);
+        if (attemptAc.signal.aborted) throw attemptAc.signal.reason;
+        lastActivity = Date.now();
         attempt = 0;
         setStatus("open");
         onOpen();
         let signedOut = false;
         await readEventStream(res.body, (raw, name) => {
+          if (attemptAc.signal.aborted) return;
+          lastActivity = Date.now();
           // The session ended (signed out elsewhere, password or role changed): sign in again, never reconnect.
           if (name === "signed-out") {
             signedOut = true;
@@ -362,7 +389,8 @@ function start(onOpen: () => void) {
  * the app was in the background) and reconnects now instead of after backoff.
  * The reconnect refetches every query. No-op while the stream isn't mounted.
  */
-export function restartEventStream(): void {
+export function restartEventStream(force = false): void {
+  if (!force && status === "open" && lastActivity !== undefined && Date.now() - lastActivity < 45_000) return;
   kick?.();
 }
 
@@ -376,13 +404,17 @@ export function useWorkspaceEvents(enabled = true): void {
     if (refCount++ === 0) {
       start(() => {
         // Anything could have changed while we were disconnected.
-        if (connectedBefore) void client.invalidateQueries();
+        if (connectedBefore) {
+          clearInvalidations(client);
+          void client.invalidateQueries();
+        }
         connectedBefore = true;
       });
     }
     return () => {
       off();
       if (--refCount === 0) {
+        clearInvalidations(client);
         abort?.abort();
         abort = null;
         kick = null;

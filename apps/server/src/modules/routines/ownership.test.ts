@@ -248,5 +248,26 @@ describe("webhooks", () => {
     const [run] = (await t.ok("GET", `routines/${bobs.id}/runs`, undefined, bob)).items;
     expect(run).toMatchObject({ status: "succeeded", trigger: "webhook" });
     expect((await t.ok("GET", `conversations/${run.conversationId}`, undefined, bob)).ownerId).toBe("bob");
+    // The admin's delivery keeps run metadata only, as bob's run history shows the admin: no answer, no conversation.
+    const [opsDelivery] = (await t.ok("GET", `webhooks/${adminHook.id}/deliveries`, undefined, admin)).items;
+    expect(opsDelivery.result).toEqual({ ok: true, runId: run.id });
+    expect(JSON.stringify(opsDelivery)).not.toContain(run.conversationId);
+    const [adminView] = (await t.ok("GET", `routines/${bobs.id}/runs`, undefined, admin)).items;
+    expect(adminView).not.toHaveProperty("resultPreview");
+  });
+
+  it("keep the routine's own error from an admin's endpoint pointed at someone else's routine", async () => {
+    const t = await setup();
+    const bobs: Routine = await t.ok("POST", "routines", { ...routineInput, prompt: "BOB-ROUTINE" }, bob, 201);
+    const adminHook = await t.ok("POST", "webhooks", { name: "Ops", signature: { scheme: "hmac-sha256" }, secret: KEY, maxAttempts: 1, target: { type: "routine", routineId: bobs.id } }, admin, 201);
+    // Bob's account is disabled: his routine's run fails with a reason only he should read in full.
+    const user = await t.ctx.docs.get<Record<string, unknown>>(keys.workspace, keys.user("bob"));
+    await t.ctx.docs.put(keys.workspace, keys.user("bob"), { ...user!.data, disabled: true });
+    expect((await t.hook(adminHook.id, { id: "OPS" })).status).toBe(202);
+    await t.drain();
+    const [run] = (await t.ok("GET", `routines/${bobs.id}/runs`, undefined, admin)).items;
+    expect(run).toMatchObject({ status: "failed", error: "The account of the person who created this routine is disabled." });
+    const [delivery] = (await t.ok("GET", `webhooks/${adminHook.id}/deliveries`, undefined, admin)).items;
+    expect(delivery).toMatchObject({ status: "failed", error: "The routine did not finish successfully." });
   });
 });

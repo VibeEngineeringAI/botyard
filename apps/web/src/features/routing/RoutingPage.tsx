@@ -1,11 +1,12 @@
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 import type { Bot, ComplexityTier, ModelProfile, RoutingDecision, RoutingSummary, TaskKind } from "@botyard/core";
 import { COMPLEXITY_ORDER } from "@botyard/core/rules";
-import { api } from "../../lib/api.ts";
+import { api, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { shortWhen } from "../../lib/format.ts";
+import { useDecisionPages } from "./useDecisionPages.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { BotAvatar, Button, Card, EmptyState, Mono, PageHeader, Pill, QueryState, Select, Table } from "../../ui/index.ts";
 import { RoutingIcon } from "../../ui/modelIcons.tsx";
@@ -174,14 +175,9 @@ interface SectionProps {
 }
 
 function DecisionsSection({ filters, setFilters, bots, botMap, profiles, onOpen }: SectionProps) {
-  const decisions = useInfiniteQuery({
-    queryKey: qk.routing.decisions(filters),
-    queryFn: ({ pageParam }) => api.routing.decisions({ ...filters, limit: PAGE_SIZE, cursor: pageParam }),
-    initialPageParam: undefined as string | undefined,
-    getNextPageParam: (last) => last.cursor,
-  });
+  const decisions = useDecisionPages(qk.routing.decisions(filters), { ...filters, limit: PAGE_SIZE });
   const set = <K extends keyof DecisionFilters>(k: K, v: string) => setFilters({ ...filters, [k]: v || undefined });
-  const items = decisions.data?.pages.flatMap((p) => p.items) ?? [];
+  const { items } = decisions;
   const filtered = Object.values(filters).some(Boolean);
 
   return (
@@ -224,7 +220,7 @@ function DecisionsSection({ filters, setFilters, bots, botMap, profiles, onOpen 
         </Select>
       </div>
       <QueryState
-        query={decisions}
+        query={decisions.query}
         isEmpty={() => items.length === 0}
         empty={
           <Card>
@@ -236,6 +232,7 @@ function DecisionsSection({ filters, setFilters, bots, botMap, profiles, onOpen 
       >
         {() => <DecisionsTable items={items} botMap={botMap} profiles={profiles} onOpen={onOpen} />}
       </QueryState>
+      {decisions.historyError && <p role="alert" className="text-danger">{errorMessage(decisions.historyError)}</p>}
       {decisions.hasNextPage && (
         <Button className="self-center" loading={decisions.isFetchingNextPage} onClick={() => void decisions.fetchNextPage()}>
           Load older decisions

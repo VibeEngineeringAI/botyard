@@ -31,7 +31,6 @@ export function retentionDays(ctx: AppContext): number {
 export function routingLog(ctx: AppContext, usage: UsageStore = usageStore(ctx, retentionDays(ctx))) {
   const retention = retentionDays(ctx);
   const summaries = new Map<number, { expires: number; day: number; result: { totals: RoutingSummary; limited: boolean } }>();
-  ctx.onShutdown(ctx.events.subscribe(e => { if (e.type === "routing.decision") summaries.clear(); }));
 
   async function record(input: RoutingDecision) {
     try {

@@ -1,7 +1,7 @@
 import { expandTemplate, type Job, keys, type Routine, type WebhookDelivery, type WebhookEndpoint } from "@botyard/core";
 import { type AppContext, need } from "../../context.ts";
 import { change, type Delivery, type Reference } from "./deliveries.ts";
-import { CREATOR_GONE, creatorGone, mayTriggerRoutine, ROUTINE_NOT_ALLOWED } from "./owners.ts";
+import { creatorRefusal, mayTriggerRoutine, ROUTINE_NOT_ALLOWED } from "./owners.ts";
 
 /** A delivery that must not run at all (who may run what): it fails at once instead of being retried. */
 class Refused extends Error {}
@@ -31,10 +31,14 @@ export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
     const target = delivery.target;
     // Read at processing time, so a deleted account or a changed role counts.
     const creatorId = (await ctx.docs.get<WebhookEndpoint>(keys.workspace, keys.hook(ref.endpointId)))?.data.createdBy;
-    if (await creatorGone(ctx, creatorId)) throw new Refused(CREATOR_GONE);
+    const refusal = await creatorRefusal(ctx, creatorId, "webhook");
+    if (refusal) throw new Refused(refusal);
     if (target.type === "routine") {
       const routine = (await ctx.docs.get<Routine>(keys.workspace, keys.routine(target.routineId)))?.data;
       if (routine && !(await mayTriggerRoutine(ctx, creatorId, routine))) throw new Refused(ROUTINE_NOT_ALLOWED);
+      // The delivery is shown to the endpoint's creator. An admin's endpoint pointed at someone
+      // else's routine keeps run metadata only, as the routine's own run history shows them.
+      const sameOwner = routine !== undefined && routine.createdBy === creatorId;
       const routines = need(ctx, "routines");
       const { run } = await routines.trigger(target.routineId, {
         trigger: "webhook",
@@ -44,9 +48,9 @@ export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
       });
       const finished = await routines.waitFor(target.routineId, run.id);
       if (finished.status !== "succeeded") {
-        throw new Error(finished.error ?? "The routine did not finish successfully.");
+        throw new Error((sameOwner && finished.error) || "The routine did not finish successfully.");
       }
-      result = { ok: true, runId: run.id, conversationId: finished.conversationId, summary: finished.resultPreview };
+      result = sameOwner ? { ok: true, runId: run.id, conversationId: finished.conversationId, summary: finished.resultPreview } : { ok: true, runId: run.id };
     } else {
       const runner = need(ctx, "runner");
       const prompt = expandTemplate(target.promptTemplate, payload);
