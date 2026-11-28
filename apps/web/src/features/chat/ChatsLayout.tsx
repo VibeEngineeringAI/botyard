@@ -8,7 +8,6 @@ import { shortWhen } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { useWorkingBots } from "../../lib/events.ts";
-import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import {
   BotAvatar,
   ColumnHeader,
@@ -172,6 +171,12 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
   const [groupOpen, setGroupOpen] = useState(false);
   const newChat = useNewChat();
 
+  // A deleted bot may leave an empty direct chat or an empty, ownerless demo room behind.
+  const listed = (chat: Conversation) =>
+    chat.lastMessageAt !== undefined || !!chat.lastMessagePreview ||
+    (chat.kind === "group" && chat.ownerId !== undefined) || chat.botIds.some((id) => bots.byId.has(id));
+  const listedChats = (conversations.data?.items ?? []).filter(listed);
+
   return (
     <aside aria-label="Chats" className="flex min-w-0 flex-1 flex-col bg-surface">
       <ColumnHeader
@@ -196,7 +201,7 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
       <nav aria-label="Conversations" className="min-h-0 flex-1 overflow-y-auto">
         <QueryState
           query={bots}
-          isEmpty={(d) => d.items.length === 0 && sections.every((list) => list.data?.items.length === 0 && !list.hasNextPage)}
+          isEmpty={(d) => d.items.length === 0 && sections.every((list) => !list.data?.items.some(listed) && !list.hasNextPage)}
           empty={
             <EmptyState
               icon={<Icon.Chats />}
@@ -213,10 +218,10 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
         >
           {(data) => (
             <Sections
-              rows={botChats(data.items, conversations.data?.items ?? [], user.id, (bot) => mayManage(bot.createdBy))}
-              shared={shared.data?.items.filter((item) => !item.ownerId) ?? []}
+              rows={botChats(data.items, listedChats, user.id, (bot) => mayManage(bot.createdBy))}
+              shared={shared.data?.items.filter((item) => !item.ownerId && listed(item)) ?? []}
               lists={lists}
-              others={[...(conversations.data?.items.filter((c) => c.kind === "group") ?? []), ...(betweenBots.data?.items ?? [])]}
+              others={[...listedChats.filter((c) => c.kind === "group"), ...(betweenBots.data?.items ?? [])]}
               archivedCount={data.items.filter((b) => b.archived).length}
               bots={bots.byId}
               computers={computers.byBot}
@@ -263,7 +268,6 @@ function Sections({
     return `${c.title} ${names} ${c.lastMessagePreview ?? ""}`.toLowerCase().includes(q);
   };
   const { mayManage } = useViewer();
-  const wide = useMediaQuery(BREAKPOINTS.shell);
   const { archive } = useBotArchive();
   const [deleting, setDeleting] = useState<Bot | null>(null);
   const navigate = useNavigate();
@@ -272,11 +276,15 @@ function Sections({
   const groups = others.filter((c) => c.kind === "group" && matches(c));
   const between = others.filter((c) => c.kind === "bot-dm" && matches(c));
   const older = shared.filter(matches);
-  const noMatches = q && !shownRows.length && !groups.length && !between.length && !older.length;
+  const nothing = !shownRows.length && !groups.length && !between.length && !older.length;
+  const noMatches = q && nothing;
   const more = (list: InboxQuery, name: string) => {
     if (list.isError) return <button className="py-2 text-sm text-accent" onClick={() => void list.refetch()}>Retry loading {name}</button>;
     return list.hasNextPage && <button aria-label={`Show more ${name}`} className="py-2 text-sm text-accent" disabled={list.isFetching} onClick={() => void list.fetchNextPage()}>Show more</button>;
   };
+  if (!q && nothing && !showArchived && !Object.values(lists).some((list) => list.hasNextPage)) {
+    return <p className="m-0 px-4 py-6 text-center text-[13px] text-subtle">No chats yet. Start one with +.</p>;
+  }
   return (
     <SwipeList>
     <div className="flex flex-col gap-0.5 px-2 pb-4 pt-2 max-shell:px-0">
@@ -284,13 +292,14 @@ function Sections({
       {(shownRows.length > 0 || showArchived) && groups.length + between.length + older.length > 0 && <SectionTitle first>Bots</SectionTitle>}
       {shownRows.map((r) => {
         const bot = r.bot;
-        const row = <BotRow row={r} computer={bot ? computers.get(bot.id) : undefined} pathname={pathname} hasMenu={!!bot && wide && mayManage(bot.createdBy)} />;
+        const row = <BotRow row={r} computer={bot ? computers.get(bot.id) : undefined} pathname={pathname} />;
         if (!bot) return <div key={r.conversation!.id}>{row}</div>;
         const manage = mayManage(bot.createdBy);
         return (
-          <div key={bot.id} className="group relative">
+          <div key={bot.id} className="flex items-center">
             <SwipeRow
               id={bot.id}
+              className="min-w-0 flex-1"
               actions={
                 manage
                   ? [
@@ -302,11 +311,11 @@ function Sections({
             >
               {row}
             </SwipeRow>
-            {manage && wide && (
-              <div className="absolute right-1.5 top-1.5 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 has-[[aria-expanded=true]]:opacity-100">
+            {manage && (
+              <div className="mr-1 shrink-0">
                 <Menu
                   trigger={
-                    <IconButton label={`Actions for ${bot.name}`} size="sm">
+                    <IconButton label={`Actions for ${bot.name}`} size="sm" className="max-shell:size-11">
                       <Icon.More size={16} />
                     </IconButton>
                   }
@@ -377,12 +386,10 @@ function Badges({ chat }: { chat?: RowConversation }) {
  * chat (the server returns the existing one if another tab just made it).
  * It stays highlighted while that bot's settings are open.
  */
-function BotRow({ row: { bot, conversation, requests }, computer, pathname, hasMenu }: { row: BotChat; computer?: Computer; pathname: string; hasMenu?: boolean }) {
+function BotRow({ row: { bot, conversation, requests }, computer, pathname }: { row: BotChat; computer?: Computer; pathname: string }) {
   const view = bot?.computer.enabled ? computerStateView[computer?.state ?? "stopped"] : null;
   const active = (!!conversation && pathname === `/chats/${conversation.id}`) || (!!bot && pathname === `/chats/bots/${bot.id}`);
   const working = useWorkingBots(conversation?.id ?? "").size > 0;
-  // The ⋯ button sits over the top-right corner on hover and focus.
-  const underMenu = hasMenu && "group-focus-within:invisible group-hover:invisible";
   const body = (
     <>
       {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} className="max-shell:size-10 max-shell:rounded-panel" /> : <GroupAvatar />}
@@ -390,7 +397,7 @@ function BotRow({ row: { bot, conversation, requests }, computer, pathname, hasM
         <span className="flex items-baseline justify-between gap-2">
           <strong className="mr-auto truncate font-semibold">{bot?.name ?? conversation?.title ?? "Deleted bot"}</strong>
           {working ? (
-            <span className={cn("inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium text-busy", underMenu)}>
+            <span className="inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium text-busy">
               <Spinner size={10} />
               Working
             </span>

@@ -31,6 +31,8 @@ export interface MessageViewProps {
   /** Names to highlight as @mentions in user text. */
   mentionNames?: string[];
   onApproval?: (view: ToolView, approved: boolean) => Promise<void>;
+  /** Set when approvals can't be answered in this chat: shown instead of Approve and Deny. */
+  approvalsBlocked?: string;
   /** Group chats: the name of the other person who wrote this user message (absent for your own). */
   personName?: string;
   /** Stored messages only: pins or unpins the message in the bot's memory. */
@@ -215,14 +217,14 @@ export function SystemNote({ text, at }: { text: string; at?: number }) {
   );
 }
 
-function BotMessage({ message, bot, bots, conversationId, computerName, streaming, showThinking = true, turnLabel, showRole, onApproval, onTogglePin }: MessageViewProps & { bot: Bot | undefined }) {
+function BotMessage({ message, bot, bots, conversationId, computerName, streaming, showThinking = true, turnLabel, showRole, onApproval, approvalsBlocked, onTogglePin }: MessageViewProps & { bot: Bot | undefined }) {
   const name = bot?.name ?? "Bot";
   const roomy = useMediaQuery(BREAKPOINTS.shell);
   const model = answerModel(message.metadata, bot);
   const at = message.metadata?.createdAt;
   const origin = message.parts.find((part) => part.type === "data-botyard-stream-row");
   const detailRow = origin && "data" in origin && typeof origin.data === "string" ? origin.data : message.id;
-  const ctx: ToolContext = { bot, computerName, bots, conversationId };
+  const ctx: ToolContext = { bot, computerName, bots, conversationId, ...(approvalsBlocked ? { approvalsBlocked } : {}) };
   const lastIndex = message.parts.length - 1;
   const lastPart = message.parts[lastIndex];
   let reasoningIndex = 0;
@@ -436,7 +438,7 @@ function PartView({
             view={view}
             botName={botName}
             computerName={ctx.computerName}
-            blockedReason={ctx.bot?.archived ? `Restore ${ctx.bot.name} to answer this.` : undefined}
+            blockedReason={ctx.bot?.archived ? `Restore ${ctx.bot.name} to answer this.` : ctx.approvalsBlocked}
             onRespond={(ok) => (onApproval ? onApproval(view, ok) : Promise.reject(new Error("Approvals aren't available here.")))}
           />
         );

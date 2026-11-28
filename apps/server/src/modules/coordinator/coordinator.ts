@@ -391,18 +391,18 @@ export class Coordinator implements ComputerCoordinator {
       this.booting.delete(id);
       this.guests.set(id, guest);
       const instance = guest;
-      void guest.exited.then(() => this.serial(id, async () => {
+      void guest.exited.then(reason => this.serial(id, async () => {
         if (this.guests.get(id) !== instance) return;
         this.guests.delete(id);
         const record = await this.required(id);
         if (record.data.hostId === this.ctx.config.hostId) await this.save(record,
-          { ...offline, state: "failed", error: "The computer exited unexpectedly." }, "failed");
+          { ...offline, state: "failed", error: reason || "The computer exited unexpectedly." }, "failed");
       })).catch(() => this.ctx.log("coordinator", "Could not record a computer exit."));
       const booted = guest.disk ? Math.round(guest.disk.bytes / MiB) : diskMiB;
       const note = guest.disk?.change === "grown" ? `Disk grown to ${booted} MiB.`
         : guest.disk?.change === "grow-failed" ? "The disk could not be made larger and keeps its size." : undefined;
       if (guest.disk?.change === "grow-failed") this.ctx.log("coordinator", "could not grow a computer's disk; it booted at its old size", { computerId: id, diskMiB: booted, wantedMiB: diskMiB });
-      return await this.save(doc, { state: "ready", diskMiB: booted, lastActivityAt: this.ctx.now() }, "booted", note);
+      return await this.save(doc, { state: "ready", diskMiB: booted, lastActivityAt: this.ctx.now() }, "booted", [note, guest.disk?.warning].filter(Boolean).join(" ") || undefined);
     } catch (error) {
       await guest?.kill();
       this.guests.delete(id);
@@ -539,7 +539,7 @@ export class Coordinator implements ComputerCoordinator {
   }
   /**
    * Uploads the data disk. With a running guest, its disks are flushed and the
-   * image copied in one step of guest time (crash-consistent). Without one (the
+   * image copied while host block writes are paused (crash-consistent). Without one (the
    * guest powered off), the local image is a cleanly unmounted file system.
    * The image is read twice: once for its checksum, which the store wants up
    * front, and once compressed straight into the upload, so a snapshot writes

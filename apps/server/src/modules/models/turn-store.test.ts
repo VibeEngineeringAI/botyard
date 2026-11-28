@@ -27,7 +27,7 @@ it.each(["cold", "warm"])("counts a %s direct turn with one tool call and one an
   });
   const model = scripted([{ tool: "computer_exec", input: { command: "pwd" } }, { text: "Done." }]);
   const chat = createChatModule({ resolveModel: () => model });
-  const { app, ctx, close } = await createTestApp({ docs, modules: [bots, models, chat], now, config: { env: {} } });
+  const { app, ctx, close } = await createTestApp({ docs, modules: [bots, models, chat], now, config: { env: { BOTYARD_SEED: "on" } } });
   try {
     // Let startup work on the in-memory stores settle before the first turn.
     await new Promise<void>(resolve => setImmediate(resolve));

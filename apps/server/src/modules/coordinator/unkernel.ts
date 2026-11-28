@@ -1,6 +1,7 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { CoordinatorError, type ComputerSpec, type ExecResult } from "@botyard/core";
+import { preparedChromiumImage, requireChromiumImage } from "./alpine-image.ts";
 import type { Request } from "./kernel-child.ts";
 import type { NetPolicySpec } from "./netfilter.ts";
 import type { PreparedDisk } from "./disk.ts";
@@ -18,6 +19,8 @@ export function childEnvironment(env: NodeJS.ProcessEnv = process.env): Record<s
 
 /** Covers growing a disk first: a copy of its data where the host has no copy-on-write, a check and a resize. */
 const bootTimeout = 180_000;
+// Only grant this budget after the guest requests a staged APK transaction.
+const chromiumUpgradeTimeout = 15 * 60_000;
 const guardFailure = "The Shirudo disk guard could not enroll the worker. Check the node shield, data mount and launcher.";
 
 /** The launcher enrolls a single-threaded process before exec starts Node or its thread pool. */
@@ -32,19 +35,28 @@ export class UnkernelProvider implements ComputerProvider {
   private readonly children = new Set<ChildProcess>();
   private readonly network: () => Promise<NetPolicySpec>;
   private readonly launcher?: string;
+  private readonly alpineCpus: 1 | 2;
+  private readonly requireChromium: boolean;
   /** `network` is asked at each boot, so the server's current addresses are refused. */
-  constructor(network: () => Promise<NetPolicySpec>, launcher?: string) {
+  constructor(network: () => Promise<NetPolicySpec>, launcher?: string, alpineCpus: 1 | 2 = 1, requireChromium = false) {
     this.network = network;
     this.launcher = launcher;
+    this.alpineCpus = alpineCpus;
+    this.requireChromium = requireChromium;
   }
   renewHostLease(remainingMs: number) {
     for (const child of this.children) {
-      if (child.connected) child.send({ op: "watchdog", remainingMs });
+      if (child.connected) child.send({ op: "watchdog", expiresAt: Date.now() + remainingMs });
     }
   }
   async boot(spec: ComputerSpec, disk: string, signal: AbortSignal): Promise<Guest> {
     signal.throwIfAborted();
     const net = await this.network();
+    signal.throwIfAborted();
+    let alpineImage: string | undefined;
+    if (spec.distro === "alpine") {
+      alpineImage = this.requireChromium ? await requireChromiumImage() : await preparedChromiumImage();
+    }
     signal.throwIfAborted();
     const env = childEnvironment();
     if (this.launcher) {
@@ -55,28 +67,33 @@ export class UnkernelProvider implements ComputerProvider {
       execPath: this.launcher ?? process.execPath, execArgv: [], env, stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "advanced",
     });
     this.children.add(child);
-    const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
+    const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; upgrading?: () => void }>();
     // RPC ids start at one. Zero is the protected worker's startup acknowledgement.
     const ready = this.launcher ? new Promise<void>((resolve, reject) => {
       pending.set(0, { resolve: () => resolve(), reject });
     }) : undefined;
     let sequence = 0;
-    const exited = new Promise<void>(resolve => {
-      child.once("close", code => {
+    const exited = new Promise<string>(resolve => {
+      child.once("close", (code, signal) => {
         this.children.delete(child);
-        const message = pending.has(0) && code === 78 ? guardFailure : "The computer has stopped.";
+        const reason = signal ? `signal ${signal}` : `exit code ${code}`;
+        let message = `The computer process stopped with ${reason}.`;
+        if (pending.has(0) && code === 78) message = guardFailure;
+        if (code === 72) message = "The computer stopped because its host lease watchdog expired.";
+        if (code === 73) message = "The computer stopped because its coordinator disconnected.";
         const error = new CoordinatorError("not_running", message);
         for (const waiter of pending.values()) waiter.reject(error);
         pending.clear();
-        resolve();
+        resolve(message);
       });
     });
     child.on("error", () => {
       const error = new CoordinatorError("not_running", pending.has(0) ? guardFailure : "The computer process is unavailable.");
       for (const waiter of pending.values()) waiter.reject(error);
     });
-    child.on("message", (reply: { id: number; value?: unknown; error?: string }) => {
+    child.on("message", (reply: { id: number; value?: unknown; error?: string; phase?: "upgrading" }) => {
       const waiter = pending.get(reply.id);
+      if (reply.phase === "upgrading") { waiter?.upgrading?.(); return; }
       if (reply.error) waiter?.reject(new Error(reply.error));
       else waiter?.resolve(reply.value);
       pending.delete(reply.id);
@@ -88,13 +105,21 @@ export class UnkernelProvider implements ComputerProvider {
     async function rpc<T = void>(request: Request, timeout = 30_000): Promise<T> {
       if (!child.connected) throw new CoordinatorError("not_running", "The computer has stopped.");
       const id = ++sequence;
-      const reply = new Promise<unknown>((resolve, reject) => pending.set(id, { resolve, reject }));
+      const upgrading = Symbol("upgrading");
+      let extend: (() => void) | undefined;
+      const phase = request.op === "boot" && request.alpineImage
+        ? new Promise<typeof upgrading>(resolve => { extend = () => resolve(upgrading); })
+        : undefined;
+      const reply = new Promise<unknown>((resolve, reject) => pending.set(id, { resolve, reject, upgrading: extend }));
       try {
         child.send({ ...request, id }, error => {
           if (error) pending.get(id)?.reject(new CoordinatorError("not_running", "The computer has disconnected."));
         });
         const alarm = "The computer process stopped responding.";
-        try { return await deadline(reply, timeout, alarm) as T; }
+        try {
+          const first = await deadline(phase ? Promise.race([reply, phase]) : reply, timeout, alarm);
+          return (first === upgrading ? await deadline(reply, chromiumUpgradeTimeout, alarm) : first) as T;
+        }
         catch (error) {
           if (error instanceof Error && error.message === alarm) {
             await kill();
@@ -109,7 +134,7 @@ export class UnkernelProvider implements ComputerProvider {
     let prepared: PreparedDisk;
     try {
       if (ready) await deadline(ready, bootTimeout, guardFailure);
-      prepared = await rpc<PreparedDisk>({ op: "boot", spec, disk, net }, bootTimeout);
+      prepared = await rpc<PreparedDisk>({ op: "boot", spec, disk, net, alpineImage, cpus: spec.distro === "alpine" ? this.alpineCpus : 1 }, bootTimeout);
     } catch (error) { await kill(); throw error; }
     finally { signal.removeEventListener("abort", cancelBoot); }
     return {
@@ -117,7 +142,7 @@ export class UnkernelProvider implements ComputerProvider {
       exec: (command, options) => rpc<ExecResult>({ op: "exec", command, options }, (options.timeoutMs ?? 60_000) + 3000),
       readFile: path => rpc<Uint8Array>({ op: "read", path }),
       writeFile: (path, content) => rpc({ op: "write", path, content }),
-      // The guest is paused while a disk without copy-on-write is copied, which takes as long as its data.
+      // Disk writes wait while the child copies the image. Without copy-on-write this takes as long as its data.
       sync: path => rpc({ op: "sync", path }, 120_000),
       async stop() {
         if (child.connected) await rpc({ op: "stop" });

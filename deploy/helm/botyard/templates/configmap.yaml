@@ -15,6 +15,7 @@ data:
   BOTYARD_DOCUMENTS: {{ $docs.driver | quote }}
   BOTYARD_OBJECTS: {{ $objs.driver | quote }}
   BOTYARD_COMPUTERS: {{ .Values.computers.provider | quote }}
+  BOTYARD_ALPINE_VCPUS: {{ .Values.computers.alpineVcpus | default 1 | quote }}
   BOTYARD_COMPUTER_MAX_MEMORY_MIB: {{ .Values.computers.maxMemoryMiB | quote }}
   # The default is repeated here so an upgrade with --reuse-values, which has no value for a key
   # added after the release was installed, still renders a number.
@@ -26,6 +27,8 @@ data:
   {{- end }}
   {{- if not .Values.seed }}
   BOTYARD_SEED: "off"
+  {{- else if .Values.sampleBots }}
+  BOTYARD_SEED: "on"
   {{- end }}
   {{- with .Values.registries }}
   BOTYARD_REGISTRIES: {{ join "," . | quote }}

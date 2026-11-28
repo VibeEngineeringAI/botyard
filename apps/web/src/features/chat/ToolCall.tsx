@@ -18,6 +18,8 @@ export interface ToolContext {
   /** Display name of that bot's computer, e.g. `atlas-01`. */
   computerName?: string;
   bots: ReadonlyMap<string, Bot>;
+  /** Why no one can answer an approval in this chat (it is read-only), if so. */
+  approvalsBlocked?: string;
 }
 
 export function ToolCall({ view, ctx }: { view: ToolView; ctx: ToolContext }) {

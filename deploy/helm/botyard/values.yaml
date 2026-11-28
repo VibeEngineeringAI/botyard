@@ -111,6 +111,9 @@ persistence:
 # Bot computers run inside the server pod as child processes (one small Linux VM each).
 computers:
   provider: unkernel    # unkernel | mock (no VMs; for demos)
+  # One or two vCPUs per Alpine VM. For two, size server.resources for the number of
+  # browsers you expect to run simultaneously on this pod.
+  alpineVcpus: 1
   maxMemoryMiB: 1024    # most memory one bot's computer may ask for
   # Largest data disk one bot's computer may ask for (a new bot asks for 2048). A disk takes
   # only what is written to it, on the data volume; with objects.driver fs its compressed
@@ -125,7 +128,8 @@ computers:
   # the cluster's pod and service networks, are refused.
   netAllow: []
 
-seed: true              # create the four demo bots on first start
+seed: true              # create the built-in demo model provider on first start
+sampleBots: false       # with seed, also create four sample bots (Atlas, Juno, Pike, Wren) on first start
 registries: []          # extra marketplace registries (https URLs)
 
 server:

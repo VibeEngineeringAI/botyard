@@ -1,4 +1,4 @@
-/** Archiving and deleting from the Chats list: bot rows swipe on phones and have a ⋯ menu on desktop; archived bots are listed apart. */
+/** Archiving and deleting from the Chats list: bot rows have a ⋯ menu and also swipe on phones; archived bots are listed apart. */
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -121,14 +121,35 @@ describe("the Chats list", () => {
     expect(stored.archived?.at).toBe(first + 1000);
   });
 
-  it("opens the delete confirmation from the menu", async () => {
-    stubWidth(true);
-    serve(() => [atlas], { "GET /api/routines": () => ({ items: [] }) });
+  it.each([true, false])("opens the delete confirmation for a workspace bot from its menu (wide %s)", async wide => {
+    stubWidth(wide);
+    serve(() => [{ ...atlas, createdBy: undefined }], { "GET /api/routines": () => ({ items: [] }) });
     renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
     await userEvent.click(await screen.findByRole("button", { name: "Actions for Atlas" }));
     await userEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Delete permanently…" }));
     const dialog = await screen.findByRole("dialog", { name: "Delete Atlas permanently?" });
     expect(within(dialog).getByRole("button", { name: "Archive instead" })).toBeTruthy();
+  });
+
+  it("drops unused sample chats when the admin deletes the last bot and keeps its history", async () => {
+    stubWidth(false);
+    let bots = [{ ...atlas, createdBy: undefined }];
+    const unused = { ...group, kind: "direct" as const, title: "Unused sample chat", ownerId: undefined, lastMessageAt: undefined, lastMessagePreview: undefined };
+    const history = { ...unused, id: "with_messages", title: "Earlier messages", lastMessageAt: 10 };
+    const emptyRoom = { ...unused, id: "conv_launch", kind: "group" as const, title: "Launch room" };
+    serve(() => bots, {
+      "GET /api/routines": () => ({ items: [] }),
+      "DELETE /api/bots/b_atlas": () => { bots = []; return { ok: true }; },
+    }, [unused, history, emptyRoom]);
+    renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
+    const nav = await conversationsNav();
+    await within(nav).findByText("Unused sample chat");
+    await userEvent.click(await within(nav).findByRole("button", { name: "Actions for Atlas" }));
+    await userEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Delete permanently…" }));
+    await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete Atlas" }));
+    await waitFor(() => expect(within(nav).queryByText("Unused sample chat")).toBeNull());
+    expect(within(nav).queryByText("Launch room")).toBeNull();
+    expect(within(nav).getByRole("link", { name: /Earlier messages/ })).toBeTruthy();
   });
 
   it("offers no menu and no swipe actions on someone else's bot to a member", async () => {

@@ -275,6 +275,7 @@ export function DeleteBotDialog({ bot, open, onClose, onDeleted }: { bot: Bot | 
         <li>{facts.computerLine}</li>
         {facts.routineLine && <li>{facts.routineLine}</li>}
         <li>Chats with {name} stay readable, but no one can message it.</li>
+        <li>Group chats {name} is in become read-only, for the other bots too.</li>
       </ul>
       <p className="m-0 mt-3 text-[14px] font-semibold text-danger">This can't be undone.</p>
       {remove.error && (

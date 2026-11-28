@@ -99,6 +99,9 @@
  *   for good at `archived.purgeAt` (`BOT_ARCHIVE_RETENTION_MS` after archiving). A DELETE first sets
  *   `archived.purgeAt` to now, so from then on it cannot be restored, and the purge finishes a delete
  *   that stopped part-way.
+ *   A group chat with a deleted bot in it (or one whose `archived.purgeAt` has passed) is read-only for
+ *   good, for the bots still in it too: `POST /api/chat`, approving a tool call and changing its `botIds`
+ *   answer 409 `read_only`. It can still be read, renamed and deleted. Deleting stops a turn running there.
  *   POST   /api/bots/:id/setup/restart               -> Bot                               (creator or admin: back to the first-run instructions)
  *
  * [chat]

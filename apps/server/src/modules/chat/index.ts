@@ -169,15 +169,32 @@ function waitingView(conversationId: string, waiting: WaitingMessage): Message {
 const approvalPending = async (ctx: AppContext, conversationId: string) =>
   (await recentMessages(ctx, conversationId, 5)).some((message) => message.parts.some((part) => part.state === "approval-requested"));
 
-/** The conversation's bots that can answer: archived and deleted ones are left out. */
+/** Deleted, or archived with its time up: a DELETE sets that first, and the purge is on its way. */
+const deletedBot = (ctx: AppContext, bot: Bot | null) => !bot || (bot.archived !== undefined && bot.archived.purgeAt <= ctx.now());
+
+/** A group chat stays read-only once one of its bots is deleted, even for the bots still in it. */
+const groupClosed = (ctx: AppContext, conversation: Conversation, bots: (Bot | null)[]) =>
+  conversation.kind === "group" && bots.some((bot) => deletedBot(ctx, bot));
+
+const readOnlyGroup = () => new HttpError(409, "read_only", "A bot in this group chat was deleted, so the chat is read-only now.");
+
+async function requireOpenGroup(ctx: AppContext, conversation: Conversation): Promise<void> {
+  if (conversation.kind !== "group") return;
+  if (groupClosed(ctx, conversation, await Promise.all(conversation.botIds.map((id) => getBot(ctx, id))))) throw readOnlyGroup();
+}
+
+/** The conversation's bots that can answer: archived and deleted ones are left out, and nobody answers in a closed group. */
 async function membersOf(ctx: AppContext, conversation: Conversation): Promise<Bot[]> {
   const bots = await Promise.all(conversation.botIds.map((id) => getBot(ctx, id)));
+  if (groupClosed(ctx, conversation, bots)) return [];
   return bots.filter((bot): bot is Bot => Boolean(bot) && !bot!.archived);
 }
 
-/** Why nobody can answer in a conversation whose bots are all archived or deleted. */
+/** Why nobody can answer in a conversation whose bots are all archived or deleted, or a group one of whose bots was deleted. */
 async function noOneAnswers(ctx: AppContext, conversation: Conversation): Promise<HttpError> {
-  const bots = (await Promise.all(conversation.botIds.map((id) => getBot(ctx, id)))).filter((bot): bot is Bot => Boolean(bot));
+  const all = await Promise.all(conversation.botIds.map((id) => getBot(ctx, id)));
+  if (groupClosed(ctx, conversation, all)) return readOnlyGroup();
+  const bots = all.filter((bot): bot is Bot => Boolean(bot));
   if (!bots.length) return notFound("Bot");
   return conversation.kind === "direct"
     ? botArchived(bots[0]!)
@@ -265,6 +282,8 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           const id = queue.shift()!;
           const authorId = from[id];
           delete from[id];
+          // A bot of the group was deleted meanwhile: the chat is read-only, so nobody else answers either.
+          if ((await membersOf(ctx, conversation)).length === 0) return;
           const bot = conversation.botIds.includes(id) ? await getBot(ctx, id) : null;
           // Archived after it was queued: the bots after it still answer.
           if (!bot || bot.archived) continue;
@@ -477,6 +496,8 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           botIds = [...new Set(patch.botIds)];
           if (existing.kind !== "group") throw new HttpError(400, "invalid_request", "Only a group conversation's bots can be changed.");
           if (botIds.length < 2) throw new HttpError(400, "invalid_request", "A group conversation needs at least two different bots.");
+          // Taking the deleted bot out would open the chat again.
+          await requireOpenGroup(ctx, existing);
           await requireBots(ctx, botIds, existing.botIds);
         }
         const conversation = await changeConversation(ctx, id, (current) => ({
@@ -728,6 +749,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           // Checked before the decision is stored, so the approval stays open for after a restore.
           const author = await getBot(ctx, message.author.botId);
           if (author?.archived) throw botArchived(author);
+          await requireOpenGroup(ctx, conversation);
           const answered = {
             ...part,
             state: "approval-responded",

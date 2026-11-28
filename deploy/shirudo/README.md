@@ -37,7 +37,7 @@ From the checkout or from `/app` in the server image, run the integration check 
 node deploy/shirudo/verify.mjs /data
 ```
 
-The check creates disposable images, tries peer-file operations from the worker identity, a subprocess and a thread, snapshots both running guests and grows an existing disk on reboot. It removes its fixtures afterwards. To test a prepared node before loading the shield, append `--expect-unavailable`. The boot should fail before creating an image.
+The check creates disposable images, tries peer-file operations from the worker identity, a subprocess and a thread, checks that a staged Chromium disk can replace its original in the assigned directory, snapshots both running guests and grows an existing disk on reboot. It removes its fixtures afterwards. To test a prepared node before loading the shield, append `--expect-unavailable`. The boot should fail before creating an image.
 
 ## Updates and scope
 
