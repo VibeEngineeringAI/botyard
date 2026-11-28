@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import type { PublicWebhookEndpoint, WebhookInput } from "@botyard/core";
+import type { PublicWebhookEndpoint } from "@botyard/core";
 import { api, errorMessage, type List } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
@@ -13,6 +13,7 @@ import { DurationInput } from "../../ui/DurationInput.tsx";
 import { useBotMap } from "../computers/hooks.ts";
 import { BackToList } from "../routines/AutomationColumn.tsx";
 import { DetailQueryState } from "../routines/DetailQueryState.tsx";
+import { keepNewerEdits, saveScope, useSaveGuard } from "../routines/saveGuard.ts";
 import { CurlExample } from "./CurlExample.tsx";
 import { Deliveries } from "./Deliveries.tsx";
 import { SCHEMES, draftFrom, forgetSecret, isSignatureRejected, peekSecret, rotateOutcome, stashSecret, toInput, validateEndpoint, type EndpointDraft, type KeySource, type Scheme } from "./model.ts";
@@ -92,26 +93,36 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
   const set = <K extends keyof EndpointDraft>(k: K, v: EndpointDraft[K]) => setDraft((d) => ({ ...d, [k]: v }));
   const err = (k: keyof EndpointDraft) => (showErrors ? errors[k] : undefined);
 
+  const guard = useSaveGuard();
   const save = useMutation({
-    mutationFn: (input: WebhookInput) => (endpoint ? api.webhooks.update(endpoint.id, input) : api.webhooks.create(input)),
-    onSuccess: (saved) => {
+    // Sent now or failed now, never paused for the network: a held save would replay on reconnect over
+    // edits made since, or after the author discarded the draft and left.
+    networkMode: "always",
+    scope: saveScope("webhook", endpoint?.id),
+    mutationFn: async ({ draft: sent, press }: { draft: EndpointDraft; press: number }) => {
+      guard.check(press);
+      const input = toInput(sent, !endpoint);
+      return endpoint ? api.webhooks.update(endpoint.id, input) : api.webhooks.create(input);
+    },
+    onSuccess: (saved, { draft: sent }) => {
       void client.invalidateQueries({ queryKey: qk.webhooks.list });
       setShowErrors(false);
       if (endpoint) {
-        client.setQueryData(qk.webhooks.detail(saved.id), saved);
+        // Before the cache update, so the "changed elsewhere" effect already sees the saved base.
         const d = draftFrom(saved);
         setBase(d);
-        setDraft(d);
-        toast.success("Endpoint saved.");
+        // Edits made while the save was in flight stay in the form.
+        setDraft((current) => keepNewerEdits(current, sent, d));
+        client.setQueryData(qk.webhooks.detail(saved.id), saved);
       } else {
         const { secret: plain, ...view } = saved as typeof saved & { secret?: string };
         client.setQueryData(qk.webhooks.detail(saved.id), view);
-        if (plain) stashSecret(saved.id, plain);
-        toast.success("Endpoint created.");
-        leaving.current = true;
-        void navigate({ to: "/webhooks/$endpointId", params: { endpointId: saved.id } });
+        // Only for the form that is moving on to show it. After Discard the author chose not to see it,
+        // and it is not kept for a later visit; they can rotate the secret to get one.
+        if (plain && !guard.closed.current) stashSecret(saved.id, plain);
       }
     },
+    onError: () => guard.failed(),
   });
   const rotate = useMutation({
     mutationFn: async () => {
@@ -181,7 +192,23 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
 
   const submit = () => {
     setShowErrors(true);
-    if (Object.keys(errors).length === 0) save.mutate(toInput(draft, creating));
+    if (Object.keys(errors).length === 0) {
+      const press = guard.press(creating);
+      if (press === undefined) return;
+      // A save that answers after the author left neither toasts nor pulls them back to the endpoint.
+      save.mutate({ draft, press }, {
+        onSuccess: (saved) => {
+          if (guard.closed.current) return;
+          if (endpoint) {
+            toast.success("Endpoint saved.");
+            return;
+          }
+          toast.success("Endpoint created.");
+          leaving.current = true;
+          void navigate({ to: "/webhooks/$endpointId", params: { endpointId: saved.id } });
+        },
+      });
+    }
   };
   // New endpoints follow each sender's convention for the key until you pick one yourself.
   const chooseScheme = (s: Scheme) =>
