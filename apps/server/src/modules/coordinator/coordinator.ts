@@ -108,6 +108,17 @@ const unavailable = () => new CoordinatorError("not_running", "The computer is n
 const foreign = (c: Computer) => new CoordinatorError("not_running", `The computer is hosted elsewhere (${c.hostId}).`);
 interface Host { session: string; at: number; pid?: number; namespace?: string }
 
+/**
+ * A local disk's stamp names the snapshot it matches: its key and the object's etag. The key
+ * matters because an etag can repeat (S3's is the MD5 of the bytes, and restoring one backup
+ * twice stores the same bytes under two keys). Stamps from before held only the etag.
+ */
+const stampOf = (key: string, etag: string) => `${key}\n${etag}`;
+function stampMatches(stamp: string, key: string, etag: string) {
+  const [first, second] = stamp.split("\n");
+  return second === undefined ? first === etag : first === key && second === etag;
+}
+
 /** Removes the working copies a process killed during a snapshot, a restore or a disk resize left beside `image`. */
 async function clearWorkingCopies(image: string) {
   const prefix = basename(image) + ".";
@@ -383,7 +394,8 @@ export class Coordinator implements ComputerCoordinator {
     }
   }
   private async room(policy: CoordinatorPolicy) {
-    const occupied = () => this.guests.size + this.booting.size;
+    // An updating computer is in both sets between its poweroff and its boot: it takes one slot.
+    const occupied = () => new Set([...this.guests.keys(), ...this.booting]).size;
     while (occupied() >= policy.maxConcurrent) {
       const local = (await this.records()).filter(d => this.guests.has(d.data.id) && !this.queues.has(d.data.id));
       if (occupied() < policy.maxConcurrent) return;
@@ -435,9 +447,14 @@ export class Coordinator implements ComputerCoordinator {
     if (await stat(disk, { throwIfNoEntry: false })) {
       // A previous host can receive the computer again with an older local image.
       const stamp = disk + ".etag";
-      if (!await stat(stamp, { throwIfNoEntry: false })) return doc;
-      const info = await this.ctx.objects.head(doc.data.lastSnapshot.key);
-      if (!info || await readFile(stamp, "utf8") === info.etag) return doc;
+      if (!await stat(stamp, { throwIfNoEntry: false })) {
+        // A disk from before stamps existed is kept, unless the record says the snapshot holds the
+        // whole disk: saved powered off, or restored from a backup, since this host last had it.
+        if (!doc.data.snapshotCurrent) return doc;
+      } else {
+        const info = await this.ctx.objects.head(doc.data.lastSnapshot.key);
+        if (!info || stampMatches(await readFile(stamp, "utf8"), doc.data.lastSnapshot.key, info.etag)) return doc;
+      }
     }
     const { bytes } = doc.data.lastSnapshot;
     const saved = await this.ctx.objects.get(doc.data.lastSnapshot.key);
@@ -467,7 +484,7 @@ export class Coordinator implements ComputerCoordinator {
       if (expected === undefined) this.ctx.log("coordinator", "restoring a snapshot that has no checksum", { computerId: doc.data.id });
       else if (sha256 !== expected) throw new Error("The saved disk does not match its checksum, so it was not restored.");
       await rename(tmp, disk);
-      await writeFile(disk + ".etag", saved.etag, { mode: 0o600 });
+      await writeFile(disk + ".etag", stampOf(doc.data.lastSnapshot.key, saved.etag), { mode: 0o600 });
     } catch (error) {
       // An abort surfaces as the pipeline's own error; say which deadline it was.
       throw stall.signal.aborted ? stall.signal.reason : error;
@@ -730,7 +747,7 @@ export class Coordinator implements ComputerCoordinator {
     }
     // Only now: a stamp naming an object the record does not name would make the next boot
     // restore the record's older snapshot over this newer local disk.
-    await writeFile(disk + ".etag", info.etag, { mode: 0o600 });
+    await writeFile(disk + ".etag", stampOf(key, info.etag), { mode: 0o600 });
     if (previous && previous !== key) {
       // Left behind on failure; removing the computer clears its whole prefix.
       await this.ctx.objects.delete(previous).catch(() => this.ctx.log("coordinator", "could not remove a replaced snapshot", { computerId: doc.data.id }));
@@ -1029,10 +1046,13 @@ export class Coordinator implements ComputerCoordinator {
     catch (error) {
       if (!(error instanceof CoordinatorError) || error.code !== "boot_failed") throw error;
       const failed = await this.required(id);
+      // Another server may have started it since this boot failed: that record is not this rollback's.
+      if (failed.data.state !== "failed" || failed.data.hostId) throw error;
       const saved = failed.data.lastSnapshot;
       if (saved && saved.bytes <= this.limits.maxDiskMiB * MiB) {
         await this.dropLocalDisk(id);
-        await this.save(failed, { error: `${failed.data.error} Its disk goes back to the snapshot taken before the update when it next starts.` });
+        await this.save(failed, { error: `${failed.data.error} Its disk goes back to the snapshot taken before the update when it next starts.` })
+          .catch((note: unknown) => { if (!(note instanceof ConditionFailedError)) throw note; });
         this.ctx.log("coordinator", "a computer failed to boot its new image; its next boot restores the snapshot from before", { computerId: id });
       } else {
         // That snapshot could not be restored here, so the local disk is all there is.

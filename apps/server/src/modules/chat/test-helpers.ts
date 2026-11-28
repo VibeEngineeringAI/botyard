@@ -154,6 +154,8 @@ export interface FakeComputer extends ComputerCoordinator {
   exec: (command: string) => Promise<ExecResult> | ExecResult;
   files: Map<string, Uint8Array>;
   acquireDelayMs: number;
+  releaseDelayMs: number;
+  execGate?: Promise<void>;
 }
 
 export function fakeCoordinator(): FakeComputer {
@@ -162,6 +164,9 @@ export function fakeCoordinator(): FakeComputer {
     heartbeats: 0,
     leasesHeld: 0,
     acquireDelayMs: 0,
+    releaseDelayMs: 0,
+    /** When set, every exec waits for it. */
+    execGate: undefined as Promise<void> | undefined,
     files: new Map<string, Uint8Array>(),
     exec: (command: string): ExecResult => ({ stdout: `ran: ${command}\n`, stderr: "", exitCode: 0, timedOut: false }),
     async acquire(botId: string, options: { holder: string }): Promise<ComputerHandle> {
@@ -174,6 +179,7 @@ export function fakeCoordinator(): FakeComputer {
         leaseId: `lease_${fake.log.length}`,
         exec: async (command) => {
           fake.log.push(`exec ${command}`);
+          await fake.execGate;
           return fake.exec(command);
         },
         writeFile: async (path, content) => {
@@ -190,6 +196,7 @@ export function fakeCoordinator(): FakeComputer {
         release: async () => {
           if (released) return;
           released = true;
+          if (fake.releaseDelayMs) await new Promise((r) => setTimeout(r, fake.releaseDelayMs));
           fake.leasesHeld--;
           fake.log.push(`release ${botId}`);
         },

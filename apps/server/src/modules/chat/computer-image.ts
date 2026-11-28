@@ -39,12 +39,13 @@ export function computerImageTool(ctx: AppContext, lease: LeaseManager, conversa
       inputSchema: z.object({ path: z.string().min(1).max(4096), alt: z.string().trim().min(1).max(500) }),
       execute: async ({ path, alt }, { abortSignal }) => {
         abortSignal?.throwIfAborted();
+        // Read under the turn's lease, so a computer update in the same turn waits for it. The
+        // processor slot is taken only after, so a boot or an update never holds one.
+        const file = await lease.run(computer => computer.readFile(path));
+        abortSignal?.throwIfAborted();
         if (activeImages >= 2) throw new Error("The image processor is busy. Try again shortly.");
         activeImages++;
         try {
-          // Read under the turn's lease, so a computer update in the same turn waits for it.
-          const file = await lease.run(computer => computer.readFile(path));
-          abortSignal?.throwIfAborted();
           const { png, width, height } = await normalize(file);
           abortSignal?.throwIfAborted();
           const imageId = newId("img", ctx.now());

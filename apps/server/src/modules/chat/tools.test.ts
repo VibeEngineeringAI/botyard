@@ -188,7 +188,7 @@ describe("computer tools", () => {
     ]);
   });
 
-  it("leaves no heartbeat timer running when giveBack happens while acquire is pending", async () => {
+  it("lets a pending acquire finish before an update gives the lease back, and leaves no heartbeat running", async () => {
     h = await startHarness();
     const { LeaseManager } = await import("./tools.ts");
     const coordinator = fakeCoordinator();
@@ -196,7 +196,7 @@ describe("computer tools", () => {
     vi.useFakeTimers();
     try {
       const lease = new LeaseManager(h.ctx, coordinator, "bot", "turn", 10);
-      const acquiring = lease.get();
+      const acquiring = lease.run(async computer => computer);
       const updating = lease.update();
       await vi.advanceTimersByTimeAsync(50);
       await updating;
@@ -516,13 +516,46 @@ describe("approvals", () => {
   });
 });
 
+it("finishes giving the lease back before release resolves, when an update had begun to", async () => {
+  h = await startHarness();
+  const { LeaseManager } = await import("./tools.ts");
+  const coordinator = fakeCoordinator();
+  const lease = new LeaseManager(h.ctx, coordinator, "bot", "turn", 1000);
+  await lease.run(async computer => computer);
+  coordinator.releaseDelayMs = 30;
+  const updating = lease.update().catch((error: Error) => error);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  await lease.release();
+  expect(coordinator.leasesHeld).toBe(0);
+  expect(await updating).toMatchObject({ message: expect.stringContaining("turn has ended") });
+});
+
+it("ends a waiting update and the calls queued behind it when the turn ends", async () => {
+  h = await startHarness();
+  const { LeaseManager } = await import("./tools.ts");
+  const coordinator = fakeCoordinator();
+  let open!: () => void;
+  coordinator.execGate = new Promise<void>(resolve => { open = resolve; });
+  const lease = new LeaseManager(h.ctx, coordinator, "bot", "turn", 1000);
+  const running = lease.run(computer => computer.exec("sleep 600")).catch((error: Error) => error);
+  await vi.waitFor(() => expect(coordinator.log).toContain("exec sleep 600"));
+  const updating = lease.update().catch((error: Error) => error);
+  const queued = lease.run(computer => computer.exec("later")).catch((error: Error) => error);
+  await lease.release();
+  expect(await updating).toMatchObject({ message: expect.stringContaining("turn has ended") });
+  expect(await queued).toMatchObject({ message: expect.stringContaining("turn has ended") });
+  expect(coordinator.log.some(line => line.startsWith("update"))).toBe(false);
+  open();
+  await running;
+});
+
 it("stops heartbeats when lease acquisition completes during release", async () => {
   h = await startHarness();
   const { LeaseManager } = await import("./tools.ts");
   const coordinator = fakeCoordinator();
   coordinator.acquireDelayMs = 5;
   const lease = new LeaseManager(h.ctx, coordinator, "bot", "turn", 2);
-  const acquiring = lease.get();
+  const acquiring = lease.run(async computer => computer);
   await lease.release();
   await acquiring.catch(() => {});
   await new Promise(resolve => setTimeout(resolve, 15));

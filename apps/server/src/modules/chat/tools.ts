@@ -64,6 +64,8 @@ export class LeaseManager {
   private inFlight = 0;
   private idleWaiters: (() => void)[] = [];
   private updating?: Promise<void>;
+  /** The give-backs started so far, in order: a release waits for one an update began. */
+  private givingBack: Promise<void> = Promise.resolve();
   private readonly ctx: AppContext;
   private readonly coordinator: ComputerCoordinator;
   private readonly botId: string;
@@ -103,11 +105,6 @@ export class LeaseManager {
     return this.handle;
   }
 
-  get(): Promise<ComputerHandle> {
-    if (this.updating) return this.updating.then(() => this.get());
-    return this.acquire();
-  }
-
   /** Runs a tool operation under the turn's lease so an update cannot restart the computer mid-call. */
   async run<T>(fn: (handle: ComputerHandle) => Promise<T>): Promise<T> {
     while (this.updating) await this.updating;
@@ -127,25 +124,30 @@ export class LeaseManager {
 
   async release(): Promise<void> {
     this.closed = true;
+    // An update waiting for calls to finish gives up now; the turn is over.
+    for (const wake of this.idleWaiters.splice(0)) wake();
     await this.giveBack();
   }
 
   /** Gives the current lease back. A later tool call in the turn takes a new one. */
-  private async giveBack(): Promise<void> {
+  private giveBack(): Promise<void> {
     const pending = this.handle;
     this.handle = undefined;
     clearInterval(this.timer);
     this.timer = undefined;
-    const handle = await pending?.catch(() => null);
-    clearInterval(this.timer);
-    this.timer = undefined;
-    if (handle) {
-      await handle.release().catch((error) => this.ctx.log("chat", "computer lease release failed", { botId: this.botId, error: String(error) }));
-    }
+    this.givingBack = this.givingBack.then(async () => {
+      const handle = await pending?.catch(() => null);
+      clearInterval(this.timer);
+      this.timer = undefined;
+      if (handle) {
+        await handle.release().catch((error) => this.ctx.log("chat", "computer lease release failed", { botId: this.botId, error: String(error) }));
+      }
+    });
+    return this.givingBack;
   }
 
   private waitIdle(): Promise<void> {
-    if (this.inFlight === 0) return Promise.resolve();
+    if (this.inFlight === 0 || this.closed) return Promise.resolve();
     return new Promise((resolve) => this.idleWaiters.push(resolve));
   }
 

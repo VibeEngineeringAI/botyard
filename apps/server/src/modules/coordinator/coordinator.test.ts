@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -638,6 +638,50 @@ it("restores a backup as the stopped computer's saved disk, on any host", async 
   const back = await one.service.acquire("a", holder);
   expect(Buffer.from(await back.readFile("/home/user/notes")).toString()).toBe("before the update");
   await back.release();
+});
+
+it("restores the backup over a host's newer local disk, whatever etag or stamp that disk has", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const bucket = new MemoryObjectStore({ now: f.now });
+  const one = await f.host("one", false, { store: bucket, retentionMs: week });
+  const two = await f.host("two", false, { store: bucket, retentionMs: week });
+  const stamp = join(one.dataDir, "computers", "cmp_a", "mock-disk.json.etag");
+  const read = async () => {
+    const lease = await one.service.acquire("a", holder);
+    const text = Buffer.from(await lease.readFile("/home/user/notes")).toString();
+    await lease.release();
+    return text;
+  };
+  const dirty = async () => {
+    const lease = await one.service.acquire("a", holder);
+    await lease.writeFile("/home/user/notes", "only on host one");
+    await lease.release();
+    await one.service.stop("cmp_a", { snapshot: false });
+  };
+  let lease = await one.service.acquire("a", holder);
+  await lease.writeFile("/home/user/notes", "backed up");
+  await lease.release();
+  one.mock.imageVersion = 2;
+  const { backup } = await one.service.update!("cmp_a");
+  await one.service.stop("cmp_a");
+  await one.service.restoreBackup!("cmp_a", backup!.id);
+  expect(await read()).toBe("backed up");
+  await dirty();
+  // S3's etag is the MD5 of the bytes, so the same backup restored again gets the same one.
+  const [, etag] = (await readFile(stamp, "utf8")).split("\n");
+  const restored = (await two.service.restoreBackup!("cmp_a", backup!.id)).lastSnapshot!.key;
+  const head = f.objects.head.bind(f.objects);
+  vi.spyOn(f.objects, "head").mockImplementation(async key => {
+    const info = await head(key);
+    return info && key === restored ? { ...info, etag: etag! } : info;
+  });
+  expect(await read()).toBe("backed up");
+  // A disk with no stamp (from before stamps existed) does not outlast a restore either.
+  await dirty();
+  await rm(stamp);
+  await two.service.restoreBackup!("cmp_a", backup!.id);
+  expect(await read()).toBe("backed up");
 });
 
 it("refuses a backup that does not match its manifest and leaves nothing behind", async () => {
