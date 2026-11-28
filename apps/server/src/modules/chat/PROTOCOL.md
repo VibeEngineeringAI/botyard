@@ -279,7 +279,7 @@ If continuing after an approval fails outright, the message gets `meta.incomplet
   (`@Atlas`, case-insensitive, by bot name), else one bot picked by the conversation's first bot's `route` model
   (its policy's `route` task; without a policy its `routing.cheap`; demo model: keyword match on bot name/role/instructions), else the first bot.
 - People: the person who created the group (`ownerId`) and the people in `memberIds` can all read and send. Only the owner
-  changes `memberIds` or `memberEmails` or deletes the group (`403 forbidden` for other members).
+  changes who is in it (`memberIds`, `memberEmails`, `addMemberIds`, `addMemberEmails`) or deletes the group (`403 forbidden` for other members).
   `GET /api/conversations/:id/people` shows who they are (§7).
 - The **first** responder streams in the `/api/chat` response (its `metadata.botId` tells you who it is).
 - After that stream ends, further turns run **on the server**:
@@ -346,9 +346,18 @@ reconnect and refetch as after any gap.
   `memberEmails` (addresses, case-insensitive; the owner is dropped from the list). An address that does not belong to
   an active account answers `400 unknown_email` "No one in this workspace has the address x." — the same for unknown
   and disabled accounts. Unknown bot ids → 400. `memberIds`/`memberEmails` on a direct conversation → 400.
-- `PATCH /api/conversations/:id` `{ title?, botIds?, maxBotTurns?, memberIds?, memberEmails? }`: **only fields present
-  in the body change** (renaming a group keeps its members). botIds only for groups, ≥ 2; `memberIds`/`memberEmails`
-  only for groups, only by the owner; when either is present the two together replace the member list (`[]` empties it).
+- `PATCH /api/conversations/:id` `{ title?, botIds?, maxBotTurns?, memberIds?, memberEmails?, addMemberIds?, addMemberEmails? }`:
+  **only fields present in the body change** (renaming a group keeps its members). botIds only for groups, ≥ 2.
+  The member fields are only for groups, only by the owner, and are checked like those of `POST` (unknown ids → 400,
+  unknown addresses → `400 unknown_email`, at most 50 other people):
+  - `addMemberIds`/`addMemberEmails` **add** people to the list as it is when the change is saved; this is how to
+    invite someone (the web client's "Add people" does it). People already in the chat, and the owner, are skipped.
+    Someone who was in the chat when the request arrived and leaves before it is saved stays out, and two additions
+    saved at the same time both land.
+  - `memberIds`/`memberEmails` together **replace** the member list (`[]` empties it). A member who leaves, or an
+    addition made elsewhere, between the caller's read and this write is overwritten, so do not use it to invite.
+    People already in the chat whose account was deleted since may be sent back.
+  - Sending both forms in one request → 400.
 - `GET /api/conversations/:id/people` → `{ items: PersonSummary[] }` (`{ id, name }`): the owner first, then the members
   (for a `bot-dm`, the people of its source; for a `run`, its owner). A deleted account shows as "Deleted account".
   Readers only (404 otherwise). Use it to show names in group chats; members cannot list users.

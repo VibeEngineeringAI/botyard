@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Bot, PublicProvider } from "@botyard/core";
 import { ApiError } from "../../lib/api.ts";
-import { isDirty, newDraft, serverError, toDraft, toInput, toPatch, validate } from "./botForm.ts";
+import { isDirty, newDraft, quickDraftState, readQuickDraft, serverError, toDraft, toInput, toPatch, validate } from "./botForm.ts";
 import { filterModels } from "./ModelCombobox.tsx";
 import { moveItem } from "./RoutingSection.tsx";
 
@@ -166,5 +166,21 @@ describe("bot form model", () => {
     expect(filterModels(models, "")).toHaveLength(2);
     expect(moveItem(["a", "b", "c"], 2, 0)).toEqual(["c", "a", "b"]);
     expect(moveItem(["a", "b"], 0, -1)).toEqual(["a", "b"]);
+  });
+});
+
+describe("quick draft history state", () => {
+  it("round-trips only the name, colour and shape", () => {
+    const draft = { ...newDraft(providers, []), name: "Invoice checker", color: "#854FB2", glyph: "hex" as const, role: "Finance" };
+    const state = quickDraftState(draft);
+    expect(state).toEqual({ newBotDraft: { name: "Invoice checker", color: "#854FB2", glyph: "hex" } });
+    expect(readQuickDraft({ ...state, key: "k", __TSR_index: 1 })).toEqual({ name: "Invoice checker", color: "#854FB2", glyph: "hex" });
+  });
+
+  it("ignores missing or unexpected state field by field", () => {
+    for (const nothing of [undefined, null, "x", {}, { key: "k", __TSR_index: 0 }, { newBotDraft: "x" }, { newBotDraft: { color: "#000000", glyph: "star", name: 4 } }]) {
+      expect(readQuickDraft(nothing)).toBeUndefined();
+    }
+    expect(readQuickDraft({ newBotDraft: { name: "x".repeat(60), color: "#854fb2", glyph: "star", role: "kept out" } })).toEqual({ name: "x".repeat(40), color: "#854FB2" });
   });
 });

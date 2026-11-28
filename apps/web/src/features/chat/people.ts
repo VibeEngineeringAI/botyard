@@ -6,7 +6,7 @@
  */
 import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
-import type { Conversation, PublicUser } from "@botyard/core";
+import { ConversationInput, type Conversation, type PublicUser } from "@botyard/core";
 import { api, ApiError } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
@@ -139,4 +139,96 @@ export function unknownAddresses(err: unknown, emails: string[]): string[] {
 
 export function parseEmails(text: string): string[] {
   return [...new Set(text.split(/[\s,;]+/).map((s) => s.trim().toLowerCase()).filter((s) => /^[^@\s]+@[^@\s]+$/.test(s)))];
+}
+
+/** The server's own rule for one address, so the dialog never sends what the server would refuse. */
+const serverEmail = ConversationInput.shape.memberEmails.unwrap().element;
+/** `ConversationInput.memberEmails` takes at most this many addresses. */
+export const MAX_PEOPLE_BY_EMAIL = 50;
+
+export interface RecipientCheck {
+  /** Valid addresses, lowercased, each once, in the order typed. */
+  emails: string[];
+  /** Tokens that are not email addresses, as typed, each once. */
+  invalid: string[];
+  /** Valid addresses typed more than once (they are sent once). */
+  duplicates: string[];
+  /** More addresses than one request may carry. */
+  tooMany: boolean;
+}
+
+/**
+ * Every token typed or pasted into an "Add people by email" field, sorted into
+ * what will be sent and what will not. Entries are separated by commas,
+ * semicolons or line breaks, and the addresses in one entry by spaces. An
+ * entry shaped `Sam Reyes <sam@example.com>` or `"Reyes, Sam" <sam@…>` counts
+ * as its address; any other text is checked as an address in its own right,
+ * so nothing typed is ever dropped without being named.
+ */
+export function checkRecipients(text: string): RecipientCheck {
+  const tokens = splitEntries(text).flatMap(entryTokens);
+  const emails: string[] = [];
+  const invalid: string[] = [];
+  const duplicates: string[] = [];
+  for (const token of tokens) {
+    const email = token.toLowerCase();
+    if (!serverEmail.safeParse(email).success) {
+      if (!invalid.includes(token)) invalid.push(token);
+    } else if (emails.includes(email)) {
+      if (!duplicates.includes(email)) duplicates.push(email);
+    } else {
+      emails.push(email);
+    }
+  }
+  return { emails, invalid, duplicates, tooMany: emails.length > MAX_PEOPLE_BY_EMAIL };
+}
+
+/** What stops a recipient list from being sent, as one sentence; undefined when it can be sent. */
+export function recipientProblem(check: RecipientCheck): string | undefined {
+  if (check.invalid.length === 1) return `“${check.invalid[0]}” is not an email address. Fix or remove it.`;
+  if (check.invalid.length > 1) return `These are not email addresses: ${check.invalid.map((t) => `“${t}”`).join(", ")}. Fix or remove them.`;
+  if (check.tooMany) return `You can add up to ${MAX_PEOPLE_BY_EMAIL} people at once; this lists ${check.emails.length}.`;
+  return undefined;
+}
+
+/** Split on `,` `;` and line breaks, except inside double quotes or angle brackets. */
+function splitEntries(text: string): string[] {
+  const out: string[] = [];
+  let current = "";
+  let quoted = false;
+  let bracketed = false;
+  for (const ch of text) {
+    if (ch === '"' && !bracketed) quoted = !quoted;
+    else if (ch === "<" && !quoted) bracketed = true;
+    else if (ch === ">" && !quoted) bracketed = false;
+    if (!quoted && !bracketed && /[,;\r\n]/.test(ch)) {
+      out.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  out.push(current);
+  return out;
+}
+
+/** A word that reads as an address or a domain, so it cannot be part of someone's display name. */
+const addressLike = /@|\w\.\w/;
+
+function entryTokens(entry: string): string[] {
+  const named = /^\s*(?:"([^"]*)"|([^"<>]*?))\s*<([^<>]*)>\s*$/.exec(entry);
+  if (named) {
+    const [, quotedName, bareName = "", address = ""] = named;
+    const nameWords = bareName.split(/\s+/).filter(Boolean);
+    const addr = address.trim() || `<${address}>`;
+    if (quotedName !== undefined || !nameWords.some((w) => addressLike.test(w))) return [addr];
+    // "alice@example.com Bob <bob@…>": the words before the brackets are not a name; check each one.
+    return [...nameWords, addr];
+  }
+  // A lone `<addr>` among other words still counts as its address.
+  // Splitting on separators again covers an unclosed quote or bracket that kept the rest of the text in one entry.
+  return entry
+    .split(/[\s,;]+/)
+    .filter(Boolean)
+    .map((w) => /^<[^<>]+>$/.test(w) ? w.slice(1, -1) : w);
 }
