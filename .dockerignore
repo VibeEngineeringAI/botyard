@@ -1,15 +1,21 @@
 **/node_modules
 .git
+.github
 .tmp
 .data
 **/.data
 .mayfly
+.DS_Store
+coverage
 design
-docs/screenshots
+docs
 **/dist
-apps/desktop/release
-apps/mobile/android
-apps/mobile/ios
+*.tsbuildinfo
+# Keep workspace manifests for pnpm --frozen-lockfile, exclude desktop/mobile source trees.
+apps/desktop/**
+!apps/desktop/package.json
+apps/mobile/**
+!apps/mobile/package.json
 deploy/helm
 *.log
 .env

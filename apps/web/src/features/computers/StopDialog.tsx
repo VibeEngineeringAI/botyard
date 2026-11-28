@@ -126,7 +126,7 @@ export function StopDialog({
     stop.reset();
     onClose();
   };
-  const holders = computer.leases.map((l) => holderView(l.holder, conversations));
+  const holders = computer.leases.map((l) => holderView(l.holder, conversations, l.holderLabel));
   return (
     <Dialog
       open={open}

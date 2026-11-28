@@ -3,9 +3,9 @@ import { tool, type ToolSet } from "ai";
 import { createMCPClient, type MCPClient, type MCPClientConfig } from "@ai-sdk/mcp";
 import { Experimental_StdioMCPTransport } from "@ai-sdk/mcp/mcp-stdio";
 import { z } from "zod";
-import { computerIdForBot, differentCreators, mayMessage, type Bot, type ComputerCoordinator, type ComputerHandle, type ComputerUpdate, type InstalledMcpServer, type InstalledSkill } from "@botyard/core";
+import { computerIdForBot, CoordinatorError, differentCreators, mayMessage, type Bot, type ComputerCoordinator, type ComputerHandle, type ComputerUpdate, type InstalledMcpServer, type InstalledSkill } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
-import { toolServerFetch } from "../marketplace/toolservers.ts";
+import { toolServerFetch, type CachedMcpClient, type McpClientCache, type McpClientLease } from "../marketplace/toolservers.ts";
 
 /** A bot asking a bot asking a bot is the deepest chain allowed. */
 export const MAX_CHAIN_DEPTH = 3;
@@ -53,12 +53,39 @@ export function cap(text: string, max = OUTPUT_CHARS): { text: string; truncated
   return { text: `${text.slice(0, head)}\n…[${text.length - max} characters cut]…\n${text.slice(-tail)}`, truncated: true };
 }
 
+/** The coordinator no longer has the computer behind a lease: it stopped, restarted or moved. */
+export function leaseLost(error: unknown): boolean {
+  return error instanceof CoordinatorError && (error.code === "not_running" || error.code === "not_found");
+}
+
+const isAbort = (error: unknown) => (error as { name?: string })?.name === "AbortError";
+
+/** Resolves like `promise`, or rejects as soon as `signal` aborts (the promise itself carries on). */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  return Promise.race([promise, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
+}
+
+export const LOST_DURING_EXEC =
+  "The computer restarted or lost its lease while this command ran, so it is not known whether the command finished or what it changed. " +
+  "Check its effects before running it again; the next computer call starts on a fresh lease.";
+
 /**
  * One computer lease per turn, taken on first use, renewed while the turn runs,
- * and given back when the turn ends.
+ * and given back when the turn ends. A lease the coordinator reports as lost (a
+ * failed heartbeat, or a call answered with "not running") is dropped at once,
+ * so the next call takes a new one instead of failing on the dead handle.
  */
 export class LeaseManager {
   private handle?: Promise<ComputerHandle>;
+  /** The handle `handle` resolved to, once it has. */
+  private current?: ComputerHandle;
   private timer?: ReturnType<typeof setInterval>;
   private closed = false;
   private inFlight = 0;
@@ -71,26 +98,37 @@ export class LeaseManager {
   private readonly botId: string;
   private readonly holder: string;
   private readonly heartbeatMs: number;
+  private readonly holderLabel: string | undefined;
 
-  constructor(ctx: AppContext, coordinator: ComputerCoordinator, botId: string, holder: string, heartbeatMs: number) {
+  constructor(ctx: AppContext, coordinator: ComputerCoordinator, botId: string, holder: string, heartbeatMs: number, options: { holderLabel?: string } = {}) {
     this.ctx = ctx;
     this.coordinator = coordinator;
     this.botId = botId;
     this.holder = holder;
     this.heartbeatMs = heartbeatMs;
+    this.holderLabel = options.holderLabel;
   }
 
-  private acquire(): Promise<ComputerHandle> {
+  get(): Promise<ComputerHandle> {
     if (this.closed) return Promise.reject(new Error("This turn has ended, so the computer is no longer available to it."));
     if (!this.handle) {
-      const pending = this.coordinator.acquire(this.botId, { holder: this.holder }).then(
+      const pending = this.coordinator.acquire(this.botId, {
+        holder: this.holder,
+        ...(this.holderLabel ? { holderLabel: this.holderLabel } : {}),
+      }).then(
         async (handle) => {
           if (this.closed || this.handle !== pending) {
             await handle.release().catch((error) => this.ctx.log("chat", "computer lease release failed", { botId: this.botId, error: String(error) }));
             throw new Error(this.closed ? "The turn ended while waiting for its computer." : "The computer lease was given back while waiting for it.");
           }
+          this.current = handle;
+          clearInterval(this.timer);
           this.timer = setInterval(() => {
-            handle.heartbeat().catch((error) => this.ctx.log("chat", "computer lease heartbeat failed", { botId: this.botId, error: String(error) }));
+            handle.heartbeat().catch((error) => {
+              this.ctx.log("chat", "computer lease heartbeat failed", { botId: this.botId, error: String(error) });
+              // The coordinator says the lease is gone: renewing it is pointless, and the next call should acquire afresh.
+              if (error instanceof CoordinatorError) this.invalidate(handle);
+            });
           }, this.heartbeatMs);
           this.timer.unref?.();
           return handle;
@@ -105,14 +143,39 @@ export class LeaseManager {
     return this.handle;
   }
 
-  /** Runs a tool operation under the turn's lease so an update cannot restart the computer mid-call. */
-  async run<T>(fn: (handle: ComputerHandle) => Promise<T>): Promise<T> {
-    while (this.updating) await this.updating;
+  /** Forgets `handle` if it is still the turn's lease: its heartbeat stops and the next call acquires afresh. */
+  invalidate(handle: ComputerHandle): void {
+    if (this.current !== handle) return;
+    clearInterval(this.timer);
+    this.timer = undefined;
+    this.current = undefined;
+    this.handle = undefined;
+    // Usually already gone with the computer; giving it back is only so a live one is not left held.
+    handle.release().catch((error) => this.ctx.log("chat", "lost computer lease release failed", { botId: this.botId, error: String(error) }));
+  }
+
+  /**
+   * Runs `fn` on the turn's computer under the turn's lease so an update cannot restart the computer
+   * mid-call. When the lease turns out to be lost, it is dropped; with `retryOnLost` (for calls that
+   * are safe to repeat) `fn` runs once more on a fresh lease, otherwise the call fails with
+   * `LOST_DURING_EXEC`, since its side effects may have happened.
+   */
+  async withComputer<T>(fn: (computer: ComputerHandle) => Promise<T>, options: { retryOnLost?: boolean; signal?: AbortSignal } = {}): Promise<T> {
+    const { signal } = options;
+    while (this.updating) await untilAborted(this.updating, signal);
     if (this.closed) throw new Error("This turn has ended, so the computer is no longer available to it.");
     this.inFlight++;
     try {
-      const handle = await this.acquire();
-      return await fn(handle);
+      const computer = await untilAborted(this.get(), signal);
+      try {
+        return await fn(computer);
+      } catch (error) {
+        if (!leaseLost(error) || isAbort(error) || signal?.aborted) throw error;
+        this.invalidate(computer);
+        if (!options.retryOnLost) throw new ToolError(LOST_DURING_EXEC, { cause: error });
+        this.ctx.log("chat", "computer lease lost; retrying on a new lease", { botId: this.botId });
+        return await fn(await untilAborted(this.get(), signal));
+      }
     } finally {
       this.inFlight--;
       if (this.inFlight === 0) {
@@ -120,6 +183,11 @@ export class LeaseManager {
         for (const wake of waiters) wake();
       }
     }
+  }
+
+  /** Runs a tool operation under the turn's lease so an update cannot restart the computer mid-call. */
+  run<T>(fn: (handle: ComputerHandle) => Promise<T>): Promise<T> {
+    return this.withComputer(fn);
   }
 
   async release(): Promise<void> {
@@ -133,6 +201,7 @@ export class LeaseManager {
   private giveBack(): Promise<void> {
     const pending = this.handle;
     this.handle = undefined;
+    this.current = undefined;
     clearInterval(this.timer);
     this.timer = undefined;
     this.givingBack = this.givingBack.then(async () => {
@@ -182,20 +251,28 @@ export function computerTools(lease: LeaseManager): ToolSet {
         cwd: z.string().optional().describe("Working directory."),
         timeoutMs: z.number().int().min(1_000).max(600_000).optional().describe("Default 60000."),
       }),
-      execute: ({ command, cwd, timeoutMs }) => lease.run(async (computer) => {
-        const result = await computer.exec(command, { ...(cwd ? { cwd } : {}), timeoutMs: timeoutMs ?? 60_000 });
+      execute: async ({ command, cwd, timeoutMs }, { abortSignal }) => {
+        // A command may have run before the lease was lost: never repeat it unasked.
+        const result = await lease.withComputer(
+          (computer) => computer.exec(command, { ...(cwd ? { cwd } : {}), timeoutMs: timeoutMs ?? 60_000, ...(abortSignal ? { signal: abortSignal } : {}) }),
+          { ...(abortSignal ? { signal: abortSignal } : {}) },
+        );
         const stdout = cap(result.stdout);
         const stderr = cap(result.stderr, OUTPUT_CHARS / 2);
         return { exitCode: result.exitCode, stdout: stdout.text, stderr: stderr.text, timedOut: result.timedOut, truncated: stdout.truncated || stderr.truncated };
-      }),
+      },
     }),
     computer_write_file: tool({
       description: "Write a text file on your computer, replacing it if it exists.",
       inputSchema: z.object({ path: z.string().min(1), content: z.string().max(1_000_000) }),
-      execute: ({ path, content }) => lease.run(async (computer) => {
-        await computer.writeFile(path, content);
+      execute: async ({ path, content }, { abortSignal }) => {
+        // Writing the whole file again leaves the same result, so a lost lease is retried.
+        await lease.withComputer((computer) => computer.writeFile(path, content, abortSignal ? { signal: abortSignal } : {}), {
+          retryOnLost: true,
+          ...(abortSignal ? { signal: abortSignal } : {}),
+        });
         return { ok: true as const, path, bytes: Buffer.byteLength(content) };
-      }),
+      },
     }),
     computer_update: tool({
       description: "Restart your computer onto the newest base image when the server has a newer one than it is running. Its files and the packages you installed are kept; programs running on it stop. It does nothing when the computer is already up to date, and fails while another conversation is using the computer.",
@@ -211,12 +288,15 @@ export function computerTools(lease: LeaseManager): ToolSet {
     computer_read_file: tool({
       description: "Read a text file from your computer.",
       inputSchema: z.object({ path: z.string().min(1) }),
-      execute: ({ path }) => lease.run(async (computer) => {
-        const bytes = await computer.readFile(path);
+      execute: async ({ path }, { abortSignal }) => {
+        const bytes = await lease.withComputer((computer) => computer.readFile(path, abortSignal ? { signal: abortSignal } : {}), {
+          retryOnLost: true,
+          ...(abortSignal ? { signal: abortSignal } : {}),
+        });
         if (bytes.includes(0)) return { path, content: `(binary file, ${bytes.byteLength} bytes)`, bytes: bytes.byteLength, truncated: false };
         const content = cap(new TextDecoder().decode(bytes), FILE_CHARS);
         return { path, content: content.text, bytes: bytes.byteLength, truncated: content.truncated };
-      }),
+      },
     }),
   };
 }
@@ -333,6 +413,28 @@ function credentialCheck(server: InstalledMcpServer): (value: unknown) => boolea
   };
 }
 
+/** The process's shared cache of remote MCP clients, registered by the chat module so every turn on `ctx` reuses it. */
+const mcpCaches = new WeakMap<AppContext, McpClientCache>();
+
+export function registerMcpClientCache(ctx: AppContext, cache: McpClientCache): void {
+  mcpCaches.set(ctx, cache);
+}
+
+/** Opens a remote MCP client whose connection and tool listing must each finish within MCP_CONNECT_TIMEOUT_MS. */
+async function openSharedClient(transport: MCPClientConfig["transport"]): Promise<CachedMcpClient> {
+  const deadline = AbortSignal.timeout(MCP_CONNECT_TIMEOUT_MS);
+  const connecting = createMCPClient({ name: "botyard", transport });
+  let client: MCPClient;
+  try {
+    client = await untilAborted(connecting, deadline);
+  } catch (error) {
+    void connecting.then((late) => late.close()).catch(() => {});
+    throw error;
+  }
+  // The cache lists the tools once, right after connecting; it closes the client if that fails.
+  return { tools: () => untilAborted(client.tools(), deadline), close: () => client.close() };
+}
+
 export interface McpConnection {
   tools: ToolSet;
   bindings: Map<string, string>;
@@ -343,15 +445,22 @@ export interface McpConnection {
 /**
  * Connects the bot's MCP servers for one turn. A server that cannot be reached
  * is skipped with a note for the model; it never fails the turn.
+ *
+ * Remote (HTTP) servers go through the MCP client cache when there is one (`options.cache`, else the one the
+ * chat module registered for `ctx`): turns with the same server, endpoint, headers and `scope` share one client
+ * and its tool list, and a turn only gives its lease back when it ends. Host (stdio) servers are started per turn.
  */
 export async function connectMcp(
   ctx: AppContext,
   servers: InstalledMcpServer[],
-  options: { fetch?: typeof fetch; signal?: AbortSignal },
+  options: { fetch?: typeof fetch; signal?: AbortSignal; cache?: McpClientCache | null; scope?: string },
 ): Promise<McpConnection> {
   const tools: ToolSet = {};
   const notes: string[] = [];
   const clients: MCPClient[] = [];
+  const leases: McpClientLease[] = [];
+  // `null` opts out of caching; left out, the chat module's cache for `ctx` is used when there is one.
+  const cache = options.cache === null ? undefined : (options.cache ?? mcpCaches.get(ctx));
   const bindings = new Map<string, string>();
   const collisions = new Set<string>();
   const allowHost = ctx.config.env.BOTYARD_ALLOW_HOST_MCP === "1";
@@ -377,16 +486,28 @@ export async function connectMcp(
         onAbort = () => reject(signal.reason);
         signal.addEventListener("abort", onAbort, { once: true });
       });
+      aborted.catch(() => {}); // only the uncached path races it
       const transport: MCPClientConfig["transport"] =
         spec.transport === "http"
           ? { type: "http", url: spec.url, headers: spec.headers, fetch: remoteFetch }
           : new Experimental_StdioMCPTransport({ command: spec.command, args: spec.args, env: spec.env });
-      const connecting: Promise<MCPClient> = createMCPClient({ name: "botyard", transport });
+      let connecting: Promise<MCPClient> | undefined;
       let client: MCPClient | undefined;
+      let lease: McpClientLease | undefined;
       try {
-        client = await Promise.race([connecting, aborted]);
-        const serverTools = await Promise.race([client.tools(), aborted]);
-        clients.push(client);
+        let serverTools: ToolSet;
+        if (spec.transport === "http" && cache) {
+          // The key hashes the endpoint and every header, so different credentials never share a client.
+          const target = { url: spec.url, headers: spec.headers, itemId: server.itemId, scope: JSON.stringify([server.itemId, options.scope ?? ""]) };
+          lease = await cache.acquire(target, () => openSharedClient(transport), signal);
+          leases.push(lease);
+          serverTools = lease.tools;
+        } else {
+          connecting = createMCPClient({ name: "botyard", transport });
+          client = await Promise.race([connecting, aborted]);
+          serverTools = await Promise.race([client.tools(), aborted]);
+          clients.push(client);
+        }
         const containsCredential = credentialCheck(server);
         const prefix = `mcp_${slug(server.name)}__`;
         for (const [name, definition] of Object.entries(serverTools)) {
@@ -421,8 +542,9 @@ export async function connectMcp(
           } as ToolSet[string];
         }
       } catch {
-        if (client) await client.close().catch(() => {});
-        else void connecting.then(late => late.close()).catch(() => {});
+        if (lease) await lease.release();
+        else if (client) await client.close().catch(() => {});
+        else void connecting?.then(late => late.close()).catch(() => {});
         ctx.log("chat", "MCP server could not be connected", { server: server.name });
         notes.push(`The ${server.name} tools are not available right now: the server could not be reached.`);
       } finally {
@@ -436,7 +558,10 @@ export async function connectMcp(
     bindings,
     notes,
     async close() {
-      await Promise.all(clients.map((client) => client.close().catch((error) => ctx.log("chat", "MCP client close failed", { error: String(error) }))));
+      await Promise.all([
+        ...leases.map((lease) => lease.release()),
+        ...clients.map((client) => client.close().catch((error) => ctx.log("chat", "MCP client close failed", { error: String(error) }))),
+      ]);
     },
   };
 }

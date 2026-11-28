@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { ComputerSpec, Conversation, keys, type Message, type ModelRef, type WorkspaceEvent } from "@botyard/core";
-import { WAITING_NOTICE } from "./index.ts";
+import { Hono } from "hono";
+import { createChatModule, WAITING_NOTICE } from "./index.ts";
 import type { LanguageModelV4 } from "./router.ts";
 import { fakeCoordinator, lastUserText, readChunks, scripted, startHarness, streamedText, type Harness } from "./test-helpers.ts";
 
@@ -417,4 +418,88 @@ it("follows a new handoff when continuing a pending group approval from an older
   await h.call("POST", `conversations/${id}/approvals`, { toolCallId: parts.find(p => p.state === "approval-requested")!.toolCallId, approved: true });
   await h.idle();
   expect(authors(await h.messages(id))).toEqual(["user", atlas.id, juno.id]);
+});
+
+describe("the turn's hot path", () => {
+  it("trims an overflowing history and leaves the summary to the background instead of waiting for it", async () => {
+    const prompts: any[][] = [];
+    const model = scripted((prompt) => {
+      prompts.push(prompt);
+      return { text: "ok" };
+    });
+    h = await startHarness({ resolveModel: () => model as LanguageModelV4 });
+    const atlas = await h.addBot("Atlas");
+    const id = (await h.call("POST", "conversations", { kind: "direct", botIds: [atlas.id] }, 201)).id as string;
+    const huge: Message = { id: "msg_0old", conversationId: id, author: { type: "user" }, role: "user", parts: [{ type: "text", text: "OLD-AND-HUGE " + "手".repeat(70_000) }], meta: {}, createdAt: 1 };
+    const calls = { compact: 0, schedule: [] as unknown[] };
+    let finishSummary!: () => void;
+    const summarised = new Promise<void>((resolve) => (finishSummary = resolve));
+    h.ctx.services.compactor = {
+      async contextFor(conversationId) {
+        const stored = (await h!.ctx.docs.query<Message>(keys.messages(conversationId), { prefix: "msg#" })).items.map((d) => d.data);
+        return { pinned: [], messages: [huge, ...stored] };
+      },
+      async compact() {
+        calls.compact++;
+        return null;
+      },
+      async schedule(conversationId, options) {
+        calls.schedule.push({ conversationId, ...options });
+        await summarised;
+      },
+    };
+    const chunks = await readChunks(await h.send(id, "hi"));
+    // The answer finished while the summary was still being written.
+    expect(streamedText(chunks)).toBe("ok");
+    expect(calls.compact).toBe(0);
+    expect(calls.schedule).toEqual([expect.objectContaining({ conversationId: id, botId: atlas.id, budgetTokens: expect.any(Number) })]);
+    expect(JSON.stringify(prompts[0])).not.toContain("OLD-AND-HUGE");
+    expect(JSON.stringify(prompts[0])).toContain("left out to fit the context window");
+    finishSummary();
+    await h.idle();
+    expect(calls.schedule).toHaveLength(1);
+  });
+
+  it("does not ask the complexity judge about short phrases unless the server opts in", async () => {
+    h = await startHarness();
+    expect(h.chat.engine!.options.judgeShortPhrases).toBe(false);
+    const optedIn = await startHarness({}, { BOTYARD_COMPLEXITY_JUDGE: "1" });
+    try {
+      expect(optedIn.chat.engine!.options.judgeShortPhrases).toBe(true);
+    } finally {
+      await optedIn.close();
+    }
+  });
+
+  it("only tries to title a conversation that has no title", async () => {
+    h = await startHarness();
+    const atlas = await h.addBot("Atlas");
+    const titled: string[] = [];
+    h.chat.engine!.titleIfNeeded = async (conversationId) => {
+      titled.push(conversationId);
+    };
+    const untitled = (await h.call("POST", "conversations", { kind: "direct", botIds: [atlas.id] }, 201)).id as string;
+    const juno = await h.addBot("Juno");
+    const named = (await h.call("POST", "conversations", { kind: "direct", botIds: [juno.id], title: "Launch plan" }, 201)).id as string;
+    await readChunks(await h.send(untitled, "hello"));
+    await readChunks(await h.send(named, "hello"));
+    await h.idle();
+    expect(titled).toEqual([untitled]);
+  });
+});
+
+it("stops running turns in the signal phase of shutdown, before anything drains", async () => {
+  h = await startHarness();
+  const hooks: { fn: () => unknown; phase: string | undefined }[] = [];
+  const chat = createChatModule({ demoDelayMs: 0 });
+  await chat.setup(new Hono(), { ...h.ctx, onShutdown: (fn, phase) => void hooks.push({ fn, phase }) });
+  const engine = chat.engine!;
+  expect(hooks.map((hook) => hook.phase)).toEqual(expect.arrayContaining(["signal", "drain"]));
+  // Run in reverse registration order (what a server without phases does), the signal step still comes first.
+  const ordered = [...hooks].reverse().filter((hook) => hook.phase === "signal" || hook.phase === "drain");
+  expect(ordered.map((hook) => hook.phase)).toEqual(["signal", "drain"]);
+  await hooks.find((hook) => hook.phase === "signal")!.fn();
+  expect(engine.shutdown.signal.aborted).toBe(true);
+  expect(() => engine.shutdown.signal.throwIfAborted()).toThrow("The server is shutting down.");
+  for (const hook of [...hooks].reverse()) if (hook.phase !== "signal") await hook.fn();
 });

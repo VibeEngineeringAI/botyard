@@ -11,6 +11,7 @@ import type { Computer } from "@botyard/core";
 import { setFetch } from "../../lib/api.ts";
 import { ToastProvider } from "../../ui/index.ts";
 import { ExecDrawer } from "./ExecDrawer.tsx";
+import { resetExecSessions } from "./execSessions.ts";
 
 const pike: Computer = { id: "cmp_pike", botId: "b_pike", name: "pike-01", state: "idle", provider: "mock", memoryMiB: 256, distro: "alpine", leases: [], createdAt: 0, updatedAt: 0 };
 
@@ -65,7 +66,10 @@ const closeDrawer = async (drawer: HTMLElement) => {
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 };
 
-afterEach(() => setFetch((...a) => globalThis.fetch(...a)));
+afterEach(() => {
+  resetExecSessions();
+  setFetch((...a) => globalThis.fetch(...a));
+});
 
 describe("Run a command already sent when the drawer closes", () => {
   it("online, the drawer shows the output", async () => {

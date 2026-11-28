@@ -1,7 +1,7 @@
 import { InfiniteQueryObserver, QueryClient, QueryObserver } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Computer } from "@botyard/core";
+import type { Computer, ComputerEvent } from "@botyard/core";
 import { applyEventToCache, dispatchWorkspaceEvent, readEventStream, resetWorkingBots, useWorkingBots } from "./events.ts";
 import { api } from "./api.ts";
 import { qk } from "./queryKeys.ts";
@@ -114,6 +114,36 @@ describe("applyEventToCache", () => {
     applyEventToCache(client, { type: "computer.changed", computerId: "k1", state: "busy" });
     expect(client.getQueryData<{ items: Computer[] }>(qk.computers.list)!.items.map((c) => c.state)).toEqual(["busy", "idle"]);
     expect(keys()).toEqual([qk.computers.list, qk.computers.detail("k1")]);
+  });
+
+  it("computer.event prepends into matching caches without invalidating, dedupes, and caps at 100", () => {
+    const { client, keys } = setup();
+    const makeEvt = (id: string, computerId = "k1"): ComputerEvent => ({
+      id,
+      computerId,
+      botId: "b1",
+      type: "booted",
+      at: 1000,
+    });
+    const seed = Array.from({ length: 100 }, (_, i) => makeEvt(`evt_${i}`, i % 2 === 0 ? "k1" : "k2"));
+    client.setQueryData([...qk.computers.events, "all"], { items: seed });
+    client.setQueryData([...qk.computers.events, "k1"], { items: [makeEvt("evt_0", "k1")] });
+    client.setQueryData([...qk.computers.events, "k2"], { items: [makeEvt("evt_1", "k2")] });
+
+    const fresh = makeEvt("evt_new", "k1");
+    applyEventToCache(client, { type: "computer.event", event: fresh });
+    // Duplicate delivery is ignored.
+    applyEventToCache(client, { type: "computer.event", event: fresh });
+
+    const all = client.getQueryData<{ items: ComputerEvent[] }>([...qk.computers.events, "all"])!.items;
+    const k1 = client.getQueryData<{ items: ComputerEvent[] }>([...qk.computers.events, "k1"])!.items;
+    const k2 = client.getQueryData<{ items: ComputerEvent[] }>([...qk.computers.events, "k2"])!.items;
+    expect(all).toHaveLength(100);
+    expect(all[0]!.id).toBe("evt_new");
+    expect(all.filter((e) => e.id === "evt_new")).toHaveLength(1);
+    expect(k1.map((e) => e.id)).toEqual(["evt_new", "evt_0"]);
+    expect(k2.map((e) => e.id)).toEqual(["evt_1"]);
+    expect(keys()).toEqual([]);
   });
 
   it("maps the other events to their keys", () => {
@@ -265,6 +295,151 @@ describe("restartEventStream", () => {
       setFetch(original);
     }
     expect(signals[1]!.aborted).toBe(true);
+  });
+
+  it("aborts a silent stream after 45s, resets on ping comments, and refetches on focus when stale", async () => {
+    const { setFetch, getFetch } = await import("./api.ts");
+    const { QueryClientProvider } = await import("@tanstack/react-query");
+    const { createElement } = await import("react");
+    const { shouldRefetchOnFocus, useWorkspaceEvents } = await import("./events.ts");
+    const original = getFetch();
+    const signals: AbortSignal[] = [];
+    const controllers: ReadableStreamDefaultController<Uint8Array>[] = [];
+    vi.useFakeTimers();
+    setFetch(async (_input, init) => {
+      const signal = init!.signal!;
+      signals.push(signal);
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          controllers.push(c);
+          signal.addEventListener("abort", () => c.error(new DOMException("aborted", "AbortError")));
+        },
+      });
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    });
+    const client = new QueryClient();
+    const { unmount } = renderHook(() => useWorkspaceEvents(), {
+      wrapper: ({ children }) => createElement(QueryClientProvider, { client }, children),
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(signals).toHaveLength(1);
+      expect(shouldRefetchOnFocus()).toBe(false);
+
+      // A comment keep-alive at 30s resets the 45s watchdog.
+      await vi.advanceTimersByTimeAsync(30_000);
+      controllers[0]!.enqueue(new TextEncoder().encode(": ping\n\n"));
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(signals[0]!.aborted).toBe(false);
+      expect(shouldRefetchOnFocus()).toBe(false);
+
+      // 45s of silence after the last ping aborts the fetch and marks focus refetch stale.
+      await vi.advanceTimersByTimeAsync(15_001);
+      expect(signals[0]!.aborted).toBe(true);
+      expect(shouldRefetchOnFocus()).toBe(true);
+    } finally {
+      unmount();
+      setFetch(original);
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("event stream reconnects", () => {
+  it("aborts and retries a connection that stalls before its response headers", async () => {
+    const { setFetch, getFetch } = await import("./api.ts");
+    const { QueryClientProvider } = await import("@tanstack/react-query");
+    const { createElement } = await import("react");
+    const { eventStreamOpen, useWorkspaceEvents } = await import("./events.ts");
+    const original = getFetch();
+    const signals: AbortSignal[] = [];
+    vi.useFakeTimers();
+    setFetch((_input, init) => {
+      const signal = init!.signal!;
+      signals.push(signal);
+      // The first request never gets headers back; the retry connects.
+      if (signals.length === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason));
+        });
+      }
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          signal.addEventListener("abort", () => c.error(new DOMException("aborted", "AbortError")));
+        },
+      });
+      return Promise.resolve(new Response(body, { headers: { "content-type": "text/event-stream" } }));
+    });
+    const client = new QueryClient();
+    const { unmount } = renderHook(() => useWorkspaceEvents(), {
+      wrapper: ({ children }) => createElement(QueryClientProvider, { client }, children),
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(44_000);
+      expect(signals).toHaveLength(1);
+      expect(signals[0]!.aborted).toBe(false);
+      expect(eventStreamOpen()).toBe(false);
+      await vi.advanceTimersByTimeAsync(1_001);
+      expect(signals[0]!.aborted).toBe(true);
+      // First backoff is at most 1.25s.
+      await vi.advanceTimersByTimeAsync(1_300);
+      expect(signals).toHaveLength(2);
+      expect(eventStreamOpen()).toBe(true);
+      // Headers arrived, so the silence timer starts over from here.
+      await vi.advanceTimersByTimeAsync(44_000);
+      expect(signals[1]!.aborted).toBe(false);
+    } finally {
+      unmount();
+      setFetch(original);
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not pile up abort listeners across backoff waits", async () => {
+    const { setFetch, getFetch } = await import("./api.ts");
+    const { QueryClientProvider } = await import("@tanstack/react-query");
+    const { createElement } = await import("react");
+    const { useWorkspaceEvents } = await import("./events.ts");
+    const original = getFetch();
+    // Live "abort" listeners per signal.
+    const live = new Map<EventTarget, Set<unknown>>();
+    const add = AbortSignal.prototype.addEventListener;
+    const remove = AbortSignal.prototype.removeEventListener;
+    const addSpy = vi.spyOn(AbortSignal.prototype, "addEventListener").mockImplementation(function (this: AbortSignal, type, listener, options) {
+      if (type === "abort") {
+        if (!live.has(this)) live.set(this, new Set());
+        live.get(this)!.add(listener);
+      }
+      return add.call(this, type, listener, options);
+    });
+    const removeSpy = vi.spyOn(AbortSignal.prototype, "removeEventListener").mockImplementation(function (this: AbortSignal, type, listener, options) {
+      if (type === "abort") live.get(this)?.delete(listener);
+      return remove.call(this, type, listener, options);
+    });
+    let connects = 0;
+    vi.useFakeTimers();
+    // Every attempt fails at once, so the stream spends its time in backoff.
+    setFetch(() => {
+      connects++;
+      return Promise.reject(new TypeError("network down"));
+    });
+    const client = new QueryClient();
+    const { unmount } = renderHook(() => useWorkspaceEvents(), {
+      wrapper: ({ children }) => createElement(QueryClientProvider, { client }, children),
+    });
+    try {
+      // 1s + 2s + 4s + 8s of backoff (each at most 1.25×) fits in 20s.
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(connects).toBeGreaterThanOrEqual(5);
+      const most = Math.max(0, ...[...live.values()].map((set) => set.size));
+      expect(most).toBeLessThanOrEqual(1);
+    } finally {
+      unmount();
+      setFetch(original);
+      vi.useRealTimers();
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
+    }
   });
 });
 

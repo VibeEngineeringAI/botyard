@@ -2,7 +2,7 @@ import { ConditionFailedError, keys, newId, type Computer, type ComputerEvent, t
 import type { AppContext } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
 
-export type EventNote = { type: ComputerEvent["type"]; detail?: string };
+export type EventNote = { type: ComputerEvent["type"]; detail?: string; durationMs?: number };
 const pendingPrefix = "coordinator-event#";
 const retentionMs = 7 * 86_400_000;
 
@@ -26,17 +26,47 @@ export async function deliverEvent(ctx: AppContext, event: ComputerEvent) {
   await ctx.docs.delete(keys.workspace, pendingPrefix + event.id);
 }
 
+/** Deliveries tried this many times are set aside, so one event that cannot be written never holds up the rest. */
+const maxDeliveryAttempts = 20;
+const failedPrefix = "coordinator-event-failed#";
+export type PendingEvent = ComputerEvent & { deliveryAttempts?: number };
+
 export function stagedEvents(ctx: AppContext) {
-  return queryAll<ComputerEvent>(ctx.docs, keys.workspace, { prefix: pendingPrefix });
+  return queryAll<PendingEvent>(ctx.docs, keys.workspace, { prefix: pendingPrefix });
+}
+
+export async function deliverStagedEvent(ctx: AppContext, doc: Doc<PendingEvent>) {
+  const { deliveryAttempts = 0, ...event } = doc.data;
+  try {
+    await deliverEvent(ctx, event);
+  } catch (error) {
+    const attempts = deliveryAttempts + 1;
+    const details = { eventId: event.id, computerId: event.computerId, attempts, error: error instanceof Error ? error.message : String(error) };
+    try {
+      if (attempts >= maxDeliveryAttempts) {
+        await ctx.docs.transact(keys.workspace, [
+          { type: "put", sk: failedPrefix + event.id, data: { ...event, deliveryAttempts: attempts }, expiresAt: event.at + retentionMs },
+          { type: "delete", sk: doc.sk, condition: { version: doc.version } },
+        ]);
+        ctx.log("coordinator", "Gave up delivering a computer event; it is kept aside under coordinator-event-failed#.", details);
+      } else {
+        await ctx.docs.put(keys.workspace, doc.sk, { ...event, deliveryAttempts: attempts },
+          { condition: { version: doc.version }, expiresAt: event.at + retentionMs });
+        ctx.log("coordinator", "Computer event delivery will be retried.", details);
+      }
+    } catch (bookkeeping) {
+      // Another process delivered or counted it meanwhile.
+      if (!(bookkeeping instanceof ConditionFailedError)) {
+        ctx.log("coordinator", "Could not record a failed computer event delivery.", { ...details, cause: String(bookkeeping) });
+      }
+    }
+  }
 }
 
 export async function retryEvents(ctx: AppContext) {
   const docs = await stagedEvents(ctx);
   if (!docs.length) return;
-  const results = await Promise.allSettled(docs.map(doc => deliverEvent(ctx, doc.data)));
-  if (results.some(r => r.status === "rejected")) {
-    ctx.log("coordinator", "Computer event delivery will be retried.");
-  }
+  await Promise.allSettled(docs.map(doc => deliverStagedEvent(ctx, doc)));
 }
 
 export function sessionKey(session: string) { return "coordinator-session#" + session; }
@@ -47,8 +77,9 @@ export async function transition<C extends Computer>(ctx: AppContext, session: s
   notes: EventNote[], checks: TransactOp[] = []): Promise<Doc<C>> {
   const now = ctx.now();
   const data: C = { ...doc.data, ...patch, updatedAt: now };
-  const events = notes.map(({ type, detail }): ComputerEvent => ({
-    id: newId("evt", now), computerId: data.id, botId: data.botId, at: now, type, ...(detail ? { detail } : {}),
+  const events = notes.map(({ type, detail, durationMs }): ComputerEvent => ({
+    id: newId("evt", now), computerId: data.id, botId: data.botId, at: now, type, hostId: ctx.config.hostId,
+    ...(detail ? { detail } : {}), ...(durationMs !== undefined ? { durationMs } : {}),
   }));
   await ctx.docs.transact(keys.workspace, [
     { type: "check", sk: sessionKey(session), condition: "exists" },
@@ -72,9 +103,9 @@ export async function transition<C extends Computer>(ctx: AppContext, session: s
 /**
  * A computer event as a member sees it. Details are server-written sentences
  * (stop reasons, recovery notes) or ids; only plain sentences are kept, so no
- * lease id, holder or conversation id reaches someone it does not belong to.
+ * lease id, holder, host or conversation id reaches someone it does not belong to.
  */
 export function forMemberComputerEvent(event: ComputerEvent): ComputerEvent {
-  const { detail, ...rest } = event;
+  const { detail, hostId: _host, ...rest } = event;
   return detail !== undefined && /^[A-Za-z][A-Za-z .,'-]*$/.test(detail) ? { ...rest, detail } : rest;
 }

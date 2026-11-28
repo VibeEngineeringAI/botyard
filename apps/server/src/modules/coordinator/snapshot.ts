@@ -5,13 +5,11 @@
 // mostly zeros, on the way out and on the way back. Older snapshots carry the
 // image's SHA-256 in the object's metadata instead.
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { open } from "node:fs/promises";
-import { Readable, Transform, Writable } from "node:stream";
-import { pipeline } from "node:stream";
+import { open, type FileHandle } from "node:fs/promises";
+import { Readable, Transform, Writable, pipeline } from "node:stream";
 import { pipeline as piped } from "node:stream/promises";
 import { constants, createZstdCompress, createZstdDecompress } from "node:zlib";
-import { MiB, SparseWriter } from "./disk.ts";
+import { isZero, MiB, SparseWriter, zeroChunk } from "./disk.ts";
 
 /** Recorded in the object's metadata. Objects without it are plain images from before compression. */
 export const snapshotEncoding = "zstd";
@@ -26,13 +24,83 @@ export interface PackedImage {
 }
 
 /**
+ * Streams a sparse image while reusing a single scratch buffer for holes:
+ * all-zero chunks push a slice of the shared immutable `zeroChunk` without allocating,
+ * and completely unallocated sparse files emit zeros without extra read syscalls.
+ */
+function createSparseReadStream(image: string) {
+  let file: FileHandle | undefined;
+  let totalSize = 0;
+  let zeroOnly = false;
+  let position = 0;
+  let bytesRead = 0;
+  let reading = false;
+  const scratch = Buffer.allocUnsafe(MiB);
+
+  const stream = new Readable({
+    highWaterMark: MiB,
+    async read() {
+      if (reading) return;
+      reading = true;
+      try {
+        if (!file) {
+          file = await open(image, "r");
+          const info = await file.stat();
+          totalSize = info.size;
+          zeroOnly = info.blocks === 0;
+        }
+        while (!stream.destroyed) {
+          if (zeroOnly) {
+            const remaining = totalSize - position;
+            if (remaining <= 0) {
+              stream.push(null);
+              return;
+            }
+            const count = Math.min(MiB, remaining);
+            position += count;
+            bytesRead += count;
+            if (!stream.push(zeroChunk.subarray(0, count))) return;
+            continue;
+          }
+          const result = await file.read(scratch, 0, MiB, position);
+          if (result.bytesRead === 0) {
+            stream.push(null);
+            return;
+          }
+          position += result.bytesRead;
+          bytesRead += result.bytesRead;
+          const view = scratch.subarray(0, result.bytesRead);
+          const out = isZero(view) ? zeroChunk.subarray(0, result.bytesRead) : Buffer.from(view);
+          if (!stream.push(out)) return;
+        }
+      } catch (error) {
+        stream.destroy(error instanceof Error ? error : new Error(String(error)));
+      } finally {
+        reading = false;
+      }
+    },
+    destroy(error, callback) {
+      const handle = file;
+      file = undefined;
+      if (!handle) {
+        callback(error);
+        return;
+      }
+      handle.close().then(() => callback(error), closeError => callback(error ?? closeError));
+    },
+  });
+
+  return { stream, getBytesRead: () => bytesRead };
+}
+
+/**
  * The image at `image`, compressed as it is read: nothing is written to the host
  * on the way to the store, and the disk is read once. An empty gigabyte takes
  * well under a second and packs to a few kilobytes. `destroy` stops reading,
  * which fails whoever consumes `body`.
  */
 export function packImage(image: string): PackedImage {
-  const source = createReadStream(image, { highWaterMark: MiB });
+  const { stream: source, getBytesRead } = createSparseReadStream(image);
   // Level 1: on a disk of installed software the default level (3) stores a tenth less and takes half as long again.
   const packer = createZstdCompress({ chunkSize: MiB, params: { [constants.ZSTD_c_compressionLevel]: 1 } });
   const digest = createHash("sha256");
@@ -45,7 +113,7 @@ export function packImage(image: string): PackedImage {
       done(null, chunk);
     },
     flush(done) {
-      settle({ bytes: source.bytesRead, storedSha256: digest.digest("hex") });
+      settle({ bytes: getBytesRead(), storedSha256: digest.digest("hex") });
       done();
     },
   });

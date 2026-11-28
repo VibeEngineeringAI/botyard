@@ -1,0 +1,991 @@
+{{- if .Values.backup.enabled }}
+{{- $fullname := include "botyard.fullname" . }}
+{{- $b := .Values.backup }}
+{{- $dest := printf "remote:%s/%s" $b.s3.bucket (trimSuffix "/" ($b.s3.prefix | default "botyard-backup")) }}
+{{- $credSecret := $b.s3.existingSecret | default (include "botyard.secretName" .) }}
+{{- $idKey := ternary "access-key-id" "aws-access-key-id" (not (empty $b.s3.existingSecret)) }}
+{{- $secretKey := ternary "secret-access-key" "aws-secret-access-key" (not (empty $b.s3.existingSecret)) }}
+{{- $pinObjects := and $b.includeObjects (eq .Values.storage.objects.driver "fs") }}
+{{- $localDisks := ternary true $b.includeLocalDisks (kindIs "invalid" $b.includeLocalDisks) }}
+{{- $failSkipped := ternary true $b.failOnSkippedDirtyDisks (kindIs "invalid" $b.failOnSkippedDirtyDisks) }}
+{{- $sep := .Values.computers.separateVolume | default dict }}
+{{- $disksElsewhere := or (.Values.runner.enabled | default false) ($sep.enabled | default false) }}
+# Nightly copy of the SQLite database to an S3-compatible bucket, with (objects.driver fs) the
+# files under /data/objects and the local disks of stopped computers newer than their snapshot.
+# Layout under {{ $dest }}:
+#   db/botyard-<time>.sqlite           consistent copy (VACUUM INTO, integrity-checked)
+#   db/botyard-<time>.manifest.json    snapshots it names (key, sha256), local disks, warnings
+#   db/botyard-<time>.objects.txt      every file under objects/ a restore of this copy may need
+#   objects/                           object files, as under /data/objects
+#   computers/<time>/<id>/data.img.gz  archived local disks (gunzip to data.img)
+# Restore: stop the server (scale to 0); copy a botyard-*.sqlite over /data/botyard.sqlite
+# (removing botyard.sqlite-wal and -shm); with objects.driver fs copy objects/ back to
+# /data/objects; for each archived disk the manifest lists, gunzip it to
+# /data/computers/<id>/data.img with its data.img.stamp; start the server.
+# Pick a backup whose manifest says "complete": true. One with "complete": false lacks objects
+# its database names (its "missingReferencedObjects" list, or "objectsOmitted" when
+# backup.includeObjects is explicitly turned off with storage.objects.driver=fs) or the newer
+# local disks of the computers its "unrecoverable" list names (a restore brings back only their
+# last snapshot). When objects are missing unexpectedly or required dirty disks were skipped
+# (with backup.failOnSkippedDirtyDisks, the default), the run uploads what it has, skips
+# retention and objects/ pruning so older complete backups are kept, and then fails the job.
+# With backup.includeObjects=false (explicit opt-out), when the database references FS objects
+# the manifest records complete: false and objectsOmitted > 0 without failing the job (if no FS
+# objects are referenced and all required disks are covered, objectsOmitted is 0 and complete is
+# true), and objects/ pruning is skipped.
+# Retention (backup.retention) deletes expired db/ and computers/ entries, then prunes objects/
+# files that no retained backup's objects.txt names. Pruning is skipped (nothing is deleted)
+# when no manifest is left, a listing fails, no retained list names any object, any list cannot
+# be read or sorted in full, a retained manifest has no objects.txt or does not record its
+# line count (objectFiles) and SHA-256 (objectsListSha256) (made before this chart version:
+# those orphans are pruned once the old manifests expire), or a retained objects.txt does not
+# match the count and SHA-256 its manifest records (truncated or tampered with).
+# With objects.driver fs and backup.includeObjects, every object the database copy names is
+# pinned (copied through an open descriptor right after the copy, checked against its recorded
+# SHA-256 where there is one), exactly the set scripts/backup-restore-drill.sh requires: the disk
+# snapshots computer records name, the raw bodies of webhook deliveries not yet processed (on
+# endpoints not deleted), message parts objects and the chat images messages show (inline, or
+# inside a parts object), routine payloads, user profile pictures, and installed marketplace
+# copies (item.json and skill files). A transcript, picture, install or conversation changed after
+# the copy cannot take its objects out of the backup.
+# The secret-key is NOT in the backup; without it stored provider keys cannot be read.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-backup-scripts
+  labels:
+    {{- include "botyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+data:
+  snapshot.cjs: |
+    // Takes a consistent copy of the SQLite database (VACUUM INTO, safe while the server runs) and,
+    // from that copy, pins everything a restore of it needs that could change while the backup runs.
+    // With objects.driver fs, every object the copy names (the set scripts/backup-restore-drill.sh
+    // checks) is copied out of /data/objects through a descriptor opened right after the capture
+    // and checked against its recorded sha256 where the record has one:
+    //  - the disk snapshot every computer#* record names (the server deletes a snapshot as soon as
+    //    the record names its replacement);
+    //  - the raw body of every webhook delivery not yet processed (received, processing, retrying,
+    //    or failed and so retryable) on an endpoint not deleted (the server deletes a body the
+    //    moment its delivery is processed);
+    //  - every message parts object (partsObject), and every chat image (chat/<conv>/parts/<id>)
+    //    a message shows, inline in its parts or inside its parts object;
+    //  - every routine payload (payloadKey);
+    //  - every user profile picture (pictures/<userId>/<pictureId>);
+    //  - every non-authored marketplace install (marketplace/<itemId>/<copy>/item.json, SKILL.md,
+    //    and every sibling skill file listed in item.json / skills/<itemId>/<copy>/).
+    // A conversation, transcript or run deleted after the capture deletes those objects, maybe
+    // before the upload step copies /data/objects: the pinned copies keep the backup restorable.
+    // The local disks of stopped computers that may be newer than their snapshot are archived too.
+    // An object still missing after maxAttempts captures marks the backup incomplete (complete:
+    // false, INCOMPLETE): it is uploaded, retention and pruning are skipped, and the job fails.
+    "use strict";
+    const { DatabaseSync } = require("node:sqlite");
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const crypto = require("node:crypto");
+    const zlib = require("node:zlib");
+    const { pipeline } = require("node:stream/promises");
+    const { Transform } = require("node:stream");
+
+    const dataDir = process.env.BACKUP_DATA_DIR || "/data";
+    const outDir = process.env.BACKUP_OUT_DIR || "/backup";
+    const src = path.join(dataDir, "botyard.sqlite");
+    const objectsRoot = path.join(dataDir, "objects");
+    const computersRoot = path.join(dataDir, "computers");
+    const objectsDriver = process.env.BACKUP_OBJECTS_DRIVER || "fs";
+    const pinObjects = process.env.BACKUP_PIN_OBJECTS === "1";
+    const localDisks = process.env.BACKUP_LOCAL_DISKS === "1";
+    // Computer disks live in runner pods or on computers.separateVolume, which this job cannot see.
+    const disksElsewhere = process.env.BACKUP_DISKS_ELSEWHERE === "1";
+    const failOnSkipped = process.env.BACKUP_FAIL_ON_SKIPPED_DIRTY_DISKS !== "0";
+    // Read by the upload container: present when this run lacks a disk a restore would need.
+    const incompleteFile = path.join(outDir, "INCOMPLETE");
+    const maxAttempts = 3;
+    const ws = "ws#default";
+    const live = "(expires_at IS NULL OR expires_at > ?)";
+    const stamp = `${new Date().toISOString().replace(/[:.]/g, "-")}-${crypto.randomBytes(4).toString("hex")}`;
+    const dirs = { db: path.join(outDir, "db"), objects: path.join(outDir, "objects"), computers: path.join(outDir, "computers") };
+    const warnings = [];
+
+    class BackupError extends Error {}
+    const fail = (message) => { throw new BackupError(message); };
+    const warn = (message) => { warnings.push(message); console.warn(`WARNING: ${message}`); };
+
+    function parseJson(text, what) {
+      try { return JSON.parse(text); } catch (error) { return fail(`${what} is not valid JSON: ${error.message}`); }
+    }
+
+    function readExact(fd, length, position) {
+      const buffer = Buffer.alloc(length);
+      let offset = 0;
+      while (offset < length) {
+        const n = fs.readSync(fd, buffer, offset, length - offset, position + offset);
+        if (n === 0) fail(`Short read at byte ${position + offset}`);
+        offset += n;
+      }
+      return buffer;
+    }
+
+    function writeAll(fd, chunk) {
+      let offset = 0;
+      while (offset < chunk.length) offset += fs.writeSync(fd, chunk, offset, chunk.length - offset);
+    }
+
+    // Every object reference under a message's parts, as scripts/backup-restore-drill.sh finds them.
+    function imageRefs(value, conversationId, owner, out, depth = 0) {
+      if (!value || typeof value !== "object" || depth > 32) return out;
+      if (Array.isArray(value)) { for (const item of value) imageRefs(item, conversationId, owner, out, depth + 1); return out; }
+      if (typeof value.imageId === "string" && value.imageId) {
+        out.push({ kind: "chat-image", key: `chat/${conversationId}/parts/${value.imageId}`, owner: `${owner}: image ${value.imageId}` });
+      }
+      for (const item of Object.values(value)) imageRefs(item, conversationId, owner, out, depth + 1);
+      return out;
+    }
+
+    // Records that can name an object; any other record is skipped without being parsed.
+    const mayReference = /"(partsObject|payloadKey|imageId|picture|itemId)"/;
+
+    /** Reads the stored object key from an FsObjectStore file (k-<hex>.obj or trailer JSON). */
+    function readStoredKey(filePath, fileName) {
+      if (fileName.startsWith("k-") && fileName.endsWith(".obj")) {
+        const hex = fileName.slice(2, -4);
+        if (hex.length > 0 && hex.length % 2 === 0 && /^[0-9a-f]+$/i.test(hex)) {
+          return Buffer.from(hex, "hex").toString("utf8");
+        }
+      }
+      let fd;
+      try {
+        fd = fs.openSync(filePath, "r");
+        const st = fs.fstatSync(fd);
+        if (st.size < 4) return undefined;
+        const metaLength = readExact(fd, 4, st.size - 4).readUInt32BE(0);
+        const payload = st.size - 4 - metaLength;
+        if (payload < 0) return undefined;
+        const info = JSON.parse(readExact(fd, metaLength, payload).toString("utf8"));
+        return typeof info?.key === "string" ? info.key : undefined;
+      } catch {
+        return undefined;
+      } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+      }
+    }
+
+    /** Finds every stored key under objectsRoot matching any of the given prefixes (e.g. skill files). */
+    function keysWithPrefixes(prefixes) {
+      if (!prefixes.length) return [];
+      const found = [];
+      let entries;
+      try { entries = fs.readdirSync(objectsRoot, { withFileTypes: true }); } catch (error) {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      }
+      for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith(".obj")) continue;
+        const key = readStoredKey(path.join(objectsRoot, entry.name), entry.name);
+        if (!key) continue;
+        for (const p of prefixes) {
+          if (key.startsWith(p.prefix)) {
+            found.push({ kind: "marketplace-skill", key, owner: p.owner });
+            break;
+          }
+        }
+      }
+      return found;
+    }
+
+    /** VACUUM INTO a fresh file, integrity-check it, and read what the backup must pin from it. */
+    function capture() {
+      const file = path.join(dirs.db, `botyard-${stamp}.sqlite`);
+      fs.rmSync(file, { force: true });
+      const db = new DatabaseSync(src, { readOnly: true });
+      try { db.exec(`VACUUM INTO '${file}'`); } finally { db.close(); }
+      const copy = new DatabaseSync(file, { readOnly: true });
+      try {
+        const results = copy.prepare("PRAGMA integrity_check").all().map((row) => String(Object.values(row)[0]));
+        if (results.length !== 1 || results[0] !== "ok") {
+          fail(`Integrity check of ${file} failed: ${results.slice(0, 20).join("; ")}`);
+        }
+        const now = Date.now();
+        const computers = copy
+          .prepare(`SELECT sk, json, version FROM documents WHERE pk = ? AND substr(sk, 1, 9) = 'computer#' AND ${live} ORDER BY sk`)
+          .all(ws, now)
+          .map((row) => ({ sk: row.sk, version: Number(row.version), data: parseJson(row.json, `Record ${row.sk}`) }));
+        const policyRow = copy.prepare(`SELECT json FROM documents WHERE pk = ? AND sk = 'policy#coordinator' AND ${live}`).get(ws, now);
+        const policy = policyRow ? parseJson(policyRow.json, "Record policy#coordinator") : {};
+        // Webhook deliveries live at hook#<endpointId> / dlv#<deliveryId>, a deleted endpoint is
+        // marked by hook#<endpointId> / deleted (packages/core keys.ts); its bodies are deleted.
+        const deletedHooks = new Set(copy
+          .prepare(`SELECT pk FROM documents WHERE substr(pk, 1, 5) = 'hook#' AND sk = 'deleted' AND ${live}`)
+          .all(now)
+          .map((row) => row.pk));
+        const deliveries = copy
+          .prepare(`SELECT pk, sk, json FROM documents WHERE substr(pk, 1, 5) = 'hook#' AND substr(sk, 1, 4) = 'dlv#' AND ${live} ORDER BY pk, sk`)
+          .all(now)
+          .filter((row) => !deletedHooks.has(row.pk))
+          .map((row) => ({ pk: row.pk, sk: row.sk, data: parseJson(row.json, `Record ${row.pk} ${row.sk}`) }));
+        // Message parts, chat images, routine payloads, profile pictures, and installed marketplace
+        // copies, from every live record exactly as scripts/backup-restore-drill.sh reads them.
+        const refs = [...snapshotsOf(computers), ...webhookBodiesOf(deliveries)];
+        const skillPrefixes = [];
+        const installs = [];
+        for (const row of copy.prepare(`SELECT pk, sk, json FROM documents WHERE ${live} ORDER BY pk, sk`).iterate(now)) {
+          const isUserOrInstall = row.pk === ws && (row.sk.startsWith("user#") || row.sk.startsWith("install#"));
+          if (!isUserOrInstall && !mayReference.test(row.json)) continue;
+          const data = parseJson(row.json, `Record ${row.pk} ${row.sk}`);
+          if (!data || typeof data !== "object") continue;
+          const isMessage = row.pk.startsWith("conv#") && row.sk.startsWith("msg#");
+          const conversationId = isMessage ? (data.conversationId ?? row.pk.slice("conv#".length)) : undefined;
+          if (isMessage) imageRefs(data.parts, conversationId, `message ${row.sk.slice(4)}`, refs);
+          if (typeof data.partsObject === "string" && data.partsObject) {
+            refs.push({ kind: "message-parts", key: data.partsObject, owner: isMessage ? `message ${row.sk.slice(4)}` : `${row.pk} ${row.sk}`, conversationId });
+          }
+          if (typeof data.payloadKey === "string" && data.payloadKey) {
+            refs.push({ kind: "routine-payload", key: data.payloadKey, owner: `${row.pk} ${row.sk}` });
+          }
+          if (row.pk === ws && row.sk.startsWith("user#") && data.picture && typeof data.picture === "object" && typeof data.picture.id === "string" && data.picture.id) {
+            const userId = data.id ?? row.sk.slice("user#".length);
+            refs.push({ kind: "profile-picture", key: `pictures/${userId}/${data.picture.id}`, owner: `user ${userId}: profile picture` });
+          }
+          if (row.pk === ws && row.sk.startsWith("install#") && !data.authoredItem) {
+            const itemId = typeof data.itemId === "string" && data.itemId ? data.itemId : row.sk.slice("install#".length);
+            const copyId = (typeof data.snapshotId === "string" && data.snapshotId) || (typeof data.version === "string" && data.version);
+            if (itemId && copyId) {
+              installs.push({ sk: row.sk, itemId, copyId, type: data.type });
+              refs.push({
+                kind: "marketplace-snapshot",
+                key: `marketplace/${itemId}/${copyId}/item.json`,
+                owner: `install ${itemId}: snapshot`,
+                itemId,
+                copyId,
+                installType: data.type,
+              });
+              if (data.type === "skill") {
+                refs.push({ kind: "marketplace-skill", key: `skills/${itemId}/${copyId}/SKILL.md`, owner: `install ${itemId}: skill` });
+                skillPrefixes.push({ prefix: `skills/${itemId}/${copyId}/`, owner: `install ${itemId}: skill file` });
+              }
+            }
+          }
+        }
+        const seenKeys = new Set(refs.map((r) => r.key));
+        for (const extra of keysWithPrefixes(skillPrefixes)) {
+          if (!seenKeys.has(extra.key)) {
+            seenKeys.add(extra.key);
+            refs.push(extra);
+          }
+        }
+        return { file, computers, deliveries, installs, refs, snapshotOnShutdown: policy.snapshotOnShutdown !== false };
+      } finally {
+        copy.close();
+      }
+    }
+
+    // FsObjectStore names: keys up to 120 characters as k-<hex>.obj, longer ones (and files from
+    // older versions) as <sha256 of key>.obj.
+    function objectNames(key) {
+      const hashed = crypto.createHash("sha256").update(key).digest("hex") + ".obj";
+      return key.length > 120 ? [hashed] : ["k-" + Buffer.from(key).toString("hex") + ".obj", hashed];
+    }
+
+    /**
+     * Copies a stored object (payload, then JSON metadata, then its 4-byte big-endian length) into
+     * the backup through one open descriptor, so a delete or replace meanwhile cannot change what
+     * is copied, and hashes the payload on the way.
+     */
+    function pinObject(key, expectedSha256, what = "Snapshot") {
+      for (const name of objectNames(key)) {
+        let fd;
+        try { fd = fs.openSync(path.join(objectsRoot, name), "r"); } catch (error) {
+          if (error.code === "ENOENT") continue;
+          throw error;
+        }
+        const dest = path.join(dirs.objects, name);
+        const partial = dest + ".partial";
+        try {
+          const st = fs.fstatSync(fd);
+          if (st.size < 4) fail(`Object ${key} (${name}) is truncated: ${st.size} bytes`);
+          const metaLength = readExact(fd, 4, st.size - 4).readUInt32BE(0);
+          const payload = st.size - 4 - metaLength;
+          if (payload < 0) fail(`Object ${key} (${name}) has an invalid metadata length`);
+          const info = parseJson(readExact(fd, metaLength, payload).toString("utf8"), `Metadata of object ${key}`);
+          if (info.key !== key) fail(`Object file ${name} holds key ${JSON.stringify(info.key)}, expected ${JSON.stringify(key)}`);
+          if (info.size !== payload) fail(`Object ${key} has payload ${payload} bytes, metadata says ${info.size}`);
+          const hash = crypto.createHash("sha256");
+          const out = fs.openSync(partial, "w");
+          try {
+            const buffer = Buffer.allocUnsafe(1 << 20);
+            for (let pos = 0; pos < st.size;) {
+              const n = fs.readSync(fd, buffer, 0, Math.min(buffer.length, st.size - pos), pos);
+              if (n === 0) fail(`Short read copying object ${key}`);
+              const chunk = buffer.subarray(0, n);
+              const inPayload = Math.max(0, Math.min(n, payload - pos));
+              if (inPayload > 0) hash.update(chunk.subarray(0, inPayload));
+              writeAll(out, chunk);
+              pos += n;
+            }
+            fs.fsyncSync(out);
+          } finally {
+            fs.closeSync(out);
+          }
+          const sha256 = hash.digest("hex");
+          if (expectedSha256 && sha256 !== expectedSha256) {
+            fs.rmSync(partial, { force: true });
+            fail(`${what} ${key} does not match its recorded checksum (recorded ${expectedSha256}, stored ${sha256})`);
+          }
+          fs.renameSync(partial, dest);
+          fs.utimesSync(dest, st.atime, st.mtime);
+          return { file: name, bytes: st.size, sha256, verified: Boolean(expectedSha256) };
+        } finally {
+          fs.closeSync(fd);
+          fs.rmSync(partial, { force: true });
+        }
+      }
+      return undefined;
+    }
+
+    const recordedSha = (value) => (typeof value === "string" && value ? value.toLowerCase() : undefined);
+
+    function snapshotsOf(computers) {
+      return computers
+        .filter((c) => c.data.lastSnapshot && typeof c.data.lastSnapshot.key === "string" && c.data.lastSnapshot.key)
+        .map((c) => ({
+          kind: "snapshot",
+          owner: `computer ${c.data.id}: snapshot`,
+          computerId: c.data.id,
+          key: c.data.lastSnapshot.key,
+          sha256: recordedSha(c.data.lastSnapshot.storedSha256 ?? c.data.lastSnapshot.sha256),
+          at: c.data.lastSnapshot.at,
+        }));
+    }
+
+    // A processed delivery's body is deleted on purpose; every other status may still need it
+    // (failed ones can be retried from the API). Deliveries of deleted endpoints are filtered out
+    // by capture().
+    function webhookBodiesOf(deliveries) {
+      return deliveries
+        .filter((d) => d.data.status !== "processed" && d.data.request && typeof d.data.request.bodyKey === "string" && d.data.request.bodyKey)
+        .map((d) => ({
+          kind: "webhook-body",
+          owner: `webhook delivery ${d.pk.slice("hook#".length)}/${d.data.id ?? d.sk.slice("dlv#".length)} (${d.data.status})`,
+          endpointId: d.data.endpointId,
+          deliveryId: d.data.id,
+          status: d.data.status,
+          key: d.data.request.bodyKey,
+          sha256: recordedSha(d.data.request.bodySha256),
+        }));
+    }
+
+    const kindLabels = {
+      "snapshot": "Snapshot", "webhook-body": "Webhook body", "message-parts": "Message parts",
+      "chat-image": "Chat image", "routine-payload": "Routine payload",
+      "profile-picture": "Profile picture", "marketplace-snapshot": "Marketplace snapshot",
+      "marketplace-skill": "Marketplace skill file",
+    };
+    const describeRefs = (refs, max = 20) => refs.slice(0, max).map((r) => `${r.key} (${r.owner})`).join(", ")
+      + (refs.length > max ? `, and ${refs.length - max} more` : "");
+
+    /** The payload of a pinned copy (payload, JSON metadata, 4-byte big-endian metadata length). */
+    function pinnedPayload(file) {
+      const buffer = fs.readFileSync(path.join(dirs.objects, file));
+      return buffer.subarray(0, buffer.length - 4 - buffer.readUInt32BE(buffer.length - 4));
+    }
+
+    /**
+     * Pins every object the captured references name (skipping those an earlier attempt pinned),
+     * then the chat images each pinned message parts object names, read from its pinned copy.
+     * Returns every reference (the nested images included) and those whose object is missing.
+     */
+    function pinRefs(initial, pinned) {
+      const refs = [...initial];
+      const missing = new Map();
+      for (let i = 0; i < refs.length; i++) {
+        const ref = refs[i];
+        const what = kindLabels[ref.kind];
+        let pin = pinned.get(ref.key);
+        if (!pin) {
+          pin = pinObject(ref.key, ref.sha256, what);
+          if (pin) pinned.set(ref.key, pin);
+        }
+        if (!pin) {
+          if (!missing.has(ref.key)) missing.set(ref.key, ref);
+          continue;
+        }
+        if (ref.sha256 && pin.sha256 !== ref.sha256) {
+          fail(`${what} ${ref.key} (${ref.owner}) does not match its recorded checksum (recorded ${ref.sha256}, stored ${pin.sha256})`);
+        }
+        // The images a large message shows are named only inside its parts object.
+        if (ref.kind === "message-parts" && ref.conversationId !== undefined) {
+          const parts = parseJson(pinnedPayload(pin.file).toString("utf8"), `Message parts ${ref.key} (${ref.owner})`);
+          imageRefs(parts, ref.conversationId, ref.owner, refs);
+        }
+        // An installed skill snapshot lists every sibling file materialized under skills/<itemId>/<copyId>/.
+        if (ref.kind === "marketplace-snapshot" && ref.installType === "skill" && ref.itemId && ref.copyId) {
+          const snap = parseJson(pinnedPayload(pin.file).toString("utf8"), `Marketplace snapshot ${ref.key} (${ref.owner})`);
+          if (snap && Array.isArray(snap.skillFiles)) {
+            const seen = new Set(refs.map((r) => r.key));
+            for (const filePath of snap.skillFiles) {
+              if (typeof filePath !== "string" || !filePath) continue;
+              const skillKey = `skills/${ref.itemId}/${ref.copyId}/${filePath}`;
+              if (!seen.has(skillKey)) {
+                seen.add(skillKey);
+                refs.push({ kind: "marketplace-skill", key: skillKey, owner: `install ${ref.itemId}: skill file ${filePath}` });
+              }
+            }
+          }
+        }
+      }
+      return { refs, missing: [...missing.values()] };
+    }
+
+    // Relative paths of the files under /data/objects (recursively), as the upload step copies them.
+    function listObjectFiles(root) {
+      const out = [];
+      const walk = (dir, rel) => {
+        let entries;
+        try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (error) {
+          if (error.code === "ENOENT") return;
+          throw error;
+        }
+        for (const entry of entries) {
+          const name = rel ? `${rel}/${entry.name}` : entry.name;
+          if (entry.isDirectory()) walk(path.join(dir, entry.name), name);
+          else if (entry.isFile() && !/\.(tmp|partial)$/.test(entry.name)) out.push(name);
+        }
+      };
+      walk(root, "");
+      return out;
+    }
+
+    function emptyDir(dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.mkdirSync(dir, { recursive: true });
+    }
+
+    function activeReason(c, folder) {
+      const d = c.data;
+      const reasons = [];
+      if (d.state !== "stopped" && d.state !== "failed") reasons.push(`state ${d.state}`);
+      if (Array.isArray(d.leases) && d.leases.length) reasons.push(`${d.leases.length} lease(s)`);
+      if (d.hostId) reasons.push(`hosted by ${d.hostId}`);
+      if (d.phase) reasons.push(`phase ${d.phase}`);
+      // Copies, restores and stamp writes in progress leave these next to the disk.
+      const busy = fs.readdirSync(folder).filter((n) => /^data\.img\.(snap_|new-)|\.stamp-new$|\.tmp$/.test(n));
+      if (busy.length) reasons.push(`in-progress files ${busy.join(", ")}`);
+      return reasons.join(", ");
+    }
+
+    function liveRecord(sk) {
+      const db = new DatabaseSync(src, { readOnly: true });
+      try {
+        const row = db.prepare(`SELECT version, json FROM documents WHERE pk = ? AND sk = ? AND ${live}`).get(ws, sk, Date.now());
+        return row ? { version: Number(row.version), data: parseJson(row.json, `Record ${sk}`) } : undefined;
+      } finally {
+        db.close();
+      }
+    }
+
+    async function archiveDisk(c, image, dest) {
+      const before = fs.statSync(image);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      const hash = crypto.createHash("sha256");
+      let bytes = 0;
+      await pipeline(
+        fs.createReadStream(image),
+        new Transform({ transform(chunk, _enc, done) { hash.update(chunk); bytes += chunk.length; done(null, chunk); } }),
+        zlib.createGzip({ level: 1 }),
+        fs.createWriteStream(dest, { flags: "wx" }),
+      );
+      const after = fs.statSync(image);
+      const record = liveRecord(c.sk);
+      const changed = [];
+      if (after.ino !== before.ino || after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) changed.push("the disk file changed");
+      if (bytes !== before.size) changed.push(`read ${bytes} of ${before.size} bytes`);
+      if (!record) changed.push("the record was deleted");
+      else if (record.version !== c.version) changed.push(`the record changed (version ${c.version} -> ${record.version}, state ${record.data.state})`);
+      if (changed.length) {
+        fs.rmSync(path.dirname(dest), { recursive: true, force: true });
+        return { status: "changed-during-backup", reason: changed.join(", ") };
+      }
+      const stampFile = image + ".stamp";
+      if (fs.existsSync(stampFile)) fs.copyFileSync(stampFile, path.join(path.dirname(dest), "data.img.stamp"));
+      return { status: "archived", file: path.relative(dirs.computers, dest), bytes, sha256: hash.digest("hex") };
+    }
+
+    async function backupLocalDisks(captured) {
+      const result = [];
+      const present = fs.existsSync(computersRoot);
+      for (const c of captured.computers) {
+        const d = c.data;
+        const why = [];
+        if (d.dirtyLocal === true) why.push("dirtyLocal");
+        if (!d.lastSnapshot) why.push("no snapshot");
+        if (!captured.snapshotOnShutdown) why.push("snapshotOnShutdown off");
+        if (!why.length) continue;
+        const entry = { computerId: d.id, why, lastSnapshotAt: d.lastSnapshot ? d.lastSnapshot.at : null };
+        const covered = d.lastSnapshot ? `its last snapshot (${new Date(d.lastSnapshot.at).toISOString()})` : "nothing (it has no snapshot)";
+        if (typeof d.id !== "string" || !/^[\w.:-]+$/.test(d.id)) fail(`Computer record ${c.sk} has an invalid id`);
+        const folder = path.join(computersRoot, d.id);
+        const image = path.join(folder, "data.img");
+        if (!localDisks) {
+          entry.status = "not-requested";
+          if (d.dirtyLocal === true) warn(`Computer ${d.id} (${why.join(", ")}) has local writes newer than its snapshot; backup.includeLocalDisks is off, so a restore brings back ${covered}.`);
+        } else if (disksElsewhere) {
+          entry.status = "not-on-this-volume";
+          warn(`Computer ${d.id} (${why.join(", ")}, host ${d.hostId || "none"}) may have local writes newer than its snapshot, but its disk is not on this volume (runner pod or computers.separateVolume); a restore brings back ${covered}.`);
+        } else if (!present || !fs.existsSync(image)) {
+          if (d.dirtyLocal === true) {
+            entry.status = "missing";
+            warn(`Computer ${d.id} (${why.join(", ")}) is marked as having local writes newer than its snapshot, but it has no disk at ${image}; a restore brings back ${covered}.`);
+          } else {
+            // Never booted here, or its disk was removed after a snapshot: there is nothing newer to keep.
+            entry.status = "no-local-disk";
+          }
+        } else {
+          const active = activeReason(c, folder);
+          if (active) {
+            entry.status = "skipped-active";
+            entry.reason = active;
+            warn(`Computer ${d.id} is in use (${active}); its local disk was NOT archived because it is changing. A restore brings back ${covered}.`);
+          } else {
+            Object.assign(entry, await archiveDisk(c, image, path.join(dirs.computers, stamp, d.id, "data.img.gz")));
+            if (entry.status === "archived") console.log(`Archived the local disk of stopped computer ${d.id} (${why.join(", ")}): ${entry.bytes} bytes, sha256 ${entry.sha256}`);
+            else warn(`Computer ${d.id} was used while its disk was being archived (${entry.reason}); the archive was discarded. A restore brings back ${covered}.`);
+          }
+        }
+        result.push(entry);
+      }
+      return result;
+    }
+
+    async function main() {
+      if (!fs.existsSync(src)) fail(`No database at ${src}`);
+      // The volume outlives a failed attempt of this container: start clean so nothing stale is uploaded.
+      for (const dir of Object.values(dirs)) emptyDir(dir);
+      fs.rmSync(incompleteFile, { force: true });
+      const pinned = new Map();
+      let captured;
+      let refs = [];
+      let missing = [];
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        captured = capture();
+        console.log(`Captured ${captured.file} (attempt ${attempt}): integrity ok, ${captured.computers.length} computer record(s), ${captured.deliveries.length} webhook delivery record(s), ${captured.refs.length} object reference(s)`);
+        refs = captured.refs;
+        if (!pinObjects) break;
+        // Opened right after the capture and copied through that descriptor, before the upload
+        // step copies /data/objects: a snapshot replaced, a delivery processed, or a message,
+        // conversation or run deleted meanwhile cannot take its objects away.
+        ({ refs, missing } = pinRefs(captured.refs, pinned));
+        // If an installed skill copy was retired or removed between capture() and enumeration/pinning,
+        // removeMaterialized() may have deleted sibling files before keysWithPrefixes() saw them.
+        for (const inst of captured.installs) {
+          if (inst.type !== "skill") continue;
+          const liveInst = liveRecord(inst.sk);
+          const liveCopy = liveInst && !liveInst.data.authoredItem
+            ? ((typeof liveInst.data.snapshotId === "string" && liveInst.data.snapshotId) || (typeof liveInst.data.version === "string" && liveInst.data.version))
+            : undefined;
+          if (liveCopy !== inst.copyId) {
+            missing.push({
+              kind: "marketplace-skill",
+              key: `skills/${inst.itemId}/${inst.copyId}/`,
+              owner: `install ${inst.itemId}: copy ${inst.copyId} retired during capture`,
+            });
+          }
+        }
+        if (!missing.length || attempt === maxAttempts) break;
+        // The server replaced these snapshots, finished these deliveries, or deleted these
+        // messages or runs after the capture: a newer capture no longer names them.
+        console.warn(`${missing.length} object(s) disappeared after the database was captured; capturing again: ${describeRefs(missing)}`);
+      }
+      if (missing.length) {
+        // Not fatal on its own: the database, manifest and every object that could be pinned are
+        // still uploaded (a partial backup beats none), but the manifest says complete: false and
+        // INCOMPLETE is written below, so the upload step skips retention and objects/ pruning
+        // (older complete backups and the objects they name are kept) and then fails the job.
+        warn(`After ${maxAttempts} captures, ${missing.length} object(s) the database names are missing from ${objectsRoot}: ${describeRefs(missing)}. A restore of this backup cannot bring them back.`);
+      }
+      const missingKeys = new Set(missing.map((m) => m.key));
+      const statusOf = (key) => (pinned.has(key) && !missingKeys.has(key) ? "copied" : pinObjects ? "missing" : "not-copied");
+      const snapshots = refs.filter((r) => r.kind === "snapshot").map(({ kind, owner, ...snap }) => {
+        const status = statusOf(snap.key);
+        return status === "copied" ? { ...snap, status, ...pinned.get(snap.key), verified: Boolean(snap.sha256) } : { ...snap, status };
+      });
+      const webhookBodies = refs.filter((r) => r.kind === "webhook-body").map(({ kind, owner, status: deliveryStatus, ...body }) => {
+        const status = statusOf(body.key);
+        return status === "copied" ? { ...body, status, deliveryStatus, ...pinned.get(body.key), verified: Boolean(body.sha256) } : { ...body, status, deliveryStatus };
+      });
+      // One entry per object, with what names it first and how many references name it.
+      const byKey = new Map();
+      for (const ref of refs) {
+        const entry = byKey.get(ref.key);
+        if (entry) {
+          entry.references++;
+          if (ref.sha256 && entry.status === "copied") entry.verified = true;
+          continue;
+        }
+        const status = statusOf(ref.key);
+        const pin = status === "copied" ? pinned.get(ref.key) : undefined;
+        byKey.set(ref.key, {
+          key: ref.key, kind: ref.kind, owner: ref.owner, references: 1, status,
+          ...(pin ? { file: pin.file, bytes: pin.bytes, sha256: pin.sha256, verified: Boolean(ref.sha256) } : {}),
+        });
+      }
+      const referencedObjects = [...byKey.values()];
+      const missingReferencedObjects = missing.map(({ kind, key, owner }) => ({ kind, key, owner }));
+      // Drop pins only an earlier capture named.
+      const wanted = new Set(referencedObjects.filter((o) => o.file).map((o) => o.file));
+      for (const name of fs.readdirSync(dirs.objects)) if (!wanted.has(name)) fs.rmSync(path.join(dirs.objects, name), { force: true });
+      if (pinObjects) {
+        const counts = Object.keys(kindLabels).map((k) => {
+          const all = referencedObjects.filter((o) => o.kind === k);
+          return `${all.filter((o) => o.status === "copied").length}/${all.length} ${k}`;
+        });
+        console.log(`Copied ${wanted.size} of ${referencedObjects.length} object(s) the database names (${counts.join(", ")}); ${referencedObjects.filter((o) => o.status === "copied" && !o.verified).length} without a recorded checksum.`);
+      } else if (referencedObjects.length) {
+        warn(objectsDriver === "fs"
+          ? `backup.includeObjects is off: the ${referencedObjects.length} object(s) this database names (${snapshots.length} disk snapshot(s)) are NOT in the backup.`
+          : `Objects live in the ${objectsDriver} object store, which this job does not copy: back it up (with versioning) separately. The manifest lists the ${referencedObjects.length} object(s) this database names (${snapshots.length} disk snapshot(s)).`);
+      }
+      const disks = await backupLocalDisks(captured);
+      // Computers whose disk may be newer than anything this backup holds for them.
+      const unrecoverable = disks
+        .filter((e) => e.status !== "archived" && e.status !== "no-local-disk")
+        .map((e) => ({ computerId: e.computerId, why: e.why, status: e.status, ...(e.reason ? { reason: e.reason } : {}), lastSnapshotAt: e.lastSnapshotAt }));
+      // Every objects/ file this backup relies on: the pinned snapshots plus (objects.driver fs with
+      // includeObjects) everything under /data/objects now, which the upload step copies. Retention
+      // keeps any objects/ file a retained backup's list names and prunes the rest.
+      const objectFiles = new Set(wanted);
+      if (pinObjects) for (const name of listObjectFiles(objectsRoot)) objectFiles.add(name);
+      const objectsList = `botyard-${stamp}.objects.txt`;
+      const objectsListFile = path.join(dirs.db, objectsList);
+      fs.writeFileSync(objectsListFile, [...objectFiles].sort().map((f) => f + "\n").join(""), { flag: "wx" });
+      // Retention checks each retained list against this count and digest before trusting it to
+      // decide which objects/ files may be deleted: a truncated or altered list deletes nothing.
+      const objectsListSha256 = crypto.createHash("sha256").update(fs.readFileSync(objectsListFile)).digest("hex");
+      const objectsOmitted = objectsDriver === "fs" && !pinObjects ? referencedObjects.length : 0;
+      const complete = unrecoverable.length === 0 && missing.length === 0 && objectsOmitted === 0;
+      const manifest = {
+        database: path.basename(captured.file), takenAt: new Date().toISOString(), objectsDriver,
+        complete, failOnSkippedDirtyDisks: failOnSkipped, unrecoverable,
+        objectsOmitted,
+        missingWebhookBodies: missing.filter((m) => m.kind === "webhook-body").length,
+        missingReferencedObjects,
+        snapshotOnShutdown: captured.snapshotOnShutdown, snapshots, webhookBodies, referencedObjects, localDisks: disks, warnings,
+        objectsList, objectFiles: objectFiles.size, objectsListSha256,
+      };
+      const manifestFile = path.join(dirs.db, `botyard-${stamp}.manifest.json`);
+      fs.writeFileSync(manifestFile, JSON.stringify(manifest, null, 2) + "\n", { flag: "wx" });
+      console.log(`Wrote ${captured.file} and ${manifestFile}${warnings.length ? ` with ${warnings.length} warning(s)` : ""}`);
+      const incompleteReasons = [];
+      if (missing.length) {
+        incompleteReasons.push(`${missing.length} object(s) the database names are missing from ${objectsRoot} (${describeRefs(missing)}); retention and object pruning are skipped for this incomplete backup.`);
+      }
+      if (unrecoverable.length) {
+        const lines = unrecoverable.map((u) => `  ${u.computerId}: ${u.status}${u.reason ? ` (${u.reason})` : ""}; needs its local disk because of ${u.why.join(", ")}`);
+        const summary = `${unrecoverable.length} computer(s) whose local disk may be newer than their snapshot were NOT archived, so this backup cannot fully restore them:\n${lines.join("\n")}`;
+        if (failOnSkipped) incompleteReasons.push(summary);
+        else console.warn(`WARNING: ${summary}\nbackup.failOnSkippedDirtyDisks is off, so the job still succeeds.`);
+      }
+      if (!incompleteReasons.length) return;
+      const reasonText = incompleteReasons.join("\n");
+      // Upload the database and manifest anyway (a partial backup beats none); the upload container skips retention/pruning and fails the job.
+      fs.writeFileSync(incompleteFile, reasonText + "\n");
+      console.error(`BACKUP INCOMPLETE: ${reasonText}\nThe database and its manifest (complete: false) are uploaded next, retention/pruning is skipped, and the job fails.`);
+    }
+
+    main().catch((error) => {
+      console.error(`BACKUP FAILED: ${error instanceof BackupError ? error.message : error.stack || error}`);
+      process.exit(1);
+    });
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullname }}-backup
+  labels:
+    {{- include "botyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+spec:
+  schedule: {{ $b.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ $b.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ $b.failedJobsHistoryLimit }}
+  jobTemplate:
+    metadata:
+      labels:
+        {{- include "botyard.labels" . | nindent 8 }}
+        app.kubernetes.io/component: backup
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            {{- include "botyard.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: backup
+        spec:
+          restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile:
+              type: RuntimeDefault
+          # The data volume is usually ReadWriteOnce: run on the server's node.
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      {{- include "botyard.selectorLabels" . | nindent 22 }}
+                      app.kubernetes.io/component: server
+          initContainers:
+            # VACUUM INTO takes a consistent copy while the server keeps writing (WAL mode). From
+            # that copy, every object it names (snapshots, unprocessed webhook bodies, message
+            # parts and chat images, routine payloads, profile pictures, marketplace copies) is
+            # copied out and checksummed at once (the server may delete any of them right after)
+            # and stopped computers' newer local disks are archived. Any failure fails the job.
+            - name: snapshot
+              image: {{ include "botyard.serverImage" . | quote }}
+              imagePullPolicy: {{ .Values.image.server.pullPolicy }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              command: ["node", "--disable-warning=ExperimentalWarning", "/scripts/snapshot.cjs"]
+              env:
+                - name: BACKUP_OBJECTS_DRIVER
+                  value: {{ .Values.storage.objects.driver | quote }}
+                - name: BACKUP_PIN_OBJECTS
+                  value: {{ ternary "1" "0" $pinObjects | quote }}
+                - name: BACKUP_LOCAL_DISKS
+                  value: {{ ternary "1" "0" $localDisks | quote }}
+                - name: BACKUP_DISKS_ELSEWHERE
+                  value: {{ ternary "1" "0" $disksElsewhere | quote }}
+                - name: BACKUP_FAIL_ON_SKIPPED_DIRTY_DISKS
+                  value: {{ ternary "1" "0" $failSkipped | quote }}
+              resources:
+                {{- toYaml $b.resources | nindent 16 }}
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+                - name: backup
+                  mountPath: /backup
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+          containers:
+            - name: upload
+              image: "{{ $b.image.repository }}:{{ $b.image.tag }}"
+              imagePullPolicy: {{ $b.image.pullPolicy }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              command:
+                - sh
+                - -ec
+                - |
+                  # Serialize upload, manifest publication, retention, and orphan pruning across
+                  # overlapping scheduled and manual Jobs (`kubectl create job --from=cronjob/...`).
+                  # All backup pods share the same node and /data PVC; Linux flock(2) LOCK_EX works
+                  # on a read-only descriptor and releases automatically on container exit/SIGKILL.
+                  exec 9</data
+                  flock -x 9
+                  # Objects and disks first, the database last: a database in the bucket only
+                  # ever names objects already there. Every step is verified; any error fails.
+                  if [ -n "$(ls -A /backup/objects 2>/dev/null)" ]; then
+                    rclone copy /backup/objects "{{ $dest }}/objects" --s3-no-check-bucket
+                    rclone check /backup/objects "{{ $dest }}/objects" --one-way
+                  fi
+                  {{- if $pinObjects }}
+                  # copy, not sync: a file removed here is kept in the bucket. Snapshots the
+                  # database names were pinned above; a file deleted meanwhile fails this step.
+                  if [ -d /data/objects ]; then rclone copy /data/objects "{{ $dest }}/objects" --s3-no-check-bucket --exclude "*.tmp" --exclude "*.partial"; fi
+                  {{- end }}
+                  if [ -n "$(ls -A /backup/computers 2>/dev/null)" ]; then
+                    rclone copy /backup/computers "{{ $dest }}/computers" --s3-no-check-bucket
+                    rclone check /backup/computers "{{ $dest }}/computers" --one-way
+                  fi
+                  # Upload and verify the database dump and objects list before publishing the
+                  # manifest commit marker so a failed .sqlite copy never advertises a complete backup.
+                  rclone copy /backup/db "{{ $dest }}/db" --s3-no-check-bucket --exclude "*.manifest.json"
+                  rclone check /backup/db "{{ $dest }}/db" --one-way --exclude "*.manifest.json"
+                  rclone copy /backup/db "{{ $dest }}/db" --s3-no-check-bucket --include "*.manifest.json"
+                  rclone check /backup/db "{{ $dest }}/db" --one-way --include "*.manifest.json"
+                  # Written by the snapshot step when an object the database names was missing, or a
+                  # disk a restore needs was not archived and backup.failOnSkippedDirtyDisks is
+                  # on: fail, and keep older complete backups and the objects they name.
+                  if [ -f /backup/INCOMPLETE ]; then
+                    echo "BACKUP INCOMPLETE (uploaded to {{ $dest }}; retention skipped):" >&2
+                    cat /backup/INCOMPLETE >&2
+                    exit 1
+                  fi
+                  {{- with $b.retention }}
+                  rclone delete "{{ $dest }}/db" --min-age {{ . }} --include "botyard-*"
+                  rclone delete "{{ $dest }}/computers" --min-age {{ . }}
+                  # Prune objects/ files no retained backup names. Never deletes on doubt: no
+                  # manifest left, a failed listing, a manifest without its objects list, or any
+                  # read, write or sort error while building the set of referenced files. Each
+                  # step's exit status is checked on its own: sh has no pipefail, so a pipeline
+                  # (or `|| true`) would hide a failed read behind a partial, non-empty list.
+                  prune_objects() {
+                    work=/tmp/prune
+                    rm -rf "$work" && mkdir -p "$work/lists"
+                    if ! rclone lsf "{{ $dest }}/db" --files-only --include "botyard-*.manifest.json" > "$work/manifests"; then
+                      echo "WARNING: could not list backup manifests; objects/ pruning skipped" >&2; return 0
+                    fi
+                    if ! manifests=$(awk 'NF { n++ } END { print n + 0 }' "$work/manifests"); then
+                      echo "ERROR: could not read the manifest listing; objects/ pruning skipped" >&2; return 0
+                    fi
+                    if [ "$manifests" -eq 0 ]; then
+                      echo "WARNING: no backup manifest in {{ $dest }}/db; objects/ pruning skipped" >&2; return 0
+                    fi
+                    if ! rclone copy "{{ $dest }}/db" "$work/lists" --include "botyard-*.objects.txt" --include "botyard-*.manifest.json"; then
+                      echo "WARNING: could not fetch the backups' manifests and object lists; objects/ pruning skipped" >&2; return 0
+                    fi
+                    # Each retained manifest records its list's line count (objectFiles) and SHA-256
+                    # (objectsListSha256). A list that is missing, truncated or altered would make
+                    # objects a retained backup needs look orphaned: any mismatch deletes nothing.
+                    while IFS= read -r m; do
+                      [ -n "$m" ] || continue
+                      list="$work/lists/${m%.manifest.json}.objects.txt"
+                      if [ ! -f "$list" ]; then
+                        echo "Retained manifest $m has no objects list (older backup); objects/ pruning skipped until it expires" >&2; return 0
+                      fi
+                      if [ ! -f "$work/lists/$m" ] || [ ! -r "$work/lists/$m" ]; then
+                        echo "ERROR: retained manifest $m could not be fetched; objects/ pruning skipped" >&2; return 0
+                      fi
+                      # JSON.stringify(manifest, null, 2): top-level fields sit alone on a line
+                      # indented by two spaces; each must appear exactly once.
+                      if ! want_n=$(awk '/^  "objectFiles": [0-9]+,?$/ { v = $2; sub(/,$/, "", v); n++ } END { if (n != 1) exit 1; print v }' "$work/lists/$m"); then
+                        echo "Retained manifest $m does not record its objects list's line count (older or damaged backup); objects/ pruning skipped" >&2; return 0
+                      fi
+                      if ! want_sum=$(awk '/^  "objectsListSha256": "[0-9a-f]+",?$/ { v = $2; gsub(/[",]/, "", v); if (length(v) == 64) n++ } END { if (n != 1) exit 1; print v }' "$work/lists/$m"); then
+                        echo "Retained manifest $m does not record its objects list's SHA-256 (older or damaged backup); objects/ pruning skipped until it expires" >&2; return 0
+                      fi
+                      if ! got_n=$(awk 'END { print NR }' "$list"); then
+                        echo "ERROR: could not read object list $list; objects/ pruning skipped" >&2; return 0
+                      fi
+                      if ! sha256sum "$list" > "$work/sum" || ! got_sum=$(awk 'NR == 1 { print $1 }' "$work/sum"); then
+                        echo "ERROR: could not hash object list $list; objects/ pruning skipped" >&2; return 0
+                      fi
+                      if [ "$got_n" != "$want_n" ] || [ "$got_sum" != "$want_sum" ]; then
+                        echo "ERROR: object list ${list##*/} does not match retained manifest $m ($got_n line(s), SHA-256 $got_sum; the manifest records $want_n line(s), SHA-256 $want_sum): it is truncated or altered; objects/ pruning aborted, 0 objects deleted" >&2; return 0
+                      fi
+                    done < "$work/manifests"
+                    # Every fetched list (a list without a manifest only keeps more), each read in
+                    # full: awk exits non-zero on a read or write error, and the line count is
+                    # checked against what was appended, so a short write cannot pass either.
+                    : > "$work/referenced.raw" || { echo "ERROR: could not create the referenced-objects list; objects/ pruning skipped" >&2; return 0; }
+                    expected=0
+                    for f in "$work"/lists/*.objects.txt; do
+                      if [ ! -f "$f" ] || [ ! -r "$f" ]; then
+                        echo "ERROR: object list $f is missing or unreadable; objects/ pruning skipped" >&2; return 0
+                      fi
+                      if ! n=$(awk 'NF { n++ } END { print n + 0 }' "$f"); then
+                        echo "ERROR: could not read object list $f; objects/ pruning skipped" >&2; return 0
+                      fi
+                      if ! awk 'NF' "$f" >> "$work/referenced.raw"; then
+                        echo "ERROR: could not read object list $f; objects/ pruning skipped" >&2; return 0
+                      fi
+                      expected=$((expected + n))
+                    done
+                    if ! got=$(awk 'END { print NR }' "$work/referenced.raw") || [ "$got" -ne "$expected" ]; then
+                      echo "ERROR: the referenced-objects list has ${got:-?} line(s), expected $expected; objects/ pruning skipped" >&2; return 0
+                    fi
+                    if ! LC_ALL=C sort -u "$work/referenced.raw" > "$work/referenced"; then
+                      echo "ERROR: could not sort the referenced-objects list; objects/ pruning skipped" >&2; return 0
+                    fi
+                    if [ ! -s "$work/referenced" ]; then
+                      echo "No retained backup names any object; objects/ pruning skipped" >&2; return 0
+                    fi
+                    if ! rclone lsf "{{ $dest }}/objects" --files-only -R > "$work/stored.raw"; then
+                      echo "WARNING: could not list {{ $dest }}/objects; pruning skipped" >&2; return 0
+                    fi
+                    if ! LC_ALL=C sort -u "$work/stored.raw" > "$work/stored"; then
+                      echo "ERROR: could not sort the listing of {{ $dest }}/objects; objects/ pruning skipped" >&2; return 0
+                    fi
+                    # Files stored but named by no retained list (both inputs sorted the same way).
+                    if ! LC_ALL=C comm -23 "$work/stored" "$work/referenced" > "$work/orphans"; then
+                      echo "ERROR: could not compare stored and referenced objects; objects/ pruning skipped" >&2; return 0
+                    fi
+                    if ! orphans=$(awk 'NF { n++ } END { print n + 0 }' "$work/orphans"); then
+                      echo "ERROR: could not read the orphan list; objects/ pruning skipped" >&2; return 0
+                    fi
+                    if [ "$orphans" -gt 0 ]; then
+                      rclone delete "{{ $dest }}/objects" --files-from-raw "$work/orphans"
+                    fi
+                    echo "Pruned $orphans orphaned object(s) from {{ $dest }}/objects ($(awk 'END { print NR }' "$work/referenced") referenced by $manifests retained manifest(s))"
+                  }
+                  {{- if $pinObjects }}
+                  prune_objects
+                  {{- else }}
+                  echo "backup.includeObjects is off (or objects are not local fs); objects/ pruning skipped"
+                  {{- end }}
+                  {{- end }}
+                  echo "Backup uploaded to {{ $dest }}"
+              env:
+                - name: HOME
+                  value: /tmp
+                - name: RCLONE_CONFIG
+                  value: /tmp/rclone.conf
+                - name: RCLONE_CONFIG_REMOTE_TYPE
+                  value: s3
+                - name: RCLONE_CONFIG_REMOTE_PROVIDER
+                  value: {{ $b.s3.provider | quote }}
+                {{- with $b.s3.endpoint }}
+                - name: RCLONE_CONFIG_REMOTE_ENDPOINT
+                  value: {{ . | quote }}
+                {{- end }}
+                - name: RCLONE_CONFIG_REMOTE_REGION
+                  value: {{ $b.s3.region | quote }}
+                - name: RCLONE_CONFIG_REMOTE_FORCE_PATH_STYLE
+                  value: {{ $b.s3.forcePathStyle | quote }}
+                - name: RCLONE_CONFIG_REMOTE_ENV_AUTH
+                  value: "false"
+                - name: RCLONE_CONFIG_REMOTE_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $credSecret }}
+                      key: {{ $idKey }}
+                - name: RCLONE_CONFIG_REMOTE_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $credSecret }}
+                      key: {{ $secretKey }}
+              resources:
+                {{- toYaml $b.resources | nindent 16 }}
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+                  readOnly: true
+                - name: backup
+                  mountPath: /backup
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: {{ default (printf "%s-data" $fullname) .Values.persistence.existingClaim }}
+            - name: backup
+              emptyDir:
+                sizeLimit: {{ $b.scratchSizeLimit }}
+            - name: tmp
+              emptyDir:
+                sizeLimit: 64Mi
+            - name: scripts
+              configMap:
+                name: {{ $fullname }}-backup-scripts
+                defaultMode: 0444
+{{- end }}

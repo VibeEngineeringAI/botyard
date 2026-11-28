@@ -1,0 +1,1322 @@
+// Standalone HTTP RPC server for Botyard's VM runner role (BOTYARD_ROLE=runner).
+// Holds zero API secrets, SQLite databases, or OIDC/auth credentials — only the
+// bearer token shared with API servers and the local VM provider.
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { lookup } from "node:dns/promises";
+import { lstat, mkdir, open, realpath, rename, rm, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { Readable } from "node:stream";
+import { serve, type ServerType } from "@hono/node-server";
+import { Hono, type Context } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import { z } from "zod";
+import { ComputerSpec, CoordinatorError } from "@botyard/core";
+import { HttpError } from "../../context.ts";
+import { requireChromiumImage } from "./alpine-image.ts";
+import { MiB } from "./disk.ts";
+import { clearDiskStamp, readDiskStamp, writeDiskStamp, type DiskStamp } from "./disk-stamp.ts";
+import { MockProvider } from "./mock.ts";
+import { localAddresses, parseNetAllow, type NetPolicySpec } from "./netfilter.ts";
+import {
+  DEFAULT_DETACH_GRACE_MS, MAX_DETACH_GRACE_MS, ExportError, parseDetachGraceMsValue,
+  deadline, guestFileLimit, type ComputerProvider, type Guest, type GuestStats, type RunnerDiskInfo, type RunningGuestInfo,
+} from "./provider.ts";
+import { packImage, snapshotEncoding, stallTimer, transferStallMs, unpackImage } from "./snapshot.ts";
+import { UnkernelProvider, workerLauncher } from "./unkernel.ts";
+
+const COMPUTER_ID_RE = /^[A-Za-z0-9_.-]{1,128}$/;
+/** Enough room for a 5 MiB binary file base64-encoded (~6.67 MiB) plus JSON framing, and over-limit checks. */
+const RUNNER_BODY_LIMIT = 16 * 1024 * 1024;
+/** Generous upper bound for logical disk size declared on snapshot import (100 GiB). */
+const MAX_SNAPSHOT_IMPORT_BYTES = 100 * 1024 * MiB;
+const DEFAULT_POWEROFF_MS = 20_000;
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 100_000;
+const DEFAULT_RUNNER_PORT = 8788;
+/**
+ * How long a guest outlives its API server's last heartbeat. Covers an API rollout or crash:
+ * the replacement reattaches (`/attach`) within this window, so the child watchdog never fires.
+ */
+export const DEFAULT_RUNNER_DETACH_GRACE_MS = DEFAULT_DETACH_GRACE_MS;
+/** Upper bound for the detach grace and for any single lease renewal (30 min). */
+export const MAX_RUNNER_LEASE_MS = MAX_DETACH_GRACE_MS;
+
+export type RunnerLogger = (scope: string, message: string, extra?: Record<string, unknown>) => void;
+
+export interface RunningGuestEntry {
+  computerId: string;
+  guest: Guest;
+  spec: ComputerSpec;
+  disk: string;
+  bootedAt: number;
+  incarnation: string;
+  ownerSession?: string;
+}
+
+interface OwnerAssignableProvider extends ComputerProvider {
+  setOwnerSession?(computerId: string, ownerSession: string | undefined): void;
+}
+
+export interface RunnerAppOptions {
+  hostId: string;
+  token: string;
+  dataDir: string;
+  provider: ComputerProvider;
+  maxConcurrent?: number;
+  log?: RunnerLogger;
+  /** How long each guest gets to power off cleanly during shutdown before kill(). Default 20 s. */
+  shutdownPoweroffMs?: number;
+  /**
+   * Minimum watchdog window granted to a guest on boot, reattach and every lease renewal, so it survives
+   * its API server going away for that long. 0 disables it (the child keeps its own 25 s default). Default 5 min.
+   */
+  detachGraceMs?: number;
+}
+
+export interface RunnerApp {
+  app: Hono;
+  shutdown(): Promise<void>;
+  guests: Map<string, RunningGuestEntry>;
+}
+
+export interface StartRunnerOptions {
+  /** Override the constructed provider (tests). */
+  provider?: ComputerProvider;
+  /** Attach SIGINT/SIGTERM handlers. Default true. */
+  registerSignals?: boolean;
+  /** Custom logger. */
+  log?: RunnerLogger;
+}
+
+export interface StartedRunner extends RunnerApp {
+  hostId: string;
+  port: number;
+  server: ServerType;
+  /** Stops listening and shuts down all running guests. */
+  close(): Promise<void>;
+}
+
+const fenceFields = {
+  incarnation: z.string().min(1).max(256).optional(),
+  ownerSession: z.string().min(1).max(256).optional(),
+};
+
+const fenceBodySchema = z.object(fenceFields);
+
+const bootBodySchema = z.object({
+  spec: ComputerSpec,
+  disk: z.string().optional(),
+  keepFreeBytes: z.number().int().nonnegative().optional(),
+  cold: z.boolean().optional(),
+  ownerSession: z.string().min(1).max(256).optional(),
+  incarnation: z.string().trim().min(1).max(256).optional(),
+});
+
+const attachBodySchema = z.object({
+  ownerSession: z.string().trim().min(1, "ownerSession is required").max(256),
+  expectedOwnerSession: z.string().trim().min(1).max(256).optional(),
+});
+
+const execOptionsSchema = z.object({
+  cwd: z.string().optional(),
+  env: z.record(z.string(), z.string()).optional(),
+  timeoutMs: z.number().int().positive().optional(),
+  user: z.string().optional(),
+  input: z.string().optional(),
+});
+
+const execBodySchema = z.object({
+  command: z.string(),
+  options: execOptionsSchema.default({}),
+  ...fenceFields,
+});
+
+const readBodySchema = z.object({
+  path: z.string().min(1),
+  ...fenceFields,
+});
+
+const writeBodySchema = z.object({
+  path: z.string().min(1),
+  contentBase64: z.string(),
+  ...fenceFields,
+});
+
+const exportBodySchema = z.object({
+  path: z.string().min(1),
+  maxBytes: z.number().int().positive(),
+  timeoutMs: z.number().int().positive(),
+  ...fenceFields,
+});
+
+const syncBodySchema = z.object({
+  copy: z.string().min(1),
+  ...fenceFields,
+});
+
+const renewLeaseBodySchema = z.object({
+  remainingMs: z.number().finite().nonnegative().max(MAX_RUNNER_LEASE_MS),
+  ownerSession: z.string().optional(),
+});
+
+const snapshotExportBodySchema = z.object({
+  live: z.boolean().optional(),
+  ...fenceFields,
+});
+
+function defaultLog(scope: string, message: string, extra?: Record<string, unknown>) {
+  console.log(`[${scope}] ${message}${extra ? ` ${JSON.stringify(extra)}` : ""}`);
+}
+
+/** Constant-time token comparison that never leaks length or first differing byte. */
+function tokenEquals(actual: string, expected: string): boolean {
+  const actualHash = createHash("sha256").update(actual).digest();
+  const expectedHash = createHash("sha256").update(expected).digest();
+  return timingSafeEqual(actualHash, expectedHash);
+}
+
+/** Validates a computerId parameter against safe ASCII characters and rejects dot segments. */
+export function validateComputerId(computerId: string): string {
+  if (!COMPUTER_ID_RE.test(computerId) || computerId === "." || computerId === "..") {
+    throw new HttpError(400, "invalid_computer_id", "Computer id must match ^[A-Za-z0-9_.-]{1,128}$ and must not be '.' or '..'.");
+  }
+  return computerId;
+}
+
+function isStrictlyInside(parentDir: string, candidate: string): boolean {
+  const rel = relative(parentDir, candidate);
+  return Boolean(rel) && rel !== "." && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function isSameOrInside(parentDir: string, candidate: string): boolean {
+  const rel = relative(parentDir, candidate);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function computerDirectory(dataDir: string, computerId: string): string {
+  const computersRoot = resolve(dataDir, "computers");
+  const dir = resolve(computersRoot, computerId);
+  if (!isStrictlyInside(computersRoot, dir)) {
+    throw new HttpError(400, "invalid_computer_id", "Computer directory escapes the runner data directory.");
+  }
+  return dir;
+}
+
+/**
+ * Resolves the local disk path for a guest under `dataDir/computers/<computerId>/`.
+ * Uses the caller-provided disk path only when it is already an absolute path strictly
+ * inside this computer's directory; otherwise computes `<computerDir>/data.img`.
+ */
+async function resolveLocalDiskPath(dataDir: string, computerId: string, requestedDisk: string | undefined): Promise<string> {
+  const dir = computerDirectory(dataDir, computerId);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const fallback = join(dir, "data.img");
+  if (!requestedDisk || requestedDisk.includes("\0") || !isAbsolute(requestedDisk)) {
+    return fallback;
+  }
+  const candidate = resolve(requestedDisk);
+  if (!isStrictlyInside(dir, candidate)) {
+    return fallback;
+  }
+  // Reject symlink escape if parent or file already exists.
+  const realDir = await realpath(dir);
+  const parent = dirname(candidate);
+  const realParent = await realpath(parent).catch(() => undefined);
+  if (realParent && !isSameOrInside(realDir, realParent)) {
+    return fallback;
+  }
+  const existing = await lstat(candidate).catch(() => undefined);
+  if (existing?.isSymbolicLink()) {
+    return fallback;
+  }
+  return candidate;
+}
+
+/** Validates that a sync destination stays strictly inside the computer's own directory without symlink escape. */
+async function resolveSafeSyncTarget(dataDir: string, computerId: string, copy: string, liveDisk: string): Promise<string> {
+  if (!copy || copy.includes("\0")) {
+    throw new HttpError(400, "invalid_path", "Sync target must be a valid path inside the computer directory.");
+  }
+  const dir = computerDirectory(dataDir, computerId);
+  const resolved = resolve(dir, copy);
+  if (!isStrictlyInside(dir, resolved)) {
+    throw new HttpError(400, "invalid_path", "Sync target must stay inside the computer's own directory.");
+  }
+  if (resolved === resolve(liveDisk)) {
+    throw new HttpError(400, "invalid_path", "Sync target must not overwrite the active disk image.");
+  }
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const realDir = await realpath(dir);
+  // Walk existing ancestors of the destination to prevent symlink escapes.
+  let probe = dirname(resolved);
+  while (isSameOrInside(dir, probe)) {
+    const statResult = await lstat(probe).catch(() => undefined);
+    if (statResult) {
+      if (statResult.isSymbolicLink()) {
+        throw new HttpError(400, "invalid_path", "Sync target must not traverse a symbolic link.");
+      }
+      const realProbe = await realpath(probe);
+      if (!isSameOrInside(realDir, realProbe)) {
+        throw new HttpError(400, "invalid_path", "Sync target escapes the computer's own directory.");
+      }
+      break;
+    }
+    const next = dirname(probe);
+    if (next === probe) break;
+    probe = next;
+  }
+  const existing = await lstat(resolved).catch(() => undefined);
+  if (existing?.isSymbolicLink()) {
+    throw new HttpError(400, "invalid_path", "Sync target must not be a symbolic link.");
+  }
+  await mkdir(dirname(resolved), { recursive: true, mode: 0o700 });
+  return resolved;
+}
+
+async function readJsonBody<S extends z.ZodType>(c: Context, schema: S): Promise<z.output<S>> {
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    throw new HttpError(400, "invalid_json", "Request body is not valid JSON.");
+  }
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const where = issue?.path.length ? `${issue.path.join(".")}: ` : "";
+    throw new HttpError(400, "invalid_request", `${where}${issue?.message ?? "Invalid request."}`);
+  }
+  return parsed.data;
+}
+
+async function readOptionalJsonBody<S extends z.ZodType>(c: Context, schema: S): Promise<z.output<S>> {
+  const text = await c.req.text();
+  let raw: unknown = {};
+  if (text.trim().length > 0) {
+    try {
+      raw = JSON.parse(text);
+    } catch {
+      throw new HttpError(400, "invalid_json", "Request body is not valid JSON.");
+    }
+  }
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const where = issue?.path.length ? `${issue.path.join(".")}: ` : "";
+    throw new HttpError(400, "invalid_request", `${where}${issue?.message ?? "Invalid request."}`);
+  }
+  return parsed.data;
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError");
+}
+
+function runnerErrorResponse(error: unknown): { status: number; body: { error: { code: string; message: string } } } {
+  if (error instanceof HttpError) {
+    return { status: error.status, body: { error: { code: error.code, message: error.message } } };
+  }
+  if (error instanceof CoordinatorError) {
+    const status = error.code === "not_running" || error.code === "not_found"
+      ? 404
+      : error.code === "capacity" || error.code === "leased"
+        ? 409
+        : 500;
+    return { status, body: { error: { code: error.code, message: error.message } } };
+  }
+  if (error instanceof ExportError) {
+    const status = error.reason === "too_large" ? 413 : error.reason === "timeout" ? 408 : 422;
+    return { status, body: { error: { code: `export_${error.reason}`, message: error.message } } };
+  }
+  if (isAbortError(error)) {
+    return { status: 408, body: { error: { code: "aborted", message: error instanceof Error ? error.message : "The operation was aborted." } } };
+  }
+  if (error instanceof Error && /exceeds\s+5\s*MiB/i.test(error.message)) {
+    return { status: 413, body: { error: { code: "file_too_large", message: error.message } } };
+  }
+  const message = error instanceof Error && error.message ? error.message : "Runner operation failed.";
+  return { status: 500, body: { error: { code: "runner_error", message } } };
+}
+
+export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
+  if (!options.hostId.trim()) throw new Error("Runner hostId must be non-empty.");
+  if (!options.token) throw new Error("Runner token must be non-empty.");
+  if (options.maxConcurrent !== undefined && (!Number.isInteger(options.maxConcurrent) || options.maxConcurrent <= 0)) {
+    throw new Error("Runner maxConcurrent must be a positive integer.");
+  }
+  const detachGraceMs = options.detachGraceMs ?? DEFAULT_RUNNER_DETACH_GRACE_MS;
+  if (!Number.isInteger(detachGraceMs) || detachGraceMs < 0 || detachGraceMs > MAX_RUNNER_LEASE_MS) {
+    throw new Error(`Runner detachGraceMs must be a whole number of milliseconds between 0 and ${MAX_RUNNER_LEASE_MS}.`);
+  }
+
+  const { hostId, token, dataDir, provider, maxConcurrent } = options;
+  const log: RunnerLogger = options.log ?? defaultLog;
+  const poweroffMs = options.shutdownPoweroffMs ?? DEFAULT_POWEROFF_MS;
+
+  const guests = new Map<string, RunningGuestEntry>();
+  const booting = new Map<string, { controller: AbortController; incarnation: string; ownerSession?: string }>();
+  const importing = new Set<string>();
+  const diskLocks = new Map<string, Promise<void>>();
+  async function withDiskLock<T>(computerId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = diskLocks.get(computerId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const next = previous.catch(() => {}).then(() => gate);
+    diskLocks.set(computerId, next);
+    await previous.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (diskLocks.get(computerId) === next) {
+        diskLocks.delete(computerId);
+      }
+    }
+  }
+  const shutdownController = new AbortController();
+  let shuttingDown = false;
+  let shutdownPromise: Promise<void> | undefined;
+
+  const app = new Hono();
+
+  // Security headers on every runner response.
+  app.use("*", async (c, next) => {
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("Referrer-Policy", "no-referrer");
+    c.header("Cache-Control", "no-store");
+    await next();
+    c.res.headers.set("X-Content-Type-Options", "nosniff");
+    c.res.headers.set("Referrer-Policy", "no-referrer");
+    if (!c.res.headers.has("Cache-Control")) c.res.headers.set("Cache-Control", "no-store");
+  });
+
+  // Public health endpoints used by Kubernetes probes and API servers for capacity selection.
+  app.get("/healthz", (c) => {
+    return c.json({
+      ok: !shuttingDown,
+      hostId,
+      runningCount: guests.size,
+      ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
+    });
+  });
+
+  app.get("/healthz/live", (c) => {
+    return c.json({
+      ok: true,
+      hostId,
+    });
+  });
+
+  app.get("/healthz/ready", (c) => {
+    if (shuttingDown) {
+      return c.json({ ok: false, hostId, reason: "shutting_down" }, 503);
+    }
+    return c.json({
+      ok: true,
+      hostId,
+      runningCount: guests.size,
+      ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
+    });
+  });
+
+  // Constant-time bearer authentication on all /v1/* endpoints.
+  app.use("/v1/*", async (c, next) => {
+    const authHeader = c.req.header("authorization");
+    if (!authHeader) {
+      throw new HttpError(401, "unauthorized", "Missing Authorization header.");
+    }
+    const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
+    if (!match || !tokenEquals(match[1]!, token)) {
+      throw new HttpError(401, "unauthorized", "Invalid runner bearer token.");
+    }
+    await next();
+  });
+
+  // Bound request sizes on JSON RPC endpoints before parsing JSON.
+  // Streaming disk snapshot imports bypass the 16 MiB JSON cap and enforce exact imageBytes via unpackImage.
+  const rpcBodyLimit = bodyLimit({
+    maxSize: RUNNER_BODY_LIMIT,
+    onError: () => {
+      throw new HttpError(413, "body_too_large", "Request body exceeds the runner limit.");
+    },
+  });
+  app.use("/v1/*", async (c, next) => {
+    if (c.req.method === "POST" && /^\/v1\/guests\/[^/]+\/snapshot\/import$/.test(c.req.path)) {
+      return next();
+    }
+    return rpcBodyLimit(c, next);
+  });
+
+  /** Extends the watchdogs of a session's children to at least the detach grace. */
+  function renewOwnerLease(ownerSession: string, requestedMs = 0): void {
+    const effectiveMs = Math.max(requestedMs, detachGraceMs);
+    if (effectiveMs > 0) provider.renewHostLease?.(effectiveMs, ownerSession);
+  }
+
+  /** Unregisters a guest known to have ended, unless a newer run of it has taken its place. */
+  function forget(entry: RunningGuestEntry): void {
+    if (guests.get(entry.computerId)?.guest === entry.guest) {
+      guests.delete(entry.computerId);
+    }
+  }
+
+  function requireRunning(computerId: string): RunningGuestEntry {
+    validateComputerId(computerId);
+    const entry = guests.get(computerId);
+    if (!entry) {
+      throw new HttpError(404, "not_running", `Guest ${computerId} is not running.`);
+    }
+    return entry;
+  }
+
+  function assertFenceMatch(
+    c: Context,
+    computerId: string,
+    liveIncarnation: string,
+    liveOwnerSession: string | undefined,
+    body?: { incarnation?: string; ownerSession?: string },
+  ): void {
+    const headerIncarnation = c.req.header("x-botyard-incarnation")?.trim() || undefined;
+    const headerOwnerSession = c.req.header("x-botyard-owner-session")?.trim() || undefined;
+    const bodyIncarnation = body?.incarnation?.trim() || undefined;
+    const bodyOwnerSession = body?.ownerSession?.trim() || undefined;
+
+    const suppliedIncarnation = bodyIncarnation ?? headerIncarnation;
+    const suppliedOwnerSession = bodyOwnerSession ?? headerOwnerSession;
+
+    if (liveOwnerSession !== undefined) {
+      if (suppliedIncarnation === undefined) {
+        throw new HttpError(409, "stale_incarnation", `Guest ${computerId} requires a matching incarnation.`);
+      }
+      if (suppliedOwnerSession === undefined) {
+        throw new HttpError(409, "stale_incarnation", `Guest ${computerId} requires a matching owner session.`);
+      }
+    }
+
+    if (
+      (bodyIncarnation !== undefined && liveIncarnation !== bodyIncarnation)
+      || (headerIncarnation !== undefined && liveIncarnation !== headerIncarnation)
+    ) {
+      throw new HttpError(409, "stale_incarnation", `Guest ${computerId} incarnation does not match.`);
+    }
+    if (
+      (bodyOwnerSession !== undefined && liveOwnerSession !== bodyOwnerSession)
+      || (headerOwnerSession !== undefined && liveOwnerSession !== headerOwnerSession)
+    ) {
+      throw new HttpError(409, "stale_incarnation", `Guest ${computerId} owner session does not match.`);
+    }
+  }
+
+  app.get("/v1/guests", async (c) => {
+    const entries = [...guests.values()];
+    const items: RunningGuestInfo[] = await Promise.all(entries.map(async (entry) => {
+      let stats: GuestStats | undefined;
+      if (entry.guest.stats) {
+        stats = await entry.guest.stats().catch(() => undefined);
+      }
+      return {
+        computerId: entry.computerId,
+        hostId,
+        incarnation: entry.incarnation,
+        ...(entry.ownerSession !== undefined ? { ownerSession: entry.ownerSession } : {}),
+        memoryMiB: entry.spec.memoryMiB,
+        ...(stats?.rssMiB !== undefined ? { rssMiB: stats.rssMiB } : {}),
+        ...(stats?.diskAllocatedBytes !== undefined ? { diskAllocatedBytes: stats.diskAllocatedBytes } : {}),
+      };
+    }));
+    return c.json({
+      hostId,
+      ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
+      // Lets the API wait out this grace before treating an unreachable runner's guests as gone.
+      detachGraceMs,
+      items,
+    });
+  });
+
+  app.get("/v1/guests/:computerId/disk", async (c) => {
+    const computerId = validateComputerId(c.req.param("computerId"));
+    const dir = computerDirectory(dataDir, computerId);
+    const diskPath = join(dir, "data.img");
+    const info = await lstat(diskPath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (!info) {
+      const response: RunnerDiskInfo = { exists: false };
+      return c.json(response);
+    }
+    if (info.isSymbolicLink() || !info.isFile()) {
+      throw new HttpError(400, "invalid_path", "Disk image path must be a regular file.");
+    }
+    const stamp = await readDiskStamp(diskPath);
+    const response: RunnerDiskInfo = {
+      exists: true,
+      bytes: info.size,
+      ...(stamp ? { stamp } : {}),
+    };
+    return c.json(response);
+  });
+
+  app.post("/v1/guests/:computerId/boot", async (c) => {
+    const computerId = validateComputerId(c.req.param("computerId"));
+    const body = await readJsonBody(c, bootBodySchema);
+
+    if (shuttingDown) {
+      throw new HttpError(503, "shutting_down", "Runner is shutting down and not accepting new boots.");
+    }
+    if (guests.has(computerId)) {
+      throw new HttpError(409, "already_running", `Guest ${computerId} is already running.`);
+    }
+    if (booting.has(computerId)) {
+      throw new HttpError(409, "already_booting", `Guest ${computerId} is already booting.`);
+    }
+    if (importing.has(computerId)) {
+      throw new HttpError(409, "already_importing", `Guest ${computerId} is currently importing a snapshot.`);
+    }
+    if (maxConcurrent !== undefined && guests.size + booting.size >= maxConcurrent) {
+      throw new HttpError(409, "capacity", `Runner ${hostId} is at capacity (${maxConcurrent}).`);
+    }
+
+    const incarnation = body.incarnation ?? randomUUID();
+    const ownerSession = body.ownerSession?.trim() || undefined;
+    const bootController = new AbortController();
+    booting.set(computerId, {
+      controller: bootController,
+      incarnation,
+      ...(ownerSession !== undefined ? { ownerSession } : {}),
+    });
+    const combinedSignal = AbortSignal.any([c.req.raw.signal, bootController.signal, shutdownController.signal]);
+
+    try {
+      const localDisk = await withDiskLock(computerId, async () => {
+        const resolvedDisk = await resolveLocalDiskPath(dataDir, computerId, body.disk);
+        if (body.cold) {
+          await rm(resolvedDisk, { force: true });
+        }
+        // Booting mounts and mutates localDisk, so replace any cached snapshot stamp with a dirty generation stamp.
+        await writeDiskStamp(resolvedDisk, { dirty: true, generation: incarnation });
+        return resolvedDisk;
+      });
+      const guest = await provider.boot(body.spec, localDisk, combinedSignal, {
+        ...(body.keepFreeBytes !== undefined ? { keepFreeBytes: body.keepFreeBytes } : {}),
+        computerId,
+        ...(body.cold ? { cold: true } : {}),
+        hostId,
+        ...(ownerSession !== undefined ? { ownerSession } : {}),
+        incarnation,
+      });
+
+      if (shuttingDown || bootController.signal.aborted) {
+        await guest.kill().catch(() => {});
+        throw new HttpError(shuttingDown ? 503 : 408, shuttingDown ? "shutting_down" : "aborted", "Boot was cancelled.");
+      }
+
+      const entry: RunningGuestEntry = {
+        computerId,
+        guest,
+        spec: body.spec,
+        disk: localDisk,
+        bootedAt: Date.now(),
+        incarnation,
+        ...(ownerSession !== undefined ? { ownerSession } : {}),
+      };
+      guests.set(computerId, entry);
+
+      // Remove automatically when the guest process exits on its own.
+      void guest.exited.finally(() => {
+        if (guests.get(computerId)?.guest === guest) {
+          guests.delete(computerId);
+        }
+      });
+
+      // The API server may die right after this reply; grant the full grace before its first heartbeat.
+      if (ownerSession !== undefined) renewOwnerLease(ownerSession);
+
+      return c.json({
+        hostId,
+        incarnation,
+        detachGraceMs,
+        ...(guest.disk ? { disk: guest.disk } : {}),
+      });
+    } finally {
+      if (booting.get(computerId)?.controller === bootController) {
+        booting.delete(computerId);
+      }
+    }
+  });
+
+  app.post("/v1/guests/:computerId/attach", async (c) => {
+    const computerId = validateComputerId(c.req.param("computerId"));
+    const body = await readOptionalJsonBody(c, attachBodySchema);
+    const entry = requireRunning(computerId);
+    if (entry.ownerSession !== body.expectedOwnerSession) {
+      throw new HttpError(409, "owner_mismatch", `Guest ${entry.computerId} is owned by a different session.`);
+    }
+    entry.ownerSession = body.ownerSession;
+    (provider as OwnerAssignableProvider).setOwnerSession?.(entry.computerId, body.ownerSession);
+    renewOwnerLease(body.ownerSession);
+    return c.json({
+      ok: true,
+      hostId,
+      computerId: entry.computerId,
+      incarnation: entry.incarnation,
+      ownerSession: entry.ownerSession,
+      detachGraceMs,
+      ...(entry.guest.disk ? { disk: entry.guest.disk } : {}),
+    });
+  });
+
+  app.post("/v1/guests/:computerId/exec", async (c) => {
+    const computerId = validateComputerId(c.req.param("computerId"));
+    const body = await readJsonBody(c, execBodySchema);
+    const entry = requireRunning(computerId);
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession, body);
+    const result = await entry.guest.exec(body.command, {
+      ...body.options,
+      signal: c.req.raw.signal,
+    });
+    return c.json(result);
+  });
+
+  app.post("/v1/guests/:computerId/read", async (c) => {
+    const computerId = validateComputerId(c.req.param("computerId"));
+    const body = await readJsonBody(c, readBodySchema);
+    const entry = requireRunning(computerId);
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession, body);
+    const data = await entry.guest.readFile(body.path, { signal: c.req.raw.signal });
+    if (data.byteLength > guestFileLimit) {
+      throw new HttpError(413, "file_too_large", "The guest file exceeds 5 MiB.");
+    }
+    const copy = new Uint8Array(data.byteLength);
+    copy.set(data);
+    return c.body(copy, 200, {
+      "Content-Type": "application/octet-stream",
+      "Content-Length": String(copy.byteLength),
+    });
+  });
+
+  app.post("/v1/guests/:computerId/write", async (c) => {
+    const computerId = validateComputerId(c.req.param("computerId"));
+    const body = await readJsonBody(c, writeBodySchema);
+    const entry = requireRunning(computerId);
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession, body);
+    const decoded = Buffer.from(body.contentBase64, "base64");
+    if (decoded.byteLength > guestFileLimit) {
+      throw new HttpError(413, "file_too_large", "The file exceeds the 5 MiB limit.");
+    }
+    await entry.guest.writeFile(body.path, decoded, { signal: c.req.raw.signal });
+    return c.json({ ok: true });
+  });
+
+  app.post("/v1/guests/:computerId/export", async (c) => {
+    const computerId = validateComputerId(c.req.param("computerId"));
+    const body = await readJsonBody(c, exportBodySchema);
+    const entry = requireRunning(computerId);
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession, body);
+    const dir = computerDirectory(dataDir, computerId);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const tempPath = join(dir, `data.img.file-export-${randomBytes(8).toString("hex")}`);
+    try {
+      const { bytes } = await entry.guest.exportFile(body.path, tempPath, {
+        maxBytes: body.maxBytes,
+        timeoutMs: body.timeoutMs,
+        signal: c.req.raw.signal,
+      });
+      const file = await open(tempPath, "r");
+      const source = Readable.toWeb(file.createReadStream({ autoClose: false })) as ReadableStream<Uint8Array>;
+      const reader = source.getReader();
+      let cleanupPromise: Promise<void> | undefined;
+      const cleanup = (): Promise<void> => {
+        if (!cleanupPromise) {
+          c.req.raw.signal.removeEventListener("abort", onAbort);
+          cleanupPromise = file.close().catch(() => {}).finally(() => rm(tempPath, { force: true }).catch(() => {}));
+        }
+        return cleanupPromise;
+      };
+      const onAbort = () => {
+        void reader.cancel().catch(() => {});
+        void cleanup();
+      };
+      c.req.raw.signal.addEventListener("abort", onAbort, { once: true });
+
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          try {
+            const { done, value } = await reader.read();
+            if (done) {
+              await cleanup();
+              controller.close();
+              return;
+            }
+            controller.enqueue(value);
+          } catch (error) {
+            await cleanup();
+            controller.error(error);
+          }
+        },
+        async cancel(reason) {
+          await reader.cancel(reason).catch(() => {});
+          await cleanup();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(bytes),
+        },
+      });
+    } catch (error) {
+      await rm(tempPath, { force: true }).catch(() => {});
+      throw error;
+    }
+  });
+
+  app.post("/v1/guests/:computerId/sync", async (c) => {
+    const computerId = validateComputerId(c.req.param("computerId"));
+    const body = await readJsonBody(c, syncBodySchema);
+    const entry = requireRunning(computerId);
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession, body);
+    const safeTarget = await resolveSafeSyncTarget(dataDir, entry.computerId, body.copy, entry.disk);
+    await entry.guest.sync(safeTarget);
+    return c.json({ ok: true });
+  });
+
+  app.post("/v1/guests/:computerId/snapshot/export", async (c) => {
+    const computerId = validateComputerId(c.req.param("computerId"));
+    const body = await readOptionalJsonBody(c, snapshotExportBodySchema);
+    const dir = computerDirectory(dataDir, computerId);
+
+    let sourcePath: string;
+    let tempCopyPath: string | undefined;
+    let bytes: number;
+    let stoppedSnapshotMeta: { ino: number; size: number; mtimeMs: number } | undefined;
+
+    try {
+      if (body.live) {
+        const entry = requireRunning(computerId);
+        assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession, body);
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        tempCopyPath = join(dir, `data.img.export-${randomBytes(8).toString("hex")}`);
+        await entry.guest.sync(tempCopyPath);
+        const info = await stat(tempCopyPath);
+        sourcePath = tempCopyPath;
+        bytes = info.size;
+      } else {
+        if (guests.has(computerId)) {
+          throw new HttpError(409, "already_running", `Guest ${computerId} is currently running; use live=true to export a live snapshot.`);
+        }
+        if (booting.has(computerId)) {
+          throw new HttpError(409, "already_booting", `Guest ${computerId} is currently booting.`);
+        }
+        if (importing.has(computerId)) {
+          throw new HttpError(409, "already_importing", `Guest ${computerId} is currently importing a snapshot.`);
+        }
+        sourcePath = join(dir, "data.img");
+        const info = await lstat(sourcePath).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") {
+            throw new HttpError(404, "not_found", `No disk image found for computer ${computerId}.`);
+          }
+          throw error;
+        });
+        if (info.isSymbolicLink() || !info.isFile()) {
+          throw new HttpError(400, "invalid_path", "Disk image path must be a regular file.");
+        }
+        bytes = info.size;
+        stoppedSnapshotMeta = { ino: info.ino, size: info.size, mtimeMs: info.mtimeMs };
+      }
+
+      const packed = packImage(sourcePath);
+      const reader = packed.body.getReader();
+      const storedHash = stoppedSnapshotMeta ? createHash("sha256") : undefined;
+      let cleanupPromise: Promise<void> | undefined;
+      const cleanup = (): Promise<void> => {
+        if (!cleanupPromise) {
+          c.req.raw.signal.removeEventListener("abort", onAbort);
+          packed.destroy();
+          cleanupPromise = tempCopyPath ? rm(tempCopyPath, { force: true }).catch(() => {}) : Promise.resolve();
+        }
+        return cleanupPromise;
+      };
+      const onAbort = () => {
+        void reader.cancel().catch(() => {});
+        void cleanup();
+      };
+      c.req.raw.signal.addEventListener("abort", onAbort, { once: true });
+
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          try {
+            const { done, value } = await reader.read();
+            if (done) {
+              if (storedHash && stoppedSnapshotMeta) {
+                const exportMeta = stoppedSnapshotMeta;
+                const exportSha256 = storedHash.digest("hex");
+                await withDiskLock(computerId, async () => {
+                  if (guests.has(computerId) || booting.has(computerId) || importing.has(computerId)) return;
+                  const after = await stat(sourcePath).catch(() => null);
+                  if (!after || after.ino !== exportMeta.ino || after.size !== exportMeta.size || after.mtimeMs !== exportMeta.mtimeMs) return;
+                  let existingStamp: DiskStamp | undefined;
+                  try {
+                    existingStamp = await readDiskStamp(sourcePath);
+                  } catch {
+                    // Skip updating the stamp when reading it fails so we never overwrite an existing dirty generation.
+                    return;
+                  }
+                  if (guests.has(computerId) || booting.has(computerId) || importing.has(computerId)) return;
+                  // Preserve any dirty/generation metadata until the coordinator commits the snapshot record:
+                  // if the upload or record save fails, the next warm boot still recognizes this intact disk.
+                  await writeDiskStamp(sourcePath, {
+                    ...existingStamp,
+                    sha256: exportSha256,
+                  }).catch(() => {});
+                });
+              }
+              await cleanup();
+              controller.close();
+              return;
+            }
+            storedHash?.update(value);
+            controller.enqueue(value);
+          } catch (error) {
+            await cleanup();
+            controller.error(error);
+          }
+        },
+        async cancel(reason) {
+          await reader.cancel(reason).catch(() => {});
+          await cleanup();
+        },
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "x-botyard-bytes": String(bytes),
+          "x-botyard-encoding": snapshotEncoding,
+        },
+      });
+    } catch (error) {
+      if (tempCopyPath) {
+        await rm(tempCopyPath, { force: true }).catch(() => {});
+      }
+      throw error;
+    }
+  });
+
+  app.post("/v1/guests/:computerId/snapshot/import", async (c) => {
+    const computerId = validateComputerId(c.req.param("computerId"));
+    if (shuttingDown) {
+      throw new HttpError(503, "shutting_down", "Runner is shutting down and not accepting snapshot imports.");
+    }
+    if (guests.has(computerId)) {
+      throw new HttpError(409, "already_running", `Guest ${computerId} is currently running.`);
+    }
+    if (booting.has(computerId)) {
+      throw new HttpError(409, "already_booting", `Guest ${computerId} is currently booting.`);
+    }
+    if (importing.has(computerId)) {
+      throw new HttpError(409, "already_importing", `Snapshot import for ${computerId} is already in progress.`);
+    }
+
+    const rawBytes = c.req.header("x-botyard-bytes");
+    if (rawBytes === undefined || !/^\d+$/.test(rawBytes.trim())) {
+      throw new HttpError(400, "invalid_request", "Header x-botyard-bytes must be a non-negative integer.");
+    }
+    const imageBytes = Number(rawBytes.trim());
+    if (!Number.isSafeInteger(imageBytes) || imageBytes < 0 || imageBytes > MAX_SNAPSHOT_IMPORT_BYTES) {
+      throw new HttpError(400, "invalid_request", "Header x-botyard-bytes is out of range.");
+    }
+
+    const rawEncoding = c.req.header("x-botyard-encoding")?.trim().toLowerCase();
+    let encoding: string | undefined;
+    if (!rawEncoding || rawEncoding === "raw") {
+      encoding = undefined;
+    } else if (rawEncoding === snapshotEncoding) {
+      encoding = snapshotEncoding;
+    } else {
+      throw new HttpError(400, "invalid_encoding", `Unsupported snapshot encoding "${rawEncoding}".`);
+    }
+
+    const rawChecksumOf = c.req.header("x-botyard-checksum-of")?.trim().toLowerCase();
+    let checksumOf: "stored" | "image" = "stored";
+    if (rawChecksumOf === "image") {
+      checksumOf = "image";
+    } else if (rawChecksumOf && rawChecksumOf !== "stored") {
+      throw new HttpError(400, "invalid_request", `Unsupported x-botyard-checksum-of "${rawChecksumOf}".`);
+    }
+
+    const rawSha256 = c.req.header("x-botyard-sha256")?.trim();
+    const expectedSha256 = rawSha256 ? rawSha256.toLowerCase() : undefined;
+    const key = c.req.header("x-botyard-key")?.trim() || undefined;
+    const etag = c.req.header("x-botyard-etag")?.trim() || undefined;
+
+    importing.add(computerId);
+    const dir = computerDirectory(dataDir, computerId);
+    const diskPath = join(dir, "data.img");
+    const tmpPath = join(dir, `data.img.import-${randomBytes(8).toString("hex")}`);
+    const stall = stallTimer(transferStallMs, "Importing the snapshot timed out.");
+
+    try {
+      const fastHit = await withDiskLock(computerId, async () => {
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        const existing = await lstat(diskPath).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return undefined;
+          throw error;
+        });
+        if (existing?.isSymbolicLink()) {
+          throw new HttpError(400, "invalid_path", "Disk image path must not be a symbolic link.");
+        }
+
+        // Fast-path: if local disk already matches a verified stamp, skip unpack.
+        // A stopped export preserves dirty/generation alongside sha256 until the snapshot is durable;
+        // when the coordinator later requests that exact sha256, promote the stamp to clean.
+        if (existing?.isFile() && existing.size === imageBytes && expectedSha256) {
+          const stamp = await readDiskStamp(diskPath);
+          if (stamp && stamp.sha256 === expectedSha256 && (!key || !stamp.key || stamp.key === key)) {
+            if (stamp.dirty) {
+              await writeDiskStamp(diskPath, {
+                ...(key ? { key } : {}),
+                sha256: expectedSha256,
+                ...(etag ? { etag } : {}),
+              });
+            }
+            return true;
+          }
+        }
+        return false;
+      });
+      if (fastHit) {
+        await c.req.raw.body?.cancel().catch(() => {});
+        return c.json({ ok: true, hostId });
+      }
+
+      const rawBody: ReadableStream<Uint8Array> | null = c.req.raw.body;
+      let bodyStream: ReadableStream<Uint8Array>;
+      if (rawBody) {
+        bodyStream = rawBody;
+      } else if (imageBytes === 0 && encoding === undefined) {
+        bodyStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.close();
+          },
+        });
+      } else {
+        throw new HttpError(400, "invalid_request", "Snapshot import requires a request body.");
+      }
+
+      const signal = AbortSignal.any([c.req.raw.signal, shutdownController.signal, stall.signal]);
+      let sha256: string;
+      try {
+        ({ sha256 } = await unpackImage(bodyStream, tmpPath, {
+          encoding,
+          imageBytes,
+          checksumOf,
+          signal,
+          onProgress: stall.touch,
+        }));
+      } catch (error) {
+        if (shutdownController.signal.aborted) {
+          throw new HttpError(503, "shutting_down", "Runner is shutting down.");
+        }
+        if (stall.signal.aborted) {
+          const msg = stall.signal.reason instanceof Error ? stall.signal.reason.message : "Snapshot import timed out.";
+          throw new HttpError(408, "aborted", msg);
+        }
+        if (c.req.raw.signal.aborted || isAbortError(error)) {
+          throw new HttpError(408, "aborted", "Snapshot import was aborted.");
+        }
+        throw new HttpError(422, "invalid_snapshot", error instanceof Error ? error.message : "Snapshot could not be unpacked.");
+      }
+
+      if (expectedSha256 !== undefined && sha256 !== expectedSha256) {
+        throw new HttpError(422, "checksum_mismatch", "Imported snapshot SHA-256 does not match x-botyard-sha256.");
+      }
+
+      await withDiskLock(computerId, async () => {
+        // Unlink any previous stamp BEFORE replacing data.img so a crash between rename
+        // and writeDiskStamp can never leave a stale stamp pointing at the new image.
+        await clearDiskStamp(diskPath);
+        await rename(tmpPath, diskPath);
+        await writeDiskStamp(diskPath, {
+          ...(key ? { key } : {}),
+          sha256,
+          ...(etag ? { etag } : {}),
+        });
+      });
+
+      return c.json({ ok: true, hostId });
+    } finally {
+      stall.stop();
+      await rm(tmpPath, { force: true }).catch(() => {});
+      importing.delete(computerId);
+    }
+  });
+
+  app.get("/v1/guests/:computerId/stats", async (c) => {
+    const entry = requireRunning(c.req.param("computerId"));
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession);
+    const stats: GuestStats = entry.guest.stats ? await entry.guest.stats() : {};
+    return c.json(stats);
+  });
+
+  app.post("/v1/guests/:computerId/stop", async (c) => {
+    const computerId = validateComputerId(c.req.param("computerId"));
+    const body = await readOptionalJsonBody(c, fenceBodySchema);
+    const entry = requireRunning(computerId);
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession, body);
+    // A failed stop may leave the guest running on its disk: it stays registered (so boots, imports and
+    // stopped exports keep refusing, and the caller can fall back to /kill) until it exits.
+    await entry.guest.stop();
+    forget(entry);
+    return c.json({ ok: true });
+  });
+
+  app.post("/v1/guests/:computerId/kill", async (c) => {
+    const computerId = validateComputerId(c.req.param("computerId"));
+    const body = await readOptionalJsonBody(c, fenceBodySchema);
+    const inflight = booting.get(computerId);
+    if (inflight) {
+      assertFenceMatch(c, computerId, inflight.incarnation, inflight.ownerSession, body);
+      inflight.controller.abort(new Error("Boot cancelled by kill request."));
+      return c.json({ ok: true });
+    }
+    const entry = guests.get(computerId);
+    if (!entry) {
+      throw new HttpError(404, "not_running", `Guest ${computerId} is not running.`);
+    }
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession, body);
+    await entry.guest.kill();
+    forget(entry);
+    return c.json({ ok: true });
+  });
+
+  app.post("/v1/lease/renew", async (c) => {
+    const body = await readJsonBody(c, renewLeaseBodySchema);
+    const ownerSession = body.ownerSession?.trim();
+    if (!ownerSession) {
+      throw new HttpError(400, "invalid_request", "ownerSession is required");
+    }
+    if (ownerSession.length > 256) {
+      throw new HttpError(400, "invalid_request", "ownerSession must be at most 256 characters.");
+    }
+    const hasOwnedGuest = [...guests.values()].some((entry) => entry.ownerSession === ownerSession)
+      || [...booting.values()].some((entry) => entry.ownerSession === ownerSession);
+    if (hasOwnedGuest) {
+      renewOwnerLease(ownerSession, body.remainingMs);
+    }
+    return c.json({ ok: true });
+  });
+
+  app.onError((error, c) => {
+    const { status, body } = runnerErrorResponse(error);
+    if (status >= 500) {
+      log("runner", `${c.req.method} ${c.req.path} failed`, {
+        error: error instanceof Error ? (error.stack ?? error.message) : String(error),
+      });
+    }
+    return c.json(body, status as 400);
+  });
+
+  app.notFound((c) => {
+    return c.json({ error: { code: "not_found", message: `No route for ${c.req.method} ${c.req.path}` } }, 404);
+  });
+
+  function shutdown(): Promise<void> {
+    if (shutdownPromise) return shutdownPromise;
+    shuttingDown = true;
+    shutdownController.abort(new Error("Runner shutting down."));
+    for (const entry of booting.values()) {
+      entry.controller.abort(new Error("Runner shutting down."));
+    }
+    shutdownPromise = (async () => {
+      const running = [...guests.values()];
+      await Promise.allSettled(running.map(async (entry) => {
+        try {
+          await deadline(entry.guest.stop(), poweroffMs, `Guest ${entry.computerId} did not power off in time.`);
+        } catch (error) {
+          log("runner", "Guest did not stop cleanly during shutdown; killing it.", {
+            computerId: entry.computerId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          try {
+            await entry.guest.kill();
+          } catch (killError) {
+            // Still registered: `guest.exited` unregisters it once the process really ends.
+            log("runner", "Could not kill a guest during shutdown.", {
+              computerId: entry.computerId,
+              error: killError instanceof Error ? killError.message : String(killError),
+            });
+            return;
+          }
+        }
+        forget(entry);
+      }));
+    })();
+    return shutdownPromise;
+  }
+
+  return { app, shutdown, guests };
+}
+
+function parsePositiveInt(raw: string | undefined, name: string): number | undefined {
+  if (raw === undefined || raw === "") return undefined;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error(`${name} must be a positive whole number, not "${raw}".`);
+  }
+  return value;
+}
+
+function runnerNetworkPolicy(env: Record<string, string | undefined>, log: RunnerLogger): () => Promise<NetPolicySpec> {
+  const allow = parseNetAllow(env.BOTYARD_COMPUTER_NET_ALLOW);
+  const publicUrl = env.BOTYARD_PUBLIC_URL?.trim();
+  return async () => {
+    const self = localAddresses();
+    const host = publicUrl ? URL.parse(publicUrl)?.hostname.replace(/^\[|\]$/g, "") : undefined;
+    if (host) {
+      try {
+        self.push(...(await lookup(host, { all: true })).map((addr) => addr.address));
+      } catch {
+        log("runner", "Could not resolve BOTYARD_PUBLIC_URL host; refusing only local interface addresses.");
+      }
+    }
+    return { ...allow, selfAddresses: self };
+  };
+}
+
+export async function startRunner(
+  env: Record<string, string | undefined> = process.env,
+  options: StartRunnerOptions = {},
+): Promise<StartedRunner> {
+  const log = options.log ?? defaultLog;
+  const token = env.BOTYARD_RUNNER_TOKEN?.trim();
+  if (!token) {
+    throw new Error("BOTYARD_RUNNER_TOKEN is required when BOTYARD_ROLE=runner.");
+  }
+
+  const rawPort = env.BOTYARD_PORT;
+  const port = rawPort === undefined || rawPort === "" ? DEFAULT_RUNNER_PORT : Number(rawPort);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`BOTYARD_PORT must be an integer between 0 and 65535, not "${rawPort}".`);
+  }
+
+  const hostId = env.BOTYARD_HOST_ID?.trim() || `runner_${randomBytes(4).toString("hex")}`;
+  const dataDir = env.BOTYARD_DATA_DIR?.trim() || ".data";
+  const maxConcurrent = parsePositiveInt(env.BOTYARD_COMPUTER_MAX_CONCURRENT, "BOTYARD_COMPUTER_MAX_CONCURRENT");
+  const shutdownTimeoutMs = parsePositiveInt(env.BOTYARD_SHUTDOWN_TIMEOUT_MS, "BOTYARD_SHUTDOWN_TIMEOUT_MS") ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
+  // A runner reads only its own setting; BOTYARD_API_DETACH_GRACE_MS is the API server's.
+  const detachGraceMs = parseDetachGraceMsValue(env.BOTYARD_RUNNER_DETACH_GRACE_MS, "BOTYARD_RUNNER_DETACH_GRACE_MS")
+    ?? DEFAULT_DETACH_GRACE_MS;
+
+  let provider = options.provider;
+  if (!provider) {
+    const kind = env.BOTYARD_COMPUTERS ?? "unkernel";
+    if (kind !== "mock" && kind !== "unkernel") {
+      throw new Error("BOTYARD_COMPUTERS must be unkernel or mock.");
+    }
+    const launcher = workerLauncher(env);
+    // BOTYARD_LANDLOCK_WORKER=off (or unset) resolves to no launcher, so a mock runner starts.
+    if (launcher && kind === "mock") {
+      throw new Error("A worker launcher (BOTYARD_WORKER_LAUNCHER, BOTYARD_LANDLOCK_WORKER or BOTYARD_SHIRUDO_DISK_GUARD) requires BOTYARD_COMPUTERS=unkernel; turn it off for a mock runner.");
+    }
+    if (kind === "mock") {
+      provider = new MockProvider();
+    } else {
+      const alpineCpusRaw = env.BOTYARD_ALPINE_VCPUS || "1";
+      if (alpineCpusRaw !== "1" && alpineCpusRaw !== "2") {
+        throw new Error("BOTYARD_ALPINE_VCPUS must be 1 or 2.");
+      }
+      const requireBrowser = env.BOTYARD_REQUIRE_CHROMIUM === "1";
+      if (requireBrowser) await requireChromiumImage();
+      provider = new UnkernelProvider(
+        runnerNetworkPolicy(env, log),
+        launcher,
+        alpineCpusRaw === "2" ? 2 : 1,
+        requireBrowser,
+        { log: (message, extra) => log("unkernel", message, extra), env },
+      );
+    }
+  }
+
+  const runner = createRunnerApp({
+    hostId,
+    token,
+    dataDir,
+    provider,
+    ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
+    detachGraceMs,
+    log,
+  });
+
+  let actualPort = port;
+  const server: ServerType = await new Promise<ServerType>((resolveServer, rejectServer) => {
+    const instance = serve({ fetch: runner.app.fetch, port }, (info) => {
+      actualPort = info.port;
+      log("runner", `Botyard runner listening on http://localhost:${info.port}`, {
+        hostId,
+        provider: provider.name,
+        ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
+      });
+      resolveServer(instance);
+    });
+    instance.once("error", rejectServer);
+  });
+
+  let closingListener: Promise<void> | undefined;
+  function stopListening(): Promise<void> {
+    if (!closingListener) {
+      closingListener = new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+      if ("closeIdleConnections" in server) server.closeIdleConnections();
+    }
+    return closingListener;
+  }
+
+  async function close(): Promise<void> {
+    const listenerClosed = stopListening();
+    await runner.shutdown();
+    if ("closeAllConnections" in server) server.closeAllConnections();
+    await listenerClosed;
+  }
+
+  if (options.registerSignals !== false) {
+    let stopping = false;
+    const handleSignal = async (signal: string) => {
+      if (stopping) {
+        log("runner", `${signal} received again; exiting immediately.`);
+        process.exit(1);
+      }
+      stopping = true;
+      log("runner", `${signal} received, shutting down runner`, { hostId, timeoutMs: shutdownTimeoutMs });
+      void stopListening();
+      const timer = setTimeout(() => {
+        log("runner", `Runner shutdown did not finish within ${shutdownTimeoutMs} ms; exiting.`);
+        process.exit(1);
+      }, shutdownTimeoutMs);
+      timer.unref();
+      try {
+        await close();
+        clearTimeout(timer);
+        process.exit(process.exitCode ?? 0);
+      } catch (error) {
+        clearTimeout(timer);
+        log("runner", "Runner shutdown failed.", {
+          error: error instanceof Error ? (error.stack ?? error.message) : String(error),
+        });
+        process.exit(1);
+      }
+    };
+    process.on("SIGINT", () => void handleSignal("SIGINT"));
+    process.on("SIGTERM", () => void handleSignal("SIGTERM"));
+  }
+
+  return {
+    ...runner,
+    hostId,
+    port: actualPort,
+    server,
+    close,
+  };
+}

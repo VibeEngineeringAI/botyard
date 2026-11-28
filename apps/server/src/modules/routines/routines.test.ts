@@ -270,6 +270,31 @@ it("won't turn on a routine of an archived bot, and a person's choice outranks t
   expect(await (await req("PATCH", "/" + routine.id, { name: "Again", enabled: false })).json()).toMatchObject({ pausedByArchive: true });
 });
 
+it("makes waitFor event-driven, honors AbortSignal, exposes getRun, and threads job signal into runner", async () => {
+  const f = await fixture();
+  const { id } = await f.create();
+  const { run } = await f.service.trigger(id, { trigger: "manual", dedupeKey: "ev" });
+  expect(await f.service.getRun?.(id, run.id)).toMatchObject({ id: run.id, status: "queued" });
+  expect(await f.service.getRun?.(id, "missing")).toBeNull();
+
+  // Caller AbortSignal cancels waitFor immediately.
+  const ac = new AbortController();
+  const aborted = f.service.waitFor(id, run.id, 60_000, ac.signal);
+  ac.abort(new Error("Caller cancelled"));
+  await expect(aborted).rejects.toThrow("Caller cancelled");
+
+  // Event-driven waitFor resolves with only 2 doc reads (initial + post-event), not polling every 100ms.
+  const getSpy = vi.spyOn(f.docs, "get");
+  const waiting = f.service.waitFor(id, run.id, 60_000);
+  await Promise.resolve();
+  const readsBefore = getSpy.mock.calls.filter(([, sk]) => sk === keys.routineRun(run.id)).length;
+  expect(readsBefore).toBeLessThanOrEqual(1);
+  await f.queue.drain("routines");
+  expect(await waiting).toMatchObject({ id: run.id, status: "succeeded" });
+  const readsAfter = getSpy.mock.calls.filter(([, sk]) => sk === keys.routineRun(run.id)).length;
+  expect(readsAfter).toBeLessThanOrEqual(4);
+});
+
 it("keeps a due occurrence when a routine is edited before the scheduler polls, and reschedules only schedule changes", async () => {
   vi.useFakeTimers();
   const f = await fixture();

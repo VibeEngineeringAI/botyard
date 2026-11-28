@@ -255,6 +255,65 @@ it("caps remote discovery and wakes for local jobs, delayed jobs and retries", a
   } finally { await worker.stop(); }
 });
 
+it("aborts the job signal on lease loss and on worker stop, and guards onFailed errors", async () => {
+  vi.useFakeTimers();
+  const { queue, docs, advance } = fixture();
+  const report = vi.spyOn(console, "error").mockImplementation(() => {});
+  const started = gate();
+  const release = gate();
+  let observedSignal: AbortSignal | undefined;
+  const worker = queue.process("q", async (_job, { signal }) => {
+    observedSignal = signal;
+    started.resolve();
+    await release.promise;
+  }, { visibilityTimeoutMs: 90 });
+  await queue.enqueue("q", {});
+  const first = queue.drain("q");
+  await started.promise;
+  expect(observedSignal?.aborted).toBe(false);
+  vi.spyOn(docs, "transact").mockRejectedValueOnce(new Error("Network down"));
+  advance(30);
+  await vi.advanceTimersByTimeAsync(30);
+  expect(observedSignal?.aborted).toBe(true);
+  expect(report).toHaveBeenCalledWith("Queue lease renewal failed.", expect.objectContaining({ error: expect.any(Error) }));
+  release.resolve();
+  await first;
+  await worker.stop();
+
+  // Stopping a worker aborts active job signals immediately.
+  const started2 = gate();
+  let stopSignal: AbortSignal | undefined;
+  const worker2 = queue.process("q2", async (_job, { signal }) => {
+    stopSignal = signal;
+    started2.resolve();
+    await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+  }, { visibilityTimeoutMs: 60_000 });
+  await queue.enqueue("q2", {});
+  const second = queue.drain("q2");
+  await started2.promise;
+  expect(stopSignal?.aborted).toBe(false);
+  await worker2.stop();
+  expect(stopSignal?.aborted).toBe(true);
+  await second;
+
+  // Throwing from onFailed is logged without rejecting drain.
+  const worker3 = queue.process("q3", async () => {
+    throw new Error("boom");
+  }, {
+    onFailed() {
+      throw new Error("hook exploded");
+    },
+  });
+  await queue.enqueue("q3", {}, { maxAttempts: 1 });
+  expect(await queue.drain("q3")).toBe(1);
+  expect(report).toHaveBeenCalledWith(
+    "Queue failure handler failed; it will run again.",
+    expect.objectContaining({ error: expect.any(Error) }),
+  );
+  await worker3.stop();
+  vi.restoreAllMocks();
+});
+
 it("retries a throwing failure handler after its claim expires before marking the job failed", async () => {
   const { queue, advance } = fixture();
   let handlerFailures = 2;

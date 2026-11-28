@@ -1,5 +1,5 @@
 import {
-  CreateBucketCommand, DeleteObjectCommand, GetObjectCommand, HeadBucketCommand, HeadObjectCommand,
+  AbortMultipartUploadCommand, CreateBucketCommand, DeleteObjectCommand, GetObjectCommand, HeadBucketCommand, HeadObjectCommand,
   ListObjectsV2Command, PutObjectCommand, S3Client, type BucketLocationConstraint, type S3ClientConfig,
   type HeadObjectCommandOutput,
 } from "@aws-sdk/client-s3";
@@ -18,7 +18,31 @@ type Options = Pick<S3ClientConfig, "credentials" | "region" | "endpoint" | "for
   prefix?: string;
   now?: () => number;
   createBucket?: boolean;
+  /** Skip checking or creating the bucket during lazy initialization (useful for read-only / inspection modes). */
+  skipBucketEnsure?: boolean;
+  /** Reject mutating operations and skip bucket creation. */
+  readOnly?: boolean;
 };
+
+export function openS3(
+  env: Record<string, string | undefined>,
+  options: { readOnly?: boolean; skipBucketEnsure?: boolean } = {},
+): S3ObjectStore {
+  const bucket = env.BOTYARD_S3_BUCKET;
+  if (!bucket) throw new StorageError("configuration", "Set BOTYARD_S3_BUCKET before starting this driver.");
+  const readOnly = options.readOnly === true;
+  const skipBucketEnsure = options.skipBucketEnsure === true || readOnly;
+  return new S3ObjectStore({
+    bucket,
+    region: env.AWS_REGION,
+    prefix: env.BOTYARD_S3_PREFIX,
+    endpoint: env.BOTYARD_S3_ENDPOINT,
+    forcePathStyle: env.BOTYARD_S3_FORCE_PATH_STYLE === "1",
+    createBucket: !skipBucketEnsure && env.BOTYARD_S3_CREATE_BUCKET === "1",
+    skipBucketEnsure,
+    readOnly,
+  });
+}
 
 // HTTP trims whitespace at the edges of header values. Frame just those
 // values and any literal value starting with the escape marker.
@@ -55,6 +79,7 @@ export class S3ObjectStore implements ObjectStore {
   private readonly bucket: string;
   private readonly prefix: string;
   private readonly now: () => number;
+  private readonly readOnly: boolean;
   private readonly ready: () => Promise<void>;
 
   constructor(options: Options) {
@@ -64,8 +89,10 @@ export class S3ObjectStore implements ObjectStore {
     this.prefix = options.prefix?.replace(/\/+$/, "") || "";
     if (this.prefix) this.prefix += "/";
     this.now = options.now ?? Date.now;
+    this.readOnly = options.readOnly === true;
+    const ensureBucket = options.createBucket === true && !options.skipBucketEnsure && !this.readOnly;
     this.ready = initializeOnce(async () => {
-      if (options.createBucket) await aws("prepare the S3 bucket", () => this.prepare());
+      if (ensureBucket) await aws("prepare the S3 bucket", () => this.prepare());
     });
   }
 
@@ -93,34 +120,88 @@ export class S3ObjectStore implements ObjectStore {
   }
 
   async put(key: string, body: Uint8Array | ReadableStream<Uint8Array>, options: ObjectPutOptions = {}): Promise<ObjectInfo> {
+    if (this.readOnly) throw new StorageError("read_only", "Cannot write to a read-only S3 object store.");
     const location = this.location(key);
     const metadata = normalizeMetadata(options.metadata);
+    const signal = options.signal;
+    signal?.throwIfAborted();
     const contentType = options.contentType ?? "application/octet-stream";
     const headers = Object.fromEntries(Object.entries(metadata).map(([name, value]) => [name, headerValue(value)]));
     const params = { ...location, ContentType: contentType, Metadata: headers, IfNoneMatch: options.ifAbsent ? "*" : undefined };
     await this.ready();
-    return aws("upload the S3 object", async () => {
-      let size = 0;
-      let etag: string | undefined;
-      if (body instanceof Uint8Array) {
-        size = body.byteLength;
-        const input = { ...params, Body: body };
-        const result = size > 5 * 1024 * 1024
-          ? await new Upload({ client: this.client, params: input }).done()
-          : await this.client.send(new PutObjectCommand(input));
-        etag = result.ETag;
-      } else {
-        const counted = body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-          transform(chunk, controller) {
-            size += chunk.byteLength;
-            controller.enqueue(chunk);
-          },
-        }));
-        etag = (await new Upload({ client: this.client, partSize: 16 * 1024 * 1024, queueSize: 2, params: { ...params, Body: counted } }).done()).ETag;
-      }
-      if (!etag) throw new StorageError("aws_error", "S3 omitted the upload ETag.");
-      return { key, etag, size, updatedAt: this.now(), contentType, metadata };
-    });
+    signal?.throwIfAborted();
+    try {
+      return await aws("upload the S3 object", async () => {
+        let size = 0;
+        let etag: string | undefined;
+        // Forward abortSignal into Upload's part requests (except AbortMultipartUploadCommand,
+        // which must still run after abort to clean up orphan multipart uploads).
+        const uploadClient = signal
+          ? Object.assign(Object.create(this.client) as S3Client, {
+            send: (command: Parameters<S3Client["send"]>[0], sendOptions?: Parameters<S3Client["send"]>[1]) => {
+              if (command instanceof AbortMultipartUploadCommand) return this.client.send(command, sendOptions);
+              return this.client.send(
+                command,
+                { ...sendOptions, abortSignal: signal } as Parameters<S3Client["send"]>[1],
+              );
+            },
+          })
+          : this.client;
+        const runUpload = async (upload: Upload, onAbortExtra?: () => void) => {
+          const onAbort = () => {
+            try {
+              onAbortExtra?.();
+            } catch {
+              // Ignore stream controller errors during abort.
+            }
+            void upload.abort();
+          };
+          if (signal) {
+            if (signal.aborted) {
+              onAbort();
+              throw signal.reason;
+            }
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+          try {
+            return await upload.done();
+          } finally {
+            signal?.removeEventListener("abort", onAbort);
+          }
+        };
+        if (body instanceof Uint8Array) {
+          size = body.byteLength;
+          const input = { ...params, Body: body };
+          const result = size > 5 * 1024 * 1024
+            ? await runUpload(new Upload({ client: uploadClient, params: input }))
+            : await this.client.send(new PutObjectCommand(input), signal ? { abortSignal: signal } : undefined);
+          etag = result.ETag;
+        } else {
+          let streamController: TransformStreamDefaultController<Uint8Array> | undefined;
+          const counted = body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+            start(controller) {
+              streamController = controller;
+            },
+            transform(chunk, controller) {
+              size += chunk.byteLength;
+              controller.enqueue(chunk);
+            },
+          }));
+          const upload = new Upload({
+            client: uploadClient,
+            partSize: 16 * 1024 * 1024,
+            queueSize: 2,
+            params: { ...params, Body: counted },
+          });
+          etag = (await runUpload(upload, () => streamController?.error(signal?.reason))).ETag;
+        }
+        if (!etag) throw new StorageError("aws_error", "S3 omitted the upload ETag.");
+        return { key, etag, size, updatedAt: this.now(), contentType, metadata };
+      });
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason ?? error;
+      throw error;
+    }
   }
 
   async get(key: string, options: ObjectGetOptions = {}): Promise<ObjectBody | null> {
@@ -180,6 +261,7 @@ export class S3ObjectStore implements ObjectStore {
   }
 
   async delete(key: string) {
+    if (this.readOnly) throw new StorageError("read_only", "Cannot delete from a read-only S3 object store.");
     const location = this.location(key);
     // Some S3-compatible servers acknowledge DELETE even when the key was missing.
     await this.ready();
@@ -209,6 +291,9 @@ export class S3ObjectStore implements ObjectStore {
   }
 
   async signedUrl(key: string, options: { method: "GET" | "PUT"; expiresInSeconds: number }) {
+    if (this.readOnly && options.method === "PUT") {
+      throw new StorageError("read_only", "Cannot sign a PUT URL on a read-only S3 object store.");
+    }
     const location = this.location(key);
     await this.ready();
     const signing = { expiresIn: options.expiresInSeconds, signingDate: new Date(this.now()) };
@@ -228,6 +313,10 @@ export class S3ObjectStore implements ObjectStore {
   }
 
   async ping() {
+    if (this.readOnly) {
+      await aws("check the S3 bucket", () => this.client.send(new HeadBucketCommand({ Bucket: this.bucket })));
+      return;
+    }
     const key = `health/${crypto.randomUUID()}`;
     await this.put(key, new Uint8Array(), { ifAbsent: true });
     await this.delete(key);

@@ -1,7 +1,7 @@
 import { copyFile, open, readFile, rename, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { CoordinatorError, type ComputerSpec, type ExecResult } from "@botyard/core";
-import { ExportError, guestFileLimit, outputLimit, truncated, type ComputerProvider, type Guest } from "./provider.ts";
+import { ExportError, guestFileLimit, outputLimit, truncated, type ComputerProvider, type Guest, type GuestStats } from "./provider.ts";
 
 /**
  * The mock's disk is a JSON list of [path, base64] pairs. Anything else at that
@@ -40,6 +40,8 @@ export class MockProvider implements ComputerProvider {
   boots = 0;
   bootDelayMs = 0;
   failBoots = 0;
+  /** When set, guests report this as their resource use. */
+  stats?: GuestStats;
   /** Raise it to give later boots a new base image. */
   imageVersion = 1;
   currentImage(distro: string) {
@@ -77,6 +79,7 @@ export class MockProvider implements ComputerProvider {
     }
     const guest: Guest = {
       image, exited, kill,
+      ...(this.stats ? { stats: async () => ({ ...this.stats }) } : {}),
       async stop() { await flush(); await kill(); },
       async sync(copy) { check(); await flush(); await copyFile(disk, copy); },
       async readFile(path) {
@@ -99,8 +102,10 @@ export class MockProvider implements ComputerProvider {
       async exec(command, options) {
         const result: ExecResult = { stdout: "", stderr: "", exitCode: 0, timedOut: false };
         let remainingMs = options.timeoutMs ?? 60_000;
+        const stopped = options.signal ? AbortSignal.any([lifetime.signal, options.signal]) : lifetime.signal;
         for (const line of command.split(";")) {
           check();
+          options.signal?.throwIfAborted();
           const [name, ...args] = line.trim().split(/\s+/);
           const arg = args.join(" ").replace(/^(['"])(.*)\1$/, "$2");
           if (!name) continue;
@@ -117,7 +122,7 @@ export class MockProvider implements ComputerProvider {
           } else if (name === "sleep") {
             const ms = Number(arg) * 1000;
             const elapsed = Math.min(ms, remainingMs);
-            try { await delay(elapsed, undefined, { signal: lifetime.signal }); }
+            try { await delay(elapsed, undefined, { signal: stopped }); }
             catch (error) { check(); throw error; }
             remainingMs -= elapsed;
             check();

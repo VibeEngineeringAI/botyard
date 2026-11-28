@@ -32,8 +32,8 @@ beforeEach(() => {
 afterEach(() => {
   clearComputerImages();
   resetFetch();
-  vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 const imageId = "img_01k00000000000000000000000";
@@ -64,7 +64,7 @@ it("waits until the image comes near the screen", async () => {
   let observer: { cb: IntersectionObserverCallback; el: Element } | undefined;
   vi.stubGlobal("IntersectionObserver", class {
     readonly cb: IntersectionObserverCallback;
-  constructor(cb: IntersectionObserverCallback) { this.cb = cb; }
+    constructor(cb: IntersectionObserverCallback) { this.cb = cb; }
     observe(el: Element) { observer = { cb: this.cb, el }; }
     disconnect() {}
   });
@@ -76,6 +76,15 @@ it("waits until the image comes near the screen", async () => {
   expect(fetch).not.toHaveBeenCalled();
   act(() => observer!.cb([{ isIntersecting: true, target: observer!.el } as IntersectionObserverEntry], {} as never));
   expect(await screen.findByRole("img", { name: "Daily run times" })).toBeTruthy();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("loads at once where IntersectionObserver does not exist", async () => {
+  vi.stubGlobal("IntersectionObserver", undefined);
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => png());
+  setFetch(fetch);
+  renderWithProviders(<ToolCall view={view} ctx={ctx} />);
+  expect((await screen.findByRole("img", { name: "Daily run times" })).getAttribute("src")).toBe("blob:image-1");
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
@@ -200,7 +209,7 @@ it("never shows one person's cached image to another, or after the session ends"
   expect(fetch).toHaveBeenCalledTimes(2);
   expect(revoke).toHaveBeenCalledWith("blob:image-1");
   member.unmount();
-  act(() => endSession("signed-out"));
+  act(() => { endSession("signed-out"); });
   expect(revoke).toHaveBeenCalledWith("blob:image-2");
   renderWithProviders(<ToolCall view={view} ctx={ctx} />, undefined, { viewer: testMember });
   await screen.findByRole("img");
@@ -327,4 +336,18 @@ it("keeps the message readable for a narrow picture while matching its height", 
   expect(box.style.width).toBe("80px");
   expect(box.style.minWidth).toBe("min(100%, 12rem)");
   expect(box.style.maxHeight).toBe("320px");
+});
+
+it("enlarges images in MediaViewer with single-layer scaling and a Download button", async () => {
+  setFetch(async () => png());
+  renderWithProviders(<ToolCall view={view} ctx={ctx} />);
+  await screen.findByRole("img", { name: "Daily run times" });
+  await userEvent.click(screen.getByRole("button", { name: "Enlarge Daily run times" }));
+  const dialog = screen.getByRole("dialog", { name: "Daily run times" });
+  await userEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+  const enlargedImg = dialog.querySelector("img")!;
+  expect(enlargedImg.parentElement!.style.width).toBe("150%");
+  expect(enlargedImg.parentElement!.style.height).toBe("150%");
+  expect(enlargedImg.parentElement!.style.zoom).toBe("");
+  expect(screen.getByRole("button", { name: "Download" })).toBeTruthy();
 });

@@ -36,7 +36,8 @@ export interface HolderView {
  */
 export const IN_USE_HOLDER = "in-use";
 
-export function holderView(holder: string, conversations: ReadonlyMap<string, ConversationRef> = new Map()): HolderView {
+/** `label` is the lease's `holderLabel`, which the server sets so views need no lookup. */
+export function holderView(holder: string, conversations: ReadonlyMap<string, ConversationRef> = new Map(), label?: string): HolderView {
   if (holder === IN_USE_HOLDER) return { kind: "In use" };
   const i = holder.indexOf(":");
   const prefix = i < 0 ? holder : holder.slice(0, i);
@@ -45,12 +46,12 @@ export function holderView(holder: string, conversations: ReadonlyMap<string, Co
     case "chat": {
       const c = conversations.get(rest);
       // Routine and webhook runs talk to the bot through a "run" conversation.
-      return { kind: c?.kind === "run" ? "Run" : "Chat", detail: c?.title || rest, conversationId: rest };
+      return { kind: c?.kind === "run" ? "Run" : "Chat", detail: c?.title || label || rest, conversationId: rest };
     }
     case "routine":
-      return { kind: "Routine run", detail: rest };
+      return { kind: "Routine run", detail: label || rest };
     case "webhook":
-      return { kind: "Webhook delivery", detail: rest };
+      return { kind: "Webhook delivery", detail: label || rest };
     case "api":
       return rest === "exec" ? { kind: "Command from this page or the API" } : { kind: "API", detail: rest };
     default:
@@ -112,6 +113,25 @@ export const eventLabel: Record<ComputerEventType, string> = {
   updated: "updated",
   failed: "failed",
 };
+
+/** Chat leases whose title must still be fetched: those the server did not label. */
+export function unlabelledChatIds(computers: Pick<Computer, "leases">[]): string[] {
+  const ids = computers.flatMap((c) => c.leases.filter((l) => !l.holderLabel && l.holder.startsWith("chat:") && l.holder.length > 5).map((l) => l.holder.slice(5)));
+  return [...new Set(ids)];
+}
+
+/** "14:02:11" today, "25 Nov 14:02:11" on any other day. */
+export function eventStamp(at: number, now: number): string {
+  const d = new Date(at);
+  if (d.toDateString() === new Date(now).toDateString()) return clockSeconds(at);
+  return `${d.toLocaleDateString(undefined, { day: "numeric", month: "short" })} ${clockSeconds(at)}`;
+}
+
+/** "restoring" → "Restoring". Phases are free-form words from the coordinator. */
+export function phaseLabel(phase: string): string {
+  const words = phase.replace(/[-_]+/g, " ").trim();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
 
 /** "Chromium image d108a144", "Debian, unkernel v0.2.0-…": a short name for `Computer.image`. */
 export function imageLabel(image: string): string {

@@ -1,14 +1,22 @@
 import { expandTemplate, type Job, keys, type Routine, type WebhookDelivery, type WebhookEndpoint } from "@botyard/core";
 import { type AppContext, need } from "../../context.ts";
-import { change, type Delivery, type Reference } from "./deliveries.ts";
+import {
+  backoff, change, pendingMarker, reconcileRoutineDelivery,
+  type Delivery, type Reference,
+} from "./deliveries.ts";
 import { creatorRefusal, mayTriggerRoutine, ROUTINE_NOT_ALLOWED } from "./owners.ts";
 
 /** A delivery that must not run at all (who may run what): it fails at once instead of being retried. */
 class Refused extends Error {}
 
-export const backoff = (attempt: number) => Math.min(300_000, 2000 * 2 ** (attempt - 1));
+export { backoff };
+export type RoutineTracker = (routineId: string, runId: string, ref: Reference) => void;
 
-export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
+export async function processDelivery(
+  ctx: AppContext,
+  job: Job<Reference>,
+  options: { signal?: AbortSignal; onRoutineRun?: RoutineTracker } = {},
+) {
   const ref = job.payload;
   // A deleted endpoint's queued deliveries must not reach their target.
   if (await ctx.docs.get(keys.hookPartition(ref.endpointId), "deleted")) return;
@@ -46,11 +54,25 @@ export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
         dedupeKey: "dlv:" + job.id,
         payload,
       });
-      const finished = await routines.waitFor(target.routineId, run.id);
-      if (finished.status !== "succeeded") {
-        throw new Error((sameOwner && finished.error) || "The routine did not finish successfully.");
+      if (run.status === "succeeded") {
+        result = sameOwner
+          ? { ok: true, runId: run.id, conversationId: run.conversationId, summary: run.resultPreview }
+          : { ok: true, runId: run.id };
+      } else if (run.status === "failed") {
+        throw new Error((sameOwner && run.error) || "The routine did not finish successfully.");
+      } else {
+        // Record the in-flight run and free this webhook worker slot immediately;
+        // completion is reconciled asynchronously via routine.run events and sweepPending.
+        const marker = pendingMarker(delivery, ctx.now());
+        await ctx.docs.put(keys.hookPartition(ref.endpointId), marker.sk, marker.data, { expiresAt: marker.expiresAt });
+        const recorded = await change(ctx, ref, (d) =>
+          owns(d) ? { ...d, routineRun: { routineId: target.routineId, runId: run.id, sameOwner } } : null);
+        if (!owns(recorded)) return;
+        options.onRoutineRun?.(target.routineId, run.id, ref);
+        // Catch a run that already completed before the listener was registered.
+        await reconcileRoutineDelivery(ctx, ref);
+        return;
       }
-      result = sameOwner ? { ok: true, runId: run.id, conversationId: finished.conversationId, summary: finished.resultPreview } : { ok: true, runId: run.id };
     } else {
       const runner = need(ctx, "runner");
       const prompt = expandTemplate(target.promptTemplate, payload);
@@ -70,6 +92,7 @@ export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
           title: delivery.title,
           // The run conversation belongs to the endpoint's creator.
           ...(creatorId ? { ownerId: creatorId } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
         });
         result = { ok: true, conversationId: run.conversationId, summary: run.text.slice(0, 500) };
       } catch (error) {
@@ -88,6 +111,7 @@ export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
           status: failed ? "failed" : "retrying",
           error: message,
           botStarted: runnerRejected ? undefined : d.botStarted,
+          routineRun: undefined,
           nextAttemptAt: failed ? undefined : ctx.now() + backoff(job.attempts),
           ...(failed && { processedAt: ctx.now(), result: { ok: false } }),
         }
@@ -103,6 +127,7 @@ export async function processDelivery(ctx: AppContext, job: Job<Reference>) {
         processedAt: ctx.now(),
         result,
         error: undefined,
+        routineRun: undefined,
       }
       : null);
   // Only failed deliveries can be retried, so a processed body is no longer needed.

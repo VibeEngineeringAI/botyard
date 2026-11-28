@@ -3,7 +3,7 @@
  * listens, clears cached data and sends the person to the sign-in screen,
  * remembering where they were.
  */
-import { captureSession, isCurrentSession, nextSessionGeneration, setSessionToken, type SessionTicket } from "./connection.ts";
+import { captureSession, getApiBaseUrl, isCurrentSession, nextSessionGeneration, setSessionToken, type SessionTicket } from "./connection.ts";
 
 export type { SessionTicket } from "./connection.ts";
 export { captureSession, isCurrentSession } from "./connection.ts";
@@ -34,6 +34,35 @@ export function beginSignOut(): () => void {
 }
 
 /**
+ * Counts session boundaries (an end, or a sign-in) in this tab. State kept
+ * outside the query cache keys itself by `sessionScope()` and listens with
+ * `onSessionBoundary`, so nothing one person did survives into the next
+ * person's session on this tab, or onto another server.
+ */
+let boundaryGeneration = 0;
+const boundaryListeners = new Set<() => void>();
+
+export function onSessionBoundary(listener: () => void): () => void {
+  boundaryListeners.add(listener);
+  return () => boundaryListeners.delete(listener);
+}
+
+function crossBoundary(): void {
+  boundaryGeneration++;
+  for (const l of boundaryListeners) l();
+}
+
+/** Changes on every sign-in, sign-out, expiry and server change. */
+export function sessionScope(): string {
+  return `${boundaryGeneration}@${getApiBaseUrl()}`;
+}
+
+/** A new session has started in this tab (sign-in, setup, or a switch of accounts). */
+export function beginSession(): void {
+  crossBoundary();
+}
+
+/**
  * Forgets this device's session and tells the app. With `from`, only when
  * that is still the current session: a 401 or a sign-out that answers a
  * request made before someone signed in again (or before the server changed)
@@ -44,6 +73,7 @@ export function endSession(reason: SignedOutReason, from?: SessionTicket): boole
   const ended = captureSession();
   setSessionToken(null);
   nextSessionGeneration();
+  crossBoundary();
   const why = signingOut === ended.generation ? "signed-out" : reason;
   for (const l of listeners) l(why, ended);
   return true;

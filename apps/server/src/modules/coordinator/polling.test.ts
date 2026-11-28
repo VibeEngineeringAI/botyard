@@ -99,13 +99,14 @@ async function fixture() {
     stepClock: (ms: number) => { now += ms; } };
 }
 
-it("spends 24 queries, no reads and 12 writes a minute on an empty coordinator", async () => {
+it("spends 25 queries, no reads and 12 writes a minute on an empty coordinator", async () => {
   const f = await fixture();
   await f.host("one");
   f.reset();
   await f.advance(60_000);
-  // Each 5 s sweep lists staged events and computers, and renews the host record without reading it.
-  expect(f.counts).toEqual({ get: 0, put: 12, query: 24, transact: 0, delete: 0 });
+  // Each 5 s sweep lists staged events and computers and renews the host record without reading it,
+  // plus one initial orphan/dead-host cleanup query on the first sweep.
+  expect(f.counts).toEqual({ get: 0, put: 12, query: 25, transact: 0, delete: 0 });
 });
 
 it("keeps an idle computer's sweep to one record read and one bot read", async () => {
@@ -116,8 +117,8 @@ it("keeps an idle computer's sweep to one record read and one bot read", async (
   await service.start("a");
   f.reset();
   await f.advance(60_000);
-  // Per sweep: the policy, the computer record and its bot.
-  expect(f.counts).toEqual({ get: 36, put: 12, query: 24, transact: 0, delete: 0 });
+  // Per sweep: the computer record and its bot (the policy is cached across sweeps), plus one initial cleanup query.
+  expect(f.counts).toEqual({ get: 24, put: 12, query: 25, transact: 0, delete: 0 });
 });
 
 it("recovers a silent host's computer at the first sweep after its host times out", async () => {

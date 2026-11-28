@@ -2,6 +2,17 @@
 {{- $secret := include "botyard.secretName" . }}
 {{- $docs := .Values.storage.documents.driver }}
 {{- $objs := .Values.storage.objects.driver }}
+{{- $runner := .Values.runner.enabled }}
+{{- $sep := .Values.computers.separateVolume | default dict }}
+{{- $sepOn := and (not $runner) $sep.enabled }}
+{{- $strategy := include "botyard.serverStrategy" . }}
+{{- /* Computer disks on node-local ephemeral storage would count against an ephemeral-storage limit. */}}
+{{- $disksOnEmptyDir := and (not $runner) (ne (toString .Values.computers.provider) "mock") (or (and $sepOn (eq (toString $sep.type) "emptyDir")) (and (not $sepOn) (not .Values.persistence.enabled))) }}
+{{- $resources := deepCopy (.Values.server.resources | default dict) }}
+{{- if and $disksOnEmptyDir $resources.limits }}
+{{- $_ := unset $resources.limits "ephemeral-storage" }}
+{{- end }}
+{{- $preStop := int (.Values.server.preStopSleepSeconds | default 0) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -11,9 +22,18 @@ metadata:
     app.kubernetes.io/component: server
 spec:
   replicas: {{ .Values.server.replicas }}
-  # The data volume is ReadWriteOnce and SQLite allows one writer: stop the old pod before starting the new one.
   strategy:
+    {{- if eq $strategy "Recreate" }}
+    # One replica runs under a fixed BOTYARD_HOST_ID (runner mode too): a surge pod's coordinator
+    # would refuse to start while the old pod holds that id. With several replicas: a
+    # ReadWriteOnce volume or SQLite's single writer. Stop the old pod before starting the new one.
     type: Recreate
+    {{- else }}
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+    {{- end }}
   selector:
     matchLabels:
       {{- include "botyard.selectorLabels" . | nindent 6 }}
@@ -31,6 +51,11 @@ spec:
         {{- if not .Values.auth.existingSecret }}
         checksum/secret: {{ include "botyard.secretChecksum" . }}
         {{- end }}
+        {{- if and $runner (not .Values.runner.existingSecret) }}
+        # The chart-managed runner token alone (as the runner pods hash it), so rotating it rolls
+        # the API pod even when auth.existingSecret leaves checksum/secret out.
+        checksum/runner-secret: {{ .Values.runner.token | default "" | sha256sum }}
+        {{- end }}
         {{- with .Values.server.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -46,6 +71,7 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      # Covers the preStop sleep, then BOTYARD_SHUTDOWN_TIMEOUT_MS of snapshotting, then a margin.
       terminationGracePeriodSeconds: {{ .Values.server.terminationGracePeriodSeconds }}
       securityContext:
         runAsNonRoot: true
@@ -74,7 +100,8 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
           env:
-            # A stable id lets a restarted pod take back the computers it was running.
+            # A stable id lets a restarted pod take back the computers it was running. With one
+            # replica it is fixed, which is why the strategy above is always Recreate then.
             - name: BOTYARD_HOST_ID
               {{- if gt (int .Values.server.replicas) 1 }}
               valueFrom:
@@ -83,6 +110,9 @@ spec:
               {{- else }}
               value: {{ $fullname | quote }}
               {{- end }}
+            # The server finishes shutting down (snapshots included) inside the grace period.
+            - name: BOTYARD_SHUTDOWN_TIMEOUT_MS
+              value: {{ include "botyard.shutdownTimeoutMs" (dict "grace" .Values.server.terminationGracePeriodSeconds "sleep" $preStop "explicit" .Values.server.shutdownTimeoutMs) | quote }}
             - name: BOTYARD_SECRET_KEY
               valueFrom:
                 secretKeyRef:
@@ -100,6 +130,13 @@ spec:
                   name: {{ $secret }}
                   key: api-token
                   optional: true
+            {{- if $runner }}
+            - name: BOTYARD_RUNNER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "botyard.runnerSecretName" . }}
+                  key: runner-token
+            {{- end }}
             {{- if .Values.auth.oidc.enabled }}
             - name: BOTYARD_OIDC_CLIENT_SECRET
               valueFrom:
@@ -157,34 +194,52 @@ spec:
             {{- with .Values.server.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          {{- if gt $preStop 0 }}
+          lifecycle:
+            # Endpoints are removed asynchronously: keep serving briefly so nothing is sent to
+            # a pod that already stopped listening.
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep {{ $preStop }}"]
+          {{- end }}
           startupProbe:
             httpGet:
-              path: /api/health
+              path: {{ .Values.server.probes.livePath }}
               port: http
             periodSeconds: 2
+            timeoutSeconds: 3
             failureThreshold: 60
-          readinessProbe:
-            httpGet:
-              path: /api/health
-              port: http
-            periodSeconds: 10
+          # Liveness only asks whether the process answers; a slow store or a busy VM boot must
+          # not get the pod (and every computer in it) killed.
           livenessProbe:
             httpGet:
-              path: /api/health
+              path: {{ .Values.server.probes.livePath }}
               port: http
             periodSeconds: 20
             timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.server.probes.readyPath }}
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
             failureThreshold: 3
           resources:
-            {{- toYaml .Values.server.resources | nindent 12 }}
+            {{- toYaml $resources | nindent 12 }}
           volumeMounts:
             - name: data
               mountPath: /data
+            {{- if $sepOn }}
+            - name: computers
+              mountPath: /data/computers
+            {{- end }}
             - name: tmp
               mountPath: /tmp
       volumes:
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: {{ .Values.server.tmpSizeLimit | default "512Mi" }}
         - name: data
           {{- if .Values.persistence.enabled }}
           persistentVolumeClaim:
@@ -192,6 +247,17 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+        {{- if $sepOn }}
+        # Computer disks on their own volume, so they cannot fill the one SQLite is on.
+        - name: computers
+          {{- if eq (toString $sep.type) "emptyDir" }}
+          emptyDir:
+            sizeLimit: {{ $sep.emptyDirSizeLimit }}
+          {{- else }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-computers" $fullname) $sep.existingClaim }}
+          {{- end }}
+        {{- end }}
       {{- with .Values.server.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

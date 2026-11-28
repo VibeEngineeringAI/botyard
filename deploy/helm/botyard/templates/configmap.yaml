@@ -13,17 +13,24 @@ data:
   # Requests arrive through the web pod's nginx, which sets X-Forwarded-For to the real client.
   BOTYARD_TRUST_PROXY: "1"
   BOTYARD_DOCUMENTS: {{ $docs.driver | quote }}
-  BOTYARD_OBJECTS: {{ $objs.driver | quote }}
-  BOTYARD_COMPUTERS: {{ .Values.computers.provider | quote }}
-  BOTYARD_ALPINE_VCPUS: {{ .Values.computers.alpineVcpus | default 1 | quote }}
-  BOTYARD_COMPUTER_MAX_MEMORY_MIB: {{ .Values.computers.maxMemoryMiB | quote }}
-  # The default is repeated here so an upgrade with --reuse-values, which has no value for a key
-  # added after the release was installed, still renders a number.
-  BOTYARD_COMPUTER_MAX_DISK_MIB: {{ .Values.computers.maxDiskMiB | default 5120 | quote }}
-  BOTYARD_COMPUTER_MIN_FREE_MIB: {{ .Values.computers.minFreeMiB | default 1024 | quote }}
-  BOTYARD_COMPUTER_MAX_RECORDS: {{ .Values.computers.maxRecords | quote }}
-  {{- with .Values.computers.netAllow }}
-  BOTYARD_COMPUTER_NET_ALLOW: {{ join "," . | quote }}
+  {{- include "botyard.computersEnv" . | nindent 2 }}
+  {{- if .Values.runner.enabled }}
+  # Computers run in the runner pods; this pod serves the API and drives them.
+  BOTYARD_ROLE: api
+  BOTYARD_RUNNER_URLS: {{ include "botyard.runnerUrls" . | quote }}
+  BOTYARD_API_DETACH_GRACE_MS: {{ include "botyard.detachGraceMs" . | quote }}
+  {{- if eq (toString .Values.computers.provider) "mock" }}
+  # With mock the API keeps its computers in-process and ignores the runners, but still checks
+  # for a worker launcher: turn off the image's default Landlock worker so it can start.
+  {{- include "botyard.landlockEnv" . | nindent 2 }}
+  {{- end }}
+  {{- else }}
+  # Computers run in this pod: confine each VM worker with Landlock.
+  {{- include "botyard.landlockEnv" . | nindent 2 }}
+  {{- end }}
+  {{- if ne (toString .Values.computers.exitOnFence) "false" }}
+  # A fenced coordinator (host lease lost) exits so Kubernetes restarts the pod.
+  BOTYARD_EXIT_ON_FENCE: "1"
   {{- end }}
   {{- $backup := (.Values.computers.updateBackup | default dict) }}
   {{- $backupS3 := ($backup.s3 | default dict) }}
@@ -119,40 +126,4 @@ data:
   BOTYARD_COSMOS_CREATE: "1"
   {{- end }}
   {{- end }}
-  {{- $region := default $docs.dynamodb.region $objs.s3.region }}
-  {{- if and $region (or (eq $docs.driver "dynamodb") (eq $objs.driver "s3")) }}
-  AWS_REGION: {{ $region | quote }}
-  {{- else if eq $objs.driver "s3" }}
-  # S3-compatible stores ignore the region, but the AWS SDK insists on one.
-  AWS_REGION: us-east-1
-  {{- end }}
-  {{- if eq $objs.driver "s3" }}
-  BOTYARD_S3_BUCKET: {{ $objs.s3.bucket | quote }}
-  {{- with $objs.s3.prefix }}
-  BOTYARD_S3_PREFIX: {{ . | quote }}
-  {{- end }}
-  {{- with $objs.s3.endpoint }}
-  BOTYARD_S3_ENDPOINT: {{ . | quote }}
-  {{- end }}
-  {{- if $objs.s3.forcePathStyle }}
-  BOTYARD_S3_FORCE_PATH_STYLE: "1"
-  {{- end }}
-  {{- if $objs.s3.createBucket }}
-  BOTYARD_S3_CREATE_BUCKET: "1"
-  {{- end }}
-  {{- end }}
-  {{- if eq $objs.driver "gcs" }}
-  BOTYARD_GCS_BUCKET: {{ $objs.gcs.bucket | quote }}
-  {{- with $objs.gcs.prefix }}
-  BOTYARD_GCS_PREFIX: {{ . | quote }}
-  {{- end }}
-  {{- end }}
-  {{- if eq $objs.driver "azure-blob" }}
-  BOTYARD_AZURE_BLOB_CONTAINER: {{ $objs.azureBlob.container | quote }}
-  {{- with $objs.azureBlob.accountUrl }}
-  BOTYARD_AZURE_STORAGE_ACCOUNT_URL: {{ . | quote }}
-  {{- end }}
-  {{- if $objs.azureBlob.create }}
-  BOTYARD_AZURE_BLOB_CREATE: "1"
-  {{- end }}
-  {{- end }}
+  {{- include "botyard.objectsEnv" . | nindent 2 }}

@@ -14,9 +14,10 @@ import {
   WebhookPatch,
 } from "@botyard/core";
 import type { Context } from "hono";
+import type { z } from "zod";
 import { HttpError, need, notFound, type ServerModule } from "../../context.ts";
 import { viewerOf } from "../../lib/auth.ts";
-import { queryAll, readJson } from "../../lib/http.ts";
+import { queryAll } from "../../lib/http.ts";
 import { fingerprint, IDEMPOTENCY_TTL_MS, IdempotencyKey, idempotencyKeyOf, idempotencySk } from "../routines/idempotency.ts";
 import {
   change,
@@ -25,6 +26,7 @@ import {
   enqueueDelivery,
   type Reference,
   pendingMarker,
+  reconcileRoutineDelivery,
   sweepBodies,
   sweepPending,
 } from "./deliveries.ts";
@@ -32,6 +34,22 @@ import { createIngest } from "./ingest.ts";
 import { deliveryView, mayTarget } from "./owners.ts";
 import { decide, parseIfMatch, recordRetry } from "./retry.ts";
 import { backoff, processDelivery } from "./worker.ts";
+
+async function readJsonWithRaw<S extends z.ZodType>(c: Context, schema: S): Promise<{ data: z.output<S>; raw: Record<string, unknown> }> {
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    throw new HttpError(400, "invalid_json", "Request body is not valid JSON");
+  }
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const where = issue?.path.length ? `${issue.path.join(".")}: ` : "";
+    throw new HttpError(400, "invalid_request", `${where}${issue?.message ?? "Invalid request"}`);
+  }
+  return { data: parsed.data, raw: (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown> };
+}
 
 type Endpoint = WebhookEndpoint & { defaultKeySource?: boolean };
 const secret = () => randomBytes(32).toString("hex");
@@ -61,28 +79,66 @@ export default {
   name: "webhooks",
   setup(app, ctx) {
     let worker: { stop(): Promise<void> } | undefined;
+    const waitingRuns = new Map<string, Map<string, Reference>>();
+    const reconciling = new Set<Promise<void>>();
+    const runKey = (routineId: string, runId: string) => `${routineId}#${runId}`;
+    function trackRoutineRun(routineId: string, runId: string, ref: Reference) {
+      const key = runKey(routineId, runId);
+      let refs = waitingRuns.get(key);
+      if (!refs) {
+        refs = new Map();
+        waitingRuns.set(key, refs);
+      }
+      refs.set(`${ref.endpointId}#${ref.deliveryId}`, ref);
+    }
+    const unsubscribeRuns = ctx.events.subscribe((event) => {
+      if (event.type !== "routine.run" || (event.status !== "succeeded" && event.status !== "failed")) return;
+      const key = runKey(event.routineId, event.runId);
+      const refs = waitingRuns.get(key);
+      if (!refs) return;
+      waitingRuns.delete(key);
+      for (const ref of refs.values()) {
+        const task = reconcileRoutineDelivery(ctx, ref)
+          .then(() => undefined, (error) => {
+            ctx.log("webhooks", "Could not reconcile routine webhook delivery.", {
+              endpointId: ref.endpointId,
+              deliveryId: ref.deliveryId,
+              error: String(error),
+            });
+          })
+          .finally(() => {
+            reconciling.delete(task);
+          });
+        reconciling.add(task);
+      }
+    });
     function start() {
       if (worker || !ctx.services.queue) return;
-      worker = need(ctx, "queue").process<Reference>("webhooks", (job) => processDelivery(ctx, job), {
-        backoffMs: backoff,
-        async onFailed(job) {
-          const ref = job.payload as Reference;
-          // A delivery that is gone has nothing left to mark; throwing here would leave the job unsettled.
-          await changeIfPresent(ctx, ref, (d) =>
-            d.jobId === job.id && d.status !== "processed" && d.status !== "failed"
-              ? {
-                ...d,
-                status: "failed",
-                error: job.lastError,
-                nextAttemptAt: undefined,
-                processedAt: ctx.now(),
-                result: { ok: false },
-                attempts: d.attempts + Math.max(0, job.attempts - d.jobAttempt),
-                jobAttempt: job.attempts,
-              }
-              : null);
+      worker = need(ctx, "queue").process<Reference>(
+        "webhooks",
+        (job, jobContext) => processDelivery(ctx, job, { signal: jobContext?.signal, onRoutineRun: trackRoutineRun }),
+        {
+          backoffMs: backoff,
+          async onFailed(job) {
+            const ref = job.payload as Reference;
+            // A delivery that is gone has nothing left to mark; throwing here would leave the job unsettled.
+            await changeIfPresent(ctx, ref, (d) =>
+              d.jobId === job.id && d.status !== "processed" && d.status !== "failed"
+                ? {
+                  ...d,
+                  status: "failed",
+                  error: job.lastError,
+                  nextAttemptAt: undefined,
+                  processedAt: ctx.now(),
+                  result: { ok: false },
+                  routineRun: undefined,
+                  attempts: d.attempts + Math.max(0, job.attempts - d.jobAttempt),
+                  jobAttempt: job.attempts,
+                }
+                : null);
+          },
         },
-      });
+      );
     }
     const startup = setImmediate(start);
     let sweeping: Promise<unknown> | undefined;
@@ -97,7 +153,7 @@ export default {
     const recovery = setInterval(() => {
       if (!ctx.services.queue) return;
       start();
-      recovering ??= sweepPending(ctx)
+      recovering ??= sweepPending(ctx, { onRoutineRun: trackRoutineRun })
         .catch((error) => ctx.log("webhooks", "Could not enqueue pending webhook deliveries.", { error: String(error) }))
         .finally(() => {
           recovering = undefined;
@@ -107,8 +163,10 @@ export default {
       clearImmediate(startup);
       clearInterval(sweeper);
       clearInterval(recovery);
-      await Promise.all([worker?.stop(), sweeping, recovering]);
-    });
+      unsubscribeRuns();
+      waitingRuns.clear();
+      await Promise.all([worker?.stop(), sweeping, recovering, ...reconciling]);
+    }, "drain");
 
     function view({ secretEnc, defaultKeySource: _defaultKeySource, ...endpoint }: Endpoint): PublicWebhookEndpoint {
       return { ...endpoint, hasSecret: Boolean(secretEnc), url: ctx.config.publicUrl + "/hooks/" + endpoint.id };
@@ -161,9 +219,12 @@ export default {
     );
     app.post(base, async (c) => {
       const viewer = viewerOf(c);
-      const { secret: supplied, idempotencyKey: bodyKey, ...input } = await readJson(c, CreateBody);
-      const raw = await c.req.json<WebhookInput>();
-      const defaultKeySource = raw.idempotency?.source === undefined;
+      const { data: parsed, raw } = await readJsonWithRaw(c, CreateBody);
+      const { secret: supplied, idempotencyKey: bodyKey, ...input } = parsed;
+      const rawIdempotency = raw.idempotency && typeof raw.idempotency === "object"
+        ? (raw.idempotency as Record<string, unknown>)
+        : undefined;
+      const defaultKeySource = rawIdempotency?.source === undefined;
       // A retry after a lost response, sent with the same key, gets the endpoint the first request made.
       // Without a key every request is a new endpoint, as before.
       const key = idempotencyKeyOf(c, bodyKey);
@@ -243,20 +304,23 @@ export default {
     app.get(route, async (c) => c.json(view((await owned(c, c.req.param("id"))).data)));
     app.patch(route, async (c) => {
       const viewer = viewerOf(c);
-      const { secret: plain, ...patch } = await readJson(c, WebhookPatch);
+      const { data: parsed, raw } = await readJsonWithRaw(c, WebhookPatch);
+      const { secret: plain, ...patch } = parsed;
       validateHeader(patch.signature?.header);
       validateHeader(patch.idempotency?.header);
       const current = (await owned(c, c.req.param("id"))).data;
       if (patch.signature && current.signature.scheme !== "none") requireSigned(viewer, patch.signature.scheme);
       await validateTarget(viewer, patch.target);
-      const raw = await c.req.json<WebhookPatch>();
+      const rawIdempotency = raw.idempotency && typeof raw.idempotency === "object"
+        ? (raw.idempotency as Record<string, unknown>)
+        : undefined;
       // Zod applies field defaults even inside the partial schema.
       if (!Object.hasOwn(raw, "enabled")) delete patch.enabled;
       if (!Object.hasOwn(raw, "maxAttempts")) delete patch.maxAttempts;
       return c.json(view(
         await modify(c, c.req.param("id"), (d) => {
           const scheme = patch.signature?.scheme ?? d.signature.scheme;
-          const defaultKeySource = patch.idempotency ? raw.idempotency?.source === undefined : d.defaultKeySource;
+          const defaultKeySource = patch.idempotency ? rawIdempotency?.source === undefined : d.defaultKeySource;
           const config = patch.idempotency ?? d.idempotency;
           return {
             ...d,
@@ -337,6 +401,7 @@ export default {
           error: undefined,
           result: undefined,
           processedAt: undefined,
+          routineRun: undefined,
           retriedFrom: recordRetry(current),
         };
       }, (next) => [pendingMarker(next, ctx.now(), next.jobId)]);

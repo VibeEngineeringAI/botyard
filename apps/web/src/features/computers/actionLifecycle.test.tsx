@@ -8,6 +8,7 @@ import { setFetch } from "../../lib/api.ts";
 import { renderWithProviders } from "../../test/render.tsx";
 import { ComputersPage } from "./ComputersPage.tsx";
 import { ExecDrawer } from "./ExecDrawer.tsx";
+import { resetExecSessions } from "./execSessions.ts";
 
 const pike: Computer = {
   id: "cmp_pike", botId: "b_pike", name: "pike-01", state: "idle", provider: "mock", memoryMiB: 256, distro: "alpine", leases: [],
@@ -50,6 +51,7 @@ function serve() {
 const tick = () => act(async () => new Promise((r) => setTimeout(r, 50)));
 
 afterEach(() => {
+  resetExecSessions();
   onlineManager.setOnline(true);
   setFetch((...a) => globalThis.fetch(...a));
 });
@@ -128,6 +130,6 @@ describe("one-time computer actions", () => {
     await tick();
     expect(posts).toHaveLength(1);
     await user.click(screen.getByRole("button", { name: "Hide", hidden: true }));
-    expect(await screen.findByText("The command was already sent to pike-01, so it may still run. Its output will not be shown.")).toBeTruthy();
+    expect(await screen.findByText("The command was already sent to pike-01, so it may still run. Reopen this drawer to see its output.")).toBeTruthy();
   });
 });

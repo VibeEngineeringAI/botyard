@@ -1,9 +1,10 @@
 import { infiniteQueryOptions, replaceEqualDeep, useInfiniteQuery, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo } from "react";
 import type { Bot, Computer, Conversation, Message } from "@botyard/core";
 import { api } from "../../lib/api.ts";
 import { MESSAGE_PAGE_SIZE } from "../../lib/history.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useNow as useSharedNow } from "../computers/time.ts";
 import { fetchInboxPage, type Inbox } from "./inbox.ts";
 import { toChatMessage, type ChatMessage } from "./types.ts";
 
@@ -111,7 +112,7 @@ export function useTurnState(conversationId: string, watch: boolean) {
       const askedAt = Date.now();
       return { ...(await api.conversations.turn(conversationId)), askedAt };
     },
-    staleTime: 0,
+    staleTime: watch ? 0 : 10_000,
     refetchInterval: watch ? 15_000 : false,
   });
 }
@@ -199,12 +200,7 @@ export function useRoutines() {
   return useQuery({ queryKey: qk.routines.list, queryFn: api.routines.list });
 }
 
-/** Current time, updated every `intervalMs` while mounted. For uptime and countdowns. */
+/** Current time, backed by the shared one-second clock. For uptime and countdowns. */
 export function useNow(intervalMs = 1000): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), intervalMs);
-    return () => clearInterval(t);
-  }, [intervalMs]);
-  return now;
+  return useSharedNow(intervalMs > 0);
 }

@@ -5,15 +5,14 @@
  * else: loopback, link-local (including the cloud metadata address), private,
  * carrier-grade NAT, unique-local, unspecified, multicast, reserved and
  * documentation ranges are refused, for IPv4, IPv6 and IPv4 embedded in IPv6
- * (mapped, compatible, NAT64, 6to4), and so are this server's own interface
- * addresses. An admin can open specific hosts or ranges with
- * BOTYARD_COMPUTER_NET_ALLOW.
+ * (mapped, compatible, NAT64, 6to4, Teredo, local NAT64, IPv4-translated),
+ * and so are this server's own interface addresses. An admin can open specific
+ * hosts or ranges with BOTYARD_COMPUTER_NET_ALLOW.
  *
- * The guest's TCP stack connects to IP addresses it resolved through
- * `lookup`, so the check runs on the address the connection actually goes
- * to. If a backend is ever asked to connect to a name, it resolves the name
- * once, checks the result and connects to that same address, so a name that
- * points inside (or rebinds between two lookups) cannot get around it.
+ * Dynamic hostname resolutions (`allowHosts`) may open private LAN services
+ * (e.g. RFC1918) for a bounded TTL, but can NEVER override `selfAddresses`,
+ * loopback, unspecified, or cloud metadata / link-local endpoints unless the
+ * resolved IP is also explicitly listed in `allowRanges`.
  */
 import { lookup as dnsLookup } from "node:dns";
 import { isIP, connect as netConnect, type Socket } from "node:net";
@@ -32,6 +31,21 @@ export interface NetPolicySpec {
   /** This server's own addresses, refused even when public. */
   selfAddresses: string[];
 }
+
+export interface NetPolicyOptions {
+  /** TTL for dynamically resolved `allowHosts` entries (default 5 minutes). */
+  resolvedTtlMs?: number;
+  /** Maximum cached dynamic `allowHosts` entries before LRU eviction (default 512). */
+  maxResolved?: number;
+  /** Monotonic clock for TTL expiration (default `performance.now`). */
+  now?: () => number;
+}
+
+const DEFAULT_RESOLVED_TTL_MS = 5 * 60_000;
+const DEFAULT_MAX_RESOLVED = 512;
+const DEFAULT_MAX_SOCKETS = 128;
+const DEFAULT_MAX_PENDING_WRITE_BYTES = 256 * 1024;
+const DEFAULT_MAX_PENDING_OPS = 64;
 
 const BLOCKED_V4 = [
   "0.0.0.0/8", // "this network", the unspecified address
@@ -58,12 +72,30 @@ const BLOCKED_V4 = [
 const BLOCKED_V6 = [
   "::/128", // unspecified
   "::1/128", // loopback
+  "::ffff:0:0:0/96", // IPv4-translated (RFC 2765)
+  "64:ff9b:1::/48", // local-use NAT64 (RFC 8215)
   "100::/64", // discard
+  "2001::/32", // Teredo tunneling (RFC 4380)
   "2001:db8::/32", // documentation
   "fc00::/7", // unique-local
   "fe80::/10", // link-local
   "fec0::/10", // old site-local
   "ff00::/8", // multicast
+];
+
+/** Ranges that dynamic DNS resolution of `allowHosts` may NEVER open (prevents DNS rebinding to loopback/IMDS). */
+const NEVER_ALLOW_BY_HOST_V4 = [
+  "0.0.0.0/8",
+  "127.0.0.0/8",
+  "169.254.0.0/16",
+  "168.63.129.16/32",
+  "100.100.100.200/32",
+];
+const NEVER_ALLOW_BY_HOST_V6 = [
+  "::/128",
+  "::1/128",
+  "fe80::/10",
+  "fd00:ec2::254/128",
 ];
 
 function parseV4(text: string): Bytes | null {
@@ -135,8 +167,14 @@ function inRange(bytes: Bytes, range: Range): boolean {
   return (bytes[full]! & mask) === (range.bytes[full]! & mask);
 }
 
+function bytesKey(bytes: Bytes): string {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("hex");
+}
+
 const v4Blocked = BLOCKED_V4.map((r) => parseRange(r)!);
 const v6Blocked = BLOCKED_V6.map((r) => parseRange(r)!);
+const v4NeverByHost = NEVER_ALLOW_BY_HOST_V4.map((r) => parseRange(r)!);
+const v6NeverByHost = NEVER_ALLOW_BY_HOST_V6.map((r) => parseRange(r)!);
 
 /** The IPv4 address an IPv6 address carries (mapped, compatible, NAT64, 6to4), or null. */
 function embeddedV4(bytes: Bytes): Bytes | null {
@@ -158,7 +196,11 @@ export interface NetPolicy {
   noteResolved(name: string, addresses: string[]): void;
 }
 
-export function createNetPolicy(spec: NetPolicySpec): NetPolicy {
+export function createNetPolicy(spec: NetPolicySpec, options: NetPolicyOptions = {}): NetPolicy {
+  const resolvedTtlMs = options.resolvedTtlMs ?? DEFAULT_RESOLVED_TTL_MS;
+  const maxResolved = options.maxResolved ?? DEFAULT_MAX_RESOLVED;
+  const now = options.now ?? (() => performance.now());
+
   const allow = spec.allowRanges.map((text) => {
     const range = parseRange(text);
     if (!range) throw new Error(`BOTYARD_COMPUTER_NET_ALLOW has an entry that is not an address or CIDR range: ${text}`);
@@ -166,15 +208,45 @@ export function createNetPolicy(spec: NetPolicySpec): NetPolicy {
   });
   const self = spec.selfAddresses.map(parseAddress).filter((b): b is Bytes => b !== null);
   const hosts = new Set(spec.allowHosts.map((h) => h.toLowerCase().replace(/\.$/, "")));
-  const resolved: Range[] = [];
-  const allowed = (bytes: Bytes) => allow.some((r) => inRange(bytes, r)) || resolved.some((r) => inRange(bytes, r));
+  const resolved = new Map<string, number>();
+
+  const explicitlyAllowed = (bytes: Bytes) => allow.some((r) => inRange(bytes, r));
+  const isSelf = (bytes: Bytes) => self.some((s) => s.length === bytes.length && s.every((b, i) => b === bytes[i]));
+  const isNeverByHost = (bytes: Bytes): boolean => {
+    if (isSelf(bytes)) return true;
+    if (bytes.length === 4) return v4NeverByHost.some((r) => inRange(bytes, r));
+    const inner = embeddedV4(bytes);
+    if (inner) return isNeverByHost(inner);
+    return v6NeverByHost.some((r) => inRange(bytes, r));
+  };
+  const dynamicallyAllowed = (bytes: Bytes): boolean => {
+    const key = bytesKey(bytes);
+    const expiresAt = resolved.get(key);
+    if (expiresAt === undefined) return false;
+    if (expiresAt <= now()) {
+      resolved.delete(key);
+      return false;
+    }
+    // Refresh LRU order on hit.
+    resolved.delete(key);
+    resolved.set(key, expiresAt);
+    return true;
+  };
 
   function classify(bytes: Bytes): string | null {
-    if (allowed(bytes)) return null;
-    if (self.some((s) => s.length === bytes.length && s.every((b, i) => b === bytes[i]))) return "this server";
-    if (bytes.length === 4) return v4Blocked.some((r) => inRange(bytes, r)) ? "a private or reserved address" : null;
+    // Explicit admin CIDR/IP ranges always take precedence.
+    if (explicitlyAllowed(bytes)) return null;
+    // Server's own addresses are always blocked unless explicitly in allowRanges.
+    if (isSelf(bytes)) return "this server";
+    if (bytes.length === 4) {
+      if (v4NeverByHost.some((r) => inRange(bytes, r))) return "a private or reserved address";
+      if (dynamicallyAllowed(bytes)) return null;
+      return v4Blocked.some((r) => inRange(bytes, r)) ? "a private or reserved address" : null;
+    }
     const inner = embeddedV4(bytes);
     if (inner) return classify(inner);
+    if (v6NeverByHost.some((r) => inRange(bytes, r))) return "a private or reserved address";
+    if (dynamicallyAllowed(bytes)) return null;
     return v6Blocked.some((r) => inRange(bytes, r)) ? "a private or reserved address" : null;
   }
 
@@ -186,13 +258,34 @@ export function createNetPolicy(spec: NetPolicySpec): NetPolicy {
     },
     allowed(address) {
       const bytes = parseAddress(address);
-      return bytes !== null && allowed(bytes);
+      if (!bytes) return false;
+      if (explicitlyAllowed(bytes)) return true;
+      const inner = embeddedV4(bytes);
+      if (inner && explicitlyAllowed(inner)) return true;
+      if (isNeverByHost(bytes)) return false;
+      return dynamicallyAllowed(bytes) || (inner !== null && dynamicallyAllowed(inner));
     },
     noteResolved(name, addresses) {
       if (!hosts.has(name.toLowerCase().replace(/\.$/, ""))) return;
+      const current = now();
+      const expiresAt = current + resolvedTtlMs;
       for (const address of addresses) {
         const bytes = parseAddress(address);
-        if (bytes && !resolved.some((r) => r.bytes.every((b, i) => b === bytes[i]))) resolved.push({ bytes, prefix: bytes.length * 8 });
+        if (!bytes || isNeverByHost(bytes)) continue;
+        const key = bytesKey(bytes);
+        resolved.delete(key);
+        resolved.set(key, expiresAt);
+      }
+      // Prune expired entries first if we exceeded the cap, then evict LRU.
+      if (resolved.size > maxResolved) {
+        for (const [key, exp] of resolved) {
+          if (exp <= current) resolved.delete(key);
+        }
+        while (resolved.size > maxResolved) {
+          const oldest = resolved.keys().next().value;
+          if (oldest === undefined) break;
+          resolved.delete(oldest);
+        }
       }
     },
   };
@@ -240,34 +333,150 @@ const systemLookup: Lookup = (name) => new Promise((resolve, reject) => {
   dnsLookup(name, { all: true, family: 4 }, (error, addresses) => (error ? reject(error) : resolve(addresses.map((a) => a.address))));
 });
 
+type PendingOp =
+  | { kind: "write"; chunks: Uint8Array[] }
+  | { kind: "end" }
+  | { kind: "pause" }
+  | { kind: "resume" };
+
 /**
  * A network backend for the guest that enforces `policy` on every connection.
  * Host sockets carry the traffic, as unkernel's `directBackend()` does.
  */
-export function filteredBackend(policy: NetPolicy, options: { lookup?: Lookup } = {}): NetBackend {
+export function filteredBackend(
+  policy: NetPolicy,
+  options: { lookup?: Lookup; maxSockets?: number; maxPendingWriteBytes?: number; maxPendingOps?: number } = {},
+): NetBackend {
   const resolve = options.lookup ?? systemLookup;
+  const maxSockets = options.maxSockets ?? DEFAULT_MAX_SOCKETS;
+  const maxPendingWriteBytes = options.maxPendingWriteBytes ?? DEFAULT_MAX_PENDING_WRITE_BYTES;
+  const maxPendingOps = options.maxPendingOps ?? DEFAULT_MAX_PENDING_OPS;
   const sockets = new Set<Socket>();
+  const pending = new Set<() => void>();
+  let backendClosed = false;
+
   function open({ host, port }: { host: string; port: number }, ev: NetConnectionEvents): NetConnection {
+    if (backendClosed) return refused(ev, "backend closed");
     if (!Number.isInteger(port) || port < 1 || port > 65_535) return refused(ev, "invalid port");
+    if (sockets.size + pending.size >= maxSockets) return refused(ev, "too many open connections");
     if (!isIP(host)) {
-      // Resolve once, check, and connect to exactly the address that was checked.
+      // Reserve a socket slot for the entire lifetime of the async DNS lookup so slow or cancelled
+      // lookups cannot bypass maxSockets to spawn unbounded concurrent DNS queries.
       let inner: NetConnection | undefined;
       let destroyed = false;
-      const queued: (() => void)[] = [];
-      void resolve(host).then((addresses) => {
+      let queuedBytes = 0;
+      let pendingOps = 0;
+      let slotReleased = false;
+      const queued: PendingOp[] = [];
+
+      const cancelPending = () => {
         if (destroyed) return;
-        const address = addresses.find((a) => policy.check(a) === null);
+        destroyed = true;
+        queued.length = 0;
+        queuedBytes = 0;
+        pendingOps = 0;
+        inner?.destroy();
+      };
+      pending.add(cancelPending);
+
+      const releaseSlot = () => {
+        if (slotReleased) return;
+        slotReleased = true;
+        pending.delete(cancelPending);
+      };
+
+      const failPending = (error: Error) => {
+        if (destroyed) return;
+        destroyed = true;
+        queued.length = 0;
+        queuedBytes = 0;
+        pendingOps = 0;
+        ev.onClose(error);
+      };
+
+      let lookupPromise: Promise<string[]>;
+      try {
+        lookupPromise = resolve(host);
+      } catch (error) {
+        lookupPromise = Promise.reject(error);
+      }
+
+      void lookupPromise.then((addresses) => {
+        // Release the pending slot only once DNS has settled, right before synchronous handoff.
+        releaseSlot();
+        if (destroyed || backendClosed) return;
+        policy.noteResolved(host, addresses);
+        const address = addresses.find((a) => isIP(a) !== 0 && policy.check(a) === null);
         inner = address ? open({ host: address, port }, ev) : refused(ev, "the name has no public address");
-        for (const run of queued.splice(0)) run();
-      }, () => { if (!destroyed) ev.onClose(Object.assign(new Error("Name not found."), { code: "ENOTFOUND" })); });
-      const later = (run: (c: NetConnection) => void) => () => (inner ? run(inner) : queued.push(() => run(inner!)));
+        queuedBytes = 0;
+        pendingOps = 0;
+        for (const op of queued.splice(0)) {
+          if (destroyed || backendClosed) break;
+          if (op.kind === "write") {
+            const payload = op.chunks.length === 1 ? op.chunks[0]! : Buffer.concat(op.chunks);
+            inner.write(payload);
+          } else if (op.kind === "end") {
+            inner.end();
+          } else if (op.kind === "pause") {
+            inner.pause();
+          } else {
+            inner.resume();
+          }
+        }
+      }, () => {
+        releaseSlot();
+        if (backendClosed) {
+          cancelPending();
+          return;
+        }
+        failPending(Object.assign(new Error("Name not found."), { code: "ENOTFOUND" }));
+      }).finally(releaseSlot);
+
+      const reservePendingOp = (): boolean => {
+        pendingOps++;
+        if (pendingOps > maxPendingOps) {
+          failPending(Object.assign(new Error("Pending operation limit exceeded."), { code: "ENOBUFS" }));
+          return false;
+        }
+        return true;
+      };
+
+      const queueControl = (kind: "end" | "pause" | "resume", run: (c: NetConnection) => void) => () => {
+        if (destroyed || backendClosed) return;
+        if (inner) {
+          run(inner);
+          return;
+        }
+        if (!reservePendingOp()) return;
+        const last = queued[queued.length - 1];
+        if (last?.kind === kind) return;
+        queued.push({ kind });
+      };
+
       return {
-        write: (data) => later((c) => c.write(data))(),
-        end: later((c) => c.end()),
-        destroy: () => { destroyed = true; inner?.destroy(); },
-        pause: later((c) => c.pause()),
-        resume: later((c) => c.resume()),
-        get buffered() { return inner?.buffered ?? 0; },
+        write: (data) => {
+          if (destroyed || backendClosed) return;
+          if (inner) {
+            inner.write(data);
+            return;
+          }
+          if (!reservePendingOp()) return;
+          queuedBytes += data.byteLength;
+          if (queuedBytes > maxPendingWriteBytes) {
+            failPending(Object.assign(new Error("Pending write buffer limit exceeded."), { code: "ENOBUFS" }));
+            return;
+          }
+          if (data.byteLength === 0) return;
+          const copy = data.slice();
+          const last = queued[queued.length - 1];
+          if (last?.kind === "write") last.chunks.push(copy);
+          else queued.push({ kind: "write", chunks: [copy] });
+        },
+        end: queueControl("end", (c) => c.end()),
+        destroy: cancelPending,
+        pause: queueControl("pause", (c) => c.pause()),
+        resume: queueControl("resume", (c) => c.resume()),
+        get buffered() { return inner ? inner.buffered : queuedBytes; },
       };
     }
     const reason = policy.check(host);
@@ -308,6 +517,9 @@ export function filteredBackend(policy: NetPolicy, options: { lookup?: Lookup } 
       return reachable;
     },
     close() {
+      backendClosed = true;
+      for (const cancel of [...pending]) cancel();
+      pending.clear();
       for (const socket of sockets) socket.destroy();
       sockets.clear();
     },

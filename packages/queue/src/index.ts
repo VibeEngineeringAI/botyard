@@ -2,6 +2,7 @@ import {
   ConditionFailedError,
   type DocumentStore,
   type Job,
+  type JobContext,
   type JobQueue,
   keys,
   newId,
@@ -62,27 +63,29 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
     async drain(queue) {
       return workers.get(queue)?.values().next().value?.drain() ?? 0;
     },
-    process<T>(queue: string, handler: (job: Job<T>) => Promise<void>, options: ProcessOptions = {}) {
+    process<T>(queue: string, handler: (job: Job<T>, context: JobContext) => Promise<void>, options: ProcessOptions = {}) {
       const concurrency = positive(options.concurrency ?? 2, "Concurrency");
       const visibility = positive(options.visibilityTimeoutMs ?? 300_000, "Visibility timeout");
       const poll = positive(options.pollMs ?? 1000, "Poll interval");
       const pk = keys.queue(queue);
       let stopped = false;
-      const active = new Set<Promise<boolean>>();
+      type RunOutcome = "ran" | "contended" | "skipped";
+      const active = new Set<Promise<RunOutcome>>();
       const scans = new Set<Promise<number>>();
+      const controllers = new Set<AbortController>();
       let timer: NodeJS.Timeout;
       let scheduledAt = Infinity;
       let interval = poll;
       const maxInterval = Math.max(poll, maxIdleMs);
 
-      async function run(id: string, dueKey: string) {
+      async function run(id: string, dueKey: string): Promise<RunOutcome> {
         const doc = await docs.get<Job<T>>(pk, keys.job(id));
-        if (!doc || stopped) return false;
+        if (!doc || stopped) return "skipped";
         let job = doc.data;
         if (
           (job.status !== "queued" && job.status !== "running") || job.availableAt > now() ||
           keys.jobDue(job.availableAt, id) !== dueKey
-        ) return false;
+        ) return "skipped";
         let version = doc.version;
         const jobKey = doc.sk;
         async function move(next: Job<T>, terminal = false) {
@@ -107,15 +110,16 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
          * other worker takes the job meanwhile. `release` stops renewing and says whether
          * the claim held; once it is lost, another worker owns the job.
          */
-        function hold() {
+        function hold(controller?: AbortController) {
           let extending: Promise<void> | undefined;
           let lost = false;
           const heartbeat = setInterval(() => {
             if (extending || lost || job.availableAt === now() + visibility) return;
             extending = move({ ...job, availableAt: now() + visibility }).catch((error) => {
               lost = true;
+              controller?.abort(error instanceof Error ? error : new Error("Queue lease lost."));
               if (!(error instanceof ConditionFailedError)) {
-                console.error("Queue lease renewal failed.", { workerId, queue });
+                console.error("Queue lease renewal failed.", { workerId, queue, jobId: id, error });
               }
             }).finally(() => {
               extending = undefined;
@@ -146,8 +150,13 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
             try {
               await options.onFailed(structuredClone({ ...job, status: "failed" }), error ?? new Error(lastError));
               handled = true;
-            } catch {
-              console.error("Queue failure handler failed; it will run again.", { workerId, queue, jobId: id });
+            } catch (hookError) {
+              console.error("Queue failure handler failed; it will run again.", {
+                workerId,
+                queue,
+                jobId: id,
+                error: hookError,
+              });
             }
             if (!(await claim.release()) || !handled) return;
           }
@@ -160,26 +169,32 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
           try {
             await fail(job.lastError ?? "The worker stopped before the job finished.", undefined);
           } catch (error) {
-            if (!(error instanceof ConditionFailedError)) throw error;
+            if (error instanceof ConditionFailedError) return "contended";
+            throw error;
           }
-          return false;
+          return "skipped";
         }
         try {
           // An earlier attempt's error would be misreported if this attempt's worker dies.
           const { lastError: _, ...fresh } = job;
           await move({ ...fresh, status: "running", attempts: job.attempts + 1, availableAt: now() + visibility });
         } catch (error) {
-          if (error instanceof ConditionFailedError) return false;
+          if (error instanceof ConditionFailedError) return "contended";
           throw error;
         }
-        const claim = hold();
+        const controller = new AbortController();
+        controllers.add(controller);
+        if (stopped) controller.abort(new Error("Worker stopping."));
+        const claim = hold(controller);
         let failure: { error: unknown } | undefined;
         try {
-          await handler(structuredClone(job));
+          await handler(structuredClone(job), { signal: controller.signal });
         } catch (error) {
           failure = { error };
+        } finally {
+          controllers.delete(controller);
         }
-        if (!(await claim.release())) return true;
+        if (!(await claim.release())) return "ran";
         try {
           if (!failure) await move({ ...job, status: "done" }, true);
           else {
@@ -200,9 +215,9 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
           }
         } catch (error) {
           if (!(error instanceof ConditionFailedError)) throw error;
-          return true;
+          return "ran";
         }
-        return true;
+        return "ran";
       }
 
       function trackedRun(id: string, sk: string) {
@@ -228,8 +243,8 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
               const { id } = item.data;
               if (seen.has(id)) continue;
               seen.add(id);
-              const task = trackedRun(id, item.sk).then((ran) => {
-                if (ran) count++;
+              const task = trackedRun(id, item.sk).then((outcome) => {
+                if (outcome === "ran") count++;
               });
               // Keep the rejection observable until all this page's work settles.
               void task.catch(() => {});
@@ -262,31 +277,42 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
         }, delay);
         timer.unref();
       }
-      function reportPollError() {
-        console.error("Queue poll failed.", { workerId, queue });
+      function reportPollError(error: unknown) {
+        console.error("Queue poll failed.", { workerId, queue, error });
       }
       async function pollOnce() {
         const free = concurrency - active.size;
         if (free < 1) return;
         const idleInterval = Math.min(maxInterval, interval * 2);
         // Include deadlines before the next idle poll so an intervening wake
-        // cannot discard the timer for another delayed job.
+        // cannot discard the timer for another delayed job. Over-fetch due items
+        // so replicas can jitter candidate order and avoid head-of-line stalls.
         const page = await docs.query<{ id: string }>(pk, {
           prefix: "due#",
           to: keys.jobDue(now() + idleInterval + 1, ""),
-          limit: Math.min(1000, free),
+          limit: Math.min(1000, Math.max(free, Math.min(100, free * 4))),
         });
-        let found = false;
+        const due: typeof page.items = [];
         for (const item of page.items) {
-          if (stopped || active.size >= concurrency) break;
           const dueIn = Number(item.sk.split("#")[1]) - now();
           if (dueIn > 0) {
             schedule(dueIn);
             break;
           }
+          due.push(item);
+        }
+        for (let i = due.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          const tmp = due[i]!;
+          due[i] = due[j]!;
+          due[j] = tmp;
+        }
+        let found = false;
+        for (const item of due) {
+          if (stopped || active.size >= concurrency) break;
           found = true;
-          void trackedRun(item.data.id, item.sk).then((ran) => {
-            if (ran) schedule(0);
+          void trackedRun(item.data.id, item.sk).then((outcome) => {
+            if (outcome === "ran" || outcome === "contended") schedule(0);
           }, reportPollError);
         }
         interval = found ? poll : idleInterval;
@@ -308,6 +334,7 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
         async stop() {
           stopped = true;
           clearTimeout(timer);
+          for (const controller of controllers) controller.abort(new Error("Worker stopping."));
           processors.delete(registration);
           if (!processors.size && workers.get(queue) === processors) workers.delete(queue);
           await Promise.allSettled([polling, ...scans, ...active]);

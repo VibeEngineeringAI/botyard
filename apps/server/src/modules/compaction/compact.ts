@@ -1,4 +1,4 @@
-import { ConditionFailedError, keys, newId, type Checkpoint, type CompactOptions } from "@botyard/core";
+import { ConditionFailedError, keys, newId, type Checkpoint, type CompactOptions, type Conversation } from "@botyard/core";
 import { HttpError, need, type AppContext } from "../../context.ts";
 import { acquire } from "./lease.ts";
 import { context, conversationDoc, messages } from "./store.ts";
@@ -66,13 +66,29 @@ export async function compact(ctx: AppContext, id: string, options: Options, inv
       if (error instanceof ConditionFailedError) return null;
       throw error;
     }
-    try {
-      await ctx.docs.put(doc.pk, doc.sk, { ...doc.data, latestCheckpointId: item.id }, {
-        condition: { version: doc.version }, expiresAt: doc.expiresAt,
-      });
-    } catch (error) {
-      // Only a definite CAS failure proves this checkpoint was never linked.
-      if (!(error instanceof ConditionFailedError)) throw error;
+    const MAX_LINK_RETRIES = 5;
+    const expectedPointer = doc.data.latestCheckpointId;
+    let linked = false;
+    let current = doc;
+    for (let attempt = 0; attempt <= MAX_LINK_RETRIES; attempt++) {
+      if (attempt > 0) {
+        if (lease.signal.aborted) break;
+        const latest = await ctx.docs.get<Conversation>(doc.pk, doc.sk);
+        if (!latest || latest.data.latestCheckpointId !== expectedPointer) break;
+        current = latest;
+      }
+      try {
+        await ctx.docs.put(current.pk, current.sk, { ...current.data, latestCheckpointId: item.id }, {
+          condition: { version: current.version }, expiresAt: current.expiresAt,
+        });
+        linked = true;
+        break;
+      } catch (error) {
+        // Only a definite CAS failure proves this checkpoint was not linked by this attempt.
+        if (!(error instanceof ConditionFailedError)) throw error;
+      }
+    }
+    if (!linked) {
       await ctx.docs.delete(pk, keys.checkpoint(item.id), { condition: { version: 1 } });
       return null;
     }

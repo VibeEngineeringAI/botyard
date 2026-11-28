@@ -67,6 +67,8 @@ export interface AuthenticatedSession {
   renewedUntil?: number;
 }
 
+export type ShutdownPhase = "signal" | "drain" | "compute" | "store";
+
 export interface AppContext {
   config: Config;
   docs: DocumentStore;
@@ -80,8 +82,12 @@ export interface AppContext {
   services: Services;
   /** Names of the modules that finished setup. */
   modules: string[];
-  /** Registers cleanup to run when the server stops, in reverse order of registration. */
-  onShutdown(fn: () => Promise<void> | void): void;
+  /** Aborted as soon as server shutdown begins so streams, turns, and workers can cancel promptly. */
+  shutdownSignal: AbortSignal;
+  /** True once server shutdown has started. */
+  isClosing(): boolean;
+  /** Registers cleanup to run when the server stops in explicit phases (signal -> drain -> compute -> store). */
+  onShutdown(fn: (remainingMs?: number) => Promise<void> | void, phase?: ShutdownPhase): void;
   /**
    * Modules that keep things owned by a person register cleanup here. The auth module runs them after deleting a
    * user and after disabling one (re-enabling restarts nothing), so a hook must only switch things off.

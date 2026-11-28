@@ -1,4 +1,5 @@
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -11,7 +12,7 @@ it("rejects a substituted Alpine archive before creating the extraction director
     const target = join(scratch, "repository");
     await writeFile(archive, "untrusted bytes");
     await expect(unpackChromiumArchive(archive, scratch, target)).rejects.toThrow("pinned SHA-256");
-    expect(await stat(target, { throwIfNoEntry: false })).toBeUndefined();
+    expect(existsSync(target)).toBe(false);
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
