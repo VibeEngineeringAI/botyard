@@ -367,3 +367,61 @@ it("keeps the claim while a slow failure handler runs, so another worker does no
   expect(await queue.get("q", id)).toMatchObject({ status: "failed", lastError: "boom" });
   await Promise.all([a.stop(), b.stop()]);
 });
+
+it("stops renewing the claim when the failure handler returns, and leaves no timer once the worker stops", async () => {
+  vi.useFakeTimers();
+  const { queue, docs, advance } = fixture();
+  const entered = gate(), release = gate();
+  const worker = queue.process("q", async () => {
+    throw Error("boom");
+  }, {
+    visibilityTimeoutMs: 30,
+    onFailed: async () => {
+      entered.resolve();
+      await release.promise;
+    },
+  });
+  const { id } = await queue.enqueue("q", {}, { maxAttempts: 1 });
+  const draining = queue.drain("q");
+  await entered.promise;
+  const writes = vi.spyOn(docs, "transact");
+  advance(20);
+  await vi.advanceTimersByTimeAsync(10);
+  expect(writes).toHaveBeenCalledTimes(1); // renewed while the handler runs
+  release.resolve();
+  await draining;
+  expect(await queue.get("q", id)).toMatchObject({ status: "failed" });
+  writes.mockClear();
+  for (let i = 0; i < 5; i++) {
+    advance(20);
+    await vi.advanceTimersByTimeAsync(10);
+  }
+  expect(writes).not.toHaveBeenCalled();
+  await worker.stop();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("leaves no renewal timer when the worker stops while a failure handler is still running", async () => {
+  vi.useFakeTimers();
+  const { queue, advance } = fixture();
+  const entered = gate(), release = gate();
+  const worker = queue.process("q", async () => {
+    throw Error("boom");
+  }, {
+    visibilityTimeoutMs: 30,
+    onFailed: async () => {
+      entered.resolve();
+      await release.promise;
+    },
+  });
+  await queue.enqueue("q", {}, { maxAttempts: 1 });
+  const draining = queue.drain("q");
+  await entered.promise;
+  // Shutdown waits for the running handler, then nothing is left scheduled.
+  const stopping = worker.stop();
+  advance(20);
+  await vi.advanceTimersByTimeAsync(10);
+  release.resolve();
+  await Promise.all([draining, stopping]);
+  expect(vi.getTimerCount()).toBe(0);
+});
