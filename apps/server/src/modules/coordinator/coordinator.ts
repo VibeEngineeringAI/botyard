@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile, readlink, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import { lstat, mkdir, open, readdir, readFile, readlink, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import {
   ConditionFailedError, CoordinatorError, CoordinatorPolicy, DEFAULT_COMPUTER_DISK_MIB, computerIdForBot, keys, newId,
@@ -25,24 +26,27 @@ type StoredComputer = Computer & {
   lastSnapshot?: NonNullable<Computer["lastSnapshot"]> & { storedSha256?: string };
   /** True from a snapshot of the powered-off disk until the computer is next leased. */
   snapshotCurrent?: boolean;
+  /**
+   * Set when saving the disk failed or was cut short after the computer powered off: the
+   * latest changes then exist only in the local disk on the data volume. Cleared by the next
+   * successful save, and by a restore that had to do without them.
+   */
+  unsavedSince?: number;
+  /**
+   * Set by each boot and written beside the local disk before the guest starts, so only the
+   * host whose guest last wrote the disk holds a local copy carrying this value. A snapshot
+   * ETag stamp cannot show that: every host that restored a snapshot carries its stamp. A backup
+   * restore sets a generation of no host (`hostId` empty): the restored copy is on no local disk.
+   */
+  diskWriter?: { generation: string; hostId: string };
 };
 type ComputerDoc = Doc<StoredComputer>;
 type Admission = (doc: ComputerDoc, policy: CoordinatorPolicy) => Promise<void>;
 type StopOptions = Parameters<ComputerCoordinator["stop"]>[1];
 const ws = keys.workspace;
 const hostTimeout = 30_000;
-/**
- * How often a process sweeps: retries staged events, recovers computers of hosts silent for
- * `hostTimeout`, expires leases and stops idle computers. Recovery deadlines follow from it.
- */
-const sweepEveryMs = 5000;
-/**
- * A sweep renews the host record once this much has passed since the last acknowledged renewal,
- * so a healthy host writes it every second sweep (10 s) and a failed renewal is retried on the next
- * sweep: three attempts fit before the local watchdog fences at `hostTimeout` - 5 s. Booting a
- * computer always renews first.
- */
-const renewAfterMs = 7500;
+/** Most disks one computer keeps aside with unsaved changes (`unsaved-*` in its folder) before the oldest is removed. */
+const maxKeptDisks = 3;
 /** Longest a single command may run. Longer work runs in the background inside the guest. */
 export const maxExecMs = 10 * 60_000;
 /**
@@ -51,6 +55,14 @@ export const maxExecMs = 10 * 60_000;
  * and takes more than a few seconds on a busy host.
  */
 const poweroffMs = 20_000;
+/**
+ * How long shutdown gives each computer to power off and save its disk. The server process
+ * exits 30 seconds after SIGTERM (apps/server/src/index.ts), so this leaves time to kill the
+ * guest (3 s), record that its disk was not saved (2 s) and unregister the host (5 s) first.
+ */
+export const shutdownBudgetMs = 20_000;
+const onlyLocal = "Its latest changes are only in the local disk on the data volume; any copy saved earlier in object storage is kept.";
+const unsavedError = "The server shut down before this computer's disk was saved. " + onlyLocal;
 /** Bumped by each new computer record, so the record cap holds when several processes create at once. */
 const recordsRevision = "meta#computers-revision";
 const snapshotPrefix = (id: string) => `computers/${id}/`;
@@ -61,7 +73,7 @@ const activityEveryMs = 30_000;
 
 /** The record as the API returns it. */
 export function computerView(data: StoredComputer): Computer {
-  const { snapshotCurrent: _current, lastSnapshot, ...rest } = data;
+  const { snapshotCurrent: _current, unsavedSince: _unsaved, diskWriter: _writer, lastSnapshot, ...rest } = data;
   if (!lastSnapshot) return rest;
   const { storedSha256: _checksum, ...snapshot } = lastSnapshot;
   return { ...rest, lastSnapshot: snapshot };
@@ -135,7 +147,78 @@ function stampMatches(stamp: string, key: string, etag: string) {
 async function clearWorkingCopies(image: string) {
   const prefix = basename(image) + ".";
   for (const name of await readdir(dirname(image))) {
-    if (name.startsWith(prefix) && name !== prefix + "etag") await rm(join(dirname(image), name), { force: true });
+    const rest = name.slice(prefix.length);
+    if (name.startsWith(prefix) && !["etag", "generation", "saved"].includes(rest) && !/^claim-\w+$/.test(rest)) await rm(join(dirname(image), name), { force: true });
+  }
+}
+const generationFile = (image: string) => image + ".generation";
+/** The generation whose disk, powered off, is wholly in object storage. */
+const savedFile = (image: string) => image + ".saved";
+/**
+ * A boot's claim on the disk, one file per generation, written beside it before the record names that
+ * generation: where the boot starts from and, when that is a file already (the local disk it keeps,
+ * or the checked download it is about to move into place), the file's inode. A rename keeps the
+ * inode, so after an interruption a claim vouches only for the very file it named: a replacement that
+ * never finished cannot pass the older disk off as the new one. A later boot writes a claim of its
+ * own and leaves earlier ones be, so whichever generation the record ends up naming keeps its claim.
+ * Claims go once a guest has booted on the disk `.generation` names.
+ */
+type Claim = { from: "local" | "snapshot" | "empty"; ino?: string };
+const claimFile = (image: string, generation: string) => `${image}.claim-${generation}`;
+/** A snapshot fetched and checked beside the disk, not yet in its place. */
+type Download = { path: string; stamp: string; ino: string; discard(): Promise<void> };
+/** The disk file itself, never what a link there points to, with an inode number that fits; undefined when there is none. */
+async function fileAt(path: string): Promise<BigIntStats | undefined> {
+  try { return await lstat(path, { bigint: true }); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+async function readClaim(disk: string, generation: string) {
+  const raw = await readMarker(claimFile(disk, generation));
+  return raw === undefined ? undefined : JSON.parse(raw) as Claim;
+}
+/** Removes this disk's claims, but for the one of `keep` (which the record may still name). */
+async function dropClaims(disk: string, keep?: string) {
+  const prefix = basename(disk) + ".claim-";
+  for (const name of await readdir(dirname(disk))) {
+    if (name.startsWith(prefix) && /^\w+$/.test(name.slice(prefix.length)) && name.slice(prefix.length) !== keep) await rm(join(dirname(disk), name), { force: true });
+  }
+}
+/** Whether the file at `disk` is the one this generation names: written under it, or claimed for it. */
+async function isWritersDisk(disk: string, generation: string, present: BigIntStats) {
+  if (await readMarker(generationFile(disk)) === generation) return true;
+  const claim = await readClaim(disk, generation);
+  return claim?.ino !== undefined && claim.ino === present.ino.toString();
+}
+/** Whether anything this version writes beside a disk is there: such a disk is not one from before disk writers. */
+async function hasMarkers(disk: string) {
+  const prefix = basename(disk) + ".";
+  return (await readdir(dirname(disk))).some(name => name.startsWith(prefix) && /^(generation|saved|claim-\w+)$/.test(name.slice(prefix.length)));
+}
+/**
+ * Writes a small marker: temporary file, then rename. With `sync` (real disks) it survives power loss
+ * once this returns: the file and the folder are fsynced. The mock's disks are scratch files, so their
+ * markers skip that.
+ */
+async function writeMarkerFile(path: string, content: string, sync: boolean) {
+  const tmp = path + ".tmp";
+  const file = await open(tmp, "w", 0o600);
+  try {
+    await file.writeFile(content);
+    if (sync) await file.sync();
+  } finally { await file.close(); }
+  await rename(tmp, path);
+  if (!sync) return;
+  const folder = await open(dirname(path), "r");
+  try { await folder.sync(); } finally { await folder.close(); }
+}
+async function readMarker(path: string) {
+  try { return await readFile(path, "utf8"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
   }
 }
 
@@ -150,11 +233,10 @@ export class Coordinator implements ComputerCoordinator {
   private readonly provider: ComputerProvider;
   private readonly limits: CoordinatorLimits;
   private readonly guests = new Map<string, Guest>();
-  /** This process's registration as the host. Replaced only by `recover()`, once the fenced one's work has drained. */
-  private session: string;
+  private readonly session: string;
   private namespace?: string;
   private readonly queues = new Map<string | symbol, Promise<void>>();
-  private cancelBoots = new AbortController();
+  private readonly cancelBoots = new AbortController();
   private readonly capacityLock = Symbol("capacity");
   private readonly booting = new Set<string>();
   /** Bytes of the data volume promised to disk copies in progress. */
@@ -166,27 +248,9 @@ export class Coordinator implements ComputerCoordinator {
   private fenced = false;
   /** The host record as this process last wrote it, so a renewal needs no read. */
   private host?: { data: Host; version: number };
-  /**
-   * When the last renewal the sweep made (or the claim) was acknowledged, by `ctx.now()` and by the
-   * monotonic clock. Renewals a boot forces do not move it, so they never push the sweep's renewal
-   * past every second sweep.
-   */
-  private renewedAt = -Infinity;
-  private renewedTick = -Infinity;
   private cycling = false;
   private pulse?: Promise<void>;
   private shutdownWork?: Promise<void>;
-  private stopping = false;
-  /** Set once `initialize()` has finished; before that a fence fails startup instead of recovering. */
-  private initialized = false;
-  /** A session `recover()` tried to claim whose answer was lost: if the record names it, it is ours. */
-  private claiming?: string;
-  /** When the renewal now under way started, by `ctx.now()` and by the monotonic clock. */
-  private pulseStarted = { at: -Infinity, tick: -Infinity };
-  private recoveryTimer?: NodeJS.Timeout;
-  private recovery?: Promise<void>;
-  /** Whether the last recovery attempt found another live process holding this host id, so it is logged once. */
-  private heldElsewhere = false;
   /** Computers with an automatic image update queued or running. */
   private readonly updates = new Set<string>();
   /** Computers whose update (automatic or asked for) is running now; maintenance passes them by meanwhile. */
@@ -226,79 +290,13 @@ export class Coordinator implements ComputerCoordinator {
     this.cancelBoots.abort();
     clearInterval(this.timer);
     clearTimeout(this.watchdog);
-    if (this.initialized && !this.stopping && !this.recoveryTimer) {
-      this.ctx.log("coordinator", "This server lost its computer host lease; its computers were stopped and it will register again.");
-      this.recoveryTimer = setInterval(() => {
-        this.recovery ??= this.recover()
-          .catch(() => this.ctx.log("coordinator", "Registering this server again as a computer host failed; it will retry."))
-          .finally(() => { this.recovery = undefined; });
-      }, sweepEveryMs).unref();
-    }
     await Promise.all([...this.guests.values()].map(vm => vm.kill()));
-  }
-  /**
-   * Registers this process again under a new session after it was fenced (its host record taken
-   * over, or not renewed in time, as during a storage outage). The old session stays fenced: the
-   * same transaction that claims the host record deletes its session key, so any write still made
-   * under it fails. It waits until nothing started under the old session is still running, and
-   * until the host record is free (its own old session, emptied, or silent for `hostTimeout`).
-   */
-  private async recover() {
-    const { ctx } = this;
-    if (!this.fenced || this.stopping) return;
-    if (this.queues.size || this.booting.size || this.admissions.size || this.guests.size || this.updating.size || this.restarting.size
-      || this.cycling || this.pulse) return;
-    const prior = await ctx.docs.get<Host>(ws, this.hostKey);
-    const old = this.session;
-    if (prior && this.claiming && prior.data.session === this.claiming) {
-      // The last attempt committed but its answer was lost: the old session key went with it.
-      this.registered(prior.data, prior.version);
-      return;
-    }
-    if (prior?.data.session && prior.data.session !== old && ctx.now() - prior.data.at < hostTimeout) {
-      if (!this.heldElsewhere) ctx.log("coordinator", "Another coordinator is using this host id, so this server runs no computers.");
-      this.heldElsewhere = true;
-      return;
-    }
-    if (this.stopping) return;
-    const session = newId("host", ctx.now());
-    const host: Host = { session, at: ctx.now(), pid: process.pid, namespace: this.namespace };
-    const claim: TransactOp[] = [
-      { type: "put", sk: this.hostKey, data: host, condition: prior ? { version: prior.version } : "absent" },
-      { type: "put", sk: sessionKey(session), data: {}, condition: "absent" },
-      { type: "delete", sk: sessionKey(old) },
-    ];
-    if (prior?.data.session && prior.data.session !== old) claim.push({ type: "delete", sk: sessionKey(prior.data.session) });
-    this.claiming = session;
-    await ctx.docs.transact(ws, claim);
-    this.registered(JSON.parse(JSON.stringify(host)) as Host, (prior?.version ?? 0) + 1);
-  }
-  /** Takes up the registration `recover()` claimed, and starts working again unless shutting down. */
-  private registered(host: Host, version: number) {
-    const { ctx } = this;
-    this.session = host.session;
-    this.claiming = undefined;
-    this.host = { data: host, version };
-    this.renewedAt = host.at;
-    this.renewedTick = performance.now();
-    this.heldElsewhere = false;
-    this.armWatchdog(host.at);
-    // Shutting down meanwhile: leave the new registration for `shutdown()` to empty.
-    if (this.stopping) return;
-    clearInterval(this.recoveryTimer);
-    this.recoveryTimer = undefined;
-    this.cancelBoots = new AbortController();
-    this.fenced = false;
-    this.closing = false;
-    ctx.log("coordinator", "This server registered again as a computer host.");
-    this.sweep();
   }
   // Writes on the version this process last wrote, so a takeover (or any other write) fails the
   // condition. Only then is the record read: a write of ours that landed but reported an error
   // leaves the session ours at a newer version, and anything else fences this process.
   private async renew() {
     const { ctx } = this;
-    if (this.fenced) throw unavailable();
     let at = ctx.now();
     let stored: Doc<Host> | undefined;
     if (this.host) {
@@ -319,41 +317,17 @@ export class Coordinator implements ComputerCoordinator {
     }
     this.host = { data: stored.data, version: stored.version };
     if (this.fenced) throw unavailable();
-    this.armWatchdog(at);
-  }
-  /** Fences this process `hostTimeout` - 5 s after the host record it wrote at `at`, unless renewed. */
-  private armWatchdog(at: number) {
     // Clamped: a wall clock stepped back while the write was under way must not lengthen the lease.
-    const remainingMs = Math.min(hostTimeout - 5000, Math.max(1, at + hostTimeout - 5000 - this.ctx.now()));
+    const remainingMs = Math.min(hostTimeout - 5000, Math.max(1, at + hostTimeout - 5000 - ctx.now()));
     clearTimeout(this.watchdog);
     this.watchdog = setTimeout(() => {
-      void this.fence().catch(() => this.ctx.log("coordinator", "Could not terminate an unowned guest."));
+      void this.fence().catch(() => ctx.log("coordinator", "Could not terminate an unowned guest."));
     }, remainingMs).unref();
     this.provider.renewHostLease?.(remainingMs);
   }
   private heartbeatHost() {
-    if (!this.pulse) {
-      this.pulseStarted = { at: this.ctx.now(), tick: performance.now() };
-      this.pulse = this.renew().finally(() => { this.pulse = undefined; });
-    }
+    this.pulse ??= this.renew().finally(() => { this.pulse = undefined; });
     return this.pulse;
-  }
-  /**
-   * Renews the host record when it is due, by either clock: the watchdogs run on real timers, so
-   * a wall clock stepped back must not hold renewals off, and `ctx.now()` is what other processes
-   * judge the record by. A due sweep may join a renewal already under way (a boot's) and dates its
-   * schedule from when that one started; one that is not due waits for it without moving the schedule.
-   */
-  private dueHeartbeat() {
-    const due = this.ctx.now() - this.renewedAt >= renewAfterMs || this.ctx.now() < this.renewedAt
-      || performance.now() - this.renewedTick >= renewAfterMs;
-    if (!due) return this.pulse;
-    const pulse = this.heartbeatHost();
-    const started = this.pulseStarted;
-    return pulse.then(() => {
-      this.renewedAt = started.at;
-      this.renewedTick = started.tick;
-    });
   }
   async initialize() {
     const { ctx } = this;
@@ -374,20 +348,6 @@ export class Coordinator implements ComputerCoordinator {
     await ctx.docs.transact(ws, claim);
     // A put raises the version by one. Should the store disagree, the first renewal's condition fails and it reads the record.
     this.host = { data: JSON.parse(JSON.stringify(host)) as Host, version: (prior?.version ?? 0) + 1 };
-    this.renewedAt = host.at;
-    this.renewedTick = performance.now();
-    this.armWatchdog(host.at);
-    try { await this.prepare(); }
-    catch (error) {
-      await this.abandon();
-      throw error;
-    }
-    this.initialized = true;
-    this.sweep();
-  }
-  /** Startup after the claim: recovers computers and clears what killed processes left behind. */
-  private async prepare() {
-    const { ctx } = this;
     await retryEvents(ctx);
     const records: ComputerDoc[] = [];
     for (const doc of await this.records()) records.push(await this.reconcile(doc));
@@ -401,40 +361,14 @@ export class Coordinator implements ComputerCoordinator {
     for (const folder of folders) {
       if (folder.isDirectory() && /^[\w.:-]+$/.test(folder.name) && !elsewhere.has(folder.name)) await clearWorkingCopies(this.path(folder.name));
     }
-    // Startup took so long that the lease ran out: another process may already have taken over.
-    if (this.fenced) throw unavailable();
-  }
-  /** After a failed startup: nothing keeps running, and the claimed registration is given up if the store allows. */
-  private async abandon() {
-    this.stopping = true;
-    this.closing = true;
-    clearTimeout(this.watchdog);
-    clearInterval(this.recoveryTimer);
-    await deadline(this.unregister(), 5000, "Timed out unregistering the computer host.")
-      .catch(() => this.ctx.log("coordinator", "Could not give up the computer host registration after a failed start."));
-  }
-  private async unregister() {
-    await this.pulse?.catch(() => {});
-    const marker = await this.ctx.docs.get<Host>(ws, this.hostKey);
-    const session = [this.session, this.claiming].find(s => s && marker?.data.session === s);
-    // Emptied rather than deleted, so its version only ever rises: a renewal conditioned on
-    // a version a stalled process remembers can never match a later claim's record.
-    if (marker && session) await this.ctx.docs.transact(ws, [
-      { type: "put", sk: this.hostKey, data: { session: "", at: marker.data.at }, condition: { version: marker.version } },
-      { type: "delete", sk: sessionKey(session) },
-    ]);
-  }
-  private sweep() {
-    const { ctx } = this;
-    clearInterval(this.timer);
     this.timer = setInterval(() => {
-      void this.dueHeartbeat()?.catch(() => ctx.log("coordinator", "Host heartbeat failed."));
+      void this.heartbeatHost().catch(() => ctx.log("coordinator", "Host heartbeat failed."));
       if (!this.closing && !this.cycling) {
         this.cycling = true;
         void this.tick().catch(() => ctx.log("coordinator", "Computer maintenance failed."))
           .finally(() => { this.cycling = false; });
       }
-    }, sweepEveryMs).unref();
+    }, 5000).unref();
   }
   private records() { return queryAll<StoredComputer>(this.ctx.docs, ws, { prefix: "computer#" }); }
   private record(id: string) { return this.ctx.docs.get<StoredComputer>(ws, keys.computer(id)); }
@@ -622,25 +556,121 @@ export class Coordinator implements ComputerCoordinator {
     const disk = await stat(this.path(id), { throwIfNoEntry: false });
     return disk && disk.size < wantedDiskMiB(bot) * MiB ? disk.blocks * 512 : 0;
   }
-  private async restore(doc: ComputerDoc, disk: string) {
-    await mkdir(dirname(disk), { recursive: true, mode: 0o700 });
-    // Nothing else touches this computer's folder while it boots.
-    await clearWorkingCopies(disk);
-    if (!doc.data.lastSnapshot) return doc;
-    if (await stat(disk, { throwIfNoEntry: false })) {
-      // A previous host can receive the computer again with an older local image.
-      const stamp = disk + ".etag";
-      if (!await stat(stamp, { throwIfNoEntry: false })) {
-        // A disk from before stamps existed is kept, unless the record says the snapshot holds the
-        // whole disk: saved powered off, or restored from a backup, since this host last had it.
-        if (!doc.data.snapshotCurrent) return doc;
-      } else {
-        const info = await this.ctx.objects.head(doc.data.lastSnapshot.key);
-        if (!info || stampMatches(await readFile(stamp, "utf8"), doc.data.lastSnapshot.key, info.etag)) return doc;
-      }
+  /** Writes a marker beside a disk, durably when the disk is a real one. */
+  private marker(path: string, content: string) {
+    return writeMarkerFile(path, content, this.provider.name === "unkernel");
+  }
+  /**
+   * Called before a restored snapshot (or an empty disk) takes the local disk's place. Unless that
+   * disk is known to be wholly saved (its generation was saved powered off), it may hold the only
+   * copy of changes, so it is renamed aside on the same file system rather than replaced. Disks
+   * from before generations were recorded have no proof either way and are kept too. An admin
+   * removes a kept disk once recovered or not needed; deleting the computer removes its folder.
+   * At most `maxKeptDisks` stay: keeping one more removes the oldest other, and logs it.
+   */
+  private async keepUnsaved(id: string, disk: string) {
+    if (!await stat(disk, { throwIfNoEntry: false })) return undefined;
+    const generation = await readMarker(generationFile(disk));
+    if (generation !== undefined && await readMarker(savedFile(disk)) === generation) return undefined;
+    const kind = basename(disk).slice(basename(disk).indexOf("."));
+    const tag = generation ?? newId("disk", this.ctx.now());
+    let kept = join(dirname(disk), `unsaved-${tag}${kind}`);
+    // Never over a disk kept earlier: it may hold other changes nobody saved.
+    if (await stat(kept, { throwIfNoEntry: false })) kept = join(dirname(disk), `unsaved-${tag}-${newId("disk", this.ctx.now())}${kind}`);
+    await rename(disk, kept);
+    // Its stamp named the snapshot it came from; kept with it as evidence, and so it cannot vouch for the restored disk.
+    await rename(disk + ".etag", kept + ".etag").catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
+    this.ctx.log("coordinator", "kept a local disk with unsaved changes before replacing it", { computerId: id, kept });
+    await this.pruneKept(id, kept);
+    return kept;
+  }
+  /** Removes the disks kept aside before `newest` beyond the most a computer keeps, oldest written first. */
+  private async pruneKept(id: string, newest: string) {
+    const folder = dirname(newest);
+    const others: { name: string; at: number }[] = [];
+    for (const name of await readdir(folder)) {
+      if (!name.startsWith("unsaved-") || name.endsWith(".etag") || name === basename(newest)) continue;
+      others.push({ name, at: (await stat(join(folder, name))).mtimeMs });
     }
-    const { bytes } = doc.data.lastSnapshot;
-    const saved = await this.ctx.objects.get(doc.data.lastSnapshot.key);
+    others.sort((a, b) => b.at - a.at || b.name.localeCompare(a.name));
+    for (const { name } of others.slice(maxKeptDisks - 1)) {
+      await rm(join(folder, name), { force: true });
+      await rm(join(folder, name + ".etag"), { force: true });
+      this.ctx.log("coordinator", `removed the oldest disk kept aside with unsaved changes, so at most ${maxKeptDisks} are kept`, { computerId: id, removed: name });
+    }
+  }
+  /** Computers whose unsaved latest disk an admin chose to give up (BOTYARD_COMPUTER_ABANDON_DISK=<id>:<generation or legacy>,...). */
+  private abandoned(id: string, generation: string) {
+    return (this.ctx.config.env.BOTYARD_COMPUTER_ABANDON_DISK ?? "").split(",").map(item => item.trim()).includes(`${id}:${generation}`);
+  }
+  /**
+   * Decides, before anything is changed, which disk a boot on this host starts from. The computer
+   * is clean when a powered-off snapshot holds everything its last guest wrote; otherwise the
+   * record's writer generation names the only disk that does. A host without that disk does not
+   * start the computer from an older copy unless an admin gave that disk up for this generation.
+   */
+  private async planDisk(doc: ComputerDoc, disk: string): Promise<{ from: "local" | "snapshot" | "empty"; note?: string }> {
+    const { id, diskWriter: writer, lastSnapshot } = doc.data;
+    const present = await fileAt(disk);
+    const clean = Boolean(doc.data.snapshotCurrent && lastSnapshot);
+    // Never booted to the end (each successful boot sets `diskMiB`) and never saved: no guest has written anything to lose.
+    if (!lastSnapshot && doc.data.diskMiB === undefined) return { from: present ? "local" : "empty" };
+    if (writer) {
+      if (present && await isWritersDisk(disk, writer.generation, present)) return { from: "local" };
+      // A boot here claimed the disk and stopped before its new disk was in place (the file there, if
+      // any, is not the one it claimed for): replace it again, from the same source.
+      const claim = await readClaim(disk, writer.generation);
+      if (claim && claim.from !== "local") return { from: claim.from };
+    }
+    // The rule from before disk writers applies only to a disk this version never wrote beside.
+    const legacy = !writer && present && !await hasMarkers(disk);
+    if (clean) {
+      // A disk from before generations were recorded that still matches the snapshot saves a download.
+      if (legacy && await this.stampCurrent(doc, disk)) return { from: "local" };
+      return { from: "snapshot" };
+    }
+    if (legacy) {
+      // Recorded before generations: the stamp rule this server used before. Sound when one server
+      // ran the computer, as the chart enforces; a newer snapshot replaces the disk and the disk is kept aside.
+      return { from: await this.stampCurrent(doc, disk) ? "local" : "snapshot" };
+    }
+    const generation = writer?.generation ?? "legacy";
+    const from = lastSnapshot ? "snapshot" as const : "empty" as const;
+    const older = lastSnapshot ? "the last saved copy" : "an empty disk";
+    if (this.abandoned(id, generation)) {
+      this.ctx.log("coordinator", "starting from an older disk: an admin gave up the latest one", { computerId: id, generation });
+      return { from, note: `An admin gave up the latest disk, so the computer started from ${older}. Changes made after that copy are not on it.` };
+    }
+    const where = !writer ? "Which server holds its latest disk was not recorded"
+      : writer.hostId === this.ctx.config.hostId ? "Its latest disk was written on this server, which no longer has it"
+        : `Its latest disk is on server ${writer.hostId}`;
+    this.ctx.log("coordinator", "refused to start a computer without its latest disk", { computerId: id, writer: writer?.hostId ?? "unknown", generation });
+    throw new CoordinatorError("not_running", `${where}, and it was not saved, so the computer was not started from an older copy.`
+      + (writer && writer.hostId !== this.ctx.config.hostId ? ` Start it on ${writer.hostId} to keep its unsaved changes.` : "")
+      + ` To give up its unsaved changes and start from ${older}, an admin sets BOTYARD_COMPUTER_ABANDON_DISK=${id}:${generation} on this server and restarts it.`);
+  }
+  /** Whether a local disk from before writers were recorded may stand for the record's snapshot: the rule this server used before. */
+  private async stampCurrent(doc: ComputerDoc, disk: string) {
+    if (!doc.data.lastSnapshot) return true;
+    const stamp = await readMarker(disk + ".etag");
+    // A disk from before stamps existed is kept, unless the record says the snapshot holds the
+    // whole disk: saved powered off, or restored from a backup, since this host last had it.
+    if (stamp === undefined) return !doc.data.snapshotCurrent;
+    const info = await this.ctx.objects.head(doc.data.lastSnapshot.key);
+    // Gone from the store: the local disk is all there is, unless the record says the snapshot held all
+    // of it, when the restore then says plainly that it is missing.
+    if (!info) return !doc.data.snapshotCurrent;
+    return stampMatches(stamp, doc.data.lastSnapshot.key, info.etag);
+  }
+  /**
+   * Fetches the record's snapshot into a working copy beside the disk and checks its size and
+   * checksum. Neither the record nor the local disk changes here, so a download that fails costs
+   * only the attempt. The caller moves the copy into place, and discards it either way.
+   */
+  private async download(doc: ComputerDoc, disk: string): Promise<Download> {
+    const snapshot = doc.data.lastSnapshot!;
+    const { bytes } = snapshot;
+    const saved = await this.ctx.objects.get(snapshot.key);
     if (!saved) throw new Error("The saved disk was not found.");
     const tmp = disk + "." + this.session;
     const stall = stallTimer(transferStallMs, "Restoring the saved disk timed out.");
@@ -657,7 +687,7 @@ export class Coordinator implements ComputerCoordinator {
         await saved.body.cancel();
         throw error;
       });
-      const recorded = doc.data.lastSnapshot.storedSha256;
+      const recorded = snapshot.storedSha256;
       const { sha256 } = await unpackImage(saved.body, tmp, {
         encoding: saved.metadata.encoding, imageBytes: bytes, onProgress: stall.touch, checksumOf: recorded ? "stored" : "image",
         signal: AbortSignal.any([this.cancelBoots.signal, stall.signal]),
@@ -666,17 +696,17 @@ export class Coordinator implements ComputerCoordinator {
       // Snapshots from before checksums were recorded have none; their size was checked above.
       if (expected === undefined) this.ctx.log("coordinator", "restoring a snapshot that has no checksum", { computerId: doc.data.id });
       else if (sha256 !== expected) throw new Error("The saved disk does not match its checksum, so it was not restored.");
-      await rename(tmp, disk);
-      await writeFile(disk + ".etag", stampOf(doc.data.lastSnapshot.key, saved.etag), { mode: 0o600 });
+      const ino = (await fileAt(tmp))!.ino.toString();
+      // Its room stays reserved until the copy is in place or gone.
+      return { path: tmp, stamp: stampOf(snapshot.key, saved.etag), ino, discard: async () => { release?.(); await rm(tmp, { force: true }); } };
     } catch (error) {
+      release?.();
+      await rm(tmp, { force: true });
       // An abort surfaces as the pipeline's own error; say which deadline it was.
       throw stall.signal.aborted ? stall.signal.reason : error;
     } finally {
-      release?.();
       stall.stop();
-      await rm(tmp, { force: true });
     }
-    return this.save(doc, {}, "restored");
   }
   /** The memory and disk a bot's computer asks for must be within what this server boots. */
   private withinLimits(bot: Bot) {
@@ -690,11 +720,6 @@ export class Coordinator implements ComputerCoordinator {
     }
   }
   private async running(botId: string, policy: CoordinatorPolicy) {
-    if (this.closing && this.fenced && !this.stopping) {
-      throw new CoordinatorError("not_running", this.heldElsewhere
-        ? "Another server is using this server's host id, so it runs no computers until that one stops."
-        : "This server lost its connection to storage and is registering again. Try again in a few seconds.");
-    }
     if (this.closing) throw unavailable();
     const bot = await this.bot(botId);
     if (bot.archived) throw new CoordinatorError("disabled", `${bot.name} is archived, so its computer stays off. Restore the bot to use it.`);
@@ -721,18 +746,68 @@ export class Coordinator implements ComputerCoordinator {
     const id = doc.data.id;
     this.cancelBoots.signal.throwIfAborted();
     await this.heartbeatHost();
+    const disk = this.path(id);
+    await mkdir(dirname(disk), { recursive: true, mode: 0o700 });
+    // Nothing else touches this computer's folder while it boots.
+    await clearWorkingCopies(disk);
+    // Decided before anything changes; refuses without the latest disk.
+    const plan = await this.planDisk(doc, disk);
+    // Fetched and checked before anything is claimed: a download that fails leaves the record (its
+    // writer and its snapshot) and the local disk as they were, so nothing can later take the older
+    // local disk for the restored one, and another host's latest disk stays the one the record names.
+    let download: Download | undefined;
+    try {
+      if (plan.from === "snapshot") download = await this.download(doc, disk);
+    } catch (error) {
+      throw await this.bootFailed(doc, error, [], false);
+    }
+    try {
+      return await this.claimAndBoot(doc, bot, disk, plan, download);
+    } finally {
+      await download?.discard();
+    }
+  }
+  private async claimAndBoot(doc: ComputerDoc, bot: Bot, disk: string, plan: Awaited<ReturnType<Coordinator["planDisk"]>>, download?: Download) {
+    const id = doc.data.id;
+    const generation = newId("gen", this.ctx.now());
+    // The fence: this host claims the disk in the record (on its version) before it changes it. The
+    // computer stays clean only while nobody leases it (a lease marks it dirty before any command runs)
+    // until a powered-off save. The claim lets this host recognise its own claim if it stops between
+    // writing it and the record, and names the one file it vouches for (see `Claim`). Claims of earlier
+    // boots stay, unless the record names none of them: until this one commits, it may still name one.
+    await dropClaims(disk, doc.data.diskWriter?.generation);
+    const ino = download?.ino ?? (plan.from === "local" ? (await fileAt(disk))!.ino.toString() : undefined);
+    const claim: Claim = { from: plan.from, ...(ino !== undefined ? { ino } : {}) };
+    await this.marker(claimFile(disk, generation), JSON.stringify(claim));
     try {
       doc = await this.save(doc, { ...offline, provider: this.provider.name, state: "booting", hostId: this.ctx.config.hostId,
         error: undefined, memoryMiB: bot.computer.memoryMiB, distro: bot.computer.distro,
-        startedAt: this.ctx.now(), lastActivityAt: this.ctx.now() }, "booting");
+        startedAt: this.ctx.now(), lastActivityAt: this.ctx.now(),
+        diskWriter: { generation, hostId: this.ctx.config.hostId } }, "booting");
     } catch (error) {
+      // Any other failure may have committed the claim, which then still names only the file it vouches for.
       if (!(error instanceof ConditionFailedError)) throw error;
+      // Refused, so the record surely does not name this claim; any earlier one it may name stays.
+      await rm(claimFile(disk, generation), { force: true });
       throw foreign((await this.required(id)).data);
     }
     let guest: Guest | undefined;
+    const notes: string[] = plan.note ? [plan.note] : [];
     try {
-      const disk = this.path(id);
-      doc = await this.restore(doc, disk);
+      if (plan.from !== "local") {
+        const kept = await this.keepUnsaved(id, disk);
+        if (download) {
+          await rename(download.path, disk);
+          await writeFile(disk + ".etag", download.stamp, { mode: 0o600 });
+        }
+        if (kept) notes.push(`This server's own disk held changes that were never saved. It was kept as ${basename(kept)} beside the new disk for an admin to recover.`);
+        if (plan.from === "snapshot" || kept || notes.length) doc = await this.save(doc, { unsavedSince: undefined }, "restored", notes.join(" ") || undefined);
+      }
+      // Before the guest can write: from here this host's disk is the one the record names. The claim
+      // stays until the guest is up: an empty disk is created only by the boot, and a boot that fails
+      // before that must leave a retry knowing to create it.
+      await this.marker(generationFile(disk), generation);
+      await rm(savedFile(disk), { force: true });
       await this.heartbeatHost();
       const diskMiB = wantedDiskMiB(bot);
       // A Chromium upgrade copies the disk during boot; it must leave the floor and other copies' room free.
@@ -741,6 +816,7 @@ export class Coordinator implements ComputerCoordinator {
       if (this.closing) throw unavailable();
       this.booting.delete(id);
       this.guests.set(id, guest);
+      await dropClaims(disk);
       const instance = guest;
       void guest.exited.then(reason => this.serial(id, async () => {
         if (this.guests.get(id) !== instance) return;
@@ -754,16 +830,30 @@ export class Coordinator implements ComputerCoordinator {
         : guest.disk?.change === "grow-failed" ? "The disk could not be made larger and keeps its size." : undefined;
       if (guest.disk?.change === "grow-failed") this.ctx.log("coordinator", "could not grow a computer's disk; it booted at its old size", { computerId: id, diskMiB: booted, wantedMiB: diskMiB });
       return await this.save(doc, { state: "ready", diskMiB: booted, image: guest.image, lastActivityAt: this.ctx.now(),
-        ...(guest.disk?.change === "grown" || guest.disk?.upgraded ? { snapshotCurrent: false } : {}) }, "booted", [note, guest.disk?.warning].filter(Boolean).join(" ") || undefined);
+        // A grown or upgraded disk differs from any snapshot, lease or not.
+        ...(guest.disk?.change === "grown" || guest.disk?.upgraded ? { snapshotCurrent: false } : {}) }, "booted",
+        [...notes, note, guest.disk?.warning].filter(Boolean).join(" ") || undefined);
     } catch (error) {
       await guest?.kill();
       this.guests.delete(id);
-      const cause = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim().slice(0, 500);
-      const message = cause ? `The computer failed to boot: ${cause}` : "The computer failed to boot.";
-      this.ctx.log("coordinator", "computer failed to boot", { computerId: id, error: error instanceof Error ? (error.stack ?? error.message) : String(error) });
-      await this.save(doc, { ...offline, state: "failed", error: message }, "failed");
-      throw new CoordinatorError("boot_failed", message, { cause: error });
+      // The record keeps naming this host's claim: a retry here keeps the disk it vouches for, or replaces the disk again.
+      throw await this.bootFailed(doc, error, notes, true);
     }
+  }
+  /**
+   * Records a boot that failed and returns the error to throw. Before the claim the record is not this
+   * boot's to change: when another process changed it meanwhile, the failure is only logged.
+   */
+  private async bootFailed(doc: ComputerDoc, error: unknown, notes: string[], claimed: boolean) {
+    const cause = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim().slice(0, 500);
+    const message = cause ? `The computer failed to boot: ${cause}` : "The computer failed to boot.";
+    this.ctx.log("coordinator", "computer failed to boot", { computerId: doc.data.id, error: error instanceof Error ? (error.stack ?? error.message) : String(error) });
+    try {
+      await this.save(doc, { ...offline, state: "failed", error: message }, "failed", notes.join(" ") || undefined);
+    } catch (recordError) {
+      if (claimed || !(recordError instanceof ConditionFailedError)) throw recordError;
+    }
+    return new CoordinatorError("boot_failed", message, { cause: error });
   }
   private async idleFields(doc: ComputerDoc, policy: CoordinatorPolicy, since: number, bot?: Bot | null) {
     if (bot === undefined) bot = (await this.ctx.docs.get<Bot>(ws, keys.bot(doc.data.botId)))?.data ?? null;
@@ -795,8 +885,6 @@ export class Coordinator implements ComputerCoordinator {
           await this.running(botId, policy);
           this.admissions.delete(id);
           for (const waiter of requests) {
-            // A fence meanwhile killed the guest: no lease or start is granted under that session.
-            if (this.closing) throw unavailable();
             const doc = await this.required(id);
             this.local(doc);
             await waiter.apply(doc, policy);
@@ -838,12 +926,10 @@ export class Coordinator implements ComputerCoordinator {
     // When this handle last set its lease to run out. Only the hosting process changes a running
     // computer's record, and whatever ends a lease early there (a stop, a takeover) ends the guest too.
     let expiresAt = lease.expiresAt;
-    // A lease belongs to the session that granted it: once this process registers again, it is gone.
-    const session = this.session;
     const leased = async () => {
       const doc = await this.required(id);
       const guest = this.guests.get(id);
-      if (this.closing || this.session !== session || !guest || doc.data.hostId !== this.ctx.config.hostId ||
+      if (this.closing || !guest || doc.data.hostId !== this.ctx.config.hostId ||
         !doc.data.leases.some(l => l.id === leaseId && l.expiresAt > this.ctx.now())) throw unavailable();
       return { doc, guest };
     };
@@ -880,10 +966,7 @@ export class Coordinator implements ComputerCoordinator {
         await this.save(doc, { leases: doc.data.leases.map(l => l.id === leaseId ? { ...l, expiresAt: until } : l) });
         expiresAt = until;
       }),
-      // Fenced, the guest is gone and the computer is recovered rather than released: a release must
-      // not write under the fenced session (its key may outlive an outage) or under a later one.
       release: () => this.serial(id, async () => {
-        if (this.fenced || this.session !== session) return;
         let doc = await this.required(id);
         if (doc.data.hostId !== this.ctx.config.hostId || !doc.data.leases.some(l => l.id === leaseId)) return;
         const policy = await this.getPolicy();
@@ -930,9 +1013,12 @@ export class Coordinator implements ComputerCoordinator {
     const disk = this.path(doc.data.id);
     const key = `${snapshotPrefix(doc.data.id)}disk-${newId("snap", this.ctx.now())}.img`;
     const previous = doc.data.lastSnapshot?.key;
+    // Powered off and the disk the record names: once saved, this generation's disk is wholly in the store.
+    const savedGeneration = !guest && await this.localDiskIsLatest(doc) ? doc.data.diskWriter!.generation : undefined;
     const { info, bytes, storedSha256 } = await this.pack(disk, guest, this.ctx.objects, key, {});
     try {
-      doc = await this.save(doc, { lastSnapshot: { key, bytes, storedSha256, storedBytes: info.size, at: this.ctx.now() }, snapshotCurrent: !guest }, "snapshot");
+      doc = await this.save(doc, { lastSnapshot: { key, bytes, storedSha256, storedBytes: info.size, at: this.ctx.now() }, snapshotCurrent: !guest,
+        unsavedSince: undefined }, "snapshot");
     } catch (error) {
       // Only a refused write surely left the record as it was; otherwise the new object may be the one it names.
       if (error instanceof ConditionFailedError) {
@@ -943,6 +1029,8 @@ export class Coordinator implements ComputerCoordinator {
     // Only now: a stamp naming an object the record does not name would make the next boot
     // restore the record's older snapshot over this newer local disk.
     await writeFile(disk + ".etag", stampOf(key, info.etag), { mode: 0o600 });
+    // Powered off, the disk this generation wrote is now wholly saved: restoring over it loses nothing.
+    if (savedGeneration !== undefined) await this.marker(savedFile(disk), savedGeneration);
     if (previous && previous !== key) {
       // Left behind on failure; removing the computer clears its whole prefix.
       await this.ctx.objects.delete(previous).catch(() => this.ctx.log("coordinator", "could not remove a replaced snapshot", { computerId: doc.data.id }));
@@ -987,6 +1075,59 @@ export class Coordinator implements ComputerCoordinator {
       const guest = this.local(doc);
       return this.view((await this.upload(doc, guest)).data);
     });
+  }
+  /** Whether this host's local disk is the one the computer's last guest wrote (see `diskWriter`). */
+  private async localDiskIsLatest(doc: ComputerDoc) {
+    const writer = doc.data.diskWriter;
+    if (!writer) return false;
+    const disk = this.path(doc.data.id);
+    const present = await fileAt(disk);
+    return present !== undefined && await isWritersDisk(disk, writer.generation, present);
+  }
+  /**
+   * An explicit save of a computer that is off: after a stop without a snapshot, or a stop
+   * whose save failed. Uploads the powered-off local disk when it is newer than the snapshot,
+   * and fails plainly when the latest disk cannot be saved; the earlier snapshot is kept then.
+   */
+  private async saveStopped(doc: ComputerDoc, reason?: string): Promise<ComputerDoc> {
+    const id = doc.data.id;
+    if (this.booting.has(id) || this.guests.has(id)) throw new CoordinatorError("not_running", "The computer is starting. Try again once it is running.");
+    // A failure the saved copy now covers no longer describes the computer.
+    const settled = (done: ComputerDoc, detail: string) => done.data.state === "failed"
+      ? this.save(done, { state: "stopped", error: undefined, unsavedSince: undefined }, "stopped", detail) : Promise.resolve(done);
+    // A powered-off snapshot that nobody leased since still holds the whole disk.
+    if (doc.data.snapshotCurrent && doc.data.lastSnapshot) return settled(doc, "Its saved disk is current.");
+    const archived = reason === "bot-archived" ? "The bot is archived, but its computer's disk was not saved. " : "";
+    if (!await this.localDiskIsLatest(doc)) {
+      // Never booted: there is nothing to save.
+      if (!doc.data.lastSnapshot && doc.data.diskMiB === undefined) return doc;
+      // Nothing is uploaded, so neither the saved copy nor any other host's disk is touched.
+      const writer = doc.data.diskWriter;
+      this.ctx.log("coordinator", "refused to save a disk this host did not last write", { computerId: id, writer: writer?.hostId ?? "unknown" });
+      const kept = doc.data.lastSnapshot ? " The earlier saved copy is kept." : "";
+      const thenArchive = archived ? "restore the bot, start and stop its computer there, then archive it again" : "start and stop the computer there";
+      throw new CoordinatorError("not_running", archived + (!writer
+        ? `This server cannot confirm that its copy of the disk is the latest, so nothing was saved.${kept} To save it, ${thenArchive.replace(" there", " on the server that last ran it")}.`
+        : writer.hostId === this.ctx.config.hostId
+          ? `This server no longer has the disk the computer last wrote, so nothing was saved.${kept} Changes made after the last save are not in it.`
+          : `Its latest disk was written on server ${writer.hostId}, and this server's copy is not that disk, so nothing was saved.${kept} To save it, ${archived ? `archive the bot again from ${writer.hostId}` : `stop it with a save on ${writer.hostId}`}.`));
+    }
+    try {
+      doc = await this.upload(doc);
+    } catch (cause) {
+      this.ctx.log("coordinator", "saving a stopped computer's disk failed; the latest changes are only on the local disk", {
+        computerId: id, error: cause instanceof Error ? cause.message : String(cause),
+      });
+      // Only while nothing has started the computer since: a boot elsewhere owns the record now.
+      const latest = await this.required(id);
+      if ((latest.data.state === "stopped" || latest.data.state === "failed") && latest.data.diskWriter?.generation === doc.data.diskWriter?.generation) {
+        await this.save(latest, { unsavedSince: latest.data.unsavedSince ?? this.ctx.now() }, "failed", "Saving the disk failed.")
+          .catch((error: unknown) => this.ctx.log("coordinator", "could not record a failed save", { computerId: id, error: String(error) }));
+      }
+      throw new CoordinatorError("not_running", archived + "The computer is off but saving its disk failed. " + onlyLocal
+        + (archived ? " Archive the bot again to retry." : ""), { cause });
+    }
+    return settled(doc, "Its disk is now saved.");
   }
   private local(doc: ComputerDoc) {
     if (doc.data.hostId && doc.data.hostId !== this.ctx.config.hostId) throw foreign(doc.data);
@@ -1204,10 +1345,12 @@ export class Coordinator implements ComputerCoordinator {
       const previous = doc.data.lastSnapshot?.key;
       let restored;
       try {
-        // Nobody has leased the computer since: the copy holds its whole disk.
+        // Nobody has leased the computer since: the copy holds its whole disk. No host's local disk is
+        // that disk, so the record names a generation no host's disk carries (and not none, which would
+        // let a disk from before disk writers stand in by its stamp): every host restores the copy.
         restored = await this.save(doc, {
           lastSnapshot: { key, bytes: manifest.bytes, storedSha256: manifest.storedSha256, storedBytes: info.size, at: this.ctx.now() },
-          snapshotCurrent: true, error: undefined,
+          snapshotCurrent: true, error: undefined, unsavedSince: undefined, diskWriter: { generation: newId("gen", this.ctx.now()), hostId: "" },
         }, "restored", "Disk restored from a backup taken before an update.");
       } catch (error) {
         if (!(error instanceof ConditionFailedError)) throw error;
@@ -1217,6 +1360,8 @@ export class Coordinator implements ComputerCoordinator {
       if (previous && previous !== key) {
         await this.ctx.objects.delete(previous).catch(() => this.ctx.log("coordinator", "could not remove a replaced snapshot", { computerId: id }));
       }
+      // A local disk that may hold the only copy of changes is kept aside, as a boot keeps one it replaces.
+      await this.keepUnsaved(id, this.path(id));
       await this.dropLocalDisk(id);
       return computerView(restored.data);
     });
@@ -1288,7 +1433,11 @@ export class Coordinator implements ComputerCoordinator {
   stop(id: string, options?: StopOptions) { return this.serial(id, () => this.halt(id, options)); }
   private async halt(id: string, options: StopOptions = {}) {
     let doc = await this.required(id);
-    if (doc.data.state === "stopped" || doc.data.state === "failed") return computerView(doc.data);
+    if (doc.data.state === "stopped" || doc.data.state === "failed") {
+      // Only a caller that asks for a snapshot gets one (archiving does); a plain stop stays a no-op.
+      if (options.snapshot === true) doc = await this.saveStopped(doc, options.reason);
+      return computerView(doc.data);
+    }
     const guest = this.local(doc);
     const policy = await this.getPolicy();
     doc = await this.expire(doc, policy);
@@ -1302,34 +1451,54 @@ export class Coordinator implements ComputerCoordinator {
       await deadline(guest.stop(), poweroffMs, "Guest poweroff timed out.");
     } catch (error) {
       await guest.kill();
-      await this.save(doc, { ...offline, state: "failed", error: "The computer could not shut down cleanly." }, "failed");
+      // Nothing was saved, so unless a powered-off snapshot still holds the disk, its changes are only local.
+      const saved = doc.data.snapshotCurrent && doc.data.lastSnapshot;
+      if (!saved) this.ctx.log("coordinator", "a computer did not power off and its disk was not saved; the latest changes are only on the local disk", { computerId: id });
+      await this.save(doc, { ...offline, state: "failed", error: "The computer could not shut down cleanly." + (saved ? "" : " " + onlyLocal),
+        ...(saved ? {} : { unsavedSince: this.ctx.now() }) }, "failed", saved ? undefined : "It did not power off and its disk was not saved.");
       throw error;
     } finally { this.guests.delete(id); }
     // Nobody leased the computer since its disk was last saved powered off: that snapshot still holds it.
     if ((options.snapshot ?? policy.snapshotOnShutdown) && !(doc.data.snapshotCurrent && doc.data.lastSnapshot)) {
       try { doc = await this.upload(doc); }
       catch (cause) {
-        // The local disk is kept and is used again by the next boot on this host.
-        const error = "The computer powered off but its snapshot failed.";
-        this.ctx.log("coordinator", "snapshot after poweroff failed", { computerId: id, error: cause instanceof Error ? cause.message : String(cause) });
-        await this.save(doc, { ...offline, state: "failed", error }, "failed");
-        throw new Error(error, { cause });
+        // The record still names the last good snapshot, which is kept. The local disk is newer and is
+        // used again by the next boot on a data volume that still holds it; nothing else has those changes.
+        const error = "The computer powered off but saving its disk failed. " + onlyLocal;
+        this.ctx.log("coordinator", "snapshot after poweroff failed; the latest changes are only on the local disk", {
+          computerId: id, error: cause instanceof Error ? cause.message : String(cause),
+          ...(doc.data.lastSnapshot ? { keptSnapshotAt: new Date(doc.data.lastSnapshot.at).toISOString() } : {}),
+        });
+        await this.save(doc, { ...offline, state: "failed", error, unsavedSince: this.ctx.now() }, "failed", "Saving the disk failed.");
+        // Coded so the API returns this sentence rather than a bare server error.
+        throw new CoordinatorError("not_running", error, { cause });
       }
+    } else if (doc.data.snapshotCurrent && doc.data.lastSnapshot && await this.localDiskIsLatest(doc)) {
+      // Powered off and nobody leased it since that snapshot, which so holds this disk: say so beside it,
+      // as a save would, or a later restore over it would keep it aside as if it held unsaved changes.
+      await this.marker(savedFile(this.path(id)), doc.data.diskWriter!.generation);
     }
     return computerView((await this.save(doc, { ...offline, state: "stopped" }, "stopped")).data);
   }
   async tick() {
     if (this.closing) return;
-    // Only a fence stops the sweep; a renewal that failed otherwise is logged by the timer and retried next sweep.
-    await this.dueHeartbeat()?.catch((error: unknown) => { if (this.fenced) throw error; });
+    // Only a fence stops the sweep. A renewal that failed otherwise (an answer lost, a slow store)
+    // is logged by the timer and tried again next sweep, while this one still delivers staged
+    // events and recovers computers of silent hosts.
+    await this.heartbeatHost().catch((error: unknown) => { if (this.fenced) throw error; });
     if (this.closing) return;
     await retryEvents(this.ctx);
+    // Runs whether or not any computer is live, so expired backups go on a quiet server too.
+    if (this.backupBucket && this.ctx.now() - this.lastBackupSweep >= backupSweepMs) {
+      this.lastBackupSweep = this.ctx.now();
+      void this.expireBackups(allBackupsPrefix)
+        .catch(error => this.ctx.log("coordinator", "could not delete expired pre-update backups", { error: error instanceof Error ? error.message : String(error) }));
+    }
     // A computer being updated is left to its update, which can take minutes; the next pass sees it.
     const live = (await this.records()).filter(({ data }) => data.state !== "stopped" && data.state !== "failed" && !this.updating.has(data.id));
-    // The policy is read only when there is a computer to apply it to.
-    const policy = live.length ? await this.getPolicy() : undefined;
+    if (!live.length) return;
+    const policy = await this.getPolicy();
     const results = await Promise.allSettled(live.map(({ data: { id } }) => this.serial(id, async () => {
-      if (!policy) return; // Only for the type: the list is empty without a policy.
       if (this.closing) return;
       let doc = await this.required(id);
       if (!this.guests.has(id)) { await this.reconcile(doc); return; }
@@ -1358,32 +1527,65 @@ export class Coordinator implements ComputerCoordinator {
         await this.autoUpdate(doc, policy);
       }
     })));
-    if (this.backupBucket && this.ctx.now() - this.lastBackupSweep >= backupSweepMs) {
-      this.lastBackupSweep = this.ctx.now();
-      void this.expireBackups(allBackupsPrefix)
-        .catch(error => this.ctx.log("coordinator", "could not delete expired pre-update backups", { error: error instanceof Error ? error.message : String(error) }));
-    }
     const failed = results.find(r => r.status === "rejected");
     if (failed) throw failed.reason;
   }
+  /**
+   * Records that shutdown ran out of time for this computer: its halt may still be running,
+   * so this writes outside the computer's queue, on the record's version. A halt that later
+   * records a snapshot or a failure is refused or refuses this, and either result is true.
+   */
+  private async markUnsaved(id: string) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const doc = await this.record(id);
+      if (!doc || doc.data.hostId !== this.ctx.config.hostId || doc.data.state === "stopped" || doc.data.state === "failed") return;
+      // A powered-off snapshot that nobody leased since still holds the whole disk; a computer
+      // still booting has not changed its disk (any earlier unsaved mark stays as it is).
+      const saved = (doc.data.snapshotCurrent && doc.data.lastSnapshot) || doc.data.state === "booting";
+      try {
+        await this.save(doc, { ...offline, state: "failed",
+          ...(saved ? { error: "The server shut down before this computer finished stopping or starting. No disk changes were left unsaved." }
+            : { error: unsavedError, unsavedSince: this.ctx.now() }) },
+          "failed", saved ? "Shutdown ran out of time." : "Shutdown ran out of time before the disk was saved.");
+        this.ctx.log("coordinator", saved ? "shutdown ran out of time; no disk changes were left unsaved"
+          : "shutdown ran out of time before the disk was saved; the latest changes are only on the local disk", { computerId: id });
+        return;
+      } catch (error) {
+        if (!(error instanceof ConditionFailedError)) throw error;
+      }
+    }
+  }
   shutdown() {
     this.closing = true;
-    this.stopping = true;
     this.cancelBoots.abort();
-    clearInterval(this.recoveryTimer);
     this.shutdownWork ??= (async () => {
-      await deadline(this.recovery?.catch(() => {}) ?? Promise.resolve(), 5000, "Recovery did not finish.")
-        .catch(() => this.ctx.log("coordinator", "Shutting down while a host registration was still under way."));
       const results = await Promise.allSettled([...new Set([...this.guests.keys(), ...this.booting, ...this.admissions.keys(), ...this.restarting])].map(async id => {
         const vm = this.guests.get(id);
-        try { await deadline(this.serial(id, async () => {
-          // A fenced process's guests are already being killed; their computers are recovered elsewhere.
-          if (this.guests.has(id) && !this.fenced) await this.halt(id, { force: true });
-        }), 40_000, "Computer shutdown timed out."); }
-        finally { if (vm) await deadline(vm.kill(), 3000, "The computer process did not exit."); }
+        let finished = false;
+        try {
+          await deadline(this.serial(id, async () => {
+            if (this.guests.has(id)) await this.halt(id, { force: true });
+          }), shutdownBudgetMs, "Computer shutdown timed out.");
+          finished = true;
+        } finally {
+          // Kill first: the record must not say the computer is off while its guest still runs.
+          try { if (vm) await deadline(vm.kill(), 3000, "The computer process did not exit."); }
+          finally { if (!finished) await deadline(this.markUnsaved(id), 2000, "Could not record that a computer's disk was not saved."); }
+        }
       }));
       clearInterval(this.timer);
-      try { await deadline(this.unregister(), 5000, "Timed out unregistering the computer host."); }
+      const unregister = async () => {
+        // A renewal that fails meanwhile does not keep the record from being given up.
+        await this.pulse?.catch(() => {});
+        const marker = await this.ctx.docs.get<Host>(ws, this.hostKey);
+        // Emptied rather than deleted, so its version only ever rises: a renewal conditioned on
+        // a version a stalled process remembers can never match a later claim's record.
+        if (marker?.data.session === this.session) await this.ctx.docs.transact(ws, [
+          { type: "put", sk: this.hostKey, data: { session: "", at: marker.data.at }, condition: { version: marker.version } },
+          { type: "delete", sk: sessionKey(this.session) },
+        ]);
+      };
+      try { await deadline(unregister(), 5000, "Timed out unregistering the computer host."); }
       finally { clearTimeout(this.watchdog); }
       const failed = results.find(r => r.status === "rejected");
       if (failed) throw failed.reason;

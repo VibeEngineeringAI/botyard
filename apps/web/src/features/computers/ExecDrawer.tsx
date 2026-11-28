@@ -1,9 +1,10 @@
 import { useMutation } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Computer, ExecResult } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
-import { Button, CodeBlock, Drawer, Field, Input, Pill, Select } from "../../ui/index.ts";
+import { Button, CodeBlock, Drawer, Field, Input, Pill, Select, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
+import { oneShot } from "./oneShot.ts";
 
 const TIMEOUTS = [10, 30, 60, 300] as const;
 
@@ -26,9 +27,20 @@ export function ExecForm({ computer }: { computer: Computer }) {
   const [timeout, setTimeoutSec] = useState<number>(60);
   const [ran, setRan] = useState<Ran | null>(null);
   const exec = useMutation({
+    ...oneShot,
     mutationFn: (c: string) => api.computers.exec(computer.id, { command: c, timeoutMs: timeout * 1000 }),
     onSuccess: (result, c) => setRan({ command: c, result }),
   });
+  // Closing the drawer unmounts this form but cannot recall a command already sent.
+  const toast = useToast();
+  const pending = useRef(false);
+  pending.current = exec.isPending;
+  useEffect(
+    () => () => {
+      if (pending.current) toast.show(`The command was already sent to ${computer.name}, so it may still run. Its output will not be shown.`, "info");
+    },
+    [toast, computer.name],
+  );
   return (
     <div className="flex flex-col gap-4 p-4">
       <p className="m-0 text-[13px] text-subtle">

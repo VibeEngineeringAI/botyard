@@ -68,16 +68,15 @@ export class UnkernelProvider implements ComputerProvider {
     const { alpineImage, id: image } = await this.image(spec.distro);
     signal.throwIfAborted();
     const env = childEnvironment();
+    // The child's first watchdog follows the host lease as last renewed, which a slow start
+    // (network policy, image checks) may already have used part of.
+    if (this.hostLeaseExpiresAt !== undefined) env.BOTYARD_WATCHDOG_EXPIRES_AT = String(this.hostLeaseExpiresAt);
     if (this.launcher) {
       env.BOTYARD_WORKER_DIRECTORY = dirname(resolve(disk));
       env.BOTYARD_WORKER_NODE = process.execPath;
     }
     // Its own process group, so killing it also kills the file system tools it runs (see `kill`).
-    // The child's first watchdog follows the host lease as last renewed, which a slow start
-    // (network policy, image checks) may already have used part of. An argument, so the
-    // child's environment stays the fixed list it is given.
-    const watchdogArgs = this.hostLeaseExpiresAt === undefined ? [] : [`--watchdog-expires-at=${this.hostLeaseExpiresAt}`];
-    const child = fork(new URL("./kernel-child.ts", import.meta.url), watchdogArgs, {
+    const child = fork(new URL("./kernel-child.ts", import.meta.url), {
       execPath: this.launcher ?? process.execPath, execArgv: [], env, stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "advanced",
       detached: true,
     });

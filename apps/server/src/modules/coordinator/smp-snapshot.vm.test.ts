@@ -50,6 +50,10 @@ it.skipIf(process.env.BOTYARD_TEST_VM !== "1")("restores a live two-CPU snapshot
       await lease.release();
       await service.stop(lease.computerId, { snapshot: false });
       await rm(join(dataDir, "computers", lease.computerId, "data.img"));
+      // The disk it last wrote is gone and was not saved after the live snapshot, so starting from
+      // that snapshot is an admin's choice (BOTYARD_COMPUTER_ABANDON_DISK, read at each start).
+      const { diskWriter } = (await server.ctx.docs.get<{ diskWriter: { generation: string } }>(keys.workspace, keys.computer(lease.computerId)))!.data;
+      server.ctx.config.env.BOTYARD_COMPUTER_ABANDON_DISK = `${lease.computerId}:${diskWriter.generation}`;
       const restored = await service.acquire("writer", { holder: "restore" });
       const digest = await restored.exec("sha256sum current");
       expect(digest.exitCode, digest.stderr).toBe(0);

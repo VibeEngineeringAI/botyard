@@ -6,6 +6,8 @@
  * names keep resolving; anything that offers a bot to pick uses `activeBots`.
  */
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useRouterState } from "@tanstack/react-router";
+import { useEffect, useRef } from "react";
 import type { Bot, Computer } from "@botyard/core";
 import { BOT_ARCHIVE_RETENTION_MS, isArchived } from "@botyard/core/rules";
 import { api, ApiError, errorMessage, type List } from "../../lib/api.ts";
@@ -13,6 +15,7 @@ import { bytes, clockTime, shortWhen } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { BotAvatar, Button, Dialog, useToast } from "../../ui/index.ts";
+import { useDiscardableMutation } from "./discardable.ts";
 
 const DAY = 86_400_000;
 export const RETENTION_DAYS = Math.round(BOT_ARCHIVE_RETENTION_MS / DAY);
@@ -120,7 +123,8 @@ async function undoArchive(bot: Bot, archivedAt: number): Promise<{ restored: bo
 
 /**
  * Archive (with a toast offering Undo for 6 seconds) and restore. Errors are
- * toasts.
+ * toasts. `archive.discard()` takes back an archive still waiting for the
+ * connection (see discardable.ts).
  */
 export function useBotArchive() {
   const client = useQueryClient();
@@ -153,9 +157,9 @@ export function useBotArchive() {
     onError: (err, { bot }) => toast.error(notFound(err, bot)),
   });
 
-  const archive = useMutation({
+  const archive = useDiscardableMutation({
     mutationFn: (bot: Bot) => api.bots.archive(bot.id),
-    onSuccess: (saved) => {
+    onSuccess: (saved: Bot) => {
       dropUndo(saved.id);
       invalidateAfterArchive(client, saved);
       const archivedAt = saved.archived?.at;
@@ -221,21 +225,59 @@ export function DeleteBotDialog({ bot, open, onClose, onDeleted }: { bot: Bot | 
   const toast = useToast();
   const { archive } = useBotArchive();
   const facts = useDeleteFacts(bot, open);
-  const remove = useMutation({
+  // False once the dialog has left the screen: a request already sent then reports its outcome as a toast and
+  // does not take the person anywhere.
+  const shown = useRef(false);
+  const remove = useDiscardableMutation({
     mutationFn: (b: Bot) => api.bots.remove(b.id),
-    onSuccess: (_, b) => {
+    onSuccess: (_, b: Bot) => {
       client.removeQueries({ queryKey: qk.bots.detail(b.id) });
       client.setQueryData<List<Bot>>(qk.bots.list, (old) => (old ? { ...old, items: old.items.filter((x) => x.id !== b.id) } : old));
       invalidateAfterArchive(client);
       toast.success(`${b.name} deleted. Its computer and saved files are gone.`);
       onClose();
-      onDeleted?.(b);
+      if (shown.current) onDeleted?.(b);
+    },
+    onError: (err, b) => {
+      if (!shown.current) toast.error(`${b.name} was not deleted. ${errorMessage(err)}`);
     },
   });
-  const close = () => {
+  // Whatever takes the dialog off the screen without Cancel (the caller closing it, unmounting, or a route change
+  // that only hides the column it is in, as on phones) takes back a Delete or archive still waiting for the connection.
+  const visible = open && !!bot;
+  const { discard: discardRemove } = remove;
+  const { discard: discardArchive } = archive;
+  useEffect(() => {
+    if (!visible) return;
+    shown.current = true;
+    return () => {
+      shown.current = false;
+      discardRemove();
+      discardArchive();
+    };
+  }, [visible, discardRemove, discardArchive]);
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const lastPath = useRef(pathname);
+  useEffect(() => {
+    if (lastPath.current === pathname) return;
+    lastPath.current = pathname;
+    if (!shown.current) return;
+    shown.current = false;
+    discardRemove();
+    discardArchive();
     onClose();
-    remove.reset();
+  }, [pathname, discardRemove, discardArchive, onClose]);
+  // Cancel, Close, Escape and the backdrop: a request still waiting is never sent. One already sent can't be
+  // called back, so the dialog stays until it answers.
+  const close = () => {
+    if (remove.discard() === "sent" || archive.discard() === "sent") return;
+    onClose();
   };
+  // One action per confirmation: two clicks in the same tick come before the buttons re-render as disabled.
+  const once = (start: () => void) => {
+    if (!remove.busy() && !archive.busy()) start();
+  };
+  const sending = (remove.isPending && !remove.isPaused) || (archive.isPending && !archive.isPaused);
   const name = bot?.name ?? "";
   return (
     <Dialog
@@ -256,16 +298,16 @@ export function DeleteBotDialog({ bot, open, onClose, onDeleted }: { bot: Bot | 
               loading={archive.isPending}
               disabled={remove.isPending}
               onClick={() => {
-                archive.mutate(bot, { onSuccess: close });
+                once(() => archive.mutate(bot, { onSuccess: close }));
               }}
             >
               Archive instead
             </Button>
           )}
-          <Button className="max-shell:h-12" onClick={close}>
+          <Button className="max-shell:h-12" disabled={sending} onClick={close}>
             Cancel
           </Button>
-          <Button variant="danger" className="max-shell:h-12" loading={remove.isPending} disabled={archive.isPending} onClick={() => bot && remove.mutate(bot)}>
+          <Button variant="danger" className="max-shell:h-12" loading={remove.isPending} disabled={archive.isPending} onClick={() => bot && once(() => remove.mutate(bot))}>
             Delete {name}
           </Button>
         </div>
@@ -278,6 +320,11 @@ export function DeleteBotDialog({ bot, open, onClose, onDeleted }: { bot: Bot | 
         <li>Group chats {name} is in become read-only, for the other bots too.</li>
       </ul>
       <p className="m-0 mt-3 text-[14px] font-semibold text-danger">This can't be undone.</p>
+      {(remove.isPaused || archive.isPaused) && (
+        <p role="status" className="m-0 mt-3 text-[13px] text-subtle">
+          You're offline. {name} will be {remove.isPaused ? "deleted" : "archived"} when you're back online. Cancel to keep it as it is.
+        </p>
+      )}
       {remove.error && (
         <p role="alert" className="m-0 mt-3 text-[13px] text-danger">
           {errorMessage(remove.error)}
