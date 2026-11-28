@@ -64,3 +64,113 @@ describe("useDiscardableMutation call handles", () => {
     expect(paused).toBe(0);
   });
 });
+
+/** A hook whose `prepare` is held until the test resolves or rejects it. */
+function setupPrepared() {
+  const sent: [string, string][] = [];
+  const errors: string[] = [];
+  const prepared: string[] = [];
+  let resolve!: (v: string) => void;
+  let reject!: (e: Error) => void;
+  const gate = new Promise<string>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  gate.catch(() => {});
+  const client = new QueryClient();
+  const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+  const { result } = renderHook(
+    () =>
+      useDiscardableMutation({
+        prepare: async (v: string) => {
+          prepared.push(v);
+          return gate;
+        },
+        mutationFn: async (v: string, p: string) => void sent.push([v, p]),
+        onError: (e) => void errors.push(e.message),
+      }),
+    { wrapper },
+  );
+  const settled = () => waitFor(() => expect(client.getMutationCache().getAll().filter((m) => m.state.status === "pending")).toEqual([]));
+  return { sent, errors, prepared, result, settled, resolve, reject };
+}
+
+describe("useDiscardableMutation prepare", () => {
+  it("runs prepare and passes its result to mutationFn", async () => {
+    const { sent, prepared, result, settled, resolve } = setupPrepared();
+    act(() => void result.current.mutate("atlas"));
+    await waitFor(() => expect(prepared).toEqual(["atlas"]));
+    await act(async () => resolve("read"));
+    await settled();
+    expect(sent).toEqual([["atlas", "read"]]);
+  });
+
+  it("is not sending while prepare runs, and is while the request is out", async () => {
+    let finish!: () => void;
+    const client = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+    let release!: (v: string) => void;
+    const gate = new Promise<string>((r) => (release = r));
+    const { result } = renderHook(
+      () =>
+        useDiscardableMutation({
+          prepare: () => gate,
+          mutationFn: () => new Promise<void>((r) => (finish = r)),
+        }),
+      { wrapper },
+    );
+    act(() => void result.current.mutate("atlas"));
+    await waitFor(() => expect(result.current.isPending).toBe(true));
+    expect(result.current.isSending).toBe(false);
+    await act(async () => release("read"));
+    await waitFor(() => expect(result.current.isSending).toBe(true));
+    await act(async () => finish());
+    await waitFor(() => expect(result.current.isSending).toBe(false));
+  });
+
+  it("discarded while prepare runs: mutationFn is never called and onError is not called", async () => {
+    const { sent, errors, prepared, result, settled, resolve } = setupPrepared();
+    act(() => void result.current.mutate("atlas"));
+    await waitFor(() => expect(prepared).toEqual(["atlas"]));
+    act(() => void expect(result.current.discard()).toBe("discarded"));
+    await act(async () => resolve("read"));
+    await settled();
+    expect(sent).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+
+  it("discarded while prepare runs and prepare then rejects: onError is not called", async () => {
+    const { sent, errors, prepared, result, settled, reject } = setupPrepared();
+    const callErrors: string[] = [];
+    act(() => void result.current.mutate("atlas", { onError: (e) => void callErrors.push(e.message) }));
+    await waitFor(() => expect(prepared).toEqual(["atlas"]));
+    act(() => void expect(result.current.discard()).toBe("discarded"));
+    await act(async () => reject(new Error("Couldn't read the installs.")));
+    await settled();
+    expect(sent).toEqual([]);
+    expect(errors).toEqual([]);
+    expect(callErrors).toEqual([]);
+  });
+
+  it("a handle discarded while prepare runs says discarded", async () => {
+    const { sent, prepared, result, settled, resolve } = setupPrepared();
+    let a!: CallHandle;
+    act(() => void (a = result.current.mutate("atlas")));
+    await waitFor(() => expect(prepared).toEqual(["atlas"]));
+    expect(a.discard()).toBe("discarded");
+    expect(a.discard()).toBe("idle");
+    await act(async () => resolve("read"));
+    await settled();
+    expect(sent).toEqual([]);
+  });
+
+  it("prepare rejecting on its own still reports the error", async () => {
+    const { sent, errors, result, prepared, settled, reject } = setupPrepared();
+    act(() => void result.current.mutate("atlas"));
+    await waitFor(() => expect(prepared).toEqual(["atlas"]));
+    await act(async () => reject(new Error("Couldn't read the installs.")));
+    await settled();
+    expect(sent).toEqual([]);
+    expect(errors).toEqual(["Couldn't read the installs."]);
+  });
+});

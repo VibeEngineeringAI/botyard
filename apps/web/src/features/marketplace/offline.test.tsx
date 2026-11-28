@@ -296,6 +296,38 @@ describe("#50 review: a bundle uninstall still reading what is installed", () =>
     expect(srv.state.deletes).toBe(0);
   });
 
+  it("Cancel stays enabled while the pre-delete read is pending, and takes the uninstall back", async () => {
+    const srv = bundleServer();
+    renderKit();
+    const dialog = await confirmKitOffline();
+    srv.state.held = true;
+    const readsBefore = srv.state.listReads;
+    await act(async () => onlineManager.setOnline(true));
+    await waitFor(() => expect(srv.state.listReads).toBe(readsBefore + 1));
+    const cancel = within(dialog).getByRole("button", { name: "Cancel" }) as HTMLButtonElement;
+    expect(cancel.disabled).toBe(false);
+    await userEvent.click(cancel);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Uninstall Dev kit?" })).toBeNull());
+    await act(async () => {
+      srv.release();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(srv.state.deletes).toBe(0);
+  });
+
+  it("left alone through a held pre-delete read, it is sent once", async () => {
+    const srv = bundleServer();
+    renderKit();
+    await confirmKitOffline();
+    srv.state.held = true;
+    const readsBefore = srv.state.listReads;
+    await act(async () => onlineManager.setOnline(true));
+    await waitFor(() => expect(srv.state.listReads).toBe(readsBefore + 1));
+    await act(async () => srv.release());
+    await waitFor(() => expect(srv.state.deletes).toBe(1));
+    expect(await screen.findByText(/^Dev kit uninstalled\./)).toBeTruthy();
+  });
+
   it("left alone, it is sent once and reported", async () => {
     const srv = bundleServer();
     const { client } = renderKit();
