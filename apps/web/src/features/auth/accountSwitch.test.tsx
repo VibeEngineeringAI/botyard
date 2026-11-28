@@ -10,7 +10,7 @@ import type { AuthConfig, LoginResult, PublicUser } from "@botyard/core";
 import { api as client } from "../../lib/api.ts";
 import { getApiBaseUrl, getSessionToken, setApiBaseUrl, setSessionToken } from "../../lib/connection.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { endSession } from "../../lib/session.ts";
+import { endSession, onSignedOut } from "../../lib/session.ts";
 import { renderApp } from "../../test/app.tsx";
 import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
 import { testAdmin as ada, testMember as mo } from "../../test/viewers.ts";
@@ -289,6 +289,63 @@ describe("sign-outs and sign-on returns that overlap a new session", () => {
     expect((await screen.findByRole("alert")).textContent).toMatch(/changed while signing in/);
     expect(getSessionToken()).toBe("tok_fixture_other_tab");
     expect(mock.writes().map((w) => w.path)).toEqual(["/api/auth/logout"]);
+  });
+
+  it("a remount after a server change does not take over an exchange still out to the previous server", async () => {
+    setApiBaseUrl("https://one.example.com");
+    await beginSsoFlow("/chats");
+    const exchange = held();
+    const mock = mockApi({ "GET /api/auth/me": () => unauthorized(), "POST /api/auth/exchange": () => exchange.answer });
+    const first = renderApp("/auth?code=moved1234567");
+    await waitFor(() => expect(mock.writes().map((w) => w.path)).toEqual(["/api/auth/exchange"]));
+    act(() => setApiBaseUrl("https://two.example.com"));
+    first.unmount();
+    renderApp("/auth?code=moved1234567");
+    // The new screen is up (and has found the exchange still out) before the old server answers.
+    await waitFor(() => expect(document.body.textContent).toMatch(/Signing you in|Couldn't sign you in/));
+    exchange.release(login(mo));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/changed while signing in/);
+    expect(getSessionToken()).toBeNull();
+    expect(screen.queryByText("Signed in as Mo Member")).toBeNull();
+    expect(mock.writes()).toHaveLength(1);
+  });
+
+  it("does not wipe a session another tab started after the logout's 401 ended this one", async () => {
+    setApiBaseUrl("https://botyard.example.com");
+    setSessionToken("tok_fixture_ada");
+    await beginSsoFlow("/chats");
+    const mock = mockApi({
+      "GET /api/auth/me": () => ada,
+      "POST /api/auth/logout": () => unauthorized(),
+      "POST /api/auth/exchange": () => login(mo),
+    });
+    renderApp("/auth?code=ended1234567");
+    const button = await screen.findByRole("button", { name: "Sign out and continue" });
+    // Another tab signs in right after this tab's session has ended, before the logout answer is handled here.
+    const off = onSignedOut(() => queueMicrotask(() => setSessionToken("tok_fixture_other_tab")));
+    try {
+      await userEvent.click(button);
+      expect((await screen.findByRole("alert")).textContent).toMatch(/changed while signing in/);
+    } finally {
+      off();
+    }
+    expect(getSessionToken()).toBe("tok_fixture_other_tab");
+    expect(mock.writes().map((w) => w.path)).toEqual(["/api/auth/logout"]);
+  });
+
+  it("control: a logout 401 with nothing else happening still continues to the new account", async () => {
+    setApiBaseUrl("https://botyard.example.com");
+    setSessionToken("tok_fixture_ada");
+    await beginSsoFlow("/chats");
+    const mock = mockApi({
+      "GET /api/auth/me": () => ada,
+      "POST /api/auth/logout": () => unauthorized(),
+      "POST /api/auth/exchange": () => login(mo),
+    });
+    renderApp("/auth?code=plain1234567");
+    await userEvent.click(await screen.findByRole("button", { name: "Sign out and continue" }));
+    expect(await screen.findByText("Signed in as Mo Member")).toBeTruthy();
+    expect(mock.writes().map((w) => w.path)).toEqual(["/api/auth/logout", "/api/auth/exchange"]);
   });
 
   it("forgets a code's answer that arrived for another server, so a remount cannot replay it", async () => {

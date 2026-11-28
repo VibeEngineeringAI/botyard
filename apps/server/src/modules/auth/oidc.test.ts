@@ -325,6 +325,49 @@ describe("single sign-on", () => {
     expect((await h.client().request("GET", `/api/auth/oidc/start?redirect=${encodeURIComponent("/chats/abc?x=1")}`)).status).toBe(302);
   });
 
+  it("never sends a browser off the public URL, whatever the path normalizes to", async () => {
+    const { h, provider } = await start();
+    const home = new URL(PUBLIC_URL).origin;
+    // Each value is what the server sees after the query is decoded once.
+    const vectors = [
+      "/.//evil.example",
+      "/%2e//evil.example",
+      "/%2E//evil.example",
+      "/a/..//evil.example",
+      "/a/%2e%2e//evil.example",
+      "/././/evil.example",
+      "//evil.example",
+      "/\\evil.example",
+      "/./\\evil.example",
+      "/%5Cevil.example",
+      "/%5C%5Cevil.example",
+      "/%2F/evil.example",
+      "/%2F%2Fevil.example",
+      "%2F%2Fevil.example",
+      "/\t/evil.example",
+      "/\n/evil.example",
+      "/%09/evil.example",
+      "/.%2F/evil.example",
+    ];
+    for (const redirect of vectors) {
+      const started = await h.client().request("GET", `/api/auth/oidc/start?redirect=${encodeURIComponent(redirect)}`);
+      if (started.status === 400) {
+        expect(started.json.error.code, redirect).toBe("invalid_redirect");
+        continue;
+      }
+      // Accepted only as an ordinary path: the callback must land on the public URL.
+      const { callback } = await flow(h, provider, person("v", "v@example.org"), redirect);
+      expect(callback.status, redirect).toBe(302);
+      const landed = location(callback);
+      expect(landed.origin, redirect).toBe(home);
+      expect(landed.pathname.startsWith("//"), redirect).toBe(false);
+    }
+    // The dot-segment forms that collapse to `//host` are refused outright.
+    for (const redirect of ["/.//evil.example", "/%2e//evil.example", "/a/..//evil.example"]) {
+      expect((await h.client().request("GET", `/api/auth/oidc/start?redirect=${encodeURIComponent(redirect)}`)).status, redirect).toBe(400);
+    }
+  });
+
   it("refuses a provider whose discovery names a different issuer", async () => {
     const { h, provider } = await start();
     provider.discovery.issuer = "https://evil.example";

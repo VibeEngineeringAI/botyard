@@ -344,6 +344,8 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
 
       // --- Single sign-on ---------------------------------------------------
 
+      const publicOrigin = new URL(settings.publicOrigin).origin;
+
       function parseRedirect(raw: string | undefined): Redirect | null {
         if (raw === undefined || raw === "") return { kind: "path", value: "/" };
         if (raw.length > 1000) return null;
@@ -351,7 +353,10 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         // A path on this server only: no scheme, no authority, no backslashes or control characters.
         if (!raw.startsWith("/") || raw.startsWith("//") || /[\\\u0000-\u001f\u007f-\u009f]/.test(raw)) return null;
         const url = URL.parse(raw, settings.publicOrigin);
-        if (!url || url.origin !== new URL(settings.publicOrigin).origin) return null;
+        if (!url || url.origin !== publicOrigin) return null;
+        // Dot segments ("/.//host", "/%2e//host", "/a/..//host") normalize to "//host", which a
+        // later resolution reads as another server.
+        if (url.pathname.startsWith("//") || url.pathname.includes("\\")) return null;
         return { kind: "path", value: url.pathname + url.search + url.hash };
       }
 
@@ -362,6 +367,8 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
           return url.href;
         }
         const url = new URL(redirect.value, settings.publicOrigin);
+        // parseRedirect only lets same-origin paths through; this guards against that ever changing.
+        if (url.origin !== publicOrigin) throw new Error("A sign-in redirect resolved to another origin.");
         for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
         return url.href;
       }

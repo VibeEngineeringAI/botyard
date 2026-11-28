@@ -86,12 +86,21 @@ export function assertCurrentSession(session: SessionTicket): void {
   if (!isCurrentSession(session)) throw new SessionChangedError();
 }
 
+/** Stands in for this app's origin when checking a path: only the path part of the result is used. */
+const REDIRECT_BASE = "https://botyard.invalid";
+
 /**
  * Where to go after signing in. Only same-app paths are accepted, so a link
  * cannot bounce someone to another site after they sign in.
  */
 export function safeRedirect(value: unknown): string {
-  if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//") || value.startsWith("/\\")) return "/chats";
-  if (/^\/(sign-in|setup|auth)(\/|\?|$)/.test(value)) return "/chats";
-  return value;
+  // URL parsers drop tabs and newlines and read "\" as "/", so "/\t/host" or "/\host" would mean another site.
+  if (typeof value !== "string" || !value.startsWith("/") || /[\\\u0000-\u001f\u007f-\u009f]/.test(value)) return "/chats";
+  // Resolve dot segments the way a browser will: "/.//host" and "/%2e//host" become "//host".
+  const url = URL.parse(value, REDIRECT_BASE);
+  if (!url || url.origin !== REDIRECT_BASE || url.pathname.startsWith("//")) return "/chats";
+  const path = url.pathname + url.search + url.hash;
+  if (/^\/(sign-in|setup|auth)(\/|\?|#|$)/.test(path)) return "/chats";
+  return path;
 }
+

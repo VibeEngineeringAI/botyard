@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import type { LoginResult, PublicUser } from "@botyard/core";
 import { api, ApiError } from "../../lib/api.ts";
 import { captureSession, isCurrentSession, nextSessionGeneration, setSessionToken } from "../../lib/connection.ts";
-import { onSignedOut, SessionChangedError } from "../../lib/session.ts";
+import { onSignedOut, SessionChangedError, type SessionTicket } from "../../lib/session.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { clearSsoFlow, hasPendingSsoFlow, parseAuthError, takeSsoFlow } from "../../lib/sso.ts";
 import { Button, ListSkeleton } from "../../ui/index.ts";
@@ -14,23 +14,30 @@ import { ssoFailureSearch } from "./ssoReturn.ts";
 
 export const NOT_STARTED_HERE = "This sign-in link was not started from this device.";
 
+interface Exchange {
+  /** The session the exchange was sent from. Its answer belongs to that session only. */
+  session: SessionTicket;
+  answer: Promise<{ result: LoginResult; redirect: string }>;
+}
+
 /**
  * One exchange per code, even if the screen mounts twice (a code is spent
  * after one try, so a repeat only ever replays this tab's own result). The flow's verifier
  * is taken (and forgotten) before the request goes out, so it is used once.
  */
-const exchanges = new Map<string, Promise<{ result: LoginResult; redirect: string }>>();
-function exchangeOnce(code: string): Promise<{ result: LoginResult; redirect: string }> {
-  let p = exchanges.get(code);
-  if (!p) {
+const exchanges = new Map<string, Exchange>();
+function exchangeOnce(code: string): Exchange {
+  let entry = exchanges.get(code);
+  if (!entry) {
     const flow = takeSsoFlow();
-    p = flow
+    const answer = flow
       ? api.auth.exchange({ code, verifier: flow.verifier }).then((result) => ({ result, redirect: flow.redirect }))
       : Promise.reject(new Error(NOT_STARTED_HERE));
     // Kept until sign-in completes: the screen can remount while the code is still in the address.
-    exchanges.set(code, p);
+    entry = { session: captureSession(), answer };
+    exchanges.set(code, entry);
   }
-  return p;
+  return entry;
 }
 
 /** Who is signed in on this device right now, if anyone. A 401 means nobody. */
@@ -85,8 +92,9 @@ export function AuthCallbackPage() {
 
   const exchange = () => {
     setStep({ kind: "exchanging" });
-    const session = captureSession();
-    exchangeOnce(code)
+    // A remount reuses the exchange already out, so check the session that sent it, not this screen's.
+    const { session, answer } = exchangeOnce(code);
+    answer
       .then(({ result, redirect }) => {
         // The server address (or who is signed in) changed meanwhile: this answer is for a session no longer here.
         if (!isCurrentSession(session)) {
@@ -132,9 +140,10 @@ export function AuthCallbackPage() {
     setStep({ kind: "exchanging" });
     const session = captureSession();
     // A 401 from the logout ends this same session (in lib/api.ts); that counts as signed out, not as a change.
-    let endedHere = false;
+    // The signed-out session that follows is then the one that must still be here afterwards.
+    let afterEnd: SessionTicket | null = null;
     const off = onSignedOut((_reason, ended) => {
-      if (ended.generation === session.generation) endedHere = true;
+      if (ended.generation === session.generation) afterEnd = captureSession();
     });
     try {
       await api.auth.logout();
@@ -147,7 +156,7 @@ export function AuthCallbackPage() {
       off();
     }
     // Someone else signed in, or the server changed, while this waited: not ours to end or replace.
-    if (!endedHere && !isCurrentSession(session)) {
+    if (!isCurrentSession(afterEnd ?? session)) {
       exchanges.delete(code);
       setStep({ kind: "error", message: signInError(new SessionChangedError()), toApp: true });
       return;

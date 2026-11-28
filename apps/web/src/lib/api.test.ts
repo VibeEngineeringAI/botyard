@@ -228,4 +228,27 @@ describe("auth, users, compaction routes", () => {
     expect(safeRedirect("/sign-in")).toBe("/chats");
     expect(safeRedirect(undefined)).toBe("/chats");
   });
+
+  it("refuses redirects that a URL parser would turn into another site", () => {
+    for (const value of [
+      "/\t/evil.example.com",
+      "/\n/evil.example.com",
+      "/\r/evil.example.com",
+      "/.//evil.example.com",
+      "/%2e//evil.example.com",
+      "/a/..//evil.example.com",
+      "/\\evil.example.com",
+      "/./\\evil.example.com",
+      "/chats\\..\\..\\/evil.example.com",
+      "/\u0000/evil.example.com",
+    ]) {
+      expect(safeRedirect(value), JSON.stringify(value)).toBe("/chats");
+    }
+    // Screens that need no session are refused however their path is spelled.
+    expect(safeRedirect("/./sign-in")).toBe("/chats");
+    expect(safeRedirect("/x/../auth?code=1")).toBe("/chats");
+    // Ordinary paths keep their query and hash.
+    expect(safeRedirect("/chats?tab=inbox#m1")).toBe("/chats?tab=inbox#m1");
+    expect(safeRedirect("/%2F/x")).toBe("/%2F/x");
+  });
 });
