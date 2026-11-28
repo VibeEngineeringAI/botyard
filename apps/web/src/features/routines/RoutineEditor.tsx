@@ -6,12 +6,13 @@ import { ApiError, api, errorMessage, type List } from "../../lib/api.ts";
 import { clockTime } from "../../lib/format.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { Button, Dialog, ErrorState, Field, Icon, Input, ListSkeleton, PageHeader, Pill, SectionLabel, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
+import { Button, Dialog, Field, Icon, Input, PageHeader, Pill, SectionLabel, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
 import { useBotMap } from "../computers/hooks.ts";
 import { BackToList } from "./AutomationColumn.tsx";
 import { CronField, type CronValidity } from "./CronField.tsx";
+import { DetailQueryState } from "./DetailQueryState.tsx";
 import { createKeys, createRoutine } from "./createRoutine.ts";
 import { browserTimeZone, newIdempotencyKey, outcomeUnknown, runRoutineNow, unconfirmedRuns, updateRoutine, useRoutineDetail, useUnconfirmedRuns, type RunPress } from "./model.ts";
 import { OthersItemNote, useOwnership } from "./ownership.tsx";
@@ -134,24 +135,14 @@ export function validateDraft(d: RoutineDraft, cron: CronValidity, promptHidden 
 /** /routines/$routineId */
 export function RoutineDetailPage() {
   const { routineId } = useParams({ strict: false }) as { routineId: string };
+  // useRoutineDetail keeps the cached routine from going backwards; DetailQueryState keeps the editor
+  // (and its unsaved edits) through a failed background refresh.
   const query = useRoutineDetail(routineId);
-  if (query.isPending) {
-    return (
-      <main className="flex min-w-0 flex-1 flex-col bg-ground">
-        <PageHeader title="Routine" leading={<BackToList to="/routines" label="All routines" />} />
-        <ListSkeleton rows={3} />
-      </main>
-    );
-  }
-  if (query.error || !query.data) {
-    return (
-      <main className="flex min-w-0 flex-1 flex-col bg-ground">
-        <PageHeader title="Routine" leading={<BackToList to="/routines" label="All routines" />} />
-        <ErrorState message={errorMessage(query.error)} onRetry={() => void query.refetch()} />
-      </main>
-    );
-  }
-  return <RoutineEditor key={query.data.id} routine={query.data} />;
+  return (
+    <DetailQueryState query={query} title="Routine" back={{ to: "/routines", label: "All routines" }} noun="routine">
+      {(routine) => <RoutineEditor key={routine.id} routine={routine} />}
+    </DetailQueryState>
+  );
 }
 
 /** /routines/new */

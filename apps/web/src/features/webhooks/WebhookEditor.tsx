@@ -5,13 +5,14 @@ import type { PublicWebhookEndpoint, WebhookInput } from "@botyard/core";
 import { api, errorMessage, type List } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { Button, Dialog, ErrorState, Field, Icon, Input, ListSkeleton, PageHeader, Pill, SectionLabel, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
+import { Button, Dialog, Field, Icon, Input, PageHeader, Pill, SectionLabel, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
 import { CopyButton } from "../../ui/CopyButton.tsx";
 import { DurationInput } from "../../ui/DurationInput.tsx";
 import { useBotMap } from "../computers/hooks.ts";
 import { BackToList } from "../routines/AutomationColumn.tsx";
+import { DetailQueryState } from "../routines/DetailQueryState.tsx";
 import { CurlExample } from "./CurlExample.tsx";
 import { Deliveries } from "./Deliveries.tsx";
 import { SCHEMES, draftFrom, forgetSecret, peekSecret, stashSecret, toInput, validateEndpoint, type EndpointDraft, type KeySource, type Scheme } from "./model.ts";
@@ -24,15 +25,11 @@ import { activeBots } from "../bots/archive.tsx";
 export function WebhookDetailPage() {
   const { endpointId } = useParams({ strict: false }) as { endpointId: string };
   const query = useQuery({ queryKey: qk.webhooks.detail(endpointId), queryFn: () => api.webhooks.get(endpointId) });
-  if (query.isPending || query.error || !query.data) {
-    return (
-      <main className="flex min-w-0 flex-1 flex-col bg-ground">
-        <PageHeader title="Webhook endpoint" leading={<BackToList to="/webhooks" label="All endpoints" />} />
-        {query.isPending ? <ListSkeleton rows={3} /> : <ErrorState message={errorMessage(query.error)} onRetry={() => void query.refetch()} />}
-      </main>
-    );
-  }
-  return <WebhookEditor key={query.data.id} endpoint={query.data} />;
+  return (
+    <DetailQueryState query={query} title="Webhook endpoint" back={{ to: "/webhooks", label: "All endpoints" }} noun="endpoint">
+      {(endpoint) => <WebhookEditor key={endpoint.id} endpoint={endpoint} />}
+    </DetailQueryState>
+  );
 }
 
 /** /webhooks/new */
