@@ -1,3 +1,4 @@
+import { ApiError } from "../../lib/api.ts";
 import type { ChatPart } from "./types.ts";
 
 /**
@@ -85,6 +86,11 @@ export function toolStatus(v: ToolView): ToolStatus {
     default:
       return "running";
   }
+}
+
+/** The approvals route's answer when another tab or person decided first. */
+export function isAlreadyAnswered(error: unknown): boolean {
+  return error instanceof ApiError && error.code === "already_answered";
 }
 
 export const str = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);

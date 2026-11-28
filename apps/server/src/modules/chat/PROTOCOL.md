@@ -67,6 +67,11 @@ const transport = new DefaultChatTransport<BotyardUIMessage>({
 
 Body (`ChatRequest`): `{ id: string, message: { id, role: "user", parts }, mentions?: string[], useComputer?: boolean, whenBusy?: "steer" | "queue" | "refuse", detached?: boolean }`.
 `whenBusy` says what happens when a bot is already answering (default `steer`; §15).
+`useComputer: false` covers everything done for that message: the chat's bot answers without computer tools, and so
+does every bot that works on the message for it — a bot picked with @ in a direct chat (the pick stores the choice in
+`data-botyard-handoff`, so it holds whichever turn passes the message on; picks stored before have none and follow
+that turn), a bot the chat's bot asks with `message_bot`, and bots those ask in turn. Routines and webhooks are not
+affected: they run with the bot's computer as before.
 User message `parts` may contain `{ type: "text", text }` (required: at least one non-empty text part)
 and `{ type: "file", mediaType, url, filename? }` parts (whole message ≤ ~150 KB for now, else `413 too_large`;
 other part types are dropped). A file part's `url` must be a `data:` URL (the file itself, inside the message); any
@@ -85,6 +90,19 @@ local list (`setMessages(items.map(toUI))`); the assistant message keeps the id 
   parser (`eventsource-parser`) skips them, and a hand-written reader must skip lines that start with `:` too. A client
   may treat a stream that stays silent for 45 seconds as dead.
 - `202` — a bot was already answering, and the message was accepted for it: JSON `{ waiting: Message }`, no stream (§15).
+  Also the answer to a **resend**: the same `message.id` from the same person again (a response that was lost). The
+  message is not stored or answered a second time; the response carries the header `Idempotent-Replayed: true` and the
+  message as it was accepted. The one exception is the Retry of a message whose answer failed with an error (nothing
+  but failed answers after it, and the notes of bots picked with @ that were asked for it): that is answered again,
+  under the resent `useComputer` and `mentions`, without a second copy. A client id is remembered for 7 days, per person
+  and conversation. A resend is not a new message: it never denies a tool call waiting for approval, and messages
+  waiting with that approval keep waiting.
+  Also the answer when the chat is idle but messages left waiting (with an approval this message walks past, or by a
+  server that went away) include one that chose differently about the computer: this message waits behind them, and
+  they are answered in the order sent (§15).
+- `409 client_id_reused` — that `message.id` was already sent by this person with different parts, `mentions`,
+  `useComputer` or `whenBusy`. Nothing is stored, nothing is confirmed, and a pending approval is left as it was; send
+  the edited message under a new id.
 - `400 invalid_request` (bad body / empty text), `400 read_only` (a `bot-dm` or `run` conversation: watch only),
   `404 not_found` (conversation, or every bot in it, is gone), `429 budget_exceeded` (the bot hit `maxDailyUsd` today;
   members read "<Bot> cannot answer more today.", admins the amount and where to change it), `400 invalid_attachment` (above),
@@ -511,7 +529,7 @@ answer, the turn continues with one more step instead of ending.
 
 `POST /api/chat` answers **`202 { waiting: Message }`** instead of a stream: the message as accepted, under a
 *waiting id* (`wait_…`), with `createdAt` (the time it was sent), the usual `data-botyard-client-id` part and
-`{ type: "data-botyard-waiting", data: { mode: "steer" | "queue", addressed: string[] } }`. `message.created` is
+`{ type: "data-botyard-waiting", data: { mode: "steer" | "queue", addressed: string[], ownTurn?: true } }`. `message.created` is
 published with that id, and the messages route lists it under `waiting` until a turn takes it. Show it at once, after
 the newest message, as sent but not yet read.
 
@@ -522,6 +540,15 @@ the newest message, as sent but not yet read.
 | `steer` (default) | the bot reads it at its next step |
 | `queue` | the bot reads it after it has finished its current answer (its next reply with no tool call), then continues in the same turn |
 | `refuse` | `409 turn_in_progress`, nothing is stored (for scripts that want one request per turn) |
+
+**A different choice about the computer.** The tools of a running turn are fixed. A message for the answering bot
+whose `useComputer` differs from that turn's (the choice it was started with, even when that bot has no computer: the
+choice also covers the bots it asks) is not handed to it: it waits and is answered in a turn of its own (with
+or without the computer, as it asked) once the current one ends, and so is every later message for that bot, so they
+are answered in the order they were sent. Such messages carry `ownTurn: true` in `data-botyard-waiting`, in the `202`
+and in the `waiting` list (which says what the turn running *now* will do: refetch on `message.created` and
+`bot.working`). Say so instead of "at its next step". Waiting messages that agree with each other are answered
+together; a run of them that chose differently starts the next round.
 
 `detached: true` (request body) asks for the `202` whatever the chat is doing: a client that believes a bot is
 answering (it may have just finished) reads no stream. If the chat is idle the message is taken as if a turn had
