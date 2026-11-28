@@ -6,7 +6,8 @@
 #
 #   BOTYARD_DOCUMENTS=... BOTYARD_OBJECTS=... scripts/smoke-cycle.sh <label> [--wipe-disks]
 #
-# Needs BOTYARD_PORT (default 8811) and BOTYARD_DATA_DIR. Logs go to <data dir>/<label>-*.log.
+# Needs BOTYARD_PORT (default 8811) and BOTYARD_DATA_DIR (a relative path is taken from
+# the directory you run this in, for the server too). Logs go to <data dir>/<label>-*.log.
 set -euo pipefail
 label=${1:?Usage: scripts/smoke-cycle.sh <label> [--wipe-disks]}
 wipe=${2:-}
@@ -14,9 +15,10 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 port=${BOTYARD_PORT:-8811}
 data=${BOTYARD_DATA_DIR:?Set BOTYARD_DATA_DIR}
 export BOTYARD_PORT=$port
-# The smoke test expects the sample bots on a fresh store.
-export BOTYARD_SEED=${BOTYARD_SEED:-on}
 mkdir -p "$data"
+# The server runs in apps/server; give it the same absolute path this script writes to and wipes.
+data=$(cd "$data" && pwd -P)
+export BOTYARD_DATA_DIR=$data
 # The server creates this admin on first start and the smoke test signs in with it.
 # The password is kept next to the data so a second cycle on the same stores still signs in.
 export BOTYARD_ADMIN_EMAIL=${BOTYARD_ADMIN_EMAIL:-smoke-admin@botyard.test}
@@ -61,10 +63,20 @@ trap stop EXIT
 start first
 node "$root/scripts/smoke.mjs" "$url" --state "$data/$label-state.json"
 stop
+check_args=()
 if [[ $wipe == --wipe-disks ]]; then
+  computer=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).computerId ?? "")' "$data/$label-state.json")
+  disk_dir="$data/computers/$computer"
+  # Deleting a directory the server never used would make the restore check meaningless.
+  if [[ -z $computer || ! -d $disk_dir || -z $(ls -A "$disk_dir") ]]; then
+    echo "The computer's local disk is not in $disk_dir, so there is nothing to wipe. Is the server using another data dir?" >&2
+    exit 1
+  fi
   rm -rf "$data/computers"
-  echo "Deleted the local computer disks in $data/computers."
+  [[ ! -e $data/computers ]] || { echo "Could not delete $data/computers." >&2; exit 1; }
+  echo "Deleted the local computer disks in $data/computers (including $computer)."
+  check_args=(--expect-restore)
 fi
 start second
-node "$root/scripts/smoke.mjs" "$url" --check "$data/$label-state.json"
+node "$root/scripts/smoke.mjs" "$url" --check "$data/$label-state.json" "${check_args[@]}"
 stop

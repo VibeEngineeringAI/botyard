@@ -5,28 +5,59 @@ Everything below was run on Linux (Node 26.8.1, pnpm 12) on 2026-11-25.
 ## Host prerequisites
 
 - **Node 26** (`package.json` allows ≥ 24; only 26 was tested) and **pnpm** (`packageManager` in `package.json`).
-- **`mkfs.ext4`, `e2fsck` and `resize2fs`** (e2fsprogs) on `PATH` for real computers: the coordinator formats each bot's data disk and grows it when the bot's disk size is raised. Computers are [unkernel](https://github.com/pithings/unkernel) VMs (Linux compiled to WebAssembly), so no KVM or root is needed.
-- **Docker** and `curl` for the cloud emulators. **`openssl`** for the Cosmos DB emulator certificate.
+- **`openssl`** (or Node) to generate `BOTYARD_SECRET_KEY`, and for the Cosmos DB emulator certificate.
+- **`mkfs.ext4`, `e2fsck` and `resize2fs`** (e2fsprogs) on `PATH` for real computers: the coordinator formats each bot's data disk and grows it when the bot's disk size is raised. Computers are [unkernel](https://github.com/pithings/unkernel) VMs (Linux compiled to WebAssembly), so no KVM or root is needed. Without e2fsprogs, start the server with `BOTYARD_COMPUTERS=mock`.
+- **Docker** and `curl` for the cloud emulators.
+- **A `.tmp/` directory in the repository** for the commands below that write there (`TMPDIR=$PWD/.tmp` for the tests, the smoke state, the Cosmos certificate, Alpine build inputs). It is gitignored and a fresh clone does not have it: run `mkdir -p .tmp` once. A `TMPDIR` that does not exist makes every test that creates a temporary directory fail with `ENOENT`.
 
-## Run the server locally
+## First run: from an empty data dir to signing in
+
+The server answers only the API (`/api`, `/hooks`); `http://localhost:8787/` in a browser shows only a JSON error. The web app is a separate Vite build. For development the Vite dev server serves it on `http://localhost:5181` and proxies `/api` and `/hooks` to the server, and the server must trust that origin or it refuses the sign-in and setup requests the page sends. From the repository root:
 
 ```bash
 pnpm install
-export BOTYARD_SECRET_KEY=$(openssl rand -hex 32)   # required; keep the same value across restarts
-pnpm --filter @botyard/server start   # or: pnpm dev:server
+mkdir -p .tmp
+
+# Once: a secret key that stays the same across restarts (losing it makes stored provider keys and webhook secrets unreadable).
+mkdir -p ~/.config/botyard
+[ -s ~/.config/botyard/secret-key ] || (umask 077 && openssl rand -hex 32 > ~/.config/botyard/secret-key)
+
+export BOTYARD_SECRET_KEY="$(cat ~/.config/botyard/secret-key)"
+export BOTYARD_TRUSTED_ORIGINS=http://localhost:5181   # the web app's origin; without it sign-in and setup answer 403
+pnpm dev                                               # server on :8787 and web app on :5181, in one terminal
 ```
 
-The server refuses to start without `BOTYARD_SECRET_KEY` unless `BOTYARD_DOCUMENTS=memory`. Store the key with your other secrets: a new key makes the stored provider keys and webhook secrets unreadable. With the Vite dev server (`pnpm dev`), also set `BOTYARD_TRUSTED_ORIGINS=http://localhost:5181` so the browser can sign in.
-
-It listens on `http://localhost:8787`, stores documents in SQLite and objects on disk under `apps/server/.data`, creates the key-less demo model provider (no bots: create your own, or start with `BOTYARD_SEED=on` for four sample bots) and runs real computers. `SIGTERM`/`SIGINT` stops it cleanly: running computers are snapshotted to the object store first. The server exits 30 seconds after the signal whatever is still going on; a computer whose snapshot was not finished by then keeps its disk in the data dir and boots from it next time.
-
-On first start there are no accounts. Either set `BOTYARD_ADMIN_EMAIL` and `BOTYARD_ADMIN_PASSWORD` (the admin is created at startup, once), or look for this line in the server log and enter the code in the app's setup screen (`POST /api/auth/setup`):
+Open `http://localhost:5181`. On a workspace without accounts it goes to the setup screen, which asks for your name, email, a password (at least 10 characters) and the one-time setup code from the server's output:
 
 ```
 [auth] No accounts exist yet. Create the first admin in the app with this one-time setup code: ABCDE-FGHJK-MNPQR-STVWX
 ```
 
-Each process that starts before setup prints its own code; any of them works until the first admin exists. Only a hash of the code is stored.
+Setup signs you in as the first admin. From then on the same page shows the sign-in screen. Each process that starts before setup prints its own code; the five most recent codes work until the first admin exists, so use one from the latest start. Only a hash of the code is stored.
+
+**Skipping the code.** Set the first admin's credentials in the environment instead, before the first start (they are ignored once any account exists):
+
+```bash
+export BOTYARD_ADMIN_EMAIL=admin@example.org BOTYARD_ADMIN_PASSWORD='a long password'
+pnpm dev
+```
+
+and sign in at `http://localhost:5181` with them. The same variables let `scripts/smoke.mjs` sign in (see [Smoke test](#smoke-test)).
+
+**Setup without a browser.** `curl` sends no `Origin`, so the API accepts setup from it without a trusted origin, but this only creates the account; to use it in a browser you still need the web app and `BOTYARD_TRUSTED_ORIGINS` as above.
+
+```bash
+curl -sS -X POST http://localhost:8787/api/auth/setup -H 'content-type: application/json' \
+  -d '{"code":"ABCDE-FGHJK-MNPQR-STVWX","email":"admin@example.org","name":"Admin","password":"a long password"}'
+```
+
+### What the server does
+
+`pnpm dev` runs `pnpm dev:server` (the server, restarted on code changes) and `pnpm dev:web` together; either can be run alone, and `pnpm --filter @botyard/server start` runs the server without watching. The server refuses to start without `BOTYARD_SECRET_KEY` unless `BOTYARD_DOCUMENTS=memory`.
+
+It listens on `http://localhost:8787`, stores documents in SQLite and objects on disk under `apps/server/.data` (pnpm runs it in `apps/server`; set `BOTYARD_DATA_DIR` to an absolute path to put them elsewhere), creates the key-less demo model provider (no bots: the Chats page offers "Create your first bot", or start with `BOTYARD_SEED=on` for four sample bots) and runs real computers. `SIGTERM`/`SIGINT` stops it cleanly: running computers are snapshotted to the object store first. The server exits 30 seconds after the signal whatever is still going on; a computer whose snapshot was not finished by then keeps its disk in the data dir and boots from it next time.
+
+To serve the web app without Vite's dev server, build it (`pnpm --filter @botyard/web build`) and serve `apps/web/dist` from the server's own origin behind a reverse proxy that sends `/api` and `/hooks` to the server, with `BOTYARD_PUBLIC_URL` set to the URL people open (see [Headers for the web build](#headers-for-the-web-build)). `pnpm --filter @botyard/web preview` serves the build on `:5181` with the same proxy and needs the same `BOTYARD_TRUSTED_ORIGINS`.
 
 ## Environment
 
@@ -253,15 +284,15 @@ Limits are counted in expiring documents, so they hold across processes; past on
 
 ### Storage
 
-Pick a driver with `BOTYARD_DOCUMENTS` and `BOTYARD_OBJECTS` (independently). Each package's README lists every variable and the IAM/role setup.
+Pick a driver with `BOTYARD_DOCUMENTS` and `BOTYARD_OBJECTS` (independently). Each package's README lists every variable and the IAM/role setup. The examples below `export` the variables, so run them in the shell that then starts the server (`pnpm dev` or `pnpm --filter @botyard/server start`), or put the assignments in front of that command on the same line. Bare `NAME=value` lines on their own only set shell variables the server never sees, and it starts on SQLite and local files without saying so; the startup line `Botyard listening on … {"documents":…,"objects":…}` shows which drivers it picked.
 
 **Local** (default) — `BOTYARD_DOCUMENTS=sqlite BOTYARD_OBJECTS=fs`, files under `BOTYARD_DATA_DIR`. `memory` is also accepted for both (lost on restart).
 
 **AWS** — DynamoDB + S3 ([packages/storage-aws/README.md](../packages/storage-aws/README.md)):
 
 ```bash
-BOTYARD_DOCUMENTS=dynamodb BOTYARD_OBJECTS=s3 AWS_REGION=us-east-1 \
-BOTYARD_DYNAMODB_TABLE=botyard BOTYARD_S3_BUCKET=my-botyard-bucket
+export BOTYARD_DOCUMENTS=dynamodb BOTYARD_OBJECTS=s3 AWS_REGION=us-east-1 \
+  BOTYARD_DYNAMODB_TABLE=botyard BOTYARD_S3_BUCKET=my-botyard-bucket
 # optional: BOTYARD_DYNAMODB_CREATE_TABLE=1, BOTYARD_S3_CREATE_BUCKET=1, BOTYARD_S3_PREFIX,
 #           BOTYARD_DYNAMODB_ENDPOINT, BOTYARD_S3_ENDPOINT, BOTYARD_S3_FORCE_PATH_STYLE=1 (MinIO)
 ```
@@ -269,7 +300,7 @@ BOTYARD_DYNAMODB_TABLE=botyard BOTYARD_S3_BUCKET=my-botyard-bucket
 **Google Cloud** — Firestore + Cloud Storage ([packages/storage-gcp/README.md](../packages/storage-gcp/README.md)); credentials from ADC:
 
 ```bash
-BOTYARD_DOCUMENTS=firestore BOTYARD_OBJECTS=gcs GOOGLE_CLOUD_PROJECT=my-project BOTYARD_GCS_BUCKET=my-botyard-bucket
+export BOTYARD_DOCUMENTS=firestore BOTYARD_OBJECTS=gcs GOOGLE_CLOUD_PROJECT=my-project BOTYARD_GCS_BUCKET=my-botyard-bucket
 # optional: BOTYARD_FIRESTORE_COLLECTION, BOTYARD_FIRESTORE_DATABASE, BOTYARD_GCS_PREFIX,
 #           FIRESTORE_EMULATOR_HOST, STORAGE_EMULATOR_HOST (emulators)
 ```
@@ -279,9 +310,9 @@ Against the emulators the Google auth library logs a harmless `MetadataLookupWar
 **Azure** — Cosmos DB + Blob Storage ([packages/storage-azure/README.md](../packages/storage-azure/README.md)):
 
 ```bash
-BOTYARD_DOCUMENTS=cosmos BOTYARD_OBJECTS=azure-blob \
-BOTYARD_COSMOS_ENDPOINT=https://my-account.documents.azure.com BOTYARD_COSMOS_KEY=... \
-BOTYARD_AZURE_STORAGE_CONNECTION_STRING='...' BOTYARD_AZURE_BLOB_CONTAINER=botyard
+export BOTYARD_DOCUMENTS=cosmos BOTYARD_OBJECTS=azure-blob \
+  BOTYARD_COSMOS_ENDPOINT=https://my-account.documents.azure.com BOTYARD_COSMOS_KEY=... \
+  BOTYARD_AZURE_STORAGE_CONNECTION_STRING='...' BOTYARD_AZURE_BLOB_CONTAINER=botyard
 # optional: BOTYARD_COSMOS_CREATE=1, BOTYARD_AZURE_BLOB_CREATE=1, BOTYARD_COSMOS_DATABASE, BOTYARD_COSMOS_CONTAINER,
 #           BOTYARD_AZURE_STORAGE_ACCOUNT_URL (managed identity instead of a connection string)
 ```
@@ -291,6 +322,7 @@ The blob container must exist unless `BOTYARD_AZURE_BLOB_CREATE=1`. `POST /api/s
 ## Tests
 
 ```bash
+mkdir -p .tmp   # TMPDIR must exist
 TMPDIR=$PWD/.tmp pnpm -r --workspace-concurrency=1 --filter '!@botyard/web' --filter '!@botyard/desktop' --filter '!@botyard/mobile' test
 pnpm -r --filter '!@botyard/web' --filter '!@botyard/desktop' --filter '!@botyard/mobile' typecheck
 ```
@@ -315,18 +347,30 @@ BOTYARD_TEST_VM=1 pnpm --filter @botyard/server exec vitest run src/modules/coor
 
 ## Smoke test
 
-`scripts/smoke.mjs` drives a running server through the main paths (health, bots, a provider and a bot with primary + fallback routing, streamed chat, a command on the bot's computer, messages, computers, a routine run, a GitHub-signed webhook sent twice, a marketplace install, the storage test) and exits non-zero on the first failure:
+`scripts/smoke.mjs` drives a running server through the main paths (health, bots, a provider and a bot with primary + fallback routing, streamed chat, a command on the bot's computer, messages, computers, a routine run, a GitHub-signed webhook sent twice, a marketplace install, the storage test) and exits non-zero on the first failure. It works on a brand-new workspace: it makes its own provider and bot and needs no sample bots, only the demo model provider the server creates on first start (so not `BOTYARD_SEED=off`):
 
 ```bash
-export BOTYARD_ADMIN_EMAIL=admin@example.org BOTYARD_ADMIN_PASSWORD='a long password'   # same values the server started with
-node scripts/smoke.mjs http://localhost:8787 [--state state.json]
-node scripts/smoke.mjs http://localhost:8787 --check state.json     # after a restart: everything is still there
-node scripts/smoke.mjs http://localhost:8787 --auth-only            # only sign-in and member checks, on an existing bot
+export BOTYARD_ADMIN_EMAIL=admin@example.org BOTYARD_ADMIN_PASSWORD='a long password'   # an admin of that server, e.g. the values it first started with
+node scripts/smoke.mjs http://localhost:8787                # one pass over the main paths
+node scripts/smoke.mjs http://localhost:8787 --auth-only    # only sign-in and member checks (makes a demo bot if there is none)
 ```
+
+To check that everything survives a restart, save the ids the first run created, restart the server on the same stores, and check them:
+
+```bash
+mkdir -p .tmp
+node scripts/smoke.mjs http://localhost:8787 --state .tmp/smoke-state.json
+# stop the server (SIGTERM), start it again with the same environment, then:
+node scripts/smoke.mjs http://localhost:8787 --check .tmp/smoke-state.json
+```
+
+Add `--expect-restore` to the `--check` command when the computer disks were deleted in between (`scripts/smoke-cycle.sh --wipe-disks` does all of this). The script refuses arguments it does not know, so a flag copied with its brackets from a usage line stops it instead of being ignored.
+
+**Which model answers the smoke bot.** The smoke bot pins a primary model on a provider that cannot be reached and the demo model as its fallback. On a fresh workspace the default model policy ("Standard") routes no models (unless an OpenRouter provider already existed when the workspace first needed a model, e.g. from `OPENROUTER_API_KEY` at first start, or an admin has since put models in it), so the bot's pinned routing is used as written: the primary fails and the demo fallback answers, which the script checks (`fellBack=true`). When the default policy does route chat to models, those answer and the pins are only a last resort; the script then skips the fallback check, and its checks that the reply names the bot and runs a command assume the demo model, so run it against a workspace without such a policy.
 
 It signs in as that admin (or uses `--token $BOTYARD_API_TOKEN` when no admin credentials are set) and also checks the account rules: anonymous callers get 401 and a terse health; a new member can list bots and chat, but no bot, message or stream chunk they receive carries `routing`, `modelPolicyId`, `pinnedTier`, `provider`, `model`, token counts or routing ids; the member gets 403 on providers, model profiles and policies, routing decisions, usage, users and settings, and 404 on the admin's conversation; the member sees computers without lease holders or hosts and gets `403 not_owner` force-stopping the admin's bot's computer; `logout-all` ends both of two sessions. It checks that the usage totals equal the sum of the stored routing decisions, and again after the restart. It also checks the security headers, that a command longer than 10 minutes is refused, that a webhook with a reused delivery id and another body gets `409 idempotency_key_conflict` and stored headers are redacted, and (with real VMs) that the computer cannot reach the metadata address, the host gateway or the server's LAN address.
 
-`scripts/smoke-cycle.sh <label> [--wipe-disks]` starts the server with the current environment (`BOTYARD_DATA_DIR` required, `BOTYARD_PORT` default 8811, admin credentials default to `smoke-admin@botyard.test` with a password kept in `<data dir>/<label>-admin-password`), runs the smoke test, stops it with SIGTERM, optionally deletes the local computer disks, starts it again and runs the persistence check. Example against the AWS emulators:
+`scripts/smoke-cycle.sh <label> [--wipe-disks]` starts the server with the current environment (`BOTYARD_DATA_DIR` required, `BOTYARD_PORT` default 8811, admin credentials default to `smoke-admin@botyard.test` with a password kept in `<data dir>/<label>-admin-password`), runs the smoke test, stops it with SIGTERM, optionally deletes the local computer disks, starts it again and runs the persistence check. A relative `BOTYARD_DATA_DIR` is resolved against the directory you run the script in and handed to the server as an absolute path, so the server (which runs in `apps/server`) and the wipe use the same directory; use a disposable one, not your real data dir. With `--wipe-disks` it first checks that the smoke bot's disk is in `<data dir>/computers/<id>/` (it stops if not, since deleting the wrong directory would prove nothing), deletes it, and the persistence check then fails unless the computer was restored from its snapshot after the first run (`smoke.mjs --check … --expect-restore`). Example against the AWS emulators:
 
 ```bash
 packages/storage-aws/scripts/emulators.sh up
