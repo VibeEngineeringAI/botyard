@@ -197,13 +197,17 @@ export class DynamoDocumentStore implements DocumentStore {
         ExpressionAttributeValues: values, ConsistentRead: true, ScanIndexForward: !options.reverse,
         ExclusiveStartKey: start, Limit: fetchLimit,
       })));
-      for (const row of page.Items ?? []) {
+      const rows = page.Items ?? [];
+      for (const row of rows) {
         if (row.sk!.S === upper) continue; // BETWEEN includes its upper bound.
         if (items.length === limit) return { items, cursor: encodeCursor(items[limit - 1]!.sk) };
         items.push(document<T>(row));
       }
-      // After filtering a partial page, avoid a request per expired row.
-      fetchLimit = Math.max(16, limit + 1 - items.length);
+      // Limit counts rows before the expiry filter. When this page skipped expired rows,
+      // more probably follow: ask for twice that many, up to 1000, so a run of n expired
+      // rows costs about log2(1000) + n / 1000 requests.
+      const expired = (page.ScannedCount ?? rows.length) - rows.length;
+      fetchLimit = Math.max(limit + 1 - items.length, Math.min(1000, 2 * expired));
       start = page.LastEvaluatedKey;
     } while (start && Object.keys(start).length);
     return { items };
