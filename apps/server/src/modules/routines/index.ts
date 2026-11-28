@@ -194,6 +194,22 @@ function createScheduler(ctx: AppContext, runs: ReturnType<typeof createRuns>) {
   };
 }
 
+const ManualRunBody = z.object({ idempotencyKey: z.string().optional(), routineUpdatedAt: z.number().optional() });
+
+/**
+ * The dedupe key of a manual run. A client sends one idempotency key per
+ * press of Run now and repeats it when it retries that press, so a retry after
+ * a lost response returns the first run instead of queuing a second. Keys are
+ * scoped to the person who sent them; without one every request is a new run.
+ */
+function manualRunKey(userId: string, key: string | undefined, now: number) {
+  if (key === undefined) return newId("manual", now);
+  if (!/^[\x21-\x7e]{1,200}$/.test(key)) {
+    throw new HttpError(400, "invalid_idempotency_key", "The idempotency key must be 1 to 200 printable characters without spaces.");
+  }
+  return `manual:${userId}:${key}`;
+}
+
 /** Routines one person may have. Each enabled schedule costs a poll and a bot run per occurrence. */
 function routineLimit(env: Record<string, string | undefined>): number {
   const raw = env.BOTYARD_MAX_ROUTINES_PER_PERSON;
@@ -312,7 +328,8 @@ const routines: ServerModule = {
       // to the newer version instead of overwriting that change with the old one.
       for (let attempt = 0; ; attempt++) {
         const doc = await ownedRoutine(ctx, c, c.req.param("id"));
-        const next: Routine = { ...doc.data, ...patch, updatedAt: ctx.now() };
+        // updatedAt is the version Run now checks, so every change moves it forward (also within one ms or behind a skewed clock).
+        const next: Routine = { ...doc.data, ...patch, updatedAt: Math.max(ctx.now(), doc.data.updatedAt + 1) };
         // Someone switched it on or off themselves: restoring the bot no longer decides it.
         // (An unchanged value resent with a save is not a choice.)
         if (patch.enabled !== undefined && patch.enabled !== doc.data.enabled) delete next.pausedByArchive;
@@ -338,8 +355,19 @@ const routines: ServerModule = {
     });
     app.post("/api/routines/:id/run", async (c) => {
       const { data } = await ownedRoutine(ctx, c, c.req.param("id"));
-      const { run } = await runs.submit(data, { trigger: "manual", dedupeKey: newId("manual", ctx.now()) });
-      return c.json(run, 202);
+      // The body may be absent (older clients). The header is accepted too, for same-origin and API callers;
+      // cross-origin apps use the body because CORS preflight allows only authorization and content-type.
+      // Read by content, not Content-Type: a key must never be dropped because of how the type was spelled.
+      const body = (await c.req.text()).trim() ? await readJson(c, ManualRunBody) : {};
+      const header = c.req.header("idempotency-key");
+      if (body.idempotencyKey !== undefined && header !== undefined && header !== body.idempotencyKey) {
+        throw new HttpError(400, "invalid_idempotency_key", "The idempotency key in the body and the Idempotency-Key header differ. Send one key.");
+      }
+      const dedupeKey = manualRunKey(viewerOf(c).userId, body.idempotencyKey ?? header, ctx.now());
+      const { run, created } = await runs.submit(data, { trigger: "manual", dedupeKey }, { ifUpdatedAt: body.routineUpdatedAt });
+      // A retry of the same press (lost response, double submit) gets the run it already queued.
+      if (!created) c.header("Idempotent-Replayed", "true");
+      return c.json(runView(viewerOf(c), data, run), 202);
     });
     app.get("/api/routines/:id/runs", async (c) => {
       const viewer = viewerOf(c);

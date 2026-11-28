@@ -1,8 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { useCallback, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Routine, RoutineInput, RoutinePatch, RoutineTrigger } from "@botyard/core";
-import { api, errorMessage, type List } from "../../lib/api.ts";
+import { ApiError, api, errorMessage, type List } from "../../lib/api.ts";
+import { clockTime } from "../../lib/format.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, Dialog, ErrorState, Field, Icon, Input, ListSkeleton, PageHeader, Pill, SectionLabel, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
@@ -12,7 +13,7 @@ import { useBotMap } from "../computers/hooks.ts";
 import { BackToList } from "./AutomationColumn.tsx";
 import { CronField, type CronValidity } from "./CronField.tsx";
 import { createKeys, createRoutine } from "./createRoutine.ts";
-import { browserTimeZone, updateRoutine, useRoutineDetail } from "./model.ts";
+import { browserTimeZone, newIdempotencyKey, outcomeUnknown, runRoutineNow, unconfirmedRuns, updateRoutine, useRoutineDetail, useUnconfirmedRuns, type RunPress } from "./model.ts";
 import { OthersItemNote, useOwnership } from "./ownership.tsx";
 import { RunHistory } from "./RunHistory.tsx";
 import { activeBots } from "../bots/archive.tsx";
@@ -102,6 +103,19 @@ export function editsAfterSave(edits: RoutineEdits, sent: RoutineDraft): Routine
   return out;
 }
 
+/**
+ * Whether Run now would run what the form shows: the saved routine with the
+ * same bot, prompt and trigger. Fields of a trigger type that is not selected,
+ * and `enabled` (manual runs ignore it), do not count.
+ */
+const runsAsShown = (a: RoutineDraft, b: RoutineDraft) => {
+  const strip = (d: RoutineDraft) => {
+    const { enabled: _enabled, ...input } = toInput(d);
+    return JSON.stringify(input);
+  };
+  return strip(a) === strip(b);
+};
+
 /** `promptHidden`: an admin editing someone else's routine whose instructions the server did not send. */
 export function validateDraft(d: RoutineDraft, cron: CronValidity, promptHidden = false): Partial<Record<keyof RoutineDraft, string>> {
   const e: Partial<Record<keyof RoutineDraft, string>> = {};
@@ -175,6 +189,7 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
   // Compared as a patch, so values the form hides (a schedule while the trigger is Manual) don't count.
   const changed = routine ? Object.keys(patchFrom(base, draft)).length > 0 : !same(draft, base);
   const dirty = !routine || changed;
+  const runHintId = useId();
   const { leaving, dialog } = useUnsavedChanges(changed, "Your unsaved routine changes will be lost.");
   const set = <K extends keyof RoutineDraft>(k: K, v: RoutineDraft[K]) => setEdits((e) => editField(e, { ...base, ...e }, k, v));
   const err = (k: keyof RoutineDraft) => (showErrors ? errors[k] : undefined);
@@ -212,14 +227,65 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
     },
     onError: (error, { draft: sent }) => createKey.failed(error, toInput(sent)),
   });
+  // Presses of Run now whose outcome is unknown (see `unconfirmedRuns`). Each keeps its
+  // idempotency key and the routine version it was pressed for. Run now repeats one only
+  // while that version is still the one on screen; otherwise Run now is a new run of what
+  // is shown, and the earlier press stays listed so it can be checked without starting it anew.
+  // A press is remembered before it is sent, so a reload or unmount while it is on its way keeps its key.
+  const allUnconfirmed = useUnconfirmedRuns();
+  const unconfirmed = allUnconfirmed.filter((press) => press.routineId === routine?.id);
+  // The version this editor shows, while it is mounted.
+  const shownVersion = useRef<number | undefined>(routine?.updatedAt);
+  shownVersion.current = routine?.updatedAt;
+  useEffect(() => {
+    const at = shownVersion;
+    return () => void (at.current = undefined);
+  }, []);
   const run = useMutation({
-    mutationFn: () => api.routines.run(routine!.id),
-    onSuccess: () => {
-      void client.invalidateQueries({ queryKey: qk.routines.runs(routine!.id) });
-      toast.success("Run queued.");
+    mutationFn: ({ press }: { press: RunPress; check: boolean }) => runRoutineNow(press),
+    // Same variables, so automatic retries carry the same key.
+    retry: (count, e) => outcomeUnknown(e) && count < 2,
+    retryDelay: (count) => 500 * 2 ** count,
+    onSuccess: (_run, { press, check }) => {
+      unconfirmedRuns.forget(press);
+      void client.invalidateQueries({ queryKey: qk.routines.runs(press.routineId) });
+      // The version shown when the answer arrives: newer than the press if the routine changed meanwhile.
+      // Once this editor is unmounted, what the page shows next comes from the cached detail.
+      const shown = shownVersion.current ?? client.getQueryData<Routine>(qk.routines.detail(press.routineId))?.updatedAt;
+      const sameVersion = press.routineUpdatedAt === shown;
+      toast.success(check || !sameVersion
+        ? `The run started at ${clockTime(press.at)} went through${sameVersion ? "" : ", with the version from before the routine last changed"}. It is in the run history.`
+        : "Run queued.");
     },
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e, { press, check }) => {
+      if (outcomeUnknown(e)) {
+        unconfirmedRuns.remember(press);
+        toast.error(errorMessage(e));
+        return;
+      }
+      unconfirmedRuns.forget(press);
+      const changed = e instanceof ApiError && e.code === "routine_changed";
+      // The page shows an older version than the server has: load the current one.
+      if (changed) void client.invalidateQueries({ queryKey: qk.routines.detail(press.routineId) });
+      toast.error(changed && check
+        ? `The run started at ${clockTime(press.at)} was not queued, and the routine has changed since. Press Run now to run the current version.`
+        : errorMessage(e));
+    },
   });
+  // Run now runs the saved routine by id. While the form shows something else, or a save is
+  // still on its way, it would run a version other than the one on screen.
+  const runBlocked = !!routine && (save.isPending || !runsAsShown(draft, base));
+  const isCurrent = (press: RunPress) => press.routineId === routine?.id && press.routineUpdatedAt === routine.updatedAt;
+  const runNow = () => {
+    const press = unconfirmed.find(isCurrent)
+      ?? { routineId: routine!.id, routineUpdatedAt: routine!.updatedAt, key: newIdempotencyKey(), at: Date.now() };
+    unconfirmedRuns.remember(press);
+    run.mutate({ press, check: false });
+  };
+  // The press on its way now is not shown as unconfirmed until its answer is missing.
+  const sending = run.isPending ? run.variables?.press.key : undefined;
+  const settled = unconfirmed.filter((press) => press.key !== sending);
+  const earlier = settled.filter((press) => !isCurrent(press));
   const remove = useMutation({
     mutationFn: () => api.routines.remove(routine!.id),
     onSuccess: () => {
@@ -269,7 +335,13 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
               </Pill>
             )}
             {routine && (
-              <Button icon={<Icon.Play size={14} />} loading={run.isPending} onClick={() => run.mutate()}>
+              <Button
+                icon={<Icon.Play size={14} />}
+                loading={run.isPending}
+                disabled={runBlocked}
+                aria-describedby={runBlocked ? runHintId : undefined}
+                onClick={runNow}
+              >
                 <span className="max-shell:sr-only">Run now</span>
               </Button>
             )}
@@ -289,6 +361,27 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
         }}
         className="grid w-full max-w-[1120px] grid-cols-1 items-start gap-5 p-4 shell:p-6 min-[1100px]:grid-cols-2"
       >
+        {routine && runBlocked && (
+          // Full width below the header rather than under the button, so narrow headers keep their room.
+          <p id={runHintId} role="status" className="m-0 text-[13px] text-subtle min-[1100px]:col-span-2">
+            {save.isPending ? "Saving. Run now runs this version once it is saved." : "Save changes to run this version. Run now runs the saved routine."}
+          </p>
+        )}
+        {routine && settled.some(isCurrent) && (
+          <p role="status" className="m-0 text-[13px] text-subtle min-[1100px]:col-span-2">
+            The last Run now could not be confirmed. Pressing Run now again retries it and does not start a second run.
+          </p>
+        )}
+        {earlier.map((press) => (
+          <div key={press.key} role="status" className="flex flex-wrap items-center gap-2 text-[13px] text-subtle min-[1100px]:col-span-2">
+            <span className="min-w-0 flex-1">
+              The run started at {clockTime(press.at)} could not be confirmed, and the routine has changed since. Run now runs the version shown here.
+            </span>
+            <Button size="sm" disabled={run.isPending} onClick={() => run.mutate({ press, check: true })}>
+              Check earlier run
+            </Button>
+          </div>
+        ))}
         {routine && owner.othersItem && (
           <div className="min-[1100px]:col-span-2">
             <OthersItemNote creator={owner.creator} kind="routine" />
