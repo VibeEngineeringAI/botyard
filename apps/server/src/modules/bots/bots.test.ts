@@ -1,15 +1,19 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BotGlyph, ComputerSpec, MemoryDocumentStore, keys, type Bot, type Conversation, type Provider } from "@botyard/core";
+import { BotGlyph, ComputerSpec, INBOX_WORKSPACE, MemoryDocumentStore, keys, type Bot, Conversation, type Provider } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import { providersFor } from "./provider-store.ts";
 import botsModule from "./index.ts";
+import chatModule from "../chat/index.ts";
+import { backfillInbox, retryDeliveries } from "../chat/maintenance.ts";
+import { workPrefix } from "../chat/inbox.ts";
+import { createConversation } from "../chat/store.ts";
 
 const apps: BotyardApp[] = [];
 const secret = "sk-private-fixture-never-echo";
 let time = 1_700_000_000_000;
-async function start(env: Record<string, string> = { BOTYARD_SEED: "off" }, docs?: MemoryDocumentStore) {
-  const instance = await createTestApp({ modules: [botsModule], now: () => time, config: { env }, docs: docs ?? new MemoryDocumentStore(), silent: false });
+async function start(env: Record<string, string> = { BOTYARD_SEED: "off" }, docs?: MemoryDocumentStore, modules = [botsModule]) {
+  const instance = await createTestApp({ modules, now: () => time, config: { env }, docs: docs ?? new MemoryDocumentStore(), silent: false });
   apps.push(instance);
   async function call(method: string, path: string, body?: unknown, status = 200) {
     const res = await instance.app.request("/api/" + path, {
@@ -340,6 +344,114 @@ describe("first run", () => {
     const before = await docs.query(keys.workspace);
     await start({ BOTYARD_SEED: "on" }, docs);
     expect(await docs.query(keys.workspace)).toEqual(before);
+  });
+});
+
+describe("sample chats in the shared inbox", () => {
+  const withChat = (env: Record<string, string>, docs: MemoryDocumentStore) => start(env, docs, [botsModule, chatModule]);
+  const sharedIds = async (call: Awaited<ReturnType<typeof start>>["call"]) =>
+    ((await call("GET", "conversations?shared=1&limit=50")).items as Conversation[]).map(c => c.id).sort();
+  const samples = ["conv_atlas", "conv_juno", "conv_launch", "conv_pike", "conv_wren"];
+
+  it("lists them when the inbox backfill finished before the team was seeded, keeps existing chats, and survives restarts", async () => {
+    const docs = new MemoryDocumentStore();
+    const off = await withChat({ BOTYARD_SEED: "off" }, docs);
+    await backfillInbox(off.ctx);
+    expect((await docs.get<{ done?: boolean }>(keys.workspace, keys.inboxBackfill))?.data.done).toBe(true);
+    const existing = await createConversation(off.ctx, { kind: "group", botIds: [], title: "Existing" });
+    await off.close();
+
+    time++;
+    const on = await withChat({ BOTYARD_SEED: "on" }, docs);
+    expect((await on.call("GET", "bots")).items).toHaveLength(4);
+    expect(await sharedIds(on.call)).toEqual([...samples, existing.id].sort());
+    expect((await docs.query(keys.workspace, { prefix: workPrefix })).items).toEqual([]);
+    const inbox = await docs.query(keys.inbox(INBOX_WORKSPACE));
+    await on.close();
+
+    time++;
+    const again = await withChat({ BOTYARD_SEED: "on" }, docs);
+    expect(await sharedIds(again.call)).toEqual([...samples, existing.id].sort());
+    expect(await docs.query(keys.inbox(INBOX_WORKSPACE))).toEqual(inbox);
+  });
+
+  it("lists them once when several servers seed at the same time", async () => {
+    const docs = new MemoryDocumentStore();
+    await backfillInbox((await withChat({ BOTYARD_SEED: "off" }, docs)).ctx);
+    const [a] = await Promise.all([withChat({ BOTYARD_SEED: "on" }, docs), withChat({ BOTYARD_SEED: "on" }, docs)]);
+    expect(await sharedIds(a.call)).toEqual(samples);
+    expect((await docs.query(keys.inbox(INBOX_WORKSPACE), { prefix: "act#" })).items).toHaveLength(5);
+    expect((await docs.query(keys.workspace, { prefix: workPrefix })).items).toEqual([]);
+  });
+
+  it("delivers them later when the first delivery fails", async () => {
+    const docs = new MemoryDocumentStore();
+    await backfillInbox((await withChat({ BOTYARD_SEED: "off" }, docs)).ctx);
+    const transact = docs.transact.bind(docs);
+    const spy = vi.spyOn(docs, "transact").mockImplementation(async (pk, ops) => {
+      if (pk === keys.inbox(INBOX_WORKSPACE)) throw new Error("Inbox unavailable");
+      return transact(pk, ops);
+    });
+    const on = await withChat({ BOTYARD_SEED: "on" }, docs);
+    expect((await docs.query(keys.workspace, { prefix: workPrefix })).items).toHaveLength(5);
+    spy.mockRestore();
+    await retryDeliveries(on.ctx);
+    expect(await sharedIds(on.call)).toEqual(samples);
+    expect((await docs.query(keys.workspace, { prefix: workPrefix })).items).toEqual([]);
+  });
+
+  it("repairs a store the old seed left unlisted, once, keeping removed samples removed and other inbox rows as they were", async () => {
+    const docs = new MemoryDocumentStore();
+    const first = await withChat({ BOTYARD_SEED: "off" }, docs);
+    await backfillInbox(first.ctx);
+    const shared = await createConversation(first.ctx, { kind: "group", botIds: [], title: "Shared" });
+    const personal = await createConversation(first.ctx, { kind: "group", botIds: [], title: "Mine", ownerId: "alice" });
+    await first.close();
+    // What the old seed wrote: the records, with no inbox work.
+    time++;
+    const sample = (id: string, kind: "direct" | "group", botIds: string[]) =>
+      docs.put(keys.workspace, keys.conversation(id), Conversation.parse({ id, kind, title: id, botIds, createdAt: time, updatedAt: time }));
+    for (const name of ["atlas", "juno", "pike"]) await sample("conv_" + name, "direct", ["bot_" + name]);
+    await sample("conv_launch", "group", ["bot_atlas"]);
+    // conv_wren was deleted by someone; a later edit bumped conv_juno's version and activity.
+    const juno = (await docs.get<Conversation>(keys.workspace, keys.conversation("conv_juno")))!;
+    await docs.put(keys.workspace, juno.sk, { ...juno.data, lastMessageAt: time + 5 }, { condition: { version: juno.version } });
+    // An existing entry keeps its read state.
+    const entrySk = keys.inboxEntry(shared.id);
+    const entry = (await docs.get<{ readAt?: number }>(keys.inbox(INBOX_WORKSPACE), entrySk))!;
+    await docs.put(entry.pk, entrySk, { ...entry.data, readAt: 42 }, { condition: { version: entry.version } });
+    const personalInbox = await docs.query(keys.inbox("alice"));
+
+    const repaired = await withChat({}, docs);
+    expect(await sharedIds(repaired.call)).toEqual(["conv_atlas", "conv_juno", "conv_launch", "conv_pike", shared.id].sort());
+    expect((await docs.get(keys.workspace, keys.conversation("conv_wren")))).toBeNull();
+    expect((await docs.get<{ readAt?: number }>(keys.inbox(INBOX_WORKSPACE), entrySk))!.data.readAt).toBe(42);
+    expect((await docs.get<{ activitySk: string; revision: number }>(keys.inbox(INBOX_WORKSPACE), keys.inboxEntry("conv_juno")))!.data)
+      .toMatchObject({ activitySk: keys.inboxActivity("chat", time + 5, "conv_juno"), revision: 2 });
+    expect(await docs.query(keys.inbox("alice"))).toEqual(personalInbox);
+    expect(personal.ownerId).toBe("alice");
+    expect((await docs.query(keys.workspace, { prefix: workPrefix })).items).toEqual([]);
+    const inbox = await docs.query(keys.inbox(INBOX_WORKSPACE));
+    await repaired.close();
+
+    time++;
+    const again = await withChat({ BOTYARD_SEED: "on" }, docs);
+    expect(await docs.query(keys.inbox(INBOX_WORKSPACE))).toEqual(inbox);
+    expect((await again.call("GET", "bots")).items).toEqual([]);
+  });
+
+  it("leaves a workspace that did not opt in alone", async () => {
+    const docs = new MemoryDocumentStore();
+    const first = await withChat({}, docs);
+    await backfillInbox(first.ctx);
+    // Chat maintenance keeps its own progress records; compare everything else.
+    const records = async () => (await docs.query(keys.workspace)).items.filter(doc => !doc.sk.startsWith("inbox#"));
+    const before = await records();
+    time++;
+    const on = await withChat({ BOTYARD_SEED: "on" }, docs);
+    expect(await records()).toEqual(before);
+    expect((await on.call("GET", "bots")).items).toEqual([]);
+    expect(await sharedIds(on.call)).toEqual([]);
   });
 });
 

@@ -6,7 +6,9 @@
  * apps/mobile), so the web bundle feature-detects it and works the same in a
  * plain browser.
  */
+import type { BlockerFn, HistoryLocation } from "@tanstack/react-router";
 import { useEffect } from "react";
+import { topModal } from "./modals.ts";
 
 interface ListenerHandle {
   remove: () => unknown;
@@ -80,29 +82,55 @@ export function trackVisualViewport(win: Window = window): () => void {
 export interface BackHistory {
   canGoBack: () => boolean;
   back: () => void;
+  /** The router history's current place and navigation blockers, so leaving the app asks the same questions as leaving a page. */
+  location?: HistoryLocation;
+  _getBlockers?: () => ReadonlyArray<{ blockerFn: BlockerFn }>;
 }
 
 /**
- * What Android's Back does: close the topmost open dialog or drawer, else go
- * back in the app's history, else leave the app. Exported for tests.
+ * Where leaving the app "goes", for the blockers: a place outside every page,
+ * so a page with unsaved changes treats it like any other way out.
  */
-export function handleBack(history: BackHistory, exit: () => void, doc: Document = document): void {
-  const dialogs = doc.querySelectorAll<HTMLDialogElement>("dialog[open]");
-  const top = dialogs[dialogs.length - 1];
+const outsideTheApp: HistoryLocation = { href: "/", pathname: "/", search: "", hash: "", state: { __TSR_index: -1 } };
+
+/**
+ * Asks each navigation blocker (unsaved-changes guards) whether the app may be
+ * left. A blocker with a prompt waits for the answer: "Keep editing" blocks,
+ * "Discard changes" lets the app close.
+ */
+async function mayLeaveApp(history: BackHistory): Promise<boolean> {
+  const current = history.location;
+  if (!current) return true;
+  for (const blocker of history._getBlockers?.() ?? []) {
+    if (await blocker.blockerFn({ currentLocation: current, nextLocation: outsideTheApp, action: "BACK" })) return false;
+  }
+  return true;
+}
+
+/**
+ * What Android's Back does: close the topmost modal dialog or drawer, else go
+ * back in the app's history, else leave the app, unless a page with unsaved
+ * changes is asked and the person keeps editing. Only modals opened with
+ * `showModalDialog` count: an inline (non-modal) `<dialog open>`, such as a
+ * chart on the Usage page, is part of the page. Exported for tests.
+ */
+export async function handleBack(history: BackHistory, exit: () => void, doc: Document = document): Promise<void> {
+  const top = topModal(doc);
   if (top) {
     // Same path as Escape: our dialogs close themselves from their `cancel` handler.
     top.dispatchEvent(new Event("cancel", { cancelable: true }));
     return;
   }
+  // history.back() runs the blockers itself; only leaving the app needs asking here.
   if (history.canGoBack()) history.back();
-  else exit();
+  else if (await mayLeaveApp(history)) exit();
 }
 
 export function useHardwareBack(history: BackHistory): void {
   useEffect(() => {
     const app = capacitorApp();
     if (!app) return;
-    return onApp(app, "backButton", () => handleBack(history, () => void app.exitApp()));
+    return onApp(app, "backButton", () => void handleBack(history, () => void app.exitApp()));
   }, [history]);
 }
 
