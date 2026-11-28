@@ -15,6 +15,7 @@ import { Catalog, DEFAULT_CATALOG_DIR, loadBuiltinCatalog } from "./catalog.ts";
 import { AuthoredAssignments, isAuthored, readAuthored, type AuthoredInstall } from "./authored.ts";
 import { effectiveBots, InstallService, toPublic } from "./installs.ts";
 import { parseRegistryList, refreshRegistries, type RegistryReport } from "./registries.ts";
+import { ToolServerGuard, type Resolve } from "./toolservers.ts";
 
 export interface MarketplaceOptions {
   /** Folder of built-in items. Default: `./catalog` next to this file. */
@@ -33,6 +34,8 @@ export interface MarketplaceOptions {
   refreshOnStartup?: "background" | "await" | false;
   /** How stale `forBot` may be with respect to installs changed by other server processes. Default 2000. */
   revalidateMs?: number;
+  /** Resolves a registry tool server's host name. Default: the system resolver. */
+  resolve?: Resolve;
 }
 
 function summarize(item: MarketplaceItem, installedOn: MarketplaceItemSummary["installedOn"]): MarketplaceItemSummary {
@@ -59,10 +62,14 @@ export function createMarketplaceModule(options: MarketplaceOptions = {}): Serve
       const hosts = new Set(configured.registries.map((registry) => registry.host));
       const catalog = new Catalog(ctx, builtin, () => hosts);
 
-      const installs = new InstallService(ctx, catalog, (itemIds) => {
+      const revalidateMs = options.revalidateMs ?? 2000;
+      const guard = new ToolServerGuard({
+        allow: env.BOTYARD_MCP_ALLOW, now: ctx.now, cacheMs: revalidateMs, ...(options.resolve ? { resolve: options.resolve } : {}),
+      });
+      const installs = new InstallService(ctx, catalog, guard, (itemIds) => {
         for (const itemId of itemIds) ctx.events.publish({ type: "install.changed", itemId });
       });
-      const capabilities = new CapabilityCache(ctx, installs, options.revalidateMs ?? 2000);
+      const capabilities = new CapabilityCache(ctx, installs, revalidateMs, guard);
       ctx.services.capabilities = capabilities;
       ctx.onShutdown(ctx.events.subscribe(event => {
         if (event.type === "install.changed") capabilities.invalidate();
@@ -81,6 +88,7 @@ export function createMarketplaceModule(options: MarketplaceOptions = {}): Serve
             timeoutMs: options.registryTimeoutMs ?? 10_000,
             maxBytes: options.registryMaxBytes ?? 5 * 1024 * 1024,
             maxItems: options.registryMaxItems ?? 1000,
+            itemProblem: (item) => guard.urlProblem(item),
           },
           shutdown.signal,
         ).finally(() => {

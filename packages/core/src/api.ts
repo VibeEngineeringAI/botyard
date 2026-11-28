@@ -106,7 +106,8 @@
  *   POST   /api/conversations        ConversationInput -> Conversation
  *   GET    /api/conversations/:id                    -> Conversation
  *   PATCH  /api/conversations/:id    ConversationPatch -> Conversation
- *   DELETE /api/conversations/:id                    -> { ok: true }
+ *   DELETE /api/conversations/:id                    -> { ok: true }                      (its owner; an admin too when the owner's account is gone)
+ *   POST   /api/conversations/:id/leave              -> { ok: true }                      (a group member who is not its owner; removes only the caller)
  *   GET    /api/conversations/:id/messages           -> { items: Message[], cursor? }  (oldest first; ?limit, ?cursor)
  *   GET    /api/conversations/:id/images/:imageId    -> image/png  (conversation readers; 404 if missing or inaccessible)
  *   POST   /api/chat                 ChatRequest     -> AI SDK UI message stream (what `useChat` + DefaultChatTransport consume)
@@ -257,9 +258,12 @@ export const BotPatch = BotInput.partial().extend({
 });
 export type BotPatch = z.input<typeof BotPatch>;
 
+/** The most bots one conversation can hold. */
+export const MAX_CONVERSATION_BOTS = 20;
+
 export const ConversationInput = z.object({
   kind: z.enum(["direct", "group"]),
-  botIds: z.array(z.string()).min(1),
+  botIds: z.array(z.string().max(100)).min(1).max(MAX_CONVERSATION_BOTS),
   title: z.string().max(120).optional(),
   maxBotTurns: z.number().int().min(1).max(12).optional(),
   /** Other people to add to a group chat (user ids). */
@@ -271,7 +275,7 @@ export type ConversationInput = z.infer<typeof ConversationInput>;
 /** Only the fields present in the request change. (Built by hand: `.partial()` on the stored schema would keep its defaults and wipe absent fields.) */
 export const ConversationPatch = z.object({
   title: z.string().max(120).optional(),
-  botIds: z.array(z.string()).min(1).optional(),
+  botIds: z.array(z.string().max(100)).min(1).max(MAX_CONVERSATION_BOTS).optional(),
   maxBotTurns: z.number().int().min(1).max(12).optional(),
   memberIds: z.array(z.string()).max(50).optional(),
   memberEmails: z.array(z.string().email()).max(50).optional(),

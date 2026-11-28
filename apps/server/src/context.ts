@@ -82,7 +82,10 @@ export interface AppContext {
   modules: string[];
   /** Registers cleanup to run when the server stops, in reverse order of registration. */
   onShutdown(fn: () => Promise<void> | void): void;
-  /** Modules that keep things owned by a person register cleanup here; the auth module runs them after deleting a user. */
+  /**
+   * Modules that keep things owned by a person register cleanup here. The auth module runs them after deleting a
+   * user and after disabling one (re-enabling restarts nothing), so a hook must only switch things off.
+   */
   userDeletedHooks: ((userId: string) => Promise<void>)[];
   log(scope: string, message: string, extra?: Record<string, unknown>): void;
 }

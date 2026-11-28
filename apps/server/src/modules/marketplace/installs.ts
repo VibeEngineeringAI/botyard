@@ -22,6 +22,7 @@ import { queryAll } from "../../lib/http.ts";
 import { AuthoredAssignments, assignerOf, BOT_SKILL_SOURCE, isAuthored, REVISION_KEY, type AuthoredInstall } from "./authored.ts";
 import type { Catalog } from "./catalog.ts";
 import { materialize, readSnapshot, removeMaterialized } from "./installed.ts";
+import type { ToolServerGuard } from "./toolservers.ts";
 import { expandSpec } from "./validate.ts";
 
 export type BotList = "all" | string[];
@@ -86,11 +87,13 @@ export class InstallService {
   private readonly ctx: AppContext;
   private readonly catalog: Catalog;
   private readonly onChange: (itemIds: string[]) => void;
+  private readonly guard: ToolServerGuard;
   private readonly memberCache = new Map<string, string[]>();
 
-  constructor(ctx: AppContext, catalog: Catalog, onChange: (itemIds: string[]) => void) {
+  constructor(ctx: AppContext, catalog: Catalog, guard: ToolServerGuard, onChange: (itemIds: string[]) => void) {
     this.ctx = ctx;
     this.catalog = catalog;
+    this.guard = guard;
     this.onChange = onChange;
   }
 
@@ -120,14 +123,28 @@ export class InstallService {
     return index;
   }
 
+  /**
+   * Installs or changes an item. Its installer (or an admin) may change it, and
+   * may add only bots they manage; only an admin may choose "all". Anyone may
+   * take a bot they manage off someone else's install, which changes nothing else
+   * about it.
+   */
   async put(itemId: string, input: { botIds: BotList; secrets?: Record<string, string> | undefined }, viewer: Viewer): Promise<Install> {
     const listed = await this.catalog.get(itemId);
     if (!listed) throw notFound("Marketplace item");
     if (listed.source === BOT_SKILL_SOURCE) return this.putAuthored(itemId, listed.name, input, viewer);
-    const notOwner = (name: string) =>
-      new HttpError(403, "not_owner", `Only the person who installed ${name} or an admin can change it.`);
-    const botIds = await this.validateBots(input.botIds);
+    const botIds: BotList = input.botIds === "all" ? "all" : [...new Set(input.botIds)].sort();
+    if (botIds !== "all" && botIds.length > MAX_BOTS_PER_INSTALL) {
+      throw new HttpError(400, "invalid_request", `An install can name at most ${MAX_BOTS_PER_INSTALL} bots; use "all" instead.`);
+    }
     const changes = await this.commit(async (installs, bundles, now) => {
+      const current = installs.get(itemId)?.data;
+      if (current && !mayManage(viewer, current.installedBy)) return this.takeOff(current, botIds, input.secrets, listed.name, viewer, now);
+      if (botIds === "all" && viewer.role !== "admin") {
+        throw new HttpError(403, "forbidden", `Only an admin can put ${listed.name} on every bot. Choose the bots you manage instead.`);
+      }
+      if (botIds !== "all" && botIds.length === 0) throw new HttpError(400, "invalid_request", 'Choose at least one bot, or "all".');
+      await this.requireAddable(botIds, current?.botIds ?? [], listed.name, viewer);
       const pinned = async (entry: MarketplaceItem): Promise<MarketplaceItem> => {
         const current = installs.get(entry.id)?.data;
         if (!current || current.version !== entry.version) return entry;
@@ -136,8 +153,6 @@ export class InstallService {
         return snapshot;
       };
       const item = await pinned(listed);
-      const existing = installs.get(item.id)?.data;
-      if (existing && !mayManage(viewer, existing.installedBy)) throw notOwner(item.name);
       const members = new Map<string, MarketplaceItem>();
       for (const id of item.bundle?.items ?? []) {
         const member = await this.catalog.get(id);
@@ -152,6 +167,10 @@ export class InstallService {
       if (viewer.role !== "admin" && [item, ...members.values()].some((entry) => entry.mcp?.transport === "stdio" && entry.mcp.runsOn === "host")) {
         throw new HttpError(403, "forbidden", "Only an admin can install items that run on the server itself.");
       }
+      for (const entry of [item, ...members.values()]) {
+        const problem = this.guard.urlProblem(entry);
+        if (problem) throw new HttpError(400, "invalid_request", `${entry.name} cannot be installed. ${problem}`);
+      }
       // A bundle extends its members to the bundle's bots. If a member is someone else's install, that would hand
       // their stored credentials to bots they did not choose, with no way for them to take it back. Refuse.
       for (const [id, member] of members) {
@@ -165,7 +184,7 @@ export class InstallService {
         if (!declared.has(name)) throw new HttpError(400, "invalid_request", `${item.name} has no secret named ${name}.`);
       }
       const plan: Plan = { changes: new Map(), materialize: [item], reads: new Set() };
-      plan.changes.set(item.id, this.buildRecord(item, existing, botIds, input.secrets, undefined, now, viewer.userId));
+      plan.changes.set(item.id, this.buildRecord(item, current, botIds, input.secrets, undefined, now, viewer.userId));
       if (item.bundle) {
         bundles.set(item.id, item.bundle.items);
         for (const [id, member] of members) {
@@ -183,7 +202,46 @@ export class InstallService {
       }
       return plan;
     });
-    return changes.get(itemId)!;
+    const saved = changes.get(itemId) ?? (await this.load()).get(itemId)?.data;
+    if (!saved) throw notFound("Install");
+    return saved;
+  }
+
+  /** A change by someone who did not install the item: only taking bots they manage off it. */
+  private async takeOff(current: StoredInstall, botIds: BotList, secrets: Record<string, string> | undefined, name: string, viewer: Viewer, now: number): Promise<Plan> {
+    const notOwner = new HttpError(403, "not_owner",
+      `Only the person who installed ${name} or an admin can change it. You can take it off the bots you manage.`);
+    if (Object.keys(secrets ?? {}).length || current.botIds === "all" || botIds === "all") throw notOwner;
+    const kept = new Set(botIds);
+    if (botIds.some((id) => !current.botIds.includes(id))) throw notOwner;
+    const removed = current.botIds.filter((id) => !kept.has(id));
+    if (!removed.length) return { changes: new Map(), materialize: [], reads: new Set() };
+    if (current.viaBundle) {
+      const bundle = (await this.catalog.get(current.viaBundle))?.name ?? current.viaBundle;
+      throw new HttpError(409, "installed_by_bundle", `${name} came with the ${bundle} bundle. Take your bots off that bundle instead.`);
+    }
+    for (const id of removed) {
+      const bot = /^[A-Za-z0-9_-]{1,100}$/.test(id) ? await this.ctx.docs.get<Bot>(keys.workspace, keys.bot(id)) : null;
+      // A bot that no longer exists can be taken off by anyone.
+      if (bot && !mayManage(viewer, bot.data.createdBy)) throw notOwner;
+    }
+    return { changes: new Map([[current.itemId, { ...current, botIds: [...kept].sort(), updatedAt: now }]]), materialize: [], reads: new Set() };
+  }
+
+  /**
+   * Bots being added must exist, and a member may add only bots they manage. An old "all"
+   * (members could choose it once) names no bot, so every bot in the new list counts as added.
+   */
+  private async requireAddable(botIds: BotList, before: BotList, name: string, viewer: Viewer) {
+    if (botIds === "all") return;
+    const listed = before === "all" ? [] : before;
+    const added = botIds.filter((id) => !listed.includes(id));
+    const found = await Promise.all(added.map((id) => (/^[A-Za-z0-9_-]{1,100}$/.test(id) ? this.ctx.docs.get<Bot>(keys.workspace, keys.bot(id)) : null)));
+    const missing = added.filter((_id, index) => !found[index]);
+    if (missing.length) throw new HttpError(400, "invalid_request", `Bot ${missing.join(", ")} does not exist.`);
+    if (found.some((bot) => !mayManage(viewer, bot!.data.createdBy))) {
+      throw new HttpError(403, "not_owner", `You can only put ${name} on bots you manage. Ask the bot's creator or an admin.`);
+    }
   }
 
   /**
@@ -264,17 +322,6 @@ export class InstallService {
       }
       return plan;
     });
-  }
-
-  private async validateBots(botIds: BotList): Promise<BotList> {
-    if (botIds === "all") return "all";
-    const unique = [...new Set(botIds)].sort();
-    if (unique.length === 0) throw new HttpError(400, "invalid_request", 'Choose at least one bot, or "all".');
-    if (unique.length > MAX_BOTS_PER_INSTALL) throw new HttpError(400, "invalid_request", `An install can name at most ${MAX_BOTS_PER_INSTALL} bots; use "all" instead.`);
-    const found = await Promise.all(unique.map((id) => (/^[A-Za-z0-9_-]{1,100}$/.test(id) ? this.ctx.docs.get(keys.workspace, keys.bot(id)) : null)));
-    const missing = unique.filter((_id, index) => !found[index]);
-    if (missing.length) throw new HttpError(400, "invalid_request", `Bot ${missing.join(", ")} does not exist.`);
-    return unique;
   }
 
   private buildRecord(

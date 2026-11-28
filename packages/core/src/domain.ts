@@ -588,7 +588,11 @@ export type PublicInstall = Omit<Install, "secretsEnc"> & { secretNames: string[
 /** Pushed to clients over `GET /api/events` (server-sent events). Clients refetch what changed. */
 export type WorkspaceEvent =
   | { type: "bot.changed"; botId: string }
-  | { type: "conversation.changed"; conversationId: string }
+  /**
+   * `messageOnly`: only a message was stored, so who may see the conversation did not change and listeners need not
+   * re-check access. Absent means anything may have changed, including the people in it.
+   */
+  | { type: "conversation.changed"; conversationId: string; messageOnly?: true }
   | { type: "message.created"; conversationId: string; messageId: string }
   /** A stored message changed in place (an approval was answered, a partial answer was extended). */
   | { type: "message.updated"; conversationId: string; messageId: string }

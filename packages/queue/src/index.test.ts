@@ -186,13 +186,13 @@ it("abandons an uncertain heartbeat and leaves the reclaimed job to its new owne
   vi.restoreAllMocks();
 });
 
-it("polls at the configured interval while idle and supports independent local processors", async () => {
+it("backs off from the configured interval while idle and supports independent local processors", async () => {
   vi.useFakeTimers();
   const { queue, docs } = fixture();
   const polls = vi.spyOn(docs, "query");
   const a = queue.process("q", async () => {}, { pollMs: 100 });
   await vi.advanceTimersByTimeAsync(350);
-  expect(polls).toHaveBeenCalledTimes(3);
+  expect(polls).toHaveBeenCalledTimes(2);
   const work = vi.fn(async () => {});
   const b = queue.process("q", work);
   await a.stop();
@@ -226,4 +226,30 @@ it("fails a job whose last attempt was abandoned instead of running it again", a
   await first;
   expect(await queue.get("q", id)).toMatchObject({ status: "failed" });
   await Promise.all([a.stop(), b.stop()]);
+});
+
+it("caps remote discovery and wakes for local jobs, delayed jobs and retries", async () => {
+  vi.useFakeTimers();
+  const docs = new MemoryDocumentStore();
+  const queue = createJobQueue({ docs, maxIdleMs: 400 });
+  const remote = createJobQueue({ docs });
+  const work = vi.fn(async (job: { id: string; attempts: number }) => {
+    if (job.id === "retry" && job.attempts === 1) throw Error("retry");
+  });
+  const worker = queue.process("jobs", work, { pollMs: 10, backoffMs: () => 75 });
+  try {
+    await vi.advanceTimersByTimeAsync(1030);
+    await remote.enqueue("jobs", {}, { id: "remote" });
+    await vi.advanceTimersByTimeAsync(400);
+    expect(work).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2000);
+    await queue.enqueue("jobs", {}, { id: "later", delayMs: 103 });
+    await queue.enqueue("jobs", {}, { id: "retry" });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(work.mock.calls.map(([job]) => job.id)).toEqual(["remote", "retry"]);
+    await vi.advanceTimersByTimeAsync(74);
+    expect(work).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(28);
+    expect(work.mock.calls.at(-1)?.[0].id).toBe("later");
+  } finally { await worker.stop(); }
 });

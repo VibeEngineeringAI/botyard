@@ -18,12 +18,15 @@ function positive(value: number, name: string) {
   return value;
 }
 
-export function createJobQueue({ docs, now = Date.now, workerId = newId("worker", now()) }: {
+export function createJobQueue({ docs, now = Date.now, workerId = newId("worker", now()), maxIdleMs = 30_000 }: {
   docs: DocumentStore;
   now?: () => number;
   workerId?: string;
+  /** Maximum idle poll interval, floored at each worker's configured pollMs. */
+  maxIdleMs?: number;
 }): JobQueue {
-  type Processor = { drain(): Promise<number> };
+  positive(maxIdleMs, "Max idle interval");
+  type Processor = { wake(delay: number): void; drain(): Promise<number> };
   const workers = new Map<string, Set<Processor>>();
 
   return {
@@ -46,6 +49,7 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
           { type: "put", sk: keys.job(id), data: job, condition: "absent" },
           { type: "put", sk: keys.jobDue(job.availableAt, id), data: { id } },
         ]);
+        for (const worker of workers.get(queue) ?? []) worker.wake(Math.max(0, job.availableAt - now()));
         return { id, created: true };
       } catch (err) {
         if (err instanceof ConditionFailedError) return { id, created: false };
@@ -67,6 +71,9 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
       const active = new Set<Promise<boolean>>();
       const scans = new Set<Promise<number>>();
       let timer: NodeJS.Timeout;
+      let scheduledAt = Infinity;
+      let interval = poll;
+      const maxInterval = Math.max(poll, maxIdleMs);
 
       async function run(id: string, dueKey: string) {
         const doc = await docs.get<Job<T>>(pk, keys.job(id));
@@ -146,12 +153,15 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
               2000,
             );
             if (exhausted) await move({ ...job, status: "failed", lastError }, true);
-            else {await move({
+            else {
+              await move({
                 ...job,
                 status: "queued",
                 lastError,
                 availableAt: now() + (options.backoffMs ?? defaultBackoff)(job.attempts),
-              });}
+              });
+              for (const worker of workers.get(queue) ?? []) worker.wake(Math.max(0, job.availableAt - now()));
+            }
           }
         } catch (error) {
           if (!(error instanceof ConditionFailedError)) throw error;
@@ -202,13 +212,19 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
       let polling: Promise<void> | undefined;
       function schedule(delay: number) {
         if (stopped) return;
+        const at = Date.now() + delay;
+        if (scheduledAt <= at) return;
+        scheduledAt = at;
+        if (polling) return;
         clearTimeout(timer);
         timer = setTimeout(() => {
-          if (!polling) {
-            polling = pollOnce().catch(reportPollError).finally(() => {
-              polling = undefined;
-            });
-          }
+          scheduledAt = Infinity;
+          polling = pollOnce().catch(reportPollError).finally(() => {
+            polling = undefined;
+            const next = scheduledAt;
+            scheduledAt = Infinity;
+            schedule(Math.min(interval, Math.max(0, next - Date.now())));
+          });
         }, delay);
         timer.unref();
       }
@@ -216,25 +232,33 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
         console.error("Queue poll failed.", { workerId, queue });
       }
       async function pollOnce() {
-        try {
-          const free = concurrency - active.size;
-          if (free < 1) return;
-          const page = await docs.query<{ id: string }>(pk, {
-            prefix: "due#",
-            to: keys.jobDue(now() + 1, ""),
-            limit: Math.min(1000, free),
-          });
-          for (const item of page.items) {
-            if (stopped || active.size >= concurrency) break;
-            void trackedRun(item.data.id, item.sk).then((ran) => {
-              if (ran) schedule(0);
-            }, reportPollError);
+        const free = concurrency - active.size;
+        if (free < 1) return;
+        const idleInterval = Math.min(maxInterval, interval * 2);
+        // Include deadlines before the next idle poll so an intervening wake
+        // cannot discard the timer for another delayed job.
+        const page = await docs.query<{ id: string }>(pk, {
+          prefix: "due#",
+          to: keys.jobDue(now() + idleInterval + 1, ""),
+          limit: Math.min(1000, free),
+        });
+        let found = false;
+        for (const item of page.items) {
+          if (stopped || active.size >= concurrency) break;
+          const dueIn = Number(item.sk.split("#")[1]) - now();
+          if (dueIn > 0) {
+            schedule(dueIn);
+            break;
           }
-        } finally {
-          schedule(poll);
+          found = true;
+          void trackedRun(item.data.id, item.sk).then((ran) => {
+            if (ran) schedule(0);
+          }, reportPollError);
         }
+        interval = found ? poll : idleInterval;
       }
       const registration = {
+        wake: schedule,
         drain() {
           const task = scan();
           scans.add(task);

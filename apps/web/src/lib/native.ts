@@ -119,6 +119,13 @@ export function onAppWake(onWake: (reason: "visible" | "online" | "resume") => v
   const doc = win.document;
   const minHidden = opts.minHiddenMs ?? 5_000;
   let hiddenAt: number | null = doc.visibilityState === "hidden" ? Date.now() : null;
+  let lastWake = -Infinity;
+  const wake = (reason: "visible" | "online" | "resume") => {
+    const now = Date.now();
+    if (now - lastWake < 2000) return;
+    lastWake = now;
+    onWake(reason);
+  };
   const onVisibility = () => {
     if (doc.visibilityState === "hidden") {
       hiddenAt ??= Date.now();
@@ -126,17 +133,17 @@ export function onAppWake(onWake: (reason: "visible" | "online" | "resume") => v
     }
     const was = hiddenAt;
     hiddenAt = null;
-    if (was !== null && Date.now() - was >= minHidden) onWake("visible");
+    if (was !== null && Date.now() - was >= minHidden) wake("visible");
   };
-  const onOnline = () => onWake("online");
+  const onOnline = () => wake("online");
   const onPageShow = (e: PageTransitionEvent) => {
-    if (e.persisted) onWake("resume");
+    if (e.persisted) wake("resume");
   };
   doc.addEventListener("visibilitychange", onVisibility);
   win.addEventListener("online", onOnline);
   win.addEventListener("pageshow", onPageShow);
   const app = capacitorApp();
-  const offResume = app ? onApp(app, "resume", () => onWake("resume")) : () => {};
+  const offResume = app ? onApp(app, "resume", () => wake("resume")) : () => {};
   return () => {
     doc.removeEventListener("visibilitychange", onVisibility);
     win.removeEventListener("online", onOnline);

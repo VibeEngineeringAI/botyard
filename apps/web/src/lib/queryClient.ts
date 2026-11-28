@@ -1,5 +1,6 @@
 import { QueryClient } from "@tanstack/react-query";
 import { ApiError } from "./api.ts";
+import { shouldRefetchOnFocus } from "./events.ts";
 
 export function createQueryClient(): QueryClient {
   return new QueryClient({
@@ -7,7 +8,7 @@ export function createQueryClient(): QueryClient {
       queries: {
         staleTime: 15_000,
         // Live events invalidate what changed, so refetch-on-focus is just a safety net.
-        refetchOnWindowFocus: true,
+        refetchOnWindowFocus: shouldRefetchOnFocus,
         // A 4xx won't fix itself by retrying (404 = route not built yet, 401 = no token).
         retry: (count, err) => !(err instanceof ApiError && err.status >= 400 && err.status < 500) && count < 2,
       },

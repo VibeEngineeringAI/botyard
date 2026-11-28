@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { Conversation, keys, type WorkspaceEvent } from "@botyard/core";
 import { ADMIN, startAuth, type AuthHarness, type Client } from "../auth/test-helpers.ts";
+import { createAuthModule } from "../auth/index.ts";
+import botsModule from "../bots/index.ts";
+import { createSettingsModule } from "./index.ts";
 
 const harnesses: AuthHarness[] = [];
 afterEach(async () => {
@@ -54,8 +57,10 @@ async function open(h: AuthHarness, client: Client) {
   };
 }
 
-async function setup() {
-  const h = await startAuth();
+async function setup(limits: { maxPendingEvents?: number; maxStreamsPerSession?: number } = {}) {
+  const h = await startAuth({
+    modules: [createSettingsModule({ sessionCheckMs: 20, pingMs: 1000, ...limits }), createAuthModule({ passwordCost: 2 ** 10 }), botsModule],
+  });
   harnesses.push(h);
   const admin = await h.bearer(ADMIN.email, ADMIN.password);
   const memberUser = await h.createUser(admin, { email: "m@example.org", password: "member password 1" });
@@ -165,5 +170,35 @@ describe("live events", () => {
     const stream = await open(h, member);
     expect((await admin.request("PATCH", `/api/users/${memberId}`, { disabled: true })).status).toBe(200);
     await stream.until(() => stream.done);
+  });
+
+  it("closes a stream whose reader stopped reading, instead of keeping every later event", async () => {
+    const { h, member } = await setup({ maxPendingEvents: 10 });
+    const res = await h.app.request("/api/events", { headers: { authorization: `Bearer ${member.bearer}` } });
+    const reader = res.body!.getReader();
+    await reader.read(); // "ready", then the reader stalls
+    for (let i = 0; i < 500; i++) h.ctx.events.publish({ type: "bot.changed", botId: `bot_${i}` });
+    // What was already written can still be read; then the stream ends.
+    let events = 0;
+    const deadline = Date.now() + 2000;
+    for (;;) {
+      const chunk = await Promise.race([reader.read(), new Promise<never>((_, reject) => setTimeout(() => reject(new Error("the stream stayed open")), deadline - Date.now()))]);
+      if (chunk.done) break;
+      events += new TextDecoder().decode(chunk.value).split("\n\n").filter((block) => block.startsWith("data:")).length;
+    }
+    expect(events).toBeLessThan(20);
+  });
+
+  it("keeps a few streams per session open and closes the oldest", async () => {
+    const { h, member, admin } = await setup({ maxStreamsPerSession: 2 });
+    const first = await open(h, member);
+    const second = await open(h, member);
+    const other = await open(h, admin);
+    const third = await open(h, member);
+    await first.until(() => first.done);
+    h.ctx.events.publish({ type: "bot.changed", botId: "bot_x" });
+    for (const stream of [second, third, other]) await stream.until(() => stream.events().length === 1);
+    expect(second.done || third.done || other.done).toBe(false);
+    for (const stream of [second, third, other]) await stream.close();
   });
 });

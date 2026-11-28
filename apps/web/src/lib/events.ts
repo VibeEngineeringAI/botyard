@@ -12,7 +12,7 @@
  */
 import { useEffect, useSyncExternalStore } from "react";
 import { hashKey, useQueryClient, type QueryClient, type QueryKey } from "@tanstack/react-query";
-import type { Computer, WorkspaceEvent } from "@botyard/core";
+import type { Computer, Conversation, WorkspaceEvent } from "@botyard/core";
 import { authedFetch, type List } from "./api.ts";
 import { apiUrl } from "./connection.ts";
 import { qk } from "./queryKeys.ts";
@@ -33,21 +33,31 @@ export function dispatchWorkspaceEvent(e: WorkspaceEvent): void {
 
 // --- Query invalidation ------------------------------------------------------
 
-const pendingKeys = new WeakMap<QueryClient, Map<string, QueryKey>>();
+type InvalidationBatch = { keys: Map<string, QueryKey>; timer: ReturnType<typeof setTimeout> };
+const pendingKeys = new WeakMap<QueryClient, InvalidationBatch>();
+const slowBatches = new WeakMap<QueryClient, InvalidationBatch>();
 
-function queueInvalidation(client: QueryClient, key: QueryKey): void {
-  const pending = pendingKeys.get(client);
+function queueInvalidation(client: QueryClient, key: QueryKey, slow = false): void {
+  const batches = slow ? slowBatches : pendingKeys;
+  const pending = batches.get(client);
   if (pending) {
-    pending.set(hashKey(key), key);
+    pending.keys.set(hashKey(key), key);
     return;
   }
 
-  const batch = new Map([[hashKey(key), key]]);
-  pendingKeys.set(client, batch);
-  setTimeout(() => {
-    pendingKeys.delete(client);
-    for (const queryKey of batch.values()) void client.invalidateQueries({ queryKey });
-  }, 100);
+  const keys = new Map([[hashKey(key), key]]);
+  const timer = setTimeout(() => {
+    batches.delete(client);
+    for (const queryKey of keys.values()) void client.invalidateQueries({ queryKey });
+  }, slow ? 30_000 : 100);
+  batches.set(client, { keys, timer });
+}
+
+function clearInvalidations(client: QueryClient) {
+  for (const batches of [pendingKeys, slowBatches]) {
+    clearTimeout(batches.get(client)?.timer);
+    batches.delete(client);
+  }
 }
 
 /** Which queries an event makes stale. Exported for tests. */
@@ -57,10 +67,24 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
       queueInvalidation(client, qk.bots.list);
       queueInvalidation(client, qk.bots.detail(e.botId));
       return;
-    case "conversation.changed":
-      queueInvalidation(client, qk.conversations.list);
+    case "conversation.changed": {
+      // A stored message announces its history immediately before this change.
+      // Standalone changes can change access to DMs through their source chat.
+      const message = pendingKeys.get(client)?.keys.has(hashKey(qk.conversations.messages(e.conversationId)));
+      const dms = client.getQueryData<List<Conversation>>(qk.conversations.botDms);
+      if (message && dms?.items.some((chat) => chat.id === e.conversationId)) {
+        queueInvalidation(client, qk.conversations.botDms);
+      } else {
+        queueInvalidation(client, qk.conversations.list);
+        const chats = client.getQueryData<List<Conversation>>(qk.conversations.list);
+        if (dms && (!message || !chats?.items.some((chat) => chat.id === e.conversationId))) {
+          // Unlisted conversations can also be runs. Batch discovery of new DMs.
+          queueInvalidation(client, qk.conversations.botDms, message === true);
+        }
+      }
       queueInvalidation(client, qk.conversations.detail(e.conversationId));
       return;
+    }
     case "message.created":
       // Stored messages also publish conversation.changed. Waiting entries publish only this event.
       queueInvalidation(client, qk.conversations.messages(e.conversationId));
@@ -106,8 +130,8 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
       queueInvalidation(client, qk.models.all);
       return;
     case "routing.decision":
-      queueInvalidation(client, qk.routing.all);
-      queueInvalidation(client, qk.usage.all);
+      queueInvalidation(client, qk.routing.all, true);
+      queueInvalidation(client, qk.usage.all, true);
       return;
     case "install.changed":
       queueInvalidation(client, qk.marketplace.all);
@@ -237,12 +261,20 @@ export async function readEventStream(body: ReadableStream<Uint8Array>, onData: 
   }
 }
 
+let lastActivity: number | undefined;
 let refCount = 0;
+
+/** Focus and reconnect can arrive together. The open stream owns the refresh. */
+export function shouldRefetchOnFocus(): boolean {
+  return refCount === 0 || lastActivity === undefined || status === "offline";
+}
+
 let abort: AbortController | null = null;
 /** Ends the current attempt (or backoff wait) and reconnects at once. Set while the stream runs. */
 let kick: (() => void) | null = null;
 
 function start(onOpen: () => void) {
+  lastActivity = undefined;
   const ac = new AbortController();
   abort = ac;
   let attempt = 0;
@@ -265,11 +297,15 @@ function start(onOpen: () => void) {
           signal: attemptAc.signal,
         });
         if (!res.ok || !res.body) throw new Error(`events: HTTP ${res.status}`);
+        if (attemptAc.signal.aborted) throw attemptAc.signal.reason;
+        lastActivity = Date.now();
         attempt = 0;
         setStatus("open");
         onOpen();
         let signedOut = false;
         await readEventStream(res.body, (raw, name) => {
+          if (attemptAc.signal.aborted) return;
+          lastActivity = Date.now();
           // The session ended (signed out elsewhere, password or role changed): sign in again, never reconnect.
           if (name === "signed-out") {
             signedOut = true;
@@ -317,7 +353,8 @@ function start(onOpen: () => void) {
  * the app was in the background) and reconnects now instead of after backoff.
  * The reconnect refetches every query. No-op while the stream isn't mounted.
  */
-export function restartEventStream(): void {
+export function restartEventStream(force = false): void {
+  if (!force && status === "open" && lastActivity !== undefined && Date.now() - lastActivity < 45_000) return;
   kick?.();
 }
 
@@ -331,13 +368,17 @@ export function useWorkspaceEvents(enabled = true): void {
     if (refCount++ === 0) {
       start(() => {
         // Anything could have changed while we were disconnected.
-        if (connectedBefore) void client.invalidateQueries();
+        if (connectedBefore) {
+          clearInvalidations(client);
+          void client.invalidateQueries();
+        }
         connectedBefore = true;
       });
     }
     return () => {
       off();
       if (--refCount === 0) {
+        clearInvalidations(client);
         abort?.abort();
         abort = null;
         kick = null;

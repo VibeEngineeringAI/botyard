@@ -1,4 +1,4 @@
-import type { UIMessage } from "ai";
+import type { Experimental_DownloadFunction, UIMessage } from "ai";
 import type { Bot, Conversation, InstalledSkill, Message } from "@botyard/core";
 import { messageText } from "./store.ts";
 import { promptJson } from "./attachmentCost.ts";
@@ -219,6 +219,47 @@ export function textFileAsText(part: Part): Part {
 }
 
 /**
+ * Whether an inline (`data:`) file carries bytes the AI SDK can decode. Text files are read here
+ * (see `textFileAsText`) and may use either form; anything else must be base64.
+ */
+export function readableInlineFile(part: { mediaType?: unknown; url?: unknown }): boolean {
+  if (typeof part.url !== "string") return false;
+  if (typeof part.mediaType === "string" && part.mediaType.startsWith("text/")) return /^data:[^,]*,/.test(part.url);
+  const comma = part.url.indexOf(",");
+  if (comma < 0 || !part.url.slice(0, comma).endsWith(";base64")) return false;
+  return /^[A-Za-z0-9+/]*={0,2}$/.test(part.url.slice(comma + 1));
+}
+
+/**
+ * A file part that points somewhere instead of carrying its bytes (stored before links were refused,
+ * or written by a tool) becomes a note naming the link. Otherwise the AI SDK would download it from
+ * the server's network on every turn, and one link that fails would break the conversation.
+ */
+export function linkedFileAsNote(part: Part): Part {
+  if (part.type !== "file" && part.type !== "reasoning-file") return part;
+  // Without a URL a file is a provider's own reference, which nothing downloads.
+  if (part.url === undefined) return part;
+  if (typeof part.url === "string" && part.url.startsWith("data:")) {
+    if (readableInlineFile(part)) return part;
+    // Bytes the model's SDK cannot decode would fail every later turn of the conversation.
+    return { type: "text", text: `[Attached file ${JSON.stringify(typeof part.filename === "string" && part.filename ? part.filename : "file")} could not be read.]` };
+  }
+  const url = typeof part.url === "string" ? part.url : "";
+  const name = typeof part.filename === "string" && part.filename ? `${JSON.stringify(part.filename)} ` : "";
+  const shown = url.length > 300 ? `${url.slice(0, 300)}…` : url;
+  return { type: "text", text: `[Attached file ${name}was a link, which Botyard does not open${shown ? `: ${shown}` : ""}]` };
+}
+
+/**
+ * The AI SDK's `experimental_download` for every model call: nothing is fetched. Prompts carry
+ * files inline (`linkedFileAsNote` turns links into text first), so this only stops what slipped past.
+ */
+export const refuseDownloads: Experimental_DownloadFunction = async (downloads) => {
+  if (downloads.length) throw new Error("Botyard does not download files from links for a model. Attach the file itself.");
+  return [];
+};
+
+/**
  * The conversation as `bot` sees it: its own answers as assistant turns (with
  * their tool calls), the user's messages as user turns, and other bots'
  * messages as user turns prefixed with the bot's name.
@@ -228,7 +269,7 @@ export function transcriptFor(bot: Bot, messages: Message[], names: Map<string, 
   for (const message of messages) {
     const author = message.author;
     if (author.type === "bot" && author.botId === bot.id && message.role === "assistant") {
-      const parts = ownParts(message.parts);
+      const parts = ownParts(message.parts).map(linkedFileAsNote);
       if (parts.length) out.push({ id: message.id, role: "assistant", parts: parts as UIMessage["parts"] });
       continue;
     }
@@ -243,7 +284,7 @@ export function transcriptFor(bot: Bot, messages: Message[], names: Map<string, 
       if (text) out.push({ id: message.id, role: "user", parts: [{ type: "text", text: `${names.get(author.botId) ?? "Another bot"}: ${text}` }] });
       continue;
     }
-    const parts = message.parts.filter((part) => part.type === "text" || part.type === "file").map(textFileAsText);
+    const parts = message.parts.filter((part) => part.type === "text" || part.type === "file").map(linkedFileAsNote).map(textFileAsText);
     if (parts.length) out.push({ id: message.id, role: "user", parts: [{ type: "text", text: stamp }, ...parts] as UIMessage["parts"] });
   }
   return out;

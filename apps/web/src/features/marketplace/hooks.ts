@@ -14,21 +14,6 @@ export function useMarketplaceItem(id: string) {
   return useQuery({ queryKey: qk.marketplace.item(id), queryFn: () => api.marketplace.item(id) });
 }
 
-/**
- * How many items a bundle installs. The browse list's summaries don't carry
- * it, so a bundle card reads the item's detail (shared with the item page's
- * cache; bundles are few). Undefined for other types and until it loads.
- */
-export function useBundleSize(item: { id: string; type: MarketplaceItemType }): number | undefined {
-  const detail = useQuery({
-    queryKey: qk.marketplace.item(item.id),
-    queryFn: () => api.marketplace.item(item.id),
-    enabled: item.type === "bundle",
-    staleTime: 5 * 60_000,
-  });
-  return item.type === "bundle" ? detail.data?.bundle?.items.length : undefined;
-}
-
 /** Details of several items (bundle members), in the given order. */
 export function useMarketplaceItemsById(ids: string[]) {
   return useQueries({

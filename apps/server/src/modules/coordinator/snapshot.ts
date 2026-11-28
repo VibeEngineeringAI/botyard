@@ -1,6 +1,9 @@
 // How a disk image travels to and from the object store: compressed, so the
-// empty part of a disk costs nothing to store or send, with the SHA-256 of the
-// image beside it.
+// empty part of a disk costs nothing to store or send. The SHA-256 of the stored
+// (compressed) bytes is recorded on the computer record: hashing those instead
+// of the image costs a few megabytes of hashing rather than gigabytes of
+// mostly zeros, on the way out and on the way back. Older snapshots carry the
+// image's SHA-256 in the object's metadata instead.
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { open } from "node:fs/promises";
@@ -15,30 +18,41 @@ export const snapshotEncoding = "zstd";
 /** A transfer is given up when nothing has moved for this long, however large it is. */
 export const transferStallMs = 30_000;
 
-/** Size and SHA-256 of an image file. Hashing runs at a gigabyte or more a second, holes included. */
-export async function imageChecksum(image: string): Promise<{ bytes: number; sha256: string }> {
-  const digest = createHash("sha256");
-  let bytes = 0;
-  for await (const chunk of createReadStream(image, { highWaterMark: MiB })) {
-    bytes += (chunk as Buffer).length;
-    digest.update(chunk as Buffer);
-  }
-  return { bytes, sha256: digest.digest("hex") };
+export interface PackedImage {
+  body: ReadableStream<Uint8Array>;
+  /** Size of the image and SHA-256 of the stored bytes, settled once `body` has been read to its end. */
+  checksum: Promise<{ bytes: number; storedSha256: string }>;
+  destroy(): void;
 }
 
 /**
  * The image at `image`, compressed as it is read: nothing is written to the host
- * on the way to the store. An empty gigabyte takes well under a second and packs
- * to a few kilobytes. `destroy` stops reading, which fails whoever consumes `body`.
+ * on the way to the store, and the disk is read once. An empty gigabyte takes
+ * well under a second and packs to a few kilobytes. `destroy` stops reading,
+ * which fails whoever consumes `body`.
  */
-export function packImage(image: string): { body: ReadableStream<Uint8Array>; destroy(): void } {
+export function packImage(image: string): PackedImage {
   const source = createReadStream(image, { highWaterMark: MiB });
   // Level 1: on a disk of installed software the default level (3) stores a tenth less and takes half as long again.
   const packer = createZstdCompress({ chunkSize: MiB, params: { [constants.ZSTD_c_compressionLevel]: 1 } });
-  // The callback form hands an error of either stream to the other; the consumer of `body` sees it.
-  pipeline(source, packer, () => {});
-  const body = Readable.toWeb(packer, { strategy: { highWaterMark: MiB, size: chunk => chunk.byteLength } }) as ReadableStream<Uint8Array>;
-  return { body, destroy: () => { source.destroy(); packer.destroy(); } };
+  const digest = createHash("sha256");
+  let settle!: (value: { bytes: number; storedSha256: string }) => void;
+  const checksum = new Promise<{ bytes: number; storedSha256: string }>(resolve => { settle = resolve; });
+  const hasher = new Transform({
+    readableHighWaterMark: MiB, writableHighWaterMark: MiB,
+    transform(chunk: Buffer, _encoding, done) {
+      digest.update(chunk);
+      done(null, chunk);
+    },
+    flush(done) {
+      settle({ bytes: source.bytesRead, storedSha256: digest.digest("hex") });
+      done();
+    },
+  });
+  // The callback form hands an error of any stage to the others; the consumer of `body` sees it.
+  pipeline(source, packer, hasher, () => {});
+  const body = Readable.toWeb(hasher, { strategy: { highWaterMark: MiB, size: chunk => chunk.byteLength } }) as ReadableStream<Uint8Array>;
+  return { body, checksum, destroy: () => { source.destroy(); packer.destroy(); hasher.destroy(); } };
 }
 
 export interface UnpackOptions {
@@ -46,6 +60,8 @@ export interface UnpackOptions {
   encoding: string | undefined;
   /** The image must come out at exactly this size. */
   imageBytes: number;
+  /** Which bytes the returned SHA-256 is of: the stored object's, or (for older snapshots) the image's. */
+  checksumOf: "stored" | "image";
   signal: AbortSignal;
   /** Called as bytes arrive. */
   onProgress(): void;
@@ -53,7 +69,7 @@ export interface UnpackOptions {
 
 /**
  * Writes the image held by a stored object to a new file at `target`, sparsely,
- * and resolves with the image's SHA-256. Refuses an image that turns out larger
+ * and resolves with the SHA-256 that `checksumOf` names. Refuses an image that turns out larger
  * or smaller than `imageBytes` without writing past it.
  */
 export async function unpackImage(body: ReadableStream<Uint8Array>, target: string, options: UnpackOptions): Promise<{ sha256: string }> {
@@ -67,7 +83,13 @@ export async function unpackImage(body: ReadableStream<Uint8Array>, target: stri
     const writer = new SparseWriter(file);
     const stages: (Readable | Transform | Writable)[] = [
       Readable.fromWeb(body as never),
-      new Transform({ transform(chunk: Buffer, _encoding, done) { options.onProgress(); done(null, chunk); } }),
+      new Transform({
+        transform(chunk: Buffer, _encoding, done) {
+          options.onProgress();
+          if (options.checksumOf === "stored") digest.update(chunk);
+          done(null, chunk);
+        },
+      }),
     ];
     if (options.encoding === snapshotEncoding) {
       // The default 16 KiB of output at a time makes 130,000 small writes of a 2 GiB image.
@@ -80,7 +102,7 @@ export async function unpackImage(body: ReadableStream<Uint8Array>, target: stri
           done(new Error("The saved disk is larger than recorded, so it was not restored."));
           return;
         }
-        digest.update(chunk);
+        if (options.checksumOf === "image") digest.update(chunk);
         writer.write(chunk).then(() => done(), done);
       },
     }));

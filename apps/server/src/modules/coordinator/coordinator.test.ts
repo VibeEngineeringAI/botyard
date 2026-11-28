@@ -85,6 +85,11 @@ it("uses the bot's idle timeout, clears the deadline on acquisition and restarts
   expect((await service.get(first.id))?.shutdownAt).toBeUndefined();
   f.advance(2000);
   await service.tick();
+  // Activity under a held lease is recorded at most every 30 seconds.
+  const leasedAt = (await service.get(first.id))?.lastActivityAt;
+  await lease.exec("echo alive");
+  expect((await service.get(first.id))?.lastActivityAt).toBe(leasedAt);
+  f.advance(30_000);
   await lease.exec("echo alive");
   expect((await service.get(first.id))?.lastActivityAt).toBe(f.now());
   await lease.release();
@@ -146,7 +151,7 @@ it("streams a shutdown snapshot and restores its contents on another host", asyn
   expect(spy.mock.calls[0]?.[1]).toBeInstanceOf(ReadableStream);
   const saved = (await one.service.get(lease.computerId))?.lastSnapshot;
   expect(saved?.bytes).toBeGreaterThan(0);
-  expect(saved?.key).toBe("computers/cmp_a/disk.img");
+  expect(saved?.key).toMatch(/^computers\/cmp_a\/disk-snap_\w+\.img$/);
   const two = await f.host("two");
   const next = await two.service.acquire("a", holder);
   expect([...await next.readFile("/home/user/data")]).toEqual([0, 128, 255]);

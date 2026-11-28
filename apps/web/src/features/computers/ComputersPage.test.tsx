@@ -2,6 +2,7 @@ import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Bot, Computer, CoordinatorPolicy } from "@botyard/core";
+import { applyEventToCache } from "../../lib/events.ts";
 import { setFetch } from "../../lib/api.ts";
 import { renderWithProviders, testMember } from "../../test/render.tsx";
 import { ComputersPage } from "./ComputersPage.tsx";
@@ -45,8 +46,7 @@ function serve(overrides: Record<string, unknown> = {}) {
     "GET /api/computers": { items: computers },
     "GET /api/coordinator/policy": policy,
     "GET /api/bots": { items: [bot("b_pike", "Pike"), bot("b_atlas", "Atlas"), bot("b_wren", "Wren")] },
-    "GET /api/conversations": (r: { query: URLSearchParams }) =>
-      r.query.get("kind") === "run" ? { items: [] } : { items: [{ id: "conv_1", kind: "direct", title: "Launch planning", botIds: ["b_atlas"] }] },
+    "GET /api/conversations/conv_1": { id: "conv_1", kind: "direct", title: "Launch planning", botIds: ["b_atlas"] },
     "GET /api/computers/events": { items: [{ id: "e1", computerId: "cmp_pike", botId: "b_pike", type: "idle", at: NOW - 252_000, detail: "lease released" }] },
     ...overrides,
   });
@@ -62,8 +62,8 @@ afterEach(() => {
 
 describe("ComputersPage", () => {
   it("shows capacity, lease holders, errors, and a live shutdown countdown", async () => {
-    serve();
-    renderWithProviders(<ComputersPage />);
+    const api = serve();
+    const { client } = renderWithProviders(<ComputersPage />);
     const table = await screen.findByRole("table", { name: "Computers" });
     expect(screen.getByRole("meter", { name: "Running computers" }).getAttribute("aria-valuetext")).toBe("2 of 4 running");
     const pike = within(table).getByText("pike-01").closest("tr")!;
@@ -80,10 +80,12 @@ describe("ComputersPage", () => {
     expect(within(atlas).getByText(/^expires in 1m (49|50)s$/)).toBeTruthy();
     expect(within(table).getByText("The computer failed to boot.")).toBeTruthy();
 
+    applyEventToCache(client, { type: "conversation.changed", conversationId: "conv_1" });
     const before = seconds();
     await act(async () => {
       vi.advanceTimersByTime(3000);
     });
+    expect(api.calls.filter((call) => call.path.startsWith("/api/conversations")).map((call) => call.path)).toEqual(["/api/conversations/conv_1"]);
     expect(before - seconds()).toBeGreaterThanOrEqual(3);
     expect(before - seconds()).toBeLessThanOrEqual(4);
     expect(within(atlas).getByText(/^expires in 1m 4[67]s$/)).toBeTruthy();

@@ -5,6 +5,7 @@ import { Experimental_StdioMCPTransport } from "@ai-sdk/mcp/mcp-stdio";
 import { z } from "zod";
 import { differentCreators, mayMessage, type Bot, type ComputerCoordinator, type ComputerHandle, type InstalledMcpServer, type InstalledSkill } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
+import { toolServerFetch } from "../marketplace/toolservers.ts";
 
 /** A bot asking a bot asking a bot is the deepest chain allowed. */
 export const MAX_CHAIN_DEPTH = 3;
@@ -281,6 +282,8 @@ export async function connectMcp(
   const bindings = new Map<string, string>();
   const collisions = new Set<string>();
   const allowHost = ctx.config.env.BOTYARD_ALLOW_HOST_MCP === "1";
+  // Remote tool servers are reached from the server's network: each request goes to the address that was checked.
+  const remoteFetch = options.fetch ?? toolServerFetch({ allow: ctx.config.env.BOTYARD_MCP_ALLOW });
 
   await Promise.all(
     servers.map(async (server) => {
@@ -303,7 +306,7 @@ export async function connectMcp(
       });
       const transport: MCPClientConfig["transport"] =
         spec.transport === "http"
-          ? { type: "http", url: spec.url, headers: spec.headers, ...(options.fetch ? { fetch: options.fetch } : {}) }
+          ? { type: "http", url: spec.url, headers: spec.headers, fetch: remoteFetch }
           : new Experimental_StdioMCPTransport({ command: spec.command, args: spec.args, env: spec.env });
       const connecting: Promise<MCPClient> = createMCPClient({ name: "botyard", transport });
       let client: MCPClient | undefined;

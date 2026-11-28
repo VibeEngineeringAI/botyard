@@ -77,12 +77,12 @@ function UserRow({ user, onReset, onRemove }: { user: PublicUser; onReset: () =>
     { label: user.hasPassword ? "Reset password" : "Set password", onSelect: onReset },
     user.disabled
       ? { label: "Enable", onSelect: () => update.mutate({ id: user.id, patch: { disabled: false }, done: `${user.name} can sign in again.` }) }
-      : { label: "Disable", onSelect: () => update.mutate({ id: user.id, patch: { disabled: true }, done: `${user.name} can no longer sign in.` }), danger: true },
+      : { label: "Disable", onSelect: () => update.mutate({ id: user.id, patch: { disabled: true }, done: `${user.name} can no longer sign in. Their routines and webhooks are turned off and stay off if you enable them again.` }), danger: true },
     { label: "Remove", onSelect: onRemove, danger: true },
   ];
   return (
     <li className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line px-4 py-3 last:border-b-0">
-      <PersonAvatar user={user} own={isMe} />
+      <PersonAvatar user={user} own={isMe} cachedOnly />
       <div className="flex min-w-0 flex-1 flex-col">
         <span className="flex items-center gap-2">
           <strong className="truncate font-semibold">{user.name}</strong>

@@ -69,9 +69,10 @@ Body (`ChatRequest`): `{ id: string, message: { id, role: "user", parts }, menti
 `whenBusy` says what happens when a bot is already answering (default `steer`; §15).
 User message `parts` may contain `{ type: "text", text }` (required: at least one non-empty text part)
 and `{ type: "file", mediaType, url, filename? }` parts (whole message ≤ ~150 KB for now, else `413 too_large`;
-other part types are dropped). A file part's `url` must be a `data:` URL or an `https:` address; anything else
-(`http:`, `file:`, `blob:`, `javascript:`, relative or `//host` addresses) answers `400 invalid_attachment`.
-Clients should still not load remote (`https:`) attachments automatically: show a link or ask first. **The server stores the user message under its own time-ordered id**. Each stored user message includes a server-generated
+other part types are dropped). A file part's `url` must be a `data:` URL (the file itself, inside the message); any
+link (`https:` too) answers `400 invalid_attachment`, and so do more than 10 files in one message. The server never
+fetches a link for a model: a link stored by an earlier version reaches the model as a note naming it. Clients should
+still not load remote attachments automatically: show a link or ask first. **The server stores the user message under its own time-ordered id**. Each stored user message includes a server-generated
 `{ type: "data-botyard-client-id", data: <submitted id> }` part for matching the optimistic message. After the stream ends, refetch the messages and replace your
 local list (`setMessages(items.map(toUI))`); the assistant message keeps the id it had in the stream.
 
@@ -284,7 +285,7 @@ Emitted by the chat module:
 |---|---|---|
 | `message.created {conversationId, messageId}` | a new message stored (user, assistant, system; follow-ups; runs; bot-dm), or accepted to wait for a running turn (§15; `messageId` is then its waiting id) | refetch that conversation's messages (upsert by id; replace `waiting`) |
 | `message.updated {conversationId, messageId}` | a stored message changed: an approval decision, an approval continuation, a pending approval closed by a new message | refetch and replace that message by id |
-| `conversation.changed {conversationId}` | created, renamed/titled, `lastMessageAt`/preview changed, deleted | refetch the conversation list / header; a 404 on refetch means it was deleted |
+| `conversation.changed {conversationId, messageOnly?}` | created, renamed/titled, people changed, deleted; with `messageOnly: true` only `lastMessageAt`/preview changed (a message was stored) | refetch the conversation list / header; a 404 on refetch means it was deleted |
 | `bot.working {conversationId, botId, active}` | a bot starts/stops answering: every turn, including the one streamed in a `/api/chat` response (other devices, and a client whose stream broke, show the bot at work from this) | typing indicator and Stop button; `GET .../turn` gives the same after a gap |
 | `routing.decision {decisionId}` | **admins only**: a model call's routing decision was stored (one per model call: each step of a turn, titles, group routing, the complexity judge) | refresh routing views |
 
@@ -298,6 +299,11 @@ message and for the assistant message once stored. A stop request publishes `con
 
 Events reach clients connected to any server process that shares the stores: each process also writes its events
 to the `workspace-events` partition and tails the others' (typically within 0.1–1 s).
+
+A deleted conversation's `conversation.changed` reaches the people who could read it (for a few minutes after the
+deletion the server remembers who took part, nothing else). A stream whose reader has fallen about 100 events behind is
+closed, and each session keeps at most 8 streams open in one server process (opening another closes the oldest);
+reconnect and refetch as after any gap.
 
 ## 7. Conversations
 
@@ -329,6 +335,10 @@ to the `workspace-events` partition and tails the others' (typically within 0.1�
   Readers only (404 otherwise). Use it to show names in group chats; members cannot list users.
 - `DELETE /api/conversations/:id` → `{ ok: true }` (deletes its messages too). 409 while a bot is answering in it;
   403 for anyone but the owner (for a `bot-dm`, the owner of its source; ownerless direct and group chats: anyone who can read them).
+  When the owner's account no longer exists, an admin may delete it too, without being able to read it.
+- `POST /api/conversations/:id/leave` → `{ ok: true }`: a group member who is not its owner removes themselves (nobody
+  else); the chat goes on for the others. The owner gets `409 owner_cannot_leave` ("…Delete it instead."); anyone
+  who is not a member of that group, 404.
 - Every route with a conversation id (get, patch, delete, people, messages, chat, stop, turn, approvals, checkpoints, compact, pins) answers 404 to anyone who may not read it.
 - New conversations have `title: ""` until the first exchange, after which the server titles them (the bot's `title` model; demo: first words of the message) and publishes `conversation.changed`.
 - `PUT /api/conversations/:id/tier` `{ tier: "simple" | "standard" | "complex" | null }` → `{ ok: true }` — **admins only**

@@ -67,13 +67,11 @@ export function createSharedEventBus(options: SharedEventBusOptions): SharedEven
   /** Sort keys already handled, with their time, kept while they are inside the re-read window. */
   const seen = new Map<string, number>();
 
-  /**
-   * The newest record when this process started. It and everything before it
-   * is history: marked seen, never delivered. Using a key rather than this
-   * process's clock keeps "no replay on startup" correct under clock skew.
-   */
-  let baseline: string | null | undefined;
+  let initialized = false;
   let newest = 0;
+  let newestKey = "";
+  let advancedAt = 0;
+  let closedThrough = "";
   let delay = pollMs.min;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let polling: Promise<void> | undefined;
@@ -83,29 +81,42 @@ export function createSharedEventBus(options: SharedEventBusOptions): SharedEven
   const floor = () => Math.max(0, newest - lookbackMs);
 
   async function poll(): Promise<boolean> {
-    if (baseline === undefined) {
+    if (!initialized) {
       const last = (await docs.query<SharedRecord>(pk, { reverse: true, limit: 1 })).items[0];
-      baseline = last?.sk ?? null;
-      if (last) newest = idTime(last.sk);
+      initialized = true;
+      if (last) {
+        // Start after the stored high-water mark so clock skew cannot replay history.
+        newestKey = last.sk;
+        closedThrough = last.sk;
+        newest = idTime(last.sk);
+      }
     }
+    const started = now();
     let found = false;
     let cursor: string | undefined;
-    const from = keys.workspaceEvent(`evt_${idTimePart(floor())}`);
+    const windowStart = keys.workspaceEvent(`evt_${idTimePart(floor())}`);
+    const from = closedThrough >= windowStart ? closedThrough + "#" : windowStart;
     do {
       const page = await docs.query<SharedRecord>(pk, { from, limit: 200, ...(cursor ? { cursor } : {}) });
       for (const doc of page.items) {
         if (seen.has(doc.sk)) continue;
         const time = idTime(doc.sk);
         seen.set(doc.sk, time);
-        newest = Math.max(newest, time);
-        if (baseline !== null && doc.sk <= baseline) continue;
+        if (doc.sk > newestKey) {
+          newestKey = doc.sk;
+          newest = time;
+          advancedAt = now();
+        }
         found = true;
         if (doc.data.host !== hostId) local.deliver(doc.data.event);
       }
       cursor = page.cursor;
     } while (cursor && running);
+    // Finish one overlapping scan after the window ages out. A delayed write
+    // could have landed since the preceding scan. Keep this bound monotonic.
+    if (started - Math.max(newest, advancedAt) > lookbackMs) closedThrough = newestKey;
     const keep = floor();
-    for (const [sk, time] of seen) if (time < keep) seen.delete(sk);
+    for (const [sk, time] of seen) if (time < keep || sk <= closedThrough) seen.delete(sk);
     return found;
   }
 

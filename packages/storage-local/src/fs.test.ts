@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describeObjectStore } from "@botyard/core/testing";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it, vi } from "vitest";
 import { FsObjectStore } from "./fs.ts";
 
 const root = await mkdtemp(join(tmpdir(), "botyard-storage-local-fs-"));
@@ -65,9 +65,12 @@ it("lists a page without reading objects outside it", async () => {
   const [late] = (await readdir(dir)).filter((name) => !before.has(name));
   // A damaged object far from the first page must not be opened to list it.
   await writeFile(join(dir, late!), "");
+  const reads = vi.spyOn(store as unknown as { headPath(path: string): Promise<unknown> }, "headPath");
   const page = await store.list("a/", { limit: 3 });
+  expect(reads).toHaveBeenCalledTimes(3);
   expect(page.items.map((item) => item.key)).toEqual(["a/0", "a/1", "a/2"]);
   const next = await store.list("a/", { limit: 3, cursor: page.cursor });
+  expect(reads).toHaveBeenCalledTimes(6);
   expect(next.items.map((item) => item.key)).toEqual(["a/3", "a/4", "a/5"]);
 });
 

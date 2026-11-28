@@ -3,7 +3,7 @@ import type { FileUIPart } from "ai";
 import { matchChoice, type ChoiceOption } from "./choices.tsx";
 import { botModel } from "./modelInfo.ts";
 import { steersInGroup, type WhenBusy } from "./steer.ts";
-import { ATTACHMENT_ACCEPT, ATTACHMENT_BUDGET, AttachmentError, budgetUsed, MESSAGE_LIMIT_BYTES, messageBytes, readAttachment, sizeLabel, type Attachment } from "./attachments.ts";
+import { ATTACHMENT_ACCEPT, ATTACHMENT_BUDGET, AttachmentError, budgetUsed, MAX_ATTACHMENTS, MESSAGE_LIMIT_BYTES, messageBytes, readAttachment, sizeLabel, type Attachment } from "./attachments.ts";
 import type { Bot } from "@botyard/core";
 import { cn } from "../../lib/cn.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
@@ -191,6 +191,10 @@ export function Composer({ conversationId, targetName, mentionable, knownBots, g
     for (const file of files) {
       readQueue.current = readQueue.current.then(async () => {
         try {
+          if (attachmentsRef.current.length >= MAX_ATTACHMENTS) {
+            setAttachError(`${file.name} wasn't attached. A message can carry at most ${MAX_ATTACHMENTS} files.`);
+            return;
+          }
           const added = await readAttachment(file, ATTACHMENT_BUDGET - budgetUsed(attachmentsRef.current), `a${nextId.current++}`);
           attachmentsRef.current = [...attachmentsRef.current, added];
           setAttachments(attachmentsRef.current);

@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import {
   BlobServiceClient,
+  type BlockBlobClient,
+  type BlockBlobParallelUploadOptions,
   BlobSASPermissions,
   AnonymousCredential,
   StorageSharedKeyCredential,
@@ -57,6 +59,40 @@ function info(key: string, props: Properties, metadata: Record<string, string> =
   };
 }
 
+async function uploadStream(client: BlockBlobClient, body: ReadableStream<Uint8Array>, options: BlockBlobParallelUploadOptions) {
+  const reader = body.getReader();
+  const prefix = Buffer.allocUnsafe(1024 * 1024);
+  let size = 0;
+  try {
+    let next = await reader.read();
+    while (!next.done && size + next.value.byteLength <= prefix.length) {
+      prefix.set(next.value, size);
+      size += next.value.byteLength;
+      next = await reader.read();
+    }
+    if (next.done) return { result: await client.uploadData(prefix.subarray(0, size), options), size };
+    async function* chunks() {
+      if (size) yield prefix.subarray(0, size);
+      while (!next.done) {
+        size += next.value.byteLength;
+        yield next.value;
+        next = await reader.read();
+      }
+    }
+    const source = Readable.from(chunks(), { objectMode: false });
+    try {
+      return { result: await client.uploadStream(source, 4 * 1024 * 1024, 4, options), size };
+    } finally {
+      source.destroy();
+    }
+  } catch (error) {
+    await reader.cancel();
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export class AzureBlobObjectStore implements ObjectStore {
   private readonly service: BlobServiceClient;
   private readonly container;
@@ -97,33 +133,21 @@ export class AzureBlobObjectStore implements ObjectStore {
     );
     return azure("upload the blob", async () => {
       await this.init();
-      let size = 0;
-      async function* count() {
-        if (body instanceof Uint8Array) {
-          size = body.byteLength;
-          yield body;
-        } else
-          for await (const chunk of body) {
-            size += chunk.byteLength;
-            yield chunk;
-          }
-      }
-      const stream = Readable.from(count(), { objectMode: false });
+      const client = this.container.getBlockBlobClient(this.prefix + key);
       const contentType = options.contentType ?? "application/octet-stream";
+      const upload = {
+        metadata: headers,
+        blobHTTPHeaders: { blobContentType: contentType },
+        conditions: options.ifAbsent ? { ifNoneMatch: "*" } : undefined,
+      };
       try {
-        const result = await this.container
-          .getBlockBlobClient(this.prefix + key)
-          .uploadStream(stream, 4 * 1024 * 1024, 4, {
-            metadata: headers,
-            blobHTTPHeaders: { blobContentType: contentType },
-            conditions: options.ifAbsent ? { ifNoneMatch: "*" } : undefined,
-          });
+        const { size, result } = body instanceof Uint8Array
+          ? { size: body.byteLength, result: await client.uploadData(body, upload) }
+          : await uploadStream(client, body, upload);
         return { key, size, updatedAt: result.lastModified!.getTime(), etag: result.etag!, contentType, metadata };
       } catch (error) {
         if (options.ifAbsent && [409, 412].includes(status(error) ?? 0)) throw new ConditionFailedError();
         throw error;
-      } finally {
-        stream.destroy();
       }
     });
   }

@@ -1,6 +1,6 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RoutingDecision, RoutingSummary } from "@botyard/core";
 import { applyEventToCache } from "../../lib/events.ts";
 import { renderWithProviders } from "../../test/render.tsx";
@@ -45,7 +45,8 @@ function server(extra: Record<string, Handler> = {}) {
     "GET /api/routing/summary": (_b, url) => summary(Number(url.searchParams.get("days"))),
     "GET /api/routing/decisions": (_b, url) => {
       queries.push(url.searchParams);
-      if (url.searchParams.get("cursor") === "c2") return { items: [decision("rd_0", { at: Date.UTC(2026, 10, 24) })] };
+      if (url.searchParams.get("cursor") === "c3") return { items: [decision("rd_oldest", { at: Date.UTC(2026, 10, 23) })] };
+      if (url.searchParams.get("cursor") === "c2") return { items: [decision("rd_0", { at: Date.UTC(2026, 10, 24) })], cursor: "c3" };
       return { items: first, cursor: "c2" };
     },
     ...extra,
@@ -105,10 +106,26 @@ describe("RoutingPage", () => {
     const api = server();
     const { client } = render();
     await screen.findByRole("table", { name: "Routing decisions" });
+    await userEvent.click(screen.getByRole("button", { name: "Load older decisions" }));
+    await waitFor(() => expect(within(screen.getByRole("table", { name: "Routing decisions" })).getAllByRole("row")).toHaveLength(3));
+    await userEvent.click(screen.getByRole("button", { name: "Load older decisions" }));
+    await waitFor(() => expect(within(screen.getByRole("table", { name: "Routing decisions" })).getAllByRole("row")).toHaveLength(4));
     api.setFirst([decision("rd_3", { at: Date.UTC(2026, 10, 25, 13), chosen: { provider: "prv_demo", model: "demo" }, attempts: [] }), failed]);
     // What the shell's event stream does with it (lib/events.ts); the page no longer subscribes itself.
-    applyEventToCache(client, { type: "routing.decision", decisionId: "rd_3" });
-    await waitFor(() => expect(within(screen.getByRole("table", { name: "Routing decisions" })).getAllByRole("row")).toHaveLength(3));
+    const before = api.calls.length;
+    vi.useFakeTimers();
+    try {
+      for (let i = 0; i < 30; i++) {
+        applyEventToCache(client, { type: "routing.decision", decisionId: String(i) });
+        await act(() => vi.advanceTimersByTimeAsync(1000));
+      }
+      await act(() => vi.advanceTimersByTimeAsync(10));
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(api.calls.slice(before).map((call) => call.path).sort()).toEqual(["/api/routing/decisions", "/api/routing/summary"]);
+    expect(api.queries.at(-1)!.has("cursor")).toBe(false);
+    await waitFor(() => expect(within(screen.getByRole("table", { name: "Routing decisions" })).getAllByRole("row")).toHaveLength(5));
     expect(within(screen.getByRole("table", { name: "Routing decisions" })).getByText("Built-in demo model")).toBeTruthy();
   });
 

@@ -33,6 +33,18 @@ describe("guest network policy", () => {
     expect(policy.check(address)).toBeNull();
   });
 
+  it.each([
+    ["Azure WireServer", "168.63.129.16"], ["Azure WireServer, mapped into IPv6", "::ffff:168.63.129.16"],
+    ["the shared metadata address", "169.254.169.254"], ["AWS ECS credentials", "169.254.170.2"], ["Tencent metadata", "169.254.0.23"],
+    ["Alibaba metadata", "100.100.100.200"], ["AWS metadata over IPv6", "fd00:ec2::254"],
+  ])("refuses the cloud host service %s (%s)", (_name, address) => {
+    expect(policy.check(address)).not.toBeNull();
+  });
+  it("leaves the Azure WireServer's neighbours open", () => {
+    expect(policy.check("168.63.129.15")).toBeNull();
+    expect(policy.check("168.63.129.17")).toBeNull();
+  });
+
   it("lets an admin open specific hosts and ranges, and nothing next to them", () => {
     const { allowRanges, allowHosts } = parseNetAllow(" 192.168.1.50 , 10.20.0.0/16,fd00:1::/64, models.lan ");
     expect(allowHosts).toEqual(["models.lan"]);

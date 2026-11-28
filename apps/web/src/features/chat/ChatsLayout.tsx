@@ -1,5 +1,5 @@
 import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useMemo, useState } from "react";
 import type { Bot, Computer, Conversation } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
@@ -26,7 +26,7 @@ import {
   toneText,
   useToast,
 } from "../../ui/index.ts";
-import { useBots, useBotToBotChats, useComputersByBot, useConversations } from "./hooks.ts";
+import { useBots, useComputersByBot, useConversations } from "./hooks.ts";
 import { NewGroupDialog } from "./NewGroupDialog.tsx";
 import { NewBotDialog } from "../bots/NewBotDialog.tsx";
 import { ArchivedColumn } from "../bots/ArchivedBots.tsx";
@@ -138,7 +138,11 @@ export function sharedDirectChats(conversations: readonly Conversation[], viewer
 
 function ChatList({ pathname }: { pathname: string }) {
   const conversations = useConversations();
-  const betweenBots = useBotToBotChats();
+  const betweenBots = useQuery({
+    queryKey: qk.conversations.botDms,
+    queryFn: ({ signal }) => api.conversations.list({ kind: "bot-dm" }, signal),
+    retry: false,
+  });
   const bots = useBots();
   const computers = useComputersByBot();
   const { user, mayManage } = useViewer();

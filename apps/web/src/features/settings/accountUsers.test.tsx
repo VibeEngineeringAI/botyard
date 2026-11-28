@@ -121,9 +121,10 @@ describe("Users", () => {
   const people = () => ({ items: [testAdmin, testMember, { ...sam, disabled: true }] });
 
   it("lists people with role and status, marking you", async () => {
-    mockApi({ "GET /api/users": people });
+    const api = mockApi({ "GET /api/users": () => ({ items: people().items.map((user) => ({ ...user, picture: { id: "pic" } })) }) });
     renderWithProviders(<UsersSection />);
     const list = await screen.findByRole("list", { name: "People" });
+    expect(api.calls.map((call) => call.path)).toEqual(["/api/users"]);
     const rows = within(list).getAllByRole("listitem");
     expect(rows.map((r) => r.textContent)).toEqual([
       expect.stringMatching(/Ada Admin\(you\).*Admin/),
@@ -168,7 +169,7 @@ describe("Users", () => {
     await screen.findByText("Mo Member is now an admin.");
     await userEvent.click(screen.getByRole("button", { name: "Actions for Mo Member" }));
     await userEvent.click(screen.getByRole("menuitem", { name: "Disable" }));
-    await screen.findByText("Mo Member can no longer sign in.");
+    await screen.findByText("Mo Member can no longer sign in. Their routines and webhooks are turned off and stay off if you enable them again.");
     await userEvent.click(screen.getByRole("button", { name: "Actions for Sam Reyes" }));
     await userEvent.click(screen.getByRole("menuitem", { name: "Enable" }));
     await userEvent.click(screen.getByRole("button", { name: "Actions for Sam Reyes" }));

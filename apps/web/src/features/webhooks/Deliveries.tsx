@@ -115,7 +115,7 @@ export function DeliveryStatus({ d }: { d: WebhookDelivery }) {
         <Pill
           tone="accent"
           className="border-dashed"
-          title={`${d.duplicateCount} later request${d.duplicateCount === 1 ? "" : "s"} with the same key ${d.duplicateCount === 1 ? "was" : "were"} answered from this delivery and not processed again.`}
+          title={`${d.duplicateCount} later request${d.duplicateCount === 1 ? "" : "s"} with the same key (or, on a signed endpoint, the same body) ${d.duplicateCount === 1 ? "was" : "were"} answered from this delivery and not processed again.`}
         >
           Duplicate × {d.duplicateCount}
         </Pill>
@@ -125,7 +125,7 @@ export function DeliveryStatus({ d }: { d: WebhookDelivery }) {
 }
 
 function Attempts({ d }: { d: WebhookDelivery }) {
-  const now = useNow();
+  const now = useNow(d.status === "retrying" && d.nextAttemptAt !== undefined);
   const next = d.status === "retrying" && d.nextAttemptAt ? d.nextAttemptAt - now : null;
   return (
     <span className="font-mono">

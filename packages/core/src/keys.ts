@@ -13,17 +13,21 @@
  * ws#default                 chatidx#botdm#<a>#<b>       -> the conversation between two bots
  * ws#default                 spend#<botId>#<day>         a bot's model spend for one day
  * conv#<conversationId>      lock#turn, holder#<id>      one-turn-at-a-time lock
+ * conv#<conversationId>      gone#conversation           who could see a deleted conversation (minutes), so they hear it is gone
  * ws#default                 computer#<id>               Computer (id = `cmp_<botId>`: one per bot)
  * computer-events            evt#<eventId>               ComputerEvent (ids sort by time)
+ * computer-events#<id>       evt#<eventId>               the same ComputerEvent, under the computer it is about
  * workspace-events           evt#<eventId>               WorkspaceEvent fan-out between server processes (expires within minutes)
  * ws#default                 policy#coordinator          CoordinatorPolicy
  * ws#default                 routine#<id>                Routine
+ * ws#default                 routinequota#<userId>       short-lived lock serialising one person's routine creates
  * routine#<routineId>        run#<runId>                 RoutineRun (ids sort by time)
  * routine#<routineId>        dedupe#<dedupeKey>          marker so one occurrence runs once
  * ws#default                 hook#<id>                   WebhookEndpoint
  * hook#<endpointId>          idem#<sha256 of key>        idempotency record -> delivery id (with expiry)
  * hook#<endpointId>          dlv#<deliveryId>            WebhookDelivery (ids sort by time)
  * hook#<endpointId>          pending#<deliveryId>        marker: acknowledged delivery not yet enqueued
+ * hook#<endpointId>          seen#<sha256 of body>       a signed body already accepted (replay guard for schemes without a signed time)
  * ws#default                 user#<id>                   User
  * ws#default                 useremail#<sha256>          -> user id (unique email)
  * ws#default                 useroidc#<sha256>           -> user id (identity provider subject)
@@ -83,6 +87,8 @@ export const keys = {
   computer: (id: string) => `computer#${id}`,
   computerEvents: "computer-events",
   computerEvent: (id: string) => `evt#${id}`,
+  /** One computer's events, so reading them does not scan everyone's. */
+  computerEventsOf: (computerId: string) => `computer-events#${computerId}`,
   coordinatorPolicy: "policy#coordinator",
   /** Live events published by each server process, tailed by the others. */
   workspaceEvents: "workspace-events",

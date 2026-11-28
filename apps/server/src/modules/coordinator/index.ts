@@ -5,7 +5,7 @@ import { z } from "zod";
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { viewerOf } from "../../lib/auth.ts";
 import { readJson } from "../../lib/http.ts";
-import { Coordinator, maxExecMs } from "./coordinator.ts";
+import { Coordinator, coordinatorLimits, maxExecMs } from "./coordinator.ts";
 import { MockProvider } from "./mock.ts";
 import { localAddresses, parseNetAllow, type NetPolicySpec } from "./netfilter.ts";
 import type { ComputerProvider } from "./provider.ts";
@@ -52,6 +52,20 @@ export function coordinatorModule(provider?: ComputerProvider): ServerModule {
         return value;
       };
       const shaped = (c: Context, value: Computer) => c.json(forViewer(viewerOf(c), value));
+      // Work that ends or copies other people's use of a computer: the bot's creator or an admin only.
+      const requireManager = async (c: Context, value: Computer, message: string) => {
+        const bot = await ctx.docs.get<Bot>(keys.workspace, keys.bot(value.botId));
+        if (!mayManage(viewerOf(c), bot?.data.createdBy)) throw new HttpError(403, "not_owner", message);
+      };
+      // Commands the exec route is running, per person and per computer. Only the process hosting a
+      // computer can run its commands, so a computer's count is exact; a person's is per process.
+      const { execPerPerson, execPerComputer } = coordinatorLimits(ctx.config.env);
+      const running = { people: new Map<string, number>(), computers: new Map<string, number>() };
+      const count = (map: Map<string, number>, key: string, by: number) => {
+        const next = (map.get(key) ?? 0) + by;
+        if (next) map.set(key, next);
+        else map.delete(key);
+      };
       app.get("/api/computers", async c => {
         const viewer = viewerOf(c);
         return c.json({ items: (await service.list()).map(item => forViewer(viewer, item)) });
@@ -67,29 +81,42 @@ export function coordinatorModule(provider?: ComputerProvider): ServerModule {
       app.post("/api/computers/:id/stop", async c => {
         const body = c.req.raw.body ? await readJson(c, stopBody) : {};
         if (body.force) {
-          // Force-stopping ends other people's work on the computer: the bot's creator or an admin only.
-          const doc = await computer(c.req.param("id"));
-          const bot = await ctx.docs.get<Bot>(keys.workspace, keys.bot(doc.botId));
-          if (!mayManage(viewerOf(c), bot?.data.createdBy)) {
-            throw new HttpError(403, "not_owner", "Only the bot's creator or an admin can force a computer to stop.");
-          }
+          await requireManager(c, await computer(c.req.param("id")), "Only the bot's creator or an admin can force a computer to stop.");
         }
         return shaped(c, await service.stop(c.req.param("id"), body));
       });
-      app.post("/api/computers/:id/snapshot", async c => shaped(c, await service.snapshot(c.req.param("id"))));
+      app.post("/api/computers/:id/snapshot", async c => {
+        // A snapshot copies the whole disk while the guest runs.
+        await requireManager(c, await computer(c.req.param("id")), "Only the bot's creator or an admin can save a running computer's disk.");
+        return shaped(c, await service.snapshot(c.req.param("id")));
+      });
       app.post("/api/computers/:id/exec", async c => {
         const { command, timeoutMs = 60_000 } = await readJson(c, commandBody);
         const doc = await computer(c.req.param("id"));
-        // The lease is the policy's and is renewed while the command runs, so it ends soon after the request does.
-        const handle = await service.acquire(doc.botId, { holder: "api:exec" });
-        const { leaseTtlSeconds } = await service.getPolicy();
-        const renew = setInterval(() => {
-          handle.heartbeat().catch(error => ctx.log("coordinator", "exec lease heartbeat failed", { computerId: doc.id, error: String(error) }));
-        }, Math.max(1000, leaseTtlSeconds * 1000 / 3));
-        try { return c.json(await handle.exec(command, { timeoutMs })); }
-        finally {
-          clearInterval(renew);
-          await handle.release();
+        const { userId } = viewerOf(c);
+        if ((running.people.get(userId) ?? 0) >= execPerPerson) {
+          throw new HttpError(429, "too_many_commands", `You already have ${execPerPerson} commands running. Wait for one to finish.`);
+        }
+        if ((running.computers.get(doc.id) ?? 0) >= execPerComputer) {
+          throw new HttpError(429, "too_many_commands", `This computer is already running ${execPerComputer} commands. Wait for one to finish.`);
+        }
+        count(running.people, userId, 1);
+        count(running.computers, doc.id, 1);
+        try {
+          // The lease is the policy's and is renewed while the command runs, so it ends soon after the request does.
+          const handle = await service.acquire(doc.botId, { holder: `api:exec:${userId}` });
+          const { leaseTtlSeconds } = await service.getPolicy();
+          const renew = setInterval(() => {
+            handle.heartbeat().catch(error => ctx.log("coordinator", "exec lease heartbeat failed", { computerId: doc.id, error: String(error) }));
+          }, Math.max(1000, leaseTtlSeconds * 1000 / 3));
+          try { return c.json(await handle.exec(command, { timeoutMs })); }
+          finally {
+            clearInterval(renew);
+            await handle.release();
+          }
+        } finally {
+          count(running.people, userId, -1);
+          count(running.computers, doc.id, -1);
         }
       });
       app.get("/api/coordinator/policy", async c => c.json(await service.getPolicy()));

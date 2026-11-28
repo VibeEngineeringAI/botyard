@@ -1,7 +1,7 @@
 // One inline kernel per child. Synchronous disk copying here also pauses guest execution.
 import { createKernel, fetchDistro, openDisk, type KernelHandle, type Subprocess } from "unkernel/node";
 import type { ComputerSpec, ExecOptions, ExecResult } from "@botyard/core";
-import { copyImageSync, DiskError, prepareDisk } from "./disk.ts";
+import { copyImageSync, DiskError, killTools, prepareDisk } from "./disk.ts";
 import { createNetPolicy, filteredBackend, type NetPolicySpec } from "./netfilter.ts";
 import { guestFileLimit, outputLimit, truncated } from "./provider.ts";
 
@@ -137,6 +137,10 @@ function armWatchdog(remainingMs: number) {
 }
 armWatchdog(25_000);
 process.on("disconnect", () => process.exit(1));
+// Whichever way this process exits (the watchdog, a lost parent), a file system tool it
+// started goes with it rather than running on against the disk image. A SIGKILL from the
+// parent cannot run this: the parent kills the whole process group then (see unkernel.ts).
+process.on("exit", killTools);
 process.on("message", async (message: (Request & { id: number }) | { op: "watchdog"; remainingMs: number }) => {
   if (message.op === "watchdog") {
     armWatchdog(message.remainingMs);

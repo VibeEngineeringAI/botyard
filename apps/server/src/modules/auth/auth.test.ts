@@ -431,17 +431,26 @@ describe("sign-in hardening", () => {
     expect((await h.docs.get<User>(user.pk, user.sk))!.data.passwordHash).toBe(upgraded);
   });
 
-  it("computes at most four hashes at once", async () => {
-    const { hashesRunning, MAX_CONCURRENT_HASHES } = await import("./passwords.ts");
+  it("computes at most two hashes at once, leaving libuv threads for file reads and DNS", async () => {
+    const { configureHashing, hashesRunning, DEFAULT_CONCURRENT_HASHES } = await import("./passwords.ts");
+    configureHashing({});
     let peak = 0;
     const watch = setInterval(() => { peak = Math.max(peak, hashesRunning()); }, 1);
     const hashes = await Promise.all(Array.from({ length: 12 }, (_, i) => hashPassword(`password ${i}`, 2 ** 14)));
     clearInterval(watch);
     expect(hashes).toHaveLength(12);
-    expect(MAX_CONCURRENT_HASHES).toBe(4);
+    expect(DEFAULT_CONCURRENT_HASHES).toBe(2);
     expect(peak).toBeGreaterThan(0);
-    expect(peak).toBeLessThanOrEqual(4);
+    expect(peak).toBeLessThanOrEqual(2);
     expect(hashesRunning()).toBe(0);
+    expect(() => configureHashing({ BOTYARD_PASSWORD_HASH_CONCURRENCY: "0" })).toThrow(/whole number from 1 to 64/);
+    configureHashing({ BOTYARD_PASSWORD_HASH_CONCURRENCY: "1" });
+    peak = 0;
+    const one = setInterval(() => { peak = Math.max(peak, hashesRunning()); }, 1);
+    await Promise.all(Array.from({ length: 4 }, (_, i) => hashPassword(`password ${i}`, 2 ** 14)));
+    clearInterval(one);
+    configureHashing({});
+    expect(peak).toBe(1);
   });
 
   it("ends every session of the caller with logout-all", async () => {

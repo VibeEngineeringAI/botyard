@@ -51,14 +51,14 @@ describe.skipIf(process.env.BOTYARD_TEST_AWS !== "1")("AWS emulators", { timeout
     } finally { await store.close(); }
   });
 
-  it("preserves metadata whitespace through head, list and get", async () => {
+  it("preserves metadata whitespace through head and get", async () => {
     const store = minio();
     const key = crypto.randomUUID();
     const metadata = { padded: " a b ", marker: "~abc~", empty: "" };
     try {
       await store.put(key, new Uint8Array(), { metadata });
       expect((await store.head(key))?.metadata).toEqual(metadata);
-      expect((await store.list(key)).items[0]?.metadata).toEqual(metadata);
+      expect((await store.list(key)).items[0]).not.toHaveProperty("metadata");
       const got = await store.get(key);
       expect(got?.metadata).toEqual(metadata);
       await got?.body.cancel();

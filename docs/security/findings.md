@@ -218,3 +218,33 @@ Computer disks went from a fixed 64 MiB to a size per bot (2 GiB by default, at 
 - Bots are now told that commands can use `sudo` (the VM images always allowed it). Root inside the VM does not widen what the VM can reach: the network rules are enforced in the server process, and the real-VM test that a guest cannot reach the host's network, the server or the metadata address still passes.
 - Snapshots are compressed. A restore unpacks an object from the object store before its checksum can be checked; the output is cut off at the recorded image size, and anything that fails to unpack, is the wrong size or has the wrong checksum is refused and removed.
 - `e2fsck` and `resize2fs` now run on disk images (on a copy, as the server's user) when a disk is grown. The images are written by guests, so these tools parse data a bot controls.
+
+## Performance and security review (2026-11-27)
+
+Six Opus 5.5 reviews (authorization, outbound requests, computers, request edge, storage costs, client costs). GLM 5.3 and DeepSeek 1017 re-checked the security findings and confirmed them. Opus 5.5 fixed the security findings; Astra 6.2 fixed the cost findings. A separate Opus 5.5 re-review of the fixes found four problems, which were fixed before this was written.
+
+| Severity | Finding | Fix |
+|---|---|---|
+| High | Members could make the server download any https address through a chat attachment (the AI SDK downloads URL file parts) and read it back through the bot. Thousands of parts per message were downloaded at once, each up to 2 GiB, again on every turn. | Attachments must be inline (`data:`) and readable; stored links reach the model as a note; every model call gets a download function that refuses all URLs. At most 10 files per message. |
+| Medium | No request body limit: an anonymous 256 MiB sign-in body was read in full. | 1 MiB limit on `/api`, enforced before sign-in and on chunked bodies. |
+| Medium | A member could put their own credentialed install on someone else's bot, or on every bot, and the bot's creator could not remove it (the earlier bundle fix did not cover direct installs). | Members add only bots they manage; "all" is admin-only; anyone takes an install off bots they manage; a member's install reaches only bots they manage at read time, including old records. |
+| Medium | Disabling an account left its webhooks, routines and credentialed installs running (only delete stopped them). | Disable runs the same stop hooks; ingest, the webhook worker, routine runs and install credentials check for a disabled creator. |
+| Medium | A captured signed webhook (`hmac-sha256`, `github`) could be replayed with a new idempotency header. | A signed body already accepted is a duplicate within the endpoint's duplicate window (one day by default, up to 30), whatever key it carries. |
+| Medium | Bot computers could reach Azure's WireServer `168.63.129.16`. | Blocked. |
+| Medium | Any member could snapshot any computer repeatedly, each a full disk copy without a free-space check; repeated commands held every computer slot. | Snapshot needs the bot's creator or an admin; full-disk copies and restores reserve their size; commands are capped per person (2) and per computer (4); leases are capped. |
+| Medium | A reader that stops reading the event stream grew server memory without limit. | Streams close past 100 pending events; at most 8 streams per session per process. |
+| Medium | Anonymous sign-ins could take every libuv thread (4 concurrent scrypt hashes); setup hashed before checking its state; IPv6 callers dodged the throttle by changing address. | 2 hashes at once; setup checks first; IPv6 counted per /64. |
+| Medium | Routines could fire every second, with no per-person cap. | One-minute floor, 50 routines per person. |
+| Low | An admin's webhook pointed at a member's routine kept the run's answer and error. | Kept only when the endpoint and routine have the same creator. Deliveries stored earlier keep them until they expire. |
+| Low | Disk tools (`e2fsck`, `resize2fs`, `mkfs`) had no timeout and outlived a killed boot. | Timeouts; the VM process runs in its own process group. |
+| Low | Group chats could not be left, and nobody could clean up a group whose owner was deleted. | `POST /api/conversations/:id/leave`; an admin may delete a group whose owner is gone, without reading it. |
+| Low | Registry tool servers could use plain http or private addresses; registry URLs with credentials were logged. | Public https only unless `BOTYARD_MCP_ALLOW`; connections go to the checked address; only scheme, host and path are logged. |
+| Low | A group could name any number of bots (200,000 reads per request). | At most 20 (`MAX_CONVERSATION_BOTS`). |
+
+Found by the re-review and fixed: a tool server answering with an HTTP status outside 200–599 crashed the server; a member could turn an old "all" install into a list naming someone else's bot; a failed record save after a stop could make the next boot restore an older snapshot over a newer disk; a fixed signed body was refused for 30 days.
+
+Cost fixes in the same round: an idle process went from about 536,000 to under 205,000 store calls a day (queue polls back off to 30 s and wake on local enqueues; the event bus stops re-reading its lookback window; routine due times are cached; the webhook recovery sweep runs every 5 minutes); usage totals batch concurrent calls (28 store calls per call at concurrency 20 → 1.4); stored messages no longer trigger a visibility read per open stream; a turn reads its history once; computer commands under a lease write nothing, an unchanged disk is not uploaded on stop, a snapshot reads the disk once, and each computer's events have their own partition; Firestore pages are no longer capped at 64, Cosmos queries skip the query plan, S3 listing skips a HEAD per object and snapshots up to 64 GiB fit; the web client throttles routing and usage refetches, does not refetch everything on tab return, and Marketplace Browse no longer loads the markdown renderer; the mobile app no longer ships 7.9 MB of source maps.
+
+Verification: the workspace typechecks; 1,618 offline tests pass (server 801, web 581); the DynamoDB/MinIO, Cosmos/Azurite and Firestore/fake-GCS emulator suites pass (48, 49, 44); the real-VM coordinator tests pass; `scripts/smoke-cycle.sh --wipe-disks` passes on SQLite with real VMs.
+
+Limits that remain: the per-person command cap, stream cap and free-space reservations count per server process; an old explicit install list keeps reaching other people's bots only when its record has no installer; with several server processes, queue jobs enqueued by another process can wait up to 30 s.

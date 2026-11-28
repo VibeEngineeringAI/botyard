@@ -20,6 +20,7 @@ import {
 } from "ai";
 import {
   CompactionSettings,
+  MAX_CONVERSATION_BOTS,
   keys,
   mayManage,
   mayMessage,
@@ -63,7 +64,7 @@ import {
 import type { DemoContext } from "./demo.ts";
 import { handoffNote, handoffRequest, handoffsOf, owedHandoffs, unsettledHandoffs, type HandoffResult } from "./handoff.ts";
 import { isMemberViewer, memberChunk } from "./member.ts";
-import { fitHistory, shortenSettledToolOutputs, summaryMessage, systemPrompt, transcriptFor, type PromptInput } from "./prompt.ts";
+import { fitHistory, refuseDownloads, shortenSettledToolOutputs, summaryMessage, systemPrompt, transcriptFor, type PromptInput } from "./prompt.ts";
 import { promptJson } from "./attachmentCost.ts";
 import { computerImageTool } from "./computer-image.ts";
 import { htmlTool } from "./html.ts";
@@ -174,6 +175,11 @@ export interface TurnRequest {
   continueMessageId?: string;
   /** The person this turn answers. Absent for unattended runs and bot-to-bot messages. Shapes the stream for members. */
   viewer?: Viewer;
+  /**
+   * The caller stored every waiting message under this lock just before. One that arrives after
+   * that joins the turn while it runs (steering), like any message sent while a bot answers.
+   */
+  waitingTaken?: boolean;
 }
 
 export interface TurnOutcome {
@@ -273,11 +279,28 @@ export function asksForTools(text: string, toolNames: string[], skillNames: stri
   return toolNames.some((name) => name.startsWith("mcp_") && lower.includes(name.toLowerCase()));
 }
 
+/** How many of the newest messages a turn reads when compaction is off. */
+const HISTORY_LIMIT = 200;
+
 interface HistorySource {
   messages: Message[];
   checkpoint?: Checkpoint;
   /** True when the messages came from the compactor (checkpoint-aware); false for the plain newest-200 fallback. */
   viaCompactor: boolean;
+  /**
+   * The newest messages without a gap, oldest first (no pins from before a checkpoint), and whether
+   * they go back to the conversation's first message. The turn answers "the newest n" and "since the
+   * last answer" from them instead of reading the conversation again.
+   */
+  newest: Message[];
+  complete: boolean;
+}
+
+/** Every message after the newest assistant message, when `source` holds them all. */
+function sinceAnswer(source: HistorySource): Message[] | undefined {
+  const at = source.newest.findLastIndex((message) => message.role === "assistant");
+  if (at >= 0) return source.newest.slice(at + 1);
+  return source.complete ? source.newest : undefined;
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
@@ -402,12 +425,26 @@ export class ChatEngine {
     if (compactor) {
       try {
         const context = await compactor.contextFor(conversationId);
-        return { messages: [...context.pinned, ...context.messages], ...(context.checkpoint ? { checkpoint: context.checkpoint } : {}), viaCompactor: true };
+        return {
+          messages: [...context.pinned, ...context.messages],
+          ...(context.checkpoint ? { checkpoint: context.checkpoint } : {}),
+          viaCompactor: true,
+          // Everything after the checkpoint, or the whole conversation when there is none.
+          newest: context.messages,
+          complete: !context.checkpoint,
+        };
       } catch (error) {
         this.ctx.log("chat", "could not load the compacted context; using the newest messages", { conversationId, error: String(error) });
       }
     }
-    return { messages: await recentMessages(this.ctx, conversationId), viaCompactor: false };
+    const messages = await recentMessages(this.ctx, conversationId, HISTORY_LIMIT);
+    return { messages, viaCompactor: false, newest: messages, complete: messages.length < HISTORY_LIMIT };
+  }
+
+  /** The newest `count` messages: from the turn's history when it holds them, else read. */
+  private async newestMessages(source: HistorySource, conversationId: string, count: number): Promise<Message[]> {
+    if (count > 0 && (source.complete || source.newest.length >= count)) return source.newest.slice(-count);
+    return recentMessages(this.ctx, conversationId, count);
   }
 
   /** Records one model call's decision in the background (never awaited by a turn). Returns its id when it will be stored. */
@@ -439,13 +476,14 @@ export class ChatEngine {
     policy: ModelPolicy;
     requestMessage: Message | undefined;
     userId: string | undefined;
+    source: HistorySource;
   }): Promise<ComplexityAssessment | undefined> {
     const { ctx } = this;
-    const { bot, conversationId, policy, requestMessage, userId } = input;
+    const { bot, conversationId, policy, requestMessage, userId, source } = input;
     try {
       const settings = policy.complexity;
       const current = await getConversation(ctx, conversationId);
-      const history = await recentMessages(ctx, conversationId, settings.recentTurns + 1);
+      const history = await this.newestMessages(source, conversationId, settings.recentTurns + 1);
       const at = history.findIndex(m => m.id === requestMessage?.id);
       const recent = at >= 0 ? history.slice(0, at) : history;
       const historyDoc = userId && settings.recentConversations > 0 ? await this.readHistory(userId, bot.id) : undefined;
@@ -540,7 +578,7 @@ export class ChatEngine {
     const current = byId.get(bot.id);
     if (!current) throw notFound("Bot");
     if (current.archived) throw archivedError(bot);
-    const members = conversation.botIds.map((id) => byId.get(id)).filter((b): b is Bot => Boolean(b) && !b!.archived);
+    const members = conversation.botIds.slice(0, MAX_CONVERSATION_BOTS).map((id) => byId.get(id)).filter((b): b is Bot => Boolean(b) && !b!.archived);
     const names = new Map(allBots.map((b) => [b.id, b.name]));
 
     // Someone is reading along. Only then can a person's message join the turn while it runs.
@@ -549,7 +587,7 @@ export class ChatEngine {
     const mine = (waiting: WaitingMessage) => conversation.kind === "direct" || (waiting.addressed.length === 1 && waiting.addressed[0] === bot.id);
     // Messages that waited for this bot come first in a new turn. A turn that continues after an
     // approval gets them from the steering object instead, after the approved tool's result.
-    if (attended && !request.continueMessageId) {
+    if (attended && !request.continueMessageId && !request.waitingTaken) {
       for (const waiting of await listWaiting(ctx, conversation.id)) if (mine(waiting)) await storeWaiting(ctx, request.lock, waiting);
     }
 
@@ -559,13 +597,14 @@ export class ChatEngine {
     let source = await this.loadHistory(conversation.id, compactor);
     // Bots the person picked with @ get the message before this bot answers; their replies are notes it reads.
     if (conversation.kind === "direct" && !request.continueMessageId) {
-      const notes = await this.passOnHandoffs(bot, conversation, allBots, source.messages, request, signal);
+      const notes = await this.passOnHandoffs(bot, conversation, allBots, source, request, signal);
       if (notes.length) {
         // A settled note replaces its earlier version where it stood; new notes follow.
         const byId = new Map(notes.map((n) => [n.id, n]));
         const kept = source.messages.map((m) => byId.get(m.id) ?? m);
         const known = new Set(kept.map((m) => m.id));
-        source = { ...source, messages: [...kept, ...notes.filter((n) => !known.has(n.id))] };
+        const added = notes.filter((n) => !known.has(n.id));
+        source = { ...source, messages: [...kept, ...added], newest: [...source.newest.map((m) => byId.get(m.id) ?? m), ...added] };
       }
     }
     let continued = request.continueMessageId ? source.messages.find((m) => m.id === request.continueMessageId) : undefined;
@@ -644,7 +683,7 @@ export class ChatEngine {
       const firstTask: TaskKind = toolUse ? "tool-use" : baseTask;
       const userId = request.viewer?.userId;
       const assessment = policy
-        ? await this.assessTurn({ bot, conversationId: conversation.id, policy, requestMessage, userId })
+        ? await this.assessTurn({ bot, conversationId: conversation.id, policy, requestMessage, userId, source })
         : undefined;
       const tier: ComplexityTier = assessment?.tier ?? "standard";
       const plans = new Map<TaskKind, Promise<Plan>>();
@@ -821,6 +860,8 @@ export class ChatEngine {
         stopWhen: [outOfSteps, hasToolCall(CHOICES_TOOL)],
         // Failover replaces the SDK's retries: a failing model is skipped, not retried.
         maxRetries: 0,
+        // The server never fetches a link for the model (prompt.ts).
+        experimental_download: refuseDownloads,
         // The SDK default logs the raw provider error, including its response body.
         onError: ({ error }) => ctx.log("chat", "model stream failed", { botId: bot.id, error: errorSentence(error) }),
         abortSignal: signal,
@@ -1115,6 +1156,7 @@ export class ChatEngine {
       prompt: request.prompt,
       maxOutputTokens: request.maxOutputTokens ?? 256,
       maxRetries: 0,
+      experimental_download: refuseDownloads,
       abortSignal: AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(request.timeoutMs ?? 20_000), ...(request.signal ? [request.signal] : [])]),
     });
     if (record && model.costUsd) await addSpend(ctx, bot.id, model.costUsd);
@@ -1212,12 +1254,12 @@ export class ChatEngine {
    * (handoff.ts), one after another, and stores one Botyard note per pick: the reply, or why
    * there is none. Returns the notes, which are part of this turn's history.
    */
-  private async passOnHandoffs(bot: Bot, conversation: Conversation, allBots: Bot[], messages: Message[], request: TurnRequest, signal: AbortSignal): Promise<Message[]> {
+  private async passOnHandoffs(bot: Bot, conversation: Conversation, allBots: Bot[], source: HistorySource, request: TurnRequest, signal: AbortSignal): Promise<Message[]> {
     const { ctx } = this;
-    // Picks come from every message since the last answer, which a long queue can push out of `messages`
-    // (the model's history). A note left "asking" by a stopped server may sit before a partial answer.
-    const owed = owedHandoffs(await messagesSinceAnswer(ctx, conversation.id));
-    const unsettled = unsettledHandoffs(messages);
+    // Picks come from every message since the last answer, which a long queue can push out of the model's
+    // history (then they are read). A note left "asking" by a stopped server may sit before a partial answer.
+    const owed = owedHandoffs(sinceAnswer(source) ?? (await messagesSinceAnswer(ctx, conversation.id)));
+    const unsettled = unsettledHandoffs(source.messages);
     if (!owed.length && !unsettled.length) return [];
     const names = new Map(allBots.map((b) => [b.id, b.name]));
     const nameOf = (id: string) => names.get(id) ?? "That bot";

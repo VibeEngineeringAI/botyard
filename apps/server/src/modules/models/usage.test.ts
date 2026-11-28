@@ -545,3 +545,35 @@ describe("the decision list behind a usage row", () => {
     expect((await app.app.request("/api/routing/decisions?since=noon")).status).toBe(400);
   });
 });
+
+it("combines concurrent counts while preserving each caller's marker result", async () => {
+  const app = await setup();
+  const store = usageStore(app.ctx, 30);
+  const writes = vi.spyOn(app.ctx.docs, "transact");
+  const calls = Array.from({ length: 25 }, () => decision(now, { costEstimated: false, costUsd: 1 }));
+  const results = await Promise.all(calls.map(call => store.count(call)));
+  expect(results.every(Boolean)).toBe(true);
+  expect(writes.mock.calls).toHaveLength(2);
+  expect((await store.subject("bot", "b_atlas", undefined)).total.requests).toBe(25);
+  const fresh = decision(now);
+  expect(await Promise.all([store.count(calls[0]!), store.count(fresh), store.count(fresh)])).toEqual([false, true, false]);
+  expect((await store.subject("bot", "b_atlas", undefined)).total.requests).toBe(26);
+});
+
+it("splits batches before sending more than a MiB of totals to storage", async () => {
+  const app = await setup();
+  const store = usageStore(app.ctx, 30);
+  const made = [decision(now), decision(now, { userId: "usr_ben" })];
+  // Each decision fits by itself. The six existing cells together exceed one MiB.
+  for (const { botId, userId } of made) {
+    for (const sk of [keys.usageDay("25", userId, botId), keys.usagePair(userId, botId), keys.usageHours("25", userId, botId)]) {
+      await app.ctx.docs.put(keys.usageMonth("2026-11"), sk, { botId, userId, cells: [
+        { task: "chat", provider: "p", model: "m".repeat(180_000), requests: 1 },
+      ] });
+    }
+  }
+  const writes = vi.spyOn(app.ctx.docs, "transact");
+  expect(await Promise.all(made.map(call => store.count(call)))).toEqual([true, true]);
+  expect(writes).toHaveBeenCalledTimes(2);
+  expect((await store.subject("bot", "b_atlas", undefined)).total.requests).toBe(2);
+});

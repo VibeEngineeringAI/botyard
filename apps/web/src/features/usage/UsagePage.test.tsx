@@ -1,7 +1,7 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TaskKind, UsageCounters, UsageDimension, UsageReport, UsageRow, UsageSubjectMonth } from "@botyard/core";
 import { applyEventToCache } from "../../lib/events.ts";
 import { renderWithProviders } from "../../test/render.tsx";
@@ -233,7 +233,18 @@ describe("UsagePage", () => {
     expect(await screen.findAllByText("No calls in this period")).toHaveLength(4);
     expect(within(screen.getByRole("region", { name: "Usage over time" })).getByText("$0")).toBeTruthy();
     api.set(entries);
-    applyEventToCache(client, { type: "routing.decision", decisionId: "rd_9" });
+    const before = api.calls.length;
+    vi.useFakeTimers();
+    try {
+      for (let i = 0; i < 30; i++) {
+        applyEventToCache(client, { type: "routing.decision", decisionId: String(i) });
+        await act(() => vi.advanceTimersByTimeAsync(1000));
+      }
+      await act(() => vi.advanceTimersByTimeAsync(10));
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(api.calls.slice(before).map((call) => call.path)).toEqual(["/api/usage", "/api/usage"]);
     expect(await screen.findByRole("table", { name: "Usage by person" })).toBeTruthy();
   });
 });

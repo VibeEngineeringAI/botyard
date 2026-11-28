@@ -10,6 +10,7 @@
  *   STOP_SK                          -> { holder, by, at }   someone asked for the turn of that holder to stop (expires)
  *   waitingKey(id)                   -> WaitingMessage       a message sent while a turn was running, until the turn takes it
  *   keys.messageParts(conv, id)      (object store)          parts of a message too large for a document
+ *   GONE_SK                          -> who took part in a deleted conversation, for a few minutes (expires)
  */
 import {
   ConditionFailedError,
@@ -176,6 +177,9 @@ const botDmIndexFor = (from: string, to: string, sourceId: string) => `${botDmIn
 /** How deep a chain of bot-to-bot chats is followed back to the conversation people take part in. */
 const MAX_SOURCE_DEPTH = 8;
 
+/** What the read rule looks at. */
+type Participation = Pick<Conversation, "kind" | "ownerId" | "memberIds" | "sourceConversationId">;
+
 const takesPart = (conversation: Pick<Conversation, "ownerId" | "memberIds">, viewer: Viewer) =>
   conversation.ownerId === viewer.userId || (conversation.memberIds ?? []).includes(viewer.userId);
 
@@ -188,7 +192,7 @@ const takesPart = (conversation: Pick<Conversation, "ownerId" | "memberIds">, vi
  * - Ownerless runs and source-less ownerless bot-to-bot chats: nobody but the service token.
  */
 export async function mayRead(
-  conversation: Conversation,
+  conversation: Participation,
   viewer: Viewer,
   load: (id: string) => Promise<Conversation | null>,
   depth = 0,
@@ -211,15 +215,27 @@ export async function mayRead(
 }
 
 /** The person who may delete a conversation: its owner, or for a bot-to-bot chat the owner of the conversation it came from. */
-export async function ownerOf(conversation: Conversation, load: (id: string) => Promise<Conversation | null>, depth = 0): Promise<string | undefined> {
+export async function ownerOf(conversation: Participation, load: (id: string) => Promise<Conversation | null>, depth = 0): Promise<string | undefined> {
   if (conversation.kind !== "bot-dm" || !conversation.sourceConversationId || depth >= MAX_SOURCE_DEPTH) return conversation.ownerId;
   const source = await load(conversation.sourceConversationId);
   return source ? ownerOf(source, load, depth + 1) : undefined;
 }
 
-/** Live events and anything else that needs the same rule by id. Missing conversations are visible to nobody. */
+/**
+ * Who took part in a deleted conversation (conversation partition), kept for a few minutes so the
+ * live event that announces the deletion still reaches them (`conversationVisibleTo`). Nothing they wrote is kept.
+ * Lives here until keys.ts has it (contract request).
+ */
+const GONE_SK = "gone#conversation";
+const GONE_TTL_MS = 5 * 60_000;
+
+/**
+ * Live events and anything else that needs the same rule by id. A conversation deleted in the last
+ * few minutes stays visible to whoever could read it, so they hear that it is gone; it is never readable.
+ */
 export async function conversationVisibleTo(ctx: AppContext, viewer: Viewer, conversationId: string): Promise<boolean> {
-  const conversation = await getConversation(ctx, conversationId);
+  const conversation: Participation | null =
+    (await getConversation(ctx, conversationId)) ?? (await ctx.docs.get<Participation>(keys.messages(conversationId), GONE_SK))?.data ?? null;
   return Boolean(conversation && (await mayRead(conversation, viewer, (id) => getConversation(ctx, id))));
 }
 
@@ -242,6 +258,9 @@ export async function changeConversation(ctx: AppContext, id: string, change: (c
 
 export async function deleteConversation(ctx: AppContext, conversation: Conversation): Promise<void> {
   const pk = keys.messages(conversation.id);
+  const { kind, ownerId, memberIds, sourceConversationId } = conversation;
+  const gone: Participation = { kind, memberIds, ...(ownerId ? { ownerId } : {}), ...(sourceConversationId ? { sourceConversationId } : {}) };
+  await ctx.docs.put(pk, GONE_SK, gone, { expiresAt: ctx.now() + GONE_TTL_MS });
   for (;;) {
     const page = await ctx.docs.query(pk, { prefix: MESSAGE_PREFIX, limit: 25 });
     if (page.items.length === 0) break;
@@ -281,7 +300,11 @@ export async function deleteConversation(ctx: AppContext, conversation: Conversa
 
 type StoredMessage = Message & { partsObject?: string };
 
-export async function putMessage(ctx: AppContext, message: Message, options: { lock?: TurnLock; version?: number; with?: TransactOp[] } = {}): Promise<void> {
+/**
+ * `fresh`: the message's id was just made, so it is written as new without first reading it
+ * (when it does exist after all, the write fails its condition and is retried the usual way).
+ */
+export async function putMessage(ctx: AppContext, message: Message, options: { lock?: TurnLock; version?: number; with?: TransactOp[]; fresh?: boolean } = {}): Promise<void> {
   let stored: StoredMessage = message;
   if (Buffer.byteLength(JSON.stringify(message)) > MAX_DOC_BYTES) {
     const partsObject = keys.messageParts(message.conversationId, newId("parts", ctx.now()));
@@ -291,7 +314,7 @@ export async function putMessage(ctx: AppContext, message: Message, options: { l
   const pk = keys.messages(message.conversationId);
   const sk = keys.message(message.id);
   for (let attempt = 0; ; attempt++) {
-    const current = await ctx.docs.get<StoredMessage>(pk, sk);
+    const current = attempt === 0 && options.fresh && options.version === undefined ? null : await ctx.docs.get<StoredMessage>(pk, sk);
     const version = options.version ?? current?.version;
     const data = current ? { ...stored, pinned: current.data.pinned } : stored;
     const write = { type: "put" as const, sk, data, condition: version === undefined ? "absent" as const : { version }, expiresAt: current?.expiresAt };
@@ -394,7 +417,7 @@ export async function recordMessage(ctx: AppContext, message: Message, options: 
   if (options.lock && !options.updated && message.role !== "assistant") {
     message = { ...message, id: await nextMessageId(ctx, options.lock, message.id) };
   }
-  await putMessage(ctx, message, options);
+  await putMessage(ctx, message, { ...options, fresh: !options.updated });
   if (options.touch !== false) {
     const text = messageText(message);
     await changeConversation(ctx, message.conversationId, (current) => ({
@@ -410,7 +433,8 @@ export async function recordMessage(ctx: AppContext, message: Message, options: 
     });
   }
   ctx.events.publish({ type: options.updated ? "message.updated" : "message.created", conversationId: message.conversationId, messageId: message.id });
-  ctx.events.publish({ type: "conversation.changed", conversationId: message.conversationId });
+  // Only activity: who takes part did not change, so live-event filters need not check again.
+  ctx.events.publish({ type: "conversation.changed", conversationId: message.conversationId, messageOnly: true });
   return message;
 }
 
@@ -581,7 +605,7 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
     }, (error) => ctx.log("chat", "could not look for a stop request", { conversationId, error: String(error) }));
   };
   const unsubscribe = ctx.events.subscribe((event) => {
-    if (event.type === "conversation.changed" && event.conversationId === conversationId) checkStop();
+    if (event.type === "conversation.changed" && event.conversationId === conversationId && !event.messageOnly) checkStop();
   });
   const renew = setInterval(() => {
     write(false).then(checkStop, (error) => {

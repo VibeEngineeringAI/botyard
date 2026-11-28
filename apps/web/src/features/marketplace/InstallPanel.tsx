@@ -36,20 +36,35 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
   const toast = useToast();
   const navigate = useNavigate();
   const install = item.install;
-  const [form, setForm] = useState<InstallFormState>(() => initialForm(install));
+  const { isAdmin, mayManage } = useViewer();
+  // Members never pick "All bots", so their form starts from specific bots.
+  const startForm = (): InstallFormState => {
+    const start = initialForm(install);
+    return !isAdmin && start.target === "all" ? { target: "some", botIds: [], secrets: {} } : start;
+  };
+  const [form, setForm] = useState<InstallFormState>(startForm);
   const [submitted, setSubmitted] = useState(false);
   const [confirmUninstall, setConfirmUninstall] = useState(false);
   const save = useInstallMutation(item.id);
   const remove = useUninstallMutation(item.id);
-  const { isAdmin, mayManage } = useViewer();
-  // A skill published by a workspace bot: anyone may put it on or take it off the bots they manage;
-  // only an admin may decide for other people's bots or choose all bots. Removing it unpublishes it.
+  // Members put items only on the bots they manage and never on all bots; only an admin decides for other people's
+  // bots. A skill published by a workspace bot stays published with no bots; removing it unpublishes it.
   const authored = item.source === BOT_SOURCE;
-  const ownBotsOnly = authored && !isAdmin;
+  const ownBotsOnly = !isAdmin;
   const mayToggle = (bot: Bot) => !ownBotsOnly || mayManage(bot.createdBy);
   const mayRemove = !!install && mayManage(install.installedBy);
   // Anyone may install; changing an install (bots, secrets, version) or removing it needs whoever installed it or an admin.
   const lockedInstall = !!install && (authored ? ownBotsOnly && install.botIds === "all" : !mayRemove);
+  // On someone else's install, a person may still take it off the bots they manage.
+  const myBotsOnIt =
+    lockedInstall && !authored && install.botIds !== "all" ? bots.filter((bot) => install.botIds.includes(bot.id) && mayManage(bot.createdBy)) : [];
+  const takeOff = (bot: Bot) => {
+    if (!install || install.botIds === "all") return;
+    save.mutate(
+      { botIds: install.botIds.filter((id) => id !== bot.id) },
+      { onSuccess: () => toast.success(`${item.name} was taken off ${bot.name}.`) },
+    );
+  };
   // Items that start a process on the server host are admin installs.
   const adminOnly = !install && !isAdmin && runsOnHost(item, members);
   const readOnly = lockedInstall || adminOnly;
@@ -57,7 +72,7 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
   // When the install changes elsewhere (another tab, a bundle), start again from the stored state.
   const installStamp = install ? JSON.stringify([install.updatedAt, install.botIds]) : "none";
   useEffect(() => {
-    setForm(initialForm(install));
+    setForm(startForm());
     setSubmitted(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the stored install and its effective assignments
   }, [installStamp]);
@@ -154,12 +169,27 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
         <p role="note" className="m-0 rounded-panel border border-line bg-sunken px-3 py-2.5 text-[13px] text-subtle">
           {authored
             ? "An admin put this on every bot. Only an admin can change that."
-            : "Someone else installed this. Only they or an admin can change its bots or secrets, update it or uninstall it."}
+            : myBotsOnIt.length
+              ? "Someone else installed this, with their own settings. Only they or an admin can change it, but you can take it off the bots you manage."
+              : "Someone else installed this. Only they or an admin can change its bots or secrets, update it or uninstall it."}
         </p>
       )}
-      {ownBotsOnly && !lockedInstall && (
+      {myBotsOnIt.length > 0 && (
+        <ul aria-label="Your bots with this installed" className="m-0 flex list-none flex-col p-0">
+          {myBotsOnIt.map((bot) => (
+            <li key={bot.id} className="flex min-h-11 items-center gap-2.5 border-b border-line last:border-b-0">
+              <BotAvatar color={bot.color} glyph={bot.glyph} size="sm" />
+              <span className="min-w-0 flex-1 truncate text-[14px]">{bot.name}</span>
+              <Button type="button" variant="secondary" size="sm" disabled={save.isPending} onClick={() => takeOff(bot)}>
+                Take off
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {ownBotsOnly && !lockedInstall && !adminOnly && (
         <p role="note" className="m-0 rounded-panel border border-line bg-sunken px-3 py-2.5 text-[13px] text-subtle">
-          You can add this skill to the bots you manage or take it off them. Other people decide for their own bots.
+          You can add this to the bots you manage or take it off them. Other people decide for their own bots.
         </p>
       )}
 
@@ -189,7 +219,7 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
         {form.target === "all" && !ownBotsOnly ? (
           <p className="m-0 text-[12px] text-subtle">Every bot gets it, including bots you add later.</p>
         ) : choosable.length === 0 ? (
-          <p className="m-0 text-[13px] text-subtle">{ownBotsOnly ? "Create a bot to install this skill." : "There are no bots yet. Create one, or install on All bots."}</p>
+          <p className="m-0 text-[13px] text-subtle">{ownBotsOnly ? "Create a bot to install this." : "There are no bots yet. Create one, or install on All bots."}</p>
         ) : (
           <ul aria-label="Choose bots" className="m-0 flex list-none flex-col p-0">
             {choosable.map((bot) => {

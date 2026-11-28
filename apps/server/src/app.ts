@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { Hono, type Context } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import {
   isAdminRoute,
   isPublicRoute,
@@ -52,6 +53,13 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 }
 
 export { createEventBus } from "./lib/events.ts";
+
+/**
+ * Largest request body under /api. The largest legitimate bodies are a chat
+ * message (its parts at most 200 KB, inline attachments included) and a
+ * profile picture (MAX_PICTURE_BYTES, 512 KiB); both fit with room to spare.
+ */
+export const API_BODY_LIMIT = 1024 * 1024;
 
 const DEVELOPMENT_KEY = "botyard-development-secret-key-do-not-use-in-production";
 
@@ -170,6 +178,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
   const auth = loadAuthSettings(config);
   app.use("*", securityHeaders());
   app.use("/api/*", corsMiddleware(auth));
+  // Before sign-in, so nobody can make the server read a large body. Webhook ingest (/hooks) has its own limit.
+  app.use("/api/*", bodyLimit({
+    maxSize: API_BODY_LIMIT,
+    onError: () => {
+      throw new HttpError(413, "body_too_large", `The request is too large. The server accepts at most ${API_BODY_LIMIT / 1024 / 1024} MiB.`);
+    },
+  }));
   app.use("*", async (c, next) => {
     if (c.req.method === "OPTIONS") return next();
     const path = c.req.path;

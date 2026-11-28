@@ -51,8 +51,10 @@ export class UnkernelProvider implements ComputerProvider {
       env.BOTYARD_WORKER_DIRECTORY = dirname(resolve(disk));
       env.BOTYARD_WORKER_NODE = process.execPath;
     }
+    // Its own process group, so killing it also kills the file system tools it runs (see `kill`).
     const child = fork(new URL("./kernel-child.ts", import.meta.url), {
       execPath: this.launcher ?? process.execPath, execArgv: [], env, stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "advanced",
+      detached: true,
     });
     this.children.add(child);
     const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
@@ -81,8 +83,14 @@ export class UnkernelProvider implements ComputerProvider {
       else waiter?.resolve(reply.value);
       pending.delete(reply.id);
     });
-    async function kill() {
+    // A tool the child started (mkfs, e2fsck, resize2fs) would outlive a kill of the child alone.
+    const killGroup = () => {
+      try { if (child.pid) process.kill(-child.pid, "SIGKILL"); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
       child.kill("SIGKILL");
+    };
+    async function kill() {
+      killGroup();
       await exited;
     }
     async function rpc<T = void>(request: Request, timeout = 30_000): Promise<T> {
@@ -104,7 +112,7 @@ export class UnkernelProvider implements ComputerProvider {
         }
       } finally { pending.delete(id); }
     }
-    const cancelBoot = () => child.kill("SIGKILL");
+    const cancelBoot = killGroup;
     signal.addEventListener("abort", cancelBoot, { once: true });
     let prepared: PreparedDisk;
     try {
