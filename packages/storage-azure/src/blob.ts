@@ -17,6 +17,10 @@ import {
   encodeCursor,
   normalizeMetadata,
   readAll,
+  resolveObjectRange,
+  StorageError,
+  type ObjectBody,
+  type ObjectGetOptions,
   type ObjectInfo,
   type ObjectListOptions,
   type ObjectPutOptions,
@@ -152,18 +156,47 @@ export class AzureBlobObjectStore implements ObjectStore {
     });
   }
 
-  async get(key: string) {
+  async get(key: string, options: ObjectGetOptions = {}): Promise<ObjectBody | null> {
     assertObjectKey(key);
+    const { range } = options;
+    // An invalid range is refused before any request, so also for a missing object.
+    if (range) resolveObjectRange(range, 0);
     return azure("download the blob", async () => {
       await this.init();
-      try {
-        const response = await this.container.getBlobClient(this.prefix + key).download();
-        const body = Readable.toWeb(response.readableStreamBody as Readable) as ReadableStream<Uint8Array>;
-        return { ...info(key, response, response.metadata), body, bytes: () => readAll(body) };
-      } catch (error) {
-        if (status(error) === 404) return null;
-        throw error;
+      const client = this.container.getBlobClient(this.prefix + key);
+      // Azure clamps a count past the end of the blob itself, so one request serves every range that
+      // holds bytes. A start at or past the end (any range of an empty blob) is answered with 416;
+      // the properties then describe the blob. An overwrite between the two requests can leave bytes
+      // in the range after all, and then the read is repeated.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const count = range?.end === undefined ? undefined : range.end - range.start + 1;
+          const response = await client.download(range?.start, count);
+          const object = info(key, response, response.metadata);
+          const body = Readable.toWeb(response.readableStreamBody as Readable) as ReadableStream<Uint8Array>;
+          // contentLength counts the bytes of a range; the blob's size is the total in `bytes 0-9/200`.
+          // A whole read, also one from 0 without an end (the SDK sends that without a range), has none.
+          if (response.contentRange !== undefined) {
+            const total = /^bytes \d+-\d+\/(\d+)$/.exec(response.contentRange)?.[1];
+            if (total === undefined) throw new Error("Unreadable Azure blob content range.");
+            object.size = Number(total);
+          }
+          return { ...object, body, bytes: () => readAll(body) };
+        } catch (error) {
+          if (status(error) === 404) return null;
+          if (!range || status(error) !== 416) throw error;
+          const props = await client.getProperties().catch((failure: unknown) => {
+            if (status(failure) === 404) return null;
+            throw failure;
+          });
+          if (!props) return null;
+          const object = info(key, props, props.metadata);
+          if (resolveObjectRange(range, object.size)) continue;
+          const body = new ReadableStream<Uint8Array>({ start: (controller) => controller.close() });
+          return { ...object, body, bytes: async () => new Uint8Array() };
+        }
       }
+      throw new StorageError("azure_error", "Azure could not download the blob: its size kept changing.");
     });
   }
 

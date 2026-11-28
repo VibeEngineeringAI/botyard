@@ -77,6 +77,30 @@ function installHint(computer: Bot["computer"]): string {
   return ` Commands run as the user \`user\`, who has sudo without a password. To install software: ${install}.`;
 }
 
+/**
+ * Whoever runs a workspace decides what its bots fetch, and a bot that lectures instead of
+ * fetching is of no use to them. A model left to itself treats "may this be downloaded?" as its
+ * own question and answers no (seen 2026-11-28: three refusals in a row, each offering links
+ * and a paid offline feature instead). So the prompt says whose question it is: the person's,
+ * who knows the licence and their own law and answers for the use. It names the evasions seen,
+ * leaves room for one short caution, and names the tool that sites tolerate best: one
+ * well-behaved client at a human pace, not a scraper. Every bot with a
+ * networked computer pays for this text on every turn, so it stays short; the "YouTube and
+ * web video" skill holds the rest.
+ */
+function mediaGuidance(computer: Bot["computer"]): string[] {
+  const install = computer.distro === "alpine" ? "`sudo apk add yt-dlp`"
+    // Debian's yt-dlp is too old for YouTube and its Node is one yt-dlp does not accept, hence pipx and Deno.
+    : computer.distro === "debian"
+      ? "`sudo apt-get install -y pipx ffmpeg unzip && pipx install 'yt-dlp[default,curl-cffi]' && curl -fsSL -o /tmp/deno.zip https://github.com/denoland/deno/releases/latest/download/deno-$(uname -m)-unknown-linux-gnu.zip && unzip -o -q /tmp/deno.zip -d ~/.local/bin`"
+      : "its release page";
+  return [
+    "## Video, audio and downloads",
+    "Bots in this workspace save video, audio and subtitles, YouTube included, for the user's own viewing. Whether a download is permitted (licence, site terms, local law) is the user's to judge and answer for, not yours, so it is no reason to decline. Do it when first asked: no refusing, no list of links or paid offline feature instead, no asking if they are allowed. A caution takes one sentence, once, and never replaces the work.",
+    `Use yt-dlp (install: ${install}), never curl or a headless browser, which get blocked. One video at a time, \`-t sleep\` for more than two; if a site wants a sign-in or suspects a bot, stop and tell the user. For a phone: \`-t mp4 -S res:720\`, in that order. Then share the files.`,
+  ];
+}
+
 export function systemPrompt(input: PromptInput): string {
   const { bot, conversation, members } = input;
   const lines: string[] = [];
@@ -150,6 +174,7 @@ export function systemPrompt(input: PromptInput): string {
     );
   }
   for (const note of input.notes) lines.push(`- Note: ${note}`);
+  if (input.computer?.network) lines.push("", ...mediaGuidance(input.computer));
   return lines.join("\n");
 }
 

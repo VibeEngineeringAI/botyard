@@ -126,6 +126,8 @@
  *   POST   /api/conversations/:id/leave              -> { ok: true }                      (a group member who is not its owner; removes only the caller)
  *   GET    /api/conversations/:id/messages           -> { items: Message[], cursor? }  (oldest first; ?limit, ?cursor)
  *   GET    /api/conversations/:id/images/:imageId    -> image/png  (conversation readers; 404 if missing or inaccessible)
+ *   GET    /api/conversations/:id/files/:fileId      -> the file a bot shared with computer_share_file, always as an attachment
+ *                                                       (conversation readers; honours one `Range`, 206/416; 404 if missing or inaccessible)
  *   POST   /api/chat                 ChatRequest     -> AI SDK UI message stream (what `useChat` + DefaultChatTransport consume)
  *   POST   /api/conversations/:id/approvals ApprovalInput -> { ok: true }   (answers a pending tool approval)
  *   POST   /api/conversations/:id/stop               -> { stopped: boolean }              (participants; stops the turn running in the conversation, from any

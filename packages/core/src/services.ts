@@ -5,6 +5,7 @@
  */
 import type { Computer, ComputerBackup, ComputerBackups, ComputerEvent, ComputerUpdate, CoordinatorPolicy, McpSpec, Message, RoutineRun, WorkspaceEvent } from "./domain.ts";
 import type { Checkpoint, CompactionSettings, ModelChoice, TaskKind } from "./management.ts";
+import type { ObjectInfo } from "./storage.ts";
 
 // --- Computers (implemented by the coordinator module) -----------------------
 
@@ -29,6 +30,12 @@ export interface ExecOptions {
   signal?: AbortSignal;
 }
 
+export interface StoreFileOptions {
+  maxBytes: number;
+  contentType?: string;
+  metadata?: Record<string, string>;
+}
+
 /** A leased computer. The lease keeps the computer alive; release it when the work is done. */
 export interface ComputerHandle {
   readonly computerId: string;
@@ -37,6 +44,12 @@ export interface ComputerHandle {
   exec(command: string, options?: ExecOptions): Promise<ExecResult>;
   writeFile(path: string, content: string | Uint8Array, options?: { signal?: AbortSignal }): Promise<void>;
   readFile(path: string, options?: { signal?: AbortSignal }): Promise<Uint8Array>;
+  /**
+   * Stores a regular file from the computer as the new object `key`, whatever its size up to
+   * `maxBytes` (`readFile` is for small files only). Rejects when the file is missing, is not a
+   * regular file, is larger than `maxBytes`, or `key` already exists. Counts as activity.
+   */
+  storeFile(path: string, key: string, options: StoreFileOptions): Promise<ObjectInfo>;
   /** Extends the lease. Long-running holders call this well inside the lease TTL. */
   heartbeat(): Promise<void>;
   /** Gives the lease back. Safe to call twice. */

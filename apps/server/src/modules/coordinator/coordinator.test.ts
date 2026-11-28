@@ -2414,3 +2414,29 @@ it("serves the backup routes", async () => {
   vi.spyOn(bucket, "list").mockRejectedValueOnce(new Error("Bucket unreachable."));
   expect(await call("/backups")).toMatchObject({ status: 502, data: { error: { code: "backup_failed", message: "The backup bucket could not be read. Try again later." } } });
 });
+
+it("stores a guest file as an object, and leaves nothing behind when it cannot", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const { service, dataDir } = await f.host("one");
+  const lease = await service.acquire("a", holder);
+  const bytes = new Uint8Array(70_000).map((_, i) => (i * 7) & 0xff);
+  await lease.writeFile("/home/user/clip.mp4", bytes);
+  const leftovers = async () => (await readdir(join(dataDir, "computers", lease.computerId))).filter(name => name.includes(".export-"));
+
+  const info = await lease.storeFile("/home/user/clip.mp4", "chat/c1/parts/file_one", { maxBytes: 70_000, contentType: "video/mp4", metadata: { name: "clip.mp4" } });
+  expect(info).toMatchObject({ key: "chat/c1/parts/file_one", size: 70_000, contentType: "video/mp4", metadata: { name: "clip.mp4" } });
+  expect(Buffer.from(await (await f.objects.get("chat/c1/parts/file_one"))!.bytes()).equals(Buffer.from(bytes))).toBe(true);
+  expect(await leftovers()).toEqual([]);
+
+  // One byte over the limit, a file that is not there, and a key that is taken.
+  await expect(lease.storeFile("/home/user/clip.mp4", "chat/c1/parts/file_two", { maxBytes: 69_999 })).rejects.toThrow("larger than the limit");
+  await expect(lease.storeFile("/home/user/none.mp4", "chat/c1/parts/file_two", { maxBytes: 70_000 })).rejects.toThrow("Could not read the file");
+  expect(await f.objects.head("chat/c1/parts/file_two")).toBeNull();
+  await expect(lease.storeFile("/home/user/clip.mp4", "chat/c1/parts/file_one", { maxBytes: 70_000 })).rejects.toMatchObject({ name: "ConditionFailedError" });
+  await expect(lease.storeFile("/home/user/clip.mp4", "chat/c1/parts/file_two", { maxBytes: 0 })).rejects.toThrow("size limit");
+  expect(await leftovers()).toEqual([]);
+
+  await lease.release();
+  await expect(lease.storeFile("/home/user/clip.mp4", "chat/c1/parts/file_two", { maxBytes: 70_000 })).rejects.toMatchObject({ code: "not_running" });
+});

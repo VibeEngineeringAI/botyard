@@ -210,6 +210,32 @@ export interface ObjectBody extends ObjectInfo {
   bytes(): Promise<Uint8Array>;
 }
 
+/**
+ * Which bytes `get` reads: `start` to `end`, both counted from 0 and both included. Without `end`,
+ * or with one past the last byte, the read goes to the end of the object. A `start` at or past the
+ * end of the object gives an empty body. `start` and `end` must be whole numbers, `0 <= start <= end`;
+ * anything else rejects with StorageError("invalid_range").
+ */
+export interface ObjectRange {
+  start: number;
+  end?: number;
+}
+
+export interface ObjectGetOptions {
+  /** Read only part of the object. `size` in the result is still the size of the whole object. */
+  range?: ObjectRange;
+}
+
+/** The bytes a range covers in an object of `size` bytes, or null when it covers none. Throws on an invalid range. */
+export function resolveObjectRange(range: ObjectRange, size: number): { start: number; end: number } | null {
+  const { start, end } = range;
+  if (!Number.isSafeInteger(start) || start < 0 || (end !== undefined && (!Number.isSafeInteger(end) || end < start))) {
+    throw new StorageError("invalid_range", "An object range needs whole numbers with 0 <= start <= end.");
+  }
+  if (start >= size) return null;
+  return { start, end: end === undefined ? size - 1 : Math.min(end, size - 1) };
+}
+
 export interface ObjectPutOptions {
   contentType?: string;
   metadata?: Record<string, string>;
@@ -234,7 +260,8 @@ export interface ObjectListOptions {
 export interface ObjectStore {
   /** Stores the object, replacing any earlier one. Streams are consumed fully; no size limit beyond the backend's. */
   put(key: string, body: Uint8Array | ReadableStream<Uint8Array>, options?: ObjectPutOptions): Promise<ObjectInfo>;
-  get(key: string): Promise<ObjectBody | null>;
+  /** The object, or with `options.range` only those bytes of it (`body` and `bytes()` then hold just the range). */
+  get(key: string, options?: ObjectGetOptions): Promise<ObjectBody | null>;
   head(key: string): Promise<ObjectInfo | null>;
   /** Resolves true when an object was removed, false when there was none. */
   delete(key: string): Promise<boolean>;

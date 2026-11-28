@@ -5,8 +5,8 @@ import { dirname, resolve } from "node:path";
 import { Readable } from "node:stream";
 import {
   assertObjectKey, clampLimit, compareKeys, ConditionFailedError, decodeCursor, encodeCursor,
-  normalizeMetadata, readAll, StorageError, type ObjectBody, type ObjectInfo,
-  type ObjectListOptions, type ObjectPutOptions, type ObjectStore,
+  normalizeMetadata, readAll, resolveObjectRange, StorageError, type ObjectBody, type ObjectGetOptions,
+  type ObjectInfo, type ObjectListOptions, type ObjectPutOptions, type ObjectStore,
 } from "@botyard/core";
 
 const DIRECT_KEY_BYTES = 120;
@@ -238,16 +238,22 @@ export class FsObjectStore implements ObjectStore {
     }
   }
 
-  async get(key: string): Promise<ObjectBody | null> {
+  async get(key: string, options: ObjectGetOptions = {}): Promise<ObjectBody | null> {
+    assertObjectKey(key);
+    const { range } = options;
+    // An invalid range is refused whether or not the object exists.
+    if (range) resolveObjectRange(range, 0);
     const file = await this.openKey(key);
     if (!file) return null;
     try {
       const info = await infoFrom(file);
-      if (!info.size) {
+      // The payload ends where the metadata begins, so the read is clamped to the payload here.
+      const span = resolveObjectRange(range ?? { start: 0 }, info.size);
+      if (!span) {
         await file.close();
         return { ...info, body: new ReadableStream({ start: c => c.close() }), bytes: async () => new Uint8Array() };
       }
-      const stream = file.createReadStream({ start: 0, end: info.size - 1 });
+      const stream = file.createReadStream(span);
       const body = Readable.toWeb(stream, {
         strategy: { highWaterMark: 64 * 1024, size: chunk => chunk.byteLength },
       }) as ReadableStream<Uint8Array>;

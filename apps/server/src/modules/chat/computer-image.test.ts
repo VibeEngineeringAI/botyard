@@ -305,6 +305,7 @@ it("recovers from a mid-turn lost lease in computer_show_image without holding a
         if (attempt === 1) throw new CoordinatorError("not_running", "The computer is not running on this server.");
         return png;
       },
+      storeFile: async () => { throw new Error("Not implemented."); },
       heartbeat: async () => {},
       release: async () => {
         if (done) return;
@@ -368,6 +369,7 @@ it("aborts computer_show_image promptly during readFile without publishing an ob
           signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
         });
       },
+      storeFile: async () => { throw new Error("Not implemented."); },
       heartbeat: async () => {},
       release: async () => {},
     } satisfies ComputerHandle;

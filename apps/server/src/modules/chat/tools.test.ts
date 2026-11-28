@@ -802,6 +802,7 @@ describe("computer lease recovery", () => {
           if (state.lose.has(n)) throw lost();
           return new TextEncoder().encode(`lease ${n}`);
         },
+        storeFile: async () => { throw new Error("Not implemented."); },
         heartbeat: () => state.heartbeat(),
         release: async () => {
           state.released++;

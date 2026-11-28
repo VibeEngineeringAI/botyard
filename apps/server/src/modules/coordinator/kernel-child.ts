@@ -4,7 +4,8 @@ import type { ComputerSpec, ExecOptions, ExecResult } from "@botyard/core";
 import { upgradeAlpineDisk } from "./chromium-upgrade.ts";
 import { copyImageSync, DiskError, killTools, prepareDisk } from "./disk.ts";
 import { createNetPolicy, filteredBackend, type NetPolicySpec } from "./netfilter.ts";
-import { guestFileLimit, outputLimit, truncated } from "./provider.ts";
+import { open, rm } from "node:fs/promises";
+import { ExportError, guestFileLimit, monotonicMs, outputLimit, truncated } from "./provider.ts";
 
 export type ExecWireOptions = Omit<ExecOptions, "signal">;
 
@@ -12,13 +13,14 @@ export type Request =
   | { op: "boot"; alpineImage?: string; spec: ComputerSpec; disk: string; net: NetPolicySpec; cpus: 1 | 2; keepFreeBytes?: number; sentAt?: number }
   | { op: "exec"; command: string; options: ExecWireOptions }
   | { op: "read"; path: string }
+  | { op: "export"; path: string; target: string; maxBytes: number; timeoutMs: number }
   | { op: "write"; path: string; content: Uint8Array | string }
   | { op: "sync"; path: string }
   | { op: "stats" }
   | { op: "stop" };
 
 export type ControlMessage =
-  | { op: "watchdog"; remainingMs: number; sentAt?: number }
+  | { op: "watchdog"; expiresAt?: number; remainingMs?: number; sentAt?: number }
   | { op: "cancel"; id: number };
 
 export interface Reply {
@@ -160,6 +162,50 @@ async function writeGuestFile(path: string, content: Uint8Array | string, cancel
   }
 }
 
+/**
+ * Copies a regular guest file to a new host file, for files too large to pass through memory.
+ * The size and time limits are enforced on this side of the VM boundary, and a copy that
+ * fails leaves no host file behind.
+ */
+async function exportGuestFile(path: string, target: string, maxBytes: number, timeoutMs: number, cancelSignal?: AbortSignal): Promise<{ bytes: number }> {
+  if (cancelSignal?.aborted) throw abortError(cancelSignal);
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = cancelSignal ? AbortSignal.any([timeoutSignal, cancelSignal]) : timeoutSignal;
+  // Same descriptor checks as readGuestFile: never a FIFO or a device, and the file that was checked is the one read.
+  const script = '[ -f "$1" ] && exec 3<"$1" && [ -f /proc/self/fd/3 ] && exec cat <&3';
+  const out = await open(target, "wx", 0o600);
+  let child: Subprocess | undefined;
+  const stop = () => child?.kill("SIGKILL");
+  let bytes = 0;
+  try {
+    child = await vm.spawn("sh", ["-c", script, "sh", path], { pty: false, signal });
+    signal.addEventListener("abort", stop, { once: true });
+    signal.throwIfAborted();
+    await child.stderr.cancel();
+    await child.stdout.pipeTo(new WritableStream({
+      async write(chunk) {
+        if (chunk.byteLength > maxBytes - bytes) throw new ExportError("too_large");
+        bytes += chunk.byteLength;
+        await out.write(chunk);
+      },
+    }), { signal });
+    const end = await child.ended;
+    if (cancelSignal?.aborted) throw abortError(cancelSignal);
+    if (end.type !== "exit" || end.code !== 0) throw new ExportError("unreadable");
+    await out.close();
+    return { bytes };
+  } catch (error) {
+    await out.close().catch(() => {});
+    await rm(target, { force: true });
+    if (cancelSignal?.aborted) throw abortError(cancelSignal);
+    if (error instanceof ExportError) throw error;
+    throw new ExportError(timeoutSignal.aborted ? "timeout" : "unreadable");
+  } finally {
+    signal.removeEventListener("abort", stop);
+    await child?.close();
+  }
+}
+
 async function handle(request: Request & { id: number }, cancelSignal?: AbortSignal) {
   switch (request.op) {
     case "boot": {
@@ -197,14 +243,15 @@ async function handle(request: Request & { id: number }, cancelSignal?: AbortSig
     case "stop": vm.write("poweroff\n"); return;
     case "exec": return run(request.command, request.options, cancelSignal);
     case "read": return readGuestFile(request.path, cancelSignal);
+    case "export": return exportGuestFile(request.path, request.target, request.maxBytes, request.timeoutMs, cancelSignal);
     case "write": return writeGuestFile(request.path, request.content, cancelSignal);
   }
 }
 
 // The parent can be suspended independently of its children. Let the guest
-// exit before another host can reclaim its disk after a missed heartbeat.
-// Uses monotonic performance.now() + relative remainingMs so NTP wall-clock jumps
-// can never trigger false kills or split-brain lease extensions.
+// exit before another host can reclaim its disk after a missed heartbeat. Deadlines are on the
+// monotonic clock this process shares with the parent (see `monotonicMs`), so a wall-clock step
+// between the parent's send and this process's receipt neither shortens nor stretches them.
 let watchdog: NodeJS.Timeout | undefined;
 let pendingExit: NodeJS.Immediate | undefined;
 let minClockOffset = Number.POSITIVE_INFINITY;
@@ -215,35 +262,32 @@ function calibrateClockOffset(sentAt: number) {
   if (offset < minClockOffset) minClockOffset = offset;
 }
 
-function armWatchdog(remainingMs: number) {
+function armWatchdog(expiresAt: number) {
   clearTimeout(watchdog);
   clearImmediate(pendingExit);
   watchdog = setTimeout(() => {
     // Process a renewal already queued in IPC before acting on an overdue timer.
     pendingExit = setImmediate(() => process.exit(72));
-  }, Math.max(1, Math.ceil(remainingMs)));
+  }, Math.max(1, expiresAt - monotonicMs()));
 }
 
-function renewWatchdog(remainingMs: number, sentAt?: number) {
+function renewWatchdogRelative(remainingMs: number, sentAt?: number) {
   if (sentAt !== undefined) {
     if (sentAt < lastWatchdogSentAt) return;
     lastWatchdogSentAt = sentAt;
     calibrateClockOffset(sentAt);
     const queueDelay = Math.max(0, (performance.now() - sentAt) - minClockOffset);
     const effectiveRemaining = remainingMs - queueDelay;
-    // An old renewal received after a blocking disk operation cannot extend the lease.
-    if (effectiveRemaining > 0) armWatchdog(effectiveRemaining);
+    if (effectiveRemaining > 0) armWatchdog(monotonicMs() + effectiveRemaining);
     return;
   }
-  if (remainingMs > 0) armWatchdog(remainingMs);
+  if (remainingMs > 0) armWatchdog(monotonicMs() + remainingMs);
 }
 
-// The first watchdog follows the host lease as the parent last renewed it, which a slow start
-// (network policy, image checks) may already have used part of. The parent measures what was left
-// when it forked this process; this process's own startup (performance.now() counts from it) has
-// used more since.
 const leftAtFork = process.env.BOTYARD_WATCHDOG_REMAINING_MS ? Number(process.env.BOTYARD_WATCHDOG_REMAINING_MS) : NaN;
-armWatchdog(Math.min(25_000, Number.isFinite(leftAtFork) ? leftAtFork - performance.now() : Infinity));
+const envDeadline = Number(process.env.BOTYARD_WATCHDOG_EXPIRES_AT)
+  || (Number.isFinite(leftAtFork) ? monotonicMs() + Math.max(0, leftAtFork - performance.now()) : Infinity);
+armWatchdog(Math.min(monotonicMs() + 25_000, envDeadline));
 process.on("disconnect", () => process.exit(73));
 // Whichever way this process exits (the watchdog, a lost parent), a file system tool it
 // started goes with it rather than running on against the disk image. A SIGKILL from the
@@ -251,22 +295,27 @@ process.on("disconnect", () => process.exit(73));
 process.on("exit", killTools);
 process.on("message", async (message: (Request & { id: number }) | ControlMessage) => {
   if (message.op === "watchdog") {
-    renewWatchdog(message.remainingMs, message.sentAt);
+    if (message.expiresAt !== undefined) {
+      // An old renewal received after a blocking disk operation cannot extend the lease.
+      if (message.expiresAt > monotonicMs()) armWatchdog(message.expiresAt);
+    } else if (message.remainingMs !== undefined) {
+      renewWatchdogRelative(message.remainingMs, message.sentAt);
+    }
     return;
   }
   if (message.op === "cancel") {
     inflight.get(message.id)?.abort(new Error("The operation was aborted."));
     return;
   }
-  const cancellable = message.op === "exec" || message.op === "read" || message.op === "write";
+  const cancellable = message.op === "exec" || message.op === "read" || message.op === "write" || message.op === "export";
   const controller = cancellable ? new AbortController() : undefined;
   if (controller) inflight.set(message.id, controller);
   try {
     const value = await handle(message, controller?.signal);
     process.send?.({ id: message.id, value } satisfies Reply);
   } catch (error) {
-    // Guest output, paths, environment and commands may contain secrets. A DiskError holds only sizes.
-    const safe = error instanceof DiskError ? error.message
+    // Guest output, paths, environment and commands may contain secrets. DiskError and ExportError hold only safe messages.
+    const safe = error instanceof DiskError || error instanceof ExportError ? error.message
       : message.op === "read"
         ? "Could not read the file. Choose a regular guest file up to 5 MiB that can be read within 10 seconds."
         : message.op === "write"

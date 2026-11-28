@@ -5,12 +5,14 @@ import {
   clampLimit,
   ConditionFailedError,
   encodeData,
+  resolveObjectRange,
   StorageError,
   type Condition,
   type DeleteOptions,
   type Doc,
   type DocumentStore,
   type ObjectBody,
+  type ObjectGetOptions,
   type ObjectInfo,
   type ObjectListOptions,
   type ObjectPutOptions,
@@ -169,11 +171,13 @@ export class MemoryObjectStore implements ObjectStore {
     return structuredClone(info);
   }
 
-  async get(key: string): Promise<ObjectBody | null> {
+  async get(key: string, options: ObjectGetOptions = {}): Promise<ObjectBody | null> {
     assertObjectKey(key);
     const stored = this.objects.get(key);
+    // An invalid range is refused whether or not the object exists.
+    const span = options.range && resolveObjectRange(options.range, stored?.bytes.byteLength ?? 0);
     if (!stored) return null;
-    const bytes = stored.bytes;
+    const bytes = !options.range ? stored.bytes : span ? stored.bytes.subarray(span.start, span.end + 1) : new Uint8Array();
     return {
       ...structuredClone(stored.info),
       body: new ReadableStream<Uint8Array>({

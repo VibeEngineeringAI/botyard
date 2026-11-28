@@ -207,7 +207,7 @@ describe("catalog routes", () => {
     const h = await harness();
     const all = await h.api("GET", "/api/marketplace/items");
     expect(all.status).toBe(200);
-    expect(all.body.items.length).toBe(15);
+    expect(all.body.items.length).toBe(16);
     expect(all.body.items[0]).toEqual({
       id: expect.any(String),
       type: expect.any(String),
@@ -223,7 +223,7 @@ describe("catalog routes", () => {
 
     const skills = await h.api("GET", "/api/marketplace/items?type=skill");
     expect(skills.body.items.every((item: any) => item.type === "skill")).toBe(true);
-    expect(skills.body.items.length).toBe(6);
+    expect(skills.body.items.length).toBe(7);
 
     const support = await h.api("GET", "/api/marketplace/items?category=SUPPORT");
     expect(support.body.items.map((item: any) => item.id).sort()).toEqual(["support-desk", "support-triage", "thread-summary"]);

@@ -63,6 +63,11 @@ export interface Guest {
   exec(command: string, options: ExecOptions): Promise<ExecResult>;
   readFile(path: string, options?: { signal?: AbortSignal }): Promise<Uint8Array>;
   writeFile(path: string, content: string | Uint8Array, options?: { signal?: AbortSignal }): Promise<void>;
+  /**
+   * Copies a regular guest file of any size up to `maxBytes` to the new host file `target`.
+   * Rejects with an ExportError, leaving no file at `target`, when it cannot.
+   */
+  exportFile(path: string, target: string, options: { maxBytes: number; timeoutMs: number; signal?: AbortSignal }): Promise<{ bytes: number }>;
   /** Flush and copy a stable disk image for upload. */
   sync(copy: string): Promise<void>;
   /** Optional live resource telemetry (RSS MiB, allocated sparse disk bytes). */
@@ -101,6 +106,30 @@ export interface ComputerProvider {
    * Optional: remote or image-less providers omit it.
    */
   currentImage?(distro: string): Promise<string | undefined>;
+}
+
+/**
+ * Milliseconds on the clock the coordinator and its VM children share for watchdog deadlines.
+ * Node reads process.hrtime from CLOCK_MONOTONIC on Linux, which counts from boot for every
+ * process on the machine (forked children stay in the parent's time namespace), and a wall-clock
+ * step does not move it. It stands still while the machine is suspended, as do the timers.
+ */
+export const monotonicMs = () => Number(process.hrtime.bigint()) / 1e6;
+
+const exportFailures = {
+  too_large: "The file is larger than the limit for one shared file.",
+  timeout: "Copying the file out of the computer took too long.",
+  unreadable: "Could not read the file. Choose a regular file that the computer's user can read.",
+} as const;
+
+/** Why a guest file could not be copied out. The message holds no guest path or content, so it may cross the process boundary. */
+export class ExportError extends Error {
+  readonly reason: keyof typeof exportFailures;
+  constructor(reason: keyof typeof exportFailures) {
+    super(exportFailures[reason]);
+    this.name = "ExportError";
+    this.reason = reason;
+  }
 }
 
 /** Maximum bytes returned by one guest file read, including binary chat images. */

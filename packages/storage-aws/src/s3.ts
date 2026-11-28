@@ -6,8 +6,9 @@ import {
 import { Upload } from "@aws-sdk/lib-storage";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import {
-  assertObjectKey, clampLimit, decodeCursor, encodeCursor, normalizeMetadata, readAll, StorageError,
-  type ObjectBody, type ObjectInfo, type ObjectListOptions, type ObjectPutOptions, type ObjectStore,
+  assertObjectKey, clampLimit, decodeCursor, encodeCursor, normalizeMetadata, readAll, resolveObjectRange, StorageError,
+  type ObjectBody, type ObjectGetOptions, type ObjectInfo, type ObjectListOptions, type ObjectPutOptions, type ObjectRange,
+  type ObjectStore,
 } from "@botyard/core";
 import { aws, failure, initializeOnce } from "./aws.ts";
 
@@ -56,6 +57,10 @@ function info(key: string, response: HeadObjectCommandOutput): ObjectInfo {
     metadata: Object.fromEntries(Object.entries(response.Metadata ?? {}).map(([name, value]) =>
       [name, value.startsWith("~") && value.endsWith("~") ? value.slice(1, -1) : value])),
   };
+}
+
+function emptyBody(): Pick<ObjectBody, "body" | "bytes"> {
+  return { body: new ReadableStream({ start: controller => controller.close() }), bytes: async () => new Uint8Array() };
 }
 
 async function nullable<T>(request: Promise<T>): Promise<T | null> {
@@ -199,15 +204,53 @@ export class S3ObjectStore implements ObjectStore {
     }
   }
 
-  async get(key: string): Promise<ObjectBody | null> {
+  async get(key: string, options: ObjectGetOptions = {}): Promise<ObjectBody | null> {
     const location = this.location(key);
+    const { range } = options;
+    // An invalid range is refused before any request, so also for a missing object.
+    if (range) resolveObjectRange(range, 0);
     await this.ready();
     return aws("download the S3 object", async () => {
+      if (range) return this.getRange(key, range);
       const result = await nullable(this.client.send(new GetObjectCommand(location)));
       if (!result) return null;
       const body = result.Body!.transformToWebStream();
       return { ...info(key, result), body, bytes: () => readAll(body) };
     });
+  }
+
+  // S3 clamps an end past the object itself, so one request serves every range that holds bytes.
+  // A start at or past the end (any range of an empty object) is answered with 416 and none of the
+  // object's headers; a HEAD then describes the object. An overwrite between the two requests can
+  // leave bytes in the range after all, and then the read is repeated. S3 sends no checksum of the
+  // whole object with a part of it, so the SDK's response checksum validation covers whole reads only.
+  private async getRange(key: string, range: ObjectRange): Promise<ObjectBody | null> {
+    const location = this.location(key);
+    const Range = `bytes=${range.start}-${range.end ?? ""}`;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let result;
+      try {
+        result = await nullable(this.client.send(new GetObjectCommand({ ...location, Range })));
+      } catch (error) {
+        if (failure(error).$metadata?.httpStatusCode !== 416) throw error;
+        const head = await nullable(this.client.send(new HeadObjectCommand(location)));
+        if (!head) return null;
+        const object = info(key, head);
+        if (resolveObjectRange(range, object.size)) continue;
+        return { ...object, ...emptyBody() };
+      }
+      if (!result) return null;
+      const object = info(key, result);
+      const body = result.Body!.transformToWebStream();
+      // ContentLength counts the bytes of the range; the object's size is the total in `bytes 0-9/200`.
+      const total = /^bytes \d+-\d+\/(\d+)$/.exec(result.ContentRange ?? "")?.[1];
+      if (total !== undefined) return { ...object, size: Number(total), body, bytes: () => readAll(body) };
+      // Without a content range this is the whole object: right only when all of it lies before the range.
+      await body.cancel();
+      if (object.size > range.start) throw new StorageError("aws_error", "The S3 endpoint ignored the requested range.");
+      return { ...object, ...emptyBody() };
+    }
+    throw new StorageError("aws_error", "Could not download the S3 object: its size kept changing.");
   }
 
   async head(key: string) {

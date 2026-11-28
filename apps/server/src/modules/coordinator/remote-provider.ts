@@ -1,11 +1,12 @@
 // A computer provider whose guests run on separate runner processes reached over HTTP
 // (see runner-server.ts). Runners outlive API restarts, so running guests are reattached.
 import { randomUUID } from "node:crypto";
+import { open, rm } from "node:fs/promises";
 import { CoordinatorError, type ComputerSpec, type ExecOptions, type ExecResult } from "@botyard/core";
 import type { PreparedDisk } from "./disk.ts";
 import { snapshotEncoding } from "./snapshot.ts";
 import {
-  DEFAULT_DETACH_GRACE_MS, MAX_DETACH_GRACE_MS,
+  DEFAULT_DETACH_GRACE_MS, MAX_DETACH_GRACE_MS, ExportError,
   guestFileLimit, type ComputerProvider, type DiscoveryResult, type Guest, type GuestStats, type RunnerDiskInfo, type RunningGuestInfo,
   type SnapshotExport, type SnapshotImport,
 } from "./provider.ts";
@@ -631,7 +632,7 @@ export class RemoteGuest implements Guest {
    * A guest op; a 404 means the runner no longer has the guest, and a 409 that it runs another
    * incarnation of it or another session owns it. Either ends this handle.
    */
-  private async call(method: "GET" | "POST", op: string, options: { body?: unknown; signal?: AbortSignal; timeoutMs?: number } = {}) {
+  private async call(method: "GET" | "POST", op: string, options: { body?: unknown; signal?: AbortSignal; timeoutMs?: number; headersOnly?: boolean } = {}) {
     this.check();
     try {
       return await this.provider.request(this.base, method, `${this.path}/${op}`, { ...options, headers: this.fence });
@@ -678,6 +679,56 @@ export class RemoteGuest implements Guest {
   async writeFile(path: string, content: string | Uint8Array, options?: { signal?: AbortSignal }): Promise<void> {
     const contentBase64 = Buffer.from(content).toString("base64");
     await this.call("POST", "write", { body: { path, contentBase64 }, ...(options?.signal ? { signal: options.signal } : {}) });
+  }
+
+  async exportFile(path: string, target: string, options: { maxBytes: number; timeoutMs: number; signal?: AbortSignal }): Promise<{ bytes: number }> {
+    const { maxBytes, timeoutMs, signal: callerSignal } = options;
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = callerSignal ? AbortSignal.any([timeoutSignal, callerSignal]) : timeoutSignal;
+    let response: Response;
+    try {
+      response = await this.call("POST", "export", {
+        body: { path, maxBytes, timeoutMs },
+        timeoutMs: timeoutMs + execGraceMs,
+        headersOnly: true,
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof CoordinatorError) throw error;
+      if (callerSignal?.aborted) throw error;
+      if (error instanceof RunnerError) {
+        if (error.code === "export_too_large" || error.status === 413) throw new ExportError("too_large");
+        if (error.code === "export_timeout" || error.code === "timeout" || error.status === 408) throw new ExportError("timeout");
+        if (error.code === "export_unreadable" || error.status === 422) throw new ExportError("unreadable");
+      }
+      throw new ExportError(timeoutSignal.aborted ? "timeout" : "unreadable");
+    }
+    const declared = Number(response.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await response.body?.cancel().catch(() => {});
+      throw new ExportError("too_large");
+    }
+    const out = await open(target, "wx", 0o600);
+    let bytes = 0;
+    try {
+      if (response.body) {
+        await response.body.pipeTo(new WritableStream<Uint8Array>({
+          async write(chunk) {
+            if (chunk.byteLength > maxBytes - bytes) throw new ExportError("too_large");
+            bytes += chunk.byteLength;
+            await out.write(chunk);
+          },
+        }), { signal });
+      }
+      await out.close();
+      return { bytes };
+    } catch (error) {
+      await out.close().catch(() => {});
+      await rm(target, { force: true });
+      if (callerSignal?.aborted) throw error;
+      if (error instanceof ExportError) throw error;
+      throw new ExportError(timeoutSignal.aborted ? "timeout" : "unreadable");
+    }
   }
 
   async sync(copy: string): Promise<void> {

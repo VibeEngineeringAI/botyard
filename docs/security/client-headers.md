@@ -12,6 +12,7 @@ two policies must satisfy both.
 | `script-src` | `'self'` and the hash of the theme script | same |
 | `style-src` | `'self' 'unsafe-inline'` (React style attributes, the markdown renderer) | same |
 | `img-src` | `'self' data: blob:` | same |
+| `media-src` | `'self' data: blob:` (the player for a file a bot shared, served by this origin as an attachment) | same in the bundled page; the desktop shell's header policy has no `media-src`, so media is blocked there |
 | `font-src` | `'self' data:` | same |
 | `connect-src` | `'self'`, the origin of `VITE_API_URL`, and each origin in `BOTYARD_CSP_CONNECT_SRC` | `'self' https: http:`; the mobile copy step drops `http:` unless built with `BOTYARD_LAN_HTTP=1` |
 | `object-src`, `frame-src` | `'none'` | same |

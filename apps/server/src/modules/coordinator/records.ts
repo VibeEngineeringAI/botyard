@@ -19,7 +19,7 @@ async function append(ctx: AppContext, pk: string, event: ComputerEvent) {
 
 // Each event goes to the workspace log and to its computer's own log, so one
 // computer's events are read without scanning everyone's.
-async function deliver(ctx: AppContext, event: ComputerEvent) {
+export async function deliverEvent(ctx: AppContext, event: ComputerEvent) {
   const fresh = await append(ctx, keys.computerEvents, event);
   await append(ctx, keys.computerEventsOf(event.computerId), event);
   if (fresh) ctx.events.publish({ type: "computer.event", event });
@@ -29,37 +29,44 @@ async function deliver(ctx: AppContext, event: ComputerEvent) {
 /** Deliveries tried this many times are set aside, so one event that cannot be written never holds up the rest. */
 const maxDeliveryAttempts = 20;
 const failedPrefix = "coordinator-event-failed#";
-type PendingEvent = ComputerEvent & { deliveryAttempts?: number };
+export type PendingEvent = ComputerEvent & { deliveryAttempts?: number };
 
-export async function retryEvents(ctx: AppContext) {
-  for (const doc of await queryAll<PendingEvent>(ctx.docs, keys.workspace, { prefix: pendingPrefix })) {
-    const { deliveryAttempts = 0, ...event } = doc.data;
+export function stagedEvents(ctx: AppContext) {
+  return queryAll<PendingEvent>(ctx.docs, keys.workspace, { prefix: pendingPrefix });
+}
+
+export async function deliverStagedEvent(ctx: AppContext, doc: Doc<PendingEvent>) {
+  const { deliveryAttempts = 0, ...event } = doc.data;
+  try {
+    await deliverEvent(ctx, event);
+  } catch (error) {
+    const attempts = deliveryAttempts + 1;
+    const details = { eventId: event.id, computerId: event.computerId, attempts, error: error instanceof Error ? error.message : String(error) };
     try {
-      await deliver(ctx, event);
-      continue;
-    } catch (error) {
-      const attempts = deliveryAttempts + 1;
-      const details = { eventId: event.id, computerId: event.computerId, attempts, error: error instanceof Error ? error.message : String(error) };
-      try {
-        if (attempts >= maxDeliveryAttempts) {
-          await ctx.docs.transact(keys.workspace, [
-            { type: "put", sk: failedPrefix + event.id, data: { ...event, deliveryAttempts: attempts }, expiresAt: event.at + retentionMs },
-            { type: "delete", sk: doc.sk, condition: { version: doc.version } },
-          ]);
-          ctx.log("coordinator", "Gave up delivering a computer event; it is kept aside under coordinator-event-failed#.", details);
-        } else {
-          await ctx.docs.put(keys.workspace, doc.sk, { ...event, deliveryAttempts: attempts },
-            { condition: { version: doc.version }, expiresAt: event.at + retentionMs });
-          ctx.log("coordinator", "Computer event delivery will be retried.", details);
-        }
-      } catch (bookkeeping) {
-        // Another process delivered or counted it meanwhile.
-        if (!(bookkeeping instanceof ConditionFailedError)) {
-          ctx.log("coordinator", "Could not record a failed computer event delivery.", { ...details, cause: String(bookkeeping) });
-        }
+      if (attempts >= maxDeliveryAttempts) {
+        await ctx.docs.transact(keys.workspace, [
+          { type: "put", sk: failedPrefix + event.id, data: { ...event, deliveryAttempts: attempts }, expiresAt: event.at + retentionMs },
+          { type: "delete", sk: doc.sk, condition: { version: doc.version } },
+        ]);
+        ctx.log("coordinator", "Gave up delivering a computer event; it is kept aside under coordinator-event-failed#.", details);
+      } else {
+        await ctx.docs.put(keys.workspace, doc.sk, { ...event, deliveryAttempts: attempts },
+          { condition: { version: doc.version }, expiresAt: event.at + retentionMs });
+        ctx.log("coordinator", "Computer event delivery will be retried.", details);
+      }
+    } catch (bookkeeping) {
+      // Another process delivered or counted it meanwhile.
+      if (!(bookkeeping instanceof ConditionFailedError)) {
+        ctx.log("coordinator", "Could not record a failed computer event delivery.", { ...details, cause: String(bookkeeping) });
       }
     }
   }
+}
+
+export async function retryEvents(ctx: AppContext) {
+  const docs = await stagedEvents(ctx);
+  if (!docs.length) return;
+  await Promise.allSettled(docs.map(doc => deliverStagedEvent(ctx, doc)));
 }
 
 export function sessionKey(session: string) { return "coordinator-session#" + session; }
@@ -87,7 +94,7 @@ export async function transition<C extends Computer>(ctx: AppContext, session: s
     ctx.events.publish({ type: "computer.changed", computerId: data.id, state: data.state });
   }
   for (const event of events) {
-    try { await deliver(ctx, event); }
+    try { await deliverEvent(ctx, event); }
     catch { ctx.log("coordinator", "Computer event delivery will be retried."); }
   }
   return { ...doc, data, version: doc.version + 1, updatedAt: now };

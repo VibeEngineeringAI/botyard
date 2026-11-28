@@ -67,6 +67,7 @@ import { handoffNote, handoffRequest, handoffsOf, owedHandoffs, unsettledHandoff
 import { isMemberViewer, memberChunk } from "./member.ts";
 import { fitHistory, refuseDownloads, shortenSettledToolOutputs, summaryMessage, systemPrompt, transcriptFor, type PromptInput } from "./prompt.ts";
 import { promptJson } from "./attachmentCost.ts";
+import { computerFileTool } from "./computer-file.ts";
 import { computerImageTool } from "./computer-image.ts";
 import { htmlTool } from "./html.ts";
 import { scheduleReview } from "./review.ts";
@@ -663,7 +664,10 @@ export class ChatEngine {
     const lease = computerOn ? new LeaseManager(ctx, coordinator!, bot.id, `chat:${conversation.id}`, this.options.heartbeatMs, conversation.title ? { holderLabel: conversation.title } : {}) : null;
     if (lease) {
       Object.assign(tools, withPlainErrors(computerTools(lease)));
-      if (conversation.kind !== "bot-dm") Object.assign(tools, withPlainErrors(computerImageTool(ctx, lease, conversation.id)));
+      if (conversation.kind !== "bot-dm") {
+        Object.assign(tools, withPlainErrors(computerImageTool(ctx, lease, conversation.id)));
+        Object.assign(tools, withPlainErrors(computerFileTool(ctx, lease, conversation.id)));
+      }
       if (bot.computer.autoStart) coordinator!.start(bot.id).catch((error) => ctx.log("chat", "computer auto-start failed", { botId: bot.id, error: String(error) }));
     }
     const messageable = messageableBots(bot, allBots);

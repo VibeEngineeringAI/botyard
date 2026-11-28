@@ -7,7 +7,7 @@ import { chromiumImageId, preparedChromiumImage, requireChromiumImage, stockImag
 import type { ControlMessage, Reply, Request } from "./kernel-child.ts";
 import type { NetPolicySpec } from "./netfilter.ts";
 import { MiB, type PreparedDisk } from "./disk.ts";
-import { deadline, type ComputerProvider, type Guest, type GuestStats } from "./provider.ts";
+import { deadline, monotonicMs, type ComputerProvider, type Guest, type GuestStats } from "./provider.ts";
 
 /**
  * The only variables the VM host process gets: enough to find the e2fsprogs
@@ -207,8 +207,8 @@ export class UnkernelProvider implements ComputerProvider {
   readonly name = "unkernel";
   readonly usesLocalDisk = true;
   private readonly children = new Map<ChildProcess, { computerId?: string; ownerSession?: string }>();
-  /** Each owner session's last host lease renewal: what was left of it, and when (monotonic ms). */
-  private readonly hostLeases = new Map<string | undefined, { remainingMs: number; at: number }>();
+  /** When each owner session's host lease last renewed through `renewHostLease` runs out, on `monotonicMs`. */
+  private readonly hostLeaseExpiresAt = new Map<string | undefined, number>();
   private readonly network: () => Promise<NetPolicySpec>;
   private readonly launcher?: string;
   private readonly alpineCpus: 1 | 2;
@@ -236,7 +236,6 @@ export class UnkernelProvider implements ComputerProvider {
     this.log = options.log;
     this.env = options.env ?? process.env;
   }
-
   private async resolveNetwork(): Promise<NetPolicySpec> {
     const now = performance.now();
     if (this.netCache && this.netCache.expiresAt > now) return this.netCache.value;
@@ -268,11 +267,12 @@ export class UnkernelProvider implements ComputerProvider {
       }
     }
   }
+
   renewHostLease(remainingMs: number, ownerSession?: string) {
     const targetSession = ownerSession?.trim() || undefined;
-    const sentAt = performance.now();
-    this.hostLeases.set(targetSession, { remainingMs, at: sentAt });
-    const message: ControlMessage = { op: "watchdog", remainingMs, sentAt };
+    const expiresAt = monotonicMs() + remainingMs;
+    this.hostLeaseExpiresAt.set(targetSession, expiresAt);
+    const message: ControlMessage = { op: "watchdog", expiresAt, remainingMs, sentAt: performance.now() };
     for (const [child, meta] of this.children) {
       // Never allow a sessionless renewal to refresh children owned by a named session.
       if (meta.ownerSession !== targetSession) continue;
@@ -305,10 +305,9 @@ export class UnkernelProvider implements ComputerProvider {
     const effectiveLauncher = this.launcher ?? workerLauncher(this.env);
     const guardMessage = effectiveLauncher?.includes("landlock") ? landlockFailure : guardFailure;
     const env = childEnvironment(this.env);
-    // The child's first watchdog follows its owner session's host lease as last renewed, which a slow
-    // start (network policy, image checks) may already have used part of. Monotonic, as renewals are.
-    const lease = this.hostLeases.get(options.ownerSession?.trim() || undefined);
-    if (lease) env.BOTYARD_WATCHDOG_REMAINING_MS = String(Math.max(0, Math.floor(lease.remainingMs - (performance.now() - lease.at))));
+    // The child's first watchdog follows its owner session's host lease as last renewed, on the shared monotonic clock.
+    const leaseExpiresAt = this.hostLeaseExpiresAt.get(options.ownerSession?.trim() || undefined);
+    if (leaseExpiresAt !== undefined) env.BOTYARD_WATCHDOG_EXPIRES_AT = String(leaseExpiresAt);
     if (effectiveLauncher) {
       env.BOTYARD_WORKER_DIRECTORY = dirname(resolve(disk));
       env.BOTYARD_WORKER_NODE = process.execPath;
@@ -470,6 +469,8 @@ export class UnkernelProvider implements ComputerProvider {
       },
       readFile: (path, readOptions) => rpc<Uint8Array>({ op: "read", path }, 30_000, readOptions?.signal),
       writeFile: (path, content, writeOptions) => rpc({ op: "write", path, content }, 30_000, writeOptions?.signal),
+      exportFile: (path, target, { maxBytes, timeoutMs, signal: exportSignal }) =>
+        rpc<{ bytes: number }>({ op: "export", path, target, maxBytes, timeoutMs }, timeoutMs + 3000, exportSignal),
       // Disk writes wait while the child copies the image. Without copy-on-write this takes as long as its data.
       sync: path => rpc({ op: "sync", path }, 120_000),
       async stats(): Promise<GuestStats> {

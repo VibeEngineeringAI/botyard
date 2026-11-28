@@ -3,8 +3,9 @@
 // bearer token shared with API servers and the local VM provider.
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
-import { lstat, mkdir, realpath, rename, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, open, realpath, rename, rm, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { Readable } from "node:stream";
 import { serve, type ServerType } from "@hono/node-server";
 import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -17,7 +18,7 @@ import { clearDiskStamp, readDiskStamp, writeDiskStamp, type DiskStamp } from ".
 import { MockProvider } from "./mock.ts";
 import { localAddresses, parseNetAllow, type NetPolicySpec } from "./netfilter.ts";
 import {
-  DEFAULT_DETACH_GRACE_MS, MAX_DETACH_GRACE_MS, parseDetachGraceMsValue,
+  DEFAULT_DETACH_GRACE_MS, MAX_DETACH_GRACE_MS, ExportError, parseDetachGraceMsValue,
   deadline, guestFileLimit, type ComputerProvider, type Guest, type GuestStats, type RunnerDiskInfo, type RunningGuestInfo,
 } from "./provider.ts";
 import { packImage, snapshotEncoding, stallTimer, transferStallMs, unpackImage } from "./snapshot.ts";
@@ -137,6 +138,13 @@ const readBodySchema = z.object({
 const writeBodySchema = z.object({
   path: z.string().min(1),
   contentBase64: z.string(),
+  ...fenceFields,
+});
+
+const exportBodySchema = z.object({
+  path: z.string().min(1),
+  maxBytes: z.number().int().positive(),
+  timeoutMs: z.number().int().positive(),
   ...fenceFields,
 });
 
@@ -314,6 +322,10 @@ function runnerErrorResponse(error: unknown): { status: number; body: { error: {
         ? 409
         : 500;
     return { status, body: { error: { code: error.code, message: error.message } } };
+  }
+  if (error instanceof ExportError) {
+    const status = error.reason === "too_large" ? 413 : error.reason === "timeout" ? 408 : 422;
+    return { status, body: { error: { code: `export_${error.reason}`, message: error.message } } };
   }
   if (isAbortError(error)) {
     return { status: 408, body: { error: { code: "aborted", message: error instanceof Error ? error.message : "The operation was aborted." } } };
@@ -695,6 +707,70 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
     }
     await entry.guest.writeFile(body.path, decoded, { signal: c.req.raw.signal });
     return c.json({ ok: true });
+  });
+
+  app.post("/v1/guests/:computerId/export", async (c) => {
+    const computerId = validateComputerId(c.req.param("computerId"));
+    const body = await readJsonBody(c, exportBodySchema);
+    const entry = requireRunning(computerId);
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession, body);
+    const dir = computerDirectory(dataDir, computerId);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const tempPath = join(dir, `data.img.file-export-${randomBytes(8).toString("hex")}`);
+    try {
+      const { bytes } = await entry.guest.exportFile(body.path, tempPath, {
+        maxBytes: body.maxBytes,
+        timeoutMs: body.timeoutMs,
+        signal: c.req.raw.signal,
+      });
+      const file = await open(tempPath, "r");
+      const source = Readable.toWeb(file.createReadStream({ autoClose: false })) as ReadableStream<Uint8Array>;
+      const reader = source.getReader();
+      let cleanupPromise: Promise<void> | undefined;
+      const cleanup = (): Promise<void> => {
+        if (!cleanupPromise) {
+          c.req.raw.signal.removeEventListener("abort", onAbort);
+          cleanupPromise = file.close().catch(() => {}).finally(() => rm(tempPath, { force: true }).catch(() => {}));
+        }
+        return cleanupPromise;
+      };
+      const onAbort = () => {
+        void reader.cancel().catch(() => {});
+        void cleanup();
+      };
+      c.req.raw.signal.addEventListener("abort", onAbort, { once: true });
+
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          try {
+            const { done, value } = await reader.read();
+            if (done) {
+              await cleanup();
+              controller.close();
+              return;
+            }
+            controller.enqueue(value);
+          } catch (error) {
+            await cleanup();
+            controller.error(error);
+          }
+        },
+        async cancel(reason) {
+          await reader.cancel(reason).catch(() => {});
+          await cleanup();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(bytes),
+        },
+      });
+    } catch (error) {
+      await rm(tempPath, { force: true }).catch(() => {});
+      throw error;
+    }
   });
 
   app.post("/v1/guests/:computerId/sync", async (c) => {

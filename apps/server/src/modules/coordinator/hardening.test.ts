@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
@@ -403,10 +403,13 @@ it("clears the working copies a killed process left behind when the server start
   const dataDir = await mkdtemp(join(tmpdir(), "botyard-hardening-"));
   dirs.push(dataDir);
   const docs = new MemoryDocumentStore();
+  const older = new Date(Date.now() - 10_000);
   for (const id of ["cmp_here", "cmp_there", "cmp_gone"]) {
     await mkdir(join(dataDir, "computers", id), { recursive: true });
     for (const name of ["mock-disk.json", "mock-disk.json.etag", "mock-disk.json.generation", "mock-disk.json.snap_123", "mock-disk.json.new-77", "mock-disk.json.host_9"]) {
-      await writeFile(join(dataDir, "computers", id, name), "x");
+      const file = join(dataDir, "computers", id, name);
+      await writeFile(file, "x");
+      await utimes(file, older, older);
     }
   }
   const at = Date.now();
