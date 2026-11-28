@@ -4,6 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ModelPolicy, ModelPolicyPatch } from "@botyard/core";
 import { api, ApiError, errorMessage, request } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useDiscardableMutation } from "../../lib/discardable.ts";
+import { useTakeBack } from "../../lib/takeBack.ts";
 import { Button, Dialog, ErrorState, Field, Icon, IconButton, Input, ListSkeleton, Menu, PageHeader, Pill, Tabs, Textarea, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
@@ -453,14 +455,17 @@ type RenameOutcome = { kind: "saved"; saved: ModelPolicy } | { kind: "conflict";
  * both changing the same field is shown, and saving again keeps this admin's.
  */
 function RenameDialog({ policy, onClose, onSaved }: { policy: ModelPolicy; onClose: () => void; onSaved: (p: ModelPolicy) => void }) {
+  const toast = useToast();
   const [base, setBase] = useState(policy);
   const [name, setName] = useState(policy.name);
   const [description, setDescription] = useState(policy.description);
   const [conflicts, setConflicts] = useState<(keyof Naming)[]>([]);
-  const save = useMutation({
-    mutationFn: async (): Promise<RenameOutcome> => {
-      let from = base;
-      let mine: Naming = { name: name.trim(), description: description.trim() };
+  // A rename saved offline is taken back by Cancel, closing or leaving (see lib/takeBack.ts). What is sent is the name
+  // and description as confirmed. Rendered only while open, so a rename sent from an earlier opening never closes a later one.
+  const save = useDiscardableMutation({
+    mutationFn: async (confirmed: { base: ModelPolicy; mine: Naming }): Promise<RenameOutcome> => {
+      let from = confirmed.base;
+      let mine = confirmed.mine;
       for (let attempt = 1; ; attempt++) {
         const delta: Partial<Naming> = {};
         if (mine.name !== from.name) delta.name = mine.name;
@@ -487,12 +492,18 @@ function RenameDialog({ policy, onClose, onSaved }: { policy: ModelPolicy; onClo
         setDescription(outcome.mine.description);
         setConflicts(outcome.fields);
         onSaved(outcome.latest);
+        if (!guard.shown.current) toast.error(`${policy.name} was not renamed: someone else changed it meanwhile.`);
         return;
       }
       onSaved(outcome.saved);
-      onClose();
+      if (guard.shown.current) onClose();
+      else toast.success(`${policy.name} renamed to ${outcome.saved.name}.`);
+    },
+    onError: (err) => {
+      if (!guard.shown.current) toast.error(`${policy.name} was not renamed. ${errorMessage(err)}`);
     },
   });
+  const guard = useTakeBack(true, [save], onClose);
   const takeTheirs = () => {
     if (conflicts.includes("name")) setName(base.name);
     if (conflicts.includes("description")) setDescription(base.description);
@@ -503,12 +514,14 @@ function RenameDialog({ policy, onClose, onSaved }: { policy: ModelPolicy; onClo
   return (
     <Dialog
       open
-      onClose={onClose}
+      onClose={guard.close}
       title="Rename policy"
-      onSubmit={() => name.trim() && save.mutate()}
+      onSubmit={() => name.trim() && guard.once(() => save.mutate({ base, mine: { name: name.trim(), description: description.trim() } }))}
       footer={
         <>
-          <Button onClick={onClose}>Cancel</Button>
+          <Button disabled={guard.sending} onClick={guard.close}>
+            Cancel
+          </Button>
           <ActionHint reason={!name.trim() && "Enter a name"}>
             <Button type="submit" variant="primary" loading={save.isPending} disabled={!name.trim()}>
               Save
@@ -518,8 +531,15 @@ function RenameDialog({ policy, onClose, onSaved }: { policy: ModelPolicy; onClo
       }
     >
       <div className="flex flex-col gap-4">
-        <Field label="Name">{({ id }) => <Input id={id} value={name} maxLength={80} onChange={(e) => setName(e.target.value)} />}</Field>
-        <Field label="Description">{({ id }) => <Textarea id={id} value={description} maxLength={500} onChange={(e) => setDescription(e.target.value)} />}</Field>
+        <Field label="Name">{({ id }) => <Input id={id} disabled={save.isPending} value={name} maxLength={80} onChange={(e) => setName(e.target.value)} />}</Field>
+        <Field label="Description">
+          {({ id }) => <Textarea id={id} disabled={save.isPending} value={description} maxLength={500} onChange={(e) => setDescription(e.target.value)} />}
+        </Field>
+        {save.isPaused && (
+          <p role="status" className="m-0 text-[13px] text-subtle">
+            You're offline. The new name will be saved when you're back online. Cancel to keep the old one.
+          </p>
+        )}
         {open.length > 0 && (
           <div role="alert" className="flex flex-col items-start gap-2 text-[13px]">
             <span>
@@ -541,35 +561,48 @@ function RenameDialog({ policy, onClose, onSaved }: { policy: ModelPolicy; onClo
   );
 }
 
+/** A Delete confirmed offline is taken back by Cancel, closing or leaving (see lib/takeBack.ts). */
 function DeletePolicyDialog({ policy, onClose, onDeleted }: { policy: ModelPolicy; onClose: () => void; onDeleted: () => void }) {
   const client = useQueryClient();
   const toast = useToast();
-  const remove = useMutation({
-    mutationFn: () => api.models.removePolicy(policy.id),
+  const remove = useDiscardableMutation({
+    mutationFn: (_: void) => api.models.removePolicy(policy.id),
     onSuccess: () => {
       client.removeQueries({ queryKey: qk.models.policy(policy.id) });
       void client.invalidateQueries({ queryKey: qk.models.policies });
       toast.success(`${policy.name} deleted.`);
+      if (!guard.shown.current) return;
       onClose();
       onDeleted();
     },
+    onError: (err) => {
+      if (!guard.shown.current) toast.error(`${policy.name} was not deleted. ${errorMessage(err)}`);
+    },
   });
+  const guard = useTakeBack(true, [remove], onClose);
   return (
     <Dialog
       open
-      onClose={onClose}
+      onClose={guard.close}
       title={`Delete ${policy.name}?`}
       description="This can't be undone."
       footer={
         <>
-          <Button onClick={onClose}>Cancel</Button>
-          <Button variant="danger" loading={remove.isPending} onClick={() => remove.mutate()}>
+          <Button disabled={guard.sending} onClick={guard.close}>
+            Cancel
+          </Button>
+          <Button variant="danger" loading={remove.isPending} onClick={() => guard.once(() => remove.mutate())}>
             Delete policy
           </Button>
         </>
       }
     >
       <p className="m-0 text-[14px]">The default policy, and a policy a bot still uses, can't be deleted. Past routing decisions stay in the log.</p>
+      {remove.isPaused && (
+        <p role="status" className="m-0 mt-3 text-[13px] text-subtle">
+          You're offline. {policy.name} will be deleted when you're back online. Cancel to keep it.
+        </p>
+      )}
       {remove.error && (
         <p role="alert" className="m-0 mt-3 text-[13px] text-danger">
           {errorMessage(remove.error)}

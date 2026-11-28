@@ -3,7 +3,7 @@ import { useState } from "react";
 import type { Bot, Conversation } from "@botyard/core";
 import { useViewer } from "../../lib/viewer.tsx";
 import { Button, Icon } from "../../ui/index.ts";
-import { DeleteBotDialog, purgeDate, useBotArchive } from "../bots/archive.tsx";
+import { DeleteBotDialog, purgeDate, useBotArchive, useBotLifecycle, useBotLifecycles } from "../bots/archive.tsx";
 
 const barClass = "flex flex-col gap-3 border-t border-line bg-surface px-4 pb-4 pt-3.5 shell:rounded-panel shell:border";
 
@@ -14,6 +14,7 @@ const whoCanRestore = (bot: Bot) => (bot.createdBy ? "the person who created it 
 export function ArchivedBar({ bot, hasFiles }: { bot: Bot; hasFiles: boolean }) {
   const { mayManage } = useViewer();
   const { restore } = useBotArchive();
+  const pending = useBotLifecycle(bot.id);
   const [deleting, setDeleting] = useState(false);
   const manage = mayManage(bot.createdBy);
   const when = purgeDate(bot);
@@ -30,7 +31,8 @@ export function ArchivedBar({ bot, hasFiles }: { bot: Bot; hasFiles: boolean }) 
           <Button
             variant="primary"
             icon={<Icon.Restore size={16} />}
-            loading={restore.isPending}
+            loading={restore.isPending || pending?.action === "restore"}
+            disabled={!!pending}
             onClick={() => restore.mutate({ bot })}
             className="max-shell:h-11 max-shell:flex-1"
           >
@@ -73,6 +75,7 @@ export function DeletedGroupBar() {
 export function ArchivedGroupBar({ bots }: { bots: Bot[] }) {
   const { mayManage } = useViewer();
   const { restore } = useBotArchive();
+  const pending = useBotLifecycles();
   const manageable = bots.filter((b) => mayManage(b.createdBy));
   if (bots.length === 0) {
     return (
@@ -93,18 +96,21 @@ export function ArchivedGroupBar({ bots }: { bots: Bot[] }) {
       </p>
       {manageable.length > 0 && (
         <div className="flex flex-wrap items-center gap-2">
-          {manageable.map((b) => (
-            <Button
-              key={b.id}
-              icon={<Icon.Restore size={16} />}
-              loading={restore.isPending && restore.variables?.bot.id === b.id}
-              disabled={restore.isPending}
-              onClick={() => restore.mutate({ bot: b })}
-              className="max-shell:h-11"
-            >
-              Restore {b.name}
-            </Button>
-          ))}
+          {manageable.map((b) => {
+            const active = pending.get(b.id);
+            return (
+              <Button
+                key={b.id}
+                icon={<Icon.Restore size={16} />}
+                loading={(restore.isPending && restore.variables?.bot.id === b.id) || active?.action === "restore"}
+                disabled={restore.isPending || !!active}
+                onClick={() => restore.mutate({ bot: b })}
+                className="max-shell:h-11"
+              >
+                Restore {b.name}
+              </Button>
+            );
+          })}
         </div>
       )}
     </section>

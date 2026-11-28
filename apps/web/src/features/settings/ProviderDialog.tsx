@@ -1,9 +1,11 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { useId, useState } from "react";
 import type { ProviderKind, PublicProvider } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useDiscardableMutation } from "../../lib/discardable.ts";
+import { useTakeBack } from "../../lib/takeBack.ts";
 import { Button, Dialog, Field, Icon, IconButton, Input, Pill, useToast } from "../../ui/index.ts";
 import { useUnsavedChanges } from "./useUnsavedChanges.tsx";
 import {
@@ -25,7 +27,12 @@ const kinds: { value: ProviderKind; label: string; hint: string }[] = [
   { value: "openai-compatible", label: "OpenAI-compatible", hint: "vLLM, Ollama, LiteLLM or another gateway." },
 ];
 
-/** Add a provider (`provider` undefined) or edit one. Render it only while open so each opening starts fresh. */
+/**
+ * Add a provider (`provider` undefined) or edit one. Render it only while open so each opening starts fresh, and a
+ * save already sent from an earlier opening never closes a later one. A save made offline is taken back by Cancel,
+ * closing or leaving (see lib/takeBack.ts), after the unsaved-changes question. What is sent is the draft as
+ * confirmed; the fields are disabled until it answers.
+ */
 export function ProviderDialog({ provider, onClose }: { provider?: PublicProvider; onClose: () => void }) {
   const client = useQueryClient();
   const toast = useToast();
@@ -33,7 +40,7 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
   const [base] = useState<ProviderDraft>(() => (provider ? providerToDraft(provider) : emptyProviderDraft()));
   const [draft, setDraft] = useState(base);
   const { dialog, requestClose } = useUnsavedChanges(JSON.stringify(draft) !== JSON.stringify(base), "Your unsaved provider changes will be lost.");
-  const dismiss = () => requestClose(onClose);
+  const dismiss = () => requestClose(guard.close);
   const [submitted, setSubmitted] = useState(false);
   const errors = validateProvider(draft);
   const shown = submitted ? errors : {};
@@ -41,18 +48,22 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
   const readOnly = provider?.kind === "mock";
   const defaultUrl = DEFAULT_URL[draft.kind];
 
-  const save = useMutation({
-    mutationFn: () => (provider ? api.providers.update(provider.id, toProviderPatch(provider, draft)) : api.providers.create(toProviderInput(draft))),
-    onSuccess: (saved) => {
+  const save = useDiscardableMutation({
+    mutationFn: (d: ProviderDraft) => (provider ? api.providers.update(provider.id, toProviderPatch(provider, d)) : api.providers.create(toProviderInput(d))),
+    onSuccess: (saved: PublicProvider) => {
       void client.invalidateQueries({ queryKey: qk.providers.all });
       toast.success(provider ? `${saved.name} saved.` : `${saved.name} added.`);
-      onClose();
+      if (guard.shown.current) onClose();
+    },
+    onError: (err) => {
+      if (!guard.shown.current) toast.error(`${provider ? `${provider.name} was not saved.` : "The provider was not added."} ${errorMessage(err)}`);
     },
   });
+  const guard = useTakeBack(true, [save], onClose);
 
   const submit = () => {
     setSubmitted(true);
-    if (Object.keys(errors).length === 0) save.mutate();
+    if (Object.keys(errors).length === 0) guard.once(() => save.mutate(draft));
   };
 
   return (
@@ -64,7 +75,9 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
         description={provider ? kindLabel[provider.kind] : "Where bots send their model calls."}
         footer={
           <>
-            <Button onClick={dismiss}>Cancel</Button>
+            <Button disabled={guard.sending} onClick={dismiss}>
+              Cancel
+            </Button>
             <Button type="submit" form={formId} variant="primary" loading={save.isPending}>
               {provider ? "Save provider" : "Add provider"}
             </Button>
@@ -80,6 +93,13 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
             submit();
           }}
         >
+          {save.isPaused && (
+            <p role="status" className="m-0 text-[13px] text-subtle">
+              {provider
+                ? `You're offline. ${provider.name} will be saved when you're back online. Cancel to leave it as it was.`
+                : "You're offline. The provider will be added when you're back online. Cancel to not add it."}
+            </p>
+          )}
           {save.error && (
             <p role="alert" className="m-0 flex items-start gap-2 rounded-control border border-danger px-3 py-2.5 text-[13px]">
               <Icon.Alert size={16} className="mt-0.5 shrink-0 text-danger" />
@@ -89,6 +109,7 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
               </span>
             </p>
           )}
+          <fieldset disabled={save.isPending} className="m-0 flex min-w-0 flex-col gap-4 border-0 p-0">
           <Field label="Name" hint="Shown in each bot's provider list." error={shown.name}>
             {({ id, describedBy, invalid }) => (
               <Input id={id} aria-describedby={describedBy} aria-invalid={invalid || undefined} maxLength={80} placeholder={draft.kind === "openai-compatible" ? "vLLM · gpu-box-1" : kindLabel[draft.kind]} value={draft.name} onChange={(e) => set({ name: e.target.value })} />
@@ -148,6 +169,7 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
               <HeadersEditor draft={draft} setDraft={setDraft} error={shown.headers} />
             </>
           )}
+          </fieldset>
         </form>
       </Dialog>
       {dialog}

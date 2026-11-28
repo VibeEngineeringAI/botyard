@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { MarketplaceItemType, PublicInstall } from "@botyard/core";
 import { api, ApiError, request } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useDiscardableMutation } from "../../lib/discardable.ts";
 import type { InstallGrants, InstallRequest, ItemDetail, MemberState } from "./logic.ts";
 
 // The server adds `installed` to item details (see logic.ts); the shared client types it as the core detail.
@@ -96,9 +97,31 @@ export function useInstallMutation(itemId: string) {
   });
 }
 
-export function useUninstallMutation(itemId: string) {
+/**
+ * Discardable: an uninstall confirmed offline can be taken back until it is sent (see lib/discardable.ts).
+ * `prepare` runs just before the request is sent and its result is passed to `onSuccess`. `onSuccess` and `onError`
+ * run even after the component that started the uninstall has gone.
+ */
+export function useUninstallMutation<V, C>(
+  itemId: string,
+  { prepare, onSuccess, onError }: { prepare: (vars: V) => Promise<C>; onSuccess: (prepared: C, vars: V) => void; onError: (error: Error, vars: V) => void },
+) {
   const invalidate = useInvalidateInstalls();
-  return useMutation({ mutationFn: () => api.marketplace.uninstall(itemId), onSettled: invalidate });
+  return useDiscardableMutation({
+    mutationFn: async (vars: V) => {
+      const prepared = await prepare(vars);
+      await api.marketplace.uninstall(itemId);
+      return prepared;
+    },
+    onSuccess: (prepared, vars) => {
+      void invalidate();
+      onSuccess(prepared, vars);
+    },
+    onError: (error, vars) => {
+      void invalidate();
+      onError(error, vars);
+    },
+  });
 }
 
 export function useRefreshRegistries() {

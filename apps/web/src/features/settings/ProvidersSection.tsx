@@ -4,6 +4,8 @@ import type { PublicProvider } from "@botyard/core";
 import { api, ApiError, errorMessage } from "../../lib/api.ts";
 import { clockTime } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useDiscardableMutation } from "../../lib/discardable.ts";
+import { useTakeBack } from "../../lib/takeBack.ts";
 import { Button, Card, Dialog, EmptyState, Icon, ListSkeleton, Mono, PageHeader, Pill, QueryState, useToast } from "../../ui/index.ts";
 import { ProviderDialog } from "./ProviderDialog.tsx";
 import { DEFAULT_URL, kindLabel } from "./providerForm.ts";
@@ -127,28 +129,35 @@ function TestResult({ result, at }: { result: { ok: boolean; message: string; la
   );
 }
 
+/** A Delete confirmed offline is taken back by Cancel, closing or leaving (see lib/takeBack.ts). */
 function DeleteProviderDialog({ provider, onClose }: { provider: PublicProvider; onClose: () => void }) {
   const client = useQueryClient();
   const toast = useToast();
-  const remove = useMutation({
-    mutationFn: () => api.providers.remove(provider.id),
+  const remove = useDiscardableMutation({
+    mutationFn: (_: void) => api.providers.remove(provider.id),
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: qk.providers.all });
       toast.success(`${provider.name} deleted.`);
-      onClose();
+      if (guard.shown.current) onClose();
+    },
+    onError: (err) => {
+      if (!guard.shown.current) toast.error(`${provider.name} was not deleted. ${errorMessage(err)}`);
     },
   });
+  const guard = useTakeBack(true, [remove], onClose);
   const inUse = remove.error instanceof ApiError && remove.error.status === 409;
   return (
     <Dialog
       open
-      onClose={onClose}
+      onClose={guard.close}
       title={`Delete ${provider.name}?`}
       footer={
         <>
-          <Button onClick={onClose}>{inUse ? "Close" : "Cancel"}</Button>
+          <Button disabled={guard.sending} onClick={guard.close}>
+            {inUse ? "Close" : "Cancel"}
+          </Button>
           {!inUse && (
-            <Button variant="danger" loading={remove.isPending} onClick={() => remove.mutate()}>
+            <Button variant="danger" loading={remove.isPending} onClick={() => guard.once(() => remove.mutate())}>
               Delete provider
             </Button>
           )}
@@ -167,6 +176,11 @@ function DeleteProviderDialog({ provider, onClose }: { provider: PublicProvider;
       ) : (
         <p className="m-0 text-[14px]">
           Bots can no longer use {provider.name}. {provider.hasApiKey && "Its saved API key is deleted too. "}This can't be undone.
+        </p>
+      )}
+      {remove.isPaused && (
+        <p role="status" className="m-0 mt-3 text-[13px] text-subtle">
+          You're offline. {provider.name} will be deleted when you're back online. Cancel to keep it.
         </p>
       )}
     </Dialog>

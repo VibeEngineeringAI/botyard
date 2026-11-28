@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import type { Bot, BotGlyph, Computer } from "@botyard/core";
 import { cn } from "../../lib/cn.ts";
 import { BotAvatar, Button, Checkbox, Field, Input, Mono, Pill, Select, StatusPill, Switch, glyphPaths } from "../../ui/index.ts";
@@ -9,15 +9,30 @@ import { ChipsInput, FormCard, Pair, ToggleRow, type SectionProps } from "./part
  * What the bot is for. Nobody types a bot's instructions: it asks its manager
  * what they need in chat, and Botyard writes the instructions from the answers.
  */
-export function PurposeSection({ bot, canManage, showInstructions, onRestart, restarting }: {
+export function PurposeSection({
+  bot,
+  canManage,
+  showInstructions,
+  confirming,
+  onConfirm,
+  onRestart,
+  onCancelRestart,
+  restarting,
+  restartPaused,
+  restartSending,
+}: {
   bot: Bot;
   canManage: boolean;
   /** Admins may read the instructions Botyard wrote. */
   showInstructions: boolean;
+  confirming: boolean;
+  onConfirm: () => void;
   onRestart: () => void;
+  onCancelRestart: () => void;
   restarting: boolean;
+  restartPaused: boolean;
+  restartSending: boolean;
 }) {
-  const [confirming, setConfirming] = useState(false);
   const setup = bot.setup;
   const pending = setup?.state === "pending";
   const instructions = showInstructions ? (bot as Partial<Pick<Bot, "instructions">>).instructions?.trim() : undefined;
@@ -35,29 +50,28 @@ export function PurposeSection({ bot, canManage, showInstructions, onRestart, re
         {setup?.updatedAt && !pending ? ` Last written ${new Date(setup.updatedAt).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })}.` : ""}
       </p>
       {canManage && !pending && (
-        <div className="flex flex-wrap items-center gap-2">
-          {confirming ? (
-            <>
-              <span className="text-[13px]">It forgets what it is for and asks again. Its chats and files stay.</span>
-              <Button
-                variant="danger"
-                size="sm"
-                loading={restarting}
-                onClick={() => {
-                  setConfirming(false);
-                  onRestart();
-                }}
-              >
-                Start again
+        <div className="flex flex-col gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {confirming ? (
+              <>
+                <span className="text-[13px]">It forgets what it is for and asks again. Its chats and files stay.</span>
+                <Button variant="danger" size="sm" loading={restarting} onClick={onRestart}>
+                  Start again
+                </Button>
+                <Button variant="ghost" size="sm" disabled={restartSending} onClick={onCancelRestart}>
+                  Cancel
+                </Button>
+              </>
+            ) : (
+              <Button size="sm" loading={restarting} onClick={onConfirm}>
+                Start setup again
               </Button>
-              <Button variant="ghost" size="sm" onClick={() => setConfirming(false)}>
-                Cancel
-              </Button>
-            </>
-          ) : (
-            <Button size="sm" loading={restarting} onClick={() => setConfirming(true)}>
-              Start setup again
-            </Button>
+            )}
+          </div>
+          {confirming && restartPaused && (
+            <p role="status" className="m-0 text-[13px] text-subtle">
+              You're offline. {bot.name} will restart setup when you're back online. Cancel to keep it as it is.
+            </p>
           )}
         </div>
       )}
