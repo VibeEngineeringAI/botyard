@@ -1,38 +1,47 @@
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import type { Bot, MarketplaceItemDetail } from "@botyard/core";
 import { errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { BotAvatar, Button, Dialog, Field, Icon, Input, SectionLabel, useToast } from "../../ui/index.ts";
 import { useViewer } from "../../lib/viewer.tsx";
-import { useInstallMutation, useUninstallMutation } from "./hooks.ts";
+import { useInstallGrants, useInstallMutation, useUninstallMutation } from "./hooks.ts";
+import { afterRemovalMessage, GrantList, installedIds, RemovalDetails } from "./Removal.tsx";
 import { activeBots } from "../bots/archive.tsx";
 import {
   BOT_SOURCE,
-  hasUpdate,
+  covers,
+  formView,
   initialForm,
   joinNames,
+  memberView,
   membersManagedByBundle,
   missingSecrets,
   runsOnHost,
   secretRows,
   toInstallInput,
+  versionActionLabel,
+  versionChange,
   type InstallFormState,
+  type ItemDetail,
+  type MemberState,
 } from "./logic.ts";
+import type { Bot } from "@botyard/core";
 
 export interface InstallPanelProps {
-  item: MarketplaceItemDetail;
-  /** Bundle members' details (with their installs); undefined while loading or for non-bundles. */
-  members?: MarketplaceItemDetail[];
+  item: ItemDetail;
+  /** Bundle members' details (with their installs), for both the catalog's and the installed member list. Bundles only. */
+  members?: MemberState;
   bots: Bot[];
   /** Name of the bundle that installed this item, when `item.install.viaBundle` is set. */
   viaBundleName?: string;
+  /** Installed, but no longer in the catalog: it can only be uninstalled. */
+  delisted?: boolean;
   /** Called after a successful install, update or uninstall (the phone sheet closes itself). */
   onDone?: () => void;
 }
 
 /** Install / update / uninstall form for one item, bound to PUT and DELETE /api/installs/:itemId. */
-export function InstallPanel({ item, members, bots, viaBundleName, onDone }: InstallPanelProps) {
+export function InstallPanel({ item, members, bots, viaBundleName, delisted = false, onDone }: InstallPanelProps) {
   const toast = useToast();
   const navigate = useNavigate();
   const install = item.install;
@@ -45,6 +54,13 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
   const [form, setForm] = useState<InstallFormState>(startForm);
   const [submitted, setSubmitted] = useState(false);
   const [confirmUninstall, setConfirmUninstall] = useState(false);
+  // An existing install changes version only when the person picks the catalog's version; a save otherwise keeps
+  // the manifest it was installed with (the server does the same when no version is sent).
+  const change = versionChange(item);
+  const [switching, setSwitching] = useState(false);
+  const usingCatalog = !install || (change !== null && switching);
+  const targetVersion = usingCatalog ? item.version : undefined;
+  const view = useMemo(() => formView(item, usingCatalog), [item, usingCatalog]);
   const save = useInstallMutation(item.id);
   const remove = useUninstallMutation(item.id);
   // Members put items only on the bots they manage and never on all bots; only an admin decides for other people's
@@ -55,44 +71,76 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
   const mayRemove = !!install && mayManage(install.installedBy);
   // Anyone may install; changing an install (bots, secrets, version) or removing it needs whoever installed it or an admin.
   const lockedInstall = !!install && (authored ? ownBotsOnly && install.botIds === "all" : !mayRemove);
-  // On someone else's install, a person may still take it off the bots they manage.
+  // What puts it on bots and what uninstalling would do, from the server (bundle membership is the installed snapshot's).
+  const grantsQuery = useInstallGrants(item.id, !!install && !authored);
+  // A failed refetch keeps the old data; it no longer describes the present, so nothing is claimed from it.
+  const report = grantsQuery.isError ? undefined : grantsQuery.data;
+  const grants = report && item.type !== "bundle" ? report.grants : [];
+  const bundleGrants = grants.filter((g) => g.kind === "bundle");
+  const ownInstall = !!install && !install.viaBundle;
+  // On someone else's install, a person may still take it off the bots they manage: only its own, listed install.
   const myBotsOnIt =
-    lockedInstall && !authored && install.botIds !== "all" ? bots.filter((bot) => install.botIds.includes(bot.id) && mayManage(bot.createdBy)) : [];
+    lockedInstall && !authored && !delisted && ownInstall && install.botIds !== "all"
+      ? bots.filter((bot) => install.botIds.includes(bot.id) && mayManage(bot.createdBy))
+      : [];
   const takeOff = (bot: Bot) => {
     if (!install || install.botIds === "all") return;
     save.mutate(
       { botIds: install.botIds.filter((id) => id !== bot.id) },
-      { onSuccess: () => toast.success(`${item.name} was taken off ${bot.name}.`) },
+      { onSuccess: () => toast.success(`${bot.name} was taken off ${item.name}'s own install. Anything else that installs it is unchanged.`) },
     );
   };
   // Items that start a process on the server host are admin installs.
-  const adminOnly = !install && !isAdmin && runsOnHost(item, members);
-  const readOnly = lockedInstall || adminOnly;
+  const memberIds = item.type === "bundle" ? (view.bundle?.items ?? []) : [];
+  const ready = members?.status === "ready" ? members : null;
+  const memberDetails = useMemo(() => {
+    if (!ready) return undefined;
+    const ids = view.type === "bundle" ? (view.bundle?.items ?? []) : [];
+    return ids.flatMap((id) => {
+      const m = ready.byId.get(id);
+      return m ? [memberView(m, view.id, usingCatalog)] : [];
+    });
+  }, [ready, view, usingCatalog]);
+  // Without every member's details the form cannot show their secrets or tell whether they run on the host.
+  const membersUnknown = item.type === "bundle" && !ready;
+  const goneFromCatalog = ready ? memberIds.filter((id) => ready.missing.includes(id)) : [];
+  const memberName = (id: string) => ready?.byId.get(id)?.name ?? id;
+  // What an explicit version change of the bundle does to the members it owns.
+  const ownedByBundle = (id: string) => ready?.byId.get(id)?.install?.viaBundle === item.id || (ready?.missing.includes(id) ?? false);
+  const dropped = install && usingCatalog && item.type === "bundle" ? (item.installed?.bundle?.items ?? []).filter((id) => !memberIds.includes(id) && ownedByBundle(id)) : [];
+  const moved = install && usingCatalog && ready
+    ? memberIds.flatMap((id) => {
+        const m = ready.byId.get(id);
+        return m?.install?.viaBundle === item.id && m.install.version !== m.version ? [`${m.name} v${m.install.version} → v${m.version}`] : [];
+      })
+    : [];
+  const adminOnly = !install && !isAdmin && runsOnHost(item, memberDetails);
+  const readOnly = lockedInstall || adminOnly || delisted;
 
   // When the install changes elsewhere (another tab, a bundle), start again from the stored state.
-  const installStamp = install ? JSON.stringify([install.updatedAt, install.botIds]) : "none";
+  const installStamp = JSON.stringify([item.id, item.version, install ? [install.updatedAt, install.botIds, install.version] : "none"]);
   useEffect(() => {
     setForm(startForm());
     setSubmitted(false);
+    setSwitching(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the stored install and its effective assignments
   }, [installStamp]);
 
-  const rows = useMemo(() => secretRows(item, members), [item, members]);
+  const rows = useMemo(() => secretRows(view, memberDetails), [view, memberDetails]);
   const missing = missingSecrets(rows, form.secrets);
   // A bot-created skill stays published with no bots, so an empty choice is allowed there.
   const noBots = !authored && form.target === "some" && form.botIds.length === 0;
-  const update = hasUpdate(item.version, install);
   const installedBots = install ? (install.botIds === "all" ? "all" : new Set(install.botIds)) : null;
   const botName = (id: string) => bots.find((b) => b.id === id)?.name ?? id;
   // Archived bots can't be given anything new; one it is already on stays listed so it can be taken off.
   const choosable = activeBots(bots, install && install.botIds !== "all" ? install.botIds : []);
 
-  const managed = item.type === "bundle" && members ? membersManagedByBundle(members) : [];
-  const ownInstalls = item.type === "bundle" && members ? members.filter((m) => !managed.includes(m)) : [];
+  const managed = memberDetails ? membersManagedByBundle(memberDetails) : [];
+  const ownInstalls = memberDetails ? memberDetails.filter((m) => !managed.includes(m)) : [];
 
   const primaryLabel = install
-    ? update
-      ? `Update to v${item.version}`
+    ? change && switching
+      ? versionActionLabel(change, item.version)
       : "Save changes"
     : form.target === "all"
       ? "Install on all bots"
@@ -104,15 +152,21 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
 
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (readOnly) return;
+    if (readOnly || membersUnknown || save.isPending || remove.isPending) return;
     setSubmitted(true);
     if (noBots || missing.length) return;
-    save.mutate(toInstallInput(form), {
+    // Only fields the current choice shows: a value typed for the other version would be refused.
+    const shown = new Set(rows.map((r) => r.spec.name));
+    const secrets = Object.fromEntries(Object.entries(form.secrets).filter(([name]) => shown.has(name)));
+    save.mutate(toInstallInput({ ...form, secrets }, targetVersion), {
       onSuccess: (result) => {
         setForm((f) => ({ ...f, secrets: {} }));
         setSubmitted(false);
         const where = result.botIds === "all" ? "all bots" : result.botIds.length ? joinNames(result.botIds.map(botName)) : "no bots";
-        toast.success(install ? `${item.name} updated on ${where}.` : `${item.name} installed on ${where}.`);
+        const also = bundleGrants.length ? " Bundles that include it still apply too." : "";
+        toast.success(
+          (!install ? `${item.name} installed on ${where}.` : change && switching ? `${item.name} is now v${item.version} on ${where}.` : `${item.name} updated on ${where}.`) + also,
+        );
         onDone?.();
       },
     });
@@ -130,20 +184,41 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
     : null;
   const serverError = save.error ? errorMessage(save.error) : remove.error ? errorMessage(remove.error) : null;
 
+  // Uninstall needs the server's preview, so the confirmation says what will remain. Authored skills keep their own flow.
+  const preview = report?.uninstall;
+  const blockedBy = !authored && preview && !preview.allowed && preview.code !== "not_owner" ? preview.message : null;
+  const keepsOthers = !!preview?.allowed && preview.effects[0]?.itemId === item.id && preview.effects[0].after !== null && item.type !== "bundle";
+  const removalReady = authored || (!!report && !grantsQuery.isFetching);
+  const uninstallLabel = authored ? "Remove from Marketplace" : keepsOthers ? "Remove its own install" : "Uninstall";
+
   return (
     <form onSubmit={onSubmit} aria-label={`Install ${item.name}`} className="flex flex-col gap-5" noValidate>
       {install && (
         <div className="flex flex-col gap-1 rounded-panel border border-line bg-sunken px-3 py-2.5 text-[13px]">
           <span className="inline-flex items-center gap-1.5 font-medium text-ready">
             <Icon.Check size={14} />
-            {install.botIds === "all" ? "Installed on all bots" : install.botIds.length ? `Installed on ${joinNames(install.botIds.map(botName))}` : "Not on any bot yet"}
+            {authored || item.type === "bundle"
+              ? install.botIds === "all" ? "Installed on all bots" : install.botIds.length ? `Installed on ${joinNames(install.botIds.map(botName))}` : "Not on any bot yet"
+              : !report
+                ? "Installed"
+                : report.reach === "all" ? "Installed on all bots" : report.reach.length ? `Installed on ${joinNames(report.reach.map(botName))}` : "Not on any bot yet"}
           </span>
+          {!authored && item.type !== "bundle" && grantsQuery.isPending && <span className="text-subtle">Checking which bots have it…</span>}
+          {!authored && grantsQuery.isError && (
+            <span className="text-danger">
+              Couldn't check which bots have it or what uninstalling would leave.{" "}
+              <button type="button" className="font-medium text-accent hover:underline" onClick={() => void grantsQuery.refetch()}>
+                Retry
+              </button>
+            </span>
+          )}
+          {report && (grants.length > 1 || bundleGrants.length) ? <GrantList grants={grants} names={report.names} botName={botName} /> : null}
           <span className="text-subtle">
             Version <span className="font-mono">{install.version}</span>
-            {update && (
+            {change && (
               <>
                 {" "}
-                · <span className="text-accent">v{item.version} available</span>
+                · <span className="text-accent">{change === "update" ? `v${item.version} available` : `the catalog now has v${item.version}`}</span>
               </>
             )}
           </span>
@@ -153,10 +228,20 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
               <Link to="/marketplace/$itemId" params={{ itemId: install.viaBundle }} className="text-accent hover:underline">
                 {viaBundleName ?? install.viaBundle}
               </Link>{" "}
-              bundle. Saving here makes it a separate install.
+              bundle.{readOnly ? "" : " Saving here makes it a separate install."} To take it off bots, change or uninstall the bundles that include it.
             </span>
           )}
         </div>
+      )}
+
+      {delisted && (
+        <p role="note" className="m-0 flex flex-col gap-1 rounded-panel border border-line bg-sunken px-3 py-2.5 text-[13px]">
+          <strong className="font-semibold">No longer in the catalog</strong>
+          <span className="text-subtle">
+            Its registry no longer lists it, but bots keep using the copy saved when it was installed. It can't be changed or updated any more, only
+            uninstalled.
+          </span>
+        </p>
       )}
 
       {adminOnly && (
@@ -171,7 +256,9 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
             ? "An admin put this on every bot. Only an admin can change that."
             : myBotsOnIt.length
               ? "Someone else installed this, with their own settings. Only they or an admin can change it, but you can take it off the bots you manage."
-              : "Someone else installed this. Only they or an admin can change its bots or secrets, update it or uninstall it."}
+              : delisted
+                ? "Someone else installed this. Only they or an admin can uninstall it."
+                : "Someone else installed this. Only they or an admin can change its bots or secrets, update it or uninstall it."}
         </p>
       )}
       {myBotsOnIt.length > 0 && (
@@ -194,7 +281,35 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
       )}
 
       {/* Disabled as a whole when this person may not change the install. */}
+      {!delisted && (
       <fieldset disabled={readOnly} className="m-0 flex min-w-0 flex-col gap-5 border-0 p-0">
+      {install && change && (
+        <fieldset className="m-0 flex flex-col gap-2 border-0 p-0">
+          <legend className="mb-2 p-0 label-caps">Version</legend>
+          <div role="radiogroup" aria-label="Version" className="grid grid-cols-2 gap-1 rounded-control bg-sunken p-1">
+            {[false, true].map((on) => (
+              <button
+                key={String(on)}
+                type="button"
+                role="radio"
+                aria-checked={switching === on}
+                onClick={() => setSwitching(on)}
+                className={cn(
+                  "h-8 rounded-[6px] text-[13px] font-medium touch-target",
+                  switching === on ? "bg-surface text-ink shadow-[0_0_0_1px_var(--line)]" : "text-subtle hover:text-ink",
+                )}
+              >
+                {on ? versionActionLabel(change, item.version) : `Keep v${install.version}`}
+              </button>
+            ))}
+          </div>
+          <p className="m-0 text-[12px] text-subtle">
+            {switching
+              ? `Bots get v${item.version} when you save${item.type === "bundle" ? ", and so do the items this bundle installed" : ""}.`
+              : `Saving keeps v${install.version} and its settings${item.type === "bundle" ? " for the bundle and its items" : ""}.`}
+          </p>
+        </fieldset>
+      )}
       <fieldset className="m-0 flex flex-col gap-2 border-0 p-0">
         <legend className="mb-2 p-0 label-caps">Bots</legend>
         {!ownBotsOnly && (
@@ -225,7 +340,9 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
             {choosable.map((bot) => {
               const checked = form.target === "all" || form.botIds.includes(bot.id);
               const had = installedBots === "all" || (installedBots?.has(bot.id) ?? false);
-              const status = checked ? (had ? "Installed" : install ? "Will add" : null) : had ? "Will remove" : null;
+              // Unchecking a bot that a bundle also covers takes it off this install only: the bot keeps the item.
+              const keptByBundle = !!install && !install.viaBundle && bundleGrants.some((g) => covers(g.botIds, bot.id));
+              const status = checked ? (had ? "Installed" : install ? "Will add" : null) : had ? (keptByBundle ? "Kept by bundle" : report || authored || item.type === "bundle" ? "Will remove" : "Off its own install") : null;
               const toggleable = mayToggle(bot);
               return (
                 <li key={bot.id} className="border-b border-line last:border-b-0">
@@ -256,8 +373,15 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
       {item.type === "bundle" && (
         <section aria-label="Bundle contents" className="flex flex-col gap-1.5 text-[13px]">
           <SectionLabel as="h3">Also installs</SectionLabel>
-          {!members ? (
-            <p className="m-0 text-subtle">Loading the bundle's items…</p>
+          {members?.status === "error" ? (
+            <div role="alert" className="flex flex-col items-start gap-2 text-danger">
+              <span>Couldn't load the bundle's items, so it can't be saved yet. {errorMessage(members.error)}</span>
+              <Button type="button" size="sm" icon={<Icon.Retry size={14} />} onClick={members.retry}>
+                Try again
+              </Button>
+            </div>
+          ) : !ready ? (
+            <p role="status" className="m-0 text-subtle">Loading the bundle's items…</p>
           ) : (
             <>
               {managed.length > 0 && (
@@ -268,7 +392,21 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
               {ownInstalls.length > 0 && (
                 <p className="m-0 text-subtle">
                   {joinNames(ownInstalls.map((m) => m.name))} {ownInstalls.length === 1 ? "is" : "are"} already installed on {ownInstalls.length === 1 ? "its" : "their"} own
-                  and {ownInstalls.length === 1 ? "keeps its" : "keep their"} current settings.
+                  and {ownInstalls.length === 1 ? "keeps its" : "keep their"} current settings, including saved secrets. The bundle's bots get{" "}
+                  {ownInstalls.length === 1 ? "it" : "them"} too.
+                </p>
+              )}
+              {goneFromCatalog.length > 0 && (
+                <p className="m-0 text-subtle">
+                  {joinNames(goneFromCatalog)} {goneFromCatalog.length === 1 ? "is" : "are"} no longer in the catalog.{" "}
+                  {install && !usingCatalog ? "The installed copies keep working." : "Saving may fail until the publisher restores it."}
+                </p>
+              )}
+              {moved.length > 0 && <p className="m-0">Also changes: {joinNames(moved)}.</p>}
+              {dropped.length > 0 && (
+                <p className="m-0 text-danger">
+                  No longer included: {joinNames(dropped.map(memberName))}. {dropped.length === 1 ? "It is" : "They are"} removed unless another bundle needs{" "}
+                  {dropped.length === 1 ? "it" : "them"}.
                 </p>
               )}
             </>
@@ -326,6 +464,7 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
       )}
 
       </fieldset>
+      )}
 
       {(clientError || serverError) && (
         <div role="alert" className="flex items-start gap-2 rounded-panel border border-danger/40 bg-sunken px-3 py-2.5 text-[13px] text-danger">
@@ -335,28 +474,38 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
       )}
 
       <div className="flex flex-col gap-2">
-        {adminOnly ? (
+        {delisted ? null : adminOnly ? (
           <Button variant="primary" className="h-11" disabled>
             Admin install only
           </Button>
         ) : (
           !lockedInstall && (
-            <Button type="submit" variant="primary" className="h-11" loading={save.isPending} disabled={remove.isPending}>
+            <Button type="submit" variant="primary" className="h-11" loading={save.isPending} disabled={remove.isPending || membersUnknown}>
               {primaryLabel}
             </Button>
           )
         )}
-        {install && mayRemove && (authored || !lockedInstall) && (
-          <Button variant="danger" onClick={() => setConfirmUninstall(true)} disabled={save.isPending} loading={remove.isPending}>
-            {authored ? "Remove from Marketplace" : "Uninstall"}
+        {blockedBy && <p className="m-0 text-[13px] text-subtle">{blockedBy}</p>}
+        {install && mayRemove && (authored || !lockedInstall) && !blockedBy && (
+          <Button
+            variant="danger"
+            onClick={() => {
+              if (!authored) void grantsQuery.refetch();
+              setConfirmUninstall(true);
+            }}
+            disabled={save.isPending || (!authored && !report)}
+            loading={remove.isPending}
+          >
+            {uninstallLabel}
           </Button>
         )}
+        {!authored && install && mayRemove && grantsQuery.isPending && <span className="text-[12px] text-subtle">Checking what else installs it…</span>}
       </div>
 
       <Dialog
         open={confirmUninstall}
         onClose={() => setConfirmUninstall(false)}
-        title={authored ? `Remove ${item.name} from Marketplace?` : `Uninstall ${item.name}?`}
+        title={authored ? `Remove ${item.name} from Marketplace?` : keepsOthers ? `Remove ${item.name}'s own install?` : `Uninstall ${item.name}?`}
         footer={
           <>
             <Button onClick={() => setConfirmUninstall(false)}>Cancel</Button>
@@ -364,30 +513,54 @@ export function InstallPanel({ item, members, bots, viaBundleName, onDone }: Ins
               variant="primary"
               className="border-danger bg-danger"
               loading={remove.isPending}
+              disabled={!removalReady || (!authored && !preview?.allowed)}
               onClick={() => {
                 setConfirmUninstall(false);
                 save.reset();
-                remove.mutate(undefined, {
-                  onSuccess: () => {
-                    toast.success(authored ? `${item.name} removed from Marketplace.` : `${item.name} uninstalled.`);
-                    onDone?.();
-                    if (item.source === BOT_SOURCE) void navigate({ to: "/marketplace", search: { tab: "skill" } });
-                  },
-                });
+                const before = install!;
+                const shown = report;
+                // mutateAsync, not per-call callbacks: the page may unmount this panel when the install disappears,
+                // and the outcome must still be reported.
+                void (async () => {
+                  const listedBefore = !authored && before.type === "bundle" ? await installedIds() : undefined;
+                  try {
+                    await remove.mutateAsync();
+                  } catch {
+                    return; // Shown as `remove.error`.
+                  }
+                  toast.success(authored ? `${item.name} removed from Marketplace.` : await afterRemovalMessage(item.name, before, shown, botName, listedBefore));
+                  onDone?.();
+                  if (item.source === BOT_SOURCE) void navigate({ to: "/marketplace", search: { tab: "skill" } });
+                })();
               }}
             >
-              {authored ? "Remove" : "Uninstall"}
+              {authored || keepsOthers ? "Remove" : "Uninstall"}
             </Button>
           </>
         }
       >
-        <p className="m-0 text-[14px]">
-          {authored
-            ? `Nobody will be able to find or install it, and ${!install || install.botIds === "all" ? "every bot" : install.botIds.length ? joinNames(install.botIds.map(botName)) : "no bot"} will lose it, including bots other people added it to.`
-            : `${!install || install.botIds === "all" ? "Every bot" : joinNames(install.botIds.map(botName))} will lose it, and its saved secrets are deleted.`}
-          {item.type === "bundle" && " Items the bundle installed are removed too, unless you installed them on their own or another bundle still needs them."}
-        </p>
+        {authored ? (
+          <p className="m-0 text-[14px]">
+            {`Nobody will be able to find or install it, and ${!install || install.botIds === "all" ? "every bot" : install.botIds.length ? joinNames(install.botIds.map(botName)) : "no bot"} will lose it, including bots other people added it to.`}
+          </p>
+        ) : (
+          <div className="flex flex-col gap-2 text-[14px]">
+            {grantsQuery.isError ? (
+              <p role="alert" className="m-0 text-danger">
+                Couldn't check what uninstalling would leave behind, so it can't be confirmed yet.{" "}
+                <button type="button" className="font-medium text-accent hover:underline" onClick={() => void grantsQuery.refetch()}>
+                  Retry
+                </button>
+              </p>
+            ) : !removalReady || !report ? (
+              <p className="m-0 text-subtle">Checking what else installs it…</p>
+            ) : (
+              <RemovalDetails report={report} itemId={item.id} botName={botName} onNavigate={() => setConfirmUninstall(false)} />
+            )}
+          </div>
+        )}
       </Dialog>
     </form>
   );
 }
+

@@ -198,7 +198,13 @@ export interface ProcessOptions {
   pollMs?: number;
   /** Delay before attempt n+1. Default: exponential from 2s, capped at 5 minutes. */
   backoffMs?: (attempt: number) => number;
-  /** Called when a job has used all its attempts. */
+  /**
+   * Called when a job has used all its attempts, before the job is stored as failed: the job is
+   * still `running` and its claim is held (and renewed) while this runs. If it throws, the job
+   * stays claimed and this is called again once the claim expires, until it returns, so it runs
+   * at least once and must be idempotent. It must return, not throw, when there is nothing left
+   * to record (for example the record it would update is gone), or it is retried forever.
+   */
   onFailed?: (job: Job, error: unknown) => Promise<void> | void;
 }
 

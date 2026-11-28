@@ -102,49 +102,84 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
           job = next;
         }
 
-        if (job.status === "running" && job.attempts >= job.maxAttempts) {
-          // Its last claim expired without a result. Running it again would exceed maxAttempts,
-          // and loop forever if the job itself kills the worker.
-          const abandoned = new Error("The worker stopped before the job finished.");
-          try {
-            await move({ ...job, status: "failed", lastError: abandoned.message }, true);
-          } catch (error) {
-            if (error instanceof ConditionFailedError) return false;
-            throw error;
+        /**
+         * Renews the claim every third of the visibility timeout while work runs, so no
+         * other worker takes the job meanwhile. `release` stops renewing and says whether
+         * the claim held; once it is lost, another worker owns the job.
+         */
+        function hold() {
+          let extending: Promise<void> | undefined;
+          let lost = false;
+          const heartbeat = setInterval(() => {
+            if (extending || lost || job.availableAt === now() + visibility) return;
+            extending = move({ ...job, availableAt: now() + visibility }).catch((error) => {
+              lost = true;
+              if (!(error instanceof ConditionFailedError)) {
+                console.error("Queue lease renewal failed.", { workerId, queue });
+              }
+            }).finally(() => {
+              extending = undefined;
+            });
+          }, Math.max(1, Math.floor(visibility / 3)));
+          return {
+            async release() {
+              clearInterval(heartbeat);
+              await extending;
+              return !lost;
+            },
+          };
+        }
+
+        /**
+         * Ends a job that used all its attempts. It first renews the claim (fencing a
+         * worker whose claim expired, and saving the error), then runs the failure
+         * handler while holding the claim, then marks the job failed. If the handler
+         * throws, the job stays claimed and is offered again when the claim expires, so
+         * a handler that records the outcome elsewhere is retried until it succeeds. If
+         * the claim is lost meanwhile, the worker that took it over finishes the job.
+         */
+        async function fail(lastError: string, error: unknown) {
+          await move({ ...job, lastError, availableAt: now() + visibility });
+          if (options.onFailed) {
+            const claim = hold();
+            let handled = false;
+            try {
+              await options.onFailed(structuredClone({ ...job, status: "failed" }), error ?? new Error(lastError));
+              handled = true;
+            } catch {
+              console.error("Queue failure handler failed; it will run again.", { workerId, queue, jobId: id });
+            }
+            if (!(await claim.release()) || !handled) return;
           }
-          await options.onFailed?.(structuredClone(job), abandoned);
+          await move({ ...job, status: "failed" }, true);
+        }
+
+        if (job.status === "running" && job.attempts >= job.maxAttempts) {
+          // Its last claim expired without a result, or its failure handler has not succeeded yet.
+          // Running it again would exceed maxAttempts, and loop forever if the job itself kills the worker.
+          try {
+            await fail(job.lastError ?? "The worker stopped before the job finished.", undefined);
+          } catch (error) {
+            if (!(error instanceof ConditionFailedError)) throw error;
+          }
           return false;
         }
         try {
-          await move({ ...job, status: "running", attempts: job.attempts + 1, availableAt: now() + visibility });
+          // An earlier attempt's error would be misreported if this attempt's worker dies.
+          const { lastError: _, ...fresh } = job;
+          await move({ ...fresh, status: "running", attempts: job.attempts + 1, availableAt: now() + visibility });
         } catch (error) {
           if (error instanceof ConditionFailedError) return false;
           throw error;
         }
-        let extending: Promise<void> | undefined;
-        let lost = false;
-        const heartbeat = setInterval(() => {
-          if (extending || lost || job.availableAt === now() + visibility) return;
-          extending = move({ ...job, availableAt: now() + visibility }).catch((error) => {
-            lost = true;
-            if (!(error instanceof ConditionFailedError)) {
-              console.error("Queue lease renewal failed.", { workerId, queue });
-            }
-          }).finally(() => {
-            extending = undefined;
-          });
-        }, Math.max(1, Math.floor(visibility / 3)));
+        const claim = hold();
         let failure: { error: unknown } | undefined;
         try {
           await handler(structuredClone(job));
         } catch (error) {
           failure = { error };
-        } finally {
-          clearInterval(heartbeat);
-          await extending;
         }
-        if (lost) return true;
-        const exhausted = failure && job.attempts >= job.maxAttempts;
+        if (!(await claim.release())) return true;
         try {
           if (!failure) await move({ ...job, status: "done" }, true);
           else {
@@ -152,7 +187,7 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
               0,
               2000,
             );
-            if (exhausted) await move({ ...job, status: "failed", lastError }, true);
+            if (job.attempts >= job.maxAttempts) await fail(lastError, failure.error);
             else {
               await move({
                 ...job,
@@ -167,7 +202,6 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
           if (!(error instanceof ConditionFailedError)) throw error;
           return true;
         }
-        if (exhausted) await options.onFailed?.(job, failure!.error);
         return true;
       }
 

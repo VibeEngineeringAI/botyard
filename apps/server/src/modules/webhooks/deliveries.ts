@@ -35,8 +35,14 @@ export function backlogOp(backlog: Doc<Backlog> | null, delta: number): Transact
   };
 }
 
-export async function change(ctx: AppContext, ref: Reference, edit: (d: Delivery) => Delivery | null) {
-  const d = await changeIfPresent(ctx, ref, edit);
+/**
+ * Applies `edit` to the delivery with a conditional write, retrying on a
+ * concurrent change; null from `edit` leaves it as is. `alongside` returns
+ * writes to the same partition that commit only together with the edited
+ * delivery.
+ */
+export async function change(ctx: AppContext, ref: Reference, edit: (d: Delivery) => Delivery | null, alongside?: (next: Delivery) => TransactOp[]) {
+  const d = await changeIfPresent(ctx, ref, edit, alongside);
   if (!d) throw notFound("Webhook delivery");
   return d;
 }
@@ -46,7 +52,12 @@ export async function change(ctx: AppContext, ref: Reference, edit: (d: Delivery
  * (expired, or removed with its endpoint): null instead of a 404, so the
  * handler ends instead of throwing with nothing left to record.
  */
-export async function changeIfPresent(ctx: AppContext, ref: Reference, edit: (d: Delivery) => Delivery | null): Promise<Delivery | null> {
+export async function changeIfPresent(
+  ctx: AppContext,
+  ref: Reference,
+  edit: (d: Delivery) => Delivery | null,
+  alongside?: (next: Delivery) => TransactOp[],
+): Promise<Delivery | null> {
   const pk = keys.hookPartition(ref.endpointId);
   for (;;) {
     const doc = await ctx.docs.get<Delivery>(pk, keys.delivery(ref.deliveryId));
@@ -56,7 +67,9 @@ export async function changeIfPresent(ctx: AppContext, ref: Reference, edit: (d:
     const delta = Number(isWaiting(next.status)) - Number(isWaiting(doc.data.status));
     try {
       const write: TransactOp = { type: "put", sk: doc.sk, data: next, condition: { version: doc.version }, ...(doc.expiresAt ? { expiresAt: doc.expiresAt } : {}) };
-      if (delta) await ctx.docs.transact(pk, [write, backlogOp(await ctx.docs.get<Backlog>(pk, backlogKey), delta)]);
+      const also = alongside?.(next) ?? [];
+      if (delta) also.push(backlogOp(await ctx.docs.get<Backlog>(pk, backlogKey), delta));
+      if (also.length) await ctx.docs.transact(pk, [write, ...also]);
       else await ctx.docs.put(pk, doc.sk, next, { condition: { version: doc.version }, expiresAt: doc.expiresAt });
       if (next.status !== doc.data.status) publish(ctx, next);
       return next;

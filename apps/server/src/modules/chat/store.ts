@@ -23,7 +23,7 @@ import {
   newId,
   type Bot,
   type Conversation,
-  type Message,
+  Message,
   type TransactOp,
   type Viewer,
 } from "@botyard/core";
@@ -441,6 +441,58 @@ async function hydrate(ctx: AppContext, stored: StoredMessage): Promise<Message>
   return { ...message, parts: JSON.parse(new TextDecoder().decode(await object.bytes())) };
 }
 
+/**
+ * Why a listed message's content could not be shown. `missing` and `damaged` are permanent (the
+ * offloaded parts object is gone, or is not a list of parts that each have a `type`); `failed` is a read error that may pass.
+ */
+export type UnavailableReason = "missing" | "damaged" | "failed";
+export const UNAVAILABLE_PART = "data-botyard-unavailable";
+
+/**
+ * The stored parts shape, with the `type` every UI message part has (member redaction and the
+ * client switch on it). Unknown part types stay: they are records like any other.
+ */
+const StoredParts = Message.shape.parts.refine(
+  (parts) => parts.every((part) => typeof part.type === "string"),
+  "Every part needs a type.",
+);
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Like `hydrate`, for a transcript a person reads: an answer whose offloaded content cannot be
+ * read comes back with only an `UNAVAILABLE_PART` saying so, so one bad message does not hide the
+ * rest of its page. Never hand the result to a model or write it back: model prompts, approvals,
+ * compaction and edits keep using `hydrate`, which throws.
+ */
+async function hydrateForReading(ctx: AppContext, stored: StoredMessage): Promise<Message> {
+  if (!stored.partsObject) return stored;
+  const { partsObject, ...message } = stored;
+  let reason: UnavailableReason;
+  let text: string | undefined;
+  try {
+    const object = await ctx.objects.get(partsObject);
+    if (object) text = new TextDecoder().decode(await object.bytes());
+    reason = "missing";
+  } catch {
+    // Not logged: a store's error text can carry request details (URLs, headers). The ids and the reason are enough.
+    reason = "failed";
+  }
+  if (text !== undefined) {
+    const parts = StoredParts.safeParse(parseJson(text));
+    if (parts.success) return { ...message, parts: parts.data };
+    reason = "damaged";
+  }
+  ctx.log("chat", "stored message content is unavailable", { conversationId: message.conversationId, messageId: message.id, reason });
+  return { ...message, parts: [{ type: UNAVAILABLE_PART, data: { reason } }] };
+}
+
 export async function getMessage(ctx: AppContext, conversationId: string, id: string): Promise<{ message: Message; version: number } | null> {
   const doc = await ctx.docs.get<StoredMessage>(keys.messages(conversationId), keys.message(id));
   return doc ? { message: await hydrate(ctx, doc.data), version: doc.version } : null;
@@ -449,7 +501,7 @@ export async function getMessage(ctx: AppContext, conversationId: string, id: st
 export async function pageMessages(
   ctx: AppContext,
   conversationId: string,
-  options: { limit: number; cursor?: string; latest: boolean },
+  options: { limit: number; cursor?: string; latest: boolean; forReading?: boolean },
 ): Promise<{ items: Message[]; cursor?: string }> {
   const page = await ctx.docs.query<StoredMessage>(keys.messages(conversationId), {
     prefix: MESSAGE_PREFIX,
@@ -457,7 +509,8 @@ export async function pageMessages(
     reverse: options.latest,
     ...(options.cursor ? { cursor: options.cursor } : {}),
   });
-  const items = await Promise.all(page.items.map(doc => hydrate(ctx, doc.data)));
+  const load = options.forReading ? hydrateForReading : hydrate;
+  const items = await Promise.all(page.items.map(doc => load(ctx, doc.data)));
   if (options.latest) items.reverse();
   return page.cursor ? { items, cursor: page.cursor } : { items };
 }

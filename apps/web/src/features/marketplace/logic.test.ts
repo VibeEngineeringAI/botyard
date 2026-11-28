@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  formView,
+  memberView,
+  versionChange,
   categoriesOf,
   categoryLabel,
   compareVersions,
@@ -19,6 +22,27 @@ describe("versions", () => {
     expect(compareVersions("1.0", "1.0.0")).toBe(0);
     expect(compareVersions("v2.0.0", "2.0.0")).toBe(0);
     expect(compareVersions("2.0.0-beta.1", "2.0.0")).toBeLessThan(0);
+  });
+  it("orders numeric pre-release identifiers numerically", () => {
+    expect(compareVersions("2.0.0-beta.10", "2.0.0-beta.2")).toBeGreaterThan(0);
+    expect(compareVersions("2.0.0-beta.2", "2.0.0-beta.10")).toBeLessThan(0);
+    expect(compareVersions("2.0.0-beta.10", "2.0.0-beta.10")).toBe(0);
+    expect(compareVersions("1.0.0-alpha", "1.0.0-alpha.1")).toBeLessThan(0);
+    expect(compareVersions("1.0.0-alpha.1", "1.0.0-alpha.beta")).toBeLessThan(0);
+    expect(compareVersions("1.0.0-alpha.beta", "1.0.0-beta")).toBeLessThan(0);
+    expect(compareVersions("1.0.0-rc.1", "1.0.0")).toBeLessThan(0);
+    expect(compareVersions("1.0.0-rc-1.2", "1.0.0-rc-1.10")).toBeLessThan(0);
+    expect(compareVersions("1.0.0+build.5", "1.0.0")).toBe(0);
+    expect(compareVersions("2.0.0", "2.0.0-beta.10")).toBeGreaterThan(0);
+    expect(compareVersions("v2.1", "2.0.0-beta.10")).toBeGreaterThan(0);
+  });
+  it("treats a newer numeric pre-release as an update everywhere", () => {
+    const beta = install({ itemId: "x", version: "2.0.0-beta.2" });
+    expect(hasUpdate("2.0.0-beta.10", beta)).toBe(true);
+    expect(filterForTab([summary({ id: "x", version: "2.0.0-beta.10" })], "updates", new Map([["x", beta]])).map((i) => i.id)).toEqual(["x"]);
+    expect(versionChange(detail({ id: "x", version: "2.0.0-beta.10", install: beta }))).toBe("update");
+    expect(versionChange(detail({ id: "x", version: "2.0.0-beta.1", install: beta }))).toBe("rollback");
+    expect(versionChange(detail({ id: "x", version: "2.0.0", install: beta }))).toBe("update");
   });
   it("offers an update only when the catalog is newer than the install", () => {
     expect(hasUpdate("1.1.0", install({ itemId: "x", version: "1.0.0" }))).toBe(true);
@@ -69,8 +93,19 @@ describe("install form", () => {
     ];
     const rows = secretRows(bundle, members);
     expect(rows.map((r) => r.spec.name)).toEqual(["TOKEN"]);
-    // Saved for GitHub but not for Other, which the bundle will install fresh: still needed.
-    expect(rows[0]).toMatchObject({ saved: false, usedBy: ["GitHub", "Other"], spec: { required: true } });
+    // Saved where it is required (GitHub); Other, installed fresh, only has it as optional: nothing to ask for.
+    expect(rows[0]).toMatchObject({ saved: true, needed: false, usedBy: ["GitHub", "Other"], spec: { required: true } });
+    expect(missingSecrets(rows, {})).toEqual([]);
+  });
+
+  it("asks for a shared secret when an install that requires it has none saved", () => {
+    const bundle = detail({ id: "kit", type: "bundle", bundle: { items: ["a", "b"] } });
+    const members = [
+      detail({ id: "a", name: "A", secrets: [{ name: "TOKEN", label: "Token", required: false }], install: install({ itemId: "a", viaBundle: "kit", secretNames: ["TOKEN"] }) }),
+      detail({ id: "b", name: "B", secrets: [{ name: "TOKEN", label: "Token", required: true }] }),
+    ];
+    const rows = secretRows(bundle, members);
+    expect(rows[0]).toMatchObject({ saved: false, needed: true, spec: { required: true } });
     expect(missingSecrets(rows, {}).map((s) => s.name)).toEqual(["TOKEN"]);
     expect(missingSecrets(rows, { TOKEN: "x" })).toEqual([]);
   });
@@ -80,5 +115,38 @@ describe("install form", () => {
     const rows = secretRows(item);
     expect(rows[0]?.saved).toBe(true);
     expect(missingSecrets(rows, {})).toEqual([]);
+  });
+});
+
+describe("versions", () => {
+  const installed = { version: "1.0.0", secrets: [], bundle: { items: ["old"] } };
+  it("tells an update from a rollback, and ignores bot-created skills", () => {
+    expect(versionChange(detail({ id: "x", version: "2.0.0", install: install({ itemId: "x" }) }))).toBe("update");
+    expect(versionChange(detail({ id: "x", version: "0.9.0", install: install({ itemId: "x" }) }))).toBe("rollback");
+    expect(versionChange(detail({ id: "x", version: "1.0", install: install({ itemId: "x" }) }))).toBe("change");
+    expect(versionChange(detail({ id: "x", install: install({ itemId: "x" }) }))).toBeNull();
+    expect(versionChange(detail({ id: "x", version: "2.0.0" }))).toBeNull();
+    expect(versionChange(detail({ id: "x", version: "2.0.0", source: "workspace:bots", install: install({ itemId: "x" }) }))).toBeNull();
+  });
+
+  it("uses the installed manifest unless switching to the catalog", () => {
+    const kit = detail({ id: "kit", type: "bundle", version: "2.0.0", bundle: { items: ["new"] }, install: install({ itemId: "kit" }), installed });
+    expect(formView(kit, false)).toMatchObject({ version: "1.0.0", bundle: { items: ["old"] } });
+    expect(formView(kit, true)).toMatchObject({ version: "2.0.0", bundle: { items: ["new"] } });
+    // No readable snapshot: the catalog entry is all there is (the server refuses the save in that case).
+    expect(formView({ ...kit, installed: undefined }, false).version).toBe("2.0.0");
+  });
+
+  it("moves only members the bundle owns, and only on an explicit change", () => {
+    const member = (viaBundle?: string) =>
+      detail({ id: "m", version: "2.0.0", install: install({ itemId: "m", ...(viaBundle ? { viaBundle } : {}) }), installed: { version: "1.0.0", secrets: [] } });
+    expect(memberView(member("kit"), "kit", false).version).toBe("1.0.0");
+    expect(memberView(member("kit"), "kit", true).version).toBe("2.0.0");
+    // Republished at the installed version: the server keeps the installed copy, so the form does too.
+    const republished = detail({ id: "m", install: install({ itemId: "m", viaBundle: "kit" }), secrets: [{ name: "NEW", label: "New", required: true }], installed: { version: "1.0.0", secrets: [] } });
+    expect(memberView(republished, "kit", true).secrets).toEqual([]);
+    expect(memberView(member("other"), "kit", true).version).toBe("1.0.0");
+    expect(memberView(member(), "kit", true).version).toBe("1.0.0");
+    expect(memberView(detail({ id: "m", version: "2.0.0" }), "kit", false).version).toBe("2.0.0");
   });
 });

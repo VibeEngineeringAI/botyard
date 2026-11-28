@@ -665,7 +665,9 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new HttpError(400, "invalid_request", "limit must be a whole number from 1 to 200.");
         const cursor = c.req.query("cursor");
         const latest = c.req.query("latest") === "1" || c.req.query("latest") === "true";
-        const page = await pageMessages(ctx, id, { limit, latest, ...(cursor ? { cursor } : {}) });
+        // For reading only: an answer whose stored content cannot be read is listed with a part saying
+        // so instead of failing the page (and every older page behind its cursor).
+        const page = await pageMessages(ctx, id, { limit, latest, forReading: true, ...(cursor ? { cursor } : {}) });
         // Messages sent while a bot was answering that no turn has taken yet. With the first page only.
         const waiting = cursor ? [] : await waitingViews(ctx, conversation, await listWaiting(ctx, id));
         return c.json({ ...(member ? { ...page, items: page.items.map(memberMessage) } : page), ...(waiting.length ? { waiting } : {}) });

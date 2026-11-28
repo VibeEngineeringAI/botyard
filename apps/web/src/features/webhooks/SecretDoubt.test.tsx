@@ -17,6 +17,7 @@ import { ViewerProvider } from "../../lib/viewer.tsx";
 import { testAdmin, testMember } from "../../test/viewers.ts";
 import { ToastProvider } from "../../ui/index.ts";
 import { apiError, fakeApi } from "../computers/testApi.ts";
+import { stashSecret } from "./model.ts";
 import { resetSecretStatesForTests } from "./secretState.ts";
 import { WebhookDetailPage } from "./WebhookEditor.tsx";
 
@@ -329,6 +330,26 @@ describe("rotations and tests that outlive the account that started them", () =>
     expect(screen.getByDisplayValue(SECRET_B)).toBeTruthy();
     expect(notice()).toBeNull();
     expect(testButton().disabled).toBe(false);
+  });
+
+  it("a late 401 for a new endpoint's first secret, sent before sign-out, flags nothing once signed back in", async () => {
+    const tests: { answer: (r: Response) => void }[] = [];
+    holdRotations(tests);
+    // As the create page hands it over: shown before anything else is known about the endpoint.
+    stashSecret("hook_1", "whsec_created_synthetic");
+    const user = userEvent.setup();
+    const router = renderRoutes();
+    await screen.findByDisplayValue("whsec_created_synthetic");
+    await user.click(testButton());
+    await waitFor(() => expect(tests).toHaveLength(1));
+
+    act(() => endSession("signed-out"));
+    await leaveAndReturn(router);
+    expect(screen.queryByDisplayValue("whsec_created_synthetic")).toBeNull();
+    expect(notice()).toBeNull();
+
+    await act(async () => tests[0]!.answer(apiError(401, "invalid_signature", "The webhook signature is missing or invalid.")));
+    expect(notice()).toBeNull();
   });
 
   it("a 401 that arrives after an account switch is recorded for the account that sent the test", async () => {

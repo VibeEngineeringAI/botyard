@@ -72,6 +72,14 @@ describe("installs", () => {
       expect(denied.status).toBe(403);
       expect(denied.body.error.code).toBe("not_owner");
     }
+    // Nor may they change its version, even while taking nothing else off it.
+    const record = await app!.ctx.docs.get<Record<string, unknown>>(keys.workspace, keys.install("github-mcp"));
+    await app!.ctx.docs.put(keys.workspace, keys.install("github-mcp"), { ...record!.data, version: "0.9.0" });
+    const moved = await call("PUT", "installs/github-mcp", { botIds: ["bot_a"], version: "1.0.0" }, bob);
+    expect(moved.status).toBe(403);
+    expect(moved.body.error.code).toBe("not_owner");
+    await app!.ctx.docs.put(keys.workspace, keys.install("github-mcp"), record!.data);
+
     const removal = await call("DELETE", "installs/github-mcp", undefined, bob);
     expect(removal.status).toBe(403);
     expect(removal.body.error.code).toBe("not_owner");
