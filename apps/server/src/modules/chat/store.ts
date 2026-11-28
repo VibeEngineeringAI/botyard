@@ -789,7 +789,7 @@ interface LockRecord {
   at: number;
   /** Absent on locks written by a server from before stop requests existed. */
   holder?: string;
-  /** Changes with each bot that answers under the lock, so a stop can name one answer. */
+  /** Changes with each answer under the lock, so a stop can name one answer. */
   answer?: string;
   botId?: string;
   /** The person's choice about the computer the answering turn runs with; absent when no computers are set up. */
@@ -882,10 +882,15 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
       if (botId !== (id ?? undefined)) answer = newId("answer", ctx.now());
       botId = id ?? undefined;
       computer = next;
-      // The next renewal writes it again; a lost lock is reported there.
-      await rewrite().catch((error) => {
+      try {
+        await rewrite();
+      } catch (error) {
+        // As with a failed renewal: an answer the lock does not show could not be stopped by its id.
         if (!(error instanceof ConditionFailedError)) ctx.log("chat", "could not record the answering bot", { conversationId, error: String(error) });
-      });
+        clearInterval(renew);
+        ended.abort(new DOMException("The conversation lock was lost.", "AbortError"));
+        if (id) throw error;
+      }
     },
     async release() {
       released = true;
@@ -904,8 +909,9 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
 /**
  * Asks the turn running in a conversation to stop; false when none is running or `only` declines it.
  * `only` is asked about the turn read from the lock, and the request is written only while that turn
- * still holds the lock. A stop `only` approved applies only to that answer, and is declined on locks
- * without an answer id (written by older servers).
+ * still holds the lock. A stop `only` approved is acted on only while that answer runs (it then ends
+ * the turn), and is declined on locks without an answer id (written by older servers). The caller
+ * checks who may ask.
  */
 export async function requestStop(
   ctx: AppContext,
@@ -922,7 +928,7 @@ export async function requestStop(
   let stop: Omit<StopRecord, "by" | "at"> = { holder };
   if (only) {
     if (typeof answer !== "string" || !ANSWER_ID.test(answer)) return false;
-    if (!(await only({ ...(botId ? { botId } : {}), answer }))) return false;
+    if (!(await only({ ...(typeof botId === "string" && botId ? { botId } : {}), answer }))) return false;
     sk = answerStopKey(answer);
     stop = { holder, answer };
   }
