@@ -218,10 +218,12 @@ export function createMarketplaceModule(options: MarketplaceOptions = {}): Serve
           // A delisted item keeps the name it was installed under.
           names[id] = listed?.name ?? (record ? (await readSnapshot(ctx.objects, id, contentId(record)))?.name : undefined) ?? id;
         }
+        const install = await publicInstall(doc.data);
         const body: InstallGrants = {
-          install: await publicInstall(doc.data),
+          install,
           grants,
-          reach: grants.length ? unionBots(grants.map((g) => g.botIds)) : doc.data.botIds,
+          // A bot-created skill reaches only the bots its assigners still manage, which the stored list does not say.
+          reach: grants.length ? unionBots(grants.map((g) => g.botIds)) : install.botIds,
           uninstall,
           names,
           delisted: delisted.sort(),

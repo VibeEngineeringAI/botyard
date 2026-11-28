@@ -20,13 +20,14 @@ const plural = { skill: "Skills", mcp: "MCP servers", bundle: "Bundles" } as con
  */
 export function ItemPage({ itemId, openInstall = false }: { itemId: string; openInstall?: boolean }) {
   const query = useMarketplaceItem(itemId);
-  const item = query.data;
+  // A refetch that 404s keeps the old data; the 404 is the current answer (a registry refresh delisted it).
+  const notFound = (query.error as { status?: number } | null)?.status === 404;
+  const item = notFound ? undefined : query.data;
   // The catalog's members and the installed bundle's, so the form can show either version without loading again.
   const memberIds = item?.type === "bundle" ? [...new Set([...(item.bundle?.items ?? []), ...(item.installed?.bundle?.items ?? [])])] : [];
   const members = useBundleMembers(memberIds);
   const viaBundle = useMarketplaceItemsById(item?.install?.viaBundle ? [item.install.viaBundle] : [])[0]?.data;
   const bots = useBotList();
-  const notFound = (query.error as { status?: number } | null)?.status === 404;
   // The server's account of what puts it on bots; for an item missing from the catalog, whether it is still installed at all.
   const grants = useInstallGrants(itemId, notFound || (!!item?.install && item.source !== BOT_SOURCE));
   const desktop = useMediaQuery("(min-width: 900px)");
@@ -108,7 +109,7 @@ export function ItemPage({ itemId, openInstall = false }: { itemId: string; open
     );
   }
 
-  const reach = shown.install && shown.source !== BOT_SOURCE ? (grants.data?.reach ?? null) : (shown.install?.botIds ?? null);
+  const reach = shown.install && shown.source !== BOT_SOURCE ? (grants.isError ? null : (grants.data?.reach ?? null)) : (shown.install?.botIds ?? null);
   return <ItemView item={shown} delisted={!item} members={item ? members : NO_MEMBERS} viaBundleName={viaBundle?.name ?? (shown.install?.viaBundle ? grants.data?.names[shown.install.viaBundle] : undefined)} bots={bots} reach={reach} crumbs={crumbs} wide={wide} desktop={desktop} sheet={sheet} setSheet={setSheet} />;
 }
 

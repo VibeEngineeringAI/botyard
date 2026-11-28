@@ -2,6 +2,8 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
+import { setFetch } from "../../lib/api.ts";
+import { fireEvent } from "@testing-library/react";
 import { qk } from "../../lib/queryKeys.ts";
 import { renderWithProviders, testMember } from "../../test/render.tsx";
 import { InstallPanel } from "./InstallPanel.tsx";
@@ -23,6 +25,30 @@ function renderPanel(item: ItemDetail, extra: { members?: ItemDetail[] | MemberS
 }
 
 describe("InstallPanel", () => {
+  it("sends one install when the form is submitted again while the first is in flight", async () => {
+    const server = fakeServer(okPut());
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let puts = 0;
+    setFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "PUT") {
+        puts++;
+        await gate;
+      }
+      return server.fetch(input, init);
+    }) as typeof fetch);
+    renderPanel(github);
+    await userEvent.type(await screen.findByLabelText(/GitHub token/), "ghp_secret");
+    const form = screen.getByRole("form", { name: "Install GitHub" });
+    fireEvent.submit(form);
+    await waitFor(() => expect(puts).toBe(1));
+    // A submit that does not go through the (now busy) button, such as Enter from a script or an assistive tool.
+    fireEvent.submit(form);
+    release();
+    await waitFor(() => expect(server.calls.filter((c) => c.method === "PUT")).toHaveLength(puts));
+    expect(puts).toBe(1);
+  });
+
   it("installs on all bots with a typed secret", async () => {
     const server = fakeServer(okPut());
     renderPanel(github);

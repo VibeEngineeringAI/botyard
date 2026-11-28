@@ -279,6 +279,63 @@ describe("BrowsePage", () => {
     expect(await screen.findByRole("link", { name: "Code review kit" })).toBeTruthy();
   });
 
+  it("does not call the Installed tab empty while the installs list is loading or after it fails", async () => {
+    // The only install has left the catalog, so the installs list is the only place it shows up.
+    let installsCalls = 0;
+    const server = fakeServer(
+      on("GET", "/api/marketplace/items", () => ({ body: { items: [summary({ id: "kit", name: "Code review kit" })] } })),
+      on("GET", "/api/installs", () =>
+        ++installsCalls === 1
+          ? { status: 503, body: { error: { code: "unavailable", message: "Installs could not be read." } } }
+          : { body: { items: [install({ itemId: "gone-mcp", type: "mcp" })] } },
+      ),
+    );
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    setFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input), "http://test.local").pathname === "/api/installs") await gate;
+      return server.fetch(input, init);
+    }) as typeof fetch);
+    renderBrowse({ tab: "installed" });
+    await waitFor(() => expect(server.calls.some((c) => c.url.pathname === "/api/marketplace/items")).toBe(true));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByRole("status", { name: "Loading items" })).toBeTruthy();
+    expect(screen.queryByText("Nothing installed yet")).toBeNull();
+    release();
+    expect(await screen.findByText("Couldn't refresh this list")).toBeTruthy();
+    expect(screen.getByText("Installs could not be read.")).toBeTruthy();
+    expect(screen.queryByText("Nothing installed yet")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("link", { name: "gone-mcp" })).toBeTruthy();
+    expect(screen.queryByText("Nothing installed yet")).toBeNull();
+  });
+
+  it("does not abort and re-send a retry that is still in flight when Try again is pressed twice", async () => {
+    // Cached results are on screen (a refetch failed), which is when a second refetch would cancel the first.
+    let itemsCalls = 0;
+    const server = fakeServer(
+      on("GET", "/api/marketplace/items", () =>
+        ++itemsCalls === 2 ? { status: 503, body: { error: { code: "unavailable", message: "The marketplace is unavailable." } } } : { body: { items: catalog } },
+      ),
+      on("GET", "/api/installs", () => ({ body: { items: [] } })),
+    );
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    setFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input), "http://test.local").pathname === "/api/marketplace/items" && itemsCalls >= 2) await gate;
+      return server.fetch(input, init);
+    }) as typeof fetch);
+    const { client } = renderBrowse();
+    expect(await screen.findByRole("link", { name: "GitHub" })).toBeTruthy();
+    await client.refetchQueries({ queryKey: ["marketplace", "items"] });
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    await userEvent.click(retry);
+    await userEvent.click(retry);
+    release();
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(itemsCalls).toBe(3);
+  });
+
   it("flags cards whose update badges may be stale after the installs refetch fails", async () => {
     const replies = [
       { body: { items: [install({ itemId: "github-mcp", version: "0.9.0" })] } },

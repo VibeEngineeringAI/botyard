@@ -53,14 +53,17 @@ export function BrowsePage({ search, onSearch }: { search: BrowseSearch; onSearc
   const listed = new Set((items.data?.items ?? []).map((i) => i.id));
   const delisted = tab === "installed" && !filtered && items.data && !items.isPlaceholderData && installs.data ? [...installs.byItem.values()].filter((i) => !listed.has(i.itemId)) : [];
   const onUpdates = tab === "updates";
+  // Updates is filtered by the installs list, and Installed lists delisted installs from it, so both need it loaded.
+  const needsInstalls = onUpdates || tab === "installed";
   // react-query keeps the last good `data` when a refetch fails and sets `error`, so cached results can be on screen
   // after a failure. Never present those as confirmed. `listError` makes the list itself unconfirmed (the catalog,
   // or on Updates the installs it is filtered by); `staleError` covers anything shown, including the badges.
-  const listError = items.error ?? (onUpdates ? installs.error : null);
+  const listError = items.error ?? (needsInstalls ? installs.error : null);
   const staleError = items.error ?? installs.error;
+  // A second tap while a retry is in flight joins it instead of aborting and re-sending it.
   const retryFailed = () => {
-    if (items.error) void items.refetch();
-    if (installs.error) void installs.refetch();
+    if (items.error) void items.refetch({ cancelRefetch: false });
+    if (installs.error) void installs.refetch({ cancelRefetch: false });
   };
   const errorTitle = onUpdates ? "Couldn't check for updates" : undefined;
 
@@ -122,12 +125,12 @@ export function BrowsePage({ search, onSearch }: { search: BrowseSearch; onSearc
         )}
       </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto" aria-busy={items.isFetching || (onUpdates && installs.isFetching) || undefined}>
+      <div className="min-h-0 flex-1 overflow-y-auto" aria-busy={items.isFetching || (needsInstalls && installs.isFetching) || undefined}>
         {items.isPending ? (
           <GridSkeleton />
         ) : items.error && !items.data ? (
           <ErrorState title={errorTitle} message={errorMessage(items.error)} onRetry={retryFailed} />
-        ) : onUpdates && installs.isPending ? (
+        ) : needsInstalls && installs.isPending ? (
           <GridSkeleton />
         ) : listError && shown.length === 0 ? (
           // An empty state drawn from unconfirmed data ("Everything is up to date", "Nothing installed yet") would be a guess.

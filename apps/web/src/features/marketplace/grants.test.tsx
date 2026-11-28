@@ -12,6 +12,8 @@ import { describe, expect, it } from "vitest";
 import type { MarketplaceItemDetail, PublicInstall } from "@botyard/core";
 import { renderWithProviders, testMember } from "../../test/render.tsx";
 import { InstallPanel } from "./InstallPanel.tsx";
+import { qk } from "../../lib/queryKeys.ts";
+import { grantsKey } from "./hooks.ts";
 import { ItemPage } from "./ItemPage.tsx";
 import { grantSources, lostLabel, type Grant, type InstallGrants, type RemovalEffect } from "./logic.ts";
 import { bots, detail, fakeServer, grantsRoute, install, lastWrite, loadedMembers, on, type Call } from "./testkit.ts";
@@ -306,5 +308,39 @@ describe("the item page", () => {
     renderWithProviders(<ItemPage itemId="example-mcp" openInstall />);
     expect(await screen.findByRole("list", { name: "Why bots have it" })).toBeTruthy();
     expect(screen.getAllByText(/Installed on all bots/).length).toBeGreaterThan(0);
+  });
+
+  it("stops claiming the server's reach once re-reading it fails", async () => {
+    let fail = false;
+    fakeServer(
+      on("GET", "/api/marketplace/items/example-mcp", () => ({ body: { ...mcp, install: record() } })),
+      grantsRoute("example-mcp", () => (fail ? { status: 503, body: { error: { code: "unavailable", message: "Try again." } } } : { body: handBack })),
+      botsRoute,
+    );
+    // Without the install sheet open, the narrow-screen bar is what shows the reach.
+    const { client } = renderWithProviders(<ItemPage itemId="example-mcp" />);
+    expect((await screen.findAllByText(/Installed on all bots/)).length).toBeGreaterThan(0);
+    fail = true;
+    await client.refetchQueries({ queryKey: grantsKey("example-mcp") });
+    await waitFor(() => expect(client.getQueryState(grantsKey("example-mcp"))?.status).toBe("error"));
+    expect(screen.queryAllByText(/Installed on all bots/)).toEqual([]);
+    expect(screen.getByText("Installed")).toBeTruthy();
+  });
+
+  it("switches to the delisted view when a re-read finds the item gone from the catalog", async () => {
+    let delisted = false;
+    fakeServer(
+      on("GET", "/api/marketplace/items/example-mcp", () =>
+        delisted ? { status: 404, body: { error: { code: "not_found", message: "Marketplace item not found." } } } : { body: { ...mcp, install: record() } },
+      ),
+      grantsRoute("example-mcp", () => ({ body: { ...handBack, install: record() } })),
+      botsRoute,
+    );
+    const { client } = renderWithProviders(<ItemPage itemId="example-mcp" openInstall />);
+    expect(await screen.findByRole("button", { name: "Save changes" })).toBeTruthy();
+    delisted = true;
+    await client.refetchQueries({ queryKey: qk.marketplace.item("example-mcp") });
+    expect(await screen.findByText(/no longer in the catalog: its registry stopped listing it/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
   });
 });

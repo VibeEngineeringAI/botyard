@@ -152,7 +152,7 @@ export function InstallPanel({ item, members, bots, viaBundleName, delisted = fa
 
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (readOnly || membersUnknown) return;
+    if (readOnly || membersUnknown || save.isPending || remove.isPending) return;
     setSubmitted(true);
     if (noBots || missing.length) return;
     // Only fields the current choice shows: a value typed for the other version would be refused.
