@@ -1,10 +1,10 @@
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { replaceEqualDeep, useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import type { Bot, Computer } from "@botyard/core";
 import { api } from "../../lib/api.ts";
 import { MESSAGE_PAGE_SIZE } from "../../lib/history.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { fetchInboxPage } from "./inbox.ts";
+import { fetchInboxPage, type Inbox } from "./inbox.ts";
 import { toChatMessage, type ChatMessage } from "./types.ts";
 
 export function useBots() {
@@ -19,6 +19,7 @@ export function useConversations(section: "personal" | "bot-dm" | "shared" = "pe
     queryFn: ({ pageParam, signal, client }) => fetchInboxPage(client, section, pageParam, signal),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.cursor || undefined,
+    structuralSharing: keepRowsById,
   });
   const data = useMemo(() => {
     if (!query.data) return undefined;
@@ -31,6 +32,32 @@ export function useConversations(section: "personal" | "bot-dm" | "shared" = "pe
     return { items, firstPage: query.data.pages[0]!.items };
   }, [query.data]);
   return { ...query, data };
+}
+
+/**
+ * Structural sharing for the inbox that matches rows by id, not by position:
+ * a new message moves its chat to the top, and the default (by index) would
+ * then hand every row below it a new object and redraw it.
+ */
+export function keepRowsById(old: unknown, next: unknown): unknown {
+  const prev = old as Inbox | undefined;
+  const fresh = next as Inbox;
+  if (!prev) return next;
+  // First wins, as in useConversations: a row seen twice across pages is shown from the earlier page.
+  const byId = new Map<string, Inbox["pages"][number]["items"][number]>();
+  for (const page of prev.pages) for (const row of page.items) if (!byId.has(row.id)) byId.set(row.id, row);
+  let same = prev.pages.length === fresh.pages.length && replaceEqualDeep(prev.pageParams, fresh.pageParams) === prev.pageParams;
+  const pages = fresh.pages.map((page, i) => {
+    const items = page.items.map((row) => {
+      const was = byId.get(row.id);
+      return was ? replaceEqualDeep(was, row) : row;
+    });
+    const before = prev.pages[i];
+    if (before && before.cursor === page.cursor && before.items.length === items.length && items.every((row, j) => row === before.items[j])) return before;
+    same = false;
+    return { ...page, items };
+  });
+  return same ? prev : { ...fresh, pages };
 }
 
 export function useBotToBotChats() {

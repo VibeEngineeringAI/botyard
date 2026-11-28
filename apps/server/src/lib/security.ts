@@ -156,7 +156,8 @@ export function corsMiddleware(settings: AuthSettings): MiddlewareHandler {
       apply(headers);
       if (allowed) {
         headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE");
-        headers.set("Access-Control-Allow-Headers", "authorization, content-type");
+        // if-match: a webhook retry names the failure it is for, so a repeat cannot start a second run.
+        headers.set("Access-Control-Allow-Headers", "authorization, content-type, if-match");
         headers.set("Access-Control-Max-Age", "600");
       }
       return new Response(null, { status: 204, headers });

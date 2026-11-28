@@ -18,6 +18,7 @@ export const qk = {
     list: ["users", "list"] as const,
   },
 
+  /** The `models.changed` live event refreshes `qk.providers.all` too (lib/events.ts). */
   providers: {
     all: ["providers"] as const,
     models: (id: string) => ["providers", id, "models"] as const,

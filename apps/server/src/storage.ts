@@ -45,6 +45,28 @@ export function loadPlugin(packageName: string): Promise<StoragePlugin> {
   return plugin;
 }
 
+type DriverEnv = StoragePlugin["env"];
+const driverEnvs = new Map<string, Promise<DriverEnv | undefined>>();
+
+/**
+ * The environment variables a storage package's drivers read, for the settings
+ * screen. Uses the package's `./drivers` export when it has one, which carries no
+ * SDK imports, so listing a cloud driver does not load that cloud's SDK. Packages
+ * without it are loaded whole. Undefined when the package is not installed; that
+ * answer is kept for the life of the process, like a loaded package.
+ */
+export function loadDriverEnv(packageName: string): Promise<DriverEnv | undefined> {
+  let env = driverEnvs.get(packageName);
+  if (!env) {
+    const whole = () => loadPlugin(packageName).then((plugin) => plugin.env);
+    env = import(`${packageName}/drivers`)
+      .then((module: { env?: DriverEnv }) => module.env ?? whole(), whole)
+      .catch(() => undefined);
+    driverEnvs.set(packageName, env);
+  }
+  return env;
+}
+
 export async function openStorage(config: Config): Promise<{ docs: DocumentStore; objects: ObjectStore; plugins: Record<string, StoragePlugin> }> {
   const plugins: Record<string, StoragePlugin> = {};
   const env = { ...config.env, BOTYARD_DATA_DIR: config.dataDir };

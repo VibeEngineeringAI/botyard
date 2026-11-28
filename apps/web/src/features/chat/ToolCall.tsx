@@ -9,6 +9,7 @@ import { useDetailOpen } from "./detailState.ts";
 import { ChoiceCard, SetupLine } from "./choices.tsx";
 import { ComputerImage } from "./ComputerImage.tsx";
 import { HtmlFrame } from "./htmlFrame/HtmlFrame.tsx";
+import { redactForDisplay } from "./redact.ts";
 import { num, splitMcpName, str, toolStatus, type ToolStatus, type ToolView } from "./tools.ts";
 
 export interface ToolContext {
@@ -50,6 +51,18 @@ export function ToolCall({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
     default:
       return <GenericBlock view={view} />;
   }
+}
+
+/**
+ * The verb for a call's title. Only a call that ran says it was used: a denied one says it did not happen, and one
+ * still waiting for approval says what it wants to do.
+ */
+function verb(status: ToolStatus, words: { running: string; done: string; denied: string; waiting: string; error?: string }): string {
+  if (status === "running") return words.running;
+  if (status === "denied") return words.denied;
+  if (status === "awaiting-approval") return words.waiting;
+  if (status === "error") return words.error ?? words.done;
+  return words.done;
 }
 
 function StatusBadge({ status, exitCode }: { status: ToolStatus; exitCode?: number | null }) {
@@ -148,13 +161,10 @@ function CommandBlock({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
       label={`Tool call: run command${ctx.computerName ? ` on ${ctx.computerName}` : ""}`}
       icon={<Icon.Terminal size={16} />}
       title={
-        status === "running" ? (
-          <>Running command{where}</>
-        ) : status === "awaiting-approval" || status === "denied" ? (
-          <>Command{where}</>
-        ) : (
-          <>Ran command{where}</>
-        )
+        <>
+          {verb(status, { running: "Running command", done: "Ran command", denied: "Didn't run command", waiting: "Wants to run command" })}
+          {where}
+        </>
       }
       status={<StatusBadge status={status} exitCode={exitCode} />}
       meta={duration !== undefined ? shortDuration(duration) : undefined}
@@ -178,14 +188,16 @@ function FileBlock({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
   const content = writing ? str(view.input.content) : str(out.content);
   const size = num(out.bytes);
   const body = status === "error" ? view.errorText : content && (out.truncated ? `${content}\n[truncated]` : content);
-  const verb = writing ? (status === "running" ? "Writing" : "Wrote") : status === "running" ? "Reading" : "Read";
+  const action = writing
+    ? verb(status, { running: "Writing", done: "Wrote", denied: "Didn't write", waiting: "Wants to write", error: "Couldn't write" })
+    : verb(status, { running: "Reading", done: "Read", denied: "Didn't read", waiting: "Wants to read", error: "Couldn't read" });
   return (
     <ToolBlock
       label={`Tool call: ${writing ? "write" : "read"} file${ctx.computerName ? ` on ${ctx.computerName}` : ""}`}
       icon={<Icon.Terminal size={16} />}
       title={
         <>
-          {verb} <span className="font-mono">{path}</span>
+          {action} <span className="font-mono">{path}</span>
           {ctx.computerName && (
             <>
               {" "}
@@ -276,7 +288,9 @@ function SkillLine({ view }: { view: ToolView }) {
     <div role="note" className="flex items-center gap-2 text-[13px] text-subtle">
       <Icon.Skill size={15} />
       <span>
-        {path ? (status === "error" ? "Couldn't read " : "Read ") : status === "running" ? "Loading skill " : status === "error" ? "Couldn't load skill " : "Loaded skill "}
+        {path
+          ? verb(status, { running: "Reading ", done: "Read ", denied: "Didn't read ", waiting: "Wants to read ", error: "Couldn't read " })
+          : verb(status, { running: "Loading skill ", done: "Loaded skill ", denied: "Didn't load skill ", waiting: "Wants to load skill ", error: "Couldn't load skill " })}
         {path && (
           <>
             <span className="font-mono text-ink">{path}</span> from{" "}
@@ -286,6 +300,7 @@ function SkillLine({ view }: { view: ToolView }) {
       </span>
       {status === "running" && <Spinner size={12} className="text-busy" />}
       {status === "error" && view.errorText && <span className="text-danger">· {view.errorText}</span>}
+      {status === "denied" && <span>· denied</span>}
     </div>
   );
 }
@@ -304,15 +319,16 @@ function GenericBlock({ view }: { view: ToolView }) {
   const status = toolStatus(view);
   const isMcp = view.kind === "mcp";
   const { server, tool } = isMcp ? splitMcpName(view.name) : { server: undefined, tool: view.name };
-  const input = Object.keys(view.input).length ? json(view.input) : "";
-  const output = status === "error" ? (view.errorText ?? "") : json(view.output);
+  // Masked the same way as the approval card, so a finished or reloaded call never shows what its approval hid.
+  const input = Object.keys(view.input).length ? json(redactForDisplay(view.input)) : "";
+  const output = status === "error" ? (view.errorText ?? "") : json(redactForDisplay(view.output));
   return (
     <ToolBlock
       label={`Tool call: ${view.title ?? tool}`}
       icon={isMcp ? <Icon.Plug size={16} /> : <Icon.Tool size={16} />}
       title={
         <>
-          {status === "running" ? "Using " : "Used "}
+          {verb(status, { running: "Using ", done: "Used ", denied: "Didn't use ", waiting: "Wants to use ", error: "Tried to use " })}
           <span className="font-mono">{view.title ?? tool}</span>
           {server && <span className="text-subtle"> · {server}</span>}
         </>

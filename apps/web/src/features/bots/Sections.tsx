@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Bot, BotGlyph, Computer } from "@botyard/core";
 import { cn } from "../../lib/cn.ts";
 import { BotAvatar, Button, Checkbox, Field, Input, Mono, Pill, Select, StatusPill, Switch, glyphPaths } from "../../ui/index.ts";
@@ -275,6 +275,27 @@ export function connectionOf(mine: boolean, theirs: boolean): Connection {
 }
 const CONNECTION_ORDER: Connection[] = ["asked", "connected", "waiting", "none"];
 
+/**
+ * What a connection row says, matching what `mayMessage` allows: an archived bot
+ * neither sends nor answers, a workspace bot (no creator) is answered by an
+ * admin, and a peer the viewer manages is answered by the viewer.
+ */
+export function connectionLabel(
+  state: Connection,
+  { botName, peer, selfArchived, viewerManagesPeer }: { botName: string; peer: Pick<Bot, "name" | "createdBy" | "archived">; selfArchived?: boolean; viewerManagesPeer?: boolean },
+): string {
+  if (peer.archived) return state === "connected" || state === "waiting" ? "Archived, so they can't talk" : "Archived";
+  // Nothing can be answered for an archived bot: it is hidden from the other bot's details until restored.
+  if (selfArchived && state !== "none") return `Paused while ${botName} is archived`;
+  if (state === "connected") return "Connected";
+  if (state === "asked") return `Wants to talk with ${botName}`;
+  if (state === "waiting") {
+    if (viewerManagesPeer) return `Tick ${botName} in ${peer.name}’s details too`;
+    return peer.createdBy === undefined ? "Waiting for an admin" : "Waiting for its creator";
+  }
+  return "Not connected";
+}
+
 export function MessagingSection({
   draft,
   update,
@@ -282,13 +303,19 @@ export function MessagingSection({
   botName,
   self,
   creatorOf,
+  managesPeer,
+  focusRequests,
 }: SectionProps & {
   others: Bot[];
   botName: string;
   /** The bot being edited; a new bot has no id yet and will be the viewer's. */
-  self: { id?: string; createdBy?: string };
+  self: { id?: string; createdBy?: string; archived?: unknown };
   /** A person's name, when the viewer may know it. */
   creatorOf?: (createdBy: string) => string | undefined;
+  /** Whether the viewer may change that other bot (and so answer for it). */
+  managesPeer?: (bot: Bot) => boolean;
+  /** Opened from a bot's "requests" count: move keyboard focus to the first request. */
+  focusRequests?: boolean;
 }) {
   const mode = draft.canMessageAll ? "all" : "some";
   const own = others.filter((b) => b.createdBy === self.createdBy);
@@ -298,6 +325,17 @@ export function MessagingSection({
     .sort((a, b) => CONNECTION_ORDER.indexOf(a.state) - CONNECTION_ORDER.indexOf(b.state) || a.bot.name.localeCompare(b.bot.name));
   const toggleConnection = (id: string) =>
     update((d) => ({ ...d, connectedBots: d.connectedBots.includes(id) ? d.connectedBots.filter((x) => x !== id) : [...d.connectedBots, id] }));
+  const sectionRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!focusRequests) return;
+    const root = sectionRef.current;
+    // The first request's checkbox when it can be ticked; otherwise the list itself, so focus still lands here.
+    const first = root?.querySelector<HTMLInputElement>("input[data-request]");
+    const target = first && !first.disabled && !first.closest("fieldset[disabled]") ? first : root;
+    target?.scrollIntoView?.({ block: "center" });
+    target?.focus();
+    // Only when arriving with the hash (also on the same bot's page): later edits must not pull focus back.
+  }, [focusRequests]);
   return (
     <FormCard title={`Who ${botName} may message`}>
       <div role="radiogroup" aria-label="Who it may message" className="grid grid-cols-2 gap-1 rounded-control bg-sunken p-1">
@@ -353,41 +391,41 @@ export function MessagingSection({
             })}
           </fieldset>
         ))}
-      {theirs.length > 0 && (
-        <fieldset className="m-0 mt-2 flex flex-col border-0 p-0">
-          <legend className="mb-1 p-0 text-[13px] font-medium">Other people&rsquo;s bots</legend>
-          <p className="m-0 mb-1 text-[12px] text-subtle">
-            Bots of different creators talk only while both creators tick each other&rsquo;s bot. Either of you can stop it at any time by unticking it.
-          </p>
-          {theirs.map(({ bot: b, state }) => {
-            const owner = b.createdBy === undefined ? "Workspace bot" : creatorOf?.(b.createdBy);
-            return (
-              <label key={b.id} className="flex min-h-11 cursor-pointer items-center gap-2.5 border-b border-line last:border-b-0">
-                <input
-                  type="checkbox"
-                  className="size-4 shrink-0 cursor-pointer accent-(--accent)"
-                  checked={state === "connected" || state === "waiting"}
-                  onChange={() => toggleConnection(b.id)}
-                />
-                <BotAvatar color={b.color} glyph={b.glyph} size="xs" className="size-6 rounded-[6px]" />
-                <span className="flex min-w-0 flex-1 flex-col">
-                  <span className="truncate text-[14px]">{b.name}</span>
-                  {owner && <span className="truncate text-[12px] text-subtle">{owner}</span>}
-                </span>
-                <span className={cn("shrink-0 text-right text-[12px]", state === "asked" ? "font-medium text-accent" : state === "connected" ? "text-ready" : "text-subtle")}>
-                  {state === "connected"
-                    ? "Connected"
-                    : state === "asked"
-                      ? `Wants to talk with ${botName}`
-                      : state === "waiting"
-                        ? "Waiting for its creator"
-                        : "Not connected"}
-                </span>
-              </label>
-            );
-          })}
-        </fieldset>
-      )}
+      <div ref={sectionRef} id="connections" tabIndex={-1} aria-label={focusRequests ? "Other people’s bots" : undefined} className="outline-none">
+        {theirs.length > 0 ? (
+          <fieldset className="m-0 mt-2 flex flex-col border-0 p-0">
+            <legend className="mb-1 p-0 text-[13px] font-medium">Other people&rsquo;s bots</legend>
+            <p className="m-0 mb-1 text-[12px] text-subtle">
+              Bots of different creators talk only while both creators tick each other&rsquo;s bot. Either of you can stop it at any time by unticking it. A workspace bot&rsquo;s side is ticked by an admin, and an archived bot can&rsquo;t talk until it is restored.
+            </p>
+            {theirs.map(({ bot: b, state }) => {
+              const owner = b.createdBy === undefined ? "Workspace bot, run by admins" : (creatorOf?.(b.createdBy) ?? "Someone else’s bot");
+              const tone = b.archived || self.archived ? "text-subtle" : state === "asked" ? "font-medium text-accent" : state === "connected" ? "text-ready" : "text-subtle";
+              return (
+                <label key={b.id} className="flex min-h-11 cursor-pointer items-center gap-2.5 border-b border-line last:border-b-0">
+                  <input
+                    type="checkbox"
+                    className="size-4 shrink-0 cursor-pointer accent-(--accent)"
+                    checked={state === "connected" || state === "waiting"}
+                    data-request={state === "asked" && !b.archived ? "" : undefined}
+                    onChange={() => toggleConnection(b.id)}
+                  />
+                  <BotAvatar color={b.color} glyph={b.glyph} size="xs" className={cn("size-6 rounded-[6px]", b.archived && "opacity-50")} />
+                  <span className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate text-[14px]">{b.name}</span>
+                    <span className="truncate text-[12px] text-subtle">{owner}</span>
+                  </span>
+                  <span className={cn("shrink-0 text-right text-[12px]", tone)}>
+                    {connectionLabel(state, { botName, peer: b, selfArchived: !!self.archived, viewerManagesPeer: managesPeer?.(b) })}
+                  </span>
+                </label>
+              );
+            })}
+          </fieldset>
+        ) : (
+          focusRequests && <p className="m-0 mt-2 text-[13px] text-subtle">No other people&rsquo;s bots are asking to talk with {botName} now.</p>
+        )}
+      </div>
     </FormCard>
   );
 }

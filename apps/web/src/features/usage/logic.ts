@@ -3,7 +3,7 @@
  * rows fold into the groups the charts and the table show, and how a figure is
  * worded so an estimate or an unknown cost is never shown as a plain amount.
  */
-import type { TaskKind, UsageBucket, UsageCounters, UsageDimension, UsageRow } from "@botyard/core";
+import type { TaskKind, UsageBucket, UsageCounters, UsageDimension, UsageReport, UsageRow } from "@botyard/core";
 import { TASK_KINDS, USAGE_DIMENSIONS } from "@botyard/core/rules";
 import { tokens } from "../models/logic.ts";
 
@@ -147,6 +147,17 @@ export function filterOf(ref: GroupRef): { userId?: string; botId?: string; prov
   };
 }
 
+/**
+ * What the page may show while the report for `bucket` split by `dimension`
+ * loads: the previous report only when it is counted in the same kind of
+ * period and split the same way. Daily rows folded against hourly periods match
+ * none of them and would read as "no calls"; rows split by person folded by bot
+ * would all land in one nameless group.
+ */
+export function comparableReport(previous: UsageReport | undefined, bucket: UsageBucket, dimension: UsageDimension): UsageReport | undefined {
+  return previous?.bucket === bucket && previous.by.length === 1 && previous.by[0] === dimension ? previous : undefined;
+}
+
 export interface Folded {
   groups: Group[];
   total: UsageCounters;
@@ -248,7 +259,7 @@ export function spendNotes(c: UsageCounters): string[] {
   if (c.estimatedUsd > 0 && reported > 1e-9) notes.push(`${money(c.estimatedUsd)} estimated from published or your own prices, ${money(reported)} reported by the provider.`);
   else if (c.estimatedUsd > 0) notes.push("Estimated from published API prices, or your own where a profile sets one.");
   else if (c.costUsd > 0) notes.push("As reported by the provider.");
-  if (c.unpricedRequests > 0) notes.push(`${c.costUsd > 0 ? "Not included: " : ""}${calls(c.unpricedRequests)} (${tokens(c.unpricedTokens)} tokens) to models with no price${c.costUsd > 0 ? "" : ", so the cost is not known"}.`);
+  if (c.unpricedRequests > 0) notes.push(`${c.costUsd > 0 ? "Not included: " : ""}${calls(c.unpricedRequests)} (${tokens(c.unpricedTokens)} tokens) with no price on record${c.costUsd > 0 ? "" : ", so the cost is not known"}.`);
   return notes;
 }
 

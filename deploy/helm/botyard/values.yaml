@@ -32,6 +32,8 @@ auth:
   apiToken: ""
   # Take the secrets from a Secret you manage instead of the values above. Keys read from it:
   # secret-key, admin-password, api-token, oidc-client-secret, plus the storage keys named below.
+  # The chart does not watch it: restart the server after changing it (see deploy/README.md).
+  # The Secret the chart writes otherwise restarts the server when its values change.
   existingSecret: ""
   # Email and password sign-in. Turn off only when single sign-on is configured.
   localLogin: true

@@ -60,6 +60,11 @@ describe("pendingMessages", () => {
     expect(pending.map((p) => [p.key, p.state])).toEqual([["wait_1", "waiting"], ["c2", "sending"]]);
   });
 
+  it("carries the server's word that a message waits for a turn of its own", () => {
+    const apart = waitingMessage("wait_1", "c1", "no computer", { mode: "steer", addressed: [], ownTurn: true });
+    expect(pendingMessages([apart, waitingMessage("wait_2", "c3", "plain")], [], [], []).map((p) => p.ownTurn)).toEqual([true, undefined]);
+  });
+
   it("shows a message once: accepted by this tab and listed by the server", () => {
     const accepted: Outgoing = { ...sending, clientId: "c1", state: "accepted", waiting: waitingMessage("wait_1", "c1", "in blue") };
     expect(pendingMessages([waitingMessage("wait_1", "c1", "in blue")], [accepted], [], [])).toHaveLength(1);
@@ -99,6 +104,10 @@ describe("pendingLabel", () => {
     expect(pendingLabel(waiting, { ...direct, answering: [], approvalOpen: true })).toBe("Atlas reads this once you have answered the request above.");
     expect(pendingLabel(waiting, { ...direct, answering: [] })).toBe("Not read yet. Atlas reads it with your next message.");
     expect(pendingLabel({ ...waiting, state: "sending" }, direct)).toBe("Sending…");
+    // A different computer choice than the running turn's: answered after it, not at its next step.
+    expect(pendingLabel({ ...waiting, ownTurn: true }, direct)).toBe("Atlas answers this in a turn of its own after the current answer.");
+    expect(pendingLabel({ ...waiting, whenBusy: "queue", ownTurn: true }, direct)).toBe("Atlas answers this in a turn of its own after the current answer.");
+    expect(pendingLabel({ ...waiting, ownTurn: true }, { ...direct, answering: [] })).toBe("Not read yet. Atlas reads it with your next message.");
     expect(pendingLabel({ ...waiting, state: "failed", error: "Atlas cannot answer more today." }, direct)).toBe("Not sent. Atlas cannot answer more today.");
   });
 
