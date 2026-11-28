@@ -3,7 +3,7 @@
  * rows fold into the groups the charts and the table show, and how a figure is
  * worded so an estimate or an unknown cost is never shown as a plain amount.
  */
-import type { TaskKind, UsageBucket, UsageCounters, UsageDimension, UsageRow } from "@botyard/core";
+import type { TaskKind, UsageBucket, UsageCounters, UsageDimension, UsageReport, UsageRow } from "@botyard/core";
 import { TASK_KINDS, USAGE_DIMENSIONS } from "@botyard/core/rules";
 import { tokens } from "../models/logic.ts";
 
@@ -145,6 +145,17 @@ export function filterOf(ref: GroupRef): { userId?: string; botId?: string; prov
     ...(ref.model !== undefined ? { model: ref.model } : {}),
     ...(ref.task !== undefined ? { task: ref.task } : {}),
   };
+}
+
+/**
+ * What the page may show while the report for `bucket` split by `dimension`
+ * loads: the previous report only when it is counted in the same kind of
+ * period and split the same way. Daily rows folded against hourly periods match
+ * none of them and would read as "no calls"; rows split by person folded by bot
+ * would all land in one nameless group.
+ */
+export function comparableReport(previous: UsageReport | undefined, bucket: UsageBucket, dimension: UsageDimension): UsageReport | undefined {
+  return previous?.bucket === bucket && previous.by.length === 1 && previous.by[0] === dimension ? previous : undefined;
 }
 
 export interface Folded {

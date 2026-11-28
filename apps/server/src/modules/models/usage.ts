@@ -12,8 +12,14 @@
  * marker makes counting a decision idempotent: the live path, the first fill
  * from decisions stored before this existed, and the periodic check that finds
  * decisions stored but not counted (a process died between the two writes) all
- * call `count` and none can count a call twice. The marker expires with the
- * decision, the only thing that could offer the call again.
+ * call `count` and none can count a call twice. The marker expires when the
+ * stored decision does, the only thing that could offer the call again, so a
+ * later change to the retention setting cannot let a call be counted twice.
+ *
+ * The marker also keeps what that transaction booked (`booked`): the call's
+ * exact share of the totals, which the decision itself may not carry (a call
+ * stored without a cost is priced, or not, when it is counted). Markers written
+ * before this hold only `at`; what they booked is not recoverable.
  *
  * Three grains because the page reads three kinds of range: a day by hour, a
  * month or quarter by day, a year by month. Each reads documents of its own
@@ -31,6 +37,7 @@ import {
   USAGE_BUCKETS,
   USAGE_DIMENSIONS,
   type Conversation,
+  type ListPrice,
   type Condition,
   type ModelProfile,
   type RoutingDecision,
@@ -60,7 +67,7 @@ const COUNT_ATTEMPTS = 12;
 
 const FIELDS = ["requests", "failed", "inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens", "costNano", "estimatedNano", "unpricedRequests", "unpricedTokens"] as const;
 /** Counters as stored: whole numbers, zero fields left out. */
-type Tally = Partial<Record<(typeof FIELDS)[number], number>>;
+export type Tally = Partial<Record<(typeof FIELDS)[number], number>>;
 
 interface CellKey {
   /** UTC hour 0..23; only in the hourly documents. */
@@ -81,6 +88,13 @@ interface SubjectDoc {
   total: Tally;
   days: Record<string, Tally>;
 }
+/** The `seen#` marker. `booked` is absent on markers written before it was kept. */
+interface Marker {
+  at: number;
+  booked?: Tally;
+}
+/** What the totals hold for a call: its booked share, "unrecorded" when it was counted before shares were kept. Absent: not counted yet. */
+export type Booked = Tally | "unrecorded";
 interface State {
   since: number;
   checkedThrough: number;
@@ -91,7 +105,7 @@ const dateOf = (day: number) => new Date(day * DAY).toISOString().slice(0, 10);
 const whole = (value: number | undefined) => (value !== undefined && Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0);
 const bad = (message: string) => new HttpError(400, "invalid_request", message);
 
-function plus(a: Tally, b: Tally): Tally {
+export function plus(a: Tally, b: Tally): Tally {
   const sum: Tally = {};
   for (const field of FIELDS) {
     const value = (a[field] ?? 0) + (b[field] ?? 0);
@@ -100,7 +114,7 @@ function plus(a: Tally, b: Tally): Tally {
   return sum;
 }
 
-function counters(tally: Tally): UsageCounters {
+export function counters(tally: Tally): UsageCounters {
   return {
     requests: tally.requests ?? 0,
     failed: tally.failed ?? 0,
@@ -197,24 +211,43 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
   const profileOf = async (profileId: string) => (await ctx.docs.get<ModelProfile>(keys.workspace, keys.modelProfile(profileId)))?.data;
 
   /**
+   * The price a call to this model is charged at when the provider reported no
+   * cost: its profile's own, else the published one. A profile that has since
+   * been pointed at another model does not price it.
+   */
+  async function priceOf(chosen: RoutingDecision["chosen"]): Promise<ListPrice | undefined> {
+    const profile = chosen.profileId ? await profileOf(chosen.profileId) : undefined;
+    // The provider is only read when the profile does not settle the price.
+    return callPrice(chosen, profile, undefined) ?? callPrice(chosen, undefined, await providerKind(chosen.provider));
+  }
+
+  /**
    * The decision with a cost, where it has none and one can be worked out.
    * New calls are priced when they are made. This is for the decisions stored
    * before models without a price of their own were charged at the provider's
-   * published price: they are counted at today's price for the model (its
-   * profile's, else the published one) instead of as "no price". A profile
-   * that has since been pointed at another model does not price them.
+   * published price: they are counted at today's price for the model instead
+   * of as "no price". `price` replaces the lookup when the caller already has it.
    */
   async function priced(decision: RoutingDecision): Promise<RoutingDecision> {
     const input = decision.inputTokens ?? 0;
     const output = decision.outputTokens ?? 0;
     if (decision.costUsd !== undefined || input + output <= 0) return decision;
-    const { profileId, provider } = decision.chosen;
-    const profile = profileId ? await profileOf(profileId) : undefined;
-    // The provider is only read when the profile does not settle the price.
-    const price = callPrice(decision.chosen, profile, undefined) ?? callPrice(decision.chosen, undefined, await providerKind(provider));
-    if (!price) return decision;
-    const costUsd = tokenCharge(price, { input, cacheRead: decision.cacheReadTokens ?? 0, cacheWrite: decision.cacheWriteTokens ?? 0, output });
+    const found = await priceOf(decision.chosen);
+    if (!found) return decision;
+    const costUsd = tokenCharge(found, { input, cacheRead: decision.cacheReadTokens ?? 0, cacheWrite: decision.cacheWriteTokens ?? 0, output });
     return { ...decision, costUsd, costEstimated: true };
+  }
+
+  /**
+   * The decision saying whether its cost is an estimate. Decisions written
+   * before `costEstimated` existed carry a cost without saying where it came
+   * from: OpenRouter reports what a call cost, every other kind of provider is
+   * charged from a price list. Never prices a call: a stored call with no cost
+   * keeps none, as the totals counted it.
+   */
+  async function marked(decision: RoutingDecision): Promise<RoutingDecision> {
+    if (decision.costUsd === undefined || decision.costEstimated !== undefined) return decision;
+    return { ...decision, costEstimated: (await providerKind(decision.chosen.provider)) !== "openrouter" };
   }
 
   /** The decision with the person it is counted for filled in, when nobody asked for the call directly. */
@@ -227,6 +260,8 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
   type Contribution = {
     marker: string;
     at: number;
+    /** When the marker expires: with the stored decision. Absent: never, like a decision stored without an expiry. */
+    expiresAt?: number;
     day: string;
     delta: Tally;
     owner: Pick<CellDoc, "userId" | "botId">;
@@ -253,7 +288,8 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
         await Promise.all([...Array.from(cellKeys, sk => read(sk, cells)), ...Array.from(subjectKeys, sk => read(sk, subjects))]);
         const puts = new Map<string, TransactOp>();
         for (const item of batch) {
-          puts.set(item.marker, { type: "put", sk: item.marker, data: { at: item.at }, condition: "absent", expiresAt: item.at + retentionDays * DAY });
+          const marker: Marker = { at: item.at, booked: item.delta };
+          puts.set(item.marker, { type: "put", sk: item.marker, data: marker, condition: "absent", ...(item.expiresAt !== undefined && { expiresAt: item.expiresAt }) });
           for (const { sk, key, expiresAt } of item.cells) {
             const data = withCell(cells.get(sk), item.owner, key, item.delta);
             cells.set(sk, data);
@@ -320,9 +356,11 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
   /**
    * Adds a stored decision to the totals. Resolves false when it was already
    * counted. Safe to call for the same decision from any number of processes.
+   * `sourceExpiresAt` is when the stored decision expires (null: never); left
+   * out, it is assumed to expire after the current retention.
    */
-  async function count(stored: RoutingDecision): Promise<boolean> {
-    const decision = await priced(stored);
+  async function count(stored: RoutingDecision, sourceExpiresAt?: number | null): Promise<boolean> {
+    const decision = await marked(await priced(stored));
     const at = idTime(decision.id);
     const iso = new Date(at).toISOString();
     const day = iso.slice(8, 10);
@@ -330,10 +368,7 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
     const userId = decision.userId ?? decision.ownerId;
     const owner = { ...(userId ? { userId } : {}), botId: decision.botId };
     const key: CellKey = { task: decision.task, provider: decision.chosen.provider, model: decision.chosen.model };
-    // Decisions written before the flag existed carry a cost without saying where it came from:
-    // OpenRouter reports what a call cost, every other kind of provider is charged from a price list.
-    const estimated = decision.costUsd !== undefined && (decision.costEstimated ?? (await providerKind(decision.chosen.provider)) !== "openrouter");
-    const delta = tallyOf(decision, estimated);
+    const delta = tallyOf(decision, decision.costEstimated === true);
     const marker = keys.usageCounted(day, decision.id);
     const hoursExpire = (dayOf(at) + 1 + HOURLY_DAYS) * DAY;
 
@@ -353,7 +388,8 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
         // Coalesce this turn's arrivals and those received during each commit.
         setImmediate(() => { void flush(pk, queue); });
       }
-      pending.push({ marker, at: decision.at, day, delta, owner, cells: cellTargets, subjects: subjectTargets, resolve, reject });
+      const expiresAt = sourceExpiresAt === undefined ? decision.at + retentionDays * DAY : sourceExpiresAt ?? undefined;
+      pending.push({ marker, at: decision.at, ...(expiresAt !== undefined && { expiresAt }), day, delta, owner, cells: cellTargets, subjects: subjectTargets, resolve, reject });
     });
   }
 
@@ -370,7 +406,7 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
         const page = await ctx.docs.query<RoutingDecision>(keys.routingDay(date), { prefix: keys.routingDecision(""), limit: 1000, ...(cursor ? { cursor } : {}) });
         for (const doc of page.items) {
           if (seen.has(keys.usageCounted(dd, doc.data.id)) || stopped) continue;
-          if (await count(await attributed(doc.data))) added++;
+          if (await count(await attributed(doc.data), doc.expiresAt ?? null)) added++;
         }
         cursor = page.cursor;
       } while (cursor && !stopped);
@@ -423,6 +459,29 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
       clearInterval(timer);
     });
     run();
+  }
+
+  /**
+   * What the totals booked for these calls, by decision id. Reads each UTC
+   * day's markers once, so it suits many calls of a few days.
+   */
+  async function booked(decisions: readonly RoutingDecision[]): Promise<Map<string, Booked>> {
+    const wanted = new Map<string, Set<string>>();
+    for (const d of decisions) {
+      const date = new Date(idTime(d.id)).toISOString().slice(0, 10);
+      const ids = wanted.get(date) ?? new Set<string>();
+      ids.add(d.id);
+      wanted.set(date, ids);
+    }
+    const found = new Map<string, Booked>();
+    await Promise.all(Array.from(wanted, async ([date, ids]) => {
+      const prefix = keys.usageCounted(date.slice(8), "");
+      for (const doc of await queryAll<Marker>(ctx.docs, keys.usageMonth(date.slice(0, 7)), { prefix, limit: 1000 })) {
+        const id = doc.sk.slice(prefix.length);
+        if (ids.has(id)) found.set(id, doc.data.booked ?? "unrecorded");
+      }
+    }));
+    return found;
   }
 
   async function entries(fromDay: number, toDay: number, bucket: UsageBucket): Promise<Entry[]> {
@@ -521,5 +580,5 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
     };
   }
 
-  return { attributed, priced, count, check, checkRecent, start, report, subject };
+  return { attributed, priced, marked, booked, count, check, checkRecent, start, report, subject };
 }
