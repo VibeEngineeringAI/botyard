@@ -2,7 +2,7 @@
 import { BotSubtitleLine } from "./BotSubtitle.tsx";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Bot, Computer, Conversation, Routine } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { countdown, duration } from "../../lib/format.ts";
@@ -13,6 +13,9 @@ import { conversationPeople, parseEmails, useDirectory, usePeopleNames } from ".
 import { AddressErrors } from "./NewGroupDialog.tsx";
 import { useBotCapabilities, useNow, useRoutines } from "./hooks.ts";
 import { holderView, SHARED_COMPUTER_NOTE } from "../computers/model.ts";
+import { useConversationRefs } from "../computers/hooks.ts";
+import { oneShot } from "../computers/oneShot.ts";
+import { StopDialog } from "../computers/StopDialog.tsx";
 
 const RUNNING = new Set(["booting", "ready", "busy", "idle"]);
 
@@ -47,13 +50,20 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
     void client.invalidateQueries({ queryKey: qk.computers.all });
   };
   const onError = (e: unknown) => toast.error(errorMessage(e));
-  const start = useMutation({ mutationFn: () => api.computers.start(bot.id), onSuccess: done, onError });
-  const stop = useMutation({ mutationFn: (id: string) => api.computers.stop(id), onSuccess: done, onError });
+  const start = useMutation({ ...oneShot, mutationFn: () => api.computers.start(bot.id), onSuccess: done, onError });
   const snapshot = useMutation({
+    ...oneShot,
     mutationFn: (id: string) => api.computers.snapshot(id),
     onSuccess: (c) => (done(c), toast.success("Snapshot saved.")),
     onError,
   });
+
+  // Stop goes through the same dialog as the Computers page: confirmation, the
+  // snapshot choice (defaulting to the fleet policy), and a forced stop when leased.
+  const [stopOpen, setStopOpen] = useState(false);
+  const { mayManage } = useViewer();
+  const policy = useQuery({ queryKey: qk.computers.policy, queryFn: api.coordinator.policy });
+  const conversations = useConversationRefs(computer ? [computer] : []);
 
   if (!bot.computer.enabled) {
     return (
@@ -113,9 +123,21 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
             <Button className="flex-1" loading={snapshot.isPending} disabled={state === "booting"} onClick={() => snapshot.mutate(computer.id)}>
               Snapshot
             </Button>
-            <Button className="flex-1" variant="danger" loading={stop.isPending} onClick={() => stop.mutate(computer.id)}>
+            {/* Waits for the policy so the snapshot box starts as the policy says. */}
+            <Button className="flex-1" variant="danger" loading={policy.isPending} onClick={() => setStopOpen(true)}>
               Stop
             </Button>
+            {stopOpen && (
+              <StopDialog
+                key={computer.id}
+                computer={computer}
+                mayForce={mayManage(bot.createdBy)}
+                conversations={conversations}
+                defaultSnapshot={policy.data?.snapshotOnShutdown ?? true}
+                open
+                onClose={() => setStopOpen(false)}
+              />
+            )}
           </>
         ) : (
           <Button className="flex-1" variant="primary" loading={start.isPending} disabled={state === "stopping" || !!bot.archived} onClick={() => start.mutate()}>

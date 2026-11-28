@@ -5,7 +5,7 @@ import { isAdmin, viewerOf } from "../../lib/auth.ts";
 import { readJson, update } from "../../lib/http.ts";
 import { initialSetup } from "../chat/setup.ts";
 import { registerProviders } from "./providers.ts";
-import { deleteBot, purgeArchivedBots, shelveBot, unshelveBot } from "./retire.ts";
+import { deleteBot, finishArchiveCleanups, purgeArchivedBots, shelveBot, unshelveBot } from "./retire.ts";
 import { seed } from "./seed.ts";
 import { changeWorkspace, listBots, palette, providerIds } from "./workspace.ts";
 
@@ -86,7 +86,7 @@ function requireActive(bot: Bot) {
   if (bot.archived) throw new HttpError(409, "archived", `${bot.name} is archived. Restore it before changing it.`);
 }
 
-/** How often each server looks for archived bots whose 30 days are up. */
+/** How often each server looks for archived bots whose 30 days are up, and finishes archive cleanups left part-way. */
 const PURGE_INTERVAL_MS = 10 * 60 * 1000;
 
 /**
@@ -175,17 +175,30 @@ const botsModule: ServerModule = {
     registerProviders(app, ctx);
     const changed = (botId: string) => ctx.events.publish({ type: "bot.changed", botId });
 
+    const message = (error: unknown) => ({ error: error instanceof Error ? error.message : String(error) });
     let purging: Promise<unknown> | undefined;
     const purge = () => {
-      purging ??= purgeArchivedBots(ctx)
-        .catch(error => ctx.log("bots", "Could not delete archived bots whose time was up.", { error: error instanceof Error ? error.message : String(error) }))
-        .finally(() => { purging = undefined; });
+      purging ??= Promise.allSettled([
+        purgeArchivedBots(ctx).catch(error => ctx.log("bots", "Could not delete archived bots whose time was up.", message(error))),
+        finishArchiveCleanups(ctx).catch(error => ctx.log("bots", "Could not finish pausing or resuming archived bots' routines.", message(error))),
+      ]).finally(() => { purging = undefined; });
     };
     const purgeTimer = setInterval(purge, PURGE_INTERVAL_MS).unref();
+    // At start too, so an archive or restore left part-way is finished now, not in ten minutes. Only the
+    // routines: deleting expired bots waits for the timer, since the coordinator (set up after this module)
+    // is not there yet to remove their computers.
+    const recovering = finishArchiveCleanups(ctx)
+      .catch(error => ctx.log("bots", "Could not finish pausing or resuming archived bots' routines.", message(error)));
     ctx.onShutdown(async () => {
       clearInterval(purgeTimer);
-      await purging;
+      await Promise.all([purging, recovering]);
     });
+    /** The bot as stored now, for the answer to an archive or restore whose cleanup another request may have overtaken. */
+    const reread = async (id: string) => {
+      const doc = await ctx.docs.get<Bot>(keys.workspace, keys.bot(id));
+      if (!doc) throw notFound("Bot");
+      return doc.data;
+    };
 
     app.get("/api/bots", async c => c.json({ items: (await listBots(ctx)).sort((a, b) => a.name.localeCompare(b.name)).map(bot => view(c, bot)) }));
     app.get("/api/bots/:id", async c => {
@@ -282,12 +295,15 @@ const botsModule: ServerModule = {
         if (!current) throw notFound("Bot");
         requireManager(viewer, current);
         if (current.archived) return null;
-        const now = ctx.now();
+        // `archived.at` names this archive for its cleanup and its Undo; a restore moves `updatedAt` past
+        // the previous one (below), so the next archive never gets the same `at`, even within a millisecond.
+        const now = Math.max(ctx.now(), current.updatedAt);
         return { ...current, archived: { at: now, by: viewer.userId, byName: viewer.name, purgeAt: now + BOT_ARCHIVE_RETENTION_MS }, updatedAt: now };
       });
       changed(id);
-      await shelveBot(ctx, id, viewer.userId);
-      return c.json(view(c, bot!));
+      // Bound to this archive: if a restore lands first, the cleanup stops and the answer shows the restored bot.
+      await shelveBot(ctx, id, viewer.userId, bot!.archived!.at);
+      return c.json(view(c, await reread(id)));
     });
     app.post("/api/bots/:id/restore", async c => {
       const id = c.req.param("id");
@@ -296,20 +312,24 @@ const botsModule: ServerModule = {
       const viewer = viewerOf(c);
       // The body is optional: an empty one restores whatever archive there is.
       const { archivedAt } = (await c.req.text()).trim() ? await readJson(c, BotRestore) : {};
-      const bot = await update<Bot>(ctx.docs, keys.workspace, sk, current => {
+      await update<Bot>(ctx.docs, keys.workspace, sk, current => {
         // Past its date the bot is as good as deleted, even before the purge gets to it.
         if (!current || (current.archived && current.archived.purgeAt <= ctx.now())) throw notFound("Bot");
         requireManager(viewer, current);
-        if (archivedAt !== undefined && current.archived?.at !== archivedAt) {
+        // Only a different archive is refused. A bot that is not archived any more was already
+        // restored, perhaps by an earlier try of this Undo whose cleanup failed: that is a success,
+        // and the routines are resumed below either way.
+        if (archivedAt !== undefined && current.archived && current.archived.at !== archivedAt) {
           throw new HttpError(409, "changed", `${current.name} changed after you archived it, so nothing was undone.`);
         }
         if (!current.archived) return null;
         const { archived: _archived, ...rest } = current;
-        return { ...rest, updatedAt: ctx.now() };
+        return { ...rest, updatedAt: Math.max(ctx.now(), current.archived.at + 1) };
       });
       changed(id);
+      // If it was archived again meanwhile, this stops and the answer shows it archived.
       await unshelveBot(ctx, id);
-      return c.json(view(c, bot!));
+      return c.json(view(c, await reread(id)));
     });
     app.delete("/api/bots/:id", async c => {
       const id = c.req.param("id");

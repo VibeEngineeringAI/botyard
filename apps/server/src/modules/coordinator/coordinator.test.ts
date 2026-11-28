@@ -17,12 +17,12 @@ function cluster() {
   let now = 1_800_000_000_000;
   const docs = new MemoryDocumentStore({ now: () => now });
   const objects = new MemoryObjectStore({ now: () => now });
-  async function host(hostId: string, useEnv = false) {
+  async function host(hostId: string, useEnv = false, env: Record<string, string> = {}) {
     const mock = new MockProvider();
     const dataDir = await mkdtemp(join(tmpdir(), "botyard-coordinator-"));
     dirs.push(dataDir);
     const server = await createTestApp({ modules: [useEnv ? coordinator : coordinatorModule(mock)], docs, objects, now: () => now,
-      config: { dataDir, hostId, env: { BOTYARD_COMPUTERS: "mock" } } });
+      config: { dataDir, hostId, env: { BOTYARD_COMPUTERS: "mock", ...env } } });
     apps.push(server);
     contexts.set(server.ctx.services.coordinator!, server.ctx);
     return { ...server, service: server.ctx.services.coordinator!, mock, dataDir };
@@ -297,7 +297,9 @@ it("prevents a reclaimed host from changing its successor's computer", async () 
   const one = await f.host("one");
   const original = await one.service.acquire("a", holder);
   f.advance(30_000);
-  const two = await f.host("two");
+  // Host one's disk is the latest and was never saved: another host starts the computer only once an admin gives it up.
+  const { diskWriter } = (await f.docs.get<{ diskWriter: { generation: string } }>(keys.workspace, keys.computer(original.computerId)))!.data;
+  const two = await f.host("two", false, { BOTYARD_COMPUTER_ABANDON_DISK: `cmp_a:${diskWriter.generation}` });
   const next = await two.service.acquire("a", holder);
   await expect(original.exec("true")).rejects.toMatchObject({ code: "not_running" });
   await expect(one.service.tick()).rejects.toMatchObject({ code: "not_running" });
@@ -312,8 +314,9 @@ it("keeps the local disk when the snapshot after poweroff fails, and boots from 
   const lease = await service.acquire("a", holder);
   await lease.writeFile("file", "recoverable");
   vi.spyOn(f.objects, "put").mockRejectedValueOnce(new Error("Upload failed."));
-  await expect(service.stop(lease.computerId, { force: true })).rejects.toThrow("snapshot failed");
-  expect(await service.get(lease.computerId)).toMatchObject({ state: "failed", error: "The computer powered off but its snapshot failed." });
+  await expect(service.stop(lease.computerId, { force: true })).rejects.toThrow("saving its disk failed");
+  expect(await service.get(lease.computerId)).toMatchObject({ state: "failed",
+    error: "The computer powered off but saving its disk failed. Its latest changes are only in the local disk on the data volume; any copy saved earlier in object storage is kept." });
   const again = await service.acquire("a", holder);
   expect(Buffer.from(await again.readFile("file")).toString()).toBe("recoverable");
   expect((await service.stop(again.computerId, { force: true })).state).toBe("stopped");
