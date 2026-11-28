@@ -367,3 +367,48 @@ it("queues no second renewal behind one the store is still holding", async () =>
   expect(lock.signal.aborted).toBe(false);
   await lock.release();
 });
+
+it("ignores a late stop for a finished answer while no bot is answering yet", async () => {
+  const harness = await start();
+  const lock = await lockAnswering(harness, "bot_a");
+  let pause!: () => void;
+  let resume!: () => void;
+  const paused = new Promise<void>((done) => { pause = done; });
+  const resumed = new Promise<void>((done) => { resume = done; });
+  const late = requestStop(harness.ctx, CONV, "alice", async () => {
+    pause();
+    await resumed;
+    return true;
+  });
+  await paused;
+  await lock.answering(null);
+  const reads = holdStopReads(harness);
+  resume();
+  expect(await late).toBe(true);
+  await reads.reached;
+  await reads.settled();
+  expect(lock.signal.aborted).toBe(false);
+  await lock.release();
+});
+
+it("settles a clear queued behind a stalled renewal once the lease runs out", async () => {
+  const harness = await start();
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+  const lock = await lockAnswering(harness, "bot_a");
+  const transact = harness.ctx.docs.transact.bind(harness.ctx.docs);
+  vi.spyOn(harness.ctx.docs, "transact").mockImplementation(async (partition, ops) =>
+    partition === pk && ops.some((op) => op.type === "put" && op.sk === keys.turnLock) ? new Promise<never>(() => {}) : transact(partition, ops));
+  const advance = async (ms: number) => {
+    harness.clock.time += ms;
+    await vi.advanceTimersByTimeAsync(ms);
+  };
+  await advance(20_000);
+  let cleared = false;
+  const clearing = lock.answering(null).then(() => { cleared = true; });
+  await advance(20_000);
+  expect(cleared).toBe(false);
+  await advance(20_000);
+  await clearing;
+  expect(lock.signal.aborted).toBe(true);
+  await lock.release();
+});
