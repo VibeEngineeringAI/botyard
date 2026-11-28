@@ -20,7 +20,7 @@ const endpoint: PublicWebhookEndpoint = {
 };
 
 /** The server: the endpoint and its secret in memory, every write that reached it counted. */
-function server() {
+function server(hold?: Promise<Response>) {
   const world = { endpoint: true, secret: "whsec_old" };
   const writes: string[] = [];
   setFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -38,6 +38,10 @@ function server() {
       return Response.json({ secret: world.secret });
     }
     if (method === "DELETE" && path === "/api/webhooks/hook_1") {
+      if (hold) {
+        const answer = await hold;
+        if (!answer.ok) return answer;
+      }
       world.endpoint = false;
       return Response.json({ ok: true });
     }
@@ -129,4 +133,25 @@ describe.each(["rotate", "delete"] as const)("%s while offline", (a) => {
     if (a === "rotate") expect(await screen.findByDisplayValue("whsec_new")).toBeTruthy();
     else expect(await screen.findByText("Deleted “GitHub releases”.")).toBeTruthy();
   });
+});
+
+describe("#49 review: Delete endpoint already sent when the editor goes away", () => {
+  for (const outcome of ["success", "failure"] as const) {
+    it(`reports its ${outcome} and does not take you back`, async () => {
+      let answer!: (r: Response) => void;
+      const srv = server(new Promise((r) => (answer = r)));
+      const { router } = renderWithPages(<WebhookEditor endpoint={endpoint} />);
+      await userEvent.click(await screen.findByRole("button", { name: actions.delete.open }));
+      const dialog = await screen.findByRole("dialog", { name: actions.delete.title });
+      await userEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+      await waitFor(() => expect(srv.writes).toEqual([actions.delete.write]));
+      await leave(router);
+      await act(async () =>
+        answer(outcome === "success" ? Response.json({ ok: true }) : Response.json({ error: { code: "unavailable", message: "The server is busy." } }, { status: 503 })),
+      );
+      expect(await screen.findByText(outcome === "success" ? "Deleted “GitHub releases”." : "“GitHub releases” was not deleted. The server is busy.")).toBeTruthy();
+      expect(router.state.location.pathname).toBe("/elsewhere");
+      expect(srv.writes).toEqual([actions.delete.write]);
+    });
+  }
 });

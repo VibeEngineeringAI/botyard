@@ -58,6 +58,8 @@ function useNativeDialog(open: boolean) {
     const d = ref.current;
     return () => {
       if (d?.open) closeModalDialog(d);
+      // Only a dialog removed while open gives focus back; one that had closed already did so when it closed.
+      if (!wasOpen.current) return;
       const back = opener.current;
       const lost = document.activeElement === null || document.activeElement === document.body || !document.activeElement.isConnected;
       if (back instanceof HTMLElement && back.isConnected && lost) back.focus();

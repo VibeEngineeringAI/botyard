@@ -141,3 +141,24 @@ describe("Uninstall while offline", () => {
     });
   }
 });
+
+describe("#49 review: an uninstall already sent when the panel goes away", () => {
+  it("does not run the panel's onDone (which would take you back)", async () => {
+    let answer!: (r: Response) => void;
+    const srv = server(new Promise((r) => (answer = r)));
+    let done = 0;
+    const r = renderWithPages(<InstallPanel item={item} bots={bots} onDone={() => done++} />);
+    clients.push(r.client);
+    await confirm(await openConfirm());
+    await waitFor(() => expect(srv.writes).toEqual(["DELETE /api/installs/example-mcp"]));
+    await leave(r.router);
+    await screen.findByText("Somewhere else");
+    await act(async () => {
+      srv.world.installed = false;
+      answer(Response.json({ ok: true }));
+    });
+    expect(await screen.findByText(/^Example MCP uninstalled/)).toBeTruthy();
+    expect(done).toBe(0);
+    expect(r.router.state.location.pathname).toBe("/elsewhere");
+  });
+});

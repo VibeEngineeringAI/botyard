@@ -72,9 +72,12 @@ export function InstallPanel({ item, members, bots, viaBundleName, delisted = fa
     prepare: async ({ before }: { before: PublicInstall; shown: InstallGrants | undefined }) =>
       !authored && before.type === "bundle" ? await installedIds() : undefined,
     onSuccess: (listedBefore, { before, shown }) => {
+      // Only the confirmation still on screen closes the panel or navigates: someone who left meanwhile stays put.
+      const here = removeGuard.shown.current;
       setConfirmUninstall(false);
       void (async () => {
         toast.success(authored ? `${item.name} removed from Marketplace.` : await afterRemovalMessage(item.name, before, shown, botName, listedBefore));
+        if (!here) return;
         onDone?.();
         if (authored) void navigate({ to: "/marketplace", search: { tab: "skill" } });
       })();

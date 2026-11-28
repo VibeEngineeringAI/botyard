@@ -244,3 +244,38 @@ describe("An answer to an earlier opening", () => {
     expect(srv.paths()).toEqual(["DELETE /api/providers/prv_or"]);
   });
 });
+
+const byName = (name: string) => cases.find((c) => c.name === name)!;
+
+describe("#49 review: settings dialogs", () => {
+  it("Edit provider: closing while a save is on its way asks nothing and waits for the answer", async () => {
+    const reply = held();
+    const { srv, dialog } = await start(byName("Edit provider"), reply.promise);
+    const field = within(dialog).getByLabelText("Name");
+    await userEvent.clear(field);
+    await userEvent.type(field, "Router");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Save provider" }));
+    await waitFor(() => expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]));
+    act(() => void dialog.dispatchEvent(new Event("cancel", { cancelable: true })));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog", { name: "Leave without saving?" })).toBeNull();
+    expect(screen.getByRole("dialog", { name: "Edit OpenRouter" })).toBe(dialog);
+    await reply.answer(Response.json({ ...openRouter, name: "Router" }));
+    await gone();
+    expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]);
+  });
+
+  for (const c of ["Add person", "Reset password"]) {
+    it(`${c}: the fields are locked while it waits for the connection`, async () => {
+      const { client, dialog } = await start(byName(c));
+      goOffline();
+      await userEvent.click(within(dialog).getByRole("button", { name: byName(c).confirm }));
+      await within(dialog).findByRole("status");
+      const field = within(dialog).getByLabelText(c === "Add person" ? "Email" : "New password");
+      expect((field.closest("fieldset") as HTMLFieldSetElement | null)?.disabled).toBe(true);
+      await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      await gone();
+      await goOnline(client);
+    });
+  }
+});

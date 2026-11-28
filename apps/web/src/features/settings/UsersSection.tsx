@@ -216,6 +216,8 @@ function AddPersonDialog({ config, signIn, onClose }: { config: UseQueryResult<A
             {error}
           </p>
         )}
+        {/* What was confirmed is what is sent: the fields are locked while it waits or is on its way. */}
+        <fieldset disabled={create.isPending} className="m-0 flex min-w-0 flex-col gap-4 border-0 p-0">
         <Field label="Email">
           {({ id }) => <Input id={id} type="email" autoComplete="off" value={email} onChange={(e) => setEmail(e.target.value)} autoFocus />}
         </Field>
@@ -237,6 +239,7 @@ function AddPersonDialog({ config, signIn, onClose }: { config: UseQueryResult<A
             )}
           </Field>
         )}
+        </fieldset>
       </div>
     </Dialog>
   );
@@ -300,11 +303,13 @@ function ResetPasswordDialog({ config, signIn, user, onClose }: { config: UseQue
         )}
         <SignInCheck config={config} />
         {allowed && (
-          <Field label="New password" hint={`At least ${MIN_PASSWORD} characters.`}>
-            {({ id, describedBy }) => (
-              <Input id={id} aria-describedby={describedBy} type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} autoFocus />
-            )}
-          </Field>
+          <fieldset disabled={reset.isPending} className="m-0 flex min-w-0 flex-col border-0 p-0">
+            <Field label="New password" hint={`At least ${MIN_PASSWORD} characters.`}>
+              {({ id, describedBy }) => (
+                <Input id={id} aria-describedby={describedBy} type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} autoFocus />
+              )}
+            </Field>
+          </fieldset>
         )}
       </div>
     </Dialog>

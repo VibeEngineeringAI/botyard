@@ -268,3 +268,22 @@ describe("An answer to an earlier New policy", () => {
     expect(srv.paths()).toEqual(["POST /api/models/policies"]);
   });
 });
+
+describe("#49 review: New policy draft", () => {
+  it("an answer to an earlier opening keeps a reopened draft whose Start from was changed", async () => {
+    const reply = held();
+    const { srv, router, dialog } = await start(byName("New policy"), reply.promise, true);
+    await userEvent.click(within(dialog).getByRole("button", { name: "Create policy" }));
+    await waitFor(() => expect(srv.paths()).toEqual(["POST /api/models/policies"]));
+    await leave(router);
+    await gone();
+    await userEvent.click(screen.getByRole("button", { name: "New policy" }));
+    const next = await screen.findByRole("dialog", { name: "New policy" });
+    const startFrom = within(next).getByLabelText("Start from") as HTMLSelectElement;
+    await userEvent.selectOptions(startFrom, "A copy of Balanced");
+    await reply.answer(Response.json({ ...fast, id: "pol_new", name: "Cheap" }));
+    expect(await screen.findByText("Cheap created.")).toBeTruthy();
+    expect((within(next).getByLabelText("Start from") as HTMLSelectElement).value).toBe("pol_balanced");
+    expect(within(next).getByLabelText("Name")).toHaveProperty("value", "Cheap");
+  });
+});

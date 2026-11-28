@@ -40,7 +40,10 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
   const [base] = useState<ProviderDraft>(() => (provider ? providerToDraft(provider) : emptyProviderDraft()));
   const [draft, setDraft] = useState(base);
   const { dialog, requestClose } = useUnsavedChanges(JSON.stringify(draft) !== JSON.stringify(base), "Your unsaved provider changes will be lost.");
-  const dismiss = () => requestClose(guard.close);
+  // A save already on its way can't be called back, so the dialog (and the unsaved-changes question) waits for it.
+  const dismiss = () => {
+    if (!guard.sending) requestClose(guard.close);
+  };
   const [submitted, setSubmitted] = useState(false);
   const errors = validateProvider(draft);
   const shown = submitted ? errors : {};

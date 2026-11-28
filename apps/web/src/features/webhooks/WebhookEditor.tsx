@@ -186,8 +186,14 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
       client.setQueryData<List<PublicWebhookEndpoint>>(qk.webhooks.list, (list) => list && ({ ...list, items: list.items.filter((item) => item.id !== endpoint!.id) }));
       void client.invalidateQueries({ queryKey: qk.webhooks.list });
       toast.success(`Deleted “${endpoint!.name}”.`);
+      // Only from the confirmation that is still on screen: someone who left meanwhile is not pulled back.
+      if (!removeGuard.shown.current) return;
       leaving.current = true;
       void navigate({ to: "/webhooks" });
+    },
+    // While the confirmation is open the error is shown there.
+    onError: (err) => {
+      if (!removeGuard.shown.current) toast.error(`“${endpoint!.name}” was not deleted. ${errorMessage(err)}`);
     },
   });
   const closeConfirm = () => setConfirm(null);
