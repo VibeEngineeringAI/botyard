@@ -708,7 +708,7 @@ export interface TurnLock {
   readonly signal: AbortSignal;
   readonly holder: string;
   /** Records which bot is answering under this lock (null: none right now), for `turnState`. Resolves once stored. */
-  /** `computer`: whether the turn uses the bot's computer; absent when the bot has none to use. */
+  /** `computer`: the person's choice about the computer the turn runs with; absent when no computers are set up. */
   answering(botId: string | null, computer?: boolean): Promise<void>;
   release(): Promise<void>;
 }
@@ -727,7 +727,7 @@ interface LockRecord {
   /** Absent on locks written by a server from before stop requests existed. */
   holder?: string;
   botId?: string;
-  /** Whether the answering bot's turn uses its computer; absent when that bot has none to use. */
+  /** The person's choice about the computer the answering turn runs with; absent when no computers are set up. */
   computer?: boolean;
 }
 
@@ -842,7 +842,7 @@ export async function turnState(ctx: AppContext, conversationId: string): Promis
   return { active: true, ...(lock.data.botId ? { botId: lock.data.botId } : {}) };
 }
 
-/** The bot answering now and whether its turn uses the computer, for telling which waiting messages it can take. */
+/** The bot answering now and the computer choice its turn runs with, for telling which waiting messages it can take. */
 export async function runningTurn(ctx: AppContext, conversationId: string): Promise<{ botId?: string; computer?: boolean } | null> {
   const lock = await ctx.docs.get<LockRecord>(keys.messages(conversationId), LOCK_SK);
   if (!lock) return null;

@@ -7,7 +7,7 @@ import { ComputerSpec, type Bot, type Message, type ModelRef, type Viewer } from
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import type { ChatOptions } from "./engine.ts";
 import type { LanguageModelV4 } from "./router.ts";
-import { fakeCoordinator, gated, lastUserText, readChunks, scripted, startHarness, T0, type Harness } from "./test-helpers.ts";
+import { fakeCoordinator, gated, lastRole, lastUserText, readChunks, scripted, startHarness, T0, type Harness } from "./test-helpers.ts";
 
 let h: Harness | undefined;
 let second: Harness | undefined;
@@ -296,5 +296,142 @@ describe("a message that opts out of the computer while a turn uses it", () => {
       "user:second, no computer", "assistant:Two.",
       "user:third, computer again", "assistant:Three.",
     ]);
+  });
+});
+
+describe("a message sent again while a tool call waits for approval", () => {
+  it("leaves the approval and the waiting messages as they were, whether resent, reused or still waiting", async () => {
+    const play = gated((prompt) => lastRole(prompt) === "user" && lastUserText(prompt) === "clean up with rm -rf build"
+      ? { tool: "computer_exec", input: { command: "rm -rf build" } }
+      : { text: "Cleaned, cache kept." });
+    h = await start(play.model);
+    h.ctx.services.coordinator = fakeCoordinator();
+    const bot = await h.addBot("ResendApproval", { routing: ROUTING, ...COMPUTER, requireApprovalFor: ["computer_exec"] });
+    const id = await direct(h, bot);
+    const res = await post(h, id, "clean up with rm -rf build", "rsnd-appr-1");
+    await play.reached(0);
+    h.clock.time = T0 + 10_000;
+    expect((await post(h, id, "but keep the cache", "rsnd-appr-2")).status).toBe(202);
+    play.openAll();
+    const request = (await readChunks(res)).find((c) => c.type === "tool-approval-request");
+    await h.idle();
+    const approvalState = async () => (await h!.messages(id)).flatMap((m) => m.parts).find((p) => p.type === "tool-computer_exec")?.state;
+    expect(await approvalState()).toBe("approval-requested");
+    const waiting = await waitingOf(h, id);
+    expect(waiting.map(texts)).toEqual(["but keep the cache"]);
+
+    // The response to the first send was lost and the client sends it again; a client reuses its id for other
+    // text; the waiting message is sent again. None of them is a new message that walks past the approval.
+    const resent = await post(h, id, "clean up with rm -rf build", "rsnd-appr-1");
+    expect(resent.status).toBe(202);
+    expect(resent.headers.get("idempotent-replayed")).toBe("true");
+    await h.idle();
+    expect(await approvalState()).toBe("approval-requested");
+    expect(await waitingOf(h, id)).toEqual(waiting);
+    const reused = await post(h, id, "clean up everything", "rsnd-appr-1");
+    expect(reused.status).toBe(409);
+    expect((await reused.json()).error.code).toBe("client_id_reused");
+    const waitingResent = await post(h, id, "but keep the cache", "rsnd-appr-2");
+    expect(waitingResent.status).toBe(202);
+    expect(waitingResent.headers.get("idempotent-replayed")).toBe("true");
+    await h.idle();
+    expect(await approvalState()).toBe("approval-requested");
+    expect(await waitingOf(h, id)).toEqual(waiting);
+    expect(play.model.doStreamCalls).toHaveLength(1);
+
+    // The approval still counts, and the waiting message joins the turn that continues.
+    await h.call("POST", `conversations/${id}/approvals`, { toolCallId: request.toolCallId, approvalId: request.approvalId, approved: true });
+    await h.idle();
+    expect(await approvalState()).toBe("output-available");
+    expect(shape(await h.messages(id))).toEqual(["user:clean up with rm -rf build", "assistant:", "user:but keep the cache", "assistant:Cleaned, cache kept."]);
+  });
+});
+
+describe("a Retry after a bot picked with @ replied", () => {
+  it("answers again when the chat's bot failed after the pick was passed on, without asking the picked bot twice", async () => {
+    const atlasModel = scripted([{ fail: "upstream broke" }, { text: "Here it is." }]);
+    const junoModel = scripted([{ text: "Staging is fine." }]);
+    const models: Record<string, LanguageModelV4> = { "retry-atlas": atlasModel, "retry-juno": junoModel };
+    h = await startHarness({ resolveModel: (_p: unknown, ref: ModelRef) => models[ref.model], busyGraceMs: 0 });
+    const atlas = await h.addBot("RetryAtlas", { routing: { primary: { provider: "prv_demo", model: "retry-atlas" }, fallbacks: [] } });
+    const juno = await h.addBot("RetryJuno", { routing: { primary: { provider: "prv_demo", model: "retry-juno" }, fallbacks: [] } });
+    const id = await direct(h, atlas);
+    const failed = await readChunks(await post(h, id, "@RetryJuno check staging", "rsnd-pick-1", { mentions: [juno.id] }));
+    expect(failed.some((c) => c.type === "error")).toBe(true);
+    await h.idle();
+    // The pick's reply is stored as a note between the message and the failed answer.
+    expect((await h.messages(id)).map((m) => m.role)).toEqual(["user", "system", "assistant"]);
+
+    const retried = await post(h, id, "@RetryJuno check staging", "rsnd-pick-1", { mentions: [juno.id] });
+    expect(retried.status).toBe(200);
+    expect((await readChunks(retried)).filter((c) => c.type === "text-delta").map((c) => c.delta).join("")).toBe("Here it is.");
+    await h.idle();
+    expect(atlasModel.doStreamCalls).toHaveLength(2);
+    expect(junoModel.doStreamCalls).toHaveLength(1);
+    expect(usersSent(await h.messages(id), "rsnd-pick-1")).toHaveLength(1);
+  });
+});
+
+describe("a message that opts out of the computer while a bot without one answers", () => {
+  it("does not join that turn, so a bot asked with message_bot for it gets no computer", async () => {
+    const atlas = gated((prompt) => lastRole(prompt) === "tool" ? { text: "Asked." }
+      : lastUserText(prompt) === "ask OptJuno to check" ? { tool: "message_bot", input: { bot: "OptJuno", message: "please check" } }
+      : { text: "Working on it." });
+    const junoModel = scripted([{ text: "Checked." }]);
+    const models: Record<string, LanguageModelV4> = { "opt-atlas": atlas.model, "opt-juno": junoModel };
+    h = await startHarness({ resolveModel: (_p: unknown, ref: ModelRef) => models[ref.model], busyGraceMs: 0 });
+    h.ctx.services.coordinator = fakeCoordinator();
+    const bot = await h.addBot("OptAtlas", { routing: { primary: { provider: "prv_demo", model: "opt-atlas" }, fallbacks: [] }, computer: ComputerSpec.parse({ enabled: false }) });
+    await h.addBot("OptJuno", { routing: { primary: { provider: "prv_demo", model: "opt-juno" }, fallbacks: [] }, ...COMPUTER });
+    const id = await direct(h, bot);
+    const res = await post(h, id, "start something", "optout-nocomp-1");
+    await atlas.reached(0);
+    h.clock.time = T0 + 10_000;
+    const steered = await post(h, id, "ask OptJuno to check", "optout-nocomp-2", { useComputer: false });
+    expect(steered.status).toBe(202);
+    expect(((await steered.json()).waiting as Message).parts.at(-1)).toEqual({ type: "data-botyard-waiting", data: { mode: "steer", addressed: [], ownTurn: true } });
+
+    atlas.openAll();
+    expect((await readChunks(res)).some((c) => c.type === "steering-message")).toBe(false);
+    await h.idle();
+    expect(junoModel.doStreamCalls).toHaveLength(1);
+    expect(computerOffered(junoModel, 0)).toBe(false);
+  });
+});
+
+describe("messages left waiting with an approval that chose differently about the computer", () => {
+  it("are answered in the order sent when a new message walks past the approval, and the new one waits behind them", async () => {
+    const play = gated((prompt) => lastRole(prompt) === "user" && lastUserText(prompt) === "clean up with rm -rf build"
+      ? { tool: "computer_exec", input: { command: "rm -rf build" } }
+      : { text: "Done." });
+    h = await start(play.model);
+    h.ctx.services.coordinator = fakeCoordinator();
+    const bot = await h.addBot("FifoLeftover", { routing: ROUTING, ...COMPUTER, requireApprovalFor: ["computer_exec"] });
+    const id = await direct(h, bot);
+    const res = await post(h, id, "clean up with rm -rf build", "fifo-1");
+    await play.reached(0);
+    h.clock.time = T0 + 10_000;
+    expect((await post(h, id, "first, no computer", "fifo-2", { useComputer: false })).status).toBe(202);
+    h.clock.time = T0 + 20_000;
+    expect((await post(h, id, "second, with it", "fifo-3")).status).toBe(202);
+    play.openAll();
+    expect((await readChunks(res)).some((c) => c.type === "tool-approval-request")).toBe(true);
+    await h.idle();
+    expect((await waitingOf(h, id)).map(texts)).toEqual(["first, no computer", "second, with it"]);
+
+    // Idle again. A new message with the computer on walks past the approval: "second" agrees with it, but must not
+    // be answered ahead of "first", and neither may the new one.
+    h.clock.time = T0 + 30_000;
+    const next = await post(h, id, "third, with it", "fifo-4");
+    expect(next.status).toBe(202);
+    await h.idle();
+    expect(shape(await h.messages(id))).toEqual([
+      "user:clean up with rm -rf build", "assistant:",
+      "user:first, no computer", "assistant:Done.",
+      "user:second, with it", "user:third, with it", "assistant:Done.",
+    ]);
+    expect(play.model.doStreamCalls).toHaveLength(3);
+    expect([1, 2].map((call) => computerOffered(play.model, call))).toEqual([false, true]);
+    expect(lastUserText(play.model.doStreamCalls[1]!.prompt)).toBe("first, no computer");
   });
 });

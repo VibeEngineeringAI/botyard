@@ -35,7 +35,7 @@ import { ChatEngine, EXPIRED_DENIAL, type ChatOptions, type TurnOutcome } from "
 import { startReviewer } from "./review.ts";
 import { inSetup, setupNotice } from "./setup.ts";
 import { chooseResponders, mentionedBots } from "./group.ts";
-import { checkHandoffs, handoffPart } from "./handoff.ts";
+import { checkHandoffs, HANDOFF_RESULT_PART, handoffPart } from "./handoff.ts";
 import { notAllowedToMessage } from "./tools.ts";
 import { isMemberViewer, memberConversation, memberMessage } from "./member.ts";
 import { readableInlineFile } from "./prompt.ts";
@@ -221,7 +221,10 @@ async function retriesAnswer(ctx: AppContext, conversationId: string, clientId: 
   const recent = await recentMessages(ctx, conversationId, 50);
   const at = recent.findLastIndex((message) => message.role === "user" && message.userId === userId && clientIdOf(message) === clientId);
   if (at < 0) return false;
-  return recent.slice(at + 1).every((message) => message.role !== "user" && message.parts.some((part) => part.type === "data-botyard-status" && (part.data as { reason?: unknown } | undefined)?.reason === "error"));
+  // The note a bot picked with @ left (its reply, passed on before the answer) is part of that answer, not news.
+  return recent.slice(at + 1).every((message) =>
+    (message.role === "system" && message.parts.some((part) => part.type === HANDOFF_RESULT_PART))
+    || (message.role !== "user" && message.parts.some((part) => part.type === "data-botyard-status" && (part.data as { reason?: unknown } | undefined)?.reason === "error")));
 }
 
 /** How many of the oldest waiting messages made the same choice about the computer. */
@@ -230,8 +233,11 @@ function sameComputer(waiting: WaitingMessage[]): number {
   return end < 0 ? waiting.length : end;
 }
 
-const approvalPending = async (ctx: AppContext, conversationId: string) =>
-  (await recentMessages(ctx, conversationId, 5)).some((message) => message.parts.some((part) => part.state === "approval-requested"));
+/** The latest messages with a tool call waiting for approval. */
+const awaitingApproval = async (ctx: AppContext, conversationId: string) =>
+  (await recentMessages(ctx, conversationId, 5)).filter((message) => message.parts.some((part) => part.state === "approval-requested"));
+
+const approvalPending = async (ctx: AppContext, conversationId: string) => (await awaitingApproval(ctx, conversationId)).length > 0;
 
 /** The bots a conversation holds. Conversations stored before the cap may name more; the rest are ignored. */
 const botIdsOf = (conversation: Conversation) => conversation.botIds.slice(0, MAX_CONVERSATION_BOTS);
@@ -283,10 +289,9 @@ async function requireBots(ctx: AppContext, ids: string[], kept: string[] = []):
   return bots as Bot[];
 }
 
-/** Pending approvals the user walked past are denied so the history stays consistent. */
-async function expirePendingApprovals(ctx: AppContext, conversationId: string, lock: TurnLock): Promise<void> {
-  for (const message of await recentMessages(ctx, conversationId, 5)) {
-    if (!message.parts.some((part) => part.state === "approval-requested")) continue;
+/** Pending approvals the user walked past (`awaitingApproval`) are denied so the history stays consistent. */
+async function expirePendingApprovals(ctx: AppContext, pending: Message[], lock: TurnLock): Promise<void> {
+  for (const message of pending) {
     const parts = message.parts.map((part) =>
       part.state === "approval-requested"
         ? { ...part, state: "output-denied", approval: { ...(part.approval as object), approved: false, reason: EXPIRED_DENIAL } }
@@ -739,27 +744,49 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           const responders = conversation.kind === "group" ? await chooseResponders(engine, members, text, body.mentions, { conversationId: conversation.id, userId: viewer.userId }) : [members[0]!];
           const first = responders[0]!;
           await engine.checkBudget(first, viewer);
-          await expirePendingApprovals(ctx, conversation.id, lock);
-          // Messages still waiting (the bot was stopped, or its server went away) come before this one.
-          // A copy of this very message accepted while this request waited is stored as itself.
-          // One that chose differently about the computer keeps waiting for a turn of its own.
-          let stored = false;
+          // Messages still waiting (the bot was stopped, its server went away, or they wait with an approval) come before this one.
           const leftover = await listWaiting(ctx, conversation.id);
-          // Checked before anything is stored, so a refused request leaves the waiting messages to `settle`.
-          if (leftover.some((waiting) => waiting.clientId === clientId && waiting.viewer.userId === viewer.userId)) {
-            const first = await findSent(ctx, conversation.id, viewer.userId, clientId);
-            if (first && first.fingerprint !== fingerprint) {
-              handOn(lock);
-              throw reusedClientId();
+          const pending = await awaitingApproval(ctx, conversation.id);
+          const isThis = (waiting: WaitingMessage) => waiting.clientId === clientId && waiting.viewer.userId === viewer.userId;
+          // A message sent before finds the conversation as it left it: its client id is checked before a pending approval
+          // is denied or anything waiting is stored (§2). A first send pays that read only when there is something to lose.
+          let retry = false;
+          if (leftover.length || pending.length) {
+            const earlier = await findSent(ctx, conversation.id, viewer.userId, clientId);
+            if (earlier) {
+              if (earlier.fingerprint !== fingerprint) {
+                handOn(lock);
+                throw reusedClientId();
+              }
+              // Answered here only as the copy still waiting, or when its answer failed (Retry); never past an approval.
+              retry = !pending.length && !leftover.some(isThis) && (await retriesAnswer(ctx, conversation.id, clientId, viewer.userId));
+              if (pending.length || !(retry || leftover.some(isThis))) {
+                handOn(lock);
+                return await replay(earlier);
+              }
             }
           }
+          await expirePendingApprovals(ctx, pending, lock);
+          // Waiting messages are answered in the order sent. When one chose differently about the computer, this
+          // message waits behind it too, and `settle` answers them round by round, as if a turn had just ended.
+          if (leftover.some((waiting) => waiting.useComputer !== useComputer)) {
+            let accepted: Response | null;
+            try {
+              accepted = await leave();
+            } finally {
+              handOn(lock);
+            }
+            if (!accepted) throw new TurnInProgressError();
+            return accepted;
+          }
+          // A copy of this very message accepted while this request waited is stored as itself.
+          let stored = false;
           for (const waiting of leftover) {
-            if (waiting.useComputer !== useComputer) continue;
             await storeWaiting(ctx, lock, waiting);
-            if (waiting.clientId === clientId && waiting.viewer.userId === viewer.userId) stored = true;
+            if (isThis(waiting)) stored = true;
           }
           const queue = responders.slice(1).map(bot => bot.id);
-          if (!stored) {
+          if (!stored && !retry) {
             const userMessage: Message = {
               id: newId("msg", ctx.now()),
               conversationId: conversation.id,

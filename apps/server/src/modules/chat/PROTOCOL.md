@@ -93,10 +93,16 @@ local list (`setMessages(items.map(toUI))`); the assistant message keeps the id 
   Also the answer to a **resend**: the same `message.id` from the same person again (a response that was lost). The
   message is not stored or answered a second time; the response carries the header `Idempotent-Replayed: true` and the
   message as it was accepted. The one exception is the Retry of a message whose answer failed with an error (nothing
-  but failed answers after it): that is answered again, under the resent `useComputer` and `mentions`, without a second
-  copy. A client id is remembered for 7 days, per person and conversation.
+  but failed answers after it, and the notes of bots picked with @ that were asked for it): that is answered again,
+  under the resent `useComputer` and `mentions`, without a second copy. A client id is remembered for 7 days, per person
+  and conversation. A resend is not a new message: it never denies a tool call waiting for approval, and messages
+  waiting with that approval keep waiting.
+  Also the answer when the chat is idle but messages left waiting (with an approval this message walks past, or by a
+  server that went away) include one that chose differently about the computer: this message waits behind them, and
+  they are answered in the order sent (§15).
 - `409 client_id_reused` — that `message.id` was already sent by this person with different parts, `mentions`,
-  `useComputer` or `whenBusy`. Nothing is stored and nothing is confirmed; send the edited message under a new id.
+  `useComputer` or `whenBusy`. Nothing is stored, nothing is confirmed, and a pending approval is left as it was; send
+  the edited message under a new id.
 - `400 invalid_request` (bad body / empty text), `400 read_only` (a `bot-dm` or `run` conversation: watch only),
   `404 not_found` (conversation, or every bot in it, is gone), `429 budget_exceeded` (the bot hit `maxDailyUsd` today;
   members read "<Bot> cannot answer more today.", admins the amount and where to change it), `400 invalid_attachment` (above),
@@ -536,7 +542,8 @@ the newest message, as sent but not yet read.
 | `refuse` | `409 turn_in_progress`, nothing is stored (for scripts that want one request per turn) |
 
 **A different choice about the computer.** The tools of a running turn are fixed. A message for the answering bot
-whose `useComputer` differs from that turn's is not handed to it: it waits and is answered in a turn of its own (with
+whose `useComputer` differs from that turn's (the choice it was started with, even when that bot has no computer: the
+choice also covers the bots it asks) is not handed to it: it waits and is answered in a turn of its own (with
 or without the computer, as it asked) once the current one ends, and so is every later message for that bot, so they
 are answered in the order they were sent. Such messages carry `ownTurn: true` in `data-botyard-waiting`, in the `202`
 and in the `waiting` list (which says what the turn running *now* will do: refetch on `message.created` and

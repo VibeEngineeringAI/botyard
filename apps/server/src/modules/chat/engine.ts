@@ -553,9 +553,9 @@ export class ChatEngine {
     await this.checkBudget(bot, request.viewer);
     this.shutdown.signal.throwIfAborted();
     lock.signal.throwIfAborted();
-    // Recorded with the bot so the messages route can tell which waiting messages this turn will not take.
-    const capable = Boolean(this.ctx.services.coordinator && bot.computer.enabled);
-    await this.announce(lock, bot.id, true, capable ? request.useComputer : undefined);
+    // Recorded with the bot so the messages route can tell which waiting messages this turn will not take
+    // (`sameComputer` in beginTurn): the person's choice, which counts even when this bot has no computer.
+    await this.announce(lock, bot.id, true, this.ctx.services.coordinator ? request.useComputer : undefined);
     try {
       return await this.beginTurn(request);
     } catch (error) {
@@ -592,10 +592,13 @@ export class ChatEngine {
     const mine = (waiting: WaitingMessage) => conversation.kind === "direct" || (waiting.addressed.length === 1 && waiting.addressed[0] === bot.id);
     /**
      * A message that chose differently about the computer never joins: the tools are fixed for the
-     * turn. It waits and starts a turn of its own (settle in index.ts), and so does every message
-     * sent after it, so they are answered in the order they were sent.
+     * turn, and the choice also covers the bots the turn asks, so it counts even when this bot has
+     * no computer. It waits and starts a turn of its own (settle in index.ts), and so does every
+     * message sent after it, so they are answered in the order they were sent.
      */
-    const sameComputer = (waiting: WaitingMessage) => Boolean(coordinator && bot.computer.enabled && waiting.useComputer) === computerOn;
+    const sameComputer = (waiting: WaitingMessage) => !coordinator || waiting.useComputer === request.useComputer;
+    /** Whether bots this turn asks with message_bot may use their computers: not if the turn or any message it took said no. */
+    let othersComputer = request.useComputer;
     // Messages that waited for this bot come first in a new turn. A turn that continues after an
     // approval gets them from the steering object instead, after the approved tool's result.
     if (attended && !request.continueMessageId && !request.waitingTaken) {
@@ -603,6 +606,7 @@ export class ChatEngine {
         if (!mine(waiting)) continue;
         if (!sameComputer(waiting)) break;
         await storeWaiting(ctx, request.lock, waiting);
+        othersComputer &&= waiting.useComputer;
       }
     }
 
@@ -656,7 +660,7 @@ export class ChatEngine {
     if (messageable.length) {
       Object.assign(
         tools,
-        withPlainErrors(messageBotTool({ bot, allBots, chain: request.chain, send: (target, text, signal) => this.messageBot(bot, target, text, request.chain, signal, request.conversation, request.useComputer) })),
+        withPlainErrors(messageBotTool({ bot, allBots, chain: request.chain, send: (target, text, signal) => this.messageBot(bot, target, text, request.chain, signal, request.conversation, othersComputer) })),
       );
     }
     if (skills.length) Object.assign(tools, withPlainErrors(skillTools(skills)));
@@ -846,6 +850,7 @@ export class ChatEngine {
             const [message] = await convertToModelMessages(transcriptFor(bot, [waitingAsMessage(conversation.id, waiting)], names));
             if (message?.role !== "user") continue;
             handed.set(waiting.id, waiting);
+            othersComputer &&= waiting.useComputer;
             void (waiting.mode === "queue" ? steering.queue(message, { id: waiting.id }) : steering.steer(message, { id: waiting.id }));
           }
         } catch (error) {
