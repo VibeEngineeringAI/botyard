@@ -179,6 +179,7 @@
  *   POST   /api/marketplace/refresh                  -> { registries: RegistryReport[] }   [admin] (re-fetches BOTYARD_REGISTRIES)
  *   GET    /api/installs                             -> { items: PublicInstall[] }
  *   PUT    /api/installs/:itemId     InstallInput    -> PublicInstall   (idempotent: installs or updates)
+ *   GET    /api/installs/:itemId/grants              -> InstallGrants   (what puts it on bots and what DELETE would do; type lives in the marketplace module for now)
  *   DELETE /api/installs/:itemId                     -> { ok: true }
  *   GET    /api/bots/:id/capabilities                -> { skills: { itemId, name, description }[], mcpServers: { itemId, name, transport }[] }
  */

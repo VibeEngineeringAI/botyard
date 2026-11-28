@@ -2,11 +2,11 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
-import type { MarketplaceItemDetail } from "@botyard/core";
 import { qk } from "../../lib/queryKeys.ts";
 import { renderWithProviders, testMember } from "../../test/render.tsx";
 import { InstallPanel } from "./InstallPanel.tsx";
-import { bots, detail, fakeServer, install, on } from "./testkit.ts";
+import type { ItemDetail, MemberState } from "./logic.ts";
+import { bots, detail, fakeServer, grantsRoute, install, lastWrite, loadedMembers, on } from "./testkit.ts";
 
 const token = { name: "GITHUB_TOKEN", label: "GitHub token", description: "A fine-grained token.", required: true };
 const github = detail({ id: "github-mcp", name: "GitHub", type: "mcp", secrets: [token], version: "1.1.0" });
@@ -17,8 +17,9 @@ function okPut() {
   }));
 }
 
-function renderPanel(item: MarketplaceItemDetail, extra: { members?: MarketplaceItemDetail[]; client?: QueryClient } = {}) {
-  return renderWithProviders(<InstallPanel item={item} members={extra.members} bots={bots} />, extra.client);
+function renderPanel(item: ItemDetail, extra: { members?: ItemDetail[] | MemberState; client?: QueryClient } = {}) {
+  const members = Array.isArray(extra.members) ? loadedMembers(extra.members) : extra.members;
+  return renderWithProviders(<InstallPanel item={item} members={members} bots={bots} />, extra.client);
 }
 
 describe("InstallPanel", () => {
@@ -30,9 +31,9 @@ describe("InstallPanel", () => {
     expect(screen.getByText("· required")).toBeTruthy();
     await userEvent.type(field, "ghp_secret");
     await userEvent.click(screen.getByRole("button", { name: "Install on all bots" }));
-    await waitFor(() => expect(server.calls.at(-1)?.method).toBe("PUT"));
-    expect(server.calls.at(-1)?.url.pathname).toBe("/api/installs/github-mcp");
-    expect(server.calls.at(-1)?.body).toEqual({ botIds: "all", secrets: { GITHUB_TOKEN: "ghp_secret" } });
+    await waitFor(() => expect(lastWrite(server)?.method).toBe("PUT"));
+    expect(lastWrite(server)?.url.pathname).toBe("/api/installs/github-mcp");
+    expect(lastWrite(server)?.body).toEqual({ botIds: "all", secrets: { GITHUB_TOKEN: "ghp_secret" }, version: "1.1.0" });
     expect(await screen.findByText("GitHub installed on all bots.")).toBeTruthy();
   });
 
@@ -54,7 +55,7 @@ describe("InstallPanel", () => {
     await userEvent.click(within(list).getByLabelText("Juno"));
     await userEvent.click(within(list).getByLabelText("Atlas"));
     await userEvent.click(screen.getByRole("button", { name: "Install on 2 bots" }));
-    await waitFor(() => expect(server.calls.at(-1)?.body).toEqual({ botIds: ["bot_juno", "bot_atlas"] }));
+    await waitFor(() => expect(lastWrite(server)?.body).toEqual({ botIds: ["bot_juno", "bot_atlas"], version: "1.0.0" }));
   });
 
   it("refuses an empty bot choice", async () => {
@@ -66,21 +67,29 @@ describe("InstallPanel", () => {
     expect(server.calls).toHaveLength(0);
   });
 
-  it("shows saved secrets as saved, keeps them when left empty, and offers the update", async () => {
-    const server = fakeServer(okPut());
-    const installed = { ...github, install: install({ itemId: "github-mcp", type: "mcp", version: "1.0.0", botIds: ["bot_wren"], secretNames: ["GITHUB_TOKEN"] }) };
+  it("shows saved secrets as saved, keeps them when left empty, and updates only when asked", async () => {
+    const record = install({ itemId: "github-mcp", type: "mcp", version: "1.0.0", botIds: ["bot_wren"], secretNames: ["GITHUB_TOKEN"] });
+    const server = fakeServer(
+      okPut(),
+      grantsRoute("github-mcp", () => ({ body: { install: record, grants: [{ kind: "direct", botIds: ["bot_wren"] }], reach: ["bot_wren"], uninstall: { allowed: true, effects: [] }, names: {} } })),
+    );
+    const installed = { ...github, install: record };
     renderPanel(installed);
     expect(await screen.findByText("· saved")).toBeTruthy();
     expect(screen.getByText(/Leave this empty to keep it/)).toBeTruthy();
-    expect(screen.getByText("Installed on Wren")).toBeTruthy();
+    expect(await screen.findByText("Installed on Wren")).toBeTruthy();
     expect(screen.getByRole("radio", { name: "Specific bots" }).getAttribute("aria-checked")).toBe("true");
     expect(within(screen.getByRole("list", { name: "Choose bots" })).getByText("Installed")).toBeTruthy();
     // Unchecking an installed bot is flagged before saving.
     await userEvent.click(screen.getByLabelText("Atlas"));
     expect(screen.getByText("Will add")).toBeTruthy();
+    expect(screen.getByText("v1.1.0 available")).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "Keep v1.0.0" }).getAttribute("aria-checked")).toBe("true");
+    await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(lastWrite(server)?.body).toEqual({ botIds: ["bot_wren", "bot_atlas"] }));
+    await userEvent.click(screen.getByRole("radio", { name: "Update to v1.1.0" }));
     await userEvent.click(screen.getByRole("button", { name: "Update to v1.1.0" }));
-    await waitFor(() => expect(server.calls.at(-1)?.method).toBe("PUT"));
-    expect(server.calls.at(-1)?.body).toEqual({ botIds: ["bot_wren", "bot_atlas"] });
+    await waitFor(() => expect(lastWrite(server)?.body).toEqual({ botIds: ["bot_wren", "bot_atlas"], version: "1.1.0" }));
   });
 
   it("replaces a saved secret when a new value is typed", async () => {
@@ -88,7 +97,7 @@ describe("InstallPanel", () => {
     renderPanel({ ...github, version: "1.0.0", install: install({ itemId: "github-mcp", secretNames: ["GITHUB_TOKEN"] }) });
     await userEvent.type(await screen.findByLabelText(/GitHub token/), "new-value");
     await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
-    await waitFor(() => expect(server.calls.at(-1)?.body).toEqual({ botIds: "all", secrets: { GITHUB_TOKEN: "new-value" } }));
+    await waitFor(() => expect(lastWrite(server)?.body).toEqual({ botIds: "all", secrets: { GITHUB_TOKEN: "new-value" } }));
   });
 
   it("shows the server's validation message next to the form", async () => {
@@ -98,22 +107,38 @@ describe("InstallPanel", () => {
     expect((await screen.findByRole("alert")).textContent).toBe("Bot bot_juno does not exist.");
   });
 
-  it("confirms an uninstall and shows a 409 from a bundle as a sentence", async () => {
+  it("offers no uninstall when the server says only a bundle can remove it, and says why", async () => {
+    const record = install({ itemId: "time-mcp", type: "mcp", viaBundle: "incident-response", botIds: ["bot_wren"] });
+    const message = "This item was installed by the Incident response bundle. Uninstall the bundle instead.";
     const server = fakeServer(
-      on("DELETE", "/api/installs/time-mcp", () => ({
-        status: 409,
-        body: { error: { code: "installed_by_bundle", message: "This item was installed by the Incident response bundle. Uninstall the bundle instead." } },
+      grantsRoute("time-mcp", () => ({
+        body: { install: record, grants: [{ kind: "bundle", bundleId: "incident-response", botIds: ["bot_wren"] }], reach: ["bot_wren"], uninstall: { allowed: false, code: "installed_by_bundle", message }, names: { "incident-response": "Incident response" } },
       })),
     );
-    renderPanel(detail({ id: "time-mcp", name: "Time", type: "mcp", install: install({ itemId: "time-mcp", viaBundle: "incident-response", botIds: ["bot_wren"] }) }));
-    expect(await screen.findByText(/Installed as part of the/)).toBeTruthy();
-    await userEvent.click(screen.getByRole("button", { name: "Uninstall" }));
+    renderPanel(detail({ id: "time-mcp", name: "Time", type: "mcp", install: record }));
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect(screen.getByText(/Installed as part of the/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Uninstall|Remove/ })).toBeNull();
+    expect(lastWrite(server)).toBeUndefined();
+  });
+
+  it("shows the server's refusal as a sentence when an uninstall races a change", async () => {
+    const record = install({ itemId: "time-mcp", type: "mcp", botIds: ["bot_wren"] });
+    const server = fakeServer(
+      grantsRoute("time-mcp", () => ({
+        body: { install: record, grants: [{ kind: "direct", botIds: ["bot_wren"] }], reach: ["bot_wren"], names: { "time-mcp": "Time" },
+          uninstall: { allowed: true, effects: [{ itemId: "time-mcp", type: "mcp", before: ["bot_wren"], after: null, grantsAfter: [], secretsKept: [], secretsDeleted: [] }] } },
+      })),
+      on("DELETE", "/api/installs/time-mcp", () => ({ status: 409, body: { error: { code: "installed_by_bundle", message: "This item was installed by the Incident response bundle. Uninstall the bundle instead." } } })),
+    );
+    renderPanel(detail({ id: "time-mcp", name: "Time", type: "mcp", install: record }));
+    await userEvent.click(await screen.findByRole("button", { name: "Uninstall" }));
     const dialog = screen.getByRole("dialog", { name: "Uninstall Time?" });
-    expect(within(dialog).getByText(/Wren will lose it/)).toBeTruthy();
-    expect(server.calls).toHaveLength(0);
+    expect(await within(dialog).findByText("Wren will lose v1.0.0.")).toBeTruthy();
+    await waitFor(() => expect((within(dialog).getByRole("button", { name: "Uninstall" }) as HTMLButtonElement).disabled).toBe(false));
     await userEvent.click(within(dialog).getByRole("button", { name: "Uninstall" }));
     expect((await screen.findByRole("alert")).textContent).toBe("This item was installed by the Incident response bundle. Uninstall the bundle instead.");
-    expect(server.calls.at(-1)?.method).toBe("DELETE");
+    expect(lastWrite(server)?.method).toBe("DELETE");
   });
 
   it("names the items a bundle installs and asks for their secrets", async () => {
@@ -130,7 +155,134 @@ describe("InstallPanel", () => {
     expect(screen.getByText("Used by GitHub.")).toBeTruthy();
     await userEvent.type(screen.getByLabelText(/GitHub token/), "t");
     await userEvent.click(screen.getByRole("button", { name: "Install on all bots" }));
-    await waitFor(() => expect(server.calls.at(-1)?.body).toEqual({ botIds: "all", secrets: { GITHUB_TOKEN: "t" } }));
+    await waitFor(() => expect(lastWrite(server)?.body).toEqual({ botIds: "all", secrets: { GITHUB_TOKEN: "t" }, version: "1.0.0" }));
+  });
+
+  describe("installed manifests and explicit versions", () => {
+    const region = { name: "REGION", label: "Region", required: true };
+
+    it("asks only for what the installed manifest declares when the catalog republished the same version", async () => {
+      const server = fakeServer(okPut());
+      renderPanel({
+        ...github,
+        secrets: [token, region],
+        install: install({ itemId: "github-mcp", type: "mcp", version: "1.1.0", botIds: ["bot_wren"], secretNames: ["GITHUB_TOKEN"] }),
+        installed: { version: "1.1.0", secrets: [token] },
+      });
+      expect(await screen.findByLabelText(/GitHub token/)).toBeTruthy();
+      expect(screen.queryByLabelText(/Region/)).toBeNull();
+      expect(screen.queryByRole("radiogroup", { name: "Version" })).toBeNull();
+      await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await waitFor(() => expect(lastWrite(server)?.body).toEqual({ botIds: ["bot_wren"] }));
+    });
+
+    it("saves an unchanged target without a version or secrets, and clears a typed secret after saving", async () => {
+      const server = fakeServer(okPut());
+      renderPanel({ ...github, version: "1.0.0", install: install({ itemId: "github-mcp", type: "mcp", botIds: ["bot_atlas"], secretNames: ["GITHUB_TOKEN"] }) });
+      const field = (await screen.findByLabelText(/GitHub token/)) as HTMLInputElement;
+      expect(field.type).toBe("password");
+      expect(field.placeholder).toBe("•••••••• (saved)");
+      await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await waitFor(() => expect(lastWrite(server)?.body).toEqual({ botIds: ["bot_atlas"] }));
+      await userEvent.type(field, "rotated-value");
+      await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await waitFor(() => expect(lastWrite(server)?.body).toEqual({ botIds: ["bot_atlas"], secrets: { GITHUB_TOKEN: "rotated-value" } }));
+      await waitFor(() => expect(field.value).toBe(""));
+    });
+
+    it("never rolls back on an ordinary save; rolling back is its own choice with the older manifest's fields", async () => {
+      const server = fakeServer(okPut());
+      renderPanel({
+        ...github,
+        version: "1.0.0",
+        secrets: [token, region],
+        install: install({ itemId: "github-mcp", type: "mcp", version: "2.0.0", botIds: ["bot_atlas"], secretNames: ["GITHUB_TOKEN"] }),
+        installed: { version: "2.0.0", secrets: [token] },
+      });
+      expect(await screen.findByText("the catalog now has v1.0.0")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Save changes" })).toBeTruthy();
+      expect(screen.queryByLabelText(/Region/)).toBeNull();
+      await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await waitFor(() => expect(lastWrite(server)?.body).toEqual({ botIds: ["bot_atlas"] }));
+
+      // A value typed for the other version is not sent once that choice is undone.
+      await userEvent.click(screen.getByRole("radio", { name: "Roll back to v1.0.0" }));
+      await userEvent.type(screen.getByLabelText(/Region/), "eu");
+      await userEvent.click(screen.getByRole("radio", { name: "Keep v2.0.0" }));
+      await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await waitFor(() => expect(server.calls.filter((c) => c.method === "PUT")).toHaveLength(2));
+      expect(lastWrite(server)?.body).toEqual({ botIds: ["bot_atlas"] });
+      await userEvent.click(screen.getByRole("radio", { name: "Roll back to v1.0.0" }));
+      await userEvent.clear(screen.getByLabelText(/Region/));
+      await userEvent.click(screen.getByRole("button", { name: "Roll back to v1.0.0" }));
+      expect(within(screen.getByRole("alert")).getByText("Fill in Region to install GitHub.")).toBeTruthy();
+      await userEvent.type(screen.getByLabelText(/Region/), "eu");
+      await userEvent.click(screen.getByRole("button", { name: "Roll back to v1.0.0" }));
+      await waitFor(() => expect(lastWrite(server)?.body).toEqual({ botIds: ["bot_atlas"], secrets: { REGION: "eu" }, version: "1.0.0" }));
+    });
+
+    it("keeps a bundle's removed child on save and names what an update drops or moves", async () => {
+      const server = fakeServer(okPut());
+      const kit = detail({
+        id: "kit", name: "Kit", type: "bundle", version: "2.0.0", bundle: { items: ["notes"] },
+        install: install({ itemId: "kit", type: "bundle", version: "1.0.0", botIds: ["bot_atlas"] }),
+        installed: { version: "1.0.0", secrets: [], bundle: { items: ["notes", "extra"] } },
+      });
+      const notes = detail({
+        id: "notes", name: "Notes", version: "2.0.0", secrets: [region],
+        install: install({ itemId: "notes", version: "1.0.0", viaBundle: "kit", botIds: ["bot_atlas"] }),
+        installed: { version: "1.0.0", secrets: [] },
+      });
+      renderPanel(kit, { members: loadedMembers([notes], ["extra"]) });
+      expect(await screen.findByText(/extra is no longer in the catalog\. The installed copies keep working\./)).toBeTruthy();
+      expect(screen.queryByLabelText(/Region/)).toBeNull();
+      await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await waitFor(() => expect(lastWrite(server)?.body).toEqual({ botIds: ["bot_atlas"] }));
+
+      await userEvent.click(screen.getByRole("radio", { name: "Update to v2.0.0" }));
+      expect(screen.getByText("Also changes: Notes v1.0.0 → v2.0.0.")).toBeTruthy();
+      expect(screen.getByText(/No longer included: extra\. It is removed unless another bundle needs it\./)).toBeTruthy();
+      await userEvent.type(screen.getByLabelText(/Region/), "eu");
+      await userEvent.click(screen.getByRole("button", { name: "Update to v2.0.0" }));
+      await waitFor(() => expect(lastWrite(server)?.body).toEqual({ botIds: ["bot_atlas"], secrets: { REGION: "eu" }, version: "2.0.0" }));
+    });
+
+    it("describes the installed edition on removal, not a newer one picked but not saved", async () => {
+      const record = install({ itemId: "github-mcp", type: "mcp", version: "2.0.0-beta.2", botIds: ["bot_wren"], secretNames: ["GITHUB_TOKEN"] });
+      fakeServer(
+        okPut(),
+        grantsRoute("github-mcp", () => ({
+          body: { install: record, grants: [{ kind: "direct", botIds: ["bot_wren"] }], reach: ["bot_wren"], names: { "github-mcp": "GitHub" },
+            uninstall: { allowed: true, effects: [{ itemId: "github-mcp", type: "mcp", before: ["bot_wren"], after: null, grantsAfter: [], secretsKept: [], secretsDeleted: ["GITHUB_TOKEN"] }] } },
+        })),
+      );
+      renderPanel({ ...github, version: "2.0.0-beta.10", install: record });
+      expect(await screen.findByText("v2.0.0-beta.10 available")).toBeTruthy();
+      await userEvent.click(screen.getByRole("radio", { name: "Update to v2.0.0-beta.10" }));
+      expect(screen.getByRole("button", { name: "Update to v2.0.0-beta.10" })).toBeTruthy();
+      await userEvent.click(screen.getByRole("button", { name: "Uninstall" }));
+      const dialog = screen.getByRole("dialog", { name: "Uninstall GitHub?" });
+      expect(await within(dialog).findByText("Wren will lose v2.0.0-beta.2, and its saved secrets (GITHUB_TOKEN) are deleted.")).toBeTruthy();
+    });
+
+    it("does not install a bundle while its members are loading or failed, and retries", async () => {
+      const server = fakeServer(okPut());
+      const bundle = detail({ id: "kit", name: "Kit", type: "bundle", bundle: { items: ["github-mcp"] } });
+      const view = renderPanel(bundle, { members: { status: "pending" } });
+      expect(await screen.findByText("Loading the bundle's items…")).toBeTruthy();
+      const button = screen.getByRole("button", { name: "Install on all bots" }) as HTMLButtonElement;
+      expect(button.disabled).toBe(true);
+
+      let retried = 0;
+      view.unmount();
+      renderPanel(bundle, { members: { status: "error", error: new Error("The server could not be reached."), retry: () => void retried++ } });
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toContain("Couldn't load the bundle's items, so it can't be saved yet.");
+      expect((screen.getByRole("button", { name: "Install on all bots" }) as HTMLButtonElement).disabled).toBe(true);
+      await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+      expect(retried).toBe(1);
+      expect(server.calls.filter((c) => c.method === "PUT")).toEqual([]);
+    });
   });
 
   it("invalidates the marketplace and every bot's capabilities after a change", async () => {
@@ -145,7 +297,7 @@ describe("InstallPanel", () => {
   });
 
   describe("ownership", () => {
-    const asMember = (item: MarketplaceItemDetail) => renderWithProviders(<InstallPanel item={item} bots={bots} />, undefined, { viewer: testMember });
+    const asMember = (item: ItemDetail) => renderWithProviders(<InstallPanel item={item} bots={bots} />, undefined, { viewer: testMember });
 
     it("lets a member see but not change someone else's install", async () => {
       const server = fakeServer(okPut());
@@ -167,7 +319,7 @@ describe("InstallPanel", () => {
       expect((within(list).getByLabelText(/^Atlas/) as HTMLInputElement).disabled).toBe(true);
       await userEvent.click(within(list).getByLabelText(/^Juno/));
       await userEvent.click(screen.getByRole("button", { name: /^Install/ }));
-      await waitFor(() => expect(server.calls.at(-1)?.body).toEqual({ botIds: ["bot_juno"] }));
+      await waitFor(() => expect(lastWrite(server)?.body).toEqual({ botIds: ["bot_juno"], version: "1.0.0" }));
     });
 
     it("lets a member take someone else's install off a bot they manage, and nothing else", async () => {
@@ -178,7 +330,7 @@ describe("InstallPanel", () => {
       const list = await screen.findByRole("list", { name: "Your bots with this installed" });
       expect(within(list).queryByText("Atlas")).toBeNull();
       await userEvent.click(within(list).getByRole("button", { name: "Take off" }));
-      await waitFor(() => expect(server.calls.at(-1)).toMatchObject({ method: "PUT", body: { botIds: ["bot_atlas"] } }));
+      await waitFor(() => expect(lastWrite(server)).toMatchObject({ method: "PUT", body: { botIds: ["bot_atlas"] } }));
     });
 
     it("lets whoever installed it change and remove it", async () => {
@@ -209,7 +361,7 @@ describe("InstallPanel", () => {
       const mine = bots.map((b) => ({ ...b, createdBy: b.id === "bot_juno" ? testMember.id : "u_other" }));
       const skill = (botIds: "all" | string[], installedBy = "u_other") =>
         detail({ id: "bot-skill-0abc", name: "Weekly report", source: "workspace:bots", install: install({ itemId: "bot-skill-0abc", botIds, installedBy }) });
-      const asMemberWithOwners = (item: MarketplaceItemDetail) =>
+      const asMemberWithOwners = (item: ItemDetail) =>
         renderWithProviders(<InstallPanel item={item} bots={mine} />, undefined, { viewer: testMember });
 
       it("lets a member opt only their own bots in, without All bots or removal", async () => {
@@ -223,7 +375,7 @@ describe("InstallPanel", () => {
         expect((within(list).getByLabelText(/^Wren/) as HTMLInputElement).disabled).toBe(true);
         await userEvent.click(within(list).getByLabelText(/^Juno/));
         await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
-        await waitFor(() => expect(server.calls.at(-1)?.body).toEqual({ botIds: ["bot_atlas", "bot_juno"] }));
+        await waitFor(() => expect(lastWrite(server)?.body).toEqual({ botIds: ["bot_atlas", "bot_juno"] }));
       });
 
       it("lets a member take their bot off it, even when that leaves no bots", async () => {
@@ -231,7 +383,7 @@ describe("InstallPanel", () => {
         asMemberWithOwners(skill(["bot_juno"], testMember.id));
         await userEvent.click(await screen.findByLabelText(/^Juno/));
         await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
-        await waitFor(() => expect(server.calls.at(-1)?.body).toEqual({ botIds: [] }));
+        await waitFor(() => expect(lastWrite(server)?.body).toEqual({ botIds: [] }));
         // The publisher may withdraw it.
         expect(screen.getByRole("button", { name: "Remove from Marketplace" })).toBeTruthy();
       });
