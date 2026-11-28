@@ -23,7 +23,7 @@ it("leaves the restored bot's new turn running when the restore lands after the 
   const chat = (await harness.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201, alice)).id;
   const pk = keys.messages(chat);
   const holdLock = async (holder: string) => {
-    await harness.ctx.docs.put(pk, keys.turnLock, { owner: "elsewhere", at: harness.clock.time, holder, botId: bot.id });
+    await harness.ctx.docs.put(pk, keys.turnLock, { owner: "elsewhere", at: harness.clock.time, holder, answer: newId("answer", harness.clock.time), botId: bot.id });
     await harness.ctx.docs.put(pk, holder, {});
   };
   // The turn the bot is answering when it is archived.
@@ -55,6 +55,6 @@ it("leaves the restored bot's new turn running when the restore lands after the 
   const res = await harness.app.request(`/api/bots/${bot.id}/archive`, { method: "POST", headers: { [TEST_VIEWER_HEADER]: JSON.stringify(alice) } });
   expect(res.status).toBe(200);
   expect(interleaved).toBe(true);
-  expect(await get(pk, "stop#turn")).toBeNull();
+  expect((await query(pk, { prefix: "stop#" })).items).toEqual([]);
   expect(await get(pk, after)).not.toBeNull();
 });

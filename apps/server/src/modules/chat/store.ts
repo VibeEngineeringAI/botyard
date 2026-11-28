@@ -7,7 +7,8 @@
  *   keys.botDmIndex(a, b)            -> { conversationId }   bot-to-bot chat
  *   keys.spendKey(botId, day)        -> { usd }              provider-reported spend per UTC day
  *   keys.turnLock, keys.turnHolder   -> { owner, at, holder, answer?, botId? }   one running turn per conversation (expires)
- *   STOP_SK                          -> { holder, answer?, by, at }   someone asked that holder's turn (or one answer in it) to stop (expires)
+ *   STOP_SK                          -> { holder, by, at }   someone asked that holder's whole turn to stop (expires)
+ *   answerStopKey(answer)            -> { holder, answer, by, at }   someone asked one answer in that holder's turn to stop (expires)
  *   waitingKey(id)                   -> WaitingMessage       a message sent while a turn was running, until the turn takes it
  *   keys.messageParts(conv, id)      (object store)          parts of a message too large for a document
  *   GONE_SK                          -> who took part in a deleted conversation, for a few minutes (expires)
@@ -34,6 +35,10 @@ import { queryAll } from "../../lib/http.ts";
 
 export const MESSAGE_PREFIX = "msg#";
 export const { retentionClaim: RETIREMENT, waitingPrefix: WAITING_PREFIX, turnStop: STOP_SK } = keys;
+/** Stops for one answer each have their own record, so none overwrites another or a whole-turn stop. */
+export const answerStopKey = (answer: string) => `stop#answer#${answer}`;
+const HOLDER_ID = /^holder#turn_[0-9a-hjkmnp-tv-z]{26}$/;
+const ANSWER_ID = /^answer_[0-9a-hjkmnp-tv-z]{26}$/;
 const { directIndex, directIndexFor, botDmIndex, spendKey, turnLock: LOCK_SK, waiting: waitingKey } = keys;
 
 export async function getBot(ctx: AppContext, id: string): Promise<Bot | null> {
@@ -793,7 +798,7 @@ interface LockRecord {
 
 interface StopRecord {
   holder: string;
-  /** Absent: stop the whole turn. */
+  /** Only on answer stops (`answerStopKey`). */
   answer?: string;
   /** Who asked (a user id). */
   by: string;
@@ -835,18 +840,27 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
   }
   const ended = new AbortController();
   let released = false;
+  // Renewals and answering writes go one at a time, so an older answer never lands after a newer one.
+  let writes: Promise<unknown> = Promise.resolve();
+  const rewrite = () => {
+    const run = writes.then(() => released ? undefined : write(false));
+    writes = run.catch(() => undefined);
+    return run;
+  };
   const checkStop = () => {
     if (released || ended.signal.aborted) return;
-    ctx.docs.get<StopRecord>(pk, STOP_SK).then((stop) => {
-      if (released || stop?.data.holder !== holder) return;
-      if (stop.data.answer === undefined || stop.data.answer === answer) ended.abort(new DOMException("The turn was stopped.", "AbortError"));
+    const asked = answer;
+    Promise.all([ctx.docs.get<StopRecord>(pk, STOP_SK), ctx.docs.get<StopRecord>(pk, answerStopKey(asked))]).then(([turn, one]) => {
+      if (released) return;
+      const stopped = turn?.data.holder === holder || (one?.data.holder === holder && one.data.answer === asked && answer === asked);
+      if (stopped) ended.abort(new DOMException("The turn was stopped.", "AbortError"));
     }, (error) => ctx.log("chat", "could not look for a stop request", { conversationId, error: String(error) }));
   };
   const unsubscribe = ctx.events.subscribe((event) => {
     if (event.type === "conversation.changed" && event.conversationId === conversationId && !event.messageOnly) checkStop();
   });
   const renew = setInterval(() => {
-    write(false).then(checkStop, (error) => {
+    rewrite().then(checkStop, (error) => {
       clearInterval(renew);
       ended.abort(new DOMException("The conversation lock was lost.", "AbortError"));
       ctx.log("chat", "could not renew a conversation lock", { conversationId, error: String(error) });
@@ -864,7 +878,7 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
       botId = id ?? undefined;
       computer = next;
       // The next renewal writes it again; a lost lock is reported there.
-      await write(false).catch((error) => {
+      await rewrite().catch((error) => {
         if (!(error instanceof ConditionFailedError)) ctx.log("chat", "could not record the answering bot", { conversationId, error: String(error) });
       });
     },
@@ -885,7 +899,8 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
 /**
  * Asks the turn running in a conversation to stop; false when none is running or `only` declines it.
  * `only` is asked about the turn read from the lock, and the request is written only while that turn
- * still holds it. A stop `only` approved applies only to the answer it was asked about.
+ * still holds the lock. A stop `only` approved applies only to that answer, and is declined on locks
+ * without an answer id (written by older servers).
  */
 export async function requestStop(
   ctx: AppContext,
@@ -897,14 +912,20 @@ export async function requestStop(
   const lock = await ctx.docs.get<LockRecord>(pk, LOCK_SK);
   if (!lock) return false;
   const { holder, botId, answer } = lock.data;
-  if (typeof holder !== "string" || !holder.startsWith(keys.turnHolder("")) || !KEY_PATTERN.test(holder)) return false;
-  if (only && !(await only({ ...(botId ? { botId } : {}), ...(answer ? { answer } : {}) }))) return false;
+  if (typeof holder !== "string" || !HOLDER_ID.test(holder)) return false;
+  let sk: string = STOP_SK;
+  let stop: Omit<StopRecord, "by" | "at"> = { holder };
+  if (only) {
+    if (typeof answer !== "string" || !ANSWER_ID.test(answer)) return false;
+    if (!(await only({ ...(botId ? { botId } : {}), answer }))) return false;
+    sk = answerStopKey(answer);
+    stop = { holder, answer };
+  }
   const at = ctx.now();
-  const stop: StopRecord = { holder, ...(only && answer ? { answer } : {}), by: userId, at };
   try {
     await ctx.docs.transact(pk, [
       { type: "check", sk: holder, condition: "exists" },
-      { type: "put", sk: STOP_SK, data: stop, expiresAt: at + STOP_TTL_MS },
+      { type: "put", sk, data: { ...stop, by: userId, at } satisfies StopRecord, expiresAt: at + STOP_TTL_MS },
     ]);
   } catch (error) {
     if (error instanceof ConditionFailedError) return false;

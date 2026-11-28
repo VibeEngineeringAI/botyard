@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BOT_ARCHIVE_RETENTION_MS, keys, newId, Routine, type Bot, type ComputerCoordinator } from "@botyard/core";
 import { fakeCoordinator, readChunks, scripted, startHarness, streamedText, T0, type Harness } from "../chat/test-helpers.ts";
+import { answerStopKey } from "../chat/store.ts";
 import { messageableBots } from "../chat/tools.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import models from "../models/index.ts";
@@ -240,10 +241,11 @@ describe("archiving and deleting, part-way", () => {
     const chat = (await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201, alice)).id;
     // A turn held by another server process.
     const holder = keys.turnHolder(newId("turn", T0));
-    await h.ctx.docs.put(keys.messages(chat), keys.turnLock, { owner: "elsewhere", at: T0, holder, botId: bot.id });
+    const answer = newId("answer", T0);
+    await h.ctx.docs.put(keys.messages(chat), keys.turnLock, { owner: "elsewhere", at: T0, holder, answer, botId: bot.id });
     await h.ctx.docs.put(keys.messages(chat), holder, {});
     await h.call("POST", `bots/${bot.id}/archive`, undefined, 200, alice);
-    expect((await h.ctx.docs.get(keys.messages(chat), "stop#turn"))?.data).toMatchObject({ holder, by: "alice" });
+    expect((await h.ctx.docs.get(keys.messages(chat), answerStopKey(answer)))?.data).toMatchObject({ holder, answer, by: "alice" });
   });
 
   it("can't be restored once a delete has started, and the purge finishes a delete that failed part-way", async () => {
