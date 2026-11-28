@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
+import { useEffect, useMemo } from "react";
 import type { Bot, PublicWebhookEndpoint, Routine } from "@botyard/core";
 import { api } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
@@ -29,21 +30,92 @@ export function WebhooksIndex() {
   );
 }
 
-export function targetSummary(e: PublicWebhookEndpoint, bots: ReadonlyMap<string, Bot>, routines: ReadonlyMap<string, Routine>): string {
+/** What a target id resolves to. A missing id counts as deleted only when the list it is missing from is current. */
+type Resolved<T> = { found: T } | "loading" | "failed" | "deleted";
+
+/**
+ * Where a lookup list stands. `absent` says what an id missing from a loaded
+ * list means: the list may predate the endpoint list (an endpoint made since
+ * then can point at a bot or routine made since then), be refetching, or have
+ * failed its last refetch.
+ */
+export type Lookup<T> =
+  | { state: "loading" }
+  | { state: "failed" }
+  | { state: "ready"; byId: ReadonlyMap<string, T>; absent: Exclude<Resolved<T>, { found: T }> };
+
+export interface LookupQuery {
+  data?: unknown;
+  isError: boolean;
+  isFetching: boolean;
+  dataUpdatedAt: number;
+}
+
+/** `since`: when the endpoint list was fetched. */
+export function lookupOf<T>(query: LookupQuery, byId: ReadonlyMap<string, T>, since: number): Lookup<T> {
+  if (query.data === undefined) return query.isError ? { state: "failed" } : { state: "loading" };
+  const absent = query.isFetching ? "loading" : query.dataUpdatedAt >= since ? "deleted" : query.isError ? "failed" : "loading";
+  return { state: "ready", byId, absent };
+}
+
+function resolve<T>(lookup: Lookup<T>, id: string): Resolved<T> {
+  if (lookup.state !== "ready") return lookup.state;
+  const found = lookup.byId.get(id);
+  return found ? { found } : lookup.absent;
+}
+
+export function targetSummary(e: PublicWebhookEndpoint, bots: Lookup<Bot>, routines: Lookup<Routine>): string {
   if (e.target.type === "routine") {
-    const r = routines.get(e.target.routineId);
-    const bot = r && bots.get(r.botId);
-    return r ? `${bot ? `${bot.name} · ` : ""}${r.name}` : "Missing routine";
+    const r = resolve(routines, e.target.routineId);
+    if (r === "loading") return "Routine · loading name…";
+    if (r === "failed") return "Routine · name unavailable";
+    if (r === "deleted") return "Missing routine";
+    const bot = resolve(bots, r.found.botId);
+    return `${typeof bot === "object" ? `${bot.found.name} · ` : ""}${r.found.name}`;
   }
-  return `${bots.get(e.target.botId)?.name ?? "Deleted bot"} · direct prompt`;
+  const bot = resolve(bots, e.target.botId);
+  const name =
+    bot === "loading" ? "Bot · loading name…"
+    : bot === "failed" ? "Bot · name unavailable"
+    : bot === "deleted" ? "Deleted bot"
+    : bot.found.name;
+  return `${name} · direct prompt`;
+}
+
+/** Ids the endpoints point at, for checking the lookup lists cover them. */
+function targetIds(items: readonly PublicWebhookEndpoint[]) {
+  return {
+    bots: items.flatMap((e) => (e.target.type === "bot" ? [e.target.botId] : [])),
+    routines: items.flatMap((e) => (e.target.type === "routine" ? [e.target.routineId] : [])),
+  };
 }
 
 function EndpointList() {
   // Chat can create an endpoint in another tab. The workspace event stream has no endpoint-change event.
   const endpoints = useQuery({ queryKey: qk.webhooks.list, queryFn: api.webhooks.list, refetchOnMount: "always", refetchInterval: 30_000 });
   const routines = useQuery({ queryKey: qk.routines.list, queryFn: api.routines.list });
-  const { byId: bots } = useBotMap();
-  const routineMap = new Map((routines.data?.items ?? []).map((r) => [r.id, r]));
+  const botQuery = useBotMap();
+  const routineMap = useMemo(() => new Map((routines.data?.items ?? []).map((r) => [r.id, r])), [routines.data]);
+  const since = endpoints.dataUpdatedAt;
+  const bots = lookupOf(botQuery, botQuery.byId, since);
+  const routineLookup = lookupOf(routines, routineMap, since);
+
+  // An endpoint newer than the cached bot or routine list may point at
+  // something that list has never seen: fetch the list again once before
+  // calling the target deleted.
+  const { refetch: refetchBots } = botQuery;
+  const { refetch: refetchRoutines } = routines;
+  const ids = useMemo(() => targetIds(endpoints.data?.items ?? []), [endpoints.data]);
+  const staleBots = bots.state === "ready" && bots.absent === "loading" && !botQuery.isFetching && ids.bots.some((id) => !bots.byId.has(id));
+  const staleRoutines =
+    routineLookup.state === "ready" && routineLookup.absent === "loading" && !routines.isFetching && ids.routines.some((id) => !routineLookup.byId.has(id));
+  useEffect(() => {
+    if (staleBots) void refetchBots();
+  }, [staleBots, refetchBots]);
+  useEffect(() => {
+    if (staleRoutines) void refetchRoutines();
+  }, [staleRoutines, refetchRoutines]);
+
   return (
     <AutomationColumn
       title="Webhooks"
@@ -85,7 +157,7 @@ function EndpointList() {
                     </span>
                     <span className="truncate font-mono text-[12px] text-subtle">/hooks/{e.id}</span>
                     <span className="truncate text-[12px] text-subtle">
-                      {e.id.startsWith("hook_bot_") && "Bot-created · "}{schemeLabel(e.signature.scheme)} · {targetSummary(e, bots, routineMap)}
+                      {e.id.startsWith("hook_bot_") && "Bot-created · "}{schemeLabel(e.signature.scheme)} · {targetSummary(e, bots, routineLookup)}
                     </span>
                     <CreatorLine createdBy={e.createdBy} />
                   </Link>

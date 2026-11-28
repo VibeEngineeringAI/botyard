@@ -136,6 +136,83 @@ describe("applyEventToCache", () => {
   });
 });
 
+describe("invalidating a query that is already fetching", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  /** A query whose fetch takes 300 ms and answers with the version current when it started. */
+  function slowQuery(client: QueryClient, queryKey: readonly unknown[]) {
+    let version = 0;
+    const started: number[] = [];
+    const queryFn = vi.fn(async () => {
+      const v = version;
+      started.push(v);
+      await new Promise((r) => setTimeout(r, 300));
+      return v;
+    });
+    const observer = new QueryObserver(client, { queryKey, queryFn, staleTime: Infinity });
+    const unsubscribe = observer.subscribe(() => {});
+    return { started, observer, unsubscribe, bump: () => ++version };
+  }
+
+  it("lets the running fetch finish and refreshes once more afterwards", async () => {
+    const client = new QueryClient();
+    const q = slowQuery(client, qk.webhooks.deliveries("w1"));
+    await vi.advanceTimersByTimeAsync(300);
+    expect(q.observer.getCurrentResult().data).toBe(0);
+    // Six events 50 ms apart, faster than the server answers.
+    for (let i = 0; i < 6; i++) {
+      q.bump();
+      applyEventToCache(client, { type: "webhook.delivery", endpointId: "w1", deliveryId: String(i), status: "received" });
+      await vi.advanceTimersByTimeAsync(50);
+    }
+    await vi.advanceTimersByTimeAsync(1_000);
+    // The first load, the refetch the first 100 ms batch started, and one trailing refresh for the rest.
+    expect(q.started).toEqual([0, 2, 6]);
+    expect(q.observer.getCurrentResult().data).toBe(6);
+    q.unsubscribe();
+  });
+
+  it("does not refresh again when nothing changed during the fetch", async () => {
+    const client = new QueryClient();
+    const q = slowQuery(client, qk.routines.runs("r1"));
+    await vi.advanceTimersByTimeAsync(300);
+    q.bump();
+    applyEventToCache(client, { type: "routine.run", routineId: "r1", runId: "x", status: "running" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(q.started).toEqual([0, 1]);
+    q.unsubscribe();
+  });
+
+  it("keeps a page being loaded and refreshes the list after it", async () => {
+    const client = new QueryClient();
+    let version = 0;
+    const calls: (string | undefined)[] = [];
+    const observer = new InfiniteQueryObserver(client, {
+      queryKey: qk.webhooks.deliveries("w1"),
+      queryFn: async ({ pageParam }: { pageParam: string | undefined }) => {
+        calls.push(pageParam);
+        const v = version;
+        await new Promise((r) => setTimeout(r, 300));
+        return { items: [`${pageParam ?? "first"}@${v}`], cursor: pageParam ? undefined : "older" };
+      },
+      initialPageParam: undefined as string | undefined,
+      getNextPageParam: (last) => last.cursor,
+      staleTime: Infinity,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    await vi.advanceTimersByTimeAsync(300);
+    void observer.fetchNextPage();
+    version = 1;
+    applyEventToCache(client, { type: "webhook.delivery", endpointId: "w1", deliveryId: "d", status: "received" });
+    await vi.advanceTimersByTimeAsync(2_000);
+    // The older page loads, then both pages refresh.
+    expect(calls).toEqual([undefined, "older", undefined, "older"]);
+    expect(observer.getCurrentResult().data?.pages.flatMap((p) => p.items)).toEqual(["first@1", "older@1"]);
+    unsubscribe();
+  });
+});
+
 describe("useWorkingBots", () => {
   it("tracks bot.working per conversation", () => {
     resetWorkingBots();
@@ -191,6 +268,58 @@ describe("restartEventStream", () => {
   });
 });
 
+describe("a reconnect while a refresh is waiting", () => {
+  it("refetches once and drops the waiting trailing refresh", async () => {
+    const { setFetch, getFetch } = await import("./api.ts");
+    const { QueryClientProvider } = await import("@tanstack/react-query");
+    const { createElement } = await import("react");
+    const { restartEventStream, shouldRefetchOnFocus, useWorkspaceEvents } = await import("./events.ts");
+    const original = getFetch();
+    let connects = 0;
+    setFetch(async (_input, init) => {
+      connects++;
+      const signal = init!.signal!;
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          signal.addEventListener("abort", () => c.error(new DOMException("aborted", "AbortError")));
+        },
+      });
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    });
+    const client = new QueryClient();
+    let resolveFetch: ((v: number) => void)[] = [];
+    const queryFn = vi.fn(() => new Promise<number>((r) => resolveFetch.push(r)));
+    const observer = new QueryObserver(client, { queryKey: qk.webhooks.deliveries("w1"), queryFn, initialData: 0, staleTime: Infinity });
+    const unsubscribe = observer.subscribe(() => {});
+    const { unmount } = renderHook(() => useWorkspaceEvents(), {
+      wrapper: ({ children }) => createElement(QueryClientProvider, { client }, children),
+    });
+    try {
+      await vi.waitFor(() => expect(shouldRefetchOnFocus()).toBe(false));
+      const event = { type: "webhook.delivery", endpointId: "w1", deliveryId: "d", status: "received" } as const;
+      applyEventToCache(client, event);
+      await vi.waitFor(() => expect(queryFn).toHaveBeenCalledTimes(1));
+      // Another event while that refetch runs leaves a trailing refresh waiting on it.
+      applyEventToCache(client, event);
+      await new Promise((r) => setTimeout(r, 150));
+      expect(queryFn).toHaveBeenCalledTimes(1);
+      restartEventStream(true);
+      await vi.waitFor(() => expect(connects).toBe(2));
+      // The reconnect's refetch replaces the running load.
+      await vi.waitFor(() => expect(queryFn).toHaveBeenCalledTimes(2));
+      for (const r of resolveFetch) r(7);
+      resolveFetch = [];
+      await vi.waitFor(() => expect(observer.getCurrentResult().data).toBe(7));
+      await new Promise((r) => setTimeout(r, 50));
+      expect(queryFn).toHaveBeenCalledTimes(2);
+    } finally {
+      unsubscribe();
+      unmount();
+      setFetch(original);
+    }
+  });
+});
+
 describe("admin-only events and the end of a session", () => {
   it("handles models.changed and routing.decision centrally", async () => {
     const client = new QueryClient();
@@ -200,7 +329,25 @@ describe("admin-only events and the end of a session", () => {
       applyEventToCache(client, { type: "models.changed" });
       applyEventToCache(client, { type: "routing.decision", decisionId: "d1" });
       await vi.advanceTimersByTimeAsync(30_000);
-      expect(spy.mock.calls.map((c) => c[0]?.queryKey)).toEqual([qk.models.all, qk.routing.all, qk.usage.all]);
+      expect(spy.mock.calls.map((c) => c[0]?.queryKey)).toEqual([qk.models.all, qk.providers.all, qk.routing.all, qk.usage.all]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("models.changed refetches provider lists and provider models, which provider changes affect", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new QueryClient();
+      const fns = [qk.providers.all, qk.providers.models("prv_1"), qk.models.profiles].map((queryKey) => {
+        const queryFn = vi.fn(async () => "fresh");
+        const unsubscribe = new QueryObserver(client, { queryKey, queryFn, initialData: "cached", staleTime: Infinity }).subscribe(() => {});
+        return { queryFn, unsubscribe };
+      });
+      applyEventToCache(client, { type: "models.changed" });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(fns.map((f) => f.queryFn.mock.calls.length)).toEqual([1, 1, 1]);
+      for (const f of fns) f.unsubscribe();
     } finally {
       vi.useRealTimers();
     }
