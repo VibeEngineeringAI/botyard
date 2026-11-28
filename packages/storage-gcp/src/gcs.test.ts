@@ -1,17 +1,24 @@
 import { PassThrough, Readable } from "node:stream";
-import { Storage } from "@google-cloud/storage";
+import { File, Storage } from "@google-cloud/storage";
 import { expect, it, vi } from "vitest";
 import { GcsObjectStore } from "./gcs.ts";
 
+// These tests stub the transport of the public endpoint. An emulator address left in the
+// environment (the emulator suite runs with one) would send the store down its other read path.
+delete process.env.STORAGE_EMULATOR_HOST;
+
 // Stub the authenticated transport, leaving the SDK's URL construction and
 // download stream intact. The response is a readable with teeny-request headers.
-function download(headers: Record<string, string>, code = 200) {
+// Several codes answer successive requests, the last one every request after those.
+function download(headers: Record<string, string>, ...codes: number[]) {
   const storage = new Storage({ projectId: "test" });
+  let sent = 0;
   const requests = vi.fn().mockImplementation(() => {
     const req = new PassThrough();
+    const statusCode = codes[Math.min(sent++, codes.length - 1)] ?? 200;
     queueMicrotask(() => {
       const response = Object.assign(Readable.from([Buffer.from("abc")]), {
-        statusCode: code, request: {}, headers, toJSON: () => ({ headers }),
+        statusCode, request: {}, headers, toJSON: () => ({ headers }),
       });
       req.emit("response", response);
       req.end();
@@ -68,4 +75,43 @@ it("checks generation and metageneration before reusing exact JSON metadata", as
   }
   expect(requests).toHaveBeenCalledTimes(3);
   expect(getMetadata).toHaveBeenCalledTimes(2);
+});
+
+it("reads a range with one XML GET and reports the size of the whole object", async () => {
+  const { storage, requests } = download({ ...headers, "content-range": "bytes 4-6/10" }, 206);
+  const store = new GcsObjectStore({ storage, bucket: "test-bucket" });
+  const object = await store.get("k", { range: { start: 4, end: 6 } });
+  expect(object).toMatchObject({ key: "k", size: 10, etag: "7", contentType: "text/plain" });
+  expect(Buffer.from(await object!.bytes()).toString()).toBe("abc");
+  expect((await store.get("k", { range: { start: 4 } }))?.size).toBe(10);
+  expect(requests.mock.calls.map(([opts]) => [opts.uri, opts.headers.Range])).toEqual([
+    ["https://storage.googleapis.com/test-bucket/k", "bytes=4-6"],
+    ["https://storage.googleapis.com/test-bucket/k", "bytes=4-"],
+  ]);
+  await expect(store.get("k", { range: { start: 3, end: 2 } })).rejects.toMatchObject({ code: "invalid_range" });
+  expect(requests).toHaveBeenCalledTimes(2);
+});
+
+it("reads a range the XML GET refuses against the object's metadata", async () => {
+  const { storage, requests } = download({}, 416, 416, 206, 416);
+  const metadata = {
+    size: "10", generation: "7", metageneration: "1", updated: "2026-01-01T00:00:00.000Z", contentType: "text/plain",
+  };
+  const getMetadata = vi.spyOn(File.prototype, "getMetadata").mockImplementation(async () => [metadata, {}]);
+  try {
+    const store = new GcsObjectStore({ storage, bucket: "test-bucket" });
+    const past = await store.get("k", { range: { start: 10 } });
+    expect(past).toMatchObject({ key: "k", size: 10, etag: "7", contentType: "text/plain" });
+    expect((await past!.bytes()).byteLength).toBe(0);
+    expect(requests).toHaveBeenCalledTimes(1);
+    // An overwrite after the refusal put bytes in the range: they are read from the generation described.
+    metadata.size = "20";
+    const grown = await store.get("k", { range: { start: 10 } });
+    expect(grown?.size).toBe(20);
+    await grown!.bytes();
+    expect(requests).toHaveBeenCalledTimes(3);
+    expect(requests.mock.calls[2]![0]).toMatchObject({ qs: { alt: "media", generation: 7 }, headers: { Range: "bytes=10-19" } });
+    getMetadata.mockRejectedValueOnce(Object.assign(new Error("Not Found"), { code: 404 }));
+    expect(await store.get("k", { range: { start: 10 } })).toBeNull();
+  } finally { getMetadata.mockRestore(); }
 });

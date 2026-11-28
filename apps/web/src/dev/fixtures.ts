@@ -184,6 +184,7 @@ const fixtureCheckpoints: Record<string, Checkpoint[]> = {
 const user = { type: "user" } as const;
 const b = (botId: string) => ({ type: "bot", botId }) as const;
 const text = (t: string) => ({ type: "text", text: t, state: "done" });
+const sharedFileId = (n: number) => `file_01k${"0".repeat(22)}${n}`;
 /** A model that keeps its reasoning to itself still sends the part: no text, only the provider's signature. */
 const sealedReasoning = () => ({ type: "reasoning", text: "", state: "done", providerMetadata: { anthropic: { signature: "c2VhbGVk" } } });
 
@@ -216,6 +217,22 @@ export const fixtureMessages: Record<string, Message[]> = {
     // Still being asked: the note before the reply comes back.
     msg("j6", "c_juno", user, [text("@Atlas is 2.3.2 out yet?"), { type: "data-botyard-handoff", data: { botIds: ["b_atlas"] } }], at(5.5)),
     msg("j7", "c_juno", { type: "system" }, [text("Asking Atlas…"), { type: "data-botyard-handoff-result", data: { for: "j6", botId: "b_atlas", state: "asking", ok: false } }], at(5.6)),
+  ],
+  // Files Pike shared from its computer: one refused, then a video and audio with players, a plain download and one still copying.
+  c_pike: [
+    msg("p1", "c_pike", user, [text("Can you send me the raw screen capture from yesterday's support call?")], at(-50)),
+    msg("p2", "c_pike", b("b_pike"), [
+      { type: "tool-computer_share_file", toolCallId: "sf1", state: "output-error", input: { path: "captures/raw-screen-capture.mkv" }, errorText: "That file is 2.3 GiB. Files shared in a chat can be up to 1024 MiB each." },
+      text("The raw capture is too large to share here. I can send the call's audio and transcript instead."),
+    ], at(-49), "google/gemini-3-flash"),
+    msg("p3", "c_pike", user, [text("Do that. And download the Big Buck Bunny trailer and the full film for the support page.")], at(-46)),
+    msg("p4", "c_pike", b("b_pike"), [
+      text("Here's the trailer at 720p, then the call and its transcript. The full film is still copying."),
+      { type: "tool-computer_share_file", toolCallId: "sf2", state: "output-available", input: { path: "videos/Big Buck Bunny [aqz-KE-bpKQ].mp4" }, output: { fileId: sharedFileId(1), name: "Big Buck Bunny [aqz-KE-bpKQ].mp4", mediaType: "video/mp4", bytes: 50_541_363 } },
+      { type: "tool-computer_share_file", toolCallId: "sf3", state: "output-available", input: { path: "calls/2026-11-27.m4a", name: "Support call 27 Nov, billing escalation.m4a" }, output: { fileId: sharedFileId(2), name: "Support call 27 Nov, billing escalation.m4a", mediaType: "audio/mp4", bytes: 18_874_368 } },
+      { type: "tool-computer_share_file", toolCallId: "sf4", state: "output-available", input: { path: "calls/2026-11-27-transcript.pdf" }, output: { fileId: sharedFileId(3), name: "2026-11-27-transcript.pdf", mediaType: "application/pdf", bytes: 412_806 } },
+      { type: "tool-computer_share_file", toolCallId: "sf5", state: "input-available", input: { path: "videos/Big Buck Bunny (full film) [YE7VzlLtp-4].mp4" } },
+    ], at(-42), "google/gemini-3-flash"),
   ],
   dm_juno_atlas: [
     msg("x1", "dm_juno_atlas", { type: "bot", botId: "b_juno" }, [text("The person I am chatting with picked you to answer this (Botyard passed it on):\n\n@Atlas do both rollbacks have the same cause?")], at(4.6)),
@@ -468,6 +485,8 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
   }
   if (opts.auth !== "signed-in" && p.startsWith("/api/")) return json({ error: { code: "unauthorized", message: "Sign in to continue." } }, 401);
   if (p === "/api/auth/me") return json(viewer());
+  // A player or download link loads a shared file from the page's own server, past this fake. Ask the same place whether the file is there.
+  if (/^\/api\/conversations\/[^/]+\/files\/[^/]+$/.test(p)) return fetch(input, init);
   if ((m = p.match(/^\/api\/(?:auth\/me|users\/([^/]+))\/picture$/))) {
     const user = m[1] ? fixtureUsers.find((u) => u.id === m![1]) : viewer();
     if (m[1] && isMember()) return forbidden();

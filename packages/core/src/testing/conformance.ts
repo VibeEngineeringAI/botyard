@@ -433,6 +433,42 @@ export function describeObjectStore(name: string, factory: (clock: ConformanceCl
       expect(Buffer.from(read).equals(Buffer.from(bytes))).toBe(true);
     });
 
+    it("reads a range of an object", async () => {
+      const key = `${unique("o")}/ranged.bin`;
+      const bytes = new Uint8Array(200_000);
+      for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 17 + 3) & 0xff;
+      const info = await store.put(key, bytes, { contentType: "video/mp4" });
+      const same = (read: Uint8Array, start: number, end: number) => Buffer.from(read).equals(Buffer.from(bytes.subarray(start, end + 1)));
+
+      const middle = await store.get(key, { range: { start: 1000, end: 150_999 } });
+      // The whole object's size and identity, not the range's.
+      expect(middle).toMatchObject({ key, size: bytes.length, etag: info.etag, contentType: "video/mp4" });
+      const read = await readAll(middle!.body);
+      expect(read.byteLength).toBe(150_000);
+      expect(same(read, 1000, 150_999)).toBe(true);
+
+      expect(same(await (await store.get(key, { range: { start: 199_990 } }))!.bytes(), 199_990, 199_999)).toBe(true);
+      expect(same(await (await store.get(key, { range: { start: 0, end: 0 } }))!.bytes(), 0, 0)).toBe(true);
+      // An end past the last byte reads to the end.
+      expect(same(await (await store.get(key, { range: { start: 199_000, end: 5_000_000 } }))!.bytes(), 199_000, 199_999)).toBe(true);
+      // A start at or past the end reads nothing, and still describes the object.
+      const past = await store.get(key, { range: { start: 200_000 } });
+      expect(past).toMatchObject({ key, size: bytes.length });
+      expect((await past!.bytes()).byteLength).toBe(0);
+    });
+
+    it("rejects an invalid range and finds no range of a missing object", async () => {
+      const key = `${unique("o")}/ranged.bin`;
+      await store.put(key, text("0123456789"));
+      for (const range of [{ start: -1 }, { start: 1.5 }, { start: 5, end: 4 }, { start: 0, end: Number.NaN }]) {
+        await expect(store.get(key, { range })).rejects.toMatchObject({ code: "invalid_range" });
+      }
+      expect(await store.get(`${unique("o")}/missing.bin`, { range: { start: 0, end: 9 } })).toBeNull();
+      const empty = `${unique("o")}/empty`;
+      await store.put(empty, new Uint8Array(0));
+      expect((await (await store.get(empty, { range: { start: 0 } }))!.bytes()).byteLength).toBe(0);
+    });
+
     it("stores an empty object", async () => {
       const key = `${unique("o")}/empty`;
       expect((await store.put(key, new Uint8Array(0))).size).toBe(0);
