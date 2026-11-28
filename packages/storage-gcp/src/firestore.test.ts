@@ -139,7 +139,7 @@ it.each([200, 1000])("reads a full page of %i plus its lookahead in one RPC", as
   expect(requests).toHaveBeenCalledTimes(1);
 });
 
-it("fetches only the shortfall after filtering expired rows", async () => {
+it("doubles the skipped expired rows when that exceeds the shortfall", async () => {
   const { firestore, limits } = memoryFirestore();
   const store = new FirestoreDocumentStore({ firestore, now: () => 100 });
   for (const sk of ["a", "b", "c", "d", "e"]) await store.put("p", sk, {}, { expiresAt: sk === "a" ? 100 : 101 });

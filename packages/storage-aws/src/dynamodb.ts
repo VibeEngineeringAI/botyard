@@ -205,7 +205,7 @@ export class DynamoDocumentStore implements DocumentStore {
       }
       // Limit counts rows before the expiry filter. When this page skipped expired rows,
       // more probably follow: ask for twice that many, up to 1000, so a run of n expired
-      // rows costs about log2(1000) + n / 1000 requests instead of n / 16.
+      // rows costs about log2(1000) + n / 1000 requests.
       const expired = (page.ScannedCount ?? rows.length) - rows.length;
       fetchLimit = Math.max(limit + 1 - items.length, Math.min(1000, 2 * expired));
       start = page.LastEvaluatedKey;
