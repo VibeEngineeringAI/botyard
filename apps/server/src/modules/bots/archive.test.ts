@@ -213,7 +213,10 @@ describe("deleting a bot that is in group chats", () => {
     const juno = await h.addBot("Juno", { createdBy: "alice" });
     const group = (await h.call("POST", "conversations", { kind: "group", botIds: [bot.id, juno.id] }, 201, alice)).id;
     const direct = (await h.call("POST", "conversations", { kind: "direct", botIds: [juno.id] }, 201, alice)).id;
-    for (const chat of [group, direct]) await h.ctx.docs.put(keys.messages(chat), keys.turnLock, { owner: "elsewhere", at: T0, holder: "turn#1", botId: juno.id });
+    for (const chat of [group, direct]) {
+      await h.ctx.docs.put(keys.messages(chat), keys.turnLock, { owner: "elsewhere", at: T0, holder: "turn#1", botId: juno.id });
+      await h.ctx.docs.put(keys.messages(chat), "turn#1", {});
+    }
     await h.call("DELETE", `bots/${bot.id}`, undefined, 200, alice);
     expect((await h.ctx.docs.get(keys.messages(group), "stop#turn"))?.data).toEqual({ holder: "turn#1", by: "alice", at: T0 });
     // Juno's own chat is not affected.
@@ -236,6 +239,7 @@ describe("archiving and deleting, part-way", () => {
     const chat = (await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201, alice)).id;
     // A turn held by another server process.
     await h.ctx.docs.put(keys.messages(chat), keys.turnLock, { owner: "elsewhere", at: T0, holder: "turn#1", botId: bot.id });
+    await h.ctx.docs.put(keys.messages(chat), "turn#1", {});
     await h.call("POST", `bots/${bot.id}/archive`, undefined, 200, alice);
     expect((await h.ctx.docs.get(keys.messages(chat), "stop#turn"))?.data).toEqual({ holder: "turn#1", by: "alice", at: T0 });
   });

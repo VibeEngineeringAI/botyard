@@ -117,12 +117,17 @@ async function resumeRoutine(ctx: AppContext, botId: string, routineId: string) 
  */
 export async function shelveBot(ctx: AppContext, botId: string, by: string, archivedAt: number): Promise<Cleanup> {
   const current = async () => isArchive((await ctx.docs.get<Bot>(keys.workspace, keys.bot(botId)))?.data, archivedAt);
-  // A turn the bot is answering right now is stopped, on whichever server runs it.
+  // A turn the bot is answering right now is stopped, on whichever server runs it. The archive is
+  // checked after the turn's lock is read, so a turn begun after a restore is never the one stopped.
+  let restored = false;
   for (const conversation of await listConversations(ctx)) {
     if (!conversation.botIds.includes(botId)) continue;
-    if ((await turnState(ctx, conversation.id)).botId !== botId) continue;
-    if (!(await current())) return "superseded";
-    await requestStop(ctx, conversation.id, by);
+    await requestStop(ctx, conversation.id, by, async turn => {
+      if (turn.botId !== botId) return false;
+      restored = !(await current());
+      return !restored;
+    });
+    if (restored) return "superseded";
   }
   for (const { data } of await listRoutines(ctx)) {
     if (data.botId === botId && data.enabled) await pauseRoutine(ctx, botId, data.id, archivedAt);
