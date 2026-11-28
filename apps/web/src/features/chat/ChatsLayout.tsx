@@ -1,4 +1,4 @@
-import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
+import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useMemo, useState } from "react";
 import type { Bot, Computer, Conversation, ConversationListItem } from "@botyard/core";
@@ -28,7 +28,7 @@ import {
 } from "../../ui/index.ts";
 import { useBots, useBotToBotChats, useComputersByBot, useConversations } from "./hooks.ts";
 import { FirstChat } from "./FirstChat.tsx";
-import { useMarkRead } from "./useMarkRead.ts";
+import { InboxUnreadContext } from "./useMarkRead.ts";
 import { NewGroupDialog } from "./NewGroupDialog.tsx";
 import { NewBotDialog } from "../bots/NewBotDialog.tsx";
 import { ArchivedColumn } from "../bots/ArchivedBots.tsx";
@@ -53,8 +53,15 @@ export function ChatsLayout() {
   const between = useBotToBotChats();
   const shared = useConversations("shared");
   const lists = { personal, between, shared };
+  const selected = useParams({ from: "/chats/$conversationId", shouldThrow: false, select: params => params.conversationId });
+  const sections = Object.values(lists);
+  const unread = selected === undefined ? undefined :
+    personal.data?.items.find(row => row.id === selected)?.unread ??
+    between.data?.items.find(row => row.id === selected)?.unread ??
+    shared.data?.items.find(row => row.id === selected)?.unread;
+  const selectedUnread = unread ?? (sections.every(list => list.isSuccess) ? "unlisted" : undefined);
   const { isAdmin } = useViewer();
-  const empty = bots.data?.items.length === 0 && Object.values(lists).every((list) => list.data?.items.length === 0 && !list.hasNextPage);
+  const empty = bots.data?.items.length === 0 && sections.every((list) => list.data?.items.length === 0 && !list.hasNextPage);
   const firstRun = empty && isAdmin && /^\/chats\/?$/.test(pathname);
   // The archived list takes the column at /chats/archived, and stays beside an archived bot's details.
   const detailBotId = /^\/chats\/bots\/([^/]+)/.exec(pathname)?.[1];
@@ -71,7 +78,9 @@ export function ChatsLayout() {
         {onArchived ? <ArchivedColumn /> : <ChatList pathname={pathname} lists={lists} />}
       </div>
       <div className={cn("min-w-0 flex-1", inDetail ? "flex" : "hidden shell:flex")}>
-        <Outlet />
+        <InboxUnreadContext.Provider value={selectedUnread}>
+          <Outlet />
+        </InboxUnreadContext.Provider>
       </div>
     </div>}
     {/* Remounted on each open so it suggests a colour and shape no other bot has yet. */}
@@ -158,10 +167,6 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
   const bots = useBots();
   const computers = useComputersByBot();
   const sections = Object.values(lists);
-  const loaded = sections.every((list) => list.isSuccess);
-  const threadId = /^\/chats\/(?!archived$|new$|bots$)([^/]+)\/?$/.exec(pathname)?.[1];
-  const current = sections.flatMap((list) => list.data?.items ?? []).find((item) => item.id === threadId);
-  useMarkRead(threadId, loaded || !!current, current?.unread);
   const { user, mayManage } = useViewer();
   const [search, setSearch] = useState("");
   const [groupOpen, setGroupOpen] = useState(false);

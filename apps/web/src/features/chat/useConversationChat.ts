@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ApprovalInput, Message } from "@botyard/core";
 import { api, authedFetch, errorMessage, type List } from "../../lib/api.ts";
 import { apiUrl } from "../../lib/connection.ts";
-import { syncWorkingBots, useWorkingBots } from "../../lib/events.ts";
+import { eventStreamOpen, syncWorkingBots, useWorkingBots } from "../../lib/events.ts";
 import { onAppWake } from "../../lib/native.ts";
 import { refreshHistory } from "../../lib/history.ts";
 import { qk } from "../../lib/queryKeys.ts";
@@ -16,6 +16,7 @@ import { acceptedAsEmptyStream, clientIdOf, pendingMessages, pruneOutbox, sendWh
 import { idleWatch, STREAM_SILENCE_MS, watchFetch, type StreamWatch } from "./streamWatch.ts";
 import type { ToolView } from "./tools.ts";
 import { mergeMessages, type ChatMessage } from "./types.ts";
+import { refreshInbox } from "./inbox.ts";
 
 /**
  * The transport for POST /api/chat. It sends only the newest message; the
@@ -139,7 +140,10 @@ export function useConversationChat(conversationId: string) {
       const waiting = new Set(outboxRef.current.map((entry) => entry.clientId));
       // Once the answer is stored, everything before it is too: hand the thread back to history.
       chat.setMessages((live) => (live.some((m) => m.role === "assistant" && stored.has(m.id)) ? [] : live.filter((m) => !stored.has(m.id) && !waiting.has(m.id))));
-      void queryClient.invalidateQueries({ queryKey: qk.conversations.list });
+      // Live events refresh the chat list; without them, refresh its newest pages here.
+      if (!eventStreamOpen()) {
+        for (const section of ["personal", "bot-dm", "shared"] as const) void refreshInbox(queryClient, section, new Map());
+      }
     },
   });
 

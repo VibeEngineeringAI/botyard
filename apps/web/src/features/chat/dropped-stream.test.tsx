@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Message, WorkspaceEvent } from "@botyard/core";
 import { fixtureBots, fixtureConversations } from "../../dev/fixtures.ts";
 import { applyEventToCache, dispatchWorkspaceEvent, resetWorkingBots } from "../../lib/events.ts";
+import { qk } from "../../lib/queryKeys.ts";
 import { ViewerProvider } from "../../lib/viewer.tsx";
 import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
 import { testAdmin } from "../../test/viewers.ts";
@@ -377,7 +378,9 @@ it("renders only the streaming bot message on a text delta", async () => {
       parts: [{ type: "text", text: `Earlier reply ${i}` }], meta: {}, createdAt: i + 1,
     });
   }
-  renderThread();
+  const { client } = renderThread();
+  const inbox = qk.conversations.inbox("personal");
+  client.setQueryData(inbox, { pages: [{ items: [] }], pageParams: [undefined] });
   await screen.findByText("Earlier reply 25");
   await say("continue");
   await waitFor(() => expect(srv.state.stream).toBeDefined());
@@ -415,4 +418,6 @@ it("renders only the streaming bot message on a text delta", async () => {
   await act(async () => srv.state.stream!.close());
   await screen.findByText("The chart is ready: 42 rows plotted.");
   await screen.findByText("Atlas replied");
+  // No live events here, so the list's newest page is refreshed in their place; it is not on screen, so nothing is fetched.
+  expect(srv.api.calls.filter((call) => call.method === "GET" && call.path === "/api/conversations")).toEqual([]);
 });

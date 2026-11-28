@@ -1,15 +1,17 @@
-import { useEffect, useRef } from "react";
-import { useQueryClient, type InfiniteData } from "@tanstack/react-query";
-import type { ConversationListItem } from "@botyard/core";
-import { api, errorMessage, type List } from "../../lib/api.ts";
+import { createContext, useContext, useEffect, useRef } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { subscribeEvents } from "../../lib/events.ts";
 import { useToast } from "../../ui/index.ts";
+import { markInboxRead, type Inbox } from "./inbox.ts";
 
-type Inbox = InfiniteData<List<ConversationListItem>>;
+export const InboxUnreadContext = createContext<number | "unlisted" | undefined>(undefined);
 
 /** A deep link can open a conversation beyond the loaded inbox pages. */
-export function useMarkRead(id: string | undefined, ready: boolean, unread: number | undefined) {
+export function useMarkRead(id: string, transcriptReady: boolean) {
+  const unread = useContext(InboxUnreadContext);
+  const ready = transcriptReady && unread !== undefined;
   const client = useQueryClient();
   const toast = useToast();
   const failed = useRef<string | undefined>(undefined);
@@ -20,12 +22,12 @@ export function useMarkRead(id: string | undefined, ready: boolean, unread: numb
   }, [id]);
 
   useEffect(() => {
-    if (!id || !ready) return;
+    if (!ready) return;
     let timer: ReturnType<typeof setTimeout>;
     const schedule = () => {
       clearTimeout(timer);
       if (document.visibilityState !== "visible" || unread === 0 || failed.current === id) return;
-      if (unread === undefined && marked.current === id) return;
+      if (unread === "unlisted" && marked.current === id) return;
       timer = setTimeout(() => {
         if (document.visibilityState !== "visible") return;
         const filter = { queryKey: qk.conversations.inboxPages };
@@ -33,13 +35,7 @@ export function useMarkRead(id: string | undefined, ready: boolean, unread: numb
         const rows = cached.flatMap(([, data]) => data?.pages.flatMap((page) => page.items.filter((item) => item.id === id)) ?? []);
         if (rows.length && rows.every((row) => row.unread === 0)) return;
         marked.current = id;
-        client.setQueriesData<Inbox>(filter, (old) => {
-          if (!old?.pages.some((page) => page.items.some((row) => row.id === id && row.unread))) return old;
-          return { ...old, pages: old.pages.map((page) => ({
-            ...page, items: page.items.map((row) => row.id === id ? { ...row, unread: 0 } : row),
-          })) };
-        });
-        void api.conversations.read(id).catch((err) => {
+        void markInboxRead(client, id).catch((err) => {
           failed.current = id;
           if (marked.current === id) marked.current = undefined;
           toast.error(errorMessage(err));

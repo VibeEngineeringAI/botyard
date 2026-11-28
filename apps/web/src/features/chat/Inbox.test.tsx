@@ -9,6 +9,10 @@ import { fixtureBots, fixtureConversations, fixtureFetch } from "../../dev/fixtu
 import { applyEventToCache, dispatchWorkspaceEvent, resetWorkingBots } from "../../lib/events.ts";
 import { mockApi, resetFetch } from "../../test/mockApi.ts";
 import { renderWithProviders, testAdmin, testMember } from "../../test/render.tsx";
+import { renderApp } from "../../test/app.tsx";
+import { ThreadPage } from "./ThreadPage.tsx";
+import { useMarkRead } from "./useMarkRead.ts";
+import { refreshInbox } from "./inbox.ts";
 import { ChatsLayout } from "./ChatsLayout.tsx";
 
 afterEach(() => {
@@ -67,6 +71,8 @@ it("counts each first-page chat once in both navigations and the title", async (
   });
   expect(document.title).toBe("(2) Botyard");
   expect(screen.getAllByRole("link", { name: /2.*needing attention/i })).toHaveLength(2);
+  act(() => dispatchWorkspaceEvent({ type: "inbox.read", conversationId: group.id, userId: testAdmin.id }));
+  await waitFor(() => expect(document.title).toBe("(1) Botyard"));
   app.unmount();
   expect(document.title).toBe("Botyard");
 });
@@ -74,22 +80,48 @@ it("counts each first-page chat once in both navigations and the title", async (
 it("marks a visible open chat read once, optimistically, and repeats after a new message", async () => {
   let visible: DocumentVisibilityState = "hidden";
   vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visible);
+  let release!: (value: Response) => void;
+  let historyReady = false;
   let unread = 2;
   let finish: (() => void) | undefined;
   const server = mockApi({
     "GET /api/bots": () => ({ items: [atlas] }),
     "GET /api/computers": empty,
     "GET /api/conversations": (_, url) => ({ items: url.search ? [] : [{ ...chat, unread }] }),
+    "GET /api/auth/me": () => testAdmin,
+    "GET /api/conversations/c_atlas": () => chat,
+    "GET /api/conversations/c_atlas/messages": () => historyReady ? empty() : new Promise<Response>((resolve) => { release = resolve; }),
     "POST /api/conversations/c_atlas/read": () => new Promise((resolve) => { finish = () => { unread = 0; resolve({ ok: true }); }; }),
   });
-  const app = renderWithProviders(<ChatsLayout />, undefined, { path: "/chats/c_atlas" });
+  const app = renderApp("/chats/c_atlas", { "/chats/$conversationId": ThreadPage }, ChatsLayout);
   await screen.findByLabelText("2 unread");
   await new Promise((resolve) => setTimeout(resolve, 210));
   expect(server.writes()).toHaveLength(0);
   visible = "visible";
   fireEvent(document, new Event("visibilitychange"));
+  await screen.findByLabelText("Loading messages");
+  await new Promise((resolve) => setTimeout(resolve, 240));
+  expect(server.writes()).toHaveLength(0);
+  release(new Response("Unavailable", { status: 503 }));
+  await screen.findByText("Couldn't load earlier messages");
+  await new Promise((resolve) => setTimeout(resolve, 240));
+  expect(server.writes()).toHaveLength(0);
+  historyReady = true;
+  visible = "hidden";
+  fireEvent(document, new Event("visibilitychange"));
+  fireEvent.click(screen.getByRole("button", { name: /retry|try again/i }));
+  await waitFor(() => expect(screen.queryByText("Couldn't load earlier messages")).toBeNull());
+  await new Promise((resolve) => setTimeout(resolve, 240));
+  expect(server.writes()).toHaveLength(0);
+  visible = "visible";
+  fireEvent(document, new Event("visibilitychange"));
   await waitFor(() => expect(server.writes()).toHaveLength(1));
   expect(screen.queryByLabelText("2 unread")).toBeNull();
+  // A list snapshot requested during the POST still has the server's old count.
+  await act(async () => refreshInbox(app.client, "personal", new Map()));
+  expect(screen.queryByLabelText("2 unread")).toBeNull();
+  await new Promise(resolve => setTimeout(resolve, 210));
+  expect(server.writes()).toHaveLength(1);
   finish!();
   fireEvent(document, new Event("visibilitychange"));
   await new Promise((resolve) => setTimeout(resolve, 210));
@@ -108,9 +140,12 @@ it("marks a deep link beyond the loaded page once on open and again after a mess
   const server = mockApi({
     "GET /api/bots": empty, "GET /api/computers": empty,
     "GET /api/conversations": (_, url) => ({ items: [], cursor: url.search ? undefined : "older" }),
+    "GET /api/auth/me": () => testAdmin,
+    "GET /api/conversations/c_older": () => ({ ...chat, id: "c_older" }),
+    "GET /api/conversations/c_older/messages": empty,
     "POST /api/conversations/c_older/read": () => ({ ok: true }),
   });
-  renderWithProviders(<ChatsLayout />, undefined, { path: "/chats/c_older" });
+  renderApp("/chats/c_older", { "/chats/$conversationId": ThreadPage }, ChatsLayout);
   await waitFor(() => expect(server.writes()).toHaveLength(1));
   fireEvent(document, new Event("visibilitychange"));
   await new Promise((resolve) => setTimeout(resolve, 210));
@@ -168,4 +203,96 @@ it("serves cursor pages, unread and empty fixture workspaces", async () => {
   const direct = await (await create("/api/conversations", { kind: "direct", botIds: [bot.id] })).json();
   expect(await (await fixtureFetch("/api/conversations")).json()).toEqual({ items: [{ ...direct, unread: 0 }] });
   expect((await (await fixtureFetch("/api/conversations/" + direct.id)).json()).title).toBe("First");
+});
+
+it("refreshes one page per inbox in a burst and preserves the cursor past a promoted row", async () => {
+  const row = (id: string) => ({ ...chat, id });
+  let promoted = false;
+  const cursors: (string | null)[] = [];
+  mockApi({
+    "GET /api/bots": empty, "GET /api/computers": empty,
+    "GET /api/conversations": (_, url) => {
+      const cursor = url.searchParams.get("cursor");
+      cursors.push(cursor);
+      if (cursor === "after-d") return { items: [row("e")] };
+      if (cursor) return { items: [row("c"), row("d")], cursor: "after-d" };
+      return promoted ? { items: [row("c"), row("a")], cursor: "after-a" }
+        : { items: [row("a"), row("b")], cursor: "after-b" };
+    },
+  });
+  const { client } = renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
+  for (const name of ["Show more chats", "Show more chats between bots", "Show more shared chats"]) {
+    fireEvent.click(await screen.findByRole("button", { name }));
+  }
+  const sections = ["personal", "bot-dm", "shared"] as const;
+  const data = (section: typeof sections[number]) =>
+    client.getQueryData<InfiniteData<List<ConversationListItem>>>(qk.conversations.inbox(section))!;
+  await waitFor(() => expect(sections.map(s => data(s).pages.length)).toEqual([2, 2, 2]));
+  promoted = true;
+  cursors.length = 0;
+  applyEventToCache(client, { type: "conversation.changed", conversationId: "c" });
+  applyEventToCache(client, { type: "message.created", conversationId: "c", messageId: "new" });
+  await waitFor(() => expect(data("shared").pages[0]!.items[0]!.id).toBe("c"));
+  expect(cursors).toEqual([null, null, null]);
+  for (const section of sections) {
+    expect(data(section).pages.flatMap(p => p.items.map(r => r.id))).toEqual(["c", "a", "b", "d"]);
+    expect(data(section).pages.at(-1)?.cursor).toBe("after-d");
+  }
+  applyEventToCache(client, { type: "inbox.read", conversationId: "d", userId: testAdmin.id });
+  for (const section of sections) expect(data(section).pages.at(-1)?.items.at(-1)?.unread).toBe(0);
+  await new Promise(resolve => setTimeout(resolve, 120));
+  expect(cursors).toHaveLength(3);
+  fireEvent.click(screen.getByRole("button", { name: "Show more chats" }));
+  await waitFor(() => expect(data("personal").pages.at(-1)?.items[0]?.id).toBe("e"));
+  expect(cursors.at(-1)).toBe("after-d");
+});
+
+it("keeps another device's read when an older inbox response arrives afterward", async () => {
+  let refresh = false;
+  const head = { items: [chat], cursor: "more" };
+  let finish!: () => void;
+  const server = mockApi({
+    "GET /api/events": () => new Response(new ReadableStream()),
+    "GET /api/conversations": () => refresh ? new Promise(resolve => { finish = () => resolve(head); }) : head,
+  });
+  const { client } = renderWithProviders(<Shell />);
+  const key = qk.conversations.inbox("personal");
+  const unread = () => client.getQueryData<InfiniteData<List<ConversationListItem>>>(key)?.pages[0]?.items[0]?.unread;
+  await waitFor(() => expect(unread()).toBe(2));
+  refresh = true;
+  act(() => dispatchWorkspaceEvent({ type: "conversation.changed", conversationId: chat.id }));
+  await waitFor(() => expect(finish).toBeDefined());
+  await act(async () => {
+    dispatchWorkspaceEvent({ type: "inbox.read", conversationId: chat.id, userId: testAdmin.id });
+    finish();
+  });
+  expect(unread()).toBe(0);
+  expect(server.calls.filter(call => call.path === "/api/conversations")).toHaveLength(2);
+});
+
+it("keeps the selected thread out of unrelated list renders", async () => {
+  const selected = { ...chat, unread: 0 };
+  mockApi({
+    "GET /api/bots": () => ({ items: [atlas] }), "GET /api/computers": empty,
+    "GET /api/auth/me": () => testAdmin,
+    "GET /api/conversations": (_, url) => ({ items: url.search ? [] : [selected, group] }),
+  });
+  const renderThread = vi.fn();
+  function ThreadProbe() {
+    useMarkRead(chat.id, true);
+    renderThread();
+    return null;
+  }
+  const { client } = renderApp("/chats/c_atlas", { "/chats/$conversationId": ThreadProbe }, ChatsLayout);
+  await screen.findByText(group.title);
+  const renders = renderThread.mock.calls.length;
+  expect(renders).toBeGreaterThan(0);
+  for (let i = 1; i <= 5; i++) {
+    const title = `Updated group ${i}`;
+    act(() => client.setQueryData(qk.conversations.inbox("personal"), {
+      pages: [{ items: [selected, { ...group, title }] }], pageParams: [undefined],
+    }));
+    await screen.findByText(title);
+  }
+  expect(renderThread).toHaveBeenCalledTimes(renders);
 });

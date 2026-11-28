@@ -1,10 +1,11 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Routine, RoutineRun } from "@botyard/core";
 import { setFetch } from "../../lib/api.ts";
 import { renderWithProviders, testAdmin } from "../../test/render.tsx";
 import { fakeApi } from "../computers/testApi.ts";
+import { RunConversationLink } from "./RunHistory.tsx";
 import { RoutineEditor, draftFrom, toInput } from "./RoutineEditor.tsx";
 
 afterEach(() => setFetch((...a) => globalThis.fetch(...a)));
@@ -15,9 +16,10 @@ const routine: Routine = {
   id: "rtn_1", name: "Morning brief", botId: "b_atlas", prompt: "Summarize.", enabled: true, createdAt: 0, updatedAt: 0, createdBy: testAdmin.id,
   trigger: { type: "schedule", cron: "0 9 * * 1-5", timezone: "UTC" },
 };
+const recent = Date.now() - 200_000;
 const run = (i: number, over: Partial<RoutineRun> = {}): RoutineRun => ({
   id: `run_${i}`, routineId: "rtn_1", botId: "b_atlas", status: "succeeded", trigger: "schedule", dedupeKey: `k${i}`,
-  queuedAt: Date.UTC(2026, 10, 20 - i, 9), startedAt: Date.UTC(2026, 10, 20 - i, 9), finishedAt: Date.UTC(2026, 10, 20 - i, 9, 1, 52), ...over,
+  queuedAt: recent, startedAt: recent, finishedAt: recent + 112_000, ...over,
 });
 
 describe("routine drafts", () => {
@@ -91,13 +93,14 @@ describe("RoutineEditor", () => {
       "GET /api/routines/rtn_1/runs": (r: { query: URLSearchParams }) =>
         r.query.get("cursor") === "c2"
           ? { items: [run(3, { status: "failed", error: "The model timed out.", resultPreview: undefined })] }
-          : { items: [run(1, { conversationId: "conv_r1", resultPreview: "Three PRs merged." }), run(2, { trigger: "manual" })], cursor: "c2" },
+          : { items: [run(1, { conversationId: "conv_r1", resultPreview: "Three PRs merged." }), run(2, { trigger: "manual", conversationId: "expired", startedAt: 1, finishedAt: 112_001 })], cursor: "c2" },
     });
     const user = userEvent.setup();
     renderWithProviders(<RoutineEditor routine={routine} />);
     const runs = await screen.findByRole("table", { name: "Runs" });
     expect(await within(runs).findByText("Three PRs merged.")).toBeTruthy();
     expect(within(runs).getAllByRole("link", { name: "Open conversation" })).toHaveLength(1);
+    expect(within(runs).getByText("Conversation deleted after 30 days")).toBeTruthy();
     expect(within(runs).getAllByText("1m 52s").length).toBe(2);
     await user.click(screen.getByRole("button", { name: "Load older runs" }));
     expect(await within(runs).findByText("The model timed out.")).toBeTruthy();
@@ -125,3 +128,14 @@ function postedRoutine(calls: { method: string; path: string; body: unknown }[])
     return c.body;
   });
 }
+
+it("checks the run conversation retention window without starting a one-second clock", async () => {
+  const interval = vi.spyOn(globalThis, "setInterval");
+  try {
+    renderWithProviders(<RunConversationLink conversationId="recent" activityAt={Date.now()} />);
+    await screen.findByRole("link", { name: "Open conversation" });
+    expect(interval.mock.calls.some(([, delay]) => delay === 1000)).toBe(false);
+  } finally {
+    interval.mockRestore();
+  }
+});

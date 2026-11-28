@@ -113,7 +113,7 @@ describe("an admin viewing someone else's routine", () => {
   });
 
   it("keeps the conversation link and result on the admin's own routine", async () => {
-    fakeApi({ "GET /api/bots": bots, "GET /api/webhooks": { items: [] }, "GET /api/users": { items: [testAdmin] }, "GET /api/routines/r1/runs": { items: [{ ...run, routineId: "r1", resultPreview: "All good." }] } });
+    fakeApi({ "GET /api/bots": bots, "GET /api/webhooks": { items: [] }, "GET /api/users": { items: [testAdmin] }, "GET /api/routines/r1/runs": { items: [{ ...run, routineId: "r1", finishedAt: Date.now(), resultPreview: "All good." }] } });
     renderWithProviders(<RoutineEditor routine={routine("r1", "Ops sweep", testAdmin.id)} />);
     expect((await screen.findAllByRole("link", { name: "Open conversation" })).length).toBeGreaterThan(0);
     expect(screen.queryByRole("note")).toBeNull();

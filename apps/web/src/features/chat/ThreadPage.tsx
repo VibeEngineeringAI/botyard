@@ -34,6 +34,7 @@ import { pendingLabel, streamingRowId, type PendingMessage } from "./steer.ts";
 import { TurnAnnouncements } from "./TurnAnnouncements.tsx";
 import { ThreadScroller } from "./Thread.tsx";
 import { resolveAuthor, type ChatMessage } from "./types.ts";
+import { useMarkRead } from "./useMarkRead.ts";
 import { useConversationChat } from "./useConversationChat.ts";
 
 export function ThreadPage() {
@@ -93,6 +94,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const [panelOpen, setPanelOpen] = useState(false);
   const computers = useComputersByBot();
   const { chat, historyQuery, messages, pending, working, answering, assumed, busy, liveFinished, error, send, stop, retrySend, discardSend, respondToApproval } = useConversationChat(conversation.id);
+  useMarkRead(conversation.id, historyQuery.isSuccess);
   const checkpoints = useCheckpoints(conversation.id);
   const { mutate: togglePin } = usePinMessage(conversation.id);
   const storedIds = useMemo(() => new Set(historyQuery.history.map((m) => m.id)), [historyQuery.history]);

@@ -40,6 +40,14 @@ it("keeps displaced messages accessible and refreshes the page of an older appro
       await vi.waitFor(() => expect([...cached()].reverse().flatMap((p) => p.items)).toEqual(items));
       expect(request.mock.calls.map(([, params]) => params?.cursor)).toEqual([id === 150 ? "151" : "100"]);
     }
+    items.push(msg(201));
+    items[151] = { ...items[151]!, parts: [{ type: "text", text: "Boundary edit" }] };
+    applyEventToCache(client, { type: "message.created", conversationId: "c1", messageId: "201" });
+    applyEventToCache(client, { type: "message.updated", conversationId: "c1", messageId: "151" });
+    await vi.waitFor(() => expect([...cached()].reverse().flatMap((p) => p.items)).toEqual(items));
+    expect(cached().map(page => page.items.length)).toEqual([50, 2, 50, 50, 50]);
+    expect(client.getQueryData<InfiniteData<List<Message>>>(queryKey)?.pageParams)
+      .toEqual([undefined, "152", "150", "100", "50"]);
   } finally {
     request.mockRestore();
     unsubscribe();

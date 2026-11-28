@@ -42,7 +42,11 @@ export function refreshHistory(client: QueryClient, id: string, updatedIds: Read
           const overlap = oldIds.get(edge.items[0]?.id ?? "");
           if (overlap !== undefined) {
             if (overlap > 0) {
-              replacement.push({ items: previous.items.slice(0, overlap), cursor: previous.cursor });
+              const displaced = previous.items.slice(0, overlap);
+              const fragment = displaced.some(message => updatedIds.has(message.id))
+                ? await api.conversations.messages(id, { latest: true, cursor: edge.cursor, limit: overlap })
+                : { items: displaced, cursor: previous.cursor };
+              replacement.push(fragment);
               params.push(edge.cursor);
             }
             break;

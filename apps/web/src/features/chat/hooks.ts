@@ -4,6 +4,7 @@ import type { Bot, Computer } from "@botyard/core";
 import { api } from "../../lib/api.ts";
 import { MESSAGE_PAGE_SIZE } from "../../lib/history.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { fetchInboxPage } from "./inbox.ts";
 import { toChatMessage, type ChatMessage } from "./types.ts";
 
 export function useBots() {
@@ -15,11 +16,7 @@ export function useBots() {
 export function useConversations(section: "personal" | "bot-dm" | "shared" = "personal") {
   const query = useInfiniteQuery({
     queryKey: qk.conversations.inbox(section),
-    queryFn: ({ pageParam, signal }) => api.conversations.list({
-      kind: section === "bot-dm" ? "bot-dm" : undefined,
-      shared: section === "shared",
-      cursor: pageParam,
-    }, signal),
+    queryFn: ({ pageParam, signal, client }) => fetchInboxPage(client, section, pageParam, signal),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.cursor || undefined,
   });
