@@ -1,11 +1,12 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { lstat, mkdir, open, readdir, readFile, readlink, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { Readable } from "node:stream";
 import {
   ConditionFailedError, CoordinatorError, CoordinatorPolicy, DEFAULT_COMPUTER_DISK_MIB, computerIdForBot, keys, newId,
   type Bot, type Computer, type ComputerBackup, type ComputerBackups, type ComputerCoordinator, type ComputerEvent, type ComputerHandle, type ComputerUpdate,
-  type Doc, type Lease, type ObjectStore, type TransactOp,
+  type Doc, type Lease, type ObjectStore, type StoreFileOptions, type TransactOp,
 } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { queryAll, update } from "../../lib/http.ts";
@@ -13,7 +14,7 @@ import {
   allBackupsPrefix, backupIdPattern, backupKey, backupPrefix, DAY_MS, listAll, listBackups, manifestKey, readManifest, takenAt, toBackup,
   type BackupManifest, type UpdateBackups,
 } from "./backups.ts";
-import { retryEvents, sessionKey, transition } from "./records.ts";
+import { deliverEvent, retryEvents, sessionKey, stagedEvents, transition } from "./records.ts";
 import { MiB } from "./disk.ts";
 import { deadline, type ComputerProvider, type Guest } from "./provider.ts";
 import { packImage, snapshotEncoding, stallTimer, transferStallMs, unpackImage } from "./snapshot.ts";
@@ -41,14 +42,25 @@ type StoredComputer = Computer & {
   diskWriter?: { generation: string; hostId: string };
 };
 type ComputerDoc = Doc<StoredComputer>;
-type Admission = (doc: ComputerDoc, policy: CoordinatorPolicy) => Promise<void>;
+type Admission = (doc: ComputerDoc, policy: CoordinatorPolicy, guest: Guest) => Promise<void>;
 type StopOptions = Parameters<ComputerCoordinator["stop"]>[1];
 const ws = keys.workspace;
 const hostTimeout = 30_000;
+/** How often the host record is renewed. */
+const renewEveryMs = 5000;
+/**
+ * A renewal whose wall clock moved this much more than its monotonic clock while it was under way
+ * saw a step of the wall clock, and renews again at once (see `heartbeatHost`). Store latency
+ * moves both clocks alike, and slewing (NTP's usual correction) moves them apart by well under a
+ * second; a full second is a real step, and one extra write per step is cheap.
+ */
+const wallStepMs = 1000;
 /** Most disks one computer keeps aside with unsaved changes (`unsaved-*` in its folder) before the oldest is removed. */
 const maxKeptDisks = 3;
 /** Longest a single command may run. Longer work runs in the background inside the guest. */
 export const maxExecMs = 10 * 60_000;
+/** How long copying a file of up to `maxBytes` out of a guest may take: a minute, plus the time at 1 MiB a second. */
+export const exportTimeoutMs = (maxBytes: number) => 60_000 + Math.ceil(maxBytes / MiB) * 1000;
 /**
  * How long a guest gets to power off before it is killed. Unmounting writes out what the
  * guest still holds in memory, which with disks of gigabytes can be hundreds of megabytes
@@ -130,7 +142,11 @@ export function wantedDiskMiB(bot: Bot) { return bot.computer.diskMiB ?? DEFAULT
 const offline = { hostId: undefined, startedAt: undefined, idleSince: undefined, shutdownAt: undefined, leases: [] };
 const unavailable = () => new CoordinatorError("not_running", "The computer is not running on this server.");
 const foreign = (c: Computer) => new CoordinatorError("not_running", `The computer is hosted elsewhere (${c.hostId}).`);
-interface Host { session: string; at: number; pid?: number; namespace?: string }
+/**
+ * `token` is new with each write of the record, so a read can tell whether one particular write
+ * landed. `at` cannot: a wall clock that steps back can repeat it.
+ */
+interface Host { session: string; at: number; pid?: number; namespace?: string; token?: string }
 
 /**
  * A local disk's stamp names the snapshot it matches: its key and the object's etag. The key
@@ -143,12 +159,37 @@ function stampMatches(stamp: string, key: string, etag: string) {
   return second === undefined ? first === etag : first === key && second === etag;
 }
 
-/** Removes the working copies a process killed during a snapshot, a restore or a disk resize left beside `image`. */
-async function clearWorkingCopies(image: string) {
+/**
+ * At startup, a working copy that names no session (a snapshot's copy `snap_*`, a disk resize's
+ * `new-<pid>`, a marker's temporary `*.tmp`) is removed only when its computer's record, read just
+ * before, names no other host, and the copy's mtime is older than that read by more than this.
+ * Such copies are made only while the record names the host making them (a resize and a snapshot
+ * of a running guest come after its boot is recorded, and a snapshot's copy goes before the
+ * record says stopped), so a copy older than the read belongs to a host that has given the
+ * computer up, or to an earlier process of this host. The margin is for a copy another host made
+ * after the read, with an mtime stamped by a clock that runs behind this one (another host, or the
+ * server of a network volume): the host lease already fails when hosts' clocks disagree by its own
+ * 5 s margin (30 s for other hosts, 25 s for the watchdog), so the same bound is used. A copy with
+ * an mtime ahead of this clock, or one from an earlier process just before a quick restart, is kept
+ * until its computer next boots here.
+ */
+const workingCopySkewMs = 5000;
+
+/**
+ * Removes the working copies a process killed during a snapshot, a restore or a disk resize left
+ * beside `image`, but those `spare` (given the part of the name after the disk's) keeps.
+ */
+async function clearWorkingCopies(image: string, spare?: (suffix: string, path: string) => Promise<boolean>, stop?: () => boolean) {
   const prefix = basename(image) + ".";
   for (const name of await readdir(dirname(image))) {
+    if (stop?.()) return;
     const rest = name.slice(prefix.length);
-    if (name.startsWith(prefix) && !["etag", "generation", "saved"].includes(rest) && !/^claim-\w+$/.test(rest)) await rm(join(dirname(image), name), { force: true });
+    if (name.startsWith(prefix) && !["etag", "generation", "saved"].includes(rest) && !/^claim-\w+$/.test(rest)) {
+      const full = join(dirname(image), name);
+      if (spare && await spare(rest, full)) continue;
+      if (stop?.()) return;
+      await rm(full, { force: true });
+    }
   }
 }
 const generationFile = (image: string) => image + ".generation";
@@ -243,13 +284,27 @@ export class Coordinator implements ComputerCoordinator {
   private reserved = 0;
   private readonly admissions = new Map<string, { apply: Admission; reject(error: unknown): void }[]>();
   private closing = false;
+  /** Runs the sweep passes. */
   private timer?: NodeJS.Timeout;
+  /** Renews the host lease, from the claim on: startup's own work can take longer than the lease. */
+  private renewals?: NodeJS.Timeout;
   private watchdog?: NodeJS.Timeout;
   private fenced = false;
   /** The host record as this process last wrote it, so a renewal needs no read. */
   private host?: { data: Host; version: number };
-  private cycling = false;
+  private eventSweep?: Promise<void>;
+  private recoverySweep?: Promise<void>;
+  private maintenanceSweep?: Promise<void>;
+  private readonly deliveringEvents = new Map<string, Promise<void>>();
+  private readonly checkingHosts = new Map<string, Promise<{ alive: boolean; owner: Doc<Host> | null | undefined }>>();
+  private readonly recovering = new Map<string, Promise<void>>();
+  private readonly maintaining = new Map<string, Promise<void>>();
   private pulse?: Promise<void>;
+  /**
+   * Set when shutdown starts giving the host record up. Renewals keep arming the watchdog while
+   * shutdown halts guests (which can take longer than the lease), but none may arm it after this.
+   */
+  private released = false;
   private shutdownWork?: Promise<void>;
   /** Computers with an automatic image update queued or running. */
   private readonly updates = new Set<string>();
@@ -289,21 +344,35 @@ export class Coordinator implements ComputerCoordinator {
     this.closing = true;
     this.cancelBoots.abort();
     clearInterval(this.timer);
+    clearInterval(this.renewals);
     clearTimeout(this.watchdog);
     await Promise.all([...this.guests.values()].map(vm => vm.kill()));
   }
   // Writes on the version this process last wrote, so a takeover (or any other write) fails the
-  // condition. Only then is the record read: a write of ours that landed but reported an error
-  // leaves the session ours at a newer version, and anything else fences this process.
+  // condition. Only when that write is refused or unanswered is the record read: a write of ours
+  // that landed but reported an error leaves the session ours with this write's token, and anything
+  // else fences this process. Resolves true when the wall clock stepped forward during the write.
   private async renew() {
     const { ctx } = this;
+    // Fenced, or the record given up (or being given up) by shutdown or a failed start: another host
+    // may be taking this one's computers over, and no write may make the record look alive again.
+    if (this.fenced || this.released) throw unavailable();
     let at = ctx.now();
+    // The local lease runs on the monotonic clock from when its write was sent. Other hosts judge
+    // the record by `at` on their wall clocks, which this write cannot precede, so a step of this
+    // host's wall clock must neither cut the lease short nor stretch it past their 30 s.
+    let sent = performance.now();
+    let token = randomUUID();
     let stored: Doc<Host> | undefined;
+    /** The write failed without saying whether it landed. A refused condition says it did not. */
+    let unknown = false;
     if (this.host) {
       try {
-        stored = await ctx.docs.put(ws, this.hostKey, { ...this.host.data, at }, { condition: { version: this.host.version } });
+        stored = await ctx.docs.put(ws, this.hostKey, { ...this.host.data, at, token }, { condition: { version: this.host.version } });
       } catch (error) {
-        if (!(error instanceof ConditionFailedError)) throw error;
+        // Confirming now, not a sweep later, keeps a flaky store from running the watchdog out on a
+        // host whose writes land.
+        unknown = !(error instanceof ConditionFailedError);
       }
     }
     if (!stored) {
@@ -312,20 +381,68 @@ export class Coordinator implements ComputerCoordinator {
         await this.fence();
         throw unavailable();
       }
-      at = ctx.now();
-      stored = await ctx.docs.put(ws, this.hostKey, { ...record.data, at }, { condition: { version: record.version } });
+      if (unknown && record.data.token === token) {
+        // This very write, whose answer was lost. Writing again could only lose another answer.
+        stored = record;
+      } else {
+        if (this.fenced || this.released) throw unavailable();
+        at = ctx.now();
+        sent = performance.now();
+        token = randomUUID();
+        try {
+          stored = await ctx.docs.put(ws, this.hostKey, { ...record.data, at, token }, { condition: { version: record.version } });
+        } catch (error) {
+          // No answer to this write either: a read showing its token confirms it, as above. Without
+          // that, a store that keeps losing answers would never confirm a renewal that landed.
+          if (error instanceof ConditionFailedError) throw error;
+          const again = await ctx.docs.get<Host>(ws, this.hostKey);
+          if (again?.data.session !== this.session || again.data.token !== token) throw error;
+          stored = again;
+        }
+      }
     }
     this.host = { data: stored.data, version: stored.version };
     if (this.fenced) throw unavailable();
-    const remainingMs = Math.max(1, at + hostTimeout - 5000 - ctx.now());
+    // Shutdown has given the record up, or is giving it up: nothing may lengthen the lease now.
+    if (this.released) return false;
+    await this.armLease(sent);
+    return ctx.now() - at - (performance.now() - sent) > wallStepMs;
+  }
+  /**
+   * Arms this process's watchdog, and its guests', for the lease of a write of the host record sent
+   * at `sent` on the monotonic clock. A lease already run out (the answer came after a stall of the
+   * event loop) fences this process instead: its watchdog was due, and another host may take over.
+   */
+  private async armLease(sent: number) {
+    const remainingMs = hostTimeout - 5000 - (performance.now() - sent);
+    if (remainingMs <= 0) {
+      await this.fence();
+      throw unavailable();
+    }
     clearTimeout(this.watchdog);
     this.watchdog = setTimeout(() => {
-      void this.fence().catch(() => ctx.log("coordinator", "Could not terminate an unowned guest."));
+      void this.fence().catch(() => this.ctx.log("coordinator", "Could not terminate an unowned guest."));
     }, remainingMs).unref();
     this.provider.renewHostLease?.(remainingMs);
   }
   private heartbeatHost() {
-    this.pulse ??= this.renew().finally(() => { this.pulse = undefined; });
+    if (this.pulse) return this.pulse;
+    const began = performance.now();
+    this.pulse = (async () => {
+      // A forward step of the wall clock while the write was under way left `at` that much older to
+      // hosts reading that clock (other host ids on this machine), which take over at 30 s. Waiting
+      // for the next renewal would leave it so for up to 5 s more; one more write now puts it right.
+      if (await this.renew()) await this.renew();
+    })().finally(() => {
+      this.pulse = undefined;
+      // A renewal that took the whole gap made the timer skip ticks: waiting for the next one would
+      // send the next write up to 5 s late, so a store answering in 10-12.5 s would run the lease out
+      // although every write lands. Renew again at once instead; two writes in a row fit a lease up
+      // to 12.5 s each.
+      if (performance.now() - began >= renewEveryMs && !this.fenced && !this.released && !this.closing) {
+        void this.heartbeatHost().catch(() => this.ctx.log("coordinator", "Host heartbeat failed."));
+      }
+    });
     return this.pulse;
   }
   async initialize() {
@@ -344,30 +461,99 @@ export class Coordinator implements ComputerCoordinator {
       { type: "put", sk: sessionKey(this.session), data: {}, condition: "absent" },
     ];
     if (prior?.data.session) claim.push({ type: "delete", sk: sessionKey(prior.data.session) });
-    await ctx.docs.transact(ws, claim);
-    // A put raises the version by one. Should the store disagree, the first renewal's condition fails and it reads the record.
-    this.host = { data: JSON.parse(JSON.stringify(host)) as Host, version: (prior?.version ?? 0) + 1 };
-    await retryEvents(ctx);
-    const records: ComputerDoc[] = [];
-    for (const doc of await this.records()) records.push(await this.reconcile(doc));
-    // Copies left by a process killed mid-copy would otherwise stay until their computer next boots here.
-    const elsewhere = new Set(records.filter(d => d.data.hostId && d.data.hostId !== ctx.config.hostId).map(d => d.data.id));
-    const root = join(ctx.config.dataDir, "computers");
-    const folders = await readdir(root, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return [];
-      throw error;
-    });
-    for (const folder of folders) {
-      if (folder.isDirectory() && /^[\w.:-]+$/.test(folder.name) && !elsewhere.has(folder.name)) await clearWorkingCopies(this.path(folder.name));
-    }
-    this.timer = setInterval(() => {
-      void this.heartbeatHost().catch(() => ctx.log("coordinator", "Host heartbeat failed."));
-      if (!this.closing && !this.cycling) {
-        this.cycling = true;
-        void this.tick().catch(() => ctx.log("coordinator", "Computer maintenance failed."))
-          .finally(() => { this.cycling = false; });
+    // The first lease runs, like every renewal's, on the monotonic clock from when the claim was sent.
+    const sent = performance.now();
+    try {
+      try {
+        await ctx.docs.transact(ws, claim);
+        // A put raises the version by one. Should the store disagree, the first renewal's condition fails and it reads the record.
+        this.host = { data: JSON.parse(JSON.stringify(host)) as Host, version: (prior?.version ?? 0) + 1 };
+      } catch (error) {
+        // The answer was lost, not the claim: if the record names this session, the whole transaction landed.
+        if (error instanceof ConditionFailedError) throw error;
+        const record = await ctx.docs.get<Host>(ws, this.hostKey);
+        if (record?.data.session !== this.session) throw error;
+        this.host = { data: record.data, version: record.version };
       }
-    }, 5000).unref();
+      await this.armLease(sent);
+      // Renewals start with the claim: the work below reads and reconciles every computer record and
+      // may take longer than the lease on a slow store.
+      this.renewals = setInterval(() => {
+        void this.heartbeatHost().catch(() => ctx.log("coordinator", "Host heartbeat failed."));
+      }, renewEveryMs).unref();
+      await retryEvents(ctx);
+      if (this.fenced) throw unavailable();
+      for (const doc of await this.records()) {
+        // Fenced, another host may be recovering these records now.
+        if (this.fenced) throw unavailable();
+        await this.reconcile(doc);
+      }
+      // Copies left by a process killed mid-copy would otherwise stay until their computer next boots here.
+      const root = join(ctx.config.dataDir, "computers");
+      const folders = await readdir(root, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      });
+      // A restore downloads into `<disk>.<session>`. Another process on a shared data volume may be
+      // between that download and moving it into place, with nothing written to it for as long as
+      // it likes, so no age makes such a copy safe to remove. Its session does: a process registers
+      // its session before making any copy, and a session no longer registered gave its claim up or
+      // had it taken over, so its boot can no longer succeed and nothing it holds is lost.
+      const sessions = new Map<string, Promise<boolean>>();
+      const registered = (session: string) => {
+        let known = sessions.get(session);
+        if (!known) sessions.set(session, known = ctx.docs.get(ws, sessionKey(session)).then(doc => doc !== null && doc !== undefined));
+        return known;
+      };
+      for (const folder of folders) {
+        if (this.fenced) throw unavailable();
+        if (!folder.isDirectory() || !/^[\w.:-]+$/.test(folder.name)) continue;
+        const readAt = Date.now();
+        const current = await this.record(folder.name);
+        if (current?.data.hostId && current.data.hostId !== ctx.config.hostId) continue;
+        await clearWorkingCopies(this.path(folder.name), async (suffix, path) => {
+          if (/^host_\w+$/.test(suffix)) return suffix === this.session || await registered(suffix);
+          const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+            if (error.code === "ENOENT") return undefined;
+            throw error;
+          });
+          // The earlier of the two readings: a wall clock stepped back since the record was read
+          // would otherwise make a copy made just now look older than that read.
+          return !info || info.mtimeMs >= Math.min(readAt, Date.now()) - workingCopySkewMs;
+        }, () => this.fenced);
+      }
+      if (this.fenced) throw unavailable();
+      this.timer = setInterval(() => {
+        if (this.closing) return;
+        // Each sweep pass tracks its own in-flight work so a slow call in one does not hold the
+        // others back, while no kind runs two passes over the same work at once.
+        if (!this.eventSweep) {
+          void this.runPass("eventSweep", () => this.deliverEvents())
+            .catch(() => ctx.log("coordinator", "Computer event delivery failed."));
+        }
+        if (!this.recoverySweep) {
+          void this.runPass("recoverySweep", () => this.recover())
+            .catch(() => ctx.log("coordinator", "Computer recovery failed."));
+        }
+        if (!this.maintenanceSweep) {
+          void this.runPass("maintenanceSweep", () => this.maintain())
+            .catch(() => ctx.log("coordinator", "Computer maintenance failed."));
+        }
+      }, 5000).unref();
+    } catch (error) {
+      // Every failure from the claim on may follow a claim that landed: give it up.
+      this.closing = true;
+      this.released = true;
+      clearInterval(this.timer);
+      this.timer = undefined;
+      clearInterval(this.renewals);
+      this.renewals = undefined;
+      clearTimeout(this.watchdog);
+      this.watchdog = undefined;
+      await deadline(this.unregister(), 5000, "Timed out releasing the host claim after a failed start.")
+        .catch(() => ctx.log("coordinator", "Could not release the host claim after a failed start."));
+      throw error;
+    }
   }
   private records() { return queryAll<StoredComputer>(this.ctx.docs, ws, { prefix: "computer#" }); }
   private record(id: string) { return this.ctx.docs.get<StoredComputer>(ws, keys.computer(id)); }
@@ -459,28 +645,37 @@ export class Coordinator implements ComputerCoordinator {
   private save(doc: ComputerDoc, patch: Partial<StoredComputer>, type?: ComputerEvent["type"], detail?: string) {
     return transition(this.ctx, this.session, doc, patch, type ? [{ type, detail }] : []);
   }
-  private async reconcile(doc: ComputerDoc) {
+  private async reconcile(doc: ComputerDoc, knownOwner?: Doc<Host> | null) {
     const { ctx } = this;
-    const c = doc.data;
-    if (["stopped", "failed"].includes(c.state) || this.guests.has(c.id)) return doc;
-    const checks: TransactOp[] = [];
-    if (c.hostId && c.hostId !== ctx.config.hostId) {
-      const sk = "host#" + c.hostId;
-      const owner = await ctx.docs.get<Host>(ws, sk);
-      // A host that shut down cleanly empties its session and hosts nothing any more.
-      if (owner?.data.session && ctx.now() - owner.data.at < hostTimeout) return doc;
-      if (owner?.data.session) checks.push({ type: "delete", sk: sessionKey(owner.data.session) });
-      checks.push(owner
-        ? { type: "put", sk, data: { session: "", at: owner.data.at }, condition: { version: owner.version } }
-        : { type: "check", sk, condition: "absent" });
+    let current = doc;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const c = current.data;
+      if (["stopped", "failed"].includes(c.state) || this.guests.has(c.id)) return current;
+      const checks: TransactOp[] = [];
+      if (c.hostId && c.hostId !== ctx.config.hostId) {
+        const sk = "host#" + c.hostId;
+        const owner = attempt === 0 && knownOwner !== undefined ? knownOwner : await ctx.docs.get<Host>(ws, sk);
+        // A host that shut down cleanly empties its session and hosts nothing any more.
+        if (owner?.data.session && ctx.now() - owner.data.at < hostTimeout) return current;
+        if (owner?.data.session) {
+          checks.push({ type: "delete", sk: sessionKey(owner.data.session) });
+          checks.push({ type: "put", sk, data: { session: "", at: owner.data.at }, condition: { version: owner.version } });
+        } else {
+          checks.push(owner
+            ? { type: "check", sk, condition: { version: owner.version } }
+            : { type: "check", sk, condition: "absent" });
+        }
+      }
+      try {
+        return await transition(ctx, this.session, current, { ...offline, state: "stopped" },
+          [{ type: "stopped", detail: "Recovered an abandoned computer." }], checks);
+      } catch (error) {
+        if (!(error instanceof ConditionFailedError)) throw error;
+        current = await this.required(c.id);
+        if (this.closing || !await ctx.docs.get(ws, sessionKey(this.session))) return current;
+      }
     }
-    try {
-      return await transition(ctx, this.session, doc, { ...offline, state: "stopped" },
-        [{ type: "stopped", detail: "Recovered an abandoned computer." }], checks);
-    } catch (error) {
-      if (!(error instanceof ConditionFailedError)) throw error;
-      return this.required(c.id);
-    }
+    return current;
   }
   private async seed(bot: Bot) {
     const id = computerIdForBot(bot.id);
@@ -499,12 +694,15 @@ export class Coordinator implements ComputerCoordinator {
         state: "stopped", leases: [], distro: bot.computer.distro, memoryMiB: bot.computer.memoryMiB, createdAt: now, updatedAt: now };
       try {
         await this.ctx.docs.transact(ws, [
+          { type: "check", sk: sessionKey(this.session), condition: "exists" },
           { type: "put", sk: recordsRevision, data: {}, condition: revision ? { version: revision.version } : "absent" },
           { type: "put", sk: keys.computer(id), data, condition: "absent" },
         ]);
         return this.required(id);
       } catch (error) {
-        if (!(error instanceof ConditionFailedError) || attempt >= 9) throw error;
+        if (!(error instanceof ConditionFailedError)) throw error;
+        if (this.closing || !await this.ctx.docs.get(ws, sessionKey(this.session))) throw unavailable();
+        if (attempt >= 9) throw error;
         await new Promise(resolve => setTimeout(resolve, Math.random() * 5 * 2 ** attempt));
       }
     }
@@ -863,14 +1061,20 @@ export class Coordinator implements ComputerCoordinator {
     const now = this.ctx.now();
     return this.save(doc, { ...await this.idleFields(doc, policy, now), lastActivityAt: now }, "idle");
   }
+  /** Whether `guest` is still the live guest for `id` (neither fenced, replaced, nor already exited). */
+  private async guestAlive(id: string, guest: Guest) {
+    if (this.closing || this.guests.get(id) !== guest) return false;
+    const alive = Symbol("alive");
+    return await Promise.race([guest.exited, Promise.resolve(alive)]) === alive;
+  }
   // Join overlapping requests before boot. All waiters see the same boot failure,
   // and the first leases are committed before the computer becomes evictable.
-  private admit<T>(botId: string, finish: (doc: ComputerDoc, policy: CoordinatorPolicy) => Promise<T>) {
+  private admit<T>(botId: string, finish: (doc: ComputerDoc, policy: CoordinatorPolicy, guest: Guest) => Promise<T>) {
     const id = computerIdForBot(botId);
     return new Promise<T>((resolve, reject) => {
       const request = {
-        apply: async (doc: ComputerDoc, policy: CoordinatorPolicy) => {
-          try { resolve(await finish(doc, policy)); } catch (error) { reject(error); }
+        apply: async (doc: ComputerDoc, policy: CoordinatorPolicy, guest: Guest) => {
+          try { resolve(await finish(doc, policy, guest)); } catch (error) { reject(error); }
         },
         reject,
       };
@@ -885,8 +1089,11 @@ export class Coordinator implements ComputerCoordinator {
           this.admissions.delete(id);
           for (const waiter of requests) {
             const doc = await this.required(id);
-            this.local(doc);
-            await waiter.apply(doc, policy);
+            // A fence or unexpected exit meanwhile ended the guest: nothing is granted on it.
+            if (this.closing) throw unavailable();
+            const guest = this.local(doc);
+            if (!await this.guestAlive(id, guest)) throw unavailable();
+            await waiter.apply(doc, policy, guest);
           }
         } catch (error) {
           if (this.admissions.get(id) === requests) this.admissions.delete(id);
@@ -897,16 +1104,18 @@ export class Coordinator implements ComputerCoordinator {
   }
   // Bots that start their computer on every turn call this often: a computer that is already up costs no writes.
   start(botId: string) {
-    return this.admit(botId, async (doc, policy) => {
+    return this.admit(botId, async (doc, policy, guest) => {
       if (!doc.data.leases.length && doc.data.state !== "idle") doc = await this.idle(doc, policy);
-      return this.view(doc.data);
+      const view = await this.view(doc.data);
+      if (!await this.guestAlive(doc.data.id, guest)) throw unavailable();
+      return view;
     });
   }
   async acquire(botId: string, options: { holder: string; ttlSeconds?: number }) {
     if (options.ttlSeconds !== undefined && (!Number.isFinite(options.ttlSeconds * 1000) || options.ttlSeconds <= 0)) {
       throw new Error("Lease duration must be positive.");
     }
-    return this.admit(botId, async (doc, policy) => {
+    return this.admit(botId, async (doc, policy, guest) => {
       // A holder may ask for less than the policy's lease, never more: longer work renews with heartbeats.
       const ttl = Math.min(options.ttlSeconds ?? policy.leaseTtlSeconds, policy.leaseTtlSeconds) * 1000;
       if (doc.data.leases.length >= maxLeases) {
@@ -917,6 +1126,8 @@ export class Coordinator implements ComputerCoordinator {
       // Whoever holds a lease can change the disk, so the last snapshot no longer holds all of it.
       await this.save(doc, { state: "busy", leases: [...doc.data.leases, lease], idleSince: undefined, shutdownAt: undefined,
         lastActivityAt: at, snapshotCurrent: false }, "leased");
+      // Fenced or the guest exited on its own while the lease was written: nothing is handed out on it.
+      if (!await this.guestAlive(doc.data.id, guest)) throw unavailable();
       return this.handle(doc.data.id, lease, ttl);
     });
   }
@@ -959,6 +1170,7 @@ export class Coordinator implements ComputerCoordinator {
       exec: (command, options = {}) => activity(vm => vm.exec(command, { ...options, timeoutMs: Math.min(options.timeoutMs ?? 60_000, maxExecMs) })),
       readFile: path => activity(vm => vm.readFile(path)),
       writeFile: (path, content) => activity(vm => vm.writeFile(path, content)),
+      storeFile: (path, key, options) => activity(vm => this.storeFile(id, vm, path, key, options)),
       heartbeat: () => this.serial(id, async () => {
         const { doc } = await leased();
         const until = this.ctx.now() + ttl;
@@ -978,6 +1190,31 @@ export class Coordinator implements ComputerCoordinator {
           leases.length ? [{ type: "released" }] : [{ type: "released" }, { type: "idle" }]);
       }),
     };
+  }
+  /**
+   * A guest file as an object. It is copied out to a file beside the disk first: the object
+   * store takes a stream of known good bytes, and a copy that fails half way stores nothing.
+   * A copy left by a killed process is one of the working copies cleared at the next start.
+   */
+  private async storeFile(id: string, guest: Guest, path: string, key: string, options: StoreFileOptions) {
+    const { maxBytes, contentType, metadata } = options;
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error("A stored file needs a size limit.");
+    // The copy and, where objects share the data volume, the object itself.
+    const release = await this.reserveSpace(2 * maxBytes, "Sharing a file");
+    const copy = `${this.path(id)}.export-${newId("exp", this.ctx.now())}`;
+    try {
+      await guest.exportFile(path, copy, { maxBytes, timeoutMs: exportTimeoutMs(maxBytes) });
+      const file = await open(copy, "r");
+      try {
+        const body = Readable.toWeb(file.createReadStream({ autoClose: false })) as ReadableStream<Uint8Array>;
+        return await this.ctx.objects.put(key, body, { ifAbsent: true, ...(contentType ? { contentType } : {}), ...(metadata ? { metadata } : {}) });
+      } finally {
+        await file.close();
+      }
+    } finally {
+      await rm(copy, { force: true });
+      release();
+    }
   }
   private async expire(doc: ComputerDoc, policy: CoordinatorPolicy) {
     const now = this.ctx.now();
@@ -1140,12 +1377,25 @@ export class Coordinator implements ComputerCoordinator {
    */
   remove(id: string) {
     return this.serial(id, async () => {
+      if (this.closing) throw unavailable();
       if (this.guests.has(id) || this.booting.has(id)) return;
       const doc = await this.record(id);
       if (doc) {
         if (doc.data.state !== "stopped" && doc.data.state !== "failed") return;
-        await this.ctx.docs.delete(doc.pk, doc.sk, { condition: { version: doc.version } });
+        try {
+          await this.ctx.docs.transact(doc.pk, [
+            { type: "check", sk: sessionKey(this.session), condition: "exists" },
+            { type: "delete", sk: doc.sk, condition: { version: doc.version } },
+          ]);
+        } catch (error) {
+          if (error instanceof ConditionFailedError && (this.closing || !await this.ctx.docs.get(ws, sessionKey(this.session)))) {
+            throw unavailable();
+          }
+          throw error;
+        }
         if (doc.data.lastSnapshot) await this.ctx.objects.delete(doc.data.lastSnapshot.key);
+      } else if (this.closing || !await this.ctx.docs.get(ws, sessionKey(this.session))) {
+        throw unavailable();
       }
       // Snapshots an interrupted upload or replacement left behind.
       let cursor: string | undefined;
@@ -1479,24 +1729,154 @@ export class Coordinator implements ComputerCoordinator {
     }
     return computerView((await this.save(doc, { ...offline, state: "stopped" }, "stopped")).data);
   }
+  private runPass(slot: "eventSweep" | "recoverySweep" | "maintenanceSweep", fn: () => Promise<void>) {
+    this[slot] ??= fn().finally(() => { this[slot] = undefined; });
+    return this[slot];
+  }
+  /**
+   * One renewal and one full sweep (staged events, silent-host recovery and local maintenance),
+   * as the timer runs them. The renewal runs alongside the sweep, so a slow store answering it
+   * does not hold back staged events or the recovery of silent hosts' computers; every write the
+   * sweep makes is fenced by this process's session key either way. Only a fence fails it: a
+   * renewal that failed otherwise is tried again next sweep.
+   */
   async tick() {
     if (this.closing) return;
-    await this.heartbeatHost();
-    await retryEvents(this.ctx);
-    // Runs whether or not any computer is live, so expired backups go on a quiet server too.
-    if (this.backupBucket && this.ctx.now() - this.lastBackupSweep >= backupSweepMs) {
-      this.lastBackupSweep = this.ctx.now();
-      void this.expireBackups(allBackupsPrefix)
-        .catch(error => this.ctx.log("coordinator", "could not delete expired pre-update backups", { error: error instanceof Error ? error.message : String(error) }));
+    // A pass the timer started does not wait for the work it hands out; this one does, after it.
+    const full = async (slot: "eventSweep" | "recoverySweep" | "maintenanceSweep", fn: () => Promise<void>) => {
+      await this[slot]?.catch(() => {});
+      return this.runPass(slot, fn);
+    };
+    const [renewed, events, recovered, maintained] = await Promise.allSettled([
+      this.heartbeatHost(),
+      full("eventSweep", () => this.deliverEvents(true)),
+      full("recoverySweep", () => this.recover(true)),
+      full("maintenanceSweep", () => this.maintain(true)),
+    ]);
+    if (renewed.status === "rejected" && this.fenced) throw renewed.reason;
+    for (const part of [events, recovered, maintained]) {
+      if (part.status === "rejected") throw part.reason;
     }
-    // A computer being updated is left to its update, which can take minutes; the next pass sees it.
-    const live = (await this.records()).filter(({ data }) => data.state !== "stopped" && data.state !== "failed" && !this.updating.has(data.id));
-    if (!live.length) return;
-    const policy = await this.getPolicy();
-    const results = await Promise.allSettled(live.map(({ data: { id } }) => this.serial(id, async () => {
+  }
+  private async deliverEvents(wait = false) {
+    if (this.closing) return;
+    const staged = await stagedEvents(this.ctx);
+    if (this.closing || !staged.length) return;
+    const tasks: Promise<void>[] = [];
+    for (const { data: event } of staged) {
+      let work = this.deliveringEvents.get(event.id);
+      if (!work) {
+        work = deliverEvent(this.ctx, event)
+          .catch(() => this.ctx.log("coordinator", "Computer event delivery will be retried."))
+          .finally(() => { this.deliveringEvents.delete(event.id); });
+        this.deliveringEvents.set(event.id, work);
+      }
+      if (wait) tasks.push(work);
+    }
+    if (wait) await Promise.all(tasks);
+  }
+  private checkHost(hostId: string, fence: boolean) {
+    const existing = this.checkingHosts.get(hostId);
+    if (existing) return existing;
+    const work = (async () => {
+      const sk = "host#" + hostId;
+      let owner = await this.ctx.docs.get<Host>(ws, sk);
+      if (this.closing) return { alive: true, owner };
+      if (owner?.data.session && this.ctx.now() - owner.data.at < hostTimeout) return { alive: true, owner };
+      // When several computers share one silent host, fence the host record once before fanning out
+      // so every computer's transition checks the same emptied version and succeeds in the same sweep.
+      if (fence && owner?.data.session) {
+        try {
+          await this.ctx.docs.transact(ws, [
+            { type: "check", sk: sessionKey(this.session), condition: "exists" },
+            { type: "delete", sk: sessionKey(owner.data.session) },
+            { type: "put", sk, data: { session: "", at: owner.data.at }, condition: { version: owner.version } },
+          ]);
+          owner = { ...owner, data: { session: "", at: owner.data.at }, version: owner.version + 1 };
+        } catch (error) {
+          if (!(error instanceof ConditionFailedError)) throw error;
+          if (this.closing || !await this.ctx.docs.get(ws, sessionKey(this.session))) return { alive: true, owner: undefined };
+          owner = await this.ctx.docs.get<Host>(ws, sk);
+          if (owner?.data.session && this.ctx.now() - owner.data.at < hostTimeout) return { alive: true, owner };
+        }
+      }
+      return { alive: false, owner };
+    })().finally(() => { this.checkingHosts.delete(hostId); });
+    this.checkingHosts.set(hostId, work);
+    return work;
+  }
+  private recoverComputer(id: string, hostId?: string, owner?: Doc<Host> | null) {
+    const existing = this.recovering.get(id);
+    if (existing) return existing;
+    if (this.closing || this.guests.has(id) || this.booting.has(id) || this.queues.has(id)) return Promise.resolve();
+    const work = this.serial(id, async () => {
+      if (this.closing || this.guests.has(id) || this.booting.has(id)) return;
+      const doc = await this.record(id);
+      if (doc) await this.reconcile(doc, hostId !== undefined && doc.data.hostId === hostId ? owner : undefined);
+    }).finally(() => { this.recovering.delete(id); });
+    this.recovering.set(id, work);
+    return work;
+  }
+  private async recover(wait = false) {
+    if (this.closing) return;
+    // Skip computers running, booting, updating, or with local work (such as a stop upload) already
+    // queued here so a slow local operation does not stall recovery.
+    const stale = (await this.records()).filter(({ data }) =>
+      data.state !== "stopped" && data.state !== "failed"
+      && !this.updating.has(data.id) && !this.guests.has(data.id) && !this.booting.has(data.id)
+      && (this.recovering.has(data.id) ? wait : !this.queues.has(data.id)));
+    if (this.closing || !stale.length) return;
+    const localOrUnowned: string[] = [];
+    const byHost = new Map<string, string[]>();
+    for (const { data } of stale) {
+      if (data.hostId && data.hostId !== this.ctx.config.hostId) {
+        const list = byHost.get(data.hostId) ?? [];
+        list.push(data.id);
+        byHost.set(data.hostId, list);
+      } else {
+        localOrUnowned.push(data.id);
+      }
+    }
+    const tasks: Promise<void>[] = [];
+    for (const id of localOrUnowned) {
+      if (!wait && this.recovering.has(id)) continue;
+      const work = this.recoverComputer(id);
+      if (wait) tasks.push(work);
+      else void work.catch(() => this.ctx.log("coordinator", "Computer recovery failed."));
+    }
+    for (const [hostId, ids] of byHost) {
+      const pendingIds = wait ? ids : ids.filter(id => !this.recovering.has(id));
+      if (!pendingIds.length) continue;
+      if (!wait && this.checkingHosts.has(hostId)) continue;
+      const hostWork = this.checkHost(hostId, pendingIds.length > 1).then(async ({ alive, owner }) => {
+        if (alive || this.closing) return;
+        const perComputer = pendingIds.map(id => {
+          const work = this.recoverComputer(id, hostId, owner);
+          if (!wait) void work.catch(() => this.ctx.log("coordinator", "Computer recovery failed."));
+          return work;
+        });
+        if (wait) {
+          const results = await Promise.allSettled(perComputer);
+          const failed = results.find(r => r.status === "rejected");
+          if (failed) throw failed.reason;
+        }
+      });
+      if (wait) tasks.push(hostWork);
+      else void hostWork.catch(() => this.ctx.log("coordinator", "Computer recovery failed."));
+    }
+    if (wait && tasks.length) {
+      const results = await Promise.allSettled(tasks);
+      const failed = results.find(r => r.status === "rejected");
+      if (failed) throw failed.reason;
+    }
+  }
+  private maintainComputer(id: string, policy: CoordinatorPolicy) {
+    const existing = this.maintaining.get(id);
+    if (existing) return existing;
+    const work = this.serial(id, async () => {
       if (this.closing) return;
-      let doc = await this.required(id);
-      if (!this.guests.has(id)) { await this.reconcile(doc); return; }
+      let doc = await this.record(id);
+      if (!doc || !this.guests.has(id)) return;
       if (doc.data.hostId !== this.ctx.config.hostId) {
         await this.guests.get(id)!.kill();
         this.guests.delete(id);
@@ -1521,9 +1901,41 @@ export class Coordinator implements ComputerCoordinator {
       } else if (policy.autoUpdateIdle) {
         await this.autoUpdate(doc, policy);
       }
-    })));
-    const failed = results.find(r => r.status === "rejected");
-    if (failed) throw failed.reason;
+    }).finally(() => { this.maintaining.delete(id); });
+    this.maintaining.set(id, work);
+    return work;
+  }
+  private async maintain(wait = false) {
+    if (this.closing) return;
+    // Runs whether or not any computer is live, so expired backups go on a quiet server too.
+    if (this.backupBucket && this.ctx.now() - this.lastBackupSweep >= backupSweepMs) {
+      this.lastBackupSweep = this.ctx.now();
+      void this.expireBackups(allBackupsPrefix)
+        .catch(error => this.ctx.log("coordinator", "could not delete expired pre-update backups", { error: error instanceof Error ? error.message : String(error) }));
+    }
+    // A computer being updated is left to its update, which can take minutes; the next pass sees it.
+    const local = [...this.guests.keys()].filter(id => !this.updating.has(id) && (wait || !this.maintaining.has(id)));
+    if (!local.length) return;
+    const toStart = local.filter(id => !this.maintaining.has(id));
+    const policy = toStart.length ? await this.getPolicy() : undefined;
+    if (this.closing) return;
+    const tasks: Promise<void>[] = [];
+    for (const id of local) {
+      const existing = this.maintaining.get(id);
+      if (existing) {
+        if (wait) tasks.push(existing);
+        continue;
+      }
+      if (!this.guests.has(id)) continue;
+      const work = this.maintainComputer(id, policy!);
+      if (wait) tasks.push(work);
+      else void work.catch(() => this.ctx.log("coordinator", "Computer maintenance failed."));
+    }
+    if (wait && tasks.length) {
+      const results = await Promise.allSettled(tasks);
+      const failed = results.find(r => r.status === "rejected");
+      if (failed) throw failed.reason;
+    }
   }
   /**
    * Records that shutdown ran out of time for this computer: its halt may still be running,
@@ -1550,6 +1962,34 @@ export class Coordinator implements ComputerCoordinator {
       }
     }
   }
+  /** Gives the host record up, if it still names this session. Only once `released` is set. */
+  private async unregister() {
+    // A renewal under way usually answers soon, and waiting for it spares the write below a
+    // condition failure. One that hangs must not keep the record claimed: its write is
+    // conditioned on a version the emptied record leaves behind, and it arms nothing now.
+    const pulse = this.pulse;
+    if (pulse) {
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([pulse.catch(() => {}), new Promise<void>(resolve => { timer = setTimeout(resolve, 2000); })]);
+      clearTimeout(timer);
+    }
+    // A renewal landing between the read and the write fails the write's condition; read again.
+    for (let attempt = 0; ; attempt++) {
+      const marker = await this.ctx.docs.get<Host>(ws, this.hostKey);
+      if (marker?.data.session !== this.session) return;
+      try {
+        // Emptied rather than deleted, so its version only ever rises: a renewal conditioned on
+        // a version a stalled process remembers can never match a later claim's record.
+        await this.ctx.docs.transact(ws, [
+          { type: "put", sk: this.hostKey, data: { session: "", at: marker.data.at }, condition: { version: marker.version } },
+          { type: "delete", sk: sessionKey(this.session) },
+        ]);
+        return;
+      } catch (error) {
+        if (!(error instanceof ConditionFailedError) || attempt === 2) throw error;
+      }
+    }
+  }
   shutdown() {
     this.closing = true;
     this.cancelBoots.abort();
@@ -1569,18 +2009,21 @@ export class Coordinator implements ComputerCoordinator {
         }
       }));
       clearInterval(this.timer);
-      const unregister = async () => {
-        await this.pulse;
-        const marker = await this.ctx.docs.get<Host>(ws, this.hostKey);
-        // Emptied rather than deleted, so its version only ever rises: a renewal conditioned on
-        // a version a stalled process remembers can never match a later claim's record.
-        if (marker?.data.session === this.session) await this.ctx.docs.transact(ws, [
-          { type: "put", sk: this.hostKey, data: { session: "", at: marker.data.at }, condition: { version: marker.version } },
-          { type: "delete", sk: sessionKey(this.session) },
-        ]);
-      };
-      try { await deadline(unregister(), 5000, "Timed out unregistering the computer host."); }
-      finally { clearTimeout(this.watchdog); }
+      clearInterval(this.renewals);
+      this.released = true;
+      // Sweep work still under way (the timer starts no more once closing): the stores close after
+      // shutdown, so wait for it, bounded alongside unregistering. Passes guard only their listing
+      // reads; the work on each event, host and computer is tracked per item.
+      const passes = Promise.allSettled([this.eventSweep, this.recoverySweep, this.maintenanceSweep,
+        ...this.deliveringEvents.values(), ...this.checkingHosts.values(), ...this.recovering.values(), ...this.maintaining.values()]);
+      let passTimer: NodeJS.Timeout | undefined;
+      const passesDone = Promise.race([passes, new Promise<void>(resolve => { passTimer = setTimeout(resolve, 5000); })])
+        .finally(() => clearTimeout(passTimer));
+      try { await deadline(this.unregister(), 5000, "Timed out unregistering the computer host."); }
+      finally {
+        clearTimeout(this.watchdog);
+        await passesDone;
+      }
       const failed = results.find(r => r.status === "rejected");
       if (failed) throw failed.reason;
     })();

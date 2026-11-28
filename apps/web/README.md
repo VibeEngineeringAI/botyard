@@ -172,6 +172,9 @@ dropped (the server stores user messages under its own ids, so those are matched
 `/api/conversations/:id/approvals`; the continuation, group follow-ups and "X is working…" rows arrive as live events.
 Tool parts are classified in `features/chat/tools.ts` (`computer_exec`, `computer_read_file`/`write_file`,
 `message_bot`, `load_skill`/`read_skill_file`, `mcp_<server>__<tool>`, anything else generic).
+A finished `computer_share_file` call is a `SharedFile`: a `<video>`/`<audio>` player and a download link that load
+`/api/conversations/:id/files/:fileId` themselves, so a large file streams and seeks. That needs the session cookie:
+where the session is a bearer token (the apps, another API address) it shows the name and says to open a browser.
 
 ## Sending while a bot answers
 
@@ -227,6 +230,7 @@ sign-in and first-run screens, `sso=1` to offer single sign-on). The fixtures ca
 created by the admin and Juno by the member, routines belong to three people, computers reach members with `in-use`
 holders, and the Launch room has a message from Sam with a remote image. The tab then runs against a fake API (`src/dev/fixtures.ts`) until closed.
 `to=/usage%3Fby%3Dbot%26range%3D7d%26open%3Db_atlas` opens the Usage page on a made-up year of calls
+`to=/chats/c_pike` shows files a bot shared (the fake API passes that route to the dev server's proxy).
 (`src/dev/usageFixtures.ts`: one model with reported costs, two estimated from published prices, one with no price);
 `to=/models/profiles` lists profiles at a published price, at the admin's own and with none.
 The fixtures route and data are imported only under `import.meta.env.DEV`, so they are not in `dist/`.

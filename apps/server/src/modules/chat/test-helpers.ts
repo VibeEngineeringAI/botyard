@@ -14,6 +14,7 @@ import {
   type InstalledMcpServer,
   type InstalledSkill,
   type Message,
+  type ObjectStore,
   type Provider,
   type Viewer,
   type WorkspaceEvent,
@@ -153,6 +154,8 @@ export interface FakeComputer extends ComputerCoordinator {
   leasesHeld: number;
   exec: (command: string) => Promise<ExecResult> | ExecResult;
   files: Map<string, Uint8Array>;
+  /** Where storeFile puts files. Set it to the test app's object store. */
+  objects?: ObjectStore;
   acquireDelayMs: number;
   releaseDelayMs: number;
   execGate?: Promise<void>;
@@ -168,6 +171,7 @@ export function fakeCoordinator(): FakeComputer {
     /** When set, every exec waits for it. */
     execGate: undefined as Promise<void> | undefined,
     files: new Map<string, Uint8Array>(),
+    objects: undefined as ObjectStore | undefined,
     exec: (command: string): ExecResult => ({ stdout: `ran: ${command}\n`, stderr: "", exitCode: 0, timedOut: false }),
     async acquire(botId: string, options: { holder: string }): Promise<ComputerHandle> {
       fake.log.push(`acquire ${botId} ${options.holder}`);
@@ -189,6 +193,14 @@ export function fakeCoordinator(): FakeComputer {
           const value = fake.files.get(path);
           if (value === undefined) throw new Error("The file does not exist.");
           return value;
+        },
+        storeFile: async (path, key, { maxBytes, contentType, metadata }) => {
+          fake.log.push(`store ${path}`);
+          const value = fake.files.get(path);
+          if (value === undefined) throw new Error("Could not read the file. Choose a regular file that the computer's user can read.");
+          if (value.byteLength > maxBytes) throw new Error("The file is larger than the limit for one shared file.");
+          if (!fake.objects) throw new Error("The fake computer has no object store.");
+          return fake.objects.put(key, value, { ifAbsent: true, ...(contentType ? { contentType } : {}), ...(metadata ? { metadata } : {}) });
         },
         heartbeat: async () => {
           fake.heartbeats++;

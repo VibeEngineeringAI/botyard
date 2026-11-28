@@ -19,20 +19,23 @@ async function append(ctx: AppContext, pk: string, event: ComputerEvent) {
 
 // Each event goes to the workspace log and to its computer's own log, so one
 // computer's events are read without scanning everyone's.
-async function deliver(ctx: AppContext, event: ComputerEvent) {
+export async function deliverEvent(ctx: AppContext, event: ComputerEvent) {
   const fresh = await append(ctx, keys.computerEvents, event);
   await append(ctx, keys.computerEventsOf(event.computerId), event);
   if (fresh) ctx.events.publish({ type: "computer.event", event });
   await ctx.docs.delete(keys.workspace, pendingPrefix + event.id);
 }
 
+export function stagedEvents(ctx: AppContext) {
+  return queryAll<ComputerEvent>(ctx.docs, keys.workspace, { prefix: pendingPrefix });
+}
+
 export async function retryEvents(ctx: AppContext) {
-  for (const doc of await queryAll<ComputerEvent>(ctx.docs, keys.workspace, { prefix: pendingPrefix })) {
-    try { await deliver(ctx, doc.data); }
-    catch {
-      ctx.log("coordinator", "Computer event delivery will be retried.");
-      return;
-    }
+  const docs = await stagedEvents(ctx);
+  if (!docs.length) return;
+  const results = await Promise.allSettled(docs.map(doc => deliverEvent(ctx, doc.data)));
+  if (results.some(r => r.status === "rejected")) {
+    ctx.log("coordinator", "Computer event delivery will be retried.");
   }
 }
 
@@ -60,7 +63,7 @@ export async function transition<C extends Computer>(ctx: AppContext, session: s
     ctx.events.publish({ type: "computer.changed", computerId: data.id, state: data.state });
   }
   for (const event of events) {
-    try { await deliver(ctx, event); }
+    try { await deliverEvent(ctx, event); }
     catch { ctx.log("coordinator", "Computer event delivery will be retried."); }
   }
   return { ...doc, data, version: doc.version + 1, updatedAt: now };

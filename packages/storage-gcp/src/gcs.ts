@@ -11,11 +11,14 @@ import {
   encodeCursor,
   normalizeMetadata,
   type ObjectBody,
+  type ObjectGetOptions,
   type ObjectInfo,
   type ObjectListOptions,
   type ObjectPutOptions,
+  type ObjectRange,
   type ObjectStore,
   readAll,
+  resolveObjectRange,
   StorageError,
 } from "@botyard/core";
 import { status, storageFailure } from "./errors.ts";
@@ -121,17 +124,23 @@ export class GcsObjectStore implements ObjectStore {
     }
   }
 
-  async get(key: string): Promise<ObjectBody | null> {
+  async get(key: string, options: ObjectGetOptions = {}): Promise<ObjectBody | null> {
+    const file = this.file(key);
+    const { range } = options;
+    // An invalid range is refused before any request, so also for a missing object.
+    if (range) resolveObjectRange(range, 0);
     if (this.xmlEndpoint) {
-      const file = this.file(key);
       // XML GET includes object headers and custom metadata alongside the bytes.
-      // Keep the SDK's authenticated, checksum-verified streaming download.
+      // Keep the SDK's authenticated, checksum-verified streaming download. Cloud Storage's
+      // checksums cover the whole object, so the SDK verifies whole reads only, never a range.
       const uri = `${this.xmlEndpoint}/${encodeURIComponent(this.bucket.name)}/${encodeURIComponent(file.name)}`;
       file.interceptors.push({ request: opts => {
         const { alt, ...qs } = opts.qs ?? {};
         return { ...opts, uri, qs, gzip: false };
       } });
-      const stream = file.createReadStream({ decompress: false });
+      // Cloud Storage clamps an end past the object itself.
+      const span = range && { start: range.start, end: range.end };
+      const stream = file.createReadStream({ decompress: false, ...span });
       const response = once(stream, "response");
       const download = downloadBody(stream);
       try {
@@ -140,7 +149,13 @@ export class GcsObjectStore implements ObjectStore {
           stream.destroy();
           return null;
         }
-        if (res.statusCode !== 200) throw new Error("Unexpected Cloud Storage download response.");
+        // A start at or past the end (any range of an empty object) is answered with 416, or the
+        // range is passed over with 200. Neither holds the range, so it is read against the metadata.
+        if (range && (res.statusCode === 416 || res.statusCode === 200)) {
+          stream.destroy();
+          return this.pinned(key, range);
+        }
+        if (res.statusCode !== (range ? 206 : 200)) throw new Error("Unexpected Cloud Storage download response.");
         const headers = res.headers;
         const generation = headers["x-goog-generation"];
         if (typeof generation !== "string") throw new Error("Cloud Storage omitted the object generation.");
@@ -150,7 +165,10 @@ export class GcsObjectStore implements ObjectStore {
         if (cached && cached.info.etag === generation && cached.metageneration === metageneration) {
           info = { ...cached.info, metadata: { ...cached.info.metadata } };
         } else {
-          const size = Number(headers["content-length"]);
+          // Content-Length counts the bytes of a range; the object's size is the total in `bytes 0-9/200`.
+          const size = Number(range
+            ? /^bytes \d+-\d+\/(\d+)$/.exec(headers["content-range"] ?? "")?.[1]
+            : headers["content-length"]);
           const updatedAt = Date.parse(headers["last-modified"] ?? "");
           // HTTP strips surrounding whitespace from metadata values. For a cold
           // object with custom metadata use the exact values from that generation.
@@ -172,11 +190,21 @@ export class GcsObjectStore implements ObjectStore {
       }
     }
     // Custom JSON endpoints, including the emulator, need a generation-pinned media read.
+    return this.pinned(key, range);
+  }
+
+  private async pinned(key: string, range?: ObjectRange): Promise<ObjectBody | null> {
     const info = await this.head(key);
     if (!info) return null;
+    const span = range && resolveObjectRange(range, info.size);
+    if (span === null) {
+      const body = new ReadableStream<Uint8Array>({ start: controller => controller.close() });
+      return { ...info, body, bytes: async () => new Uint8Array() };
+    }
     // Pin the download so a concurrent overwrite cannot mix metadata and bytes.
     const file = this.bucket.file(this.prefix + key, { generation: info.etag });
-    return { ...info, ...downloadBody(file.createReadStream({ decompress: false })) };
+    // A range is not checksum-verified: Cloud Storage's checksums cover the whole object.
+    return { ...info, ...downloadBody(file.createReadStream({ decompress: false, ...span })) };
   }
 
   async delete(key: string) {

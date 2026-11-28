@@ -125,6 +125,82 @@ it("uploads an unknown-length stream with snapshot-sized parts", async () => {
   client.destroy();
 });
 
+describe("S3 ranged reads", () => {
+  const object = { LastModified: new Date(1000), ETag: '"e"', ContentType: "text/plain" };
+  const part = (text: string, total: number, start = 0) => ({
+    ...object, ContentLength: text.length, ContentRange: `bytes ${start}-${start + text.length - 1}/${total}`,
+    Body: { transformToWebStream: () => new Blob([text]).stream() },
+  });
+  const unsatisfiable = { name: "InvalidRange", $metadata: { httpStatusCode: 416 } };
+  function stub() {
+    const client = new S3Client({});
+    const send = vi.fn();
+    vi.spyOn(client, "send").mockImplementation(send);
+    const names = () => send.mock.calls.map(([cmd]) => cmd.constructor.name);
+    return { send, names, store: new S3ObjectStore({ bucket: "objects", prefix: "root", client }) };
+  }
+
+  it("asks for the bytes alone and reports the size of the whole object", async () => {
+    const { send, store } = stub();
+    send.mockResolvedValueOnce(part("234", 10, 2)).mockResolvedValueOnce(part("789", 10, 7));
+    const got = await store.get("a", { range: { start: 2, end: 4 } });
+    expect(got).toMatchObject({ key: "a", size: 10, etag: '"e"', contentType: "text/plain" });
+    expect(Buffer.from(await got!.bytes()).toString()).toBe("234");
+    expect((await store.get("a", { range: { start: 7 } }))?.size).toBe(10);
+    expect(send.mock.calls.map(([cmd]) => cmd.input)).toEqual([
+      { Bucket: "objects", Key: "root/a", Range: "bytes=2-4" }, { Bucket: "objects", Key: "root/a", Range: "bytes=7-" },
+    ]);
+    await expect(store.get("a", { range: { start: 3, end: 2 } })).rejects.toMatchObject({ code: "invalid_range" });
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it("describes the object with a HEAD when the range starts at or past its end", async () => {
+    const { send, names, store } = stub();
+    send.mockRejectedValueOnce(unsatisfiable).mockResolvedValueOnce({ ...object, ContentLength: 10 });
+    const got = await store.get("a", { range: { start: 10 } });
+    expect(got).toMatchObject({ key: "a", size: 10, etag: '"e"' });
+    expect((await got!.bytes()).byteLength).toBe(0);
+    expect(names()).toEqual(["GetObjectCommand", "HeadObjectCommand"]);
+    // Deleted between the two requests.
+    send.mockRejectedValueOnce(unsatisfiable).mockRejectedValueOnce({ name: "NotFound", $metadata: { httpStatusCode: 404 } });
+    expect(await store.get("a", { range: { start: 10 } })).toBeNull();
+  });
+
+  it("repeats the read when an overwrite put bytes in the range, and gives up when that keeps happening", async () => {
+    const { send, names, store } = stub();
+    send.mockRejectedValueOnce(unsatisfiable).mockResolvedValueOnce({ ...object, ContentLength: 20 })
+      .mockResolvedValueOnce(part("abc", 20, 10));
+    const got = await store.get("a", { range: { start: 10, end: 12 } });
+    expect(got?.size).toBe(20);
+    expect(Buffer.from(await got!.bytes()).toString()).toBe("abc");
+    expect(names()).toEqual(["GetObjectCommand", "HeadObjectCommand", "GetObjectCommand"]);
+    send.mockReset().mockImplementation(async cmd => {
+      if (cmd.constructor.name === "GetObjectCommand") throw unsatisfiable;
+      return { ...object, ContentLength: 20 };
+    });
+    await expect(store.get("a", { range: { start: 10 } })).rejects.toMatchObject({ code: "aws_error" });
+    expect(send).toHaveBeenCalledTimes(6);
+  });
+
+  it("refuses a whole object sent in place of a range", async () => {
+    const { send, store } = stub();
+    const cancel = vi.fn();
+    const whole = (size: number) => ({
+      ...object, ContentLength: size, Body: { transformToWebStream: () => new ReadableStream({ cancel }) },
+    });
+    send.mockResolvedValueOnce(whole(10));
+    await expect(store.get("a", { range: { start: 2, end: 4 } })).rejects.toMatchObject({
+      code: "aws_error", message: "The S3 endpoint ignored the requested range.",
+    });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    // An empty object sent whole is every range of it.
+    send.mockResolvedValueOnce(whole(0));
+    const empty = await store.get("a", { range: { start: 0 } });
+    expect(empty?.size).toBe(0);
+    expect((await empty!.bytes()).byteLength).toBe(0);
+  });
+});
+
 describe("DynamoDB query paging over expired rows", () => {
   // A Query stub with DynamoDB's semantics: Limit counts rows before the filter,
   // ScannedCount reports them, and LastEvaluatedKey is the last row scanned.

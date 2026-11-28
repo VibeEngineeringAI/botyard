@@ -31,6 +31,7 @@ import { readJson } from "../../lib/http.ts";
 import { inboxIdle, listInbox, markRead, watchMigrationList } from "./inbox.ts";
 import { startChatMaintenance } from "./maintenance.ts";
 import { adminRoutes } from "./admin.ts";
+import { serveSharedFile } from "./computer-file.ts";
 import { ChatEngine, EXPIRED_DENIAL, type ChatOptions, type TurnOutcome } from "./engine.ts";
 import { startReviewer } from "./review.ts";
 import { inSetup, setupNotice } from "./setup.ts";
@@ -537,6 +538,12 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           "Content-Type": "image/png", "X-Content-Type-Options": "nosniff",
           "Cache-Control": "private, no-store", "Content-Security-Policy": "default-src 'none'; sandbox",
         });
+      });
+
+      app.get("/api/conversations/:id/files/:fileId", async (c) => {
+        const { id, fileId } = c.req.param();
+        await readableConversation(ctx, viewerOf(c), id);
+        return serveSharedFile(c, ctx, id, fileId);
       });
 
       app.get("/api/conversations/:id", async (c) => c.json(shapeConversation(viewerOf(c), await readableConversation(ctx, viewerOf(c), c.req.param("id")))));

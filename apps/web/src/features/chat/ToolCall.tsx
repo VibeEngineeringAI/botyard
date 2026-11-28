@@ -1,4 +1,4 @@
-/** Tool call blocks: computer command, bot hand-off, skill load, MCP and generic tools. */
+/** Tool call blocks: computer command, shared file, bot hand-off, skill load, MCP and generic tools. */
 import { Link } from "@tanstack/react-router";
 import { useId, type ReactNode } from "react";
 import type { Bot } from "@botyard/core";
@@ -10,6 +10,7 @@ import { ChoiceCard, SetupLine } from "./choices.tsx";
 import { ComputerImage } from "./ComputerImage.tsx";
 import { HtmlFrame } from "./htmlFrame/HtmlFrame.tsx";
 import { redactForDisplay } from "./redact.ts";
+import { parseSharedFile, SharedFile } from "./SharedFile.tsx";
 import { num, splitMcpName, str, toolStatus, type ToolStatus, type ToolView } from "./tools.ts";
 
 export interface ToolContext {
@@ -45,6 +46,12 @@ export function ToolCall({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
         || !/^img_[0-9a-hjkmnp-tv-z]{26}$/.test(output.imageId)) return <GenericBlock view={view} />;
       return <ComputerImage key={`${ctx.conversationId}/${output.imageId}`} conversationId={ctx.conversationId}
         imageId={output.imageId} alt={str(output.alt) ?? "Computer image"} width={num(output.width)} height={num(output.height)} />;
+    }
+    case "shared-file": {
+      if (toolStatus(view) !== "done") return <ShareBlock view={view} ctx={ctx} />;
+      const file = ctx.conversationId ? parseSharedFile(view.output) : null;
+      if (!file) return <GenericBlock view={view} />;
+      return <SharedFile key={`${ctx.conversationId}/${file.fileId}`} conversationId={ctx.conversationId!} file={file} />;
     }
     case "html":
       return <HtmlFrame view={view} />;
@@ -213,6 +220,33 @@ function FileBlock({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
       {body ? (
         <pre className={cn("m-0 max-h-[360px] overflow-auto whitespace-pre-wrap break-words bg-sunken px-3.5 py-3 font-mono text-[12.5px] leading-[1.6]", status === "error" ? "text-danger" : "text-ink")}>
           {body}
+        </pre>
+      ) : undefined}
+    </ToolBlock>
+  );
+}
+
+/** computer_share_file until it has finished: copying a large file off the computer can take a minute or more. */
+function ShareBlock({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
+  const status = toolStatus(view);
+  const name = str(view.input.name) ?? str(str(view.input.path)?.split(/[\\/]/).pop()) ?? "file";
+  return (
+    <ToolBlock
+      label={`Tool call: share file${ctx.computerName ? ` from ${ctx.computerName}` : ""}`}
+      icon={<Icon.File size={16} />}
+      title={
+        <>
+          {verb(status, { running: "Copying", done: "Shared", denied: "Didn't share", waiting: "Wants to share", error: "Couldn't share" })}{" "}
+          <span className="font-mono">{name}</span>
+          {status === "running" && ` from ${ctx.bot ? `${ctx.bot.name}'s` : "the bot's"} computer…`}
+        </>
+      }
+      status={<StatusBadge status={status} />}
+      defaultOpen={status === "error"}
+    >
+      {status === "error" && view.errorText ? (
+        <pre className="m-0 max-h-[360px] overflow-auto whitespace-pre-wrap break-words bg-sunken px-3.5 py-3 font-mono text-[12.5px] leading-[1.6] text-danger">
+          {view.errorText}
         </pre>
       ) : undefined}
     </ToolBlock>

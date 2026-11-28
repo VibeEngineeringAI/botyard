@@ -5,7 +5,7 @@ import { chromiumImageId, preparedChromiumImage, requireChromiumImage, stockImag
 import type { Request } from "./kernel-child.ts";
 import type { NetPolicySpec } from "./netfilter.ts";
 import type { PreparedDisk } from "./disk.ts";
-import { deadline, type ComputerProvider, type Guest } from "./provider.ts";
+import { deadline, monotonicMs, type ComputerProvider, type Guest } from "./provider.ts";
 
 /**
  * The only variables the VM host process gets: enough to find the e2fsprogs
@@ -33,7 +33,7 @@ export function shirudoLauncher(mode: string | undefined) {
 export class UnkernelProvider implements ComputerProvider {
   readonly name = "unkernel";
   private readonly children = new Set<ChildProcess>();
-  /** When the host lease last renewed through `renewHostLease` runs out (epoch ms). */
+  /** When the host lease last renewed through `renewHostLease` runs out, on `monotonicMs`. */
   private hostLeaseExpiresAt?: number;
   private readonly network: () => Promise<NetPolicySpec>;
   private readonly launcher?: string;
@@ -47,7 +47,7 @@ export class UnkernelProvider implements ComputerProvider {
     this.requireChromium = requireChromium;
   }
   renewHostLease(remainingMs: number) {
-    this.hostLeaseExpiresAt = Date.now() + remainingMs;
+    this.hostLeaseExpiresAt = monotonicMs() + remainingMs;
     for (const child of this.children) {
       if (child.connected) child.send({ op: "watchdog", expiresAt: this.hostLeaseExpiresAt });
     }
@@ -163,6 +163,8 @@ export class UnkernelProvider implements ComputerProvider {
       exec: (command, options) => rpc<ExecResult>({ op: "exec", command, options }, (options.timeoutMs ?? 60_000) + 3000),
       readFile: path => rpc<Uint8Array>({ op: "read", path }),
       writeFile: (path, content) => rpc({ op: "write", path, content }),
+      exportFile: (path, target, { maxBytes, timeoutMs }) =>
+        rpc<{ bytes: number }>({ op: "export", path, target, maxBytes, timeoutMs }, timeoutMs + 3000),
       // Disk writes wait while the child copies the image. Without copy-on-write this takes as long as its data.
       sync: path => rpc({ op: "sync", path }, 120_000),
       async stop() {
