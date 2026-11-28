@@ -10,6 +10,11 @@ export interface Guest {
   exec(command: string, options: ExecOptions): Promise<ExecResult>;
   readFile(path: string): Promise<Uint8Array>;
   writeFile(path: string, content: string | Uint8Array): Promise<void>;
+  /**
+   * Copies a regular guest file of any size up to `maxBytes` to the new host file `target`.
+   * Rejects with an ExportError, leaving no file at `target`, when it cannot.
+   */
+  exportFile(path: string, target: string, options: { maxBytes: number; timeoutMs: number }): Promise<{ bytes: number }>;
   /** Flush and copy a stable disk image for upload. */
   sync(copy: string): Promise<void>;
   stop(): Promise<void>;
@@ -36,6 +41,22 @@ export interface ComputerProvider {
  * step does not move it. It stands still while the machine is suspended, as do the timers.
  */
 export const monotonicMs = () => Number(process.hrtime.bigint()) / 1e6;
+
+const exportFailures = {
+  too_large: "The file is larger than the limit for one shared file.",
+  timeout: "Copying the file out of the computer took too long.",
+  unreadable: "Could not read the file. Choose a regular file that the computer's user can read.",
+} as const;
+
+/** Why a guest file could not be copied out. The message holds no guest path or content, so it may cross the process boundary. */
+export class ExportError extends Error {
+  readonly reason: keyof typeof exportFailures;
+  constructor(reason: keyof typeof exportFailures) {
+    super(exportFailures[reason]);
+    this.name = "ExportError";
+    this.reason = reason;
+  }
+}
 
 /** Maximum bytes returned by one guest file read, including binary chat images. */
 export const guestFileLimit = 5 * 1024 * 1024;

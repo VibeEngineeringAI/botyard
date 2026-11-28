@@ -126,8 +126,8 @@ function remember(key: string, entry: Entry): ImageResult {
   return { status: "ready", url: entry.url };
 }
 
-/** Status codes that mean the image will never load for this person. */
-function isPermanent(status: number): boolean {
+/** Status codes that mean the image (or shared file) will never load for this person. */
+export function isPermanent(status: number): boolean {
   return status >= 400 && status < 500 && ![401, 408, 425, 429].includes(status);
 }
 

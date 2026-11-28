@@ -4,12 +4,14 @@ import type { ComputerSpec, ExecOptions, ExecResult } from "@botyard/core";
 import { upgradeAlpineDisk } from "./chromium-upgrade.ts";
 import { copyImageSync, DiskError, killTools, prepareDisk } from "./disk.ts";
 import { createNetPolicy, filteredBackend, type NetPolicySpec } from "./netfilter.ts";
-import { guestFileLimit, monotonicMs, outputLimit, truncated } from "./provider.ts";
+import { open, rm } from "node:fs/promises";
+import { ExportError, guestFileLimit, monotonicMs, outputLimit, truncated } from "./provider.ts";
 
 export type Request =
   | { op: "boot"; alpineImage?: string; spec: ComputerSpec; disk: string; net: NetPolicySpec; cpus: 1 | 2; keepFreeBytes?: number }
   | { op: "exec"; command: string; options: ExecOptions }
   | { op: "read"; path: string }
+  | { op: "export"; path: string; target: string; maxBytes: number; timeoutMs: number }
   | { op: "write"; path: string; content: Uint8Array | string }
   | { op: "sync"; path: string }
   | { op: "stop" };
@@ -92,6 +94,46 @@ async function readGuestFile(path: string): Promise<Buffer> {
   }
 }
 
+/**
+ * Copies a regular guest file to a new host file, for files too large to pass through memory.
+ * The size and time limits are enforced on this side of the VM boundary, and a copy that
+ * fails leaves no host file behind.
+ */
+async function exportGuestFile(path: string, target: string, maxBytes: number, timeoutMs: number): Promise<{ bytes: number }> {
+  const signal = AbortSignal.timeout(timeoutMs);
+  // Same descriptor checks as readGuestFile: never a FIFO or a device, and the file that was checked is the one read.
+  const script = '[ -f "$1" ] && exec 3<"$1" && [ -f /proc/self/fd/3 ] && exec cat <&3';
+  const out = await open(target, "wx", 0o600);
+  let child: Subprocess | undefined;
+  const stop = () => child?.kill("SIGKILL");
+  let bytes = 0;
+  try {
+    child = await vm.spawn("sh", ["-c", script, "sh", path], { pty: false, signal });
+    signal.addEventListener("abort", stop, { once: true });
+    signal.throwIfAborted();
+    await child.stderr.cancel();
+    await child.stdout.pipeTo(new WritableStream({
+      async write(chunk) {
+        if (chunk.byteLength > maxBytes - bytes) throw new ExportError("too_large");
+        bytes += chunk.byteLength;
+        await out.write(chunk);
+      },
+    }), { signal });
+    const end = await child.ended;
+    if (end.type !== "exit" || end.code !== 0) throw new ExportError("unreadable");
+    await out.close();
+    return { bytes };
+  } catch (error) {
+    await out.close().catch(() => {});
+    await rm(target, { force: true });
+    if (error instanceof ExportError) throw error;
+    throw new ExportError(signal.aborted ? "timeout" : "unreadable");
+  } finally {
+    signal.removeEventListener("abort", stop);
+    await child?.close();
+  }
+}
+
 async function handle(request: Request & { id: number }) {
   switch (request.op) {
     case "boot": {
@@ -126,6 +168,7 @@ async function handle(request: Request & { id: number }) {
     case "stop": vm.write("poweroff\n"); return;
     case "exec": return run(request.command, request.options);
     case "read": return readGuestFile(request.path);
+    case "export": return exportGuestFile(request.path, request.target, request.maxBytes, request.timeoutMs);
     case "write": {
       const value = await vm.exec("sh", ["-c", 'cat > "$1"', "sh", request.path], { input: request.content });
       if (value.exitCode !== 0) throw new Error("Could not write the guest file.");
@@ -164,7 +207,7 @@ process.on("message", async (message: (Request & { id: number }) | { op: "watchd
     process.send?.({ id: message.id, value });
   } catch (error) {
     // Guest output, paths, environment and commands may contain secrets. A DiskError holds only sizes.
-    const safe = error instanceof DiskError ? error.message : message.op === "read"
+    const safe = error instanceof DiskError || error instanceof ExportError ? error.message : message.op === "read"
       ? "Could not read the file. Choose a regular guest file up to 5 MiB that can be read within 10 seconds."
       : "The computer could not complete the " + message.op + " operation.";
     process.send?.({ id: message.id, error: safe });
