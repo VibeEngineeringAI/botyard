@@ -14,9 +14,10 @@ import { useBotMap } from "../computers/hooks.ts";
 import { BackToList } from "../routines/AutomationColumn.tsx";
 import { DetailQueryState } from "../routines/DetailQueryState.tsx";
 import { keepNewerEdits, saveScope, useSaveGuard } from "../routines/saveGuard.ts";
+import { webhookCreator, type CreatedWebhook } from "./createWebhook.ts";
 import { CurlExample } from "./CurlExample.tsx";
 import { Deliveries } from "./Deliveries.tsx";
-import { SCHEMES, draftFrom, forgetSecret, isSignatureRejected, peekSecret, rotateOutcome, stashSecret, toInput, validateEndpoint, type EndpointDraft, type KeySource, type Scheme } from "./model.ts";
+import { SCHEMES, draftFrom, forgetSecret, isSignatureRejected, peekSecret, peekSecretNotShown, rotateOutcome, stashSecret, stashSecretNotShown, toInput, validateEndpoint, type EndpointDraft, type KeySource, type Scheme } from "./model.ts";
 import { idempotencyHeader, signatureHeaders } from "./signing.ts";
 import { NO_SECRET_STATE, beginRotation, endRotation, markSecretRejected, secretState, subscribeSecretState } from "./secretState.ts";
 import { useViewer } from "../../lib/viewer.tsx";
@@ -61,6 +62,8 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
     const value = endpoint ? peekSecret(endpoint.id) : undefined;
     return endpoint && value ? { userId, endpointId: endpoint.id, value, generation: secretState(userId, endpoint.id).generation } : null;
   });
+  // A new endpoint whose create was a retry answered without the secret, until a rotation shows one.
+  const [secretNotShown, setSecretNotShown] = useState(() => !!endpoint && peekSecretNotShown(endpoint.id));
   // Mutation callbacks run with the options from when they started; this lets them see the page as it is now.
   const live = useRef({ mounted: false, userId, endpointId: endpoint?.id });
   live.current.userId = userId;
@@ -94,6 +97,8 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
   const err = (k: keyof EndpointDraft) => (showErrors ? errors[k] : undefined);
 
   const guard = useSaveGuard();
+  // One idempotency key per new-endpoint form, so a retry after a lost answer cannot make a second endpoint.
+  const [creator] = useState(webhookCreator);
   const save = useMutation({
     // Sent now or failed now, never paused for the network: a held save would replay on reconnect over
     // edits made since, or after the author discarded the draft and left.
@@ -102,7 +107,7 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
     mutationFn: async ({ draft: sent, press }: { draft: EndpointDraft; press: number }) => {
       guard.check(press);
       const input = toInput(sent, !endpoint);
-      return endpoint ? api.webhooks.update(endpoint.id, input) : api.webhooks.create(input);
+      return endpoint ? api.webhooks.update(endpoint.id, input) : creator.create(input);
     },
     onSuccess: (saved, { draft: sent }) => {
       void client.invalidateQueries({ queryKey: qk.webhooks.list });
@@ -115,11 +120,20 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
         setDraft((current) => keepNewerEdits(current, sent, d));
         client.setQueryData(qk.webhooks.detail(saved.id), saved);
       } else {
-        const { secret: plain, ...view } = saved as typeof saved & { secret?: string };
+        const { secret: plain, secretShown, ...view } = saved as CreatedWebhook;
         client.setQueryData(qk.webhooks.detail(saved.id), view);
         // Only for the form that is moving on to show it. After Discard the author chose not to see it,
         // and it is not kept for a later visit; they can rotate the secret to get one.
-        if (plain && !guard.closed.current) stashSecret(saved.id, plain);
+        if (!guard.closed.current) {
+          if (plain) stashSecret(saved.id, plain);
+          // A retry answered with the endpoint an earlier attempt made. A pasted secret is still the one typed here
+          // (the server replays only for the same one); a generated one went only to the lost answer.
+          else if (secretShown === false) {
+            const pasted = toInput(sent, true).secret;
+            if (pasted) stashSecret(saved.id, pasted);
+            else stashSecretNotShown(saved.id);
+          }
+        }
       }
     },
     onError: () => guard.failed(),
@@ -138,6 +152,7 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
       const generation = endRotation(at.userId, at.endpointId, at.flight, here ? "shown" : "unseen");
       if (!here) return;
       setShown(generation === null ? null : { userId: at.userId, endpointId: at.endpointId, value: r.secret, generation });
+      setSecretNotShown(false);
       setConfirm(null);
     },
     onError: (e, _, at) => {
@@ -266,6 +281,7 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
           </div>
         )}
         {secret && <SecretOnce secret={secret} onDismiss={() => setShown(null)} />}
+        {secretNotShown && !secret && endpoint?.signature.scheme !== "none" && !rotate.isPending && known.pending === 0 && !known.doubt && <SecretNotShown onRotate={openRotate} />}
         {endpoint?.signature.scheme !== "none" && !rotate.isPending && (known.pending > 0 || known.doubt) && (
           <SecretNotCurrent reason={known.pending > 0 ? "pending" : known.doubt!} onRotate={openRotate} />
         )}
@@ -614,6 +630,27 @@ function SecretNotCurrent({ reason, onRotate }: { reason: "pending" | "unknown" 
       </div>
       <Button size="sm" className="self-end" onClick={onRotate}>
         Rotate again
+      </Button>
+    </section>
+  );
+}
+
+/** Shown on a new endpoint whose create was answered as a retry: its secret went only to the earlier, lost answer. */
+function SecretNotShown({ onRotate }: { onRotate: () => void }) {
+  return (
+    <section role="region" aria-label="Signing secret not shown" className="flex flex-col gap-2 rounded-panel border border-danger bg-surface p-4">
+      <div className="flex items-start gap-2">
+        <Icon.Alert size={18} className="mt-0.5 shrink-0 text-danger" />
+        <div className="flex flex-col gap-0.5">
+          <strong className="text-[14px] font-semibold">The signing secret can't be shown</strong>
+          <span className="text-[13px] text-subtle">
+            An earlier attempt created this endpoint, but its answer was lost, and the secret is only ever shown in that answer. Rotate the
+            secret to get one you can copy, then give it to the sender.
+          </span>
+        </div>
+      </div>
+      <Button size="sm" className="self-end" onClick={onRotate}>
+        Rotate secret
       </Button>
     </section>
   );

@@ -175,7 +175,18 @@
  *
  * [webhooks]
  *   GET    /api/webhooks                             -> { items: PublicWebhookEndpoint[] }
- *   POST   /api/webhooks             WebhookInput    -> PublicWebhookEndpoint & { secret?: string }   (secret shown once)
+ *   POST   /api/webhooks             WebhookInput & { idempotencyKey?: string }
+ *          -> PublicWebhookEndpoint & { secret?: string, secretShown?: boolean }   (201; secret shown once)
+ *          (optional idempotency key, in the `Idempotency-Key` header or the `idempotencyKey` field: 1 to 255
+ *          printable ASCII characters without spaces. A header that breaks this, or one that differs from the
+ *          field, is 400 `invalid_idempotency_key`; a field that breaks it fails body validation, 400 `invalid_request`.
+ *          It is scoped to the caller and remembered for 24 hours. The first create with a key answers with
+ *          `secret` and `secretShown: true`. A repeat with the same key and the same input answers 201 with
+ *          the endpoint that create made, `secretShown: false`, no `secret` (it is never shown again; rotate
+ *          it to get a usable one) and `Idempotent-Replayed: true`. A supplied `secret` must equal the
+ *          endpoint's current one to replay. The same key with other input is 409 `idempotency_key_conflict`,
+ *          and after that endpoint was deleted 409 `idempotency_key_used`. Without a key every request
+ *          creates an endpoint and the answer has no `secretShown`.)
  *   GET    /api/webhooks/:id                         -> PublicWebhookEndpoint
  *   PATCH  /api/webhooks/:id         WebhookPatch    -> PublicWebhookEndpoint
  *   DELETE /api/webhooks/:id                         -> { ok: true }
