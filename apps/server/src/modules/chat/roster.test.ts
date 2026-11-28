@@ -5,12 +5,13 @@
  */
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { keys, type TransactOp, type Viewer } from "@botyard/core";
+import { ConditionFailedError, keys, type TransactOp, type Viewer } from "@botyard/core";
 import { startHarness, type Harness } from "./test-helpers.ts";
 
 let h: Harness | undefined;
 let second: Harness | undefined;
 afterEach(async () => {
+  vi.restoreAllMocks();
   await second?.close();
   await h?.close();
   h = second = undefined;
@@ -199,4 +200,26 @@ describe("adding people while the group changes", () => {
     ]);
     expect((await members(harness, alice, id)).sort()).toEqual([...invited].sort());
   });
+});
+
+describe("saving a group whose record never stops changing", () => {
+  it("gives up with a 409 after a few attempts instead of retrying forever", async () => {
+    const { harness, alice, id } = await aliceAndBobsChat();
+    const docs = harness.ctx.docs;
+    const transact = docs.transact.bind(docs);
+    let attempts = 0;
+    // Every write of this conversation loses its version check, as under endless contention.
+    vi.spyOn(docs, "transact").mockImplementation(async (pk, ops) => {
+      if (pk === keys.workspace && ops.some((op) => op.type === "put" && op.sk === keys.conversation(id))) {
+        attempts++;
+        throw new ConditionFailedError();
+      }
+      return transact(pk, ops);
+    });
+    const refused = await addByEmail(harness, alice, id, ["kit@example.test"], 409);
+    expect(refused.error.message).toBe("The record changed or already exists. Reload and try again.");
+    expect(attempts).toBeGreaterThan(1);
+    expect(attempts).toBeLessThanOrEqual(10);
+    expect(await members(harness, alice, id)).toEqual(["bob"]);
+  }, 3_000);
 });

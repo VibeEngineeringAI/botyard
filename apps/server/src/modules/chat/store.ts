@@ -261,11 +261,14 @@ export async function changeConversation(ctx: AppContext, id: string, change: Co
   return commitChange(ctx, id, change, message?.id, message);
 }
 
+/** Tries at saving one conversation change before giving up with the conflict (a 409 over HTTP). */
+const CHANGE_ATTEMPTS = 8;
+
 // One revision and receipt per claimed message keeps recovery within the
 // single-partition transaction limit, however many messages accumulated.
 async function commitChange(ctx: AppContext, id: string, change: ConversationChange, messageId?: string, message?: Message): Promise<Conversation> {
   const sk = keys.conversation(id);
-  for (;;) {
+  for (let attempt = 1; ; attempt++) {
     const doc = await ctx.docs.get<Conversation>(keys.workspace, sk);
     if (!doc) throw notFound("Conversation");
     let current = doc.data;
@@ -304,8 +307,10 @@ async function commitChange(ctx: AppContext, id: string, change: ConversationCha
     try {
       await ctx.docs.transact(keys.workspace, ops);
     } catch (error) {
-      if (error instanceof ConditionFailedError) continue;
-      throw error;
+      if (!(error instanceof ConditionFailedError) || attempt >= CHANGE_ATTEMPTS) throw error;
+      // Jittered, so writers that collided do not collide again in step.
+      await new Promise((resolve) => setTimeout(resolve, Math.random() * Math.min(100, 5 * 2 ** attempt)));
+      continue;
     }
     if (ops.length > 1 || delivering) scheduleInbox(ctx, id);
     // Only activity: who takes part did not change, so live-event filters need not check again.

@@ -482,6 +482,43 @@ describe("adding people to a group", () => {
     expect(field.value).toBe("kit@example.com, lee@example.com");
   });
 
+  it("names what is not an email address and sends nothing until it is fixed", async () => {
+    const api = serve(testAdmin, { "PATCH /api/conversations/g_launch": () => ({ ...group(), ownerId: testAdmin.id, memberIds: [testMember.id, "u_sam", "u_kit"] }) });
+    renderThread("g_launch", testAdmin);
+    const drawer = await openMembers();
+    const field = within(drawer).getByLabelText("Add people by email") as HTMLInputElement;
+    await userEvent.type(field, "sam.example.com, kit@example.com");
+    const problem = "“sam.example.com” is not an email address. Fix or remove it.";
+    expect(within(drawer).queryByText(problem)).toBeNull();
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    expect(within(drawer).getByText(problem)).toBeTruthy();
+    expect(field.getAttribute("aria-invalid")).toBe("true");
+    expect(document.activeElement).toBe(field);
+    await userEvent.type(field, "{Enter}");
+    expect(api.writes()).toEqual([]);
+    await userEvent.clear(field);
+    await userEvent.type(field, "kit@example.com{Enter}");
+    expect(await screen.findByText("Added kit@example.com.")).toBeTruthy();
+    expect(api.writes().map((w) => w.body)).toEqual([{ addMemberEmails: ["kit@example.com"] }]);
+  });
+
+  it("refuses an address the server would refuse, and sends a named address as the address alone", async () => {
+    const api = serve(testAdmin, { "PATCH /api/conversations/g_launch": () => ({ ...group(), ownerId: testAdmin.id, memberIds: [testMember.id, "u_sam", "u_kit"] }) });
+    renderThread("g_launch", testAdmin);
+    const drawer = await openMembers();
+    const field = within(drawer).getByLabelText("Add people by email") as HTMLInputElement;
+    await userEvent.type(field, "a@b");
+    await userEvent.tab();
+    expect(within(drawer).getByText("“a@b” is not an email address. Fix or remove it.")).toBeTruthy();
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    expect(api.writes()).toEqual([]);
+    await userEvent.clear(field);
+    await userEvent.type(field, "Kit Lane <kit@example.com>");
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    expect(await screen.findByText("Added kit@example.com.")).toBeTruthy();
+    expect(api.writes().map((w) => w.body)).toEqual([{ addMemberEmails: ["kit@example.com"] }]);
+  });
+
   it("says so when the person is already in the chat", async () => {
     serve(testAdmin, { "PATCH /api/conversations/g_launch": () => ({ ...group(), ownerId: testAdmin.id, memberIds: [testMember.id, "u_sam"] }) });
     renderThread("g_launch", testAdmin);

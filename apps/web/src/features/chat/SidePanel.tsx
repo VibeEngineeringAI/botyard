@@ -8,8 +8,8 @@ import { api, errorMessage } from "../../lib/api.ts";
 import { countdown, duration } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
-import { BotAvatar, Button, DefinitionList, Icon, Input, Pill, Skeleton, StatusPill, UserAvatar, useToast } from "../../ui/index.ts";
-import { conversationPeople, parseEmails, useDirectory, usePeopleNames } from "./people.ts";
+import { BotAvatar, Button, DefinitionList, Field, Icon, Input, Pill, Skeleton, StatusPill, UserAvatar, useToast } from "../../ui/index.ts";
+import { checkRecipients, conversationPeople, recipientProblem, useDirectory, usePeopleNames } from "./people.ts";
 import { AddressErrors } from "./NewGroupDialog.tsx";
 import { useBotCapabilities, useNow, useRoutines } from "./hooks.ts";
 import { holderView, SHARED_COMPUTER_NOTE } from "../computers/model.ts";
@@ -323,6 +323,9 @@ function AddPeople({ conversationId }: { conversationId: string }) {
   const toast = useToast();
   const { user } = useViewer();
   const [text, setText] = useState("");
+  // A problem shows once the field is left or Add is pressed, not while the first address is still being typed.
+  const [checkShown, setCheckShown] = useState(false);
+  const field = useRef<HTMLInputElement>(null);
   // What was in the field when Add was pressed: text typed while saving is not cleared afterwards.
   const submitted = useRef("");
   const add = useMutation({
@@ -338,19 +341,28 @@ function AddPeople({ conversationId }: { conversationId: string }) {
       void client.invalidateQueries({ queryKey: qk.conversations.people(c.id) });
       void client.invalidateQueries({ queryKey: qk.conversations.list });
       setText((now) => (now === submitted.current ? "" : now));
+      setCheckShown(false);
       toast.success(addedMessage(emails, added));
     },
   });
-  const listed = parseEmails(text);
+  // Checked with the server's own rule, so nothing typed is dropped unnamed or refused by the server.
+  const recipients = checkRecipients(text);
+  const problem = recipientProblem(recipients);
   // The owner is in the chat already; sending their own address would add no one.
   const own = user.email.toLowerCase();
-  const emails = listed.filter((email) => email !== own);
-  const onlySelf = listed.length > 0 && emails.length === 0;
+  const emails = recipients.emails.filter((email) => email !== own);
+  const onlySelf = !problem && recipients.emails.length > 0 && emails.length === 0;
+  const empty = recipients.emails.length === 0 && recipients.invalid.length === 0;
   return (
     <form
       className="mt-2 flex flex-col gap-2"
       onSubmit={(e) => {
         e.preventDefault();
+        if (problem) {
+          setCheckShown(true);
+          field.current?.focus();
+          return;
+        }
         // One save at a time: the field, its error and the message belong to that save.
         if (emails.length && !add.isPending) {
           submitted.current = text;
@@ -358,27 +370,32 @@ function AddPeople({ conversationId }: { conversationId: string }) {
         }
       }}
     >
-      <label htmlFor={`add-people-${conversationId}`} className="text-[13px] font-medium">
-        Add people by email
-      </label>
-      <div className="flex gap-2">
-        <Input
-          id={`add-people-${conversationId}`}
-          type="text"
-          inputMode="email"
-          autoComplete="off"
-          placeholder="sam@example.com"
-          value={text}
-          onChange={(e) => {
-            setText(e.target.value);
-            // Clears an old error; never detaches a save still running.
-            if (add.isError) add.reset();
-          }}
-        />
-        <Button type="submit" disabled={emails.length === 0} loading={add.isPending}>
-          Add
-        </Button>
-      </div>
+      <Field label="Add people by email" error={checkShown ? problem : undefined}>
+        {({ id, describedBy, invalid }) => (
+          <div className="flex gap-2">
+            <Input
+              ref={field}
+              id={id}
+              aria-describedby={describedBy}
+              aria-invalid={invalid || undefined}
+              type="text"
+              inputMode="email"
+              autoComplete="off"
+              placeholder="sam@example.com"
+              value={text}
+              onChange={(e) => {
+                setText(e.target.value);
+                // Clears an old error; never detaches a save still running.
+                if (add.isError) add.reset();
+              }}
+              onBlur={() => setCheckShown(true)}
+            />
+            <Button type="submit" disabled={empty || onlySelf} loading={add.isPending}>
+              Add
+            </Button>
+          </div>
+        )}
+      </Field>
       {onlySelf && <p className="m-0 text-[13px] text-subtle">You started this chat, so you're already in it.</p>}
       {add.error && <AddressErrors error={add.error} emails={add.variables ?? []} />}
     </form>
