@@ -54,19 +54,26 @@ export default {
         backoffMs: backoff,
         async onFailed(job) {
           const ref = job.payload as Reference;
-          await change(ctx, ref, (d) =>
-            d.jobId === job.id && d.status !== "processed" && d.status !== "failed"
-              ? {
-                ...d,
-                status: "failed",
-                error: job.lastError,
-                nextAttemptAt: undefined,
-                processedAt: ctx.now(),
-                result: { ok: false },
-                attempts: d.attempts + Math.max(0, job.attempts - d.jobAttempt),
-                jobAttempt: job.attempts,
-              }
-              : null);
+          try {
+            await change(ctx, ref, (d) =>
+              d.jobId === job.id && d.status !== "processed" && d.status !== "failed"
+                ? {
+                  ...d,
+                  status: "failed",
+                  error: job.lastError,
+                  nextAttemptAt: undefined,
+                  processedAt: ctx.now(),
+                  result: { ok: false },
+                  attempts: d.attempts + Math.max(0, job.attempts - d.jobAttempt),
+                  jobAttempt: job.attempts,
+                }
+                : null);
+          } catch (error) {
+            // The delivery is gone (expired, or its endpoint was deleted): nothing is left to record.
+            // The queue retries a handler that throws, so this one must end.
+            if (error instanceof HttpError && error.status === 404) return;
+            throw error;
+          }
         },
       });
     }

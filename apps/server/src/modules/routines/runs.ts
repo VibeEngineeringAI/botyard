@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { z } from "zod";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   ConditionFailedError, KEY_PATTERN, RoutineRun, expandTemplate, keys, newId,
@@ -9,7 +10,7 @@ import { update } from "../../lib/http.ts";
 import { creatorRefusal } from "../webhooks/owners.ts";
 
 const retention = 90 * 86_400_000;
-type StoredRun = RoutineRun & { name: string; prompt: string; payload?: unknown; payloadKey?: string; summaryPending?: boolean };
+export type StoredRun = RoutineRun & { name: string; prompt: string; payload?: unknown; payloadKey?: string; summaryPending?: boolean };
 type RunJob = { routineId: string; runId: string; reservationId: string };
 
 function marker(key: string, digest: string) {
@@ -62,10 +63,18 @@ export function createRuns(ctx: AppContext) {
   function startWorker() {
     const queue = need(ctx, "queue");
     worker ??= queue.process<RunJob>("routines", (job) => execute(ctx, job), {
+      // The queue retries this until it returns, so the run always ends up terminal.
       async onFailed(job, error) {
-        const doc = await admit(ctx, job.payload as RunJob);
+        let doc;
+        try {
+          doc = await admit(ctx, job.payload as RunJob);
+        } catch (lookupError) {
+          // The run expired: nothing is left to record, and retrying would never end.
+          if (lookupError instanceof HttpError && lookupError.status === 404) return;
+          throw lookupError;
+        }
         if (terminal(doc.data)) await summarize(ctx, doc);
-        else await finish(ctx, doc, { status: "failed", error: failureText(error) });
+        else if (!(await recover(ctx, doc))) await finish(ctx, doc, { status: "failed", error: failureText(error) });
       },
     });
     return queue;
@@ -166,8 +175,33 @@ export function createRuns(ctx: AppContext) {
     return run;
   }
 
+  /**
+   * Ends a run whose queue job ended or expired without recording an outcome.
+   * The queue now retries its failure handler, so this repairs runs left
+   * running by older versions. A failed repair is logged and the run shown as it is.
+   */
+  async function reconcile(doc: Doc<StoredRun>): Promise<StoredRun> {
+    try {
+      if (terminal(doc.data)) {
+        // Finish a summary whose write failed after the run was recorded (here or by a worker).
+        if (doc.data.summaryPending) await summarize(ctx, doc);
+        return doc.data;
+      }
+      const job = await need(ctx, "queue").get("routines", doc.data.id);
+      if (job && (job.status === "queued" || job.status === "running")) return doc.data;
+      if (!(await recover(ctx, doc))) {
+        await finish(ctx, doc, { status: "failed", error: job?.lastError ?? "The run stopped without recording a result." });
+      }
+    } catch (error) {
+      if (!(error instanceof ConditionFailedError)) {
+        ctx.log("routines", "Could not repair a routine run.", { routineId: doc.data.routineId, runId: doc.data.id, error: String(error) });
+      }
+    }
+    return (await getRun(ctx, doc.data.routineId, doc.data.id)).data;
+  }
+
   return {
-    submit, startWorker, present, stop: async () => { await worker?.stop(); },
+    submit, startWorker, present, reconcile, stop: async () => { await worker?.stop(); },
     async trigger(id: string, request: RoutineTriggerRequest, scheduledVersion?: number) {
       const { data, version } = await getRoutine(ctx, id);
       if (scheduledVersion !== undefined && scheduledVersion !== version) throw new ConditionFailedError();
@@ -219,15 +253,86 @@ async function summarize(ctx: AppContext, doc: Doc<StoredRun>) {
   }
 }
 
-async function finish(ctx: AppContext, doc: Doc<StoredRun>, outcome:
-  { status: "failed"; error: string } | { status: "succeeded"; conversationId: string; resultPreview: string }) {
+type Outcome = { status: "failed"; error: string } | { status: "succeeded"; conversationId: string; resultPreview: string };
+
+/**
+ * Where a bot's answer is kept when the run document could not record it. The
+ * object store is a separate backend, so a document-store outage does not also
+ * lose the answer, and the next attempt records it instead of asking the bot again.
+ */
+const answerKey = (run: RoutineRun) => `routines/${run.routineId}/${run.id}/answer.json`;
+const SavedAnswer = z.object({ conversationId: z.string(), resultPreview: z.string(), finishedAt: z.number() });
+
+async function record(ctx: AppContext, doc: Doc<StoredRun>, outcome: Outcome, finishedAt: number) {
   // A retry that succeeds drops the earlier attempt's error.
   const { error: _earlier, ...rest } = doc.data;
-  const run = { ...(outcome.status === "succeeded" ? rest : doc.data), ...outcome, finishedAt: ctx.now(), summaryPending: true };
+  const run = { ...(outcome.status === "succeeded" ? rest : doc.data), ...outcome, finishedAt, summaryPending: true };
   // A reclaimed job owns a newer version. Its predecessor cannot overwrite it.
-  const finished = await ctx.docs.put(doc.pk, doc.sk, run, { condition: { version: doc.version }, expiresAt: doc.expiresAt });
-  publish(ctx, run);
+  try {
+    const finished = await ctx.docs.put(doc.pk, doc.sk, run, { condition: { version: doc.version }, expiresAt: doc.expiresAt });
+    publish(ctx, run);
+    return finished;
+  } catch (error) {
+    if (outcome.status === "succeeded" && !(error instanceof ConditionFailedError)) {
+      const { conversationId, resultPreview } = outcome;
+      const bytes = Buffer.from(JSON.stringify({ conversationId, resultPreview, finishedAt }));
+      try {
+        await ctx.objects.put(answerKey(run), bytes, { contentType: "application/json" });
+      } catch (saveError) {
+        // Without the answer saved, a retry runs the bot again (at least once).
+        ctx.log("routines", "Could not save a routine run's answer for a retry.", { routineId: run.routineId, runId: run.id, error: String(saveError) });
+      }
+    }
+    throw error;
+  }
+}
+
+async function finish(ctx: AppContext, doc: Doc<StoredRun>, outcome: Outcome) {
+  await summarize(ctx, await record(ctx, doc, outcome, ctx.now()));
+}
+
+/**
+ * Records an answer an earlier attempt got from the bot but could not store.
+ * False when there is none. When a saved answer may exist but cannot be read
+ * now (the store is down, or its body read was cut off) this throws without
+ * recording anything: the job is retried, and the bot is not asked again while
+ * its answer may still be there.
+ */
+async function recover(ctx: AppContext, doc: Doc<StoredRun>) {
+  // An answer exists only after the bot was called, which only a running run does.
+  if (doc.data.status !== "running") return false;
+  const key = answerKey(doc.data);
+  const object = await ctx.objects.get(key);
+  if (!object) return false;
+  const bytes = await object.bytes();
+  const answer = SavedAnswer.safeParse(parseJson(bytes));
+  let outcome: Outcome;
+  let finishedAt: number;
+  if (answer.success) {
+    ({ finishedAt } = answer.data);
+    outcome = { status: "succeeded", conversationId: answer.data.conversationId, resultPreview: answer.data.resultPreview };
+  } else {
+    // The bot did answer; running it again would repeat that work. The answer is lost, so say so.
+    ctx.log("routines", "A saved routine answer is unreadable; the run is marked failed.", { routineId: doc.data.routineId, runId: doc.data.id });
+    finishedAt = ctx.now();
+    outcome = { status: "failed", error: "The bot answered, but its answer could not be saved or read back. Check the bot's conversations for it." };
+  }
+  const finished = await record(ctx, doc, outcome, finishedAt);
+  try {
+    await ctx.objects.delete(key);
+  } catch (error) {
+    ctx.log("routines", "Could not remove a recovered routine answer.", { routineId: doc.data.routineId, runId: doc.data.id, error: String(error) });
+  }
   await summarize(ctx, finished);
+  return true;
+}
+
+function parseJson(bytes: Uint8Array): unknown {
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -251,8 +356,10 @@ async function awaitRetry(ctx: AppContext, doc: Doc<StoredRun>, error: unknown) 
 async function execute(ctx: AppContext, job: Job<RunJob>) {
   const doc = await admit(ctx, job.payload);
   if (terminal(doc.data)) return summarize(ctx, doc);
-  // Redelivery of a running job repeats the bot call (at least once). Every
-  // attempt, a retry or a reclaim after a worker died, starts now: startedAt is this attempt's start.
+  if (await recover(ctx, doc)) return;
+  // Otherwise redelivery of a running job repeats the bot call (at least once): the earlier attempt
+  // failed, or stopped before the bot answered or before its answer was saved. Every attempt, a retry
+  // or a reclaim after a worker died, starts now: startedAt is this attempt's start.
   const active = await ctx.docs.put(doc.pk, doc.sk, {
     ...doc.data, status: "running" as const, startedAt: ctx.now(),
   }, { condition: { version: doc.version }, expiresAt: doc.expiresAt });
@@ -279,11 +386,8 @@ async function execute(ctx: AppContext, job: Job<RunJob>) {
       ...(routine.createdBy ? { ownerId: routine.createdBy } : {}),
     });
   } catch (error) {
-    if (job.attempts >= job.maxAttempts) {
-      await finish(ctx, active, { status: "failed", error: failureText(error) });
-    } else {
-      await awaitRetry(ctx, active, error);
-    }
+    // A throw is retried by the queue; after the last attempt its failure handler fails the run.
+    if (job.attempts < job.maxAttempts) await awaitRetry(ctx, active, error);
     throw error;
   }
   await finish(ctx, active, { status: "succeeded", conversationId: result.conversationId, resultPreview: result.text.slice(0, 500) });
