@@ -65,3 +65,18 @@ it("ends a queued job whose delivery record is gone once its attempts are used, 
   await expect(drain()).resolves.toBe(0);
   expect(run).not.toHaveBeenCalled();
 });
+
+it("ends a job whose endpoint and delivery are both gone after one attempt", async () => {
+  let time = 1_700_000_000_000;
+  const { ctx, close } = await createTestApp({ modules: [queueModule, webhooksModule], now: () => time });
+  cleanup.push(close);
+  // The webhooks worker starts on the next turn of the event loop.
+  await new Promise((resolve) => setImmediate(resolve));
+  const queue = ctx.services.queue!;
+  const { id } = await queue.enqueue("webhooks", { endpointId: "hook_gone", deliveryId: "dlv_gone" }, { maxAttempts: 1 });
+  await expect(queue.drain("webhooks")).resolves.toBe(1);
+  expect(await queue.get("webhooks", id)).toMatchObject({ status: "failed" });
+  // Past the claim a throwing failure handler would leave behind: nothing is offered again.
+  time += 60 * 60_000;
+  await expect(queue.drain("webhooks")).resolves.toBe(0);
+});
