@@ -42,6 +42,12 @@ const views = new Map<string, { generation: number; doubt?: SecretDoubt }>(); //
 const snapshots = new Map<string, SecretState>();
 const listeners = new Set<() => void>();
 let counter = 0;
+/**
+ * The generation of a view nothing is known about yet, such as a new
+ * endpoint's first secret. Renewed on sign-out, so a late answer about a
+ * secret shown before it cannot match a view made after it.
+ */
+let blank: SecretState = NO_SECRET_STATE;
 const keyOf = (userId: string, endpointId: string) => JSON.stringify([userId, endpointId]);
 const endpointOf = (key: string) => (JSON.parse(key) as [string, string])[1];
 
@@ -56,7 +62,7 @@ export function secretState(userId: string, endpointId: string): SecretState {
   if (!snap) {
     const v = views.get(key);
     const pending = flights.get(endpointId)?.size ?? 0;
-    snap = !v && !pending ? NO_SECRET_STATE : { generation: v?.generation ?? 0, pending, ...(v?.doubt ? { doubt: v.doubt } : {}) };
+    snap = !v && !pending ? blank : { generation: v?.generation ?? blank.generation, pending, ...(v?.doubt ? { doubt: v.doubt } : {}) };
     snapshots.set(key, snap);
   }
   return snap;
@@ -106,7 +112,7 @@ export function endRotation(userId: string, endpointId: string, flight: number, 
 /** A test signed with the secret of `generation` was refused: unless something newer is known, that secret is not current. */
 export function markSecretRejected(userId: string, endpointId: string, generation: number): void {
   const key = keyOf(userId, endpointId);
-  if ((views.get(key)?.generation ?? 0) !== generation) return;
+  if ((views.get(key)?.generation ?? blank.generation) !== generation) return;
   views.set(key, { generation: ++counter, doubt: "rejected" });
   emit();
 }
@@ -114,6 +120,7 @@ export function markSecretRejected(userId: string, endpointId: string, generatio
 /** Drops what signed-in people knew. Rotations still in flight stay tracked: they can still land. */
 export function forgetSecretStates(): void {
   views.clear();
+  blank = Object.freeze({ generation: ++counter, pending: 0 });
   emit();
 }
 onSignedOut(forgetSecretStates);
