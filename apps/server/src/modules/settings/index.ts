@@ -217,29 +217,43 @@ export function createSettingsModule(options: SettingsOptions = {}): ServerModul
             })
           : undefined;
         stream.onAbort(close);
-        await stream.writeSSE({ event: "ready", data: "{}" });
-        let sincePing = 0;
-        while (open) {
-          await sleep(Math.min(sessionCheckMs, pingMs));
-          if (!open) break;
-          if (sessionId && !(await ctx.services.auth?.isSessionActive(sessionId))) {
-            signedOut = true;
-            break;
+        // Whatever ends this stream, including a throw, must release the subscriptions and its slot.
+        try {
+          await stream.writeSSE({ event: "ready", data: "{}" });
+          let sincePing = 0;
+          while (open) {
+            await sleep(Math.min(sessionCheckMs, pingMs));
+            if (!open) break;
+            if (sessionId) {
+              let active: boolean | undefined;
+              try {
+                active = await ctx.services.auth?.isSessionActive(sessionId);
+              } catch (error) {
+                // Not a sign-out: the session may well be valid. Ending the stream makes the client reconnect, which checks it again.
+                ctx.log("events", "Could not check whether a session is still active; the live events stream was closed.", { error: String(error) });
+                break;
+              }
+              if (!active) {
+                signedOut = true;
+                break;
+              }
+            }
+            sincePing += Math.min(sessionCheckMs, pingMs);
+            if (sincePing >= pingMs) {
+              sincePing = 0;
+              await stream.writeSSE({ event: "ping", data: "{}" }).catch(close);
+            }
           }
-          sincePing += Math.min(sessionCheckMs, pingMs);
-          if (sincePing >= pingMs) {
-            sincePing = 0;
-            await stream.writeSSE({ event: "ping", data: "{}" }).catch(close);
+        } finally {
+          open = false;
+          unsubscribe();
+          stopWatching?.();
+          if (sessionId && mine) {
+            mine.delete(drop);
+            if (!mine.size && streams.get(sessionId) === mine) streams.delete(sessionId);
           }
+          await queue.catch(() => undefined);
         }
-        open = false;
-        unsubscribe();
-        stopWatching?.();
-        if (sessionId && mine) {
-          mine.delete(drop);
-          if (!mine.size && streams.get(sessionId) === mine) streams.delete(sessionId);
-        }
-        await queue;
         // Tells the client to sign in again instead of reconnecting in a loop.
         if (signedOut) await stream.writeSSE({ event: "signed-out", data: "{}" }).catch(() => undefined);
       });
