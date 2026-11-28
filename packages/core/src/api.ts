@@ -133,7 +133,11 @@
  *   POST   /api/conversations/:id/kickoff            -> { started: boolean }              (an empty direct chat with a bot in setup, opened by
  *                                                                                          someone who may manage it: the bot speaks first)
  *   GET    /api/conversations/:id/people             -> { items: PersonSummary[] }        (participants; the owner and members, by name)
- *   GET    /api/conversations/:id/checkpoints        -> { items: Checkpoint[] }           (participants; newest first; members get `MemberCheckpoint`, here and below)
+ *   GET    /api/conversations/:id/checkpoints        -> { items: Checkpoint[] }           (participants; newest first; members get `MemberCheckpoint`, here and below.
+ *                                                                                          ?limit=n: only the newest n, a whole number of at least 1 with no upper bound; without it,
+ *                                                                                          the whole chain. Any other value (0, 1.5, empty) is 400 invalid_request, checked after
+ *                                                                                          access, so a non-participant still gets 404. 409 invalid_chain if a checkpoint it has to
+ *                                                                                          read is missing; a limit that stops before the gap still answers.)
  *   POST   /api/conversations/:id/compact            -> Checkpoint                        (participants; compacts now, 409 if there is nothing to compact)
  *   PUT    /api/conversations/:id/messages/:messageId/pin { pinned: boolean } -> Message  (participants)
  *   POST   /api/conversations/:id/checkpoints/rebuild -> Checkpoint                       (participants; recomputes the newest checkpoint from the original messages only)

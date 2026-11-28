@@ -228,6 +228,7 @@ describe("useWorkingBots", () => {
 
 describe("restartEventStream", () => {
   it("drops a suspended connection and reconnects at once, refetching everything", async () => {
+    resetWorkingBots(); // An earlier test left a conversation working; its recovery request would count here.
     const { setFetch, getFetch } = await import("./api.ts");
     const { QueryClientProvider } = await import("@tanstack/react-query");
     const { createElement } = await import("react");

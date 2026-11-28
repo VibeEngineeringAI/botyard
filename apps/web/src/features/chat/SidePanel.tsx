@@ -207,7 +207,18 @@ function BotRoutines({ botId }: { botId: string }) {
   );
 }
 
-export function GroupPanel({ conversation, bots, computersByBot }: { conversation: Conversation; bots: ReadonlyMap<string, Bot>; computersByBot: ReadonlyMap<string, Computer> }) {
+export function GroupPanel({
+  conversation,
+  bots,
+  botsKnown = true,
+  computersByBot,
+}: {
+  conversation: Conversation;
+  bots: ReadonlyMap<string, Bot>;
+  /** False while the bot list failed to load: a bot missing from `bots` is unknown, not deleted. */
+  botsKnown?: boolean;
+  computersByBot: ReadonlyMap<string, Computer>;
+}) {
   const { user } = useViewer();
   const directory = useDirectory();
   const names = usePeopleNames(conversation);
@@ -250,8 +261,14 @@ export function GroupPanel({ conversation, bots, computersByBot }: { conversatio
               <li key={id} className="flex items-center gap-2.5 border-b border-line py-2 last:border-b-0">
                 {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} className={bot.archived ? "opacity-50" : undefined} /> : <span className="size-8 rounded-control bg-sunken" />}
                 <span className="flex min-w-0 flex-1 flex-col">
-                  <strong className="truncate font-semibold">{bot?.name ?? "Deleted bot"}</strong>
-                  {bot?.archived ? <span className="truncate text-[12px] text-subtle">Archived: it doesn't answer here.</span> : bot && <BotSubtitleLine bot={bot} />}
+                  <strong className="truncate font-semibold">{bot?.name ?? (botsKnown ? "Deleted bot" : "Bot")}</strong>
+                  {bot?.archived ? (
+                    <span className="truncate text-[12px] text-subtle">Archived: it doesn't answer here.</span>
+                  ) : bot ? (
+                    <BotSubtitleLine bot={bot} />
+                  ) : (
+                    !botsKnown && <span className="truncate text-[12px] text-subtle">Details couldn't be loaded.</span>
+                  )}
                 </span>
                 {bot?.archived ? <Pill>Archived</Pill> : bot?.computer.enabled && <StatusPill state={c?.state ?? "stopped"} />}
               </li>
