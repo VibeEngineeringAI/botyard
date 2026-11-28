@@ -293,8 +293,9 @@ export class Coordinator implements ComputerCoordinator {
     await Promise.all([...this.guests.values()].map(vm => vm.kill()));
   }
   // Writes on the version this process last wrote, so a takeover (or any other write) fails the
-  // condition. Only then is the record read: a write of ours that landed but reported an error
-  // leaves the session ours at a newer version, and anything else fences this process.
+  // condition. Only when that write is refused or unanswered is the record read: a write of ours
+  // that landed but reported an error leaves the session ours at a newer version, and anything
+  // else fences this process.
   private async renew() {
     const { ctx } = this;
     let at = ctx.now();
@@ -302,8 +303,10 @@ export class Coordinator implements ComputerCoordinator {
     if (this.host) {
       try {
         stored = await ctx.docs.put(ws, this.hostKey, { ...this.host.data, at }, { condition: { version: this.host.version } });
-      } catch (error) {
-        if (!(error instanceof ConditionFailedError)) throw error;
+      } catch {
+        // Refused, or no answer (the write may have landed): either way the record says where this
+        // process stands. Confirming now, not a sweep later, keeps a flaky store from running the
+        // watchdog out on a host whose writes land.
       }
     }
     if (!stored) {
@@ -345,14 +348,25 @@ export class Coordinator implements ComputerCoordinator {
       { type: "put", sk: sessionKey(this.session), data: {}, condition: "absent" },
     ];
     if (prior?.data.session) claim.push({ type: "delete", sk: sessionKey(prior.data.session) });
-    await ctx.docs.transact(ws, claim);
-    // A put raises the version by one. Should the store disagree, the first renewal's condition fails and it reads the record.
-    this.host = { data: JSON.parse(JSON.stringify(host)) as Host, version: (prior?.version ?? 0) + 1 };
+    try {
+      await ctx.docs.transact(ws, claim);
+      // A put raises the version by one. Should the store disagree, the first renewal's condition fails and it reads the record.
+      this.host = { data: JSON.parse(JSON.stringify(host)) as Host, version: (prior?.version ?? 0) + 1 };
+    } catch (error) {
+      // The answer was lost, not the claim: if the record names this session, the whole transaction landed.
+      if (error instanceof ConditionFailedError) throw error;
+      const record = await ctx.docs.get<Host>(ws, this.hostKey);
+      if (record?.data.session !== this.session) throw error;
+      this.host = { data: record.data, version: record.version };
+    }
     await retryEvents(ctx);
     const records: ComputerDoc[] = [];
     for (const doc of await this.records()) records.push(await this.reconcile(doc));
     // Copies left by a process killed mid-copy would otherwise stay until their computer next boots here.
     const elsewhere = new Set(records.filter(d => d.data.hostId && d.data.hostId !== ctx.config.hostId).map(d => d.data.id));
+    // A start that stalled past the lease may find a newer process on this host id, copying disks
+    // in these folders: renewing first fences this one instead of deleting that process's copies.
+    await this.heartbeatHost();
     const root = join(ctx.config.dataDir, "computers");
     const folders = await readdir(root, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return [];
@@ -363,9 +377,11 @@ export class Coordinator implements ComputerCoordinator {
     }
     this.timer = setInterval(() => {
       void this.heartbeatHost().catch(() => ctx.log("coordinator", "Host heartbeat failed."));
+      // The renewal above fences this process itself when it must. The sweep does not wait for it,
+      // so a renewal slow across several sweeps does not make the next sweep skip its work.
       if (!this.closing && !this.cycling) {
         this.cycling = true;
-        void this.tick().catch(() => ctx.log("coordinator", "Computer maintenance failed."))
+        void this.maintain().catch(() => ctx.log("coordinator", "Computer maintenance failed."))
           .finally(() => { this.cycling = false; });
       }
     }, 5000).unref();
@@ -886,6 +902,8 @@ export class Coordinator implements ComputerCoordinator {
           this.admissions.delete(id);
           for (const waiter of requests) {
             const doc = await this.required(id);
+            // A fence meanwhile killed the guest: nothing is granted on it.
+            if (this.closing) throw unavailable();
             this.local(doc);
             await waiter.apply(doc, policy);
           }
@@ -918,6 +936,8 @@ export class Coordinator implements ComputerCoordinator {
       // Whoever holds a lease can change the disk, so the last snapshot no longer holds all of it.
       await this.save(doc, { state: "busy", leases: [...doc.data.leases, lease], idleSince: undefined, shutdownAt: undefined,
         lastActivityAt: at, snapshotCurrent: false }, "leased");
+      // Fenced while the lease was written: its guest is gone, and the computer is recovered with the lease in it.
+      if (this.closing) throw unavailable();
       return this.handle(doc.data.id, lease, ttl);
     });
   }
@@ -1480,12 +1500,19 @@ export class Coordinator implements ComputerCoordinator {
     }
     return computerView((await this.save(doc, { ...offline, state: "stopped" }, "stopped")).data);
   }
+  /**
+   * One renewal and one sweep, as the timer runs them. The renewal runs alongside the sweep, so a
+   * slow store answering it does not hold back staged events or the recovery of silent hosts'
+   * computers; every write the sweep makes is fenced by this process's session key either way.
+   * Only a fence fails it: a renewal that failed otherwise is tried again next sweep.
+   */
   async tick() {
     if (this.closing) return;
-    // Only a fence stops the sweep. A renewal that failed otherwise (an answer lost, a slow store)
-    // is logged by the timer and tried again next sweep, while this one still delivers staged
-    // events and recovers computers of silent hosts.
-    await this.heartbeatHost().catch((error: unknown) => { if (this.fenced) throw error; });
+    const [renewed, swept] = await Promise.allSettled([this.heartbeatHost(), this.maintain()]);
+    if (renewed.status === "rejected" && this.fenced) throw renewed.reason;
+    if (swept.status === "rejected") throw swept.reason;
+  }
+  private async maintain() {
     if (this.closing) return;
     await retryEvents(this.ctx);
     // Runs whether or not any computer is live, so expired backups go on a quiet server too.

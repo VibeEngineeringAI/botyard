@@ -1,6 +1,6 @@
 // Store traffic of the coordinator's background sweep, on SQLite with an injected clock, and the
 // recovery deadlines it must keep while doing less.
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -37,12 +37,17 @@ async function fixture() {
   const failPuts = new Set<string>();
   /** Runs once while the next put of this sort key is under way, after it lands. */
   const duringPut = new Map<string, () => void>();
+  /** Called before every store call; may hold it by returning a promise. */
+  const hooks: { before?: (name: string, args: unknown[]) => void | Promise<void> } = {};
+  /** Transactions writing these sort keys land, then report a failure, like a timed-out request. */
+  const lostTransact = new Set<string>();
   const docs = new Proxy(sqlite, {
     get(target, name, receiver) {
       const value = Reflect.get(target, name, receiver);
       if (typeof value !== "function") return value;
       return async (...args: unknown[]) => {
         if (name in counts) counts[name as Op]++;
+        await hooks.before?.(String(name), args);
         const sk = args[1] as string;
         if (name === "put" && failPuts.has(sk)) throw new Error("The store is unreachable.");
         const gate = name === "put" ? gates.get(sk) : undefined;
@@ -57,6 +62,7 @@ async function fixture() {
           duringPut.delete(sk);
         }
         if (name === "put" && lostAck.delete(sk)) throw new Error("The store did not answer in time.");
+        if (name === "transact" && (args[1] as { sk: string }[]).some(op => lostTransact.delete(op.sk))) throw new Error("The store did not answer in time.");
         return result;
       };
     },
@@ -81,7 +87,7 @@ async function fixture() {
   async function bot(id: string) {
     await sqlite.put(keys.workspace, keys.bot(id), { id, name: id, computer: ComputerSpec.parse({}) });
   }
-  return { docs: sqlite, counts, lostAck, gates, failPuts, duringPut, host, bot, reset, advance, now: () => now,
+  return { docs: sqlite, dir, counts, lostAck, gates, failPuts, duringPut, hooks, lostTransact, host, bot, reset, advance, now: () => now,
     stepClock: (ms: number) => { now += ms; } };
 }
 
@@ -186,7 +192,8 @@ it("empties its host record on shutdown, so the record's version only rises", as
   const left = (await f.docs.get<{ session: string }>(keys.workspace, "host#one"))!;
   expect(left).toMatchObject({ version: running.version + 1, data: { session: "" } });
   await f.host("one");
-  expect((await f.docs.get(keys.workspace, "host#one"))!.version).toBe(running.version + 2);
+  // The next process's claim, then the renewal its start makes before clearing working copies.
+  expect((await f.docs.get(keys.workspace, "host#one"))!.version).toBe(running.version + 3);
 });
 
 it("recovers at once a computer whose host shut down cleanly without stopping it", async () => {
@@ -225,8 +232,9 @@ it("unregisters on shutdown although the renewal under way fails", async () => {
   f.gates.set("host#one", { open: new Promise<void>(resolve => { open = resolve; }), fail: true });
   await f.advance(5000);
   const stopping = one.service.shutdown();
-  // Shutdown is now waiting on the renewal, which then fails.
+  // Shutdown is now waiting on the renewal, which then fails, and so does its retry.
   for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
+  f.failPuts.add("host#one");
   open();
   await stopping;
   expect((await f.docs.get<{ session: string }>(keys.workspace, "host#one"))!.data.session).toBe("");
@@ -249,3 +257,139 @@ it("still fences 25 s after its last renewal when the wall clock steps back duri
   await f.advance(5000);
   await expect(lease.exec("true")).rejects.toMatchObject({ code: "not_running" });
 });
+
+/** A promise and the function that settles it. */
+function latch() {
+  let open!: () => void;
+  const opened = new Promise<void>(resolve => { open = resolve; });
+  return { opened, open };
+}
+const flush = async () => { for (let i = 0; i < 50; i++) await new Promise(resolve => setImmediate(resolve)); };
+
+it("handles staged events and silent hosts in a sweep whose renewal is slow", async () => {
+  const f = await fixture();
+  await f.host("one");
+  const at = f.now();
+  const id = newId("evt", at);
+  await f.docs.put(keys.workspace, "coordinator-event#" + id, { id, computerId: "cmp_x", botId: "x", at, type: "stopped" });
+  const slow = latch();
+  f.gates.set("host#one", { open: slow.opened, fail: false });
+  await f.advance(5000);
+  // The renewal is still waiting on the store; the rest of the sweep went ahead.
+  expect(await f.docs.get(keys.workspace, "coordinator-event#" + id)).toBeNull();
+  slow.open();
+  await flush();
+  expect((await f.docs.get<{ at: number }>(keys.workspace, "host#one"))!.data.at).toBe(f.now());
+});
+
+it("starts although the answer to its claim was lost, once the store shows the claim landed", async () => {
+  const f = await fixture();
+  await f.bot("a");
+  f.lostTransact.add("host#one");
+  const { service } = await f.host("one");
+  expect(await service.start("a")).toMatchObject({ hostId: "one" });
+  await f.advance(5000);
+  expect((await f.docs.get<{ at: number }>(keys.workspace, "host#one"))!.data.at).toBe(f.now());
+});
+
+it("refuses a lease whose guest a fence killed while the lease was being written", async () => {
+  const f = await fixture();
+  await f.bot("a");
+  const { service } = await f.host("one");
+  const held = latch(), reached = latch();
+  f.hooks.before = async (name, args) => {
+    const ops = name === "transact" ? args[1] as { sk: string; data?: { state?: string } }[] : [];
+    if (ops.some(op => op.sk === keys.computer("cmp_a") && op.data?.state === "busy")) {
+      f.hooks.before = undefined;
+      reached.open();
+      await held.opened;
+    }
+  };
+  const acquiring = service.acquire("a", { holder: "test" });
+  const outcome = acquiring.then(() => "leased", (error: { code?: string }) => error.code);
+  await reached.opened;
+  // Another process recovered this host meanwhile; the next renewal finds out and fences.
+  const record = (await f.docs.get<{ session: string; at: number }>(keys.workspace, "host#one"))!;
+  await f.docs.put(keys.workspace, "host#one", { session: "", at: record.data.at }, { condition: { version: record.version } });
+  await f.advance(5000);
+  held.open();
+  expect(await outcome).toBe("not_running");
+});
+
+it("does not clear working copies after its host was claimed by a newer process during a stalled start", async () => {
+  vi.useRealTimers();
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+  const f = await fixture();
+  const stalled = latch(), reached = latch();
+  let holding = true;
+  f.hooks.before = async (name, args) => {
+    if (holding && name === "query" && (args[1] as { prefix?: string } | undefined)?.prefix === "computer#") {
+      holding = false;
+      reached.open();
+      await stalled.opened;
+    }
+  };
+  const first = f.host("one");
+  const firstOutcome = first.then(() => "started", (error: { code?: string }) => error.code ?? "error");
+  await reached.opened;
+  await f.advance(30_000);
+  // The first start's lease is long gone; a new process on this host id starts and begins a copy.
+  await f.host("one");
+  const folder = join(f.dir, "computers", "cmp_a");
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, "mock-disk.json.snap_live"), "copy in progress");
+  stalled.open();
+  expect(await firstOutcome).toBe("not_running");
+  expect(await readdir(folder)).toEqual(["mock-disk.json.snap_live"]);
+});
+
+/** Small seeded generator (mulberry32), so a failing sequence can be replayed from its seed. */
+function rng(seed: number) {
+  return () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Random sequences of the faults a reachable store still produces: renewals whose answer is lost,
+// renewals that stay slow across a sweep, and wall-clock steps. Whatever the order, a host whose
+// store answers is never fenced, and every staged event is delivered within one sweep.
+// BOTYARD_POLL_SEED, BOTYARD_POLL_RUNS and BOTYARD_POLL_STEPS widen or replay it.
+it("keeps a healthy host and delivers staged events under random renewal faults and clock steps", async () => {
+  vi.useRealTimers();
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+  const base = Number(process.env.BOTYARD_POLL_SEED ?? 1);
+  const runs = Number(process.env.BOTYARD_POLL_RUNS ?? 12);
+  const steps = Number(process.env.BOTYARD_POLL_STEPS ?? 14);
+  for (let run = 0; run < runs; run++) {
+    const seed = base + run;
+    const random = rng(seed);
+    const f = await fixture();
+    await f.bot("a");
+    const { service } = await f.host("one");
+    const lease = await service.acquire("a", { holder: "test" });
+    let slow: ReturnType<typeof latch> | undefined;
+    const log: string[] = [];
+    for (let step = 0; step < steps; step++) {
+      const pick = random();
+      const id = newId("evt", f.now());
+      await f.docs.put(keys.workspace, "coordinator-event#" + id, { id, computerId: "cmp_x", botId: "x", at: f.now(), type: "stopped" });
+      if (pick < 0.25) { f.lostAck.add("host#one"); log.push("lost-answer"); }
+      else if (pick < 0.45 && !slow) { slow = latch(); f.gates.set("host#one", { open: slow.opened, fail: false }); log.push("slow"); }
+      else if (pick < 0.6) { const ms = Math.round((random() - 0.5) * 20_000); f.stepClock(ms); log.push(`clock ${ms}`); }
+      else log.push("plain");
+      await f.advance(5000);
+      // A slow renewal answers by the next sweep.
+      if (slow && log.at(-1) !== "slow") { slow.open(); slow = undefined; await flush(); }
+      const where = `seed ${seed}, step ${step}: ${log.join(", ")}`;
+      expect(await f.docs.get(keys.workspace, "coordinator-event#" + id), where).toBeNull();
+      expect((await lease.exec("true").then(() => "up", (error: { code?: string }) => error.code)), where).toBe("up");
+      await lease.heartbeat();
+    }
+    slow?.open();
+    await flush();
+    for (const app of apps.splice(0)) await app.close();
+  }
+}, 60_000);
