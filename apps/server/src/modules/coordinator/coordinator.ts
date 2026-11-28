@@ -45,6 +45,8 @@ type Admission = (doc: ComputerDoc, policy: CoordinatorPolicy, guest: Guest) => 
 type StopOptions = Parameters<ComputerCoordinator["stop"]>[1];
 const ws = keys.workspace;
 const hostTimeout = 30_000;
+/** How often the host record is renewed. */
+const renewEveryMs = 5000;
 /**
  * A renewal whose wall clock moved this much more than its monotonic clock while it was under way
  * saw a step of the wall clock, and renews again at once (see `heartbeatHost`). Store latency
@@ -384,7 +386,16 @@ export class Coordinator implements ComputerCoordinator {
         at = ctx.now();
         sent = performance.now();
         token = randomUUID();
-        stored = await ctx.docs.put(ws, this.hostKey, { ...record.data, at, token }, { condition: { version: record.version } });
+        try {
+          stored = await ctx.docs.put(ws, this.hostKey, { ...record.data, at, token }, { condition: { version: record.version } });
+        } catch (error) {
+          // No answer to this write either: a read showing its token confirms it, as above. Without
+          // that, a store that keeps losing answers would never confirm a renewal that landed.
+          if (error instanceof ConditionFailedError) throw error;
+          const again = await ctx.docs.get<Host>(ws, this.hostKey);
+          if (again?.data.session !== this.session || again.data.token !== token) throw error;
+          stored = again;
+        }
       }
     }
     this.host = { data: stored.data, version: stored.version };
@@ -412,12 +423,23 @@ export class Coordinator implements ComputerCoordinator {
     this.provider.renewHostLease?.(remainingMs);
   }
   private heartbeatHost() {
-    this.pulse ??= (async () => {
+    if (this.pulse) return this.pulse;
+    const began = performance.now();
+    this.pulse = (async () => {
       // A forward step of the wall clock while the write was under way left `at` that much older to
       // hosts reading that clock (other host ids on this machine), which take over at 30 s. Waiting
       // for the next renewal would leave it so for up to 5 s more; one more write now puts it right.
       if (await this.renew()) await this.renew();
-    })().finally(() => { this.pulse = undefined; });
+    })().finally(() => {
+      this.pulse = undefined;
+      // A renewal that took the whole gap made the timer skip ticks: waiting for the next one would
+      // send the next write up to 5 s late, so a store answering in 10-12.5 s would run the lease out
+      // although every write lands. Renew again at once instead; two writes in a row fit a lease up
+      // to 12.5 s each.
+      if (performance.now() - began >= renewEveryMs && !this.fenced && !this.released && !this.closing) {
+        void this.heartbeatHost().catch(() => this.ctx.log("coordinator", "Host heartbeat failed."));
+      }
+    });
     return this.pulse;
   }
   async initialize() {
@@ -455,7 +477,7 @@ export class Coordinator implements ComputerCoordinator {
       // may take longer than the lease on a slow store.
       this.renewals = setInterval(() => {
         void this.heartbeatHost().catch(() => ctx.log("coordinator", "Host heartbeat failed."));
-      }, 5000).unref();
+      }, renewEveryMs).unref();
       await retryEvents(ctx);
       if (this.fenced) throw unavailable();
       for (const doc of await this.records()) {
@@ -492,7 +514,9 @@ export class Coordinator implements ComputerCoordinator {
             if (error.code === "ENOENT") return undefined;
             throw error;
           });
-          return !info || info.mtimeMs >= readAt - workingCopySkewMs;
+          // The earlier of the two readings: a wall clock stepped back since the record was read
+          // would otherwise make a copy made just now look older than that read.
+          return !info || info.mtimeMs >= Math.min(readAt, Date.now()) - workingCopySkewMs;
         }, () => this.fenced);
       }
       if (this.fenced) throw unavailable();
@@ -1689,11 +1713,16 @@ export class Coordinator implements ComputerCoordinator {
    */
   async tick() {
     if (this.closing) return;
+    // A pass the timer started does not wait for the work it hands out; this one does, after it.
+    const full = async (slot: "eventSweep" | "recoverySweep" | "maintenanceSweep", fn: () => Promise<void>) => {
+      await this[slot]?.catch(() => {});
+      return this.runPass(slot, fn);
+    };
     const [renewed, events, recovered, maintained] = await Promise.allSettled([
       this.heartbeatHost(),
-      this.runPass("eventSweep", () => this.deliverEvents(true)),
-      this.runPass("recoverySweep", () => this.recover(true)),
-      this.runPass("maintenanceSweep", () => this.maintain(true)),
+      full("eventSweep", () => this.deliverEvents(true)),
+      full("recoverySweep", () => this.recover(true)),
+      full("maintenanceSweep", () => this.maintain(true)),
     ]);
     if (renewed.status === "rejected" && this.fenced) throw renewed.reason;
     for (const part of [events, recovered, maintained]) {

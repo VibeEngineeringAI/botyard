@@ -64,6 +64,8 @@ interface Faults {
   holdRecords: Promise<void> | undefined;
   /** Called when that query is reached and held, so a test moves time on only once startup is there. */
   recordsHeld?: () => void;
+  /** Every put of the host record takes this long (on the fake timers) before it lands and answers. */
+  putDelayMs: number;
 }
 
 async function fixture(options: FixtureOptions = {}) {
@@ -77,7 +79,7 @@ async function fixture(options: FixtureOptions = {}) {
   const landedSent: number[] = [];
   const faults: Faults = {
     loseAnswers: false, refuse: false, refuseOnce: false, holdBefore: undefined, holdAnswer: undefined, afterLanding: undefined,
-    failGets: 0, loseClaimAnswer: false, holdTransact: undefined, holdRecords: undefined, ...options.faults,
+    failGets: 0, loseClaimAnswer: false, holdTransact: undefined, holdRecords: undefined, putDelayMs: 0, ...options.faults,
   };
   const docs = new Proxy(sqlite, {
     get(target, name, receiver) {
@@ -113,6 +115,7 @@ async function fixture(options: FixtureOptions = {}) {
         const before = faults.holdBefore;
         faults.holdBefore = undefined;
         if (before) await before;
+        if (faults.putDelayMs) await new Promise(resolve => setTimeout(resolve, faults.putDelayMs));
         if (faults.refuse || faults.refuseOnce) {
           faults.refuseOnce = false;
           throw new Error("The store is unreachable.");
@@ -182,10 +185,11 @@ it("fences 25 s after a slow renewal was sent, although the wall clock stepped b
   await f.advance(1000); // The renewal is sent now and waits 15 s for the store.
   await f.advance(15_000);
   f.stepClock(-20_000);
+  // From the moment it lands the store takes no writes of the host record, so that renewal is the
+  // last one (a slow renewal is followed at once by another, which must not land).
+  f.faults.afterLanding = () => { f.faults.refuse = true; };
   slow.open();
   await flush();
-  // From then on the store takes no writes of the host record, so that renewal is the last one.
-  f.faults.refuse = true;
   await f.advance(9000);
   expect(await f.alive(lease)).toBe("up");
   await f.advance(1000);
@@ -422,4 +426,29 @@ it("renews again at once when the wall clock stepped forward during a renewal", 
   f.faults.afterLanding = () => f.stepClock(26_000);
   await f.advance(1000);
   expect(f.now() - (await f.hostRecord()).data.at).toBeLessThan(1000);
+});
+
+it("keeps a host whose store answers every renewal, slowly, by renewing again as soon as a slow one answers", async () => {
+  const f = await fixture();
+  const lease = await f.service.acquire("a", { holder: "test" });
+  // 11 s a write: a renewal sent on the next 5 s tick after a slow one would land after the 25 s lease.
+  f.faults.putDelayMs = 11_000;
+  await f.advance(120_000);
+  expect(await f.alive(lease)).toBe("up");
+  // Above 12.5 s two writes in a row no longer fit in a lease: fencing is then the safe outcome.
+  f.faults.putDelayMs = 14_000;
+  await f.advance(60_000);
+  expect(await f.alive(lease)).toBe("not_running");
+});
+
+it("confirms a fallback renewal whose answer was lost by its token, so a store that loses answers does not fence the host", async () => {
+  const f = await fixture();
+  const lease = await f.service.acquire("a", { holder: "test" });
+  // One write that fails before landing sends the next renewal down the read-and-write-again path;
+  // from then on every write lands and loses its answer, while reads succeed.
+  f.faults.refuseOnce = true;
+  f.faults.loseAnswers = true;
+  await f.advance(60_000);
+  expect(await f.alive(lease)).toBe("up");
+  expect((await f.hostRecord()).data.at).toBeGreaterThan(f.now() - 6000);
 });

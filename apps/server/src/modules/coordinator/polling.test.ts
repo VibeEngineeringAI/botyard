@@ -922,3 +922,70 @@ it("refuses to remove a computer after another process took over its host or whi
   await expect(two.service.remove!("cmp_b")).rejects.toMatchObject({ code: "not_running" });
   expect((await f.docs.get<Computer>(keys.workspace, keys.computer("cmp_b")))?.data.state).toBe("stopped");
 });
+
+it("waits in tick() for the work of a pass the timer already started", async () => {
+  const f = await fixture();
+  const { service } = await f.host("one");
+  const id = newId("evt", f.now());
+  await f.docs.put(keys.workspace, "coordinator-event#" + id, { id, computerId: "cmp_x", botId: "x", at: f.now(), type: "stopped" });
+  const listing = latch(), listed = latch(), append = latch();
+  let holdListing = true, holdAppend = true;
+  f.hooks.before = async (name, args) => {
+    if (holdListing && name === "query" && (args[1] as { prefix?: string } | undefined)?.prefix === "coordinator-event#") {
+      holdListing = false;
+      listed.open();
+      await listing.opened;
+    }
+    if (holdAppend && name === "put" && args[0] === keys.computerEvents) {
+      holdAppend = false;
+      await append.opened;
+    }
+  };
+  try {
+    // The timer's pass lists the staged events and is held there; tick() starts meanwhile.
+    await f.advance(5000);
+    await listed.opened;
+    let done = false;
+    const ticking = service.tick().then(() => { done = true; });
+    listing.open();
+    await flush();
+    // The event's delivery is held: tick() has not finished the sweep it promises.
+    expect(done).toBe(false);
+    append.open();
+    await ticking;
+    expect(await f.docs.get(keys.workspace, "coordinator-event#" + id)).toBeNull();
+  } finally {
+    f.hooks.before = undefined;
+    listing.open();
+    append.open();
+    await flush();
+  }
+});
+
+it("keeps a working copy made after a backward wall-clock step at startup", async () => {
+  const f = await fixture();
+  const folder = join(f.dir, "computers", "cmp_a");
+  await mkdir(folder, { recursive: true });
+  const copy = join(folder, "mock-disk.json.snap_fresh");
+  const realNow = Date.now.bind(Date);
+  let stepped = false;
+  f.hooks.before = async (name, args) => {
+    // Startup has taken its reading of the wall clock and reads this computer's record: the clock
+    // steps back a minute, and another process on the volume makes a copy just then.
+    if (!stepped && name === "get" && args[1] === keys.computer("cmp_a")) {
+      stepped = true;
+      vi.spyOn(Date, "now").mockImplementation(() => realNow() - 60_000);
+      await writeFile(copy, "copy in progress");
+      const at = new Date(Date.now());
+      await utimes(copy, at, at);
+    }
+  };
+  try {
+    await f.host("one");
+  } finally {
+    f.hooks.before = undefined;
+    vi.mocked(Date.now).mockRestore?.();
+  }
+  expect(stepped).toBe(true);
+  expect(await readdir(folder)).toEqual(["mock-disk.json.snap_fresh"]);
+});
