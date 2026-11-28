@@ -1,4 +1,4 @@
-import { ModelProfileInput, ModelProfilePatch, ModelPolicyInput, ModelPolicyPatch } from "@botyard/core";
+import { keys, ModelProfileInput, ModelProfilePatch, ModelPolicyInput, ModelPolicyPatch } from "@botyard/core";
 import type { ServerModule } from "../../context.ts";
 import { requireAdmin } from "../../lib/auth.ts";
 import { readJson } from "../../lib/http.ts";
@@ -15,11 +15,35 @@ const models: ServerModule = {
     const usage = usageStore(ctx, retentionDays(ctx));
     const log = routingLog(ctx, usage);
     ctx.services.models = directory(ctx, store, log.record);
-    await store.seed();
+
+    let seeded = ctx.config.env.BOTYARD_SEED === "off";
+    let seedPromise: Promise<void> | undefined;
+    ctx.onShutdown(ctx.events.subscribe(event => {
+      if (event.type === "models.changed") seeded = true;
+    }));
+    if (!seeded) {
+      await store.seed();
+      if (!seeded) {
+        seeded = (await ctx.docs.query(keys.workspace, { prefix: keys.modelProfile(""), limit: 1 })).items.length > 0;
+      }
+    }
+    const ensureSeeded = () => {
+      if (seeded) return Promise.resolve();
+      if (!seedPromise) {
+        seedPromise = store.seed().then(
+          () => { seeded = true; },
+          (error) => {
+            seedPromise = undefined;
+            throw error;
+          },
+        );
+      }
+      return seedPromise;
+    };
 
     app.use("/api/models/*", async (c, next) => {
       requireAdmin(c);
-      await store.seed();
+      await ensureSeeded();
       await next();
     });
     app.use("/api/routing/*", async (c, next) => {

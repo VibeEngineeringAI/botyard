@@ -51,6 +51,7 @@ import {
   assess,
   extractSignals,
   higherTier,
+  judgesShortPhrases,
   JUDGE_SYSTEM,
   judgePrompt,
   conversationState,
@@ -120,6 +121,8 @@ export interface ChatOptions {
   fetch?: typeof fetch;
   demoDelayMs?: number;
   firstChunkTimeoutMs?: number;
+  /** How long an answer that has started may go without a chunk before it ends with a timeout error. */
+  chunkTimeoutMs?: number;
   heartbeatMs?: number;
   /** How often the chat stream sends a keep-alive comment while it has nothing else to send. */
   keepAliveMs?: number;
@@ -137,6 +140,11 @@ export interface ChatOptions {
   resolveDecision?: RouterOptions["resolveDecision"];
   /** How long the complexity judge may take before the heuristic is used alone. */
   judgeTimeoutMs?: number;
+  /**
+   * Ask the judge about short requests that score simple. The answer waits for the judge, so this is
+   * off unless set here or with BOTYARD_COMPLEXITY_JUDGE=1 (see `judgesShortPhrases`).
+   */
+  judgeShortPhrases?: boolean;
   /** How long a bot's message to another bot waits for that bot to finish an earlier one. */
   busyWaitMs?: number;
   /**
@@ -335,12 +343,14 @@ export class ChatEngine {
     this.options = {
       demoDelayMs: options.demoDelayMs ?? Number(env.BOTYARD_DEMO_DELAY_MS ?? 25),
       firstChunkTimeoutMs: options.firstChunkTimeoutMs ?? 45_000,
+      chunkTimeoutMs: options.chunkTimeoutMs ?? 90_000,
       heartbeatMs: options.heartbeatMs ?? 30_000,
       keepAliveMs: options.keepAliveMs ?? 15_000,
       lockTtlMs: options.lockTtlMs ?? 90_000,
       maxSteps: options.maxSteps ?? 10,
       maxTurnMs: options.maxTurnMs ?? 2 * 60 * 60_000,
       judgeTimeoutMs: options.judgeTimeoutMs ?? 4_000,
+      judgeShortPhrases: options.judgeShortPhrases ?? judgesShortPhrases(env),
       busyWaitMs: options.busyWaitMs ?? 300_000,
       busyGraceMs: options.busyGraceMs ?? 150,
       ...(options.fetch ? { fetch: options.fetch } : {}),
@@ -493,7 +503,7 @@ export class ChatEngine {
       let judgeScore: number | undefined;
       const requestText = requestMessage ? messageText(requestMessage) : "";
       if (!pinned && settings.enabled && requestText) {
-        if (wantsJudge(scoreSignals(signals).score, settings, requestText)) judgeScore = await this.judge(bot, conversationId, requestText, userId, true);
+        if (wantsJudge(scoreSignals(signals).score, settings, requestText, { shortPhrases: this.options.judgeShortPhrases })) judgeScore = await this.judge(bot, conversationId, requestText, userId, true);
       }
       const state = conversationState(current, bot.id);
       const result = assess({ signals, settings, ...(state ? { state } : {}), ...(pinned ? { pinned } : {}), ...(judgeScore !== undefined ? { judgeScore } : {}) });
@@ -634,7 +644,7 @@ export class ChatEngine {
     }
     const coordinator = ctx.services.coordinator;
     const computerOn = Boolean(coordinator && bot.computer.enabled && request.useComputer);
-    const lease = computerOn ? new LeaseManager(ctx, coordinator!, bot.id, `chat:${conversation.id}`, this.options.heartbeatMs) : null;
+    const lease = computerOn ? new LeaseManager(ctx, coordinator!, bot.id, `chat:${conversation.id}`, this.options.heartbeatMs, conversation.title ? { holderLabel: conversation.title } : {}) : null;
     if (lease) {
       Object.assign(tools, withPlainErrors(computerTools(lease)));
       if (conversation.kind !== "bot-dm") Object.assign(tools, withPlainErrors(computerImageTool(ctx, lease, conversation.id)));
@@ -656,7 +666,7 @@ export class ChatEngine {
     const firstRun = !inSetup(bot) ? undefined
       : attended && conversation.kind === "direct" && mayManage(request.viewer!, bot.createdBy) ? "guided" as const : "waiting" as const;
     if (firstRun === "guided") Object.assign(tools, withPlainErrors(finishSetupTool(ctx, this.text, bot, conversation.id)));
-    const mcp = await connectMcp(ctx, mcpServers, { ...(this.options.fetch ? { fetch: this.options.fetch } : {}), signal });
+    const mcp = await connectMcp(ctx, mcpServers, { ...(this.options.fetch ? { fetch: this.options.fetch } : {}), signal, scope: bot.id });
     Object.assign(tools, withPlainErrors(mcp.tools));
     notes.push(...mcp.notes);
 
@@ -754,16 +764,13 @@ export class ChatEngine {
         if (summary) pins.add(summary.id);
         return { view, pins, tokens: fixedTokens + estimateTokens(promptJson(view)) };
       };
-      let built = build(source);
+      const built = build(source);
+      // Summarising takes a model call; the answer does not wait for it. This turn drops its oldest
+      // messages to fit, and the summary is written in the background for the turns after it.
+      let compactionScheduled = false;
       if (source.viaCompactor && compactor && ctx.services.text && built.tokens > inputLimit) {
-        try {
-          await compactor.compact(conversation.id, { ...compactOptions, reason: "overflow" });
-          source = await this.loadHistory(conversation.id, compactor);
-          if (continued && !source.messages.some((m) => m.id === continued!.id)) source = { ...source, messages: [...source.messages, continued] };
-          built = build(source);
-        } catch (error) {
-          ctx.log("chat", "overflow compaction failed", { conversationId: conversation.id, error: String(error) });
-        }
+        compactionScheduled = true;
+        this.track(() => compactor.schedule(conversation.id, compactOptions));
       }
       if (built.tokens > inputLimit) {
         // Keep pins and the newest request verbatim. Drop an oldest prefix of the optional history.
@@ -811,6 +818,7 @@ export class ChatEngine {
         plan: async (task) => (await planOf(task)).candidates,
         resolve: (candidate) => resolveModel(ctx, candidate, this.routerOptions(), { bot, demo }),
         firstChunkTimeoutMs: this.options.firstChunkTimeoutMs,
+        chunkTimeoutMs: this.options.chunkTimeoutMs,
         newCallId: () => newId("dec", ctx.now()),
         onCall: (record) => {
           routingId = this.recordCall(record, decisionContext()) ?? routingId;
@@ -1075,7 +1083,7 @@ export class ChatEngine {
           for (const entry of transcriptFor(bot, written, names)) {
             historyTokens += estimateTokens(promptJson(entry) + ",");
           }
-          if (historyTokens >= budgetTokens) this.track(() => compactor.schedule(conversation.id, compactOptions));
+          if (historyTokens >= budgetTokens && !compactionScheduled) this.track(() => compactor.schedule(conversation.id, compactOptions));
         }
         if (attended) this.track(() => scheduleReview(ctx, conversation.id, bot.id));
         return {
@@ -1152,6 +1160,7 @@ export class ChatEngine {
       plan: async (task) => (await planFor(ctx, bot, task, "standard")).candidates,
       resolve: (candidate) => resolveModel(ctx, candidate, this.routerOptions(), { bot, demo }),
       firstChunkTimeoutMs: this.options.firstChunkTimeoutMs,
+      chunkTimeoutMs: this.options.chunkTimeoutMs,
       newCallId: () => newId("dec", ctx.now()),
       ...(record
         ? {
@@ -1299,11 +1308,11 @@ export class ChatEngine {
         continue;
       }
       // Who this bot may message now, not when the message was sent: it may have changed meanwhile.
-      const current = await listBots(ctx);
-      const self = current.find((b) => b.id === bot.id) ?? bot;
-      const target = messageableBots(self, current).find((b) => b.id === handoff.botId);
+      // Only the two bots involved are read, not the whole workspace.
+      const [stored, still] = await Promise.all([getBot(ctx, bot.id), getBot(ctx, handoff.botId)]);
+      const self = stored ?? bot;
+      const target = still && mayMessage(self, still) ? still : undefined;
       if (!target) {
-        const still = current.find((b) => b.id === handoff.botId);
         const text = still ? `${still.name} was not asked. ${notAllowedToMessage(self, still)}` : `${nameOf(handoff.botId)} was not asked: it was deleted.`;
         out.push(await write(note(newId("msg", ctx.now()), ctx.now(), text, { ...base, state: "done", ok: false })));
         continue;

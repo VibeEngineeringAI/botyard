@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { isValidElement, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Button, IconButton } from "./controls.tsx";
 import { Icon } from "./icons.tsx";
@@ -12,9 +12,51 @@ interface MediaViewerProps {
   notice?: ReactNode;
   /** Supply both states to keep an interactive chart or frame mounted in place. */
   expanded?: boolean;
+  /** Optional explicit download URL (inspected `<img>` children are detected automatically). */
+  downloadUrl?: string;
+  /** Suggested filename when downloading. */
+  downloadFilename?: string;
 }
 
-export function MediaViewer({ title, onClose, children, notice, expanded }: MediaViewerProps) {
+const MIME_EXT: Record<string, string> = {
+  png: "png",
+  jpeg: "jpg",
+  jpg: "jpg",
+  webp: "webp",
+  gif: "gif",
+  avif: "avif",
+  "svg+xml": "svg",
+};
+
+function imageSrcFromChildren(children: ReactNode): string | undefined {
+  if (isValidElement<{ src?: unknown }>(children) && children.type === "img" && typeof children.props.src === "string" && children.props.src) {
+    return children.props.src;
+  }
+  return undefined;
+}
+
+function inferDownloadFilename(title: string, href: string, explicit?: string): string {
+  if (explicit?.trim()) return explicit.trim();
+  const base = title
+    .trim()
+    .replace(/[\\/:*?"<>|]+/g, "-")
+    .replace(/\s+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "") || "image";
+  if (/\.(png|jpe?g|webp|gif|avif|svg)$/i.test(base)) return base;
+  const dataMatch = /^data:image\/([a-z0-9.+-]+)[;,]/i.exec(href);
+  if (dataMatch) {
+    const ext = MIME_EXT[dataMatch[1]!.toLowerCase()];
+    if (ext) return `${base}.${ext}`;
+  }
+  const pathMatch = /\.([a-z0-9]{2,5})(?:[?#]|$)/i.exec(href);
+  if (pathMatch && /^(png|jpe?g|webp|gif|avif|svg)$/i.test(pathMatch[1]!)) {
+    return `${base}.${pathMatch[1]!.toLowerCase()}`;
+  }
+  return `${base}.png`;
+}
+
+export function MediaViewer({ title, onClose, children, notice, expanded, downloadUrl, downloadFilename }: MediaViewerProps) {
   const modal = expanded ?? true;
   const titleId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
@@ -22,6 +64,7 @@ export function MediaViewer({ title, onClose, children, notice, expanded }: Medi
   const center = useRef({ x: 0.5, y: 0.5 });
   const [level, setLevel] = useState(0);
   const scale = levels[level]!;
+  const downloadHref = downloadUrl ?? imageSrcFromChildren(children);
 
   useLayoutEffect(() => {
     const el = dialog.current!;
@@ -60,6 +103,17 @@ export function MediaViewer({ title, onClose, children, notice, expanded }: Medi
     onClose();
   }
 
+  function download() {
+    if (!downloadHref) return;
+    const link = document.createElement("a");
+    link.href = downloadHref;
+    link.download = inferDownloadFilename(title, downloadHref, downloadFilename);
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  }
+
   const viewer = (
     <dialog ref={dialog} role={modal ? "dialog" : "group"} aria-labelledby={modal ? titleId : undefined}
       onCancel={(event) => { event.preventDefault(); if (modal) close(); }}
@@ -76,10 +130,11 @@ export function MediaViewer({ title, onClose, children, notice, expanded }: Medi
         aria-label={modal ? `Pan ${title}` : undefined}
         className={modal ? "h-[min(65dvh,calc(100dvh-10rem))] overflow-auto overscroll-contain bg-ground" : undefined}>
         <div style={modal ? { width: `${scale * 100}%`, height: `${scale * 100}%` } : undefined}>
-          <div style={modal ? { height: "100%", zoom: scale } : undefined}>{children}</div>
+          {children}
         </div>
       </div>
       {modal && <footer className="flex items-center justify-end gap-2 border-t border-line px-4 py-2">
+        {downloadHref && <Button size="sm" className="mr-auto" onClick={download}>Download</Button>}
         <IconButton label="Zoom out" disabled={level === 0} onClick={() => zoom(level - 1)}>−</IconButton>
         <output aria-label="Zoom level" className="min-w-12 text-center font-mono text-[13px]">{scale * 100}%</output>
         <IconButton label="Zoom in" disabled={level === levels.length - 1} onClick={() => zoom(level + 1)}>+</IconButton>

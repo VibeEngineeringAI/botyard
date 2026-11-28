@@ -314,6 +314,8 @@ export const Lease = z.object({
   id: z.string(),
   /** Who holds it, e.g. `chat:<conversationId>` or `routine:<runId>`. */
   holder: z.string(),
+  /** Optional human-readable holder label so UI views do not need N+1 lookups. */
+  holderLabel: z.string().optional(),
   acquiredAt: z.number(),
   /** A lease that is not renewed by this time is treated as released. */
   expiresAt: z.number(),
@@ -340,6 +342,17 @@ export const Computer = z.object({
   idleSince: z.number().optional(),
   /** When the coordinator plans to stop it if it stays idle. */
   shutdownAt: z.number().optional(),
+  /** True when local disk writes may be newer than `lastSnapshot`. */
+  dirtyLocal: z.boolean().optional(),
+  /** Current lifecycle phase (e.g. restoring, booting, stopping, snapshotting). */
+  phase: z.string().optional(),
+  phaseStartedAt: z.number().optional(),
+  /** Live worker RSS in MiB when running. */
+  rssMiB: z.number().optional(),
+  /** Actual allocated sparse blocks on disk in bytes. */
+  diskAllocatedBytes: z.number().optional(),
+  /** Whether the latest boot started fresh or restored a snapshot. */
+  bootKind: z.enum(["cold", "warm"]).optional(),
   lastSnapshot: z.object({
     key: z.string(),
     at: z.number(),
@@ -347,6 +360,8 @@ export const Computer = z.object({
     bytes: z.number(),
     /** Size of the stored object when the image was compressed for storage. Unset: stored as it is. */
     storedBytes: z.number().optional(),
+    /** Immutable SHA-256 hex digest of the stored snapshot payload (independent of backend ETag). */
+    sha256: z.string().optional(),
   }).optional(),
   error: z.string().optional(),
   createdAt: z.number(),
@@ -393,6 +408,8 @@ export const ComputerEvent = z.object({
   type: ComputerEventType,
   at: z.number(),
   detail: z.string().optional(),
+  hostId: z.string().optional(),
+  durationMs: z.number().optional(),
 });
 export type ComputerEvent = z.infer<typeof ComputerEvent>;
 

@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { Conversation, keys, type WorkspaceEvent } from "@botyard/core";
+import { Conversation, keys, type Viewer, type WorkspaceEvent } from "@botyard/core";
+import { createTestApp } from "../../app.ts";
+import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import { ADMIN, startAuth, type AuthHarness, type Client } from "../auth/test-helpers.ts";
 import { createAuthModule } from "../auth/index.ts";
 import botsModule from "../bots/index.ts";
@@ -57,7 +59,7 @@ async function open(h: AuthHarness, client: Client) {
   };
 }
 
-async function setup(limits: { maxPendingEvents?: number; maxStreamsPerSession?: number } = {}) {
+async function setup(limits: { maxPendingEvents?: number; maxStreamsPerSession?: number; maxStreams?: number } = {}) {
   const h = await startAuth({
     modules: [createSettingsModule({ sessionCheckMs: 20, pingMs: 1000, ...limits }), createAuthModule({ passwordCost: 2 ** 10 }), botsModule],
   });
@@ -200,5 +202,67 @@ describe("live events", () => {
     for (const stream of [second, third, other]) await stream.until(() => stream.events().length === 1);
     expect(second.done || third.done || other.done).toBe(false);
     for (const stream of [second, third, other]) await stream.close();
+  });
+
+  it("ends every open stream as shutdown begins and refuses new ones", async () => {
+    const { h, admin, member } = await setup();
+    const streams = [await open(h, member), await open(h, admin)];
+    let afterSignal: { status: number; done: boolean[] } | undefined;
+    h.ctx.onShutdown(async () => {
+      const res = await h.app.request("/api/events", { headers: { authorization: `Bearer ${member.bearer}` } });
+      afterSignal = { status: res.status, done: streams.map((stream) => stream.done) };
+    }, "drain");
+    const started = Date.now();
+    expect((await h.shutdown()).ok).toBe(true);
+    expect(Date.now() - started).toBeLessThan(1500);
+    expect(afterSignal).toEqual({ status: 503, done: [true, true] });
+  });
+
+  it("caps open streams across the process, but lets a session replace its own oldest", async () => {
+    const { h, admin, member } = await setup({ maxStreams: 2, maxStreamsPerSession: 1 });
+    const first = await open(h, member);
+    const other = await open(h, admin);
+    // A new session finds the process full.
+    const another = await h.bearer("m@example.org", "member password 1");
+    const refused = await h.app.request("/api/events", { headers: { authorization: `Bearer ${another.bearer}` } });
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get("retry-after")).toBe("5");
+    expect((await refused.json()).error.code).toBe("too_many_streams");
+    // The member's own session swaps its stream rather than adding one.
+    const second = await open(h, member);
+    await first.until(() => first.done);
+    h.ctx.events.publish({ type: "bot.changed", botId: "bot_x" });
+    for (const stream of [second, other]) await stream.until(() => stream.events().length === 1);
+    // Once one closes, a new session gets in.
+    await other.close();
+    const third = await open(h, another);
+    await third.close();
+    await second.close();
+  });
+});
+
+describe("live event stream limits", () => {
+  const service: Viewer = { userId: "svc", role: "admin", name: "svc", email: "svc@example.test", via: "service" };
+
+  it("reads the process-wide cap from BOTYARD_MAX_SSE_STREAMS", async () => {
+    const app = await createTestApp({ modules: [createSettingsModule({ sessionCheckMs: 20 })], config: { env: { BOTYARD_MAX_SSE_STREAMS: "1" } } });
+    try {
+      const headers = { [TEST_VIEWER_HEADER]: JSON.stringify(service) };
+      const first = await app.app.request("/api/events", { headers });
+      expect(first.status).toBe(200);
+      const reader = first.body!.getReader();
+      await reader.read();
+      expect((await app.app.request("/api/events", { headers })).status).toBe(429);
+      await reader.cancel();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("refuses to start with a cap that is not a positive whole number", async () => {
+    for (const value of ["0", "-3", "many", "1.5"]) {
+      await expect(createTestApp({ modules: [createSettingsModule()], config: { env: { BOTYARD_MAX_SSE_STREAMS: value } } }))
+        .rejects.toThrow(`BOTYARD_MAX_SSE_STREAMS must be a positive whole number, not "${value}".`);
+    }
   });
 });

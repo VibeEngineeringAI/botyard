@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { setTimeout as sleep } from "node:timers/promises";
 import {
   ConditionFailedError, KEY_PATTERN, RoutineRun, expandTemplate, keys, newId,
   type Doc, type Job, type Routine, type RoutineTriggerRequest,
@@ -9,6 +8,7 @@ import { update } from "../../lib/http.ts";
 import { creatorRefusal } from "../webhooks/owners.ts";
 
 const retention = 90 * 86_400_000;
+const WAIT_FALLBACK_POLL_MS = 2500;
 type StoredRun = RoutineRun & { name: string; prompt: string; payload?: unknown; payloadKey?: string; summaryPending?: boolean };
 type RunJob = { routineId: string; runId: string; reservationId: string };
 
@@ -61,7 +61,7 @@ export function createRuns(ctx: AppContext) {
   let worker: { stop(): Promise<void> } | undefined;
   function startWorker() {
     const queue = need(ctx, "queue");
-    worker ??= queue.process<RunJob>("routines", (job) => execute(ctx, job), {
+    worker ??= queue.process<RunJob>("routines", (job, jobContext) => execute(ctx, job, jobContext?.signal), {
       async onFailed(job, error) {
         const doc = await admit(ctx, job.payload as RunJob);
         if (terminal(doc.data)) await summarize(ctx, doc);
@@ -129,14 +129,73 @@ export function createRuns(ctx: AppContext) {
       if (!data.enabled) throw new HttpError(409, "routine_disabled", "The routine is disabled.");
       return submit(data, request);
     },
-    async waitFor(id: string, runId: string, timeoutMs = 600_000) {
+    async getRun(id: string, runId: string): Promise<RoutineRun | null> {
+      const doc = await ctx.docs.get<StoredRun>(keys.routineRuns(id), keys.routineRun(runId));
+      return doc ? RoutineRun.parse(doc.data) : null;
+    },
+    async waitFor(id: string, runId: string, timeoutMs = 600_000, signal?: AbortSignal) {
+      const throwIfAborted = () => {
+        if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+        if (ctx.shutdownSignal.aborted) {
+          throw ctx.shutdownSignal.reason ?? new HttpError(503, "shutting_down", "The server is shutting down.");
+        }
+      };
+      throwIfAborted();
+      let woke: (() => void) | undefined;
+      let pendingEvent = false;
+      const unsubscribe = ctx.events.subscribe((event) => {
+        if (
+          event.type === "routine.run" &&
+          event.routineId === id &&
+          event.runId === runId &&
+          (event.status === "succeeded" || event.status === "failed")
+        ) {
+          pendingEvent = true;
+          const notify = woke;
+          woke = undefined;
+          notify?.();
+        }
+      });
       const deadline = performance.now() + timeoutMs;
-      for (;;) {
-        const { data } = await getRun(ctx, id, runId);
-        if (terminal(data)) return RoutineRun.parse(data);
-        const remaining = deadline - performance.now();
-        if (remaining <= 0) throw new HttpError(504, "timeout", "Timed out waiting for the routine run.");
-        await sleep(Math.min(100, remaining));
+      try {
+        for (;;) {
+          throwIfAborted();
+          pendingEvent = false;
+          const { data } = await getRun(ctx, id, runId);
+          if (terminal(data)) return RoutineRun.parse(data);
+          const remaining = deadline - performance.now();
+          if (remaining <= 0) throw new HttpError(504, "timeout", "Timed out waiting for the routine run.");
+          if (pendingEvent) continue;
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => {
+              cleanup();
+              try {
+                throwIfAborted();
+              } catch (error) {
+                reject(error);
+              }
+            };
+            const onWake = () => {
+              cleanup();
+              resolve();
+            };
+            const timer = setTimeout(onWake, Math.min(WAIT_FALLBACK_POLL_MS, remaining));
+            timer.unref();
+            const cleanup = () => {
+              clearTimeout(timer);
+              if (woke === onWake) woke = undefined;
+              signal?.removeEventListener("abort", onAbort);
+              ctx.shutdownSignal.removeEventListener("abort", onAbort);
+            };
+            woke = onWake;
+            signal?.addEventListener("abort", onAbort, { once: true });
+            ctx.shutdownSignal.addEventListener("abort", onAbort, { once: true });
+            if (signal?.aborted || ctx.shutdownSignal.aborted) onAbort();
+            else if (pendingEvent) onWake();
+          });
+        }
+      } finally {
+        unsubscribe();
       }
     },
   };
@@ -183,7 +242,7 @@ async function finish(ctx: AppContext, doc: Doc<StoredRun>, outcome:
   await summarize(ctx, finished);
 }
 
-async function execute(ctx: AppContext, job: Job<RunJob>) {
+async function execute(ctx: AppContext, job: Job<RunJob>, signal?: AbortSignal) {
   const doc = await admit(ctx, job.payload);
   if (terminal(doc.data)) return summarize(ctx, doc);
   // Redelivery of a running job repeats the bot call (at least once).
@@ -211,6 +270,7 @@ async function execute(ctx: AppContext, job: Job<RunJob>) {
       botId: run.botId, prompt: expandTemplate(run.prompt, payload),
       trigger: { type: "routine", ref: run.id }, title: `${run.name} — ${new Date(run.queuedAt).toISOString().slice(0, 10)}`,
       ...(routine.createdBy ? { ownerId: routine.createdBy } : {}),
+      ...(signal ? { signal } : {}),
     });
   } catch (error) {
     if (job.attempts >= job.maxAttempts) {

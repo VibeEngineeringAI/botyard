@@ -1,10 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import type { Bot, Computer, ComputerState } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { bytes, duration, shortWhen } from "../../lib/format.ts";
+import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import {
@@ -18,6 +19,7 @@ import {
   IconButton,
   Menu,
   PageHeader,
+  Pill,
   QueryState,
   SectionLabel,
   Select,
@@ -35,8 +37,9 @@ import { ActionHint } from "../settings/ActionHint.tsx";
 import { EventLog } from "./EventLog.tsx";
 import { ExecDrawer } from "./ExecDrawer.tsx";
 import { useBotMap, useConversationRefs } from "./hooks.ts";
-import { canOperate, holderView, humanSpan, isRunning, SHARED_COMPUTER_NOTE, shutdownCountdown, type ConversationRef } from "./model.ts";
+import { canOperate, holderView, humanSpan, isRunning, phaseLabel, SHARED_COMPUTER_NOTE, shutdownCountdown, type ConversationRef } from "./model.ts";
 import { PolicyPanel } from "./PolicyPanel.tsx";
+import { RestartDialog } from "./RestartDialog.tsx";
 import { StopDialog } from "./StopDialog.tsx";
 import { useNow } from "./time.ts";
 
@@ -59,12 +62,23 @@ interface Filter {
 /** /computers: the coordinator's fleet. Filter column, table (cards on phones), event log, policy panel. */
 export function ComputersPage() {
   const { isAdmin } = useViewer();
+  // Mount the policy panel once: in the side column on wide screens, inline otherwise.
+  const wide = useMediaQuery(BREAKPOINTS.wide);
   const computers = useQuery({ queryKey: qk.computers.list, queryFn: api.computers.list });
   const policy = useQuery({ queryKey: qk.computers.policy, queryFn: api.coordinator.policy });
   const { byId: bots, bots: botList } = useBotMap();
   const [filter, setFilter] = useState<Filter>({ state: "all", botId: "" });
   const [startOpen, setStartOpen] = useState(false);
   const [stopIdleOpen, setStopIdleOpen] = useState(false);
+  const [logComputerId, setLogComputerId] = useState("");
+  const logRef = useRef<HTMLDivElement>(null);
+  const viewEvents = (c: Computer) => {
+    setLogComputerId(c.id);
+    requestAnimationFrame(() => {
+      logRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      logRef.current?.focus({ preventScroll: true });
+    });
+  };
 
   const items = computers.data?.items ?? [];
   const running = items.filter(isRunning).length;
@@ -85,13 +99,11 @@ export function ComputersPage() {
           subtitle={max !== undefined ? `${running} of ${max} running` : computers.isPending ? "Loading…" : `${running} running`}
           actions={
             <>
-              <span className="hidden shell:inline-flex">
-                <ActionHint reason={idle.length === 0 && (computers.isPending ? "Loading computers…" : computers.isError ? "Computers unavailable" : "No idle computers")}>
-                  <Button disabled={idle.length === 0} onClick={() => setStopIdleOpen(true)}>
-                    Stop all idle
-                  </Button>
-                </ActionHint>
-              </span>
+              <ActionHint reason={idle.length === 0 && (computers.isPending ? "Loading computers…" : computers.isError ? "Computers unavailable" : "No idle computers")}>
+                <Button disabled={idle.length === 0} onClick={() => setStopIdleOpen(true)}>
+                  Stop all idle
+                </Button>
+              </ActionHint>
               <Button variant="primary" icon={<Icon.Play size={14} />} onClick={() => setStartOpen(true)}>
                 <span className="max-shell:sr-only">Start computer</span>
               </Button>
@@ -152,22 +164,24 @@ export function ComputersPage() {
                   <EmptyState title="Nothing matches this filter" action={<Button onClick={() => setFilter({ state: "all", botId: "" })}>Show all</Button>} />
                 </Card>
               ) : (
-                <ComputerList computers={shown} bots={bots} snapshotOnShutdown={policy.data?.snapshotOnShutdown ?? true} />
+                <ComputerList computers={shown} bots={bots} snapshotOnShutdown={policy.data?.snapshotOnShutdown ?? true} onViewEvents={viewEvents} />
               )
             }
           </QueryState>
-          <EventLog computers={items} />
-          {/* Changing the policy is admin-only (PUT /api/coordinator/policy). */}
-          {isAdmin && (
-            <Card className="p-4 wide:hidden">
-              <PolicyPanel />
+          <div ref={logRef} tabIndex={-1} className="scroll-mt-4 outline-none">
+            <EventLog computers={items} computerId={logComputerId} onComputerIdChange={setLogComputerId} />
+          </div>
+          {/* Changing the policy is admin-only (PUT /api/coordinator/policy); members see it read-only. */}
+          {!wide && (
+            <Card className="p-4">
+              <PolicyPanel readOnly={!isAdmin} />
             </Card>
           )}
         </div>
       </main>
-      {isAdmin && (
-        <aside aria-label="Computer policy" className="hidden w-[320px] shrink-0 overflow-y-auto border-l border-line bg-surface p-4 wide:block">
-          <PolicyPanel />
+      {wide && (
+        <aside aria-label="Computer policy" className="w-[320px] shrink-0 overflow-y-auto border-l border-line bg-surface p-4">
+          <PolicyPanel readOnly={!isAdmin} />
         </aside>
       )}
       <StartDialog open={startOpen} onClose={() => setStartOpen(false)} bots={botList} computers={items} />
@@ -246,19 +260,41 @@ function FilterColumn({ computers, bots, filter, onChange }: { computers: Comput
 
 // --- The list ----------------------------------------------------------------
 
-type Overlay = { kind: "stop" | "exec"; computer: Computer } | null;
+type OverlayKind = "stop" | "exec" | "restart" | "cold" | "restore";
+type Overlay = { kind: OverlayKind; computer: Computer } | null;
 
-function ComputerList({ computers, bots, snapshotOnShutdown }: { computers: Computer[]; bots: ReadonlyMap<string, Bot>; snapshotOnShutdown: boolean }) {
+interface ListProps {
+  computers: Computer[];
+  bots: ReadonlyMap<string, Bot>;
+  snapshotOnShutdown: boolean;
+  onViewEvents: (c: Computer) => void;
+}
+
+/**
+ * The table on wide screens, cards on phones; only one is mounted. No clock
+ * here: each countdown cell subscribes to the shared clock itself, so a tick
+ * re-renders a few cells instead of the whole list.
+ */
+function ComputerList({ computers, bots, snapshotOnShutdown, onViewEvents }: ListProps) {
   const { mayManage } = useViewer();
-  const now = useNow();
+  const wide = useMediaQuery(BREAKPOINTS.shell);
   const conversations = useConversationRefs(computers);
   const [overlay, setOverlay] = useState<Overlay>(null);
-  const open = (kind: "stop" | "exec") => (computer: Computer) => setOverlay({ kind, computer });
+  const open = (kind: OverlayKind) => (computer: Computer) => setOverlay({ kind, computer });
+  const handlers: RowHandlers = {
+    onStop: open("stop"),
+    onExec: open("exec"),
+    onRestart: open("restart"),
+    onColdBoot: open("cold"),
+    onRestoreSnapshot: open("restore"),
+    onViewEvents,
+  };
   // Keep the overlay pointed at the freshest copy of its computer.
   const current = overlay && (computers.find((c) => c.id === overlay.computer.id) ?? overlay.computer);
+  const mayForce = current ? mayManage(bots.get(current.botId)?.createdBy) : false;
   return (
     <>
-      <div className="hidden shell:block">
+      {wide ? (
         <Table
           aria-label="Computers"
           // The actions column stays in view while a narrow window scrolls the table sideways.
@@ -271,6 +307,7 @@ function ComputerList({ computers, bots, snapshotOnShutdown }: { computers: Comp
               <th scope="col">Lease holder</th>
               <th scope="col">Uptime · idle</th>
               <th scope="col">Shuts down in</th>
+              <th scope="col">Memory · disk</th>
               <th scope="col">Last snapshot</th>
               <th scope="col">
                 <span className="sr-only">Actions</span>
@@ -279,24 +316,38 @@ function ComputerList({ computers, bots, snapshotOnShutdown }: { computers: Comp
           </thead>
           <tbody>
             {computers.map((c) => (
-              <ComputerRow key={c.id} c={c} bot={bots.get(c.botId)} now={now} conversations={conversations} onStop={open("stop")} onExec={open("exec")} />
+              <ComputerRow key={c.id} c={c} bot={bots.get(c.botId)} conversations={conversations} {...handlers} />
             ))}
           </tbody>
         </Table>
-      </div>
-      <ul aria-label="Computers" className="m-0 flex list-none flex-col gap-3 p-0 shell:hidden">
-        {computers.map((c) => (
-          <ComputerCard key={c.id} c={c} bot={bots.get(c.botId)} now={now} conversations={conversations} onStop={open("stop")} onExec={open("exec")} />
-        ))}
-      </ul>
+      ) : (
+        <ul aria-label="Computers" className="m-0 flex list-none flex-col gap-3 p-0">
+          {computers.map((c) => (
+            <ComputerCard key={c.id} c={c} bot={bots.get(c.botId)} conversations={conversations} {...handlers} />
+          ))}
+        </ul>
+      )}
       {current && (
         <StopDialog
-          key={current.id}
+          key={`stop-${current.id}`}
           computer={current}
-          mayForce={mayManage(bots.get(current.botId)?.createdBy)}
+          mayForce={mayForce}
           conversations={conversations}
           defaultSnapshot={snapshotOnShutdown}
           open={overlay.kind === "stop"}
+          onClose={() => setOverlay(null)}
+        />
+      )}
+      {current && (overlay.kind === "restart" || overlay.kind === "cold" || overlay.kind === "restore") && (
+        <RestartDialog
+          key={`${overlay.kind}-${current.id}`}
+          computer={current}
+          cold={overlay.kind === "cold"}
+          defaultDiscardDirty={overlay.kind === "restore"}
+          mayForce={mayForce}
+          conversations={conversations}
+          defaultSnapshot={snapshotOnShutdown}
+          open
           onClose={() => setOverlay(null)}
         />
       )}
@@ -305,40 +356,97 @@ function ComputerList({ computers, bots, snapshotOnShutdown }: { computers: Comp
   );
 }
 
-interface RowProps {
-  c: Computer;
-  bot?: Bot;
-  now: number;
-  conversations: ReadonlyMap<string, ConversationRef>;
+interface RowHandlers {
   onStop: (c: Computer) => void;
   onExec: (c: Computer) => void;
+  onRestart: (c: Computer) => void;
+  onColdBoot: (c: Computer) => void;
+  onRestoreSnapshot: (c: Computer) => void;
+  onViewEvents: (c: Computer) => void;
+}
+
+interface RowProps extends RowHandlers {
+  c: Computer;
+  bot?: Bot;
+  conversations: ReadonlyMap<string, ConversationRef>;
+}
+
+function mib(n: number) {
+  return n >= 1024 ? bytes(n * 1024 * 1024) : `${n} MiB`;
 }
 
 function Identity({ c, bot }: { c: Computer; bot?: Bot }) {
+  const specs = [`${c.memoryMiB} MiB`, c.diskMiB !== undefined ? `${mib(c.diskMiB)} disk` : null, distroName(c.distro)].filter(Boolean).join(" · ");
   return (
     <div className="flex min-w-0 items-center gap-2.5">
       {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} size="sm" /> : <span className="size-7 shrink-0 rounded-[7px] bg-sunken" />}
-      <span className="flex min-w-0 flex-col">
+      <span className="flex min-w-0 flex-col gap-0.5">
         <span className="truncate font-mono text-[13px]">{c.name}</span>
         <span className="truncate text-[12px] text-subtle">
-          {bot?.name ?? "Deleted bot"} · {c.memoryMiB} MiB · {distroName(c.distro)}
+          {bot ? (
+            <Link to="/chats/bots/$botId" params={{ botId: c.botId }} title={`Open ${bot.name}'s settings, including its computer`}>
+              {bot.name}
+            </Link>
+          ) : (
+            "Deleted bot"
+          )}{" "}
+          · {specs}
         </span>
+        <Badges c={c} bot={bot} />
       </span>
     </div>
   );
+}
+
+const badge = "h-[18px] px-1.5 text-[11px]";
+
+/** Facts an operator scans for: simulated, network, how it last booted, which host runs it. */
+function Badges({ c, bot }: { c: Computer; bot?: Bot }) {
+  const running = isRunning(c);
+  const items: ReactNode[] = [];
+  if (c.provider === "mock")
+    items.push(
+      <Pill key="mock" tone="accent" className={badge} title="Simulated computer: commands run against a stand-in, not a VM.">
+        Mock
+      </Pill>,
+    );
+  if (bot)
+    items.push(
+      <Pill key="net" className={badge} title={bot.computer.network ? "The computer can reach the network." : "The computer has no network access."}>
+        {bot.computer.network ? "Network" : "No network"}
+      </Pill>,
+    );
+  if (running && c.bootKind)
+    items.push(
+      <Pill
+        key="boot"
+        className={badge}
+        title={c.bootKind === "cold" ? "Booted with a fresh disk: no saved disk was restored." : "Booted from its saved disk."}
+      >
+        {c.bootKind === "cold" ? "Cold boot" : "Warm boot"}
+      </Pill>,
+    );
+  // Only admins get host details; the server leaves them out for members.
+  if (c.hostId)
+    items.push(
+      <span key="host" className="font-mono text-[11px] text-subtle" title="Host running this computer">
+        on {c.hostId}
+      </span>,
+    );
+  if (items.length === 0) return null;
+  return <span className="flex flex-wrap items-center gap-1">{items}</span>;
 }
 
 function distroName(d: string) {
   return d === "none" ? "No distro" : d.charAt(0).toUpperCase() + d.slice(1);
 }
 
-function Leases({ c, now, conversations }: Pick<RowProps, "c" | "now" | "conversations">) {
+function Leases({ c, conversations }: Pick<RowProps, "c" | "conversations">) {
   if (c.leases.length === 0) return <span className="text-subtle">{c.state === "idle" ? "Released" : "No lease"}</span>;
   return (
     <ul className="m-0 flex list-none flex-col gap-1 p-0">
       {c.leases.map((l) => {
-        const h = holderView(l.holder, conversations);
-        const left = l.expiresAt - now;
+        const h = holderView(l.holder, conversations, l.holderLabel);
         return (
           <li key={l.id} className="flex flex-col leading-tight">
             <span className="text-[13px]">
@@ -355,9 +463,7 @@ function Leases({ c, now, conversations }: Pick<RowProps, "c" | "now" | "convers
                   <span className="text-subtle"> · {h.detail}</span>
                 ))}
             </span>
-            <span className={cn("font-mono text-[12px]", left <= 0 ? "text-danger" : "text-subtle")} title={`Held since ${new Date(l.acquiredAt).toLocaleTimeString()}`}>
-              {left <= 0 ? "expired, not renewed" : `expires in ${humanSpan(left)}`}
-            </span>
+            <LeaseExpiry acquiredAt={l.acquiredAt} expiresAt={l.expiresAt} />
           </li>
         );
       })}
@@ -365,9 +471,20 @@ function Leases({ c, now, conversations }: Pick<RowProps, "c" | "now" | "convers
   );
 }
 
-function Uptime({ c, now }: { c: Computer; now: number }) {
-  const up = isRunning(c) && c.startedAt ? duration(now - c.startedAt) : null;
-  const idle = c.idleSince && c.state === "idle" ? humanSpan(now - c.idleSince) : null;
+function LeaseExpiry({ acquiredAt, expiresAt }: { acquiredAt: number; expiresAt: number }) {
+  const left = expiresAt - useNow(true);
+  return (
+    <span className={cn("font-mono text-[12px]", left <= 0 ? "text-danger" : "text-subtle")} title={`Held since ${new Date(acquiredAt).toLocaleTimeString()}`}>
+      {left <= 0 ? "expired, not renewed" : `expires in ${humanSpan(left)}`}
+    </span>
+  );
+}
+
+function Uptime({ c }: { c: Computer }) {
+  const ticking = isRunning(c) && !!c.startedAt;
+  const now = useNow(ticking);
+  const up = ticking ? duration(now - c.startedAt!) : null;
+  const idle = ticking && c.idleSince && c.state === "idle" ? humanSpan(now - c.idleSince) : null;
   return (
     <span className="flex flex-col font-mono leading-tight">
       <span className={up ? "" : "text-subtle"}>{up ?? "—"}</span>
@@ -376,8 +493,10 @@ function Uptime({ c, now }: { c: Computer; now: number }) {
   );
 }
 
-function Countdown({ c, now }: { c: Computer; now: number }) {
-  const cd = c.state === "idle" ? shutdownCountdown(c.shutdownAt, now) : null;
+function Countdown({ c }: { c: Computer }) {
+  const ticking = c.state === "idle" && c.shutdownAt !== undefined;
+  const now = useNow(ticking);
+  const cd = ticking ? shutdownCountdown(c.shutdownAt, now) : null;
   if (!cd) return <span className="font-mono text-subtle">—</span>;
   return (
     <span className={cn("font-mono", cd.soon ? "font-medium text-busy" : "text-ink")} aria-label={`Shuts down in ${cd.text}`}>
@@ -386,48 +505,105 @@ function Countdown({ c, now }: { c: Computer; now: number }) {
   );
 }
 
-function Snapshot({ c }: { c: Computer }) {
-  if (!c.lastSnapshot) return <span className="font-mono text-subtle">—</span>;
+/** "Restoring · 0:12": what the coordinator is doing right now, and for how long. */
+function Phase({ c }: { c: Computer }) {
+  const now = useNow(!!c.phase && c.phaseStartedAt !== undefined);
+  if (!c.phase) return null;
   return (
-    <span className="flex flex-col font-mono leading-tight" title={new Date(c.lastSnapshot.at).toLocaleString()}>
-      <span>{shortWhen(c.lastSnapshot.at)}</span>
-      <span className="text-[12px] text-subtle">{bytes(c.lastSnapshot.storedBytes ?? c.lastSnapshot.bytes)}</span>
+    <span className="font-mono text-[12px] text-subtle">
+      {phaseLabel(c.phase)}
+      {c.phaseStartedAt !== undefined && ` · ${humanSpan(now - c.phaseStartedAt)}`}
     </span>
   );
 }
 
-function stateLabel(c: Computer): ReactNode {
-  return <StatusPill state={c.state} />;
+function StateCell({ c }: { c: Computer }) {
+  return (
+    <span className="flex flex-col items-start gap-1">
+      <StatusPill state={c.state} />
+      <Phase c={c} />
+    </span>
+  );
 }
 
-function ComputerRow({ c, bot, now, conversations, onStop, onExec }: RowProps) {
+/** Live resource use, when the host reports it. */
+function Usage({ c }: { c: Computer }) {
+  const rss = c.rssMiB !== undefined && isRunning(c) ? `${Math.round(c.rssMiB)} of ${c.memoryMiB} MiB` : null;
+  const disk = c.diskAllocatedBytes !== undefined ? `${bytes(c.diskAllocatedBytes)}${c.diskMiB !== undefined ? ` of ${mib(c.diskMiB)}` : ""} disk` : null;
+  if (!rss && !disk) return <span className="font-mono text-subtle">—</span>;
+  return (
+    <span className="flex flex-col font-mono leading-tight">
+      {rss && <span title="Memory the computer's process uses now">{rss}</span>}
+      {disk && (
+        <span className="text-[12px] text-subtle" title="Disk blocks actually written">
+          {disk}
+        </span>
+      )}
+    </span>
+  );
+}
+
+function Snapshot({ c }: { c: Computer }) {
+  const s = c.lastSnapshot;
+  return (
+    <span className="flex flex-col items-start gap-1">
+      {s ? (
+        <span className="flex flex-col font-mono leading-tight" title={[new Date(s.at).toLocaleString(), s.sha256 && `sha256 ${s.sha256}`].filter(Boolean).join("\n")}>
+          <span>{shortWhen(s.at)}</span>
+          <span className="text-[12px] text-subtle">{bytes(s.storedBytes ?? s.bytes)}</span>
+        </span>
+      ) : (
+        <span className="font-mono text-subtle">—</span>
+      )}
+      {c.dirtyLocal && (
+        <Pill
+          tone="busy"
+          dot
+          className={badge}
+          title="This host's disk has changes the last snapshot does not. Booting on another host, or a cold boot, would lose them; snapshot now to keep them."
+        >
+          Local newer than snapshot
+        </Pill>
+      )}
+    </span>
+  );
+}
+
+const COLUMNS = 8;
+
+function ComputerRow({ c, bot, conversations, ...handlers }: RowProps) {
   return (
     <>
-      <tr className={c.error && c.state === "failed" ? "[&>td]:!border-b-0" : undefined}>
+      <tr className={c.error ? "[&>td]:!border-b-0" : undefined}>
         <td>
           <Identity c={c} bot={bot} />
         </td>
-        <td>{stateLabel(c)}</td>
+        <td>
+          <StateCell c={c} />
+        </td>
         <td className="!whitespace-normal">
-          <Leases c={c} now={now} conversations={conversations} />
+          <Leases c={c} conversations={conversations} />
         </td>
         <td>
-          <Uptime c={c} now={now} />
+          <Uptime c={c} />
         </td>
         <td>
-          <Countdown c={c} now={now} />
+          <Countdown c={c} />
+        </td>
+        <td>
+          <Usage c={c} />
         </td>
         <td>
           <Snapshot c={c} />
         </td>
         <td className="text-right">
-          <Actions c={c} bot={bot} onStop={onStop} onExec={onExec} />
+          <Actions c={c} bot={bot} {...handlers} />
         </td>
       </tr>
-      {c.error && c.state === "failed" && (
+      {c.error && (
         <tr>
-          <td colSpan={7} className="!static !whitespace-normal !pt-0">
-            <ErrorLine message={c.error} />
+          <td colSpan={COLUMNS} className="!static !whitespace-normal !pt-0">
+            <ErrorLine message={c.error} failed={c.state === "failed"} onViewEvents={() => handlers.onViewEvents(c)} />
           </td>
         </tr>
       )}
@@ -435,17 +611,22 @@ function ComputerRow({ c, bot, now, conversations, onStop, onExec }: RowProps) {
   );
 }
 
-function ErrorLine({ message }: { message: string }) {
+/** A computer's last error, on any state: a running computer can still carry one (a failed snapshot, a degraded boot). */
+function ErrorLine({ message, failed, onViewEvents }: { message: string; failed: boolean; onViewEvents: () => void }) {
   return (
-    <p className="m-0 flex items-start gap-1.5 text-[13px] text-danger">
+    <p className={cn("m-0 flex items-start gap-1.5 text-[13px]", failed ? "text-danger" : "text-busy")}>
       <Icon.Alert size={14} className="mt-0.5 shrink-0" />
-      {message}
+      <span className="min-w-0">
+        {message}{" "}
+        <button type="button" className="text-accent underline-offset-2 hover:underline" onClick={onViewEvents}>
+          View events
+        </button>
+      </span>
     </p>
   );
 }
 
-function ComputerCard({ c, bot, now, conversations, onStop, onExec }: RowProps) {
-  const cd = c.state === "idle" ? shutdownCountdown(c.shutdownAt, now) : null;
+function ComputerCard({ c, bot, conversations, ...handlers }: RowProps) {
   return (
     <li>
       <Card className="flex flex-col gap-3 p-4">
@@ -453,23 +634,28 @@ function ComputerCard({ c, bot, now, conversations, onStop, onExec }: RowProps) 
           <div className="min-w-0 flex-1">
             <Identity c={c} bot={bot} />
           </div>
-          {stateLabel(c)}
+          <StateCell c={c} />
         </div>
         <dl className="m-0 grid grid-cols-2 gap-x-4 gap-y-2 text-[13px]">
           <CardFact label="Lease holder" wide>
-            <Leases c={c} now={now} conversations={conversations} />
+            <Leases c={c} conversations={conversations} />
           </CardFact>
           <CardFact label="Uptime">
-            <Uptime c={c} now={now} />
+            <Uptime c={c} />
           </CardFact>
-          <CardFact label="Shuts down in">{cd ? <Countdown c={c} now={now} /> : <span className="font-mono text-subtle">—</span>}</CardFact>
+          <CardFact label="Shuts down in">
+            <Countdown c={c} />
+          </CardFact>
+          <CardFact label="Memory · disk">
+            <Usage c={c} />
+          </CardFact>
           <CardFact label="Last snapshot">
             <Snapshot c={c} />
           </CardFact>
         </dl>
-        {c.error && c.state === "failed" && <ErrorLine message={c.error} />}
+        {c.error && <ErrorLine message={c.error} failed={c.state === "failed"} onViewEvents={() => handlers.onViewEvents(c)} />}
         <div className="flex justify-end">
-          <Actions c={c} bot={bot} onStop={onStop} onExec={onExec} />
+          <Actions c={c} bot={bot} {...handlers} />
         </div>
       </Card>
     </li>
@@ -485,7 +671,8 @@ function CardFact({ label, children, wide }: { label: string; children: ReactNod
   );
 }
 
-function Actions({ c, bot, onStop, onExec }: { c: Computer; bot?: Bot; onStop: (c: Computer) => void; onExec: (c: Computer) => void }) {
+function Actions({ c, bot, onStop, onExec, onRestart, onColdBoot, onRestoreSnapshot, onViewEvents }: { c: Computer; bot?: Bot } & RowHandlers) {
+  const { mayManage } = useViewer();
   const client = useQueryClient();
   const toast = useToast();
   const refresh = () => void client.invalidateQueries({ queryKey: qk.computers.all });
@@ -506,9 +693,20 @@ function Actions({ c, bot, onStop, onExec }: { c: Computer; bot?: Bot; onStop: (
   const commandReason = archived ? "Restore the archived bot first" : c.state === "stopping" ? "Shutdown in progress" : unavailable;
   const runningReason = canOperate(c) ? undefined : `Computer is ${c.state}`;
   const snapshotReason = snapshot.isPending ? "Saving snapshot…" : runningReason;
+  const restartReason = archived ? "Restore the archived bot first" : unavailable ?? runningReason;
+  // A cold boot throws the disk away, so the server allows it only to the bot's creator or an admin.
+  const mayCold = mayManage(bot?.createdBy);
+  const coldReason =
+    archived ? "Restore the archived bot first" : unavailable ?? (startable || canOperate(c) ? undefined : `Computer is ${c.state}`);
   const items: MenuItem[] = [
     { label: menuLabel("Run a command…", commandReason), onSelect: () => onExec(c), disabled: !!commandReason },
     { label: menuLabel("Snapshot now", snapshotReason), onSelect: () => snapshot.mutate(), disabled: !!snapshotReason },
+    { label: menuLabel("Restart…", restartReason), onSelect: () => onRestart(c), disabled: !!restartReason },
+    ...(mayCold && c.dirtyLocal && c.lastSnapshot
+      ? [{ label: menuLabel("Restore last snapshot…", coldReason), onSelect: () => onRestoreSnapshot(c), disabled: !!coldReason, danger: true }]
+      : []),
+    ...(mayCold ? [{ label: menuLabel("Cold boot (skip snapshot)…", coldReason), onSelect: () => onColdBoot(c), disabled: !!coldReason, danger: true }] : []),
+    { label: "View events", onSelect: () => onViewEvents(c) },
     { label: menuLabel("Stop…", runningReason), onSelect: () => onStop(c), disabled: !!runningReason, danger: true },
   ];
   return (

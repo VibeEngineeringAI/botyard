@@ -141,10 +141,13 @@ describe("ComputersPage", () => {
       expect(screen.getByRole("note").textContent).toMatch(/shared by everyone who uses that bot\. Files you or the bot put on it are visible to them/);
       const atlas = within(table).getByText("atlas-01").closest("tr")!;
       expect(within(atlas).getByText("In use")).toBeTruthy();
-      expect(within(atlas).queryByRole("link")).toBeNull();
+      // The bot name links to its settings; the chat holding the lease is not linked or named.
+      expect(within(atlas).getAllByRole("link").map((l) => l.textContent)).toEqual(["Atlas"]);
       expect(within(atlas).queryByText(/in-use/)).toBeNull();
-      // The fleet policy can only be changed by an admin, so it isn't offered.
+      // The fleet policy can only be changed by an admin: members see it read-only.
       expect(screen.queryByRole("button", { name: "Save policy" })).toBeNull();
+      expect(await screen.findByText("Only an admin can change it.", { exact: false })).toBeTruthy();
+      expect(screen.getByText("Idle timeout").nextElementSibling?.textContent).toBe("10 minutes");
     });
 
     it("does not offer a forced stop on a bot they did not create", async () => {
@@ -177,6 +180,108 @@ describe("ComputersPage", () => {
       const dialog = await screen.findByRole("dialog", { name: "Stop atlas-01?" });
       await user.click(within(dialog).getByRole("button", { name: "Stop" }));
       expect(await within(dialog).findByRole("button", { name: "Force stop" })).toBeTruthy();
+    });
+  });
+
+  describe("operations", () => {
+    const telemetry: Computer = {
+      ...computers[1]!,
+      hostId: "host-a",
+      diskMiB: 2048,
+      bootKind: "warm",
+      phase: "snapshotting",
+      phaseStartedAt: NOW - 12_000,
+      rssMiB: 180,
+      diskAllocatedBytes: 512 * 1024 * 1024,
+      dirtyLocal: true,
+      error: "The last snapshot failed: storage was unreachable.",
+      lastSnapshot: { key: "k", at: NOW - 60_000, bytes: 1024, sha256: "ab".repeat(32) },
+      leases: [{ id: "l1", holder: "chat:conv_1", holderLabel: "Launch planning", acquiredAt: NOW - 10_000, expiresAt: NOW + 110_000 }],
+    };
+
+    it("shows host, disk, boot kind, phase, live usage, a stale-snapshot warning and errors on any state", async () => {
+      const api = serve({ "GET /api/computers": { items: [computers[0], telemetry, computers[2]] } });
+      renderWithProviders(<ComputersPage />);
+      const table = await screen.findByRole("table", { name: "Computers" });
+      const atlas = within(table).getByText("atlas-01").closest("tr")!;
+      expect(within(atlas).getByText(/256 MiB · 2\.0 GiB disk · Alpine/)).toBeTruthy();
+      expect(within(atlas).getByText("on host-a")).toBeTruthy();
+      expect(within(atlas).getByText("Mock")).toBeTruthy();
+      expect(within(atlas).getByText("Network")).toBeTruthy();
+      expect(within(atlas).getByText("Warm boot")).toBeTruthy();
+      expect(within(atlas).getByText(/^Snapshotting · 1[23]s$/)).toBeTruthy();
+      expect(within(atlas).getByText("180 of 256 MiB")).toBeTruthy();
+      expect(within(atlas).getByText("512 MiB of 2.0 GiB disk")).toBeTruthy();
+      expect(within(atlas).getByText("Local newer than snapshot")).toBeTruthy();
+      expect(within(atlas).getByRole("link", { name: "Atlas" }).getAttribute("href")).toBe("/chats/bots/b_atlas");
+      // A busy computer's error is shown too, not only a failed one's.
+      expect(within(table).getByText(/The last snapshot failed/)).toBeTruthy();
+      // The lease carries its label, so no conversation is fetched.
+      expect(within(atlas).getByRole("link", { name: "Launch planning" })).toBeTruthy();
+      expect(api.calls.some((c) => c.path.startsWith("/api/conversations"))).toBe(false);
+    });
+
+    it("restarts with the policy's snapshot default", async () => {
+      const api = serve({ "POST /api/computers/cmp_atlas/restart": { ...computers[1], state: "ready" } });
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      renderWithProviders(<ComputersPage />);
+      const table = await screen.findByRole("table", { name: "Computers" });
+      await user.click(within(table).getByRole("button", { name: "More actions for atlas-01" }));
+      await user.click(screen.getByRole("menuitem", { name: "Restart…" }));
+      const dialog = await screen.findByRole("dialog", { name: "Restart atlas-01?" });
+      await user.click(within(dialog).getByRole("button", { name: "Restart" }));
+      await vi.waitFor(() => expect(api.calls.filter((c) => c.path.endsWith("/restart")).map((c) => c.body)).toEqual([{ force: false, snapshot: true }]));
+    });
+
+    it("asks for confirmation before a cold boot, which skips the snapshot", async () => {
+      const api = serve({ "POST /api/bots/b_wren/computer/start": { ...computers[2], state: "ready", bootKind: "cold" } });
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      renderWithProviders(<ComputersPage />);
+      const table = await screen.findByRole("table", { name: "Computers" });
+      await user.click(within(table).getByRole("button", { name: "More actions for wren-01" }));
+      await user.click(screen.getByRole("menuitem", { name: "Cold boot (skip snapshot)…" }));
+      const dialog = await screen.findByRole("dialog", { name: "Cold boot wren-01 with a fresh disk?" });
+      expect(within(dialog).getByText("Files on its disk are lost.")).toBeTruthy();
+      const go = within(dialog).getByRole("button", { name: "Cold boot" }) as HTMLButtonElement;
+      expect(go.disabled).toBe(true);
+      await user.click(within(dialog).getByRole("checkbox", { name: /I understand/ }));
+      await user.click(go);
+      await vi.waitFor(() => expect(api.calls.filter((c) => c.path.endsWith("/computer/start")).map((c) => c.body)).toEqual([{ cold: true }]));
+    });
+
+    it("does not offer a cold boot to a member on someone else's bot", async () => {
+      serve({ "GET /api/bots": { items: [bot("b_pike", "Pike"), { ...bot("b_atlas", "Atlas"), createdBy: "u_other" }, bot("b_wren", "Wren")] } });
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      renderWithProviders(<ComputersPage />, undefined, { viewer: testMember });
+      const table = await screen.findByRole("table", { name: "Computers" });
+      await user.click(within(table).getByRole("button", { name: "More actions for atlas-01" }));
+      expect(screen.getByRole("menuitem", { name: "Restart…" })).toBeTruthy();
+      expect(screen.queryByRole("menuitem", { name: /Cold boot/ })).toBeNull();
+    });
+
+    it("filters the event log to a computer from its row", async () => {
+      const api = serve();
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      renderWithProviders(<ComputersPage />);
+      const table = await screen.findByRole("table", { name: "Computers" });
+      await user.click(within(table).getByRole("button", { name: "View events" }));
+      expect((screen.getByLabelText("Show events for") as HTMLSelectElement).value).toBe("cmp_wren");
+      await vi.waitFor(() => expect(api.calls.some((c) => c.path === "/api/computers/events" && c.query.get("computerId") === "cmp_wren")).toBe(true));
+    });
+
+    it("mounts only the card list on a phone, with Stop all idle still offered", async () => {
+      const original = window.matchMedia;
+      window.matchMedia = ((query: string) => ({ matches: false, media: query, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia;
+      try {
+        serve();
+        renderWithProviders(<ComputersPage />);
+        const list = await screen.findByRole("list", { name: "Computers" });
+        expect(within(list).getByText("pike-01")).toBeTruthy();
+        expect(screen.queryByRole("table", { name: "Computers" })).toBeNull();
+        expect(screen.getByRole("button", { name: "Stop all idle" })).toBeTruthy();
+      } finally {
+        window.matchMedia = original;
+      }
     });
   });
 });

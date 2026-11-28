@@ -2,19 +2,21 @@
 import { BotSubtitleLine } from "./BotSubtitle.tsx";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Bot, Computer, Conversation, Routine } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
-import { countdown, duration } from "../../lib/format.ts";
+import { bytes, countdown, duration } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { BotAvatar, Button, DefinitionList, Icon, Input, Pill, Skeleton, StatusPill, UserAvatar, useToast } from "../../ui/index.ts";
 import { conversationPeople, parseEmails, useDirectory, usePeopleNames } from "./people.ts";
 import { AddressErrors } from "./NewGroupDialog.tsx";
-import { useBotCapabilities, useNow, useRoutines } from "./hooks.ts";
-import { holderView, SHARED_COMPUTER_NOTE } from "../computers/model.ts";
+import { useBotCapabilities, useRoutines } from "./hooks.ts";
+import { canOperate, holderView, isRunning, SHARED_COMPUTER_NOTE, type ConversationRef } from "../computers/model.ts";
+import { StopDialog } from "../computers/StopDialog.tsx";
+import { useNow } from "../computers/time.ts";
 
-const RUNNING = new Set(["booting", "ready", "busy", "idle"]);
+const NO_CONVERSATIONS: ReadonlyMap<string, ConversationRef> = new Map();
 
 export function DirectPanel({ bot, computer, computerLoading, conversationId }: { bot: Bot; computer?: Computer; computerLoading: boolean; conversationId: string }) {
   return (
@@ -39,16 +41,21 @@ function PanelSection({ title, action, children }: { title: string; action?: Rea
 }
 
 export function ComputerCard({ bot, computer, loading, conversationId }: { bot: Bot; computer?: Computer; loading: boolean; conversationId: string }) {
-  const now = useNow();
+  const state = computer?.state ?? "stopped";
+  const running = isRunning({ state });
+  // Only a running computer has a clock to show; a stopped card does not tick.
+  const now = useNow(running);
   const toast = useToast();
   const client = useQueryClient();
+  const { mayManage } = useViewer();
+  const [stopOpen, setStopOpen] = useState(false);
+  const policy = useQuery({ queryKey: qk.computers.policy, queryFn: api.coordinator.policy, enabled: stopOpen });
   const done = (c: Computer) => {
     client.setQueryData(qk.computers.detail(c.id), c);
     void client.invalidateQueries({ queryKey: qk.computers.all });
   };
   const onError = (e: unknown) => toast.error(errorMessage(e));
   const start = useMutation({ mutationFn: () => api.computers.start(bot.id), onSuccess: done, onError });
-  const stop = useMutation({ mutationFn: (id: string) => api.computers.stop(id), onSuccess: done, onError });
   const snapshot = useMutation({
     mutationFn: (id: string) => api.computers.snapshot(id),
     onSuccess: (c) => (done(c), toast.success("Snapshot saved.")),
@@ -78,14 +85,15 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
     );
   }
 
-  const state = computer?.state ?? "stopped";
-  const running = RUNNING.has(state);
   const lease = computer?.leases[0];
   // Members get every holder as `in-use`; admins see the real holder.
-  const leaseLabel = !lease ? "None" : lease.holder === `chat:${conversationId}` ? "This chat" : holderView(lease.holder).kind === "In use" ? "In use" : lease.holder;
+  const leaseLabel = !lease ? "None" : lease.holder === `chat:${conversationId}` ? "This chat" : holderView(lease.holder).kind === "In use" ? "In use" : lease.holderLabel ?? lease.holder;
   const idleRule = bot.computer.idleShutdownSeconds ? `Stops after ${Math.round(bot.computer.idleShutdownSeconds / 60)}m idle` : "Workspace idle policy";
   const rows: [React.ReactNode, React.ReactNode][] = [
-    ["Size", `${computer?.memoryMiB ?? bot.computer.memoryMiB} MiB · ${cap(computer?.distro ?? bot.computer.distro)}`],
+    [
+      "Size",
+      `${computer?.memoryMiB ?? bot.computer.memoryMiB} MiB · ${diskSize(computer?.diskMiB ?? bot.computer.diskMiB)} disk · ${cap(computer?.distro ?? bot.computer.distro)}`,
+    ],
   ];
   if (running && computer?.startedAt) rows.push(["Uptime", <span className="font-mono">{duration(now - computer.startedAt)}</span>]);
   if (running) rows.push(["Lease", <span className={lease && leaseLabel !== "This chat" && leaseLabel !== "In use" ? "font-mono" : undefined}>{leaseLabel}</span>]);
@@ -94,7 +102,7 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
       ? ["Idle stop", <span className="font-mono">in {countdown(computer.shutdownAt - now)}</span>]
       : ["Idle policy", idleRule],
   );
-  if (computer?.lastSnapshot) rows.push(["Snapshot", <span className="font-mono">{snapshotWhen(computer.lastSnapshot.at, now)}</span>]);
+  if (computer?.lastSnapshot) rows.push(["Snapshot", <span className="font-mono">{snapshotWhen(computer.lastSnapshot.at, Date.now())}</span>]);
 
   return (
     <section aria-label="Computer" className="flex flex-col gap-3 rounded-panel border border-line p-3.5">
@@ -106,15 +114,21 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
         <StatusPill state={state} />
       </div>
       <DefinitionList items={rows} />
-      {computer?.error && state === "failed" && <p className="m-0 text-[13px] text-danger">{computer.error}</p>}
+      {computer?.dirtyLocal && (
+        <p className="m-0 flex items-start gap-1.5 text-[13px] text-busy" title="Booting on another host, or a cold boot, would lose these changes.">
+          <Icon.Alert size={14} className="mt-0.5 shrink-0" />
+          Local changes are newer than the last snapshot.
+        </p>
+      )}
+      {computer?.error && <p className={state === "failed" ? "m-0 text-[13px] text-danger" : "m-0 text-[13px] text-busy"}>{computer.error}</p>}
       <div className="flex gap-2">
         {running && computer ? (
           <>
-            <Button className="flex-1" loading={snapshot.isPending} disabled={state === "booting"} onClick={() => snapshot.mutate(computer.id)}>
+            <Button className="flex-1" loading={snapshot.isPending} disabled={!canOperate(computer)} onClick={() => snapshot.mutate(computer.id)}>
               Snapshot
             </Button>
-            <Button className="flex-1" variant="danger" loading={stop.isPending} onClick={() => stop.mutate(computer.id)}>
-              Stop
+            <Button className="flex-1" variant="danger" loading={stopOpen && policy.isPending} disabled={!canOperate(computer)} onClick={() => setStopOpen(true)}>
+              {state === "stopping" ? "Stopping…" : "Stop"}
             </Button>
           </>
         ) : (
@@ -128,8 +142,23 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
       <Link to="/computers" className="text-[13px]">
         Open computers
       </Link>
+      {computer && stopOpen && !policy.isPending && (
+        <StopDialog
+          computer={computer}
+          // The workspace policy decides the default; the checkbox in the dialog overrides it.
+          defaultSnapshot={policy.data?.snapshotOnShutdown ?? true}
+          conversations={NO_CONVERSATIONS}
+          mayForce={mayManage(bot.createdBy)}
+          open
+          onClose={() => setStopOpen(false)}
+        />
+      )}
     </section>
   );
+}
+
+function diskSize(mib: number) {
+  return mib >= 1024 ? bytes(mib * 1024 * 1024) : `${mib} MiB`;
 }
 
 function cap(s: string) {

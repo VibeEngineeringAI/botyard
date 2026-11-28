@@ -325,3 +325,40 @@ it("removes a profile's own price with price: null and keeps it when the patch s
   expect((await a.request("POST", "profiles", { label: "x", provider: "p", model: "m", tier: "small", price: null })).status).toBe(400);
 });
 
+it("does not re-run seed queries on every /api/models/* request", async () => {
+  const docs = new MemoryDocumentStore();
+  await provider(docs, "prv_demo");
+  const a = await setup({ docs, config: { env: {} } });
+  const query = vi.spyOn(docs, "query");
+  const put = vi.spyOn(docs, "put");
+  const transact = vi.spyOn(docs, "transact");
+  for (let i = 0; i < 5; i++) {
+    expect((await a.request("GET", "profiles")).status).toBe(200);
+  }
+  // Each GET /api/models/profiles reads profiles once; seed should not touch providers or transact.
+  const providerQueries = query.mock.calls.filter(([, opts]) => opts?.prefix === keys.provider(""));
+  expect(providerQueries).toHaveLength(0);
+  expect(put).not.toHaveBeenCalled();
+  expect(transact).not.toHaveBeenCalled();
+});
+
+it("retries lazy seeding on the next request if the first lazy attempt fails", async () => {
+  const docs = new MemoryDocumentStore();
+  const a = await setup({ docs, config: { env: {} } });
+  await provider(docs, "prv_demo");
+  const realQuery = docs.query.bind(docs);
+  const querySpy = vi.spyOn(docs, "query").mockImplementationOnce(async () => {
+    throw new Error("transient storage failure");
+  });
+  expect((await a.request("GET", "profiles")).status).toBe(500);
+  querySpy.mockImplementation(realQuery);
+  const res = await a.request("GET", "profiles");
+  expect(res.status).toBe(200);
+  const body = await res.json() as { items: ModelProfile[] };
+  expect(body.items).toHaveLength(1);
+  // Subsequent requests do not trigger seeding again.
+  querySpy.mockClear();
+  expect((await a.request("GET", "profiles")).status).toBe(200);
+  expect(querySpy.mock.calls.filter(([, opts]) => opts?.prefix === keys.provider(""))).toHaveLength(0);
+});
+

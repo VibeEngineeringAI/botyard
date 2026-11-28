@@ -3,6 +3,7 @@
  * small decision model, which answers two yes/no questions with a probability:
  *
  *   1. Has the bot's manager asked for a lasting change its instructions lack?
+ *      (Only when the server opts in: see `rewritesInstructions`.)
  *   2. Would the older messages be served as well by a summary?
  *
  * A yes rewrites the start of the bot's prompt (new instructions, or a new
@@ -186,6 +187,15 @@ async function decide(ctx: AppContext, engine: ChatEngine, bot: Bot, conversatio
   return null;
 }
 
+/**
+ * Whether a review may rewrite a bot's instructions. Off unless the server opts in with
+ * BOTYARD_REVIEW_REWRITE_INSTRUCTIONS=1: new instructions change the start of the prompt of every
+ * conversation the bot has, so each loses its provider cache, and the bot's manager is not asked.
+ */
+export function rewritesInstructions(ctx: Pick<AppContext, "config">): boolean {
+  return ctx.config.env.BOTYARD_REVIEW_REWRITE_INSTRUCTIONS === "1";
+}
+
 /** Runs one queued review. Safe to run twice: the second run finds nothing pending. */
 export async function runReview(ctx: AppContext, engine: ChatEngine, payload: Payload): Promise<void> {
   const { conversationId, botId } = payload;
@@ -218,10 +228,14 @@ export async function runReview(ctx: AppContext, engine: ChatEngine, payload: Pa
   const asked: QuestionId[] = [];
   // Instructions belong to the bot, so only its manager can change them, and only in a chat of their own with it.
   const managerSpoke = recent.some((m) => m.role === "user" && m.userId && managers.has(m.userId));
-  if (conversation.kind === "direct" && !inSetup(bot) && managerSpoke) asked.push("instructions");
+  const mayRewrite = rewritesInstructions(ctx);
+  if (mayRewrite && conversation.kind === "direct" && !inSetup(bot) && managerSpoke) asked.push("instructions");
   const olderTokens = estimateTokens(promptJson(older.map((m) => m.parts)));
   if (compactor && olderTokens >= settings.minCompactTokens) asked.push("compaction");
-  if (!asked.length) return finish({ acted: [], skipped: "Nothing to ask: no manager spoke and the older part is small." });
+  if (!asked.length) {
+    const why = mayRewrite || !managerSpoke ? "no manager spoke" : "automatic instruction changes are off";
+    return finish({ acted: [], skipped: `Nothing to ask: ${why} and the older part is small.` });
+  }
 
   const speaker = (m: Message) => (m.role === "assistant" ? (m.author.type === "bot" && m.author.botId === botId ? "bot" : "another bot") : m.role === "system" ? "botyard" : "user");
   const state = {

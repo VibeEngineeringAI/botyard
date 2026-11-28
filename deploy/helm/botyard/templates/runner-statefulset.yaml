@@ -1,0 +1,204 @@
+{{- if .Values.runner.enabled }}
+{{- $fullname := include "botyard.fullname" . }}
+{{- $r := .Values.runner }}
+{{- $runnerSecret := include "botyard.runnerSecretName" . }}
+{{- $updateType := dig "updateStrategy" "type" "OnDelete" $r }}
+{{- $preStop := int ($r.preStopSleepSeconds | default 0) }}
+{{- /* The runner serves /healthz/live and /healthz/ready, not the API's /api/health/* routes.
+     The defaults are repeated so an upgrade with --reuse-values still renders the right paths. */}}
+{{- $probes := $r.probes | default dict }}
+{{- $livePath := $probes.livePath | default "/healthz/live" }}
+{{- $readyPath := $probes.readyPath | default "/healthz/ready" }}
+{{- $resources := deepCopy ($r.resources | default dict) }}
+{{- if and (not $r.persistence.enabled) $resources.limits }}
+{{- /* Disks on an emptyDir count as ephemeral storage; their sizeLimit governs them instead. */}}
+{{- $_ := unset $resources.limits "ephemeral-storage" }}
+{{- end }}
+# Runs bot computers (BOTYARD_ROLE=runner). The API drives it over HTTP with a shared token.
+# It holds no API secrets (no secret-key, admin password or sign-in secrets) and no object-store
+# credentials: snapshots stream over HTTP to and from the API pod. Its pod template depends only
+# on runner values, image.runner (falling back to image.server) and the runner ConfigMap, so
+# an API-only deploy with image.runner.tag pinned leaves it untouched.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}-runner
+  labels:
+    {{- include "botyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runner
+spec:
+  serviceName: {{ $fullname }}-runner
+  replicas: {{ $r.replicas }}
+  # Runners are independent of each other: start and stop them together.
+  podManagementPolicy: Parallel
+  # Replacing a runner pod powers off (or kills) every VM on it WITHOUT taking snapshots: work
+  # newer than each computer's last snapshot stays only on the runner's local disk. Before
+  # deleting or replacing a runner pod, stop its computers through the API with
+  # `snapshot: true` and verify their saved snapshots. OnDelete (the default): an upgrade only
+  # changes the template, and each runner picks it up when you delete its pod.
+  updateStrategy:
+    type: {{ $updateType }}
+  selector:
+    matchLabels:
+      {{- include "botyard.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: runner
+  template:
+    metadata:
+      labels:
+        {{- include "botyard.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: runner
+        {{- with $r.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        # Only the runner's own ConfigMap and token: API-only changes never roll the runners.
+        checksum/env: {{ include (print $.Template.BasePath "/runner-configmap.yaml") . | sha256sum }}
+        {{- if not $r.existingSecret }}
+        checksum/secret: {{ $r.token | default "" | sha256sum }}
+        {{- end }}
+        {{- with $r.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      # Not the API's ServiceAccount: its annotations (IRSA, GKE or Azure workload identity) would
+      # hand an untrusted runner the API's cloud role. The runner needs no cloud identity and no
+      # Kubernetes API token.
+      serviceAccountName: {{ $r.serviceAccountName | default "default" }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ $r.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: runner
+          image: {{ include "botyard.runnerImage" . | quote }}
+          imagePullPolicy: {{ include "botyard.runnerImagePullPolicy" . }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: {{ $r.port }}
+          envFrom:
+            - configMapRef:
+                name: {{ $fullname }}-runner-env
+          env:
+            # The pod name is stable in a StatefulSet, so a restarted runner takes back its computers.
+            - name: BOTYARD_HOST_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: BOTYARD_SHUTDOWN_TIMEOUT_MS
+              value: {{ include "botyard.shutdownTimeoutMs" (dict "grace" $r.terminationGracePeriodSeconds "sleep" $preStop "explicit" $r.shutdownTimeoutMs) | quote }}
+            - name: BOTYARD_RUNNER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $runnerSecret }}
+                  key: runner-token
+            {{- with $r.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if gt $preStop 0 }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep {{ $preStop }}"]
+          {{- end }}
+          # Liveness never fails while draining; readiness answers 503 then, so the API stops
+          # placing new computers here while running ones are powered off (shutdown takes no
+          # snapshots: stop them through the API with `snapshot: true` first).
+          startupProbe:
+            httpGet:
+              path: {{ $livePath }}
+              port: http
+            periodSeconds: 2
+            timeoutSeconds: 3
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: {{ $livePath }}
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: {{ $readyPath }}
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml $resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: computers
+              mountPath: /data/computers
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ $r.tmpSizeLimit | default "512Mi" }}
+        - name: data
+          emptyDir:
+            sizeLimit: {{ $r.dataSizeLimit | default "1Gi" }}
+        {{- if not $r.persistence.enabled }}
+        - name: computers
+          emptyDir:
+            sizeLimit: {{ $r.persistence.emptyDirSizeLimit }}
+        {{- end }}
+      {{- with $r.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $r.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      affinity:
+        {{- if $r.affinity }}
+        {{- toYaml $r.affinity | nindent 8 }}
+        {{- else }}
+        # Spread runners over nodes when there is room.
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "botyard.selectorLabels" . | nindent 20 }}
+                    app.kubernetes.io/component: runner
+        {{- end }}
+  {{- if $r.persistence.enabled }}
+  # Kept when the StatefulSet is deleted or scaled down (the default retention policy).
+  volumeClaimTemplates:
+    - metadata:
+        name: computers
+        labels:
+          {{- include "botyard.selectorLabels" . | nindent 10 }}
+          app.kubernetes.io/component: runner
+      spec:
+        accessModes:
+          - {{ $r.persistence.accessMode }}
+        {{- with $r.persistence.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $r.persistence.size }}
+  {{- end }}
+{{- end }}

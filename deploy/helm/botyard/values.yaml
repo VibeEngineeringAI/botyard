@@ -8,6 +8,9 @@ fullnameOverride: ""
 # Sign-in, cookies and cross-site request checks depend on it. Required.
 publicUrl: ""
 
+# DNS suffix of the cluster, used to build stable runner addresses (runner.enabled).
+clusterDomain: cluster.local
+
 image:
   server:
     repository: botyard-server
@@ -17,6 +20,15 @@ image:
     repository: botyard-web
     tag: ""
     pullPolicy: IfNotPresent
+  # The runner pods' image (runner.enabled). Empty repository/tag fall back to image.server.
+  # PIN image.runner.tag (e.g. to the tag the runners run now) so an API-only deploy — a new
+  # image.server.tag — never changes the runner StatefulSet. Changing the runner image only
+  # updates its pod template; with runner.updateStrategy OnDelete (the default) running VMs
+  # keep running until you delete each runner pod yourself.
+  runner:
+    repository: ""     # defaults to image.server.repository
+    tag: ""            # defaults to image.server.tag (then the chart's appVersion)
+    pullPolicy: ""     # defaults to image.server.pullPolicy
 imagePullSecrets: []
 
 auth:
@@ -30,8 +42,21 @@ auth:
   secretKey: ""
   # Optional bearer token that acts as an admin, for scripts.
   apiToken: ""
-  # Take the secrets from a Secret you manage instead of the values above. Keys read from it:
-  # secret-key, admin-password, api-token, oidc-client-secret, plus the storage keys named below.
+  # ---------------------------------------------------------------------------------------
+  # existingSecret: take the secrets from a Secret you manage instead of the values above.
+  #
+  # USE THIS WITH GITOPS (Argo CD, Flux, `helm template | kubectl apply`). The chart keeps a
+  # generated secret-key stable by reading the live Secret with `lookup`, and `lookup` returns
+  # nothing outside `helm install/upgrade`. Without existingSecret, every GitOps render would
+  # generate a NEW secret-key and make every stored secret unreadable.
+  #
+  # Keys read from it: secret-key (required), admin-password, api-token, oidc-client-secret,
+  # plus the storage keys named under `storage` (aws-access-key-id, aws-secret-access-key,
+  # cosmos-key, azure-storage-connection-string). Create it once, e.g.:
+  #   kubectl -n botyard create secret generic botyard-secrets \
+  #     --from-literal=secret-key="$(openssl rand -base64 36)" \
+  #     --from-literal=admin-password='<choose one>'
+  # ---------------------------------------------------------------------------------------
   existingSecret: ""
   # Email and password sign-in. Turn off only when single sign-on is configured.
   localLogin: true
@@ -50,7 +75,8 @@ auth:
     trustEmail: false   # accept emails the provider does not mark as verified
 
 storage:
-  # Where records live. sqlite keeps a file on the data volume and allows ONE server pod.
+  # Where records live. sqlite keeps a file on the data volume (/data/botyard.sqlite) and
+  # allows ONE server pod; it needs persistence.enabled.
   documents:
     driver: sqlite      # sqlite | dynamodb | firestore | cosmos | memory
     dynamodb:
@@ -91,13 +117,15 @@ storage:
       connectionString: ""   # or key `azure-storage-connection-string` in auth.existingSecret
       create: false
 
-# The data volume, mounted at /data: the SQLite file, local objects, and the disks of
-# computers. With cloud documents AND objects it only holds computer disks, which are restored
-# from their snapshots, so an emptyDir (enabled: false) is then enough.
+# The data volume, mounted at /data: the SQLite file, local objects, and (unless
+# computers.separateVolume or runner is enabled) the disks of computers. With cloud documents
+# AND objects it only holds computer disks, which are restored from their snapshots, so an
+# emptyDir (enabled: false) is then enough. sqlite and fs REQUIRE it.
 # A computer's disk is a sparse file that grows as the bot writes, up to its disk size (2 GiB
 # unless changed, at most computers.maxDiskMiB). Nothing stops full disks from filling this
 # volume, which SQLite shares: allow for the disks you expect to fill, plus about half as
-# much again for snapshots when objects.driver is fs.
+# much again for snapshots when objects.driver is fs — or move the disks off it with
+# computers.separateVolume.
 # The size applies when the claim is first made. Whether it can be raised later, and whether
 # it is enforced at all, depends on the storage class: k3s's local-path does neither (a claim
 # there is a folder on the node's disk, limited only by that disk).
@@ -108,7 +136,8 @@ persistence:
   accessMode: ReadWriteOnce
   existingClaim: ""
 
-# Bot computers run inside the server pod as child processes (one small Linux VM each).
+# Bot computers (one small Linux VM each). By default they run inside the server pod as child
+# processes; with runner.enabled they run in separate runner pods instead.
 computers:
   provider: unkernel    # unkernel | mock (no VMs; for demos)
   # One or two vCPUs per Alpine VM. For two, size server.resources for the number of
@@ -119,7 +148,7 @@ computers:
   # only what is written to it, on the data volume; with objects.driver fs its compressed
   # snapshot is there too. Size the volume for the disks you expect to be filled.
   maxDiskMiB: 5120
-  # No computer starts while the data volume has less free space than this. Where the volume
+  # No computer starts while the disk volume has less free space than this. Where the volume
   # is the node's own disk (k3s local-path), set it to what the node must keep free.
   minFreeMiB: 1024
   maxRecords: 50
@@ -127,29 +156,85 @@ computers:
   # internet only: loopback, link-local (cloud metadata) and private ranges, which include
   # the cluster's pod and service networks, are refused.
   netAllow: []
+  # Landlock sandbox for each VM worker process (/usr/local/libexec/botyard-landlock-worker,
+  # built into the server image). It confines a worker to its own computer directory, so an
+  # escaped guest cannot read sibling disks, /data/botyard.sqlite or the parent's environment.
+  #   required:    fail closed unless the kernel has Landlock ABI >= 3 (Linux >= 6.2).
+  #   best-effort: use what the kernel offers (warns below ABI 3; NO_NEW_PRIVS only without it).
+  #   off:         no Landlock worker.
+  # Applies to the server pod (single-pod layout) and to runner pods.
+  landlock: best-effort   # off | required | best-effort
+  # End the process when the coordinator is fenced (its host lease could not be renewed), so
+  # Kubernetes restarts it, instead of staying up while serving no computer
+  # (BOTYARD_EXIT_ON_FENCE=1 on the server).
+  exitOnFence: true
+  # Single-pod layout only (runner.enabled: false): give /data/computers its own volume so
+  # VM disks cannot fill the volume (or device) that holds SQLite. Ignored with the runner.
+  separateVolume:
+    enabled: false
+    # persistentVolumeClaim keeps disks across restarts. emptyDir throws them away on every
+    # restart; computers then come back from their last snapshot (needs snapshots enabled).
+    type: persistentVolumeClaim   # persistentVolumeClaim | emptyDir
+    size: 50Gi
+    storageClass: ""
+    accessMode: ReadWriteOnce
+    existingClaim: ""
+    emptyDirSizeLimit: 50Gi   # for type emptyDir: over it the kubelet evicts the pod
 
 seed: true              # create the built-in demo model provider on first start
 sampleBots: false       # with seed, also create four sample bots (Atlas, Juno, Pike, Wren) on first start
 registries: []          # extra marketplace registries (https URLs)
 
 server:
-  # Computers live in the server pod and requests for a computer on another pod are refused,
-  # so more than one replica is not supported yet. The chart refuses other values unless
-  # allowMultipleReplicas is set (which also needs a shared documents driver, not sqlite).
+  # Computers live in the server pod (unless runner.enabled) and requests for a computer on
+  # another pod are refused, so more than one replica is not supported yet. The chart refuses
+  # other values unless allowMultipleReplicas is set (which also needs a shared documents
+  # driver, not sqlite).
   replicas: 1
   allowMultipleReplicas: false
+  # "" picks automatically. With one replica it is ALWAYS Recreate: the pod's BOTYARD_HOST_ID
+  # is fixed (the release name), in the single-pod layout and with runner.enabled alike, and a
+  # surge pod's coordinator refuses to start ("Another coordinator is using this host id")
+  # while the old pod holds it, so a RollingUpdate with maxUnavailable 0 would never finish.
+  # The chart therefore REFUSES RollingUpdate with one replica. With several replicas
+  # (allowMultipleReplicas) each pod's host id is its own name: Recreate when the pod holds a
+  # ReadWriteOnce volume, otherwise RollingUpdate with maxUnavailable 0 / maxSurge 1.
+  updateStrategy: ""      # "" | Recreate | RollingUpdate
   resources:
     requests:
-      cpu: 250m
-      memory: 512Mi
+      cpu: 500m
+      # The server alone settles around 300 MiB. With computers in the pod, request what you
+      # expect to run most of the time (see the k3s example for sizing); the scheduler places
+      # the pod by requests, not limits.
+      memory: 1Gi
+      ephemeral-storage: 256Mi
     limits:
+      cpu: "4"
       # About 300 MiB for the server, plus for each running computer about 190 MiB and
       # whatever of its memory it has used (measured: 716 MiB for a 512 MiB computer running
       # Chromium, 1.2 GiB for a 1024 MiB one). The coordinator runs four at once by default, so
       # this covers four of the largest. Over the limit the whole server pod is killed.
       memory: 6Gi
-  # Time to snapshot running computers on shutdown. The server gives up after 30 s by itself.
-  terminationGracePeriodSeconds: 60
+      # Container layer, logs and /tmp. When computer disks live on an emptyDir (persistence
+      # disabled, or separateVolume type emptyDir) the chart drops this limit, since the
+      # kubelet would count the disks against it; the emptyDir's sizeLimit applies instead.
+      ephemeral-storage: 2Gi
+  # /tmp is an emptyDir (the root filesystem is read-only).
+  tmpSizeLimit: 512Mi
+  # Time to snapshot running computers on shutdown. The server is told to finish within
+  # (this - preStopSleepSeconds - 15) seconds through BOTYARD_SHUTDOWN_TIMEOUT_MS (100 s with
+  # the defaults), leaving the kubelet margin before SIGKILL.
+  terminationGracePeriodSeconds: 120
+  # Explicit BOTYARD_SHUTDOWN_TIMEOUT_MS; empty derives it from the grace period as above.
+  shutdownTimeoutMs: ""
+  # Wait before SIGTERM so Services and the web pod stop sending new requests first.
+  preStopSleepSeconds: 5
+  probes:
+    # Liveness: is the process able to answer at all. Readiness: can it serve traffic
+    # (storage reachable, not shutting down). Keep liveness cheap so slow storage or a busy
+    # VM boot never gets the pod killed.
+    livePath: /api/health/live
+    readyPath: /api/health/ready
   extraEnv: []
   extraEnvFrom: []
   podAnnotations: {}
@@ -158,16 +243,127 @@ server:
   tolerations: []
   affinity: {}
 
+# Optional: run computers in separate runner pods (BOTYARD_ROLE=runner) so the API
+# (BOTYARD_ROLE=api) can restart or roll out without stopping VMs, and guest traffic leaves
+# from a pod that holds no API secrets. Off by default: a single server pod keeps working.
+# Needs a shared object store (s3, gcs or azure-blob) for snapshots, since the runner cannot
+# see the server's volume.
+runner:
+  enabled: false
+  replicas: 1
+  # Port the runner listens on (BOTYARD_PORT inside the runner pod).
+  port: 8787
+  # Shared token the API presents to runners (BOTYARD_RUNNER_TOKEN). Empty: generated once and
+  # kept via `lookup` — so with GitOps set this or runner.existingSecret.
+  token: ""
+  # A Secret you manage for the runner, with the single key runner-token. The runner holds no
+  # object-store credentials: it never talks to S3, GCS or Azure, and every snapshot streams
+  # over HTTP to and from the API pod, which alone holds those keys. The runner never sees
+  # auth.existingSecret or the API's secret-key either.
+  existingSecret: ""
+  # ServiceAccount for runner pods. Empty uses the namespace's `default` one, NOT the chart's
+  # (serviceAccount.*), whose cloud workload identity is for the API's object store only. The
+  # runner needs no cloud identity; its Kubernetes token is never mounted.
+  serviceAccountName: ""
+  # How the StatefulSet replaces runner pods after a template change (image, config, values).
+  # Replacing or deleting a runner pod does NOT snapshot its VMs: the runner's shutdown powers
+  # off each running guest (killing any that do not stop within ~20 s) and takes no snapshot,
+  # so anything written since a computer's last snapshot exists only on the runner's local
+  # disk. With runner.persistence.enabled=false (emptyDir) that disk is gone with the pod and
+  # the work is lost; with a PVC it survives but the computer is left dirty until it boots on
+  # that runner again. Before deleting or replacing a runner pod, stop its computers through the
+  # API with snapshot: true and verify each computer's lastSnapshot updated and dirtyLocal is
+  # cleared (an ordinary stop with snapshotOnShutdown: false leaves the disk dirty).
+  #   OnDelete (default): `helm upgrade` changes only the template; nothing restarts until you
+  #     delete a runner pod (`kubectl delete pod <release>-runner-0`, one at a time, after
+  #     stopping with snapshot: true and verifying saved snapshots through the API).
+  #   RollingUpdate: Kubernetes replaces runner pods one by one right after each upgrade,
+  #     without snapshotting their running computers first.
+  updateStrategy:
+    type: OnDelete        # OnDelete | RollingUpdate
+  # How long the runner and the API tolerate losing contact with each other (an API restart or
+  # rollout, a runner pod being replaced) before treating the other side's computers as
+  # detached. BOTYARD_RUNNER_DETACH_GRACE_MS on runners, BOTYARD_API_DETACH_GRACE_MS on the API.
+  detachGraceSeconds: 300
+  # Disks of computers, at /data/computers in each runner pod.
+  persistence:
+    # false uses an emptyDir: the disks are lost with the pod. A computer whose last snapshot is
+    # current comes back from it; one whose local disk was dirty (newer than its snapshot) does
+    # not come back on its own — an admin must restore its last snapshot with discardDirty
+    # (losing what was written since) or cold-boot it on an empty disk.
+    enabled: true
+    size: 50Gi
+    storageClass: ""
+    accessMode: ReadWriteOnce
+    emptyDirSizeLimit: 50Gi
+  # Small scratch emptyDir at /data for everything else the runner writes.
+  dataSizeLimit: 1Gi
+  tmpSizeLimit: 512Mi
+  terminationGracePeriodSeconds: 120
+  shutdownTimeoutMs: ""
+  preStopSleepSeconds: 5
+  # The runner's own health routes (not the API's /api/health/*). Liveness: the process
+  # answers. Readiness: answers 503 while draining, so no new computer is placed on it.
+  probes:
+    livePath: /healthz/live
+    readyPath: /healthz/ready
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+      ephemeral-storage: 256Mi
+    limits:
+      cpu: "4"
+      memory: 6Gi
+      ephemeral-storage: 2Gi
+  # The runner's own NetworkPolicy (rendered whenever the runner is enabled, unless turned
+  # off here): ingress only from the server; egress to DNS and the public internet, never to
+  # cloud metadata, private ranges, the cluster or its API. The runner needs no in-cluster
+  # service (not even the object store: snapshots go through the API pod), so leave
+  # extraEgress empty unless guests must reach something private on purpose.
+  networkPolicy:
+    enabled: true
+    # Ranges refused in addition to cloud metadata and networkPolicy.egress.blockCidrs.
+    blockCidrs:
+      - 10.0.0.0/8
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+      - 100.64.0.0/10
+      - fc00::/7
+      - fe80::/10
+    extraEgress: []
+  extraEnv: []
+  podAnnotations: {}
+  podLabels: {}
+  # e.g. {kubernetes.io/hostname: ajs-mini-pc-02}; for several nodes use affinity (see the k3s example).
+  nodeSelector: {}
+  tolerations: []
+  # Empty: runners prefer different nodes.
+  affinity: {}
+
 web:
   replicas: 1
   resources:
     requests:
       cpu: 20m
       memory: 32Mi
+      ephemeral-storage: 32Mi
     limits:
+      cpu: 500m
       memory: 128Mi
+      ephemeral-storage: 256Mi
+  tmpSizeLimit: 64Mi
+  terminationGracePeriodSeconds: 30
+  preStopSleepSeconds: 5
+  # Largest request body nginx forwards. The server itself refuses API bodies over 1 MiB and
+  # caps webhook bodies on its own; this stops larger ones at the edge.
+  maxBodySize:
+    api: 2m
+    hooks: 2m
   # Proxies in front of the web pod (your ingress controller) whose X-Forwarded-For is believed,
-  # so rate limits see real client addresses. The default covers the usual pod networks.
+  # so rate limits see real client addresses. The default covers the usual pod networks; narrow
+  # it to your ingress controller's pod range, and enable networkPolicy so only the controller
+  # can reach the web pod (otherwise any pod in those ranges can claim any client address).
   trustedProxies:
     - 10.0.0.0/8
     - 172.16.0.0/12
@@ -179,6 +375,75 @@ web:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+
+# Keeps a minimum of pods up during voluntary disruptions (node drains, upgrades).
+podDisruptionBudget:
+  web:
+    enabled: auto        # auto: only when web.replicas > 1 | true | false
+    minAvailable: 1
+  runner:
+    enabled: false       # with runner.replicas > 1: drain one runner at a time
+    maxUnavailable: 1
+
+# Optional SQLite backup (storage.documents.driver: sqlite). A CronJob next to the server pod
+# copies a consistent snapshot of /data/botyard.sqlite (VACUUM INTO, safe while the server
+# runs) and uploads it with rclone to any S3-compatible store (AWS S3, SeaweedFS, MinIO,
+# Backblaze, R2). With objects.driver fs it also copies /data/objects: every disk snapshot the
+# captured database names is copied and checksummed right after the database is captured,
+# so a snapshot replaced while the backup runs is still in it. The job fails when one is
+# missing or does not match its checksum.
+# It does NOT back up the secret-key: keep that Secret safe separately.
+backup:
+  enabled: false
+  schedule: "17 3 * * *"
+  # Delete uploaded database copies older than this (rclone --min-age syntax); "" keeps all.
+  retention: 14d
+  # With objects.driver fs, also copy and pin /data/objects. Setting false keeps the job
+  # succeeding as an explicit DB-only opt-out, records objectsOmitted (forcing complete: false
+  # whenever the database references FS objects) in the manifest, and skips objects/ orphan pruning.
+  includeObjects: true
+  # Also archive (gzip) the local disks under /data/computers (single-pod layout) of stopped
+  # computers whose disk may be newer than its snapshot: dirtyLocal, no snapshot, or the
+  # coordinator policy's snapshotOnShutdown off. Running or leased computers are never
+  # copied (their disk is changing); the job logs a WARNING naming each one, and lists them
+  # in the backup's manifest. Disks in runner pods or on computers.separateVolume are not on
+  # this volume and are only covered by their last snapshot.
+  includeLocalDisks: true
+  # Fail the job when a computer that needs its local disk backed up (dirtyLocal, no
+  # snapshot, or snapshotOnShutdown off) could not be archived: it was in use, changed while
+  # being copied, has its disk in a runner pod or on computers.separateVolume, or
+  # includeLocalDisks is off. The database and a manifest with "complete": false and an
+  # "unrecoverable" list are still uploaded, and retention is skipped so older complete
+  # backups are kept. false accepts database-only (last snapshot) coverage for those computers
+  # and lets the job succeed with warnings.
+  failOnSkippedDirtyDisks: true
+  s3:
+    # rclone provider: AWS, SeaweedFS, Minio, Cloudflare, Other ...
+    provider: Other
+    endpoint: ""           # e.g. http://seaweedfs-s3.seaweedfs.svc:8333; empty for AWS
+    region: us-east-1
+    bucket: ""
+    prefix: botyard-backup
+    forcePathStyle: true
+    # Secret with keys access-key-id and secret-access-key. Empty: storage.objects.s3
+    # credentials from the chart's Secret (or auth.existingSecret) are used.
+    existingSecret: ""
+  image:
+    repository: rclone/rclone
+    tag: "1.68.2"
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 512Mi
+  # The backup scratch space must hold one copy of the database plus, with objects.driver fs
+  # and includeObjects, every disk snapshot it names and the archived local disks. Over the
+  # limit the kubelet evicts the job's pod (the backup then fails, it is never partial).
+  scratchSizeLimit: 4Gi
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
 
 serviceAccount:
   create: true
@@ -202,9 +467,36 @@ ingress:
 # Gateway API, as an alternative to an Ingress.
 httpRoute:
   enabled: false
-  parentRefs: []
+  parentRefs: []        # required when enabled, e.g. [{ name: my-gateway, namespace: gateway }]
   hostnames: []
 
-# Only the web pod may reach the server pod. Needs a network plugin that enforces policies.
+# NetworkPolicies. Needs a network plugin that enforces them (k3s does by default).
 networkPolicy:
   enabled: false
+  web:
+    # Only the ingress controller may reach the web pod on 8080, so nobody inside the cluster
+    # can send a forged X-Forwarded-For past trustedProxies. Namespaces allowed by name:
+    ingressNamespaces:
+      - kube-system       # k3s Traefik
+      - ingress-nginx
+      - traefik
+      - tailscale         # Tailscale operator ingress proxies
+    # More NetworkPolicyPeer entries (podSelector / namespaceSelector / ipBlock), e.g. node
+    # addresses for a NodePort or LoadBalancer Service.
+    extraIngressFrom: []
+    # Limit the web pod's egress to DNS and the server.
+    restrictEgress: true
+  server:
+    # More ingress rules for the server (e.g. a Prometheus scraper).
+    extraIngress: []
+    # More egress rules, needed for in-cluster services when blockCidrs covers the cluster.
+    extraEgress: []
+  egress:
+    # Server (and runner) egress: DNS plus everything except cloud metadata
+    # (169.254.169.254, 168.63.129.16, fd00:ec2::254) and these ranges. Listing the pod,
+    # service and node ranges here also cuts off the Kubernetes API.
+    # k3s defaults: 10.42.0.0/16 (pods), 10.43.0.0/16 (services).
+    blockCidrs: []
+    # Allow cloud metadata. Turned on automatically with GKE workload identity, which is
+    # served from the metadata address; set true for EC2 instance profiles.
+    allowMetadata: false

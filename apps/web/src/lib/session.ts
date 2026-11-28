@@ -3,7 +3,7 @@
  * listens, clears cached data and sends the person to the sign-in screen,
  * remembering where they were.
  */
-import { setSessionToken } from "./connection.ts";
+import { getApiBaseUrl, setSessionToken } from "./connection.ts";
 
 export type SignedOutReason = "expired" | "signed-out";
 type Listener = (reason: SignedOutReason) => void;
@@ -27,9 +27,39 @@ export function beginSignOut(): () => void {
   };
 }
 
+/**
+ * Counts session boundaries (an end, or a sign-in) in this tab. State kept
+ * outside the query cache keys itself by `sessionScope()` and listens with
+ * `onSessionBoundary`, so nothing one person did survives into the next
+ * person's session on this tab, or onto another server.
+ */
+let generation = 0;
+const boundaryListeners = new Set<() => void>();
+
+export function onSessionBoundary(listener: () => void): () => void {
+  boundaryListeners.add(listener);
+  return () => boundaryListeners.delete(listener);
+}
+
+function crossBoundary(): void {
+  generation++;
+  for (const l of boundaryListeners) l();
+}
+
+/** Changes on every sign-in, sign-out, expiry and server change. */
+export function sessionScope(): string {
+  return `${generation}@${getApiBaseUrl()}`;
+}
+
+/** A new session has started in this tab (sign-in, setup, or a switch of accounts). */
+export function beginSession(): void {
+  crossBoundary();
+}
+
 /** Forgets this device's session and tells the app. */
 export function endSession(reason: SignedOutReason): void {
   setSessionToken(null);
+  crossBoundary();
   const why = signingOut ? "signed-out" : reason;
   for (const l of listeners) l(why);
 }

@@ -80,7 +80,8 @@ it("costs a whole exec request fewer store calls than before", async () => {
   const request = await t.measure(async () => expect((await t.exec(computer.id)).status).toBe(200));
   // Before: 11 gets, 4 transactions, 10 puts and 3 deletes. Each published event is a put (the fan-out between
   // server processes): two fewer change broadcasts, and three more puts for writing each event to its computer's log.
-  expect(request.docs).toEqual({ get: 10, transact: 2, put: 11, delete: 3 });
+  // The policy is read from memory, not the store, once per acquire, release and the route itself.
+  expect(request.docs).toEqual({ get: 7, transact: 2, put: 11, delete: 3 });
   expect(request.broadcasts.filter(type => type === "computer.changed")).toEqual(["computer.changed", "computer.changed"]);
 });
 

@@ -168,6 +168,7 @@ it("atomically accepts one of 50 identical requests and returns the stored outco
     trigger: { type: "webhook", ref: id },
     title: "Deploy",
     ownerId: "service",
+    signal: expect.any(AbortSignal),
   });
   expect(await (await post()).json()).toMatchObject({
     status: "duplicate",
@@ -239,14 +240,16 @@ it("records retries, terminal failure and manual redelivery with a fresh job", a
   run.mockRejectedValueOnce(Error("Try later")).mockRejectedValueOnce(Error("Still unavailable"));
   const { deliveryId: id } = await (await send(e.id)).json() as WebhookAck;
   await drain();
-  expect(await delivery(e.id, id)).toMatchObject({
+  const retrying = await delivery(e.id, id);
+  expect(retrying).toMatchObject({
     status: "retrying",
-    nextAttemptAt: initial + 2000,
     attempts: 1,
     error: "Try later",
   });
+  expect(retrying.nextAttemptAt).toBeGreaterThanOrEqual(initial + 1500);
+  expect(retrying.nextAttemptAt).toBeLessThanOrEqual(initial + 2500);
   expect(await drain()).toBe(0);
-  advance(2000);
+  advance(3000);
   await drain();
   expect(await delivery(e.id, id)).toMatchObject({ status: "failed", attempts: 2, result: { ok: false } });
   const retry = await api(`/${e.id}/deliveries/${id}/retry`, "POST");
@@ -299,7 +302,7 @@ it.each(["bot", "routine"] as const)(
     await drain();
     fault.mockRestore();
     faultTx.mockRestore();
-    advance(2000);
+    advance(3000);
     await drain();
     if (target === "bot") {
       expect(run).toHaveBeenCalledTimes(1);
@@ -309,7 +312,8 @@ it.each(["bot", "routine"] as const)(
       });
     } else {
       expect(routineRuns.size).toBe(1);
-      expect(ctx.services.routines.waitFor).toHaveBeenCalledTimes(2);
+      expect(ctx.services.routines.trigger).toHaveBeenCalledTimes(2);
+      expect(ctx.services.routines.waitFor).not.toHaveBeenCalled();
       expect(await delivery(e.id, id)).toMatchObject({ status: "processed", result: { runId: "run" } });
     }
   },
@@ -720,4 +724,75 @@ it("looks for lost enqueues every five minutes, not every thirty seconds", async
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("frees the webhook worker slot immediately for routine targets and reconciles via events or sweepPending", async () => {
+  const { sweepPending } = await import("./deliveries.ts");
+  const { create, send, ctx, drain, delivery, run, advance } = await setup();
+  const routineHook = await create({ maxAttempts: 2, target: { type: "routine", routineId: "r_async" } });
+  const botHook = await create();
+  const runs = new Map<string, RoutineRun>();
+  ctx.services.routines = {
+    trigger: vi.fn(async (_routineId, request) => {
+      let current = runs.get(request.dedupeKey);
+      const created = !current;
+      current ??= {
+        id: "run_" + runs.size,
+        routineId: "r_async",
+        botId: "bot",
+        status: "queued",
+        queuedAt: ctx.now(),
+        trigger: "webhook",
+        dedupeKey: request.dedupeKey,
+      };
+      runs.set(request.dedupeKey, current);
+      return { run: current, created };
+    }),
+    waitFor: vi.fn(async () => {
+      throw new Error("waitFor must not be called by the webhook worker");
+    }),
+    getRun: vi.fn(async (_routineId, runId) => [...runs.values()].find((r) => r.id === runId) ?? null),
+  };
+
+  // Enqueue a routine-targeted webhook and a bot-targeted webhook together.
+  const firstAck = await (await send(routineHook.id, '{"id":"slow"}')).json() as WebhookAck;
+  const secondAck = await (await send(botHook.id, '{"id":"fast"}')).json() as WebhookAck;
+  // drain() finishes BOTH jobs immediately without waiting for the routine to finish.
+  expect(await drain()).toBe(2);
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(await delivery(botHook.id, secondAck.deliveryId)).toMatchObject({ status: "processed" });
+  expect(await delivery(routineHook.id, firstAck.deliveryId)).toMatchObject({ status: "processing" });
+  expect(ctx.services.routines.waitFor).not.toHaveBeenCalled();
+
+  // Complete the routine and publish routine.run -> delivery transitions asynchronously.
+  const firstRun = [...runs.values()][0]!;
+  runs.set(firstRun.dedupeKey, { ...firstRun, status: "succeeded", finishedAt: ctx.now() });
+  ctx.events.publish({ type: "routine.run", routineId: "r_async", runId: firstRun.id, status: "succeeded" });
+  await vi.waitFor(async () => {
+    expect(await delivery(routineHook.id, firstAck.deliveryId)).toMatchObject({
+      status: "processed",
+      result: { ok: true, runId: firstRun.id },
+    });
+  });
+
+  // Also test sweepPending reconciliation when an event was missed and the routine failed -> retries & succeeds.
+  const missedAck = await (await send(routineHook.id, '{"id":"missed"}')).json() as WebhookAck;
+  expect(await drain()).toBe(1);
+  const secondRun = [...runs.values()].at(-1)!;
+  runs.set(secondRun.dedupeKey, { ...secondRun, status: "failed", error: "transient", finishedAt: ctx.now() });
+  advance(61_000);
+  expect(await sweepPending(ctx, { graceMs: 60_000 })).toBe(1);
+  expect(await delivery(routineHook.id, missedAck.deliveryId)).toMatchObject({ status: "retrying", attempts: 1 });
+  advance(5000);
+  expect(await drain()).toBe(1);
+  const retryRun = [...runs.values()].at(-1)!;
+  runs.set(retryRun.dedupeKey, { ...retryRun, status: "succeeded", finishedAt: ctx.now() });
+  ctx.events.publish({ type: "routine.run", routineId: "r_async", runId: retryRun.id, status: "succeeded" });
+  await vi.waitFor(async () => {
+    expect(await delivery(routineHook.id, missedAck.deliveryId)).toMatchObject({
+      status: "processed",
+      attempts: 2,
+      result: { ok: true, runId: retryRun.id },
+    });
+  });
 });

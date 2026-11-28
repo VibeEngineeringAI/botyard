@@ -1,5 +1,7 @@
-import { mkdir, readdir, readFile, readlink, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readdir, readFile, readlink, rename, rm, stat, statfs } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { performance } from "node:perf_hooks";
 import {
   ConditionFailedError, CoordinatorError, CoordinatorPolicy, DEFAULT_COMPUTER_DISK_MIB, computerIdForBot, keys, newId,
   type Bot, type Computer, type ComputerCoordinator, type ComputerEvent, type ComputerHandle,
@@ -7,33 +9,75 @@ import {
 } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { queryAll, update } from "../../lib/http.ts";
-import { retryEvents, sessionKey, transition } from "./records.ts";
+import { retryEvents, sessionKey, transition, type EventNote } from "./records.ts";
 import { MiB } from "./disk.ts";
-import { deadline, type ComputerProvider, type Guest } from "./provider.ts";
+import { clearDiskStamp, readDiskStamp, writeDiskStamp, type DiskStamp } from "./disk-stamp.ts";
+import {
+  DEFAULT_DETACH_GRACE_MS, MAX_DETACH_GRACE_MS, deadline, resolveDetachGraceMs,
+  type ComputerProvider, type DiscoveryResult, type Guest, type RunningGuestInfo,
+} from "./provider.ts";
 import { packImage, snapshotEncoding, stallTimer, transferStallMs, unpackImage } from "./snapshot.ts";
 
 /**
  * The record as stored. Beyond the API's shape it keeps the disk's checksum with
- * the snapshot that holds it, and whether that snapshot still holds the disk.
+ * the snapshot that holds it, whether that snapshot still holds the disk, and
+ * which host's local disk is newer than the snapshot.
  */
 type StoredComputer = Computer & {
   lastSnapshot?: NonNullable<Computer["lastSnapshot"]> & { storedSha256?: string };
   /** True from a snapshot of the powered-off disk until the computer is next leased. */
   snapshotCurrent?: boolean;
+  /** With `dirtyLocal`: the host whose local disk holds the changes the snapshot lacks. */
+  dirtyHostId?: string;
+  /** Remote runners: the runner that last ran the computer, and so holds its disk. Kept while it is stopped. */
+  runnerId?: string;
+  /** Remote runners, with `dirtyLocal`: the runner whose disk holds the changes the snapshot lacks. Boots go there or fail. */
+  dirtyRunnerId?: string;
+  /** Remote runners: the snapshot key `runnerId`'s disk was restored from or saved to, while nothing changed it since. */
+  runnerSnapshotKey?: string;
+  /** Remote runners: the server process session that owns the guest, so a takeover claims it only from that owner. */
+  ownerSession?: string;
+  /**
+   * Remote runners: the incarnation of the last boot on `runnerId`, which the runner stamps on the disk as
+   * it boots it. With `dirtyLocal`, only a disk carrying this stamp holds the changes the snapshot lacks;
+   * an older copy of the volume (restored from a backup, say) carries an older one.
+   */
+  dirtyGeneration?: string;
+  /**
+   * Remote runners, while a boot is unconfirmed: the generation the runner's disk was checked to hold
+   * before it. A boot that failed before the runner stamped the disk leaves that one on it.
+   */
+  priorDirtyGeneration?: string;
 };
+/** A provider whose disks live on remote runners and move to and from the object store through them. */
+type RemoteDisks = ComputerProvider & Required<Pick<ComputerProvider, "exportSnapshot" | "importSnapshot" | "selectRunner" | "inspectDisk">>;
 type ComputerDoc = Doc<StoredComputer>;
+/** What a boot starts from. `runnerSnapshotKey`: the snapshot the remote runner's disk now holds unchanged. */
+type Restored = { doc: ComputerDoc; kind: "cold" | "warm"; runnerSnapshotKey?: string };
 type Admission = (doc: ComputerDoc, policy: CoordinatorPolicy) => Promise<void>;
 type StopOptions = Parameters<ComputerCoordinator["stop"]>[1];
+type RestartOptions = NonNullable<Parameters<NonNullable<ComputerCoordinator["restart"]>>[1]>;
+type BootMode = { cold?: boolean; discardDirty?: boolean };
+type BotLookup = (botId: string) => Promise<Bot | undefined>;
+const noSnapshotToRestore = "There is no saved snapshot to restore. Use a cold boot to start over from nothing.";
 const ws = keys.workspace;
 const hostTimeout = 30_000;
 /** Longest a single command may run. Longer work runs in the background inside the guest. */
 export const maxExecMs = 10 * 60_000;
+/**
+ * Longest one `/api/computers/:id/exec` request may run end-to-end (cold/snapshot restore + boot + command).
+ * 18 minutes covers up to 8 minutes of restore+boot plus a 10-minute max command while staying inside both
+ * nginx proxies' 1200s (20-minute) timeout with 2 minutes of headroom.
+ */
+export const maxExecRequestMs = 1_080_000;
 /**
  * How long a guest gets to power off before it is killed. Unmounting writes out what the
  * guest still holds in memory, which with disks of gigabytes can be hundreds of megabytes
  * and takes more than a few seconds on a busy host.
  */
 const poweroffMs = 20_000;
+/** What one computer's stop (poweroff and snapshot) gets at server shutdown, once its turn at the disk transfers comes. */
+const shutdownPerComputerMs = 40_000;
 /** Bumped by each new computer record, so the record cap holds when several processes create at once. */
 const recordsRevision = "meta#computers-revision";
 const snapshotPrefix = (id: string) => `computers/${id}/`;
@@ -41,10 +85,23 @@ const snapshotPrefix = (id: string) => `computers/${id}/`;
 export const maxLeases = 32;
 /** While a lease is held, a command records activity at most this often. */
 const activityEveryMs = 30_000;
-
+/** Policy reads on the hot path (every acquire, release and exec) are served from memory for this long. */
+const policyCacheMs = 5000;
+/** A running guest's memory and disk use are read at most this often, and written when they moved by a tenth. */
+const statsEveryMs = 60_000;
+/** Folders of computers whose record is gone, and dead hosts' markers, are cleared this often. */
+const collectEveryMs = 10 * 60_000;
+/**
+ * Restoring writes the image sparsely, so it allocates no more than its non-zero data. A
+ * compressed object of N bytes holds at most this many times N of it on ordinary disks.
+ */
+const compressionAllowance = 8;
+/** How long a runner may take to confirm a restored disk once all of it was sent. */
+const restoreConfirmMs = 5 * 60_000;
 /** The record as the API returns it. */
 export function computerView(data: StoredComputer): Computer {
-  const { snapshotCurrent: _current, lastSnapshot, ...rest } = data;
+  const { snapshotCurrent: _current, dirtyHostId: _dirtyHost, runnerId: _runner, dirtyRunnerId: _dirtyRunner,
+    runnerSnapshotKey: _runnerKey, ownerSession: _owner, dirtyGeneration: _generation, priorDirtyGeneration: _prior, lastSnapshot, ...rest } = data;
   if (!lastSnapshot) return rest;
   const { storedSha256: _checksum, ...snapshot } = lastSnapshot;
   return { ...rest, lastSnapshot: snapshot };
@@ -53,6 +110,11 @@ export function computerView(data: StoredComputer): Computer {
 export interface CoordinatorLimits {
   /** Most memory a bot's computer may be booted with (BOTYARD_COMPUTER_MAX_MEMORY_MIB). */
   maxMemoryMiB: number;
+  /**
+   * Most memory all computers on this host may be booted with together
+   * (BOTYARD_COMPUTER_MAX_TOTAL_MEMORY_MIB). Unset: only `maxConcurrent` limits them.
+   */
+  maxTotalMemoryMiB?: number;
   /**
    * Largest data disk a bot's computer may be booted with, and the largest image
    * accepted back from object storage (BOTYARD_COMPUTER_MAX_DISK_MIB).
@@ -70,6 +132,8 @@ export interface CoordinatorLimits {
   execPerPerson: number;
   /** Most commands the exec route runs at once on one computer (BOTYARD_COMPUTER_EXEC_PER_COMPUTER). */
   execPerComputer: number;
+  /** Most disk images copied, uploaded or restored at once (BOTYARD_MAX_DISK_TRANSFERS). */
+  maxDiskTransfers: number;
 }
 
 function wholeNumber(env: Record<string, string | undefined>, name: string, fallback: number, least: 0 | 1) {
@@ -81,29 +145,65 @@ function wholeNumber(env: Record<string, string | undefined>, name: string, fall
 }
 const positiveInt = (env: Record<string, string | undefined>, name: string, fallback: number) => wholeNumber(env, name, fallback, 1);
 
+export const defaultDetachGraceMs = DEFAULT_DETACH_GRACE_MS;
+export const maxDetachGraceMs = MAX_DETACH_GRACE_MS;
+export const parseDetachGraceMs = resolveDetachGraceMs;
+
 export function coordinatorLimits(env: Record<string, string | undefined>): CoordinatorLimits {
+  const totalMemory = env.BOTYARD_COMPUTER_MAX_TOTAL_MEMORY_MIB;
   return {
     maxMemoryMiB: positiveInt(env, "BOTYARD_COMPUTER_MAX_MEMORY_MIB", 1024),
+    ...(totalMemory ? { maxTotalMemoryMiB: positiveInt(env, "BOTYARD_COMPUTER_MAX_TOTAL_MEMORY_MIB", 0) } : {}),
     maxDiskMiB: positiveInt(env, "BOTYARD_COMPUTER_MAX_DISK_MIB", 5120),
     minFreeMiB: wholeNumber(env, "BOTYARD_COMPUTER_MIN_FREE_MIB", 1024, 0),
     maxRecords: positiveInt(env, "BOTYARD_COMPUTER_MAX_RECORDS", 50),
     execPerPerson: positiveInt(env, "BOTYARD_COMPUTER_EXEC_PER_PERSON", 2),
     execPerComputer: positiveInt(env, "BOTYARD_COMPUTER_EXEC_PER_COMPUTER", 4),
+    maxDiskTransfers: positiveInt(env, "BOTYARD_MAX_DISK_TRANSFERS", 2),
   };
 }
 
 /** The disk size a bot asks for. Bots saved before the setting existed get the default. */
 export function wantedDiskMiB(bot: Bot) { return bot.computer.diskMiB ?? DEFAULT_COMPUTER_DISK_MIB; }
-const offline = { hostId: undefined, startedAt: undefined, idleSince: undefined, shutdownAt: undefined, leases: [] };
+const offline = {
+  hostId: undefined, startedAt: undefined, idleSince: undefined, shutdownAt: undefined, leases: [],
+  phase: undefined, phaseStartedAt: undefined, rssMiB: undefined, ownerSession: undefined,
+};
 const unavailable = () => new CoordinatorError("not_running", "The computer is not running on this server.");
 const foreign = (c: Computer) => new CoordinatorError("not_running", `The computer is hosted elsewhere (${c.hostId}).`);
+const capacity = (message: string) => new CoordinatorError("capacity", message);
+const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 interface Host { session: string; at: number; pid?: number; namespace?: string }
+type HostCache = Map<string, Promise<Doc<Host> | null>>;
+
+/**
+ * Whether a remote runner's disk is, unchanged, the saved snapshot: its stamp names the snapshot's
+ * checksum (or, for snapshots saved before checksums were kept, its key). A runner replaces the stamp
+ * with `{ dirty: true, generation }` (no checksum or key) whenever it boots the disk, so a matching
+ * checksum only comes from an unmodified import or a stopped export that has not booted since.
+ */
+function holdsSnapshot(stamp: DiskStamp | undefined, snapshot: { key: string; sha256?: string; storedSha256?: string }) {
+  if (!stamp) return false;
+  const recorded = snapshot.storedSha256 ?? snapshot.sha256;
+  if (recorded) return stamp.sha256 === recorded;
+  return !stamp.dirty && stamp.key === snapshot.key;
+}
+
+/** The file's status, or undefined when there is none. (`throwIfNoEntry` is not honoured by every Node version's promise API.) */
+async function statIfAny(path: string) {
+  try { return await stat(path); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
 
 /** Removes the working copies a process killed during a snapshot, a restore or a disk resize left beside `image`. */
 async function clearWorkingCopies(image: string) {
   const prefix = basename(image) + ".";
+  const kept = new Set([prefix + "etag", prefix + "stamp"]);
   for (const name of await readdir(dirname(image))) {
-    if (name.startsWith(prefix) && name !== prefix + "etag") await rm(join(dirname(image), name), { force: true });
+    if (name.startsWith(prefix) && !kept.has(name)) await rm(join(dirname(image), name), { force: true });
   }
 }
 
@@ -113,57 +213,171 @@ function previousProcessExited(host: Host, namespace?: string) {
   catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
 }
 
+/** Lets at most `size` tasks run at once; the rest wait their turn in order. */
+class Semaphore {
+  private active = 0;
+  private readonly waiting: (() => void)[] = [];
+  private readonly size: number;
+  constructor(size: number) { this.size = size; }
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active < this.size) this.active++;
+    else await new Promise<void>(resolve => this.waiting.push(resolve));
+    try { return await fn(); }
+    finally {
+      // Hand the place straight to the next task, so a newcomer cannot slip in between.
+      const next = this.waiting.shift();
+      if (next) next();
+      else this.active--;
+    }
+  }
+}
+
+export interface CoordinatorOptions {
+  /**
+   * Called once this process has lost its claim on the host and stopped every guest. It can
+   * serve no computer until restarted. Default: with BOTYARD_EXIT_ON_FENCE=1, end the process
+   * (exit code 75) so a supervisor restarts it; otherwise keep serving everything else.
+   */
+  onFence?: (reason: string) => void;
+}
+
+function exitOnFence() {
+  process.exitCode = 75;
+  // The server's own SIGTERM handling drains requests and closes the stores.
+  process.kill(process.pid, "SIGTERM");
+}
+
 export class Coordinator implements ComputerCoordinator {
   private readonly ctx: AppContext;
   private readonly provider: ComputerProvider;
   private readonly limits: CoordinatorLimits;
   private readonly guests = new Map<string, Guest>();
+  /** Memory each running guest was booted with, for the total-memory cap. */
+  private readonly guestMemory = new Map<string, number>();
   private readonly session: string;
   private namespace?: string;
   private readonly queues = new Map<string | symbol, Promise<void>>();
   private readonly cancelBoots = new AbortController();
+  /** Held only to decide admissions and pick eviction victims, never while a victim stops. */
   private readonly capacityLock = Symbol("capacity");
-  private readonly booting = new Set<string>();
+  /** Computers booting here, with the memory they were admitted with. */
+  private readonly booting = new Map<string, number>();
+  /** Guests chosen for eviction and being stopped. They no longer count as running. */
+  private readonly evicting = new Set<string>();
+  /** Room promised to admissions that wait for their eviction victims to stop. */
+  private readonly claims = { slots: 0, memoryMiB: 0 };
+  /** Stops that maintenance started and does not wait for. */
+  private readonly halting = new Map<string, Promise<unknown>>();
+  private readonly transfers: Semaphore;
+  private readonly statsAt = new Map<string, number>();
+  /**
+   * Computers this host ran on a remote runner that could not be asked at startup, with when that was.
+   * They keep their record until their runner answers that it does not run them, or a cold boot discards them.
+   */
+  private readonly pendingReattach = new Map<string, number>();
+  private readonly onFence?: (reason: string) => void;
+  private readonly detachGraceMs: number;
   /** Bytes of the data volume promised to disk copies in progress. */
   private reserved = 0;
-  private readonly admissions = new Map<string, { apply: Admission; reject(error: unknown): void }[]>();
+  private readonly admissions = new Map<string, {
+    requests: { apply: Admission; reject(error: unknown): void; signal?: AbortSignal; cleanup(): void }[];
+    started: boolean;
+    cancelGroup(): void;
+  }>();
   private closing = false;
   private timer?: NodeJS.Timeout;
   private watchdog?: NodeJS.Timeout;
   private fenced = false;
+  private fenceReason?: string;
   private cycling = false;
+  private collectedAt = Number.NEGATIVE_INFINITY;
+  private policyCache?: { value: CoordinatorPolicy; at: number };
   private pulse?: Promise<void>;
   private shutdownWork?: Promise<void>;
-  constructor(ctx: AppContext, provider: ComputerProvider, limits: CoordinatorLimits = coordinatorLimits(ctx.config.env)) {
+  constructor(ctx: AppContext, provider: ComputerProvider, limits: CoordinatorLimits = coordinatorLimits(ctx.config.env), options: CoordinatorOptions = {}) {
     this.ctx = ctx;
     this.provider = provider;
     this.limits = limits;
     this.session = newId("host", ctx.now());
+    this.transfers = new Semaphore(limits.maxDiskTransfers);
+    this.onFence = options.onFence ?? (ctx.config.env.BOTYARD_EXIT_ON_FENCE === "1" ? exitOnFence : undefined);
+    this.detachGraceMs = provider.remote ? resolveDetachGraceMs(ctx.config.env) : 0;
   }
   // Serialize each computer's state changes. Guest I/O runs outside its queue.
-  private serial<T>(key: string | symbol, fn: () => Promise<T>) {
-    const work = (this.queues.get(key) ?? Promise.resolve()).then(fn);
-    const clean = () => {
-      if (this.queues.get(key) === tail) this.queues.delete(key);
-    };
-    const tail: Promise<void> = work.then(clean, clean);
-    this.queues.set(key, tail);
-    return work;
+  private serial<T>(key: string | symbol, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) {
+      const work = (this.queues.get(key) ?? Promise.resolve()).then(fn);
+      const clean = () => {
+        if (this.queues.get(key) === tail) this.queues.delete(key);
+      };
+      const tail: Promise<void> = work.then(clean, clean);
+      this.queues.set(key, tail);
+      return work;
+    }
+    if (signal.aborted) {
+      return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error("The operation was aborted."));
+    }
+    const previous = this.queues.get(key) ?? Promise.resolve();
+    return new Promise<T>((resolve, reject) => {
+      let cancelled = false;
+      const onAbort = () => {
+        cancelled = true;
+        reject(signal.reason instanceof Error ? signal.reason : new Error("The operation was aborted."));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      const work = previous.then(async () => {
+        signal.removeEventListener("abort", onAbort);
+        if (cancelled) return;
+        if (signal.aborted) {
+          reject(signal.reason instanceof Error ? signal.reason : new Error("The operation was aborted."));
+          return;
+        }
+        try { resolve(await fn()); } catch (error) { reject(error); }
+      });
+      const clean = () => {
+        if (this.queues.get(key) === tail) this.queues.delete(key);
+      };
+      const tail: Promise<void> = work.then(clean, clean);
+      this.queues.set(key, tail);
+    });
   }
   private get hostKey() { return "host#" + this.ctx.config.hostId; }
-  private async fence() {
+  private get usesLocalDisk() { return this.provider.usesLocalDisk ?? this.provider.name === "unkernel"; }
+  /** The provider, when its disks live on remote runners; this process's own disk is then never read or written. */
+  private get remoteDisks(): RemoteDisks | undefined {
+    const p = this.provider;
+    return p.remote && p.exportSnapshot && p.importSnapshot && p.selectRunner && p.inspectDisk ? p as RemoteDisks : undefined;
+  }
+  health() {
+    const reason = this.fenceReason ?? (this.closing ? "The server is shutting down." : undefined);
+    return { ok: !this.fenced && !this.closing, fenced: this.fenced, closing: this.closing, ...(reason ? { reason } : {}) };
+  }
+  private async fence(reason: string) {
+    if (this.fenced) return;
     this.fenced = true;
+    this.fenceReason = reason;
     this.closing = true;
     this.cancelBoots.abort();
     clearInterval(this.timer);
     clearTimeout(this.watchdog);
-    await Promise.all([...this.guests.values()].map(vm => vm.kill()));
+    const guests = [...this.guests.values()];
+    this.guests.clear();
+    this.guestMemory.clear();
+    this.pendingReattach.clear();
+    this.ctx.log("coordinator", "FENCED: this server lost its claim on its computer host and stopped serving computers until it restarts.",
+      { hostId: this.ctx.config.hostId, reason, guests: guests.length, remote: Boolean(this.provider.remote) });
+    if (!this.provider.remote) {
+      const results = await Promise.allSettled(guests.map(vm => vm.kill()));
+      if (results.some(r => r.status === "rejected")) this.ctx.log("coordinator", "Could not terminate an unowned guest.");
+    }
+    try { this.onFence?.(reason); }
+    catch (error) { this.ctx.log("coordinator", "The fence hook failed.", { error: errorText(error) }); }
   }
   private async renew() {
     const { ctx } = this;
     const record = await ctx.docs.get<Host>(ws, this.hostKey);
     if (record?.data.session !== this.session) {
-      await this.fence();
+      await this.fence(record ? "Another server took over this host id." : "This host's registration was removed.");
       throw unavailable();
     }
     const at = ctx.now();
@@ -172,9 +386,9 @@ export class Coordinator implements ComputerCoordinator {
     const remainingMs = Math.max(1, at + hostTimeout - 5000 - ctx.now());
     clearTimeout(this.watchdog);
     this.watchdog = setTimeout(() => {
-      void this.fence().catch(() => ctx.log("coordinator", "Could not terminate an unowned guest."));
+      void this.fence("The host heartbeat could not be saved in time.");
     }, remainingMs).unref();
-    this.provider.renewHostLease?.(remainingMs);
+    this.provider.renewHostLease?.(remainingMs, this.session);
   }
   private heartbeatHost() {
     this.pulse ??= this.renew().finally(() => { this.pulse = undefined; });
@@ -197,26 +411,130 @@ export class Coordinator implements ComputerCoordinator {
     if (prior?.data.session) claim.push({ type: "delete", sk: sessionKey(prior.data.session) });
     await ctx.docs.transact(ws, claim);
     await retryEvents(ctx);
+    await this.reattach();
     const records: ComputerDoc[] = [];
-    for (const doc of await this.records()) records.push(await this.reconcile(doc));
+    const hosts: HostCache = new Map();
+    for (const doc of await this.records()) records.push(await this.reconcile(doc, hosts));
     // Copies left by a process killed mid-copy would otherwise stay until their computer next boots here.
     const elsewhere = new Set(records.filter(d => d.data.hostId && d.data.hostId !== ctx.config.hostId).map(d => d.data.id));
-    const root = join(ctx.config.dataDir, "computers");
-    const folders = await readdir(root, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return [];
-      throw error;
-    });
-    for (const folder of folders) {
-      if (folder.isDirectory() && /^[\w.:-]+$/.test(folder.name) && !elsewhere.has(folder.name)) await clearWorkingCopies(this.path(folder.name));
+    for (const folder of await this.folders()) {
+      if (!elsewhere.has(folder) && !this.guests.has(folder)) await clearWorkingCopies(this.path(folder));
     }
     this.timer = setInterval(() => {
       void this.heartbeatHost().catch(() => ctx.log("coordinator", "Host heartbeat failed."));
       if (!this.closing && !this.cycling) {
         this.cycling = true;
-        void this.tick().catch(() => ctx.log("coordinator", "Computer maintenance failed."))
+        // Stops that come due run on in the background, so a slow snapshot never holds up the next sweep.
+        void this.sweep().catch(error => ctx.log("coordinator", "Computer maintenance failed.", { error: errorText(error) }))
           .finally(() => { this.cycling = false; });
       }
     }, 5000).unref();
+  }
+  /** What the runners run, with the runners that could not be asked. Undefined for a provider without remote runners. */
+  private async discover(): Promise<DiscoveryResult | undefined> {
+    const { provider } = this;
+    if (!provider.remote || !provider.attach) return undefined;
+    if (provider.discoverRunning) return provider.discoverRunning();
+    if (provider.listRunning) return { items: await provider.listRunning(), unreachable: [] };
+    return undefined;
+  }
+  /** Takes back a guest its runner still runs, as owned by this process. False when the runner does not run it. */
+  private async takeBack(doc: ComputerDoc, runnerId: string, memoryMiB?: number, listedOwner?: string) {
+    const id = doc.data.id;
+    // Claimed only from the session the record names, so two processes never both take it over. A record
+    // written before boots named their session falls back to the owner the runner listed: callers only
+    // take back computers this host ran, and the runner still lets just one claim from that owner win.
+    const expected = doc.data.ownerSession ?? (doc.data.hostId === this.ctx.config.hostId ? listedOwner : undefined);
+    const guest = await this.provider.attach!(id, runnerId, this.session, expected);
+    if (!guest) return false;
+    this.pendingReattach.delete(id);
+    this.adopt(id, guest, memoryMiB ?? doc.data.memoryMiB);
+    const runner = guest.hostId ?? runnerId;
+    const dirtyGeneration = guest.incarnation ?? doc.data.dirtyGeneration;
+    if (
+      doc.data.runnerId !== runner
+      || doc.data.ownerSession !== this.session
+      || doc.data.dirtyGeneration !== dirtyGeneration
+      || doc.data.priorDirtyGeneration !== undefined
+    ) {
+      await this.save(doc, {
+        runnerId: runner,
+        ownerSession: this.session,
+        dirtyGeneration,
+        priorDirtyGeneration: undefined,
+      });
+    }
+    this.provider.renewHostLease?.(hostTimeout, this.session);
+    this.ctx.log("coordinator", "reattached to a running guest", { computerId: id, runner });
+    return true;
+  }
+  /**
+   * A provider whose guests run on runners that outlive this process: guests still running
+   * for computers this host ran are taken back rather than recorded as stopped. A computer
+   * whose runner cannot be asked is left as it is (see `pendingReattach`).
+   */
+  private async reattach() {
+    const { ctx } = this;
+    const discovery = await this.discover();
+    if (!discovery) return;
+    const records = new Map((await this.records()).map(doc => [doc.data.id, doc]));
+    const ours = (doc: ComputerDoc | undefined): doc is ComputerDoc =>
+      !!doc && doc.data.hostId === ctx.config.hostId && doc.data.state !== "stopped" && doc.data.state !== "failed";
+    for (const info of discovery.items) {
+      const doc = records.get(info.computerId);
+      if (!ours(doc)) {
+        ctx.log("coordinator", "a runner has a guest this server does not own; it is left alone", { computerId: info.computerId, runner: info.hostId });
+        continue;
+      }
+      try {
+        if (!await this.takeBack(doc, info.hostId, info.memoryMiB, info.ownerSession)) ctx.log("coordinator", "could not reattach to a running guest", { computerId: info.computerId, runner: info.hostId });
+      } catch (error) {
+        ctx.log("coordinator", "could not reach a runner to reattach a guest; it is retried", { computerId: info.computerId, runner: info.hostId, error: errorText(error) });
+        this.pendingReattach.set(info.computerId, ctx.now());
+      }
+    }
+    if (!discovery.unreachable.length) return;
+    ctx.log("coordinator", "some computer runners could not be reached at startup; their computers are kept as they are until the runners answer",
+      { runners: discovery.unreachable });
+    for (const doc of records.values()) {
+      if (!ours(doc) || this.guests.has(doc.data.id) || this.pendingReattach.has(doc.data.id)) continue;
+      if (await this.confirmGone(doc, discovery)) continue;
+      this.pendingReattach.set(doc.data.id, ctx.now());
+    }
+  }
+  /**
+   * Whether the runner of a computer this host ran answered that it does not run it (or is
+   * running it again here). False while that cannot be known.
+   */
+  private async confirmGone(doc: ComputerDoc, discovery: DiscoveryResult, listed?: RunningGuestInfo) {
+    const runnerId = listed?.hostId ?? doc.data.runnerId;
+    if (!runnerId) return !discovery.unreachable.length;
+    if (!listed && discovery.unreachable.length === 0) return true;
+    try {
+      return !await this.takeBack(doc, runnerId, listed?.memoryMiB, listed?.ownerSession);
+    } catch (error) {
+      this.ctx.log("coordinator", "the runner of a computer that ran here still does not answer", { computerId: doc.data.id, runner: runnerId, error: errorText(error) });
+      return false;
+    }
+  }
+  /**
+   * Asks again after the computers whose runner did not answer at startup. Each is taken back, or
+   * released to be recorded as stopped once its runner says it does not run it. While the runner
+   * stays silent the computer stays as it is: its disk may hold changes no snapshot has, and only
+   * that runner can say whether its guest is gone. A cold boot is the explicit way to give them up.
+   */
+  private async retryPending(id: string, discovery?: DiscoveryResult) {
+    if (!this.pendingReattach.has(id)) return;
+    const doc = await this.record(id);
+    if (!doc || doc.data.hostId !== this.ctx.config.hostId || doc.data.state === "stopped" || doc.data.state === "failed" || this.guests.has(id)) {
+      this.pendingReattach.delete(id);
+      return;
+    }
+    discovery ??= await this.discover();
+    if (!discovery) { this.pendingReattach.delete(id); return; }
+    if (await this.confirmGone(doc, discovery, discovery.items.find(item => item.computerId === id))) {
+      this.pendingReattach.delete(id);
+    }
   }
   private records() { return queryAll<StoredComputer>(this.ctx.docs, ws, { prefix: "computer#" }); }
   private record(id: string) { return this.ctx.docs.get<StoredComputer>(ws, keys.computer(id)); }
@@ -230,14 +548,23 @@ export class Coordinator implements ComputerCoordinator {
     if (!bot) throw new CoordinatorError("not_found", "Bot not found.");
     return bot.data;
   }
+  private get root() { return join(this.ctx.config.dataDir, "computers"); }
   private folder(id: string) {
     if (!/^[\w.:-]+$/.test(id)) throw new Error("Invalid computer id.");
-    return join(this.ctx.config.dataDir, "computers", id);
+    return join(this.root, id);
+  }
+  /** Names of the computer folders in the data folder. */
+  private async folders() {
+    const entries = await readdir(this.root, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    return entries.filter(entry => entry.isDirectory() && /^[\w.:-]+$/.test(entry.name)).map(entry => entry.name);
   }
   // Each provider keeps its own local disk file, so switching BOTYARD_COMPUTERS
   // on one data folder never hands one provider the other's image.
   private path(id: string) {
-    return join(this.folder(id), this.provider.name === "unkernel" ? "data.img" : `${this.provider.name}-disk.json`);
+    return join(this.folder(id), this.usesLocalDisk ? "data.img" : `${this.provider.name}-disk.json`);
   }
   async list() { return (await this.records()).map(d => computerView(d.data)); }
   async get(id: string) {
@@ -245,13 +572,20 @@ export class Coordinator implements ComputerCoordinator {
     return doc ? computerView(doc.data) : null;
   }
   getForBot(id: string) { return this.get(computerIdForBot(id)); }
+  /** The policy, read from the store at most every few seconds; a change made here applies at once. */
   async getPolicy() {
+    const cached = this.policyCache;
+    if (cached && performance.now() - cached.at < policyCacheMs) return cached.value;
     const doc = await this.ctx.docs.get(ws, keys.coordinatorPolicy);
-    return CoordinatorPolicy.parse(doc?.data ?? {});
+    const value = CoordinatorPolicy.parse(doc?.data ?? {});
+    this.policyCache = { value, at: performance.now() };
+    return value;
   }
   async setPolicy(input: CoordinatorPolicy) {
     const policy = CoordinatorPolicy.parse(input);
+    this.policyCache = undefined;
     await update(this.ctx.docs, ws, keys.coordinatorPolicy, () => policy);
+    this.policyCache = { value: policy, at: performance.now() };
     return policy;
   }
   async events({ limit = 100, computerId }: { limit?: number; computerId?: string } = {}) {
@@ -272,30 +606,63 @@ export class Coordinator implements ComputerCoordinator {
     } while (cursor);
     return result;
   }
-  private save(doc: ComputerDoc, patch: Partial<StoredComputer>, type?: ComputerEvent["type"], detail?: string) {
-    return transition(this.ctx, this.session, doc, patch, type ? [{ type, detail }] : []);
+  private save(doc: ComputerDoc, patch: Partial<StoredComputer>, type?: ComputerEvent["type"], detail?: string, durationMs?: number) {
+    const notes: EventNote[] = type ? [{ type, detail, ...(durationMs !== undefined ? { durationMs: Math.round(durationMs) } : {}) }] : [];
+    return transition(this.ctx, this.session, doc, patch, notes);
   }
-  private async reconcile(doc: ComputerDoc) {
+  /**
+   * What to record about the local disk of a computer that stops without a fresh
+   * snapshot: unless the last snapshot still holds the disk, the host's copy is newer.
+   */
+  private dirtied(doc: ComputerDoc, hostId = this.ctx.config.hostId): Partial<StoredComputer> {
+    if (doc.data.snapshotCurrent && doc.data.lastSnapshot) return {};
+    return { dirtyLocal: true, dirtyHostId: hostId, ...this.dirtyRunner(doc) };
+  }
+  /** With remote runners, the runner whose disk becomes newer than the snapshot. */
+  private dirtyRunner(doc: ComputerDoc): Partial<StoredComputer> {
+    return this.provider.remote && doc.data.runnerId ? { dirtyRunnerId: doc.data.runnerId, runnerSnapshotKey: undefined } : {};
+  }
+  private reconcile(doc: ComputerDoc, hosts: HostCache = new Map()) {
     const { ctx } = this;
-    const c = doc.data;
-    if (["stopped", "failed"].includes(c.state) || this.guests.has(c.id)) return doc;
-    const checks: TransactOp[] = [];
-    if (c.hostId && c.hostId !== ctx.config.hostId) {
-      const sk = "host#" + c.hostId;
-      const owner = await ctx.docs.get<Host>(ws, sk);
-      if (owner && ctx.now() - owner.data.at < hostTimeout) return doc;
-      if (owner?.data.session) checks.push({ type: "delete", sk: sessionKey(owner.data.session) });
-      checks.push(owner
-        ? { type: "put", sk, data: { session: "", at: owner.data.at }, condition: { version: owner.version } }
-        : { type: "check", sk, condition: "absent" });
-    }
-    try {
-      return await transition(ctx, this.session, doc, { ...offline, state: "stopped" },
-        [{ type: "stopped", detail: "Recovered an abandoned computer." }], checks);
-    } catch (error) {
-      if (!(error instanceof ConditionFailedError)) throw error;
-      return this.required(c.id);
-    }
+    const hostOf = (sk: string) => {
+      let owner = hosts.get(sk);
+      if (!owner) {
+        owner = ctx.docs.get<Host>(ws, sk);
+        hosts.set(sk, owner);
+      }
+      return owner;
+    };
+    const attempt = async (tries: number): Promise<ComputerDoc> => {
+      const c = doc.data;
+      if (["stopped", "failed"].includes(c.state) || this.guests.has(c.id) || this.pendingReattach.has(c.id)) return doc;
+      const checks: TransactOp[] = [];
+      let sk: string | undefined;
+      if (c.hostId && c.hostId !== ctx.config.hostId) {
+        sk = "host#" + c.hostId;
+        const owner = await hostOf(sk);
+        if (owner && ctx.now() - owner.data.at < hostTimeout) return doc;
+        // The dead host's marker goes with its session, so neither lingers once the host is gone.
+        if (owner?.data.session) checks.push({ type: "delete", sk: sessionKey(owner.data.session) });
+        checks.push(owner
+          ? { type: "delete", sk, condition: { version: owner.version } }
+          : { type: "check", sk, condition: "absent" });
+      }
+      try {
+        const result = await transition(ctx, this.session, doc, { ...offline, state: "stopped", ...(c.hostId ? this.dirtied(doc, c.hostId) : {}) },
+          [{ type: "stopped", detail: "Recovered an abandoned computer." }], checks);
+        if (sk) hosts.set(sk, Promise.resolve(null));
+        return result;
+      } catch (error) {
+        if (!(error instanceof ConditionFailedError)) throw error;
+        if (sk) hosts.delete(sk);
+        const fresh = await this.required(c.id);
+        // Another computer of the same dead host was recovered first and removed its marker: try again against what is there now.
+        if (fresh.version !== doc.version || tries >= 2) return fresh;
+        doc = fresh;
+        return attempt(tries + 1);
+      }
+    };
+    return attempt(0);
   }
   private async seed(bot: Bot) {
     const id = computerIdForBot(bot.id);
@@ -324,20 +691,88 @@ export class Coordinator implements ComputerCoordinator {
       }
     }
   }
-  private async room(policy: CoordinatorPolicy) {
-    const occupied = () => this.guests.size + this.booting.size;
-    while (occupied() >= policy.maxConcurrent) {
-      const local = (await this.records()).filter(d => this.guests.has(d.data.id) && !this.queues.has(d.data.id));
-      if (occupied() < policy.maxConcurrent) return;
-      const idle = local.filter(d => d.data.leases.every(l => l.expiresAt <= this.ctx.now()))
-        .sort((a, b) => (a.data.lastActivityAt ?? 0) - (b.data.lastActivityAt ?? 0));
-      const victim = idle[0];
-      if (!policy.evictLruWhenFull || !victim || idle.length <= occupied() - policy.maxConcurrent) {
-        const reason = idle.length ? "All available slots are in use." : "All are in use.";
-        throw new CoordinatorError("capacity", `${occupied()} computers are running. ${reason}`);
-      }
-      await this.stop(victim.data.id, { reason: "evicted", snapshot: policy.snapshotOnShutdown });
+  /** Slots and memory taken by guests that are not being evicted, by boots, and by admissions waiting on evictions. */
+  private usage() {
+    let slots = this.booting.size + this.claims.slots;
+    let memoryMiB = this.claims.memoryMiB;
+    for (const value of this.booting.values()) memoryMiB += value;
+    for (const id of this.guests.keys()) {
+      if (this.evicting.has(id)) continue;
+      slots++;
+      memoryMiB += this.guestMemory.get(id) ?? 0;
     }
+    return { slots, memoryMiB };
+  }
+  private full(policy: CoordinatorPolicy, used: { slots: number; memoryMiB: number }, wanted: number, idle: number) {
+    const reason = idle ? "All available slots are in use." : "All are in use.";
+    if (used.slots >= policy.maxConcurrent) {
+      return capacity(`${used.slots} computers are running, the most the coordinator policy runs at once (maxConcurrent). ${reason}`);
+    }
+    return capacity(`This computer needs ${wanted} MiB of memory, and running computers already use ${used.memoryMiB} of the ${this.limits.maxTotalMemoryMiB} MiB this server allows in total (BOTYARD_COMPUTER_MAX_TOTAL_MEMORY_MIB). ${reason}`);
+  }
+  /**
+   * Admits computer `id` to boot here, evicting idle computers (least recently used first)
+   * when that makes room. Victims are chosen and the room promised under the capacity lock;
+   * they are stopped (and snapshotted) after it is released, so other admissions are decided
+   * meanwhile. On return `id` is counted as booting.
+   */
+  private async room(policy: CoordinatorPolicy, id: string, memoryMiB: number) {
+    const total = this.limits.maxTotalMemoryMiB;
+    if (total !== undefined && memoryMiB > total) {
+      throw capacity(`This bot's computer asks for ${memoryMiB} MiB of memory, more than the ${total} MiB all computers on this server may use together (BOTYARD_COMPUTER_MAX_TOTAL_MEMORY_MIB). Lower the bot's computer memory.`);
+    }
+    const fits = (used: { slots: number; memoryMiB: number }) =>
+      used.slots < policy.maxConcurrent && (total === undefined || used.memoryMiB + memoryMiB <= total);
+    // Victims that could not be stopped (leased meanwhile, say) are not chosen again by this admission.
+    const tried = new Set<string>();
+    let claimed = false;
+    const unclaim = () => {
+      if (!claimed) return;
+      this.claims.slots--;
+      this.claims.memoryMiB -= memoryMiB;
+      claimed = false;
+    };
+    try {
+      for (;;) {
+        const victims = await this.serial(this.capacityLock, async () => {
+          unclaim();
+          const used = this.usage();
+          if (fits(used)) {
+            this.booting.set(id, memoryMiB);
+            return [];
+          }
+          const now = this.ctx.now();
+          const idle = (await this.records()).filter(({ data }) => this.guests.has(data.id) && !this.evicting.has(data.id) &&
+            !tried.has(data.id) && data.hostId === this.ctx.config.hostId && data.leases.every(l => l.expiresAt <= now))
+            .sort((a, b) => (a.data.lastActivityAt ?? 0) - (b.data.lastActivityAt ?? 0));
+          const without = (from: typeof used, victim: string) =>
+            ({ slots: from.slots - 1, memoryMiB: from.memoryMiB - (this.guestMemory.get(victim) ?? 0) });
+          // The least recently used computer whose stop alone makes room; else the least recently used until there is room.
+          const alone = idle.find(({ data }) => fits(without(used, data.id)));
+          const chosen: string[] = alone ? [alone.data.id] : [];
+          let after = alone ? without(used, alone.data.id) : used;
+          for (const { data } of alone ? [] : idle) {
+            if (fits(after)) break;
+            chosen.push(data.id);
+            after = without(after, data.id);
+          }
+          if (!policy.evictLruWhenFull || !fits(after)) throw this.full(policy, used, memoryMiB, idle.length);
+          for (const victim of chosen) this.evicting.add(victim);
+          this.claims.slots++;
+          this.claims.memoryMiB += memoryMiB;
+          claimed = true;
+          return chosen;
+        });
+        if (!victims.length) return;
+        await Promise.all(victims.map(async victim => {
+          try { await this.stop(victim, { reason: "evicted", snapshot: policy.snapshotOnShutdown }); }
+          catch (error) {
+            tried.add(victim);
+            this.ctx.log("coordinator", "could not evict a computer to make room", { computerId: victim, forComputerId: id, error: errorText(error) });
+          } finally { this.evicting.delete(victim); }
+        }));
+      }
+    } finally { unclaim(); }
   }
   /**
    * Holds `bytes` of the data volume for a disk copy about to be written, or refuses
@@ -346,7 +781,7 @@ export class Coordinator implements ComputerCoordinator {
    * still write its disk full. See docs/RUNNING.md.
    */
   private async reserveSpace(bytes: number, action: string): Promise<() => void> {
-    if (this.provider.name !== "unkernel") return () => {};
+    if (!this.usesLocalDisk) return () => {};
     await mkdir(this.ctx.config.dataDir, { recursive: true });
     const volume = await statfs(this.ctx.config.dataDir);
     const free = Math.floor((volume.bavail * volume.bsize - this.reserved) / MiB);
@@ -366,62 +801,239 @@ export class Coordinator implements ComputerCoordinator {
   }
   /** What growing the local disk at boot copies: the data it holds, or nothing when it is not grown. */
   private async growthCopyBytes(id: string, bot: Bot) {
-    const disk = await stat(this.path(id), { throwIfNoEntry: false });
+    const disk = await statIfAny(this.path(id));
     return disk && disk.size < wantedDiskMiB(bot) * MiB ? disk.blocks * 512 : 0;
   }
-  private async restore(doc: ComputerDoc, disk: string) {
+  /**
+   * Whether the local disk is to be booted rather than replaced by the record's snapshot:
+   * it holds changes the snapshot lacks, or it came from that very snapshot.
+   */
+  private async keepLocal(doc: ComputerDoc, disk: string, snapshot: NonNullable<StoredComputer["lastSnapshot"]>) {
+    const { data } = doc;
+    if (data.dirtyLocal && data.dirtyHostId === this.ctx.config.hostId) {
+      this.ctx.log("coordinator", "booting the local disk, which holds changes newer than the last snapshot", { computerId: data.id, snapshot: snapshot.key });
+      return true;
+    }
+    const stamp = await readDiskStamp(disk);
+    // A disk made on this host and never saved or restored.
+    if (!stamp) return true;
+    const recorded = snapshot.storedSha256 ?? snapshot.sha256;
+    if (stamp.sha256 && recorded) return stamp.sha256 === recorded;
+    if (stamp.key) return stamp.key === snapshot.key;
+    if (stamp.etag === undefined) return true;
+    // Stamps from before checksums were kept name the object by its etag alone.
+    const info = await this.ctx.objects.head(snapshot.key);
+    return !info || info.etag === stamp.etag;
+  }
+  private async restore(doc: ComputerDoc, disk: string, cold: boolean, discardDirty = false): Promise<Restored> {
+    const id = doc.data.id;
     await mkdir(dirname(disk), { recursive: true, mode: 0o700 });
     // Nothing else touches this computer's folder while it boots.
     await clearWorkingCopies(disk);
-    if (!doc.data.lastSnapshot) return doc;
-    if (await stat(disk, { throwIfNoEntry: false })) {
-      // A previous host can receive the computer again with an older local image.
-      const stamp = disk + ".etag";
-      if (!await stat(stamp, { throwIfNoEntry: false })) return doc;
-      const info = await this.ctx.objects.head(doc.data.lastSnapshot.key);
-      if (!info || await readFile(stamp, "utf8") === info.etag) return doc;
+    if (cold) {
+      await Promise.all([rm(disk, { force: true }), clearDiskStamp(disk)]);
+      this.ctx.log("coordinator", "cold boot: the computer starts with a fresh disk instead of its saved one", { computerId: id });
+      return { doc, kind: "cold" };
     }
-    const { bytes } = doc.data.lastSnapshot;
-    const saved = await this.ctx.objects.get(doc.data.lastSnapshot.key);
-    if (!saved) throw new Error("The saved disk was not found.");
-    const tmp = disk + "." + this.session;
-    const stall = stallTimer(transferStallMs, "Restoring the saved disk timed out.");
-    let release: (() => void) | undefined;
-    try {
+    const snapshot = doc.data.lastSnapshot;
+    if (discardDirty) {
+      if (!snapshot) throw new CoordinatorError("not_running", noSnapshotToRestore);
+      this.ctx.log("coordinator", "discardDirty: discarding unsaved local disk changes and restoring the last snapshot", { computerId: id, snapshot: snapshot.key });
+    }
+    const local = await statIfAny(disk);
+    if (!snapshot) return { doc, kind: local ? "warm" : "cold" };
+    if (!discardDirty && local && await this.keepLocal(doc, disk, snapshot)) return { doc, kind: "warm" };
+    if (doc.data.dirtyLocal && doc.data.dirtyHostId && doc.data.dirtyHostId !== this.ctx.config.hostId) {
+      this.ctx.log("coordinator", "restoring the last snapshot; newer unsaved changes stay on the host that last ran this computer",
+        { computerId: id, dirtyHostId: doc.data.dirtyHostId });
+    }
+    const began = performance.now();
+    doc = await this.save(doc, { phase: "restoring", phaseStartedAt: this.ctx.now() });
+    const { bytes, key } = snapshot;
+    const recorded = snapshot.storedSha256 ?? snapshot.sha256;
+    const etag = await this.transfers.run(async () => {
+      const saved = await this.ctx.objects.get(key);
+      if (!saved) throw new Error("The saved disk was not found.");
+      const tmp = disk + "." + this.session;
+      const stall = stallTimer(transferStallMs, "Restoring the saved disk timed out.");
+      let release: (() => void) | undefined;
+      try {
+        const limit = this.limits.maxDiskMiB * MiB;
+        // A compressed image is never much larger than the image; a megabyte covers the framing.
+        if (bytes > limit || saved.size > limit + MiB) {
+          await saved.body.cancel();
+          throw new Error(`The saved disk is larger than the ${this.limits.maxDiskMiB} MiB this server allows, so it was not restored.`);
+        }
+        // Written sparsely: a plain image allocates at most what is stored, a compressed one at most its non-zero data.
+        const stored = Math.max(saved.size, snapshot.storedBytes ?? 0);
+        const bound = saved.metadata.encoding === undefined ? stored : stored * compressionAllowance + 64 * MiB;
+        release = await this.reserveSpace(Math.min(bytes, bound), "Restoring this computer's disk").catch(async (error: unknown) => {
+          await saved.body.cancel();
+          throw error;
+        });
+        const { sha256 } = await unpackImage(saved.body, tmp, {
+          encoding: saved.metadata.encoding, imageBytes: bytes, onProgress: stall.touch, checksumOf: recorded ? "stored" : "image",
+          signal: AbortSignal.any([this.cancelBoots.signal, stall.signal]),
+        });
+        const expected = recorded ?? saved.metadata.sha256;
+        // Snapshots from before checksums were recorded have none; their size was checked above.
+        if (expected === undefined) this.ctx.log("coordinator", "restoring a snapshot that has no checksum", { computerId: id });
+        else if (sha256 !== expected) throw new Error("The saved disk does not match its checksum, so it was not restored.");
+        await rename(tmp, disk);
+        return saved.etag;
+      } catch (error) {
+        // An abort surfaces as the pipeline's own error; say which deadline it was.
+        throw stall.signal.aborted ? stall.signal.reason : error;
+      } finally {
+        release?.();
+        stall.stop();
+        await rm(tmp, { force: true });
+      }
+    });
+    await writeDiskStamp(disk, { key, ...(recorded ? { sha256: recorded } : {}), etag });
+    const durationMs = performance.now() - began;
+    this.ctx.log("coordinator", "restored a computer's disk", { computerId: id, snapshot: key, bytes, durationMs: Math.round(durationMs) });
+    return {
+      doc: await this.save(doc, {
+        phase: "booting", phaseStartedAt: this.ctx.now(),
+        ...(discardDirty ? { dirtyLocal: false, dirtyHostId: undefined, dirtyRunnerId: undefined, dirtyGeneration: undefined, priorDirtyGeneration: undefined } : {}),
+      }, "restored", undefined, durationMs),
+      kind: "warm",
+    };
+  }
+  /**
+   * The runner a remote boot goes to. A disk with changes the snapshot lacks is booted on the runner
+   * that holds it, or not at all: booting the older snapshot elsewhere would lose those changes.
+   */
+  private async targetRunner(doc: ComputerDoc, provider: RemoteDisks, cold: boolean, discardDirty = false): Promise<{ runnerId: string; generation?: string }> {
+    const { id, dirtyLocal, dirtyRunnerId, runnerId, dirtyGeneration, priorDirtyGeneration, lastSnapshot } = doc.data;
+    if (!cold && discardDirty) {
+      if (!lastSnapshot) throw new CoordinatorError("not_running", noSnapshotToRestore);
+      // Explicitly discarding unsaved local disk changes: restore the last snapshot onto any healthy runner.
+      return { runnerId: await provider.selectRunner(runnerId && runnerId !== dirtyRunnerId ? { preferredRunnerId: runnerId } : {}) };
+    }
+    if (!cold && dirtyLocal && !dirtyRunnerId) {
+      // Changes recorded before runners were tracked: no runner can be asked for them, and the snapshot would silently drop them.
+      throw new CoordinatorError("not_running",
+        "This computer has unsaved local disk changes from an unknown runner. Use an explicit cold boot to discard them or restore from a backup.");
+    }
+    if (!cold && dirtyLocal && dirtyRunnerId) {
+      let target: string;
+      try { target = await provider.selectRunner({ requiredRunnerId: dirtyRunnerId }); }
+      catch (error) {
+        if (error instanceof CoordinatorError && error.code === "capacity") throw error;
+        throw new CoordinatorError("not_running",
+          `This computer's newest disk is on computer runner ${dirtyRunnerId}, which cannot take it now (${errorText(error)}). Try again once that runner is back, or restart the computer cold to start over without those changes.`,
+          { cause: error });
+      }
+      // A runner whose volume was replaced answers to the same name with no disk: booting there would start an empty one.
+      const disk = await provider.inspectDisk(id, target);
+      if (!disk.exists) {
+        throw new CoordinatorError("not_running",
+          `This computer's newest disk was on computer runner ${dirtyRunnerId}, which no longer has it (its volume may have been replaced). Restart the computer cold to start over from nothing, or restore it from a backup.`);
+      }
+      // A volume restored from an older backup has a disk too, stamped by an earlier boot or as an earlier clean snapshot.
+      const stamp = disk.stamp;
+      const older = new CoordinatorError("not_running",
+        `This computer's disk on computer runner ${dirtyRunnerId} is an older copy than the one holding its newest changes (its volume may have been restored from a backup). Restart the computer cold to start over from nothing, or restore it from a backup.`);
+      if (dirtyGeneration) {
+        const generation = stamp?.dirty === true ? stamp.generation : undefined;
+        if (!generation || (generation !== dirtyGeneration && generation !== priorDirtyGeneration)) throw older;
+        return { runnerId: target, generation };
+      }
+      // Changes recorded before boots were stamped: no generation to match, but a disk stamped as a clean snapshot surely lacks them.
+      if (stamp && !stamp.dirty && (stamp.sha256 || stamp.key)) throw older;
+      return { runnerId: target };
+    }
+    return { runnerId: await provider.selectRunner(runnerId ? { preferredRunnerId: runnerId } : {}) };
+  }
+  /**
+   * Puts the disk to boot on remote runner `runnerId`: its own disk when that holds changes the
+   * snapshot lacks or already is the snapshot, otherwise the snapshot streamed from the object
+   * store onto the runner's volume. This process's own disk is never involved.
+   */
+  private async restoreRemote(doc: ComputerDoc, provider: RemoteDisks, runnerId: string, cold: boolean, discardDirty = false, incarnation?: string): Promise<Restored> {
+    const id = doc.data.id;
+    if (cold) {
+      this.ctx.log("coordinator", "cold boot: the computer starts with a fresh disk instead of its saved one", { computerId: id, runner: runnerId });
+      return { doc, kind: "cold" };
+    }
+    if (discardDirty) {
+      if (!doc.data.lastSnapshot) throw new CoordinatorError("not_running", noSnapshotToRestore);
+      this.ctx.log("coordinator", "discardDirty: discarding unsaved local disk changes and restoring the last snapshot", { computerId: id, runner: runnerId, snapshot: doc.data.lastSnapshot.key });
+    } else {
+      const { dirtyLocal, dirtyRunnerId } = doc.data;
+      // `targetRunner` refused unsaved changes it cannot boot, and checked that their runner still has the disk.
+      if (dirtyLocal && dirtyRunnerId === runnerId) {
+        this.ctx.log("coordinator", "booting the runner's disk, which holds changes newer than the last snapshot", { computerId: id, runner: runnerId });
+        return { doc, kind: "warm" };
+      }
+      if (dirtyLocal) throw new Error("The computer's unsaved disk changes are not on the runner chosen to boot it.");
+    }
+    const disk = await provider.inspectDisk(id, runnerId);
+    const snapshot = doc.data.lastSnapshot;
+    if (!snapshot) return { doc, kind: disk.exists ? "warm" : "cold" };
+    // The record alone cannot say this: a runner restarted on an empty volume keeps its name. A file
+    // cut short (a full volume, an interrupted copy) can keep a stamp that still names the snapshot.
+    if (!discardDirty && disk.exists && disk.bytes === snapshot.bytes && holdsSnapshot(disk.stamp, snapshot)) return { doc, kind: "warm", runnerSnapshotKey: snapshot.key };
+    this.ctx.log("coordinator", disk.exists ? "the runner's disk is not the last snapshot; it is restored over it"
+      : "the runner has no disk for this computer; the last snapshot is restored onto it", { computerId: id, runner: runnerId, snapshot: snapshot.key });
+    const began = performance.now();
+    doc = await this.save(doc, { phase: "restoring", phaseStartedAt: this.ctx.now() });
+    const { bytes, key } = snapshot;
+    const recorded = snapshot.storedSha256 ?? snapshot.sha256;
+    await this.transfers.run(async () => {
+      const saved = await this.ctx.objects.get(key);
+      if (!saved) throw new Error("The saved disk was not found.");
       const limit = this.limits.maxDiskMiB * MiB;
-      // A compressed image is never much larger than the image; a megabyte covers the framing.
       if (bytes > limit || saved.size > limit + MiB) {
         await saved.body.cancel();
         throw new Error(`The saved disk is larger than the ${this.limits.maxDiskMiB} MiB this server allows, so it was not restored.`);
       }
-      // Written sparse, but nothing says how much of it is data until it is written.
-      release = await this.reserveSpace(bytes, "Restoring this computer's disk").catch(async (error: unknown) => {
-        await saved.body.cancel();
-        throw error;
-      });
-      const recorded = doc.data.lastSnapshot.storedSha256;
-      const { sha256 } = await unpackImage(saved.body, tmp, {
-        encoding: saved.metadata.encoding, imageBytes: bytes, onProgress: stall.touch, checksumOf: recorded ? "stored" : "image",
-        signal: AbortSignal.any([this.cancelBoots.signal, stall.signal]),
-      });
-      const expected = recorded ?? saved.metadata.sha256;
-      // Snapshots from before checksums were recorded have none; their size was checked above.
-      if (expected === undefined) this.ctx.log("coordinator", "restoring a snapshot that has no checksum", { computerId: doc.data.id });
-      else if (sha256 !== expected) throw new Error("The saved disk does not match its checksum, so it was not restored.");
-      await rename(tmp, disk);
-      await writeFile(disk + ".etag", saved.etag, { mode: 0o600 });
-    } catch (error) {
-      // An abort surfaces as the pipeline's own error; say which deadline it was.
-      throw stall.signal.aborted ? stall.signal.reason : error;
-    } finally {
-      release?.();
-      stall.stop();
-      await rm(tmp, { force: true });
-    }
-    return this.save(doc, {}, "restored");
+      const transfer = new AbortController();
+      const stall = stallTimer(transferStallMs, "Restoring the saved disk timed out.");
+      stall.signal.addEventListener("abort", () => transfer.abort(stall.signal.reason), { once: true });
+      let confirm: ReturnType<typeof setTimeout> | undefined;
+      const body = saved.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, out) { stall.touch(); out.enqueue(chunk); },
+        // All of it is sent: the runner now verifies and writes it out, which the stall watch does not cover.
+        flush() {
+          stall.stop();
+          confirm = setTimeout(() => transfer.abort(new Error("The computer runner did not confirm the restored disk in time.")), restoreConfirmMs);
+        },
+      }));
+      // Snapshots from before the stored checksum was kept may carry one of the image in the object's metadata instead.
+      const checksum = recorded ? { sha256: recorded, checksumOf: "stored" as const }
+        : saved.metadata.sha256 ? { sha256: saved.metadata.sha256, checksumOf: "image" as const } : {};
+      if (!recorded && !saved.metadata.sha256) this.ctx.log("coordinator", "restoring a snapshot that has no checksum", { computerId: id });
+      try {
+        await provider.importSnapshot(id, runnerId, {
+          stream: body, bytes, key, etag: saved.etag, encoding: saved.metadata.encoding ?? "raw", ...checksum,
+        }, AbortSignal.any([transfer.signal, this.cancelBoots.signal]));
+      } catch (error) {
+        throw transfer.signal.aborted ? transfer.signal.reason : error;
+      } finally {
+        stall.stop();
+        clearTimeout(confirm);
+      }
+    });
+    const durationMs = performance.now() - began;
+    this.ctx.log("coordinator", "restored a computer's disk onto its runner", { computerId: id, runner: runnerId, snapshot: key, bytes, durationMs: Math.round(durationMs) });
+    return {
+      doc: await this.save(doc, {
+        phase: "booting", phaseStartedAt: this.ctx.now(),
+        ...(discardDirty ? {
+          dirtyLocal: false, dirtyHostId: undefined, dirtyRunnerId: undefined,
+          runnerSnapshotKey: key, dirtyGeneration: incarnation, priorDirtyGeneration: undefined,
+        } : {}),
+      }, "restored", undefined, durationMs),
+      kind: "warm", runnerSnapshotKey: key,
+    };
   }
-  private async running(botId: string, policy: CoordinatorPolicy) {
+  private async running(botId: string, policy: CoordinatorPolicy, mode: BootMode) {
     if (this.closing) throw unavailable();
+    const cold = mode.cold === true;
+    const discardDirty = !cold && mode.discardDirty === true;
     const bot = await this.bot(botId);
     if (bot.archived) throw new CoordinatorError("disabled", `${bot.name} is archived, so its computer stays off. Restore the bot to use it.`);
     if (!bot.computer.enabled) throw new CoordinatorError("disabled", "This bot's computer is disabled.");
@@ -433,31 +1045,83 @@ export class Coordinator implements ComputerCoordinator {
       throw new CoordinatorError("boot_failed",
         `This bot's computer asks for a ${wantedDiskMiB(bot)} MiB disk, but this server allows at most ${this.limits.maxDiskMiB} MiB. Lower the bot's disk size, or ask an admin to raise the limit.`);
     }
-    const doc = await this.reconcile(await this.seed(bot));
+    let doc = await this.reconcile(await this.seed(bot));
     const id = doc.data.id;
+    if (discardDirty && !doc.data.lastSnapshot) {
+      throw new CoordinatorError("not_running", noSnapshotToRestore);
+    }
     if (doc.data.hostId && doc.data.hostId !== this.ctx.config.hostId) throw foreign(doc.data);
+    if (this.pendingReattach.has(id)) {
+      await this.retryPending(id);
+      if (this.pendingReattach.has(id) && (cold || discardDirty)) {
+        // An explicit cold boot or discardDirty gives up the silent runner's guest and disk. Nobody renews that guest's
+        // lease any more, so its runner's watchdog ends it if it still runs.
+        this.pendingReattach.delete(id);
+        this.ctx.log("coordinator", cold
+          ? "cold boot: giving up a computer whose runner has not answered since startup"
+          : "discardDirty boot: giving up a computer whose runner has not answered since startup",
+          { computerId: id, runner: doc.data.runnerId });
+      }
+      if (this.pendingReattach.has(id)) {
+        throw new CoordinatorError("not_running", "This computer's runner has not answered since the server restarted, so it is not started again elsewhere. Try again once the runner is back, or restart the computer cold to start over without its disk.");
+      }
+      doc = await this.reconcile(await this.required(id));
+    }
     if (this.guests.has(id)) {
       this.local(doc);
       return this.expire(doc, policy);
     }
     const release = await this.reserveSpace(await this.growthCopyBytes(id, bot), "Growing this computer's disk");
     try {
-      await this.serial(this.capacityLock, async () => {
-        await this.room(policy);
-        this.booting.add(id);
-      });
-      try { return await this.boot(doc, bot); }
+      await this.room(policy, id, bot.computer.memoryMiB);
+      try { return await this.boot(doc, bot, mode); }
       finally { this.booting.delete(id); }
     } finally { release(); }
   }
-  private async boot(doc: ComputerDoc, bot: Bot) {
+  /** Tracks a running guest, and records its end when it exits on its own. */
+  private adopt(id: string, guest: Guest, memoryMiB: number) {
+    this.guests.set(id, guest);
+    this.guestMemory.set(id, memoryMiB);
+    void guest.exited.then(reason => this.serial(id, async () => {
+      if (this.guests.get(id) !== guest) return;
+      this.forget(id);
+      const record = await this.required(id);
+      if (record.data.hostId === this.ctx.config.hostId) await this.save(record,
+        { ...offline, state: "failed", error: reason || "The computer exited unexpectedly.", ...this.dirtied(record) }, "failed");
+    })).catch(() => this.ctx.log("coordinator", "Could not record a computer exit."));
+  }
+  private forget(id: string) {
+    this.guests.delete(id);
+    this.guestMemory.delete(id);
+    this.statsAt.delete(id);
+  }
+  private async boot(doc: ComputerDoc, bot: Bot, mode: BootMode) {
     const id = doc.data.id;
+    const cold = mode.cold === true;
+    const discardDirty = !cold && mode.discardDirty === true;
+    if (discardDirty && !doc.data.lastSnapshot) {
+      throw new CoordinatorError("not_running", noSnapshotToRestore);
+    }
+    const began = performance.now();
     this.cancelBoots.signal.throwIfAborted();
     await this.heartbeatHost();
+    const remote = this.remoteDisks;
+    // Chosen before the record changes: a computer whose newest disk is out of reach stays as it is.
+    const target = remote ? await this.targetRunner(doc, remote, cold, discardDirty) : undefined;
+    const runnerId = target?.runnerId;
+    // Made here rather than by the runner, so the record names it before the runner can stamp the disk with
+    // it, and a delayed cleanup of an abandoned attempt names that attempt and never a retry.
+    const incarnation = remote && runnerId ? randomUUID() : undefined;
     try {
       doc = await this.save(doc, { ...offline, provider: this.provider.name, state: "booting", hostId: this.ctx.config.hostId,
         error: undefined, memoryMiB: bot.computer.memoryMiB, distro: bot.computer.distro,
-        startedAt: this.ctx.now(), lastActivityAt: this.ctx.now() }, "booting");
+        startedAt: this.ctx.now(), lastActivityAt: this.ctx.now(), phase: "booting", phaseStartedAt: this.ctx.now(),
+        // Recorded before the runner can start the guest, so a restart mid-boot knows where to look and whose claim to take over.
+        // On discardDirty, keep dirty metadata until restore succeeds so a transient restore failure never clears dirtyLocal.
+        ...(remote && runnerId ? {
+          ownerSession: this.session, runnerId, ...(runnerId !== doc.data.runnerId ? { runnerSnapshotKey: undefined } : {}),
+          ...(!discardDirty ? { dirtyGeneration: incarnation, priorDirtyGeneration: target?.generation } : {}),
+        } : {}) }, "booting");
     } catch (error) {
       if (!(error instanceof ConditionFailedError)) throw error;
       throw foreign((await this.required(id)).data);
@@ -465,42 +1129,48 @@ export class Coordinator implements ComputerCoordinator {
     let guest: Guest | undefined;
     try {
       const disk = this.path(id);
-      doc = await this.restore(doc, disk);
+      const restored = remote && runnerId ? await this.restoreRemote(doc, remote, runnerId, cold, discardDirty, incarnation) : await this.restore(doc, disk, cold, discardDirty);
+      doc = restored.doc;
       await this.heartbeatHost();
       const diskMiB = wantedDiskMiB(bot);
       // A Chromium upgrade copies the disk during boot; it must leave the floor and other copies' room free.
-      guest = await this.provider.boot({ ...bot.computer, diskMiB }, disk, this.cancelBoots.signal,
-        { keepFreeBytes: this.limits.minFreeMiB * MiB + this.reserved });
+      guest = await this.provider.boot({ ...bot.computer, diskMiB }, disk, this.cancelBoots.signal, {
+        keepFreeBytes: this.limits.minFreeMiB * MiB + this.reserved, computerId: id, ...(cold ? { cold } : {}),
+        // Local guests too: their watchdog is extended only by renewals naming the session that booted them.
+        ...(runnerId ? { hostId: runnerId } : {}), ownerSession: this.session, ...(incarnation ? { incarnation } : {}),
+      });
       if (this.closing) throw unavailable();
       this.booting.delete(id);
-      this.guests.set(id, guest);
-      const instance = guest;
-      void guest.exited.then(reason => this.serial(id, async () => {
-        if (this.guests.get(id) !== instance) return;
-        this.guests.delete(id);
-        const record = await this.required(id);
-        if (record.data.hostId === this.ctx.config.hostId) await this.save(record,
-          { ...offline, state: "failed", error: reason || "The computer exited unexpectedly." }, "failed");
-      })).catch(() => this.ctx.log("coordinator", "Could not record a computer exit."));
+      this.adopt(id, guest, bot.computer.memoryMiB);
       const booted = guest.disk ? Math.round(guest.disk.bytes / MiB) : diskMiB;
       const note = guest.disk?.change === "grown" ? `Disk grown to ${booted} MiB.`
         : guest.disk?.change === "grow-failed" ? "The disk could not be made larger and keeps its size." : undefined;
       if (guest.disk?.change === "grow-failed") this.ctx.log("coordinator", "could not grow a computer's disk; it booted at its old size", { computerId: id, diskMiB: booted, wantedMiB: diskMiB });
-      return await this.save(doc, { state: "ready", diskMiB: booted, lastActivityAt: this.ctx.now(),
-        ...(guest.disk?.change === "grown" || guest.disk?.upgraded ? { snapshotCurrent: false } : {}) }, "booted", [note, guest.disk?.warning].filter(Boolean).join(" ") || undefined);
+      const durationMs = performance.now() - began;
+      this.ctx.log("coordinator", "computer booted", { computerId: id, bootKind: restored.kind, durationMs: Math.round(durationMs) });
+      // A fresh disk differs from the snapshot, as does a grown or upgraded one.
+      const replaced = cold || guest.disk?.change === "grown" || guest.disk?.upgraded;
+      const runner = guest.hostId ?? runnerId;
+      return await this.save(doc, { state: "ready", diskMiB: booted, lastActivityAt: this.ctx.now(), bootKind: restored.kind,
+        phase: undefined, phaseStartedAt: undefined,
+        ...(discardDirty ? { dirtyLocal: false, dirtyHostId: undefined, dirtyRunnerId: undefined, snapshotCurrent: !replaced } : {}),
+        ...(replaced ? { snapshotCurrent: false } : {}),
+        ...(this.provider.remote && runner ? { runnerId: runner, runnerSnapshotKey: replaced ? undefined : restored.runnerSnapshotKey, priorDirtyGeneration: undefined } : {}) }, "booted", [note, guest.disk?.warning].filter(Boolean).join(" ") || undefined, durationMs);
     } catch (error) {
       await guest?.kill();
-      this.guests.delete(id);
+      this.forget(id);
       const cause = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim().slice(0, 500);
       const message = cause ? `The computer failed to boot: ${cause}` : "The computer failed to boot.";
       this.ctx.log("coordinator", "computer failed to boot", { computerId: id, error: error instanceof Error ? (error.stack ?? error.message) : String(error) });
-      await this.save(doc, { ...offline, state: "failed", error: message }, "failed");
+      // Restoring may have written the record since `doc` was read; only this process writes it while it hosts the computer.
+      const current = await this.required(id);
+      if (current.data.hostId === this.ctx.config.hostId) await this.save(current, { ...offline, state: "failed", error: message }, "failed");
       throw new CoordinatorError("boot_failed", message, { cause: error });
     }
   }
-  private async idleFields(doc: ComputerDoc, policy: CoordinatorPolicy, since: number) {
-    const bot = await this.ctx.docs.get<Bot>(ws, keys.bot(doc.data.botId));
-    const timeout = bot?.data.computer.idleShutdownSeconds ?? policy.idleTimeoutSeconds;
+  private async idleFields(doc: ComputerDoc, policy: CoordinatorPolicy, since: number, botOf?: BotLookup) {
+    const bot = botOf ? await botOf(doc.data.botId) : (await this.ctx.docs.get<Bot>(ws, keys.bot(doc.data.botId)))?.data;
+    const timeout = bot?.computer.idleShutdownSeconds ?? policy.idleTimeoutSeconds;
     return { state: "idle" as const, idleSince: since, shutdownAt: since + timeout * 1000 };
   }
   private async idle(doc: ComputerDoc, policy: CoordinatorPolicy) {
@@ -509,60 +1179,183 @@ export class Coordinator implements ComputerCoordinator {
   }
   // Join overlapping requests before boot. All waiters see the same boot failure,
   // and the first leases are committed before the computer becomes evictable.
-  private admit<T>(botId: string, finish: (doc: ComputerDoc, policy: CoordinatorPolicy) => Promise<T>) {
+  // `mode` applies when this request is the one that boots the computer.
+  private admit<T>(
+    botId: string,
+    finish: (doc: ComputerDoc, policy: CoordinatorPolicy) => Promise<T>,
+    mode: BootMode = {},
+    signal?: AbortSignal,
+  ) {
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error("The operation was aborted."));
+    }
     const id = computerIdForBot(botId);
     return new Promise<T>((resolve, reject) => {
+      let entry = this.admissions.get(id);
+      let groupController: AbortController | undefined;
+      const isNewGroup = !entry;
+      if (!entry) {
+        groupController = new AbortController();
+        const controller = groupController;
+        entry = { requests: [], started: false, cancelGroup: () => controller.abort() };
+        this.admissions.set(id, entry);
+      }
+      const group = entry;
+      let onAbort: (() => void) | undefined;
+      const cleanup = () => {
+        if (signal && onAbort) {
+          signal.removeEventListener("abort", onAbort);
+          onAbort = undefined;
+        }
+      };
       const request = {
         apply: async (doc: ComputerDoc, policy: CoordinatorPolicy) => {
+          cleanup();
+          if (signal?.aborted) {
+            reject(signal.reason instanceof Error ? signal.reason : new Error("The operation was aborted."));
+            return;
+          }
           try { resolve(await finish(doc, policy)); } catch (error) { reject(error); }
         },
-        reject,
+        reject: (error: unknown) => {
+          cleanup();
+          reject(error);
+        },
+        signal,
+        cleanup,
       };
-      const group = this.admissions.get(id);
-      if (group) { group.push(request); return; }
-      const requests = [request];
-      this.admissions.set(id, requests);
+      if (signal) {
+        onAbort = () => {
+          onAbort = undefined;
+          const idx = group.requests.indexOf(request);
+          if (idx !== -1) group.requests.splice(idx, 1);
+          reject(signal.reason instanceof Error ? signal.reason : new Error("The operation was aborted."));
+          // If every queued waiter canceled before serial() entered boot, abandon the group
+          // so a timed-out request never boots a stopped computer behind stop()'s back.
+          if (!group.started && group.requests.length === 0) {
+            if (this.admissions.get(id) === group) this.admissions.delete(id);
+            group.cancelGroup();
+          }
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      group.requests.push(request);
+      if (!isNewGroup) return;
+
       void this.serial(id, async () => {
         try {
+          if (!group.requests.some(w => !w.signal?.aborted)) {
+            if (this.admissions.get(id) === group) this.admissions.delete(id);
+            for (const waiter of [...group.requests]) {
+              waiter.reject(waiter.signal?.reason instanceof Error ? waiter.signal.reason : new Error("The operation was aborted."));
+            }
+            group.requests.length = 0;
+            return;
+          }
+          group.started = true;
           const policy = await this.getPolicy();
-          await this.running(botId, policy);
-          this.admissions.delete(id);
-          for (const waiter of requests) {
+          await this.running(botId, policy, mode);
+          if (this.admissions.get(id) === group) this.admissions.delete(id);
+          // Keep unprocessed waiters in group.requests until required()/local() succeed so
+          // a store or fencing error rejects every remaining waiter and cleans up its abort listener.
+          while (group.requests.length > 0) {
+            const waiter = group.requests[0]!;
+            if (waiter.signal?.aborted) {
+              group.requests.shift();
+              waiter.reject(waiter.signal.reason instanceof Error ? waiter.signal.reason : new Error("The operation was aborted."));
+              continue;
+            }
             const doc = await this.required(id);
             this.local(doc);
+            const idx = group.requests.indexOf(waiter);
+            if (idx === -1) continue;
+            group.requests.splice(idx, 1);
             await waiter.apply(doc, policy);
           }
         } catch (error) {
-          if (this.admissions.get(id) === requests) this.admissions.delete(id);
-          for (const waiter of requests) waiter.reject(error);
+          if (this.admissions.get(id) === group) this.admissions.delete(id);
+          const waiters = [...group.requests];
+          group.requests.length = 0;
+          for (const waiter of waiters) waiter.reject(error);
         }
+      }, groupController!.signal).catch(() => {
+        // Expected when every queued waiter aborted before serial() started.
       });
     });
   }
   // Bots that start their computer on every turn call this often: a computer that is already up costs no writes.
-  start(botId: string) {
+  start(botId: string, options: { cold?: boolean; discardDirty?: boolean } = {}) {
     return this.admit(botId, async (doc, policy) => {
       if (!doc.data.leases.length && doc.data.state !== "idle") doc = await this.idle(doc, policy);
       return computerView(doc.data);
-    });
+    }, { cold: options.cold === true, discardDirty: options.discardDirty === true });
   }
-  async acquire(botId: string, options: { holder: string; ttlSeconds?: number }) {
+  /** Stops the computer if it runs, then boots it again (with a fresh disk when `cold`, or discarding dirty changes when `discardDirty`). */
+  async restart(id: string, options: RestartOptions = {}) {
+    const doc = await this.required(id);
+    const cold = options.cold === true;
+    const discardDirty = !cold && options.discardDirty === true;
+    if (discardDirty && !doc.data.lastSnapshot) {
+      throw new CoordinatorError("not_running", noSnapshotToRestore);
+    }
+    // A computer whose runner has not answered since startup has no guest here to stop; a cold start or discardDirty gives it up.
+    const unreachable = (cold || discardDirty) && this.pendingReattach.has(id);
+    if (doc.data.state !== "stopped" && doc.data.state !== "failed" && !unreachable) {
+      await this.stop(id, {
+        force: options.force,
+        ...(options.snapshot !== undefined ? { snapshot: options.snapshot } : discardDirty ? { snapshot: false } : {}),
+        reason: "restart",
+      });
+    }
+    return this.start(doc.data.botId, { cold, discardDirty });
+  }
+  async acquire(botId: string, options: { holder: string; ttlSeconds?: number; holderLabel?: string; signal?: AbortSignal }) {
     if (options.ttlSeconds !== undefined && (!Number.isFinite(options.ttlSeconds * 1000) || options.ttlSeconds <= 0)) {
       throw new Error("Lease duration must be positive.");
     }
-    return this.admit(botId, async (doc, policy) => {
+    const signal = options.signal;
+    signal?.throwIfAborted();
+    const pending = this.admit(botId, async (doc, policy) => {
+      signal?.throwIfAborted();
       // A holder may ask for less than the policy's lease, never more: longer work renews with heartbeats.
       const ttl = Math.min(options.ttlSeconds ?? policy.leaseTtlSeconds, policy.leaseTtlSeconds) * 1000;
       if (doc.data.leases.length >= maxLeases) {
         throw new CoordinatorError("capacity", `This computer is already in use ${maxLeases} times over. Try again when some of that work finishes.`);
       }
       const at = this.ctx.now();
-      const lease: Lease = { id: newId("lease", at), holder: options.holder, acquiredAt: at, expiresAt: at + ttl };
+      const lease: Lease = { id: newId("lease", at), holder: options.holder, ...(options.holderLabel ? { holderLabel: options.holderLabel } : {}),
+        acquiredAt: at, expiresAt: at + ttl };
       // Whoever holds a lease can change the disk, so the last snapshot no longer holds all of it.
       await this.save(doc, { state: "busy", leases: [...doc.data.leases, lease], idleSince: undefined, shutdownAt: undefined,
-        lastActivityAt: at, snapshotCurrent: false }, "leased");
+        lastActivityAt: at, snapshotCurrent: false, dirtyLocal: true, dirtyHostId: this.ctx.config.hostId, ...this.dirtyRunner(doc) }, "leased");
       return this.handle(doc.data.id, lease, ttl);
-    });
+    }, {}, signal);
+    if (!signal) return pending;
+    let onAbort: (() => void) | undefined;
+    try {
+      const handle = await Promise.race([
+        pending,
+        new Promise<never>((_resolve, reject) => {
+          onAbort = () => reject(signal.reason);
+          if (signal.aborted) onAbort();
+          else signal.addEventListener("abort", onAbort, { once: true });
+        }),
+      ]);
+      if (signal.aborted) {
+        await handle.release().catch(() => {});
+        throw signal.reason;
+      }
+      return handle;
+    } catch (error) {
+      // If acquire finishes after the caller aborted, release the lease immediately so it never leaks.
+      void pending.then(
+        handle => handle.release().catch(releaseError => this.ctx.log("coordinator", "could not release aborted lease", { computerId: handle.computerId, error: errorText(releaseError) })),
+        () => {},
+      );
+      throw error;
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }
   }
   private handle(id: string, lease: Lease, ttl: number): ComputerHandle {
     const leaseId = lease.id;
@@ -578,31 +1371,36 @@ export class Coordinator implements ComputerCoordinator {
     };
     // A held lease keeps the computer busy, so activity under it is recorded only now and then
     // (for choosing which idle computer to evict); releasing the lease records it exactly.
-    const activity = async <T>(fn: (vm: Guest) => Promise<T>) => {
+    const activity = async <T>(fn: (vm: Guest) => Promise<T>, signal?: AbortSignal) => {
       const guest = await this.serial(id, async () => {
+        signal?.throwIfAborted();
         const { doc, guest } = await leased();
         const now = this.ctx.now();
         if (now - (doc.data.lastActivityAt ?? 0) >= activityEveryMs) await this.save(doc, { lastActivityAt: now });
         return guest;
-      });
+      }, signal);
       const result = await fn(guest);
       if (this.guests.get(id) !== guest) throw unavailable();
       // The lease ran out while the command ran, so the computer may have gone idle: this activity restarts its idle time.
       if (this.ctx.now() >= expiresAt) {
         await this.serial(id, async () => {
+          signal?.throwIfAborted();
           if (this.guests.get(id) !== guest) throw unavailable();
           const doc = await this.required(id);
           if (doc.data.hostId !== this.ctx.config.hostId) throw unavailable();
           if (doc.data.state === "idle") await this.idle(doc, await this.getPolicy());
-        });
+        }, signal);
       }
       return result;
     };
     return {
       computerId: id, leaseId,
-      exec: (command, options = {}) => activity(vm => vm.exec(command, { ...options, timeoutMs: Math.min(options.timeoutMs ?? 60_000, maxExecMs) })),
-      readFile: path => activity(vm => vm.readFile(path)),
-      writeFile: (path, content) => activity(vm => vm.writeFile(path, content)),
+      exec: (command, options = {}) => activity(vm => {
+        options.signal?.throwIfAborted();
+        return vm.exec(command, { ...options, timeoutMs: Math.min(options.timeoutMs ?? 60_000, maxExecMs) });
+      }, options.signal),
+      readFile: (path, options) => activity(vm => vm.readFile(path, options), options?.signal),
+      writeFile: (path, content, options) => activity(vm => vm.writeFile(path, content, options), options?.signal),
       heartbeat: () => this.serial(id, async () => {
         const { doc } = await leased();
         const until = this.ctx.now() + ttl;
@@ -623,7 +1421,7 @@ export class Coordinator implements ComputerCoordinator {
       }),
     };
   }
-  private async expire(doc: ComputerDoc, policy: CoordinatorPolicy) {
+  private async expire(doc: ComputerDoc, policy: CoordinatorPolicy, botOf?: BotLookup) {
     const now = this.ctx.now();
     const expired = doc.data.leases.filter(l => l.expiresAt <= now);
     const since = Math.max(doc.data.lastActivityAt ?? 0, ...expired.map(l => l.expiresAt));
@@ -632,7 +1430,7 @@ export class Coordinator implements ComputerCoordinator {
       const batch = expired.slice(offset, offset + 20);
       const removed = new Set(batch.map(l => l.id));
       const leases = doc.data.leases.filter(l => !removed.has(l.id));
-      const idle = leases.length ? {} : await this.idleFields(doc, policy, since);
+      const idle = leases.length ? {} : await this.idleFields(doc, policy, since, botOf);
       doc = await transition(this.ctx, this.session, doc, { leases, ...idle }, [
         ...batch.map(l => ({ type: "lease-expired" as const, detail: l.id })),
         ...(leases.length ? [] : [{ type: "idle" as const }]),
@@ -647,57 +1445,140 @@ export class Coordinator implements ComputerCoordinator {
    * local image is a cleanly unmounted file system, and the snapshot holds the
    * whole disk until the computer is leased again. The image is read once,
    * compressed straight into the upload, and the stored bytes are checksummed.
+   * At most `maxDiskTransfers` copies and uploads run at once.
    *
    * Each snapshot is a new object, recorded with its checksum, and the one it
    * replaces is removed after the record names the new one: the record never
    * names an object its checksum does not describe.
    */
-  private async upload(doc: ComputerDoc, guest?: Guest) {
+  private async upload(doc: ComputerDoc, guest?: Guest, runnerHint?: string) {
+    const remote = this.remoteDisks;
+    if (remote) return this.uploadRemote(doc, remote, doc.data.runnerId ?? guest?.hostId ?? runnerHint, guest);
     const disk = this.path(doc.data.id);
-    const snap = newId("snap", this.ctx.now());
-    const copy = disk + "." + snap;
-    const key = `${snapshotPrefix(doc.data.id)}disk-${snap}.img`;
     const previous = doc.data.lastSnapshot?.key;
-    const release = guest
-      ? await this.reserveSpace(((await stat(disk, { throwIfNoEntry: false }))?.blocks ?? 0) * 512, "Saving the disk of a running computer")
-      : undefined;
-    try {
-      if (guest) await guest.sync(copy);
-      const packed = packImage(guest ? copy : disk);
-      const stall = stallTimer(transferStallMs, "Disk upload timed out.");
+    const result = await this.transfers.run(async () => {
+      const began = performance.now();
+      const snap = newId("snap", this.ctx.now());
+      const copy = disk + "." + snap;
+      const key = `${snapshotPrefix(doc.data.id)}disk-${snap}.img`;
+      const release = guest
+        ? await this.reserveSpace(((await statIfAny(disk))?.blocks ?? 0) * 512, "Saving the disk of a running computer")
+        : undefined;
       try {
-        const body = packed.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-          transform(chunk, out) { stall.touch(); out.enqueue(chunk); },
-        }));
-        const info = await Promise.race([
-          this.ctx.objects.put(key, body, { metadata: { encoding: snapshotEncoding } }), stall.expired,
-        ]);
-        const { bytes, storedSha256 } = await packed.checksum;
+        if (guest) await guest.sync(copy);
+        const packed = packImage(guest ? copy : disk);
+        const stall = stallTimer(transferStallMs, "Disk upload timed out.");
         try {
-          doc = await this.save(doc, { lastSnapshot: { key, bytes, storedSha256, storedBytes: info.size, at: this.ctx.now() }, snapshotCurrent: !guest }, "snapshot");
-        } catch (error) {
-          // Only a refused write surely left the record as it was; otherwise the new object may be the one it names.
-          if (error instanceof ConditionFailedError) {
-            await this.ctx.objects.delete(key).catch(() => this.ctx.log("coordinator", "could not remove an unrecorded snapshot", { computerId: doc.data.id }));
+          const body = packed.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+            transform(chunk, out) { stall.touch(); out.enqueue(chunk); },
+          }));
+          // The signal ends the upload in stores that support it; the race ends the wait in those that do not.
+          const info = await Promise.race([
+            this.ctx.objects.put(key, body, { metadata: { encoding: snapshotEncoding }, signal: stall.signal }), stall.expired,
+          ]);
+          const { bytes, storedSha256 } = await packed.checksum;
+          const durationMs = performance.now() - began;
+          try {
+            doc = await this.save(doc, {
+              lastSnapshot: { key, bytes, storedSha256, sha256: storedSha256, storedBytes: info.size, at: this.ctx.now() },
+              snapshotCurrent: !guest,
+              // A running guest goes on writing after the copy.
+              ...(guest ? { dirtyLocal: true, dirtyHostId: this.ctx.config.hostId } : { dirtyLocal: false, dirtyHostId: undefined }),
+            }, "snapshot", undefined, durationMs);
+          } catch (error) {
+            // Only a refused write surely left the record as it was; otherwise the new object may be the one it names.
+            if (error instanceof ConditionFailedError) {
+              await this.ctx.objects.delete(key).catch(() => this.ctx.log("coordinator", "could not remove an unrecorded snapshot", { computerId: doc.data.id }));
+            }
+            throw error;
           }
-          throw error;
+          // Only now: a stamp naming an object the record does not name would make the next boot
+          // restore the record's older snapshot over this newer local disk.
+          await writeDiskStamp(disk, { key, sha256: storedSha256, etag: info.etag });
+          this.ctx.log("coordinator", "saved a computer's disk", { computerId: doc.data.id, snapshot: key, bytes, storedBytes: info.size, live: !!guest, durationMs: Math.round(durationMs) });
+          return { doc, key };
+        } finally {
+          stall.stop();
+          packed.destroy();
         }
-        // Only now: a stamp naming an object the record does not name would make the next boot
-        // restore the record's older snapshot over this newer local disk.
-        await writeFile(disk + ".etag", info.etag, { mode: 0o600 });
       } finally {
-        stall.stop();
-        packed.destroy();
+        release?.();
+        await rm(copy, { force: true });
       }
-    } finally {
-      release?.();
-      await rm(copy, { force: true });
-    }
-    if (previous && previous !== key) {
+    });
+    if (previous && previous !== result.key) {
       // Left behind on failure; removing the computer clears its whole prefix.
       await this.ctx.objects.delete(previous).catch(() => this.ctx.log("coordinator", "could not remove a replaced snapshot", { computerId: doc.data.id }));
     }
-    return doc;
+    return result.doc;
+  }
+  /**
+   * `upload` for a disk on remote runner `runnerId`: the runner streams it, compressed, straight
+   * into the object store through this process, which checksums it on the way. The record names
+   * the new snapshot only once the upload is complete and matches what the runner sent.
+   */
+  private async uploadRemote(doc: ComputerDoc, provider: RemoteDisks, runnerId: string | undefined, guest: Guest | undefined) {
+    const id = doc.data.id;
+    const live = !!guest;
+    if (!runnerId) throw new Error("The runner that holds this computer's disk is not known, so the disk could not be saved.");
+    const previous = doc.data.lastSnapshot?.key;
+    const result = await this.transfers.run(async () => {
+      const began = performance.now();
+      const snap = newId("snap", this.ctx.now());
+      const key = `${snapshotPrefix(id)}disk-${snap}.img`;
+      const transfer = new AbortController();
+      // A live export names the run it copies, so the runner never copies a disk a later run (or another owner) is using.
+      const exported = await provider.exportSnapshot(id, runnerId, live
+        ? { live, signal: transfer.signal, ownerSession: this.session, ...(guest?.incarnation ? { incarnation: guest.incarnation } : {}) }
+        : { signal: transfer.signal });
+      const stall = stallTimer(transferStallMs, "Disk upload timed out.");
+      stall.signal.addEventListener("abort", () => transfer.abort(stall.signal.reason), { once: true });
+      let stored: Awaited<ReturnType<AppContext["objects"]["put"]>> | undefined;
+      try {
+        const digest = createHash("sha256");
+        let sent = 0;
+        const body = exported.stream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, out) { stall.touch(); digest.update(chunk); sent += chunk.byteLength; out.enqueue(chunk); },
+        }));
+        // The signal ends the upload in stores that support it; the race ends the wait in those that do not.
+        stored = await Promise.race([
+          this.ctx.objects.put(key, body, { metadata: { encoding: snapshotEncoding }, signal: stall.signal }), stall.expired,
+        ]);
+        const sha256 = digest.digest("hex");
+        if (exported.sha256 && exported.sha256 !== sha256) throw new Error("The saved disk does not match the checksum its runner sent, so it was not kept.");
+        if ((exported.storedBytes !== undefined && exported.storedBytes !== sent) || stored.size !== sent) {
+          throw new Error("The saved disk arrived incomplete, so it was not kept.");
+        }
+        const durationMs = performance.now() - began;
+        try {
+          doc = await this.save(doc, {
+            lastSnapshot: { key, bytes: exported.bytes, storedSha256: sha256, sha256, storedBytes: stored.size, at: this.ctx.now() },
+            snapshotCurrent: !live, runnerId,
+            // A running guest goes on writing after the copy.
+            ...(live
+              ? { dirtyLocal: true, dirtyHostId: this.ctx.config.hostId, dirtyRunnerId: runnerId, runnerSnapshotKey: undefined }
+              : { dirtyLocal: false, dirtyHostId: undefined, dirtyRunnerId: undefined, runnerSnapshotKey: key, dirtyGeneration: undefined, priorDirtyGeneration: undefined }),
+          }, "snapshot", undefined, durationMs);
+        } catch (error) {
+          // Only a refused write surely left the record as it was; otherwise the new object may be the one it names.
+          if (!(error instanceof ConditionFailedError)) stored = undefined;
+          throw error;
+        }
+        this.ctx.log("coordinator", "saved a computer's disk from its runner",
+          { computerId: id, runner: runnerId, snapshot: key, bytes: exported.bytes, storedBytes: stored.size, live, durationMs: Math.round(durationMs) });
+        return { doc, key };
+      } catch (error) {
+        if (stored) await this.ctx.objects.delete(key).catch(() => this.ctx.log("coordinator", "could not remove an unrecorded snapshot", { computerId: id }));
+        throw stall.signal.aborted ? stall.signal.reason : error;
+      } finally {
+        stall.stop();
+        await exported.close?.().catch(error => this.ctx.log("coordinator", "could not end a snapshot export on its runner", { computerId: id, runner: runnerId, error: errorText(error) }));
+      }
+    });
+    if (previous && previous !== result.key) {
+      await this.ctx.objects.delete(previous).catch(() => this.ctx.log("coordinator", "could not remove a replaced snapshot", { computerId: id }));
+    }
+    return result.doc;
   }
   snapshot(id: string) {
     return this.serial(id, async () => {
@@ -737,84 +1618,238 @@ export class Coordinator implements ComputerCoordinator {
   }
   stop(id: string, options?: StopOptions) { return this.serial(id, () => this.halt(id, options)); }
   private async halt(id: string, options: StopOptions = {}) {
+    const began = performance.now();
     let doc = await this.required(id);
     if (doc.data.state === "stopped" || doc.data.state === "failed") return computerView(doc.data);
     const guest = this.local(doc);
+    const runnerId = doc.data.runnerId ?? guest.hostId;
     const policy = await this.getPolicy();
     doc = await this.expire(doc, policy);
     if (doc.data.leases.length && !options.force) throw new CoordinatorError("leased", "The computer has active leases.");
     // The snapshot is taken after a clean poweroff, forced stops included, so it
     // holds an unmounted file system rather than a copy of a live one.
-    doc = await transition(this.ctx, this.session, doc, { state: "stopping", leases: [], idleSince: undefined, shutdownAt: undefined }, [
-      { type: "stopping", detail: options.reason }, ...(options.reason === "evicted" ? [{ type: "evicted" as const }] : []),
-    ]);
+    doc = await transition(this.ctx, this.session, doc,
+      { state: "stopping", leases: [], idleSince: undefined, shutdownAt: undefined, phase: "stopping", phaseStartedAt: this.ctx.now() }, [
+        { type: "stopping", detail: options.reason }, ...(options.reason === "evicted" ? [{ type: "evicted" as const }] : []),
+      ]);
+    let guestStopped = false;
     try {
       await deadline(guest.stop(), poweroffMs, "Guest poweroff timed out.");
+      guestStopped = true;
     } catch (error) {
       await guest.kill();
-      await this.save(doc, { ...offline, state: "failed", error: "The computer could not shut down cleanly." }, "failed");
+      guestStopped = true;
+      await this.save(doc, { ...offline, state: "failed", error: "The computer could not shut down cleanly.", ...this.dirtied(doc) }, "failed");
       throw error;
-    } finally { this.guests.delete(id); }
+    } finally {
+      if (guestStopped) this.forget(id);
+    }
+    const poweredOffAfter = performance.now() - began;
     // Nobody leased the computer since its disk was last saved powered off: that snapshot still holds it.
-    if ((options.snapshot ?? policy.snapshotOnShutdown) && !(doc.data.snapshotCurrent && doc.data.lastSnapshot)) {
-      try { doc = await this.upload(doc); }
-      catch (cause) {
+    let saved = !!(doc.data.snapshotCurrent && doc.data.lastSnapshot);
+    if ((options.snapshot ?? policy.snapshotOnShutdown) && !saved) {
+      try {
+        doc = await this.upload(doc, undefined, runnerId);
+        saved = true;
+      } catch (cause) {
         // The local disk is kept and is used again by the next boot on this host.
         const error = "The computer powered off but its snapshot failed.";
-        this.ctx.log("coordinator", "snapshot after poweroff failed", { computerId: id, error: cause instanceof Error ? cause.message : String(cause) });
-        await this.save(doc, { ...offline, state: "failed", error }, "failed");
+        this.ctx.log("coordinator", "snapshot after poweroff failed", { computerId: id, error: errorText(cause) });
+        await this.save(doc, { ...offline, state: "failed", error, ...this.dirtied(doc) }, "failed");
         throw new Error(error, { cause });
       }
     }
-    return computerView((await this.save(doc, { ...offline, state: "stopped" }, "stopped")).data);
+    const durationMs = performance.now() - began;
+    this.ctx.log("coordinator", "computer stopped", { computerId: id, reason: options.reason, poweroffMs: Math.round(poweredOffAfter), durationMs: Math.round(durationMs), saved });
+    const stopped = await this.save(doc, { ...offline, state: "stopped", ...(saved ? {} : this.dirtied(doc)) }, "stopped", undefined, durationMs);
+    return computerView(stopped.data);
   }
+  /** Stops `id` without holding up maintenance. A stop already under way is not started twice. */
+  private background(id: string, options?: StopOptions) {
+    const running = this.halting.get(id);
+    if (running) return running;
+    const work = this.stop(id, options).finally(() => {
+      if (this.halting.get(id) === work) this.halting.delete(id);
+    });
+    this.halting.set(id, work);
+    work.catch(error => this.ctx.log("coordinator", "Could not stop a computer.", { computerId: id, reason: options?.reason, error: errorText(error) }));
+    return work;
+  }
+  /** Refreshes the recorded memory and disk use of a running guest now and then, writing only when they moved. */
+  private async observe(doc: ComputerDoc, guest: Guest) {
+    if (!guest.stats) return doc;
+    const id = doc.data.id;
+    const at = performance.now();
+    if (at - (this.statsAt.get(id) ?? Number.NEGATIVE_INFINITY) < statsEveryMs) return doc;
+    this.statsAt.set(id, at);
+    let stats;
+    try { stats = await guest.stats(); }
+    catch (error) {
+      this.ctx.log("coordinator", "could not read a computer's resource use", { computerId: id, error: errorText(error) });
+      return doc;
+    }
+    const moved = (before: number | undefined, now: number | undefined) =>
+      now !== undefined && (before === undefined || Math.abs(now - before) > Math.max(now, before) / 10);
+    if (!moved(doc.data.rssMiB, stats.rssMiB) && !moved(doc.data.diskAllocatedBytes, stats.diskAllocatedBytes)) return doc;
+    return this.save(doc, {
+      ...(stats.rssMiB !== undefined ? { rssMiB: Math.round(stats.rssMiB) } : {}),
+      ...(stats.diskAllocatedBytes !== undefined ? { diskAllocatedBytes: stats.diskAllocatedBytes } : {}),
+    });
+  }
+  /** One maintenance pass; resolves when every stop it started has finished. */
   async tick() {
-    if (this.closing) return;
+    const results = await Promise.allSettled(await this.sweep());
+    const failed = results.find(r => r.status === "rejected");
+    if (failed) throw failed.reason;
+  }
+  /**
+   * Expires leases, schedules idle shutdowns and recovers abandoned computers. Stops that
+   * come due are started and returned, not waited for.
+   */
+  private async sweep(): Promise<Promise<unknown>[]> {
+    if (this.closing) return [];
     await this.heartbeatHost();
     await retryEvents(this.ctx);
     const policy = await this.getPolicy();
-    const results = await Promise.allSettled((await this.records()).filter(({ data }) =>
-      data.state !== "stopped" && data.state !== "failed"
+    const records = await this.records();
+    // Each bot and each peer host is read once per pass, however many computers share it.
+    const bots = new Map<string, Promise<Bot | undefined>>();
+    const botOf: BotLookup = botId => {
+      let bot = bots.get(botId);
+      if (!bot) {
+        bot = this.ctx.docs.get<Bot>(ws, keys.bot(botId)).then(doc => doc?.data);
+        bots.set(botId, bot);
+      }
+      return bot;
+    };
+    const hosts: HostCache = new Map();
+    const halts: Promise<unknown>[] = [];
+    if (this.pendingReattach.size) {
+      const discovery = await this.discover();
+      await Promise.allSettled([...this.pendingReattach.keys()].map(id => this.serial(id, () => this.retryPending(id, discovery))));
+    }
+    const results = await Promise.allSettled(records.filter(({ data }) =>
+      data.state !== "stopped" && data.state !== "failed" && !this.halting.has(data.id)
     ).map(({ data: { id } }) => this.serial(id, async () => {
-      if (this.closing) return;
+      if (this.closing || this.halting.has(id)) return;
       let doc = await this.required(id);
-      if (!this.guests.has(id)) { await this.reconcile(doc); return; }
+      const guest = this.guests.get(id);
+      if (!guest) { await this.reconcile(doc, hosts); return; }
       if (doc.data.hostId !== this.ctx.config.hostId) {
-        await this.guests.get(id)!.kill();
-        this.guests.delete(id);
+        await guest.kill();
+        this.forget(id);
         return;
       }
-      doc = await this.expire(doc, policy);
+      doc = await this.expire(doc, policy, botOf);
       // A computer that started while its bot was being archived (another process's
       // check came first) is stopped here, leases or not, with its files saved.
-      if ((await this.ctx.docs.get<Bot>(ws, keys.bot(doc.data.botId)))?.data.archived) {
-        await this.halt(id, { force: true, snapshot: true, reason: "bot-archived" });
+      if ((await botOf(doc.data.botId))?.archived) {
+        halts.push(this.background(id, { force: true, snapshot: true, reason: "bot-archived" }));
         return;
       }
+      doc = await this.observe(doc, guest);
       if (doc.data.leases.length) return;
       const now = this.ctx.now();
-      const schedule = await this.idleFields(doc, policy, doc.data.idleSince ?? now);
+      const schedule = await this.idleFields(doc, policy, doc.data.idleSince ?? now, botOf);
       if (doc.data.state !== "idle" || doc.data.shutdownAt !== schedule.shutdownAt) {
         doc = await this.save(doc, schedule, doc.data.state === "idle" ? undefined : "idle");
       }
       if (now >= doc.data.shutdownAt! || (policy.maxLifetimeSeconds && now >= doc.data.startedAt! + policy.maxLifetimeSeconds * 1000)) {
-        await this.halt(id);
+        halts.push(this.background(id));
       }
     })));
+    if (performance.now() - this.collectedAt >= collectEveryMs) {
+      this.collectedAt = performance.now();
+      try { await this.collect(new Set(records.map(d => d.data.id))); }
+      catch (error) { this.ctx.log("coordinator", "Clearing leftover computer folders failed.", { error: errorText(error) }); }
+    }
     const failed = results.find(r => r.status === "rejected");
     if (failed) throw failed.reason;
+    return halts;
   }
-  shutdown() {
+  /**
+   * Removes local folders of computers whose record is gone (a bot deleted while another
+   * host held its disk), and the markers of hosts that died, along with their sessions.
+   */
+  private async collect(known: Set<string>) {
+    const { ctx } = this;
+    for (const id of await this.folders()) {
+      if (known.has(id) || this.guests.has(id) || this.booting.has(id)) continue;
+      await this.serial(id, async () => {
+        if (this.guests.has(id) || this.booting.has(id) || await this.record(id)) return;
+        await rm(this.folder(id), { recursive: true, force: true });
+        ctx.log("coordinator", "removed the local disk of a computer that no longer exists", { computerId: id });
+      });
+    }
+    const now = ctx.now();
+    for (const host of await queryAll<Host>(ctx.docs, ws, { prefix: "host#" })) {
+      if (host.sk === this.hostKey || now - host.data.at < hostTimeout) continue;
+      try {
+        await ctx.docs.transact(ws, [
+          { type: "delete", sk: host.sk, condition: { version: host.version } },
+          ...(host.data.session ? [{ type: "delete" as const, sk: sessionKey(host.data.session) }] : []),
+        ]);
+      } catch (error) {
+        // The host came back, or another process removed it first.
+        if (!(error instanceof ConditionFailedError)) throw error;
+      }
+    }
+  }
+  shutdown(budgetMs?: number) {
     this.closing = true;
     this.cancelBoots.abort();
     this.shutdownWork ??= (async () => {
-      const results = await Promise.allSettled([...new Set([...this.guests.keys(), ...this.booting, ...this.admissions.keys()])].map(async id => {
-        const vm = this.guests.get(id);
-        try { await deadline(this.serial(id, async () => {
-          if (this.guests.has(id)) await this.halt(id, { force: true });
-        }), 40_000, "Computer shutdown timed out."); }
-        finally { if (vm) await deadline(vm.kill(), 3000, "The computer process did not exit."); }
-      }));
+      const boundedBudget = budgetMs !== undefined && Number.isFinite(budgetMs) ? Math.max(0, budgetMs) : undefined;
+      const deadlineAt = boundedBudget !== undefined ? Date.now() + boundedBudget : undefined;
+      const remaining = (cap: number) => deadlineAt === undefined ? cap : Math.max(0, Math.min(cap, deadlineAt - Date.now()));
+      const unregisterReserve = boundedBudget !== undefined ? Math.min(2_000, Math.floor(boundedBudget * 0.25)) : 5_000;
+      const killReserve = boundedBudget !== undefined ? Math.min(2_000, Math.floor(boundedBudget * 0.25)) : 3_000;
+      const ids = [...new Set([...this.guests.keys(), ...this.booting.keys(), ...this.admissions.keys()])];
+      let results: PromiseSettledResult<void>[] = [];
+      if (this.provider.remote) {
+        // Remote guests live on runner pods that outlive API rollouts: grant the full detach grace window
+        // before detaching locally, then wait briefly for any in-flight serial state transitions.
+        if (this.detachGraceMs > 0) {
+          try {
+            this.provider.renewHostLease?.(this.detachGraceMs, this.session);
+          } catch (error) {
+            this.ctx.log("coordinator", "could not extend remote guest detach grace during shutdown", { error: errorText(error) });
+          }
+        }
+        const detachBudget = deadlineAt !== undefined
+          ? Math.min(5_000, Math.max(0, deadlineAt - Date.now() - unregisterReserve))
+          : 5_000;
+        results = await Promise.allSettled(ids.map(async id => {
+          await deadline(this.serial(id, async () => {
+            this.forget(id);
+          }), detachBudget, "Timed out detaching remote computer.");
+        }));
+      } else {
+        // Snapshots take turns at the disk transfers, so later ones get the time earlier ones used,
+        // bounded by one absolute deadline shared across halt, fallback kill, and host unregister.
+        const defaultBudget = shutdownPerComputerMs * Math.max(1, Math.ceil(ids.length / this.limits.maxDiskTransfers));
+        const haltBudget = deadlineAt !== undefined
+          ? Math.min(defaultBudget, Math.max(0, deadlineAt - Date.now() - killReserve - unregisterReserve))
+          : defaultBudget;
+        results = await Promise.allSettled(ids.map(async id => {
+          const vm = this.guests.get(id);
+          try {
+            if (haltBudget > 0) {
+              await deadline(this.serial(id, async () => {
+                if (this.guests.has(id)) await this.halt(id, { force: true });
+              }), haltBudget, "Computer shutdown timed out.");
+            }
+          } finally {
+            if (vm) {
+              const killBudget = deadlineAt !== undefined
+                ? Math.min(remaining(3_000), Math.max(100, deadlineAt - Date.now() - unregisterReserve))
+                : 3_000;
+              await deadline(vm.kill(), killBudget, "The computer process did not exit.");
+              if (this.guests.get(id) === vm) this.forget(id);
+            }
+          }
+        }));
+      }
       clearInterval(this.timer);
       const unregister = async () => {
         await this.pulse;
@@ -824,7 +1859,7 @@ export class Coordinator implements ComputerCoordinator {
           { type: "delete", sk: sessionKey(this.session) },
         ]);
       };
-      try { await deadline(unregister(), 5000, "Timed out unregistering the computer host."); }
+      try { await deadline(unregister(), remaining(5_000), "Timed out unregistering the computer host."); }
       finally { clearTimeout(this.watchdog); }
       const failed = results.find(r => r.status === "rejected");
       if (failed) throw failed.reason;

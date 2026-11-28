@@ -372,10 +372,15 @@ export const api = {
   computers: {
     list: ({ signal }: { signal?: AbortSignal } = {}) => get<List<Computer>>("/api/computers", undefined, signal),
     get: (id: string) => get<Computer>(`/api/computers/${enc(id)}`),
-    start: (botId: string) => post<Computer>(`/api/bots/${enc(botId)}/computer/start`),
+    /** `cold: true` boots with a fresh disk instead of the saved one; `discardDirty: true` discards unsaved local changes and restores the last snapshot (creator or admin). */
+    start: (botId: string, body: { cold?: boolean; discardDirty?: boolean } = {}) => post<Computer>(`/api/bots/${enc(botId)}/computer/start`, body),
     stop: (id: string, opts: { force?: boolean; snapshot?: boolean } = {}) => post<Computer>(`/api/computers/${enc(id)}/stop`, opts),
+    /** Stops it if it runs, then boots it again. `force`, `cold`, and `discardDirty` need the bot's creator or an admin. */
+    restart: (id: string, body: { force?: boolean; snapshot?: boolean; cold?: boolean; discardDirty?: boolean } = {}) => post<Computer>(`/api/computers/${enc(id)}/restart`, body),
     snapshot: (id: string) => post<Computer>(`/api/computers/${enc(id)}/snapshot`),
-    exec: (id: string, input: { command: string; timeoutMs?: number }) => post<ExecResult>(`/api/computers/${enc(id)}/exec`, input),
+    /** Aborting `signal` stops waiting for the answer; the command itself runs on until it exits or times out. */
+    exec: (id: string, input: { command: string; timeoutMs?: number }, signal?: AbortSignal) =>
+      request<ExecResult>("POST", `/api/computers/${enc(id)}/exec`, { body: input, signal }),
     events: (q?: { limit?: number; computerId?: string }) => get<List<ComputerEvent>>("/api/computers/events", q),
   },
 

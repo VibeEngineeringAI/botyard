@@ -19,6 +19,8 @@
  *
  * [settings]
  *   GET    /api/health                               -> Health
+ *   GET    /api/health/live                          -> Health
+ *   GET    /api/health/ready                         -> Health
  *   GET    /api/settings                             -> SettingsView                      [admin]
  *   POST   /api/settings/storage/test                -> StorageTestResult                 [admin]
  *   GET    /api/events                               -> text/event-stream of WorkspaceEvent (`data: <json>`); named events `ready`, `ping`,
@@ -143,8 +145,9 @@
  * [coordinator]   (members get computers through `forMemberComputer`: lease holders and host details removed)
  *   GET    /api/computers                            -> { items: Computer[] }
  *   GET    /api/computers/:id                        -> Computer
- *   POST   /api/bots/:id/computer/start              -> Computer
+ *   POST   /api/bots/:id/computer/start { cold?: boolean, discardDirty?: boolean } -> Computer
  *   POST   /api/computers/:id/stop   { force?: boolean, snapshot?: boolean } -> Computer
+ *   POST   /api/computers/:id/restart { force?: boolean, snapshot?: boolean, cold?: boolean, discardDirty?: boolean } -> Computer
  *   POST   /api/computers/:id/snapshot               -> Computer
  *   POST   /api/computers/:id/exec   { command: string, timeoutMs?: number } -> ExecResult   (takes a short lease)
  *   GET    /api/computers/events                     -> { items: ComputerEvent[] }   (newest first; ?limit, ?computerId)
@@ -200,6 +203,8 @@ export interface ApiError {
 export interface Health {
   ok: boolean;
   version: string;
+  ready?: boolean;
+  reason?: string;
   /** Only admins are told how the server is built. */
   storage?: { documents: string; objects: string };
   modules?: string[];

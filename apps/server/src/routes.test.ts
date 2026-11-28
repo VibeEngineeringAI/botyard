@@ -60,6 +60,8 @@ describe("the route rules in @botyard/core", () => {
     expect(publicOnes.sort()).toEqual(
       [
         "GET /api/health",
+        "GET /api/health/live",
+        "GET /api/health/ready",
         "GET /api/auth/config",
         "POST /api/auth/setup",
         "POST /api/auth/login",

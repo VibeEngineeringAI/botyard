@@ -25,6 +25,8 @@ export interface ExecOptions {
   user?: string;
   /** Written to stdin. */
   input?: string;
+  /** Abort the command if signaled. */
+  signal?: AbortSignal;
 }
 
 /** A leased computer. The lease keeps the computer alive; release it when the work is done. */
@@ -33,8 +35,8 @@ export interface ComputerHandle {
   readonly leaseId: string;
   /** Runs `sh -lc <command>` in the computer. Counts as activity. */
   exec(command: string, options?: ExecOptions): Promise<ExecResult>;
-  writeFile(path: string, content: string | Uint8Array): Promise<void>;
-  readFile(path: string): Promise<Uint8Array>;
+  writeFile(path: string, content: string | Uint8Array, options?: { signal?: AbortSignal }): Promise<void>;
+  readFile(path: string, options?: { signal?: AbortSignal }): Promise<Uint8Array>;
   /** Extends the lease. Long-running holders call this well inside the lease TTL. */
   heartbeat(): Promise<void>;
   /** Gives the lease back. Safe to call twice. */
@@ -47,14 +49,16 @@ export interface ComputerCoordinator {
    * snapshot) if it is not running. When the host is full it evicts an idle
    * computer per the policy, or rejects with CoordinatorError("capacity").
    */
-  acquire(botId: string, options: { holder: string; ttlSeconds?: number }): Promise<ComputerHandle>;
+  acquire(botId: string, options: { holder: string; ttlSeconds?: number; holderLabel?: string; signal?: AbortSignal }): Promise<ComputerHandle>;
   list(): Promise<Computer[]>;
   get(computerId: string): Promise<Computer | null>;
   getForBot(botId: string): Promise<Computer | null>;
   /** Boots the bot's computer without taking a lease. It will idle out per the policy. */
-  start(botId: string): Promise<Computer>;
+  start(botId: string, options?: { cold?: boolean; discardDirty?: boolean }): Promise<Computer>;
   /** Stops a computer. Rejects with CoordinatorError("leased") if it is leased, unless `force`. */
   stop(computerId: string, options?: { force?: boolean; snapshot?: boolean; reason?: string }): Promise<Computer>;
+  /** Restarts a computer (optionally skipping snapshot restore with `cold: true`, or discarding unsaved local changes with `discardDirty: true`). */
+  restart?(computerId: string, options?: { force?: boolean; snapshot?: boolean; cold?: boolean; discardDirty?: boolean }): Promise<Computer>;
   /** Saves the data disk to object storage now. */
   snapshot(computerId: string): Promise<Computer>;
   /**
@@ -69,7 +73,9 @@ export interface ComputerCoordinator {
   /** One pass of the reaper: expire leases, mark idle, stop what is due. The server calls it on a timer; tests call it directly. */
   tick(): Promise<void>;
   /** Stops every computer this host runs (snapshotting per policy). Called on server shutdown. */
-  shutdown(): Promise<void>;
+  shutdown(budgetMs?: number): Promise<void>;
+  /** Health/fencing status for readiness checks. */
+  health?(): { ok: boolean; fenced?: boolean; closing?: boolean; reason?: string };
 }
 
 export class CoordinatorError extends Error {
@@ -125,7 +131,9 @@ export interface RoutineRunner {
   /** Queues a run of the routine and returns it. Rejects if the routine is missing or disabled. */
   trigger(routineId: string, request: RoutineTriggerRequest): Promise<{ run: RoutineRun; created: boolean }>;
   /** Resolves when the run has finished (succeeded or failed), or rejects after `timeoutMs`. For tests and webhook results. */
-  waitFor(routineId: string, runId: string, timeoutMs?: number): Promise<RoutineRun>;
+  waitFor(routineId: string, runId: string, timeoutMs?: number, signal?: AbortSignal): Promise<RoutineRun>;
+  /** Reads a single run record directly without polling. */
+  getRun?(routineId: string, runId: string): Promise<RoutineRun | null>;
 }
 
 // --- Installed capabilities (implemented by the marketplace module) ----------
@@ -192,11 +200,16 @@ export interface ProcessOptions {
  * every backend and across several server processes. Handlers must be
  * idempotent: a job can run more than once if a worker dies mid-job.
  */
+export interface JobContext {
+  /** Aborted when the job's lease is lost or the worker is stopping. */
+  signal: AbortSignal;
+}
+
 export interface JobQueue {
   enqueue<T>(queue: string, payload: T, options?: EnqueueOptions): Promise<{ id: string; created: boolean }>;
   get<T = unknown>(queue: string, id: string): Promise<Job<T> | null>;
-  /** Starts workers for a queue. `stop()` waits for running handlers to finish. */
-  process<T>(queue: string, handler: (job: Job<T>) => Promise<void>, options?: ProcessOptions): { stop(): Promise<void> };
+  /** Starts workers for a queue. `stop()` signals active handlers and waits for them to finish. */
+  process<T>(queue: string, handler: (job: Job<T>, context: JobContext) => Promise<void>, options?: ProcessOptions): { stop(): Promise<void> };
   /** Claims and runs due jobs once, then returns how many ran. For tests. */
   drain(queue: string): Promise<number>;
 }

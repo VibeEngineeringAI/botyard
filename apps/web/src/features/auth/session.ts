@@ -2,6 +2,7 @@ import type { LoginResult } from "@botyard/core";
 import type { QueryClient } from "@tanstack/react-query";
 import { ApiError, errorMessage, SESSION_ENDED_MESSAGE } from "../../lib/api.ts";
 import { rememberSession } from "../../lib/connection.ts";
+import { beginSession } from "../../lib/session.ts";
 import { qk } from "../../lib/queryKeys.ts";
 
 /**
@@ -34,6 +35,7 @@ export function clearDrafts(): void {
 /** Starts a fresh session in this tab: nothing cached from before survives. */
 export function completeSignIn(client: QueryClient, result: LoginResult): void {
   rememberSession(result.token);
+  beginSession();
   dropSessionData(client);
   client.setQueryData(qk.auth.me, result.user);
 }

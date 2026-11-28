@@ -273,11 +273,29 @@ function shortPhrase(request: string): boolean {
   return units >= 4 || (units >= 3 && /[?？؟]/u.test(request));
 }
 
-/** Whether the judge should be asked for this heuristic score. */
-export function wantsJudge(score: number, settings: Pick<ComplexitySettings, "judge" | "uncertainBand" | "thresholds">, request = ""): boolean {
+/**
+ * Whether short phrases that score simple are sent to the judge. Off unless the server opts in
+ * with BOTYARD_COMPLEXITY_JUDGE=1: most everyday messages are short phrases, and the judge is a
+ * model call the answer waits for (up to `judgeTimeoutMs`) before its first token.
+ */
+export function judgesShortPhrases(env: Record<string, string | undefined>): boolean {
+  return env.BOTYARD_COMPLEXITY_JUDGE === "1";
+}
+
+/**
+ * Whether the judge should be asked for this heuristic score. `shortPhrases: false` leaves
+ * simple-scoring short phrases to the heuristic (the engine's default, see `judgesShortPhrases`);
+ * a score near a threshold, or `judge: "always"`, still asks.
+ */
+export function wantsJudge(
+  score: number,
+  settings: Pick<ComplexitySettings, "judge" | "uncertainBand" | "thresholds">,
+  request = "",
+  options: { shortPhrases?: boolean } = {},
+): boolean {
   if (settings.judge === "always") return true;
   if (settings.judge === "off") return false;
-  if (score < settings.thresholds.standard && shortPhrase(request)) return true;
+  if ((options.shortPhrases ?? true) && score < settings.thresholds.standard && shortPhrase(request)) return true;
   return [settings.thresholds.standard, settings.thresholds.complex].some((t) => Math.abs(score - t) <= settings.uncertainBand);
 }
 

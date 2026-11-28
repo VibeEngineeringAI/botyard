@@ -2,9 +2,9 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { StoragePlugin } from "@botyard/core";
 import { SqliteDocumentStore } from "./sqlite.ts";
-import { FsObjectStore } from "./fs.ts";
+import { FsObjectStore, readFsObjectTrailer, type FsObjectTrailer } from "./fs.ts";
 
-export { FsObjectStore, SqliteDocumentStore };
+export { FsObjectStore, readFsObjectTrailer, SqliteDocumentStore, type FsObjectTrailer };
 
 const directory = [{ name: "BOTYARD_DATA_DIR", required: false, description: "Local storage directory. Defaults to .data." }];
 

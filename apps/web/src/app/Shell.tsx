@@ -1,10 +1,10 @@
 import { Link, Outlet, useRouter, useRouterState } from "@tanstack/react-router";
-import { useEffect } from "react";
-import { restartEventStream, useWorkspaceEvents } from "../lib/events.ts";
+import { useEffect, useState } from "react";
+import { restartEventStream, useEventStreamStatus, useWorkspaceEvents } from "../lib/events.ts";
 import { useConversations } from "../features/chat/hooks.ts";
 import { cn } from "../lib/cn.ts";
 import { capacitorApp, onAppWake, trackVisualViewport, useHardwareBack } from "../lib/native.ts";
-import { Icon } from "../ui/index.ts";
+import { Icon, StatusDot } from "../ui/index.ts";
 import { useViewer } from "../lib/viewer.tsx";
 import { PersonAvatar } from "../features/account/PersonAvatar.tsx";
 import { accountSection, railSectionFor, sections, settingsSection, tabSectionFor, visibleNav } from "./nav.ts";
@@ -41,11 +41,45 @@ export function Shell() {
       </a>
       <Rail attention={attention} active={railSectionFor(pathname)} />
       <div className="flex min-w-0 flex-1 flex-col">
+        <ConnectionBanner />
         <div id="main" className="flex min-h-0 flex-1">
           <Outlet />
         </div>
         {!inThread && <TabBar attention={attention} active={tabSectionFor(pathname)} />}
       </div>
+    </div>
+  );
+}
+
+function ConnectionBanner() {
+  const streamStatus = useEventStreamStatus();
+  const [wasDisconnected, setWasDisconnected] = useState(false);
+
+  useEffect(() => {
+    if (streamStatus === "offline") setWasDisconnected(true);
+    else if (streamStatus === "open") setWasDisconnected(false);
+  }, [streamStatus]);
+
+  if (streamStatus === "open" || (streamStatus === "connecting" && !wasDisconnected)) return null;
+
+  const offline = streamStatus === "offline";
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="flex shrink-0 items-center justify-center gap-2 border-b border-line bg-sunken px-3 py-1 text-[12px] text-subtle"
+    >
+      <StatusDot className={offline ? "text-danger" : "text-busy"} />
+      <span>{offline ? "Live updates paused — reconnecting…" : "Reconnecting to live updates…"}</span>
+      {offline && (
+        <button
+          type="button"
+          onClick={() => restartEventStream(true)}
+          className="cursor-pointer rounded-control px-1.5 py-0.5 font-medium text-ink underline-offset-2 hover:bg-surface hover:underline"
+        >
+          Reconnect
+        </button>
+      )}
     </div>
   );
 }

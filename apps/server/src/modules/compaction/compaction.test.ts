@@ -5,6 +5,7 @@ import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import { estimateTokens } from "../chat/router.ts";
 import { summarize } from "./summary.ts";
 import { compact } from "./compact.ts";
+import { context as loadContext, MAX_UNCHECKPOINTED_MESSAGES } from "./store.ts";
 import queue from "../queue/index.ts";
 import compaction, { rebuildCheckpoint } from "./index.ts";
 
@@ -282,19 +283,45 @@ it("serializes concurrent callers and distinguishes a busy manual request", asyn
   expect(generate).toHaveBeenCalledTimes(1);
 });
 
-it("preserves a competing conversation write and the old chain on a lost CAS", async () => {
+it("retries CAS on a competing metadata write so paid summaries are preserved alongside the update", async () => {
   await series(1, 5);
   const first = await force();
   await series(6, 8);
   generate.mockImplementationOnce(async () => {
     const doc = (await conversation())!;
     await h.ctx.docs.put(doc.pk, doc.sk, { ...doc.data, title: "New title" }, { condition: { version: doc.version } });
-    return { text: "Lost.", choice };
+    return { text: "Kept.", choice };
+  });
+  const second = await force();
+  expect(second).toMatchObject({ previousId: first!.id, summary: "Kept." });
+  expect((await conversation())!.data).toMatchObject({ title: "New title", latestCheckpointId: second!.id });
+  expect((await h.ctx.docs.query(pk, { prefix: "ckpt#" })).items).toHaveLength(2);
+});
+
+it("discards and cleans up its checkpoint when a newer checkpoint superseded the pointer concurrently", async () => {
+  await series(1, 5);
+  const first = await force();
+  await series(6, 8);
+  generate.mockImplementationOnce(async () => {
+    const doc = (await conversation())!;
+    await h.ctx.docs.put(doc.pk, doc.sk, { ...doc.data, title: "Other", latestCheckpointId: "ckpt_superseded" }, { condition: { version: doc.version } });
+    return { text: "Stale.", choice };
   });
   expect(await force()).toBeNull();
-  expect((await conversation())!.data).toMatchObject({ title: "New title", latestCheckpointId: first!.id });
+  expect((await conversation())!.data).toMatchObject({ title: "Other", latestCheckpointId: "ckpt_superseded" });
   expect((await h.ctx.docs.query(pk, { prefix: "ckpt#" })).items).toHaveLength(1);
-  expect((await force())!.previousId).toBe(first!.id);
+  expect((await h.ctx.docs.query(pk, { prefix: "ckpt#" })).items[0]!.sk).toBe(keys.checkpoint(first!.id));
+});
+
+it("does not recreate a deleted conversation if it is deleted during summarization", async () => {
+  await series(1, 5);
+  generate.mockImplementationOnce(async () => {
+    await h.ctx.docs.delete(keys.workspace, keys.conversation(id));
+    return { text: "Deleted.", choice };
+  });
+  expect(await force()).toBeNull();
+  expect(await conversation()).toBeNull();
+  expect((await h.ctx.docs.query(pk, { prefix: "ckpt#" })).items).toHaveLength(0);
 });
 
 it("collapses scheduled checks per latest message and the running worker checkpoints once", async () => {
@@ -373,7 +400,7 @@ it("keeps the cooldown when manual compaction loses the checkpoint pointer race"
   const retry = await h.ctx.docs.put(pk, "compaction#retry", { retryAt: now + 60_000, delay: 60_000 });
   generate.mockImplementationOnce(async () => {
     const doc = (await conversation())!;
-    await h.ctx.docs.put(doc.pk, doc.sk, { ...doc.data, title: "Renamed" }, { condition: { version: doc.version } });
+    await h.ctx.docs.put(doc.pk, doc.sk, { ...doc.data, title: "Renamed", latestCheckpointId: "ckpt_other" }, { condition: { version: doc.version } });
     return { text: "Brief.", choice };
   });
   expect(await compact(h.ctx, id, options, "manual")).toBeNull();
@@ -511,7 +538,7 @@ it("manual compaction uses default settings when the model directory is absent",
   expect((await request(root + "/compact", "POST")).status).toBe(200);
 });
 
-it("a new turn appended while summarizing stays visible after a retry", async () => {
+it("a new turn appended while summarizing stays visible and the paid summary is preserved via CAS retry", async () => {
   const { recordMessage } = await import("../chat/store.ts");
   await series(1, 5);
   const newest = Message.parse({ id: mid(6), conversationId: id, role: "user", author: { type: "user" },
@@ -520,7 +547,10 @@ it("a new turn appended while summarizing stays visible after a retry", async ()
     await recordMessage(h.ctx, newest);
     return { text: "Brief.", choice };
   });
-  expect(await force()).toBeNull();
+  const linked = await force();
+  expect(linked?.coversThrough).toBe(mid(3));
+  expect((await conversation())!.data).toMatchObject({ latestCheckpointId: linked!.id, lastMessageAt: 6 });
+  expect((await service().contextFor(id)).messages.at(-1)).toEqual(newest);
   expect((await force())?.coversThrough).toBe(mid(4));
   expect((await service().contextFor(id)).messages.at(-1)).toEqual(newest);
 });
@@ -628,4 +658,26 @@ it("a queued check respects an admin disabling compaction before the worker runs
   await h.ctx.services.queue!.drain("compaction");
   expect(generate).not.toHaveBeenCalled();
   expect((await conversation())!.data.latestCheckpointId).toBeUndefined();
+});
+
+it("hydrates externalized parts directly from object storage without re-reading message docs", async () => {
+  const first = await write(1, { parts: [{ type: "text", text: "External message 1" }] }, true);
+  const second = await write(2, { parts: [{ type: "text", text: "External message 2" }] }, true);
+  const docsGet = vi.spyOn(h.ctx.docs, "get");
+  const objectsGet = vi.spyOn(h.ctx.objects, "get");
+  const ctxResult = await service().contextFor(id);
+  expect(ctxResult.messages).toEqual([first, second]);
+  // Only the conversation doc is fetched via docs.get; no message docs are re-read.
+  const messageDocReads = docsGet.mock.calls.filter(([partition, sk]) => partition === pk && sk.startsWith("msg#"));
+  expect(messageDocReads).toHaveLength(0);
+  expect(objectsGet).toHaveBeenCalledTimes(2);
+});
+
+it("caps un-checkpointed history reads to the newest messages in chronological order", async () => {
+  await series(1, 12);
+  const doc = (await conversation())!;
+  const capped = await loadContext(h.ctx, doc.data, 5);
+  expect(capped.checkpoint).toBeUndefined();
+  expect(capped.messages.map(m => m.id)).toEqual([mid(8), mid(9), mid(10), mid(11), mid(12)]);
+  expect(MAX_UNCHECKPOINTED_MESSAGES).toBeGreaterThanOrEqual(205);
 });

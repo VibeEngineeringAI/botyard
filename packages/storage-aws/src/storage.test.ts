@@ -3,6 +3,7 @@ import { ConditionFailedError, decodeCursor, encodeCursor } from "@botyard/core"
 import { DynamoDBClient, type TransactWriteItemsCommand } from "@aws-sdk/client-dynamodb";
 import { S3Client } from "@aws-sdk/client-s3";
 import plugin, { DynamoDocumentStore, S3ObjectStore } from "./index.ts";
+import { openS3 } from "./s3.ts";
 import { aws } from "./aws.ts";
 import { guard } from "./dynamodb.ts";
 
@@ -123,4 +124,65 @@ it("uploads an unknown-length stream with snapshot-sized parts", async () => {
   expect(send).toHaveBeenCalledTimes(5);
   expect(peak).toBeLessThanOrEqual(2);
   client.destroy();
+});
+
+it("aborts an in-flight S3 multipart upload when options.signal aborts", async () => {
+  const client = new S3Client({ region: "us-east-1" });
+  const commands: string[] = [];
+  const send = vi.fn().mockImplementation(async (cmd, opts?: { abortSignal?: AbortSignal }) => {
+    commands.push(cmd.constructor.name);
+    if (cmd.constructor.name === "UploadPartCommand") {
+      return await new Promise((_, reject) => {
+        const onAbort = () => reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+        if (opts?.abortSignal?.aborted) onAbort();
+        else opts?.abortSignal?.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+    return { UploadId: "upload-1", ETag: "etag" };
+  });
+  vi.spyOn(client, "send").mockImplementation(send);
+  const store = new S3ObjectStore({ bucket: "objects", client });
+  const controller = new AbortController();
+  const mib = 1024 * 1024;
+  const body = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(new Uint8Array(17 * mib));
+      c.close();
+    },
+  });
+  const pending = store.put("snapshot", body, { signal: controller.signal });
+  await vi.waitFor(() => expect(commands).toContain("UploadPartCommand"));
+  controller.abort(new Error("Snapshot timed out"));
+  await expect(pending).rejects.toThrow("Snapshot timed out");
+  await vi.waitFor(() => expect(commands).toContain("AbortMultipartUploadCommand"));
+  client.destroy();
+});
+
+it("skips bucket creation and rejects mutations when S3ObjectStore is readOnly or skipBucketEnsure", async () => {
+  const client = new S3Client({ region: "us-east-1" });
+  const commands: string[] = [];
+  vi.spyOn(client, "send").mockImplementation(async cmd => {
+    commands.push(cmd.constructor.name);
+    if (cmd.constructor.name === "ListObjectsV2Command") return { Contents: [] };
+    return {};
+  });
+
+  const store = new S3ObjectStore({ bucket: "objects", client, createBucket: true, readOnly: true });
+  expect((await store.list("")).items).toEqual([]);
+  await store.ping();
+  expect(commands).toEqual(["ListObjectsV2Command", "HeadBucketCommand"]);
+  await expect(store.put("a", new Uint8Array([1]))).rejects.toMatchObject({ code: "read_only" });
+  await expect(store.delete("a")).rejects.toMatchObject({ code: "read_only" });
+  await expect(store.signedUrl("a", { method: "PUT", expiresInSeconds: 60 })).rejects.toMatchObject({ code: "read_only" });
+  expect(commands).toEqual(["ListObjectsV2Command", "HeadBucketCommand"]);
+
+  const noEnsure = new S3ObjectStore({ bucket: "objects", client, createBucket: true, skipBucketEnsure: true });
+  await noEnsure.list("");
+  expect(commands).toEqual(["ListObjectsV2Command", "HeadBucketCommand", "ListObjectsV2Command"]);
+  client.destroy();
+
+  expect(() => openS3({})).toThrow("BOTYARD_S3_BUCKET");
+  const roFromEnv = openS3({ BOTYARD_S3_BUCKET: "objects", BOTYARD_S3_CREATE_BUCKET: "1", AWS_REGION: "us-east-1" }, { readOnly: true });
+  await expect(roFromEnv.put("a", new Uint8Array([1]))).rejects.toMatchObject({ code: "read_only" });
+  await roFromEnv.close();
 });

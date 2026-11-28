@@ -1,4 +1,9 @@
 {{- $server := printf "http://%s-server:8787" (include "botyard.fullname" .) }}
+{{- $body := .Values.web.maxBodySize | default dict }}
+{{- $hsts := "" }}
+{{- if .Values.web.hsts }}
+{{- $hsts = `add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;` }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -20,6 +25,20 @@ data:
       ""      $scheme;
     }
 
+    # WebSocket upgrades pass through (for terminals); everything else keeps "Connection: ''".
+    map $http_upgrade $botyard_connection {
+      default upgrade;
+      ""      "";
+    }
+
+    # Static files only: proxied API answers are not compressed (gzip_proxied stays off), so
+    # streamed answers are never held back to fill a compression buffer.
+    gzip on;
+    gzip_vary on;
+    gzip_min_length 1024;
+    gzip_comp_level 5;
+    gzip_types text/css application/javascript text/javascript application/json application/manifest+json image/svg+xml text/plain font/ttf application/wasm;
+
     server {
       listen 8080;
       server_name _;
@@ -35,20 +54,57 @@ data:
         return 200 "ok\n";
       }
 
-      location /api/ {
+      # The live event stream and chat answers are long-lived and must reach the browser as
+      # they are written: no buffering, long read timeout.
+      location ~ ^/api/(events|chat)(/|$) {
         proxy_pass {{ $server }};
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $botyard_proto;
         proxy_set_header Connection "";
-        {{- if .Values.web.hsts }}
-        add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
+        {{- with $hsts }}
+        {{ . }}
         {{- end }}
-        # Chat answers and the live event stream are long-lived and must not be buffered.
         proxy_buffering off;
+        proxy_cache off;
         proxy_read_timeout 3600s;
-        client_max_body_size 25m;
+        client_max_body_size {{ $body.api | default "2m" }};
+      }
+
+      # Computer exec: the server bounds one request at maxExecRequestMs (1080s = 18 min: up to
+      # 8 min of snapshot restore + boot, then a 10 min command); 1200s leaves 2 min of headroom.
+      location ~ ^/api/computers/[^/]+/exec$ {
+        proxy_pass {{ $server }};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $botyard_proto;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $botyard_connection;
+        {{- with $hsts }}
+        {{ . }}
+        {{- end }}
+        proxy_read_timeout 1200s;
+        proxy_send_timeout 1200s;
+        client_max_body_size {{ $body.api | default "2m" }};
+      }
+
+      location /api/ {
+        proxy_pass {{ $server }};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $botyard_proto;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $botyard_connection;
+        {{- with $hsts }}
+        {{ . }}
+        {{- end }}
+        # Ordinary API answers are buffered so a slow client never holds a server connection.
+        proxy_read_timeout 600s;
+        # The server refuses API bodies over 1 MiB; stop larger ones here.
+        client_max_body_size {{ $body.api | default "2m" }};
       }
 
       location /hooks/ {
@@ -57,26 +113,33 @@ data:
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $botyard_proto;
-        client_max_body_size 2m;
+        proxy_set_header Connection "";
+        {{- with $hsts }}
+        {{ . }}
+        {{- end }}
+        client_max_body_size {{ $body.hooks | default "2m" }};
       }
 
       location /assets/ {
         add_header Cache-Control "public, max-age=31536000, immutable" always;
         add_header X-Content-Type-Options "nosniff" always;
-        {{- if .Values.web.hsts }}
-        add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
+        {{- with $hsts }}
+        {{ . }}
         {{- end }}
         try_files $uri =404;
       }
 
       location / {
-        # The page's own policy is in a meta tag written by the build; a meta tag cannot forbid framing.
+        # The page's own policy is in a meta tag written by the build; a meta tag cannot forbid
+        # framing. See docs/security/client-headers.md.
         add_header Cache-Control "no-cache" always;
         add_header Content-Security-Policy "frame-ancestors 'none'" always;
+        add_header X-Frame-Options "DENY" always;
         add_header X-Content-Type-Options "nosniff" always;
         add_header Referrer-Policy "no-referrer" always;
-        {{- if .Values.web.hsts }}
-        add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
+        add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+        {{- with $hsts }}
+        {{ . }}
         {{- end }}
         try_files $uri /index.html;
       }

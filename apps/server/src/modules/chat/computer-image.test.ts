@@ -2,10 +2,12 @@ import { afterEach, expect, it } from "vitest";
 import { crc32, deflateSync } from "node:zlib";
 import sharp from "sharp";
 import { PNG } from "pngjs";
-import { ComputerSpec, keys, type Viewer } from "@botyard/core";
+import { ComputerSpec, CoordinatorError, keys, type ComputerHandle, type Viewer } from "@botyard/core";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import { fakeCoordinator, readChunks, scripted, startHarness, type Harness } from "./test-helpers.ts";
+import { computerImageTool, ImageQueue, normalizePng, pngWorkerUrl } from "./computer-image.ts";
 import type { LanguageModelV4 } from "./router.ts";
+import { LeaseManager } from "./tools.ts";
 
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAADAAAAAgAQMAAABuGmlfAAAAA1BMVEW0PCgja7oTAAAADElEQVQI12NgGN4AAADgAAGGIOGuAAAAAElFTkSuQmCC", "base64");
 const input = { path: "results/plot.png", alt: "Run times by day" };
@@ -215,4 +217,179 @@ it("explains how a small input exceeded the limit after re-encoding", async () =
   const { file } = noisePlot(512);
   expect(file.length).toBeLessThan(5 * 1024 ** 2);
   await rejected(file, /1400 × 1330 PNG is [\d.]+ MiB \(\d+ bytes\) after encoding.*5 MiB.*Reduce/);
+});
+
+it("queues screenshot work in bounded FIFO order and supports abort and queue timeout", async () => {
+  const queue = new ImageQueue({ maxActive: 2, maxQueued: 2, queueTimeoutMs: 60 });
+  const r1 = await queue.acquire();
+  const r2 = await queue.acquire();
+  expect([queue.activeCount, queue.queuedCount]).toEqual([2, 0]);
+
+  const order: number[] = [];
+  const abortController = new AbortController();
+  const q1 = queue.acquire().then((rel) => { order.push(1); return rel; });
+  const q2 = queue.acquire(abortController.signal).then((rel) => { order.push(2); return rel; });
+  expect(queue.queuedCount).toBe(2);
+
+  // Queue is now full (2 active + 2 queued): additional waiter rejects immediately.
+  await expect(queue.acquire()).rejects.toThrow(/busy/i);
+
+  // Aborting a queued waiter rejects it immediately and frees queue capacity.
+  abortController.abort(new Error("cancelled while queued"));
+  await expect(q2).rejects.toThrow("cancelled while queued");
+  expect(queue.queuedCount).toBe(1);
+
+  // A new waiter now fits and is served strictly after q1 (FIFO).
+  const q3 = queue.acquire().then((rel) => { order.push(3); return rel; });
+  expect(queue.queuedCount).toBe(2);
+
+  r1();
+  const rel1 = await q1;
+  r2();
+  const rel3 = await q3;
+  expect(order).toEqual([1, 3]);
+  expect([queue.activeCount, queue.queuedCount]).toEqual([2, 0]);
+
+  // Timeout while queued rejects cleanly and removes the waiter.
+  const timedOut = queue.acquire();
+  await expect(timedOut).rejects.toThrow(/busy/i);
+  expect(queue.queuedCount).toBe(0);
+
+  rel1();
+  rel3();
+  expect([queue.activeCount, queue.queuedCount]).toEqual([0, 0]);
+});
+
+it("resolves png-worker URL cleanly for both TypeScript source and compiled JS output", () => {
+  expect(pngWorkerUrl("file:///app/dist/chat/computer-image.js").pathname).toBe("/app/dist/chat/png-worker.js");
+  expect(pngWorkerUrl("file:///app/dist/chat/computer-image.mjs?v=1").pathname).toBe("/app/dist/chat/png-worker.mjs");
+  expect(pngWorkerUrl("file:///app/src/chat/computer-image.ts").pathname).toBe("/app/src/chat/png-worker.ts");
+});
+
+it("aborts an in-flight normalizePng worker immediately without waiting for the timeout", async () => {
+  const controller = new AbortController();
+  const started = performance.now();
+  // Use a larger plot so the child process is actively running when aborted.
+  const { file } = noisePlot(256);
+  const pending = normalizePng(file, { signal: controller.signal, timeoutMs: 10_000 });
+  controller.abort(new Error("turn aborted"));
+  await expect(pending).rejects.toThrow("turn aborted");
+  expect(performance.now() - started).toBeLessThan(2000);
+});
+
+it("rejects immediately when normalizePng is called with an already-aborted signal", async () => {
+  const controller = new AbortController();
+  controller.abort(new Error("already aborted"));
+  await expect(normalizePng(png, { signal: controller.signal })).rejects.toThrow("already aborted");
+});
+
+it("recovers from a mid-turn lost lease in computer_show_image without holding a PNG queue slot during readFile", async () => {
+  h = await startHarness();
+  const coordinator = fakeCoordinator();
+  let acquired = 0;
+  let released = 0;
+  const seenSignals: (AbortSignal | undefined)[] = [];
+  const queue = new ImageQueue({ maxActive: 1, maxQueued: 1 });
+  coordinator.acquire = async () => {
+    const attempt = ++acquired;
+    let done = false;
+    return {
+      computerId: "cmp_1",
+      leaseId: `lease_${attempt}`,
+      exec: async () => ({ stdout: "", stderr: "", exitCode: 0, timedOut: false }),
+      writeFile: async () => {},
+      readFile: async (_path, options = {}) => {
+        // Guest file I/O must run before acquiring an ImageQueue decoder slot.
+        expect(queue.activeCount).toBe(0);
+        seenSignals.push(options.signal);
+        if (attempt === 1) throw new CoordinatorError("not_running", "The computer is not running on this server.");
+        return png;
+      },
+      heartbeat: async () => {},
+      release: async () => {
+        if (done) return;
+        done = true;
+        released++;
+      },
+    } satisfies ComputerHandle;
+  };
+  const lease = new LeaseManager(h.ctx, coordinator, "bot_atlas", "chat:conv_recover", 60_000);
+  const tools = computerImageTool(h.ctx, lease, "conv_recover", queue);
+  const controller = new AbortController();
+  try {
+    const output = await tools.computer_show_image!.execute!(
+      input as never,
+      { toolCallId: "t1", messages: [], abortSignal: controller.signal } as never,
+    );
+    expect(acquired).toBe(2);
+    expect(released).toBe(1);
+    expect(seenSignals).toEqual([controller.signal, controller.signal]);
+    expect(queue.activeCount).toBe(0);
+    expect(output).toEqual({
+      imageId: expect.stringMatching(/^img_/),
+      alt: input.alt,
+      width: 48,
+      height: 32,
+      bytes: expect.any(Number),
+    });
+    const stored = await h.ctx.objects.get(keys.messageParts("conv_recover", (output as { imageId: string }).imageId));
+    expect(stored).not.toBeNull();
+    expect(PNG.sync.read(Buffer.from(await stored!.bytes())).data).toEqual(PNG.sync.read(png).data);
+  } finally {
+    await lease.release();
+  }
+  expect(released).toBe(2);
+});
+
+it("aborts computer_show_image promptly during readFile without publishing an object", async () => {
+  h = await startHarness();
+  const coordinator = fakeCoordinator();
+  let acquired = 0;
+  let startedRead!: () => void;
+  const reading = new Promise<void>((resolve) => { startedRead = resolve; });
+  const queue = new ImageQueue({ maxActive: 1, maxQueued: 1 });
+  coordinator.acquire = async () => {
+    acquired++;
+    return {
+      computerId: "cmp_1",
+      leaseId: `lease_${acquired}`,
+      exec: async () => ({ stdout: "", stderr: "", exitCode: 0, timedOut: false }),
+      writeFile: async () => {},
+      readFile: async (_path, options = {}) => {
+        expect(queue.activeCount).toBe(0);
+        const signal = options.signal;
+        expect(signal).toBeDefined();
+        startedRead();
+        return new Promise<Uint8Array>((_resolve, reject) => {
+          if (signal?.aborted) {
+            reject(signal.reason);
+            return;
+          }
+          signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      },
+      heartbeat: async () => {},
+      release: async () => {},
+    } satisfies ComputerHandle;
+  };
+  const lease = new LeaseManager(h.ctx, coordinator, "bot_atlas", "chat:conv_abort", 60_000);
+  const tools = computerImageTool(h.ctx, lease, "conv_abort", queue);
+  const controller = new AbortController();
+  const started = performance.now();
+  try {
+    const pending = tools.computer_show_image!.execute!(
+      input as never,
+      { toolCallId: "t2", messages: [], abortSignal: controller.signal } as never,
+    );
+    await reading;
+    expect(queue.activeCount).toBe(0);
+    controller.abort(new Error("cancelled during readFile"));
+    await expect(pending).rejects.toThrow("cancelled during readFile");
+    expect(performance.now() - started).toBeLessThan(2000);
+    expect(acquired).toBe(1);
+    expect(queue.activeCount).toBe(0);
+    expect((await h.ctx.objects.list(keys.messagePartsPrefix("conv_abort"))).items).toHaveLength(0);
+  } finally {
+    await lease.release();
+  }
 });

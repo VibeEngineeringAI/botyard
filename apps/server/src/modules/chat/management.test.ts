@@ -642,7 +642,7 @@ describe("context", () => {
     expect(JSON.stringify(prompts[0])).toContain("Y".repeat(5000));
   });
 
-  it("compacts when the context overflows the smallest window, and trims as a last resort", async () => {
+  it("schedules background compaction and trims immediately when the context overflows the smallest window", async () => {
     const { prompts, compactor, atlas, models } = await withCompactor(2800);
     compactor.set({ pinned: [], messages: [
       message("m6", { type: "user" }, "user", "OLD-AND-HUGE " + "Z".repeat(14_000)),
@@ -651,10 +651,10 @@ describe("context", () => {
     const id = await direct(h!, atlas.id);
     await readChunks(await h!.send(id, "hi"));
     await h!.idle();
-    expect(compactor.calls.compact).toEqual([expect.objectContaining({ conversationId: id, reason: "overflow", budgetTokens: expect.any(Number), botId: atlas.id })]);
-    expect(compactor.calls.compact[0].budgetTokens).toBeLessThan(1960 - 350);
-    expect(compactor.calls.compact[0].budgetTokens).toBeGreaterThan(0);
-    // This compactor wrote nothing, so the oldest turns were dropped to fit.
+    expect(compactor.calls.compact).toEqual([]);
+    expect(compactor.calls.schedule).toEqual([expect.objectContaining({ conversationId: id, botId: atlas.id })]);
+    expect(compactor.calls.schedule[0].budgetTokens).toBeGreaterThan(0);
+    // Oldest turns were dropped immediately to fit without blocking the turn on synchronous compaction.
     expect(JSON.stringify(prompts[0])).not.toContain("OLD-AND-HUGE");
     expect(JSON.stringify(prompts[0])).toContain("left out to fit the context window");
     expect(models.decisions[0]).not.toHaveProperty("usedCheckpointId");

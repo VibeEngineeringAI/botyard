@@ -12,8 +12,8 @@ import {
   type StoragePlugin,
   type Viewer,
 } from "@botyard/core";
-import { HttpError, type AppContext, type AuthenticatedSession, type Config, type ServerModule } from "./context.ts";
-import { createSharedEventBus } from "./lib/events.ts";
+import { HttpError, type AppContext, type AuthenticatedSession, type Config, type ServerModule, type ShutdownPhase } from "./context.ts";
+import { createEventBus, createSharedEventBus } from "./lib/events.ts";
 import { SERVICE_VIEWER, setSessionId, setViewer, TEST_VIEWER_HEADER } from "./lib/auth.ts";
 import { clearCookie, cookieValue, sessionCookie } from "./lib/cookies.ts";
 import { errorResponse } from "./lib/http.ts";
@@ -53,6 +53,28 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 }
 
 export { createEventBus } from "./lib/events.ts";
+
+/**
+ * Whether live events must travel through the document store to reach other
+ * server processes. SQLite and memory stores are single-node, so they use the
+ * in-process bus unless BOTYARD_SHARED_EVENTS=1 (several processes on one
+ * SQLite file); cloud stores always share, unless BOTYARD_SHARED_EVENTS=0.
+ */
+export function usesSharedEvents(config: Pick<Config, "documents" | "env">): boolean {
+  const setting = config.env.BOTYARD_SHARED_EVENTS;
+  if (setting === "1") return true;
+  if (setting === "0") return false;
+  return config.documents !== "sqlite" && config.documents !== "memory";
+}
+
+/** Shutdown phases, in the order they run. */
+export const SHUTDOWN_PHASES: readonly ShutdownPhase[] = ["signal", "drain", "compute", "store"];
+
+export interface ShutdownResult {
+  /** False when any shutdown step threw. */
+  ok: boolean;
+  errors: { phase: ShutdownPhase; error: unknown }[];
+}
 
 /**
  * Largest request body under /api. The largest legitimate bodies are a chat
@@ -107,18 +129,33 @@ export interface CreateAppOptions {
    * real sign-in rules.
    */
   testDefaultViewer?: Viewer | null;
+  /** Overrides `usesSharedEvents(config)`. */
+  sharedEvents?: boolean;
 }
 
 export interface BotyardApp {
   app: Hono;
   ctx: AppContext;
-  /** Stops workers, computers and stores. */
-  close(): Promise<void>;
+  /** Stops workers, computers and stores (see `shutdown`). */
+  close(timeoutMs?: number): Promise<void>;
+  /**
+   * Stops workers, computers and stores, phase by phase, and reports what failed.
+   * Never throws: a failed step is logged and the remaining steps still run.
+   * Calling it (or `close`) again returns the same result.
+   */
+  shutdown(timeoutMs?: number): Promise<ShutdownResult>;
 }
 
-/** Test helper: an app on in-memory stores with a fixed secret key and no logging. */
+/**
+ * Test helper: an app on in-memory stores with a fixed secret key and no logging.
+ * Its events go through the store, as in a multi-process deployment, so two test
+ * apps on one store see each other's events; a test that sets BOTYARD_SHARED_EVENTS
+ * (or passes `sharedEvents`) chooses for itself.
+ */
 export function createTestApp(options: CreateAppOptions = {}): Promise<BotyardApp> {
+  const env = options.config?.env ?? process.env;
   return createApp({
+    sharedEvents: env.BOTYARD_SHARED_EVENTS === undefined ? true : undefined,
     docs: new MemoryDocumentStore(options.now ? { now: options.now } : {}),
     objects: new MemoryObjectStore(options.now ? { now: options.now } : {}),
     silent: true,
@@ -132,7 +169,11 @@ export function createTestApp(options: CreateAppOptions = {}): Promise<BotyardAp
 
 export async function createApp(options: CreateAppOptions = {}): Promise<BotyardApp> {
   const config: Config = { ...loadConfig(options.config?.env ?? process.env), ...options.config };
-  const shutdown: (() => Promise<void> | void)[] = [];
+  type ShutdownStep = (remainingMs?: number) => Promise<void> | void;
+  const shutdown: Record<ShutdownPhase, ShutdownStep[]> = { signal: [], drain: [], compute: [], store: [] };
+  const onShutdown = (fn: ShutdownStep, phase: ShutdownPhase = "drain") => void shutdown[phase].push(fn);
+  const shutdownController = new AbortController();
+  let closing = false;
   const log: AppContext["log"] = (scope, message, extra) => {
     if (options.silent) return;
     console.log(`[${scope}] ${message}${extra ? ` ${JSON.stringify(extra)}` : ""}`);
@@ -149,15 +190,21 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
     objects ??= opened.objects;
     storagePlugins = opened.plugins;
   }
-  shutdown.push(async () => {
+  // Steps run in reverse order within a phase: the event bus stops before the stores close, so pending event writes land.
+  onShutdown(async () => {
     await docs.close();
     await objects.close();
-  });
+  }, "store");
   const now = options.now ?? Date.now;
-  // Shuts down before the stores (shutdown runs in reverse), so pending event writes land.
-  const events = createSharedEventBus({ docs, hostId: config.hostId, now, log });
-  shutdown.push(() => events.stop());
-  events.start();
+  let events: AppContext["events"];
+  if (options.sharedEvents ?? usesSharedEvents(config)) {
+    const shared = createSharedEventBus({ docs, hostId: config.hostId, now, log });
+    onShutdown(() => shared.stop(), "store");
+    shared.start();
+    events = shared;
+  } else {
+    events = createEventBus();
+  }
 
   const ctx: AppContext = {
     config,
@@ -170,7 +217,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
     services: {},
     userDeletedHooks: [],
     modules: [],
-    onShutdown: (fn) => void shutdown.push(fn),
+    shutdownSignal: shutdownController.signal,
+    isClosing: () => closing,
+    onShutdown,
     log,
   };
 
@@ -262,20 +311,46 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
     ctx.modules.push(module.name);
   }
 
-  let closed = false;
+  let result: Promise<ShutdownResult> | undefined;
+  async function runShutdown(timeoutMs?: number): Promise<ShutdownResult> {
+    const deadlineAt = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Date.now() + timeoutMs
+      : undefined;
+    const errors: ShutdownResult["errors"] = [];
+    for (const phase of SHUTDOWN_PHASES) {
+      // Read the list as each step finishes: a step may register a later one in its own phase.
+      const steps = shutdown[phase];
+      while (steps.length) {
+        const step = steps.pop()!;
+        const remainingMs = deadlineAt !== undefined ? Math.max(1000, deadlineAt - Date.now()) : undefined;
+        try {
+          await step(remainingMs);
+        } catch (error) {
+          errors.push({ phase, error });
+          log("server", `A shutdown step failed in the ${phase} phase.`, { error: error instanceof Error ? (error.stack ?? error.message) : String(error) });
+        }
+      }
+    }
+    return { ok: errors.length === 0, errors };
+  }
+  // Zero-arg runtime signatures (reading `arguments[0]`) keep `afterAll(close)` compatible with
+  // Vitest v5's fixture parser, which rejects any hook function declaring a non-destructured 1st param.
+  const shutdownOnce = (function shutdown(): Promise<ShutdownResult> {
+    const timeoutMs = arguments[0] as number | undefined;
+    if (!result) {
+      closing = true;
+      shutdownController.abort();
+      result = runShutdown(timeoutMs);
+    }
+    return result;
+  }) as BotyardApp["shutdown"];
+  const close = (async function close(): Promise<void> {
+    await shutdownOnce(arguments[0] as number | undefined);
+  }) as BotyardApp["close"];
   return {
     app,
     ctx,
-    async close() {
-      if (closed) return;
-      closed = true;
-      for (const fn of shutdown.reverse()) {
-        try {
-          await fn();
-        } catch (error) {
-          log("server", "shutdown step failed", { error: String(error) });
-        }
-      }
-    },
+    close,
+    shutdown: shutdownOnce,
   };
 }
