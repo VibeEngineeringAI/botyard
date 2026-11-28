@@ -1,4 +1,6 @@
 import type { PublicWebhookEndpoint, WebhookDelivery, WebhookInput, WebhookSignature } from "@botyard/core";
+import { ApiError } from "../../lib/api.ts";
+import { onSignedOut } from "../../lib/session.ts";
 import type { Tone } from "../../ui/index.ts";
 
 export type Scheme = WebhookSignature["scheme"];
@@ -123,6 +125,42 @@ export function prettyBody(preview: string, contentType?: string): string {
   }
 }
 
+/** The server keeps the first 2000 UTF-16 characters of the decoded body (apps/server/src/modules/webhooks/ingest.ts). */
+export const BODY_PREVIEW_CHARS = 2000;
+
+export type BodyPreviewView =
+  | { kind: "withheld" }
+  | { kind: "empty" }
+  /** `cut`: "maybe" when bytes that were not UTF-8 make the preview's size unknowable. */
+  | { kind: "shown"; text: string; cut: "no" | "yes" | "maybe" };
+
+/**
+ * How to show a delivery's stored body. Someone else's delivery reaches an
+ * admin with `bodyPreview: ""` but its real `bodyBytes`, and the creator never
+ * gets "" for a non-empty body, so "" (or no preview) with bytes means withheld.
+ *
+ * The preview is cut in UTF-16 characters and `bodyBytes` counts raw bytes. A
+ * preview shorter than the cut is the whole body. One at the cut is whole only
+ * if it came from exactly `bodyBytes` bytes, but each U+FFFD stands for 1 to 3
+ * raw bytes the server could not decode, so with those the answer can be
+ * unknowable.
+ */
+export function bodyPreviewView(request: Pick<WebhookDelivery["request"], "bodyPreview" | "bodyBytes">): BodyPreviewView {
+  const { bodyPreview: text, bodyBytes } = request;
+  if (bodyBytes === 0) return { kind: "empty" };
+  // Older servers left the field out instead of blanking it.
+  if (typeof text !== "string" || text === "") return { kind: "withheld" };
+  if (text.length < BODY_PREVIEW_CHARS) return { kind: "shown", text, cut: "no" };
+  // Decoding never yields a lone high surrogate, so one at the end is half of a character the cut split.
+  const last = text.charCodeAt(text.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) return { kind: "shown", text, cut: "yes" };
+  const most = new TextEncoder().encode(text).length;
+  const replaced = text.split("\uFFFD").length - 1;
+  const least = most - 2 * replaced;
+  // The preview is a prefix, so its raw size lies between `least` and `bodyBytes`.
+  return { kind: "shown", text, cut: bodyBytes > most ? "yes" : bodyBytes === least ? "no" : "maybe" };
+}
+
 /** Secrets returned by create, handed from the "new" page to the detail page once and then forgotten. */
 const fresh = new Map<string, string>();
 export function stashSecret(endpointId: string, secret: string): void {
@@ -135,3 +173,24 @@ export function peekSecret(endpointId: string): string | undefined {
 export function forgetSecret(endpointId: string): void {
   fresh.delete(endpointId);
 }
+
+/**
+ * Whether a failed "rotate secret" request may still have changed the secret.
+ * A 4xx answer comes from the server before it writes anything, so the old
+ * secret still holds. A lost connection, a gateway timeout, a 5xx or an
+ * unreadable success leave the outcome unknown: the server may have stored a
+ * new secret whose only copy was in the response.
+ */
+export function rotateOutcome(err: unknown): "not-rotated" | "unknown" {
+  // 408: the request may still be processed. 409: another write (perhaps another rotation) changed the endpoint meanwhile.
+  if (err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 409) return "not-rotated";
+  return "unknown";
+}
+
+/** True when a signed test was refused for its signature, so the secret it was signed with is not the endpoint's current one. */
+export function isSignatureRejected(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 401;
+}
+
+// A secret still waiting to be shown belongs to whoever created the endpoint.
+onSignedOut(() => fresh.clear());

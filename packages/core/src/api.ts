@@ -171,6 +171,9 @@
  *   GET    /api/webhooks/:id/deliveries              -> { items: WebhookDelivery[], cursor? }   (newest first)
  *   GET    /api/webhooks/:id/deliveries/:deliveryId  -> WebhookDelivery
  *   POST   /api/webhooks/:id/deliveries/:deliveryId/retry -> WebhookDelivery
+ *          (optional `If-Match: "<attempts>-<processedAt>"` names the failure being retried; a repeat
+ *          of a retried failure starts nothing and answers 200 with `Idempotent-Replayed: true`;
+ *          a tag naming no failure of this delivery is 412)
  *   POST   /hooks/:endpointId                        -> WebhookAck   (public ingest; no API token)
  *
  * [marketplace]
