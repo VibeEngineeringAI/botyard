@@ -407,3 +407,56 @@ describe("#50 review: Edit provider saved offline, then navigating away", () => 
     expect(srv.paths()).toEqual([]);
   });
 });
+
+describe("#50 review: Edit provider save already in flight, then navigating away", () => {
+  const triggerLeave = async (router: { navigate: unknown }) => {
+    const navigate = router.navigate as (o: { to: string }) => Promise<void>;
+    await act(async () => {
+      void navigate({ to: "/elsewhere" });
+      await Promise.resolve();
+    });
+  };
+
+  it("online save in flight: navigating away is not blocked and toasts once it answers", async () => {
+    const reply = held();
+    const { srv, router, dialog } = await start(byName("Edit provider"), reply.promise);
+    const field = within(dialog).getByLabelText("Name");
+    await userEvent.clear(field);
+    await userEvent.type(field, "Router");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Save provider" }));
+    await waitFor(() => expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]));
+    await triggerLeave(router);
+    expect(screen.queryByRole("dialog", { name: "Leave without saving?" })).toBeNull();
+    await screen.findByText("Somewhere else");
+    expect(router.state.location.pathname).toBe("/elsewhere");
+    await gone();
+    expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]);
+    await reply.answer(Response.json({ ...openRouter, name: "Router" }));
+    expect(await screen.findByText("Router saved.")).toBeTruthy();
+    expect(router.state.location.pathname).toBe("/elsewhere");
+    expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]);
+  });
+
+  it("reconnect-dispatched offline save in flight: navigating away is not blocked and toasts once it answers", async () => {
+    const reply = held();
+    const { srv, router, dialog } = await start(byName("Edit provider"), reply.promise);
+    const field = within(dialog).getByLabelText("Name");
+    await userEvent.clear(field);
+    await userEvent.type(field, "Router");
+    goOffline();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Save provider" }));
+    await within(dialog).findByRole("status");
+    await act(async () => onlineManager.setOnline(true));
+    await waitFor(() => expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]));
+    await triggerLeave(router);
+    expect(screen.queryByRole("dialog", { name: "Leave without saving?" })).toBeNull();
+    await screen.findByText("Somewhere else");
+    expect(router.state.location.pathname).toBe("/elsewhere");
+    await gone();
+    expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]);
+    await reply.answer(Response.json({ ...openRouter, name: "Router" }));
+    expect(await screen.findByText("Router saved.")).toBeTruthy();
+    expect(router.state.location.pathname).toBe("/elsewhere");
+    expect(srv.paths()).toEqual(["PATCH /api/providers/prv_or"]);
+  });
+});

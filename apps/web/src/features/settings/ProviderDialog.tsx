@@ -39,11 +39,6 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
   const formId = useId();
   const [base] = useState<ProviderDraft>(() => (provider ? providerToDraft(provider) : emptyProviderDraft()));
   const [draft, setDraft] = useState(base);
-  const { dialog, requestClose, cancelClose, resetBlocker } = useUnsavedChanges(JSON.stringify(draft) !== JSON.stringify(base), "Your unsaved provider changes will be lost.");
-  // A save already on its way can't be called back, so the dialog (and the unsaved-changes question) waits for it.
-  const dismiss = () => {
-    if (!guard.sending) requestClose(guard.close);
-  };
   const [submitted, setSubmitted] = useState(false);
   const errors = validateProvider(draft);
   const shown = submitted ? errors : {};
@@ -63,6 +58,15 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
     },
   });
   const guard = useTakeBack(true, [save], onClose);
+  // Once a save is on its way the draft is not being lost, so route changes are not blocked and report the outcome as a toast.
+  const { dialog, requestClose, cancelClose, resetBlocker } = useUnsavedChanges(
+    JSON.stringify(draft) !== JSON.stringify(base) && !guard.sending,
+    "Your unsaved provider changes will be lost.",
+  );
+  // A save already on its way can't be called back, so closing the dialog waits for it.
+  const dismiss = () => {
+    if (!guard.sending) requestClose(guard.close);
+  };
   // A save confirmed offline goes out when the connection returns. If "Leave without saving?" is open then
   // (from closing or a route change), its Discard could no longer take the save back, so the question goes
   // and the dialog waits for the answer.
