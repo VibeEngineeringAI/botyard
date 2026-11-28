@@ -5,7 +5,7 @@ import type { Bot, Conversation } from "@botyard/core";
 import { fixtureBots, fixtureConversations } from "../../dev/fixtures.ts";
 import { mockApi, resetFetch } from "../../test/mockApi.ts";
 import { renderWithProviders } from "../../test/render.tsx";
-import { testAdmin } from "../../test/viewers.ts";
+import { testAdmin, testMember } from "../../test/viewers.ts";
 import { botChats, ChatsLayout, sharedDirectChats } from "./ChatsLayout.tsx";
 
 afterEach(resetFetch);
@@ -94,7 +94,9 @@ describe("chat list", () => {
     expect(within(nav).getByRole("link", { name: /Launch room/ })).toBeTruthy();
     // Someone else's bot is not a chat of yours, but its request to talk shows on your bot.
     expect(within(nav).queryByText("Mo's bot")).toBeNull();
-    expect(within(nav).getByRole("button", { name: /^Fresh/ }).textContent).toContain("1 request");
+    expect(within(nav).getByRole("link", { name: "1 request to talk with Fresh. Answer in its details." }).getAttribute("href")).toBe("/chats/bots/b_fresh#connections");
+    // The count is its own control, never part of the row that starts the chat.
+    expect(within(nav).getByRole("button", { name: /^Fresh/ }).textContent).not.toContain("request");
     // Bots messaging each other: their chats are listed too, read-only.
     expect(within(nav).getByText("Between bots")).toBeTruthy();
     expect(within(nav).getByRole("link", { name: /b_talked ↔ Fresh/ }).getAttribute("href")).toBe("/chats/dm_1");
@@ -106,6 +108,49 @@ describe("chat list", () => {
     await userEvent.click(await screen.findByRole("button", { name: /^Fresh/ }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/chats/c_fresh"));
     expect(api.writes()).toEqual([{ method: "POST", path: "/api/conversations", body: { kind: "direct", botIds: ["b_fresh"] } }]);
+  });
+
+  it.each([
+    ["an admin", testAdmin],
+    ["a member", testMember],
+  ] as const)("lets %s inspect a bot's requests without starting a chat, then come back", async (_who, viewer) => {
+    const fresh = { ...bot("b_fresh", 2), name: "Fresh", createdBy: viewer.id };
+    const asker = bot("b_mos", 3, { name: "Mo's bot", createdBy: "u_other", connectedBots: ["b_fresh"] });
+    const api = mockApi({
+      "GET /api/bots": () => ({ items: [fresh, asker] }),
+      "GET /api/conversations": () => ({ items: [] }),
+      "GET /api/computers": () => ({ items: [] }),
+      "POST /api/conversations": () => direct("c_fresh", "b_fresh"),
+    });
+    const { router } = renderWithProviders(<ChatsLayout />, undefined, { path: "/chats", viewer });
+    const nav = await screen.findByRole("navigation", { name: "Conversations" });
+    const requests = await within(nav).findByRole("link", { name: /^1 request to talk with Fresh/ });
+    requests.focus();
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() => expect(router.state.location.pathname).toBe("/chats/bots/b_fresh"));
+    expect(router.state.location.hash).toBe("connections");
+    expect(api.writes()).toEqual([]);
+    // The row stays highlighted as the bot's page while its details are open.
+    await waitFor(() => expect(within(nav).getByRole("button", { name: /^Fresh/ }).getAttribute("aria-current")).toBe("page"));
+    router.history.back();
+    await waitFor(() => expect(router.state.location.pathname).toBe("/chats"));
+    expect(api.writes()).toEqual([]);
+    // Choosing the bot itself still starts the chat: the first and only write.
+    await userEvent.click(await within(nav).findByRole("button", { name: /^Fresh/ }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/chats/c_fresh"));
+    expect(api.writes()).toEqual([{ method: "POST", path: "/api/conversations", body: { kind: "direct", botIds: ["b_fresh"] } }]);
+  });
+
+  it("shows no request count on a workspace bot to a member, who cannot answer for it", async () => {
+    mockApi({
+      "GET /api/bots": () => ({ items: [{ ...bot("b_desk", 2), name: "Desk", createdBy: undefined }, bot("b_x", 3, { createdBy: "u_other", connectedBots: ["b_desk"] })] }),
+      "GET /api/conversations": () => ({ items: [] }),
+      "GET /api/computers": () => ({ items: [] }),
+    });
+    renderWithProviders(<ChatsLayout />, undefined, { path: "/chats", viewer: testMember });
+    const nav = await screen.findByRole("navigation", { name: "Conversations" });
+    expect((await within(nav).findByRole("button", { name: /^Desk/ })).textContent).not.toContain("request");
+    expect(within(nav).queryByRole("link", { name: /request/ })).toBeNull();
   });
 
   it("makes a new bot for a new chat and opens its chat", async () => {
