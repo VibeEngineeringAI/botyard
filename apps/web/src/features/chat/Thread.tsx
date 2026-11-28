@@ -48,6 +48,7 @@ export function ThreadScroller({
   loadingOlder,
   onLoadOlder,
   header,
+  notice,
 }: {
   children: ReactNode;
   /** Changes when rows are added or their status changes. */
@@ -58,6 +59,8 @@ export function ThreadScroller({
   loadingOlder: boolean;
   onLoadOlder: () => void;
   header?: ReactNode;
+  /** Shown under the "Load earlier" control when messages could not be loaded; it brings its own retry. */
+  notice?: ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const columnRef = useRef<HTMLDivElement>(null);
@@ -68,6 +71,9 @@ export function ThreadScroller({
   const [showJump, setShowJump] = useState(false);
   const loadButtonFocused = useRef(false);
   const loadRequested = useRef(false);
+  const loadButton = useRef<HTMLButtonElement>(null);
+  const noticeRef = useRef<HTMLDivElement>(null);
+  const hadNotice = useRef(false);
 
   /** Remembers the position and the first row under the top edge, as they are now. */
   const remember = useCallback(() => {
@@ -147,6 +153,25 @@ export function ThreadScroller({
     remember();
   }, [remember, restore]);
 
+  // A page that failed puts its notice where the older messages would have gone. Holding the rows
+  // in place would scroll that notice, and the control above it, off the top. So while the notice
+  // is on screen the new layout is taken as it is, and keyboard focus on the control moves to the
+  // notice's own retry. Declared before the effect below so it runs first in the same commit.
+  const showsNotice = !!notice;
+  useLayoutEffect(() => {
+    const appeared = showsNotice && !hadNotice.current;
+    hadNotice.current = showsNotice;
+    const el = ref.current;
+    const box = noticeRef.current;
+    if (!appeared || !el || !box) return;
+    const top = el.getBoundingClientRect().top;
+    const at = box.getBoundingClientRect();
+    if (at.bottom > top && at.top < top + el.clientHeight) remember();
+    if (loadButtonFocused.current && document.activeElement === loadButton.current) {
+      box.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
+    }
+  }, [showsNotice, remember]);
+
   useLayoutEffect(() => {
     settle();
     if (!stick.current) setShowJump(true);
@@ -197,6 +222,7 @@ export function ThreadScroller({
             <div data-scroll-skip="" className="flex justify-center">
               {/* Not `loading`: that disables the button, and a disabled button drops keyboard focus. */}
               <Button
+                ref={loadButton}
                 size="sm"
                 icon={loadingOlder ? <Spinner /> : undefined}
                 aria-busy={loadingOlder || undefined}
@@ -207,6 +233,11 @@ export function ThreadScroller({
               >
                 Load earlier messages
               </Button>
+            </div>
+          )}
+          {notice && (
+            <div ref={noticeRef} data-scroll-skip="">
+              {notice}
             </div>
           )}
           {children}

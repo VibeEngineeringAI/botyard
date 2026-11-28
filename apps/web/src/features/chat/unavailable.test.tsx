@@ -9,9 +9,12 @@ import { fixtureBots, fixtureComputers, fixtureConversations } from "../../dev/f
 import { createQueryClient } from "../../lib/queryClient.ts";
 import { ViewerProvider } from "../../lib/viewer.tsx";
 import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
+import { renderWithProviders } from "../../test/render.tsx";
 import { testAdmin } from "../../test/viewers.ts";
 import { ToastProvider } from "../../ui/index.ts";
+import { MessageView } from "./MessageView.tsx";
 import { ThreadPage } from "./ThreadPage.tsx";
+import { resolveAuthor, type ChatMessage, type ChatPart } from "./types.ts";
 
 afterEach(() => {
   resetFetch();
@@ -209,5 +212,52 @@ describe("focus after trying again", () => {
     await act(async () => page.release({ items: older([{ type: "text", text: "The recovered answer" }]) }));
     await screen.findByText("The recovered answer", undefined, { timeout: 5000 });
     expect(document.activeElement).toBe(elsewhere);
+  });
+});
+
+describe("a failed older page", () => {
+  it("moves keyboard focus from Load earlier messages to the error's Try again", async () => {
+    const user = userEvent.setup();
+    serve([() => apiError(500, "internal", "Something went wrong on the server.")]);
+    renderThread();
+    await loadOlder(user);
+    const alert = (await screen.findByText("Couldn't load earlier messages", undefined, { timeout: 5000 })).closest("[role=alert]") as HTMLElement;
+    await waitFor(() => expect(document.activeElement).toBe(within(alert).getByRole("button", { name: "Try again" })));
+  });
+});
+
+describe("a person's or Botyard's message whose content could not be read", () => {
+  const lost = (reason: string) => unavailable(reason) as unknown as ChatPart[];
+  const show = (message: ChatMessage, personName?: string) =>
+    renderWithProviders(<MessageView message={message} author={resolveAuthor(message, new Map(), undefined)} bots={new Map()} personName={personName} />);
+
+  it("says so for your own message", async () => {
+    show({ id: "m1", role: "user", parts: lost("missing"), metadata: {} });
+    expect(await screen.findByText("This message's content is no longer stored, so it can't be shown.")).toBeTruthy();
+  });
+
+  it("says so for another person's message in a group", async () => {
+    show({ id: "m1", role: "user", parts: lost("damaged"), metadata: { userId: "u_sam" } }, "Sam Reyes");
+    const article = await screen.findByRole("article", { name: "Sam Reyes said" });
+    expect(within(article).getByText("This message's stored content is damaged, so it can't be shown.")).toBeTruthy();
+  });
+
+  it("says so for a Botyard note", async () => {
+    show({ id: "n1", role: "system", parts: lost("failed"), metadata: { author: { type: "system" } } });
+    expect(await screen.findByText("This message's content couldn't be loaded just now.")).toBeTruthy();
+  });
+
+  it("offers to try again on your own message, asking for the page it is on", async () => {
+    const { asked } = serve([
+      () => ({ items: [message(1), message(2, unavailable("failed")), message(3), message(4)] }),
+      () => ({ items: [message(1), message(2, [{ type: "text", text: "Your recovered question" }]), message(3), message(4)] }),
+    ]);
+    renderThread();
+    await screen.findByText("Message number 11", undefined, { timeout: 5000 });
+    fireEvent.click(screen.getByRole("button", { name: "Load earlier messages" }));
+    await screen.findByText("This message's content couldn't be loaded just now.", undefined, { timeout: 5000 });
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByText("Your recovered question", undefined, { timeout: 5000 });
+    expect(asked).toEqual([null, "c2", "c2"]);
   });
 });

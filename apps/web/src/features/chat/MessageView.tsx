@@ -44,6 +44,9 @@ export const MessageView = memo(function MessageView(props: MessageViewProps) {
   const { message, author } = props;
   if (author.type === "user") return <UserMessage {...props} />;
   if (author.type === "system") {
+    // The server could not read this note's stored content: say so, as for any other message.
+    const lost = message.parts.map(unavailableReason).find((reason) => reason !== null);
+    if (lost) return <UnavailableContent messageId={message.id} reason={lost} />;
     const handoff = handoffResultOf(message.parts);
     if (handoff) return <HandoffNote result={handoff} text={textOf(message.parts)} bots={props.bots} at={message.metadata?.createdAt} />;
     return <SystemNotice text={textOf(message.parts)} at={message.metadata?.createdAt} />;
@@ -131,6 +134,8 @@ function UserMessage({ message, mentionNames = [], onTogglePin, personName }: Me
             </div>
           ) : p.type === "file" ? (
             <FileCard key={i} part={p} />
+          ) : unavailableReason(p) ? (
+            <UnavailableContent key={i} messageId={message.id} reason={unavailableReason(p)!} />
           ) : null,
         )}
       </div>
@@ -158,6 +163,8 @@ function OtherPersonMessage({ message, mentionNames = [], onTogglePin, personNam
             </div>
           ) : p.type === "file" ? (
             <FileCard key={i} part={p} />
+          ) : unavailableReason(p) ? (
+            <UnavailableContent key={i} messageId={message.id} reason={unavailableReason(p)!} />
           ) : null,
         )}
       </div>

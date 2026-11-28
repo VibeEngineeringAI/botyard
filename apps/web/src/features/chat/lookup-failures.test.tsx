@@ -88,6 +88,21 @@ describe("the chat list", () => {
     expect(within(nav).getByRole("link", { name: /^Live/ })).toBeTruthy();
   });
 
+  it("names an untitled direct chat \"Chat\" when the bot list fails, not a blank row", async () => {
+    mockApi({
+      "GET /api/bots": down,
+      "GET /api/computers": empty,
+      // A direct chat nobody named is stored with an empty title.
+      "GET /api/conversations": (_b, url) => (url.searchParams.get("kind") || url.searchParams.has("shared") ? empty() : { items: [{ ...direct("c_live", "b_live"), title: "" }] }),
+    });
+    renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
+    const nav = await screen.findByRole("navigation", { name: "Conversations" });
+    await within(nav).findByRole("alert");
+    const link = await within(nav).findByRole("link", { name: /^Chat/ });
+    expect(link.getAttribute("href")).toBe("/chats/c_live");
+    expect(link.querySelector("strong")?.textContent).toBe("Chat");
+  });
+
   it("lists chats when the bot list never loads, without calling their bots deleted", async () => {
     let healthy = false;
     const items: Bot[] = [{ ...fixtureBots[0]!, id: "b_live", name: "Live", createdBy: testAdmin.id, connectedBots: [] }];
@@ -201,6 +216,15 @@ describe("a chat whose lookups fail", () => {
     await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
     expect(within(screen.getByRole("banner")).getByText("Atlas")).toBeTruthy();
+  });
+
+  it("names an untitled direct chat in its header and composer when the bot list fails", async () => {
+    // A direct chat nobody named is stored with an empty title.
+    serve({ "GET /api/bots": down, "GET /api/conversations/c_atlas": () => ({ ...conv("c_atlas"), title: "" }) });
+    renderThread("c_atlas");
+    await screen.findByRole("alert");
+    expect(within(screen.getByRole("banner")).getByRole("heading", { level: 1 }).textContent).toBe("Chat");
+    expect((await composer()).getAttribute("aria-label") ?? (await composer()).getAttribute("placeholder")).toMatch(/^Message Chat/);
   });
 
   it("says a direct chat's bot was deleted once the bot list confirms it", async () => {

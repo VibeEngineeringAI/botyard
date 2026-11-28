@@ -450,7 +450,7 @@ function BotRow({ row: { bot, conversation, requests }, botsKnown, computer, pat
       {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} className="max-shell:size-10 max-shell:rounded-panel" /> : <GroupAvatar />}
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="flex items-baseline justify-between gap-2">
-          <strong className="mr-auto truncate font-semibold">{bot?.name ?? conversation?.title ?? (botsKnown ? "Deleted bot" : "Chat")}</strong>
+          <strong className="mr-auto truncate font-semibold">{bot?.name || conversation?.title || (botsKnown ? "Deleted bot" : "Chat")}</strong>
           {working ? (
             <span className="inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium text-busy">
               <Spinner size={10} />

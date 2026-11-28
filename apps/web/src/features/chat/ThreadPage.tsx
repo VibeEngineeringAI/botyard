@@ -197,7 +197,8 @@ function Thread({
   const knownBots = useMemo(() => [...bots.values()], [bots]);
   const mentionNames = useMemo(() => [...new Set([...members, ...mentionable].map((b) => b.name))], [members, mentionable]);
   const directComputer = directBot ? computers.byBot.get(directBot.id) : undefined;
-  const title = isGroup ? conversation.title || "Group chat" : (directBot?.name ?? conversation.title ?? "Chat");
+  // `||`: a direct chat nobody named is stored with an empty title.
+  const title = isGroup ? conversation.title || "Group chat" : directBot?.name || conversation.title || "Chat";
   const panel = directBot ? (
     <DirectPanel bot={directBot} computer={directComputer} computerLoading={computers.isPending} conversationId={conversation.id} />
   ) : isGroup ? (
@@ -314,12 +315,14 @@ function Thread({
             hasOlder={!!historyQuery.hasNextPage}
             loadingOlder={historyQuery.isFetchingNextPage}
             onLoadOlder={() => void historyQuery.fetchNextPage()}
+            notice={
+              historyQuery.error && (
+                <div ref={historyError}>
+                  <ErrorState title="Couldn't load earlier messages" message={errorMessage(historyQuery.error)} onRetry={retryHistory} />
+                </div>
+              )
+            }
           >
-            {historyQuery.error && (
-              <div ref={historyError}>
-                <ErrorState title="Couldn't load earlier messages" message={errorMessage(historyQuery.error)} onRetry={retryHistory} />
-              </div>
-            )}
             {!historyQuery.error && messages.length === 0 && (
               <EmptyState
                 icon={directBot ? <BotAvatar color={directBot.color} glyph={directBot.glyph} size="lg" /> : <GroupAvatar size="lg" />}

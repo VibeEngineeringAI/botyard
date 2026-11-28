@@ -1,6 +1,6 @@
 import { Fragment } from "react";
-import { act, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThreadScroller } from "./Thread.tsx";
 import type { ChatMessage } from "./types.ts";
 
@@ -19,7 +19,8 @@ function isContents(el: Element) {
 function heightOf(el: Element): number {
   if (el.tagName === "DIALOG" && !(el as HTMLDialogElement).open) return 0;
   if (isContents(el)) return [...el.children].reduce((sum, child) => sum + heightOf(child), 0);
-  return Number((el as HTMLElement).dataset.h ?? 40);
+  // The scroller's own wrappers (around the header or a notice) take their content's height.
+  return Number((el as HTMLElement).dataset.h ?? (el.firstElementChild as HTMLElement | null)?.dataset.h ?? 40);
 }
 function contentHeight(scroller: Element) {
   return [...columnOf(scroller).children].reduce((sum, row) => sum + heightOf(row), 0);
@@ -81,11 +82,18 @@ type Props = {
   rekey?: number[];
   /** Wrap each reply in a `display: contents` marker, as ThreadPage does for focus handoff. */
   wrap?: boolean;
+  /** The 220px "Couldn't load earlier messages" notice ThreadPage shows when a page failed. */
+  notice?: boolean;
 };
-function view({ older = 0, rows = 20, tail = 100, live, loading = false, hasOlder = true, onLoadOlder = () => {}, heights = {}, dialogAfter, rekey = [], wrap = false }: Props) {
+function view({ older = 0, rows = 20, tail = 100, live, loading = false, hasOlder = true, onLoadOlder = () => {}, heights = {}, dialogAfter, rekey = [], wrap = false, notice = false }: Props) {
   const ids = [...Array.from({ length: older }, (_, i) => i - older), ...Array.from({ length: rows }, (_, i) => i)];
+  const failed = notice ? (
+    <div role="alert" data-h={220}>
+      Couldn't load earlier messages <button type="button">Try again</button>
+    </div>
+  ) : undefined;
   return (
-    <ThreadScroller contentKey={ids.length} liveMessage={live} hasOlder={hasOlder} loadingOlder={loading} onLoadOlder={onLoadOlder}>
+    <ThreadScroller contentKey={ids.length} liveMessage={live} hasOlder={hasOlder} loadingOlder={loading} onLoadOlder={onLoadOlder} notice={failed}>
       {ids.map((id, i) => {
         const reply = (
           <article aria-label={`Reply ${id}`} data-h={heights[id] ?? (i === ids.length - 1 ? tail : 100)}>
@@ -280,4 +288,43 @@ it("does not count an image's late growth twice when the older page then arrives
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+describe("an older page that fails", () => {
+  let observed: (() => void) | undefined;
+  beforeEach(() => {
+    vi.stubGlobal("ResizeObserver", class { constructor(cb: () => void) { observed = cb; } observe() {} disconnect() {} });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("keeps its notice in view under the control, and moves keyboard focus to the notice's retry", () => {
+    const { rerender } = render(view({}));
+    userScroll(0);
+    const button = screen.getByRole("button", { name: "Load earlier messages" });
+    act(() => button.focus());
+    fireEvent.click(button);
+    rerender(view({ loading: true }));
+    rerender(view({ notice: true }));
+    // The notice's size change reaches the scroller after the commit, as in a browser.
+    act(() => observed!());
+    const notice = screen.getByRole("alert");
+    const top = notice.parentElement!.getBoundingClientRect().top;
+    expect(scroller().scrollTop).toBe(0);
+    expect(top).toBeGreaterThanOrEqual(0);
+    expect(top + 220).toBeLessThanOrEqual(VIEWPORT);
+    expect(document.activeElement).toBe(within(notice).getByRole("button", { name: "Try again" }));
+  });
+
+  it("holds the reader's place when they moved on and the notice lands above the view", () => {
+    const { rerender } = render(view({}));
+    userScroll(0);
+    fireEvent.click(screen.getByRole("button", { name: "Load earlier messages" }));
+    rerender(view({ loading: true }));
+    userScroll(600);
+    const reading = topOf("Reply 8");
+    rerender(view({ notice: true }));
+    act(() => observed!());
+    expect(topOf("Reply 8")).toBe(reading);
+    expect(document.activeElement).toBe(document.body);
+  });
 });
