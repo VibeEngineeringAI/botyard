@@ -93,11 +93,7 @@
  *                                                                                          keeps the first `archived` and finishes any undone step)
  *   POST   /api/bots/:id/restore    BotRestore      -> Bot                               (creator or admin. Turns back on the routines the archive
  *                                                                                          paused. Idempotent; 404 once `archived.purgeAt` has passed;
- *                                                                                          409 `changed` when the bot is in another archive than
- *                                                                                          `archivedAt`; a bot already restored is a success)
- *   Archive and restore answer with the bot as stored once their cleanup ends: a restore (or archive) that
- *   landed meanwhile shows in the answer, and the cleanup stopped for it. Each server also finishes, from
- *   the stored records, cleanups a failure or restart left part-way (at start and every ten minutes).
+ *                                                                                          409 `changed` when `archivedAt` no longer matches)
  *   An archived bot answers nobody. `POST /api/chat` to it, and approving one of its tool calls, answer 409
  *   `bot_archived` (in a group chat it is skipped, and the 409 comes only when every bot is archived);
  *   kickoff answers `{ started: false }`; `message_bot` to it fails with a sentence; a new group chat

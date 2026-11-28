@@ -1,7 +1,7 @@
-import { botUpdatedAt, ConditionFailedError, computerIdForBot, CoordinatorError, keys, type Bot, type Computer, type Routine } from "@botyard/core";
+import { ConditionFailedError, computerIdForBot, CoordinatorError, keys, type Bot, type Computer, type Routine } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { queryAll, update } from "../../lib/http.ts";
-import { listConversations, requestStop } from "../chat/store.ts";
+import { listConversations, requestStop, turnState } from "../chat/store.ts";
 import { nextTime, schedule } from "../routines/cron.ts";
 import { changeWorkspace } from "./workspace.ts";
 
@@ -19,8 +19,8 @@ const listRoutines = (ctx: AppContext) => queryAll<Routine>(ctx.docs, keys.works
 export async function retireBot(ctx: AppContext, botId: string, by: string) {
   for (const conversation of await listConversations(ctx)) {
     if (!conversation.botIds.includes(botId)) continue;
-    // Asked of the turn the stop names, so a direct chat's next turn is not mistaken for this bot's.
-    await requestStop(ctx, conversation.id, by, turn => conversation.kind === "group" || turn.botId === botId);
+    const state = await turnState(ctx, conversation.id);
+    if (state.active && (conversation.kind === "group" || state.botId === botId)) await requestStop(ctx, conversation.id, by);
   }
   const history = await queryAll(ctx.docs, keys.workspace, { prefix: keys.complexityHistory("", "").slice(0, -1) });
   for (const doc of history.filter(doc => doc.sk.endsWith(`#${botId}`))) await ctx.docs.delete(doc.pk, doc.sk);
@@ -36,7 +36,7 @@ export async function retireBot(ctx: AppContext, botId: string, by: string) {
   await stopComputer(ctx, botId, { force: true, snapshot: false, reason: "bot-deleted" });
 }
 
-async function stopComputer(ctx: AppContext, botId: string, options: { force: boolean; snapshot: boolean; reason: string; whileArchived?: number }) {
+async function stopComputer(ctx: AppContext, botId: string, options: { force: boolean; snapshot: boolean; reason: string }) {
   const coordinator = ctx.services.coordinator;
   if (!coordinator) return;
   try {
@@ -117,35 +117,26 @@ async function resumeRoutine(ctx: AppContext, botId: string, routineId: string) 
  */
 export async function shelveBot(ctx: AppContext, botId: string, by: string, archivedAt: number): Promise<Cleanup> {
   const current = async () => isArchive((await ctx.docs.get<Bot>(keys.workspace, keys.bot(botId)))?.data, archivedAt);
-  // A turn the bot is answering right now is stopped, on whichever server runs it. Only one it
-  // answers that began before this archive: archived bots start no turns, so a later one belongs
-  // to a restore that came since. (A turn whose start the lock does not tell is stopped while the
-  // bot is still in this archive.)
+  // A turn the bot is answering right now is stopped, on whichever server runs it.
   for (const conversation of await listConversations(ctx)) {
     if (!conversation.botIds.includes(botId)) continue;
+    if ((await turnState(ctx, conversation.id)).botId !== botId) continue;
     if (!(await current())) return "superseded";
-    await requestStop(ctx, conversation.id, by, turn => turn.botId === botId && (turn.startedAt ?? archivedAt) <= archivedAt);
+    await requestStop(ctx, conversation.id, by);
   }
   for (const { data } of await listRoutines(ctx)) {
     if (data.botId === botId && data.enabled) await pauseRoutine(ctx, botId, data.id, archivedAt);
   }
   if (!(await current())) return "superseded";
-  // Forced, so the stopped turn's lease does not keep it up, yet bound to this archive: the coordinator
-  // checks the bot in the same write that starts the stop, so a restore that lands first keeps its
-  // computer and the leases its new chats hold. A lease renewed meanwhile fails that write; try again.
-  for (let attempt = 0; attempt < 8; attempt++) {
-    try {
-      await stopComputer(ctx, botId, { force: true, snapshot: true, reason: "bot-archived", whileArchived: archivedAt });
-      return "done";
-    } catch (error) {
-      if (error instanceof CoordinatorError && error.code === "superseded") return "superseded";
-      // Run by another host: that host's sweep stops it, bound to this archive the same way.
-      if (error instanceof CoordinatorError && error.code === "not_running") return "done";
-      if (!(error instanceof ConditionFailedError)) throw error;
-    }
+  // Not forced: a lease is either the stopped turn letting go, or (after a restore
+  // that landed since the check above) a new chat's, which must keep its computer.
+  // A computer still leased here is stopped, leases or not, by the coordinator's own
+  // sweep, which halts archived bots' computers and checks the bot as it does.
+  try {
+    await stopComputer(ctx, botId, { force: false, snapshot: true, reason: "bot-archived" });
+  } catch (error) {
+    if (!(error instanceof CoordinatorError && error.code === "leased")) throw error;
   }
-  // Still changing after every try: the coordinator's sweep stops it, bound to the archive as here.
-  ctx.log("bots", "An archived bot's computer kept changing, so the coordinator's sweep will stop it.", { botId });
   return "done";
 }
 
@@ -196,7 +187,7 @@ export async function deleteBot(ctx: AppContext, botId: string, by: { userId: st
   const claimed = await update<Bot>(ctx.docs, keys.workspace, sk, current => {
     if (!current || !still(current) || due(current)) return null;
     const now = ctx.now();
-    return { ...current, archived: { at: current.archived?.at ?? botUpdatedAt(current, now), by: by.userId, byName: by.name, purgeAt: now }, updatedAt: botUpdatedAt(current, now) };
+    return { ...current, archived: { at: current.archived?.at ?? now, by: by.userId, byName: by.name, purgeAt: now }, updatedAt: now };
   });
   if (!claimed || !still(claimed) || !due(claimed)) return false;
   // Cleanup can take time or fail after this bot has already become archived.

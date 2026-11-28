@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CoordinatorError, keys, newId, Routine, type Bot, type ComputerCoordinator, type DocumentStore } from "@botyard/core";
+import { keys, Routine, type Bot, type ComputerCoordinator, type DocumentStore } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import { fakeCoordinator, startHarness, T0, type Harness } from "../chat/test-helpers.ts";
@@ -215,23 +215,6 @@ describe("an archive cleanup that runs after a restore", () => {
   });
 });
 
-describe("stopping turns when a bot is archived", () => {
-  it("stops a turn the bot began before the archive, not one begun after it", async () => {
-    const { h, alice, bot } = await setup();
-    const before = (await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201, alice)).id;
-    const after = (await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201, await h.addUser("bob"))).id;
-    h.clock.time += 10_000;
-    const { at } = (await h.call("POST", `bots/${bot.id}/archive`, undefined, 200, alice)).archived;
-    // Locks written now: one turn began before the archive, the other (a restored bot's) after it.
-    await h.ctx.docs.put(keys.messages(before), keys.turnLock, { owner: "elsewhere", at: at + 5, holder: keys.turnHolder(newId("turn", at - 5000)), botId: bot.id });
-    await h.ctx.docs.put(keys.messages(after), keys.turnLock, { owner: "elsewhere", at: at + 5, holder: keys.turnHolder(newId("turn", at + 5000)), botId: bot.id });
-    // Archiving again finishes the cleanup, which looks at both.
-    await h.call("POST", `bots/${bot.id}/archive`, undefined, 200, alice);
-    expect(await h.ctx.docs.get(keys.messages(before), "stop#turn")).not.toBeNull();
-    expect(await h.ctx.docs.get(keys.messages(after), "stop#turn")).toBeNull();
-  });
-});
-
 describe("archives within one millisecond", () => {
   it("get different times, so an Undo of the first cannot undo the second", async () => {
     const { h, alice, bot } = await setup();
@@ -241,29 +224,6 @@ describe("archives within one millisecond", () => {
     expect(second).toBeGreaterThan(first);
     expect((await h.call("POST", `bots/${bot.id}/restore`, { archivedAt: first }, 409, alice)).error.code).toBe("changed");
     expect((await stored(h, bot.id))?.archived?.at).toBe(second);
-  });
-});
-
-describe("archive times stay unique", () => {
-  it("even when an edit between a restore and the next archive comes from a server whose clock is behind", async () => {
-    const { h, alice, bot } = await setup();
-    const first = (await h.call("POST", `bots/${bot.id}/archive`, undefined, 200, alice)).archived.at;
-    await h.call("POST", `bots/${bot.id}/restore`, {}, 200, alice);
-    h.clock.time -= 5000;
-    await h.call("PATCH", `bots/${bot.id}`, { role: "Ops" }, 200, alice);
-    const second = (await h.call("POST", `bots/${bot.id}/archive`, undefined, 200, alice)).archived.at;
-    expect(second).toBeGreaterThan(first);
-    expect((await h.call("POST", `bots/${bot.id}/restore`, { archivedAt: first }, 409, alice)).error.code).toBe("changed");
-  });
-});
-
-describe("an archive whose computer runs on another server", () => {
-  it("succeeds and leaves the computer to that server's sweep", async () => {
-    const { h, alice, bot } = await setup();
-    h.ctx.services.coordinator!.stop = async () => {
-      throw new CoordinatorError("not_running", "The computer is hosted elsewhere (host-a).");
-    };
-    expect((await h.call("POST", `bots/${bot.id}/archive`, undefined, 200, alice)).archived).toBeDefined();
   });
 });
 
@@ -327,37 +287,12 @@ describe("archiving with a real coordinator and a mock guest", () => {
     await lease.release();
   });
 
-  it("stops the computer at once, even while the archived turn still holds a lease, and saves its files", async () => {
+  it("leaves a computer still leased by the stopped turn to the coordinator's sweep, which saves and stops it", async () => {
     const { app, admin, bot, coordinator } = await server();
     const turn = await coordinator.acquire(bot.id, { holder: "turn before the archive" });
     expect((await post(app, `bots/${bot.id}/archive`, admin)).status).toBe(200);
-    expect(await coordinator.get(turn.computerId)).toMatchObject({ state: "stopped", leases: [], lastSnapshot: expect.any(Object) });
-  });
-
-  it("does not stop the computer when the restore lands between the coordinator's check and its write", async () => {
-    const { app, admin, bot, coordinator } = await server();
-    const warm = await coordinator.acquire(bot.id, { holder: "warm-up" });
-    await warm.release();
-    // The coordinator reads the bot (still archived); the restore lands before the stop is written.
-    const get = app.ctx.docs.get.bind(app.ctx.docs);
-    let restoreAfterRead = false;
-    vi.spyOn(app.ctx.docs, "get").mockImplementation(async (pk, sk) => {
-      const doc = await get(pk, sk);
-      if (restoreAfterRead && sk === keys.bot(bot.id) && (doc?.data as Bot | undefined)?.archived) {
-        restoreAfterRead = false;
-        const { archived: _archived, ...rest } = doc!.data as Bot;
-        await app.ctx.docs.put(keys.workspace, keys.bot(bot.id), { ...rest, updatedAt: rest.updatedAt + 1 }, { condition: { version: doc!.version } });
-      }
-      return doc as never;
-    });
-    const stop = coordinator.stop.bind(coordinator);
-    coordinator.stop = (id, options) => {
-      restoreAfterRead = true;
-      return stop(id, options);
-    };
-    const res = await post(app, `bots/${bot.id}/archive`, admin);
-    expect(res.status).toBe(200);
-    expect(await res.json()).not.toHaveProperty("archived");
-    expect((await coordinator.get(warm.computerId))?.state).not.toBe("stopped");
+    expect(await coordinator.get(turn.computerId)).toMatchObject({ state: "busy" });
+    await coordinator.tick();
+    expect(await coordinator.get(turn.computerId)).toMatchObject({ state: "stopped", lastSnapshot: expect.any(Object) });
   });
 });

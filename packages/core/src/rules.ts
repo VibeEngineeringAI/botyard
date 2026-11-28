@@ -17,15 +17,6 @@ export const BOT_ARCHIVE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 /** Routine and webhook run conversations are deleted, with their messages, this long after their last activity. */
 export const RUN_CONVERSATION_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
-/**
- * The `updatedAt` for any change to a stored bot: never earlier than its last one, whatever the
- * writing server's clock says. An archive takes its `archived.at` from it (and a restore moves it past
- * that), so each archive of a bot gets a time of its own, which its cleanup and its Undo are bound to.
- */
-export function botUpdatedAt(bot: Pick<Bot, "updatedAt">, now: number): number {
-  return Math.max(now, bot.updatedAt);
-}
-
 /** True while a bot is archived (whether or not the purge has run yet). */
 export function isArchived(bot: { archived?: Bot["archived"] }): boolean {
   return bot.archived !== undefined;

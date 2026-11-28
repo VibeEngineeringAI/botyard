@@ -1,5 +1,5 @@
 import type { Context } from "hono";
-import { Bot, BOT_ARCHIVE_RETENTION_MS, botUpdatedAt, BotGlyph, BotInput, BotPatch, BotRestore, computerIdForBot, differentCreators, forMemberBot, KEY_PATTERN, keys, mayManage, newId, type Computer, type TransactOp, type Viewer } from "@botyard/core";
+import { Bot, BOT_ARCHIVE_RETENTION_MS, BotGlyph, BotInput, BotPatch, BotRestore, computerIdForBot, differentCreators, forMemberBot, KEY_PATTERN, keys, mayManage, newId, type Computer, type TransactOp, type Viewer } from "@botyard/core";
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { isAdmin, viewerOf } from "../../lib/auth.ts";
 import { readJson, update } from "../../lib/http.ts";
@@ -238,7 +238,7 @@ const botsModule: ServerModule = {
       const merge = async (current: Bot) => {
         requireManager(viewer, current);
         requireActive(current);
-        const next: Record<string, unknown> = { ...current, ...fields, updatedAt: botUpdatedAt(current, ctx.now()) };
+        const next: Record<string, unknown> = { ...current, ...fields, updatedAt: ctx.now() };
         if (connect || disconnect) {
           // Against the list as stored now (this runs again on a retry), not the one the client saw.
           const drop = new Set(disconnect ?? []);
@@ -279,7 +279,7 @@ const botsModule: ServerModule = {
         if (!current) throw notFound("Bot");
         requireManager(viewer, current);
         requireActive(current);
-        const now = botUpdatedAt(current, ctx.now());
+        const now = ctx.now();
         return { ...current, instructions: "", setup: { state: "pending", purpose: "", revision: current.setup?.revision ?? 0, updatedAt: now }, updatedAt: now };
       });
       changed(id);
@@ -297,7 +297,7 @@ const botsModule: ServerModule = {
         if (current.archived) return null;
         // `archived.at` names this archive for its cleanup and its Undo; a restore moves `updatedAt` past
         // the previous one (below), so the next archive never gets the same `at`, even within a millisecond.
-        const now = botUpdatedAt(current, ctx.now());
+        const now = Math.max(ctx.now(), current.updatedAt);
         return { ...current, archived: { at: now, by: viewer.userId, byName: viewer.name, purgeAt: now + BOT_ARCHIVE_RETENTION_MS }, updatedAt: now };
       });
       changed(id);
@@ -324,7 +324,7 @@ const botsModule: ServerModule = {
         }
         if (!current.archived) return null;
         const { archived: _archived, ...rest } = current;
-        return { ...rest, updatedAt: Math.max(botUpdatedAt(current, ctx.now()), current.archived.at + 1) };
+        return { ...rest, updatedAt: Math.max(ctx.now(), current.archived.at + 1) };
       });
       changed(id);
       // If it was archived again meanwhile, this stops and the answer shows it archived.

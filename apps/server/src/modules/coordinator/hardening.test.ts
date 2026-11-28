@@ -111,7 +111,7 @@ it("stores snapshots compressed with a checksum and refuses a tampered, oversize
   const refused = async (message: string) => {
     await rm(folder, { recursive: true, force: true });
     await expect(t.service.acquire("a", { holder: "test" })).rejects.toMatchObject({ code: "boot_failed", message: expect.stringContaining(message) });
-    // Nothing of a refused image is left on the host.
+    // Nothing of a refused image is left on the host, and no claim on the disk: it was refused before one.
     expect((await readdir(folder)).filter(name => name !== "mock-disk.json.etag")).toEqual([]);
   };
   const put = (body: Buffer, metadata: Record<string, string> = saved.metadata) => objects.put(key, body, { metadata });
@@ -140,7 +140,8 @@ it("stores snapshots compressed with a checksum and refuses a tampered, oversize
   const again = await t.service.acquire("a", { holder: "test" });
   expect(Buffer.from(await again.readFile("note")).toString()).toBe("original");
   await again.release();
-  await t.service.stop(lease.computerId, { snapshot: false });
+  // Saved powered off, so the computer may start elsewhere (or here without its local disk) from the snapshot.
+  await t.service.stop(lease.computerId, { snapshot: true });
   // A snapshot from before: the image's checksum in the object's metadata, none on the record.
   const { storedSha256: _recorded, ...legacySnapshot } = record!.data.lastSnapshot;
   const current = (await t.server.ctx.docs.get<Record<string, unknown>>(keys.workspace, keys.computer(lease.computerId)))!;
@@ -204,7 +205,7 @@ it("clears the working files a killed process left in a computer's folder before
   const folder = join(t.server.ctx.config.dataDir, "computers", lease.computerId);
   for (const name of ["mock-disk.json.snap_123", "mock-disk.json.snap_123.zst", "mock-disk.json.host_9", "mock-disk.json.new-77"]) await writeFile(join(folder, name), "left over");
   const again = await t.service.acquire("a", { holder: "test" });
-  expect((await readdir(folder)).sort()).toEqual(["mock-disk.json", "mock-disk.json.etag"]);
+  expect((await readdir(folder)).sort()).toEqual(["mock-disk.json", "mock-disk.json.etag", "mock-disk.json.generation"]);
   expect(Buffer.from(await again.readFile("note")).toString()).toBe("kept");
 });
 
@@ -294,7 +295,7 @@ it("copies a running computer's disk only when the copy leaves the free-space fl
     await expect(service.snapshot(lease.computerId)).rejects.toMatchObject({
       code: "capacity", message: expect.stringMatching(/^Saving the disk of a running computer needs \d+ MiB of disk space, and the server has \d+ MiB left and keeps 1099511627776 MiB free\. An admin needs/),
     });
-    expect(await readdir(join(dataDir, "computers", lease.computerId))).toEqual(["data.img"]);
+    expect((await readdir(join(dataDir, "computers", lease.computerId))).sort()).toEqual(["data.img", "data.img.generation"]);
     limits.minFreeMiB = 0;
     expect((await service.snapshot(lease.computerId)).lastSnapshot).toBeDefined();
     await lease.release();
@@ -321,7 +322,7 @@ it("keeps the newer local disk when the record of its snapshot could not be save
     if (naming) throw new Error("The store is unavailable.");
     return transact(pk, ops);
   });
-  await expect(t.service.stop(lease.computerId)).rejects.toThrow("snapshot failed");
+  await expect(t.service.stop(lease.computerId)).rejects.toThrow("saving its disk failed");
   spy.mockRestore();
   const again = await t.service.acquire("a", { holder: "test" });
   expect(Buffer.from(await again.readFile("note")).toString()).toBe("[2]");
@@ -402,7 +403,7 @@ it("clears the working copies a killed process left behind when the server start
   const docs = new MemoryDocumentStore();
   for (const id of ["cmp_here", "cmp_there", "cmp_gone"]) {
     await mkdir(join(dataDir, "computers", id), { recursive: true });
-    for (const name of ["mock-disk.json", "mock-disk.json.etag", "mock-disk.json.snap_123", "mock-disk.json.new-77", "mock-disk.json.host_9"]) {
+    for (const name of ["mock-disk.json", "mock-disk.json.etag", "mock-disk.json.generation", "mock-disk.json.snap_123", "mock-disk.json.new-77", "mock-disk.json.host_9"]) {
       await writeFile(join(dataDir, "computers", id, name), "x");
     }
   }
@@ -415,6 +416,6 @@ it("clears the working copies a killed process left behind when the server start
   const server = await createTestApp({ modules: [coordinatorModule(new MockProvider())], docs,
     config: { dataDir, hostId: "one", env: { BOTYARD_COMPUTERS: "mock" } } });
   apps.push(server);
-  for (const id of ["cmp_here", "cmp_gone"]) expect((await readdir(join(dataDir, "computers", id))).sort()).toEqual(["mock-disk.json", "mock-disk.json.etag"]);
-  expect(await readdir(join(dataDir, "computers", "cmp_there"))).toHaveLength(5);
+  for (const id of ["cmp_here", "cmp_gone"]) expect((await readdir(join(dataDir, "computers", id))).sort()).toEqual(["mock-disk.json", "mock-disk.json.etag", "mock-disk.json.generation"]);
+  expect(await readdir(join(dataDir, "computers", "cmp_there"))).toHaveLength(6);
 });

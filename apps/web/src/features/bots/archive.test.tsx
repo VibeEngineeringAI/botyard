@@ -291,25 +291,6 @@ describe("Undo toasts", () => {
     );
   }
 
-  it("says so, and offers no Undo, when a restore landed before the archive finished", async () => {
-    mockApi({ "POST /api/bots/bot_atlas/archive": () => atlas });
-    renderWithProviders(<Buttons bot={atlas} />);
-    await userEvent.click(await screen.findByRole("button", { name: "archive" }));
-    expect(await screen.findByText("Atlas was restored before archiving finished, so it stays active.")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
-  });
-
-  it("does not claim a restore or an Undo worked when the bot was archived again meanwhile", async () => {
-    mockApi({ "POST /api/bots/bot_atlas/archive": () => archived(atlas, 0), "POST /api/bots/bot_atlas/restore": () => archived(atlas, 0) });
-    renderWithProviders(<Buttons bot={atlas} />);
-    await userEvent.click(await screen.findByRole("button", { name: "restore" }));
-    expect(await screen.findByText("Atlas was archived again before the restore finished, so it stays archived.")).toBeTruthy();
-    await userEvent.click(screen.getByRole("button", { name: "archive" }));
-    await userEvent.click(await screen.findByRole("button", { name: "Undo" }));
-    await waitFor(() => expect(screen.getAllByText("Atlas was archived again before the restore finished, so it stays archived.")).toHaveLength(2));
-    expect(screen.queryByText(/restored\. Routines/)).toBeNull();
-  });
-
   it("a restore takes the Undo away, and archiving again shows only the new one", async () => {
     mockApi({ "POST /api/bots/bot_atlas/archive": () => archived(atlas, 0), "POST /api/bots/bot_atlas/restore": () => atlas });
     renderWithProviders(<Buttons bot={atlas} />);
