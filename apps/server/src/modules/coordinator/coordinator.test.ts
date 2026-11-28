@@ -18,12 +18,12 @@ function cluster() {
   let now = 1_800_000_000_000;
   const docs = new MemoryDocumentStore({ now: () => now });
   const objects = new MemoryObjectStore({ now: () => now });
-  async function host(hostId: string, useEnv = false, backups?: UpdateBackups) {
+  async function host(hostId: string, useEnv = false, backups?: UpdateBackups, env: Record<string, string> = {}) {
     const mock = new MockProvider();
     const dataDir = await mkdtemp(join(tmpdir(), "botyard-coordinator-"));
     dirs.push(dataDir);
     const server = await createTestApp({ modules: [useEnv ? coordinator : coordinatorModule(mock, backups)], docs, objects, now: () => now,
-      config: { dataDir, hostId, env: { BOTYARD_COMPUTERS: "mock" } } });
+      config: { dataDir, hostId, env: { BOTYARD_COMPUTERS: "mock", ...env } } });
     apps.push(server);
     contexts.set(server.ctx.services.coordinator!, server.ctx);
     return { ...server, service: server.ctx.services.coordinator!, mock, dataDir };
@@ -298,7 +298,9 @@ it("prevents a reclaimed host from changing its successor's computer", async () 
   const one = await f.host("one");
   const original = await one.service.acquire("a", holder);
   f.advance(30_000);
-  const two = await f.host("two");
+  // Host one's disk is the latest and was never saved: another host starts the computer only once an admin gives it up.
+  const { diskWriter } = (await f.docs.get<{ diskWriter: { generation: string } }>(keys.workspace, keys.computer(original.computerId)))!.data;
+  const two = await f.host("two", false, undefined, { BOTYARD_COMPUTER_ABANDON_DISK: `cmp_a:${diskWriter.generation}` });
   const next = await two.service.acquire("a", holder);
   await expect(original.exec("true")).rejects.toMatchObject({ code: "not_running" });
   await expect(one.service.tick()).rejects.toMatchObject({ code: "not_running" });
@@ -313,8 +315,9 @@ it("keeps the local disk when the snapshot after poweroff fails, and boots from 
   const lease = await service.acquire("a", holder);
   await lease.writeFile("file", "recoverable");
   vi.spyOn(f.objects, "put").mockRejectedValueOnce(new Error("Upload failed."));
-  await expect(service.stop(lease.computerId, { force: true })).rejects.toThrow("snapshot failed");
-  expect(await service.get(lease.computerId)).toMatchObject({ state: "failed", error: "The computer powered off but its snapshot failed." });
+  await expect(service.stop(lease.computerId, { force: true })).rejects.toThrow("saving its disk failed");
+  expect(await service.get(lease.computerId)).toMatchObject({ state: "failed",
+    error: "The computer powered off but saving its disk failed. Its latest changes are only in the local disk on the data volume; any copy saved earlier in object storage is kept." });
   const again = await service.acquire("a", holder);
   expect(Buffer.from(await again.readFile("file")).toString()).toBe("recoverable");
   expect((await service.stop(again.computerId, { force: true })).state).toBe("stopped");
@@ -682,6 +685,82 @@ it("restores the backup over a host's newer local disk, whatever etag or stamp t
   await rm(stamp);
   await two.service.restoreBackup!("cmp_a", backup!.id);
   expect(await read()).toBe("backed up");
+});
+
+it("keeps aside a disk with unsaved changes when a backup is restored over it on its own host", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const bucket = new MemoryObjectStore({ now: f.now });
+  const one = await f.host("one", false, { store: bucket, retentionMs: week });
+  let lease = await one.service.acquire("a", holder);
+  await lease.writeFile("/home/user/notes", "backed up");
+  await lease.release();
+  one.mock.imageVersion = 2;
+  const { backup } = await one.service.update!("cmp_a");
+  lease = await one.service.acquire("a", holder);
+  await lease.writeFile("/home/user/notes", "only on host one");
+  await lease.release();
+  await one.service.stop("cmp_a", { snapshot: false });
+  await one.service.restoreBackup!("cmp_a", backup!.id);
+  // Asked for, the backup is the saved disk now; the disk it replaced is renamed aside, not deleted.
+  const folder = join(one.dataDir, "computers", "cmp_a");
+  const kept = (await readdir(folder)).filter(name => name.startsWith("unsaved-") && name.endsWith(".json"));
+  expect(kept).toHaveLength(1);
+  const files = new Map<string, string>(JSON.parse(await readFile(join(folder, kept[0]!), "utf8")));
+  expect(Buffer.from(files.get("/home/user/notes")!, "base64").toString()).toBe("only on host one");
+  lease = await one.service.acquire("a", holder);
+  expect(Buffer.from(await lease.readFile("/home/user/notes")).toString()).toBe("backed up");
+});
+
+it("does not let a host's own newer disk pass for a restored backup through an old-style stamp", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const bucket = new MemoryObjectStore({ now: f.now });
+  const one = await f.host("one", false, { store: bucket, retentionMs: week });
+  const two = await f.host("two", false, { store: bucket, retentionMs: week });
+  let lease = await one.service.acquire("a", holder);
+  await lease.writeFile("/home/user/notes", "backed up");
+  await lease.release();
+  one.mock.imageVersion = 2;
+  const { backup } = await one.service.update!("cmp_a");
+  lease = await one.service.acquire("a", holder);
+  await lease.writeFile("/home/user/notes", "CORRUPT");
+  await lease.release();
+  await one.service.stop("cmp_a", { snapshot: false });
+  // A stamp as servers before #17 wrote it, the etag alone: here the one the restored copy gets,
+  // as S3 gives the same bytes the same MD5 etag.
+  await writeFile(join(one.dataDir, "computers", "cmp_a", "mock-disk.json.etag"), "E1", { mode: 0o600 });
+  const restored = (await two.service.restoreBackup!("cmp_a", backup!.id)).lastSnapshot!.key;
+  const head = f.objects.head.bind(f.objects);
+  vi.spyOn(f.objects, "head").mockImplementation(async key => {
+    const info = await head(key);
+    return info && key === restored ? { ...info, etag: "E1" } : info;
+  });
+  lease = await one.service.acquire("a", holder);
+  expect(Buffer.from(await lease.readFile("/home/user/notes")).toString()).toBe("backed up");
+  await lease.release();
+  // Its stop saves the restored disk, not the one it replaced.
+  await one.service.stop("cmp_a");
+  const three = await f.host("three");
+  expect(Buffer.from(await (await three.service.acquire("a", holder)).readFile("/home/user/notes")).toString()).toBe("backed up");
+});
+
+it("does not boot a local disk in place of a current snapshot that cannot be found", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const one = await f.host("one");
+  const lease = await one.service.acquire("a", holder);
+  await lease.writeFile("/home/user/notes", "saved");
+  await lease.release();
+  const stopped = await one.service.stop(lease.computerId);
+  // As a server from before disk writers left it: no writer in the record, no markers beside the disk.
+  const record = (await f.docs.get<Record<string, unknown>>(keys.workspace, keys.computer(lease.computerId)))!;
+  const { diskWriter: _writer, ...legacy } = record.data;
+  await f.docs.put(keys.workspace, record.sk, legacy);
+  const folder = join(one.dataDir, "computers", lease.computerId);
+  for (const name of await readdir(folder)) if (!["mock-disk.json", "mock-disk.json.etag"].includes(name)) await rm(join(folder, name));
+  await f.objects.delete(stopped.lastSnapshot!.key);
+  await expect(one.service.acquire("a", holder)).rejects.toMatchObject({ code: "boot_failed", message: expect.stringContaining("The saved disk was not found.") });
 });
 
 it("refuses a backup that does not match its manifest and leaves nothing behind", async () => {
