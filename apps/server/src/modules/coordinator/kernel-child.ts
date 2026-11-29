@@ -4,8 +4,9 @@ import type { ComputerSpec, ExecOptions, ExecResult } from "@botyard/core";
 import { upgradeAlpineDisk } from "./chromium-upgrade.ts";
 import { copyImageSync, DiskError, killTools, prepareDisk } from "./disk.ts";
 import { createNetPolicy, filteredBackend, type NetPolicySpec } from "./netfilter.ts";
+import { randomBytes } from "node:crypto";
 import { open, rm } from "node:fs/promises";
-import { ExportError, guestFileLimit, monotonicMs, outputLimit, truncated } from "./provider.ts";
+import { ExportError, ImportError, guestFileLimit, monotonicMs, outputLimit, truncated } from "./provider.ts";
 
 export type ExecWireOptions = Omit<ExecOptions, "signal">;
 
@@ -14,6 +15,7 @@ export type Request =
   | { op: "exec"; command: string; options: ExecWireOptions }
   | { op: "read"; path: string }
   | { op: "export"; path: string; target: string; maxBytes: number; timeoutMs: number }
+  | { op: "import"; source: string; path: string; timeoutMs: number }
   | { op: "write"; path: string; content: Uint8Array | string }
   | { op: "sync"; path: string }
   | { op: "stats" }
@@ -206,6 +208,96 @@ async function exportGuestFile(path: string, target: string, maxBytes: number, t
   }
 }
 
+/**
+ * The guest side of `importGuestFile`. $1 is the target, $2 a random suffix. The bytes go to a new
+ * hidden file beside the target (noclobber: never an existing file, and the opened descriptor must be
+ * a regular file), which is then hard-linked to the target: a link never replaces a file, so the
+ * target appears complete or not at all. Exit 4: the target exists; any other failure is 3 or 5.
+ */
+const importScript = [
+  'set -C',
+  't="$1"; d="$(dirname -- "$t")"; p="$d/.botyard-load-$2"',
+  'mkdir -p -- "$d" || exit 3',
+  'if [ -e "$t" ] || [ -L "$t" ]; then exit 4; fi',
+  'exec 3>"$p" || exit 3',
+  '[ -f /proc/self/fd/3 ] || { rm -f -- "$p"; exit 3; }',
+  'cat >&3 || { rm -f -- "$p"; exit 5; }',
+  'exec 3>&-',
+  'ln -- "$p" "$t" 2>/dev/null; s=$?',
+  'rm -f -- "$p"',
+  'if [ $s -ne 0 ]; then if [ -e "$t" ] || [ -L "$t" ]; then exit 4; fi; exit 3; fi',
+].join("\n");
+
+/**
+ * Copies the host file `source` into a new guest file, for files too large to pass through memory:
+ * the reverse of exportGuestFile. Nothing is left at `path` when it fails.
+ */
+async function importGuestFile(source: string, path: string, timeoutMs: number, cancelSignal?: AbortSignal): Promise<{ bytes: number }> {
+  if (cancelSignal?.aborted) throw abortError(cancelSignal);
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = cancelSignal ? AbortSignal.any([timeoutSignal, cancelSignal]) : timeoutSignal;
+  const suffix = randomBytes(8).toString("hex");
+  const input = await open(source, "r");
+  let child: Subprocess | undefined;
+  const stop = () => child?.kill("SIGKILL");
+  let bytes = 0;
+  try {
+    child = await vm.spawn("sh", ["-c", importScript, "sh", path, suffix], { pty: false, signal });
+    signal.addEventListener("abort", stop, { once: true });
+    signal.throwIfAborted();
+    await Promise.all([child.stdout.cancel(), child.stderr.cancel()]);
+    const writer = child.stdin.getWriter();
+    const send = async () => {
+      try {
+        for await (const chunk of input.createReadStream({ autoClose: false, highWaterMark: 1024 * 1024 })) {
+          signal.throwIfAborted();
+          await writer.write(chunk as Buffer);
+          bytes += (chunk as Buffer).byteLength;
+        }
+        await writer.close();
+      } catch (error) {
+        // The guest script stopped reading: its exit code says why.
+        if ((error as { code?: string }).code !== "EPIPE" && !signal.aborted) throw error;
+      }
+    };
+    const [end] = await Promise.all([child.ended, send()]);
+    if (cancelSignal?.aborted) throw abortError(cancelSignal);
+    if (timeoutSignal.aborted) throw new ImportError("timeout");
+    if (end.type !== "exit" || end.code !== 0) throw new ImportError(end.type === "exit" && end.code === 4 ? "exists" : "unwritable");
+    return { bytes };
+  } catch (error) {
+    // A copy cut short (killed, timed out, or the host file unreadable) can leave the hidden file; never the
+    // target. The script must be gone before that file is removed: still running, it could open it again or
+    // link it once its input ends.
+    if (child) {
+      stop();
+      await Promise.race([child.ended.catch(() => {}), new Promise((resolve) => setTimeout(resolve, 10_000).unref())]);
+      await removePartial(path, suffix);
+    }
+    if (cancelSignal?.aborted) throw abortError(cancelSignal);
+    if (error instanceof ImportError) throw error;
+    throw new ImportError(timeoutSignal.aborted ? "timeout" : "unwritable");
+  } finally {
+    signal.removeEventListener("abort", stop);
+    await input.close().catch(() => {});
+    await child?.close();
+  }
+}
+
+async function removePartial(path: string, suffix: string): Promise<void> {
+  try {
+    const cleanup = await vm.spawn("sh", ["-c", 'rm -f -- "$(dirname -- "$1")/.botyard-load-$2"', "sh", path, suffix], { pty: false, signal: AbortSignal.timeout(10_000) });
+    try {
+      await Promise.all([cleanup.stdin.close(), cleanup.stdout.cancel(), cleanup.stderr.cancel()]);
+      await cleanup.ended;
+    } finally {
+      await cleanup.close();
+    }
+  } catch {
+    // The guest may be gone; its disk then keeps a hidden partial file the user can delete.
+  }
+}
+
 async function handle(request: Request & { id: number }, cancelSignal?: AbortSignal) {
   switch (request.op) {
     case "boot": {
@@ -244,6 +336,7 @@ async function handle(request: Request & { id: number }, cancelSignal?: AbortSig
     case "exec": return run(request.command, request.options, cancelSignal);
     case "read": return readGuestFile(request.path, cancelSignal);
     case "export": return exportGuestFile(request.path, request.target, request.maxBytes, request.timeoutMs, cancelSignal);
+    case "import": return importGuestFile(request.source, request.path, request.timeoutMs, cancelSignal);
     case "write": return writeGuestFile(request.path, request.content, cancelSignal);
   }
 }
@@ -307,7 +400,7 @@ process.on("message", async (message: (Request & { id: number }) | ControlMessag
     inflight.get(message.id)?.abort(new Error("The operation was aborted."));
     return;
   }
-  const cancellable = message.op === "exec" || message.op === "read" || message.op === "write" || message.op === "export";
+  const cancellable = message.op === "exec" || message.op === "read" || message.op === "write" || message.op === "export" || message.op === "import";
   const controller = cancellable ? new AbortController() : undefined;
   if (controller) inflight.set(message.id, controller);
   try {
@@ -315,7 +408,7 @@ process.on("message", async (message: (Request & { id: number }) | ControlMessag
     process.send?.({ id: message.id, value } satisfies Reply);
   } catch (error) {
     // Guest output, paths, environment and commands may contain secrets. DiskError and ExportError hold only safe messages.
-    const safe = error instanceof DiskError || error instanceof ExportError ? error.message
+    const safe = error instanceof DiskError || error instanceof ExportError || error instanceof ImportError ? error.message
       : message.op === "read"
         ? "Could not read the file. Choose a regular guest file up to 5 MiB that can be read within 10 seconds."
         : message.op === "write"

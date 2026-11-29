@@ -68,6 +68,14 @@ export interface Guest {
    * Rejects with an ExportError, leaving no file at `target`, when it cannot.
    */
   exportFile(path: string, target: string, options: { maxBytes: number; timeoutMs: number; signal?: AbortSignal }): Promise<{ bytes: number }>;
+  /**
+   * Copies the host file `source` of any size to a new regular guest file at `path`, creating its folder.
+   * The guest file appears only once it is complete and never replaces one. Rejects with an ImportError,
+   * leaving nothing at `path`, when it cannot. Optional: a provider without it cannot load large files.
+   * `keepFreeBytes`: where the file is staged on another machine (a remote runner), the free space that
+   * machine must keep once it has the file.
+   */
+  importFile?(source: string, path: string, options: { timeoutMs: number; signal?: AbortSignal; keepFreeBytes?: number }): Promise<{ bytes: number }>;
   /** Flush and copy a stable disk image for upload. */
   sync(copy: string): Promise<void>;
   /** Optional live resource telemetry (RSS MiB, allocated sparse disk bytes). */
@@ -128,6 +136,22 @@ export class ExportError extends Error {
   constructor(reason: keyof typeof exportFailures) {
     super(exportFailures[reason]);
     this.name = "ExportError";
+    this.reason = reason;
+  }
+}
+
+const importFailures = {
+  exists: "A file already exists at that path on the computer. Choose another path.",
+  timeout: "Copying the file into the computer took too long.",
+  unwritable: "Could not write the file on the computer. Choose a path in a folder the computer's user can write to, with room on its disk.",
+} as const;
+
+/** Why a file could not be copied into a guest. Like ExportError, the message holds no path or content. */
+export class ImportError extends Error {
+  readonly reason: keyof typeof importFailures;
+  constructor(reason: keyof typeof importFailures) {
+    super(importFailures[reason]);
+    this.name = "ImportError";
     this.reason = reason;
   }
 }

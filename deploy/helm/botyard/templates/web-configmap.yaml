@@ -90,6 +90,29 @@ data:
         client_max_body_size {{ $body.api | default "2m" }};
       }
 
+      # Library files are large (up to BOTYARD_LIBRARY_MAX_FILE_MIB): uploads and downloads stream
+      # through without buffering to nginx temp files, with long timeouts. Only the upload, the
+      # content and the download-link routes; other Library calls are ordinary API calls below.
+      location ~ ^/api/library(/[^/]+/content|/download/[^/]+)?$ {
+        # A download link's path is its credential: never write it to the access log.
+        if ($uri ~ ^/api/library/download/) { access_log off; }
+        proxy_pass {{ $server }};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $botyard_proto;
+        proxy_set_header Connection "";
+        {{- with $hsts }}
+        {{ . }}
+        {{- end }}
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        client_body_timeout 120s;
+        client_max_body_size {{ $body.library | default "20g" }};
+      }
+
       location /api/ {
         proxy_pass {{ $server }};
         proxy_http_version 1.1;

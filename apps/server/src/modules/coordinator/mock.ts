@@ -1,7 +1,7 @@
 import { copyFile, open, readFile, rename, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { CoordinatorError, type ComputerSpec, type ExecResult } from "@botyard/core";
-import { ExportError, guestFileLimit, outputLimit, truncated, type ComputerProvider, type Guest, type GuestStats } from "./provider.ts";
+import { ExportError, ImportError, guestFileLimit, outputLimit, truncated, type ComputerProvider, type Guest, type GuestStats } from "./provider.ts";
 
 /**
  * The mock's disk is a JSON list of [path, base64] pairs. Anything else at that
@@ -97,6 +97,17 @@ export class MockProvider implements ComputerProvider {
         const bytes = Buffer.from(value, "base64");
         if (bytes.byteLength > maxBytes) throw new ExportError("too_large");
         await writeFile(target, bytes, { mode: 0o600, flag: "wx" });
+        return { bytes: bytes.byteLength };
+      },
+      async importFile(source, path, { signal }) {
+        check();
+        signal?.throwIfAborted();
+        if (state.has(path)) throw new ImportError("exists");
+        const bytes = await readFile(source);
+        signal?.throwIfAborted();
+        check();
+        if (state.has(path)) throw new ImportError("exists");
+        state.set(path, bytes.toString("base64"));
         return { bytes: bytes.byteLength };
       },
       async exec(command, options) {

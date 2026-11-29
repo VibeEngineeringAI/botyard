@@ -34,6 +34,8 @@ export interface StoreFileOptions {
   maxBytes: number;
   contentType?: string;
   metadata?: Record<string, string>;
+  /** Stops the copy; the partial object is removed. */
+  signal?: AbortSignal;
 }
 
 /** A leased computer. The lease keeps the computer alive; release it when the work is done. */

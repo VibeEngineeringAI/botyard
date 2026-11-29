@@ -481,6 +481,8 @@ export const PUBLIC_ROUTES: readonly RegExp[] = [
   /^\/api\/auth\/(config|login|setup|exchange)$/,
   /^\/api\/auth\/oidc\/(start|callback)$/,
   /^\/hooks\//,
+  // A Library download link: its token is the authority (see api.ts [library]).
+  /^\/api\/library\/download\/[^/]+$/,
 ];
 
 /** Routes only an admin may call. `methods: "*"` means every method. Everything else needs any signed-in user. */

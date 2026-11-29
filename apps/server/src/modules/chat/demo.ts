@@ -127,7 +127,7 @@ function summariseResult(toolName: string, input: unknown, output: { type: strin
     if (stderr) text += `\n\nIt also wrote to stderr: ${clip(stderr, 200)}`;
     return text;
   }
-  if (["register_mcp_server", "install_marketplace_item"].includes(toolName) && value && typeof value === "object" && typeof value.message === "string") {
+  if (["register_mcp_server", "install_marketplace_item", "library_send"].includes(toolName) && value && typeof value === "object" && typeof value.message === "string") {
     return value.message;
   }
   if (["create_skill", "create_routine", "create_webhook"].includes(toolName) && value && typeof value === "object") {

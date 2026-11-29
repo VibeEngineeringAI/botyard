@@ -37,6 +37,7 @@ function makeRunner(options: {
   maxConcurrent?: number;
   shutdownPoweroffMs?: number;
   detachGraceMs?: number;
+  statfs?: (path: string) => Promise<{ bavail: number; bsize: number }>;
 }) {
   const runner = createRunnerApp({
     hostId: options.hostId ?? "runner-test-1",
@@ -46,6 +47,7 @@ function makeRunner(options: {
     ...(options.maxConcurrent !== undefined ? { maxConcurrent: options.maxConcurrent } : {}),
     ...(options.shutdownPoweroffMs !== undefined ? { shutdownPoweroffMs: options.shutdownPoweroffMs } : {}),
     ...(options.detachGraceMs !== undefined ? { detachGraceMs: options.detachGraceMs } : {}),
+    ...(options.statfs ? { statfs: options.statfs } : {}),
     log: () => {},
   });
   runners.push(runner);
@@ -2433,5 +2435,113 @@ describe("runner-server guest lifetime across API restarts and failed stops", ()
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+it("copies a host file into a remote guest through its runner, never over an existing file", async () => {
+  const dataDir = await makeTempDir();
+  const runner = makeRunner({ dataDir, hostId: "runner-a", maxConcurrent: 1 });
+  const remote = new RemoteComputerProvider({
+    urls: ["http://runner-a.local"], token: TEST_TOKEN, name: "mock", exitPollMs: 60_000,
+    fetch: async (input, init) => runner.app.fetch(new Request(input, init)),
+  });
+  const guest = await remote.boot(TEST_SPEC, "/ignored/data.img", new AbortController().signal, { computerId: "cmp_load", hostId: "runner-a", ownerSession: "sess-1" });
+  const source = join(await makeTempDir(), "source.bin");
+  const bytes = new Uint8Array(200_000).map((_, i) => (i * 5) & 0xff);
+  await writeFile(source, bytes);
+
+  expect(await guest.importFile!(source, "/home/user/in ü.bin", { timeoutMs: 30_000 })).toEqual({ bytes: bytes.length });
+  expect(Buffer.from(await guest.readFile("/home/user/in ü.bin")).equals(Buffer.from(bytes))).toBe(true);
+  await expect(guest.importFile!(source, "/home/user/in ü.bin", { timeoutMs: 30_000 })).rejects.toMatchObject({ name: "ImportError", reason: "exists" });
+  // The runner keeps no copy, and the guest is still there.
+  expect((await readdir(join(dataDir, "computers", "cmp_load"))).filter((name) => name.includes("file-import"))).toEqual([]);
+  expect((await guest.exec("echo ok", { timeoutMs: 5_000 })).stdout).toBe("ok\n");
+  await guest.kill();
+});
+
+describe("file imports through a runner", () => {
+  /**
+   * A remote guest whose file/import requests pass through `tamper` on their way to the runner, which
+   * may change their headers or body.
+   */
+  async function setup(tamper: (headers: Headers) => ReadableStream<Uint8Array> | undefined = () => undefined, statfsFree?: number) {
+    const dataDir = await makeTempDir();
+    const runner = makeRunner({
+      dataDir, hostId: "runner-a", maxConcurrent: 1,
+      ...(statfsFree !== undefined ? { statfs: async () => ({ bavail: statfsFree, bsize: 1 }) } : {}),
+    });
+    const remote = new RemoteComputerProvider({
+      urls: ["http://runner-a.local"], token: TEST_TOKEN, name: "mock", exitPollMs: 60_000,
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        if (!request.url.endsWith("/file/import")) return runner.app.fetch(request);
+        const headers = new Headers(request.headers);
+        const body = tamper(headers);
+        if (!body) return runner.app.fetch(new Request(request, { headers }));
+        await request.body?.cancel();
+        return runner.app.fetch(new Request(request.url, { method: "POST", headers, body, signal: request.signal, duplex: "half" } as RequestInit));
+      },
+    });
+    const guest = await remote.boot(TEST_SPEC, "/ignored/data.img", new AbortController().signal, { computerId: "cmp_load", hostId: "runner-a", ownerSession: "sess-1" });
+    const source = join(await makeTempDir(), "source.bin");
+    await writeFile(source, new Uint8Array(1000).fill(7));
+    const staged = async () => (await readdir(join(dataDir, "computers", "cmp_load"))).filter((name) => name.includes("file-import"));
+    const alive = async () => (await guest.exec("echo ok", { timeoutMs: 5_000 })).stdout === "ok\n";
+    return { guest, source, staged, alive };
+  }
+  const hanging = (first: Uint8Array) => new ReadableStream<Uint8Array>({ start: (c) => c.enqueue(first) });
+
+  it("refuses a body that is not the size announced, and keeps nothing", async () => {
+    let body = new Uint8Array(999);
+    const { guest, source, staged, alive } = await setup(() => new Blob([body]).stream());
+    await expect(guest.importFile!(source, "/home/user/a.bin", { timeoutMs: 30_000 })).rejects.toThrow("The file is smaller than x-botyard-bytes.");
+    body = new Uint8Array(1001);
+    await expect(guest.importFile!(source, "/home/user/a.bin", { timeoutMs: 30_000 })).rejects.toThrow("The file is larger than x-botyard-bytes.");
+    await expect(guest.readFile("/home/user/a.bin")).rejects.toThrow();
+    expect(await staged()).toEqual([]);
+    expect(await alive()).toBe(true);
+  });
+
+  it("answers import_timeout when the file does not arrive in time", async () => {
+    const { guest, source, staged, alive } = await setup((headers) => {
+      headers.set("x-botyard-timeout-ms", "100");
+      return hanging(new Uint8Array(10));
+    });
+    await expect(guest.importFile!(source, "/home/user/a.bin", { timeoutMs: 30_000 })).rejects.toMatchObject({
+      name: "ImportError", reason: "timeout", message: "Copying the file into the computer took too long.",
+    });
+    expect(await staged()).toEqual([]);
+    expect(await alive()).toBe(true);
+  });
+
+  it("stops and keeps nothing when the server gives up on the copy", async () => {
+    const { guest, source, staged, alive } = await setup(() => hanging(new Uint8Array(10)));
+    const stop = new AbortController();
+    setTimeout(() => stop.abort(new Error("stopped")), 100);
+    await expect(guest.importFile!(source, "/home/user/a.bin", { timeoutMs: 30_000, signal: stop.signal })).rejects.toThrow();
+    await vi.waitFor(async () => expect(await staged()).toEqual([]));
+    await expect(guest.readFile("/home/user/a.bin")).rejects.toThrow();
+    expect(await alive()).toBe(true);
+  });
+
+  it("refuses a file that would leave the runner's volume below the server's floor", async () => {
+    const { guest, source, staged } = await setup(undefined, 1_000_000);
+    await expect(guest.importFile!(source, "/home/user/a.bin", { timeoutMs: 30_000, keepFreeBytes: 999_500 })).rejects.toMatchObject({
+      name: "CoordinatorError", code: "capacity", message: expect.stringContaining("disk space left"),
+    });
+    expect(await staged()).toEqual([]);
+    expect(await guest.importFile!(source, "/home/user/a.bin", { timeoutMs: 30_000, keepFreeBytes: 900_000 })).toEqual({ bytes: 1000 });
+  });
+
+  it("removes staging files an earlier runner left, and nothing else", async () => {
+    const dataDir = await makeTempDir();
+    const dir = join(dataDir, "computers", "cmp_old");
+    await mkdir(dir, { recursive: true });
+    for (const name of ["data.img", "data.img.stamp", "data.img.file-import-0123456789abcdef", "data.img.file-export-fedcba9876543210", "data.img.import-0123456789abcdef"]) {
+      await writeFile(join(dir, name), "x");
+    }
+    const runner = makeRunner({ dataDir });
+    expect(await runner.stagingSwept).toBe(2);
+    expect((await readdir(dir)).sort()).toEqual(["data.img", "data.img.import-0123456789abcdef", "data.img.stamp"]);
   });
 });

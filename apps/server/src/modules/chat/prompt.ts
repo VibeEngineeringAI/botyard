@@ -1,5 +1,5 @@
 import type { Experimental_DownloadFunction, UIMessage } from "ai";
-import type { Bot, Conversation, InstalledSkill, Message } from "@botyard/core";
+import type { Bot, Conversation, InstalledSkill, Message, PublicDestination } from "@botyard/core";
 import { messageText } from "./store.ts";
 import { promptJson } from "./attachmentCost.ts";
 
@@ -36,6 +36,8 @@ export interface PromptInput {
    * the bot, so it asks what it is for. Otherwise it only knows it is unfinished.
    */
   firstRun?: "guided" | "waiting";
+  /** Where Library files can be sent, when the turn has the Library tools. */
+  destinations?: PublicDestination[];
 }
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -166,6 +168,7 @@ export function systemPrompt(input: PromptInput): string {
   if (input.toolNames.includes("show_html")) {
     lines.push("- show_html: show a chart, table, diagram or mockup as a page in the chat. Static HTML, CSS and inline SVG only: scripts and network requests do not work in it.");
   }
+  if (input.toolNames.includes("library_list")) lines.push(...libraryGuidance(input));
   const setup = ["create_skill", "create_routine", "create_webhook", "register_mcp_server", "install_marketplace_item"].filter((name) => input.toolNames.includes(name));
   if (setup.length) {
     lines.push(
@@ -186,6 +189,33 @@ export function systemPrompt(input: PromptInput): string {
   for (const note of input.notes) lines.push(`- Note: ${note}`);
   if (input.computer?.network) lines.push("", ...mediaGuidance(input.computer));
   return lines.join("\n");
+}
+
+/** How files get from a bot's computer to the services the user connected. */
+function libraryGuidance(input: PromptInput): string[] {
+  const computer = input.toolNames.includes("library_save");
+  const lines = [
+    `- library_list, library_send${computer ? ", library_save, library_load" : ""}: the user's Library, their own store of files in Botyard. Files stay there for a limited time unless the user pins them.` +
+      (computer ? " library_save copies a file of any size from your computer into it; library_load copies one back onto your computer." : ""),
+    "  Connected services (a media server, say) cannot read your computer's files. To get files to one:" +
+      (computer ? " download or make them on your computer, library_save each one," : " find them with library_list,") +
+      " library_send each to a destination, then do what the result's `next` says (for example, call that connection's scan tool). Say where each file went." +
+      (computer ? " Call library_send only once library_save has returned, never in the same step: a send that needs approval is refused while its file is not in the Library yet." : ""),
+  ];
+  const destinations = input.destinations ?? [];
+  if (!destinations.length) {
+    lines.push("  No destinations are set up for this user, so files cannot be sent anywhere yet; an admin adds them.");
+    return lines;
+  }
+  lines.push("  Destinations:");
+  for (const d of destinations) {
+    const folders = d.folders.length
+      ? ` Folders: ${d.folders.join(", ")}${d.subfolders ? " (or a new folder below one, e.g. \"" + d.folders[0] + "/<Show name>/Season 01\")" : ""}.`
+      : " Files go in its main folder (no folder).";
+    const approval = d.requireApproval ? (input.unattended ? " Sends need the user's approval, so they are denied in this run." : " Each send needs the user's approval.") : "";
+    lines.push(`  - ${d.name} (id: ${d.id})${d.description ? `: ${d.description}` : ""}.${folders}${d.connection ? ` Works with the ${d.connection} connection.` : ""}${approval}`);
+  }
+  return lines;
 }
 
 /**

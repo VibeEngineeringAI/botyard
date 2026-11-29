@@ -63,6 +63,7 @@
  * ws#default                 custom-item#<itemId>        CustomItemRecord: a tool server a bot added to the catalog from a chat
  * library#<ownerId>          file#<fileId>               LibraryFile
  * library#<ownerId>          usage                       { bytes, files }: the owner's total, kept in step with the files (quota)
+ * library#<ownerId>          pending#<fileId>            an upload in progress
  * library#sweep              due#<expiresAt>#<ownerId>#<fileId>   index of unpinned files by expiry, for the retention sweep
  * queue#<name>               job#<jobId>                 Job
  * queue#<name>               due#<availableAt>#<jobId>   index of jobs waiting to run
@@ -201,6 +202,8 @@ export const keys = {
   library: (ownerId: string) => `library#${ownerId}`,
   libraryFile: (fileId: string) => `file#${fileId}`,
   libraryUsage: "usage",
+  /** An upload in progress (removed on commit; the sweep reaps abandoned ones). */
+  libraryPending: (fileId: string) => `pending#${fileId}`,
   librarySweep: "library#sweep",
   libraryDue: (expiresAt: number, ownerId: string, fileId: string) => `due#${String(expiresAt).padStart(15, "0")}#${ownerId}#${fileId}`,
   libraryObject: (ownerId: string, fileId: string) => `library/${ownerId}/${fileId}`,

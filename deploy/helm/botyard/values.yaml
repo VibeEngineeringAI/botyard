@@ -394,6 +394,8 @@ web:
   maxBodySize:
     api: 2m
     hooks: 2m
+    # Library uploads (POST /api/library). Keep it at least BOTYARD_LIBRARY_MAX_FILE_MIB.
+    library: 20g
   # Proxies in front of the web pod (your ingress controller) whose X-Forwarded-For is believed,
   # so rate limits see real client addresses. The default covers the usual pod networks; narrow
   # it to your ingress controller's pod range, and enable networkPolicy so only the controller

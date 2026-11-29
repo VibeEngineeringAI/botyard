@@ -764,6 +764,8 @@ export type PublicDestination = Omit<FileDestination, "folder" | "http">;
 /** Where a sent file went. */
 export interface LibrarySendResult {
   destination: string;
+  /** The destination's display name. */
+  destinationName: string;
   /** Path relative to the destination's root, e.g. "shows/Danny Go!/Season 01/Episode 01.mp4". */
   path: string;
   bytes: number;

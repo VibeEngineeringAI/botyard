@@ -8,7 +8,7 @@
  * - Every /api route needs a signed-in user: a session cookie (browsers) or `Authorization: Bearer <session token>`
  *   (desktop and mobile apps). The server's BOTYARD_API_TOKEN, when set, is also accepted as a bearer and acts as an admin
  *   (for scripts). Public exceptions: /api/health, /api/auth/config, /api/auth/login, /api/auth/setup,
- *   /api/auth/oidc/*, /api/auth/exchange, and /hooks/*.
+ *   /api/auth/oidc/*, /api/auth/exchange, /api/library/download/:token, and /hooks/*.
  * - Two roles (see management.ts). Routes marked [admin] answer 403 `forbidden` to members. Members also get reduced
  *   shapes wherever models could show: bots as `MemberBot`, messages and the chat stream without model, provider, token
  *   or routing metadata, and no admin-only live events.
@@ -210,6 +210,10 @@
  *   POST   /api/library?name=<file name>             raw body, Content-Type kept -> LibraryFile   (201; 413 `too_large`, 507 `quota_exceeded`)
  *   GET    /api/library/:id                          -> LibraryFile
  *   GET    /api/library/:id/content                  -> the bytes (Range supported; Content-Disposition attachment)
+ *   POST   /api/library/:id/link                     -> LibraryLink   (a download link that works without a session, for apps signed in
+ *                                                       with a bearer token: opened in the system browser instead of read into memory)
+ *   GET    /api/library/download/:token              -> the bytes, as /content   (public; the token is the authority: it names one file
+ *                                                       of one owner, expires after a few minutes, and stops working once the file is gone)
  *   PATCH  /api/library/:id          LibraryPatch    -> LibraryFile   (rename, pin or unpin; unpinning sets a fresh expiry)
  *   DELETE /api/library/:id                          -> { ok: true }
  *   POST   /api/library/:id/send     LibrarySend     -> LibrarySendResult   (403 `forbidden` for a destination the person may not use;
@@ -452,6 +456,12 @@ export const LibrarySend = z.object({
   name: LibraryFile.shape.name.optional(),
 });
 export type LibrarySend = z.infer<typeof LibrarySend>;
+
+export interface LibraryLink {
+  /** Absolute URL. */
+  url: string;
+  expiresAt: number;
+}
 
 export interface LibraryUsage {
   bytes: number;

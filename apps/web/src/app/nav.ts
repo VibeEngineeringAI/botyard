@@ -1,5 +1,6 @@
 import type { ComponentType } from "react";
 import { Icon } from "../ui/index.ts";
+import { LibraryIcon } from "../ui/libraryIcons.tsx";
 import { ModelsIcon, UsageIcon } from "../ui/modelIcons.tsx";
 
 /**
@@ -21,6 +22,7 @@ export const sections = [
   { to: "/chats", label: "Chats", icon: Icon.Chats, tab: true },
   { to: "/computers", label: "Computers", icon: Icon.Computers, tab: true },
   { to: "/routines", label: "Routines", icon: Icon.Routines, tab: true },
+  { to: "/library", label: "Library", icon: LibraryIcon, tab: false },
   { to: "/marketplace", label: "Marketplace", icon: Icon.Marketplace, tab: false },
   { to: "/models", label: "Models", icon: ModelsIcon, tab: false, adminOnly: true },
   { to: "/usage", label: "Usage", icon: UsageIcon, tab: false, adminOnly: true },
@@ -34,6 +36,7 @@ export const accountSection = { to: "/account", label: "Account", icon: Icon.Use
 
 /** Listed on the phone "More" page. Webhooks has no rail slot; it is reached from Routines and More. */
 export const moreSections = [
+  { to: "/library", label: "Library", icon: LibraryIcon },
   { to: "/webhooks", label: "Webhooks", icon: Icon.Webhooks },
   { to: "/marketplace", label: "Marketplace", icon: Icon.Marketplace },
   { to: "/models", label: "Models", icon: ModelsIcon, adminOnly: true },
