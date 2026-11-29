@@ -30,7 +30,8 @@ import { ChoiceContext, choiceAnswers, choicesIn, type ChoiceState } from "./cho
 import { Composer } from "./Composer.tsx";
 import { messageHistoryOptions, useBots, useComputersByBot, useConversation } from "./hooks.ts";
 import { handoffResultOf, MessageView, Thinking } from "./MessageView.tsx";
-import { DirectPanel, GroupPanel } from "./SidePanel.tsx";
+import { DirectPanel, GroupPanel, type SidePanelTab } from "./SidePanel.tsx";
+import { TakeoverActionContext } from "./TakeoverCard.tsx";
 import { pendingLabel, streamingRowId, type PendingMessage } from "./steer.ts";
 import { TurnAnnouncements } from "./TurnAnnouncements.tsx";
 import { ThreadScroller } from "./Thread.tsx";
@@ -138,6 +139,8 @@ function Thread({
 }) {
   const wide = useMediaQuery(BREAKPOINTS.wide);
   const [panelOpen, setPanelOpen] = useState(false);
+  const [panelTab, setPanelTab] = useState<SidePanelTab>("details");
+  const [pendingConsent, setPendingConsent] = useState<{ expectedOrigin?: string; expectedTargetId?: string; autoTake?: boolean } | undefined>(undefined);
   const computers = useComputersByBot();
   const { chat, historyQuery, messages, pending, working, answering, assumed, busy, liveFinished, error, send, retry, stop, retrySend, discardSend, respondToApproval } = useConversationChat(conversation.id);
   // Not before the server has answered for the conversation: it may since have been closed to this person.
@@ -199,10 +202,49 @@ function Thread({
   const directComputer = directBot ? computers.byBot.get(directBot.id) : undefined;
   // `||`: a direct chat nobody named is stored with an empty title.
   const title = isGroup ? conversation.title || "Group chat" : directBot?.name || conversation.title || "Chat";
+  const groupBrowserBots = isGroup
+    ? members.filter((b) => !b.archived && b.computer.enabled && (b.computer.browser?.profile !== "bot" || mayManage(b.createdBy)))
+    : [];
+  const canTakeControl = !readOnly && !archivedBot && !closedGroup && !groupArchived && (
+    directBot
+      ? (!directBot.computer.browser || directBot.computer.browser.profile !== "bot" || mayManage(directBot.createdBy))
+      : groupBrowserBots.length > 0
+  );
+  const takeoverAction = useMemo(
+    () => ({
+      canTakeControl,
+      openBrowserTakeover: (binding: { expectedOrigin?: string; expectedTargetId?: string }) => {
+        setPendingConsent({ ...binding, autoTake: true });
+        setPanelTab("browser");
+        setPanelOpen(true);
+      },
+    }),
+    [canTakeControl],
+  );
   const panel = directBot ? (
-    <DirectPanel bot={directBot} computer={directComputer} computerLoading={computers.isPending} conversationId={conversation.id} />
+    <DirectPanel
+      bot={directBot}
+      computer={directComputer}
+      computerLoading={computers.isPending}
+      conversationId={conversation.id}
+      activeTab={panelTab}
+      onTabChange={setPanelTab}
+      canTakeControl={canTakeControl}
+      pendingConsent={pendingConsent}
+      onClearConsent={() => setPendingConsent(undefined)}
+    />
   ) : isGroup ? (
-    <GroupPanel conversation={conversation} bots={bots} botsKnown={botsLookup.known} computersByBot={computers.byBot} />
+    <GroupPanel
+      conversation={conversation}
+      bots={bots}
+      botsKnown={botsLookup.known}
+      computersByBot={computers.byBot}
+      activeTab={panelTab}
+      onTabChange={setPanelTab}
+      canTakeControl={canTakeControl}
+      pendingConsent={pendingConsent}
+      onClearConsent={() => setPendingConsent(undefined)}
+    />
   ) : null;
 
   const lastLive = chat.messages[chat.messages.length - 1];
@@ -307,6 +349,7 @@ function Thread({
         ) : (
           <FocusHandoffContext.Provider value={handFocus}>
           <RetryMessageContext.Provider value={historyQuery.retryPageOf}>
+          <TakeoverActionContext.Provider value={takeoverAction}>
           <ChoiceContext.Provider value={choiceState}>
           <TurnAnnouncements history={historyQuery.history} live={lastLive} finished={liveFinished} bots={bots} fallbackBotId={directBot?.id} />
           <ThreadScroller
@@ -402,6 +445,7 @@ function Thread({
             )}
           </ThreadScroller>
           </ChoiceContext.Provider>
+          </TakeoverActionContext.Provider>
           </RetryMessageContext.Provider>
           </FocusHandoffContext.Provider>
         )}

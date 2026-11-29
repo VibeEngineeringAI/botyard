@@ -22,6 +22,7 @@ import {
 import {
   CompactionSettings,
   MAX_CONVERSATION_BOTS,
+  computerIdForBot,
   keys,
   mayManage,
   mayMessage,
@@ -118,6 +119,7 @@ import {
   type WaitingMessage,
 } from "./store.ts";
 import { computerTools, connectMcp, LeaseManager, messageableBots, messageBotTool, notAllowedToMessage, skillTools, ToolError, withPlainErrors, type MessageBotResult } from "./tools.ts";
+import { browserTools, TAKEOVER_TOOL, type UnattendedTakeoverHook } from "./browser-tools.ts";
 
 export interface ChatOptions {
   /** Used for model providers and MCP servers (tests pass an in-process fetch). */
@@ -143,6 +145,8 @@ export interface ChatOptions {
   resolveDecision?: RouterOptions["resolveDecision"];
   /** How long the complexity judge may take before the heuristic is used alone. */
   judgeTimeoutMs?: number;
+  /** Optional hook when an unattended run calls `request_human_takeover` (unified pause/notification pipeline). */
+  onUnattendedTakeover?: UnattendedTakeoverHook;
   /**
    * Ask the judge about short requests that score simple. The answer waits for the judge, so this is
    * off unless set here or with BOTYARD_COMPLEXITY_JUDGE=1 (see `judgesShortPhrases`).
@@ -333,7 +337,7 @@ export class NotDeliveredError extends ToolError {}
 
 export class ChatEngine {
   readonly ctx: AppContext;
-  readonly options: Required<Omit<ChatOptions, "fetch" | "resolveModel" | "resolveDecision">> & Pick<ChatOptions, "fetch" | "resolveModel" | "resolveDecision">;
+  readonly options: Required<Omit<ChatOptions, "fetch" | "resolveModel" | "resolveDecision" | "onUnattendedTakeover">> & Pick<ChatOptions, "fetch" | "resolveModel" | "resolveDecision" | "onUnattendedTakeover">;
   /** The `TextModel` service published at `ctx.services.text`. */
   readonly text: TextModel;
   private readonly inflight = new Set<Promise<unknown>>();
@@ -359,6 +363,7 @@ export class ChatEngine {
       ...(options.fetch ? { fetch: options.fetch } : {}),
       ...(options.resolveModel ? { resolveModel: options.resolveModel } : {}),
       ...(options.resolveDecision ? { resolveDecision: options.resolveDecision } : {}),
+      ...(options.onUnattendedTakeover ? { onUnattendedTakeover: options.onUnattendedTakeover } : {}),
     };
     this.text = { generate: (request) => this.generate(request), estimateTokens };
   }
@@ -468,6 +473,16 @@ export class ChatEngine {
     if (!decision) return undefined;
     this.trackQuiet(recordDecision(this.ctx, decision));
     return decision.id;
+  }
+
+  /** Checks whether the bot's configured chat model candidates accept image inputs. */
+  async supportsImages(bot: Bot): Promise<boolean> {
+    try {
+      const plan = await planFor(this.ctx, bot, "chat", "standard");
+      return plan.candidates.length === 0 || plan.candidates.some((c) => c.supports?.images !== false);
+    } catch {
+      return false;
+    }
   }
 
   /** Background work that already handles its own errors. */
@@ -664,6 +679,8 @@ export class ChatEngine {
       Object.assign(tools, withPlainErrors(creationTools(ctx, bot, request.viewer)));
     }
     const lease = computerOn ? new LeaseManager(ctx, coordinator!, bot.id, `chat:${conversation.id}`, this.options.heartbeatMs, conversation.title ? { holderLabel: conversation.title } : {}) : null;
+    let preemptedBy: { by: string; epoch: number } | undefined;
+    let unsubPreempt: (() => void) | undefined;
     if (lease) {
       Object.assign(tools, withPlainErrors(computerTools(lease)));
       if (conversation.kind !== "bot-dm") {
@@ -700,6 +717,7 @@ export class ChatEngine {
     notes.push(...mcp.notes);
 
     const cleanup = async () => {
+      unsubPreempt?.();
       await lease?.release();
       await mcp.close();
     };
@@ -750,6 +768,42 @@ export class ChatEngine {
       const turnCandidates: Candidate[] = [...first.candidates, ...(firstTask === "chat" && hasTools ? (await planOf("tool-use")).candidates : [])];
       const window = smallestWindow(turnCandidates);
 
+      // Register browser tools stably whenever the bot's computer is enabled and the coordinator supports live screens
+      // (never toggled by whether Chromium is currently running or a takeover is active).
+      if (lease && coordinator?.screens) {
+        const supportsVision = turnCandidates.length === 0 || turnCandidates.some((c) => c.supports?.images !== false);
+        // Only grant persistent `bot` browser profile to the bot's creator/admin in direct or unattended runs;
+        // non-managers and group chats always get an ephemeral per-conversation BrowserContext!
+        const wantsBotProfile = bot.computer.browser?.profile === "bot";
+        const canUseBotProfile = wantsBotProfile
+          && (conversation.kind === "direct" || request.mode === "unattended")
+          && (!request.viewer || mayManage(request.viewer, bot.createdBy));
+        const effectiveProfile = canUseBotProfile ? "bot" as const : "conversation" as const;
+        const computerId = computerIdForBot(bot.id);
+        unsubPreempt = coordinator.screens?.onPreempt?.(computerId, conversation.id, (info) => {
+          preemptedBy = info;
+        });
+        Object.assign(tools, withPlainErrors(browserTools({
+          ctx,
+          coordinator,
+          lease,
+          bot,
+          conversationId: conversation.id,
+          profile: effectiveProfile,
+          unattended: request.mode === "unattended",
+          supportsVision,
+          onHumanTakeoverDetected: (info) => { preemptedBy = info; },
+          ...(this.options.onUnattendedTakeover ? { onUnattendedTakeover: this.options.onUnattendedTakeover } : {}),
+        })));
+      }
+      const effectiveToolNames = Object.keys(tools);
+      const effectiveApprovalTools = [...new Set([...bot.requireApprovalFor, ...ALWAYS_APPROVED])].filter((name) => name in tools);
+      for (const name of effectiveApprovalTools) {
+        if (!(name in toolApproval)) {
+          toolApproval[name] = request.mode === "unattended" ? ({ type: "denied", reason: UNATTENDED_DENIAL } as const) : ("user-approval" as const);
+        }
+      }
+
 
       const demo: DemoContext = {
         botName: bot.name,
@@ -763,8 +817,8 @@ export class ChatEngine {
         members,
         messageable,
         skills,
-        toolNames,
-        approvalTools,
+        toolNames: effectiveToolNames,
+        approvalTools: effectiveApprovalTools,
         notes,
         unattended: request.mode === "unattended",
         computer: lease ? bot.computer : null,
@@ -904,14 +958,23 @@ export class ChatEngine {
         return since >= maxSteps;
       };
 
+      const humanTookControl: StopCondition<ToolSet> = () => {
+        if (preemptedBy) return true;
+        if (lease && coordinator?.screens?.isHumanControlled(computerIdForBot(bot.id), conversation.id)) {
+          preemptedBy = { by: "A person", epoch: coordinator.screens.currentEpoch(computerIdForBot(bot.id), conversation.id) };
+          return true;
+        }
+        return false;
+      };
+      const hasAnyTools = effectiveToolNames.length > 0;
       const result = streamText({
         model,
         instructions: system,
         messages,
-        ...(hasTools ? { tools, toolApproval } : {}),
+        ...(hasAnyTools ? { tools, toolApproval } : {}),
         ...(steering ? { experimental_steering: steering, onStepEnd: takeWaiting } : {}),
-        // Offering choices hands the turn to the user.
-        stopWhen: [outOfSteps, hasToolCall(CHOICES_TOOL)],
+        // Offering choices, requesting human takeover, or a human preempting the browser ends the turn.
+        stopWhen: [outOfSteps, hasToolCall(CHOICES_TOOL), hasToolCall(TAKEOVER_TOOL), humanTookControl],
         // Failover replaces the SDK's retries: a failing model is skipped, not retried.
         maxRetries: 0,
         // The server never fetches a link for the model (prompt.ts).
@@ -1034,6 +1097,12 @@ export class ChatEngine {
           parts.push({
             type: "data-botyard-status",
             data: { incomplete: true, reason: aborted ? "aborted" : "error", ...(error ? { error, category: category ?? "error" } : {}) },
+          });
+        }
+        if (preemptedBy) {
+          parts.push({
+            type: "data-takeover",
+            data: { by: preemptedBy.by, epoch: preemptedBy.epoch, message: `${preemptedBy.by} took control of the browser.` },
           });
         }
         if (hasPendingApproval(parts)) {

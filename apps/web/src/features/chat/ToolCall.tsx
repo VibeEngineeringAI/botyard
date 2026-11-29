@@ -11,6 +11,7 @@ import { redactForDisplay } from "./redact.ts";
 import { IntegrationResult, LookupBlock, WebhookAddress } from "./integrations.tsx";
 import { LibraryToolBlock } from "./libraryTools.tsx";
 import { parseSharedFile, SharedFile } from "./SharedFile.tsx";
+import { TakeoverCard } from "./TakeoverCard.tsx";
 import { StatusBadge, ToolBlock, verb } from "./toolBlock.tsx";
 import { num, splitMcpName, str, toolStatus, type ToolView } from "./tools.ts";
 
@@ -62,9 +63,62 @@ export function ToolCall({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
     }
     case "html":
       return <HtmlFrame view={view} />;
+    case "takeover":
+      return <TakeoverCard view={view} botName={ctx.bot?.name} />;
+    case "browser":
+      return <BrowserToolBlock view={view} ctx={ctx} />;
     default:
       return <GenericBlock view={view} />;
   }
+}
+
+function BrowserToolBlock({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
+  const status = toolStatus(view);
+  const out = (view.output && typeof view.output === "object" ? view.output : {}) as Record<string, unknown>;
+  const shot = out.shot && typeof out.shot === "object" ? (out.shot as { id?: unknown; w?: unknown; h?: unknown }) : undefined;
+  const shotId = typeof shot?.id === "string" && /^img_[0-9a-hjkmnp-tv-z]{26}$/.test(shot.id) ? shot.id : undefined;
+  const url = str(out.url) ?? str(view.input.url);
+  const title = str(out.title);
+  const text = str(out.text) ?? str(out.message) ?? str(out.preview);
+  const action = view.name.replace(/^browser_/, "");
+  return (
+    <ToolBlock
+      label={`Browser tool: ${action}`}
+      icon={<Icon.Monitor size={16} />}
+      title={
+        <>
+          Browser · <span className="font-mono">{action}</span>
+          {url && (
+            <>
+              {" "}
+              <span className="font-mono text-subtle">{url.length > 60 ? `${url.slice(0, 60)}…` : url}</span>
+            </>
+          )}
+        </>
+      }
+      status={<StatusBadge status={status} />}
+      defaultOpen={status === "error" || Boolean(shotId)}
+    >
+      <div className="flex flex-col gap-2 bg-sunken p-3">
+        {title && <div className="text-[12px] font-medium text-ink">{title}</div>}
+        {shotId && ctx.conversationId && (
+          <ComputerImage
+            key={`${ctx.conversationId}/${shotId}`}
+            conversationId={ctx.conversationId}
+            imageId={shotId}
+            alt={title ? `Browser screenshot: ${title}` : "Browser screenshot"}
+            width={num(shot?.w)}
+            height={num(shot?.h)}
+          />
+        )}
+        {(view.errorText || text) && (
+          <pre className={cn("m-0 max-h-[240px] overflow-auto whitespace-pre-wrap break-words font-mono text-[12px] leading-[1.5]", status === "error" ? "text-danger" : "text-ink")}>
+            {view.errorText ?? text}
+          </pre>
+        )}
+      </div>
+    </ToolBlock>
+  );
 }
 
 interface ExecLike {

@@ -88,6 +88,14 @@ export const ComputerSpec = z.object({
   diskMiB: z.number().int().min(64).max(65_536).default(DEFAULT_COMPUTER_DISK_MIB),
   distro: z.enum(["alpine", "debian", "none"]).default("alpine"),
   network: z.boolean().default(true),
+  /**
+   * Browser profile scope when the bot uses the built-in browser tools:
+   * - `conversation` (default): ephemeral in-memory BrowserContext per conversation (no cookies persisted).
+   * - `bot`: shared persistent profile at `/data/browser/profile` on the computer's data disk (opt-in by manager).
+   */
+  browser: z.object({
+    profile: z.enum(["conversation", "bot"]).default("conversation"),
+  }).optional(),
 });
 export type ComputerSpec = z.infer<typeof ComputerSpec>;
 
@@ -307,6 +315,72 @@ export type Message = z.infer<typeof Message>;
 
 // --- Computers --------------------------------------------------------------
 
+export const ScreenMode = z.enum(["idle", "bot-active", "human-control", "returning-to-bot"]);
+export type ScreenMode = z.infer<typeof ScreenMode>;
+
+export const BrowserProfileScope = z.enum(["conversation", "bot"]);
+export type BrowserProfileScope = z.infer<typeof BrowserProfileScope>;
+
+export const ScreenController = z.object({
+  userId: z.string(),
+  name: z.string(),
+  since: z.number(),
+  /** True while human takeover frames are strictly controller-only (always true on takeover). */
+  private: z.boolean(),
+});
+export type ScreenController = z.infer<typeof ScreenController>;
+
+export const ScreenSession = z.object({
+  computerId: z.string(),
+  conversationId: z.string(),
+  profile: BrowserProfileScope.default("conversation"),
+  mode: ScreenMode,
+  /** Monotonic fencing epoch bumped on every control transition. */
+  epoch: z.number().int().nonnegative(),
+  controller: ScreenController.optional(),
+  /** Authoritative browser-reported page URL (never bot-supplied). */
+  url: z.string().optional(),
+  /** Authoritative browser-reported page origin (never bot-supplied). */
+  origin: z.string().optional(),
+  /** Authoritative browser-reported page title. */
+  title: z.string().optional(),
+  /** Authoritative CDP target id bound to this screen session. */
+  targetId: z.string().optional(),
+  width: z.number().int().positive().default(1280),
+  height: z.number().int().positive().default(800),
+  updatedAt: z.number(),
+});
+export type ScreenSession = z.infer<typeof ScreenSession>;
+
+/** Compact summary of an active browser screen session attached to a Computer view. */
+export const ComputerScreenSummary = z.object({
+  mode: ScreenMode,
+  /** Present only for admins / bot managers; removed by `forMemberComputer`. */
+  conversationId: z.string().optional(),
+  updatedAt: z.number(),
+});
+export type ComputerScreenSummary = z.infer<typeof ComputerScreenSummary>;
+
+export const TakeoverReason = z.enum(["login", "mfa", "captcha", "payment", "confirm", "other"]);
+export type TakeoverReason = z.infer<typeof TakeoverReason>;
+
+export const TakeoverRequest = z.object({
+  requestId: z.string(),
+  reason: TakeoverReason,
+  message: z.string().max(300),
+  /** Authoritative origin reported by the browser driver at request time. */
+  origin: z.string().optional(),
+  /** Authoritative URL reported by the browser driver at request time. */
+  url: z.string().optional(),
+  /** Authoritative title reported by the browser driver at request time. */
+  title: z.string().optional(),
+  /** Authoritative CDP target id bound to this consent request. */
+  targetId: z.string().optional(),
+  requestedAt: z.number(),
+  status: z.enum(["pending", "active", "returned", "invalidated", "no_one_present"]).default("pending"),
+});
+export type TakeoverRequest = z.infer<typeof TakeoverRequest>;
+
 export const ComputerState = z.enum(["stopped", "booting", "ready", "busy", "idle", "stopping", "failed"]);
 export type ComputerState = z.infer<typeof ComputerState>;
 
@@ -363,6 +437,8 @@ export const Computer = z.object({
   rssMiB: z.number().optional(),
   /** Actual allocated sparse blocks on disk in bytes. */
   diskAllocatedBytes: z.number().optional(),
+  /** Active browser screen sessions on this computer (responses only; conversation ids hidden for members). */
+  screenSessions: z.array(ComputerScreenSummary).optional(),
   /** Whether the latest boot started fresh or restored a snapshot. */
   bootKind: z.enum(["cold", "warm"]).optional(),
   lastSnapshot: z.object({
@@ -405,6 +481,8 @@ export const CoordinatorPolicy = z.object({
    * because their snapshot would be slow: they move to the new image when they next stop and start.
    */
   autoUpdateMaxDiskMiB: z.number().int().min(0).max(65_536).default(2048),
+  /** Hard cap on one human browser takeover session in seconds (default 1800 / 30 min). */
+  takeoverMaxSeconds: z.number().int().min(60).max(7_200).optional(),
 });
 export type CoordinatorPolicy = z.infer<typeof CoordinatorPolicy>;
 
@@ -792,6 +870,8 @@ export type WorkspaceEvent =
   | { type: "bot.working"; conversationId: string; botId: string; active: boolean }
   | { type: "computer.changed"; computerId: string; state: ComputerState }
   | { type: "computer.event"; event: ComputerEvent }
+  /** Browser screen session mode changed; delivered only to readers of `conversationId`. */
+  | { type: "screen.changed"; computerId: string; conversationId: string; mode: ScreenMode }
   | { type: "routine.changed"; routineId: string }
   | { type: "routine.run"; routineId: string; runId: string; status: RoutineRun["status"] }
   /** A Library file was added, changed or deleted. Delivered only to its owner. */

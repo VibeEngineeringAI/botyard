@@ -3,7 +3,7 @@
  * one of these and puts it on the app context; other modules depend only on
  * the interface, never on another module's files.
  */
-import type { Computer, ComputerBackup, ComputerBackups, ComputerEvent, ComputerUpdate, CoordinatorPolicy, LibraryFile, LibrarySendResult, MarketplaceItem, MarketplaceItemType, McpSpec, Message, PublicDestination, RoutineRun, SecretSpec, WorkspaceEvent } from "./domain.ts";
+import type { BrowserProfileScope, Computer, ComputerBackup, ComputerBackups, ComputerEvent, ComputerScreenSummary, ComputerUpdate, CoordinatorPolicy, LibraryFile, LibrarySendResult, MarketplaceItem, MarketplaceItemType, McpSpec, Message, PublicDestination, RoutineRun, ScreenMode, ScreenSession, SecretSpec, WorkspaceEvent } from "./domain.ts";
 import type { Checkpoint, CompactionSettings, ModelChoice, TaskKind, Viewer } from "./management.ts";
 import type { ObjectInfo } from "./storage.ts";
 
@@ -38,6 +38,189 @@ export interface StoreFileOptions {
   signal?: AbortSignal;
 }
 
+// --- Browser & live screen (implemented by the coordinator module) -----------
+
+export interface BrowserFence {
+  actor: "bot" | "human";
+  /** Monotonic control epoch / generation. */
+  epoch: number;
+  userId?: string;
+  /** Session identifier of the active controller (fenced at runner/driver dispatch). */
+  controllerSession?: string;
+  /** Optional authoritative CDP target id to bind consent/dispatch. */
+  targetId?: string;
+  /** Optional AXTree refs epoch to prevent stale-ref confusion across takeover/navigation. */
+  refsEpoch?: number;
+}
+
+export interface BrowserTab {
+  index: number;
+  title: string;
+  url: string;
+  active: boolean;
+}
+
+export interface BrowserObservation {
+  url: string;
+  origin?: string;
+  title: string;
+  targetId?: string;
+  tabs: BrowserTab[];
+  /** Filtered accessibility tree text with `[eN]` element refs (<= 6000 chars). */
+  text: string;
+  refsEpoch: number;
+  /** Raw JPEG bytes when captured. */
+  screenshot?: Uint8Array;
+  width: number;
+  height: number;
+  /** Scale factor applied to screenshot relative to CSS viewport (1 when unscaled). */
+  scale?: number;
+  /** True when sensitive fields were redacted before capture (e.g. handback). */
+  redacted?: boolean;
+}
+
+export type BrowserAction =
+  | { kind: "open"; url: string; newTab?: boolean }
+  | { kind: "click"; ref?: string; x?: number; y?: number; button?: "left" | "right" | "middle"; double?: boolean }
+  | { kind: "type"; text: string; ref?: string; submit?: boolean; clear?: boolean }
+  | { kind: "key"; keys: string }
+  | { kind: "scroll"; dx?: number; dy?: number; ref?: string }
+  | { kind: "wait"; ms?: number; text?: string }
+  | { kind: "back" }
+  | { kind: "tabs"; select?: number };
+
+export type BrowserInputEvent =
+  | { t: "move"; x: number; y: number }
+  | { t: "down" | "up"; b: 0 | 1 | 2; x: number; y: number }
+  | { t: "wheel"; dx: number; dy: number; x: number; y: number }
+  | { t: "key"; code: string; key: string; down: boolean; mods?: number }
+  | { t: "text"; s: string };
+
+export interface ScreenFrame {
+  seq: number;
+  w: number;
+  h: number;
+  ts: number;
+  mode: ScreenMode;
+  url?: string;
+  origin?: string;
+  title?: string;
+  targetId?: string;
+  jpeg?: Uint8Array;
+  heartbeat?: boolean;
+}
+
+export interface HandbackDisclosure {
+  url?: string;
+  origin?: string;
+  title?: string;
+  screenshotIncluded: boolean;
+  redacted: boolean;
+  /** Observation captured on handback (already redacted). */
+  observation?: BrowserObservation;
+}
+
+export interface BrowserHandle {
+  observe(conversationId: string, options: {
+    screenshot: boolean;
+    fence: BrowserFence;
+    profile?: BrowserProfileScope;
+    redact?: boolean;
+    signal?: AbortSignal;
+  }): Promise<BrowserObservation>;
+  act(conversationId: string, action: BrowserAction, fence: BrowserFence, options?: {
+    profile?: BrowserProfileScope;
+    signal?: AbortSignal;
+  }): Promise<BrowserObservation>;
+  /** Returns authoritative browser-reported location/target metadata without taking a screenshot. */
+  info?(conversationId: string, options?: { profile?: BrowserProfileScope; signal?: AbortSignal }): Promise<{
+    url?: string;
+    origin?: string;
+    title?: string;
+    targetId?: string;
+  }>;
+}
+
+export interface ScreenClaimOptions {
+  userId: string;
+  name: string;
+  controllerSession: string;
+  profile: BrowserProfileScope;
+  /** Human takeover defaults to private (controller-only) streaming. */
+  private?: boolean;
+  /** When bound to a takeover request, must match the browser's authoritative origin. */
+  expectedOrigin?: string;
+  /** When bound to a takeover request, must match the browser's authoritative targetId. */
+  expectedTargetId?: string;
+  /** Whether a bot takeover request initiated this session (auto-continue on return). */
+  fromBotRequest?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface ScreenReturnOptions {
+  userId: string;
+  controllerSession?: string;
+  note?: string;
+  continueBot?: boolean;
+  reason?: string;
+  signal?: AbortSignal;
+}
+
+export interface ScreenService {
+  get(computerId: string, conversationId: string, viewer?: { userId: string; sessionId?: string }): Promise<ScreenSession | null>;
+  listForComputer(computerId: string): ComputerScreenSummary[];
+  /** Synchronously checks whether a human currently holds control of this conversation's browser. */
+  isHumanControlled(computerId: string, conversationId: string): boolean;
+  /** Returns current fencing epoch for a (computer, conversation) session. */
+  currentEpoch(computerId: string, conversationId: string): number;
+  /** Records a pending bot takeover request bound to the authoritative browser origin/target. */
+  registerTakeoverRequest?(computerId: string, conversationId: string, request: {
+    requestId: string;
+    origin?: string;
+    targetId?: string;
+    url?: string;
+    title?: string;
+  }): void;
+  /** Acquires human control (preempting bot actions, draining in-flight bot input, revoking other viewers, purging frames). */
+  claim(computerId: string, botId: string, conversationId: string, options: ScreenClaimOptions): Promise<ScreenSession>;
+  /** Hands control back, releasing held keys/buttons and returning a redacted observation + explicit disclosure. */
+  returnControl(computerId: string, conversationId: string, options: ScreenReturnOptions): Promise<{
+    session: ScreenSession;
+    disclosure: HandbackDisclosure;
+    shouldContinue: boolean;
+    botRequest: boolean;
+  }>;
+  /** Extends controller activity timer and lease. */
+  heartbeat(computerId: string, conversationId: string, userId: string, controllerSession?: string): Promise<ScreenSession>;
+  /** Opens a live binary frame stream for a viewer. Enforces controller-only access during human takeover. */
+  frames(computerId: string, conversationId: string, viewer: {
+    userId: string;
+    sessionId: string;
+  }, signal: AbortSignal): Promise<ReadableStream<ScreenFrame>>;
+  /** Sends batched normalized human input events to the controlled session. */
+  input(computerId: string, conversationId: string, options: {
+    userId: string;
+    controllerSession: string;
+    epoch: number;
+    events: BrowserInputEvent[];
+    signal?: AbortSignal;
+  }): Promise<{ ok: true; epoch: number }>;
+  /** Executes a bot browser action/observation through the ScreenHub's fencing and state machine. */
+  runBotAction(computerId: string, conversationId: string, options: {
+    profile: BrowserProfileScope;
+    handle: BrowserHandle;
+    kind: "observe" | "act";
+    screenshot?: boolean;
+    action?: BrowserAction;
+    refsEpoch?: number;
+    signal?: AbortSignal;
+  }): Promise<{ paused: true; by: string; epoch: number } | { paused: false; observation: BrowserObservation; epoch: number }>;
+  /** Subscribes to human-control preemption for a (computer, conversation) so an active turn can stop promptly. */
+  onPreempt?(computerId: string, conversationId: string, listener: (info: { by: string; epoch: number }) => void): () => void;
+  /** Tick inactivity and max-duration takeover timeouts. */
+  tick?(): Promise<void>;
+}
+
 /** A leased computer. The lease keeps the computer alive; release it when the work is done. */
 export interface ComputerHandle {
   readonly computerId: string;
@@ -58,6 +241,8 @@ export interface ComputerHandle {
    * Counts as activity. Optional: providers without it cannot load large files.
    */
   loadFile?(key: string, path: string, options: { maxBytes: number; signal?: AbortSignal }): Promise<{ bytes: number }>;
+  /** Built-in Chromium CDP browser driver attached to this running computer, when supported. */
+  browser?: BrowserHandle;
   /** Extends the lease. Long-running holders call this well inside the lease TTL. */
   heartbeat(): Promise<void>;
   /** Gives the lease back. Safe to call twice. */
@@ -111,6 +296,8 @@ export interface ComputerCoordinator {
   shutdown(budgetMs?: number): Promise<void>;
   /** Health/fencing status for readiness checks. */
   health?(): { ok: boolean; fenced?: boolean; closing?: boolean; reason?: string };
+  /** Live browser screen view and human takeover arbitration service. */
+  screens?: ScreenService;
 }
 
 export class CoordinatorError extends Error {

@@ -1,5 +1,79 @@
 import type { PreparedDisk } from "./disk.ts";
-import type { ComputerSpec, ExecOptions, ExecResult } from "@botyard/core";
+import type { BrowserAction, BrowserFence, BrowserInputEvent, BrowserObservation, BrowserProfileScope, ComputerSpec, ExecOptions, ExecResult, ScreenFrame, ScreenMode } from "@botyard/core";
+
+/** Raw byte-stream pipe connected to guest Chromium's `--remote-debugging-pipe` (fd 3 in / fd 4 out). */
+export interface CdpPipe {
+  readonly closed: boolean;
+  write(data: Uint8Array): Promise<void>;
+  close(): Promise<void>;
+  onData(listener: (chunk: Uint8Array) => void): () => void;
+  onClose(listener: (reason: string) => void): () => void;
+}
+
+/** High-level browser control surface on a Guest (implemented by BrowserDriver locally, RemoteGuest remotely, or MockProvider in tests). */
+export interface GuestBrowser {
+  observe(conversationId: string, options: {
+    screenshot: boolean;
+    fence: BrowserFence;
+    profile?: BrowserProfileScope;
+    redact?: boolean;
+    signal?: AbortSignal;
+  }): Promise<BrowserObservation>;
+  act(conversationId: string, action: BrowserAction, fence: BrowserFence, options?: {
+    profile?: BrowserProfileScope;
+    signal?: AbortSignal;
+  }): Promise<BrowserObservation>;
+  info(conversationId: string, options?: { profile?: BrowserProfileScope; signal?: AbortSignal }): Promise<{
+    url?: string;
+    origin?: string;
+    title?: string;
+    targetId?: string;
+    mode?: ScreenMode;
+    epoch?: number;
+  }>;
+  /**
+   * Transitions runner/driver-side control state for a conversation.
+   * For `take`: atomically bumps generation/epoch, rejects new bot ops, drains already-dispatched bot input,
+   * rejects if another controller already holds human-control (`control_conflict`), and verifies
+   * `expectedOrigin` / `expectedTargetId` against authoritative browser state when provided.
+   * For `return`: validates matching `epoch` + `controllerSession` (unless `force: true`), releases held
+   * keys/buttons, captures redacted handback observation, and returns control to idle.
+   */
+  control(conversationId: string, options: {
+    action: "take" | "return";
+    epoch: number;
+    controllerSession?: string;
+    userId?: string;
+    profile?: BrowserProfileScope;
+    expectedOrigin?: string;
+    expectedTargetId?: string;
+    force?: boolean;
+    rollback?: boolean;
+    signal?: AbortSignal;
+  }): Promise<{
+    ok: true;
+    epoch: number;
+    url?: string;
+    origin?: string;
+    title?: string;
+    targetId?: string;
+    observation?: BrowserObservation;
+  }>;
+  input(conversationId: string, options: {
+    fence: BrowserFence;
+    events: BrowserInputEvent[];
+    signal?: AbortSignal;
+  }): Promise<{ ok: true; epoch: number }>;
+  /** Subscribes to live screencast frames for a conversation. Enforces controller-only fence during human takeover. */
+  frames(conversationId: string, options: {
+    profile?: BrowserProfileScope;
+    fence?: BrowserFence;
+    signal: AbortSignal;
+  }): Promise<ReadableStream<ScreenFrame>>;
+  /** Fences and drains browser activity before snapshot/stop/disconnect. For "snapshot", returns a disposer to release the fence after sync. */
+  fenceLifecycle?(reason: "snapshot" | "restore" | "disconnect"): Promise<(() => void) | void>;
+  close?(): Promise<void>;
+}
 
 export interface GuestStats {
   rssMiB?: number;
@@ -80,6 +154,10 @@ export interface Guest {
   sync(copy: string): Promise<void>;
   /** Optional live resource telemetry (RSS MiB, allocated sparse disk bytes). */
   stats?(): Promise<GuestStats>;
+  /** Optional raw CDP pipe to Chromium inside the guest (local unkernel guests). */
+  cdp?(options?: { userDataDir?: string; signal?: AbortSignal }): Promise<CdpPipe>;
+  /** Optional high-level browser surface (remote runners and mock guests). */
+  browser?: GuestBrowser;
   stop(): Promise<void>;
   kill(): Promise<void>;
 }

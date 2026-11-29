@@ -125,7 +125,11 @@
  *   DELETE /api/conversations/:id                    -> { ok: true }                      (its owner; an admin too when the owner's account is gone)
  *   POST   /api/conversations/:id/leave              -> { ok: true }                      (a group member who is not its owner; removes only the caller)
  *   GET    /api/conversations/:id/messages           -> { items: Message[], cursor? }  (oldest first; ?limit, ?cursor)
- *   GET    /api/conversations/:id/images/:imageId    -> image/png  (conversation readers; 404 if missing or inaccessible)
+ *   GET    /api/conversations/:id/images/:imageId    -> image/png | image/jpeg  (conversation readers; 404 if missing or inaccessible)
+ *   GET    /api/conversations/:id/browser            -> ScreenSession | null    (conversation readers)
+ *   GET    /api/conversations/:id/browser/stream     -> application/vnd.botyard.frames (conversation readers; controller-only during human takeover)
+ *   POST   /api/conversations/:id/browser/control    BrowserControlInput -> ScreenSession | { session, disclosure } (participants; bot-profile: +mayManage)
+ *   POST   /api/conversations/:id/browser/input      BrowserInputRequest -> { ok: true, epoch: number } (current controller only; body never logged)
  *   GET    /api/conversations/:id/files/:fileId      -> the file a bot shared with computer_share_file, always as an attachment
  *                                                       (conversation readers; honours one `Range`, 206/416; 404 if missing or inaccessible)
  *   POST   /api/chat                 ChatRequest     -> AI SDK UI message stream (what `useChat` + DefaultChatTransport consume)
@@ -378,6 +382,39 @@ export const ApprovalInput = z.object({
   reason: z.string().optional(),
 });
 export type ApprovalInput = z.infer<typeof ApprovalInput>;
+
+export const BrowserControlInput = z.object({
+  action: z.enum(["take", "return", "heartbeat"]),
+  /** Optional handback note passed to the bot (<= 500 chars). */
+  note: z.string().max(500).optional(),
+  /** Whether the bot should automatically continue after handback. */
+  continue: z.boolean().optional(),
+  /** Human takeover streams are controller-only (private) by default. */
+  private: z.boolean().optional(),
+  /** Authoritative browser-reported origin bound to takeover consent. */
+  expectedOrigin: z.string().max(500).optional(),
+  /** Authoritative browser-reported targetId bound to takeover consent. */
+  expectedTargetId: z.string().max(256).optional(),
+  /** Explicit bot id in group chats when multiple bots have computers. */
+  botId: z.string().max(100).optional(),
+});
+export type BrowserControlInput = z.infer<typeof BrowserControlInput>;
+
+export const BrowserInputEventSchema = z.discriminatedUnion("t", [
+  z.object({ t: z.literal("move"), x: z.number().min(0).max(1), y: z.number().min(0).max(1) }),
+  z.object({ t: z.literal("down"), b: z.union([z.literal(0), z.literal(1), z.literal(2)]), x: z.number().min(0).max(1), y: z.number().min(0).max(1) }),
+  z.object({ t: z.literal("up"), b: z.union([z.literal(0), z.literal(1), z.literal(2)]), x: z.number().min(0).max(1), y: z.number().min(0).max(1) }),
+  z.object({ t: z.literal("wheel"), dx: z.number().finite(), dy: z.number().finite(), x: z.number().min(0).max(1), y: z.number().min(0).max(1) }),
+  z.object({ t: z.literal("key"), code: z.string().min(1).max(64), key: z.string().max(64), down: z.boolean(), mods: z.number().int().min(0).max(15).optional() }),
+  z.object({ t: z.literal("text"), s: z.string().min(1).max(2000) }),
+]);
+
+export const BrowserInputRequest = z.object({
+  epoch: z.number().int().nonnegative(),
+  events: z.array(BrowserInputEventSchema).min(1).max(200),
+  botId: z.string().max(100).optional(),
+});
+export type BrowserInputRequest = z.infer<typeof BrowserInputRequest>;
 
 export const RoutineInput = Routine.pick({ name: true, botId: true, prompt: true, trigger: true, enabled: true }).partial({ enabled: true });
 export type RoutineInput = z.input<typeof RoutineInput>;

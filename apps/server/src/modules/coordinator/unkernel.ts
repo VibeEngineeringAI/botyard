@@ -4,10 +4,10 @@ import { setPriority } from "node:os";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { CoordinatorError, type ComputerSpec, type ExecResult } from "@botyard/core";
 import { chromiumImageId, preparedChromiumImage, requireChromiumImage, stockImageId } from "./alpine-image.ts";
-import type { ControlMessage, Reply, Request } from "./kernel-child.ts";
+import type { ChildEvent, ControlMessage, Reply, Request } from "./kernel-child.ts";
 import type { NetPolicySpec } from "./netfilter.ts";
 import { MiB, type PreparedDisk } from "./disk.ts";
-import { deadline, monotonicMs, type ComputerProvider, type Guest, type GuestStats } from "./provider.ts";
+import { deadline, monotonicMs, type CdpPipe, type ComputerProvider, type Guest, type GuestStats } from "./provider.ts";
 
 /**
  * The only variables the VM host process gets: enough to find the e2fsprogs
@@ -333,6 +333,14 @@ export class UnkernelProvider implements ComputerProvider {
     const stderrBuf = new BoundedStderrBuffer();
     child.stderr?.on("data", (chunk: Buffer | string) => stderrBuf.push(chunk));
     const pending = new Map<number, { op: string; resolve(value: unknown): void; reject(error: Error): void; upgrading?: () => void }>();
+    const cdpDataListeners = new Set<(chunk: Uint8Array) => void>();
+    const cdpCloseListeners = new Set<(reason: string) => void>();
+    let cdpOpenState = false;
+    const emitCdpClosed = (reason: string) => {
+      if (!cdpOpenState) return;
+      cdpOpenState = false;
+      for (const listener of [...cdpCloseListeners]) listener(reason);
+    };
     // RPC ids start at one. Zero is the protected worker's startup acknowledgement.
     const ready = effectiveLauncher ? new Promise<void>((resolve, reject) => {
       pending.set(0, { op: "enroll", resolve: () => resolve(), reject });
@@ -356,6 +364,7 @@ export class UnkernelProvider implements ComputerProvider {
         const error = new CoordinatorError("not_running", message);
         for (const waiter of pending.values()) waiter.reject(error);
         pending.clear();
+        emitCdpClosed(message);
         resolve(message);
       });
     });
@@ -367,7 +376,17 @@ export class UnkernelProvider implements ComputerProvider {
       const error = new CoordinatorError("not_running", pending.has(0) ? guardMessage : "The computer process is unavailable.");
       for (const waiter of pending.values()) waiter.reject(error);
     });
-    child.on("message", (reply: Reply) => {
+    child.on("message", (msg: Reply | ChildEvent) => {
+      if ("event" in msg) {
+        if (msg.event === "cdp") {
+          const bytes = msg.data instanceof Uint8Array ? msg.data : new Uint8Array(msg.data);
+          for (const listener of [...cdpDataListeners]) listener(bytes);
+        } else if (msg.event === "cdp.closed") {
+          emitCdpClosed(msg.reason);
+        }
+        return;
+      }
+      const reply = msg;
       const waiter = pending.get(reply.id);
       if (reply.phase === "upgrading") { waiter?.upgrading?.(); return; }
       if (reply.error) {
@@ -492,6 +511,31 @@ export class UnkernelProvider implements ComputerProvider {
         return {
           ...(rssMiB !== undefined ? { rssMiB } : {}),
           ...(diskAllocatedBytes !== undefined ? { diskAllocatedBytes } : {}),
+        };
+      },
+      async cdp(cdpOptions?: { userDataDir?: string; signal?: AbortSignal }): Promise<CdpPipe> {
+        await rpc<{ ok: true }>({ op: "cdp.open", ...(cdpOptions?.userDataDir ? { userDataDir: cdpOptions.userDataDir } : {}) }, 30_000, cdpOptions?.signal);
+        cdpOpenState = true;
+        return {
+          get closed() { return !cdpOpenState || !child.connected; },
+          async write(data: Uint8Array) {
+            if (!cdpOpenState || !child.connected) throw new CoordinatorError("not_running", "The browser CDP pipe is closed.");
+            await rpc({ op: "cdp.write", data }, 15_000);
+          },
+          async close() {
+            if (!cdpOpenState) return;
+            cdpOpenState = false;
+            if (child.connected) await rpc({ op: "cdp.close" }, 10_000).catch(() => {});
+            for (const listener of [...cdpCloseListeners]) listener("closed");
+          },
+          onData(listener) {
+            cdpDataListeners.add(listener);
+            return () => { cdpDataListeners.delete(listener); };
+          },
+          onClose(listener) {
+            cdpCloseListeners.add(listener);
+            return () => { cdpCloseListeners.delete(listener); };
+          },
         };
       },
       async stop() {

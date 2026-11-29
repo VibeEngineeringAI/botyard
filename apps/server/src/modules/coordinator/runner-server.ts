@@ -10,18 +10,20 @@ import { serve, type ServerType } from "@hono/node-server";
 import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
-import { ComputerSpec, CoordinatorError } from "@botyard/core";
+import { BrowserInputEventSchema, BrowserProfileScope, ComputerSpec, CoordinatorError, type BrowserAction, type BrowserFence, type BrowserObservation } from "@botyard/core";
 import { HttpError } from "../../context.ts";
 import { HEADERS_TIMEOUT_MS, requestDeadline } from "../../lib/request-deadline.ts";
 import { requireChromiumImage } from "./alpine-image.ts";
+import { BrowserDriver, BrowserDriverError } from "./browser.ts";
 import { MiB } from "./disk.ts";
 import { clearDiskStamp, readDiskStamp, writeDiskStamp, type DiskStamp } from "./disk-stamp.ts";
 import { MockProvider } from "./mock.ts";
 import { localAddresses, parseNetAllow, type NetPolicySpec } from "./netfilter.ts";
 import {
   DEFAULT_DETACH_GRACE_MS, MAX_DETACH_GRACE_MS, ExportError, ImportError, parseDetachGraceMsValue,
-  deadline, guestFileLimit, type ComputerProvider, type Guest, type GuestStats, type RunnerDiskInfo, type RunningGuestInfo,
+  deadline, guestFileLimit, type ComputerProvider, type Guest, type GuestBrowser, type GuestStats, type RunnerDiskInfo, type RunningGuestInfo,
 } from "./provider.ts";
+import { encodeScreenFrame } from "./screen-hub.ts";
 import { packImage, snapshotEncoding, stallTimer, transferStallMs, unpackImage } from "./snapshot.ts";
 import { UnkernelProvider, workerLauncher } from "./unkernel.ts";
 
@@ -46,6 +48,7 @@ export type RunnerLogger = (scope: string, message: string, extra?: Record<strin
 export interface RunningGuestEntry {
   computerId: string;
   guest: Guest;
+  browser?: GuestBrowser;
   spec: ComputerSpec;
   disk: string;
   bootedAt: number;
@@ -165,6 +168,82 @@ const renewLeaseBodySchema = z.object({
 
 const snapshotExportBodySchema = z.object({
   live: z.boolean().optional(),
+  ...fenceFields,
+});
+
+const browserFenceSchema = z.object({
+  actor: z.enum(["bot", "human"]),
+  /** Monotonic generation / epoch validated at runner dispatch. */
+  epoch: z.number().int().nonnegative(),
+  userId: z.string().max(128).optional(),
+  controllerSession: z.string().min(1).max(256).optional(),
+  targetId: z.string().max(256).optional(),
+  refsEpoch: z.number().int().nonnegative().optional(),
+}).refine((val) => val.actor !== "human" || Boolean(val.controllerSession), {
+  message: "controllerSession is required for human fences.",
+});
+
+const browserActionSchema: z.ZodType<BrowserAction> = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("open"), url: z.string().min(1).max(4096), newTab: z.boolean().optional() }),
+  z.object({
+    kind: z.literal("click"),
+    ref: z.string().max(32).optional(),
+    x: z.number().finite().optional(),
+    y: z.number().finite().optional(),
+    button: z.enum(["left", "right", "middle"]).optional(),
+    double: z.boolean().optional(),
+  }),
+  z.object({
+    kind: z.literal("type"),
+    text: z.string().max(2000),
+    ref: z.string().max(32).optional(),
+    submit: z.boolean().optional(),
+    clear: z.boolean().optional(),
+  }),
+  z.object({ kind: z.literal("key"), keys: z.string().min(1).max(64) }),
+  z.object({ kind: z.literal("scroll"), dx: z.number().finite().optional(), dy: z.number().finite().optional(), ref: z.string().max(32).optional() }),
+  z.object({ kind: z.literal("wait"), ms: z.number().int().min(0).max(10_000).optional(), text: z.string().max(500).optional() }),
+  z.object({ kind: z.literal("back") }),
+  z.object({ kind: z.literal("tabs"), select: z.number().int().min(0).max(64).optional() }),
+]);
+
+const browserObserveBodySchema = z.object({
+  conversationId: z.string().min(1).max(128),
+  screenshot: z.boolean().default(false),
+  redact: z.boolean().optional(),
+  profile: BrowserProfileScope.optional(),
+  fence: browserFenceSchema,
+  ...fenceFields,
+});
+
+const browserActBodySchema = z.object({
+  conversationId: z.string().min(1).max(128),
+  action: browserActionSchema,
+  profile: BrowserProfileScope.optional(),
+  fence: browserFenceSchema,
+  ...fenceFields,
+});
+
+const browserControlBodySchema = z.object({
+  conversationId: z.string().min(1).max(128),
+  action: z.enum(["take", "return"]),
+  epoch: z.number().int().nonnegative(),
+  controllerSession: z.string().min(1).max(256).optional(),
+  userId: z.string().max(128).optional(),
+  profile: BrowserProfileScope.optional(),
+  expectedOrigin: z.string().max(500).optional(),
+  expectedTargetId: z.string().max(256).optional(),
+  force: z.boolean().optional(),
+  rollback: z.boolean().optional(),
+  ...fenceFields,
+}).refine((val) => val.action !== "take" || Boolean(val.controllerSession), {
+  message: "controllerSession is required when taking control.",
+});
+
+const browserInputBodySchema = z.object({
+  conversationId: z.string().min(1).max(128),
+  fence: browserFenceSchema,
+  events: z.array(BrowserInputEventSchema).min(1).max(200),
   ...fenceFields,
 });
 
@@ -520,9 +599,68 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
 
   /** Unregisters a guest known to have ended, unless a newer run of it has taken its place. */
   function forget(entry: RunningGuestEntry): void {
+    void entry.browser?.fenceLifecycle?.("disconnect").catch(() => {});
     if (guests.get(entry.computerId)?.guest === entry.guest) {
       guests.delete(entry.computerId);
     }
+  }
+
+  function browserOf(entry: RunningGuestEntry): GuestBrowser {
+    if (entry.browser) return entry.browser;
+    if (entry.guest.browser) {
+      entry.browser = entry.guest.browser;
+      return entry.browser;
+    }
+    if (entry.guest.cdp) {
+      entry.browser = new BrowserDriver({
+        openPipe: (userDataDir, signal) => entry.guest.cdp!({ userDataDir, signal }),
+        memoryMiB: entry.spec.memoryMiB,
+        computerId: entry.computerId,
+      });
+      return entry.browser;
+    }
+    throw new HttpError(501, "unsupported", "This computer does not support browser automation.");
+  }
+
+  function mapBrowserError(error: unknown): never {
+    if (error instanceof BrowserDriverError) {
+      if (error.code === "private_takeover") {
+        throw new HttpError(403, error.code, error.message);
+      }
+      if (error.code === "stale_fence" || error.code === "lifecycle_fenced" || error.code === "consent_invalidated" || error.code === "control_conflict") {
+        throw new HttpError(409, error.code, error.message);
+      }
+      if (error.code === "stale_ref" || error.code === "invalid_url" || error.code === "sensitive_field") {
+        throw new HttpError(400, error.code, error.message);
+      }
+      if (error.code === "insufficient_memory") {
+        throw new HttpError(422, error.code, error.message);
+      }
+      if (error.code === "not_running") {
+        throw new HttpError(404, error.code, error.message);
+      }
+      throw new HttpError(502, error.code, error.message);
+    }
+    throw error;
+  }
+
+  /** Encodes an observation with screenshot in a length-prefixed binary body so large CJK AXTrees never exceed HTTP header limits. */
+  function observationResponse(c: Context, obs: BrowserObservation): Response {
+    const { screenshot, ...meta } = obs;
+    if (screenshot && screenshot.byteLength > 0) {
+      const metaBytes = Buffer.from(JSON.stringify(meta), "utf8");
+      const out = new Uint8Array(8 + metaBytes.byteLength + screenshot.byteLength);
+      const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+      view.setUint32(0, metaBytes.byteLength, false);
+      out.set(metaBytes, 4);
+      view.setUint32(4 + metaBytes.byteLength, screenshot.byteLength, false);
+      out.set(screenshot, 8 + metaBytes.byteLength);
+      return c.body(out, 200, {
+        "Content-Type": "application/vnd.botyard.observation",
+        "Content-Length": String(out.byteLength),
+      });
+    }
+    return c.json(meta);
   }
 
   function requireRunning(computerId: string): RunningGuestEntry {
@@ -687,11 +825,9 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
       };
       guests.set(computerId, entry);
 
-      // Remove automatically when the guest process exits on its own.
+      // Remove automatically when the guest process exits on its own, fencing any open browser session.
       void guest.exited.finally(() => {
-        if (guests.get(computerId)?.guest === guest) {
-          guests.delete(computerId);
-        }
+        forget(entry);
       });
 
       // The API server may die right after this reply; grant the full grace before its first heartbeat.
@@ -943,12 +1079,18 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
       if (body.live) {
         const entry = requireRunning(computerId);
         assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession, body);
-        await mkdir(dir, { recursive: true, mode: 0o700 });
-        tempCopyPath = join(dir, `data.img.export-${randomBytes(8).toString("hex")}`);
-        await entry.guest.sync(tempCopyPath);
-        const info = await stat(tempCopyPath);
-        sourcePath = tempCopyPath;
-        bytes = info.size;
+        // Hold the browser snapshot fence across guest.sync() so bot mutations cannot race disk copy.
+        const releaseFence = await entry.browser?.fenceLifecycle?.("snapshot").catch(() => undefined);
+        try {
+          await mkdir(dir, { recursive: true, mode: 0o700 });
+          tempCopyPath = join(dir, `data.img.export-${randomBytes(8).toString("hex")}`);
+          await entry.guest.sync(tempCopyPath);
+          const info = await stat(tempCopyPath);
+          sourcePath = tempCopyPath;
+          bytes = info.size;
+        } finally {
+          if (typeof releaseFence === "function") releaseFence();
+        }
       } else {
         if (guests.has(computerId)) {
           throw new HttpError(409, "already_running", `Guest ${computerId} is currently running; use live=true to export a live snapshot.`);
@@ -1208,11 +1350,177 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
     return c.json(stats);
   });
 
+  // --- Browser CDP RPC routes (full runner-side control fencing) --------------
+
+  app.get("/v1/guests/:computerId/browser/info", async (c) => {
+    const entry = requireRunning(c.req.param("computerId"));
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession);
+    const conversationId = c.req.query("session")?.trim();
+    if (!conversationId || conversationId.length > 128) {
+      throw new HttpError(400, "invalid_request", "Query parameter session is required.");
+    }
+    const rawProfile = c.req.query("profile");
+    const profile = rawProfile === "bot" ? "bot" : "conversation";
+    try {
+      const info = await browserOf(entry).info(conversationId, { profile, signal: c.req.raw.signal });
+      return c.json(info);
+    } catch (error) {
+      mapBrowserError(error);
+    }
+  });
+
+  app.post("/v1/guests/:computerId/browser/observe", async (c) => {
+    const entry = requireRunning(c.req.param("computerId"));
+    const body = await readJsonBody(c, browserObserveBodySchema);
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession, body);
+    try {
+      const obs = await browserOf(entry).observe(body.conversationId, {
+        screenshot: body.screenshot,
+        fence: body.fence as BrowserFence,
+        ...(body.profile ? { profile: body.profile } : {}),
+        ...(body.redact !== undefined ? { redact: body.redact } : {}),
+        signal: c.req.raw.signal,
+      });
+      return observationResponse(c, obs);
+    } catch (error) {
+      mapBrowserError(error);
+    }
+  });
+
+  app.post("/v1/guests/:computerId/browser/act", async (c) => {
+    const entry = requireRunning(c.req.param("computerId"));
+    const body = await readJsonBody(c, browserActBodySchema);
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession, body);
+    try {
+      const obs = await browserOf(entry).act(body.conversationId, body.action, body.fence as BrowserFence, {
+        ...(body.profile ? { profile: body.profile } : {}),
+        signal: c.req.raw.signal,
+      });
+      return observationResponse(c, obs);
+    } catch (error) {
+      mapBrowserError(error);
+    }
+  });
+
+  app.post("/v1/guests/:computerId/browser/control", async (c) => {
+    const entry = requireRunning(c.req.param("computerId"));
+    const body = await readJsonBody(c, browserControlBodySchema);
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession, body);
+    try {
+      const res = await browserOf(entry).control(body.conversationId, {
+        action: body.action,
+        epoch: body.epoch,
+        ...(body.controllerSession !== undefined ? { controllerSession: body.controllerSession } : {}),
+        ...(body.userId !== undefined ? { userId: body.userId } : {}),
+        ...(body.profile ? { profile: body.profile } : {}),
+        ...(body.expectedOrigin !== undefined ? { expectedOrigin: body.expectedOrigin } : {}),
+        ...(body.expectedTargetId !== undefined ? { expectedTargetId: body.expectedTargetId } : {}),
+        ...(body.force !== undefined ? { force: body.force } : {}),
+        ...(body.rollback !== undefined ? { rollback: body.rollback } : {}),
+        signal: c.req.raw.signal,
+      });
+      const { observation, ...rest } = res;
+      if (observation) {
+        const { screenshot, ...obsMeta } = observation;
+        return c.json({
+          ...rest,
+          observation: {
+            ...obsMeta,
+            ...(screenshot ? { screenshotBase64: Buffer.from(screenshot).toString("base64") } : {}),
+          },
+        });
+      }
+      return c.json(rest);
+    } catch (error) {
+      mapBrowserError(error);
+    }
+  });
+
+  // Never log input POST bodies (may contain typed passwords/MFA codes during human takeover).
+  app.post("/v1/guests/:computerId/browser/input", async (c) => {
+    const entry = requireRunning(c.req.param("computerId"));
+    const body = await readJsonBody(c, browserInputBodySchema);
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession, body);
+    try {
+      const res = await browserOf(entry).input(body.conversationId, {
+        fence: body.fence as BrowserFence,
+        events: body.events,
+        signal: c.req.raw.signal,
+      });
+      return c.json(res);
+    } catch (error) {
+      mapBrowserError(error);
+    }
+  });
+
+  app.get("/v1/guests/:computerId/browser/frames", async (c) => {
+    const entry = requireRunning(c.req.param("computerId"));
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession);
+    const conversationId = c.req.query("session")?.trim();
+    if (!conversationId || conversationId.length > 128) {
+      throw new HttpError(400, "invalid_request", "Query parameter session is required.");
+    }
+    const rawProfile = c.req.query("profile");
+    const profile = rawProfile === "bot" ? "bot" : "conversation";
+    const actorHeader = c.req.header("x-botyard-browser-actor")?.trim();
+    const epochHeader = c.req.header("x-botyard-browser-epoch")?.trim();
+    const controllerHeader = c.req.header("x-botyard-browser-controller")?.trim();
+    const userHeader = c.req.header("x-botyard-browser-user")?.trim();
+    let frameFence: BrowserFence | undefined;
+    if (actorHeader === "human" || actorHeader === "bot") {
+      const parsedEpoch = epochHeader !== undefined ? Number(epochHeader) : 0;
+      if (Number.isInteger(parsedEpoch) && parsedEpoch >= 0) {
+        frameFence = {
+          actor: actorHeader,
+          epoch: parsedEpoch,
+          ...(controllerHeader ? { controllerSession: controllerHeader } : {}),
+          ...(userHeader ? { userId: userHeader } : {}),
+        };
+      }
+    }
+    let frameStream: ReadableStream<import("@botyard/core").ScreenFrame>;
+    try {
+      frameStream = await browserOf(entry).frames(conversationId, {
+        profile,
+        ...(frameFence ? { fence: frameFence } : {}),
+        signal: c.req.raw.signal,
+      });
+    } catch (error) {
+      mapBrowserError(error);
+    }
+    const reader = frameStream.getReader();
+    const out = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(encodeScreenFrame(value));
+        } catch (error) {
+          controller.error(error);
+        }
+      },
+      async cancel(reason) {
+        await reader.cancel(reason).catch(() => {});
+      },
+    });
+    return new Response(out, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/vnd.botyard.frames",
+        "Cache-Control": "no-store",
+      },
+    });
+  });
+
   app.post("/v1/guests/:computerId/stop", async (c) => {
     const computerId = validateComputerId(c.req.param("computerId"));
     const body = await readOptionalJsonBody(c, fenceBodySchema);
     const entry = requireRunning(computerId);
     assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession, body);
+    await entry.browser?.fenceLifecycle?.("disconnect").catch(() => {});
     // A failed stop may leave the guest running on its disk: it stays registered (so boots, imports and
     // stopped exports keep refusing, and the caller can fall back to /kill) until it exits.
     await entry.guest.stop();

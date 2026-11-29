@@ -10,7 +10,8 @@ import { bytes, countdown, duration } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useTakeBack } from "../../lib/takeBack.ts";
 import { useViewer } from "../../lib/viewer.tsx";
-import { BotAvatar, Button, DefinitionList, Field, Icon, Input, Pill, Skeleton, StatusPill, UserAvatar, useToast } from "../../ui/index.ts";
+import { BotAvatar, Button, DefinitionList, Field, Icon, Input, Pill, Skeleton, StatusPill, Tabs, UserAvatar, useToast } from "../../ui/index.ts";
+import { ScreenView } from "../browser/ScreenView.tsx";
 import { describeSeconds } from "../../ui/DurationInput.tsx";
 import { checkRecipients, conversationPeople, recipientProblem, useDirectory, usePeopleNames } from "./people.ts";
 import { AddressErrors } from "./NewGroupDialog.tsx";
@@ -21,12 +22,71 @@ import { oneShot } from "../computers/oneShot.ts";
 import { StopDialog } from "../computers/StopDialog.tsx";
 import { useNow } from "../computers/time.ts";
 
-export function DirectPanel({ bot, computer, computerLoading, conversationId }: { bot: Bot; computer?: Computer; computerLoading: boolean; conversationId: string }) {
-  return (
-    <div className="flex flex-col gap-5 p-4">
+export type SidePanelTab = "details" | "browser";
+
+export function DirectPanel({
+  bot,
+  computer,
+  computerLoading,
+  conversationId,
+  activeTab,
+  onTabChange,
+  canTakeControl = true,
+  pendingConsent,
+  onClearConsent,
+}: {
+  bot: Bot;
+  computer?: Computer;
+  computerLoading: boolean;
+  conversationId: string;
+  activeTab?: SidePanelTab;
+  onTabChange?: (tab: SidePanelTab) => void;
+  canTakeControl?: boolean;
+  pendingConsent?: { expectedOrigin?: string; expectedTargetId?: string; autoTake?: boolean };
+  onClearConsent?: () => void;
+}) {
+  const [localTab, setLocalTab] = useState<SidePanelTab>("details");
+  const tab = activeTab ?? localTab;
+  const setTab = onTabChange ?? setLocalTab;
+
+  const detailsContent = (
+    <div className="flex flex-col gap-5">
       <ComputerCard bot={bot} computer={computer} loading={computerLoading} conversationId={conversationId} />
       <Capabilities botId={bot.id} />
       <BotRoutines botId={bot.id} />
+    </div>
+  );
+
+  if (!bot.computer.enabled) {
+    return <div className="flex flex-col gap-5 p-4">{detailsContent}</div>;
+  }
+
+  return (
+    <div className="flex flex-col gap-4 p-4">
+      <Tabs<SidePanelTab>
+        label="Bot panel views"
+        value={tab}
+        onChange={setTab}
+        items={[
+          { key: "details", label: "Details", panel: <div className="pt-4">{detailsContent}</div> },
+          {
+            key: "browser",
+            label: "Browser",
+            panel: (
+              <div className="pt-4">
+                <ScreenView
+                  conversationId={conversationId}
+                  botId={bot.id}
+                  botName={bot.name}
+                  canTakeControl={canTakeControl && !bot.archived}
+                  pendingConsent={pendingConsent}
+                  onClearConsent={onClearConsent}
+                />
+              </div>
+            ),
+          },
+        ]}
+      />
     </div>
   );
 }
@@ -251,21 +311,42 @@ export function GroupPanel({
   bots,
   botsKnown = true,
   computersByBot,
+  activeTab,
+  onTabChange,
+  canTakeControl = false,
+  pendingConsent,
+  onClearConsent,
 }: {
   conversation: Conversation;
   bots: ReadonlyMap<string, Bot>;
   /** False while the bot list failed to load: a bot missing from `bots` is unknown, not deleted. */
   botsKnown?: boolean;
   computersByBot: ReadonlyMap<string, Computer>;
+  activeTab?: SidePanelTab;
+  onTabChange?: (tab: SidePanelTab) => void;
+  canTakeControl?: boolean;
+  pendingConsent?: { expectedOrigin?: string; expectedTargetId?: string; autoTake?: boolean };
+  onClearConsent?: () => void;
 }) {
-  const { user } = useViewer();
+  const { user, mayManage } = useViewer();
   const directory = useDirectory();
   const names = usePeopleNames(conversation);
   const members = conversation.botIds.map((id) => ({ id, bot: bots.get(id) }));
+  const browserBots = members
+    .map((m) => m.bot)
+    .filter((b): b is Bot => Boolean(b?.computer.enabled) && (b!.computer.browser?.profile !== "bot" || mayManage(b!.createdBy)));
+  const [selectedBotId, setSelectedBotId] = useState<string | undefined>(browserBots[0]?.id);
+  const activeBrowserBot = browserBots.find((b) => b.id === selectedBotId) ?? browserBots[0];
+  const [internalTab, setInternalTab] = useState<SidePanelTab>("details");
+  const tab = activeTab ?? internalTab;
+  const setTab = (next: SidePanelTab) => {
+    setInternalTab(next);
+    onTabChange?.(next);
+  };
   const people = conversationPeople(conversation, user.id, directory, names);
   const unnamed = people.filter((p) => !p.name).length;
-  return (
-    <div className="flex flex-col gap-5 p-4">
+  const detailsContent = (
+    <div className="flex flex-col gap-5">
       <PanelSection title={`People · ${people.length}`}>
         <ul className="m-0 flex list-none flex-col p-0" aria-label="People">
           {people
@@ -326,6 +407,54 @@ export function GroupPanel({
         </dl>
       </PanelSection>
       {conversation.ownerId && conversation.ownerId !== user.id && conversation.memberIds.includes(user.id) && <LeaveGroup conversationId={conversation.id} />}
+    </div>
+  );
+
+  if (!activeBrowserBot) {
+    return <div className="p-4">{detailsContent}</div>;
+  }
+
+  return (
+    <div className="flex flex-col gap-4 p-4">
+      <Tabs<SidePanelTab>
+        label="Group panel views"
+        value={tab}
+        onChange={setTab}
+        items={[
+          { key: "details", label: "Details", panel: <div className="pt-4">{detailsContent}</div> },
+          {
+            key: "browser",
+            label: "Browser",
+            panel: (
+              <div className="flex flex-col gap-3 pt-4">
+                {browserBots.length > 1 && (
+                  <label className="flex items-center gap-2 text-[12.5px] text-subtle">
+                    <span>Bot</span>
+                    <select
+                      aria-label="Select bot browser"
+                      value={activeBrowserBot.id}
+                      onChange={(e) => setSelectedBotId(e.target.value)}
+                      className="rounded-control border border-line bg-surface px-2 py-1 text-[12.5px] text-ink"
+                    >
+                      {browserBots.map((b) => (
+                        <option key={b.id} value={b.id}>{b.name}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <ScreenView
+                  conversationId={conversation.id}
+                  botId={activeBrowserBot.id}
+                  botName={activeBrowserBot.name}
+                  canTakeControl={canTakeControl && !activeBrowserBot.archived}
+                  pendingConsent={pendingConsent}
+                  onClearConsent={onClearConsent}
+                />
+              </div>
+            ),
+          },
+        ]}
+      />
     </div>
   );
 }

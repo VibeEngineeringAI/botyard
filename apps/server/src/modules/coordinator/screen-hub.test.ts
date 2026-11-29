@@ -1,0 +1,253 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { keys, MemoryDocumentStore, MemoryObjectStore, type ComputerHandle, type ScreenFrame, type ScreenSession } from "@botyard/core";
+import { createTestApp } from "../../app.ts";
+import { MockProvider } from "./mock.ts";
+import { RemoteComputerProvider } from "./remote-provider.ts";
+import { createRunnerApp } from "./runner-server.ts";
+import { ScreenHub } from "./screen-hub.ts";
+
+function fakeLease(computerId: string, onRelease: () => void): ComputerHandle {
+  return {
+    computerId,
+    leaseId: "lease_test",
+    exec: async () => ({ stdout: "", stderr: "", exitCode: 0, timedOut: false }),
+    writeFile: async () => {},
+    readFile: async () => new Uint8Array(),
+    storeFile: async () => ({ key: "", size: 0, etag: "", updatedAt: 0, metadata: {} }),
+    heartbeat: async () => {},
+    release: async () => { onRelease(); },
+  };
+}
+
+describe("ScreenHub", () => {
+  it("revokes all non-controller viewers and purges buffered frames on human takeover", async () => {
+    let now = 100_000;
+    const { ctx } = await createTestApp({ now: () => now, modules: [] });
+    const mock = new MockProvider();
+    const tmp = await mkdtemp(join(tmpdir(), "botyard-hub-"));
+    try {
+      const guest = await mock.boot({ enabled: true, autoStart: false, memoryMiB: 1024, diskMiB: 64, distro: "alpine", network: true }, join(tmp, "disk.img"), new AbortController().signal);
+      let leaseReleased = false;
+      const hub = new ScreenHub(ctx, {
+        getBrowser: () => guest.browser,
+        acquireLease: async (botId) => fakeLease(`cmp_${botId}`, () => { leaseReleased = true; }),
+        getTakeoverMaxMs: async () => 30 * 60_000,
+        inactivityMs: 60_000,
+      });
+
+      // Bystander opens a live stream while idle and receives initial frame.
+      const bystanderAbort = new AbortController();
+      const bystanderStream = await hub.frames("cmp_bot1", "conv-1", { userId: "bystander", sessionId: "sess-bystander" }, bystanderAbort.signal);
+      const bystanderReader = bystanderStream.getReader();
+      const firstFrame = await bystanderReader.read();
+      expect(firstFrame.done).toBe(false);
+      expect(firstFrame.value?.jpeg?.byteLength).toBeGreaterThan(0);
+
+      // Controller takes over: bystander stream MUST be revoked immediately, and non-controller attaches refused!
+      const session = await hub.claim("cmp_bot1", "bot1", "conv-1", {
+        userId: "alice",
+        name: "Alice",
+        controllerSession: "sess-alice",
+        profile: "conversation",
+        private: true,
+      });
+      expect(session.mode).toBe("human-control");
+      expect(session.controller?.private).toBe(true);
+
+      const closedCheck = await bystanderReader.read();
+      expect(closedCheck.done).toBe(true);
+
+      await expect(hub.frames("cmp_bot1", "conv-1", { userId: "bystander", sessionId: "sess-bystander" }, new AbortController().signal))
+        .rejects.toMatchObject({ status: 403, code: "private_takeover" });
+
+      // F8: Bystander calling get() during human-control does not see private URL/origin/title/targetId.
+      const bystanderView = await hub.get("cmp_bot1", "conv-1", { userId: "bystander", sessionId: "sess-bystander" });
+      expect(bystanderView?.mode).toBe("human-control");
+      expect(bystanderView?.url).toBeUndefined();
+      expect(bystanderView?.origin).toBeUndefined();
+      expect(bystanderView?.title).toBeUndefined();
+      const controllerView = await hub.get("cmp_bot1", "conv-1", { userId: "alice", sessionId: "sess-alice" });
+      expect(controllerView?.url).toBeDefined();
+
+      // F1 multi-process check: a second API process sharing DocumentStore refuses bystander frames()!
+      const secondProcessHub = new ScreenHub(ctx, {
+        getBrowser: () => guest.browser,
+        acquireLease: async (botId) => fakeLease(`cmp_${botId}`, () => {}),
+        getTakeoverMaxMs: async () => 30 * 60_000,
+      });
+      await expect(secondProcessHub.frames("cmp_bot1", "conv-1", { userId: "bystander", sessionId: "sess-bystander" }, new AbortController().signal))
+        .rejects.toMatchObject({ status: 403, code: "private_takeover" });
+
+      // Controller CAN open their own stream.
+      const aliceAbort = new AbortController();
+      const aliceStream = await hub.frames("cmp_bot1", "conv-1", { userId: "alice", sessionId: "sess-alice" }, aliceAbort.signal);
+      aliceAbort.abort();
+      await aliceStream.cancel().catch(() => {});
+
+      // Advance clock 61s with no controller stream and no input -> auto-return!
+      now += 61_000;
+      await hub.tick();
+      const after = await hub.get("cmp_bot1", "conv-1");
+      expect(after?.mode).toBe("idle");
+      expect(leaseReleased).toBe(true);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces 30-min hard cap, DocumentStore CAS conflict, and crashed-API idle reload", async () => {
+    let now = 500_000;
+    const docs = new MemoryDocumentStore({ now: () => now });
+    const objects = new MemoryObjectStore({ now: () => now });
+    const { ctx } = await createTestApp({ now: () => now, docs, objects, modules: [] });
+    const mock = new MockProvider();
+    const tmp = await mkdtemp(join(tmpdir(), "botyard-hub2-"));
+    try {
+      const guest = await mock.boot({ enabled: true, autoStart: false, memoryMiB: 1024, diskMiB: 64, distro: "alpine", network: true }, join(tmp, "disk.img"), new AbortController().signal);
+      const hub = new ScreenHub(ctx, {
+        getBrowser: () => guest.browser,
+        acquireLease: async (botId) => fakeLease(`cmp_${botId}`, () => {}),
+        getTakeoverMaxMs: async () => 30 * 60_000,
+        inactivityMs: 60_000,
+      });
+
+      // Watching a stopped computer answers not_running without booting.
+      const offHub = new ScreenHub(ctx, {
+        getBrowser: () => undefined,
+        acquireLease: async () => { throw new Error("Must not acquire lease when watching"); },
+        getTakeoverMaxMs: async () => 30 * 60_000,
+      });
+      await expect(offHub.frames("cmp_off", "conv-off", { userId: "u1", sessionId: "s1" }, new AbortController().signal))
+        .rejects.toMatchObject({ code: "not_running" });
+
+      await hub.claim("cmp_bot1", "bot1", "conv-1", {
+        userId: "alice",
+        name: "Alice",
+        controllerSession: "sess-a",
+        profile: "conversation",
+      });
+
+      // Second controller gets 409 conflict.
+      await expect(hub.claim("cmp_bot1", "bot1", "conv-1", {
+        userId: "bob",
+        name: "Bob",
+        controllerSession: "sess-b",
+        profile: "conversation",
+      })).rejects.toMatchObject({ status: 409, code: "control_conflict" });
+
+      // Simulate crashed API reload on a fresh hub reading the mirrored DocumentStore doc -> reloads to idle!
+      const restartedHub = new ScreenHub(ctx, {
+        getBrowser: () => undefined,
+        acquireLease: async (botId) => fakeLease(`cmp_${botId}`, () => {}),
+        getTakeoverMaxMs: async () => 30 * 60_000,
+      });
+      const reloaded = await restartedHub.get("cmp_bot1", "conv-1");
+      expect(reloaded?.mode).toBe("idle");
+      expect(reloaded?.controller).toBeUndefined();
+
+      // Even with an active stream, 30 min hard cap forces auto-return!
+      const streamAbort = new AbortController();
+      await hub.frames("cmp_bot1", "conv-1", { userId: "alice", sessionId: "sess-a" }, streamAbort.signal);
+      now += 30 * 60_000 + 1_000;
+      await hub.tick();
+      expect((await hub.get("cmp_bot1", "conv-1"))?.mode).toBe("idle");
+      streamAbort.abort();
+
+      // Verify store mirror has CAS record.
+      const stored = await docs.get<ScreenSession>(keys.computerScreens("cmp_bot1"), keys.screenSession("conv-1"));
+      expect(stored?.data.mode).toBe("idle");
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fences runner-server & RemoteComputerProvider browser routes with incarnation, ownerSession, and controllerSession", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "botyard-runner-browser-"));
+    try {
+      const runner = await createRunnerApp({
+        hostId: "runner-1",
+        token: "runner-secret-token",
+        dataDir: tmp,
+        provider: new MockProvider(),
+      });
+      const remote = new RemoteComputerProvider({
+        urls: ["http://runner.local"],
+        token: "runner-secret-token",
+        fetch: (input, init) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          const req = new Request(url, init);
+          return Promise.resolve(runner.app.fetch(req));
+        },
+      });
+
+      const guest = await remote.boot(
+        { enabled: true, autoStart: false, memoryMiB: 1024, diskMiB: 64, distro: "alpine", network: true },
+        join(tmp, "disk.img"),
+        new AbortController().signal,
+        { computerId: "cmp_remote1", ownerSession: "api-session-1", incarnation: "inc-1" },
+      );
+
+      // Bot observes and opens a page over remote runner HTTP.
+      const obs = await guest.browser!.act("conv-r1", { kind: "open", url: "https://example.org" }, { actor: "bot", epoch: 0 });
+      expect(obs.origin).toBe("https://example.org");
+
+      const shotObs = await guest.browser!.observe("conv-r1", { screenshot: true, fence: { actor: "bot", epoch: 0 } });
+      expect(shotObs.screenshot?.byteLength).toBeGreaterThan(0);
+
+      // Human takes control over remote runner with origin verification.
+      const take = await guest.browser!.control("conv-r1", {
+        action: "take",
+        epoch: 1,
+        controllerSession: "human-sess-1",
+        userId: "u1",
+        expectedOrigin: "https://example.org",
+      });
+      expect(take.epoch).toBe(1);
+
+      // Stale bot act rejected with stale_fence (without killing RemoteGuest!).
+      await expect(guest.browser!.act("conv-r1", { kind: "key", keys: "Enter" }, { actor: "bot", epoch: 0 }))
+        .rejects.toMatchObject({ code: "stale_fence" });
+
+      // F1: Unfenced frames() over runner-server during human-control is refused with 403 private_takeover!
+      await expect(guest.browser!.frames("conv-r1", { signal: new AbortController().signal }))
+        .rejects.toMatchObject({ code: "private_takeover" });
+
+      // Binary frame stream works end-to-end through runner-server -> RemoteGuest with matching controller fence.
+      const frameAbort = new AbortController();
+      const stream = await guest.browser!.frames("conv-r1", {
+        fence: { actor: "human", epoch: 1, controllerSession: "human-sess-1", userId: "u1" },
+        signal: frameAbort.signal,
+      });
+      const reader = stream.getReader();
+      const frame = (await reader.read()).value as ScreenFrame;
+      expect(frame.jpeg?.byteLength).toBeGreaterThan(0);
+      frameAbort.abort();
+      await reader.cancel().catch(() => {});
+
+      // Wrong incarnation on runner browser endpoint is refused with 409 stale_incarnation.
+      const badFence = await runner.app.request("/v1/guests/cmp_remote1/browser/observe", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer runner-secret-token",
+          "content-type": "application/json",
+          "x-botyard-incarnation": "wrong-inc",
+          "x-botyard-owner-session": "api-session-1",
+        },
+        body: JSON.stringify({ conversationId: "conv-r1", screenshot: false, fence: { actor: "bot", epoch: 0 } }),
+      });
+      expect(badFence.status).toBe(409);
+
+      // Missing bearer token is refused with 401.
+      const unauth = await runner.app.request("/v1/guests/cmp_remote1/browser/info?session=conv-r1");
+      expect(unauth.status).toBe(401);
+
+      await guest.stop();
+      await runner.shutdown();
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+});

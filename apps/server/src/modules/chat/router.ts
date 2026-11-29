@@ -442,7 +442,16 @@ function optionsFor(resolved: ResolvedModel, call: CallOptions, inputTokens: num
     throw new ModelUnavailableError("This model does not support the tools in this request.", { category: "bad_request" });
   }
   if (candidate.supports?.images === false && options.prompt.some(m => m.role !== "system" &&
-    m.content.some(p => p.type === "file" && p.mediaType.startsWith("image/")))) {
+    m.content.some(p => {
+      if (p.type === "file" && p.mediaType.startsWith("image/")) return true;
+      if (p.type === "tool-result" && p.output.type === "content") {
+        return p.output.value.some(v =>
+          (v.type === "file" && v.mediaType.startsWith("image/"))
+          || (v as { type?: string }).type === "image-data",
+        );
+      }
+      return false;
+    }))) {
     throw new ModelUnavailableError("This model does not support the image in this request.", { category: "bad_request" });
   }
   if (!candidate.contextTokens) return options;

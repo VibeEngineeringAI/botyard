@@ -30,7 +30,7 @@ async function timed(run: () => Promise<void>): Promise<{ ok: boolean; message: 
 }
 
 /** Events about one conversation: delivered only to people who take part in it. */
-const CONVERSATION_EVENTS = new Set<WorkspaceEvent["type"]>(["message.created", "message.updated", "conversation.changed", "bot.working", "checkpoint.created"]);
+const CONVERSATION_EVENTS = new Set<WorkspaceEvent["type"]>(["message.created", "message.updated", "conversation.changed", "bot.working", "checkpoint.created", "screen.changed"]);
 const ACCESS_CACHE_MS = 5_000;
 const ACCESS_CACHE_SCOPES = 5_000;
 
