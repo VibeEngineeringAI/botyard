@@ -11,10 +11,11 @@ import { qk } from "../../lib/queryKeys.ts";
 import { useTakeBack } from "../../lib/takeBack.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { BotAvatar, Button, DefinitionList, Field, Icon, Input, Pill, Skeleton, StatusPill, UserAvatar, useToast } from "../../ui/index.ts";
+import { describeSeconds } from "../../ui/DurationInput.tsx";
 import { checkRecipients, conversationPeople, recipientProblem, useDirectory, usePeopleNames } from "./people.ts";
 import { AddressErrors } from "./NewGroupDialog.tsx";
 import { useBotCapabilities, useRoutines } from "./hooks.ts";
-import { canOperate, holderView, isRunning, SHARED_COMPUTER_NOTE } from "../computers/model.ts";
+import { canOperate, holderView, inUseLabel, isRunning, SHARED_COMPUTER_NOTE } from "../computers/model.ts";
 import { useConversationRefs } from "../computers/hooks.ts";
 import { oneShot } from "../computers/oneShot.ts";
 import { StopDialog } from "../computers/StopDialog.tsx";
@@ -49,9 +50,11 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
   const now = useNow(running);
   const toast = useToast();
   const client = useQueryClient();
-  const { mayManage } = useViewer();
+  const { mayManage, isAdmin } = useViewer();
   const [stopOpen, setStopOpen] = useState(false);
-  const policy = useQuery({ queryKey: qk.computers.policy, queryFn: api.coordinator.policy, enabled: stopOpen });
+  // The idle stop row falls back to the workspace default, which comes from the policy.
+  const showsIdleRule = bot.computer.enabled && !loading && !(computer?.shutdownAt && running);
+  const policy = useQuery({ queryKey: qk.computers.policy, queryFn: api.coordinator.policy, enabled: stopOpen || (showsIdleRule && !bot.computer.idleShutdownSeconds) });
   const done = (c: Computer) => {
     client.setQueryData(qk.computers.detail(c.id), c);
     void client.invalidateQueries({ queryKey: qk.computers.all });
@@ -91,8 +94,9 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
 
   const lease = computer?.leases[0];
   // Members get every holder as `in-use`; admins see the real holder.
-  const leaseLabel = !lease ? "None" : lease.holder === `chat:${conversationId}` ? "This chat" : holderView(lease.holder).kind === "In use" ? "In use" : lease.holderLabel ?? lease.holder;
-  const idleRule = bot.computer.idleShutdownSeconds ? `Stops after ${Math.round(bot.computer.idleShutdownSeconds / 60)}m idle` : "Workspace idle policy";
+  const leaseLabel = !lease ? "Free" : lease.holder === `chat:${conversationId}` ? "This chat" : holderView(lease.holder).kind === "In use" ? "In use" : lease.holderLabel ?? lease.holder;
+  const idleSeconds = bot.computer.idleShutdownSeconds || policy.data?.idleTimeoutSeconds;
+  const idleRule = idleSeconds ? `Stops after ${describeSeconds(idleSeconds)} idle` : "Stops when idle";
   const rows: [React.ReactNode, React.ReactNode][] = [
     [
       "Size",
@@ -100,11 +104,11 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
     ],
   ];
   if (running && computer?.startedAt) rows.push(["Uptime", <span className="font-mono">{duration(now - computer.startedAt)}</span>]);
-  if (running) rows.push(["Lease", <span className={lease && leaseLabel !== "This chat" && leaseLabel !== "In use" ? "font-mono" : undefined}>{leaseLabel}</span>]);
+  if (running) rows.push([inUseLabel(isAdmin), <span className={lease && leaseLabel !== "This chat" && leaseLabel !== "In use" ? "font-mono" : undefined}>{leaseLabel}</span>]);
   rows.push(
     computer?.shutdownAt && running
       ? ["Idle stop", <span className="font-mono">in {countdown(computer.shutdownAt - now)}</span>]
-      : ["Idle policy", idleRule],
+      : ["Idle stop", idleRule],
   );
   if (computer?.lastSnapshot) rows.push(["Snapshot", <span className="font-mono">{snapshotWhen(computer.lastSnapshot.at, Date.now())}</span>]);
 

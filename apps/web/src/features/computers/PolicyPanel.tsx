@@ -3,7 +3,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import type { CoordinatorPolicy } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { Button, DefinitionList, Field, Input, QueryState, SectionLabel, Switch, useToast } from "../../ui/index.ts";
+import { Button, Field, Input, QueryState, SectionLabel, Switch, useToast } from "../../ui/index.ts";
 import { DurationInput } from "../../ui/DurationInput.tsx";
 import { oneShot } from "./oneShot.ts";
 
@@ -27,10 +27,9 @@ const same = (a: CoordinatorPolicy, b: CoordinatorPolicy) => (Object.keys(a) as 
 
 /**
  * The coordinator policy, bound to GET/PUT /api/coordinator/policy and saved
- * explicitly. `readOnly` (members: the PUT is admin-only) shows the values
- * without a form.
+ * explicitly. Admin-only: the PUT is, and members are never shown the policy.
  */
-export function PolicyPanel({ readOnly = false }: { readOnly?: boolean }) {
+export function PolicyPanel() {
   const query = useQuery({ queryKey: qk.computers.policy, queryFn: api.coordinator.policy });
   return (
     <section aria-labelledby="policy-h" className="flex flex-col gap-4">
@@ -38,34 +37,10 @@ export function PolicyPanel({ readOnly = false }: { readOnly?: boolean }) {
         <SectionLabel>
           <span id="policy-h">Coordinator policy</span>
         </SectionLabel>
-        <span className="text-[13px] text-subtle">
-          {readOnly ? "Applies to every bot's computer. Only an admin can change it." : "Applies to every bot's computer."}
-        </span>
+        <span className="text-[13px] text-subtle">Applies to every bot's computer.</span>
       </div>
-      <QueryState query={query}>{(policy) => (readOnly ? <PolicySummary policy={policy} /> : <PolicyForm saved={policy} />)}</QueryState>
+      <QueryState query={query}>{(policy) => <PolicyForm saved={policy} />}</QueryState>
     </section>
-  );
-}
-
-function span(seconds: number): string {
-  if (seconds % 86_400 === 0) return `${seconds / 86_400} day${seconds === 86_400 ? "" : "s"}`;
-  if (seconds % 3600 === 0) return `${seconds / 3600} hour${seconds === 3600 ? "" : "s"}`;
-  if (seconds % 60 === 0) return `${seconds / 60} minute${seconds === 60 ? "" : "s"}`;
-  return `${seconds} seconds`;
-}
-
-export function PolicySummary({ policy }: { policy: CoordinatorPolicy }) {
-  return (
-    <DefinitionList
-      items={[
-        ["Max concurrent computers", <span className="font-mono">{policy.maxConcurrent}</span>],
-        ["Idle timeout", span(policy.idleTimeoutSeconds)],
-        ["Evict least-recently-used when full", policy.evictLruWhenFull ? "On" : "Off"],
-        ["Snapshot disk on shutdown", policy.snapshotOnShutdown ? "On" : "Off"],
-        ["Max lifetime", policy.maxLifetimeSeconds === 0 ? "No limit" : span(policy.maxLifetimeSeconds)],
-        ["Lease length", span(policy.leaseTtlSeconds)],
-      ]}
-    />
   );
 }
 

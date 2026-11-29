@@ -67,7 +67,7 @@ export function EventLog({
       <QueryState
         query={query}
         isEmpty={(d) => (paused ?? d.items).length === 0}
-        empty={<EmptyState title="No events yet">Starting, leasing, idling and stopping computers all show up here.</EmptyState>}
+        empty={<EmptyState title="No events yet">Starting, using, idling and stopping computers all show up here.</EmptyState>}
       >
         {(d) => (
           <ol aria-live={paused ? "off" : "polite"} className="m-0 flex max-h-[360px] list-none flex-col overflow-y-auto px-4 py-2 font-mono text-[12.5px] leading-[1.9]">

@@ -6,7 +6,7 @@ import { qk } from "../../lib/queryKeys.ts";
 import { Button, Checkbox, Dialog, useToast } from "../../ui/index.ts";
 import { holderView, type ConversationRef } from "./model.ts";
 import { oneShot } from "./oneShot.ts";
-import { policyChangedNotice, StopShortfall, stopShortfall } from "./stopOutcome.ts";
+import { snapshotDefaultChangedNotice, StopShortfall, stopShortfall } from "./stopOutcome.ts";
 
 interface Attempt {
   cancelled: boolean;
@@ -103,7 +103,7 @@ export function StopDialog({
         onSuccess: (r) => {
           if (r.kind === "stopped") return close();
           setSnapshot(r.snapshotOnShutdown);
-          setNotice(policyChangedNotice(r.snapshotOnShutdown));
+          setNotice(snapshotDefaultChangedNotice(r.snapshotOnShutdown));
         },
         onError: (err) => {
           if (isLeased(err)) setLeased(err.message);
@@ -172,7 +172,7 @@ export function StopDialog({
                 ? `Held by ${holders.map((h) => (h.detail ? `${h.kind.toLowerCase()} “${h.detail}”` : h.kind.toLowerCase())).join(", ")}.`
                 : "Someone is using it right now."}{" "}
               {mayForce
-                ? "A forced stop ends those leases; the work in them fails."
+                ? "Forcing the stop ends that work, and the work fails."
                 : "Try again when it's free. Only the bot's creator or an admin can force it to stop."}
             </span>
           </div>

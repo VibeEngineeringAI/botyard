@@ -15,7 +15,7 @@ export function stopShortfall(c: Computer, snapshot: boolean): string | null {
   return null;
 }
 
-/** What to tell the user when the policy changed since the dialog showed it. Nothing was sent. */
-export function policyChangedNotice(snapshotOnShutdown: boolean): string {
-  return `The workspace policy changed: snapshots on shutdown are now ${snapshotOnShutdown ? "on" : "off"}. Nothing was sent. Check the snapshot choice and press Stop again.`;
+/** What to tell the user when the snapshot default changed since the dialog showed it. Nothing was sent. */
+export function snapshotDefaultChangedNotice(snapshotOnShutdown: boolean): string {
+  return `Saving a snapshot on stop was just turned ${snapshotOnShutdown ? "on" : "off"}. Nothing was sent. Check the snapshot choice and press Stop again.`;
 }

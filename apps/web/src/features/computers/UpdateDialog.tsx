@@ -82,8 +82,8 @@ export function UpdateDialog({
               ? `Held by ${holders.map((h) => (h.detail ? `${h.kind.toLowerCase()} “${h.detail}”` : h.kind.toLowerCase())).join(", ")}.`
               : "Someone is using it right now."}{" "}
             {mayForce
-              ? "A forced update ends those leases; the work in them fails."
-              : "Try again when it's free, or let it update by itself once it is idle. Only the bot's creator or an admin can force it."}
+              ? "Forcing the update ends that work, and the work fails."
+              : "Try again when it's free. Only the bot's creator or an admin can force it."}
           </span>
         </div>
       )}

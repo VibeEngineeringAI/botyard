@@ -107,7 +107,7 @@ describe("StopDialog offline and online", () => {
 
   it("shows why a Force stop failed offline, and Cancel leaves no forced stop to send later", async () => {
     const { reached, network } = serve((req) =>
-      (req.body as { force: boolean }).force ? { ...atlas, state: "stopped", leases: [], lastSnapshot: { key: "snap", at: 1, bytes: 1 } } : apiError(409, "leased", "The computer has active leases."),
+      (req.body as { force: boolean }).force ? { ...atlas, state: "stopped", leases: [], lastSnapshot: { key: "snap", at: 1, bytes: 1 } } : apiError(409, "leased", "The computer is in use."),
     );
     const { user, dialog, client } = await openStop();
     await user.click(within(dialog).getByRole("button", { name: "Stop" }));
@@ -128,7 +128,7 @@ describe("StopDialog offline and online", () => {
 
   it("forces the stop only when pressed again after reconnecting", async () => {
     const { reached, network } = serve((req) =>
-      (req.body as { force: boolean }).force ? { ...atlas, state: "stopped", leases: [], lastSnapshot: { key: "snap", at: 1, bytes: 1 } } : apiError(409, "leased", "The computer has active leases."),
+      (req.body as { force: boolean }).force ? { ...atlas, state: "stopped", leases: [], lastSnapshot: { key: "snap", at: 1, bytes: 1 } } : apiError(409, "leased", "The computer is in use."),
     );
     const { user, dialog } = await openStop();
     await user.click(within(dialog).getByRole("button", { name: "Stop" }));
@@ -151,7 +151,7 @@ describe("StopDialog offline and online", () => {
     serve((req) =>
       (req.body as { force: boolean }).force
         ? apiError(403, "not_owner", "Only the bot's creator or an admin can force a stop.")
-        : apiError(409, "leased", "The computer has active leases."),
+        : apiError(409, "leased", "The computer is in use."),
     );
     const { user, dialog } = await openStop();
     await user.click(within(dialog).getByRole("button", { name: "Stop" }));

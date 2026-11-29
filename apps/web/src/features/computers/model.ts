@@ -100,14 +100,14 @@ export const eventLabel: Record<ComputerEventType, string> = {
   booting: "booting",
   booted: "booted",
   restored: "restored",
-  leased: "leased",
-  released: "released",
-  "lease-expired": "lease expired",
+  leased: "in use",
+  released: "free",
+  "lease-expired": "hold timed out",
   idle: "idle",
   snapshot: "snapshot saved",
   stopping: "stopping",
   stopped: "stopped",
-  evicted: "evicted",
+  evicted: "stopped to make room",
   "backed-up": "backed up",
   updating: "updating",
   updated: "updated",
@@ -152,3 +152,6 @@ export function clockSeconds(ts: number): string {
 /** The note shown wherever a bot's computer is: it is one machine for everyone who uses that bot. */
 export const SHARED_COMPUTER_NOTE =
   "A bot's computer is shared by everyone who uses that bot. Files you or the bot put on it are visible to them, and they can run commands on it.";
+
+/** Members only ever see "In use", never who holds a computer, so "In use by" would read "In use by: In use". */
+export const inUseLabel = (isAdmin: boolean) => (isAdmin ? "In use by" : "Activity");

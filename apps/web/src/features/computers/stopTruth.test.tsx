@@ -74,12 +74,12 @@ describe("a policy changed in another tab", () => {
     const { user } = await page();
     await user.click(screen.getByRole("button", { name: "Stop all idle" }));
     const dialog = await screen.findByRole("dialog", { name: "Stop all idle computers?" });
-    expect(within(dialog).getByText(/snapshots off/)).toBeTruthy();
+    expect(within(dialog).getByText("No snapshot is saved.")).toBeTruthy();
     server.policy = { ...server.policy, snapshotOnShutdown: true };
 
     await user.click(within(dialog).getByRole("button", { name: "Stop 1" }));
-    expect((await within(dialog).findByRole("alert")).textContent).toMatch(/snapshots on shutdown are now on\. Nothing was sent\./);
-    expect(within(dialog).getByText("Each one saves a snapshot first, as the policy says.")).toBeTruthy();
+    expect((await within(dialog).findByRole("alert")).textContent).toMatch(/Saving a snapshot on stop was just turned on\. Nothing was sent\./);
+    expect(within(dialog).getByText("Each one saves a snapshot first.")).toBeTruthy();
     expect(server.stops).toEqual([]);
 
     await user.click(within(dialog).getByRole("button", { name: "Stop 1" }));
@@ -98,7 +98,7 @@ describe("a policy changed in another tab", () => {
     server.policy = { ...server.policy, snapshotOnShutdown: true };
 
     await user.click(within(dialog).getByRole("button", { name: "Stop" }));
-    expect((await within(dialog).findByRole("alert")).textContent).toMatch(/snapshots on shutdown are now on\. Nothing was sent\./);
+    expect((await within(dialog).findByRole("alert")).textContent).toMatch(/Saving a snapshot on stop was just turned on\. Nothing was sent\./);
     expect(box.checked).toBe(true);
     expect(server.stops).toEqual([]);
 

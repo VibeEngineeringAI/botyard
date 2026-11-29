@@ -348,7 +348,7 @@ export function validate(draft: BotDraft, providers: PublicProvider[], scope: Fo
   const idle = draft.computer.idleMinutes.trim();
   if (idle !== "") {
     const seconds = Math.round(Number(idle) * 60);
-    if (!Number.isFinite(seconds) || seconds < 10 || seconds > 86_400) errors.idle = "Use a number of minutes between 0.2 and 1440, or leave it empty for the workspace default.";
+    if (!Number.isFinite(seconds) || seconds < 10 || seconds > 86_400) errors.idle = "Use a number of minutes between 0.2 and 1440, or leave it empty for the default.";
   }
   const mem = draft.computer.memoryMiB;
   if (!Number.isInteger(mem) || mem < 64 || mem > 4096) errors.memory = "Memory must be between 64 and 4096 MiB.";
