@@ -6,7 +6,7 @@ import type { PublicWebhookEndpoint } from "@botyard/core";
 import { setFetch } from "../../lib/api.ts";
 import { renderWithProviders } from "../../test/render.tsx";
 import { apiError, fakeApi } from "../computers/testApi.ts";
-import { forgetSecret, peekSecret, peekSecretNotShown, stashSecret, stashSecretNotShown } from "./model.ts";
+import { draftFrom, forgetSecret, peekSecret, peekSecretNotShown, stashSecret, stashSecretNotShown, validateEndpoint } from "./model.ts";
 import { resetSecretStatesForTests } from "./secretState.ts";
 import { WebhookEditor } from "./WebhookEditor.tsx";
 
@@ -60,6 +60,10 @@ describe("WebhookEditor", () => {
       idempotency: { source: "json-path", jsonPath: "id", ttlSeconds: 86_400 },
       maxAttempts: 3,
       enabled: true,
+      approvalMode: "pause",
+      approvalProfile: "guarded",
+      approvalTtlSeconds: 86_400,
+      approvalTimeoutAction: "fail",
       idempotencyKey: expect.stringMatching(/^hook-create-[0-9a-f]{32}$/),
     });
   });
@@ -238,5 +242,16 @@ describe("WebhookEditor", () => {
     expect(api.calls.filter((c) => c.path === "/hooks/hook_1")).toHaveLength(1);
     await user.click(within(notice).getByRole("button", { name: "Rotate again" }));
     expect(screen.getByRole("dialog", { name: "Rotate the signing secret?" })).toBeTruthy();
+  });
+
+  it("gates approvalTtlSeconds validation to bot-targeted endpoints in pause mode", () => {
+    const routineTarget = { ...draftFrom(endpoint), approvalTtlSeconds: 10 };
+    expect(validateEndpoint(routineTarget, false).approvalTtlSeconds).toBeUndefined();
+
+    const botDeny = { ...draftFrom(endpoint), targetType: "bot" as const, botId: "b_atlas", promptTemplate: "Hi", approvalMode: "deny" as const, approvalTtlSeconds: 10 };
+    expect(validateEndpoint(botDeny, false).approvalTtlSeconds).toBeUndefined();
+
+    const botPause = { ...botDeny, approvalMode: "pause" as const };
+    expect(validateEndpoint(botPause, false).approvalTtlSeconds).toMatch(/5 minutes to 7 days/);
   });
 });

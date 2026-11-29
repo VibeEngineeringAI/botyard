@@ -17,6 +17,8 @@ export interface ToolView {
   output: unknown;
   errorText?: string;
   approval?: { id: string; approved?: boolean; reason?: string; requestReason?: string };
+  /** Short hash of the server's cryptographic approval pin, echoed back on submit. */
+  approvalHash?: string;
   title?: string;
 }
 
@@ -57,6 +59,7 @@ export function toToolView(p: ChatPart): ToolView | null {
     output?: unknown;
     errorText?: string;
     approval?: ToolView["approval"];
+    botyardApprovalHash?: string;
     title?: string;
   };
   const dynamic = raw.type === "dynamic-tool";
@@ -71,6 +74,7 @@ export function toToolView(p: ChatPart): ToolView | null {
     output: raw.output,
     errorText: raw.errorText,
     approval: raw.approval,
+    ...(typeof raw.botyardApprovalHash === "string" ? { approvalHash: raw.botyardApprovalHash } : {}),
     title: raw.title,
   };
 }

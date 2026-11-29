@@ -9,13 +9,14 @@
  */
 import { DEFAULT_COMPUTER_DISK_MIB } from "@botyard/core/rules";
 import type { HistoryState } from "@tanstack/react-router";
-import type { Bot, BotGlyph, BotInput, BotPatch, ComplexityTier, MemberBot, ModelRef, OpenRouterRouting, PublicProvider } from "@botyard/core";
+import type { ApprovalProfile, ApprovalRule, Bot, BotGlyph, BotInput, BotPatch, ComplexityTier, MemberBot, ModelRef, OpenRouterRouting, PublicProvider } from "@botyard/core";
 import { ApiError, errorMessage } from "../../lib/api.ts";
 
 /** Same palette the server assigns from, so new bots get distinct colours. */
 export const BOT_COLORS = ["#3867C8", "#16856B", "#B95528", "#854FB2", "#B43567", "#267F94", "#927018", "#586274"] as const;
 export const BOT_GLYPHS: BotGlyph[] = ["circle", "triangle", "square", "hex", "bars", "diamond", "ring", "cross"];
 export const MAX_FALLBACKS = 8;
+export const MAX_APPROVAL_RULES = 50;
 export const MEMORY_CHOICES = [64, 128, 256, 512, 1024, 2048, 4096] as const;
 /** Up to the server's default ceiling (BOTYARD_COMPUTER_MAX_DISK_MIB). A larger size set through the API still shows. */
 export const DISK_CHOICES = [256, 512, 1024, 2048, 4096, 5120] as const;
@@ -82,6 +83,8 @@ export interface BotDraft {
   /** Other people's bots this bot's creator agrees to it talking with (both sides must agree). */
   connectedBots: string[];
   requireApprovalFor: string[];
+  backgroundApprovalProfile: ApprovalProfile;
+  approvalRules: ApprovalRule[];
 }
 
 let keySeq = 0;
@@ -142,6 +145,8 @@ export function toDraft(bot: Bot | MemberBot): BotDraft {
     canMessage: bot.canMessage === "all" ? [] : [...bot.canMessage],
     connectedBots: [...(bot.connectedBots ?? [])],
     requireApprovalFor: [...bot.requireApprovalFor],
+    backgroundApprovalProfile: bot.backgroundApprovalProfile ?? "bot_default",
+    approvalRules: [...(bot.approvalRules ?? [])],
   };
 }
 
@@ -179,6 +184,8 @@ export function newDraft(providers: PublicProvider[], existing: (Bot | MemberBot
     canMessage: [],
     connectedBots: [],
     requireApprovalFor: [],
+    backgroundApprovalProfile: "bot_default",
+    approvalRules: [],
   };
 }
 
@@ -270,6 +277,10 @@ export function toInput(draft: BotDraft, providers: PublicProvider[], scope: For
     canMessage: draft.canMessageAll ? "all" : [...draft.canMessage],
     connectedBots: [...draft.connectedBots],
     requireApprovalFor: [...draft.requireApprovalFor],
+    backgroundApprovalProfile: draft.backgroundApprovalProfile,
+    approvalRules: draft.approvalRules
+      .map((r) => ({ ...r, tool: r.tool.trim() }))
+      .filter((r) => r.tool.length > 0),
   };
 }
 

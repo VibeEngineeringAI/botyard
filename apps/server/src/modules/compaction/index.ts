@@ -4,7 +4,7 @@ import type { Context } from "hono";
 import { z } from "zod";
 import { HttpError, need, type AppContext, type ServerModule } from "../../context.ts";
 import { isAdmin, requireAdmin, viewerOf } from "../../lib/auth.ts";
-import { readableConversation } from "../chat/store.ts";
+import { readableConversation, sanitizeClientMessage } from "../chat/store.ts";
 import { readJson } from "../../lib/http.ts";
 import { compact, rebuildCheckpoint } from "./compact.ts";
 import { chain, context, conversationDoc, setPin } from "./store.ts";
@@ -94,7 +94,8 @@ export default {
       await readable(ctx, c, id);
       const { pinned } = await readJson(c, z.object({ pinned: z.boolean() }));
       const message = await setPin(ctx, id, c.req.param("messageId"), pinned);
-      return c.json(isAdmin(c) ? message : forMemberMessage(message));
+      const clientMsg = sanitizeClientMessage(message);
+      return c.json(isAdmin(c) ? clientMsg : forMemberMessage(clientMsg));
     });
     app.get("/api/routing/checkpoints", async c => {
       requireAdmin(c);

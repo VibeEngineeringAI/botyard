@@ -3,10 +3,13 @@ import { accountSection, moreSections, visibleNav } from "../../app/nav.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { Icon, PageHeader, Pill } from "../../ui/index.ts";
 import { PersonAvatar } from "../account/PersonAvatar.tsx";
+import { usePendingApprovals } from "../approvals/hooks.ts";
 
 /** Phone-only index of the sections that don't fit in the tab bar. */
 export function MorePage() {
   const { isAdmin, user } = useViewer();
+  const approvals = usePendingApprovals();
+  const approvalCount = approvals.data?.items.length ?? 0;
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-surface">
       <PageHeader title="More" />
@@ -20,17 +23,29 @@ export function MorePage() {
         <Icon.ChevronRight size={16} className="text-subtle" />
       </Link>
       <ul className="m-0 list-none p-0">
-        {visibleNav(moreSections, isAdmin).map((s) => (
-          <li key={s.to}>
-            <Link to={s.to} className="flex min-h-14 items-center gap-3 border-b border-line px-4 text-ink hover:bg-sunken hover:no-underline">
-              <span className="text-subtle">
-                <s.icon />
-              </span>
-              <span className="flex-1 text-[15px] font-medium">{s.label}</span>
-              <Icon.ChevronRight size={16} className="text-subtle" />
-            </Link>
-          </li>
-        ))}
+        {visibleNav(moreSections, isAdmin).map((s) => {
+          const pendingApprovals = s.to === "/approvals" ? approvalCount : 0;
+          return (
+            <li key={s.to}>
+              <Link
+                to={s.to}
+                aria-label={pendingApprovals > 0 ? `${s.label}, ${pendingApprovals} pending` : undefined}
+                className="flex min-h-14 items-center gap-3 border-b border-line px-4 text-ink hover:bg-sunken hover:no-underline"
+              >
+                <span className="text-subtle">
+                  <s.icon />
+                </span>
+                <span className="flex-1 text-[15px] font-medium">{s.label}</span>
+                {pendingApprovals > 0 && (
+                  <Pill tone="accent" mono aria-hidden="true">
+                    {pendingApprovals}
+                  </Pill>
+                )}
+                <Icon.ChevronRight size={16} className="text-subtle" />
+              </Link>
+            </li>
+          );
+        })}
       </ul>
     </main>
   );

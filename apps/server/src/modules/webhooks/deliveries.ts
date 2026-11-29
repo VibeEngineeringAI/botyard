@@ -17,11 +17,18 @@ export type Delivery = WebhookDelivery & {
   jobId: string;
   jobAttempt: number;
   botStarted?: boolean;
+  /** Generation of the latest resumed bot execution attempt, guarding against unknown-outcome replay. */
+  botResumeStartedGen?: number;
+  botRun?: { conversationId: string; messageId: string; generation: number };
   routineRun?: PendingRoutineRun;
   /** Failure tags (see retry.ts) a manual retry started from, newest last. */
   retriedFrom?: string[];
 };
-export type Reference = { endpointId: string; deliveryId: string };
+export type Reference = {
+  endpointId: string;
+  deliveryId: string;
+  resume?: { generation: number; conversationId: string; messageId: string };
+};
 export const retention = 30 * 86_400_000;
 const MAX_CHANGE_ATTEMPTS = 25;
 
@@ -38,14 +45,25 @@ export function publish(ctx: AppContext, d: Delivery, status: WebhookDelivery["s
  * change, so ingest can refuse new deliveries when the backlog is full.
  */
 export const backlogKey = "backlog";
+export const parkedKey = keys.hookParked;
 export type Backlog = { count: number };
+/** Active processing backlog (kept strictly separate from parked `awaiting_approval` deliveries so pauses cannot DoS ingest). */
 export const isWaiting = (status: WebhookDelivery["status"]) => status === "received" || status === "processing" || status === "retrying";
+export const isParked = (status: WebhookDelivery["status"]) => status === "awaiting_approval";
 
 /** The write that moves the backlog by `delta` (conditional on the version read). */
 export function backlogOp(backlog: Doc<Backlog> | null, delta: number): TransactOp {
   return {
     type: "put", sk: backlogKey, data: { count: Math.max(0, (backlog?.data.count ?? 0) + delta) } satisfies Backlog,
     condition: backlog ? { version: backlog.version } : "absent",
+  };
+}
+
+/** The write that moves the parked `awaiting_approval` counter by `delta` (separate from active `backlog`). */
+export function parkedOp(parked: Doc<Backlog> | null, delta: number): TransactOp {
+  return {
+    type: "put", sk: parkedKey, data: { count: Math.max(0, (parked?.data.count ?? 0) + delta) } satisfies Backlog,
+    condition: parked ? { version: parked.version } : "absent",
   };
 }
 
@@ -79,10 +97,12 @@ export async function changeIfPresent(
     const next = edit(doc.data);
     if (!next) return doc.data;
     const delta = Number(isWaiting(next.status)) - Number(isWaiting(doc.data.status));
+    const parkedDelta = Number(isParked(next.status)) - Number(isParked(doc.data.status));
     try {
       const write: TransactOp = { type: "put", sk: doc.sk, data: next, condition: { version: doc.version }, ...(doc.expiresAt ? { expiresAt: doc.expiresAt } : {}) };
       const also = alongside?.(next) ?? [];
       if (delta) also.push(backlogOp(await ctx.docs.get<Backlog>(pk, backlogKey), delta));
+      if (parkedDelta) also.push(parkedOp(await ctx.docs.get<Backlog>(pk, parkedKey), parkedDelta));
       if (also.length) await ctx.docs.transact(pk, [write, ...also]);
       else await ctx.docs.put(pk, doc.sk, next, { condition: { version: doc.version }, expiresAt: doc.expiresAt });
       if (next.status !== doc.data.status) publish(ctx, next);
@@ -165,7 +185,7 @@ export async function reconcileRoutineDelivery(ctx: AppContext, ref: Reference):
   const doc = await ctx.docs.get<Delivery>(pk, keys.delivery(ref.deliveryId));
   if (!doc) return false;
   const current = doc.data;
-  if (current.status !== "processing" || !current.routineRun) {
+  if ((current.status !== "processing" && current.status !== "awaiting_approval") || !current.routineRun) {
     if (current.status === "processed" || current.status === "failed") await clearPending(ctx, current);
     return false;
   }
@@ -178,19 +198,43 @@ export async function reconcileRoutineDelivery(ctx: AppContext, ref: Reference):
     const runDoc = await ctx.docs.get<RoutineRun>(keys.routineRuns(routineId), keys.routineRun(runId));
     run = runDoc ? RoutineRun.parse(runDoc.data) : null;
   }
-  if (run && run.status !== "succeeded" && run.status !== "failed") return false;
+  if (run && run.status === "awaiting_approval" && run.approval) {
+    const nextApproval = {
+      ...(sameOwner && run.conversationId ? { conversationId: run.conversationId } : {}),
+      ...(sameOwner && run.approval.messageId ? { messageId: run.approval.messageId } : {}),
+      requestedAt: run.approval.requestedAt,
+      expiresAt: run.approval.expiresAt,
+      pendingCount: run.approval.pendingCount,
+      generation: run.approval.generation,
+    };
+    await change(ctx, ref, (d) =>
+      (d.status === "processing" || d.status === "awaiting_approval") && d.routineRun?.runId === runId
+        ? { ...d, status: "awaiting_approval", approval: nextApproval }
+        : null);
+    return false;
+  }
+  if (run && (run.status === "running" || run.status === "queued")) {
+    if (current.status === "awaiting_approval") {
+      await change(ctx, ref, (d) =>
+        d.status === "awaiting_approval" && d.routineRun?.runId === runId
+          ? { ...d, status: "processing", approval: undefined }
+          : null);
+    }
+    return false;
+  }
   if (run && run.status === "succeeded") {
     const result: WebhookDelivery["result"] = sameOwner
       ? { ok: true, runId: run.id, conversationId: run.conversationId, summary: run.resultPreview }
       : { ok: true, runId: run.id };
     const done = await change(ctx, ref, (d) =>
-      d.status === "processing" && d.routineRun?.runId === runId
+      (d.status === "processing" || d.status === "awaiting_approval") && d.routineRun?.runId === runId
         ? {
           ...d,
           status: "processed",
           processedAt: ctx.now(),
           result,
           error: undefined,
+          approval: undefined,
           routineRun: undefined,
         }
         : null);
@@ -206,8 +250,8 @@ export async function reconcileRoutineDelivery(ctx: AppContext, ref: Reference):
     : ((sameOwner && run.error) || "The routine did not finish successfully.").slice(0, 2000);
   let scheduledRetry: { jobId: string; delayMs: number; remainingAttempts: number } | undefined;
   const updated = await change(ctx, ref, (d) => {
-    if (d.status !== "processing" || d.routineRun?.runId !== runId) return null;
-    const failed = d.attempts >= d.maxAttempts;
+    if ((d.status !== "processing" && d.status !== "awaiting_approval") || d.routineRun?.runId !== runId) return null;
+    const failed = d.status === "awaiting_approval" || d.attempts >= d.maxAttempts;
     if (failed) {
       scheduledRetry = undefined;
       return {
@@ -217,6 +261,7 @@ export async function reconcileRoutineDelivery(ctx: AppContext, ref: Reference):
         nextAttemptAt: undefined,
         processedAt: ctx.now(),
         result: { ok: false },
+        approval: undefined,
         routineRun: undefined,
       };
     }
@@ -234,6 +279,7 @@ export async function reconcileRoutineDelivery(ctx: AppContext, ref: Reference):
       nextAttemptAt: ctx.now() + delayMs,
       jobId: nextJobId,
       jobAttempt: 0,
+      approval: undefined,
       routineRun: undefined,
     };
   });
@@ -351,11 +397,47 @@ export async function sweepPending(
         });
         continue;
       }
-      if (doc.data.status === "processing" && doc.data.routineRun) {
+      if ((doc.data.status === "processing" || doc.data.status === "awaiting_approval") && doc.data.routineRun) {
         const ref = { endpointId: endpoint.id, deliveryId: doc.data.id };
         const finished = await reconcileRoutineDelivery(ctx, ref);
         if (finished) enqueued++;
         else options.onRoutineRun?.(doc.data.routineRun.routineId, doc.data.routineRun.runId, ref);
+        continue;
+      }
+      if (doc.data.status === "awaiting_approval" && doc.data.botRun) {
+        const approvalState = await ctx.docs.get(keys.messages(doc.data.botRun.conversationId), keys.approvalState);
+        if (!approvalState) {
+          // Conversation/approval state was deleted; fail the delivery so `hookParked` decrements cleanly.
+          const failed = await changeIfPresent(ctx, { endpointId: endpoint.id, deliveryId: doc.data.id }, (d) =>
+            d.status === "awaiting_approval"
+              ? {
+                  ...d,
+                  status: "failed",
+                  error: "The approval conversation was deleted.",
+                  processedAt: ctx.now(),
+                  result: { ok: false },
+                  approval: undefined,
+                  botRun: undefined,
+                }
+              : null,
+          );
+          if (failed) await clearPending(ctx, failed);
+          continue;
+        }
+        await ctx.services.approvals?.reconcileConversation(doc.data.botRun.conversationId);
+        continue;
+      }
+      if (doc.data.status === "received" && doc.data.botRun && doc.data.jobId === `${doc.data.id}.resume.${doc.data.botRun.generation}`) {
+        const queue = need(ctx, "queue");
+        if (!await queue.get("webhooks", doc.data.jobId)) {
+          await queue.enqueue<Reference>("webhooks", {
+            endpointId: endpoint.id,
+            deliveryId: doc.data.id,
+            resume: doc.data.botRun,
+          }, { id: doc.data.jobId, maxAttempts: 2 });
+          enqueued++;
+        }
+        await clearPending(ctx, doc.data);
         continue;
       }
       if (doc.data.status === "retrying") {

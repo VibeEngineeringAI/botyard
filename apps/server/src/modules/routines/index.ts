@@ -1,4 +1,4 @@
-import { ConditionFailedError, RoutineInput, RoutinePatch, RoutineRun, keys, mayManage, newId, type Bot, type Doc, type Routine, type TransactOp, type Viewer } from "@botyard/core";
+import { ConditionFailedError, MAX_PENDING_APPROVALS_PER_ROUTINE, RoutineInput, RoutinePatch, RoutineRun, keys, mayManage, newId, type Bot, type Doc, type Routine, type TransactOp, type Viewer } from "@botyard/core";
 import type { Context } from "hono";
 import { z } from "zod";
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
@@ -7,7 +7,7 @@ import { queryAll, readJson, update } from "../../lib/http.ts";
 import { disableWebhooksOwnedBy } from "../webhooks/owners.ts";
 import { checkFrequency, describeCron, MIN_INTERVAL_MS, nextTime, schedule } from "./cron.ts";
 import { fingerprint, IDEMPOTENCY_TTL_MS, IdempotencyKey, idempotencyKeyOf, idempotencySk } from "./idempotency.ts";
-import { createRuns, getRoutine, type StoredRun } from "./runs.ts";
+import { createRuns, getRoutine, listActiveRuns, type StoredRun } from "./runs.ts";
 
 /**
  * Checks a routine before it is saved. Returns it with `botCheck`, which goes in the
@@ -68,8 +68,10 @@ async function ownedRoutine(ctx: AppContext, c: Context, id: string) {
  */
 function runView(viewer: Viewer, routine: Routine, run: RoutineRun): RoutineRun {
   if (routine.createdBy === viewer.userId) return run;
-  const { resultPreview: _preview, conversationId: _conversation, ...metadata } = run;
-  return metadata;
+  const { resultPreview: _preview, conversationId: _conversation, approval, ...metadata } = run;
+  if (!approval) return metadata;
+  const { messageId: _messageId, ...safeApproval } = approval;
+  return { ...metadata, approval: safeApproval };
 }
 
 /**
@@ -156,7 +158,39 @@ function createScheduler(ctx: AppContext, runs: ReturnType<typeof createRuns>) {
     const end = new Date(Math.floor(now / 1000) * 1000 + 1000);
     const latest = cron.previousRuns(1, end)[0]?.getTime() ?? routine.nextRunAt;
     const scheduled = Math.max(latest, routine.nextRunAt);
-    await runs.trigger(routine.id, { trigger: "schedule", dedupeKey: `sched:${routine.id}:${scheduled}` }, doc.version);
+    const overlapPolicy = routine.overlapPolicy ?? "skip";
+    const activeRuns = await listActiveRuns(ctx, routine.id);
+    const pausedRuns = activeRuns.filter((r) => r.status === "awaiting_approval");
+    let shouldTrigger = true;
+    if (pausedRuns.length > 0) {
+      if (overlapPolicy === "skip") {
+        shouldTrigger = false;
+      } else if (overlapPolicy === "cancel_previous") {
+        for (const prior of pausedRuns) {
+          let cancelled = !prior.conversationId;
+          if (prior.conversationId) {
+            cancelled = Boolean(
+              await ctx.services.approvals?.cancelConversation(
+                prior.conversationId,
+                "Superseded by a newer scheduled run.",
+                ...(prior.approval?.generation !== undefined ? [{ expectedGeneration: prior.approval.generation }] : []),
+              ),
+            );
+          }
+          if (cancelled) {
+            await runs.failPausedRun(routine.id, prior.id, {
+              generation: prior.approval?.generation ?? prior.lastGeneration ?? 1,
+              error: "Superseded by a newer scheduled run.",
+            });
+          }
+        }
+      } else if (overlapPolicy === "allow") {
+        if (pausedRuns.length >= MAX_PENDING_APPROVALS_PER_ROUTINE) shouldTrigger = false;
+      }
+    }
+    if (shouldTrigger) {
+      await runs.trigger(routine.id, { trigger: "schedule", dedupeKey: `sched:${routine.id}:${scheduled}` }, doc.version);
+    }
     // At most one run a minute, also for routines saved before the API refused faster schedules.
     const nextRunAt = nextTime(cron, Math.max(now, scheduled + MIN_INTERVAL_MS - 1));
     await ctx.docs.put(doc.pk, doc.sk, { ...routine, nextRunAt }, { condition: { version: doc.version } });
@@ -316,7 +350,14 @@ const routines: ServerModule = {
   setup(app, ctx) {
     const runs = createRuns(ctx);
     const maxPerPerson = routineLimit(ctx.config.env);
-    ctx.services.routines = { trigger: runs.trigger, waitFor: runs.waitFor, getRun: runs.getRun };
+    ctx.services.routines = {
+      trigger: runs.trigger,
+      waitFor: runs.waitFor,
+      getRun: runs.getRun,
+      resumeRun: runs.resumeRun,
+      failPausedRun: runs.failPausedRun,
+      syncPausedRun: runs.syncPausedRun,
+    };
     // When a person's account is deleted or disabled, their routines and webhooks stop running (admins can still see them).
     ctx.userDeletedHooks.push(async (userId) => void (await disableOwnedBy(ctx, userId)));
     const scheduler = createScheduler(ctx, runs);
@@ -423,6 +464,7 @@ const routines: ServerModule = {
     app.delete("/api/routines/:id", async (c) => {
       const doc = await ownedRoutine(ctx, c, c.req.param("id"));
       await ctx.docs.delete(doc.pk, doc.sk, { condition: { version: doc.version } });
+      await ctx.services.approvals?.cancelForResource("routine", doc.data.id, "The routine was deleted.");
       changed(doc.data.id);
       return c.json({ ok: true });
     });
@@ -450,7 +492,12 @@ const routines: ServerModule = {
         prefix: keys.routineRun(""), reverse: true, cursor: c.req.query("cursor"), limit: limit === undefined ? 100 : Number(limit),
       });
       // Repair runs whose job ended without an outcome, then show lagging ones as their job stands.
-      const items = await Promise.all(page.items.map(async (doc) => runView(viewer, data, await runs.present(RoutineRun.parse(await runs.reconcile(doc))))));
+      const items = await Promise.all(
+        page.items.map(async (doc) => {
+          const reconciled = await runs.reconcile(doc);
+          return runView(viewer, data, await runs.present(RoutineRun.parse(reconciled), reconciled.currentJobId));
+        }),
+      );
       return c.json({ items, cursor: page.cursor });
     });
   },

@@ -33,6 +33,7 @@ export async function retireBot(ctx: AppContext, botId: string, by: string) {
     });
     ctx.events.publish({ type: "routine.changed", routineId: data.id });
   }
+  await ctx.services.approvals?.cancelForBot(botId, "The bot was deleted.");
   await stopComputer(ctx, botId, { force: true, snapshot: false, reason: "bot-deleted" });
 }
 

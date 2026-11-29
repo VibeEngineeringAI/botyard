@@ -52,6 +52,7 @@ describe("Account", () => {
   it("renames, changes the password and signs out", async () => {
     const api = mockApi({
       "GET /api/auth/config": passwordOnly,
+      "GET /api/notifications/channels": () => ({ items: [] }),
       "PATCH /api/auth/me": (body) => ({ ...testMember, ...(body as object) }),
       "POST /api/auth/logout": () => ({ ok: true }),
     });
@@ -106,7 +107,11 @@ describe("Account", () => {
   });
 
   it("shows the server's reason when the current password is wrong", async () => {
-    mockApi({ "GET /api/auth/config": passwordOnly, "PATCH /api/auth/me": () => apiError(400, "wrong_password", "Your current password isn't right.") });
+    mockApi({
+      "GET /api/auth/config": passwordOnly,
+      "GET /api/notifications/channels": () => ({ items: [] }),
+      "PATCH /api/auth/me": () => apiError(400, "wrong_password", "Your current password isn't right."),
+    });
     renderWithProviders(<AccountPage />, undefined, { viewer: testMember });
     await userEvent.type(await screen.findByLabelText("Current password"), "nope");
     await userEvent.type(screen.getByLabelText("New password"), "brand new password");
@@ -144,7 +149,10 @@ describe("Account", () => {
 
   it("shows no password form until the server's sign-in options load, and recovers after an error", async () => {
     let fail = true;
-    mockApi({ "GET /api/auth/config": () => (fail ? apiError(503, "unavailable", "The server is starting. Try again in a moment.") : passwordAndSso()) });
+    mockApi({
+      "GET /api/auth/config": () => (fail ? apiError(503, "unavailable", "The server is starting. Try again in a moment.") : passwordAndSso()),
+      "GET /api/notifications/channels": () => ({ items: [] }),
+    });
     renderWithProviders(<AccountPage />, undefined, { viewer: testMember });
     expect(await screen.findByText("Checking how people sign in on this server…")).toBeTruthy();
     expect(screen.getByText("Signs in with").nextElementSibling!.textContent).toBe("Checking…");

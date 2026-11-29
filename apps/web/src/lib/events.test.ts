@@ -108,6 +108,12 @@ describe("applyEventToCache", () => {
     expect(keys()).toEqual([qk.conversations.list, qk.conversations.detail("c1")]);
   });
 
+  it("approval.changed refetches pending approvals, that conversation, and the list", () => {
+    const { client, keys } = setup();
+    applyEventToCache(client, { type: "approval.changed", conversationId: "c1", userIds: ["u1"], pending: true });
+    expect(keys()).toEqual([qk.approvals.list, qk.conversations.detail("c1"), qk.conversations.list]);
+  });
+
   it("computer.changed patches the state in place before refetching", () => {
     const { client, keys } = setup();
     client.setQueryData(qk.computers.list, { items: [{ id: "k1", state: "ready" } as Computer, { id: "k2", state: "idle" } as Computer] });

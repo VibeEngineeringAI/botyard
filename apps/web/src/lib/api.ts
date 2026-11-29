@@ -9,14 +9,19 @@
  */
 import type {
   AccountPatch,
+  ApprovalCancelInput,
   ApprovalInput,
   AuthConfig,
   Checkpoint,
   ExchangeInput,
   LoginInput,
   MemberCheckpoint,
+  NotificationChannelInput,
+  NotificationChannelPatch,
+  PendingApprovalItem,
   PersonSummary,
   LoginResult,
+  PublicNotificationChannel,
   PublicUser,
   SetupInput,
   UserInput,
@@ -360,6 +365,7 @@ export const api = {
     /** An empty chat with a bot in setup: the bot speaks first. Does nothing otherwise. */
     kickoff: (id: string) => post<{ started: boolean }>(`/api/conversations/${enc(id)}/kickoff`),
     answerApproval: (id: string, input: ApprovalInput) => post<Ok>(`/api/conversations/${enc(id)}/approvals`, input),
+    cancelApproval: (id: string, input: ApprovalCancelInput = {}) => post<Ok>(`/api/conversations/${enc(id)}/approvals/cancel`, input),
     /** Stops the turn running in the conversation, from any device. `stopped: false` when nothing was running. */
     stop: (id: string) => post<{ stopped: boolean }>(`/api/conversations/${enc(id)}/stop`),
     /** Whether a bot is answering right now, for a client that lost its stream or its events. */
@@ -372,6 +378,19 @@ export const api = {
     compact: (id: string) => post<Checkpoint | MemberCheckpoint>(`/api/conversations/${enc(id)}/compact`),
     pin: (id: string, messageId: string, pinned: boolean) =>
       put<Message>(`/api/conversations/${enc(id)}/messages/${enc(messageId)}/pin`, { pinned }),
+  },
+
+  approvals: {
+    list: () => get<List<PendingApprovalItem>>("/api/approvals"),
+  },
+
+  notifications: {
+    channels: () => get<List<PublicNotificationChannel>>("/api/notifications/channels"),
+    createChannel: (input: NotificationChannelInput) => post<PublicNotificationChannel>("/api/notifications/channels", input),
+    updateChannel: (id: string, input: NotificationChannelPatch) => patch<PublicNotificationChannel>(`/api/notifications/channels/${enc(id)}`, input),
+    removeChannel: (id: string) => del(`/api/notifications/channels/${enc(id)}`),
+    testChannel: (id: string) => post<{ ok: boolean; message: string }>(`/api/notifications/channels/${enc(id)}/test`),
+    vapidKey: () => get<{ publicKey: string }>("/api/notifications/vapid-key"),
   },
 
   computers: {

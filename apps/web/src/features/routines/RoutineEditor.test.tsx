@@ -8,7 +8,7 @@ import { qk } from "../../lib/queryKeys.ts";
 import { renderWithProviders, testAdmin } from "../../test/render.tsx";
 import { fakeApi } from "../computers/testApi.ts";
 import { RunConversationLink } from "./RunHistory.tsx";
-import { RoutineEditor, draftFrom, editField, editsAfterSave, patchFrom, toInput } from "./RoutineEditor.tsx";
+import { RoutineEditor, draftFrom, editField, editsAfterSave, patchFrom, toInput, validateDraft } from "./RoutineEditor.tsx";
 import { unconfirmedRuns, useRoutineDetail } from "./model.ts";
 
 afterEach(() => {
@@ -700,4 +700,12 @@ describe("Run now with two editors and lost replies", () => {
     expect(await screen.findByText(/went through, with the version from before the routine last changed/)).toBeTruthy();
     expect(screen.queryByText("Run queued.")).toBeNull();
   }, 15_000);
+
+  it("gates approvalTtlSeconds validation to pause mode so hidden invalid values cannot block save", () => {
+    const paused = { ...draftFrom(routine), approvalMode: "pause" as const, approvalTtlSeconds: 10 };
+    expect(validateDraft(paused, "valid").approvalTtlSeconds).toMatch(/5 minutes to 7 days/);
+
+    const denied = { ...paused, approvalMode: "deny" as const };
+    expect(validateDraft(denied, "valid").approvalTtlSeconds).toBeUndefined();
+  });
 });

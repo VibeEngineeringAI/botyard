@@ -342,9 +342,12 @@ export function useConversationChat(conversationId: string) {
       try {
         await api.conversations.answerApproval(conversationId, decision);
       } catch (error) {
-        // Another tab or person answered first. Fetch the recorded decision so the card shows it, not this tab's guess;
-        // the card reads the code and says so instead of showing a failure.
-        if (isAlreadyAnswered(error)) await refreshHistory(queryClient, conversationId);
+        // Another tab or person answered first (or the approval expired). Fetch the recorded decision so the card shows it.
+        if (isAlreadyAnswered(error) || (error instanceof Error && "code" in error && (error as { code?: string }).code === "approval_expired")) {
+          await refreshHistory(queryClient, conversationId);
+          void queryClient.invalidateQueries({ queryKey: qk.approvals.list });
+          void queryClient.invalidateQueries({ queryKey: qk.conversations.detail(conversationId) });
+        }
         throw error;
       }
       const latest = chatRef.current;
@@ -356,6 +359,8 @@ export function useConversationChat(conversationId: string) {
         );
       }
       void refreshHistory(queryClient, conversationId);
+      void queryClient.invalidateQueries({ queryKey: qk.approvals.list });
+      void queryClient.invalidateQueries({ queryKey: qk.conversations.detail(conversationId) });
     },
     [conversationId, messagesKey, queryClient],
   );
@@ -384,10 +389,15 @@ export function useConversationChat(conversationId: string) {
   };
 }
 
-/** The body for the approvals route; `approvalId` binds the answer to the request on screen when the server gave one. */
-export function approvalDecision(view: Pick<ToolView, "toolCallId" | "approval">, approved: boolean): ApprovalInput {
+/** The body for the approvals route; `approvalId` and `approvalHash` bind the answer to the exact request on screen. */
+export function approvalDecision(view: Pick<ToolView, "toolCallId" | "approval" | "approvalHash">, approved: boolean): ApprovalInput {
   const approvalId = view.approval?.id;
-  return approvalId ? { toolCallId: view.toolCallId, approvalId, approved } : { toolCallId: view.toolCallId, approved };
+  return {
+    toolCallId: view.toolCallId,
+    ...(approvalId ? { approvalId } : {}),
+    ...(view.approvalHash ? { approvalHash: view.approvalHash } : {}),
+    approved,
+  };
 }
 
 function markAnswered(m: Message, toolCallId: string, approved: boolean): Message {

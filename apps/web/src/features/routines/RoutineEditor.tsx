@@ -1,7 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import type { Routine, RoutineInput, RoutinePatch, RoutineTrigger } from "@botyard/core";
+import type { ApprovalMode, ApprovalTimeoutAction, Routine, RoutineInput, RoutineOverlapPolicy, RoutinePatch, RoutineTrigger } from "@botyard/core";
+import { DEFAULT_APPROVAL_TTL_SECONDS, MAX_APPROVAL_TTL_SECONDS, MIN_APPROVAL_TTL_SECONDS } from "@botyard/core/rules";
+import { DurationInput } from "../../ui/DurationInput.tsx";
 import { ApiError, api, errorMessage, type List } from "../../lib/api.ts";
 import { clockTime } from "../../lib/format.ts";
 import { cn } from "../../lib/cn.ts";
@@ -31,6 +33,10 @@ export interface RoutineDraft {
   timezone: string;
   endpointId: string;
   enabled: boolean;
+  approvalMode: ApprovalMode;
+  approvalTtlSeconds: number;
+  approvalTimeoutAction: ApprovalTimeoutAction;
+  overlapPolicy: RoutineOverlapPolicy;
 }
 
 export function draftFrom(r: Routine | undefined, defaults: { botId?: string } = {}): RoutineDraft {
@@ -44,8 +50,15 @@ export function draftFrom(r: Routine | undefined, defaults: { botId?: string } =
     timezone: t?.type === "schedule" ? t.timezone : browserTimeZone(),
     endpointId: t?.type === "webhook" ? t.endpointId : "",
     enabled: r?.enabled ?? true,
+    approvalMode: r?.approvalMode ?? "pause",
+    approvalTtlSeconds: r?.approvalTtlSeconds ?? DEFAULT_APPROVAL_TTL_SECONDS,
+    approvalTimeoutAction: r?.approvalTimeoutAction ?? "fail",
+    overlapPolicy: r?.overlapPolicy ?? "skip",
   };
 }
+
+const validApprovalTtl = (n: number) =>
+  Number.isInteger(n) && n >= MIN_APPROVAL_TTL_SECONDS && n <= MAX_APPROVAL_TTL_SECONDS;
 
 export function toInput(d: RoutineDraft): RoutineInput {
   const trigger: RoutineTrigger =
@@ -54,7 +67,17 @@ export function toInput(d: RoutineDraft): RoutineInput {
       : d.triggerType === "webhook"
         ? { type: "webhook", endpointId: d.endpointId }
         : { type: "manual" };
-  return { name: d.name.trim(), botId: d.botId, prompt: d.prompt, trigger, enabled: d.enabled };
+  return {
+    name: d.name.trim(),
+    botId: d.botId,
+    prompt: d.prompt,
+    trigger,
+    enabled: d.enabled,
+    approvalMode: d.approvalMode,
+    approvalTtlSeconds: d.approvalMode === "pause" || validApprovalTtl(d.approvalTtlSeconds) ? d.approvalTtlSeconds : DEFAULT_APPROVAL_TTL_SECONDS,
+    approvalTimeoutAction: d.approvalTimeoutAction,
+    overlapPolicy: d.overlapPolicy,
+  };
 }
 
 const same = (a: RoutineDraft, b: RoutineDraft) => JSON.stringify(a) === JSON.stringify(b);
@@ -73,6 +96,10 @@ export function patchFrom(base: RoutineDraft, draft: RoutineDraft): RoutinePatch
   if (after.prompt !== before.prompt) patch.prompt = after.prompt;
   if (JSON.stringify(after.trigger) !== JSON.stringify(before.trigger)) patch.trigger = after.trigger;
   if (after.enabled !== before.enabled) patch.enabled = after.enabled;
+  if (after.approvalMode !== before.approvalMode) patch.approvalMode = after.approvalMode;
+  if (after.approvalMode === "pause" && after.approvalTtlSeconds !== before.approvalTtlSeconds) patch.approvalTtlSeconds = after.approvalTtlSeconds;
+  if (after.approvalTimeoutAction !== before.approvalTimeoutAction) patch.approvalTimeoutAction = after.approvalTimeoutAction;
+  if (after.overlapPolicy !== before.overlapPolicy) patch.overlapPolicy = after.overlapPolicy;
   return patch;
 }
 
@@ -100,7 +127,9 @@ export function editField<K extends keyof RoutineDraft>(edits: RoutineEdits, sho
 export function editsAfterSave(edits: RoutineEdits, sent: RoutineDraft): RoutineEdits {
   const out: RoutineEdits = {};
   const changed = (k: keyof RoutineDraft) => k in edits && edits[k] !== sent[k];
-  for (const k of ["name", "botId", "prompt", "enabled"] as const) if (changed(k)) (out as Record<string, unknown>)[k] = edits[k];
+  for (const k of ["name", "botId", "prompt", "enabled", "approvalMode", "approvalTtlSeconds", "approvalTimeoutAction", "overlapPolicy"] as const) {
+    if (changed(k)) (out as Record<string, unknown>)[k] = edits[k];
+  }
   if (TRIGGER_FIELDS.some(changed)) for (const t of TRIGGER_FIELDS) (out as Record<string, unknown>)[t] = edits[t];
   return out;
 }
@@ -130,6 +159,9 @@ export function validateDraft(d: RoutineDraft, cron: CronValidity, promptHidden 
   else if (d.prompt.length > 20_000) e.prompt = "Keep the prompt under 20,000 characters.";
   if (d.triggerType === "schedule" && cron !== "valid") e.cron = cron === "pending" ? "Still checking the schedule." : "Fix the schedule.";
   if (d.triggerType === "webhook" && !d.endpointId) e.endpointId = "Pick a webhook endpoint.";
+  if (d.approvalMode === "pause" && !validApprovalTtl(d.approvalTtlSeconds)) {
+    e.approvalTtlSeconds = "Enter a time from 5 minutes to 7 days.";
+  }
   return e;
 }
 
@@ -499,6 +531,54 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
             <Switch aria-label="Enabled" checked={draft.enabled} onChange={(v) => set("enabled", v)} />
           </div>
         </Panel>
+
+        <div className="min-[1100px]:col-span-2">
+          <Panel title="Approvals">
+            <div className="grid grid-cols-1 gap-4 min-[800px]:grid-cols-2">
+              <Field label="When a tool needs approval" hint="Pause saves state and releases the bot's computer while waiting for you.">
+                {({ id, describedBy }) => (
+                  <Select id={id} aria-describedby={describedBy} value={draft.approvalMode} onChange={(e) => set("approvalMode", e.target.value as ApprovalMode)}>
+                    <option value="pause">Pause and notify me</option>
+                    <option value="deny">Deny automatically</option>
+                  </Select>
+                )}
+              </Field>
+              <Field label="If a previous run is still paused" hint="What happens when the next scheduled run fires while an earlier run is waiting.">
+                {({ id, describedBy }) => (
+                  <Select id={id} aria-describedby={describedBy} value={draft.overlapPolicy} onChange={(e) => set("overlapPolicy", e.target.value as RoutineOverlapPolicy)}>
+                    <option value="skip">Skip the new run</option>
+                    <option value="cancel_previous">Cancel the paused run and start fresh</option>
+                    <option value="allow">Allow up to 5 paused runs</option>
+                  </Select>
+                )}
+              </Field>
+              {draft.approvalMode === "pause" && (
+                <>
+                  <Field label="Wait for approval up to" error={err("approvalTtlSeconds")} hint="After this, the timeout action below runs.">
+                    {({ id, describedBy, invalid }) => (
+                      <DurationInput
+                        id={id}
+                        describedBy={describedBy}
+                        invalid={invalid}
+                        units={["minutes", "hours", "days"]}
+                        value={draft.approvalTtlSeconds}
+                        onChange={(v) => set("approvalTtlSeconds", v)}
+                      />
+                    )}
+                  </Field>
+                  <Field label="When approval expires" hint="Choose whether an unanswered run fails or resumes with the tool denied.">
+                    {({ id, describedBy }) => (
+                      <Select id={id} aria-describedby={describedBy} value={draft.approvalTimeoutAction} onChange={(e) => set("approvalTimeoutAction", e.target.value as ApprovalTimeoutAction)}>
+                        <option value="fail">Fail the run</option>
+                        <option value="continue">Deny the tool and continue</option>
+                      </Select>
+                    )}
+                  </Field>
+                </>
+              )}
+            </div>
+          </Panel>
+        </div>
 
         {(save.error || (showErrors && Object.keys(errors).length > 0 && !(Object.keys(errors).length === 1 && errors.cron && cronValidity === "pending"))) && (
           <p role="alert" className="m-0 text-[13px] text-danger min-[1100px]:col-span-2">

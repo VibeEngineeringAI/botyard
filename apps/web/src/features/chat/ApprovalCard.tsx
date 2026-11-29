@@ -1,4 +1,7 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import type { ApprovalSource } from "@botyard/core";
+import { humanSpan } from "../computers/model.ts";
+import { useNow } from "../computers/time.ts";
 import { Button, Icon, Pill } from "../../ui/index.ts";
 import { SendToIcon } from "../../ui/libraryIcons.tsx";
 import { InstallRequest, McpServerRequest, shownInBody } from "./integrations.tsx";
@@ -10,6 +13,10 @@ export interface ApprovalCardProps {
   view: ToolView;
   botName: string;
   computerName?: string;
+  /** Origin of a background run (routine or webhook) when this card pauses an unattended run. */
+  source?: ApprovalSource;
+  /** Epoch ms when the pending approval expires, if bounded. */
+  expiresAt?: number;
   /**
    * Sends the answer. Rejects with an error the card shows inline; an `ApiError` with code `already_answered` means
    * someone answered first, and the card waits for the recorded decision instead of showing a failure.
@@ -116,7 +123,7 @@ function describe(view: ToolView, botName: string, computerName?: string): { ico
 }
 
 /** A pending tool call the user must approve or deny. */
-export function ApprovalCard({ view, botName, computerName, onRespond, blockedReason }: ApprovalCardProps) {
+export function ApprovalCard({ view, botName, computerName, source, expiresAt, onRespond, blockedReason }: ApprovalCardProps) {
   const [pending, setPending] = useState<"approve" | "deny" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [answeredElsewhere, setAnsweredElsewhere] = useState(false);
@@ -126,6 +133,10 @@ export function ApprovalCard({ view, botName, computerName, onRespond, blockedRe
   const { icon, title } = describe(view, botName, computerName);
   const answered = view.state !== "approval-requested";
   const approved = view.approval?.approved;
+  const now = useNow(!answered && expiresAt !== undefined);
+  const remaining = !answered && expiresAt !== undefined ? Math.max(0, expiresAt - now) : null;
+  const isWebhook = source?.kind === "webhook";
+  const unsignedWebhook = source?.kind === "webhook" && source.signatureScheme === "none";
 
   const command = str(view.input.command);
   // Only the key actually shown as the body leaves the list; every other parameter is listed in full.
@@ -205,6 +216,36 @@ export function ApprovalCard({ view, botName, computerName, onRespond, blockedRe
           )}
         </span>
       </div>
+      {(source || remaining !== null) && (
+        <div className="flex flex-wrap items-center gap-2 text-[12px] text-subtle">
+          {source && (
+            <Pill tone={unsignedWebhook ? "danger" : isWebhook ? "accent" : "neutral"}>
+              {source.kind === "routine"
+                ? `Routine · ${source.name}`
+                : `Webhook · ${source.name}${unsignedWebhook ? " (unsigned)" : ""}`}
+            </Pill>
+          )}
+          {remaining !== null && (
+            <span className="font-mono">
+              {remaining > 0 ? `Expires in ${humanSpan(remaining)}` : "Expiring…"}
+            </span>
+          )}
+        </div>
+      )}
+      {isWebhook && !answered && (
+        <p
+          role="note"
+          className={
+            unsignedWebhook
+              ? "m-0 rounded-control border border-danger/40 bg-danger/10 px-3 py-2 text-[12.5px] text-danger"
+              : "m-0 rounded-control border border-line bg-sunken px-3 py-2 text-[12.5px] text-subtle"
+          }
+        >
+          {unsignedWebhook
+            ? "Triggered by an unsigned public webhook. Anyone with the URL could have sent this payload — inspect every argument carefully before approving."
+            : "Triggered by an external webhook. Treat values below as untrusted external input and inspect them carefully before approving."}
+        </p>
+      )}
       {view.approval?.requestReason && <p className="m-0 text-[13px] text-subtle">{view.approval.requestReason}</p>}
       {view.name === "register_mcp_server" && <McpServerRequest view={view} botName={botName} />}
       {view.name === "library_send" && <LibrarySendRequest view={view} />}

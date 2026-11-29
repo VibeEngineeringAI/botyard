@@ -1,7 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import { memo, useState, type ReactNode } from "react";
 import { Streamdown, defaultComponents, type Components } from "streamdown";
-import type { Bot } from "@botyard/core";
+import type { Bot, Conversation } from "@botyard/core";
 import { clockTime } from "../../lib/format.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { clickableUrl } from "../../lib/remoteMedia.ts";
@@ -35,6 +35,8 @@ export interface MessageViewProps {
   onApproval?: (view: ToolView, approved: boolean) => Promise<void>;
   /** Set when approvals can't be answered in this chat: shown instead of Approve and Deny. */
   approvalsBlocked?: string;
+  /** Pending-approval metadata from the conversation, for provenance and expiry countdown. */
+  awaitingApproval?: Conversation["awaitingApproval"];
   /** Group chats: the name of the other person who wrote this user message (absent for your own). */
   personName?: string;
   /** Stored messages only: pins or unpins the message in the bot's memory. */
@@ -226,7 +228,7 @@ export function SystemNote({ text, at }: { text: string; at?: number }) {
   );
 }
 
-function BotMessage({ message, bot, bots, conversationId, computerName, streaming, showThinking = true, turnLabel, showRole, onApproval, approvalsBlocked, onTogglePin }: MessageViewProps & { bot: Bot | undefined }) {
+function BotMessage({ message, bot, bots, conversationId, computerName, streaming, showThinking = true, turnLabel, showRole, onApproval, approvalsBlocked, awaitingApproval, onTogglePin }: MessageViewProps & { bot: Bot | undefined }) {
   const name = bot?.name ?? "Bot";
   const roomy = useMediaQuery(BREAKPOINTS.shell);
   const model = answerModel(message.metadata, bot);
@@ -283,7 +285,7 @@ function BotMessage({ message, bot, bots, conversationId, computerName, streamin
               {unavailableReason(p) ? (
                 <UnavailableContent messageId={message.id} reason={unavailableReason(p)!} />
               ) : (
-                <PartView part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} />
+                <PartView part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} awaitingApproval={awaitingApproval} />
               )}
             </DetailKey>
           );
@@ -396,12 +398,14 @@ function PartView({
   botName,
   streaming,
   onApproval,
+  awaitingApproval,
 }: {
   part: ChatPart;
   ctx: ToolContext;
   botName: string;
   streaming: boolean;
   onApproval?: (view: ToolView, approved: boolean) => Promise<void>;
+  awaitingApproval?: Conversation["awaitingApproval"];
 }) {
   switch (part.type) {
     case "text":
@@ -455,6 +459,8 @@ function PartView({
               view={view}
               botName={botName}
               computerName={ctx.computerName}
+              source={awaitingApproval?.source}
+              expiresAt={awaitingApproval?.expiresAt}
               blockedReason={ctx.bot?.archived ? `Restore ${ctx.bot.name} to answer this.` : ctx.approvalsBlocked}
               onRespond={(ok) => (onApproval ? onApproval(view, ok) : Promise.reject(new Error("Approvals aren't available here.")))}
             />

@@ -207,6 +207,11 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
     case "inbox.read":
       clearInboxUnread(client, e.conversationId);
       return;
+    case "approval.changed":
+      queueInvalidation(client, qk.approvals.list);
+      queueInvalidation(client, qk.conversations.detail(e.conversationId));
+      queueInvalidation(client, qk.conversations.list, { conversationId: e.conversationId });
+      return;
     case "conversation.changed":
       queueInvalidation(client, qk.conversations.list, { conversationId: e.conversationId });
       queueInvalidation(client, qk.conversations.detail(e.conversationId));

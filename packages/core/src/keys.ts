@@ -102,6 +102,17 @@ export const keys = {
   turnHolder: (id: string) => `holder#${id}`,
   /** A request to stop the turn that holds the lock; it names the holder, so a late one cannot stop the next turn. */
   turnStop: "stop#turn",
+  /** Authoritative single-partition pending-action / approval state in a conversation partition. */
+  approvalState: "approval#state",
+  /** Per-user pending-action projection partition (`approvals#<userId>`). */
+  userApprovals: (userId: string) => `approvals#${userId}`,
+  /** One conversation's pending-action projection inside `approvals#<userId>`. */
+  userApprovalConv: (conversationId: string) => `conv#${conversationId}`,
+  /** Expiry safety-net projection partition (`approvals#due`). */
+  approvalsDue: "approvals#due",
+  /** Sort key in `approvals#due`, ordered by expiry timestamp. */
+  approvalDue: (expiresAt: number, conversationId: string, generation: number) =>
+    `due#${String(Math.max(0, Math.floor(expiresAt))).padStart(15, "0")}#${conversationId}#${String(Math.max(0, Math.floor(generation))).padStart(6, "0")}`,
   /** The run sweep's claim on the turn lock while it deletes a run conversation (conversation partition). */
   retentionClaim: "retention#claimed",
   /** Messages sent while a bot was answering, waiting for the turn to place them (conversation partition). */
@@ -127,13 +138,22 @@ export const keys = {
   routine: (id: string) => `routine#${id}`,
   routineRuns: (routineId: string) => `routine#${routineId}`,
   routineRun: (id: string) => `run#${id}`,
+  /** Active non-terminal runs of a routine, kept in `routine#<routineId>` for overlap tracking. */
+  routineActive: "active",
   routineDedupe: (dedupeKey: string) => `dedupe#${dedupeKey}`,
   hook: (id: string) => `hook#${id}`,
   hookPartition: (endpointId: string) => `hook#${endpointId}`,
+  /** Parked `awaiting_approval` deliveries counter in `hook#<endpointId>`, separate from active `backlog`. */
+  hookParked: "parked",
   idempotency: (keyHash: string) => `idem#${keyHash}`,
   delivery: (id: string) => `dlv#${id}`,
   /** A delivery that was acknowledged but whose job may not be enqueued yet (endpoint partition). */
   deliveryPending: (deliveryId: string) => `pending#${deliveryId}`,
+  /** Per-user outbound notification channels partition (`notify#<userId>`). */
+  notifications: (userId: string) => `notify#${userId}`,
+  notificationChannel: (id: string) => `channel#${id}`,
+  /** Encrypted VAPID key pair in workspace partition (`ws#default`). */
+  vapidConfig: "notify#vapid",
   // Accounts (see management.ts). Emails and identity-provider subjects are hashed: they contain characters keys may not.
   user: (id: string) => `user#${id}`,
   userByEmail: (emailSha256: string) => `useremail#${emailSha256}`,
