@@ -6,7 +6,7 @@ import type { ChatPart } from "./types.ts";
  * PROTOCOL.md; the patterns below also accept close variants so a renamed
  * tool degrades to the right block rather than the generic one.
  */
-export type ToolKind = "command" | "file" | "message-bot" | "skill" | "mcp" | "creation" | "choices" | "setup" | "html" | "image" | "shared-file" | "generic";
+export type ToolKind = "command" | "file" | "message-bot" | "skill" | "mcp" | "creation" | "integration" | "lookup" | "choices" | "setup" | "html" | "image" | "shared-file" | "generic";
 
 export interface ToolView {
   kind: ToolKind;
@@ -31,6 +31,10 @@ export function classifyTool(name: string, dynamic: boolean): ToolKind {
   if (n === "computer_show_image") return "image";
   if (n === "computer_share_file") return "shared-file";
   if (["create_skill", "create_routine", "create_webhook"].includes(n)) return "creation";
+  // Adding tool servers and Marketplace items to the bot; always asks first.
+  if (n === "register_mcp_server" || n === "install_marketplace_item") return "integration";
+  // Read-only looks at the Marketplace and at what the bot has.
+  if (n === "find_marketplace_items" || n === "list_integrations") return "lookup";
   if (n === "show_html") return "html";
   if (n.startsWith("mcp_") || n.startsWith("mcp__")) return "mcp";
   if (/^computer_(read|write)_file$/.test(n)) return "file";

@@ -3,8 +3,8 @@
  * one of these and puts it on the app context; other modules depend only on
  * the interface, never on another module's files.
  */
-import type { Computer, ComputerBackup, ComputerBackups, ComputerEvent, ComputerUpdate, CoordinatorPolicy, McpSpec, Message, RoutineRun, WorkspaceEvent } from "./domain.ts";
-import type { Checkpoint, CompactionSettings, ModelChoice, TaskKind } from "./management.ts";
+import type { Computer, ComputerBackup, ComputerBackups, ComputerEvent, ComputerUpdate, CoordinatorPolicy, MarketplaceItem, MarketplaceItemType, McpSpec, Message, RoutineRun, SecretSpec, WorkspaceEvent } from "./domain.ts";
+import type { Checkpoint, CompactionSettings, ModelChoice, TaskKind, Viewer } from "./management.ts";
 import type { ObjectInfo } from "./storage.ts";
 
 // --- Computers (implemented by the coordinator module) -----------------------
@@ -186,6 +186,31 @@ export interface InstalledMcpServer {
 
 export interface BotCapabilities {
   forBot(botId: string): Promise<{ skills: InstalledSkill[]; mcpServers: InstalledMcpServer[] }>;
+}
+
+/** What `WorkspaceMarketplace.installOnBot` did. */
+export interface InstallOnBotResult {
+  item: MarketplaceItem;
+  /** `needs_secrets`: nothing was installed, because a required secret has no stored value; it is entered on the item's page. */
+  outcome: "installed" | "already_installed" | "needs_secrets";
+  /** The required secrets with no stored value (empty unless `needs_secrets`). */
+  missingSecrets: SecretSpec[];
+}
+
+/** The catalog and installs, for the chat tools that set things up when a person asks (implemented by the marketplace module). */
+export interface WorkspaceMarketplace {
+  /** Every catalog item (built-in, registries, bot-created) matching the filter, sorted by name. */
+  search(filter: { q?: string; type?: MarketplaceItemType }): Promise<MarketplaceItem[]>;
+  get(itemId: string): Promise<MarketplaceItem | null>;
+  /** Required secrets of the item (and a bundle's members) that no install has a value for yet. */
+  missingSecrets(itemId: string): Promise<SecretSpec[]>;
+  /**
+   * Puts the item on one more bot, by the same rules as `PUT /api/installs/:itemId` for `viewer`. Never takes
+   * secrets: when one is missing nothing is installed and the outcome is `needs_secrets`.
+   */
+  installOnBot(itemId: string, botId: string, viewer: Viewer): Promise<InstallOnBotResult>;
+  /** Why a bot's tool server at this address would be refused, resolving its name; null when it would be used. */
+  toolServerProblem(url: string): Promise<string | null>;
 }
 
 // --- Background jobs (implemented by @botyard/queue) -------------------------

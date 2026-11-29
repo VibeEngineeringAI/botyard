@@ -37,7 +37,7 @@ const navigations = new WeakMap<RouterHistory, { count: number }>();
  * back to this one). It says whether the person is still where they asked, which the panel being on screen does not:
  * the answer can take the panel away (a removed item's page 404s) while they never left.
  */
-function routeVisit(history: RouterHistory): { current: () => boolean } {
+export function routeVisit(history: RouterHistory): { current: () => boolean } {
   let seen = navigations.get(history);
   if (!seen) {
     const counter = { count: 0 };

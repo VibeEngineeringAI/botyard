@@ -24,7 +24,7 @@ import { AuthoredAssignments, assignerOf, BOT_SKILL_SOURCE, isAuthored, REVISION
 import type { Catalog } from "./catalog.ts";
 import { materialize, readSnapshot, removeMaterialized } from "./installed.ts";
 import type { ToolServerGuard } from "./toolservers.ts";
-import { expandSpec } from "./validate.ts";
+import { expandSpec, isBotMcpId } from "./validate.ts";
 
 export type BotList = "all" | string[];
 
@@ -196,11 +196,67 @@ export class InstallService {
       throw new HttpError(409, "version_changed", `${listed.name} is now version ${listed.version} in the catalog, not ${input.version}. Reload the page and try again.`);
     }
     const botIds: BotList = input.botIds === "all" ? "all" : [...new Set(input.botIds)].sort();
-    if (botIds !== "all" && botIds.length > MAX_BOTS_PER_INSTALL) {
-      throw new HttpError(400, "invalid_request", `An install can name at most ${MAX_BOTS_PER_INSTALL} bots; use "all" instead.`);
+    return this.write(itemId, listed, input, viewer, () => botIds);
+  }
+
+  /**
+   * Puts an item on one more bot, deciding from the install record as it is inside the transaction, so a
+   * change someone makes meanwhile is neither lost nor undone. Never takes secrets. Resolves `present` when the
+   * record already names the bot (for a bot-created skill: when its assignment still holds) and nothing changed.
+   */
+  async addBot(itemId: string, botId: string, viewer: Viewer): Promise<"added" | "present"> {
+    const listed = await this.catalog.get(itemId);
+    if (!listed) throw notFound("Marketplace item");
+    let outcome: "added" | "present" = "added";
+    if (listed.source === BOT_SKILL_SOURCE) {
+      await this.commit(async (installs, _bundles, now) => {
+        const current = installs.get(itemId)?.data;
+        if (!current || !isAuthored(current)) throw notFound("Marketplace item");
+        const assignments = new AuthoredAssignments(this.ctx.docs);
+        outcome = (await assignments.allows(current, botId)) ? "present" : "added";
+        if (outcome === "present") return { changes: new Map(), materialize: [], reads: new Set() };
+        if (current.botIds === "all") throw new HttpError(409, "conflict", `An admin put ${listed.name} on every bot. Ask an admin to add it to this bot.`);
+        const bot = await assignments.bot(botId);
+        if (!bot) throw new HttpError(400, "invalid_request", `Bot ${botId} does not exist.`);
+        if (!mayManage(viewer, bot.data.createdBy)) throw new HttpError(403, "not_owner", `You can only add ${listed.name} to bots you manage.`);
+        // Only this bot's assignment is (re)made; every other entry keeps its recorded assigner, lapsed or not.
+        const record: StoredInstall = {
+          ...current,
+          botIds: [...new Set([...current.botIds, botId])].sort(),
+          assignedBy: { ...current.assignedBy, [botId]: viewer.userId },
+          updatedAt: now,
+        };
+        return { changes: new Map([[itemId, record]]), materialize: [], reads: new Set(), checks: new Map([[bot.sk, bot.version]]) };
+      });
+      return outcome;
     }
+    await this.write(itemId, listed, { botIds: [botId] }, viewer, (current) => {
+      if (!current) {
+        outcome = "added";
+        return [botId];
+      }
+      if (current.botIds === "all" || current.botIds.includes(botId)) {
+        outcome = "present";
+        return null;
+      }
+      if (!mayManage(viewer, current.installedBy)) {
+        throw new HttpError(403, "not_owner", `Someone else installed ${listed.name}. Ask them or an admin to add it to this bot.`);
+      }
+      outcome = "added";
+      return [...current.botIds, botId].sort();
+    });
+    return outcome;
+  }
+
+  /** `chooseBots` decides the bot list from the record read inside the transaction; null leaves the record as it is. */
+  private async write(itemId: string, listed: MarketplaceItem, input: InstallRequest, viewer: Viewer, chooseBots: (current: StoredInstall | undefined) => BotList | null): Promise<Install> {
     const changes = await this.commit(async (installs, bundles, now) => {
       const current = installs.get(itemId)?.data;
+      const botIds = chooseBots(current);
+      if (botIds === null) return { changes: new Map(), materialize: [], reads: new Set() };
+      if (botIds !== "all" && botIds.length > MAX_BOTS_PER_INSTALL) {
+        throw new HttpError(400, "invalid_request", `An install can name at most ${MAX_BOTS_PER_INSTALL} bots; use "all" instead.`);
+      }
       if (current && !mayManage(viewer, current.installedBy)) return this.takeOff(current, botIds, input, listed.name, viewer, now);
       if (botIds === "all" && viewer.role !== "admin") {
         throw new HttpError(403, "forbidden", `Only an admin can put ${listed.name} on every bot. Choose the bots you manage instead.`);
@@ -263,6 +319,12 @@ export class InstallService {
         if (!declared.has(name)) throw new HttpError(400, "invalid_request", `${item.name} has no secret named ${name}.`);
       }
       const plan: Plan = { changes: new Map(), materialize: [item], reads: new Set() };
+      if (isBotMcpId(itemId)) {
+        // A tool server added from a chat can be removed while nothing has it installed: install only while it is listed.
+        const listing = await this.ctx.docs.get(keys.workspace, keys.customItem(itemId));
+        if (!listing) throw notFound("Marketplace item");
+        plan.checks = new Map([[listing.sk, listing.version]]);
+      }
       plan.changes.set(item.id, this.buildRecord(item, current, botIds, input.secrets, undefined, now, viewer.userId));
       if (item.bundle) {
         bundles.set(item.id, item.bundle.items);

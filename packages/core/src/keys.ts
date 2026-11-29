@@ -60,6 +60,7 @@
  * ws#default                 inbox#run-sweep             progress of the run-conversation retention sweep
  * catalog                    item#<itemId>               MarketplaceItem
  * ws#default                 install#<itemId>            Install
+ * ws#default                 custom-item#<itemId>        CustomItemRecord: a tool server a bot added to the catalog from a chat
  * queue#<name>               job#<jobId>                 Job
  * queue#<name>               due#<availableAt>#<jobId>   index of jobs waiting to run
  *
@@ -192,6 +193,8 @@ export const keys = {
   catalog: "catalog",
   catalogItem: (id: string) => `item#${id}`,
   install: (itemId: string) => `install#${itemId}`,
+  /** A Marketplace item added from a chat (workspace partition). */
+  customItem: (itemId: string) => `custom-item#${itemId}`,
   queue: (name: string) => `queue#${name}`,
   job: (id: string) => `job#${id}`,
   jobDue: (availableAt: number, id: string) => `due#${String(availableAt).padStart(15, "0")}#${id}`,

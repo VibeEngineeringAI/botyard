@@ -3,6 +3,8 @@ import type { InstallInput, MarketplaceItemDetail, MarketplaceItemSummary, Marke
 
 export const BOT_SOURCE = "workspace:bots";
 export const BUILTIN_SOURCE = "builtin";
+/** Tool servers a bot registered from a chat (`register_mcp_server`); ids start with `bot-mcp-`. */
+export const CHAT_SOURCE = "workspace:chat";
 
 /** The browse tabs. `installed` and `updates` filter on the client; the rest map to `?type=`. */
 export type BrowseTab = "all" | "skill" | "mcp" | "bundle" | "installed" | "updates";
@@ -57,7 +59,7 @@ export function categoriesOf(items: Pick<MarketplaceItemSummary, "categories">[]
 }
 
 export function isRemote(source: string): boolean {
-  return source !== BUILTIN_SOURCE && source !== BOT_SOURCE;
+  return source !== BUILTIN_SOURCE && source !== BOT_SOURCE && source !== CHAT_SOURCE;
 }
 
 /** "Installed on all bots" / "Installed on 2 bots", or null when not installed. */
@@ -217,6 +219,9 @@ export interface InstalledManifest {
   bundle?: { items: string[] };
   mcp?: McpSpec;
 }
+/** Where an item registered from a chat came from, and whether this viewer may remove it (its creator or an admin). */
+export type CustomOrigin = NonNullable<MarketplaceItemDetail["custom"]>;
+
 export type ItemDetail = MarketplaceItemDetail & { installed?: InstalledManifest };
 
 /** How the catalog's version differs from the installed one, or null when it does not (or nothing is installed). */

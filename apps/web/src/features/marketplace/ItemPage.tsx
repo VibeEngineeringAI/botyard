@@ -5,8 +5,9 @@ import { errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { Button, Card, CodeBlock, Drawer, EmptyState, ErrorState, Icon, SectionLabel, Skeleton } from "../../ui/index.ts";
 import { useBotList, useBundleMembers, useInstallGrants, useMarketplaceItem, useMarketplaceItemsById, useMediaQuery } from "./hooks.ts";
+import { ChatOrigin } from "./ChatOrigin.tsx";
 import { InstallPanel } from "./InstallPanel.tsx";
-import { BOT_SOURCE, isRemote, typeLabel, versionChange, type BotList, type ItemDetail, type MemberState } from "./logic.ts";
+import { BOT_SOURCE, CHAT_SOURCE, isRemote, typeLabel, versionChange, type BotList, type ItemDetail, type MemberState } from "./logic.ts";
 import { InstalledLine, ItemIcon, SourceMarker, TypeBadge } from "./parts.tsx";
 import { Readme } from "./Readme.tsx";
 
@@ -237,7 +238,7 @@ function ItemBody({ item, members }: { item: ItemDetail; members: MemberState })
             {isRemote(item.source) ? (
               <SourceMarker source={item.source} size="md" />
             ) : (
-              <span className="inline-flex h-[22px] items-center rounded-full border border-line px-2 text-[12px]">{item.source === BOT_SOURCE ? "Bot-created" : "Built-in"}</span>
+              <span className="inline-flex h-[22px] items-center rounded-full border border-line px-2 text-[12px]">{item.source === BOT_SOURCE ? "Bot-created" : item.source === CHAT_SOURCE ? "Added from a chat" : "Built-in"}</span>
             )}
           </div>
         </div>
@@ -252,6 +253,8 @@ function ItemBody({ item, members }: { item: ItemDetail; members: MemberState })
           </span>
         </p>
       )}
+
+      {item.custom && <ChatOrigin item={item} custom={item.custom} />}
 
       {item.readme.trim() && (
         <Section title="About">

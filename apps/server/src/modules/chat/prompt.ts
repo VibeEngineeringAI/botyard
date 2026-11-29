@@ -166,6 +166,16 @@ export function systemPrompt(input: PromptInput): string {
   if (input.toolNames.includes("show_html")) {
     lines.push("- show_html: show a chart, table, diagram or mockup as a page in the chat. Static HTML, CSS and inline SVG only: scripts and network requests do not work in it.");
   }
+  const setup = ["create_skill", "create_routine", "create_webhook", "register_mcp_server", "install_marketplace_item"].filter((name) => input.toolNames.includes(name));
+  if (setup.length) {
+    lines.push(
+      `- ${setup.join(", ")}: set things up for yourself when the user asks for it in this chat${input.toolNames.includes("list_integrations") ? " (check list_integrations first, so you do not add something twice)" : ""}.` +
+        (input.toolNames.includes("register_mcp_server")
+          ? " To connect a tool server (MCP), look for it with find_marketplace_items and install it; if it is not there, add it with register_mcp_server." +
+            " Never ask for keys, tokens or passwords in the chat: these tools tell the user where to enter them."
+          : ""),
+    );
+  }
   const mcp = input.toolNames.filter((name) => name.startsWith("mcp_"));
   if (mcp.length) lines.push(`- Tools from connected services: ${mcp.join(", ")}.`);
   if (input.approvalTools.length) {

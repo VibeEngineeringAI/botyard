@@ -10,7 +10,8 @@ import { keys, type MarketplaceItem } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
 import { readAuthored, type AuthoredInstall } from "./authored.ts";
-import { bundleProblems, isBotSkillId, parseItem } from "./validate.ts";
+import { readCustom } from "./custom.ts";
+import { bundleProblems, isBotMcpId, isBotSkillId, parseItem } from "./validate.ts";
 
 export const BUILTIN_SOURCE = "builtin";
 export const DEFAULT_CATALOG_DIR = fileURLToPath(new URL("./catalog/", import.meta.url));
@@ -108,13 +109,24 @@ export class Catalog {
     return items;
   }
 
+  /** Tool servers added from a chat. A malformed record is left out rather than breaking the list. */
+  async custom(): Promise<MarketplaceItem[]> {
+    const docs = await queryAll<unknown>(this.ctx.docs, keys.workspace, { prefix: keys.customItem("") });
+    return docs.flatMap((doc) => readCustom(doc.data, doc.sk.slice(keys.customItem("").length)) ?? []);
+  }
+
   /** `authored`: bot-created skills already read with `readAuthored`. */
   async all(authored: MarketplaceItem[] = []): Promise<MarketplaceItem[]> {
-    const items = new Map([...this.builtin.values(), ...(await this.remote()), ...authored].map(item => [item.id, item]));
+    const [remote, custom] = await Promise.all([this.remote(), this.custom()]);
+    const items = new Map([...this.builtin.values(), ...remote, ...authored, ...custom].map(item => [item.id, item]));
     return [...items.values()];
   }
 
   async get(id: string): Promise<MarketplaceItem | null> {
+    if (isBotMcpId(id)) {
+      const doc = await this.ctx.docs.get<unknown>(keys.workspace, keys.customItem(id));
+      return doc ? readCustom(doc.data, id) : null;
+    }
     if (isBotSkillId(id)) {
       // Published only while its record exists; built-ins and registries cannot use the prefix.
       const install = await this.ctx.docs.get<AuthoredInstall>(keys.workspace, keys.install(id));

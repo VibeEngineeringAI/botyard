@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Button, Icon, Pill } from "../../ui/index.ts";
+import { InstallRequest, McpServerRequest, shownInBody } from "./integrations.tsx";
 import { isProtected, redactForDisplay } from "./redact.ts";
 import { isAlreadyAnswered, splitMcpName, str, type ToolView } from "./tools.ts";
 
@@ -97,6 +98,8 @@ function describe(view: ToolView, botName: string, computerName?: string): { ico
     const action = view.input.cron ? "start a scheduled routine" : "create a manual routine";
     return { icon: <Icon.Routines size={18} />, title: `${botName} wants to ${action}` };
   }
+  if (view.name === "register_mcp_server") return { icon: <Icon.Plug size={18} />, title: `${botName} wants to connect a tool server` };
+  if (view.name === "install_marketplace_item") return { icon: <Icon.Marketplace size={18} />, title: `${botName} wants to install ${str(view.input.item) ?? "a Marketplace item"} on itself` };
   if (view.kind === "command") return { icon: <Icon.Terminal size={18} />, title: `${botName} wants to run a command${computerName ? ` on ${computerName}` : ""}` };
   if (view.kind === "message-bot") return { icon: <Icon.Handoff size={18} />, title: `${botName} wants to message another bot` };
   const { server, tool } = splitMcpName(view.name);
@@ -121,8 +124,9 @@ export function ApprovalCard({ view, botName, computerName, onRespond, blockedRe
   // Only the key actually shown as the body leaves the list; every other parameter is listed in full.
   const bodyKey = view.name === "create_skill" ? (str(view.input.instructions) ? "instructions" : undefined) : bodyKeys.find((k) => str(view.input[k]));
   const body = bodyKey ? str(view.input[bodyKey]) : undefined;
+  const ownBody = view.kind === "integration" ? shownInBody(view) : [];
   const fields = Object.entries(view.input)
-    .filter(([k]) => k !== bodyKey && !(k === "command" && command))
+    .filter(([k]) => k !== bodyKey && !(k === "command" && command) && !ownBody.includes(k))
     .map(([k, v]) => toField(k, v));
   // A scheduled routine with no timezone runs in UTC; say so instead of an empty value.
   if (view.name === "create_routine" && view.input.cron && !str(view.input.timezone)) {
@@ -195,6 +199,7 @@ export function ApprovalCard({ view, botName, computerName, onRespond, blockedRe
         </span>
       </div>
       {view.approval?.requestReason && <p className="m-0 text-[13px] text-subtle">{view.approval.requestReason}</p>}
+      {view.name === "register_mcp_server" && <McpServerRequest view={view} botName={botName} />}
       {(fields.length > 0 || view.kind === "mcp" || view.kind === "generic") && (
         <dl aria-label="Parameters" className="m-0 grid grid-cols-[minmax(64px,auto)_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-[13px] max-shell:flex max-shell:flex-col max-shell:gap-1.5">
           {fields.map((f) => (
@@ -220,6 +225,7 @@ export function ApprovalCard({ view, botName, computerName, onRespond, blockedRe
       )}
       {command && <pre className="m-0 overflow-x-auto whitespace-pre-wrap rounded-control bg-sunken px-3 py-2.5 font-mono text-[12.5px]">$ {command}</pre>}
       {view.name === "create_skill" && <p className="m-0 text-[13px] text-subtle">Approval also installs the skill on {botName}.</p>}
+      {view.name === "install_marketplace_item" && <InstallRequest botName={botName} />}
       {body && (
         <div>
           {view.kind === "creation" && <div className="mb-1 text-[13px] font-medium">{view.name === "create_skill" ? "Skill instructions" : "Prompt"}</div>}
