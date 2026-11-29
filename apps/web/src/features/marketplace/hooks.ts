@@ -124,6 +124,28 @@ export function useUninstallMutation<V, C>(
   });
 }
 
+/**
+ * Removes an item a bot registered from a chat (`DELETE /api/marketplace/items/:id`). Discardable like an uninstall:
+ * one confirmed offline can be taken back until it is sent. `onSuccess` and `onError` run even after the component
+ * that started it has gone.
+ */
+export function useRemoveCustomItem<V>(itemId: string, { onSuccess, onError }: { onSuccess: (vars: V) => void; onError: (error: Error, vars: V) => void }) {
+  const invalidate = useInvalidateInstalls();
+  return useDiscardableMutation({
+    mutationFn: async (_vars: V) => {
+      await request<{ ok: true }>("DELETE", `/api/marketplace/items/${encodeURIComponent(itemId)}`);
+    },
+    onSuccess: (_data, vars) => {
+      void invalidate();
+      onSuccess(vars);
+    },
+    onError: (error, vars) => {
+      void invalidate();
+      onError(error, vars);
+    },
+  });
+}
+
 export function useRefreshRegistries() {
   const client = useQueryClient();
   return useMutation({

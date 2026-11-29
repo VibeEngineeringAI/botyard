@@ -1,6 +1,6 @@
 /**
- * Tool servers (MCP over HTTP) from remote registries are reached from the
- * server's own network, so their addresses must be public and use https. An
+ * Tool servers (MCP over HTTP) from remote registries, or added from a chat, are
+ * reached from the server's own network, so their addresses must be public and use https. An
  * admin can open hosts or ranges with BOTYARD_MCP_ALLOW (the syntax of
  * BOTYARD_COMPUTER_NET_ALLOW), plain http included. Built-in items ship with
  * the server and are not checked.
@@ -27,7 +27,8 @@ export type Resolve = (host: string) => Promise<string[]>;
 type Item = Pick<MarketplaceItem, "source" | "mcp">;
 
 const systemResolve: Resolve = async (host) => (await lookup(host, { all: true })).map((entry) => entry.address);
-const rule = "tools from a registry must be on the public internet";
+const rule = "tool servers from a registry or added in chat must be on the public internet";
+const allowHint = " An admin can allow other addresses with BOTYARD_MCP_ALLOW.";
 const DEFAULT_DNS_CACHE_MS = 30_000;
 const DEFAULT_MAX_DNS_CACHE = 256;
 const MAX_SHARED_GUARDS = 16;
@@ -100,12 +101,12 @@ export class ToolServerGuard {
     if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return "A tool server's address must be an https URL.";
     const host = hostKey(url.hostname);
     if (this.hosts.has(host) || (isIP(host) && this.policy.allowed(host))) return null;
-    if (url.protocol !== "https:") return `The tool server's address uses plain http; ${rule} and use https.`;
+    if (url.protocol !== "https:") return `The tool server's address uses plain http; ${rule} and use https.${allowHint}`;
     if (isIP(host)) {
       const reason = this.policy.check(host);
-      return reason ? `The tool server's address is ${reason}; ${rule}.` : null;
+      return reason ? `The tool server's address is ${reason}; ${rule}.${allowHint}` : null;
     }
-    if (host === "localhost" || host.endsWith(".localhost")) return `The tool server's address is this server; ${rule}.`;
+    if (host === "localhost" || host.endsWith(".localhost")) return `The tool server's address is this server; ${rule}.${allowHint}`;
     return null;
   }
 
@@ -118,7 +119,7 @@ export class ToolServerGuard {
     try {
       const addresses = await this.resolveCached(host);
       const inside = addresses.map((address) => this.policy.check(address)).find((reason) => reason !== null);
-      return inside ? `The tool server's name points to ${inside}; ${rule}.` : null;
+      return inside ? `The tool server's name points to ${inside}; ${rule}.${allowHint}` : null;
     } catch {
       // A name that does not resolve cannot be connected to either.
       return null;

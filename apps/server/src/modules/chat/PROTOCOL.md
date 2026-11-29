@@ -218,8 +218,14 @@ Tools a bot may have (only those that apply to it):
 | `load_skill` | `{ name }` | `{ name, instructions, files: string[] }` |
 | `create_skill` | `{ name, description, instructions }` | `{ id, name, created }` |
 | `create_routine` | `{ name, prompt, cron?, timezone? }` | `{ id, name, created }` |
-| `create_webhook` | `{ name, prompt }` | `{ id, name, created }` |
+| `create_webhook` | `{ name, prompt }` | `{ id, name, created, url, page }` |
+| `register_mcp_server` | `{ name, description, url, auth?: { header?, scheme: "bearer" \| "plain", label } }` | `{ id, name, created, outcome, page, message, secrets? }` |
+| `install_marketplace_item` | `{ item }` (id or exact name) | `{ id, name, type, outcome, page, message, secrets? }` |
+| `find_marketplace_items` | `{ query?, type? }` | `{ items: { id, name, type, publisher, description, onThisBot, needsSecrets: string[] }[], more }` |
+| `list_integrations` | `{}` | `{ skills, mcpServers: { itemId, name, address? }[], routines: { id, name, enabled, schedule?, page }[], webhooks: { id, name, enabled, url, page }[] }` |
 | `read_skill_file` | `{ skill, path }` | `{ path, content }` |
+
+`outcome` is `installed`, `already_installed` or `needs_secrets`. With `needs_secrets` nothing was installed: `secrets` lists `{ name, label }` of the keys the item needs, and the user enters them on `page` (`/marketplace/<id>`), never in chat. `register_mcp_server` adds an HTTP tool server to the workspace Marketplace (`source: "workspace:chat"`, id `bot-mcp-…`) and installs it on the bot; its address must pass the registry rule (public https unless `BOTYARD_MCP_ALLOW`), which is checked before the user is asked, and `approval.requestReason` names the host it will talk to. `register_mcp_server` and `install_marketplace_item` always need approval.
 
 Creation tools are available in a direct chat with a bot manager. The result links to the resource. A matching live resource returns `created: false`. Skill publication always needs approval. Display the full instructions, the workspace audience and the bot receiving the install. A routine with a cron schedule always needs approval. Display its prompt, cron, timezone (UTC by default) and the server's first-run estimate in `approval.requestReason`. Approval activates the schedule at the next occurrence after the decision. Manual routines and signed webhooks follow the bot's configured tool approvals.
 

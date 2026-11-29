@@ -7,17 +7,19 @@
  *   POST /api/marketplace/refresh -> { registries: RegistryReport[] }   (re-fetches BOTYARD_REGISTRIES)
  *   GET  /api/installs/:itemId/grants -> InstallGrants   (what puts an installed item on bots, and what uninstalling it would do)
  */
-import { MarketplaceItemType, keys, type Bot, type Install, type MarketplaceItem, type MarketplaceItemDetail, type MarketplaceItemSummary, type PublicInstall } from "@botyard/core";
-import { HttpError, notFound, type ServerModule } from "../../context.ts";
+import { MarketplaceItemType, keys, mayManage, type Bot, type Install, type CustomItemDetail, type InstallOnBotResult, type MarketplaceItem, type MarketplaceItemDetail, type MarketplaceItemSummary, type PublicInstall, type SecretSpec, type Viewer, type WorkspaceMarketplace } from "@botyard/core";
+import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { viewerOf } from "../../lib/auth.ts";
 import { readJson } from "../../lib/http.ts";
 import { CapabilityCache } from "./capabilities.ts";
 import { Catalog, DEFAULT_CATALOG_DIR, loadBuiltinCatalog } from "./catalog.ts";
 import { AuthoredAssignments, isAuthored, readAuthored, type AuthoredInstall } from "./authored.ts";
+import { CUSTOM_SOURCE, removeCustom, type CustomItemRecord } from "./custom.ts";
 import { contentId, effectiveBots, grantsOf, InstallRequest, InstallService, toPublic, unionBots, type BotList, type Grant, type RemovalPreview } from "./installs.ts";
 import { readSnapshot } from "./installed.ts";
 import { parseRegistryList, refreshRegistries, type RegistryReport } from "./registries.ts";
 import { ToolServerGuard, type Resolve } from "./toolservers.ts";
+import { isBotMcpId } from "./validate.ts";
 
 export interface MarketplaceOptions {
   /** Folder of built-in items. Default: `./catalog` next to this file. */
@@ -94,6 +96,7 @@ export function createMarketplaceModule(options: MarketplaceOptions = {}): Serve
       });
       const capabilities = new CapabilityCache(ctx, installs, revalidateMs, guard);
       ctx.services.capabilities = capabilities;
+      ctx.services.marketplace = workspaceMarketplace(ctx, catalog, installs, guard, capabilities);
       ctx.onShutdown(ctx.events.subscribe(event => {
         if (event.type === "install.changed") capabilities.invalidate();
       }));
@@ -169,7 +172,7 @@ export function createMarketplaceModule(options: MarketplaceOptions = {}): Serve
         const item = await catalog.get(c.req.param("id"));
         if (!item) throw notFound("Marketplace item");
         const install = (await ctx.docs.get<AuthoredInstall>(keys.workspace, keys.install(item.id)))?.data;
-        if (!install) return c.json(item satisfies MarketplaceItemDetail);
+        if (!install) return c.json({ ...item, ...(await customDetail(item, viewerOf(c), false)) } satisfies MarketplaceItemDetail);
         // What the install was made from: saving keeps it until the person asks for the catalog's version.
         // Not in the core MarketplaceItemDetail yet (contract request). Omitted when the snapshot cannot be read.
         const manifest = isAuthored(install) ? null : await installs.installedManifest(install);
@@ -179,8 +182,25 @@ export function createMarketplaceModule(options: MarketplaceOptions = {}): Serve
           ...(manifest.bundle ? { bundle: manifest.bundle } : {}),
           ...(manifest.mcp ? { mcp: manifest.mcp } : {}),
         };
-        const detail: MarketplaceItemDetail & { installed?: InstalledManifest } = { ...item, install: await publicInstall(install), ...(installed ? { installed } : {}) };
+        const detail: MarketplaceItemDetail & { installed?: InstalledManifest } = {
+          ...item, install: await publicInstall(install), ...(installed ? { installed } : {}), ...(await customDetail(item, viewerOf(c), true)),
+        };
         return c.json(detail);
+      });
+
+      async function customDetail(item: MarketplaceItem, viewer: Viewer, installed: boolean): Promise<{ custom?: CustomItemDetail }> {
+        if (item.source !== CUSTOM_SOURCE) return {};
+        const doc = await ctx.docs.get<CustomItemRecord>(keys.workspace, keys.customItem(item.id));
+        if (!doc) return {};
+        const { createdBy, botId, createdAt } = doc.data;
+        return { custom: { ...(createdBy ? { createdBy } : {}), botId, createdAt, removable: !installed && mayManage(viewer, createdBy) } };
+      }
+
+      app.delete("/api/marketplace/items/:id", async (c) => {
+        const id = c.req.param("id");
+        await removeCustom(ctx.docs, id, viewerOf(c));
+        ctx.events.publish({ type: "install.changed", itemId: id });
+        return c.json({ ok: true });
       });
 
       app.post("/api/marketplace/refresh", async (c) => {
@@ -253,6 +273,62 @@ export function createMarketplaceModule(options: MarketplaceOptions = {}): Serve
         });
       });
     },
+  };
+}
+
+/** The chat tools' way into the catalog and installs (see `WorkspaceMarketplace`). */
+function workspaceMarketplace(ctx: AppContext, catalog: Catalog, installs: InstallService, guard: ToolServerGuard, capabilities: CapabilityCache): WorkspaceMarketplace {
+  async function missingSecrets(item: MarketplaceItem, current: Map<string, { data: AuthoredInstall }>): Promise<SecretSpec[]> {
+    const members = await Promise.all((item.bundle?.items ?? []).map((id) => catalog.get(id)));
+    const missing: SecretSpec[] = [];
+    for (const listed of [item, ...members]) {
+      if (!listed) continue;
+      const record = current.get(listed.id)?.data;
+      // An existing install keeps the manifest it was made from, so its secrets are what count.
+      const entry = (record && !isAuthored(record) && (await installs.installedManifest(record))) || listed;
+      const stored = record?.secretsEnc ?? {};
+      for (const secret of entry.secrets) if (secret.required && !stored[secret.name] && !missing.some((m) => m.name === secret.name)) missing.push(secret);
+    }
+    return missing;
+  }
+
+  return {
+    async search({ q, type }) {
+      const current = await installs.load();
+      const authored = [...current.values()].flatMap((doc) => readAuthored(doc.data) ?? []);
+      const needle = q?.trim();
+      return (await catalog.all(authored))
+        .filter((item) => !type || item.type === type)
+        .filter((item) => !needle || matches(item, needle))
+        .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+    },
+
+    get: (itemId) => catalog.get(itemId),
+
+    async missingSecrets(itemId) {
+      const item = await catalog.get(itemId);
+      if (!item) throw notFound("Marketplace item");
+      return missingSecrets(item, await installs.load());
+    },
+
+    async installOnBot(itemId, botId, viewer): Promise<InstallOnBotResult> {
+      const item = await catalog.get(itemId);
+      if (!item) throw new HttpError(404, "not_found", `There is no Marketplace item "${itemId}".`);
+      // What the bot is actually given, by the capability cache's own rules (grants, installers, address checks).
+      if (item.type !== "bundle") {
+        const given = await capabilities.forBot(botId);
+        if ([...given.skills, ...given.mcpServers].some((entry) => entry.itemId === itemId)) return { item, outcome: "already_installed", missingSecrets: [] };
+      }
+      const current = await installs.load();
+      const missing = await missingSecrets(item, current);
+      if (missing.length) return { item, outcome: "needs_secrets", missingSecrets: missing };
+      const outcome = await installs.addBot(itemId, botId, viewer);
+      if (outcome === "added") return { item, outcome: "installed", missingSecrets: [] };
+      if (item.type === "bundle") return { item, outcome: "already_installed", missingSecrets: [] };
+      throw new HttpError(409, "not_reaching", `${item.name} is already listed for this bot but does not reach it: whoever installed it may no longer be able to give it to this bot, or its server's address is refused. Check its Marketplace page.`);
+    },
+
+    toolServerProblem: (url) => guard.problem({ source: CUSTOM_SOURCE, mcp: { transport: "http", url, headers: {} } }),
   };
 }
 

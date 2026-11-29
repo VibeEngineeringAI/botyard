@@ -207,6 +207,8 @@
  * [marketplace]
  *   GET    /api/marketplace/items                    -> { items: MarketplaceItemSummary[] }   (?type, ?q, ?category)
  *   GET    /api/marketplace/items/:id                -> MarketplaceItem & { install?: PublicInstall }
+ *   DELETE /api/marketplace/items/:id                -> { ok: true }   (a tool server added from a chat, `bot-mcp-…`; its adder or an admin,
+ *                                                       only while it is not installed: 409 `installed`; other items 404)
  *   POST   /api/marketplace/refresh                  -> { registries: RegistryReport[] }   [admin] (re-fetches BOTYARD_REGISTRIES)
  *   GET    /api/installs                             -> { items: PublicInstall[] }
  *   PUT    /api/installs/:itemId     InstallInput    -> PublicInstall   (idempotent: installs or updates)
@@ -423,5 +425,14 @@ export interface RegistryReport {
   problems: string[];
 }
 
-export type MarketplaceItemDetail = z.infer<typeof MarketplaceItem> & { install?: PublicInstall };
+/** Who added a tool server from a chat (items with `source: "workspace:chat"`). */
+export interface CustomItemDetail {
+  createdBy?: string;
+  /** The bot that added it. */
+  botId: string;
+  createdAt: number;
+  /** The viewer may remove it now: they added it (or are an admin) and nothing has it installed. */
+  removable: boolean;
+}
+export type MarketplaceItemDetail = z.infer<typeof MarketplaceItem> & { install?: PublicInstall; custom?: CustomItemDetail };
 

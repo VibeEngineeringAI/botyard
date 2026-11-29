@@ -3,7 +3,7 @@ import { useMemo } from "react";
 import { cn } from "../../lib/cn.ts";
 import { Button, ColumnHeader, Icon, SectionLabel, sideNavItem } from "../../ui/index.ts";
 import { useInstalls, useMarketplaceItems } from "./hooks.ts";
-import { BOT_SOURCE, BUILTIN_SOURCE, filterForTab, type BrowseTab } from "./logic.ts";
+import { BOT_SOURCE, BUILTIN_SOURCE, CHAT_SOURCE, filterForTab, type BrowseTab } from "./logic.ts";
 import { RefreshRegistriesButton } from "./RefreshRegistries.tsx";
 
 /**
@@ -65,9 +65,9 @@ function SectionsColumn() {
           <span className="text-[12px] text-subtle">default</span>
         </div>
         {sources.map((s) => (
-          <div key={s} className={cn(row, "hover:bg-transparent")} title={s === BOT_SOURCE ? "Skills created by workspace bots" : "Third-party registry"}>
-            <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]">{s === BOT_SOURCE ? "Workspace bots" : s}</span>
-            <span className="text-[12px] text-subtle">{s === BOT_SOURCE ? "local" : "registry"}</span>
+          <div key={s} className={cn(row, "hover:bg-transparent")} title={s === BOT_SOURCE ? "Skills created by workspace bots" : s === CHAT_SOURCE ? "Tool servers bots added from a chat" : "Third-party registry"}>
+            <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]">{s === BOT_SOURCE ? "Workspace bots" : s === CHAT_SOURCE ? "Added from chats" : s}</span>
+            <span className="text-[12px] text-subtle">{s === BOT_SOURCE || s === CHAT_SOURCE ? "local" : "registry"}</span>
           </div>
         ))}
         <RefreshRegistriesButton

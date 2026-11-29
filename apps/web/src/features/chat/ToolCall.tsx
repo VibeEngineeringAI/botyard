@@ -1,17 +1,17 @@
 /** Tool call blocks: computer command, shared file, bot hand-off, skill load, MCP and generic tools. */
 import { Link } from "@tanstack/react-router";
-import { useId, type ReactNode } from "react";
 import type { Bot } from "@botyard/core";
 import { bytes, shortDuration } from "../../lib/format.ts";
 import { cn } from "../../lib/cn.ts";
-import { BotAvatar, Button, Icon, Pill, Spinner } from "../../ui/index.ts";
-import { useDetailOpen } from "./detailState.ts";
+import { BotAvatar, Icon, Spinner } from "../../ui/index.ts";
 import { ChoiceCard, SetupLine } from "./choices.tsx";
 import { ComputerImage } from "./ComputerImage.tsx";
 import { HtmlFrame } from "./htmlFrame/HtmlFrame.tsx";
 import { redactForDisplay } from "./redact.ts";
+import { IntegrationResult, LookupBlock, WebhookAddress } from "./integrations.tsx";
 import { parseSharedFile, SharedFile } from "./SharedFile.tsx";
-import { num, splitMcpName, str, toolStatus, type ToolStatus, type ToolView } from "./tools.ts";
+import { StatusBadge, ToolBlock, verb } from "./toolBlock.tsx";
+import { num, splitMcpName, str, toolStatus, type ToolView } from "./tools.ts";
 
 export interface ToolContext {
   conversationId?: string;
@@ -34,6 +34,10 @@ export function ToolCall({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
       return <HandoffLine view={view} ctx={ctx} />;
     case "creation":
       return <CreationResult view={view} />;
+    case "integration":
+      return <IntegrationResult view={view} botName={ctx.bot?.name} fallback={<GenericBlock view={view} />} />;
+    case "lookup":
+      return <LookupBlock view={view} botName={ctx.bot?.name} />;
     case "skill":
       return <SkillLine view={view} />;
     case "choices":
@@ -58,81 +62,6 @@ export function ToolCall({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
     default:
       return <GenericBlock view={view} />;
   }
-}
-
-/**
- * The verb for a call's title. Only a call that ran says it was used: a denied one says it did not happen, and one
- * still waiting for approval says what it wants to do.
- */
-function verb(status: ToolStatus, words: { running: string; done: string; denied: string; waiting: string; error?: string }): string {
-  if (status === "running") return words.running;
-  if (status === "denied") return words.denied;
-  if (status === "awaiting-approval") return words.waiting;
-  if (status === "error") return words.error ?? words.done;
-  return words.done;
-}
-
-function StatusBadge({ status, exitCode }: { status: ToolStatus; exitCode?: number | null }) {
-  if (status === "running")
-    return (
-      <Pill tone="busy">
-        <Spinner size={11} />
-        Running
-      </Pill>
-    );
-  if (status === "error") return <Pill tone="danger" dot>Error</Pill>;
-  if (status === "denied") return <Pill tone="idle" dot="hollow">Denied</Pill>;
-  if (status === "awaiting-approval") return <Pill tone="accent">Needs approval</Pill>;
-  if (exitCode === 0) return null;
-  if (exitCode !== undefined && exitCode !== null)
-    return (
-      <Pill tone="danger" dot mono={false}>
-        exit {exitCode}
-      </Pill>
-    );
-  return <Pill tone="ready" dot>Done</Pill>;
-}
-
-/** Collapsible tool block shell shared by command / MCP / generic tools. */
-function ToolBlock({
-  label,
-  icon,
-  title,
-  status,
-  meta,
-  defaultOpen,
-  children,
-}: {
-  label: string;
-  icon: ReactNode;
-  title: ReactNode;
-  status: ReactNode;
-  meta?: ReactNode;
-  defaultOpen: boolean;
-  children?: ReactNode;
-}) {
-  const [open, setOpen] = useDetailOpen(defaultOpen);
-  const bodyId = useId();
-  return (
-    <section aria-label={label} className="overflow-hidden rounded-panel border border-line bg-surface">
-      <div className="flex flex-wrap items-center gap-2.5 py-2 pl-3 pr-2">
-        <span className="text-subtle">{icon}</span>
-        <span className="min-w-0 flex-1 truncate text-[13px]">{title}</span>
-        {status}
-        {meta && <span className="font-mono text-[12px] text-subtle">{meta}</span>}
-        {children && (
-          <Button size="sm" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen(!open)}>
-            {open ? "Collapse" : "Expand"}
-          </Button>
-        )}
-      </div>
-      {children && open && (
-        <div id={bodyId} className="border-t border-line">
-          {children}
-        </div>
-      )}
-    </section>
-  );
 }
 
 interface ExecLike {
@@ -298,7 +227,7 @@ function HandoffLine({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
 }
 
 function CreationResult({ view }: { view: ToolView }) {
-  const result = view.output as { id?: string; name?: string; created?: boolean } | undefined;
+  const result = view.output as { id?: string; name?: string; created?: boolean; url?: unknown } | undefined;
   if (toolStatus(view) !== "done" || !result?.id) return <GenericBlock view={view} />;
   const { id, name } = result;
   const label = name ?? str(view.input.name) ?? id;
@@ -310,6 +239,7 @@ function CreationResult({ view }: { view: ToolView }) {
         kind === "routine" ? <Link to="/routines/$routineId" params={{ routineId: id }}>{label}</Link> :
         <Link to="/webhooks/$endpointId" params={{ endpointId: id }}>{label}</Link>}
       {kind === "webhook" && result.created && <span> · Open the endpoint and choose Rotate secret to connect a sender.</span>}
+      {kind === "webhook" && str(result.url) && <WebhookAddress url={result.url as string} />}
     </div>
   );
 }

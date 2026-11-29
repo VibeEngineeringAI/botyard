@@ -14,6 +14,7 @@ import {
   streamText,
   toUIMessageStream,
   type StopCondition,
+  type ToolApprovalStatus,
   type ToolSet,
   type UIMessage,
   type UIMessageChunk,
@@ -45,7 +46,7 @@ import {
   type MessageAuthor,
 } from "@botyard/core";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
-import { creationTools, routineApproval } from "./creation.ts";
+import { ALWAYS_APPROVED, creationTools, routineApproval, toolServerApproval } from "./creation.ts";
 import { update } from "../../lib/http.ts";
 import {
   assess,
@@ -696,13 +697,19 @@ export class ChatEngine {
     };
 
     try {
-      const approvalTools = [...new Set([...bot.requireApprovalFor, "create_skill"])].filter((name) => name in tools);
-      const configuredApprovals = Object.fromEntries(
+      // Publishing to the workspace, installing and connecting new servers always wait for the person.
+      const approvalTools = [...new Set([...bot.requireApprovalFor, ...ALWAYS_APPROVED])].filter((name) => name in tools);
+      const configuredApprovals: Record<string, ToolApprovalStatus | ((input: unknown) => PromiseLike<ToolApprovalStatus> | ToolApprovalStatus)> = Object.fromEntries(
         approvalTools.map((name) => [name, request.mode === "unattended" ? ({ type: "denied", reason: UNATTENDED_DENIAL } as const) : ("user-approval" as const)]),
       );
-      const toolApproval = tools.create_routine && attended
-        ? { ...configuredApprovals, create_routine: (input: unknown) => routineApproval(input, ctx.now(), approvalTools.includes("create_routine")) }
-        : configuredApprovals;
+      if (tools.create_routine && attended) {
+        configuredApprovals.create_routine = (input: unknown) => routineApproval(input, ctx.now(), approvalTools.includes("create_routine"));
+      }
+      const marketplace = ctx.services.marketplace;
+      if (tools.register_mcp_server && attended && marketplace) {
+        configuredApprovals.register_mcp_server = (input: unknown) => toolServerApproval(input, marketplace);
+      }
+      const toolApproval = configuredApprovals;
       const toolNames = Object.keys(tools);
       const hasTools = toolNames.length > 0;
 

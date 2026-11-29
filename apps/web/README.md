@@ -172,6 +172,12 @@ dropped (the server stores user messages under its own ids, so those are matched
 `/api/conversations/:id/approvals`; the continuation, group follow-ups and "X is working…" rows arrive as live events.
 Tool parts are classified in `features/chat/tools.ts` (`computer_exec`, `computer_read_file`/`write_file`,
 `message_bot`, `load_skill`/`read_skill_file`, `mcp_<server>__<tool>`, anything else generic).
+`register_mcp_server` / `install_marketplace_item` are "integration" calls (`features/chat/integrations.tsx`): the
+approval shows the server's full address and which header its key goes in, and the result links to the item's
+Marketplace page, opening its install form when a key is still needed (keys are never given in chat).
+`find_marketplace_items` / `list_integrations` are "lookup" blocks listing what was found with links. Items a bot
+registered from a chat (`source: "workspace:chat"`) say so on their page and, for their creator or an admin, offer
+Remove from Marketplace once uninstalled (`features/marketplace/ChatOrigin.tsx`).
 A finished `computer_share_file` call is a `SharedFile`: a `<video>`/`<audio>` player and a download link that load
 `/api/conversations/:id/files/:fileId` themselves, so a large file streams and seeks. That needs the session cookie:
 where the session is a bearer token (the apps, another API address) it shows the name and says to open a browser.

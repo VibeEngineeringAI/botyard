@@ -53,7 +53,7 @@ it("creates visible owner-scoped automations and keeps webhook secrets out of ch
   for (const kind of ["routine", "webhook"]) {
     const message = `create a ${kind} "Status": Report status.`;
     const result = (await readChunks(await h.send(id, message, {}, alice))).find(c => c.type === "tool-output-available").output;
-    expect(result).toEqual({ created: true, id: expect.any(String), name: "Status" });
+    expect(result).toEqual({ created: true, id: expect.any(String), name: "Status", ...(kind === "webhook" ? { url: expect.stringContaining("/hooks/"), page: expect.stringContaining("/webhooks/") } : {}) });
     const retry = (await readChunks(await h.send(id, message, {}, alice))).find(c => c.type === "tool-output-available").output;
     expect(retry).toEqual({ ...result, created: false });
     const { items } = await h.call("GET", kind + "s", undefined, 200, alice);
