@@ -58,7 +58,8 @@ it("ends a queued job whose delivery record is gone once its attempts are used, 
   const { run, advance, drain, removeDelivery, jobs } = await setup(2);
   await removeDelivery();
   await expect(drain()).resolves.toBe(1);
-  advance(backoff(1));
+  // backoff() applies +/-25% jitter, so advance past the upper bound of attempt 1's delay.
+  advance(Math.ceil(backoff(1) * 2));
   await expect(drain()).resolves.toBe(1);
   expect((await jobs()).map((job) => [job.status, job.attempts])).toEqual([["failed", 2]]);
   advance(60 * 60_000);

@@ -118,6 +118,7 @@ function RunDuration({ run }: { run: RoutineRun }) {
   const waiting = run.status === "queued" && run.startedAt === undefined && run.error === undefined;
   const now = useNow((run.status === "running" && run.startedAt !== undefined) || waiting);
   if (waiting) return <span className="text-subtle">waiting {shortDuration(Math.max(0, now - run.queuedAt))}</span>;
+  if (run.status === "awaiting_approval") return <span className="text-accent">paused</span>;
   if (run.startedAt === undefined || run.status === "queued") return <span className="text-subtle">—</span>;
   const end = run.finishedAt ?? (run.status === "running" ? now : undefined);
   if (end === undefined) return <span className="text-subtle">—</span>;
@@ -151,6 +152,13 @@ function RunResult({ run, othersItem }: { run: RoutineRun; othersItem: boolean }
 function OpenLink({ run, othersItem }: { run: RoutineRun; othersItem: boolean }) {
   // Someone else's run conversation is theirs: the link would only answer "not found".
   if (!run.conversationId || othersItem) return null;
+  if (run.status === "awaiting_approval") {
+    return (
+      <Link to="/chats/$conversationId" params={{ conversationId: run.conversationId }} className="whitespace-nowrap text-[13px] font-medium text-accent">
+        Review approval
+      </Link>
+    );
+  }
   return <RunTranscriptLink conversationId={run.conversationId} activityAt={run.finishedAt ?? run.startedAt ?? run.queuedAt} />;
 }
 

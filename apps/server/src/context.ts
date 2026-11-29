@@ -10,12 +10,15 @@ import type {
   EventBus,
   JobQueue,
   ModelDirectory,
+  NotificationService,
   ObjectStore,
+  PendingActionService,
   RoutineRunner,
   Secrets,
   StoragePlugin,
   TextModel,
   Viewer,
+  WebhookApprovals,
 } from "@botyard/core";
 
 export interface Config {
@@ -46,6 +49,9 @@ export interface Services {
   library?: Library;
   queue?: JobQueue;
   routines?: RoutineRunner;
+  webhooks?: WebhookApprovals;
+  approvals?: PendingActionService;
+  notifications?: NotificationService;
   models?: ModelDirectory;
   text?: TextModel;
   compactor?: Compactor;

@@ -148,6 +148,7 @@ export function useCronPreview(cron: string, timezone: string, enabled = true) {
 export const runStatusView: Record<RoutineRun["status"], { label: string; tone: Tone; hollow: boolean }> = {
   queued: { label: "Queued", tone: "idle", hollow: true },
   running: { label: "Running", tone: "busy", hollow: false },
+  awaiting_approval: { label: "Needs approval", tone: "accent", hollow: false },
   succeeded: { label: "Succeeded", tone: "ready", hollow: false },
   failed: { label: "Failed", tone: "danger", hollow: false },
 };
@@ -329,6 +330,15 @@ export function runPhase(run: RoutineRun): { label: string; tone: Tone; hollow: 
     return {
       label: "Retry pending", tone: "danger", hollow: true,
       note: run.error ? "An attempt failed. It will be run again when a worker is free; nothing is running now." : "An attempt stopped before it finished. It will be run again when a worker is free; nothing is running now.",
+    };
+  }
+  if (run.status === "awaiting_approval") {
+    const count = run.approval?.pendingCount ?? 1;
+    return {
+      label: "Needs approval",
+      tone: "accent",
+      hollow: false,
+      note: `Waiting for ${count === 1 ? "an approval" : `${count} approvals`}.`,
     };
   }
   if (run.status === "running" && run.error !== undefined) {

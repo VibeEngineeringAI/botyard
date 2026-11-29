@@ -22,11 +22,16 @@ import {
 import {
   CompactionSettings,
   MAX_CONVERSATION_BOTS,
+  MAX_RUN_APPROVAL_PAUSES,
   keys,
   mayManage,
   mayMessage,
   newId,
+  type ApprovalMode,
+  type ApprovalProfile,
+  type BackgroundRunContext,
   type Bot,
+  type BotRunPendingApproval,
   type CompactOptions,
   type Compactor,
   type ComplexityAssessment,
@@ -34,6 +39,7 @@ import {
   type ModelPolicy,
   type TaskKind,
   type TextModel,
+  type TransactOp,
   type Viewer,
   type Checkpoint,
   type BotRunRequest,
@@ -69,7 +75,25 @@ import { isMemberViewer, memberChunk } from "./member.ts";
 import { fitHistory, refuseDownloads, shortenSettledToolOutputs, summaryMessage, systemPrompt, transcriptFor, type PromptInput } from "./prompt.ts";
 import { promptJson } from "./attachmentCost.ts";
 import { computerFileTool } from "./computer-file.ts";
-import { bindLibrarySends, checkApprovedSends, libraryOwner, librarySendApproval, librarySendApprovals, libraryTools } from "./library-tools.ts";
+import { bindLibrarySends, checkApprovedSends, LIBRARY_BINDING, libraryOwner, librarySendApproval, librarySendApprovals, libraryTools } from "./library-tools.ts";
+import {
+  approvalHashOf,
+  computeApprovalPin,
+  evaluateToolApproval,
+  potentialApprovalTools,
+  verifyApprovalPin,
+  type EvaluationScope,
+} from "./approval-policy.ts";
+import {
+  approvalReaders,
+  extractPendingCalls,
+  extractToolName,
+  flushApprovalOutboxes,
+  getApprovalState,
+  resolveApprovalTtlMs,
+  syncApprovalProjections,
+  type StoredApprovalState,
+} from "./approvals.ts";
 import { computerImageTool } from "./computer-image.ts";
 import { htmlTool } from "./html.ts";
 import { scheduleReview } from "./review.ts";
@@ -159,12 +183,20 @@ export interface ChatOptions {
 
 export const UNATTENDED_DENIAL = "No one was present to approve this tool call.";
 export const EXPIRED_DENIAL = "The user sent a new message instead of answering.";
+export const PAUSE_LIMIT_DENIAL = "This run reached the maximum number of approval pauses.";
 const MAX_STORED_CHARS = 200_000;
+
+function maxRunApprovalPauses(env: Record<string, string | undefined>): number {
+  const raw = env.BOTYARD_MAX_RUN_APPROVAL_PAUSES;
+  if (raw === undefined || raw === "") return MAX_RUN_APPROVAL_PAUSES;
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 1 ? value : MAX_RUN_APPROVAL_PAUSES;
+}
 
 export interface TurnRequest {
   conversation: Conversation;
   bot: Bot;
-  /** `unattended`: approval-gated tools are denied automatically. */
+  /** `unattended`: approval-gated tools are denied automatically unless `approvalMode === "pause"`. */
   mode: "interactive" | "unattended";
   /**
    * False: the stream has no reader; chunks are dropped and the turn runs to completion.
@@ -192,6 +224,13 @@ export interface TurnRequest {
    * that joins the turn while it runs (steering), like any message sent while a bot answers.
    */
   waitingTaken?: boolean;
+  /** For unattended `kind: "run"` conversations with a human owner: `"pause"` pauses instead of auto-denying. */
+  approvalMode?: ApprovalMode;
+  approvalTtlMs?: number;
+  approvalProfile?: ApprovalProfile;
+  backgroundRun?: BackgroundRunContext;
+  /** True when the run originated from an external webhook (adds untrusted-input framing and guarded defaults). */
+  webhookTriggered?: boolean;
 }
 
 export interface TurnOutcome {
@@ -204,6 +243,7 @@ export interface TurnOutcome {
   /** The same failure as a plain sentence that names no provider or model. */
   publicError?: string;
   pendingApproval: boolean;
+  pendingApprovalDetails?: BotRunPendingApproval;
 }
 
 export interface Turn {
@@ -705,25 +745,75 @@ export class ChatEngine {
     };
 
     try {
-      // Publishing to the workspace, installing and connecting new servers always wait for the person.
-      const approvalTools = [...new Set([...bot.requireApprovalFor, ...ALWAYS_APPROVED])].filter((name) => name in tools);
-      const configuredApprovals: Record<string, ToolApprovalStatus | ((input: unknown, options: { toolCallId: string }) => PromiseLike<ToolApprovalStatus> | ToolApprovalStatus)> = Object.fromEntries(
-        approvalTools.map((name) => [name, request.mode === "unattended" ? ({ type: "denied", reason: UNATTENDED_DENIAL } as const) : ("user-approval" as const)]),
+      const prevApprovalState = continued || conversation.awaitingApproval ? await getApprovalState(ctx, conversation.id) : null;
+      const pauseCount = continued ? (prevApprovalState?.data.generation ?? 1) : 0;
+      const maxPauses = maxRunApprovalPauses(ctx.config.env);
+      const canPause =
+        request.mode === "interactive" ||
+        (request.approvalMode === "pause" && conversation.kind === "run" && Boolean(conversation.ownerId));
+      const webhookTriggered = Boolean(
+        request.webhookTriggered || request.backgroundRun?.source.kind === "webhook",
       );
+      const scope: EvaluationScope =
+        request.mode === "interactive" ? "interactive" : webhookTriggered ? "webhook" : "background";
+      const profile: ApprovalProfile =
+        request.approvalProfile ??
+        (scope === "webhook"
+          ? "guarded"
+          : scope === "background"
+            ? (bot.backgroundApprovalProfile ?? "bot_default")
+            : "bot_default");
+      const policyCtx = { scope, profile, alwaysApproved: ALWAYS_APPROVED } as const;
+
+      // Publishing to the workspace, installing and connecting new servers always wait for the person.
+      const toolNames = Object.keys(tools);
+      const approvalTools = potentialApprovalTools(toolNames, bot, policyCtx);
+      const configuredApprovals: Record<string, ToolApprovalStatus | ((input: unknown, options: { toolCallId: string }) => PromiseLike<ToolApprovalStatus> | ToolApprovalStatus)> = {};
+      for (const name of toolNames) {
+        configuredApprovals[name] = (input: unknown) => {
+          const decision = evaluateToolApproval(name, input, bot, policyCtx);
+          if (decision.action === "allow") return "not-applicable";
+          if (decision.action === "deny") {
+            return { type: "denied", reason: decision.reason ?? "This tool call is denied by approval policy." };
+          }
+          if (!canPause) return { type: "denied", reason: UNATTENDED_DENIAL };
+          if (request.mode === "unattended" && pauseCount >= maxPauses) {
+            return { type: "denied", reason: PAUSE_LIMIT_DENIAL };
+          }
+          return decision.reason ? { type: "user-approval", reason: decision.reason } : "user-approval";
+        };
+      }
       if (tools.create_routine && attended) {
-        configuredApprovals.create_routine = (input: unknown) => routineApproval(input, ctx.now(), approvalTools.includes("create_routine"));
+        configuredApprovals.create_routine = (input: unknown) => {
+          const decision = evaluateToolApproval("create_routine", input, bot, policyCtx);
+          if (decision.action === "deny") return { type: "denied", reason: decision.reason ?? "This tool call is denied by approval policy." };
+          return routineApproval(input, ctx.now(), decision.action === "ask");
+        };
       }
       const marketplace = ctx.services.marketplace;
       if (tools.register_mcp_server && attended && marketplace) {
         configuredApprovals.register_mcp_server = (input: unknown) => toolServerApproval(input, marketplace);
       }
       if (tools.library_send && library && owner) {
-        configuredApprovals.library_send = (input: unknown, { toolCallId }: { toolCallId: string }) => librarySendApproval(library, owner, input, {
-          always: approvalTools.includes("library_send"), ...(request.mode === "unattended" ? { deny: UNATTENDED_DENIAL } : {}), toolCallId, approvals: sendApprovals,
-        });
+        configuredApprovals.library_send = (input: unknown, { toolCallId }: { toolCallId: string }) => {
+          const decision = evaluateToolApproval("library_send", input, bot, policyCtx);
+          if (decision.action === "deny") {
+            return { type: "denied", reason: decision.reason ?? "This tool call is denied by approval policy." };
+          }
+          const denyReason = !canPause
+            ? UNATTENDED_DENIAL
+            : request.mode === "unattended" && pauseCount >= maxPauses
+              ? PAUSE_LIMIT_DENIAL
+              : undefined;
+          return librarySendApproval(library, owner, input, {
+            always: decision.action === "ask",
+            ...(denyReason ? { deny: denyReason } : {}),
+            toolCallId,
+            approvals: sendApprovals,
+          });
+        };
       }
       const toolApproval = configuredApprovals;
-      const toolNames = Object.keys(tools);
       const hasTools = toolNames.length > 0;
 
       // --- Task, complexity and candidates -------------------------------------------
@@ -767,17 +857,82 @@ export class ChatEngine {
         approvalTools,
         notes,
         unattended: request.mode === "unattended",
+        ...(request.mode === "unattended" && canPause ? { canPauseForApproval: true } : {}),
+        ...(webhookTriggered ? { webhookTriggered: true } : {}),
         computer: lease ? bot.computer : null,
         ...(firstRun ? { firstRun } : {}),
         ...(library && owner ? { destinations: library.destinations(owner) } : {}),
       };
       if (continued) {
-        continued.parts = continued.parts.map(part => {
+        const contData = continued.parts.find((p) => p.type === "data-botyard-continuation")?.data as
+          | {
+              generation?: number;
+              background?: {
+                generation?: number;
+                expiresAt?: number;
+                run?: BackgroundRunContext;
+              };
+            }
+          | undefined;
+        const contGeneration = contData?.background?.generation ?? contData?.generation ?? prevApprovalState?.data.generation ?? 1;
+        const contExpiresAt = contData?.background?.expiresAt ?? null;
+        const contSource = contData?.background?.run?.source ?? null;
+
+        continued.parts = continued.parts.map((part) => {
+          const approval = part.approval as { id?: string; approved?: boolean } | undefined;
+          if (part.state !== "approval-responded" || !approval?.approved) return part;
           const name = mcpName(part);
-          const approval = part.approval as { approved?: boolean } | undefined;
-          if (!name || part.state !== "approval-responded" || !approval?.approved) return part;
-          if (part.botyardMcpBinding && part.botyardMcpBinding === mcp.bindings.get(name)) return part;
-          return { ...part, approval: { ...approval, approved: false, reason: "The installed MCP tool changed after approval was requested." } };
+          if (name) {
+            if (!part.botyardMcpBinding || part.botyardMcpBinding !== mcp.bindings.get(name)) {
+              return { ...part, approval: { ...approval, approved: false, reason: "The installed MCP tool changed after approval was requested." } };
+            }
+          }
+          const toolName = extractToolName(part);
+          if (toolName && typeof part.toolCallId === "string" && part.botyardApprovalPin !== undefined) {
+            const validPin = verifyApprovalPin(
+              ctx.config.secretKey,
+              {
+                source: contSource,
+                generation: contGeneration,
+                expiresAt: contExpiresAt,
+                conversationId: conversation.id,
+                messageId: continued.id,
+                botId: bot.id,
+                ownerId: conversation.ownerId ?? "",
+                toolCallId: part.toolCallId,
+                approvalId: typeof approval.id === "string" ? approval.id : part.toolCallId,
+                toolName,
+                input: part.input,
+                mcpBinding: typeof part.botyardMcpBinding === "string" ? part.botyardMcpBinding : null,
+                libraryBinding: part[LIBRARY_BINDING] ?? null,
+              },
+              part.botyardApprovalPin,
+            );
+            if (!validPin) {
+              return { ...part, approval: { ...approval, approved: false, reason: "The tool call no longer matches what was approved." } };
+            }
+          } else if ((request.mode === "unattended" || contData?.generation !== undefined || contData?.background) && toolName) {
+            // Fail closed whenever current-server continuation metadata or unattended mode is present without a cryptographic pin.
+            return { ...part, approval: { ...approval, approved: false, reason: "The tool call is missing its approval pin and cannot run." } };
+          }
+          if (toolName) {
+            const currentPolicy = evaluateToolApproval(toolName, part.input, bot, {
+              scope,
+              profile,
+              alwaysApproved: ALWAYS_APPROVED,
+            });
+            if (currentPolicy.action === "deny") {
+              return {
+                ...part,
+                approval: {
+                  ...approval,
+                  approved: false,
+                  reason: currentPolicy.reason ?? "This tool call is now blocked by the bot's approval policy.",
+                },
+              };
+            }
+          }
+          return part;
         });
         continued.parts = checkApprovedSends(continued.parts, owner, sendApprovals);
       }
@@ -1036,14 +1191,128 @@ export class ChatEngine {
             data: { incomplete: true, reason: aborted ? "aborted" : "error", ...(error ? { error, category: category ?? "error" } : {}) },
           });
         }
-        if (hasPendingApproval(parts)) {
-          parts = parts.map(part => {
+        const isPending = hasPendingApproval(parts);
+        let nextApprovalState: StoredApprovalState | undefined;
+        let approvalStateOp: TransactOp | undefined;
+        let pendingApprovalDetails: BotRunPendingApproval | undefined;
+        const latestApprovalDoc = isPending || prevApprovalState ? await getApprovalState(ctx, conversation.id) : null;
+        if (isPending) {
+          const nextGeneration = (latestApprovalDoc?.data.generation ?? 0) + 1;
+          const requestedAt = ctx.now();
+          const expiresAt = request.backgroundRun
+            ? requestedAt + (request.approvalTtlMs ?? resolveApprovalTtlMs(ctx.config.env))
+            : undefined;
+          const source = request.backgroundRun?.source ?? null;
+
+          // Replace any prior continuation metadata so sequential pauses carry only the current generation.
+          parts = parts.filter((part) => part.type !== "data-botyard-continuation");
+          parts = parts.map((part) => {
             const name = mcpName(part);
             const binding = name && mcp.bindings.get(name);
             return binding && part.state === "approval-requested" ? { ...part, botyardMcpBinding: binding } : part;
           });
           parts = bindLibrarySends(parts, sendApprovals);
-          parts.push({ type: "data-botyard-continuation", data: { useComputer: request.useComputer, group: request.group ?? null } });
+          parts = parts.map((part) => {
+            if (part.state !== "approval-requested") return part;
+            const toolName = extractToolName(part);
+            if (!toolName || typeof part.toolCallId !== "string") return part;
+            const approval = part.approval as { id?: string } | undefined;
+            const approvalId = typeof approval?.id === "string" ? approval.id : part.toolCallId;
+            const pin = computeApprovalPin(ctx.config.secretKey, {
+              source,
+              generation: nextGeneration,
+              expiresAt: expiresAt ?? null,
+              conversationId: conversation.id,
+              messageId,
+              botId: bot.id,
+              ownerId: conversation.ownerId ?? "",
+              toolCallId: part.toolCallId,
+              approvalId,
+              toolName,
+              input: part.input,
+              mcpBinding: typeof part.botyardMcpBinding === "string" ? part.botyardMcpBinding : null,
+              libraryBinding: part[LIBRARY_BINDING] ?? null,
+            });
+            return { ...part, botyardApprovalPin: pin, botyardApprovalHash: approvalHashOf(pin) };
+          });
+          parts.push({
+            type: "data-botyard-continuation",
+            data: {
+              useComputer: request.useComputer,
+              group: request.group ?? null,
+              generation: nextGeneration,
+              ...(request.backgroundRun && expiresAt !== undefined
+                ? {
+                    background: {
+                      run: request.backgroundRun,
+                      generation: nextGeneration,
+                      expiresAt,
+                      timeoutAction: request.backgroundRun.timeoutAction,
+                    },
+                  }
+                : {}),
+            },
+          });
+
+          const calls = extractPendingCalls(parts);
+          const readerIds = await approvalReaders(ctx, conversation);
+          nextApprovalState = {
+            generation: nextGeneration,
+            status: "pending",
+            kind: "tool_approval",
+            conversationId: conversation.id,
+            conversationKind: conversation.kind,
+            conversationTitle: conversation.title,
+            messageId,
+            botId: bot.id,
+            botName: bot.name,
+            ...(conversation.ownerId ? { ownerId: conversation.ownerId } : {}),
+            readers: readerIds,
+            requestedAt,
+            ...(expiresAt !== undefined ? { expiresAt } : {}),
+            ...(request.backgroundRun
+              ? {
+                  timeoutAction: request.backgroundRun.timeoutAction,
+                  source: request.backgroundRun.source,
+                  backgroundRun: request.backgroundRun,
+                  notifyOutbox: { generation: nextGeneration },
+                }
+              : {}),
+            calls,
+            updatedAt: requestedAt,
+          };
+          approvalStateOp = {
+            type: "put",
+            sk: keys.approvalState,
+            data: nextApprovalState,
+            condition: latestApprovalDoc ? { version: latestApprovalDoc.version } : "absent",
+          };
+          if (expiresAt !== undefined) {
+            pendingApprovalDetails = {
+              messageId,
+              requestedAt,
+              expiresAt,
+              generation: nextGeneration,
+              requests: calls,
+            };
+          }
+        } else if (latestApprovalDoc && latestApprovalDoc.data.status !== "resolved" && latestApprovalDoc.data.status !== "expired" && latestApprovalDoc.data.status !== "cancelled") {
+          const resolvedState: StoredApprovalState = {
+            ...latestApprovalDoc.data,
+            status: "resolved",
+            calls: [],
+            updatedAt: ctx.now(),
+          };
+          delete resolvedState.resumeOutbox;
+          delete resolvedState.notifyOutbox;
+          delete resolvedState.failOutbox;
+          nextApprovalState = resolvedState;
+          approvalStateOp = {
+            type: "put",
+            sk: keys.approvalState,
+            data: resolvedState,
+            condition: { version: latestApprovalDoc.version },
+          };
         }
         // One stored message per stretch of the bot's work, with the person's messages between them.
         const pieces = splitAtSteering(parts);
@@ -1095,10 +1364,67 @@ export class ChatEngine {
               },
               createdAt: startedAt,
             };
-            await recordMessage(ctx, message, { lock: request.lock, updated: first && continued !== undefined });
+            // Commit authoritative approval#state atomically with the final message piece in conv#<id>
+            // BEFORE any approval event or cross-partition projection is published.
+            let stateOps = index === last && approvalStateOp ? [approvalStateOp] : undefined;
+            if (index === last && nextApprovalState && nextApprovalState.messageId !== id) {
+              // If steering split this turn into multiple stored messages, re-bind approval pins to the actual stored message id.
+              const contData = savedParts.find((part) => part.type === "data-botyard-continuation")?.data as
+                | { generation?: number; background?: { generation?: number; expiresAt?: number; run?: BackgroundRunContext } }
+                | undefined;
+              const gen = contData?.background?.generation ?? contData?.generation ?? nextApprovalState.generation;
+              const exp = contData?.background?.expiresAt ?? null;
+              const src = contData?.background?.run?.source ?? null;
+              for (let i = 0; i < savedParts.length; i++) {
+                const part = savedParts[i]!;
+                if (part.state !== "approval-requested") continue;
+                const toolName = extractToolName(part);
+                if (!toolName || typeof part.toolCallId !== "string") continue;
+                const approval = part.approval as { id?: string } | undefined;
+                const approvalId = typeof approval?.id === "string" ? approval.id : part.toolCallId;
+                const pin = computeApprovalPin(ctx.config.secretKey, {
+                  source: src,
+                  generation: gen,
+                  expiresAt: exp,
+                  conversationId: conversation.id,
+                  messageId: id,
+                  botId: bot.id,
+                  ownerId: conversation.ownerId ?? "",
+                  toolCallId: part.toolCallId,
+                  approvalId,
+                  toolName,
+                  input: part.input,
+                  mcpBinding: typeof part.botyardMcpBinding === "string" ? part.botyardMcpBinding : null,
+                  libraryBinding: part[LIBRARY_BINDING] ?? null,
+                });
+                savedParts[i] = { ...part, botyardApprovalPin: pin, botyardApprovalHash: approvalHashOf(pin) };
+              }
+              nextApprovalState = { ...nextApprovalState, messageId: id, calls: extractPendingCalls(savedParts) };
+              if (pendingApprovalDetails) {
+                pendingApprovalDetails = { ...pendingApprovalDetails, messageId: id, requests: nextApprovalState.calls };
+              }
+              if (stateOps?.[0]?.type === "put") {
+                stateOps = [{ ...stateOps[0], data: nextApprovalState }];
+              }
+            }
+            await recordMessage(ctx, message, {
+              lock: request.lock,
+              updated: first && continued !== undefined,
+              ...(stateOps ? { with: stateOps } : {}),
+            });
             stored.push(message);
             from = until;
             if (next) startedAt = joined.get(next.steer)?.at ?? ctx.now();
+          }
+          if (nextApprovalState) {
+            // The pause is committed; projections and outboxes are repairable (the `due#0` marker
+            // brings the sweep back), so their failure must not fail the turn.
+            try {
+              await syncApprovalProjections(ctx, nextApprovalState);
+              await flushApprovalOutboxes(ctx, conversation.id);
+            } catch (error) {
+              ctx.log("chat", "could not sync or flush a committed approval; the sweep retries it", { conversationId: conversation.id, error: String(error) });
+            }
           }
           if (model.costUsd) await addSpend(ctx, bot.id, model.costUsd);
         } finally {
@@ -1138,7 +1464,8 @@ export class ChatEngine {
           incomplete,
           aborted,
           ...(error ? { error, publicError: memberErrorSentence(category) } : {}),
-          pendingApproval: hasPendingApproval(parts),
+          pendingApproval: isPending,
+          ...(pendingApprovalDetails ? { pendingApprovalDetails } : {}),
         };
       })();
       return { stream, done };
@@ -1293,16 +1620,34 @@ export class ChatEngine {
       conversation = await getConversation(ctx, conversation.id);
       if (!conversation) throw new Error("The conversation no longer exists.");
       await internal.beforeDelivery?.();
+      // Generation fence for resumed background runs: a stale worker from an older generation exits cleanly.
+      if (request.expectedGeneration !== undefined) {
+        const currentApproval = await getApprovalState(ctx, conversation.id);
+        if (
+          !currentApproval ||
+          currentApproval.data.generation !== request.expectedGeneration ||
+          currentApproval.data.status !== "resuming"
+        ) {
+          return {
+            conversationId: conversation.id,
+            messageId: "",
+            text: "",
+            fenced: true,
+          };
+        }
+      }
       await this.checkBudget(bot);
-      await recordMessage(ctx, {
-        id: newId("msg", ctx.now()),
-        conversationId: conversation.id,
-        author: internal.author ?? { type: "system" },
-        role: "user",
-        parts: [{ type: "text", text: request.prompt }],
-        meta: { trigger },
-        createdAt: ctx.now(),
-      }, { lock });
+      if (!request.continueMessageId) {
+        await recordMessage(ctx, {
+          id: newId("msg", ctx.now()),
+          conversationId: conversation.id,
+          author: internal.author ?? { type: "system" },
+          role: "user",
+          parts: [{ type: "text", text: request.prompt }],
+          meta: { trigger },
+          createdAt: ctx.now(),
+        }, { lock });
+      }
       const turn = await this.startTurn({
         conversation,
         bot,
@@ -1311,13 +1656,24 @@ export class ChatEngine {
         attached: false,
         useComputer: internal.useComputer ?? true,
         chain: internal.chain ?? [bot.id],
+        ...(request.continueMessageId ? { continueMessageId: request.continueMessageId } : {}),
+        ...(request.approvalMode ? { approvalMode: request.approvalMode } : {}),
+        ...(request.approvalTtlMs !== undefined ? { approvalTtlMs: request.approvalTtlMs } : {}),
+        ...(request.approvalProfile ? { approvalProfile: request.approvalProfile } : {}),
+        ...(request.backgroundRun ? { backgroundRun: request.backgroundRun } : {}),
+        ...(request.webhookTriggered || request.trigger.type === "webhook" || request.backgroundRun?.source.kind === "webhook" || (request.backgroundRun?.source.kind === "routine" && request.backgroundRun.source.trigger === "webhook") ? { webhookTriggered: true } : {}),
         ...(request.signal ? { signal: request.signal } : {}),
         trigger,
       });
       const outcome = await turn.done;
       // The error reaches other bots, routine runs and their readers: never the provider's detail.
       if (outcome.incomplete) throw new ToolError(outcome.publicError ?? `${bot.name} was stopped before it finished.`);
-      return { conversationId: conversation.id, messageId: outcome.message.id, text: outcome.text };
+      return {
+        conversationId: conversation.id,
+        messageId: outcome.message.id,
+        text: outcome.text,
+        ...(outcome.pendingApprovalDetails ? { pendingApproval: outcome.pendingApprovalDetails } : {}),
+      };
     } finally {
       await lock.release();
     }

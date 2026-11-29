@@ -5,7 +5,11 @@
  * service; they never leave the server (see the `Public*` types).
  */
 import { z } from "zod";
-import { DEFAULT_COMPUTER_DISK_MIB } from "./rules.ts";
+import {
+  DEFAULT_COMPUTER_DISK_MIB,
+  MAX_APPROVAL_TTL_SECONDS,
+  MIN_APPROVAL_TTL_SECONDS,
+} from "./rules.ts";
 import { ComplexityTier } from "./management.ts";
 
 export const WORKSPACE_ID = "default";
@@ -63,6 +67,104 @@ export const ModelRouting = z.object({
   openrouter: OpenRouterRouting.optional(),
 });
 export type ModelRouting = z.infer<typeof ModelRouting>;
+
+// --- Approval policies & unified pending actions ----------------------------
+
+export const ApprovalScope = z.enum(["all", "interactive", "background", "webhook"]);
+export type ApprovalScope = z.infer<typeof ApprovalScope>;
+
+export const ApprovalAction = z.enum(["ask", "deny", "allow"]);
+export type ApprovalAction = z.infer<typeof ApprovalAction>;
+
+export const ApprovalProfile = z.enum(["bot_default", "guarded", "strict"]);
+export type ApprovalProfile = z.infer<typeof ApprovalProfile>;
+
+export const ApprovalMode = z.enum(["deny", "pause"]);
+export type ApprovalMode = z.infer<typeof ApprovalMode>;
+
+export const ApprovalTimeoutAction = z.enum(["fail", "continue"]);
+export type ApprovalTimeoutAction = z.infer<typeof ApprovalTimeoutAction>;
+
+export const RoutineOverlapPolicy = z.enum(["skip", "cancel_previous", "allow"]);
+export type RoutineOverlapPolicy = z.infer<typeof RoutineOverlapPolicy>;
+
+/**
+ * Deterministic, non-shell approval rule conditions.
+ * Note: `computer_exec` is intentionally gated at the tool-name level (via `{ kind: "always" }`
+ * or profile defaults) rather than by fragile shell-command-prefix regexes; shell isolation is
+ * handled out-of-band.
+ */
+export const ApprovalCondition = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("always") }),
+  /** Normalized POSIX path prefixes for computer_write_file / computer_read_file. */
+  z.object({
+    kind: z.literal("path"),
+    prefixes: z.array(z.string().min(1).max(200)).min(1).max(20),
+  }),
+  /** Exact argument values or URL host suffixes for MCP tools. */
+  z.object({
+    kind: z.literal("mcp"),
+    argValues: z.record(z.string(), z.array(z.string().max(120)).min(1).max(10)).optional(),
+    urlHosts: z.array(z.string().min(1).max(120)).min(1).max(20).optional(),
+  }),
+]);
+export type ApprovalCondition = z.infer<typeof ApprovalCondition>;
+
+export const ApprovalRule = z.object({
+  id: z.string().min(1).max(80),
+  /** Exact tool name or linear `*` glob (e.g. `mcp_github__delete_*`). */
+  tool: z.string().min(1).max(80),
+  scope: ApprovalScope.default("all"),
+  condition: ApprovalCondition,
+  action: ApprovalAction.default("ask"),
+  reason: z.string().max(200).optional(),
+});
+export type ApprovalRule = z.infer<typeof ApprovalRule>;
+
+/** Unified pending-action kinds shared by tool approvals and background browser takeovers. */
+export const PendingActionKind = z.enum(["tool_approval", "human_takeover"]);
+export type PendingActionKind = z.infer<typeof PendingActionKind>;
+
+export const ApprovalSource = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("routine"),
+    routineId: z.string(),
+    runId: z.string(),
+    name: z.string().max(120),
+    trigger: z.enum(["schedule", "webhook", "manual"]),
+  }),
+  z.object({
+    kind: z.literal("webhook"),
+    endpointId: z.string(),
+    deliveryId: z.string(),
+    name: z.string().max(120),
+    signatureScheme: z.enum(["none", "hmac-sha256", "github", "stripe"]),
+    senderSummary: z.string().max(200).optional(),
+  }),
+]);
+export type ApprovalSource = z.infer<typeof ApprovalSource>;
+
+export const PendingApprovalCall = z.object({
+  toolCallId: z.string(),
+  approvalId: z.string(),
+  /** Truncated HMAC pin shown to clients and verified on submit. */
+  approvalHash: z.string().max(64),
+  toolName: z.string(),
+  summary: z.string().max(240),
+  requestReason: z.string().max(500).optional(),
+});
+export type PendingApprovalCall = z.infer<typeof PendingApprovalCall>;
+
+/** Structured details for a future background browser human-takeover pause (`request_human_takeover`). */
+export const HumanTakeoverRequest = z.object({
+  id: z.string(),
+  reason: z.string().max(500),
+  url: z.string().max(2000).optional(),
+  instructions: z.string().max(1000).optional(),
+  computerId: z.string().optional(),
+  requestedAt: z.number(),
+});
+export type HumanTakeoverRequest = z.infer<typeof HumanTakeoverRequest>;
 
 // --- Bots -------------------------------------------------------------------
 
@@ -149,6 +251,10 @@ export const Bot = z.object({
   connectedBots: z.array(z.string()).optional(),
   /** Tool calls that need the user's approval before they run. */
   requireApprovalFor: z.array(z.string()).default([]),
+  /** Optional policy rules extending `requireApprovalFor` with scope, path, or MCP argument conditions. */
+  approvalRules: z.array(ApprovalRule).max(50).optional(),
+  /** Default approval profile for unattended/background runs of this bot. */
+  backgroundApprovalProfile: ApprovalProfile.optional(),
   /**
    * The person who created the bot. Everyone may chat with a bot and use its
    * computer; changing or deleting it, and force-stopping its computer, need
@@ -231,14 +337,43 @@ export const Conversation = z.object({
   lastMessageAt: z.number().optional(),
   lastMessagePreview: z.string().max(200).optional(),
   /**
-   * Set while a tool call in this conversation waits for a person to approve or deny it; cleared when no
-   * approval is left open. `botId` is the bot that asked (the newest one, if several wait).
+   * Set while a tool call or human-takeover action in this conversation waits for a person to answer;
+   * cleared when no pending action is left open. `botId` is the bot that asked.
    */
-  awaitingApproval: z.object({ botId: z.string().optional(), since: z.number() }).optional(),
+  awaitingApproval: z
+    .object({
+      botId: z.string().optional(),
+      since: z.number(),
+      kind: PendingActionKind.optional(),
+      generation: z.number().int().min(1).optional(),
+      expiresAt: z.number().optional(),
+      count: z.number().int().min(1).optional(),
+      summary: z.string().max(240).optional(),
+      source: ApprovalSource.optional(),
+    })
+    .optional(),
   createdAt: z.number(),
   updatedAt: z.number(),
 });
 export type Conversation = z.infer<typeof Conversation>;
+
+export const PendingApprovalItem = z.object({
+  kind: PendingActionKind.default("tool_approval"),
+  generation: z.number().int().min(1).default(1),
+  conversationId: z.string(),
+  conversationKind: ConversationKind,
+  conversationTitle: z.string().max(120),
+  messageId: z.string(),
+  botId: z.string(),
+  botName: z.string(),
+  requestedAt: z.number(),
+  expiresAt: z.number().optional(),
+  source: ApprovalSource.optional(),
+  calls: z.array(PendingApprovalCall).default([]),
+  takeover: HumanTakeoverRequest.optional(),
+});
+export type PendingApprovalItem = z.infer<typeof PendingApprovalItem>;
+export type PendingAction = PendingApprovalItem;
 
 /** A row of GET /api/conversations: the conversation plus what is new in it for the person asking. */
 export const ConversationListItem = Conversation.extend({
@@ -501,6 +636,16 @@ export const Routine = z.object({
   lastRunStatus: z.enum(["succeeded", "failed"]).optional(),
   /** Turned off because its bot was archived; restoring the bot turns it back on. Cleared when someone changes `enabled`. */
   pausedByArchive: z.literal(true).optional(),
+  /** Whether approval-gated tools pause and notify the owner (`pause`, default) or auto-deny (`deny`). */
+  approvalMode: ApprovalMode.optional(),
+  /** How long a paused approval waits before expiring (seconds). */
+  approvalTtlSeconds: z.number().int().min(MIN_APPROVAL_TTL_SECONDS).max(MAX_APPROVAL_TTL_SECONDS).optional(),
+  /** What happens when a paused approval expires: fail the run (`fail`, default) or deny and continue (`continue`). */
+  approvalTimeoutAction: ApprovalTimeoutAction.optional(),
+  /** Approval policy profile for this routine (`bot_default` by default, `guarded` when webhook-triggered). */
+  approvalProfile: ApprovalProfile.optional(),
+  /** What happens when a scheduled tick fires while an earlier run is still active or awaiting approval. */
+  overlapPolicy: RoutineOverlapPolicy.optional(),
   /** The person who created it. Only they and admins can see or change it; its run conversations belong to them. Absent on older data: admins only. */
   createdBy: z.string().optional(),
   createdAt: z.number(),
@@ -508,11 +653,20 @@ export const Routine = z.object({
 });
 export type Routine = z.infer<typeof Routine>;
 
+export const RoutineRunApproval = z.object({
+  messageId: z.string().optional(),
+  requestedAt: z.number(),
+  expiresAt: z.number(),
+  pendingCount: z.number().int().min(0),
+  generation: z.number().int().min(1),
+});
+export type RoutineRunApproval = z.infer<typeof RoutineRunApproval>;
+
 export const RoutineRun = z.object({
   id: z.string(),
   routineId: z.string(),
   botId: z.string(),
-  status: z.enum(["queued", "running", "succeeded", "failed"]),
+  status: z.enum(["queued", "running", "awaiting_approval", "succeeded", "failed"]),
   trigger: z.enum(["schedule", "webhook", "manual"]),
   /** Stops the same occurrence running twice, e.g. `sched:<routineId>:<scheduled time>` or `dlv:<deliveryId>`. */
   dedupeKey: z.string(),
@@ -520,6 +674,7 @@ export const RoutineRun = z.object({
   startedAt: z.number().optional(),
   finishedAt: z.number().optional(),
   conversationId: z.string().optional(),
+  approval: RoutineRunApproval.optional(),
   /** First ~500 characters of the bot's final answer. */
   resultPreview: z.string().optional(),
   error: z.string().optional(),
@@ -568,6 +723,14 @@ export const WebhookEndpoint = z.object({
   target: WebhookTarget,
   enabled: z.boolean().default(true),
   maxAttempts: z.number().int().min(1).max(10).default(5),
+  /** Whether approval-gated tools pause and notify the owner (`pause`, default) or auto-deny (`deny`). */
+  approvalMode: ApprovalMode.optional(),
+  /** How long a paused approval waits before expiring (seconds). */
+  approvalTtlSeconds: z.number().int().min(MIN_APPROVAL_TTL_SECONDS).max(MAX_APPROVAL_TTL_SECONDS).optional(),
+  /** What happens when a paused approval expires: fail (`fail`, default) or deny and continue (`continue`). */
+  approvalTimeoutAction: ApprovalTimeoutAction.optional(),
+  /** Approval policy profile for this webhook (`guarded` by default). */
+  approvalProfile: ApprovalProfile.optional(),
   /** The person who created it. Only they and admins can see or change it or read its deliveries. Absent on older data: admins only. */
   createdBy: z.string().optional(),
   createdAt: z.number(),
@@ -576,11 +739,21 @@ export const WebhookEndpoint = z.object({
 export type WebhookEndpoint = z.infer<typeof WebhookEndpoint>;
 export type PublicWebhookEndpoint = Omit<WebhookEndpoint, "secretEnc"> & { hasSecret: boolean; url: string };
 
+export const WebhookDeliveryApproval = z.object({
+  conversationId: z.string().optional(),
+  messageId: z.string().optional(),
+  requestedAt: z.number(),
+  expiresAt: z.number(),
+  pendingCount: z.number().int().min(0),
+  generation: z.number().int().min(1),
+});
+export type WebhookDeliveryApproval = z.infer<typeof WebhookDeliveryApproval>;
+
 export const WebhookDelivery = z.object({
   id: z.string(),
   endpointId: z.string(),
   idempotencyKey: z.string(),
-  status: z.enum(["received", "processing", "processed", "retrying", "failed"]),
+  status: z.enum(["received", "processing", "awaiting_approval", "processed", "retrying", "failed"]),
   /** How many later requests carried the same key and were answered from this delivery. */
   duplicateCount: z.number().int().default(0),
   lastDuplicateAt: z.number().optional(),
@@ -589,6 +762,7 @@ export const WebhookDelivery = z.object({
   nextAttemptAt: z.number().optional(),
   receivedAt: z.number(),
   processedAt: z.number().optional(),
+  approval: WebhookDeliveryApproval.optional(),
   request: z.object({
     /** Lowercased names; authorization, cookie and signature headers are redacted. */
     headers: z.record(z.string(), z.string()),
@@ -773,6 +947,41 @@ export interface LibrarySendResult {
   next?: string;
 }
 
+// --- Outbound notifications -------------------------------------------------
+
+export const NotificationChannelKind = z.enum(["web-push", "webhook", "email"]);
+export type NotificationChannelKind = z.infer<typeof NotificationChannelKind>;
+
+export const NotificationWebhookFormat = z.enum(["generic", "slack", "discord", "ntfy"]);
+export type NotificationWebhookFormat = z.infer<typeof NotificationWebhookFormat>;
+
+export const NotificationChannel = z.object({
+  id: z.string(),
+  userId: z.string(),
+  name: z.string().min(1).max(80),
+  kind: NotificationChannelKind,
+  enabled: z.boolean().default(true),
+  /** Seconds to wait before delivering outbound alerts so an active reader can answer in-app first. */
+  graceDelaySeconds: z.number().int().min(0).max(300).default(15),
+  webhookFormat: NotificationWebhookFormat.optional(),
+  /** Encrypted destination URL (never returned to clients). */
+  urlEnc: z.string().optional(),
+  /** Non-secret host display hint (e.g. `hooks.slack.com`). */
+  urlHost: z.string().max(255).optional(),
+  /** Optional encrypted bearer/signing secret (never returned to clients). */
+  secretEnc: z.string().optional(),
+  /** Encrypted Web Push subscription JSON (endpoint + p256dh + auth keys). */
+  pushSubscriptionEnc: z.string().optional(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+export type NotificationChannel = z.infer<typeof NotificationChannel>;
+export type PublicNotificationChannel = Omit<NotificationChannel, "urlEnc" | "secretEnc" | "pushSubscriptionEnc"> & {
+  hasUrl: boolean;
+  hasSecret: boolean;
+  hasSubscription: boolean;
+};
+
 // --- Live events ------------------------------------------------------------
 
 /** Pushed to clients over `GET /api/events` (server-sent events). Clients refetch what changed. */
@@ -785,6 +994,8 @@ export type WorkspaceEvent =
   | { type: "conversation.changed"; conversationId: string; messageOnly?: true }
   /** One person read a conversation in their inbox: delivered only to that person, so their other tabs clear the unread count. */
   | { type: "inbox.read"; conversationId: string; userId: string }
+  /** A pending approval or human takeover was created, updated, or resolved. Delivered strictly to `userIds`. */
+  | { type: "approval.changed"; conversationId: string; userIds: string[]; pending: boolean }
   | { type: "message.created"; conversationId: string; messageId: string }
   /** A stored message changed in place (an approval was answered, a partial answer was extended). */
   | { type: "message.updated"; conversationId: string; messageId: string }

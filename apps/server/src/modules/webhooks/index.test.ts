@@ -162,14 +162,14 @@ it("atomically accepts one of 50 identical requests and returns the stored outco
   expect((await delivery(e.id, id)).duplicateCount).toBe(49);
   expect((await ctx.docs.query(keys.queue("webhooks"), { prefix: "job#" })).items).toHaveLength(1);
   expect(await drain()).toBe(1);
-  expect(run).toHaveBeenCalledExactlyOnceWith({
+  expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     botId: "bot",
     prompt: "Value first",
     trigger: { type: "webhook", ref: id },
     title: "Deploy",
     ownerId: "service",
     signal: expect.any(AbortSignal),
-  });
+  }));
   expect(await (await post()).json()).toMatchObject({
     status: "duplicate",
     deliveryId: id,
@@ -281,7 +281,7 @@ it.each(["bot", "routine"] as const)(
     const routineRuns = new Set<string>();
     ctx.services.routines = {
       trigger: vi.fn(async (_id, request) => {
-        expect(request).toEqual({ trigger: "webhook", dedupeKey: "dlv:" + id, payload: { id: "first" } });
+        expect(request).toMatchObject({ trigger: "webhook", dedupeKey: "dlv:" + id, payload: { id: "first" } });
         const created = !routineRuns.has(request.dedupeKey);
         routineRuns.add(request.dedupeKey);
         return { run: completed, created };

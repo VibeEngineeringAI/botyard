@@ -12,10 +12,14 @@ import { queryAll, update } from "../../lib/http.ts";
 export function deliveryView(viewer: Viewer, endpoint: Pick<WebhookEndpoint, "createdBy">, delivery: WebhookDelivery): WebhookDelivery {
   if (endpoint.createdBy === viewer.userId) return delivery;
   const { summary: _summary, conversationId: _conversation, ...result } = delivery.result ?? { ok: false };
+  const safeApproval = delivery.approval
+    ? (({ conversationId: _c, messageId: _m, ...rest }) => rest)(delivery.approval)
+    : undefined;
   return {
     ...delivery,
     request: { ...delivery.request, headers: {}, bodyPreview: "" },
     ...(delivery.result ? { result } : {}),
+    ...(safeApproval ? { approval: safeApproval } : {}),
   };
 }
 

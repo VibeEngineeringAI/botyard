@@ -1,12 +1,12 @@
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useRef } from "react";
-import type { Bot, BotGlyph, Computer } from "@botyard/core";
+import { useEffect, useRef, useState } from "react";
+import type { ApprovalAction, ApprovalCondition, ApprovalProfile, ApprovalRule, ApprovalScope, Bot, BotGlyph, Computer } from "@botyard/core";
 import { api } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { BotAvatar, Button, Checkbox, Field, Input, Mono, Pill, Select, StatusPill, Switch, glyphPaths } from "../../ui/index.ts";
 import { describeSeconds } from "../../ui/DurationInput.tsx";
-import { BOT_COLORS, BOT_GLYPHS, DISK_CHOICES, KNOWN_TOOLS, MEMORY_CHOICES } from "./botForm.ts";
+import { BOT_COLORS, BOT_GLYPHS, DISK_CHOICES, KNOWN_TOOLS, MAX_APPROVAL_RULES, MEMORY_CHOICES } from "./botForm.ts";
 import { ChipsInput, FormCard, Pair, ToggleRow, type SectionProps } from "./parts.tsx";
 
 /**
@@ -459,9 +459,40 @@ export function ApprovalsSection({ draft, update }: SectionProps) {
       ...d,
       requireApprovalFor: d.requireApprovalFor.includes(name) ? d.requireApprovalFor.filter((x) => x !== name) : [...d.requireApprovalFor, name],
     }));
+
+  const addRule = () =>
+    update((d) => {
+      if (d.approvalRules.length >= MAX_APPROVAL_RULES) return d;
+      return {
+        ...d,
+        approvalRules: [
+          ...d.approvalRules,
+          {
+            id: `rule_${Date.now().toString(36)}_${d.approvalRules.length + 1}`,
+            tool: "mcp_*",
+            scope: "background",
+            action: "ask",
+            condition: { kind: "always" },
+          },
+        ],
+      };
+    });
+
+  const updateRule = (index: number, patch: Partial<ApprovalRule>) =>
+    update((d) => ({
+      ...d,
+      approvalRules: d.approvalRules.map((rule, i) => (i === index ? { ...rule, ...patch } : rule)),
+    }));
+
+  const removeRule = (index: number) =>
+    update((d) => ({
+      ...d,
+      approvalRules: d.approvalRules.filter((_, i) => i !== index),
+    }));
+
   return (
     <FormCard title="Ask before using">
-      <p className="m-0 text-[12px] text-subtle">The bot pauses and asks you in the chat before it calls any tool ticked here.</p>
+      <p className="m-0 text-[12px] text-subtle">The bot pauses and asks you before calling any tool ticked here (in chat or during routines and webhooks).</p>
       <div className="flex flex-col gap-1">
         {KNOWN_TOOLS.map((t) => (
           <Checkbox
@@ -485,6 +516,193 @@ export function ApprovalsSection({ draft, update }: SectionProps) {
           />
         )}
       </Field>
+      <div className="flex flex-col gap-3 border-t border-line pt-3">
+        <Field
+          label="Background run approval profile"
+          hint="Applies during routines and webhooks. Guarded asks before shell commands (computer_exec), file writes (computer_write_file), bot messaging, and mutating MCP tools."
+        >
+          {({ id, describedBy }) => (
+            <Select
+              id={id}
+              aria-describedby={describedBy}
+              value={draft.backgroundApprovalProfile}
+              onChange={(e) => update((d) => ({ ...d, backgroundApprovalProfile: e.target.value as ApprovalProfile }))}
+            >
+              <option value="bot_default">Bot default (use ticked tools and rules)</option>
+              <option value="guarded">Guarded (shell, file writes, bot messaging &amp; mutating MCP)</option>
+              <option value="strict">Strict (require approval for all side-effecting tools)</option>
+            </Select>
+          )}
+        </Field>
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[13px] font-medium">Approval rules</span>
+            <Button
+              size="sm"
+              variant="secondary"
+              type="button"
+              disabled={draft.approvalRules.length >= MAX_APPROVAL_RULES}
+              title={draft.approvalRules.length >= MAX_APPROVAL_RULES ? `Maximum ${MAX_APPROVAL_RULES} rules` : undefined}
+              onClick={addRule}
+            >
+              Add rule
+            </Button>
+          </div>
+          <p className="m-0 text-[12px] text-subtle">
+            Rules match tool names (with * wildcards) by context, file path prefix, or MCP URL hosts. Most restrictive matching rule wins (deny &gt; ask &gt; allow).
+          </p>
+          {draft.approvalRules.map((rule, idx) => (
+            <div key={rule.id} className="flex flex-col gap-2 rounded-control border border-line bg-sunken p-3">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <Input
+                  aria-label={`Rule ${idx + 1} tool pattern`}
+                  className="font-mono text-[12.5px]"
+                  maxLength={80}
+                  placeholder="mcp_github__*"
+                  value={rule.tool}
+                  onChange={(e) => updateRule(idx, { tool: e.target.value })}
+                />
+                <Select
+                  aria-label={`Rule ${idx + 1} scope`}
+                  value={rule.scope}
+                  onChange={(e) => updateRule(idx, { scope: e.target.value as ApprovalScope })}
+                >
+                  <option value="all">All contexts</option>
+                  <option value="background">Background runs</option>
+                  <option value="webhook">Webhooks</option>
+                  <option value="interactive">Interactive chat</option>
+                </Select>
+                <Select
+                  aria-label={`Rule ${idx + 1} condition`}
+                  value={rule.condition.kind}
+                  onChange={(e) => {
+                    const kind = e.target.value;
+                    const cond: ApprovalCondition =
+                      kind === "path"
+                        ? { kind: "path", prefixes: ["/workspace/"] }
+                        : kind === "mcp"
+                          ? { kind: "mcp", urlHosts: ["example.com"] }
+                          : { kind: "always" };
+                    updateRule(idx, { condition: cond });
+                  }}
+                >
+                  <option value="always">Always</option>
+                  <option value="path">File path prefix</option>
+                  <option value="mcp">MCP URL hosts</option>
+                </Select>
+                <div className="flex gap-2">
+                  <Select
+                    aria-label={`Rule ${idx + 1} action`}
+                    className="flex-1"
+                    value={rule.action}
+                    onChange={(e) => updateRule(idx, { action: e.target.value as ApprovalAction })}
+                  >
+                    <option value="ask">Ask</option>
+                    <option value="deny">Deny</option>
+                    <option value="allow">Allow</option>
+                  </Select>
+                  <Button size="sm" variant="ghost" type="button" aria-label={`Remove rule ${idx + 1}`} onClick={() => removeRule(idx)}>
+                    Remove
+                  </Button>
+                </div>
+              </div>
+              {rule.condition.kind === "path" && (
+                <CommaListInput
+                  ariaLabel={`Rule ${idx + 1} path prefixes`}
+                  placeholder="/workspace/notes/, /tmp/"
+                  values={rule.condition.prefixes}
+                  fallback={["/workspace/"]}
+                  onCommit={(prefixes) =>
+                    updateRule(idx, {
+                      condition: { kind: "path", prefixes },
+                    })
+                  }
+                />
+              )}
+              {rule.condition.kind === "mcp" && (
+                <CommaListInput
+                  ariaLabel={`Rule ${idx + 1} MCP URL hosts`}
+                  placeholder="api.github.com, hooks.slack.com"
+                  values={rule.condition.urlHosts ?? []}
+                  onCommit={(urlHosts) => {
+                    const prev = rule.condition.kind === "mcp" ? rule.condition : { kind: "mcp" as const };
+                    const nextCond: ApprovalCondition = {
+                      kind: "mcp",
+                      ...(prev.argValues ? { argValues: prev.argValues } : {}),
+                      ...(urlHosts.length > 0 ? { urlHosts } : {}),
+                    };
+                    updateRule(idx, { condition: nextCond });
+                  }}
+                />
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
     </FormCard>
+  );
+}
+
+function parseCommaList(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/** Comma-separated input that commits on change while preserving local text (such as trailing commas) as the user types. */
+function CommaListInput({
+  ariaLabel,
+  placeholder,
+  values,
+  fallback,
+  onCommit,
+}: {
+  ariaLabel: string;
+  placeholder: string;
+  values: string[];
+  fallback?: string[];
+  onCommit: (next: string[]) => void;
+}) {
+  const joined = values.join(", ");
+  const [text, setText] = useState(joined);
+  const lastCommitted = useRef(joined);
+
+  useEffect(() => {
+    if (joined !== lastCommitted.current) {
+      lastCommitted.current = joined;
+      setText(joined);
+    }
+  }, [joined]);
+
+  const handleChange = (raw: string) => {
+    setText(raw);
+    const parsed = parseCommaList(raw);
+    const next = parsed.length > 0 ? parsed : (fallback ?? []);
+    const normalized = next.join(", ");
+    if (normalized !== lastCommitted.current) {
+      lastCommitted.current = normalized;
+      onCommit(next);
+    }
+  };
+
+  const handleBlur = (raw: string) => {
+    const parsed = parseCommaList(raw);
+    const next = parsed.length > 0 ? parsed : (fallback ?? []);
+    const normalized = next.join(", ");
+    lastCommitted.current = normalized;
+    setText(normalized);
+    if (normalized !== joined) onCommit(next);
+  };
+
+  return (
+    <Input
+      aria-label={ariaLabel}
+      className="font-mono text-[12px]"
+      placeholder={placeholder}
+      value={text}
+      onChange={(e) => handleChange(e.target.value)}
+      onBlur={(e) => handleBlur(e.target.value)}
+    />
   );
 }

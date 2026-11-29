@@ -35,8 +35,10 @@ export interface IngestLimits {
   perEndpoint: number;
   /** Requests per minute to one endpoint from one client address. */
   perAddress: number;
-  /** Deliveries of one endpoint that may wait to be processed at once. */
+  /** Deliveries of one endpoint that may wait to be processed at once (excludes parked approvals). */
   backlog: number;
+  /** Deliveries of one endpoint that may be parked awaiting approval at once (separate from active backlog). */
+  maxParked: number;
 }
 
 function limit(env: Record<string, string | undefined>, name: string, fallback: number) {
@@ -52,6 +54,7 @@ export function ingestLimits(env: Record<string, string | undefined>): IngestLim
     perEndpoint: limit(env, "BOTYARD_WEBHOOK_RATE_PER_MINUTE", 120),
     perAddress: limit(env, "BOTYARD_WEBHOOK_RATE_PER_ADDRESS_PER_MINUTE", 60),
     backlog: limit(env, "BOTYARD_WEBHOOK_MAX_BACKLOG", 100),
+    maxParked: limit(env, "BOTYARD_WEBHOOK_MAX_PARKED_APPROVALS", 50),
   };
 }
 

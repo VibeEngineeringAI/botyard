@@ -6,16 +6,19 @@ import { createHash } from "node:crypto";
 import { createUIMessageStreamResponse } from "ai";
 import { z } from "zod";
 import {
+  ApprovalCancelInput,
   ApprovalInput,
   ChatRequest,
   ConversationInput,
   ConversationPatch,
   keys,
   newId,
+  type BackgroundRunContext,
   type Bot,
   type Conversation,
   type Message,
   type PersonSummary,
+  type TransactOp,
   type User,
   type Viewer,
   ConditionFailedError,
@@ -41,6 +44,21 @@ import { notAllowedToMessage, registerMcpClientCache } from "./tools.ts";
 import { McpClientCache } from "../marketplace/toolservers.ts";
 import { isMemberViewer, memberConversation, memberMessage } from "./member.ts";
 import { readableInlineFile } from "./prompt.ts";
+import { LIBRARY_BINDING } from "./library-tools.ts";
+import { evaluateToolApproval, verifyApprovalHash, verifyApprovalPin } from "./approval-policy.ts";
+import {
+  CANCEL_DENIAL,
+  createApprovalsManager,
+  EXPIRY_DENIAL,
+  extractPendingCalls,
+  extractToolName,
+  flushApprovalOutboxes,
+  getApprovalState,
+  settlePendingUnderLock,
+  syncApprovalProjections,
+  type StoredApprovalState,
+} from "./approvals.ts";
+import { creatorRefusal } from "../webhooks/owners.ts";
 import {
   acceptWaiting,
   changeConversation,
@@ -68,6 +86,7 @@ import {
   requestStop,
   requireConversation,
   runningTurn,
+  sanitizeClientMessage,
   storeWaiting,
   TurnInProgressError,
   turnState,
@@ -297,14 +316,25 @@ async function requireBots(ctx: AppContext, ids: string[], kept: string[] = []):
 
 /** Pending approvals the user walked past (`awaitingApproval`) are denied so the history stays consistent. */
 async function expirePendingApprovals(ctx: AppContext, pending: Message[], lock: TurnLock): Promise<void> {
-  for (const message of pending) {
+  if (pending.length === 0) return;
+  // Only interactive conversations take user messages, so this state never has a background run.
+  const existing = await getApprovalState(ctx, lock.conversationId);
+  let clearedState: StoredApprovalState | undefined;
+  for (const [i, message] of pending.entries()) {
     const parts = message.parts.map((part) =>
       part.state === "approval-requested"
         ? { ...part, state: "output-denied", approval: { ...(part.approval as object), approved: false, reason: EXPIRED_DENIAL } }
         : part,
     );
-    await recordMessage(ctx, { ...message, parts }, { touch: false, lock, updated: true });
+    const ops: TransactOp[] = [];
+    if (i === pending.length - 1 && existing && existing.data.status === "pending") {
+      clearedState = { ...existing.data, status: "expired", calls: [], updatedAt: ctx.now() };
+      delete clearedState.notifyOutbox;
+      ops.push({ type: "put", sk: keys.approvalState, data: clearedState, condition: { version: existing.version } });
+    }
+    await recordMessage(ctx, { ...message, parts }, { touch: false, lock, updated: true, ...(ops.length ? { with: ops } : {}) });
   }
+  if (clearedState) await syncApprovalProjections(ctx, clearedState, { publishEvent: true, enqueueExpiry: false });
 }
 
 export interface ChatModule extends ServerModule {
@@ -337,6 +367,8 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
       ctx.services.runner = engine.runner();
       ctx.services.conversationAccess = { visibleTo: (viewer, conversationId) => conversationVisibleTo(ctx, viewer, conversationId) };
       ctx.services.text = engine.text;
+      const approvals = createApprovalsManager(ctx);
+      ctx.services.approvals = approvals.service;
       ctx.onShutdown(watchMigrationList(ctx));
       const maintenance = startChatMaintenance(ctx);
       const reviewer = startReviewer(ctx, engine);
@@ -346,6 +378,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
       // Registered before the "signal" step: a server that runs hooks in reverse order without phases still stops turns first.
       ctx.onShutdown(async () => {
         stopTurns();
+        await approvals.stop();
         await maintenance.stop();
         await reviewer.stop();
         await engine.idle();
@@ -693,7 +726,8 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         const page = await pageMessages(ctx, id, { limit, latest, forReading: true, ...(cursor ? { cursor } : {}) });
         // Messages sent while a bot was answering that no turn has taken yet. With the first page only.
         const waiting = cursor ? [] : await waitingViews(ctx, conversation, await listWaiting(ctx, id));
-        return c.json({ ...(member ? { ...page, items: page.items.map(memberMessage) } : page), ...(waiting.length ? { waiting } : {}) });
+        const items = page.items.map((item) => sanitizeClientMessage(member ? memberMessage(item) : item));
+        return c.json({ ...page, items, ...(waiting.length ? { waiting } : {}) });
       });
 
       // --- Chat -----------------------------------------------------------------------
@@ -948,13 +982,58 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         }
       });
 
+      app.get("/api/approvals", async (c) => {
+        const viewer = viewerOf(c);
+        const items = await approvals.service.listForViewer(viewer);
+        return c.json({ items });
+      });
+
+      app.post("/api/conversations/:id/approvals/cancel", async (c) => {
+        const viewer = viewerOf(c);
+        const body = (await c.req.text()).trim() ? await readJson(c, ApprovalCancelInput) : {};
+        const conversation = await readableConversation(ctx, viewer, c.req.param("id"));
+        if (conversation.kind === "run") {
+          // Strict owner-only authorization for background runs (non-owner admins get 404).
+          if (!conversation.ownerId || conversation.ownerId !== viewer.userId) throw notFound("Conversation");
+          const refusal = await creatorRefusal(ctx, conversation.ownerId, "routine");
+          if (refusal) throw new HttpError(403, "forbidden", refusal);
+        }
+        const lock = await engine.lock(conversation.id, "approval");
+        if (!lock) throw new TurnInProgressError();
+        let settledState: StoredApprovalState | undefined;
+        try {
+          const res = await settlePendingUnderLock(ctx, lock, {
+            kind: "cancel",
+            reason: body.reason?.trim() || CANCEL_DENIAL,
+          });
+          if (!res.settled) throw new HttpError(409, "already_answered", "There is no pending approval to cancel.");
+          settledState = res.state;
+        } finally {
+          await lock.release();
+        }
+        if (settledState) {
+          await syncApprovalProjections(ctx, settledState, { publishEvent: true, enqueueExpiry: false });
+          await flushApprovalOutboxes(ctx, conversation.id);
+        }
+        return c.json({ ok: true });
+      });
+
       app.post("/api/conversations/:id/approvals", async (c) => {
         const viewer = viewerOf(c);
         const input = await readJson(c, ApprovalInput);
         const conversation = await readableConversation(ctx, viewer, c.req.param("id"));
+        if (conversation.kind === "run") {
+          // Strict owner-only authorization for background runs: non-owner admins cannot approve or probe.
+          if (!conversation.ownerId || conversation.ownerId !== viewer.userId) throw notFound("Conversation");
+          const refusal = await creatorRefusal(ctx, conversation.ownerId, "routine");
+          if (refusal) throw new HttpError(403, "forbidden", refusal);
+        }
         const lock = await engine.lock(conversation.id, "approval");
         if (!lock) throw new TurnInProgressError();
         let handedOff = false;
+        let postLockSync: StoredApprovalState | undefined;
+        let postLockFlush = false;
+        let deferredError: HttpError | undefined;
         try {
           const recent = await recentMessages(ctx, conversation.id, 20);
           const index = recent.findLastIndex((message) => message.parts.some((part) => part.toolCallId === input.toolCallId));
@@ -962,10 +1041,10 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           const found = await getMessage(ctx, conversation.id, recent[index]!.id);
           if (!found) throw new HttpError(404, "not_found", "There is no tool call with that id in this conversation.");
           const { message, version } = found;
-          const approvalOf = (p: Message["parts"][number]) => (p.approval as { id?: string } | undefined)?.id;
+          const approvalIdOf = (p: Message["parts"][number]) => (p.approval as { id?: string } | undefined)?.id;
           // With an approval id the decision is bound to that exact request, even if the provider reused the call id.
           const part = input.approvalId !== undefined
-            ? message.parts.find((p) => p.toolCallId === input.toolCallId && approvalOf(p) === input.approvalId)
+            ? message.parts.find((p) => p.toolCallId === input.toolCallId && approvalIdOf(p) === input.approvalId)
             : message.parts.find((p) => p.toolCallId === input.toolCallId);
           if (!part) throw new HttpError(409, "already_answered", "This approval belongs to a different tool call.");
           if (part.state !== "approval-requested") throw new HttpError(409, "already_answered", "This tool call is not waiting for approval.");
@@ -981,27 +1060,222 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
               cursor = page.cursor;
             } while (cursor);
           }
-          const candidates = message.parts.filter(p => p.toolCallId === input.toolCallId && (input.approvalId === undefined || approvalOf(p) === input.approvalId));
+          const candidates = message.parts.filter(p => p.toolCallId === input.toolCallId && (input.approvalId === undefined || approvalIdOf(p) === input.approvalId));
           if (candidates.length !== 1 || index !== recent.length - 1) {
             throw new HttpError(409, "ambiguous_approval", "This decision cannot be matched to a unique current tool call.");
           }
+          const continuation = message.parts.find(p => p.type === "data-botyard-continuation")?.data as
+            | {
+                useComputer: boolean;
+                group?: { queue: string[]; used: number; from?: Record<string, string> } | null;
+                generation?: number;
+                background?: {
+                  run: BackgroundRunContext;
+                  generation: number;
+                  expiresAt: number;
+                  timeoutAction: "fail" | "continue";
+                };
+              }
+            | undefined;
+          const bg = continuation?.background;
+          const approvalDoc = await getApprovalState(ctx, conversation.id);
+
+          // For background runs, enforce synchronous expiry & resource existence before accepting an answer.
+          if (bg) {
+            if (bg.expiresAt <= ctx.now()) {
+              const expired = await settlePendingUnderLock(ctx, lock, {
+                kind: "expire",
+                reason: EXPIRY_DENIAL,
+                expectedGeneration: bg.generation,
+              });
+              if (expired.settled) {
+                postLockSync = expired.state;
+                postLockFlush = true;
+              }
+              deferredError = new HttpError(409, "approval_expired", "This approval request has expired.");
+              return c.json({}); // unreachable; deferredError is thrown after finally
+            }
+            const resourceExists = bg.run.kind === "routine"
+              ? Boolean(await ctx.docs.get(keys.workspace, keys.routine(bg.run.resourceId)))
+              : Boolean(
+                  (await ctx.docs.get(keys.workspace, keys.hook(bg.run.resourceId))) &&
+                  !(await ctx.docs.get(keys.hookPartition(bg.run.resourceId), "deleted")),
+                );
+            if (!resourceExists) {
+              const cancelled = await settlePendingUnderLock(ctx, lock, {
+                kind: "cancel",
+                reason: bg.run.kind === "routine" ? "The routine was deleted." : "The webhook endpoint was deleted.",
+                expectedGeneration: bg.generation,
+              });
+              if (cancelled.settled) {
+                postLockSync = cancelled.state;
+                postLockFlush = true;
+              }
+              deferredError = new HttpError(409, "resource_deleted", `The ${bg.run.kind} that started this run was deleted.`);
+              return c.json({});
+            }
+          }
+
+          // For background runs, require authoritative approval#state to still be pending at this generation.
+          if (bg && (!approvalDoc || approvalDoc.data.status !== "pending" || approvalDoc.data.generation !== bg.generation)) {
+            throw new HttpError(409, "already_answered", "This approval request was already answered or settled.");
+          }
+
           // Checked before the decision is stored, so the approval stays open for after a restore.
           const author = await getBot(ctx, message.author.botId);
-          if (author?.archived) throw botArchived(author);
+          if (!author) {
+            // Cancel deleted-bot pending approvals for ALL conversation kinds so inbox rows are never orphaned.
+            const cancelled = await settlePendingUnderLock(ctx, lock, {
+              kind: "cancel",
+              reason: "The bot was deleted.",
+              ...(bg ? { expectedGeneration: bg.generation } : {}),
+            });
+            if (cancelled.settled) {
+              postLockSync = cancelled.state;
+              postLockFlush = true;
+            }
+            deferredError = new HttpError(409, "bot_deleted", "The bot that requested this approval was deleted.");
+            return c.json({});
+          }
+          if (author.archived) throw botArchived(author);
           await requireOpenGroup(ctx, conversation);
+
+          // Verify cryptographic approval pin (timingSafeEqual) on submit — fail-closed across all current-server requests
+          // while allowing pre-upgrade interactive messages that lack continuation.generation.
+          const toolName = extractToolName(part);
+          const partApprovalId = approvalIdOf(part) ?? input.toolCallId;
+          const generation = bg?.generation ?? continuation?.generation ?? approvalDoc?.data.generation ?? 1;
+          const pinRequired = Boolean(bg || conversation.kind === "run" || continuation?.generation !== undefined);
+          if (part.botyardApprovalPin === undefined) {
+            if (pinRequired) {
+              throw new HttpError(409, "approval_mismatch", "This approval request is missing its integrity pin.");
+            }
+          } else {
+            if (conversation.kind === "run" && !input.approvalHash) {
+              throw new HttpError(400, "invalid_request", "An approvalHash is required when answering background run approvals.");
+            }
+            if (input.approvalHash !== undefined && !verifyApprovalHash(part.botyardApprovalPin, input.approvalHash)) {
+              throw new HttpError(409, "approval_mismatch", "This approval request no longer matches what was shown on screen.");
+            }
+            if (
+              toolName &&
+              !verifyApprovalPin(
+                ctx.config.secretKey,
+                {
+                  source: bg?.run.source ?? null,
+                  generation,
+                  expiresAt: bg?.expiresAt ?? null,
+                  conversationId: conversation.id,
+                  messageId: message.id,
+                  botId: message.author.botId,
+                  ownerId: conversation.ownerId ?? "",
+                  toolCallId: input.toolCallId,
+                  approvalId: partApprovalId,
+                  toolName,
+                  input: part.input,
+                  mcpBinding: typeof part.botyardMcpBinding === "string" ? part.botyardMcpBinding : null,
+                  libraryBinding: part[LIBRARY_BINDING] ?? null,
+                },
+                part.botyardApprovalPin,
+              )
+            ) {
+              throw new HttpError(409, "approval_mismatch", "The stored tool call failed integrity verification.");
+            }
+          }
+          // Re-evaluate the bot's current approval policy on approve using the exact profile used at pause time.
+          if (input.approved && toolName) {
+            const scope =
+              conversation.kind !== "run"
+                ? "interactive"
+                : bg?.run.source.kind === "webhook" || (bg?.run.source.kind === "routine" && bg.run.source.trigger === "webhook")
+                  ? "webhook"
+                  : "background";
+            const profile =
+              bg?.run.approvalProfile ??
+              (scope === "webhook"
+                ? "guarded"
+                : scope === "background"
+                  ? (author.backgroundApprovalProfile ?? "bot_default")
+                  : "bot_default");
+            const currentDecision = evaluateToolApproval(toolName, part.input, author, {
+              scope,
+              profile,
+              alwaysApproved: [],
+            });
+            if (currentDecision.action === "deny") {
+              throw new HttpError(409, "approval_denied_by_policy", currentDecision.reason ?? "This tool call is now blocked by the bot's approval policy.");
+            }
+          }
+
           const answered = {
             ...part,
             state: "approval-responded",
             approval: { ...(part.approval as object), approved: input.approved, ...(input.reason ? { reason: input.reason } : {}) },
           };
           const updated: Message = { ...message, parts: message.parts.map((p) => (p === part ? answered : p)) };
-          await recordMessage(ctx, updated, { lock, version, touch: false, updated: true });
-          if (updated.parts.some((p) => p.state === "approval-requested")) return c.json({ ok: true });
+          const stillPending = updated.parts.some((p) => p.state === "approval-requested");
 
-          const bot = await getBot(ctx, message.author.botId);
-          if (!bot) throw notFound("Bot");
-          const continuation = message.parts.find(p => p.type === "data-botyard-continuation")?.data as
-            { useComputer: boolean; group?: { queue: string[]; used: number; from?: Record<string, string> } | null } | undefined;
+          // Commit the answered part AND authoritative approval#state + resume outbox atomically in conv#<id>.
+          const stateOps: TransactOp[] = [];
+          let nextState: StoredApprovalState | undefined;
+          if (approvalDoc && approvalDoc.data.status === "pending") {
+            const now = ctx.now();
+            if (stillPending) {
+              nextState = {
+                ...approvalDoc.data,
+                calls: extractPendingCalls(updated.parts),
+                updatedAt: now,
+              };
+            } else if (bg) {
+              nextState = {
+                ...approvalDoc.data,
+                status: "resuming",
+                calls: [],
+                resumeOutbox: { generation: bg.generation, conversationId: conversation.id, messageId: message.id },
+                updatedAt: now,
+              };
+              delete nextState.notifyOutbox;
+            } else {
+              nextState = {
+                ...approvalDoc.data,
+                status: "resolved",
+                calls: [],
+                updatedAt: now,
+              };
+              delete nextState.notifyOutbox;
+            }
+            stateOps.push({
+              type: "put",
+              sk: keys.approvalState,
+              data: nextState,
+              condition: { version: approvalDoc.version },
+            });
+          }
+
+          await recordMessage(ctx, updated, {
+            lock,
+            version,
+            touch: false,
+            updated: true,
+            ...(stateOps.length ? { with: stateOps } : {}),
+          });
+
+          if (stillPending) {
+            postLockSync = nextState;
+            return c.json({ ok: true });
+          }
+
+          // Background run: never run the continuation in-process inside the HTTP handler.
+          // Release TurnLock first, sync projections, and hand off via durable resume outbox -> queue.
+          if (bg && conversation.kind === "run") {
+            postLockSync = nextState;
+            postLockFlush = true;
+            return c.json({ ok: true });
+          }
+
+          if (nextState) await syncApprovalProjections(ctx, nextState, { publishEvent: true, enqueueExpiry: false });
+
+          const bot = author;
           const useComputer = continuation?.useComputer ?? message.parts.some(p => typeof p.type === "string" && p.type.startsWith("tool-computer_"));
           let group = continuation?.group;
           if (!group && conversation.kind === "group") {
@@ -1046,6 +1320,9 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           return c.json({ ok: true });
         } finally {
           if (!handedOff) await lock.release();
+          if (postLockSync) await syncApprovalProjections(ctx, postLockSync, { publishEvent: true, enqueueExpiry: false });
+          if (postLockFlush) await flushApprovalOutboxes(ctx, conversation.id);
+          if (deferredError) throw deferredError;
         }
       });
     },

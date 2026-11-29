@@ -136,6 +136,16 @@ export function eventFilter(ctx: AppContext, viewer: Viewer): (event: WorkspaceE
     if (event.type === "routine.changed" || event.type === "routine.run") return safely(() => ownedBy(keys.routine(event.routineId)));
     if (event.type === "webhook.delivery") return safely(() => ownedBy(keys.hook(event.endpointId)));
     if (event.type === "inbox.read") return event.userId === viewer.userId;
+    // Pending approval updates are strictly scoped to the authorized userIds AND live conversation visibility.
+    if (event.type === "approval.changed") {
+      if (!event.userIds.includes(viewer.userId)) return false;
+      return safely(() => cache.get(`conv:${event.conversationId}`, viewerKey, async () => {
+        const access = ctx.services.conversationAccess;
+        if (access) return access.visibleTo(viewer, event.conversationId);
+        const doc = await ctx.docs.get<Conversation>(keys.workspace, keys.conversation(event.conversationId));
+        return Boolean(doc && isParticipant(doc.data, viewer));
+      }));
+    }
     // A Library is private to its owner, admins included.
     if (event.type === "library.changed") return event.ownerId === viewer.userId;
     if (!CONVERSATION_EVENTS.has(event.type)) return true;
@@ -150,8 +160,11 @@ export function eventFilter(ctx: AppContext, viewer: Viewer): (event: WorkspaceE
   };
 }
 
-/** Shapes an event for its viewer: members get computer events without ids that may belong to others. */
+/** Shapes an event for its viewer: members get computer events without ids that may belong to others, and approval events never expose peer reader ids. */
 function forViewer(viewer: Viewer, event: WorkspaceEvent): WorkspaceEvent {
+  if (event.type === "approval.changed") {
+    return { ...event, userIds: [viewer.userId] };
+  }
   if (viewer.role === "admin" || event.type !== "computer.event") return event;
   return { ...event, event: forMemberComputerEvent(event.event) };
 }

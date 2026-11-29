@@ -69,7 +69,8 @@ export function backfillInbox(ctx: AppContext, stopped = () => false) {
   }, stopped);
 }
 
-const expired = (ctx: AppContext, c: Conversation) => c.kind === "run" && (c.lastMessageAt ?? c.createdAt) <= ctx.now() - RUN_CONVERSATION_RETENTION_MS;
+const expired = (ctx: AppContext, c: Conversation) =>
+  c.kind === "run" && !c.awaitingApproval && (c.lastMessageAt ?? c.createdAt) <= ctx.now() - RUN_CONVERSATION_RETENTION_MS;
 
 // Retire the conversation under its turn lock. The same transaction leaves
 // durable cleanup work, so a crash between pages cannot strand its transcript.

@@ -32,6 +32,7 @@ import { createHash } from "node:crypto";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
 import { inboxWork, readers, scheduleInbox } from "./inbox.ts";
 import { queryAll } from "../../lib/http.ts";
+import { cleanupDeletedConversationApprovals } from "./approvals.ts";
 
 export const MESSAGE_PREFIX = "msg#";
 export const { retentionClaim: RETIREMENT, waitingPrefix: WAITING_PREFIX, turnStop: STOP_SK } = keys;
@@ -40,6 +41,28 @@ export const answerStopKey = (answer: string) => `stop#answer#${answer}`;
 const HOLDER_ID = /^holder#turn_[0-9a-hjkmnp-tv-z]{26}$/;
 const ANSWER_ID = /^answer_[0-9a-hjkmnp-tv-z]{26}$/;
 const { directIndex, directIndexFor, botDmIndex, spendKey, turnLock: LOCK_SK, waiting: waitingKey } = keys;
+
+/**
+ * Strips server-only integrity pins and internal binding metadata from message parts
+ * before returning messages to any HTTP client.
+ */
+export function sanitizeClientMessage(message: Message): Message {
+  let changed = false;
+  const parts = message.parts.map((part) => {
+    if (!("botyardApprovalPin" in part) && !("botyardMcpBinding" in part) && !("botyardLibraryBinding" in part)) {
+      return part;
+    }
+    changed = true;
+    const {
+      botyardApprovalPin: _pin,
+      botyardMcpBinding: _mcp,
+      botyardLibraryBinding: _lib,
+      ...rest
+    } = part;
+    return rest;
+  });
+  return changed ? { ...message, parts } : message;
+}
 
 export async function getBot(ctx: AppContext, id: string): Promise<Bot | null> {
   return (await ctx.docs.get<Bot>(keys.workspace, keys.bot(id)))?.data ?? null;
@@ -355,6 +378,7 @@ export async function finishRunRetirement(ctx: AppContext, id: string) {
 }
 
 export async function deleteConversation(ctx: AppContext, conversation: Conversation): Promise<void> {
+  await cleanupDeletedConversationApprovals(ctx, conversation.id);
   if (conversation.kind !== "run") await deleteTranscript(ctx, conversation.id);
   const { kind, ownerId, memberIds, sourceConversationId } = conversation;
   const gone: Participants = { kind, memberIds, ...(ownerId ? { ownerId } : {}), ...(sourceConversationId ? { sourceConversationId } : {}) };
@@ -565,10 +589,29 @@ export async function nextMessageId(ctx: AppContext, lock: TurnLock, proposed = 
 }
 
 function approvalOf(message: Message): Conversation["awaitingApproval"] {
-  const requested = message.parts.some(part => part.state === "approval-requested" &&
+  const requested = message.parts.filter(part => part.state === "approval-requested" &&
     typeof part.type === "string" && (part.type === "dynamic-tool" || part.type.startsWith("tool-")));
-  if (!requested) return undefined;
-  return { since: message.createdAt, ...(message.author.type === "bot" && { botId: message.author.botId }) };
+  if (!requested.length) return undefined;
+  const continuation = message.parts.find(p => p.type === "data-botyard-continuation")?.data as
+    | { generation?: number; background?: { generation?: number; expiresAt?: number; run?: { source?: NonNullable<Conversation["awaitingApproval"]>["source"] } } }
+    | undefined;
+  const bg = continuation?.background;
+  if (!bg) {
+    return {
+      since: message.createdAt,
+      ...(message.author.type === "bot" && { botId: message.author.botId }),
+      ...(requested.length > 1 ? { count: requested.length } : {}),
+    };
+  }
+  return {
+    since: message.createdAt,
+    ...(message.author.type === "bot" && { botId: message.author.botId }),
+    kind: "tool_approval",
+    ...(bg.generation !== undefined ? { generation: bg.generation } : {}),
+    ...(bg.expiresAt !== undefined ? { expiresAt: bg.expiresAt } : {}),
+    count: requested.length,
+    ...(bg.run?.source ? { source: bg.run.source } : {}),
+  };
 }
 
 /**

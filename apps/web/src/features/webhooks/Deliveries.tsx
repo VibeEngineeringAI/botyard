@@ -1,4 +1,5 @@
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { Fragment, useState } from "react";
 import type { WebhookDelivery } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
@@ -44,6 +45,7 @@ export function Deliveries({ endpointId, othersItem = false }: { endpointId: str
         </label>
         <Select id="dlv-filter" className="!w-[170px]" value={filter} onChange={(e) => setFilter(e.target.value as StatusFilter)}>
           <option value="all">All statuses</option>
+          <option value="awaiting_approval">Needs approval</option>
           <option value="failed">Failed</option>
           <option value="retrying">Retrying</option>
           <option value="processing">Processing</option>
@@ -230,7 +232,25 @@ export function DeliveryDetails({ endpointId, d, othersItem = false }: { endpoin
       <div className="flex min-w-0 flex-col gap-1.5">
         <span className="text-[12px] font-medium text-subtle">Outcome</span>
         <div className="flex flex-col gap-2 rounded-control border border-line bg-surface p-3 text-[13px]">
-          {d.result ? (
+          {d.status === "awaiting_approval" ? (
+            <>
+              <span className="font-medium text-accent">Paused waiting for approval</span>
+              {d.approval && (
+                <p className="m-0 text-subtle">
+                  Waiting for {d.approval.pendingCount === 1 ? "1 pending tool call" : `${d.approval.pendingCount} pending tool calls`}.
+                </p>
+              )}
+              {d.approval?.conversationId && !othersItem && (
+                <Link
+                  to="/chats/$conversationId"
+                  params={{ conversationId: d.approval.conversationId }}
+                  className="self-start text-[13px] font-medium text-accent"
+                >
+                  Review approval
+                </Link>
+              )}
+            </>
+          ) : d.result ? (
             <>
               <span className={d.result.ok ? "text-ready" : "text-danger"}>{d.result.ok ? "Processed" : "Did not succeed"}</span>
               {d.result.summary && <p className="m-0 whitespace-pre-wrap break-words">{d.result.summary}</p>}
