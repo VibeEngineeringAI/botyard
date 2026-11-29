@@ -41,6 +41,7 @@ import {
   type TaskKind,
   type TextModel,
   type TransactOp,
+  type User,
   type Viewer,
   type Checkpoint,
   type BotRunRequest,
@@ -237,6 +238,16 @@ export interface TurnRequest {
   webhookTriggered?: boolean;
 }
 
+export interface UnattendedTakeoverOutcome {
+  requestId: string;
+  reason: string;
+  message: string;
+  origin?: string;
+  url?: string;
+  title?: string;
+  targetId?: string;
+}
+
 export interface TurnOutcome {
   message: Message;
   text: string;
@@ -248,6 +259,7 @@ export interface TurnOutcome {
   publicError?: string;
   pendingApproval: boolean;
   pendingApprovalDetails?: BotRunPendingApproval;
+  unattendedTakeover?: UnattendedTakeoverOutcome;
 }
 
 export interface Turn {
@@ -785,21 +797,21 @@ export class ChatEngine {
 
       // Publishing to the workspace, installing and connecting new servers always wait for the person.
       const toolNames = Object.keys(tools);
-      const approvalTools = potentialApprovalTools(toolNames, bot, policyCtx);
+      const policyApprovalFor = (name: string) => (input: unknown): ToolApprovalStatus => {
+        const decision = evaluateToolApproval(name, input, bot, policyCtx);
+        if (decision.action === "allow") return "not-applicable";
+        if (decision.action === "deny") {
+          return { type: "denied", reason: decision.reason ?? "This tool call is denied by approval policy." };
+        }
+        if (!canPause) return { type: "denied", reason: UNATTENDED_DENIAL };
+        if (request.mode === "unattended" && pauseCount >= maxPauses) {
+          return { type: "denied", reason: PAUSE_LIMIT_DENIAL };
+        }
+        return decision.reason ? { type: "user-approval", reason: decision.reason } : "user-approval";
+      };
       const configuredApprovals: Record<string, ToolApprovalStatus | ((input: unknown, options: { toolCallId: string }) => PromiseLike<ToolApprovalStatus> | ToolApprovalStatus)> = {};
       for (const name of toolNames) {
-        configuredApprovals[name] = (input: unknown) => {
-          const decision = evaluateToolApproval(name, input, bot, policyCtx);
-          if (decision.action === "allow") return "not-applicable";
-          if (decision.action === "deny") {
-            return { type: "denied", reason: decision.reason ?? "This tool call is denied by approval policy." };
-          }
-          if (!canPause) return { type: "denied", reason: UNATTENDED_DENIAL };
-          if (request.mode === "unattended" && pauseCount >= maxPauses) {
-            return { type: "denied", reason: PAUSE_LIMIT_DENIAL };
-          }
-          return decision.reason ? { type: "user-approval", reason: decision.reason } : "user-approval";
-        };
+        configuredApprovals[name] = policyApprovalFor(name);
       }
       if (tools.create_routine && attended) {
         configuredApprovals.create_routine = (input: unknown) => {
@@ -860,14 +872,23 @@ export class ChatEngine {
 
       // Register browser tools stably whenever the bot's computer is enabled and the coordinator supports live screens
       // (never toggled by whether Chromium is currently running or a takeover is active).
+      let unattendedTakeover: UnattendedTakeoverOutcome | undefined;
       if (lease && coordinator?.screens) {
         const supportsVision = turnCandidates.length === 0 || turnCandidates.some((c) => c.supports?.images !== false);
-        // Only grant persistent `bot` browser profile to the bot's creator/admin in direct or unattended runs;
-        // non-managers and group chats always get an ephemeral per-conversation BrowserContext!
-        const wantsBotProfile = bot.computer.browser?.profile === "bot";
-        const canUseBotProfile = wantsBotProfile
-          && (conversation.kind === "direct" || request.mode === "unattended")
-          && (!request.viewer || mayManage(request.viewer, bot.createdBy));
+        // Only grant persistent `bot` browser profile when an enabled bot manager (creator or admin) owns the turn:
+        // - interactive `direct` chats: `request.viewer` must satisfy `mayManage(viewer, bot.createdBy)`.
+        // - unattended `run` conversations: `conversation.ownerId` must resolve to an enabled user satisfying `mayManage`.
+        // Group chats, bot-to-bot DMs, ownerless runs, disabled accounts, and non-managers always get `"conversation"`.
+        let canUseBotProfile = false;
+        if (bot.computer.browser?.profile === "bot") {
+          if (conversation.kind === "direct" && request.viewer) {
+            canUseBotProfile = mayManage(request.viewer, bot.createdBy)
+              && (!conversation.ownerId || conversation.ownerId === request.viewer.userId);
+          } else if (request.mode === "unattended" && conversation.kind === "run" && conversation.ownerId) {
+            const runOwner = (await ctx.docs.get<User>(keys.workspace, keys.user(conversation.ownerId)))?.data;
+            canUseBotProfile = Boolean(runOwner && !runOwner.disabled && mayManage({ userId: runOwner.id, role: runOwner.role }, bot.createdBy));
+          }
+        }
         const effectiveProfile = canUseBotProfile ? "bot" as const : "conversation" as const;
         const computerId = computerIdForBot(bot.id);
         unsubPreempt = coordinator.screens?.onPreempt?.(computerId, conversation.id, (info) => {
@@ -883,16 +904,27 @@ export class ChatEngine {
           unattended: request.mode === "unattended",
           supportsVision,
           onHumanTakeoverDetected: (info) => { preemptedBy = info; },
-          ...(this.options.onUnattendedTakeover ? { onUnattendedTakeover: this.options.onUnattendedTakeover } : {}),
+          onUnattendedTakeover: async (info) => {
+            unattendedTakeover = {
+              requestId: info.requestId ?? newId("tkv", ctx.now()),
+              reason: info.reason,
+              message: info.message,
+              ...(info.origin !== undefined ? { origin: info.origin } : {}),
+              ...(info.url !== undefined ? { url: info.url } : {}),
+              ...(info.title !== undefined ? { title: info.title } : {}),
+              ...(info.targetId !== undefined ? { targetId: info.targetId } : {}),
+            };
+            await this.options.onUnattendedTakeover?.(info);
+          },
         })));
       }
       const effectiveToolNames = Object.keys(tools);
-      const effectiveApprovalTools = [...new Set([...bot.requireApprovalFor, ...ALWAYS_APPROVED])].filter((name) => name in tools);
-      for (const name of effectiveApprovalTools) {
+      for (const name of effectiveToolNames) {
         if (!(name in toolApproval)) {
-          toolApproval[name] = request.mode === "unattended" ? ({ type: "denied", reason: UNATTENDED_DENIAL } as const) : ("user-approval" as const);
+          toolApproval[name] = policyApprovalFor(name);
         }
       }
+      const effectiveApprovalTools = potentialApprovalTools(effectiveToolNames, bot, policyCtx);
 
 
       const demo: DemoContext = {
@@ -1160,7 +1192,7 @@ export class ChatEngine {
       let lastStreamError: unknown;
       const ui = toUIMessageStream({
         stream: result.stream,
-        ...(hasTools ? { tools } : {}),
+        ...(hasAnyTools ? { tools } : {}),
         originalMessages: view,
         generateMessageId: () => messageId,
         messageMetadata: ({ part }) => {
@@ -1535,6 +1567,7 @@ export class ChatEngine {
           ...(error ? { error, publicError: memberErrorSentence(category) } : {}),
           pendingApproval: isPending,
           ...(pendingApprovalDetails ? { pendingApprovalDetails } : {}),
+          ...(unattendedTakeover ? { unattendedTakeover } : {}),
         };
       })();
       return { stream, done };
@@ -1683,6 +1716,8 @@ export class ChatEngine {
     // A run never joins a turn that is under way: it waits for its own.
     const lock = await this.lockWhenFree(conversation.id, `run:${trigger}`, this.options.busyWaitMs, request.signal);
     if (!lock) throw new TurnInProgressError();
+    let outcome: TurnOutcome;
+    let convAfter!: Conversation;
     try {
       // The lock may have come after a wait: nothing is stored if the caller gave up or is no longer allowed meanwhile.
       if (request.signal?.aborted) throw new NotDeliveredError("The message was not sent: it was stopped first.");
@@ -1734,18 +1769,65 @@ export class ChatEngine {
         ...(request.signal ? { signal: request.signal } : {}),
         trigger,
       });
-      const outcome = await turn.done;
+      outcome = await turn.done;
+      convAfter = conversation;
       // The error reaches other bots, routine runs and their readers: never the provider's detail.
       if (outcome.incomplete) throw new ToolError(outcome.publicError ?? `${bot.name} was stopped before it finished.`);
-      return {
-        conversationId: conversation.id,
-        messageId: outcome.message.id,
-        text: outcome.text,
-        ...(outcome.pendingApprovalDetails ? { pendingApproval: outcome.pendingApprovalDetails } : {}),
-      };
     } finally {
       await lock.release();
     }
+
+    // Wire unattended `request_human_takeover` into the unified pause/notify protocol AFTER releasing
+    // the conversation turn lock (since `pauseForHumanTakeover` acquires its own lock).
+    let pendingApproval = outcome.pendingApprovalDetails;
+    if (
+      !pendingApproval &&
+      outcome.unattendedTakeover &&
+      request.approvalMode === "pause" &&
+      convAfter.kind === "run" &&
+      convAfter.ownerId &&
+      ctx.services.approvals?.pauseForHumanTakeover
+    ) {
+      const requestedAt = ctx.now();
+      const expiresAt = requestedAt + (request.approvalTtlMs ?? resolveApprovalTtlMs(ctx.config.env));
+      const takeover = outcome.unattendedTakeover;
+      try {
+        const paused = await ctx.services.approvals.pauseForHumanTakeover({
+          conversationId: convAfter.id,
+          messageId: outcome.message.id,
+          botId: bot.id,
+          request: {
+            id: takeover.requestId,
+            reason: takeover.reason,
+            ...(takeover.url ? { url: takeover.url } : {}),
+            instructions: takeover.message,
+            computerId: computerIdForBot(bot.id),
+            requestedAt,
+          },
+          expiresAt,
+          ...(request.backgroundRun ? { backgroundRun: request.backgroundRun } : {}),
+        });
+        pendingApproval = {
+          messageId: outcome.message.id,
+          requestedAt,
+          expiresAt,
+          generation: paused.generation,
+          requests: [],
+        };
+      } catch (error) {
+        ctx.log("chat", "could not pause unattended run for human takeover", {
+          conversationId: convAfter.id,
+          error: String(error),
+        });
+      }
+    }
+
+    return {
+      conversationId: convAfter.id,
+      messageId: outcome.message.id,
+      text: outcome.text,
+      ...(pendingApproval ? { pendingApproval } : {}),
+    };
   }
 
   /**

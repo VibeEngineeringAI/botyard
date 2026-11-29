@@ -288,6 +288,8 @@ runner:
   replicas: 1
   # Port the runner listens on (BOTYARD_PORT inside the runner pod).
   port: 8787
+  # In-cluster runner pods are addressed over http://*.svc. Set false if you terminate TLS in front of runners.
+  allowInsecureHttp: true
   # Shared token the API presents to runners (BOTYARD_RUNNER_TOKEN). Empty: generated once and
   # kept via `lookup` — so with GitOps set this or runner.existingSecret.
   token: ""

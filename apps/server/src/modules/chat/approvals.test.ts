@@ -19,6 +19,7 @@ import {
   approvalHashOf,
   computeApprovalPin,
   evaluateToolApproval,
+  potentialApprovalTools,
   verifyApprovalHash,
   verifyApprovalPin,
 } from "./approval-policy.ts";
@@ -129,6 +130,30 @@ describe("non-shell approval policy & cryptographic pinning", () => {
     expect(
       evaluateToolApproval("computer_read_file", { path: "/workspace/a.txt" }, { requireApprovalFor: [] }, { scope: "webhook", profile: "guarded", alwaysApproved: [] }).action,
     ).toBe("allow");
+
+    // Mutating browser_* tools are gated under both guarded and strict profiles; read-only browser_snapshot & browser_wait stay allowed.
+    const mutatingBrowserTools = [
+      "browser_open",
+      "browser_click",
+      "browser_type",
+      "browser_key",
+      "browser_scroll",
+      "browser_back",
+      "browser_tabs",
+    ];
+    const readOnlyBrowserTools = ["browser_snapshot", "browser_wait"];
+    for (const profile of ["guarded", "strict"] as const) {
+      const ctx = { scope: "webhook" as const, profile, alwaysApproved: [] };
+      for (const toolName of mutatingBrowserTools) {
+        expect(evaluateToolApproval(toolName, {}, { requireApprovalFor: [] }, ctx).action).toBe("ask");
+      }
+      for (const toolName of readOnlyBrowserTools) {
+        expect(evaluateToolApproval(toolName, {}, { requireApprovalFor: [] }, ctx).action).toBe("allow");
+      }
+      const potential = potentialApprovalTools([...mutatingBrowserTools, ...readOnlyBrowserTools], { requireApprovalFor: [] }, ctx);
+      for (const toolName of mutatingBrowserTools) expect(potential).toContain(toolName);
+      for (const toolName of readOnlyBrowserTools) expect(potential).not.toContain(toolName);
+    }
   });
 
   it("computes deterministic HMAC approval pins and verifies both full pin and 16-char hash with timingSafeEqual", () => {

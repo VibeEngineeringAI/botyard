@@ -36,8 +36,10 @@ export interface GuestBrowser {
    * For `take`: atomically bumps generation/epoch, rejects new bot ops, drains already-dispatched bot input,
    * rejects if another controller already holds human-control (`control_conflict`), and verifies
    * `expectedOrigin` / `expectedTargetId` against authoritative browser state when provided.
-   * For `return`: validates matching `epoch` + `controllerSession` (unless `force: true`), releases held
-   * keys/buttons, captures redacted handback observation, and returns control to idle.
+   * For `return`: requires `epoch` to equal the current epoch exactly (rollbacks included) and a matching
+   * `controllerSession`/`userId`, except `force: true`, which is orphan reconciliation: it skips the identity
+   * check but is still compare-and-set on the epoch. Releases held keys/buttons, captures a redacted handback
+   * observation, and returns control to idle.
    */
   control(conversationId: string, options: {
     action: "take" | "return";

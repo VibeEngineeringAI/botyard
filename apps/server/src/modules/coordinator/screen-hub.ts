@@ -28,8 +28,9 @@ import {
   type ScreenService,
   type ScreenSession,
 } from "@botyard/core";
+import { randomUUID } from "node:crypto";
 import { HttpError, type AppContext } from "../../context.ts";
-import { BROWSER_VIEWPORT, BrowserDriverError } from "./browser.ts";
+import { BROWSER_VIEWPORT, BrowserDriverError, sanitizePageUrl } from "./browser.ts";
 import type { GuestBrowser } from "./provider.ts";
 
 export const DEFAULT_TAKEOVER_INACTIVITY_MS = 60_000;
@@ -39,20 +40,25 @@ export const DEFAULT_MAX_STREAMS_PER_SESSION = 2;
 export const SCREEN_HEARTBEAT_MS = 15_000;
 const MIRROR_GRACE_MS = 30_000;
 const PENDING_TAKEOVER_TTL_MS = 5 * 60_000;
+/** `get()` re-reads live page metadata from the browser at most this often per session. */
+const INFO_CACHE_MS = 1_000;
+/** A mirrored `returning-to-bot` document older than this belongs to a process that died mid-handback. */
+const RETURNING_STALE_MS = 2 * MIRROR_GRACE_MS;
 
-/** Strips query strings and fragments before storing/mirroring a handback URL (drops OAuth codes and magic-link tokens). */
-function sanitizeSessionUrl(raw: string | undefined): string | undefined {
-  if (!raw) return undefined;
-  if (raw === "about:blank") return raw;
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      return `${parsed.origin}${parsed.pathname}`;
-    }
-    return parsed.origin !== "null" ? parsed.origin : undefined;
-  } catch {
-    return undefined;
-  }
+/**
+ * The stored mirror carries the writing hub's instance id so a second API process can tell another process's
+ * live takeover from its own. It never leaves the hub: every read path strips it.
+ */
+type MirrorDoc = ScreenSession & { owner?: string };
+
+function withoutOwner(doc: MirrorDoc): ScreenSession {
+  const { owner: _owner, ...session } = doc;
+  return session;
+}
+
+function withoutPrivatePage(session: ScreenSession): ScreenSession {
+  const { url: _u, origin: _o, title: _t, targetId: _tid, ...safe } = session;
+  return safe;
 }
 
 /** Encodes one ScreenFrame record: u32BE headerLen | JSON header | u32BE jpegLen | jpeg bytes. */
@@ -183,6 +189,8 @@ interface SessionEntry {
   orphanTicks: number;
   /** Mirror document version for CAS writes. */
   docVersion?: number;
+  /** When `get()` last refreshed page metadata from the browser. */
+  infoAt?: number;
   /** Active coordinator lease held during human-control. */
   lease?: ComputerHandle;
   leaseHeartbeat?: ReturnType<typeof setInterval>;
@@ -217,6 +225,8 @@ export class ScreenHub implements ScreenService {
   private readonly maxStreamsPerSession: number;
   private readonly heartbeatMs: number;
   private readonly leaseHeartbeatMs: number;
+  /** This hub instance's id, written into mirror documents (see `MirrorDoc`). */
+  private readonly owner = randomUUID();
   private nextViewerId = 1;
 
   constructor(ctx: AppContext, deps: ScreenHubDeps) {
@@ -268,12 +278,8 @@ export class ScreenHub implements ScreenService {
     const sk = keys.screenSession(entry.conversationId);
     const expiresAt = ttlMs !== undefined ? this.ctx.now() + ttlMs + MIRROR_GRACE_MS : undefined;
     // Never write private takeover URL/origin/title/targetId into DocumentStore while in human-control or returning-to-bot.
-    const docToStore: ScreenSession = (entry.session.mode === "human-control" || entry.session.mode === "returning-to-bot")
-      ? (() => {
-        const { url: _u, origin: _o, title: _t, targetId: _tid, ...safe } = entry.session;
-        return safe;
-      })()
-      : entry.session;
+    const isPrivate = entry.session.mode === "human-control" || entry.session.mode === "returning-to-bot";
+    const docToStore: MirrorDoc = { ...(isPrivate ? withoutPrivatePage(entry.session) : entry.session), owner: this.owner };
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const res = await this.ctx.docs.put(pk, sk, docToStore, {
@@ -284,23 +290,81 @@ export class ScreenHub implements ScreenService {
         return;
       } catch (error) {
         if (!(error instanceof ConditionFailedError)) throw error;
-        const existing = await this.ctx.docs.get<ScreenSession>(pk, sk);
+        const existing = await this.ctx.docs.get<MirrorDoc>(pk, sk);
         if (!existing) {
           entry.docVersion = undefined;
           continue;
         }
-        // Reject taking control whenever another user already holds human-control in DocumentStore (regardless of epoch).
-        if (
-          entry.session.mode === "human-control"
-          && existing.data.mode === "human-control"
-          && existing.data.controller?.userId !== entry.session.controller?.userId
-        ) {
-          throw new HttpError(409, "control_conflict", `${existing.data.controller?.name ?? "Someone else"} already has control of the browser.`);
+        // Taking control is refused while another hub process holds a live takeover, whoever the controller is,
+        // and while another user holds one anywhere.
+        if (entry.session.mode === "human-control" && await this.isLivePrivateMirror(existing.data)) {
+          const otherProcess = existing.data.owner !== undefined && existing.data.owner !== this.owner;
+          const otherUser = existing.data.controller?.userId !== entry.session.controller?.userId;
+          if (otherProcess || otherUser) {
+            throw new HttpError(409, "control_conflict", `${existing.data.controller?.name ?? "Someone else"} already has control of the browser.`);
+          }
         }
         entry.docVersion = existing.version;
       }
     }
     throw new HttpError(409, "control_conflict", "Concurrent browser control update. Please try again.");
+  }
+
+  /**
+   * True for a mirrored `human-control`/`returning-to-bot` document that may still be live. A process that
+   * crashed mid-takeover leaves one behind; past the takeover cap (or a short handback window) it is stale and
+   * treated as idle, whatever the store's own expiry sweep has or has not done yet.
+   */
+  private async isLivePrivateMirror(doc: MirrorDoc): Promise<boolean> {
+    const now = this.ctx.now();
+    if (doc.mode === "returning-to-bot") return now - doc.updatedAt < RETURNING_STALE_MS;
+    if (doc.mode !== "human-control" || !doc.controller) return false;
+    const maxMs = await this.deps.getTakeoverMaxMs();
+    return now - doc.controller.since < maxMs + MIRROR_GRACE_MS;
+  }
+
+  /**
+   * Reads the mirror document. A stale private document is replaced (compare-and-set on its version, so a
+   * concurrent live write wins) by a stripped idle one, and reported as that idle document.
+   */
+  private async readMirror(computerId: string, conversationId: string): Promise<MirrorDoc | null> {
+    const pk = keys.computerScreens(computerId);
+    const sk = keys.screenSession(conversationId);
+    const stored = await this.ctx.docs.get<MirrorDoc>(pk, sk);
+    if (!stored) return null;
+    const data = stored.data;
+    if ((data.mode !== "human-control" && data.mode !== "returning-to-bot") || await this.isLivePrivateMirror(data)) return data;
+    const idle: MirrorDoc = { ...withoutPrivatePage(data), mode: "idle", controller: undefined, updatedAt: this.ctx.now() };
+    await this.ctx.docs.put(pk, sk, idle, { condition: { version: stored.version } }).catch((error) => {
+      if (!(error instanceof ConditionFailedError)) {
+        this.ctx.log("coordinator", "could not clear a stale screen session mirror", { computerId, conversationId, error: String(error) });
+      }
+    });
+    return idle;
+  }
+
+  /** Records browser-reported page metadata. The URL is always stored without query string or fragment. */
+  private setPageMeta(entry: SessionEntry, meta: { url?: string; origin?: string; title?: string; targetId?: string }): void {
+    const url = sanitizePageUrl(meta.url);
+    if (url !== undefined) entry.session.url = url;
+    if (meta.origin) entry.session.origin = meta.origin;
+    if (meta.title !== undefined) entry.session.title = meta.title;
+    if (meta.targetId) entry.session.targetId = meta.targetId;
+  }
+
+  /** Ends any private takeover state on the entry without publishing the takeover page to anyone. */
+  private resetToIdle(entry: SessionEntry): void {
+    entry.session = {
+      ...withoutPrivatePage(entry.session),
+      mode: "idle",
+      controller: undefined,
+      epoch: entry.session.epoch + 1,
+      updatedAt: this.ctx.now(),
+    };
+    entry.controllerSession = undefined;
+    entry.consentOrigin = undefined;
+    entry.fromBotRequest = false;
+    entry.latestFrame = undefined;
   }
 
   private publishChange(entry: SessionEntry): void {
@@ -320,42 +384,38 @@ export class ScreenHub implements ScreenService {
     if (!viewer || (session.mode !== "human-control" && session.mode !== "returning-to-bot")) {
       return { ...session };
     }
+    // Without both session ids there is no proof this viewer is the controlling tab: show the bystander view.
     const isController = Boolean(session.controller)
       && viewer.userId === session.controller?.userId
-      && (viewer.sessionId === undefined || controllerSession === undefined || viewer.sessionId === controllerSession);
+      && viewer.sessionId !== undefined
+      && controllerSession !== undefined
+      && viewer.sessionId === controllerSession;
     if (isController) return { ...session };
     // Never leak private takeover page URL, origin, title, or targetId to bystanders.
-    const { url: _u, origin: _o, title: _t, targetId: _tid, ...safe } = session;
-    return safe;
+    return withoutPrivatePage(session);
   }
 
   async get(computerId: string, conversationId: string, viewer?: { userId: string; sessionId?: string }): Promise<ScreenSession | null> {
     const entry = this.sessions.get(this.key(computerId, conversationId));
     if (entry) {
       const browser = this.deps.getBrowser(computerId);
-      if (browser) {
+      const now = this.ctx.now();
+      // Polling clients call this often; one browser round-trip per second per session is plenty.
+      if (browser && (entry.infoAt === undefined || now - entry.infoAt >= INFO_CACHE_MS)) {
+        entry.infoAt = now;
         const info = await browser.info(conversationId, { profile: entry.session.profile }).catch(() => undefined);
-        if (info?.url) entry.session.url = info.url;
-        if (info?.origin) entry.session.origin = info.origin;
-        if (info?.title !== undefined) entry.session.title = info.title;
-        if (info?.targetId) entry.session.targetId = info.targetId;
+        if (info) this.setPageMeta(entry, info);
       }
       return this.shapeForViewer(entry.session, viewer, entry.controllerSession);
     }
-    const stored = await this.ctx.docs.get<ScreenSession>(keys.computerScreens(computerId), keys.screenSession(conversationId));
+    const stored = await this.readMirror(computerId, conversationId);
     if (!stored) return null;
-    const data = stored.data;
+    const data = withoutOwner(stored);
     // Crashed API reload safety: if the computer is not live here, report idle; if it IS live (multi-process deploy),
-    // preserve human-control status while stripping private page metadata for non-controllers.
+    // preserve human-control status while stripping private page metadata (this process cannot prove who controls it).
     if (data.mode === "human-control" || data.mode === "returning-to-bot") {
       if (!this.deps.getBrowser(computerId)) {
-        // Strip private metadata even when reporting idle on a non-owning/restarted API process.
-        const { url: _u, origin: _o, title: _t, targetId: _tid, ...safe } = data;
-        return {
-          ...safe,
-          mode: "idle",
-          controller: undefined,
-        };
+        return { ...withoutPrivatePage(data), mode: "idle", controller: undefined };
       }
       return this.shapeForViewer(data, viewer);
     }
@@ -391,15 +451,17 @@ export class ScreenHub implements ScreenService {
     request: { requestId: string; origin?: string; targetId?: string; url?: string; title?: string },
   ): void {
     const entry = this.getOrCreateEntry(computerId, conversationId);
+    const url = sanitizePageUrl(request.url);
     entry.pendingTakeover = {
-      ...request,
+      requestId: request.requestId,
+      ...(request.origin !== undefined ? { origin: request.origin } : {}),
+      ...(request.targetId !== undefined ? { targetId: request.targetId } : {}),
+      ...(url !== undefined ? { url } : {}),
+      ...(request.title !== undefined ? { title: request.title } : {}),
       createdAt: this.ctx.now(),
       invalidated: false,
     };
-    if (request.url) entry.session.url = request.url;
-    if (request.origin) entry.session.origin = request.origin;
-    if (request.title !== undefined) entry.session.title = request.title;
-    if (request.targetId) entry.session.targetId = request.targetId;
+    this.setPageMeta(entry, request);
     entry.session.updatedAt = this.ctx.now();
   }
 
@@ -459,10 +521,7 @@ export class ScreenHub implements ScreenService {
             ...(options.signal ? { signal: options.signal } : {}),
           });
           entry.consentOrigin = driverRes.origin;
-          if (driverRes.url !== undefined) entry.session.url = driverRes.url;
-          if (driverRes.origin !== undefined) entry.session.origin = driverRes.origin;
-          if (driverRes.title !== undefined) entry.session.title = driverRes.title;
-          if (driverRes.targetId !== undefined) entry.session.targetId = driverRes.targetId;
+          this.setPageMeta(entry, driverRes);
         } catch (error) {
           if (error instanceof BrowserDriverError && error.code === "consent_invalidated") {
             throw new HttpError(409, "consent_invalidated", error.message);
@@ -509,6 +568,9 @@ export class ScreenHub implements ScreenService {
         entry.session.epoch = driverInfo.epoch;
       }
       const nextEpoch = entry.session.epoch + 1;
+      // If the driver already has a takeover (another process's, joined by the same controller), a failure
+      // below must not end it: only a takeover this call created is ever rolled back.
+      const driverAlreadyControlled = driverInfo?.mode === "human-control";
 
       // Preempt driver/runner-side: enter transactional claiming state, reject new bot ops, drain in-flight bot input, verify origin/target.
       let driverRes: Awaited<ReturnType<GuestBrowser["control"]>>;
@@ -533,16 +595,19 @@ export class ScreenHub implements ScreenService {
           throw new HttpError(409, "control_conflict", error.message);
         }
         // Transactional rollback: if the request aborted or timed out after the remote runner accepted `take`,
-        // issue a fenced rollback matching (controllerSession, userId) with epoch >= nextEpoch.
-        void browser.control(conversationId, {
-          action: "return",
-          epoch: nextEpoch,
-          controllerSession: options.controllerSession,
-          userId: options.userId,
-          profile: options.profile,
-          rollback: true,
-          signal: AbortSignal.timeout(5_000),
-        }).catch(() => {});
+        // issue a rollback fenced on (controllerSession, userId) and exactly the epoch that take would commit.
+        // Skipped if this hub has moved on (its epoch advanced) or the takeover predates this claim.
+        if (!driverAlreadyControlled && entry.session.epoch < nextEpoch) {
+          void browser.control(conversationId, {
+            action: "return",
+            epoch: nextEpoch,
+            controllerSession: options.controllerSession,
+            userId: options.userId,
+            profile: options.profile,
+            rollback: true,
+            signal: AbortSignal.timeout(5_000),
+          }).catch(() => {});
+        }
         throw error;
       }
 
@@ -561,12 +626,9 @@ export class ScreenHub implements ScreenService {
           // Human takeover streams are always strictly controller-only.
           private: true,
         },
-        ...(driverRes.url !== undefined ? { url: driverRes.url } : {}),
-        ...(driverRes.origin !== undefined ? { origin: driverRes.origin } : {}),
-        ...(driverRes.title !== undefined ? { title: driverRes.title } : {}),
-        ...(driverRes.targetId !== undefined ? { targetId: driverRes.targetId } : {}),
         updatedAt: now,
       };
+      this.setPageMeta(entry, driverRes);
       entry.controllerSession = options.controllerSession;
       entry.consentOrigin = driverRes.origin;
       entry.orphanTicks = 0;
@@ -587,18 +649,19 @@ export class ScreenHub implements ScreenService {
       } catch (error) {
         // Revert ONLY our own claimed (epoch, controllerSession) if DocumentStore CAS found another active controller.
         this.releaseLease(entry);
-        entry.session.mode = "idle";
-        entry.session.controller = undefined;
+        entry.session = { ...withoutPrivatePage(entry.session), mode: "idle", controller: undefined, updatedAt: this.ctx.now() };
         entry.controllerSession = undefined;
         entry.consentOrigin = undefined;
-        await browser.control(conversationId, {
-          action: "return",
-          epoch: driverRes.epoch,
-          controllerSession: options.controllerSession,
-          userId: options.userId,
-          profile: options.profile,
-          signal: AbortSignal.timeout(5_000),
-        }).catch(() => {});
+        if (!driverAlreadyControlled) {
+          await browser.control(conversationId, {
+            action: "return",
+            epoch: driverRes.epoch,
+            controllerSession: options.controllerSession,
+            userId: options.userId,
+            profile: options.profile,
+            signal: AbortSignal.timeout(5_000),
+          }).catch(() => {});
+        }
         throw error;
       }
 
@@ -688,7 +751,7 @@ export class ScreenHub implements ScreenService {
         entry.session.epoch = currentEpoch + 1;
       }
     } finally {
-      const sanitizedUrl = sanitizeSessionUrl(url);
+      const sanitizedUrl = sanitizePageUrl(url);
       entry.fromBotRequest = false;
       entry.controllerSession = undefined;
       entry.consentOrigin = undefined;
@@ -705,9 +768,12 @@ export class ScreenHub implements ScreenService {
         updatedAt: this.ctx.now(),
       };
       this.releaseLease(entry);
-      await this.mirrorToStore(entry).catch((err) => {
-        this.ctx.log("coordinator", "could not mirror screen session return", { computerId, conversationId, error: String(err) });
-      });
+      // A mirror left at human-control would keep other processes refusing viewers: retry once before giving up.
+      await this.mirrorToStore(entry)
+        .catch(() => this.mirrorToStore(entry))
+        .catch((err) => {
+          this.ctx.log("coordinator", "could not mirror screen session return", { computerId, conversationId, error: String(err) });
+        });
       this.publishChange(entry);
       // Restart upstream screencast in idle mode if viewers are still attached.
       if (browser && entry.viewers.size > 0) {
@@ -715,7 +781,7 @@ export class ScreenHub implements ScreenService {
       }
     }
 
-    const sanitizedDisclosureUrl = sanitizeSessionUrl(url);
+    const sanitizedDisclosureUrl = sanitizePageUrl(url);
     const shouldContinue = options.continueBot ?? wasBotRequest;
     const disclosure: HandbackDisclosure = {
       ...(sanitizedDisclosureUrl !== undefined ? { url: sanitizedDisclosureUrl } : {}),
@@ -752,19 +818,12 @@ export class ScreenHub implements ScreenService {
 
   private async endTakeoverOnInvalidation(entry: SessionEntry): Promise<void> {
     if (entry.session.mode !== "human-control") return;
-    entry.session = {
-      ...entry.session,
-      mode: "idle",
-      controller: undefined,
-      epoch: entry.session.epoch + 1,
-      updatedAt: this.ctx.now(),
-    };
-    entry.controllerSession = undefined;
-    entry.consentOrigin = undefined;
-    entry.fromBotRequest = false;
-    entry.latestFrame = undefined;
+    // The takeover page (its URL may carry OAuth codes) is dropped before the session turns public again.
+    this.resetToIdle(entry);
     this.releaseLease(entry);
-    await this.mirrorToStore(entry).catch(() => {});
+    await this.mirrorToStore(entry).catch((err) => {
+      this.ctx.log("coordinator", "could not mirror ended screen takeover", { computerId: entry.computerId, conversationId: entry.conversationId, error: String(err) });
+    });
     this.publishChange(entry);
   }
 
@@ -806,10 +865,7 @@ export class ScreenHub implements ScreenService {
         // Keep control locked privately to the controller (OAuth/SSO/3DS safe!), refresh authoritative origin/URL,
         // and require explicit re-confirmation before accepting further keystrokes.
         const info = await browser.info(conversationId, { profile: entry.session.profile }).catch(() => undefined);
-        if (info?.url) entry.session.url = info.url;
-        if (info?.origin) entry.session.origin = info.origin;
-        if (info?.title !== undefined) entry.session.title = info.title;
-        if (info?.targetId) entry.session.targetId = info.targetId;
+        if (info) this.setPageMeta(entry, info);
         entry.session.updatedAt = this.ctx.now();
         this.publishChange(entry);
         throw new HttpError(409, "consent_invalidated", error.message);
@@ -878,13 +934,12 @@ export class ScreenHub implements ScreenService {
           if (value.mode === "human-control" && entry.session.mode !== "human-control") {
             continue;
           }
-          if (value.url !== undefined) entry.session.url = value.url;
-          if (value.origin !== undefined) entry.session.origin = value.origin;
-          if (value.title !== undefined) entry.session.title = value.title;
-          if (value.targetId !== undefined) entry.session.targetId = value.targetId;
+          this.setPageMeta(entry, value);
 
           const isPrivateMode = entry.session.mode === "human-control" || entry.session.mode === "returning-to-bot" || entry.claiming;
-          const frame: ScreenFrame = { ...value, mode: entry.session.mode };
+          const { url: rawUrl, ...rest } = value;
+          const url = sanitizePageUrl(rawUrl);
+          const frame: ScreenFrame = { ...rest, ...(url !== undefined ? { url } : {}), mode: entry.session.mode };
           // Only cache latestFrame when NOT in private human-control / returning-to-bot / claiming.
           if (!isPrivateMode) {
             entry.latestFrame = frame;
@@ -942,9 +997,13 @@ export class ScreenHub implements ScreenService {
     // Multi-process safety: if this process does not hold an active takeover, check the mirrored doc
     // so a bystander landing on a second API process cannot attach to a private takeover stream.
     if (!existingEntry || existingEntry.session.mode !== "human-control") {
-      const stored = await this.ctx.docs.get<ScreenSession>(keys.computerScreens(computerId), keys.screenSession(conversationId));
-      if (stored?.data.mode === "human-control" && stored.data.controller) {
-        throw new HttpError(403, "private_takeover", `${stored.data.controller.name} is using the browser privately.`);
+      const stored = await this.readMirror(computerId, conversationId);
+      // A document this hub wrote is only as current as the in-memory entry, checked below.
+      if (stored?.mode === "human-control" && stored.controller && stored.owner !== this.owner) {
+        throw new HttpError(403, "private_takeover", `${stored.controller.name} is using the browser privately.`);
+      }
+      if (stored?.mode === "returning-to-bot" && stored.owner !== this.owner) {
+        throw new HttpError(403, "private_takeover", "Browser control is transitioning.");
       }
     }
 
@@ -998,6 +1057,8 @@ export class ScreenHub implements ScreenService {
 
     return new ReadableStream<ScreenFrame>({
       start: () => {
+        // Aborted before the stream started: never arm a timer nothing would clear.
+        if (sub.closed) return;
         heartbeatTimer = setInterval(() => {
           if (sub.closed) return;
           if (entry.session.mode === "human-control" && entry.session.controller?.userId === viewer.userId) {
@@ -1123,10 +1184,7 @@ export class ScreenHub implements ScreenService {
         }
       }
       // Update session metadata from authoritative browser observation.
-      entry.session.url = observation.url;
-      if (observation.origin !== undefined) entry.session.origin = observation.origin;
-      entry.session.title = observation.title;
-      if (observation.targetId !== undefined) entry.session.targetId = observation.targetId;
+      this.setPageMeta(entry, observation);
       entry.session.width = observation.width;
       entry.session.height = observation.height;
       entry.session.updatedAt = this.ctx.now();
@@ -1163,12 +1221,10 @@ export class ScreenHub implements ScreenService {
       entry.latestFrame = undefined;
       this.releaseLease(entry);
       if (entry.session.mode !== "idle") {
-        entry.session.mode = "idle";
-        entry.session.controller = undefined;
-        entry.controllerSession = undefined;
-        entry.session.epoch++;
-        entry.session.updatedAt = this.ctx.now();
-        await this.mirrorToStore(entry).catch(() => {});
+        this.resetToIdle(entry);
+        await this.mirrorToStore(entry).catch((err) => {
+          this.ctx.log("coordinator", "could not mirror stopped screen session", { computerId, conversationId: entry.conversationId, error: String(err) });
+        });
         this.publishChange(entry);
       }
       this.sessions.delete(k);
@@ -1191,6 +1247,9 @@ export class ScreenHub implements ScreenService {
     };
     for (const [k, entry] of [...this.sessions.entries()]) {
       if (entry.claiming) continue;
+      if (entry.pendingTakeover && now - entry.pendingTakeover.createdAt > PENDING_TAKEOVER_TTL_MS) {
+        entry.pendingTakeover = undefined;
+      }
       if (entry.session.mode === "idle") {
         // Reconcile any driver stranded in human-control after an aborted claim ONLY after 2 consecutive ticks
         // observing no active mirror doc, so an in-flight claim on another process is never cancelled mid-setup.
@@ -1198,17 +1257,24 @@ export class ScreenHub implements ScreenService {
         if (browser) {
           const info = await browser.info(entry.conversationId, { profile: entry.session.profile }).catch(() => undefined);
           if (info?.mode === "human-control") {
-            const stored = await this.ctx.docs.get<ScreenSession>(keys.computerScreens(entry.computerId), keys.screenSession(entry.conversationId)).catch(() => null);
-            if (!stored || stored.data.mode !== "human-control") {
+            const stored = await this.readMirror(entry.computerId, entry.conversationId).catch(() => null);
+            if (!stored || stored.mode !== "human-control") {
               entry.orphanTicks++;
-              if (entry.orphanTicks >= 2) {
+              if (entry.orphanTicks >= 2 && info.epoch !== undefined) {
                 entry.orphanTicks = 0;
-                await browser.control(entry.conversationId, {
+                // Compare-and-set on the driver epoch read above: a takeover that started since is never ended.
+                const ended = await browser.control(entry.conversationId, {
                   action: "return",
-                  epoch: info.epoch ?? entry.session.epoch,
+                  epoch: info.epoch,
                   force: true,
                   profile: entry.session.profile,
-                }).catch(() => {});
+                }).then(() => true, () => false);
+                if (ended) {
+                  // Whatever this entry learned about the orphaned takeover page is not for the idle session.
+                  entry.session = { ...withoutPrivatePage(entry.session), epoch: Math.max(entry.session.epoch, info.epoch + 1), updatedAt: now };
+                  entry.latestFrame = undefined;
+                  this.publishChange(entry);
+                }
               }
             } else {
               entry.orphanTicks = 0;

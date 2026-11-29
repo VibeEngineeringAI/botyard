@@ -1055,7 +1055,7 @@ function wireRunner() {
     }
     return answer(404, { error: { code: "not_found", message: "No such route." } });
   }) as typeof globalThis.fetch;
-  const provider = new RemoteComputerProvider({ urls: ["http://runner.test"], token: "t", fetch, exitPollMs: 3_600_000 });
+  const provider = new RemoteComputerProvider({ allowInsecureHttp: true, urls: ["http://runner.test"], token: "t", fetch, exitPollMs: 3_600_000 });
   return { provider, requests, kills, running: () => running, failNextBoot: () => { failNextBoot = true; } };
 }
 
@@ -1406,7 +1406,7 @@ it("parses detachGraceMs consistently, passes it into RemoteComputerProvider, an
       config: {
         dataDir: join(dataDir, "api-remote"),
         hostId: "remote-one",
-        env: { BOTYARD_RUNNER_URLS: "http://runner.test", BOTYARD_RUNNER_TOKEN: "tok", BOTYARD_API_DETACH_GRACE_MS: "240000" },
+        env: { BOTYARD_RUNNER_URLS: "http://runner.test", BOTYARD_RUNNER_TOKEN: "tok", BOTYARD_API_DETACH_GRACE_MS: "240000", BOTYARD_RUNNER_ALLOW_INSECURE_HTTP: "1" },
       },
     });
     apps.push(remoteApp);

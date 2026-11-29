@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { keys, MemoryDocumentStore, MemoryObjectStore, type ComputerHandle, type ScreenFrame, type ScreenSession } from "@botyard/core";
 import { createTestApp } from "../../app.ts";
 import { MockProvider } from "./mock.ts";
-import { RemoteComputerProvider } from "./remote-provider.ts";
+import { assertRunnerUrlsSecure, RemoteComputerProvider } from "./remote-provider.ts";
 import { createRunnerApp } from "./runner-server.ts";
 import { ScreenHub } from "./screen-hub.ts";
 
@@ -173,7 +173,7 @@ describe("ScreenHub", () => {
         dataDir: tmp,
         provider: new MockProvider(),
       });
-      const remote = new RemoteComputerProvider({
+      const remote = new RemoteComputerProvider({ allowInsecureHttp: true,
         urls: ["http://runner.local"],
         token: "runner-secret-token",
         fetch: (input, init) => {
@@ -244,6 +244,185 @@ describe("ScreenHub", () => {
       const unauth = await runner.app.request("/v1/guests/cmp_remote1/browser/info?session=conv-r1");
       expect(unauth.status).toBe(401);
 
+      await guest.stop();
+      await runner.shutdown();
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("drops the takeover page from the session when a takeover ends abnormally, and sanitizes every stored URL (audit #2 H1/L4)", async () => {
+    let now = 1_000_000;
+    const docs = new MemoryDocumentStore({ now: () => now });
+    const { ctx } = await createTestApp({ now: () => now, docs, objects: new MemoryObjectStore({ now: () => now }), modules: [] });
+    const tmp = await mkdtemp(join(tmpdir(), "botyard-hub-abnormal-"));
+    try {
+      const guest = await new MockProvider().boot({ enabled: true, autoStart: false, memoryMiB: 1024, diskMiB: 64, distro: "alpine", network: true }, join(tmp, "disk.img"), new AbortController().signal);
+      const hub = new ScreenHub(ctx, {
+        getBrowser: () => guest.browser,
+        acquireLease: async (botId) => fakeLease(`cmp_${botId}`, () => {}),
+        getTakeoverMaxMs: async () => 30 * 60_000,
+      });
+      await guest.browser!.act("conv-1", { kind: "open", url: "https://idp.example/cb?code=oauth-secret" }, { actor: "bot", epoch: 0 });
+      hub.registerTakeoverRequest("cmp_bot1", "conv-1", { requestId: "r1", url: "https://idp.example/cb?code=oauth-secret#x", origin: "https://idp.example", title: "Sign in" });
+      const pending = await hub.get("cmp_bot1", "conv-1", { userId: "alice", sessionId: "sess-a" });
+      expect(pending?.url).toBe("https://idp.example/cb");
+
+      await hub.claim("cmp_bot1", "bot1", "conv-1", { userId: "alice", name: "Alice", controllerSession: "sess-a", profile: "conversation" });
+      const controllerView = await hub.get("cmp_bot1", "conv-1", { userId: "alice", sessionId: "sess-a" });
+      expect(controllerView?.url).toBe("https://idp.example/cb");
+
+      await hub.onComputerStopped("cmp_bot1");
+      const stored = await docs.get<ScreenSession & { owner?: string }>(keys.computerScreens("cmp_bot1"), keys.screenSession("conv-1"));
+      expect(stored?.data.mode).toBe("idle");
+      expect(stored?.data.url).toBeUndefined();
+      expect(stored?.data.title).toBeUndefined();
+      expect(stored?.data.targetId).toBeUndefined();
+      // The hub's instance id is internal: it is stored but never returned.
+      expect(stored?.data.owner).toBeTypeOf("string");
+      const fresh = new ScreenHub(ctx, { getBrowser: () => undefined, acquireLease: async () => { throw new Error("unused"); }, getTakeoverMaxMs: async () => 30 * 60_000 });
+      const reloaded = await fresh.get("cmp_bot1", "conv-1");
+      expect(reloaded).not.toHaveProperty("owner");
+
+      // Invalidation (Chromium gone mid-takeover) also clears the page before going idle.
+      await hub.claim("cmp_bot1", "bot1", "conv-1", { userId: "alice", name: "Alice", controllerSession: "sess-a", profile: "conversation" });
+      const entry = (hub as unknown as { sessions: Map<string, unknown> }).sessions.get("cmp_bot1::conv-1");
+      await (hub as unknown as { endTakeoverOnInvalidation(e: unknown): Promise<void> }).endTakeoverOnInvalidation(entry);
+      const afterInvalidation = await docs.get<ScreenSession>(keys.computerScreens("cmp_bot1"), keys.screenSession("conv-1"));
+      expect(afterInvalidation?.data.mode).toBe("idle");
+      expect(afterInvalidation?.data.url).toBeUndefined();
+      expect(afterInvalidation?.data.title).toBeUndefined();
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("treats a crashed process's stale takeover mirror as expired, but refuses viewers on a live one or a handback (audit #2 M2/M4/M5)", async () => {
+    let now = 50_000_000;
+    const docs = new MemoryDocumentStore({ now: () => now });
+    const { ctx } = await createTestApp({ now: () => now, docs, objects: new MemoryObjectStore({ now: () => now }), modules: [] });
+    const tmp = await mkdtemp(join(tmpdir(), "botyard-hub-stale-"));
+    try {
+      const guest = await new MockProvider().boot({ enabled: true, autoStart: false, memoryMiB: 1024, diskMiB: 64, distro: "alpine", network: true }, join(tmp, "disk.img"), new AbortController().signal);
+      const hub = new ScreenHub(ctx, {
+        getBrowser: () => guest.browser,
+        acquireLease: async (botId) => fakeLease(`cmp_${botId}`, () => {}),
+        getTakeoverMaxMs: async () => 30 * 60_000,
+      });
+      const pk = keys.computerScreens("cmp_bot1");
+      const sk = keys.screenSession("conv-1");
+      const base = { computerId: "cmp_bot1", conversationId: "conv-1", profile: "conversation" as const, epoch: 4, width: 1280, height: 800 };
+      // A crashed process's takeover from 31 minutes ago, never expired by the store (no expiresAt).
+      await docs.put(pk, sk, { ...base, mode: "human-control", controller: { userId: "bob", name: "Bob", since: now - 31 * 60_000, private: true }, updatedAt: now - 31 * 60_000, owner: "dead-process" });
+      const viewer = await hub.frames("cmp_bot1", "conv-1", { userId: "carol", sessionId: "sess-c" }, new AbortController().signal);
+      await viewer.cancel();
+      expect((await docs.get<ScreenSession>(pk, sk))?.data.mode).toBe("idle");
+
+      // A live takeover on another process: refused, and claiming here conflicts even for the same user.
+      const live = await docs.get(pk, sk);
+      await docs.put(pk, sk, { ...base, mode: "human-control", controller: { userId: "dana", name: "Dana", since: now, private: true }, updatedAt: now, owner: "other-process" }, { condition: { version: live!.version } });
+      await expect(new ScreenHub(ctx, { getBrowser: () => guest.browser, acquireLease: async (b) => fakeLease(`cmp_${b}`, () => {}), getTakeoverMaxMs: async () => 30 * 60_000 })
+        .frames("cmp_bot1", "conv-1", { userId: "carol", sessionId: "sess-c2" }, new AbortController().signal))
+        .rejects.toMatchObject({ status: 403, code: "private_takeover" });
+      await expect(hub.claim("cmp_bot1", "bot1", "conv-1", { userId: "dana", name: "Dana", controllerSession: "sess-d2", profile: "conversation" }))
+        .rejects.toMatchObject({ status: 409, code: "control_conflict" });
+      // The failed claim did not leave the driver in human-control.
+      expect((await guest.browser!.info("conv-1")).mode).toBe("idle");
+
+      // A handback in progress on another process is private too.
+      const live2 = await docs.get(pk, sk);
+      await docs.put(pk, sk, { ...base, mode: "returning-to-bot", updatedAt: now, owner: "other-process" }, { condition: { version: live2!.version } });
+      await expect(new ScreenHub(ctx, { getBrowser: () => guest.browser, acquireLease: async (b) => fakeLease(`cmp_${b}`, () => {}), getTakeoverMaxMs: async () => 30 * 60_000 })
+        .frames("cmp_bot1", "conv-1", { userId: "carol", sessionId: "sess-c3" }, new AbortController().signal))
+        .rejects.toMatchObject({ status: 403, code: "private_takeover" });
+      now += 2 * 60_000;
+      const later = await new ScreenHub(ctx, { getBrowser: () => guest.browser, acquireLease: async (b) => fakeLease(`cmp_${b}`, () => {}), getTakeoverMaxMs: async () => 30 * 60_000 })
+        .frames("cmp_bot1", "conv-1", { userId: "carol", sessionId: "sess-c4" }, new AbortController().signal);
+      await later.cancel();
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("shows the bystander view without a matching session, caches browser info, and expires stale takeover requests (audit #2 L3/L6/L7)", async () => {
+    let now = 9_000_000;
+    const { ctx } = await createTestApp({ now: () => now, modules: [] });
+    const tmp = await mkdtemp(join(tmpdir(), "botyard-hub-misc-"));
+    try {
+      const guest = await new MockProvider().boot({ enabled: true, autoStart: false, memoryMiB: 1024, diskMiB: 64, distro: "alpine", network: true }, join(tmp, "disk.img"), new AbortController().signal);
+      let infoCalls = 0;
+      const browser = guest.browser!;
+      const counted = { ...browser, info: (...args: Parameters<typeof browser.info>) => { infoCalls++; return browser.info(...args); } };
+      const hub = new ScreenHub(ctx, {
+        getBrowser: () => counted,
+        acquireLease: async (botId) => fakeLease(`cmp_${botId}`, () => {}),
+        getTakeoverMaxMs: async () => 30 * 60_000,
+      });
+      await browser.act("conv-1", { kind: "open", url: "https://example.org/" }, { actor: "bot", epoch: 0 });
+      await hub.claim("cmp_bot1", "bot1", "conv-1", { userId: "alice", name: "Alice", controllerSession: "sess-a", profile: "conversation" });
+      expect((await hub.get("cmp_bot1", "conv-1", { userId: "alice" }))?.url).toBeUndefined();
+      expect((await hub.get("cmp_bot1", "conv-1", { userId: "alice", sessionId: "sess-other" }))?.url).toBeUndefined();
+      expect((await hub.get("cmp_bot1", "conv-1", { userId: "alice", sessionId: "sess-a" }))?.url).toBe("https://example.org/");
+
+      infoCalls = 0;
+      await hub.get("cmp_bot1", "conv-1");
+      await hub.get("cmp_bot1", "conv-1");
+      now += 500;
+      await hub.get("cmp_bot1", "conv-1");
+      expect(infoCalls).toBe(0);
+      now += 600;
+      await hub.get("cmp_bot1", "conv-1");
+      expect(infoCalls).toBe(1);
+
+      hub.registerTakeoverRequest("cmp_bot1", "conv-2", { requestId: "r2", origin: "https://example.org" });
+      const entries = (hub as unknown as { sessions: Map<string, { pendingTakeover?: unknown }> }).sessions;
+      now += 5 * 60_000 + 1;
+      await hub.tick();
+      expect(entries.get("cmp_bot1::conv-2")?.pendingTakeover).toBeUndefined();
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses cleartext runner URLs off loopback unless explicitly allowed, and has no unconditional force on the wire (audit #1 M4)", async () => {
+    expect(() => assertRunnerUrlsSecure(["http://runner-0.botyard-runner.svc.cluster.local:8080"], false)).toThrow(/BOTYARD_RUNNER_ALLOW_INSECURE_HTTP/);
+    expect(() => new RemoteComputerProvider({ urls: ["http://10.0.0.5:8080"], token: "t" })).toThrow(/plain http/);
+    for (const ok of ["https://runner.example", "http://127.0.0.1:9000", "http://localhost:9000", "http://[::1]:9000"]) {
+      expect(() => assertRunnerUrlsSecure([ok], false)).not.toThrow();
+    }
+    expect(() => assertRunnerUrlsSecure(["http://10.0.0.5:8080"], true)).not.toThrow();
+
+    const tmp = await mkdtemp(join(tmpdir(), "botyard-runner-force-"));
+    try {
+      const runner = await createRunnerApp({ hostId: "runner-1", token: "runner-secret-token", dataDir: tmp, provider: new MockProvider() });
+      const remote = new RemoteComputerProvider({
+        urls: ["http://127.0.0.1:1"],
+        token: "runner-secret-token",
+        fetch: (input, init) => Promise.resolve(runner.app.fetch(new Request(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, init))),
+      });
+      const guest = await remote.boot(
+        { enabled: true, autoStart: false, memoryMiB: 1024, diskMiB: 64, distro: "alpine", network: true },
+        join(tmp, "disk.img"),
+        new AbortController().signal,
+        { computerId: "cmp_force", ownerSession: "api-1", incarnation: "inc-1" },
+      );
+      const take = await guest.browser!.control("conv-f", { action: "take", epoch: 1, controllerSession: "ctl", userId: "u1" });
+      const headers = {
+        authorization: "Bearer runner-secret-token",
+        "content-type": "application/json",
+        "x-botyard-incarnation": "inc-1",
+        "x-botyard-owner-session": "api-1",
+      };
+      // A wire `force` is no longer a thing: without the controller's identity the return is refused.
+      const forced = await runner.app.request("/v1/guests/cmp_force/browser/control", {
+        method: "POST", headers,
+        body: JSON.stringify({ conversationId: "conv-f", action: "return", epoch: take.epoch, force: true, incarnation: "inc-1", ownerSession: "api-1" }),
+      });
+      expect(forced.status).toBe(409);
+      // Orphan reconciliation goes through, but only on the exact epoch.
+      await expect(guest.browser!.control("conv-f", { action: "return", epoch: take.epoch + 5, force: true })).rejects.toMatchObject({ code: "stale_fence" });
+      await guest.browser!.control("conv-f", { action: "return", epoch: take.epoch, force: true });
+      expect((await guest.browser!.info("conv-f")).mode).toBe("idle");
       await guest.stop();
       await runner.shutdown();
     } finally {

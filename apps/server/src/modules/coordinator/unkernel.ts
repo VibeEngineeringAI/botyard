@@ -216,6 +216,7 @@ export class UnkernelProvider implements ComputerProvider {
   private readonly networkCacheTtlMs: number;
   private readonly log?: UnkernelLogger;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly cdpOpenTimeoutMs: number;
   private netCache?: { value: NetPolicySpec; expiresAt: number };
   private netInflight?: Promise<NetPolicySpec>;
 
@@ -226,7 +227,8 @@ export class UnkernelProvider implements ComputerProvider {
     alpineCpus: 1 | 2 = 1,
     requireChromium = false,
     /** `env` is where the launcher and the child's forwarded settings are read from. Default `process.env`. */
-    options: { networkCacheTtlMs?: number; log?: UnkernelLogger; env?: NodeJS.ProcessEnv } = {},
+    /** `cdpOpenTimeoutMs`: how long Chromium may take to start before the open is cancelled. Default 30 s. */
+    options: { networkCacheTtlMs?: number; log?: UnkernelLogger; env?: NodeJS.ProcessEnv; cdpOpenTimeoutMs?: number } = {},
   ) {
     this.network = network;
     this.launcher = launcher;
@@ -235,6 +237,7 @@ export class UnkernelProvider implements ComputerProvider {
     this.networkCacheTtlMs = options.networkCacheTtlMs ?? defaultNetworkCacheTtlMs;
     this.log = options.log;
     this.env = options.env ?? process.env;
+    this.cdpOpenTimeoutMs = options.cdpOpenTimeoutMs ?? 30_000;
   }
   private async resolveNetwork(): Promise<NetPolicySpec> {
     const now = performance.now();
@@ -305,6 +308,7 @@ export class UnkernelProvider implements ComputerProvider {
     const effectiveLauncher = this.launcher ?? workerLauncher(this.env);
     const guardMessage = effectiveLauncher?.includes("landlock") ? landlockFailure : guardFailure;
     const env = childEnvironment(this.env);
+    const cdpOpenTimeoutMs = this.cdpOpenTimeoutMs;
     // The child's first watchdog follows its owner session's host lease as last renewed, on the shared monotonic clock.
     const leaseExpiresAt = this.hostLeaseExpiresAt.get(options.ownerSession?.trim() || undefined);
     if (leaseExpiresAt !== undefined) env.BOTYARD_WATCHDOG_EXPIRES_AT = String(leaseExpiresAt);
@@ -412,7 +416,11 @@ export class UnkernelProvider implements ComputerProvider {
       killGroup();
       await exited;
     }
-    async function rpc<T = void>(request: Request, timeout = 30_000, callSignal?: AbortSignal): Promise<T> {
+    /**
+     * `onTimeout: "cancel"` is for requests whose stall says nothing about the VM's health (Chromium being slow
+     * to start): the request is cancelled in the child instead of the whole computer being killed.
+     */
+    async function rpc<T = void>(request: Request, timeout = 30_000, callSignal?: AbortSignal, onTimeout: "kill" | "cancel" = "kill"): Promise<T> {
       if (callSignal?.aborted) throw toAbortError(callSignal);
       if (!child.connected) throw new CoordinatorError("not_running", "The computer has stopped.");
       const id = ++sequence;
@@ -442,6 +450,10 @@ export class UnkernelProvider implements ComputerProvider {
           return (first === upgrading ? await deadline(reply, chromiumUpgradeTimeout, alarm) : first) as T;
         } catch (error) {
           if (error instanceof Error && error.message === alarm) {
+            if (onTimeout === "cancel") {
+              if (child.connected) child.send({ op: "cancel", id } satisfies ControlMessage);
+              throw new CoordinatorError("not_running", "The computer did not finish the request in time.");
+            }
             await kill();
             throw new CoordinatorError("not_running", alarm);
           }
@@ -514,7 +526,16 @@ export class UnkernelProvider implements ComputerProvider {
         };
       },
       async cdp(cdpOptions?: { userDataDir?: string; signal?: AbortSignal }): Promise<CdpPipe> {
-        await rpc<{ ok: true }>({ op: "cdp.open", ...(cdpOptions?.userDataDir ? { userDataDir: cdpOptions.userDataDir } : {}) }, 30_000, cdpOptions?.signal);
+        try {
+          await rpc<{ ok: true }>({ op: "cdp.open", ...(cdpOptions?.userDataDir ? { userDataDir: cdpOptions.userDataDir } : {}) }, cdpOpenTimeoutMs, cdpOptions?.signal, "cancel");
+        } catch (error) {
+          // A browser that opened just after the deadline must not linger unowned; the VM itself stays up.
+          if (child.connected) await rpc({ op: "cdp.close" }, 10_000).catch(() => {});
+          if (error instanceof CoordinatorError && error.code === "not_running" && child.connected) {
+            throw new CoordinatorError("not_running", "The browser did not start in time. Try again.", { cause: error });
+          }
+          throw error;
+        }
         cdpOpenState = true;
         return {
           get closed() { return !cdpOpenState || !child.connected; },

@@ -233,11 +233,17 @@ const browserControlBodySchema = z.object({
   profile: BrowserProfileScope.optional(),
   expectedOrigin: z.string().max(500).optional(),
   expectedTargetId: z.string().max(256).optional(),
-  force: z.boolean().optional(),
+  /**
+   * Ends a takeover no API process owns any more. There is no unconditional `force` on the wire: the driver
+   * only honours this as compare-and-set on the exact current epoch.
+   */
+  reconcile: z.literal(true).optional(),
   rollback: z.boolean().optional(),
   ...fenceFields,
 }).refine((val) => val.action !== "take" || Boolean(val.controllerSession), {
   message: "controllerSession is required when taking control.",
+}).refine((val) => val.action === "return" || val.reconcile === undefined, {
+  message: "reconcile only applies when returning control.",
 });
 
 const browserInputBodySchema = z.object({
@@ -1415,7 +1421,7 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
         ...(body.profile ? { profile: body.profile } : {}),
         ...(body.expectedOrigin !== undefined ? { expectedOrigin: body.expectedOrigin } : {}),
         ...(body.expectedTargetId !== undefined ? { expectedTargetId: body.expectedTargetId } : {}),
-        ...(body.force !== undefined ? { force: body.force } : {}),
+        ...(body.reconcile ? { force: true } : {}),
         ...(body.rollback !== undefined ? { rollback: body.rollback } : {}),
         signal: c.req.raw.signal,
       });

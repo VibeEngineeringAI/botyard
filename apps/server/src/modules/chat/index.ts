@@ -36,7 +36,7 @@ import {
 import { HttpError, need, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { isParticipant, sessionIdOf, viewerOf } from "../../lib/auth.ts";
 import { encodeScreenFrame } from "../coordinator/screen-hub.ts";
-import { formatUntrustedBrowserText, sanitizeDisplayName, sanitizeHandbackUrl } from "./browser-tools.ts";
+import { formatUntrustedBrowserText, sanitizeDisplayName, sanitizeHandbackUrl, scrubBrowserTitle } from "./browser-tools.ts";
 import { emailKey } from "../auth/users.ts";
 import { readJson } from "../../lib/http.ts";
 import { inboxIdle, listInbox, markRead, watchMigrationList } from "./inbox.ts";
@@ -759,121 +759,141 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           return c.json(session);
         }
 
-        // action === "return": release control, record redacted handback observation as an append-only user message,
-        // return explicit disclosure, and optionally trigger bot continuation.
-        const { session, disclosure, shouldContinue } = await coordinator.screens.returnControl(computerId, id, {
-          userId: viewer.userId,
-          controllerSession,
-          ...(input.note !== undefined ? { note: input.note } : {}),
-          ...(input.continue !== undefined ? { continueBot: input.continue } : {}),
-          signal: c.req.raw.signal,
-        });
-
-        const obs = disclosure.observation;
-        let handbackImageDataUrl: string | undefined;
-        let handbackImageId: string | undefined;
-        const botAcceptsImages = await engine.supportsImages(bot);
-        if (obs?.screenshot && obs.screenshot.byteLength > 0) {
-          handbackImageId = newId("img", ctx.now());
-          await ctx.objects.put(keys.messageParts(id, handbackImageId), obs.screenshot, {
-            contentType: "image/jpeg",
-            ifAbsent: true,
-          });
-          // Only attach an inline file image part when the bot's model accepts images; otherwise a non-vision bot
-          // would fail every subsequent turn trying to send the image part!
-          if (botAcceptsImages) {
-            handbackImageDataUrl = `data:image/jpeg;base64,${Buffer.from(obs.screenshot.buffer, obs.screenshot.byteOffset, obs.screenshot.byteLength).toString("base64")}`;
-          }
+        // action === "return": acquire the conversation lock BEFORE returning control so handback
+        // observations/notes are never dropped after control is already released.
+        const handbackWaitMs = Math.min(engine.options.busyWaitMs, Math.max(engine.options.busyGraceMs, 1_000));
+        const lock = await engine.lockWhenFree(id, "handback", handbackWaitMs, c.req.raw.signal);
+        if (!lock) {
+          throw new HttpError(409, "busy", "This conversation is busy finishing a turn. Wait a moment and give control back again.");
         }
 
-        // Strip query strings and fragments (OAuth codes, magic-link tokens) from persisted handback URLs,
-        // and keep untrusted page title/URL strictly inside `<untrusted_browser_page_...>` delimiters!
-        const safeDisclosureUrl = sanitizeHandbackUrl(disclosure.url);
-        const safeActorName = sanitizeDisplayName(viewer.name);
-        const noteSegment = input.note?.trim() ? ` Note: ${JSON.stringify(input.note.trim())}.` : "";
-        const originSegment = disclosure.origin ? ` Current origin: ${disclosure.origin.replace(/[\r\n<>]+/g, "")}.` : "";
-        const obsBlock = obs
-          ? `\n\n${formatUntrustedBrowserText({
-            url: sanitizeHandbackUrl(obs.url) ?? obs.origin ?? "",
-            origin: obs.origin,
-            title: obs.title,
-            tabs: obs.tabs.map((t) => ({ ...t, url: sanitizeHandbackUrl(t.url) ?? "" })),
-            text: obs.text,
-            refsEpoch: obs.refsEpoch,
-          })}`
-          : "";
-        const handbackText = `[Botyard] ${safeActorName} gave the browser back.${noteSegment}${originSegment}${obsBlock}`;
-        const handbackParts: Message["parts"] = [
-          { type: "text", text: handbackText },
-          ...(handbackImageDataUrl ? [{ type: "file", mediaType: "image/jpeg", filename: `${handbackImageId}.jpg`, url: handbackImageDataUrl }] : []),
-          {
-            type: "data-handback",
-            data: {
-              by: safeActorName,
+        let handedOff = false;
+        try {
+          const { session, disclosure, shouldContinue } = await coordinator.screens.returnControl(computerId, id, {
+            userId: viewer.userId,
+            controllerSession,
+            ...(input.note !== undefined ? { note: input.note } : {}),
+            ...(input.continue !== undefined ? { continueBot: input.continue } : {}),
+            signal: c.req.raw.signal,
+          });
+
+          // Only persist/attach the full AX tree and handback screenshot in private 1:1 direct chats.
+          // In shared group chats, persisting them would expose the controller's private post-takeover view
+          // to every other group member, undoing controller-only takeover privacy.
+          const includePrivateSnapshot = conversation.kind === "direct";
+          const obs = disclosure.observation;
+          let handbackImageDataUrl: string | undefined;
+          let handbackImageId: string | undefined;
+          if (includePrivateSnapshot && obs?.screenshot && obs.screenshot.byteLength > 0) {
+            const botAcceptsImages = await engine.supportsImages(bot);
+            handbackImageId = newId("img", ctx.now());
+            await ctx.objects.put(keys.messageParts(id, handbackImageId), obs.screenshot, {
+              contentType: "image/jpeg",
+              ifAbsent: true,
+            });
+            // Only attach an inline file image part when the bot's model accepts images; otherwise a non-vision bot
+            // would fail every subsequent turn trying to send the image part!
+            if (botAcceptsImages) {
+              handbackImageDataUrl = `data:image/jpeg;base64,${Buffer.from(obs.screenshot.buffer, obs.screenshot.byteOffset, obs.screenshot.byteLength).toString("base64")}`;
+            }
+          }
+
+          // Strip query strings and fragments (OAuth codes, magic-link tokens) from persisted handback URLs,
+          // scrub sensitive tokens/cards/OTPs from titles, and keep untrusted content strictly inside delimiters.
+          const safeOrigin = disclosure.origin ? disclosure.origin.replace(/[\r\n<>]+/g, "") : undefined;
+          const safeDisclosureUrl = includePrivateSnapshot ? sanitizeHandbackUrl(disclosure.url) : safeOrigin;
+          const safeDisclosureTitle = disclosure.title !== undefined ? scrubBrowserTitle(disclosure.title) : undefined;
+          const safeActorName = sanitizeDisplayName(viewer.name);
+          const noteSegment = input.note?.trim() ? ` Note: ${JSON.stringify(input.note.trim())}.` : "";
+          const originSegment = safeOrigin ? ` Current origin: ${safeOrigin}.` : "";
+          const obsBlock = includePrivateSnapshot
+            ? (obs
+              ? `\n\n${formatUntrustedBrowserText({
+                url: sanitizeHandbackUrl(obs.url) ?? obs.origin ?? "",
+                origin: obs.origin,
+                title: obs.title,
+                tabs: obs.tabs.map((t) => ({ ...t, url: sanitizeHandbackUrl(t.url) ?? "" })),
+                text: obs.text,
+                refsEpoch: obs.refsEpoch,
+              })}`
+              : "")
+            : (safeOrigin || safeDisclosureTitle
+              ? `\n\n${formatUntrustedBrowserText({
+                url: safeOrigin ?? "",
+                ...(safeOrigin !== undefined ? { origin: safeOrigin } : {}),
+                title: safeDisclosureTitle ?? "",
+                tabs: [],
+                text: "(Page snapshot omitted in shared group chat.)",
+                refsEpoch: obs?.refsEpoch ?? 0,
+              })}`
+              : "");
+          const screenshotIncluded = includePrivateSnapshot && disclosure.screenshotIncluded;
+          const handbackText = `[Botyard] ${safeActorName} gave the browser back.${noteSegment}${originSegment}${obsBlock}`;
+          const handbackParts: Message["parts"] = [
+            { type: "text", text: handbackText },
+            ...(handbackImageDataUrl ? [{ type: "file", mediaType: "image/jpeg", filename: `${handbackImageId}.jpg`, url: handbackImageDataUrl }] : []),
+            {
+              type: "data-handback",
+              data: {
+                by: safeActorName,
+                ...(safeDisclosureUrl !== undefined ? { url: safeDisclosureUrl } : {}),
+                ...(safeOrigin !== undefined ? { origin: safeOrigin } : {}),
+                ...(safeDisclosureTitle !== undefined ? { title: safeDisclosureTitle } : {}),
+                screenshotIncluded,
+                redacted: disclosure.redacted,
+                ...(handbackImageId ? { imageId: handbackImageId } : {}),
+              },
+            },
+          ];
+
+          const msg: Message = {
+            id: newId("msg", ctx.now()),
+            conversationId: id,
+            author: { type: "user" },
+            role: "user",
+            userId: viewer.userId,
+            parts: handbackParts,
+            meta: {},
+            createdAt: ctx.now(),
+          };
+          await recordMessage(ctx, msg, { lock });
+          if (shouldContinue) {
+            handedOff = true;
+            engine.track(async () => {
+              let stopped = false;
+              try {
+                await engine.checkBudget(bot, viewer);
+                const turn = await engine.startTurn({
+                  conversation,
+                  bot,
+                  mode: "interactive",
+                  attached: false,
+                  useComputer: true,
+                  lock,
+                  chain: [bot.id],
+                  viewer,
+                });
+                stopped = (await turn.done).aborted;
+              } finally {
+                await settle(id, lock, stopped);
+              }
+            });
+          }
+
+          return c.json({
+            ...session,
+            disclosure: {
               ...(safeDisclosureUrl !== undefined ? { url: safeDisclosureUrl } : {}),
-              ...(disclosure.origin !== undefined ? { origin: disclosure.origin } : {}),
-              ...(disclosure.title !== undefined ? { title: disclosure.title } : {}),
-              screenshotIncluded: disclosure.screenshotIncluded,
+              ...(safeOrigin !== undefined ? { origin: safeOrigin } : {}),
+              ...(safeDisclosureTitle !== undefined ? { title: safeDisclosureTitle } : {}),
+              screenshotIncluded,
               redacted: disclosure.redacted,
               ...(handbackImageId ? { imageId: handbackImageId } : {}),
             },
-          },
-        ];
-
-        // Append handback user message and optionally trigger bot continuation in background (same runner as approvals).
-        const lock = await engine.lockWhenFree(id, "handback", engine.options.busyGraceMs);
-        if (lock) {
-          let handedOff = false;
-          try {
-            const msg: Message = {
-              id: newId("msg", ctx.now()),
-              conversationId: id,
-              author: { type: "user" },
-              role: "user",
-              userId: viewer.userId,
-              parts: handbackParts,
-              meta: {},
-              createdAt: ctx.now(),
-            };
-            await recordMessage(ctx, msg, { lock });
-            if (shouldContinue) {
-              handedOff = true;
-              engine.track(async () => {
-                let stopped = false;
-                try {
-                  await engine.checkBudget(bot, viewer);
-                  const turn = await engine.startTurn({
-                    conversation,
-                    bot,
-                    mode: "interactive",
-                    attached: false,
-                    useComputer: true,
-                    lock,
-                    chain: [bot.id],
-                    viewer,
-                  });
-                  stopped = (await turn.done).aborted;
-                } finally {
-                  await settle(id, lock, stopped);
-                }
-              });
-            }
-          } finally {
-            if (!handedOff) await lock.release();
-          }
+          });
+        } finally {
+          if (!handedOff) await lock.release();
         }
-
-        return c.json({
-          ...session,
-          disclosure: {
-            ...(safeDisclosureUrl !== undefined ? { url: safeDisclosureUrl } : {}),
-            ...(disclosure.origin !== undefined ? { origin: disclosure.origin } : {}),
-            ...(disclosure.title !== undefined ? { title: disclosure.title } : {}),
-            screenshotIncluded: disclosure.screenshotIncluded,
-            redacted: disclosure.redacted,
-            ...(handbackImageId ? { imageId: handbackImageId } : {}),
-          },
-        });
       });
 
       // Never log input POST bodies (may contain passwords, MFA codes, or card numbers entered during takeover).
@@ -891,6 +911,8 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           throw new HttpError(501, "unsupported", "Browser input is not available on this server.");
         }
         const { bot, computerId, profile } = await resolveBrowserBot(conversation, input.botId);
+        if (bot.archived) throw botArchived(bot);
+        await requireOpenGroup(ctx, conversation);
         if (profile === "bot" && !mayManage(viewer, bot.createdBy)) {
           throw new HttpError(403, "not_owner", "Only the bot's creator or an admin can send input to a shared persistent browser profile.");
         }

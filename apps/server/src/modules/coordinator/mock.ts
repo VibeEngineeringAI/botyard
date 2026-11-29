@@ -1,7 +1,7 @@
 import { copyFile, open, readFile, rename, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { CoordinatorError, type BrowserAction, type BrowserFence, type BrowserInputEvent, type BrowserObservation, type BrowserProfileScope, type ComputerSpec, type ExecResult, type ScreenFrame } from "@botyard/core";
-import { authoritativeOriginOf, BROWSER_VIEWPORT, BrowserDriverError, validateBrowserUrl } from "./browser.ts";
+import { authoritativeOriginOf, BROWSER_VIEWPORT, BrowserDriverError, sanitizePageUrl, validateBrowserUrl } from "./browser.ts";
 import { ExportError, ImportError, guestFileLimit, outputLimit, truncated, type ComputerProvider, type Guest, type GuestBrowser, type GuestStats } from "./provider.ts";
 
 /** Minimal 1x1 JPEG bytes for offline tests. */
@@ -29,12 +29,26 @@ function createMockBrowser(checkAlive: () => void): GuestBrowser {
     text: string;
     refsEpoch: number;
     epoch: number;
-    mode: "idle" | "bot-active" | "human-control";
+    mode: "idle" | "bot-active" | "human-control" | "returning-to-bot";
     controllerSession?: string;
     controllerUserId?: string;
     seq: number;
-    listeners: Set<(f: ScreenFrame) => void>;
+    listeners: Set<MockListener>;
   }
+  interface MockListener {
+    send: (f: ScreenFrame) => void;
+    close: () => void;
+    controllerSession?: string;
+    userId?: string;
+  }
+  // Same rule as the real driver: during human control (or the handback) only the controller's stream gets pixels.
+  const isController = (s: ConvState, l: { controllerSession?: string; userId?: string }) =>
+    Boolean(s.controllerSession) && l.controllerSession === s.controllerSession && (!s.controllerUserId || l.userId === s.controllerUserId);
+  const assertBot = (s: ConvState, fence: BrowserFence) => {
+    if (fence.actor !== "bot" || s.mode === "human-control" || s.mode === "returning-to-bot" || fence.epoch < s.epoch) {
+      throw new BrowserDriverError("stale_fence", "A person has control of the browser; bot action rejected.");
+    }
+  };
   const convs = new Map<string, ConvState>();
   let targetSeq = 1;
   const getConv = (id: string): ConvState => {
@@ -69,10 +83,17 @@ function createMockBrowser(checkAlive: () => void): GuestBrowser {
       targetId: s.targetId,
       jpeg: MOCK_JPEG,
     };
-    for (const l of [...s.listeners]) l(frame);
+    for (const l of [...s.listeners]) {
+      if (s.mode === "returning-to-bot") continue;
+      if (s.mode === "human-control" && !isController(s, l)) {
+        l.close();
+        continue;
+      }
+      l.send(frame);
+    }
   };
   const obsOf = (s: ConvState, screenshot: boolean, redact?: boolean): BrowserObservation => ({
-    url: s.url,
+    url: redact ? sanitizePageUrl(s.url) ?? s.origin : s.url,
     origin: s.origin,
     title: s.title,
     targetId: s.targetId,
@@ -89,18 +110,14 @@ function createMockBrowser(checkAlive: () => void): GuestBrowser {
     async observe(conversationId, options) {
       checkAlive();
       const s = getConv(conversationId);
-      if (options.fence.actor !== "bot" || s.mode === "human-control" || options.fence.epoch < s.epoch) {
-        throw new BrowserDriverError("stale_fence", "A person has control of the browser; bot action rejected.");
-      }
+      assertBot(s, options.fence);
       s.refsEpoch++;
       return obsOf(s, options.screenshot, options.redact);
     },
     async act(conversationId, action: BrowserAction, fence: BrowserFence, _opts?: { profile?: BrowserProfileScope; signal?: AbortSignal }) {
       checkAlive();
       const s = getConv(conversationId);
-      if (fence.actor !== "bot" || s.mode === "human-control" || fence.epoch < s.epoch) {
-        throw new BrowserDriverError("stale_fence", "A person has control of the browser; bot action rejected.");
-      }
+      assertBot(s, fence);
       if (fence.refsEpoch !== undefined && fence.refsEpoch !== s.refsEpoch && ("ref" in action && action.ref)) {
         throw new BrowserDriverError("stale_ref", "Element references are from an earlier page state. Call browser_snapshot to get fresh refs.");
       }
@@ -130,6 +147,9 @@ function createMockBrowser(checkAlive: () => void): GuestBrowser {
         if (!options.controllerSession) {
           throw new BrowserDriverError("stale_fence", "Controller session is required for human takeover.");
         }
+        if (s.mode === "returning-to-bot") {
+          throw new BrowserDriverError("control_conflict", "Browser control is currently being handed back. Try again in a moment.");
+        }
         if (s.mode === "human-control") {
           if (s.controllerSession !== options.controllerSession || s.controllerUserId !== options.userId) {
             throw new BrowserDriverError("control_conflict", "Another controller already has control of the browser.");
@@ -147,20 +167,24 @@ function createMockBrowser(checkAlive: () => void): GuestBrowser {
         s.controllerSession = options.controllerSession;
         s.controllerUserId = options.userId;
         s.refsEpoch++;
+        for (const l of [...s.listeners]) if (!isController(s, l)) l.close();
         return { ok: true, epoch: s.epoch, url: s.url, origin: s.origin, title: s.title, targetId: s.targetId };
       }
-      if (!options.force) {
-        const epochOk = options.rollback ? s.epoch >= options.epoch : options.epoch === s.epoch;
-        if (s.mode !== "human-control" || !epochOk || !s.controllerSession || options.controllerSession !== s.controllerSession || (s.controllerUserId && options.userId !== s.controllerUserId)) {
-          throw new BrowserDriverError("stale_fence", "Stale browser control epoch or controller session.");
-        }
+      // Rollbacks and orphan reconciliation (force) are compare-and-set on the exact epoch, like the real driver.
+      if (s.mode !== "human-control" || options.epoch !== s.epoch) {
+        throw new BrowserDriverError("stale_fence", "Stale browser control epoch.");
       }
+      if (!options.force && (!s.controllerSession || options.controllerSession !== s.controllerSession || (s.controllerUserId && options.userId !== s.controllerUserId))) {
+        throw new BrowserDriverError("stale_fence", "Controller session does not match the active takeover.");
+      }
+      s.mode = "returning-to-bot";
+      for (const l of [...s.listeners]) if (!isController(s, l)) l.close();
       const observation = obsOf(s, true, true);
       s.mode = "idle";
       s.controllerSession = undefined;
       s.controllerUserId = undefined;
       s.epoch = Math.max(s.epoch + 1, options.epoch + 1);
-      return { ok: true, epoch: s.epoch, url: s.url, origin: s.origin, title: s.title, targetId: s.targetId, observation };
+      return { ok: true, epoch: s.epoch, url: observation.url, origin: s.origin, title: s.title, targetId: s.targetId, observation };
     },
     async input(conversationId, options: { fence: BrowserFence; events: BrowserInputEvent[]; signal?: AbortSignal }) {
       checkAlive();
@@ -168,12 +192,18 @@ function createMockBrowser(checkAlive: () => void): GuestBrowser {
       if (options.fence.actor !== "human" || s.mode !== "human-control" || options.fence.epoch !== s.epoch || !s.controllerSession || options.fence.controllerSession !== s.controllerSession) {
         throw new BrowserDriverError("stale_fence", "Stale browser control epoch.");
       }
+      if (s.controllerUserId && options.fence.userId !== s.controllerUserId) {
+        throw new BrowserDriverError("stale_fence", "Only the current controller can send browser input.");
+      }
       emitFrame(s);
       return { ok: true, epoch: s.epoch };
     },
     async frames(conversationId, options) {
       checkAlive();
       const s = getConv(conversationId);
+      if (s.mode === "returning-to-bot") {
+        throw new BrowserDriverError("private_takeover", "Browser control is transitioning.");
+      }
       if (s.mode === "human-control") {
         const f = options.fence;
         const ok = f?.actor === "human" && f.epoch === s.epoch && Boolean(s.controllerSession) && f.controllerSession === s.controllerSession && (!s.controllerUserId || f.userId === s.controllerUserId);
@@ -181,11 +211,20 @@ function createMockBrowser(checkAlive: () => void): GuestBrowser {
           throw new BrowserDriverError("private_takeover", "Another participant is using the browser privately.");
         }
       }
-      let listener: ((f: ScreenFrame) => void) | undefined;
+      let listener: MockListener | undefined;
       return new ReadableStream<ScreenFrame>({
         start(controller) {
-          listener = (f) => { try { controller.enqueue(f); } catch { /* ignore */ } };
-          s.listeners.add(listener);
+          const l: MockListener = {
+            send: (f) => { try { controller.enqueue(f); } catch { /* ignore */ } },
+            close: () => {
+              s.listeners.delete(l);
+              try { controller.close(); } catch { /* ignore */ }
+            },
+            ...(options.fence?.controllerSession !== undefined ? { controllerSession: options.fence.controllerSession } : {}),
+            ...(options.fence?.userId !== undefined ? { userId: options.fence.userId } : {}),
+          };
+          listener = l;
+          s.listeners.add(l);
           controller.enqueue({
             seq: ++s.seq,
             w: BROWSER_VIEWPORT.width,
@@ -198,10 +237,7 @@ function createMockBrowser(checkAlive: () => void): GuestBrowser {
             targetId: s.targetId,
             jpeg: MOCK_JPEG,
           });
-          options.signal.addEventListener("abort", () => {
-            if (listener) s.listeners.delete(listener);
-            try { controller.close(); } catch { /* ignore */ }
-          }, { once: true });
+          options.signal.addEventListener("abort", () => l.close(), { once: true });
         },
         cancel() {
           if (listener) s.listeners.delete(listener);

@@ -12,6 +12,7 @@ import { IntegrationResult, LookupBlock, WebhookAddress } from "./integrations.t
 import { LibraryToolBlock } from "./libraryTools.tsx";
 import { parseSharedFile, SharedFile } from "./SharedFile.tsx";
 import { TakeoverCard } from "./TakeoverCard.tsx";
+import { stripBidiOptional } from "../browser/originDisplay.ts";
 import { StatusBadge, ToolBlock, verb } from "./toolBlock.tsx";
 import { num, splitMcpName, str, toolStatus, type ToolView } from "./tools.ts";
 
@@ -77,8 +78,8 @@ function BrowserToolBlock({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
   const out = (view.output && typeof view.output === "object" ? view.output : {}) as Record<string, unknown>;
   const shot = out.shot && typeof out.shot === "object" ? (out.shot as { id?: unknown; w?: unknown; h?: unknown }) : undefined;
   const shotId = typeof shot?.id === "string" && /^img_[0-9a-hjkmnp-tv-z]{26}$/.test(shot.id) ? shot.id : undefined;
-  const url = str(out.url) ?? str(view.input.url);
-  const title = str(out.title);
+  const url = stripBidiOptional(str(out.url) ?? str(view.input.url));
+  const title = stripBidiOptional(str(out.title));
   const text = str(out.text) ?? str(out.message) ?? str(out.preview);
   const action = view.name.replace(/^browser_/, "");
   return (
@@ -91,7 +92,7 @@ function BrowserToolBlock({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
           {url && (
             <>
               {" "}
-              <span className="font-mono text-subtle">{url.length > 60 ? `${url.slice(0, 60)}…` : url}</span>
+              <bdi dir="ltr" className="break-all font-mono text-subtle">{url.length > 60 ? `${url.slice(0, 60)}…` : url}</bdi>
             </>
           )}
         </>
@@ -100,7 +101,7 @@ function BrowserToolBlock({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
       defaultOpen={status === "error" || Boolean(shotId)}
     >
       <div className="flex flex-col gap-2 bg-sunken p-3">
-        {title && <div className="text-[12px] font-medium text-ink">{title}</div>}
+        {title && <div className="break-words text-[12px] font-medium text-ink"><bdi>{title}</bdi></div>}
         {shotId && ctx.conversationId && (
           <ComputerImage
             key={`${ctx.conversationId}/${shotId}`}

@@ -33,6 +33,12 @@ export interface RemoteProviderOptions {
   /** Deadline for short requests (stats, read, write, stop, kill, listing). Default 30 s. */
   requestTimeoutMs?: number;
   /**
+   * Allows plain `http:` runner URLs on hosts other than loopback. The runner token and every browser
+   * keystroke of a human takeover cross that link, so this must only be set when the network itself is
+   * private and trusted (BOTYARD_RUNNER_ALLOW_INSECURE_HTTP=1).
+   */
+  allowInsecureHttp?: boolean;
+  /**
    * Minimum watchdog window asked for on each lease renewal, 0 to 30 min. Runners already apply
    * their own BOTYARD_RUNNER_DETACH_GRACE_MS; this lets an API server ask for more. Default 5 min,
    * the runners' default; 0 asks for no more than each renewal's own window.
@@ -53,6 +59,24 @@ export function parseRunnerUrls(raw: string | undefined): string[] {
     if (!urls.includes(base)) urls.push(base);
   }
   return urls;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(hostname);
+}
+
+/** Refuses cleartext runner URLs off loopback unless explicitly allowed. */
+export function assertRunnerUrlsSecure(urls: string[], allowInsecureHttp: boolean): void {
+  if (allowInsecureHttp) return;
+  for (const raw of urls) {
+    const url = URL.parse(raw);
+    if (url?.protocol === "http:" && !isLoopbackHost(url.hostname)) {
+      throw new Error(
+        `The runner URL ${url.origin} uses plain http on a non-loopback host, which would send the runner token and takeover keystrokes unencrypted. `
+          + "Use https, or set BOTYARD_RUNNER_ALLOW_INSECURE_HTTP=1 if this network is private and trusted.",
+      );
+    }
+  }
 }
 
 /** An error a runner answered with, or a failure to reach it. `status` is 0 when no answer came. */
@@ -150,6 +174,7 @@ export class RemoteComputerProvider implements ComputerProvider {
   constructor(options: RemoteProviderOptions) {
     if (!options.urls.length) throw new Error("A remote computer provider needs at least one runner URL.");
     if (!options.token) throw new Error("A remote computer provider needs a runner token.");
+    assertRunnerUrlsSecure(options.urls, options.allowInsecureHttp ?? false);
     this.urls = options.urls.map(url => url.replace(/\/+$/, ""));
     this.token = options.token;
     this.name = options.name ?? "unkernel";
@@ -889,7 +914,7 @@ export class RemoteGuest implements Guest {
           ...(options.profile ? { profile: options.profile } : {}),
           ...(options.expectedOrigin !== undefined ? { expectedOrigin: options.expectedOrigin } : {}),
           ...(options.expectedTargetId !== undefined ? { expectedTargetId: options.expectedTargetId } : {}),
-          ...(options.force !== undefined ? { force: options.force } : {}),
+          ...(options.force ? { reconcile: true } : {}),
           ...(options.rollback !== undefined ? { rollback: options.rollback } : {}),
           ...this.fenceBody,
         },

@@ -32,6 +32,8 @@ import { ToolError, type LeaseManager } from "./tools.ts";
 export const TAKEOVER_TOOL = "request_human_takeover";
 export const DEFAULT_MAX_SCREENSHOTS_PER_TURN = 15;
 const SHOT_LRU_MAX = 64;
+export const SHOT_LRU_MAX_BYTES = 16 * 1024 * 1024;
+export const SHOT_LRU_MAX_ENTRY_BYTES = 2 * 1024 * 1024;
 
 /** Stored shape of a browser tool observation (small JSON, no raw image bytes). */
 export interface StoredBrowserObservation {
@@ -60,6 +62,7 @@ export interface PausedForHumanOutput {
 
 /** Optional hook for unattended/background runs to connect into a unified pending-action pause/notification pipeline. */
 export type UnattendedTakeoverHook = (info: {
+  requestId?: string;
   conversationId: string;
   botId: string;
   reason: z.infer<typeof TakeoverReason>;
@@ -71,6 +74,7 @@ export type UnattendedTakeoverHook = (info: {
 }) => Promise<void> | void;
 
 const shotCache = new Map<string, string>();
+let shotCacheBytes = 0;
 
 function lruGet(key: string): string | undefined {
   const hit = shotCache.get(key);
@@ -81,17 +85,29 @@ function lruGet(key: string): string | undefined {
 }
 
 function lruSet(key: string, base64: string): void {
-  if (shotCache.has(key)) shotCache.delete(key);
+  const existing = shotCache.get(key);
+  if (existing !== undefined) {
+    shotCacheBytes -= existing.length;
+    shotCache.delete(key);
+  }
+  if (base64.length > SHOT_LRU_MAX_ENTRY_BYTES) return;
   shotCache.set(key, base64);
-  while (shotCache.size > SHOT_LRU_MAX) {
-    const oldest = shotCache.keys().next().value;
-    if (oldest === undefined) break;
-    shotCache.delete(oldest);
+  shotCacheBytes += base64.length;
+  while (shotCache.size > SHOT_LRU_MAX || shotCacheBytes > SHOT_LRU_MAX_BYTES) {
+    const oldest = shotCache.entries().next().value;
+    if (!oldest) break;
+    shotCache.delete(oldest[0]);
+    shotCacheBytes -= oldest[1].length;
   }
 }
 
 export function clearBrowserShotCache(): void {
   shotCache.clear();
+  shotCacheBytes = 0;
+}
+
+export function browserShotCacheStats(): { count: number; bytes: number } {
+  return { count: shotCache.size, bytes: shotCacheBytes };
 }
 
 /** Luhn check to avoid false positives on random 13–19 digit numbers while catching real payment cards. */
@@ -123,7 +139,7 @@ export function containsCredential(text: string): string | null {
     return "Refused to type what looks like a password, token, or API key into the browser. Use request_human_takeover so the user can enter credentials directly.";
   }
   // Detect 13–19 digit payment card sequences (allowing spaces or dashes).
-  const cardMatches = text.match(/(?:\d[ -]?){13,19}/g);
+  const cardMatches = text.match(/(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/g);
   if (cardMatches) {
     for (const raw of cardMatches) {
       const digits = raw.replace(/\D/g, "");
@@ -133,6 +149,73 @@ export function containsCredential(text: string): string | null {
     }
   }
   return null;
+}
+
+const SENSITIVE_URL_PARAM_RE = /(?:^|[_-])(?:password|passwd|secret|token|api_?key|authorization)$/i;
+
+function safeDecodeURIComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/** Checks whether a URL's userinfo, query string, or fragment contains credentials, tokens, or payment cards. */
+export function containsUrlCredential(rawUrl: string): string | null {
+  if (!rawUrl) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return containsCredential(rawUrl);
+  }
+  if (parsed.password) {
+    return "Refused to open a URL with embedded credentials. Use request_human_takeover so the user can sign in directly.";
+  }
+  for (const part of [parsed.search, parsed.hash]) {
+    if (!part) continue;
+    const decoded = safeDecodeURIComponent(part);
+    const problem = containsCredential(part) ?? containsCredential(decoded);
+    if (problem) return problem;
+    const rawParams = part.slice(1);
+    if (rawParams.includes("=")) {
+      const params = new URLSearchParams(rawParams);
+      for (const [k, v] of params) {
+        if (!v) continue;
+        if (SENSITIVE_URL_PARAM_RE.test(k)) {
+          return "Refused to open a URL containing a secret, password, or token parameter. Use request_human_takeover instead.";
+        }
+        const valueProblem = containsCredential(v) ?? containsCredential(`${k}=${v}`);
+        if (valueProblem) return valueProblem;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Scrubs sensitive data from browser page and tab titles before persisting or exposing to models:
+ * secrets/tokens, Luhn payment card numbers, alphanumeric recovery codes (e.g. `A1B2-C3D4-E5F6`),
+ * and 4–8 digit OTP codes.
+ */
+export function scrubBrowserTitle(raw: string): string {
+  if (!raw) return raw;
+  let text = scrubSecrets(raw);
+  // 1. Luhn-valid payment card sequences (13-19 digits with optional spaces/dashes).
+  text = text.replace(/(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/g, (match) => {
+    const digits = match.replace(/\D/g, "");
+    return digits.length >= 13 && digits.length <= 19 && passesLuhn(digits) ? "[REDACTED]" : match;
+  });
+  // 2. Alphanumeric recovery codes (2-6 hyphenated groups of 4-8 alphanumerics where >= 2 groups contain digits).
+  text = text.replace(/\b[A-Za-z0-9]{4,8}(?:-[A-Za-z0-9]{4,8}){1,5}\b/g, (match) => {
+    const groups = match.split("-");
+    const digitGroups = groups.filter((g) => /\d/.test(g)).length;
+    return digitGroups >= 2 ? "[REDACTED]" : match;
+  });
+  // 3. Standalone 4-8 digit OTP codes.
+  text = text.replace(/(?<!\d)\d{4,8}(?!\d)/g, "[REDACTED]");
+  return text;
 }
 
 /** Sanitizes a user display name before interpolating into bot-facing notices. */
@@ -175,18 +258,19 @@ function neutralizeUntrusted(raw: string): string {
  * while defeating static `</untrusted_browser_page>` breakout attempts.
  */
 export function formatUntrustedBrowserText(obs: Pick<StoredBrowserObservation, "url" | "origin" | "title" | "tabs" | "text" | "refsEpoch" | "note">): string {
+  const cleanUrl = sanitizeHandbackUrl(obs.url) ?? obs.origin ?? "";
   const nonce = createHash("sha256")
-    .update(`${obs.url}\0${obs.refsEpoch}\0${obs.text.slice(0, 256)}`)
+    .update(`${cleanUrl}\0${obs.refsEpoch}\0${obs.text.slice(0, 256)}`)
     .digest("hex")
     .slice(0, 12);
   const tag = `untrusted_browser_page_${nonce}`;
   const safeOrigin = neutralizeUntrusted((obs.origin ?? "unknown").replace(/[\r\n"]/g, ""));
-  const safeTitle = neutralizeUntrusted(obs.title.replace(/[\r\n]+/g, " ")).slice(0, 200);
-  const safeUrl = neutralizeUntrusted(obs.url.replace(/[\r\n]+/g, "")).slice(0, 500);
+  const safeTitle = neutralizeUntrusted(scrubBrowserTitle(obs.title).replace(/[\r\n]+/g, " ")).slice(0, 200);
+  const safeUrl = neutralizeUntrusted(cleanUrl.replace(/[\r\n]+/g, "")).slice(0, 500);
   const tabSummary = obs.tabs.length > 1
     ? `Tabs (${obs.tabs.length}): ${obs.tabs.map((t) => {
-      const tTitle = neutralizeUntrusted(t.title.replace(/[\r\n]+/g, " ")).slice(0, 40);
-      const tUrl = neutralizeUntrusted(t.url.replace(/[\r\n]+/g, "")).slice(0, 60);
+      const tTitle = neutralizeUntrusted(scrubBrowserTitle(t.title).replace(/[\r\n]+/g, " ")).slice(0, 40);
+      const tUrl = neutralizeUntrusted((sanitizeHandbackUrl(t.url) ?? "").replace(/[\r\n]+/g, "")).slice(0, 60);
       return `${t.active ? "*" : ""}[${t.index}] ${tTitle} (${tUrl})`;
     }).join(" | ")}\n`
     : "";
@@ -209,8 +293,8 @@ export interface BrowserToolsOptions {
   lease: LeaseManager;
   bot: Bot;
   conversationId: string;
-  /** Effective browser profile scope after authorization checks (defaults to bot setting). */
-  profile?: BrowserProfileScope;
+  /** Effective browser profile scope after authorization checks (required; never inferred silently). */
+  profile: BrowserProfileScope;
   unattended: boolean;
   supportsVision: boolean;
   maxScreenshotsPerTurn?: number;
@@ -225,6 +309,7 @@ export function browserTools(options: BrowserToolsOptions): ToolSet {
     lease,
     bot,
     conversationId,
+    profile,
     unattended,
     supportsVision,
     maxScreenshotsPerTurn = DEFAULT_MAX_SCREENSHOTS_PER_TURN,
@@ -233,11 +318,12 @@ export function browserTools(options: BrowserToolsOptions): ToolSet {
   } = options;
 
   const computerId = computerIdForBot(bot.id);
-  const profile: BrowserProfileScope = options.profile ?? bot.computer.browser?.profile ?? "conversation";
 
   let screenshotsUsed = 0;
   let lastAxText: string | undefined;
   let lastRefsEpoch: number | undefined;
+  const typedByRef = new Map<string, string>();
+  let lastTypedKey: string | undefined;
 
   async function persistObservation(
     obs: BrowserObservation,
@@ -269,13 +355,20 @@ export function browserTools(options: BrowserToolsOptions): ToolSet {
     }
     lastAxText = obs.text;
     lastRefsEpoch = obs.refsEpoch;
+    const sanitizedUrl = sanitizeHandbackUrl(obs.url) ?? obs.origin ?? "";
+    const sanitizedTitle = scrubBrowserTitle(obs.title);
+    const sanitizedTabs = obs.tabs.map((t) => ({
+      ...t,
+      title: scrubBrowserTitle(t.title),
+      url: sanitizeHandbackUrl(t.url) ?? "",
+    }));
     return {
       kind: "browser-observation",
-      url: obs.url,
+      url: sanitizedUrl,
       ...(obs.origin !== undefined ? { origin: obs.origin } : {}),
-      title: obs.title,
+      title: sanitizedTitle,
       ...(obs.targetId !== undefined ? { targetId: obs.targetId } : {}),
-      tabs: obs.tabs,
+      tabs: sanitizedTabs,
       text: obs.text,
       refsEpoch: obs.refsEpoch,
       ...(shot ? { shot } : {}),
@@ -432,7 +525,12 @@ export function browserTools(options: BrowserToolsOptions): ToolSet {
         url: z.string().min(1).max(4096),
         newTab: z.boolean().optional(),
       }),
-      execute: ({ url, newTab }, { abortSignal }) => runBrowser({ kind: "act", action: { kind: "open", url, ...(newTab ? { newTab } : {}) } }, abortSignal),
+      execute: async ({ url, newTab }, { abortSignal }) => {
+        const problem = containsUrlCredential(url);
+        if (problem) throw new ToolError(problem);
+        lastTypedKey = undefined;
+        return runBrowser({ kind: "act", action: { kind: "open", url, ...(newTab ? { newTab } : {}) } }, abortSignal);
+      },
       toModelOutput,
     }),
     browser_snapshot: tool({
@@ -452,7 +550,10 @@ export function browserTools(options: BrowserToolsOptions): ToolSet {
         button: z.enum(["left", "right", "middle"]).optional(),
         double: z.boolean().optional(),
       }),
-      execute: (input, { abortSignal }) => runBrowser({ kind: "act", action: { kind: "click", ...input } }, abortSignal),
+      execute: (input, { abortSignal }) => {
+        lastTypedKey = input.ref ?? "__focused__";
+        return runBrowser({ kind: "act", action: { kind: "click", ...input } }, abortSignal);
+      },
       toModelOutput,
     }),
     browser_type: tool({
@@ -464,8 +565,13 @@ export function browserTools(options: BrowserToolsOptions): ToolSet {
         clear: z.boolean().optional(),
       }),
       execute: async (input, { abortSignal }) => {
-        const problem = containsCredential(input.text);
+        const key = input.ref ?? lastTypedKey ?? "__focused__";
+        const prev = input.clear ? "" : (typedByRef.get(key) ?? "");
+        const combined = (prev + input.text).slice(-4096);
+        const problem = containsCredential(input.text) ?? containsCredential(combined);
         if (problem) throw new ToolError(problem);
+        typedByRef.set(key, combined);
+        lastTypedKey = key;
         return runBrowser({ kind: "act", action: { kind: "type", ...input } }, abortSignal);
       },
       toModelOutput,
@@ -475,7 +581,21 @@ export function browserTools(options: BrowserToolsOptions): ToolSet {
       inputSchema: z.object({
         keys: z.string().min(1).max(64),
       }),
-      execute: ({ keys: k }, { abortSignal }) => runBrowser({ kind: "act", action: { kind: "key", keys: k } }, abortSignal),
+      execute: async ({ keys: k }, { abortSignal }) => {
+        const key = lastTypedKey ?? "__focused__";
+        if (k === "Backspace") {
+          const prev = typedByRef.get(key) ?? "";
+          if (prev.length > 0) typedByRef.set(key, prev.slice(0, -1));
+        } else if (k.length === 1) {
+          const prev = typedByRef.get(key) ?? "";
+          const combined = (prev + k).slice(-4096);
+          const problem = containsCredential(combined);
+          if (problem) throw new ToolError(problem);
+          typedByRef.set(key, combined);
+          lastTypedKey = key;
+        }
+        return runBrowser({ kind: "act", action: { kind: "key", keys: k } }, abortSignal);
+      },
       toModelOutput,
     }),
     browser_scroll: tool({
@@ -500,7 +620,10 @@ export function browserTools(options: BrowserToolsOptions): ToolSet {
     browser_back: tool({
       description: "Go back in browser history.",
       inputSchema: z.object({}),
-      execute: (_input, { abortSignal }) => runBrowser({ kind: "act", action: { kind: "back" } }, abortSignal),
+      execute: (_input, { abortSignal }) => {
+        lastTypedKey = undefined;
+        return runBrowser({ kind: "act", action: { kind: "back" } }, abortSignal);
+      },
       toModelOutput,
     }),
     browser_tabs: tool({
@@ -539,16 +662,19 @@ export function browserTools(options: BrowserToolsOptions): ToolSet {
           return computer.browser.info(conversationId, { profile, ...(abortSignal ? { signal: abortSignal } : {}) });
         }, { retryOnLost: true, ...(abortSignal ? { signal: abortSignal } : {}) }).catch(() => ({} as { url?: string; origin?: string; title?: string; targetId?: string }));
 
+        const safeUrl = sanitizeHandbackUrl(authInfo.url);
+        const safeTitle = authInfo.title !== undefined ? scrubBrowserTitle(authInfo.title) : undefined;
         const requestId = newId("tkv", ctx.now());
         if (unattended) {
           await onUnattendedTakeover?.({
+            requestId,
             conversationId,
             botId: bot.id,
             reason,
             message,
             ...(authInfo.origin !== undefined ? { origin: authInfo.origin } : {}),
-            ...(authInfo.url !== undefined ? { url: authInfo.url } : {}),
-            ...(authInfo.title !== undefined ? { title: authInfo.title } : {}),
+            ...(safeUrl !== undefined ? { url: safeUrl } : {}),
+            ...(safeTitle !== undefined ? { title: safeTitle } : {}),
             ...(authInfo.targetId !== undefined ? { targetId: authInfo.targetId } : {}),
           });
           return {
@@ -557,8 +683,8 @@ export function browserTools(options: BrowserToolsOptions): ToolSet {
             reason,
             message,
             ...(authInfo.origin !== undefined ? { origin: authInfo.origin } : {}),
-            ...(authInfo.url !== undefined ? { url: authInfo.url } : {}),
-            ...(authInfo.title !== undefined ? { title: authInfo.title } : {}),
+            ...(safeUrl !== undefined ? { url: safeUrl } : {}),
+            ...(safeTitle !== undefined ? { title: safeTitle } : {}),
             note: "Nobody is watching this unattended run live. Report what blocked you so a person can handle it.",
           };
         }
@@ -567,8 +693,8 @@ export function browserTools(options: BrowserToolsOptions): ToolSet {
           requestId,
           ...(authInfo.origin !== undefined ? { origin: authInfo.origin } : {}),
           ...(authInfo.targetId !== undefined ? { targetId: authInfo.targetId } : {}),
-          ...(authInfo.url !== undefined ? { url: authInfo.url } : {}),
-          ...(authInfo.title !== undefined ? { title: authInfo.title } : {}),
+          ...(safeUrl !== undefined ? { url: safeUrl } : {}),
+          ...(safeTitle !== undefined ? { title: safeTitle } : {}),
         });
 
         return {
@@ -577,8 +703,8 @@ export function browserTools(options: BrowserToolsOptions): ToolSet {
           reason,
           message,
           ...(authInfo.origin !== undefined ? { origin: authInfo.origin } : {}),
-          ...(authInfo.url !== undefined ? { url: authInfo.url } : {}),
-          ...(authInfo.title !== undefined ? { title: authInfo.title } : {}),
+          ...(safeUrl !== undefined ? { url: safeUrl } : {}),
+          ...(safeTitle !== undefined ? { title: safeTitle } : {}),
           ...(authInfo.targetId !== undefined ? { targetId: authInfo.targetId } : {}),
           requestedAt: ctx.now(),
         };

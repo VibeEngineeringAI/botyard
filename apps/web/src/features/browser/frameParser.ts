@@ -16,50 +16,86 @@ export interface DecodedScreenFrame {
 
 const MAX_HEADER_BYTES = 64 * 1024;
 const MAX_JPEG_BYTES = 8 * 1024 * 1024;
+const INITIAL_BUF_BYTES = 64 * 1024;
+const MAX_IDLE_BUF_BYTES = 256 * 1024;
 const decoder = new TextDecoder();
 
 /**
  * Incremental binary frame parser for `application/vnd.botyard.frames`:
  * `u32BE headerLen | JSON header | u32BE jpegLen | JPEG bytes`.
+ * Uses a growable pre-sized buffer with read/write offsets to avoid O(N^2) copies per chunk.
  */
 export class FrameStreamParser {
-  private buf: Uint8Array = new Uint8Array(0);
+  private buf: Uint8Array = new Uint8Array(INITIAL_BUF_BYTES);
+  private readOffset = 0;
+  private writeOffset = 0;
+
+  private append(chunk: Uint8Array): void {
+    const len = chunk.byteLength;
+    if (len === 0) return;
+    const unread = this.writeOffset - this.readOffset;
+    if (this.writeOffset + len > this.buf.byteLength) {
+      const needed = unread + len;
+      if (needed <= this.buf.byteLength) {
+        if (unread > 0) this.buf.copyWithin(0, this.readOffset, this.writeOffset);
+        this.readOffset = 0;
+        this.writeOffset = unread;
+      } else {
+        let nextCap = Math.max(INITIAL_BUF_BYTES, this.buf.byteLength * 2);
+        while (nextCap < needed) nextCap *= 2;
+        const next = new Uint8Array(nextCap);
+        if (unread > 0) next.set(this.buf.subarray(this.readOffset, this.writeOffset), 0);
+        this.buf = next;
+        this.readOffset = 0;
+        this.writeOffset = unread;
+      }
+    }
+    this.buf.set(chunk, this.writeOffset);
+    this.writeOffset += len;
+  }
 
   push(chunk: Uint8Array): DecodedScreenFrame[] {
-    if (chunk.byteLength > 0) {
-      const merged = new Uint8Array(this.buf.byteLength + chunk.byteLength);
-      merged.set(this.buf, 0);
-      merged.set(chunk, this.buf.byteLength);
-      this.buf = merged;
-    }
+    this.append(chunk);
     const frames: DecodedScreenFrame[] = [];
+    const view = new DataView(this.buf.buffer, this.buf.byteOffset, this.buf.byteLength);
     for (;;) {
-      if (this.buf.byteLength < 4) break;
-      const view = new DataView(this.buf.buffer, this.buf.byteOffset, this.buf.byteLength);
-      const headerLen = view.getUint32(0, false);
+      const available = this.writeOffset - this.readOffset;
+      if (available < 4) break;
+      const headerLen = view.getUint32(this.readOffset, false);
       if (headerLen > MAX_HEADER_BYTES) {
-        this.buf = new Uint8Array(0);
+        this.reset();
         throw new Error("Invalid screen frame header length.");
       }
-      if (this.buf.byteLength < 8 + headerLen) break;
-      const jpegLen = view.getUint32(4 + headerLen, false);
+      if (available < 8 + headerLen) break;
+      const jpegLen = view.getUint32(this.readOffset + 4 + headerLen, false);
       if (jpegLen > MAX_JPEG_BYTES) {
-        this.buf = new Uint8Array(0);
+        this.reset();
         throw new Error("Screen frame payload exceeds limit.");
       }
       const total = 8 + headerLen + jpegLen;
-      if (this.buf.byteLength < total) break;
-      const headerText = decoder.decode(this.buf.subarray(4, 4 + headerLen));
-      const jpeg = jpegLen > 0 ? this.buf.slice(8 + headerLen, total) : undefined;
-      this.buf = total >= this.buf.byteLength ? new Uint8Array(0) : this.buf.slice(total);
+      if (available < total) break;
+      const headerStart = this.readOffset + 4;
+      const headerText = decoder.decode(this.buf.subarray(headerStart, headerStart + headerLen));
+      const jpegStart = this.readOffset + 8 + headerLen;
+      const jpeg = jpegLen > 0 ? this.buf.slice(jpegStart, jpegStart + jpegLen) : undefined;
+      this.readOffset += total;
       const header = JSON.parse(headerText) as Omit<DecodedScreenFrame, "jpeg">;
       frames.push({ ...header, ...(jpeg ? { jpeg } : {}) });
+    }
+    if (this.readOffset === this.writeOffset) {
+      this.readOffset = 0;
+      this.writeOffset = 0;
+      if (this.buf.byteLength > MAX_IDLE_BUF_BYTES) {
+        this.buf = new Uint8Array(INITIAL_BUF_BYTES);
+      }
     }
     return frames;
   }
 
   reset(): void {
-    this.buf = new Uint8Array(0);
+    this.buf = new Uint8Array(INITIAL_BUF_BYTES);
+    this.readOffset = 0;
+    this.writeOffset = 0;
   }
 }
 

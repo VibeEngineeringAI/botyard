@@ -31,6 +31,9 @@ data:
       ""      "";
     }
 
+    # Cap concurrent live browser screen streams per client IP to prevent connection exhaustion.
+    limit_conn_zone $binary_remote_addr zone=botyard_browser_stream:10m;
+
     # Static files only: proxied API answers are not compressed (gzip_proxied stays off), so
     # streamed answers are never held back to fill a compression buffer.
     gzip on;
@@ -115,6 +118,8 @@ data:
 
       # Live browser screencast binary frame stream: unbuffered, no gzip, long read timeout.
       location ~ ^/api/conversations/[^/]+/browser/stream$ {
+        limit_conn botyard_browser_stream 16;
+        limit_conn_status 429;
         proxy_pass {{ $server }};
         proxy_http_version 1.1;
         proxy_set_header Host $host;

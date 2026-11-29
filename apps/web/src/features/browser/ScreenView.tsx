@@ -6,6 +6,7 @@ import { useViewer } from "../../lib/viewer.tsx";
 import { Button, Checkbox, Icon, Input, Pill, Spinner, useToast } from "../../ui/index.ts";
 import { browserApi, type HandbackDisclosureView } from "./api.ts";
 import { FrameStreamParser, InputBatcher, type DecodedScreenFrame } from "./frameParser.ts";
+import { extractOriginHost, stripBidi, stripBidiOptional } from "./originDisplay.ts";
 import { screenQueryKey, useScreenSession } from "./useScreenSession.ts";
 
 export interface ScreenViewProps {
@@ -49,6 +50,9 @@ export function ScreenView({
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const softInputRef = useRef<HTMLTextAreaElement>(null);
+  const fallbackUrlRef = useRef<string | null>(null);
+  const decodingRef = useRef(false);
+  const mountedRef = useRef(true);
   const [fallbackUrl, setFallbackUrl] = useState<string | null>(null);
   const [streamState, setStreamState] = useState<StreamState>("connecting");
   const [streamMessage, setStreamMessage] = useState<string>("");
@@ -75,6 +79,13 @@ export function ScreenView({
     [botId, client, conversationId],
   );
 
+  const updateFallbackUrl = useCallback((next: string | null) => {
+    const prev = fallbackUrlRef.current;
+    if (prev && prev !== next) URL.revokeObjectURL(prev);
+    fallbackUrlRef.current = next;
+    setFallbackUrl(next);
+  }, []);
+
   const renderFrame = useCallback((frame: DecodedScreenFrame) => {
     if (frame.url !== undefined || frame.title !== undefined || frame.origin !== undefined) {
       setLiveMeta((prev) => ({
@@ -86,12 +97,18 @@ export function ScreenView({
       }));
     }
     if (!frame.jpeg || frame.jpeg.byteLength === 0) return;
-    const blobBytes = new Uint8Array(frame.jpeg.byteLength);
-    blobBytes.set(frame.jpeg);
-    const blob = new Blob([blobBytes], { type: "image/jpeg" });
     const canvas = canvasRef.current;
     if (canvas && typeof createImageBitmap === "function") {
+      if (decodingRef.current) return;
+      decodingRef.current = true;
+      const blobBytes = new Uint8Array(frame.jpeg.byteLength);
+      blobBytes.set(frame.jpeg);
+      const blob = new Blob([blobBytes], { type: "image/jpeg" });
       void createImageBitmap(blob).then((bitmap) => {
+        if (!mountedRef.current) {
+          bitmap.close();
+          return;
+        }
         const ctx = canvas.getContext("2d");
         if (ctx) {
           if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
@@ -101,32 +118,29 @@ export function ScreenView({
           ctx.drawImage(bitmap, 0, 0);
         }
         bitmap.close();
-        setFallbackUrl((prev) => {
-          if (prev) URL.revokeObjectURL(prev);
-          return null;
-        });
+        if (fallbackUrlRef.current) updateFallbackUrl(null);
       }).catch(() => {
-        const url = URL.createObjectURL(blob);
-        setFallbackUrl((prev) => {
-          if (prev) URL.revokeObjectURL(prev);
-          return url;
-        });
+        if (!mountedRef.current) return;
+        updateFallbackUrl(URL.createObjectURL(blob));
+      }).finally(() => {
+        decodingRef.current = false;
       });
     } else {
-      const url = URL.createObjectURL(blob);
-      setFallbackUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return url;
-      });
+      const blobBytes = new Uint8Array(frame.jpeg.byteLength);
+      blobBytes.set(frame.jpeg);
+      const blob = new Blob([blobBytes], { type: "image/jpeg" });
+      updateFallbackUrl(URL.createObjectURL(blob));
     }
-  }, []);
+  }, [updateFallbackUrl]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      setFallbackUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return null;
-      });
+      mountedRef.current = false;
+      if (fallbackUrlRef.current) {
+        URL.revokeObjectURL(fallbackUrlRef.current);
+        fallbackUrlRef.current = null;
+      }
     };
   }, []);
 
@@ -235,9 +249,9 @@ export function ScreenView({
   }, [botId, conversationId, isController, refreshSession, toast]);
 
   const sendInput = useCallback((ev: BrowserInputEvent) => {
-    if (!isController || originConfirmNeeded) return;
+    if (!isController || originConfirmNeeded || handbackOpen) return;
     batcherRef.current?.enqueue(ev);
-  }, [isController, originConfirmNeeded]);
+  }, [handbackOpen, isController, originConfirmNeeded]);
 
   const handleTakeControl = useCallback(async (consent?: { expectedOrigin?: string; expectedTargetId?: string }) => {
     setBusy(true);
@@ -308,17 +322,37 @@ export function ScreenView({
   const currentUrl = hidePrivateMeta ? undefined : (liveMeta.url ?? session?.url);
   const currentTitle = hidePrivateMeta ? undefined : (liveMeta.title ?? session?.title);
   const currentOrigin = hidePrivateMeta ? undefined : (liveMeta.origin ?? session?.origin);
+  const safeUrl = stripBidiOptional(currentUrl);
+  const safeTitle = stripBidiOptional(currentTitle);
+  const safeOrigin = stripBidiOptional(currentOrigin);
+  const displayHost = extractOriginHost(safeOrigin, safeUrl);
+  const inputActive = isController && !originConfirmNeeded && !handbackOpen;
 
   return (
     <section aria-label="Live browser screen" className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <Icon.Monitor size={15} className="shrink-0 text-subtle" />
-          <span className="truncate font-mono text-[12px] text-ink" title={currentUrl}>
-            {currentOrigin ?? currentUrl ?? "No page open"}
-          </span>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="flex min-w-0 flex-1 items-start gap-1.5">
+          <Icon.Monitor size={15} className="mt-0.5 shrink-0 text-subtle" />
+          <div className="min-w-0 flex-1 font-mono text-[12px] text-ink" title={safeUrl ?? safeOrigin}>
+            {displayHost ? (
+              <>
+                <div dir="ltr" className="break-all font-semibold text-ink">
+                  <bdi dir="ltr">{displayHost}</bdi>
+                </div>
+                {safeOrigin && (
+                  <div dir="ltr" className="break-all text-[11px] text-subtle">
+                    <bdi dir="ltr">{safeOrigin}</bdi>
+                  </div>
+                )}
+              </>
+            ) : (
+              <bdi dir="ltr" className="break-all">
+                {safeOrigin ?? safeUrl ?? "No page open"}
+              </bdi>
+            )}
+          </div>
         </div>
-        <Pill tone={isController ? "accent" : streamState === "live" ? "ready" : "neutral"} className="text-[11px]">
+        <Pill tone={isController ? "accent" : streamState === "live" ? "ready" : "neutral"} className="shrink-0 text-[11px]">
           {isController ? "Private control" : streamState === "live" ? "Live" : streamState === "off" ? "Off" : streamState === "private" ? "Private" : "Connecting"}
         </Pill>
       </div>
@@ -364,31 +398,34 @@ export function ScreenView({
               aria-label={isController ? "Interactive browser canvas (press Shift+Escape to release focus)" : "Live browser canvas"}
               className="relative w-full cursor-crosshair select-none outline-none focus:ring-2 focus:ring-accent"
               onContextMenu={(e) => {
-                if (isController) e.preventDefault();
+                if (inputActive) e.preventDefault();
               }}
               onMouseMove={(e) => {
+                if (!inputActive) return;
                 const p = normalizedPos(e.clientX, e.clientY);
                 sendInput({ t: "move", x: p.x, y: p.y });
               }}
               onMouseDown={(e) => {
+                if (!inputActive) return;
                 stageRef.current?.focus();
                 const p = normalizedPos(e.clientX, e.clientY);
                 const b = e.button === 1 ? 1 : e.button === 2 ? 2 : 0;
                 sendInput({ t: "down", b, x: p.x, y: p.y });
               }}
               onMouseUp={(e) => {
+                if (!inputActive) return;
                 const p = normalizedPos(e.clientX, e.clientY);
                 const b = e.button === 1 ? 1 : e.button === 2 ? 2 : 0;
                 sendInput({ t: "up", b, x: p.x, y: p.y });
               }}
               onWheel={(e) => {
-                if (!isController) return;
+                if (!inputActive) return;
                 e.preventDefault();
                 const p = normalizedPos(e.clientX, e.clientY);
                 sendInput({ t: "wheel", dx: e.deltaX, dy: e.deltaY, x: p.x, y: p.y });
               }}
               onKeyDown={(e) => {
-                if (!isController) return;
+                if (!inputActive) return;
                 // Release chord Shift+Escape lets keyboard focus leave the canvas cleanly.
                 if (e.key === "Escape" && e.shiftKey) {
                   stageRef.current?.blur();
@@ -398,12 +435,12 @@ export function ScreenView({
                 sendInput({ t: "key", code: e.code, key: e.key, down: true, mods: keyModifiers(e) });
               }}
               onKeyUp={(e) => {
-                if (!isController) return;
+                if (!inputActive) return;
                 e.preventDefault();
                 sendInput({ t: "key", code: e.code, key: e.key, down: false, mods: keyModifiers(e) });
               }}
               onPaste={(e) => {
-                if (!isController) return;
+                if (!inputActive) return;
                 const text = e.clipboardData.getData("text");
                 if (text) {
                   e.preventDefault();
@@ -411,7 +448,7 @@ export function ScreenView({
                 }
               }}
               onTouchStart={(e) => {
-                if (!isController) return;
+                if (!inputActive) return;
                 if (e.touches.length === 2) {
                   touchRef.current = { y: (e.touches[0]!.clientY + e.touches[1]!.clientY) / 2, twoFinger: true };
                 } else if (e.touches.length === 1) {
@@ -423,7 +460,7 @@ export function ScreenView({
                 }
               }}
               onTouchMove={(e) => {
-                if (!isController || !touchRef.current?.twoFinger || e.touches.length !== 2) return;
+                if (!inputActive || !touchRef.current?.twoFinger || e.touches.length !== 2) return;
                 const midY = (e.touches[0]!.clientY + e.touches[1]!.clientY) / 2;
                 const dy = (touchRef.current.y - midY) * 2;
                 touchRef.current.y = midY;
@@ -485,7 +522,7 @@ export function ScreenView({
         <div role="alert" className="flex flex-col gap-2 rounded-panel border border-line bg-surface p-3 text-[12.5px]">
           <strong className="font-semibold text-ink">Page navigated to a new origin</strong>
           <p className="m-0 text-subtle">
-            Input is paused because the page navigated to <span className="font-mono text-ink">{currentOrigin ?? "another origin"}</span>. Verify the address before continuing.
+            Input is paused because the page navigated to <bdi dir="ltr" className="break-all font-mono text-ink">{safeOrigin ?? "another origin"}</bdi>. Verify the address before continuing.
           </p>
           <Button
             size="sm"
@@ -516,7 +553,15 @@ export function ScreenView({
         <div role="region" aria-label="Hand back browser control" className="flex flex-col gap-2.5 rounded-panel border border-line bg-surface p-3 text-[12.5px]">
           <strong className="font-semibold text-ink">Confirm handback disclosure</strong>
           <p className="m-0 text-subtle">
-            Returning control will share the current page (<span className="font-mono">{currentTitle ? `${currentTitle} — ` : ""}{currentUrl ?? "current tab"}</span>) and a redacted screenshot (password, OTP and card inputs masked) with {botName} and its model provider.
+            Returning control will share the current page (
+            {safeTitle && (
+              <>
+                <bdi className="break-words font-mono">{safeTitle}</bdi>
+                {" — "}
+              </>
+            )}
+            <bdi dir="ltr" className="break-all font-mono">{safeUrl ?? "current tab"}</bdi>
+            ) and a redacted screenshot (password, OTP and card inputs masked) with {botName} and its model provider.
           </p>
           <Input
             placeholder="Optional note for the bot (e.g. Signed in)"
@@ -538,7 +583,7 @@ export function ScreenView({
 
       {lastDisclosure && (
         <div role="status" className="rounded-panel border border-line bg-sunken p-2.5 text-[12px] text-subtle">
-          Handed back on <span className="font-mono text-ink">{lastDisclosure.url ?? "page"}</span>
+          Handed back on <bdi dir="ltr" className="break-all font-mono text-ink">{stripBidi(lastDisclosure.url ?? lastDisclosure.origin ?? "page")}</bdi>
           {lastDisclosure.redacted ? " (sensitive fields redacted)" : ""}.
         </div>
       )}

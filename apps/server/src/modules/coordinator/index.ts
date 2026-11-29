@@ -65,7 +65,7 @@ export function coordinatorModule(provider?: ComputerProvider, backups?: UpdateB
       // Registered before the coordinator's own hook, so it closes after the coordinator has stopped (hooks run in reverse).
       if (bucket && !backups) ctx.onShutdown(() => bucket.store.close());
       const service = new Coordinator(ctx, provider ?? (kind === "mock" ? new MockProvider()
-        : runnerUrls.length ? new RemoteComputerProvider({ urls: runnerUrls, token: runnerToken!, detachGraceMs, log: (message, extra) => ctx.log("coordinator", message, extra) })
+        : runnerUrls.length ? new RemoteComputerProvider({ urls: runnerUrls, token: runnerToken!, detachGraceMs, allowInsecureHttp: ctx.config.env.BOTYARD_RUNNER_ALLOW_INSECURE_HTTP === "1", log: (message, extra) => ctx.log("coordinator", message, extra) })
         : new UnkernelProvider(networkPolicy(ctx), launcher, alpineCpus === "2" ? 2 : 1, requireBrowser, {
           env: ctx.config.env,
           log: (message, extra) => ctx.log("coordinator", message, extra),
