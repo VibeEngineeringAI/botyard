@@ -3,7 +3,36 @@
  * one of these and puts it on the app context; other modules depend only on
  * the interface, never on another module's files.
  */
-import type { BrowserProfileScope, Computer, ComputerBackup, ComputerBackups, ComputerEvent, ComputerScreenSummary, ComputerUpdate, CoordinatorPolicy, LibraryFile, LibrarySendResult, MarketplaceItem, MarketplaceItemType, McpSpec, Message, PublicDestination, RoutineRun, ScreenMode, ScreenSession, SecretSpec, WorkspaceEvent } from "./domain.ts";
+import type {
+  ApprovalMode,
+  ApprovalProfile,
+  ApprovalSource,
+  ApprovalTimeoutAction,
+  BrowserProfileScope,
+  Computer,
+  ComputerBackup,
+  ComputerBackups,
+  ComputerEvent,
+  ComputerScreenSummary,
+  ComputerUpdate,
+  CoordinatorPolicy,
+  HumanTakeoverRequest,
+  LibraryFile,
+  LibrarySendResult,
+  MarketplaceItem,
+  MarketplaceItemType,
+  McpSpec,
+  Message,
+  PendingActionKind,
+  PendingApprovalCall,
+  PendingApprovalItem,
+  PublicDestination,
+  RoutineRun,
+  ScreenMode,
+  ScreenSession,
+  SecretSpec,
+  WorkspaceEvent,
+} from "./domain.ts";
 import type { Checkpoint, CompactionSettings, ModelChoice, TaskKind, Viewer } from "./management.ts";
 import type { ObjectInfo } from "./storage.ts";
 
@@ -312,17 +341,51 @@ export class CoordinatorError extends Error {
 
 // --- Bot runs (implemented by the chat module) -------------------------------
 
+export interface BackgroundRunContext {
+  kind: "routine" | "webhook";
+  /** Routine id (for routine runs) or webhook endpoint id (for direct bot webhooks). */
+  resourceId: string;
+  /** Run id (routines) or delivery id (webhooks). */
+  executionId: string;
+  source: ApprovalSource;
+  timeoutAction: ApprovalTimeoutAction;
+  /** Effective approval profile used when this background run paused, so approve/resume re-evaluates with the same profile. */
+  approvalProfile?: ApprovalProfile;
+}
+
 export interface BotRunRequest {
   botId: string;
   /** Continue this conversation; omit to start a new `run` conversation. */
   conversationId?: string;
+  /** Resume an existing assistant message after approvals were answered (skips appending a new user prompt). */
+  continueMessageId?: string;
   prompt: string;
   trigger: { type: "routine" | "webhook" | "bot" | "manual"; ref?: string };
   /** Title for a new conversation. */
   title?: string;
   /** Who a new conversation belongs to (the creator of the routine or webhook). Without it the run is visible to admins only. */
   ownerId?: string;
+  /** Whether approval-gated tools pause the run (`pause`) or auto-deny (`deny`, default). */
+  approvalMode?: ApprovalMode;
+  /** How long a paused approval waits before expiring (ms). */
+  approvalTtlMs?: number;
+  /** Policy profile applied to tool approval evaluation. */
+  approvalProfile?: ApprovalProfile;
+  /** Provenance and resume pointer when `approvalMode === "pause"`. */
+  backgroundRun?: BackgroundRunContext;
+  /** True whenever this run processes external webhook data (even if `approvalMode === "deny"` or ownerless), enforcing prompt-injection framing. */
+  webhookTriggered?: boolean;
+  /** Generation fence when resuming a paused run; stale workers exit without executing. */
+  expectedGeneration?: number;
   signal?: AbortSignal;
+}
+
+export interface BotRunPendingApproval {
+  messageId: string;
+  requestedAt: number;
+  expiresAt: number;
+  generation: number;
+  requests: PendingApprovalCall[];
 }
 
 export interface BotRunResult {
@@ -330,6 +393,10 @@ export interface BotRunResult {
   messageId: string;
   /** The bot's final text. */
   text: string;
+  /** Set when the run paused waiting for owner approval and released all resources. */
+  pendingApproval?: BotRunPendingApproval;
+  /** True when a stale resume worker was fenced by `expectedGeneration` and did not execute. */
+  fenced?: true;
 }
 
 /** Runs a bot to completion with no human watching (routines, webhooks, bot-to-bot messages). */
@@ -348,15 +415,93 @@ export interface RoutineTriggerRequest {
   dedupeKey: string;
   /** Webhook body (parsed JSON, or a string) made available to the prompt as `{{payload}}`. */
   payload?: unknown;
+  /** Optional webhook provenance when triggered by a webhook endpoint. */
+  webhookSource?: Extract<ApprovalSource, { kind: "webhook" }>;
 }
+
+/**
+ * - `dispatched`: a resume job is queued for this generation.
+ * - `already_active`: this generation already resumed, or a newer one superseded it.
+ * - `retry`: the run has not reached `awaiting_approval` for this generation yet (its pausing job is
+ *   still finishing); keep the resume outbox and try again later.
+ * - `terminal`: the run is finished or gone.
+ */
+export type ResumeDispatchOutcome = "dispatched" | "already_active" | "retry" | "terminal";
 
 export interface RoutineRunner {
   /** Queues a run of the routine and returns it. Rejects if the routine is missing or disabled. */
   trigger(routineId: string, request: RoutineTriggerRequest): Promise<{ run: RoutineRun; created: boolean }>;
-  /** Resolves when the run has finished (succeeded or failed), or rejects after `timeoutMs`. For tests and webhook results. */
-  waitFor(routineId: string, runId: string, timeoutMs?: number, signal?: AbortSignal): Promise<RoutineRun>;
+  /** Resolves when the run has finished (succeeded or failed, or awaiting_approval when `stopOnApproval` is true), or rejects after `timeoutMs`. */
+  waitFor(routineId: string, runId: string, timeoutMs?: number, signal?: AbortSignal, options?: { stopOnApproval?: boolean }): Promise<RoutineRun>;
   /** Reads a single run record directly without polling. */
   getRun?(routineId: string, runId: string): Promise<RoutineRun | null>;
+  /** Idempotently queues a resume job for a paused run at `generation`. */
+  resumeRun?(routineId: string, runId: string, resume: { generation: number; conversationId: string; messageId: string }): Promise<ResumeDispatchOutcome>;
+  /** Idempotently fails a paused run at `generation` (e.g. cancelled, expired, or resource deleted). */
+  failPausedRun?(routineId: string, runId: string, failure: { generation: number; error: string }): Promise<boolean>;
+  /** Idempotently repairs the `awaiting_approval` projection on a routine run. */
+  syncPausedRun?(routineId: string, runId: string, pending: { generation: number; conversationId: string; messageId: string; requestedAt: number; expiresAt: number; pendingCount: number }): Promise<boolean>;
+}
+
+// --- Webhook approval callbacks (implemented by the webhooks module) ---------
+
+export interface WebhookApprovals {
+  /** Idempotently queues a resume job for a paused direct-bot delivery at `generation`. */
+  resumeDelivery(endpointId: string, deliveryId: string, resume: { generation: number; conversationId: string; messageId: string }): Promise<ResumeDispatchOutcome>;
+  /** Idempotently fails a paused direct-bot delivery at `generation`. */
+  failPausedDelivery(endpointId: string, deliveryId: string, failure: { generation: number; error: string }): Promise<boolean>;
+  /** Idempotently repairs the `awaiting_approval` projection on a direct-bot delivery. */
+  syncPausedDelivery(endpointId: string, deliveryId: string, pending: { generation: number; conversationId: string; messageId: string; requestedAt: number; expiresAt: number; pendingCount: number }): Promise<boolean>;
+}
+
+// --- Unified pending-action & approval protocol (implemented by chat) --------
+
+export interface PendingActionService {
+  /** Pending actions visible to `viewer`, repaired against authoritative conversation state. */
+  listForViewer(viewer: Viewer): Promise<PendingApprovalItem[]>;
+  /** Reconciles projections and pending resume/notify outboxes for one conversation. */
+  reconcileConversation(conversationId: string): Promise<void>;
+  /** Cancels a paused pending action in a conversation (idempotent, fenced by optional `expectedGeneration`). */
+  cancelConversation(conversationId: string, reason: string, options?: { expectedGeneration?: number }): Promise<boolean>;
+  /** Cancels all pending background actions owned by a deleted bot. */
+  cancelForBot(botId: string, reason: string): Promise<number>;
+  /** Cancels all pending background actions belonging to a deleted routine or webhook. */
+  cancelForResource(kind: "routine" | "webhook", resourceId: string, reason: string): Promise<number>;
+  /** Unified protocol hook for background browser human-takeover pauses (`request_human_takeover`). */
+  pauseForHumanTakeover?(input: {
+    conversationId: string;
+    messageId: string;
+    botId: string;
+    request: HumanTakeoverRequest;
+    expiresAt?: number;
+    backgroundRun?: BackgroundRunContext;
+  }): Promise<{ generation: number }>;
+  /** Unified protocol hook to resolve a human-takeover pause. */
+  resolveHumanTakeover?(input: {
+    conversationId: string;
+    generation: number;
+    outcome: "completed" | "cancelled";
+    note?: string;
+  }): Promise<boolean>;
+}
+
+// --- Outbound notifications (implemented by the notifications module) --------
+
+export interface PendingActionNotification {
+  userIds: string[];
+  kind: PendingActionKind;
+  conversationId: string;
+  messageId: string;
+  generation: number;
+  botName: string;
+  /** Safe plain-text verb/summary (never raw arguments or webhook bodies). */
+  actionLabel: string;
+  source?: ApprovalSource;
+  expiresAt?: number;
+}
+
+export interface NotificationService {
+  notifyPendingAction(event: PendingActionNotification): Promise<void>;
 }
 
 // --- Installed capabilities (implemented by the marketplace module) ----------

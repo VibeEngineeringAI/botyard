@@ -6,6 +6,7 @@ import {
   mayManage,
   newId,
   type PublicWebhookEndpoint,
+  type ResumeDispatchOutcome,
   type Routine,
   type Viewer,
   WebhookDelivery,
@@ -22,6 +23,7 @@ import { fingerprint, IDEMPOTENCY_TTL_MS, IdempotencyKey, idempotencyKeyOf, idem
 import {
   change,
   changeIfPresent,
+  clearPending,
   type Delivery,
   enqueueDelivery,
   type Reference,
@@ -92,11 +94,12 @@ export default {
       refs.set(`${ref.endpointId}#${ref.deliveryId}`, ref);
     }
     const unsubscribeRuns = ctx.events.subscribe((event) => {
-      if (event.type !== "routine.run" || (event.status !== "succeeded" && event.status !== "failed")) return;
+      if (event.type !== "routine.run") return;
       const key = runKey(event.routineId, event.runId);
       const refs = waitingRuns.get(key);
       if (!refs) return;
-      waitingRuns.delete(key);
+      const isTerminal = event.status === "succeeded" || event.status === "failed";
+      if (isTerminal) waitingRuns.delete(key);
       for (const ref of refs.values()) {
         const task = reconcileRoutineDelivery(ctx, ref)
           .then(() => undefined, (error) => {
@@ -112,6 +115,114 @@ export default {
         reconciling.add(task);
       }
     });
+
+    ctx.services.webhooks = {
+      async resumeDelivery(endpointId, deliveryId, resume) {
+        const jobId = `${deliveryId}.resume.${resume.generation}`;
+        const state: { outcome: ResumeDispatchOutcome } = { outcome: "terminal" };
+        const updated = await changeIfPresent(
+          ctx,
+          { endpointId, deliveryId },
+          (d) => {
+            state.outcome = "already_active";
+            if (d.status === "processed" || d.status === "failed") {
+              state.outcome = "terminal";
+              return null;
+            }
+            if (d.status === "received" && d.jobId === jobId) {
+              state.outcome = "dispatched";
+              return null;
+            }
+            if (
+              d.jobId === jobId ||
+              (d.botResumeStartedGen ?? 0) >= resume.generation ||
+              (d.botRun?.generation ?? 0) > resume.generation
+            ) {
+              state.outcome = "already_active";
+              return null;
+            }
+            // The job that paused has not parked the delivery at this generation yet: keep the outbox.
+            if (d.status !== "awaiting_approval" || d.botRun?.generation !== resume.generation) {
+              state.outcome = "retry";
+              return null;
+            }
+            state.outcome = "dispatched";
+            return {
+              ...d,
+              status: "received",
+              jobId,
+              jobAttempt: 0,
+              approval: undefined,
+            };
+          },
+          (next) => [pendingMarker(next, ctx.now(), jobId)],
+        );
+        if (!updated) return "terminal";
+        if (state.outcome !== "dispatched") return state.outcome;
+        start();
+        await need(ctx, "queue").enqueue<Reference>(
+          "webhooks",
+          { endpointId, deliveryId, resume },
+          { id: jobId, maxAttempts: 2 },
+        );
+        await clearPending(ctx, updated);
+        return "dispatched";
+      },
+      async failPausedDelivery(endpointId, deliveryId, failure) {
+        let changed = false;
+        const updated = await changeIfPresent(ctx, { endpointId, deliveryId }, (d) => {
+          changed = false;
+          if (d.status === "processed" || d.status === "failed") return null;
+          const gen = d.botRun?.generation ?? d.approval?.generation ?? 0;
+          if (gen > failure.generation) return null;
+          if (d.status !== "awaiting_approval") return null;
+          changed = true;
+          return {
+            ...d,
+            status: "failed",
+            error: failure.error.slice(0, 2000),
+            processedAt: ctx.now(),
+            result: { ok: false },
+            approval: undefined,
+            botRun: undefined,
+          };
+        });
+        if (updated && changed) await clearPending(ctx, updated);
+        return changed;
+      },
+      async syncPausedDelivery(endpointId, deliveryId, pending) {
+        let changed = false;
+        const resumeJobId = `${deliveryId}.resume.${pending.generation}`;
+        await changeIfPresent(
+          ctx,
+          { endpointId, deliveryId },
+          (d) => {
+            changed = false;
+            if (d.status === "processed" || d.status === "failed") return null;
+            const gen = d.botRun?.generation ?? d.approval?.generation ?? 0;
+            if (gen > pending.generation) return null;
+            // Never repark a delivery that already accepted or started resuming this generation (in any status).
+            if (d.jobId === resumeJobId || (d.botResumeStartedGen ?? 0) >= pending.generation) return null;
+            changed = true;
+            return {
+              ...d,
+              status: "awaiting_approval",
+              botRun: { conversationId: pending.conversationId, messageId: pending.messageId, generation: pending.generation },
+              approval: {
+                conversationId: pending.conversationId,
+                messageId: pending.messageId,
+                requestedAt: pending.requestedAt,
+                expiresAt: pending.expiresAt,
+                pendingCount: pending.pendingCount,
+                generation: pending.generation,
+              },
+            };
+          },
+          (next) => [pendingMarker(next, ctx.now())],
+        );
+        return changed;
+      },
+    };
     function start() {
       if (worker || !ctx.services.queue) return;
       worker = need(ctx, "queue").process<Reference>(
@@ -345,6 +456,7 @@ export default {
         if (!(error instanceof ConditionFailedError)) throw error;
       }
       await ctx.docs.delete(doc.pk, doc.sk, { condition: "exists" });
+      await ctx.services.approvals?.cancelForResource("webhook", doc.data.id, "The webhook endpoint was deleted.");
       // Bodies written by ingests that committed before the fence are caught by the periodic sweep.
       await sweepBodies(ctx, doc.data.id);
       return c.json({ ok: true });

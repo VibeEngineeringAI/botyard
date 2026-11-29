@@ -164,13 +164,15 @@ describe("manual retry with If-Match", () => {
   });
 
   it("starts one run for concurrent retries of the same failure from clients on several processes", async () => {
-    const { apps, retry, drain, run, jobs, seen } = await failed(3);
+    const { apps, retry, drain, delivery, run, jobs, seen } = await failed(3);
     const answers = await Promise.all(Array.from({ length: 12 }, (_, i) => retry(seen, apps[i % apps.length]!.app)));
     expect(answers.map((r) => r.status)).toEqual(Array(12).fill(200));
     expect(answers.filter((r) => r.headers.get("idempotent-replayed") === null)).toHaveLength(1);
     expect(await jobs()).toBe(2);
-    expect(await drain()).toBe(1);
+    // A live worker on one of the 3 processes may already have claimed and finished the job while contending retries backed off.
+    expect(await drain()).toBeLessThanOrEqual(1);
     expect(run).toHaveBeenCalledTimes(2);
+    expect((await delivery()).status).toBe("processed");
   });
 
   it("does not let a second client's retry of a failure re-run it after the first client's run failed fast", async () => {

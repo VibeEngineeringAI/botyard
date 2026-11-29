@@ -1,10 +1,13 @@
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { usePrefetchInfiniteQuery, usePrefetchQuery } from "@tanstack/react-query";
+import { useMutation, usePrefetchInfiniteQuery, usePrefetchQuery, useQueryClient } from "@tanstack/react-query";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type { Bot, Computer, Conversation } from "@botyard/core";
 import { mayMessage } from "@botyard/core/rules";
 import { api, errorMessage, ApiError } from "../../lib/api.ts";
+import { humanSpan } from "../computers/model.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
+import { qk } from "../../lib/queryKeys.ts";
+import { useNow } from "../computers/time.ts";
 import {
   BotAvatar,
   Button,
@@ -19,6 +22,7 @@ import {
   Pill,
   Skeleton,
   StatusPill,
+  useToast,
 } from "../../ui/index.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { archivedDivider, hasSavedFiles } from "../bots/archive.tsx";
@@ -400,7 +404,14 @@ function Thread({
                     showRole={isGroup}
                     mentionNames={mentionNames}
                     onApproval={respondToApproval}
-                    approvalsBlocked={closedGroup ? "This chat is read-only because a bot in it was deleted." : undefined}
+                    awaitingApproval={conversation.awaitingApproval}
+                    approvalsBlocked={
+                      closedGroup
+                        ? "This chat is read-only because a bot in it was deleted."
+                        : conversation.kind === "run" && (!conversation.ownerId || conversation.ownerId !== me.id)
+                        ? "Only the owner of this run can answer approvals."
+                        : undefined
+                    }
                     personName={author.type === "user" ? personName(message) : undefined}
                     onTogglePin={storedIds.has(message.id) ? togglePin : undefined}
                   />
@@ -461,9 +472,16 @@ function Thread({
               This bot was deleted. You can read this chat, but no one can message it.
             </p>
           ) : readOnly ? (
-            <p className="m-0 border-t border-line bg-surface px-4 py-3 text-center text-[13px] text-subtle shell:rounded-panel shell:border">
-              {conversation.kind === "bot-dm" ? "Bots talk here on their own. You can watch, but not post." : "This is a routine or webhook run. You can watch, but not post."}
-            </p>
+            conversation.kind === "run" && conversation.awaitingApproval ? (
+              <PausedRunFooter
+                conversation={conversation}
+                isOwner={Boolean(conversation.ownerId) && conversation.ownerId === me.id}
+              />
+            ) : (
+              <p className="m-0 border-t border-line bg-surface px-4 py-3 text-center text-[13px] text-subtle shell:rounded-panel shell:border">
+                {conversation.kind === "bot-dm" ? "Bots talk here on their own. You can watch, but not post." : "This is a routine or webhook run. You can watch, but not post."}
+              </p>
+            )
           ) : (
             <Composer
               conversationId={conversation.id}
@@ -495,6 +513,77 @@ function Thread({
         </Drawer>
       )}
     </>
+  );
+}
+
+/** Footer banner for a background routine/webhook run paused waiting for approval or takeover. */
+function PausedRunFooter({ conversation, isOwner }: { conversation: Conversation; isOwner: boolean }) {
+  const client = useQueryClient();
+  const toast = useToast();
+  const pending = conversation.awaitingApproval!;
+  const now = useNow(pending.expiresAt !== undefined);
+  const remaining = pending.expiresAt !== undefined ? Math.max(0, pending.expiresAt - now) : null;
+  const cancel = useMutation({
+    mutationFn: () => api.conversations.cancelApproval(conversation.id),
+    onSuccess: () => {
+      toast.success("Paused run cancelled.");
+      void client.invalidateQueries({ queryKey: qk.conversations.detail(conversation.id) });
+      void client.invalidateQueries({ queryKey: qk.conversations.messages(conversation.id) });
+      void client.invalidateQueries({ queryKey: qk.approvals.list });
+    },
+    onError: (e) => toast.error(errorMessage(e)),
+  });
+  const source = pending.source;
+  const unsignedWebhook = source?.kind === "webhook" && source.signatureScheme === "none";
+  const label = pending.kind === "human_takeover" ? "Paused waiting for your takeover" : "Paused waiting for approval";
+
+  return (
+    <div
+      role="region"
+      aria-label="Paused run"
+      className="flex flex-wrap items-center gap-3 border-t border-line bg-surface px-4 py-3 text-[13px] max-shell:pb-[max(12px,env(safe-area-inset-bottom))] shell:rounded-panel shell:border"
+    >
+      {pending.kind === "human_takeover" ? (
+        <Icon.Computers size={16} className="shrink-0 text-accent" />
+      ) : (
+        <Icon.Shield size={16} className="shrink-0 text-accent" />
+      )}
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <strong className="font-semibold">{label}</strong>
+          {unsignedWebhook && <Pill tone="danger">Unsigned webhook</Pill>}
+          {remaining !== null && (
+            <span className="font-mono text-[12px] text-subtle">
+              {remaining > 0 ? `· Expires in ${humanSpan(remaining)}` : "· Expiring…"}
+            </span>
+          )}
+          {source && (
+            <span className="text-subtle">
+              ·{" "}
+              {source.kind === "routine" ? (
+                <Link to="/routines/$routineId" params={{ routineId: source.routineId }} className="text-accent hover:underline">
+                  Routine: {source.name}
+                </Link>
+              ) : (
+                <Link to="/webhooks/$endpointId" params={{ endpointId: source.endpointId }} className="text-accent hover:underline">
+                  Webhook: {source.name}
+                </Link>
+              )}
+            </span>
+          )}
+        </div>
+        {!isOwner && (
+          <p className="m-0 mt-1 text-[12px] text-subtle">
+            Only the owner of this run can approve or cancel it.
+          </p>
+        )}
+      </div>
+      {isOwner && (
+        <Button size="sm" variant="ghost" loading={cancel.isPending} onClick={() => cancel.mutate()}>
+          Cancel run
+        </Button>
+      )}
+    </div>
   );
 }
 

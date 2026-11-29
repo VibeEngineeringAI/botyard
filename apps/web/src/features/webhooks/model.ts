@@ -1,4 +1,5 @@
-import type { PublicWebhookEndpoint, WebhookDelivery, WebhookInput, WebhookSignature } from "@botyard/core";
+import type { ApprovalMode, ApprovalProfile, ApprovalTimeoutAction, PublicWebhookEndpoint, WebhookDelivery, WebhookInput, WebhookSignature } from "@botyard/core";
+import { DEFAULT_APPROVAL_TTL_SECONDS, MAX_APPROVAL_TTL_SECONDS, MIN_APPROVAL_TTL_SECONDS } from "@botyard/core/rules";
 import { ApiError } from "../../lib/api.ts";
 import { onSignedOut } from "../../lib/session.ts";
 import type { Tone } from "../../ui/index.ts";
@@ -28,6 +29,10 @@ export interface EndpointDraft {
   ttlSeconds: number;
   maxAttempts: number;
   enabled: boolean;
+  approvalMode: ApprovalMode;
+  approvalProfile: ApprovalProfile;
+  approvalTtlSeconds: number;
+  approvalTimeoutAction: ApprovalTimeoutAction;
   /** Create only: a secret the sender gave you. Empty means "generate one". */
   secret: string;
 }
@@ -48,9 +53,16 @@ export function draftFrom(e?: PublicWebhookEndpoint): EndpointDraft {
     ttlSeconds: e?.idempotency.ttlSeconds ?? 86_400,
     maxAttempts: e?.maxAttempts ?? 5,
     enabled: e?.enabled ?? true,
+    approvalMode: e?.approvalMode ?? "pause",
+    approvalProfile: e?.approvalProfile ?? "guarded",
+    approvalTtlSeconds: e?.approvalTtlSeconds ?? DEFAULT_APPROVAL_TTL_SECONDS,
+    approvalTimeoutAction: e?.approvalTimeoutAction ?? "fail",
     secret: "",
   };
 }
+
+const validApprovalTtl = (n: number) =>
+  Number.isInteger(n) && n >= MIN_APPROVAL_TTL_SECONDS && n <= MAX_APPROVAL_TTL_SECONDS;
 
 export function toInput(d: EndpointDraft, creating: boolean): WebhookInput {
   return {
@@ -72,6 +84,13 @@ export function toInput(d: EndpointDraft, creating: boolean): WebhookInput {
     },
     maxAttempts: d.maxAttempts,
     enabled: d.enabled,
+    approvalMode: d.approvalMode,
+    approvalProfile: d.approvalProfile,
+    approvalTtlSeconds:
+      (d.targetType === "bot" && d.approvalMode === "pause") || validApprovalTtl(d.approvalTtlSeconds)
+        ? d.approvalTtlSeconds
+        : DEFAULT_APPROVAL_TTL_SECONDS,
+    approvalTimeoutAction: d.approvalTimeoutAction,
     ...(creating && d.secret ? { secret: d.secret } : {}),
   };
 }
@@ -92,6 +111,9 @@ export function validateEndpoint(d: EndpointDraft, creating: boolean): Partial<R
   if (d.keySource === "header" && d.keyHeader.trim() && !HEADER.test(d.keyHeader.trim())) e.keyHeader = "Use letters, digits and dashes only.";
   if (!Number.isInteger(d.ttlSeconds) || d.ttlSeconds < 60 || d.ttlSeconds > 30 * 86_400) e.ttlSeconds = "Enter a time from 1 minute to 30 days.";
   if (!Number.isInteger(d.maxAttempts) || d.maxAttempts < 1 || d.maxAttempts > 10) e.maxAttempts = "Enter a whole number from 1 to 10.";
+  if (d.targetType === "bot" && d.approvalMode === "pause" && !validApprovalTtl(d.approvalTtlSeconds)) {
+    e.approvalTtlSeconds = "Enter a time from 5 minutes to 7 days.";
+  }
   if (creating && d.secret && d.secret.length < 8) e.secret = "A secret needs at least 8 characters.";
   return e;
 }
@@ -106,6 +128,8 @@ export function deliveryStatusView(d: Pick<WebhookDelivery, "status" | "attempts
       return { label: "Received", tone: "idle", hollow: true };
     case "processing":
       return { label: "Processing", tone: "busy", hollow: false };
+    case "awaiting_approval":
+      return { label: "Needs approval", tone: "accent", hollow: false };
     case "processed":
       return { label: "Processed", tone: "ready", hollow: false };
     case "retrying":

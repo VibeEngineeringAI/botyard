@@ -7,7 +7,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
-import { ComputerSpec, type LibraryFile, type Viewer } from "@botyard/core";
+import { ComputerSpec, keys, type LibraryFile, type Message, type Viewer } from "@botyard/core";
 import { coordinatorModule } from "../coordinator/index.ts";
 import { MockProvider } from "../coordinator/mock.ts";
 import { createLibraryModule } from "../library/index.ts";
@@ -202,9 +202,14 @@ it("sends only the file the person approved, even when another one takes its nam
   const id = await direct(bot.id, ann);
   const request = (await readChunks(await h!.send(id, "send the clip", {}, ann))).find((c) => c.type === "tool-approval-request");
   await h!.idle();
-  const waiting = toolParts((await h!.messages(id, ann))[1]!.parts as Record<string, unknown>[])[1]!;
+  const storedMsg = (await h!.messages(id, ann))[1]!;
+  const waiting = toolParts(storedMsg.parts as Record<string, unknown>[])[1]!;
   const [approved] = await library(ann);
-  expect(waiting.botyardLibraryBinding).toEqual({ ownerId: ann.userId, fileId: approved!.id, sha256: approved!.sha256 });
+  // HTTP responses strip internal server-only binding metadata; verify the persisted binding in storage.
+  expect(waiting.botyardLibraryBinding).toBeUndefined();
+  const persisted = (await h!.ctx.docs.get<Message>(keys.messages(id), keys.message(storedMsg.id)))!.data;
+  const persistedWaiting = toolParts(persisted.parts as Record<string, unknown>[])[1]!;
+  expect(persistedWaiting.botyardLibraryBinding).toEqual({ ownerId: ann.userId, fileId: approved!.id, sha256: approved!.sha256 });
 
   // The approved file goes, and a different one arrives under the same name before the person answers.
   await h!.call("DELETE", `library/${approved!.id}`, undefined, 200, ann);

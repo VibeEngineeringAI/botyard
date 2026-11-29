@@ -9,6 +9,7 @@ import { useViewer } from "../../lib/viewer.tsx";
 import { useAuthConfig } from "../auth/SignInPage.tsx";
 import { Button, Card, Field, Icon, Input, PageHeader, Pill, SectionLabel, useToast } from "../../ui/index.ts";
 import { PersonAvatar } from "./PersonAvatar.tsx";
+import { NotificationChannelsCard } from "./NotificationChannelsCard.tsx";
 import { PICTURE_ACCEPT, preparePicture } from "./picture.ts";
 import { accountSignIn, SignInCheck, signInOf, type SignIn } from "./signIn.tsx";
 
@@ -54,6 +55,7 @@ export function AccountPage() {
         <div key={user.id} className="mx-auto flex w-full max-w-[880px] flex-col gap-4 p-4 pb-10 shell:p-6">
           <ProfileCard user={user} />
           <AccessCard user={user} signIn={signIn} checking={config.isPending} />
+          <NotificationChannelsCard email={user.email} />
           <div className="grid gap-4 wide:grid-cols-2">
             <NameCard user={user} />
             <PasswordCard user={user} config={config} signIn={signIn} />

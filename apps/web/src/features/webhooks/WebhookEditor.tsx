@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import type { PublicWebhookEndpoint } from "@botyard/core";
+import type { ApprovalMode, ApprovalProfile, ApprovalTimeoutAction, PublicWebhookEndpoint } from "@botyard/core";
 import { api, errorMessage, type List } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
@@ -504,6 +504,65 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
                 )}
               </Field>
             </div>
+          </Panel>
+
+          <Panel title="Approvals">
+            {draft.targetType === "routine" ? (
+              <p className="m-0 max-w-[80ch] text-[13px] text-subtle">
+                This endpoint triggers a routine, so approval timing and timeout behavior are controlled by the target routine&rsquo;s Approvals settings.
+                Webhook-triggered routine runs automatically default to Guarded approval protection against untrusted payloads.
+              </p>
+            ) : (
+              <>
+                <p className="m-0 max-w-[80ch] text-[13px] text-subtle">
+                  Webhook payloads come from outside Botyard. Guarded mode requires your approval before running shell commands,
+                  messaging other bots, or using mutating MCP tools — even when the bot allows them in interactive chats.
+                </p>
+                <div className="grid grid-cols-1 gap-x-6 gap-y-4 min-[1000px]:grid-cols-2">
+                  <Field label="When a tool needs approval">
+                    {({ id }) => (
+                      <Select id={id} value={draft.approvalMode} onChange={(e) => set("approvalMode", e.target.value as ApprovalMode)}>
+                        <option value="pause">Pause and notify me</option>
+                        <option value="deny">Deny automatically</option>
+                      </Select>
+                    )}
+                  </Field>
+                  <Field label="Approval profile" hint="Guarded adds extra protection against prompt injection in external payloads.">
+                    {({ id, describedBy }) => (
+                      <Select id={id} aria-describedby={describedBy} value={draft.approvalProfile} onChange={(e) => set("approvalProfile", e.target.value as ApprovalProfile)}>
+                        <option value="guarded">Guarded (recommended)</option>
+                        <option value="strict">Strict (ask for all side-effecting tools)</option>
+                        <option value="bot_default">Use bot defaults</option>
+                      </Select>
+                    )}
+                  </Field>
+                  {draft.approvalMode === "pause" && (
+                    <>
+                      <Field label="Wait for approval up to" error={err("approvalTtlSeconds")}>
+                        {({ id, describedBy, invalid }) => (
+                          <DurationInput
+                            id={id}
+                            describedBy={describedBy}
+                            invalid={invalid}
+                            units={["minutes", "hours", "days"]}
+                            value={draft.approvalTtlSeconds}
+                            onChange={(v) => set("approvalTtlSeconds", v)}
+                          />
+                        )}
+                      </Field>
+                      <Field label="When approval expires">
+                        {({ id }) => (
+                          <Select id={id} value={draft.approvalTimeoutAction} onChange={(e) => set("approvalTimeoutAction", e.target.value as ApprovalTimeoutAction)}>
+                            <option value="fail">Fail the delivery</option>
+                            <option value="continue">Deny the tool and continue</option>
+                          </Select>
+                        )}
+                      </Field>
+                    </>
+                  )}
+                </div>
+              </>
+            )}
           </Panel>
 
           {(save.error || (showErrors && Object.keys(errors).length > 0)) && (

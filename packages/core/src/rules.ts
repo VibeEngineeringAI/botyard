@@ -17,6 +17,26 @@ export const BOT_ARCHIVE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 /** Routine and webhook run conversations are deleted, with their messages, this long after their last activity. */
 export const RUN_CONVERSATION_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
+/** Approval pause defaults and caps for background runs (routines and webhooks). */
+export const DEFAULT_APPROVAL_TTL_SECONDS = 24 * 60 * 60;
+export const MIN_APPROVAL_TTL_SECONDS = 5 * 60;
+export const MAX_APPROVAL_TTL_SECONDS = 7 * 24 * 60 * 60;
+export const DEFAULT_APPROVAL_TTL_MS = DEFAULT_APPROVAL_TTL_SECONDS * 1000;
+export const MAX_RUN_APPROVAL_PAUSES = 5;
+export const MAX_PENDING_APPROVALS_PER_ROUTINE = 5;
+
+/** Deterministic JSON serialization with sorted object keys and undefined properties omitted. */
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
 /** True while a bot is archived (whether or not the purge has run yet). */
 export function isArchived(bot: { archived?: Bot["archived"] }): boolean {
   return bot.archived !== undefined;

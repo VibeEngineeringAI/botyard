@@ -2,16 +2,35 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
   ConditionFailedError, KEY_PATTERN, RoutineRun, expandTemplate, keys, newId,
-  type Doc, type Job, type Routine, type RoutineTriggerRequest,
+  type ApprovalSource, type Doc, type Job, type ResumeDispatchOutcome, type Routine, type RoutineTriggerRequest, type TransactOp,
 } from "@botyard/core";
 import { HttpError, need, notFound, type AppContext } from "../../context.ts";
 import { update } from "../../lib/http.ts";
+import { flushPendingResume, resolveApprovalTtlMs, settleResumingApproval } from "../chat/approvals.ts";
 import { creatorRefusal } from "../webhooks/owners.ts";
 
 const retention = 90 * 86_400_000;
 const WAIT_FALLBACK_POLL_MS = 2500;
-export type StoredRun = RoutineRun & { name: string; prompt: string; payload?: unknown; payloadKey?: string; summaryPending?: boolean };
-type RunJob = { routineId: string; runId: string; reservationId: string };
+export type StoredRun = RoutineRun & {
+  name: string;
+  prompt: string;
+  payload?: unknown;
+  payloadKey?: string;
+  summaryPending?: boolean;
+  currentJobId?: string;
+  lastGeneration?: number;
+  /** Generation of the latest resumed execution attempt, preventing silent replay of approved side effects on retry. */
+  resumeStartedGen?: number;
+  webhookSource?: Extract<ApprovalSource, { kind: "webhook" }>;
+};
+type RunJob = {
+  routineId: string;
+  runId: string;
+  reservationId: string;
+  resume?: { generation: number; conversationId: string; messageId: string };
+};
+export type ActiveRunEntry = { runId: string; status: "queued" | "running" | "awaiting_approval"; queuedAt: number };
+export type ActiveRunsDoc = { runs: ActiveRunEntry[] };
 
 function marker(key: string, digest: string) {
   // Keep ordinary occurrence keys readable, including scheduler and delivery keys.
@@ -35,6 +54,57 @@ async function getRun(ctx: AppContext, routineId: string, runId: string) {
   return doc;
 }
 
+/** Tracks every non-terminal run of a routine inside `routine#<routineId>` `sk: "active"`. */
+async function syncActiveRun(ctx: AppContext, routineId: string, run: Pick<RoutineRun, "id" | "status" | "queuedAt">): Promise<void> {
+  const pk = keys.routineRuns(routineId);
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const doc = await ctx.docs.get<ActiveRunsDoc>(pk, keys.routineActive);
+    const current = doc?.data.runs ?? [];
+    const filtered = current.filter((entry) => entry.runId !== run.id);
+    const nextRuns: ActiveRunEntry[] = terminal(run)
+      ? filtered
+      : [...filtered, { runId: run.id, status: run.status as ActiveRunEntry["status"], queuedAt: run.queuedAt }];
+    try {
+      await ctx.docs.put(pk, keys.routineActive, { runs: nextRuns } satisfies ActiveRunsDoc, {
+        condition: doc ? { version: doc.version } : "absent",
+      });
+      return;
+    } catch (error) {
+      if (!(error instanceof ConditionFailedError)) throw error;
+    }
+  }
+}
+
+/** Reads and prunes live (non-terminal) active runs for `routineId` for overlap policy decisions. */
+export async function listActiveRuns(ctx: AppContext, routineId: string): Promise<StoredRun[]> {
+  const pk = keys.routineRuns(routineId);
+  const doc = await ctx.docs.get<ActiveRunsDoc>(pk, keys.routineActive);
+  if (!doc?.data.runs.length) return [];
+  const live: StoredRun[] = [];
+  const pruned: ActiveRunEntry[] = [];
+  let dirty = false;
+  for (const entry of doc.data.runs) {
+    const runDoc = await ctx.docs.get<StoredRun>(pk, keys.routineRun(entry.runId));
+    if (!runDoc || terminal(runDoc.data)) {
+      dirty = true;
+      continue;
+    }
+    live.push(runDoc.data);
+    pruned.push({
+      runId: runDoc.data.id,
+      status: runDoc.data.status as ActiveRunEntry["status"],
+      queuedAt: runDoc.data.queuedAt,
+    });
+    if (runDoc.data.status !== entry.status) dirty = true;
+  }
+  if (dirty) {
+    await ctx.docs.put(pk, keys.routineActive, { runs: pruned } satisfies ActiveRunsDoc, {
+      condition: { version: doc.version },
+    }).catch(() => undefined);
+  }
+  return live;
+}
+
 // Both the caller and a worker can finish admission. A visible run therefore
 // always has a durable queue job, even if the caller dies between stores.
 async function admit(ctx: AppContext, job: RunJob) {
@@ -45,11 +115,18 @@ async function admit(ctx: AppContext, job: RunJob) {
     const digest = job.reservationId.slice("pending#".length);
     const expiresAt = run.queuedAt + retention;
     try {
-      await ctx.docs.transact(pk, [
+      const activeDoc = await ctx.docs.get<ActiveRunsDoc>(pk, keys.routineActive);
+      const nextActive: ActiveRunEntry[] = [
+        ...(activeDoc?.data.runs ?? []).filter((e) => e.runId !== run.id),
+        { runId: run.id, status: "queued", queuedAt: run.queuedAt },
+      ];
+      const ops: TransactOp[] = [
         { type: "put", sk: marker(run.dedupeKey, digest), data: { runId: run.id }, condition: "absent", expiresAt },
         { type: "put", sk: keys.routineRun(run.id), data: run, condition: "absent", expiresAt },
         { type: "delete", sk: reservation.sk, condition: { version: reservation.version } },
-      ]);
+        { type: "put", sk: keys.routineActive, data: { runs: nextActive } satisfies ActiveRunsDoc, condition: activeDoc ? { version: activeDoc.version } : "absent" },
+      ];
+      await ctx.docs.transact(pk, ops);
       publish(ctx, run);
     } catch (error) {
       if (!(error instanceof ConditionFailedError)) throw error;
@@ -75,6 +152,8 @@ export function createRuns(ctx: AppContext) {
         }
         if (terminal(doc.data)) await summarize(ctx, doc);
         else if (!(await recover(ctx, doc))) await finish(ctx, doc, { status: "failed", error: failureText(error) });
+        const resume = (job.payload as RunJob).resume;
+        if (resume) await settleResumingApproval(ctx, resume.conversationId, resume.generation);
       },
     });
     return queue;
@@ -121,6 +200,8 @@ export function createRuns(ctx: AppContext) {
     const candidate: StoredRun = {
       id, routineId, botId: routine.botId, status: "queued", trigger: request.trigger,
       dedupeKey: request.dedupeKey, queuedAt, name: routine.name, prompt: routine.prompt,
+      currentJobId: id,
+      ...(request.webhookSource ? { webhookSource: request.webhookSource } : {}),
     };
     if (request.trigger === "webhook" && request.payload !== undefined) {
       const bytes = Buffer.from(JSON.stringify(request.payload));
@@ -161,9 +242,9 @@ export function createRuns(ctx: AppContext) {
    *   it waits for a worker; on its last attempt the queue fails it when it next looks.
    * - The job failed: so did the run.
    */
-  async function present(run: RoutineRun): Promise<RoutineRun> {
-    if (terminal(run)) return run;
-    const job = await need(ctx, "queue").get("routines", run.id);
+  async function present(run: RoutineRun, currentJobId?: string): Promise<RoutineRun> {
+    if (terminal(run) || run.status === "awaiting_approval") return run;
+    const job = await need(ctx, "queue").get("routines", currentJobId ?? run.id);
     if (!job) return run;
     const failed = (fallback: string): RoutineRun => ({ ...run, status: "failed", error: run.error ?? job.lastError ?? fallback });
     if (job.status === "failed") return failed("The run stopped without recording a result.");
@@ -176,9 +257,8 @@ export function createRuns(ctx: AppContext) {
   }
 
   /**
-   * Ends a run whose queue job ended or expired without recording an outcome.
-   * The queue now retries its failure handler, so this repairs runs left
-   * running by older versions. A failed repair is logged and the run shown as it is.
+   * Ends a run whose queue job ended or expired without recording an outcome,
+   * and reconciles paused `awaiting_approval` runs against their authoritative conversation state.
    */
   async function reconcile(doc: Doc<StoredRun>): Promise<StoredRun> {
     try {
@@ -187,8 +267,24 @@ export function createRuns(ctx: AppContext) {
         if (doc.data.summaryPending) await summarize(ctx, doc);
         return doc.data;
       }
-      const job = await need(ctx, "queue").get("routines", doc.data.id);
+      if (doc.data.status === "awaiting_approval") {
+        // Intentionally parked with no active routine job: reconcile against conv#<id> approval#state
+        // (flushes stuck resume/fail outboxes and expires overdue approvals).
+        if (doc.data.conversationId) {
+          await ctx.services.approvals?.reconcileConversation(doc.data.conversationId);
+        }
+        return (await getRun(ctx, doc.data.routineId, doc.data.id)).data;
+      }
+      const jobId = doc.data.currentJobId ?? doc.data.id;
+      const job = await need(ctx, "queue").get("routines", jobId);
       if (job && (job.status === "queued" || job.status === "running")) return doc.data;
+      // Check whether the conversation already paused before the run status caught up.
+      if (doc.data.conversationId) {
+        await ctx.services.approvals?.reconcileConversation(doc.data.conversationId);
+        const latest = await getRun(ctx, doc.data.routineId, doc.data.id);
+        if (latest.data.status === "awaiting_approval" || terminal(latest.data)) return latest.data;
+        doc = latest;
+      }
       if (!(await recover(ctx, doc))) {
         await finish(ctx, doc, { status: "failed", error: job?.lastError ?? "The run stopped without recording a result." });
       }
@@ -200,8 +296,149 @@ export function createRuns(ctx: AppContext) {
     return (await getRun(ctx, doc.data.routineId, doc.data.id)).data;
   }
 
+  /** Idempotently queues a deterministic resume job for a paused run at `generation`. */
+  async function resumeRun(
+    routineId: string,
+    runId: string,
+    resume: { generation: number; conversationId: string; messageId: string },
+  ): Promise<ResumeDispatchOutcome> {
+    const queue = startWorker();
+    const pk = keys.routineRuns(routineId);
+    const sk = keys.routineRun(runId);
+    const jobId = `${runId}.resume.${resume.generation}`;
+    let shouldEnqueue = false;
+    let reservationId = "";
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const doc = await ctx.docs.get<StoredRun>(pk, sk);
+      if (!doc || terminal(doc.data)) return "terminal";
+      const currentGen = doc.data.approval?.generation ?? doc.data.lastGeneration ?? 0;
+      if (doc.data.status === "queued" && doc.data.currentJobId === jobId) {
+        shouldEnqueue = true;
+        reservationId = `pending#${createHash("sha256").update(doc.data.dedupeKey).digest("hex")}`;
+        break;
+      }
+      if (
+        (doc.data.status === "running" && (doc.data.currentJobId === jobId || (doc.data.resumeStartedGen ?? 0) >= resume.generation)) ||
+        currentGen > resume.generation
+      ) {
+        return "already_active";
+      }
+      // The job that paused has not parked the run at this generation yet: ask the caller to keep its outbox.
+      if (doc.data.status !== "awaiting_approval" || currentGen !== resume.generation) return "retry";
+      const next: StoredRun = {
+        ...doc.data,
+        status: "queued",
+        conversationId: resume.conversationId,
+        currentJobId: jobId,
+        lastGeneration: resume.generation,
+      };
+      delete next.approval;
+      delete next.error;
+      try {
+        await ctx.docs.put(pk, sk, next, { condition: { version: doc.version }, expiresAt: doc.expiresAt });
+        await syncActiveRun(ctx, routineId, next);
+        publish(ctx, next);
+        shouldEnqueue = true;
+        reservationId = `pending#${createHash("sha256").update(doc.data.dedupeKey).digest("hex")}`;
+        break;
+      } catch (error) {
+        if (!(error instanceof ConditionFailedError)) throw error;
+      }
+    }
+    if (!shouldEnqueue) return "already_active";
+    await queue.enqueue<RunJob>(
+      "routines",
+      { routineId, runId, reservationId, resume },
+      { id: jobId, maxAttempts: 2 },
+    );
+    return "dispatched";
+  }
+
+  /** Idempotently fails a paused run at `generation` (expiry, cancel, or resource deletion). */
+  async function failPausedRun(
+    routineId: string,
+    runId: string,
+    failure: { generation: number; error: string },
+  ): Promise<boolean> {
+    const pk = keys.routineRuns(routineId);
+    const sk = keys.routineRun(runId);
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const doc = await ctx.docs.get<StoredRun>(pk, sk);
+      if (!doc || terminal(doc.data)) return false;
+      if (doc.data.status !== "awaiting_approval") return false;
+      const currentGen = doc.data.approval?.generation ?? doc.data.lastGeneration ?? 0;
+      if (currentGen > failure.generation) return false;
+      const next: StoredRun = {
+        ...doc.data,
+        status: "failed",
+        error: failure.error.slice(0, 2000),
+        finishedAt: ctx.now(),
+        lastGeneration: Math.max(currentGen, failure.generation),
+        summaryPending: true,
+      };
+      delete next.approval;
+      delete next.currentJobId;
+      try {
+        const finished = await ctx.docs.put(pk, sk, next, { condition: { version: doc.version }, expiresAt: doc.expiresAt });
+        await syncActiveRun(ctx, routineId, next);
+        publish(ctx, next);
+        await summarize(ctx, finished);
+        return true;
+      } catch (error) {
+        if (!(error instanceof ConditionFailedError)) throw error;
+      }
+    }
+    return false;
+  }
+
+  /** Idempotently repairs the `awaiting_approval` projection on a routine run. */
+  async function syncPausedRun(
+    routineId: string,
+    runId: string,
+    pending: { generation: number; conversationId: string; messageId: string; requestedAt: number; expiresAt: number; pendingCount: number },
+  ): Promise<boolean> {
+    const pk = keys.routineRuns(routineId);
+    const sk = keys.routineRun(runId);
+    const resumeJobId = `${runId}.resume.${pending.generation}`;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const doc = await ctx.docs.get<StoredRun>(pk, sk);
+      if (!doc || terminal(doc.data)) return false;
+      const currentGen = doc.data.approval?.generation ?? doc.data.lastGeneration ?? 0;
+      if (currentGen > pending.generation) return false;
+      // Never repark a run that already accepted or started resuming this generation (in any status).
+      if (doc.data.currentJobId === resumeJobId || (doc.data.resumeStartedGen ?? 0) >= pending.generation) return false;
+      const next: StoredRun = {
+        ...doc.data,
+        status: "awaiting_approval",
+        conversationId: pending.conversationId,
+        lastGeneration: pending.generation,
+        approval: {
+          messageId: pending.messageId,
+          requestedAt: pending.requestedAt,
+          expiresAt: pending.expiresAt,
+          pendingCount: pending.pendingCount,
+          generation: pending.generation,
+        },
+      };
+      delete next.currentJobId;
+      delete next.error;
+      try {
+        await ctx.docs.put(pk, sk, next, { condition: { version: doc.version }, expiresAt: doc.expiresAt });
+        await syncActiveRun(ctx, routineId, next);
+        if (doc.data.status !== "awaiting_approval" || doc.data.approval?.pendingCount !== pending.pendingCount) {
+          publish(ctx, next);
+        }
+        return true;
+      } catch (error) {
+        if (!(error instanceof ConditionFailedError)) throw error;
+      }
+    }
+    return false;
+  }
+
   return {
-    submit, startWorker, present, reconcile, stop: async () => { await worker?.stop(); },
+    submit, startWorker, present, reconcile, resumeRun, failPausedRun, syncPausedRun,
+    stop: async () => { await worker?.stop(); },
     async trigger(id: string, request: RoutineTriggerRequest, scheduledVersion?: number) {
       const { data, version } = await getRoutine(ctx, id);
       if (scheduledVersion !== undefined && scheduledVersion !== version) throw new ConditionFailedError();
@@ -212,7 +449,10 @@ export function createRuns(ctx: AppContext) {
       const doc = await ctx.docs.get<StoredRun>(keys.routineRuns(id), keys.routineRun(runId));
       return doc ? RoutineRun.parse(doc.data) : null;
     },
-    async waitFor(id: string, runId: string, timeoutMs = 600_000, signal?: AbortSignal) {
+    async waitFor(id: string, runId: string, timeoutMs = 600_000, signal?: AbortSignal, options?: { stopOnApproval?: boolean }) {
+      const stopOnApproval = Boolean(options?.stopOnApproval);
+      const isDone = (status: RoutineRun["status"]) =>
+        status === "succeeded" || status === "failed" || (stopOnApproval && status === "awaiting_approval");
       const throwIfAborted = () => {
         if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
         if (ctx.shutdownSignal.aborted) {
@@ -227,7 +467,7 @@ export function createRuns(ctx: AppContext) {
           event.type === "routine.run" &&
           event.routineId === id &&
           event.runId === runId &&
-          (event.status === "succeeded" || event.status === "failed")
+          isDone(event.status)
         ) {
           pendingEvent = true;
           const notify = woke;
@@ -241,7 +481,7 @@ export function createRuns(ctx: AppContext) {
           throwIfAborted();
           pendingEvent = false;
           const { data } = await getRun(ctx, id, runId);
-          if (terminal(data)) return RoutineRun.parse(data);
+          if (isDone(data.status)) return RoutineRun.parse(data);
           const remaining = deadline - performance.now();
           if (remaining <= 0) throw new HttpError(504, "timeout", "Timed out waiting for the routine run.");
           if (pendingEvent) continue;
@@ -280,7 +520,7 @@ export function createRuns(ctx: AppContext) {
   };
 }
 
-function terminal(run: RoutineRun) {
+function terminal(run: Pick<RoutineRun, "status">) {
   return run.status === "succeeded" || run.status === "failed";
 }
 
@@ -324,11 +564,12 @@ const SavedAnswer = z.object({ conversationId: z.string(), resultPreview: z.stri
 
 async function record(ctx: AppContext, doc: Doc<StoredRun>, outcome: Outcome, finishedAt: number) {
   // A retry that succeeds drops the earlier attempt's error.
-  const { error: _earlier, ...rest } = doc.data;
-  const run = { ...(outcome.status === "succeeded" ? rest : doc.data), ...outcome, finishedAt, summaryPending: true };
+  const { error: _earlier, approval: _approval, currentJobId: _jobId, ...rest } = doc.data;
+  const run: StoredRun = { ...(outcome.status === "succeeded" ? rest : { ...doc.data, approval: undefined, currentJobId: undefined }), ...outcome, finishedAt, summaryPending: true };
   // A reclaimed job owns a newer version. Its predecessor cannot overwrite it.
   try {
     const finished = await ctx.docs.put(doc.pk, doc.sk, run, { condition: { version: doc.version }, expiresAt: doc.expiresAt });
+    await syncActiveRun(ctx, run.routineId, run);
     publish(ctx, run);
     return finished;
   } catch (error) {
@@ -412,25 +653,67 @@ async function awaitRetry(ctx: AppContext, doc: Doc<StoredRun>, error: unknown) 
   publish(ctx, run);
 }
 
+/** Fails the run; a resumed run also releases its `resuming` approval so later pauses are not blocked. */
+async function failResumed(ctx: AppContext, doc: Doc<StoredRun>, resume: RunJob["resume"], error: string) {
+  await finish(ctx, doc, { status: "failed", error });
+  if (resume) await settleResumingApproval(ctx, resume.conversationId, resume.generation);
+}
+
 async function execute(ctx: AppContext, job: Job<RunJob>, signal?: AbortSignal) {
-  const doc = await admit(ctx, job.payload);
+  let doc = await admit(ctx, job.payload);
   if (terminal(doc.data)) return summarize(ctx, doc);
+  const resume = job.payload.resume;
+  // Stale resume redelivery fencing: exit cleanly if the run has already moved past this generation,
+  // or fail closed with unknown outcome if this resume generation already started executing tools.
+  if (resume) {
+    const currentGen = doc.data.approval?.generation ?? doc.data.lastGeneration ?? 0;
+    if (currentGen > resume.generation) return;
+    if (doc.data.status === "awaiting_approval" && currentGen === resume.generation) return;
+    if (doc.data.resumeStartedGen !== undefined && doc.data.resumeStartedGen >= resume.generation) {
+      return failResumed(ctx, doc, resume, "The previous resumed routine run has an unknown outcome.");
+    }
+  } else if (doc.data.status === "awaiting_approval") {
+    // Already parked on a pending approval from an earlier delivery.
+    return;
+  } else if (doc.data.conversationId) {
+    // Crash recovery: if an earlier attempt paused in conv#<id> before updating StoredRun, reconcile instead of re-running.
+    await ctx.services.approvals?.reconcileConversation(doc.data.conversationId);
+    doc = await getRun(ctx, doc.data.routineId, doc.data.id);
+    if (terminal(doc.data) || doc.data.status === "awaiting_approval") return;
+  }
   if (await recover(ctx, doc)) return;
   // Otherwise redelivery of a running job repeats the bot call (at least once): the earlier attempt
   // failed, or stopped before the bot answered or before its answer was saved. Every attempt, a retry
   // or a reclaim after a worker died, starts now: startedAt is this attempt's start.
   const active = await ctx.docs.put(doc.pk, doc.sk, {
-    ...doc.data, status: "running" as const, startedAt: ctx.now(),
+    ...doc.data,
+    status: "running" as const,
+    startedAt: resume ? (doc.data.startedAt ?? ctx.now()) : ctx.now(),
+    currentJobId: job.id,
+    ...(resume ? { resumeStartedGen: resume.generation } : {}),
+    approval: undefined,
   }, { condition: { version: doc.version }, expiresAt: doc.expiresAt });
   const run = active.data;
+  await syncActiveRun(ctx, run.routineId, run);
   publish(ctx, run);
   const routine = (await ctx.docs.get<Routine>(keys.workspace, keys.routine(run.routineId)))?.data;
   if (!routine) {
-    return finish(ctx, active, { status: "failed", error: "The routine was deleted before it ran." });
+    return failResumed(ctx, active, resume, "The routine was deleted before it ran.");
   }
   // The run belongs to the routine's creator; it never runs for someone whose account is deleted or disabled.
   const refusal = await creatorRefusal(ctx, routine.createdBy, "routine");
-  if (refusal) return finish(ctx, active, { status: "failed", error: refusal });
+  if (refusal) return failResumed(ctx, active, resume, refusal);
+  const canPause = (routine.approvalMode ?? "pause") === "pause" && Boolean(routine.createdBy);
+  const source: ApprovalSource = run.webhookSource ?? {
+    kind: "routine",
+    routineId: routine.id,
+    runId: run.id,
+    name: routine.name,
+    trigger: run.trigger,
+  };
+  const timeoutAction = routine.approvalTimeoutAction ?? "fail";
+  const approvalTtlMs = resolveApprovalTtlMs(ctx.config.env, routine.approvalTtlSeconds);
+  const approvalProfile = routine.approvalProfile ?? (run.trigger === "webhook" ? "guarded" : undefined);
   let result;
   try {
     let payload = run.payload;
@@ -440,9 +723,28 @@ async function execute(ctx: AppContext, job: Job<RunJob>, signal?: AbortSignal) 
       payload = JSON.parse(new TextDecoder().decode(await object.bytes()));
     }
     result = await need(ctx, "runner").run({
-      botId: run.botId, prompt: expandTemplate(run.prompt, payload),
-      trigger: { type: "routine", ref: run.id }, title: `${run.name} — ${new Date(run.queuedAt).toISOString().slice(0, 10)}`,
+      botId: run.botId,
+      ...(resume ? { conversationId: resume.conversationId, continueMessageId: resume.messageId, expectedGeneration: resume.generation } : {}),
+      prompt: resume ? "" : expandTemplate(run.prompt, payload),
+      trigger: { type: "routine", ref: run.id },
+      title: `${run.name} — ${new Date(run.queuedAt).toISOString().slice(0, 10)}`,
       ...(routine.createdBy ? { ownerId: routine.createdBy } : {}),
+      approvalMode: canPause ? "pause" : "deny",
+      approvalTtlMs,
+      ...(approvalProfile ? { approvalProfile } : {}),
+      ...(run.trigger === "webhook" || run.webhookSource ? { webhookTriggered: true } : {}),
+      ...(canPause
+        ? {
+            backgroundRun: {
+              kind: "routine" as const,
+              resourceId: run.routineId,
+              executionId: run.id,
+              source,
+              timeoutAction,
+              ...(approvalProfile ? { approvalProfile } : {}),
+            },
+          }
+        : {}),
       ...(signal ? { signal } : {}),
     });
   } catch (error) {
@@ -450,5 +752,31 @@ async function execute(ctx: AppContext, job: Job<RunJob>, signal?: AbortSignal) 
     if (job.attempts < job.maxAttempts) await awaitRetry(ctx, active, error);
     throw error;
   }
-  await finish(ctx, active, { status: "succeeded", conversationId: result.conversationId, resultPreview: result.text.slice(0, 500) });
+  if (result.pendingApproval) {
+    const p = result.pendingApproval;
+    // Delegate to the generation- and resume-fenced projection helper so a fast concurrent approval is never clobbered.
+    await ctx.services.routines?.syncPausedRun?.(run.routineId, run.id, {
+      generation: p.generation,
+      conversationId: result.conversationId,
+      messageId: p.messageId,
+      requestedAt: p.requestedAt,
+      expiresAt: p.expiresAt,
+      pendingCount: p.requests.length,
+    });
+    // An answer that arrived before the run parked left its resume outbox ("retry"): dispatch it now.
+    await flushPendingResume(ctx, result.conversationId);
+    return;
+  }
+  // If a resumed job exited cleanly as a fenced no-op, reconcile the conversation so this run never stays stuck in "running".
+  if (result.fenced) {
+    if (resume) await ctx.services.approvals?.reconcileConversation(resume.conversationId).catch(() => undefined);
+    const current = await ctx.docs.get<StoredRun>(active.pk, active.sk);
+    if (current && current.data.status === "running" && current.data.currentJobId === job.id) {
+      await finish(ctx, current, { status: "failed", error: "The approval request was cancelled or superseded before resuming." });
+    }
+    return;
+  }
+  const latest = await ctx.docs.get<StoredRun>(active.pk, active.sk);
+  if (!latest || terminal(latest.data)) return;
+  await finish(ctx, latest, { status: "succeeded", conversationId: result.conversationId, resultPreview: result.text.slice(0, 500) });
 }

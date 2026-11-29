@@ -37,7 +37,12 @@ describe("bot form model", () => {
     const input = toInput(toDraft(atlas), providers);
     // Instructions are not part of the form: nobody types them.
     const { id: _id, createdAt: _c, updatedAt: _u, instructions: _i, ...rest } = atlas;
-    expect(input).toEqual({ ...rest, connectedBots: [] });
+    expect(input).toEqual({
+      ...rest,
+      connectedBots: [],
+      approvalRules: [],
+      backgroundApprovalProfile: "bot_default",
+    });
     expect(toDraft(atlas).computer.idleMinutes).toBe("1.5");
   });
 
@@ -158,6 +163,17 @@ describe("bot form model", () => {
     expect(serverError(new ApiError(400, "invalid_request", "routing.fallbacks.1.model: Too small")).field).toBe("fallbacks.1");
     expect(serverError(new ApiError(400, "invalid_request", "Provider prv_x does not exist."))).toEqual({ message: "Provider prv_x does not exist." });
     expect(serverError(new ApiError(400, "invalid_request", "This bot's computer already has a 4096 MiB disk, and a disk cannot be made smaller. Choose 4096 MiB or more.")).field).toBe("disk");
+  });
+
+  it("trims approval rule tool patterns and drops blank rules on save", () => {
+    const d = toDraft(atlas);
+    d.approvalRules = [
+      { id: "r1", tool: "  mcp_github__*  ", scope: "background", action: "ask", condition: { kind: "always" } },
+      { id: "r2", tool: "   ", scope: "all", action: "deny", condition: { kind: "always" } },
+    ];
+    expect(toInput(d, providers).approvalRules).toEqual([
+      { id: "r1", tool: "mcp_github__*", scope: "background", action: "ask", condition: { kind: "always" } },
+    ]);
   });
 
   it("filters models by every typed word and moves items", () => {

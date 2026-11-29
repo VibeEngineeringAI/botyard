@@ -509,6 +509,8 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     return json({ ok: true });
   }
   if (p === "/api/users") return isMember() ? forbidden() : json({ items: fixtureUsers });
+  if (p === "/api/approvals") return json({ items: [] });
+  if (p === "/api/notifications/channels") return json({ items: [] });
   if (p === "/api/events") return new Response(new ReadableStream({ start() {} }), { headers: { "Content-Type": "text/event-stream" } });
   if (p === "/api/chat" && method === "POST") {
     const sent = JSON.parse(String(init?.body ?? "{}")) as { id?: string; detached?: boolean; message?: { parts?: { text?: string }[] } };

@@ -1,9 +1,9 @@
-import { createHmac } from "node:crypto";
-import { tool, type ToolSet } from "ai";
+import { createHash, createHmac } from "node:crypto";
+import { asSchema, tool, type ToolSet } from "ai";
 import { createMCPClient, type MCPClient, type MCPClientConfig } from "@ai-sdk/mcp";
 import { Experimental_StdioMCPTransport } from "@ai-sdk/mcp/mcp-stdio";
 import { z } from "zod";
-import { computerIdForBot, CoordinatorError, differentCreators, mayMessage, type Bot, type ComputerCoordinator, type ComputerHandle, type ComputerUpdate, type InstalledMcpServer, type InstalledSkill } from "@botyard/core";
+import { canonicalJson, computerIdForBot, CoordinatorError, differentCreators, mayMessage, type Bot, type ComputerCoordinator, type ComputerHandle, type ComputerUpdate, type InstalledMcpServer, type InstalledSkill } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { toolServerFetch, type CachedMcpClient, type McpClientCache, type McpClientLease } from "../marketplace/toolservers.ts";
 
@@ -510,7 +510,15 @@ export async function connectMcp(
         }
         const containsCredential = credentialCheck(server);
         const prefix = `mcp_${slug(server.name)}__`;
-        for (const [name, definition] of Object.entries(serverTools)) {
+        // Resolve every tool's schema BEFORE touching the shared `bindings`/`collisions` maps
+        // so concurrent servers in Promise.all cannot race across an `await` on colliding names.
+        const resolvedSchemas = await Promise.all(
+          Object.entries(serverTools).map(async ([name, definition]) => {
+            const schema = await asSchema(definition.inputSchema).jsonSchema;
+            return [name, definition, createHash("sha256").update(canonicalJson(schema)).digest("hex")] as const;
+          }),
+        );
+        for (const [name, definition, schemaSha256] of resolvedSchemas) {
           if (containsCredential([name, definition])) continue;
           const toolName = `${prefix}${name.replace(/[^A-Za-z0-9_-]/g, "_")}`.slice(0, 64);
           if (collisions.has(toolName)) continue;
@@ -521,11 +529,12 @@ export async function connectMcp(
             notes.push(`The tool ${toolName} is unavailable because multiple installed tools use that name.`);
             continue;
           }
-          // Keep the endpoint, command and expanded credentials out of the stored approval.
+          // Keep the endpoint, command and expanded credentials out of the stored approval,
+          // and bind the tool's inputSchema digest so silent remote schema drift invalidates approval.
           const target = spec.transport === "http"
             ? [spec.url, Object.entries(spec.headers).sort()]
             : [spec.command, spec.args, Object.entries(spec.env).sort()];
-          bindings.set(toolName, createHmac("sha256", ctx.config.secretKey).update(JSON.stringify([server.itemId, name, target])).digest("hex"));
+          bindings.set(toolName, createHmac("sha256", ctx.config.secretKey).update(JSON.stringify([server.itemId, name, target, schemaSha256])).digest("hex"));
           const execute = definition.execute!;
           tools[toolName] = {
             ...definition,

@@ -133,7 +133,9 @@
  *   GET    /api/conversations/:id/files/:fileId      -> the file a bot shared with computer_share_file, always as an attachment
  *                                                       (conversation readers; honours one `Range`, 206/416; 404 if missing or inaccessible)
  *   POST   /api/chat                 ChatRequest     -> AI SDK UI message stream (what `useChat` + DefaultChatTransport consume)
+ *   GET    /api/approvals                            -> { items: PendingApprovalItem[] }   (pending approvals and human takeovers visible to the caller)
  *   POST   /api/conversations/:id/approvals ApprovalInput -> { ok: true }   (answers a pending tool approval)
+ *   POST   /api/conversations/:id/approvals/cancel ApprovalCancelInput -> { ok: true }   (cancels a paused background run's pending action)
  *   POST   /api/conversations/:id/stop               -> { stopped: boolean }              (participants; stops the turn running in the conversation, from any
  *                                                                                          device and on whichever server process runs it; false when none is.
  *                                                                                          Closing the chat stream's connection does not stop a turn.)
@@ -235,6 +237,14 @@
  *   GET    /api/installs/:itemId/grants              -> InstallGrants   (what puts it on bots and what DELETE would do; type lives in the marketplace module for now)
  *   DELETE /api/installs/:itemId                     -> { ok: true }
  *   GET    /api/bots/:id/capabilities                -> { skills: { itemId, name, description }[], mcpServers: { itemId, name, transport }[] }
+ *
+ * [notifications]   (every route acts on the signed-in person's own notification channels)
+ *   GET    /api/notifications/channels               -> { items: PublicNotificationChannel[] }
+ *   POST   /api/notifications/channels NotificationChannelInput -> PublicNotificationChannel
+ *   PATCH  /api/notifications/channels/:id NotificationChannelPatch -> PublicNotificationChannel
+ *   DELETE /api/notifications/channels/:id           -> { ok: true }
+ *   POST   /api/notifications/channels/:id/test      -> { ok: boolean, message: string }
+ *   GET    /api/notifications/vapid-key              -> { publicKey: string }
  */
 import { z } from "zod";
 import {
@@ -242,6 +252,8 @@ import {
   Conversation,
   LibraryFile,
   MarketplaceItem,
+  NotificationChannelKind,
+  NotificationWebhookFormat,
   Provider,
   Routine,
   WebhookEndpoint,
@@ -378,6 +390,8 @@ export const ApprovalInput = z.object({
   toolCallId: z.string(),
   /** Ties the decision to the approval request shown on screen, so it cannot be applied to a different call. */
   approvalId: z.string().optional(),
+  /** Optional truncated HMAC pin displayed on screen; verified with timingSafeEqual when supplied. */
+  approvalHash: z.string().min(1).max(64).optional(),
   approved: z.boolean(),
   reason: z.string().optional(),
 });
@@ -416,7 +430,23 @@ export const BrowserInputRequest = z.object({
 });
 export type BrowserInputRequest = z.infer<typeof BrowserInputRequest>;
 
-export const RoutineInput = Routine.pick({ name: true, botId: true, prompt: true, trigger: true, enabled: true }).partial({ enabled: true });
+export const ApprovalCancelInput = z.object({
+  reason: z.string().max(300).optional(),
+});
+export type ApprovalCancelInput = z.infer<typeof ApprovalCancelInput>;
+
+export const RoutineInput = Routine.pick({
+  name: true,
+  botId: true,
+  prompt: true,
+  trigger: true,
+  enabled: true,
+  approvalMode: true,
+  approvalTtlSeconds: true,
+  approvalTimeoutAction: true,
+  approvalProfile: true,
+  overlapPolicy: true,
+}).partial({ enabled: true });
 export type RoutineInput = z.input<typeof RoutineInput>;
 export const RoutinePatch = RoutineInput.partial();
 export type RoutinePatch = z.input<typeof RoutinePatch>;
@@ -428,6 +458,10 @@ export const WebhookInput = WebhookEndpoint.pick({
   target: true,
   enabled: true,
   maxAttempts: true,
+  approvalMode: true,
+  approvalTtlSeconds: true,
+  approvalTimeoutAction: true,
+  approvalProfile: true,
 })
   .partial({ signature: true, idempotency: true, enabled: true, maxAttempts: true })
   .extend({
@@ -437,6 +471,38 @@ export const WebhookInput = WebhookEndpoint.pick({
 export type WebhookInput = z.input<typeof WebhookInput>;
 export const WebhookPatch = WebhookInput.partial();
 export type WebhookPatch = z.input<typeof WebhookPatch>;
+
+export const PushSubscriptionInput = z.object({
+  endpoint: z.string().url().max(2000),
+  keys: z.object({
+    p256dh: z.string().min(1).max(300),
+    auth: z.string().min(1).max(300),
+  }),
+});
+export type PushSubscriptionInput = z.infer<typeof PushSubscriptionInput>;
+
+export const NotificationChannelInput = z.object({
+  name: z.string().trim().min(1).max(80),
+  kind: NotificationChannelKind,
+  enabled: z.boolean().optional(),
+  graceDelaySeconds: z.number().int().min(0).max(300).optional(),
+  webhookFormat: NotificationWebhookFormat.optional(),
+  url: z.string().url().max(2000).optional(),
+  secret: z.string().min(1).max(500).optional(),
+  pushSubscription: PushSubscriptionInput.optional(),
+});
+export type NotificationChannelInput = z.input<typeof NotificationChannelInput>;
+
+export const NotificationChannelPatch = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  enabled: z.boolean().optional(),
+  graceDelaySeconds: z.number().int().min(0).max(300).optional(),
+  webhookFormat: NotificationWebhookFormat.optional(),
+  url: z.string().url().max(2000).optional(),
+  secret: z.string().min(1).max(500).nullable().optional(),
+  pushSubscription: PushSubscriptionInput.optional(),
+});
+export type NotificationChannelPatch = z.input<typeof NotificationChannelPatch>;
 
 /**
  * Response of POST /hooks/:endpointId.

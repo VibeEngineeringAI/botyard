@@ -45,6 +45,17 @@ export const qk = {
     turn: (id: string) => ["conversations", "turn", id] as const,
   },
 
+  approvals: {
+    all: ["approvals"] as const,
+    list: ["approvals", "list"] as const,
+  },
+
+  notifications: {
+    all: ["notifications"] as const,
+    channels: ["notifications", "channels"] as const,
+    vapid: ["notifications", "vapid"] as const,
+  },
+
   computers: {
     all: ["computers"] as const,
     list: ["computers", "list"] as const,
