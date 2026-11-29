@@ -2,6 +2,7 @@ import type { Hono } from "hono";
 import type {
   BotCapabilities,
   WorkspaceMarketplace,
+  Library,
   BotRunner,
   Compactor,
   ComputerCoordinator,
@@ -42,6 +43,7 @@ export interface Services {
   runner?: BotRunner;
   capabilities?: BotCapabilities;
   marketplace?: WorkspaceMarketplace;
+  library?: Library;
   queue?: JobQueue;
   routines?: RoutineRunner;
   models?: ModelDirectory;

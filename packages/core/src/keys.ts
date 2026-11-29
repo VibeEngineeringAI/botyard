@@ -61,6 +61,9 @@
  * catalog                    item#<itemId>               MarketplaceItem
  * ws#default                 install#<itemId>            Install
  * ws#default                 custom-item#<itemId>        CustomItemRecord: a tool server a bot added to the catalog from a chat
+ * library#<ownerId>          file#<fileId>               LibraryFile
+ * library#<ownerId>          usage                       { bytes, files }: the owner's total, kept in step with the files (quota)
+ * library#sweep              due#<expiresAt>#<ownerId>#<fileId>   index of unpinned files by expiry, for the retention sweep
  * queue#<name>               job#<jobId>                 Job
  * queue#<name>               due#<availableAt>#<jobId>   index of jobs waiting to run
  *
@@ -69,6 +72,7 @@
  * webhooks/<endpointId>/<deliveryId>/body          raw webhook body (deleted once processed)
  * routines/<routineId>/<runId>/payload.json        large routine payload
  * skills/<itemId>/<version>/<path>                 installed skill files
+ * library/<ownerId>/<fileId>                       Library file bytes
  * marketplace/<itemId>/<version>/item.json         snapshot of an installed item
  * chat/<conversationId>/parts/<id>                 message parts too large for a document
  * pictures/<userId>/<pictureId>                    a person's profile picture
@@ -193,6 +197,13 @@ export const keys = {
   catalog: "catalog",
   catalogItem: (id: string) => `item#${id}`,
   install: (itemId: string) => `install#${itemId}`,
+  /** A person's Library (partition). */
+  library: (ownerId: string) => `library#${ownerId}`,
+  libraryFile: (fileId: string) => `file#${fileId}`,
+  libraryUsage: "usage",
+  librarySweep: "library#sweep",
+  libraryDue: (expiresAt: number, ownerId: string, fileId: string) => `due#${String(expiresAt).padStart(15, "0")}#${ownerId}#${fileId}`,
+  libraryObject: (ownerId: string, fileId: string) => `library/${ownerId}/${fileId}`,
   /** A Marketplace item added from a chat (workspace partition). */
   customItem: (itemId: string) => `custom-item#${itemId}`,
   queue: (name: string) => `queue#${name}`,

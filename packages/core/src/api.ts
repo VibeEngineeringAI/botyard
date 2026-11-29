@@ -204,6 +204,18 @@
  *          a tag naming no failure of this delivery is 412)
  *   POST   /hooks/:endpointId                        -> WebhookAck   (public ingest; no API token)
  *
+ * [library]   (every route acts on the signed-in person's own Library; nobody else's, admins included)
+ *   GET    /api/library                              -> { items: LibraryFile[], cursor? }   (newest first; ?q= filters by name)
+ *   GET    /api/library/usage                        -> LibraryUsage
+ *   POST   /api/library?name=<file name>             raw body, Content-Type kept -> LibraryFile   (201; 413 `too_large`, 507 `quota_exceeded`)
+ *   GET    /api/library/:id                          -> LibraryFile
+ *   GET    /api/library/:id/content                  -> the bytes (Range supported; Content-Disposition attachment)
+ *   PATCH  /api/library/:id          LibraryPatch    -> LibraryFile   (rename, pin or unpin; unpinning sets a fresh expiry)
+ *   DELETE /api/library/:id                          -> { ok: true }
+ *   POST   /api/library/:id/send     LibrarySend     -> LibrarySendResult   (403 `forbidden` for a destination the person may not use;
+ *                                                       409 `exists` when the target file is already there; 400 `invalid_folder`)
+ *   GET    /api/destinations                         -> { items: PublicDestination[] }   (those the person may send to)
+ *
  * [marketplace]
  *   GET    /api/marketplace/items                    -> { items: MarketplaceItemSummary[] }   (?type, ?q, ?category)
  *   GET    /api/marketplace/items/:id                -> MarketplaceItem & { install?: PublicInstall }
@@ -220,6 +232,7 @@ import { z } from "zod";
 import {
   Bot,
   Conversation,
+  LibraryFile,
   MarketplaceItem,
   Provider,
   Routine,
@@ -423,6 +436,31 @@ export interface RegistryReport {
   shadowed: number;
   error?: string;
   problems: string[];
+}
+
+export const LibraryPatch = z.object({
+  name: LibraryFile.shape.name.optional(),
+  pinned: z.boolean().optional(),
+});
+export type LibraryPatch = z.infer<typeof LibraryPatch>;
+
+export const LibrarySend = z.object({
+  destination: z.string().min(1),
+  /** One of the destination's `folders`, or (when it allows `subfolders`) a path below one. Omit for its root. */
+  folder: z.string().max(500).optional(),
+  /** File name at the destination. Default: the Library file's name. */
+  name: LibraryFile.shape.name.optional(),
+});
+export type LibrarySend = z.infer<typeof LibrarySend>;
+
+export interface LibraryUsage {
+  bytes: number;
+  files: number;
+  quotaBytes: number;
+  /** Largest single file accepted, in bytes. */
+  maxFileBytes: number;
+  /** Days an unpinned file is kept. */
+  retentionDays: number;
 }
 
 /** Who added a tool server from a chat (items with `source: "workspace:chat"`). */

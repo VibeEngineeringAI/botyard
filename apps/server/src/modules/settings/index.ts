@@ -136,6 +136,8 @@ export function eventFilter(ctx: AppContext, viewer: Viewer): (event: WorkspaceE
     if (event.type === "routine.changed" || event.type === "routine.run") return safely(() => ownedBy(keys.routine(event.routineId)));
     if (event.type === "webhook.delivery") return safely(() => ownedBy(keys.hook(event.endpointId)));
     if (event.type === "inbox.read") return event.userId === viewer.userId;
+    // A Library is private to its owner, admins included.
+    if (event.type === "library.changed") return event.ownerId === viewer.userId;
     if (!CONVERSATION_EVENTS.has(event.type)) return true;
     const conversationId = (event as { conversationId: string }).conversationId;
     return safely(() => cache.get(`conv:${conversationId}`, viewerKey, async () => {

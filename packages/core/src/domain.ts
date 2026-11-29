@@ -688,6 +688,89 @@ export const Install = z.object({
 export type Install = z.infer<typeof Install>;
 export type PublicInstall = Omit<Install, "secretsEnc"> & { secretNames: string[] };
 
+// --- Library -----------------------------------------------------------------
+
+/** Where a Library file came from. */
+export const LibraryFileSource = z.discriminatedUnion("type", [
+  /** Saved by a bot from its computer. */
+  z.object({ type: z.literal("computer"), botId: z.string(), path: z.string() }),
+  /** Uploaded by the person on the web. */
+  z.object({ type: z.literal("upload") }),
+]);
+export type LibraryFileSource = z.infer<typeof LibraryFileSource>;
+
+/**
+ * A file in a person's Library: bytes in the object store (`library/<ownerId>/<id>`), this record in the
+ * document store. Only its owner sees it; bots use it in that person's chats and in their routines' runs.
+ */
+export const LibraryFile = z.object({
+  id: z.string(),
+  ownerId: z.string(),
+  /** A file name, no folders: 1-255 characters, no "/" or "\\", not "." or "..". */
+  name: z.string().min(1).max(255),
+  contentType: z.string(),
+  bytes: z.number().int().nonnegative(),
+  /** Hex SHA-256 of the bytes. */
+  sha256: z.string(),
+  source: LibraryFileSource,
+  /** Pinned files are kept until deleted; others are deleted at `expiresAt`. */
+  pinned: z.boolean().default(false),
+  expiresAt: z.number().optional(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+export type LibraryFile = z.infer<typeof LibraryFile>;
+
+/**
+ * Somewhere Library files can be sent, configured by the server's operator (BOTYARD_DESTINATIONS, JSON array).
+ * - `folder`: a directory the server can write to (for example a media server's library folder mounted into the
+ *   server). Files land in `<path>/<folder>/<name>`, never outside it, never overwriting.
+ * - `http`: an upload endpoint. `url` may contain `{folder}` and `{name}`; header values may use `${SECRET}`
+ *   templates filled from the stored secrets of the Marketplace install `install` (so a connection's token is
+ *   reused and never leaves the server).
+ */
+export const FileDestination = z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9-]{1,62}$/),
+  name: z.string().min(1).max(80),
+  description: z.string().max(500).default(""),
+  kind: z.enum(["folder", "http"]),
+  /** Subfolders a file may be sent into, e.g. ["shows", "movies"]. Empty: only the destination's root. */
+  folders: z.array(z.string().regex(/^[A-Za-z0-9 _.-]+(\/[A-Za-z0-9 _.-]+)*$/)).default([]),
+  /** May the sender also create a new subfolder below one of `folders` (e.g. "shows/Danny Go!/Season 01")? */
+  subfolders: z.boolean().default(false),
+  folder: z.object({ path: z.string().min(1) }).optional(),
+  http: z.object({
+    url: z.string().url(),
+    method: z.enum(["PUT", "POST"]).default("PUT"),
+    headers: z.record(z.string(), z.string()).default({}),
+    /** Marketplace item id whose install secrets fill `${NAME}` templates in `headers`. */
+    install: z.string().optional(),
+  }).optional(),
+  /** The Marketplace item (connection) that works with what lands here, e.g. "ferrofin-mcp". */
+  connection: z.string().optional(),
+  /** Told to the bot after a send, e.g. "Call scan_library for the Shows library so the files appear." */
+  afterSend: z.string().max(500).optional(),
+  /** Who may send here. Default: admins only. */
+  access: z.enum(["admins", "everyone"]).default("admins"),
+  /** Whether a bot's send waits for the person's approval in chat. Unattended runs are denied while it does. */
+  requireApproval: z.boolean().default(true),
+  /** Largest file accepted, in MiB. Default 20480 (20 GiB). */
+  maxFileMiB: z.number().int().min(1).default(20_480),
+});
+export type FileDestination = z.infer<typeof FileDestination>;
+/** What clients see of a destination: no paths, URLs or headers. */
+export type PublicDestination = Omit<FileDestination, "folder" | "http">;
+
+/** Where a sent file went. */
+export interface LibrarySendResult {
+  destination: string;
+  /** Path relative to the destination's root, e.g. "shows/Danny Go!/Season 01/Episode 01.mp4". */
+  path: string;
+  bytes: number;
+  /** The destination's `afterSend` hint, when it has one. */
+  next?: string;
+}
+
 // --- Live events ------------------------------------------------------------
 
 /** Pushed to clients over `GET /api/events` (server-sent events). Clients refetch what changed. */
@@ -709,6 +792,8 @@ export type WorkspaceEvent =
   | { type: "computer.event"; event: ComputerEvent }
   | { type: "routine.changed"; routineId: string }
   | { type: "routine.run"; routineId: string; runId: string; status: RoutineRun["status"] }
+  /** A Library file was added, changed or deleted. Delivered only to its owner. */
+  | { type: "library.changed"; ownerId: string; fileId: string }
   | { type: "webhook.delivery"; endpointId: string; deliveryId: string; status: WebhookDelivery["status"] | "duplicate" }
   | { type: "install.changed"; itemId: string }
   | { type: "checkpoint.created"; conversationId: string; checkpointId: string }

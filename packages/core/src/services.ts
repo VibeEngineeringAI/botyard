@@ -3,7 +3,7 @@
  * one of these and puts it on the app context; other modules depend only on
  * the interface, never on another module's files.
  */
-import type { Computer, ComputerBackup, ComputerBackups, ComputerEvent, ComputerUpdate, CoordinatorPolicy, MarketplaceItem, MarketplaceItemType, McpSpec, Message, RoutineRun, SecretSpec, WorkspaceEvent } from "./domain.ts";
+import type { Computer, ComputerBackup, ComputerBackups, ComputerEvent, ComputerUpdate, CoordinatorPolicy, LibraryFile, LibrarySendResult, MarketplaceItem, MarketplaceItemType, McpSpec, Message, PublicDestination, RoutineRun, SecretSpec, WorkspaceEvent } from "./domain.ts";
 import type { Checkpoint, CompactionSettings, ModelChoice, TaskKind, Viewer } from "./management.ts";
 import type { ObjectInfo } from "./storage.ts";
 
@@ -50,6 +50,12 @@ export interface ComputerHandle {
    * regular file, is larger than `maxBytes`, or `key` already exists. Counts as activity.
    */
   storeFile(path: string, key: string, options: StoreFileOptions): Promise<ObjectInfo>;
+  /**
+   * Writes object `key` to a new file at `path` in the computer, streaming it (any size up to `maxBytes`).
+   * Rejects when the object is missing or larger than `maxBytes`, or a file already exists at `path`.
+   * Counts as activity. Optional: providers without it cannot load large files.
+   */
+  loadFile?(key: string, path: string, options: { maxBytes: number; signal?: AbortSignal }): Promise<{ bytes: number }>;
   /** Extends the lease. Long-running holders call this well inside the lease TTL. */
   heartbeat(): Promise<void>;
   /** Gives the lease back. Safe to call twice. */
@@ -211,6 +217,22 @@ export interface WorkspaceMarketplace {
   installOnBot(itemId: string, botId: string, viewer: Viewer): Promise<InstallOnBotResult>;
   /** Why a bot's tool server at this address would be refused, resolving its name; null when it would be used. */
   toolServerProblem(url: string): Promise<string | null>;
+}
+
+// --- Library (implemented by the library module) -----------------------------
+
+/** A person's Library, for the chat tools. Every call acts for `ownerId` only. */
+export interface Library {
+  list(ownerId: string, options?: { q?: string; limit?: number }): Promise<LibraryFile[]>;
+  /** A file by id, or by exact name when exactly one of the owner's files has it; null when there is none. */
+  find(ownerId: string, ref: string): Promise<LibraryFile | null>;
+  /** Copies a file from the leased computer into the owner's Library. */
+  saveFromComputer(computer: ComputerHandle, ownerId: string, input: { botId: string; path: string; name?: string; signal?: AbortSignal }): Promise<LibraryFile>;
+  /** Copies a Library file onto the leased computer at `path`. */
+  loadToComputer(computer: ComputerHandle, ownerId: string, fileId: string, path: string, signal?: AbortSignal): Promise<{ path: string; bytes: number }>;
+  /** The destinations this person may send to. */
+  destinations(viewer: Viewer): PublicDestination[];
+  send(viewer: Viewer, fileId: string, input: { destination: string; folder?: string; name?: string; signal?: AbortSignal }): Promise<LibrarySendResult>;
 }
 
 // --- Background jobs (implemented by @botyard/queue) -------------------------
