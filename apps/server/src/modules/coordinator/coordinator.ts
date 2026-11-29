@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { BigIntStats } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile, readlink, rename, rm, stat, statfs } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, readlink, rename, rm, stat, statfs, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import {
@@ -18,7 +18,7 @@ import { deliverStagedEvent, retryEvents, sessionKey, stagedEvents, transition, 
 import { MiB } from "./disk.ts";
 import { clearDiskStamp, readDiskStamp, writeDiskStamp, type DiskStamp } from "./disk-stamp.ts";
 import {
-  DEFAULT_DETACH_GRACE_MS, MAX_DETACH_GRACE_MS, deadline, resolveDetachGraceMs,
+  DEFAULT_DETACH_GRACE_MS, ExportError, MAX_DETACH_GRACE_MS, deadline, resolveDetachGraceMs,
   type ComputerProvider, type DiscoveryResult, type Guest, type RunningGuestInfo,
 } from "./provider.ts";
 import { packImage, snapshotEncoding, stallTimer, transferStallMs, unpackImage } from "./snapshot.ts";
@@ -95,6 +95,24 @@ const maxKeptDisks = 3;
 export const maxExecMs = 10 * 60_000;
 /** How long copying a file of up to `maxBytes` out of a guest may take: a minute, plus the time at 1 MiB a second. */
 export const exportTimeoutMs = (maxBytes: number) => 60_000 + Math.ceil(maxBytes / MiB) * 1000;
+/** How much a guest file may grow between reading its size and copying it out. */
+const growthAllowance = 64 * MiB;
+/** Writes every byte of `chunk`: a file handle may take part of a buffer at a time. */
+export async function writeAll(handle: FileHandle, chunk: Uint8Array): Promise<void> {
+  for (let offset = 0; offset < chunk.byteLength;) offset += (await handle.write(chunk, offset, chunk.byteLength - offset)).bytesWritten;
+}
+/** The size of a regular guest file, or undefined when it cannot be read (the copy then finds out why). */
+async function guestFileSize(guest: Guest, path: string): Promise<number | undefined> {
+  const quoted = `'${path.replace(/'/g, `'\\''`)}'`;
+  try {
+    const result = await guest.exec(`[ -f ${quoted} ] && stat -L -c %s -- ${quoted}`, { timeoutMs: 15_000 });
+    const size = result.exitCode === 0 ? /^(\d+)\s*$/.exec(result.stdout)?.[1] : undefined;
+    return size === undefined ? undefined : Number(size);
+  } catch (error) {
+    if (error instanceof CoordinatorError) throw error;
+    return undefined;
+  }
+}
 /**
  * Longest one `/api/computers/:id/exec` request may run end-to-end (cold/snapshot restore + boot + command).
  * 18 minutes covers up to 8 minutes of restore+boot plus a 10-minute max command while staying inside both
@@ -533,6 +551,8 @@ export class Coordinator implements ComputerCoordinator {
     });
   }
   private get hostKey() { return "host#" + this.ctx.config.hostId; }
+  /** Objects stored on the data volume (the local disk driver), so storing a copy takes room there twice. */
+  private get objectsOnDataVolume() { return this.ctx.config.objects === "fs"; }
   private get usesLocalDisk() { return this.provider.usesLocalDisk ?? this.provider.name === "unkernel"; }
   /** The provider, when its disks live on remote runners; this process's own disk is then never read or written. */
   private get remoteDisks(): RemoteDisks | undefined {
@@ -1151,8 +1171,10 @@ export class Coordinator implements ComputerCoordinator {
    * count against each other. Only a floor: a guest that is already running can
    * still write its disk full. See docs/RUNNING.md.
    */
-  private async reserveSpace(bytes: number, action: string): Promise<() => void> {
-    if (!this.usesLocalDisk) return () => {};
+  private async reserveSpace(bytes: number, action: string, options: { onThisServer?: boolean } = {}): Promise<() => void> {
+    // `onThisServer`: a copy made on this server's data volume (a file on its way into or out of a
+    // computer), whichever provider runs the computers.
+    if (!this.usesLocalDisk && !options.onThisServer) return () => {};
     await mkdir(this.ctx.config.dataDir, { recursive: true });
     const volume = await statfs(this.ctx.config.dataDir);
     const free = Math.floor((volume.bavail * volume.bsize - this.reserved) / MiB);
@@ -2009,7 +2031,8 @@ export class Coordinator implements ComputerCoordinator {
       }, options.signal),
       readFile: (path, options) => activity(vm => vm.readFile(path, options), options?.signal),
       writeFile: (path, content, options) => activity(vm => vm.writeFile(path, content, options), options?.signal),
-      storeFile: (path, key, options) => activity(vm => this.storeFile(id, vm, path, key, options)),
+      storeFile: (path, key, options) => activity(vm => this.storeFile(id, vm, path, key, options), options.signal),
+      loadFile: (key, path, options) => activity(vm => this.loadFile(id, vm, key, path, options), options.signal),
       heartbeat: () => this.serial(id, async () => {
         const { doc } = await leased();
         const until = this.ctx.now() + ttl;
@@ -2034,23 +2057,91 @@ export class Coordinator implements ComputerCoordinator {
    * A guest file as an object. It is copied out to a file beside the disk first: the object
    * store takes a stream of known good bytes, and a copy that fails half way stores nothing.
    * A copy left by a killed process is one of the working copies cleared at the next start.
+   * The object's metadata gets the copy's `sha256`. With `signal`, a stop ends the copy and removes
+   * whatever part of the object was stored.
    */
   private async storeFile(id: string, guest: Guest, path: string, key: string, options: StoreFileOptions) {
-    const { maxBytes, contentType, metadata } = options;
+    const { maxBytes, contentType, metadata, signal } = options;
+    signal?.throwIfAborted();
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error("A stored file needs a size limit.");
+    // Room for what the file holds now (and a little more, should it still be growing) rather than for the
+    // largest file allowed, which can be many GiB. Without a size, the limit it is.
+    const size = await guestFileSize(guest, path);
+    if (size !== undefined && size > maxBytes) throw new ExportError("too_large");
+    const limit = size === undefined ? maxBytes : Math.min(maxBytes, size + growthAllowance);
     // The copy and, where objects share the data volume, the object itself.
-    const release = await this.reserveSpace(2 * maxBytes, "Sharing a file");
+    const release = await this.reserveSpace((this.objectsOnDataVolume ? 2 : 1) * limit, "Saving a file from the computer", { onThisServer: true });
     const copy = `${this.path(id)}.export-${newId("exp", this.ctx.now())}`;
     try {
       await mkdir(dirname(copy), { recursive: true, mode: 0o700 });
-      await guest.exportFile(path, copy, { maxBytes, timeoutMs: exportTimeoutMs(maxBytes) });
+      try {
+        await guest.exportFile(path, copy, { maxBytes: limit, timeoutMs: exportTimeoutMs(limit), ...(signal ? { signal } : {}) });
+      } catch (error) {
+        if (error instanceof ExportError && error.reason === "too_large" && limit < maxBytes) {
+          throw new Error("The file grew while it was being copied. Wait until it is complete, then try again.");
+        }
+        throw error;
+      }
       const file = await open(copy, "r");
       try {
-        const body = Readable.toWeb(file.createReadStream({ autoClose: false })) as ReadableStream<Uint8Array>;
-        return await this.ctx.objects.put(key, body, { ifAbsent: true, ...(contentType ? { contentType } : {}), ...(metadata ? { metadata } : {}) });
+        const hash = createHash("sha256");
+        for await (const chunk of file.createReadStream({ autoClose: false, start: 0, ...(signal ? { signal } : {}) })) hash.update(chunk as Buffer);
+        signal?.throwIfAborted();
+        const body = Readable.toWeb(file.createReadStream({ autoClose: false, start: 0 })) as ReadableStream<Uint8Array>;
+        try {
+          return await this.ctx.objects.put(key, body, {
+            ifAbsent: true, ...(contentType ? { contentType } : {}), metadata: { ...metadata, sha256: hash.digest("hex") }, ...(signal ? { signal } : {}),
+          });
+        } catch (error) {
+          // Only after a stop: any other failure may be `ifAbsent` finding someone else's object under the key.
+          if (signal?.aborted) await this.ctx.objects.delete(key).catch(() => {});
+          throw error;
+        }
       } finally {
         await file.close();
       }
+    } finally {
+      await rm(copy, { force: true });
+      release();
+    }
+  }
+  /**
+   * Object `key` as a new guest file. Like `storeFile` in reverse: the object goes to a file beside
+   * the disk first, checked against the object's size and version, and the guest then copies it in.
+   */
+  private async loadFile(id: string, guest: Guest, key: string, path: string, options: { maxBytes: number; signal?: AbortSignal }) {
+    const { maxBytes, signal } = options;
+    if (!guest.importFile) throw new Error("This computer cannot receive files of this size. Ask an admin to update the server.");
+    const info = await this.ctx.objects.head(key);
+    if (!info) throw new Error("The file is no longer in storage.");
+    if (info.size > maxBytes) throw new Error("The file is larger than the limit for loading it.");
+    const release = await this.reserveSpace(info.size, "Loading a file onto the computer", { onThisServer: true });
+    const copy = `${this.path(id)}.import-${newId("imp", this.ctx.now())}`;
+    try {
+      await mkdir(dirname(copy), { recursive: true, mode: 0o700 });
+      const object = await this.ctx.objects.get(key);
+      if (!object || object.etag !== info.etag) {
+        await object?.body.cancel();
+        throw new Error("The file changed while it was being loaded. Try again.");
+      }
+      const out = await open(copy, "wx", 0o600);
+      let bytes = 0;
+      try {
+        await object.body.pipeTo(new WritableStream<Uint8Array>({
+          async write(chunk) {
+            bytes += chunk.byteLength;
+            if (bytes > info.size) throw new Error("The file changed while it was being loaded. Try again.");
+            await writeAll(out, chunk);
+          },
+        }), signal ? { signal } : {});
+      } finally {
+        await out.close();
+      }
+      if (bytes !== info.size) throw new Error("The file changed while it was being loaded. Try again.");
+      signal?.throwIfAborted();
+      return await guest.importFile(copy, path, {
+        timeoutMs: exportTimeoutMs(info.size), keepFreeBytes: this.limits.minFreeMiB * MiB, ...(signal ? { signal } : {}),
+      });
     } finally {
       await rm(copy, { force: true });
       release();

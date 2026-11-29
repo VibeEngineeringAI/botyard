@@ -69,6 +69,7 @@ import { isMemberViewer, memberChunk } from "./member.ts";
 import { fitHistory, refuseDownloads, shortenSettledToolOutputs, summaryMessage, systemPrompt, transcriptFor, type PromptInput } from "./prompt.ts";
 import { promptJson } from "./attachmentCost.ts";
 import { computerFileTool } from "./computer-file.ts";
+import { bindLibrarySends, checkApprovedSends, libraryOwner, librarySendApproval, librarySendApprovals, libraryTools } from "./library-tools.ts";
 import { computerImageTool } from "./computer-image.ts";
 import { htmlTool } from "./html.ts";
 import { scheduleReview } from "./review.ts";
@@ -671,6 +672,13 @@ export class ChatEngine {
       }
       if (bot.computer.autoStart) coordinator!.start(bot.id).catch((error) => ctx.log("chat", "computer auto-start failed", { botId: bot.id, error: String(error) }));
     }
+    // The Library of the person this turn answers; a turn with nobody behind it has none.
+    const library = ctx.services.library;
+    const owner = library
+      ? await libraryOwner(ctx, { attended, ...(request.viewer ? { viewer: request.viewer } : {}), unattended: request.mode === "unattended", conversation })
+      : undefined;
+    const sendApprovals = librarySendApprovals();
+    if (library && owner) Object.assign(tools, withPlainErrors(libraryTools(library, owner, bot.id, lease, sendApprovals)));
     const messageable = messageableBots(bot, allBots);
     if (messageable.length) {
       Object.assign(
@@ -699,7 +707,7 @@ export class ChatEngine {
     try {
       // Publishing to the workspace, installing and connecting new servers always wait for the person.
       const approvalTools = [...new Set([...bot.requireApprovalFor, ...ALWAYS_APPROVED])].filter((name) => name in tools);
-      const configuredApprovals: Record<string, ToolApprovalStatus | ((input: unknown) => PromiseLike<ToolApprovalStatus> | ToolApprovalStatus)> = Object.fromEntries(
+      const configuredApprovals: Record<string, ToolApprovalStatus | ((input: unknown, options: { toolCallId: string }) => PromiseLike<ToolApprovalStatus> | ToolApprovalStatus)> = Object.fromEntries(
         approvalTools.map((name) => [name, request.mode === "unattended" ? ({ type: "denied", reason: UNATTENDED_DENIAL } as const) : ("user-approval" as const)]),
       );
       if (tools.create_routine && attended) {
@@ -708,6 +716,11 @@ export class ChatEngine {
       const marketplace = ctx.services.marketplace;
       if (tools.register_mcp_server && attended && marketplace) {
         configuredApprovals.register_mcp_server = (input: unknown) => toolServerApproval(input, marketplace);
+      }
+      if (tools.library_send && library && owner) {
+        configuredApprovals.library_send = (input: unknown, { toolCallId }: { toolCallId: string }) => librarySendApproval(library, owner, input, {
+          always: approvalTools.includes("library_send"), ...(request.mode === "unattended" ? { deny: UNATTENDED_DENIAL } : {}), toolCallId, approvals: sendApprovals,
+        });
       }
       const toolApproval = configuredApprovals;
       const toolNames = Object.keys(tools);
@@ -756,6 +769,7 @@ export class ChatEngine {
         unattended: request.mode === "unattended",
         computer: lease ? bot.computer : null,
         ...(firstRun ? { firstRun } : {}),
+        ...(library && owner ? { destinations: library.destinations(owner) } : {}),
       };
       if (continued) {
         continued.parts = continued.parts.map(part => {
@@ -765,6 +779,7 @@ export class ChatEngine {
           if (part.botyardMcpBinding && part.botyardMcpBinding === mcp.bindings.get(name)) return part;
           return { ...part, approval: { ...approval, approved: false, reason: "The installed MCP tool changed after approval was requested." } };
         });
+        continued.parts = checkApprovedSends(continued.parts, owner, sendApprovals);
       }
 
       // --- What the model sees ----------------------------------------------------------
@@ -1027,6 +1042,7 @@ export class ChatEngine {
             const binding = name && mcp.bindings.get(name);
             return binding && part.state === "approval-requested" ? { ...part, botyardMcpBinding: binding } : part;
           });
+          parts = bindLibrarySends(parts, sendApprovals);
           parts.push({ type: "data-botyard-continuation", data: { useComputer: request.useComputer, group: request.group ?? null } });
         }
         // One stored message per stretch of the bot's work, with the person's messages between them.

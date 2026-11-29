@@ -24,6 +24,7 @@ const BotPage = lazyPage(() => import("../features/bots/BotEditor.tsx"), "BotPag
 const NewBotPage = lazyPage(() => import("../features/bots/BotEditor.tsx"), "NewBotPage");
 const ArchivedIndex = lazyPage(() => import("../features/bots/ArchivedBots.tsx"), "ArchivedIndex");
 const ComputersPage = lazyPage(() => import("../features/computers/ComputersPage.tsx"), "ComputersPage");
+const LibraryPage = lazyPage(() => import("../features/library/LibraryPage.tsx"), "LibraryPage");
 const RoutinesPage = lazyPage(() => import("../features/routines/RoutinesPage.tsx"), "RoutinesPage");
 const RoutinesIndex = lazyPage(() => import("../features/routines/RoutinesPage.tsx"), "RoutinesIndex");
 const NewRoutinePage = lazyPage(() => import("../features/routines/RoutineEditor.tsx"), "NewRoutinePage");
@@ -122,6 +123,7 @@ const oldBotRoute = createRoute({
   },
 });
 const computersRoute = createRoute({ getParentRoute: () => rootRoute, path: "/computers", component: ComputersPage });
+const libraryRoute = createRoute({ getParentRoute: () => rootRoute, path: "/library", component: LibraryPage });
 const routinesRoute = createRoute({ getParentRoute: () => rootRoute, path: "/routines", component: RoutinesPage });
 const routinesIndexRoute = createRoute({ getParentRoute: () => routinesRoute, path: "/", component: RoutinesIndex });
 const routineNewRoute = createRoute({ getParentRoute: () => routinesRoute, path: "new", component: NewRoutinePage });
@@ -164,6 +166,7 @@ const children = [
   oldArchivedBotRoute,
   oldBotRoute,
   computersRoute,
+  libraryRoute,
   routinesRoute.addChildren([routinesIndexRoute, routineNewRoute, routineRoute]),
   webhooksRoute.addChildren([webhooksIndexRoute, webhookNewRoute, webhookRoute]),
   marketplaceRoute.addChildren([marketplaceIndexRoute, marketplaceItemRoute]),

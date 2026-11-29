@@ -3,7 +3,7 @@
 // bearer token shared with API servers and the local VM provider.
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
-import { lstat, mkdir, open, realpath, rename, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rename, rm, stat, statfs } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { serve, type ServerType } from "@hono/node-server";
@@ -12,13 +12,14 @@ import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { ComputerSpec, CoordinatorError } from "@botyard/core";
 import { HttpError } from "../../context.ts";
+import { HEADERS_TIMEOUT_MS, requestDeadline } from "../../lib/request-deadline.ts";
 import { requireChromiumImage } from "./alpine-image.ts";
 import { MiB } from "./disk.ts";
 import { clearDiskStamp, readDiskStamp, writeDiskStamp, type DiskStamp } from "./disk-stamp.ts";
 import { MockProvider } from "./mock.ts";
 import { localAddresses, parseNetAllow, type NetPolicySpec } from "./netfilter.ts";
 import {
-  DEFAULT_DETACH_GRACE_MS, MAX_DETACH_GRACE_MS, ExportError, parseDetachGraceMsValue,
+  DEFAULT_DETACH_GRACE_MS, MAX_DETACH_GRACE_MS, ExportError, ImportError, parseDetachGraceMsValue,
   deadline, guestFileLimit, type ComputerProvider, type Guest, type GuestStats, type RunnerDiskInfo, type RunningGuestInfo,
 } from "./provider.ts";
 import { packImage, snapshotEncoding, stallTimer, transferStallMs, unpackImage } from "./snapshot.ts";
@@ -70,12 +71,16 @@ export interface RunnerAppOptions {
    * its API server going away for that long. 0 disables it (the child keeps its own 25 s default). Default 5 min.
    */
   detachGraceMs?: number;
+  /** Tests: reads the free space of the data volume. Default: statfs. */
+  statfs?: (path: string) => Promise<{ bavail: number; bsize: number }>;
 }
 
 export interface RunnerApp {
   app: Hono;
   shutdown(): Promise<void>;
   guests: Map<string, RunningGuestEntry>;
+  /** Settles once the files earlier runs left from copies into or out of guests are gone; how many there were. */
+  stagingSwept: Promise<number>;
 }
 
 export interface StartRunnerOptions {
@@ -375,6 +380,65 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
     }
   }
   const shutdownController = new AbortController();
+  /** Files being staged for a guest (`file/import`), and the bytes held for them on the data volume. */
+  const staging = new Set<string>();
+  let stagingHeld = 0;
+  /**
+   * Holds `bytes` of the data volume for a file on its way into a guest, or refuses (507) when the
+   * volume would then have less than `keepFree` left, counting the other files being staged.
+   */
+  async function holdStagingSpace(bytes: number, keepFree: number): Promise<() => void> {
+    await mkdir(dataDir, { recursive: true });
+    const volume = await (options.statfs ?? statfs)(dataDir);
+    const left = volume.bavail * volume.bsize - stagingHeld;
+    if (left - bytes < keepFree) {
+      throw new HttpError(507, "insufficient_storage",
+        `The computer's server has ${Math.max(0, Math.floor(left / MiB))} MiB of disk space left, too little for a file of ${Math.ceil(bytes / MiB)} MiB. An admin needs to free space there.`);
+    }
+    stagingHeld += bytes;
+    let held = true;
+    return () => {
+      if (held) stagingHeld -= bytes;
+      held = false;
+    };
+  }
+  /**
+   * Files a killed runner left while copying into or out of a guest. They are never reused, so all of
+   * them go, except the ones this process is writing.
+   */
+  async function sweepStaging(): Promise<number> {
+    const root = join(dataDir, "computers");
+    let removed = 0;
+    let computers: string[];
+    try {
+      computers = await readdir(root);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+      throw error;
+    }
+    for (const computerId of computers) {
+      let names: string[];
+      try {
+        names = await readdir(join(root, computerId));
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        const full = join(root, computerId, name);
+        if (!/^data\.img\.file-(import|export)-[0-9a-f]{16}$/.test(name) || staging.has(full)) continue;
+        await rm(full, { force: true });
+        removed++;
+      }
+    }
+    return removed;
+  }
+  const stagingSwept = sweepStaging().then((removed) => {
+    if (removed) log("runner", "Removed files left over from copies into or out of computers.", { removed });
+    return removed;
+  }, (error: unknown) => {
+    log("runner", "Could not remove files left over from copies into or out of computers.", { error: String(error) });
+    return 0;
+  });
   let shuttingDown = false;
   let shutdownPromise: Promise<void> | undefined;
 
@@ -442,7 +506,7 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
     },
   });
   app.use("/v1/*", async (c, next) => {
-    if (c.req.method === "POST" && /^\/v1\/guests\/[^/]+\/snapshot\/import$/.test(c.req.path)) {
+    if (c.req.method === "POST" && /^\/v1\/guests\/[^/]+\/(snapshot\/import|file\/import)$/.test(c.req.path)) {
       return next();
     }
     return rpcBodyLimit(c, next);
@@ -717,6 +781,8 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
     const dir = computerDirectory(dataDir, computerId);
     await mkdir(dir, { recursive: true, mode: 0o700 });
     const tempPath = join(dir, `data.img.file-export-${randomBytes(8).toString("hex")}`);
+    // Known to the startup sweep, so a concurrent start never removes an export in progress.
+    staging.add(tempPath);
     try {
       const { bytes } = await entry.guest.exportFile(body.path, tempPath, {
         maxBytes: body.maxBytes,
@@ -730,7 +796,7 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
       const cleanup = (): Promise<void> => {
         if (!cleanupPromise) {
           c.req.raw.signal.removeEventListener("abort", onAbort);
-          cleanupPromise = file.close().catch(() => {}).finally(() => rm(tempPath, { force: true }).catch(() => {}));
+          cleanupPromise = file.close().catch(() => {}).finally(() => rm(tempPath, { force: true }).catch(() => {}).finally(() => { staging.delete(tempPath); }));
         }
         return cleanupPromise;
       };
@@ -769,7 +835,87 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
       });
     } catch (error) {
       await rm(tempPath, { force: true }).catch(() => {});
+      staging.delete(tempPath);
       throw error;
+    }
+  });
+
+  /**
+   * Writes the streamed body to a new guest file (`ComputerHandle.loadFile` on a remote runner). The
+   * body lands in a file beside the disk first, its size checked against x-botyard-bytes, so the
+   * guest only ever receives a complete file. Room for it is checked before anything is written:
+   * x-botyard-keep-free-bytes (the API server's floor) must stay free once it and every other file
+   * being staged here have arrived. A deadline passed answers 408 `import_timeout`.
+   */
+  app.post("/v1/guests/:computerId/file/import", async (c) => {
+    const computerId = validateComputerId(c.req.param("computerId"));
+    const entry = requireRunning(computerId);
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession);
+    const rawBytes = c.req.header("x-botyard-bytes")?.trim();
+    const rawTimeout = c.req.header("x-botyard-timeout-ms")?.trim();
+    const rawPath = c.req.header("x-botyard-path");
+    const rawKeepFree = c.req.header("x-botyard-keep-free-bytes")?.trim();
+    if (!rawBytes || !/^\d+$/.test(rawBytes) || !rawTimeout || !/^\d+$/.test(rawTimeout) || !rawPath || (rawKeepFree !== undefined && !/^\d+$/.test(rawKeepFree))) {
+      throw new HttpError(400, "invalid_request", "A file import needs x-botyard-bytes, x-botyard-timeout-ms and x-botyard-path.");
+    }
+    const bytes = Number(rawBytes);
+    const timeoutMs = Number(rawTimeout);
+    const keepFree = rawKeepFree === undefined ? 0 : Number(rawKeepFree);
+    let path: string;
+    try {
+      path = decodeURIComponent(rawPath);
+    } catch {
+      throw new HttpError(400, "invalid_request", "x-botyard-path is not a valid encoded path.");
+    }
+    if (!Number.isSafeInteger(bytes) || !Number.isSafeInteger(timeoutMs) || !Number.isSafeInteger(keepFree) || timeoutMs < 1 || !path) {
+      throw new HttpError(400, "invalid_request", "A file import's size, timeout or path is invalid.");
+    }
+    const guest = entry.guest;
+    if (!guest.importFile) throw new HttpError(501, "unsupported", "This runner cannot copy files into its computers.");
+    const dir = computerDirectory(dataDir, computerId);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const release = await holdStagingSpace(bytes, keepFree);
+    const tempPath = join(dir, `data.img.file-import-${randomBytes(8).toString("hex")}`);
+    staging.add(tempPath);
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const signal = AbortSignal.any([c.req.raw.signal, shutdownController.signal, deadline]);
+    /** Why the copy stopped, when a deadline or a shutdown stopped it; otherwise undefined. */
+    const stopped = () => deadline.aborted
+      ? new HttpError(408, "import_timeout", "Copying the file into the computer took too long.")
+      : shutdownController.signal.aborted ? new HttpError(503, "shutting_down", "Runner is shutting down.") : undefined;
+    try {
+      const out = await open(tempPath, "wx", 0o600);
+      let received = 0;
+      try {
+        if (c.req.raw.body) {
+          await c.req.raw.body.pipeTo(new WritableStream<Uint8Array>({
+            async write(chunk) {
+              if (chunk.byteLength > bytes - received) throw new HttpError(400, "invalid_request", "The file is larger than x-botyard-bytes.");
+              received += chunk.byteLength;
+              for (let offset = 0; offset < chunk.byteLength;) offset += (await out.write(chunk, offset, chunk.byteLength - offset)).bytesWritten;
+            },
+          }), { signal });
+        }
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw stopped() ?? error;
+      } finally {
+        await out.close();
+      }
+      if (received !== bytes) throw new HttpError(400, "invalid_request", "The file is smaller than x-botyard-bytes.");
+      try {
+        return c.json(await guest.importFile(tempPath, path, { timeoutMs, signal }));
+      } catch (error) {
+        // Not 409: that status tells the server the guest was replaced.
+        if (error instanceof ImportError) {
+          throw new HttpError(error.reason === "timeout" ? 408 : 422, `import_${error.reason}`, error.message);
+        }
+        throw stopped() ?? error;
+      }
+    } finally {
+      await rm(tempPath, { force: true }).catch(() => {});
+      staging.delete(tempPath);
+      release();
     }
   });
 
@@ -1158,7 +1304,7 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
     return shutdownPromise;
   }
 
-  return { app, shutdown, guests };
+  return { app, shutdown, guests, stagingSwept };
 }
 
 function parsePositiveInt(raw: string | undefined, name: string): number | undefined {
@@ -1253,7 +1399,9 @@ export async function startRunner(
 
   let actualPort = port;
   const server: ServerType = await new Promise<ServerType>((resolveServer, rejectServer) => {
-    const instance = serve({ fetch: runner.app.fetch, port }, (info) => {
+    // Disk and file transfers to and from the API server may run for longer than Node's 5-minute request
+    // deadline; it is put back on every other route by requestDeadline below.
+    const instance = serve({ fetch: runner.app.fetch, port, serverOptions: { requestTimeout: 0, headersTimeout: HEADERS_TIMEOUT_MS } }, (info) => {
       actualPort = info.port;
       log("runner", `Botyard runner listening on http://localhost:${info.port}`, {
         hostId,
@@ -1263,6 +1411,10 @@ export async function startRunner(
       resolveServer(instance);
     });
     instance.once("error", rejectServer);
+  });
+  // Streamed disk and file uploads from the API server are bounded by their own stall timers.
+  requestDeadline(server as unknown as import("node:http").Server, {
+    exempt: (method, path) => method === "POST" && /^\/v1\/guests\/[^/]+\/(file|snapshot)\/import$/.test(path),
   });
 
   let closingListener: Promise<void> | undefined;

@@ -9,6 +9,7 @@ import { ComputerImage } from "./ComputerImage.tsx";
 import { HtmlFrame } from "./htmlFrame/HtmlFrame.tsx";
 import { redactForDisplay } from "./redact.ts";
 import { IntegrationResult, LookupBlock, WebhookAddress } from "./integrations.tsx";
+import { LibraryToolBlock } from "./libraryTools.tsx";
 import { parseSharedFile, SharedFile } from "./SharedFile.tsx";
 import { StatusBadge, ToolBlock, verb } from "./toolBlock.tsx";
 import { num, splitMcpName, str, toolStatus, type ToolView } from "./tools.ts";
@@ -38,6 +39,8 @@ export function ToolCall({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
       return <IntegrationResult view={view} botName={ctx.bot?.name} fallback={<GenericBlock view={view} />} />;
     case "lookup":
       return <LookupBlock view={view} botName={ctx.bot?.name} />;
+    case "library":
+      return <LibraryToolBlock view={view} fallback={<GenericBlock view={view} />} />;
     case "skill":
       return <SkillLine view={view} />;
     case "choices":

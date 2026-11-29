@@ -1,5 +1,8 @@
 import { serve, type ServerType } from "@hono/node-server";
+import type { Server } from "node:http";
 import { createApp } from "./app.ts";
+import { LIBRARY_UPLOAD_PATH } from "./modules/library/index.ts";
+import { HEADERS_TIMEOUT_MS, requestDeadline } from "./lib/request-deadline.ts";
 import { startRunner } from "./modules/coordinator/runner-server.ts";
 
 /**
@@ -27,13 +30,18 @@ async function main(): Promise<void> {
   const { app, ctx, shutdown } = await createApp();
 
   // Every process role shares the shutdown path below.
-  const server: ServerType | undefined = serve({ fetch: app.fetch, port: ctx.config.port }, (info) => {
+  // requestTimeout 0 would also turn off Node's deadline for request headers; keep that one.
+  // No server-wide deadline for a request's body to arrive: a Library upload may take hours. Every other
+  // request keeps Node's default deadline (requestDeadline below).
+  const server: ServerType | undefined = serve({ fetch: app.fetch, port: ctx.config.port, serverOptions: { requestTimeout: 0, headersTimeout: HEADERS_TIMEOUT_MS } }, (info) => {
     ctx.log("server", `Botyard listening on http://localhost:${info.port}`, {
       documents: ctx.config.documents,
       objects: ctx.config.objects,
       modules: ctx.modules,
     });
   });
+
+  if (server) requestDeadline(server as Server, { exempt: (method, path) => method === "POST" && path === LIBRARY_UPLOAD_PATH });
 
   let listening: Promise<void> | undefined;
   /** Stops accepting connections (once) and resolves when every open one has ended. Idle keep-alive connections are dropped at once. */

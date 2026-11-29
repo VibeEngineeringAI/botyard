@@ -224,10 +224,27 @@ Tools a bot may have (only those that apply to it):
 | `find_marketplace_items` | `{ query?, type? }` | `{ items: { id, name, type, publisher, description, onThisBot, needsSecrets: string[] }[], more }` |
 | `list_integrations` | `{}` | `{ skills, mcpServers: { itemId, name, address? }[], routines: { id, name, enabled, schedule?, page }[], webhooks: { id, name, enabled, url, page }[] }` |
 | `read_skill_file` | `{ skill, path }` | `{ path, content }` |
+| `library_list` | `{ query? }` | `{ items: { id, name, bytes, contentType, pinned, createdAt }[], destinations: PublicDestination[] }` |
+| `library_send` | `{ file, destination, folder?, name? }` (file: id or exact name) | `LibrarySendResult & { message }`: `{ destination, destinationName, path, bytes, next?, message }` |
+| `library_save` | `{ path, name? }` | `{ id, name, bytes, contentType, expiresAt? }` |
+| `library_load` | `{ file, path }` | `{ path, bytes }` |
 
 `outcome` is `installed`, `already_installed` or `needs_secrets`. With `needs_secrets` nothing was installed: `secrets` lists `{ name, label }` of the keys the item needs, and the user enters them on `page` (`/marketplace/<id>`), never in chat. `register_mcp_server` adds an HTTP tool server to the workspace Marketplace (`source: "workspace:chat"`, id `bot-mcp-…`) and installs it on the bot; its address must pass the registry rule (public https unless `BOTYARD_MCP_ALLOW`), which is checked before the user is asked, and `approval.requestReason` names the host it will talk to. `register_mcp_server` and `install_marketplace_item` always need approval.
 
 Creation tools are available in a direct chat with a bot manager. The result links to the resource. A matching live resource returns `created: false`. Skill publication always needs approval. Display the full instructions, the workspace audience and the bot receiving the install. A routine with a cron schedule always needs approval. Display its prompt, cron, timezone (UTC by default) and the server's first-run estimate in `approval.requestReason`. Approval activates the schedule at the next occurrence after the decision. Manual routines and signed webhooks follow the bot's configured tool approvals.
+
+The `library_*` tools act on the Library of the one person the turn answers: the owner of a direct chat
+while they read it, or the owner of a routine or webhook run. A group chat has none of them (its transcript and
+the bots' computers are shared with its members), nor does a bot-to-bot turn, and `library_save`/`library_load`
+come only with the computer. `library_send` waits for approval when its destination has `requireApproval`
+(or the bot's settings list it); `approval.requestReason` names the file, the destination (by name) and the path
+it will land at, e.g. `If approved, "Episode 01.mp4" (512.0 MiB) is sent to Ferrofin media as shows/Danny Go!/Episode 01.mp4.`
+Such a send is bound to the file it named when it asked (the part keeps `botyardLibraryBinding: { ownerId, fileId,
+sha256 }`, never shown to the model): once approved it sends that file by id, or fails when it is gone, and an
+approval without a binding for the person's own Library is turned into a denial. A send that needs approval
+while its file is not in the Library (a `library_save` in the same step, say) is denied at once with the reason.
+In an unattended run such a send is denied. The result carries `destinationName` beside `destination` (the id).
+A Library file changing (added, renamed, pinned, deleted) sends `library.changed` to its owner only.
 
 MCP tools are **dynamic** tools: `type: "dynamic-tool"`, with `toolName: "mcp_<server>__<tool>"` (server name
 lowercased, non-alphanumerics → `_`), same states and fields. Their `output` is the MCP result

@@ -2,11 +2,12 @@
 // (see runner-server.ts). Runners outlive API restarts, so running guests are reattached.
 import { randomUUID } from "node:crypto";
 import { open, rm } from "node:fs/promises";
+import { Readable } from "node:stream";
 import { CoordinatorError, type ComputerSpec, type ExecOptions, type ExecResult } from "@botyard/core";
 import type { PreparedDisk } from "./disk.ts";
 import { snapshotEncoding } from "./snapshot.ts";
 import {
-  DEFAULT_DETACH_GRACE_MS, MAX_DETACH_GRACE_MS, ExportError,
+  DEFAULT_DETACH_GRACE_MS, MAX_DETACH_GRACE_MS, ExportError, ImportError,
   guestFileLimit, type ComputerProvider, type DiscoveryResult, type Guest, type GuestStats, type RunnerDiskInfo, type RunningGuestInfo,
   type SnapshotExport, type SnapshotImport,
 } from "./provider.ts";
@@ -632,10 +633,12 @@ export class RemoteGuest implements Guest {
    * A guest op; a 404 means the runner no longer has the guest, and a 409 that it runs another
    * incarnation of it or another session owns it. Either ends this handle.
    */
-  private async call(method: "GET" | "POST", op: string, options: { body?: unknown; signal?: AbortSignal; timeoutMs?: number; headersOnly?: boolean } = {}) {
+  private async call(method: "GET" | "POST", op: string, options: {
+    body?: unknown; stream?: ReadableStream<Uint8Array>; headers?: Record<string, string>; signal?: AbortSignal; timeoutMs?: number; headersOnly?: boolean;
+  } = {}) {
     this.check();
     try {
-      return await this.provider.request(this.base, method, `${this.path}/${op}`, { ...options, headers: this.fence });
+      return await this.provider.request(this.base, method, `${this.path}/${op}`, { ...options, headers: { ...options.headers, ...this.fence } });
     } catch (error) {
       if (isGone(error)) {
         this.markExited(goneMessage);
@@ -728,6 +731,40 @@ export class RemoteGuest implements Guest {
       if (callerSignal?.aborted) throw error;
       if (error instanceof ExportError) throw error;
       throw new ExportError(timeoutSignal.aborted ? "timeout" : "unreadable");
+    }
+  }
+
+  async importFile(source: string, path: string, options: { timeoutMs: number; signal?: AbortSignal; keepFreeBytes?: number }): Promise<{ bytes: number }> {
+    const { timeoutMs, signal: callerSignal, keepFreeBytes } = options;
+    const timeoutSignal = AbortSignal.timeout(timeoutMs + execGraceMs);
+    const signal = callerSignal ? AbortSignal.any([timeoutSignal, callerSignal]) : timeoutSignal;
+    const file = await open(source, "r");
+    try {
+      const { size } = await file.stat();
+      const stream = Readable.toWeb(file.createReadStream({ autoClose: false })) as ReadableStream<Uint8Array>;
+      const response = await this.call("POST", "file/import", {
+        stream,
+        headers: {
+          "x-botyard-bytes": String(size), "x-botyard-timeout-ms": String(timeoutMs), "x-botyard-path": encodeURIComponent(path),
+          ...(keepFreeBytes !== undefined ? { "x-botyard-keep-free-bytes": String(keepFreeBytes) } : {}),
+        },
+        timeoutMs: Infinity,
+        signal,
+      });
+      return await response.json() as { bytes: number };
+    } catch (error) {
+      if (error instanceof CoordinatorError || callerSignal?.aborted) throw error;
+      if (error instanceof RunnerError) {
+        if (error.code === "import_exists") throw new ImportError("exists");
+        if (error.code === "import_timeout" || error.status === 408) throw new ImportError("timeout");
+        if (error.code === "import_unwritable") throw new ImportError("unwritable");
+        // The runner's sentence names only sizes.
+        if (error.code === "insufficient_storage") throw new CoordinatorError("capacity", error.message);
+      }
+      if (timeoutSignal.aborted) throw new ImportError("timeout");
+      throw error;
+    } finally {
+      await file.close();
     }
   }
 

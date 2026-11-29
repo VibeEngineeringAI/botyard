@@ -30,7 +30,9 @@ function documentedRoutes() {
     if (prefix) adminPrefixes.push(prefix[1]!);
     const route = /^\s*\*\s+(GET|POST|PUT|PATCH|DELETE)\s+(\/\S+)(.*)$/.exec(line);
     if (!route) continue;
-    const [, method, path, rest] = route as unknown as [string, string, string, string];
+    const [, method, documentedPath, rest] = route as unknown as [string, string, string, string];
+    // A query a route takes is documented with it (`POST /api/library?name=<file name>`); the route is the path.
+    const path = documentedPath.replace(/\?.*$/, "");
     routes.push({
       method,
       path,
@@ -69,6 +71,7 @@ describe("the route rules in @botyard/core", () => {
         "GET /api/auth/oidc/callback",
         "POST /api/auth/exchange",
         "POST /hooks/:endpointId",
+        "GET /api/library/download/:token",
       ].sort(),
     );
   });

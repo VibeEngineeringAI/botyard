@@ -264,6 +264,13 @@ server:
     readyPath: /api/health/ready
   extraEnv: []
   extraEnvFrom: []
+  # Extra volumes for the server pod, e.g. a folder Library files can be sent to (a destination of kind
+  # "folder" in BOTYARD_DESTINATIONS). A hostPath pins the pod to that node. Example:
+  #   extraVolumes: [{ name: media, hostPath: { path: /srv/media, type: Directory } }]
+  #   extraVolumeMounts: [{ name: media, mountPath: /destinations/media }]
+  #   extraEnv: [{ name: BOTYARD_DESTINATIONS, value: '[{"id":"media","name":"Media server","kind":"folder","folder":{"path":"/destinations/media"},"folders":["shows","movies"],"subfolders":true}]' }]
+  extraVolumes: []
+  extraVolumeMounts: []
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -387,6 +394,8 @@ web:
   maxBodySize:
     api: 2m
     hooks: 2m
+    # Library uploads (POST /api/library). Keep it at least BOTYARD_LIBRARY_MAX_FILE_MIB.
+    library: 20g
   # Proxies in front of the web pod (your ingress controller) whose X-Forwarded-For is believed,
   # so rate limits see real client addresses. The default covers the usual pod networks; narrow
   # it to your ingress controller's pod range, and enable networkPolicy so only the controller

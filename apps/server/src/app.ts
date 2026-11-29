@@ -32,9 +32,10 @@ import marketplace from "./modules/marketplace/index.ts";
 import chat from "./modules/chat/index.ts";
 import routines from "./modules/routines/index.ts";
 import webhooks from "./modules/webhooks/index.ts";
+import library, { LIBRARY_UPLOAD_PATH } from "./modules/library/index.ts";
 
 /** Setup order. Modules must not rely on it: services are read lazily with `need()`. */
-export const MODULES: ServerModule[] = [settings, queue, auth, models, bots, coordinator, marketplace, chat, compaction, routines, webhooks];
+export const MODULES: ServerModule[] = [settings, queue, auth, models, bots, coordinator, marketplace, chat, compaction, routines, webhooks, library];
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
   const port = Number(env.BOTYARD_PORT ?? 8787);
@@ -82,6 +83,9 @@ export interface ShutdownResult {
  * profile picture (MAX_PICTURE_BYTES, 512 KiB); both fit with room to spare.
  */
 export const API_BODY_LIMIT = 1024 * 1024;
+/** A Library download link (public in core's PUBLIC_ROUTES). Its path is never logged with the token. */
+const LIBRARY_DOWNLOAD = /^\/api\/library\/download\/[^/]+$/;
+const loggedPath = (path: string) => (LIBRARY_DOWNLOAD.test(path) ? "/api/library/download/:token" : path);
 
 const DEVELOPMENT_KEY = "botyard-development-secret-key-do-not-use-in-production";
 
@@ -228,12 +232,14 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
   app.use("*", securityHeaders());
   app.use("/api/*", corsMiddleware(auth));
   // Before sign-in, so nobody can make the server read a large body. Webhook ingest (/hooks) has its own limit.
-  app.use("/api/*", bodyLimit({
+  // So does a Library upload, which streams its body to the object store only once the caller is signed in.
+  const apiBodyLimit = bodyLimit({
     maxSize: API_BODY_LIMIT,
     onError: () => {
       throw new HttpError(413, "body_too_large", `The request is too large. The server accepts at most ${API_BODY_LIMIT / 1024 / 1024} MiB.`);
     },
-  }));
+  });
+  app.use("/api/*", (c, next) => (c.req.method === "POST" && c.req.path === LIBRARY_UPLOAD_PATH ? next() : apiBodyLimit(c, next)));
   app.use("*", async (c, next) => {
     if (c.req.method === "OPTIONS") return next();
     const path = c.req.path;
@@ -301,7 +307,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
     const { status, body } = errorResponse(error);
     const retryAfter = (error as { retryAfter?: unknown }).retryAfter;
     if (status === 429 && typeof retryAfter === "number") c.header("Retry-After", String(retryAfter));
-    if (status >= 500) log("server", `${c.req.method} ${c.req.path} failed`, { error: error instanceof Error ? (error.stack ?? error.message) : String(error) });
+    if (status >= 500) log("server", `${c.req.method} ${loggedPath(c.req.path)} failed`, { error: error instanceof Error ? (error.stack ?? error.message) : String(error) });
     return c.json(body, status as 400);
   });
   app.notFound((c) => c.json({ error: { code: "not_found", message: `No route for ${c.req.method} ${c.req.path}` } }, 404));

@@ -11,6 +11,7 @@ describe("active navigation section", () => {
     ["/bots", "/chats", "/chats"],
     ["/bots/b_1", "/chats", "/chats"],
     ["/computers", "/computers", "/computers"],
+    ["/library", "/library", "/more"],
     ["/routines/r_1", "/routines", "/routines"],
     ["/webhooks", "/routines", "/routines"],
     ["/webhooks/wh_1", "/routines", "/routines"],

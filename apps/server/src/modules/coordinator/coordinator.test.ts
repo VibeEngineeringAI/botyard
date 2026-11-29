@@ -8,7 +8,7 @@ import { ComputerSpec, CoordinatorError, CoordinatorPolicy, MemoryDocumentStore,
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import coordinator, { coordinatorModule, maxExecRequestMs } from "./index.ts";
 import type { UpdateBackups } from "./backups.ts";
-import { maxExecMs, parseDetachGraceMs } from "./coordinator.ts";
+import { maxExecMs, parseDetachGraceMs, writeAll } from "./coordinator.ts";
 import { MockProvider } from "./mock.ts";
 import type { ComputerProvider, Guest, RunnerDiskInfo, SnapshotImport } from "./provider.ts";
 import { RemoteComputerProvider } from "./remote-provider.ts";
@@ -2439,4 +2439,72 @@ it("stores a guest file as an object, and leaves nothing behind when it cannot",
 
   await lease.release();
   await expect(lease.storeFile("/home/user/clip.mp4", "chat/c1/parts/file_two", { maxBytes: 70_000 })).rejects.toMatchObject({ code: "not_running" });
+});
+
+it("loads an object into a new guest file, never over an existing one, and leaves no copy behind", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const { service, dataDir } = await f.host("one");
+  const lease = await service.acquire("a", holder);
+  const bytes = new Uint8Array(90_000).map((_, i) => (i * 11) & 0xff);
+  await f.objects.put("library/ann/lib_one", bytes);
+  const leftovers = async () => (await readdir(join(dataDir, "computers", lease.computerId))).filter(name => name.includes(".import-") || name.includes(".export-"));
+
+  expect(await lease.loadFile!("library/ann/lib_one", "/home/user/in.mp4", { maxBytes: 90_000 })).toEqual({ bytes: 90_000 });
+  expect(Buffer.from(await lease.readFile("/home/user/in.mp4")).equals(Buffer.from(bytes))).toBe(true);
+  await expect(lease.loadFile!("library/ann/lib_one", "/home/user/in.mp4", { maxBytes: 90_000 })).rejects.toThrow("already exists");
+  await expect(lease.loadFile!("library/ann/lib_one", "/home/user/other.mp4", { maxBytes: 89_999 })).rejects.toThrow("larger than the limit");
+  await expect(lease.loadFile!("library/ann/missing", "/home/user/other.mp4", { maxBytes: 90_000 })).rejects.toThrow("no longer in storage");
+  const stopped = new AbortController();
+  stopped.abort();
+  await expect(lease.loadFile!("library/ann/lib_one", "/home/user/other.mp4", { maxBytes: 90_000, signal: stopped.signal })).rejects.toThrow();
+  await expect(lease.readFile("/home/user/other.mp4")).rejects.toThrow();
+  expect(await leftovers()).toEqual([]);
+
+  // Back out again: the stored object carries the copy's checksum.
+  const info = await lease.storeFile("/home/user/in.mp4", "library/ann/lib_two", { maxBytes: 1_000_000 });
+  expect(info.metadata.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
+  expect(await leftovers()).toEqual([]);
+  await lease.release();
+});
+
+it("stops storing a guest file when asked, and removes what was stored of it", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const { service, dataDir } = await f.host("one");
+  const lease = await service.acquire("a", holder);
+  await lease.writeFile("/home/user/clip.mp4", new Uint8Array(50_000).fill(3));
+  const leftovers = async () => (await readdir(join(dataDir, "computers", lease.computerId))).filter(name => name.includes(".export-"));
+
+  const before = new AbortController();
+  before.abort(new Error("stopped"));
+  await expect(lease.storeFile("/home/user/clip.mp4", "library/ann/lib_a", { maxBytes: 50_000, signal: before.signal })).rejects.toThrow("stopped");
+
+  // A store that has written part of the object when the stop comes.
+  const stop = new AbortController();
+  const put = f.objects.put.bind(f.objects);
+  f.objects.put = (async (key: string, body: ReadableStream<Uint8Array>, options: object) => {
+    await body.cancel();
+    await put(key, new Uint8Array(100));
+    stop.abort(new Error("stopped"));
+    throw stop.signal.reason;
+  }) as typeof f.objects.put;
+  await expect(lease.storeFile("/home/user/clip.mp4", "library/ann/lib_b", { maxBytes: 50_000, signal: stop.signal })).rejects.toThrow("stopped");
+  f.objects.put = put;
+  expect(await f.objects.head("library/ann/lib_b")).toBeNull();
+  expect(await leftovers()).toEqual([]);
+  await lease.release();
+});
+
+it("writes every byte of a chunk when the file takes part of it at a time", async () => {
+  const written: number[] = [];
+  const handle = {
+    write: async (chunk: Uint8Array, offset: number, length: number) => {
+      const take = Math.min(3, length);
+      written.push(...chunk.subarray(offset, offset + take));
+      return { bytesWritten: take, buffer: chunk };
+    },
+  } as unknown as Parameters<typeof writeAll>[0];
+  await writeAll(handle, Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]));
+  expect(written).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
 });
