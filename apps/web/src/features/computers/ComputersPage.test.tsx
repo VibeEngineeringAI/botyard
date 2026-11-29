@@ -61,7 +61,7 @@ afterEach(() => {
 });
 
 describe("ComputersPage", () => {
-  it("shows capacity, lease holders, errors, and a live shutdown countdown", async () => {
+  it("shows capacity, who uses each computer, errors, and a live shutdown countdown", async () => {
     const api = serve();
     const { client } = renderWithProviders(<ComputersPage />);
     const table = await screen.findByRole("table", { name: "Computers" });
@@ -97,7 +97,7 @@ describe("ComputersPage", () => {
     const api = serve({
       "POST /api/computers/cmp_atlas/stop": (r: { body: { force?: boolean } }) => {
         attempts++;
-        return r.body.force ? { ...computers[1], state: "stopped", leases: [] } : apiError(409, "leased", "The computer has active leases.");
+        return r.body.force ? { ...computers[1], state: "stopped", leases: [] } : apiError(409, "leased", "The computer is in use.");
       },
     });
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
@@ -240,6 +240,13 @@ describe("ComputersPage", () => {
     expect((screen.getByRole("menuitem", { name: /Run a command… Restore the archived bot first/ }) as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it("gives admins the policy editor", async () => {
+    serve();
+    renderWithProviders(<ComputersPage />);
+    expect(await screen.findByRole("region", { name: "Coordinator policy" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Save policy" })).toBeTruthy();
+  });
+
   describe("as a member", () => {
     const asMember = computers.map((c) => ({ ...c, leases: c.leases.map((l) => ({ ...l, holder: "in-use" })) }));
 
@@ -253,17 +260,71 @@ describe("ComputersPage", () => {
       // The bot name links to its settings; the chat holding the lease is not linked or named.
       expect(within(atlas).getAllByRole("link").map((l) => l.textContent)).toEqual(["Atlas"]);
       expect(within(atlas).queryByText(/in-use/)).toBeNull();
-      // The fleet policy can only be changed by an admin: members see it read-only.
+    });
+
+    it("never shows the coordinator policy or its vocabulary, only plain consequences", async () => {
+      // Events as the server sends them to a member: raw stop reasons already worded plainly.
+      const memberEvents = [
+        { id: "e1", computerId: "cmp_atlas", botId: "b_atlas", type: "leased", at: NOW - 60_000 },
+        { id: "e2", computerId: "cmp_pike", botId: "b_pike", type: "released", at: NOW - 252_000 },
+        { id: "e3", computerId: "cmp_pike", botId: "b_pike", type: "lease-expired", at: NOW - 300_000 },
+        { id: "e4", computerId: "cmp_wren", botId: "b_wren", type: "stopping", at: NOW - 400_000, detail: "Stopped to make room for another computer." },
+        { id: "e5", computerId: "cmp_wren", botId: "b_wren", type: "evicted", at: NOW - 400_000 },
+      ];
+      const full = [...asMember, { ...asMember[1]!, id: "cmp_x1", name: "x1-01" }, { ...asMember[1]!, id: "cmp_x2", name: "x2-01", updateAvailable: true }];
+      const api = serve({ "GET /api/computers": { items: full }, "GET /api/computers/events": { items: memberEvents } });
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      renderWithProviders(<ComputersPage />, undefined, { viewer: testMember });
+      const table = await screen.findByRole("table", { name: "Computers" });
+      expect(await screen.findByText("stopped to make room")).toBeTruthy();
+      expect(await screen.findByText(/Full\. The next start stops the idle computer used longest ago\./)).toBeTruthy();
+      await vi.waitFor(() => expect(api.calls.some((c) => c.path === "/api/coordinator/policy")).toBe(true));
+      expect(within(table).getByRole("columnheader", { name: "Activity" })).toBeTruthy();
+      expect(within(within(table).getByText("pike-01").closest("tr")!).getByText("Free")).toBeTruthy();
+      // The lease length is policy: no expiry countdown for members.
+      expect(within(table).queryByText(/expires in|expired/)).toBeNull();
+      expect(screen.queryByRole("region", { name: "Coordinator policy" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Save policy" })).toBeNull();
-      expect(await screen.findByText("Only an admin can change it.", { exact: false })).toBeTruthy();
-      expect(screen.getByText("Idle timeout").nextElementSibling?.textContent).toBe("10 minutes");
+
+      await user.click(screen.getByRole("button", { name: "Stop all idle" }));
+      expect(await screen.findByRole("dialog", { name: "Stop all idle computers?" })).toBeTruthy();
+      const forbidden = /policy|lease|evict|coordinator|maxConcurrent/i;
+      expect(document.body.textContent).not.toMatch(forbidden);
+      for (const el of document.body.querySelectorAll("[aria-label], [title], [aria-valuetext]")) {
+        for (const attr of ["aria-label", "title", "aria-valuetext"]) expect(el.getAttribute(attr) ?? "").not.toMatch(forbidden);
+      }
+    });
+
+    it.each([
+      [testMember, false],
+      [undefined, true],
+    ] as const)("on a narrow screen shows the policy card only to admins (member: %#)", async (viewer, shown) => {
+      const match = window.matchMedia.bind(window);
+      const media = vi.spyOn(window, "matchMedia").mockImplementation((q) => Object.defineProperty(match(q), "matches", { value: false }));
+      try {
+        // A member's events come through forMemberComputerEvent, which drops details like "lease released".
+        const events = { items: [{ id: "e1", computerId: "cmp_pike", botId: "b_pike", type: "idle", at: NOW - 252_000 }] };
+        serve(viewer ? { "GET /api/computers": { items: asMember }, "GET /api/computers/events": events } : {});
+        renderWithProviders(<ComputersPage />, undefined, viewer && { viewer });
+        expect((await screen.findAllByText("pike-01")).length).toBeGreaterThan(0);
+        expect(screen.queryByRole("table", { name: "Computers" })).toBeNull();
+        if (shown) {
+          expect(await screen.findByRole("region", { name: "Coordinator policy" })).toBeTruthy();
+        } else {
+          await vi.waitFor(() => expect(screen.getAllByText("Activity").length).toBeGreaterThan(0));
+          expect(screen.queryByRole("region", { name: "Coordinator policy" })).toBeNull();
+          expect(document.body.textContent).not.toMatch(/policy|lease|evict|coordinator|maxConcurrent/i);
+        }
+      } finally {
+        media.mockRestore();
+      }
     });
 
     it("does not offer a forced stop on a bot they did not create", async () => {
       const api = serve({
         "GET /api/computers": { items: asMember },
         "GET /api/bots": { items: [bot("b_pike", "Pike"), { ...bot("b_atlas", "Atlas"), createdBy: "u_other" }, bot("b_wren", "Wren")] },
-        "POST /api/computers/cmp_atlas/stop": () => apiError(409, "leased", "The computer has active leases."),
+        "POST /api/computers/cmp_atlas/stop": () => apiError(409, "leased", "The computer is in use."),
       });
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
       renderWithProviders(<ComputersPage />, undefined, { viewer: testMember });
@@ -280,7 +341,7 @@ describe("ComputersPage", () => {
       serve({
         "GET /api/computers": { items: asMember },
         "GET /api/bots": { items: [bot("b_pike", "Pike"), { ...bot("b_atlas", "Atlas"), createdBy: testMember.id }, bot("b_wren", "Wren")] },
-        "POST /api/computers/cmp_atlas/stop": () => apiError(409, "leased", "The computer has active leases."),
+        "POST /api/computers/cmp_atlas/stop": () => apiError(409, "leased", "The computer is in use."),
       });
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
       renderWithProviders(<ComputersPage />, undefined, { viewer: testMember });

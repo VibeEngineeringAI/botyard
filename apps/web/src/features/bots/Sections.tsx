@@ -1,7 +1,11 @@
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import type { Bot, BotGlyph, Computer } from "@botyard/core";
+import { api } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
+import { qk } from "../../lib/queryKeys.ts";
 import { BotAvatar, Button, Checkbox, Field, Input, Mono, Pill, Select, StatusPill, Switch, glyphPaths } from "../../ui/index.ts";
+import { describeSeconds } from "../../ui/DurationInput.tsx";
 import { BOT_COLORS, BOT_GLYPHS, DISK_CHOICES, KNOWN_TOOLS, MEMORY_CHOICES } from "./botForm.ts";
 import { ChipsInput, FormCard, Pair, ToggleRow, type SectionProps } from "./parts.tsx";
 
@@ -196,6 +200,9 @@ export function GlyphOption({ glyph, checked, onSelect }: { glyph: BotGlyph; che
 export function ComputerSection({ draft, update, errors, computer }: SectionProps & { computer?: Computer }) {
   const c = draft.computer;
   const set = (patch: Partial<typeof c>) => update((d) => ({ ...d, computer: { ...d.computer, ...patch } }));
+  // The default idle stop comes from the coordinator policy, which members may read.
+  const policy = useQuery({ queryKey: qk.computers.policy, queryFn: api.coordinator.policy, enabled: c.enabled });
+  const idleDefault = policy.data ? ` (${describeSeconds(policy.data.idleTimeoutSeconds)})` : "";
   const memoryChoices = MEMORY_CHOICES.includes(c.memoryMiB as (typeof MEMORY_CHOICES)[number]) ? MEMORY_CHOICES : [...MEMORY_CHOICES, c.memoryMiB].sort((a, b) => a - b);
   // A disk only grows: sizes below the one the computer already has are left out, the current one always shown.
   const diskFloor = computer?.diskMiB ?? 0;
@@ -230,7 +237,7 @@ export function ComputerSection({ draft, update, errors, computer }: SectionProp
             control={<Switch aria-label="Network access" checked={c.network} onChange={(network) => set({ network })} />}
           />
           <Pair>
-            <Field label="Shut down after idle (minutes)" hint="Saves a snapshot and stops it. Empty uses the workspace default." error={errors.idle}>
+            <Field label="Shut down after idle (minutes)" hint={`Stops the computer after this many idle minutes. Empty uses the default${idleDefault}.`} error={errors.idle}>
               {({ id, describedBy, invalid }) => (
                 <Input
                   id={id}

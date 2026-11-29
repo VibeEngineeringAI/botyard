@@ -37,12 +37,12 @@ import { ActionHint } from "../settings/ActionHint.tsx";
 import { EventLog } from "./EventLog.tsx";
 import { ExecDrawer } from "./ExecDrawer.tsx";
 import { useBotMap, useConversationRefs } from "./hooks.ts";
-import { canOperate, holderView, humanSpan, imageLabel, isRunning, phaseLabel, SHARED_COMPUTER_NOTE, shutdownCountdown, type ConversationRef } from "./model.ts";
+import { canOperate, holderView, humanSpan, imageLabel, inUseLabel, isRunning, phaseLabel, SHARED_COMPUTER_NOTE, shutdownCountdown, type ConversationRef } from "./model.ts";
 import { PolicyPanel } from "./PolicyPanel.tsx";
 import { RestartDialog } from "./RestartDialog.tsx";
 import { oneShot } from "./oneShot.ts";
 import { StopDialog } from "./StopDialog.tsx";
-import { policyChangedNotice, stopShortfall } from "./stopOutcome.ts";
+import { snapshotDefaultChangedNotice, stopShortfall } from "./stopOutcome.ts";
 import { UpdateDialog } from "./UpdateDialog.tsx";
 import { BackupsDialog } from "./BackupsDialog.tsx";
 import { useNow } from "./time.ts";
@@ -63,7 +63,7 @@ interface Filter {
   botId: string;
 }
 
-/** /computers: the coordinator's fleet. Filter column, table (cards on phones), event log, policy panel. */
+/** /computers: the coordinator's fleet. Filter column, table (cards on phones), event log, and for admins the policy panel. */
 export function ComputersPage() {
   const { isAdmin } = useViewer();
   // Mount the policy panel once: in the side column on wide screens, inline otherwise.
@@ -175,17 +175,17 @@ export function ComputersPage() {
           <div ref={logRef} tabIndex={-1} className="scroll-mt-4 outline-none">
             <EventLog computers={items} computerId={logComputerId} onComputerIdChange={setLogComputerId} />
           </div>
-          {/* Changing the policy is admin-only (PUT /api/coordinator/policy); members see it read-only. */}
-          {!wide && (
+          {/* The policy is an admin's concern (PUT /api/coordinator/policy is admin-only); members see only its consequences. */}
+          {isAdmin && !wide && (
             <Card className="p-4">
-              <PolicyPanel readOnly={!isAdmin} />
+              <PolicyPanel />
             </Card>
           )}
         </div>
       </main>
-      {wide && (
+      {isAdmin && wide && (
         <aside aria-label="Computer policy" className="w-[320px] shrink-0 overflow-y-auto border-l border-line bg-surface p-4">
-          <PolicyPanel readOnly={!isAdmin} />
+          <PolicyPanel />
         </aside>
       )}
       <StartDialog open={startOpen} onClose={() => setStartOpen(false)} bots={botList} computers={items} />
@@ -280,7 +280,7 @@ interface ListProps {
  * re-renders a few cells instead of the whole list.
  */
 function ComputerList({ computers, bots, snapshotOnShutdown, onViewEvents }: ListProps) {
-  const { mayManage } = useViewer();
+  const { mayManage, isAdmin } = useViewer();
   const wide = useMediaQuery(BREAKPOINTS.shell);
   const conversations = useConversationRefs(computers);
   const [overlay, setOverlay] = useState<Overlay>(null);
@@ -310,7 +310,7 @@ function ComputerList({ computers, bots, snapshotOnShutdown, onViewEvents }: Lis
             <tr>
               <th scope="col">Computer</th>
               <th scope="col">State</th>
-              <th scope="col">Lease holder</th>
+              <th scope="col">{inUseLabel(isAdmin)}</th>
               <th scope="col">Uptime · idle</th>
               <th scope="col">Shuts down in</th>
               <th scope="col">Memory · disk</th>
@@ -469,7 +469,10 @@ function distroName(d: string) {
 }
 
 function Leases({ c, conversations }: Pick<RowProps, "c" | "conversations">) {
-  if (c.leases.length === 0) return <span className="text-subtle">{c.state === "idle" ? "Released" : "No lease"}</span>;
+  // The expiry countdown reveals the lease length, a policy value only admins see.
+  const { isAdmin } = useViewer();
+  // Only a computer that is up and settled is free for work; booting or stopping ones are neither.
+  if (c.leases.length === 0) return <span className="text-subtle">{c.state === "ready" || c.state === "idle" ? "Free" : "—"}</span>;
   return (
     <ul className="m-0 flex list-none flex-col gap-1 p-0">
       {c.leases.map((l) => {
@@ -490,7 +493,7 @@ function Leases({ c, conversations }: Pick<RowProps, "c" | "conversations">) {
                   <span className="text-subtle"> · {h.detail}</span>
                 ))}
             </span>
-            <LeaseExpiry acquiredAt={l.acquiredAt} expiresAt={l.expiresAt} />
+            {isAdmin && <LeaseExpiry acquiredAt={l.acquiredAt} expiresAt={l.expiresAt} />}
           </li>
         );
       })}
@@ -645,7 +648,7 @@ function ComputerRow({ c, bot, conversations, ...handlers }: RowProps) {
 function UpdateBadge({ c }: { c: Computer }) {
   if (!c.updateAvailable || !canOperate(c)) return null;
   return (
-    <Pill tone="accent" title="A newer base image is available. It moves onto it when it next restarts, or by itself once it is idle if the policy allows.">
+    <Pill tone="accent" title="A newer base image is available. The computer moves onto it at its next restart.">
       New image
     </Pill>
   );
@@ -667,6 +670,7 @@ function ErrorLine({ message, failed, onViewEvents }: { message: string; failed:
 }
 
 function ComputerCard({ c, bot, conversations, ...handlers }: RowProps) {
+  const { isAdmin } = useViewer();
   return (
     <li>
       <Card className="flex flex-col gap-3 p-4">
@@ -677,7 +681,7 @@ function ComputerCard({ c, bot, conversations, ...handlers }: RowProps) {
           <StateCell c={c} align="end" />
         </div>
         <dl className="m-0 grid grid-cols-2 gap-x-4 gap-y-2 text-[13px]">
-          <CardFact label="Lease holder" wide>
+          <CardFact label={inUseLabel(isAdmin)} wide>
             <Leases c={c} conversations={conversations} />
           </CardFact>
           <CardFact label="Uptime">
@@ -926,7 +930,7 @@ function StopIdleDialog({ open, onClose, idle, snapshot }: { open: boolean; onCl
     setNotice(null);
     stopAll.mutate(
       { computers: idle.map(({ id, name }) => ({ id, name })), snapshot, attempt: a },
-      { onSuccess: (r) => (r.kind === "done" ? onClose() : setNotice(policyChangedNotice(r.snapshotOnShutdown))) },
+      { onSuccess: (r) => (r.kind === "done" ? onClose() : setNotice(snapshotDefaultChangedNotice(r.snapshotOnShutdown))) },
     );
   };
   /** Stops anything not yet sent. Returns whether stops had already left. */
@@ -952,7 +956,7 @@ function StopIdleDialog({ open, onClose, idle, snapshot }: { open: boolean; onCl
       open={open}
       onClose={close}
       title="Stop all idle computers?"
-      description={snapshot ? "Each one saves a snapshot first, as the policy says." : "The policy has snapshots off, so no snapshot is saved."}
+      description={snapshot ? "Each one saves a snapshot first." : "No snapshot is saved."}
       footer={
         <>
           <Button variant="ghost" onClick={close}>

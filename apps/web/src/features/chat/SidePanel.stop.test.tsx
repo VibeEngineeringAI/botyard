@@ -1,4 +1,7 @@
-/** The chat side panel's Stop goes through the same StopDialog as the Computers page. */
+/**
+ * The chat side panel's computer card: Stop goes through the same StopDialog as
+ * the Computers page, and members read plain consequences, never the policy.
+ */
 import { onlineManager } from "@tanstack/react-query";
 import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -52,7 +55,7 @@ async function openStop(viewer?: typeof testMember, bot: Bot = juno) {
 }
 
 const stopped = { ...computer, state: "stopped" as const, leases: [], lastSnapshot: { key: "snap", at: 1, bytes: 1 } };
-const leased = () => apiError(409, "leased", "The computer has active leases.");
+const leased = () => apiError(409, "leased", "The computer is in use.");
 
 afterEach(() => {
   onlineManager.setOnline(true);
@@ -112,5 +115,36 @@ describe("Stop in the chat side panel", () => {
     await user.click(within(dialog).getByRole("button", { name: "Stop" }));
     expect(await within(dialog).findByText(/Only the bot's creator or an admin can force it to stop\./)).toBeTruthy();
     expect(within(dialog).queryByRole("button", { name: "Force stop" })).toBeNull();
+  });
+});
+
+describe("The computer card for a member", () => {
+  it("says when the computer stops, from the workspace default, without naming the policy or leases", async () => {
+    serve(() => stopped);
+    const held = { ...computer, state: "busy" as const, leases: [{ id: "l1", holder: "in-use", acquiredAt: 0, expiresAt: Date.now() + 60_000 }] };
+    renderWithProviders(<DirectPanel bot={juno} computer={held} computerLoading={false} conversationId="conv_juno" />, undefined, { viewer: testMember });
+    const card = await screen.findByRole("region", { name: "Computer" });
+    expect(await within(card).findByText("Stops after 10 minutes idle")).toBeTruthy();
+    expect(within(card).getByText("Idle stop")).toBeTruthy();
+    expect(within(card).getByText("Activity").nextElementSibling?.textContent).toBe("In use");
+    expect(card.textContent).not.toMatch(/policy|lease/i);
+  });
+
+  it.each([
+    ["has no computer", { ...juno, computer: { ...juno.computer, enabled: false } }, false],
+    ["is still loading its computer", juno, true],
+  ] as const)("does not fetch the idle default while the bot %s", async (_, bot, loading) => {
+    const api = fakeApi({ "GET /api/coordinator/policy": { maxConcurrent: 4, idleTimeoutSeconds: 600, evictLruWhenFull: true, snapshotOnShutdown: true, maxLifetimeSeconds: 0, leaseTtlSeconds: 120 } });
+    renderWithProviders(<DirectPanel bot={bot as Bot} computer={undefined} computerLoading={loading} conversationId="conv_juno" />, undefined, { viewer: testMember });
+    await act(async () => {});
+    expect(api.calls.some((c) => c.path === "/api/coordinator/policy")).toBe(false);
+  });
+
+  it("uses the bot's own idle setting when it has one", async () => {
+    serve(() => stopped);
+    const own = { ...juno, computer: { ...juno.computer, idleShutdownSeconds: 1800 } };
+    renderWithProviders(<DirectPanel bot={own} computer={computer} computerLoading={false} conversationId="conv_juno" />, undefined, { viewer: testMember });
+    const card = await screen.findByRole("region", { name: "Computer" });
+    expect(within(card).getByText("Stops after 30 minutes idle")).toBeTruthy();
   });
 });

@@ -139,7 +139,7 @@ describe("Stop all idle", () => {
   it("uses the snapshot option shown at confirmation", async () => {
     const fleet = serve(true);
     const { user, dialog } = await openStopIdle();
-    expect(within(dialog).getByText("Each one saves a snapshot first, as the policy says.")).toBeTruthy();
+    expect(within(dialog).getByText("Each one saves a snapshot first.")).toBeTruthy();
     await user.click(within(dialog).getByRole("button", { name: "Stop 1" }));
     expect(await screen.findByText("Stopped 1 idle computer.")).toBeTruthy();
     expect(fleet.stops).toEqual([{ id: "cmp_pike", body: { snapshot: true } }]);

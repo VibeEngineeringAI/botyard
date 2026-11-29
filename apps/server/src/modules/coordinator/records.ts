@@ -100,12 +100,23 @@ export async function transition<C extends Computer>(ctx: AppContext, session: s
   return { ...doc, data, version: doc.version + 1, updatedAt: now };
 }
 
+/** Stop reasons the coordinator and other modules record as a bare word, in the words a member reads. */
+const memberStopReasons: Record<string, string> = {
+  evicted: "Stopped to make room for another computer.",
+  restart: "Stopping for a restart.",
+  update: "Stopping for an update to a newer base image.",
+  "bot-archived": "The bot was archived.",
+  "bot-deleted": "The bot was deleted.",
+};
+
 /**
  * A computer event as a member sees it. Details are server-written sentences
- * (stop reasons, recovery notes) or ids; only plain sentences are kept, so no
- * lease id, holder, host or conversation id reaches someone it does not belong to.
+ * (recovery notes), bare stop reasons or ids. Known stop reasons become plain
+ * sentences and only plain sentences are kept, so no lease id, holder, host,
+ * conversation id or coordinator term reaches someone it does not belong to.
  */
 export function forMemberComputerEvent(event: ComputerEvent): ComputerEvent {
-  const { detail, hostId: _host, ...rest } = event;
-  return detail !== undefined && /^[A-Za-z][A-Za-z .,'-]*$/.test(detail) ? { ...rest, detail } : rest;
+  const { detail: raw, hostId: _host, ...rest } = event;
+  const detail = raw !== undefined && Object.hasOwn(memberStopReasons, raw) ? memberStopReasons[raw] : raw;
+  return detail !== undefined && /^[A-Za-z][A-Za-z .,'-]*\.$/.test(detail) ? { ...rest, detail } : rest;
 }

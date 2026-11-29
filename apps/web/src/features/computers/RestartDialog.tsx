@@ -209,7 +209,7 @@ export function RestartDialog({
                 ? `Held by ${holders.map((h) => (h.detail ? `${h.kind.toLowerCase()} “${h.detail}”` : h.kind.toLowerCase())).join(", ")}.`
                 : "Someone is using it right now."}{" "}
               {mayForce
-                ? `A forced ${verb.toLowerCase()} ends those leases; the work in them fails.`
+                ? `Forcing the ${isDiscardDirty ? "restore" : verb.toLowerCase()} ends that work, and the work fails.`
                 : "Try again when it's free. Only the bot's creator or an admin can force it."}
             </span>
           </div>

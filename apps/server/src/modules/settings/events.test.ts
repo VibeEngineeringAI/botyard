@@ -122,7 +122,7 @@ describe("live events", () => {
     await adminStream.close();
   });
 
-  it("removes lease and conversation ids from computer event details for members", async () => {
+  it("removes lease and conversation ids from computer event details for members, and words stop reasons plainly", async () => {
     const { h, admin, member } = await setup();
     const memberStream = await open(h, member);
     const adminStream = await open(h, admin);
@@ -133,8 +133,9 @@ describe("live events", () => {
     await adminStream.until(() => adminStream.events().length === 2);
     expect(memberStream.events()).toEqual([
       { type: "computer.event", event: { ...base, id: "evt_1", type: "lease-expired" } },
-      { type: "computer.event", event: { ...base, id: "evt_2", type: "stopping", detail: "evicted" } },
+      { type: "computer.event", event: { ...base, id: "evt_2", type: "stopping", detail: "Stopped to make room for another computer." } },
     ]);
+    expect(JSON.stringify(adminStream.events())).toContain('"detail":"evicted"');
     expect(JSON.stringify(adminStream.events())).toContain("chat:conv_admin");
     await memberStream.close();
     await adminStream.close();

@@ -228,7 +228,10 @@ it("hides lease holders, hosts and other people's ids from members, and lets onl
   const planted = {
     id: "evt_zzzz", computerId: lease.computerId, botId: "owned", type: "lease-expired", at: t.now(), detail: "chat:conv_secret123",
   } satisfies ComputerEvent;
-  for (const pk of [keys.computerEvents, keys.computerEventsOf(lease.computerId)]) await t.server.ctx.docs.put(pk, keys.computerEvent(planted.id), planted);
+  const evicted = { id: "evt_zzzy", computerId: lease.computerId, botId: "owned", type: "stopping", at: t.now(), detail: "evicted" } satisfies ComputerEvent;
+  for (const event of [planted, evicted]) {
+    for (const pk of [keys.computerEvents, keys.computerEventsOf(lease.computerId)]) await t.server.ctx.docs.put(pk, keys.computerEvent(event.id), event);
+  }
 
   const member = t.as("usr_other");
   const list = await (await t.call("computers", { headers: member })).json() as { items: Computer[] };
@@ -241,6 +244,9 @@ it("hides lease holders, hosts and other people's ids from members, and lets onl
   expect(events).toContain("evt_zzzz");
   expect(events).not.toContain("conv_secret123");
   expect(events).not.toContain("lease_");
+  // A raw stop reason reaches a member as a plain sentence.
+  expect(events).not.toContain('"evicted"');
+  expect(events).toContain("Stopped to make room for another computer.");
   // Admins still see everything.
   expect(JSON.stringify(await (await t.call("computers", { headers: t.as("usr_admin", "admin") })).json())).toContain("conv_secret123");
 

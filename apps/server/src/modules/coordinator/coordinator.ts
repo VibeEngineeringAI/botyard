@@ -1097,7 +1097,7 @@ export class Coordinator implements ComputerCoordinator {
   private full(policy: CoordinatorPolicy, used: { slots: number; memoryMiB: number }, wanted: number, idle: number) {
     const reason = idle ? "All available slots are in use." : "All are in use.";
     if (used.slots >= policy.maxConcurrent) {
-      return capacity(`${used.slots} computers are running, the most the coordinator policy runs at once (maxConcurrent). ${reason}`);
+      return capacity(`${used.slots} computers are running, which is the most allowed at once. ${reason}`);
     }
     return capacity(`This computer needs ${wanted} MiB of memory, and running computers already use ${used.memoryMiB} of the ${this.limits.maxTotalMemoryMiB} MiB this server allows in total (BOTYARD_COMPUTER_MAX_TOTAL_MEMORY_MIB). ${reason}`);
   }
@@ -2711,7 +2711,7 @@ export class Coordinator implements ComputerCoordinator {
     const runnerId = doc.data.runnerId ?? guest.hostId;
     const policy = await this.getPolicy();
     doc = await this.expire(doc, policy);
-    if (doc.data.leases.length && !options.force) throw new CoordinatorError("leased", "The computer has active leases.");
+    if (doc.data.leases.length && !options.force) throw new CoordinatorError("leased", "The computer is in use.");
     // The snapshot is taken after a clean poweroff, forced stops included, so it
     // holds an unmounted file system rather than a copy of a live one.
     doc = await transition(this.ctx, this.session, doc,

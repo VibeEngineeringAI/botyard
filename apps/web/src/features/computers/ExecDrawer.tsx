@@ -71,7 +71,7 @@ function SessionExecForm({ computer }: { computer: Computer }) {
   return (
     <div className="flex flex-col gap-4 p-4">
       <p className="m-0 text-[13px] text-subtle">
-        Runs once with a short lease, as the bot's user, and returns when it exits. The computer boots first if it is stopped.
+        Runs once as the bot's user, and returns when it exits. The computer boots first if it is stopped.
       </p>
       <form
         className="flex flex-col gap-3"

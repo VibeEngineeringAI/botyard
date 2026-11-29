@@ -64,6 +64,12 @@ describe("BotEditor", () => {
     expect(screen.getByRole("link", { name: "Manage policies" }).getAttribute("href")).toBe("/models/policies");
   });
 
+  it("names the workspace idle default in the idle field's hint, without the word policy", async () => {
+    mockApi({ "GET /api/coordinator/policy": () => ({ maxConcurrent: 4, idleTimeoutSeconds: 600, evictLruWhenFull: true, snapshotOnShutdown: true, maxLifetimeSeconds: 0, leaseTtlSeconds: 120 }) });
+    renderWithProviders(<BotEditor bot={atlas} providers={providers} policies={policies} bots={[atlas, juno]} />, undefined, { viewer: testMember });
+    expect(await screen.findByText("Stops the computer after this many idle minutes. Empty uses the default (10 minutes).")).toBeTruthy();
+  });
+
   it("puts the bot ID inside a collapsed disclosure", async () => {
     mockApi({});
     renderEditor();

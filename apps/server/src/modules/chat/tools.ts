@@ -73,8 +73,8 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): 
 }
 
 export const LOST_DURING_EXEC =
-  "The computer restarted or lost its lease while this command ran, so it is not known whether the command finished or what it changed. " +
-  "Check its effects before running it again; the next computer call starts on a fresh lease.";
+  "The computer restarted or this turn lost its hold on it while this command ran, so it is not known whether the command finished or what it changed. " +
+  "Check its effects before running it again; the next computer call starts over.";
 
 /**
  * One computer lease per turn, taken on first use, renewed while the turn runs,
@@ -119,7 +119,7 @@ export class LeaseManager {
         async (handle) => {
           if (this.closed || this.handle !== pending) {
             await handle.release().catch((error) => this.ctx.log("chat", "computer lease release failed", { botId: this.botId, error: String(error) }));
-            throw new Error(this.closed ? "The turn ended while waiting for its computer." : "The computer lease was given back while waiting for it.");
+            throw new Error(this.closed ? "The turn ended while waiting for its computer." : "The computer was released while waiting for it.");
           }
           this.current = handle;
           clearInterval(this.timer);
