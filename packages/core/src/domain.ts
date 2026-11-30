@@ -8,6 +8,10 @@ import { z } from "zod";
 import {
   DEFAULT_COMPUTER_DISK_MIB,
   MAX_APPROVAL_TTL_SECONDS,
+  MAX_MEMORY_CONTENT_CHARS,
+  MAX_MEMORY_TAG_CHARS,
+  MAX_MEMORY_TAGS,
+  MAX_MEMORY_TITLE_CHARS,
   MIN_APPROVAL_TTL_SECONDS,
 } from "./rules.ts";
 import { ComplexityTier } from "./management.ts";
@@ -202,10 +206,11 @@ export const ComputerSpec = z.object({
 export type ComputerSpec = z.infer<typeof ComputerSpec>;
 
 /**
- * How a bot's instructions came to be. Nobody writes them by hand in the apps:
- * a new bot starts `pending` on generic first-run instructions, asks the
- * person who made it what it is for, and its instructions are then written
- * from the answers. A periodic review may rewrite them later.
+ * How a bot's instructions came to be. A new bot starts `pending` on generic
+ * first-run instructions, asks its manager what it is for, and its instructions
+ * are written from the answers. Its manager (creator or admin) may inspect and
+ * edit the standing instructions directly, and an optional periodic review may
+ * revise them when `BOTYARD_REVIEW_REWRITE_INSTRUCTIONS=1` is set.
  */
 export const BotSetup = z.object({
   /** `pending`: still on the first-run instructions, asking what it is for. */
@@ -215,7 +220,7 @@ export const BotSetup = z.object({
   /** Counts every change of the instructions. */
   revision: z.number().int().min(0).default(0),
   /** What wrote the instructions last. */
-  source: z.enum(["seed", "setup", "review", "admin"]).optional(),
+  source: z.enum(["seed", "setup", "review", "admin", "manager"]).optional(),
   updatedAt: z.number().optional(),
 });
 export type BotSetup = z.infer<typeof BotSetup>;
@@ -226,8 +231,8 @@ export const Bot = z.object({
   /** One line under the name, e.g. "Research". */
   role: z.string().max(80).default(""),
   /**
-   * System prompt. Written by Botyard (see `setup`), not by people: members never
-   * read or set it, and admins can read it and set it through the API only.
+   * System prompt. Written during setup and readable/editable by the bot's manager
+   * (its creator or an admin); stripped from responses for non-manager members.
    */
   instructions: z.string().max(20_000).default(""),
   /** Absent on bots from before setup existed; they count as `ready`. */
@@ -1060,6 +1065,48 @@ export type PublicNotificationChannel = Omit<NotificationChannel, "urlEnc" | "se
   hasSubscription: boolean;
 };
 
+// --- Structured memory ------------------------------------------------------
+
+export const MemoryScope = z.enum(["user", "bot", "workspace"]);
+export type MemoryScope = z.infer<typeof MemoryScope>;
+
+/**
+ * Who wrote an entry. Stored entries always carry the writer; `userId` and `conversationId` are left out of
+ * shared (`bot`, `workspace`) entries returned to someone who may not see who wrote them or where.
+ */
+export const MemorySource = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("manual"), userId: z.string().optional() }),
+  z.object({
+    type: z.literal("bot"),
+    botId: z.string(),
+    conversationId: z.string().optional(),
+    userId: z.string().optional(),
+  }),
+]);
+export type MemorySource = z.infer<typeof MemorySource>;
+
+/**
+ * A structured, inspectable, editable memory entry stored in one scope partition:
+ * - `user`: private to `ownerId` (readable/editable only by that user, never admins or other users).
+ * - `bot`: shared standing facts for `botId` (readable by everyone, editable by bot creator or admin).
+ * - `workspace`: shared workspace facts (readable by everyone, editable by admins only).
+ */
+export const MemoryEntry = z.object({
+  id: z.string(),
+  scope: MemoryScope,
+  ownerId: z.string().optional(),
+  botId: z.string().optional(),
+  title: z.string().trim().min(1).max(MAX_MEMORY_TITLE_CHARS),
+  content: z.string().trim().min(1).max(MAX_MEMORY_CONTENT_CHARS),
+  tags: z.array(z.string().trim().min(1).max(MAX_MEMORY_TAG_CHARS)).max(MAX_MEMORY_TAGS).default([]),
+  pinned: z.boolean().default(false),
+  source: MemorySource,
+  revision: z.number().int().min(1).default(1),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+export type MemoryEntry = z.infer<typeof MemoryEntry>;
+
 // --- Live events ------------------------------------------------------------
 
 /** Pushed to clients over `GET /api/events` (server-sent events). Clients refetch what changed. */
@@ -1087,6 +1134,8 @@ export type WorkspaceEvent =
   | { type: "routine.run"; routineId: string; runId: string; status: RoutineRun["status"] }
   /** A Library file was added, changed or deleted. Delivered only to its owner. */
   | { type: "library.changed"; ownerId: string; fileId: string }
+  /** A structured memory entry was added, changed or deleted (`entryId: "*"`: the whole scope was purged). User-scoped events go strictly to `ownerId`. */
+  | { type: "memory.changed"; scope: MemoryScope; ownerId?: string; botId?: string; entryId: string }
   | { type: "webhook.delivery"; endpointId: string; deliveryId: string; status: WebhookDelivery["status"] | "duplicate" }
   | { type: "install.changed"; itemId: string }
   | { type: "checkpoint.created"; conversationId: string; checkpointId: string }

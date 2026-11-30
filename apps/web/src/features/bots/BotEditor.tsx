@@ -4,6 +4,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Bot, BotInput, BotPatch, Computer, ModelPolicy, PublicProvider } from "@botyard/core";
 import { api, ApiError, errorMessage } from "../../lib/api.ts";
 import { useDiscardableMutation } from "../../lib/discardable.ts";
+import { useWorkspaceFeatures } from "../../lib/memory.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useTakeBack } from "../../lib/takeBack.ts";
 import { useViewer } from "../../lib/viewer.tsx";
@@ -120,6 +121,7 @@ export interface BotEditorProps {
 
 export function BotEditor({ bot, providers, policies, bots, computer, seed }: BotEditorProps) {
   const { isAdmin, mayManage, user } = useViewer();
+  const features = useWorkspaceFeatures();
   // Only admins can list people; members see other people's bots without their creator's name.
   const people = useQuery({ queryKey: qk.users.list, queryFn: api.users.list, enabled: isAdmin, retry: false, staleTime: 60_000 });
   const creatorOf = (id: string) => {
@@ -236,6 +238,43 @@ export function BotEditor({ bot, providers, policies, bots, computer, seed }: Bo
   const canRestart = !!baseline && !readOnly && baseline.setup?.state !== "pending";
   const restartGuard = useTakeBack(confirmRestart && canRestart, [restart], () => setConfirmRestart(false));
 
+  const [instructionsError, setInstructionsError] = useState<string | null>(null);
+  const [instructionsConflict, setInstructionsConflict] = useState(false);
+  const [instructionsSavedSeq, setInstructionsSavedSeq] = useState(0);
+  const saveInstructions = useDiscardableMutation({
+    mutationFn: (target: { id: string; instructions: string; purpose: string; ifSetupRevision: number }) =>
+      api.bots.update(target.id, {
+        instructions: target.instructions,
+        purpose: target.purpose,
+        ifSetupRevision: target.ifSetupRevision,
+      }),
+    onSuccess: (saved) => {
+      client.setQueryData(qk.bots.detail(saved.id), saved);
+      void client.invalidateQueries({ queryKey: qk.bots.list });
+      toast.success("Instructions saved.");
+      if (pageGuard.shown.current) {
+        setInstructionsError(null);
+        setInstructionsConflict(false);
+        setInstructionsSavedSeq((n) => n + 1);
+        setBaseline(saved);
+      }
+    },
+    onError: (err, target) => {
+      const msg = errorMessage(err);
+      const isConflict = err instanceof ApiError && err.code === "precondition_failed";
+      if (isConflict) {
+        void client.invalidateQueries({ queryKey: qk.bots.detail(target.id) });
+        void client.invalidateQueries({ queryKey: qk.bots.list });
+      }
+      if (pageGuard.shown.current) {
+        setInstructionsError(msg);
+        setInstructionsConflict(isConflict);
+      } else {
+        toast.error(msg);
+      }
+    },
+  });
+
   const message = useDiscardableMutation({
     // The server returns the existing direct chat with this bot when there is one.
     mutationFn: (botId: string) => api.conversations.create({ kind: "direct", botIds: [botId] }),
@@ -247,13 +286,17 @@ export function BotEditor({ bot, providers, policies, bots, computer, seed }: Bo
     onError: (err) => toast.error(errorMessage(err)),
   });
 
-  const pageGuard = useTakeBack(true, [save, message], () => {});
+  const pageGuard = useTakeBack(true, [save, message, saveInstructions], () => {});
   const saveSending = save.isPending && !save.isPaused;
 
   const { discard: discardSave } = save;
+  const { discard: discardInstructions } = saveInstructions;
   useEffect(() => {
-    if (readOnly) discardSave();
-  }, [readOnly, discardSave]);
+    if (readOnly) {
+      discardSave();
+      discardInstructions();
+    }
+  }, [readOnly, discardSave, discardInstructions]);
 
   const submit = () => {
     if (save.busy()) return;
@@ -453,7 +496,12 @@ export function BotEditor({ bot, providers, policies, bots, computer, seed }: Bo
               <PurposeSection
                 bot={baseline}
                 canManage={!readOnly}
-                showInstructions={isAdmin}
+                mayManageBot={canManage}
+                archived={!!archived}
+                showInstructions={canManage}
+                autoRewriteInstructions={features.data?.autoRewriteInstructions}
+                featuresError={features.isError}
+                onRetryFeatures={() => void features.refetch()}
                 confirming={confirmRestart}
                 onConfirm={() => setConfirmRestart(true)}
                 onRestart={() => restartGuard.once(() => restart.mutate({ id: baseline.id, name: baseline.name }))}
@@ -461,6 +509,26 @@ export function BotEditor({ bot, providers, policies, bots, computer, seed }: Bo
                 restarting={restart.isPending}
                 restartPaused={restart.isPaused}
                 restartSending={restartGuard.sending}
+                onSaveInstructions={({ instructions, purpose, ifSetupRevision }) => {
+                  setInstructionsError(null);
+                  setInstructionsConflict(false);
+                  saveInstructions.mutate({ id: baseline.id, instructions, purpose, ifSetupRevision });
+                }}
+                savingInstructions={saveInstructions.isPending}
+                instructionsSavedSeq={instructionsSavedSeq}
+                instructionsError={instructionsError}
+                instructionsConflict={instructionsConflict}
+                instructionsPaused={saveInstructions.isPaused}
+                onCancelSaveInstructions={() => {
+                  saveInstructions.discard();
+                  setInstructionsError(null);
+                  setInstructionsConflict(false);
+                }}
+                onReloadInstructions={() => {
+                  setInstructionsError(null);
+                  setInstructionsConflict(false);
+                  void client.invalidateQueries({ queryKey: qk.bots.detail(baseline.id) });
+                }}
               />
             </div>
           ) : (

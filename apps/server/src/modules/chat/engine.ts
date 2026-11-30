@@ -74,10 +74,11 @@ import {
 import type { DemoContext } from "./demo.ts";
 import { handoffNote, handoffRequest, handoffsOf, owedHandoffs, unsettledHandoffs, type HandoffResult } from "./handoff.ts";
 import { isMemberViewer, memberChunk } from "./member.ts";
-import { fitHistory, refuseDownloads, shortenSettledToolOutputs, summaryMessage, systemPrompt, transcriptFor, type PromptInput } from "./prompt.ts";
+import { fitHistory, memorySnapshotMessage, refuseDownloads, shortenSettledToolOutputs, summaryMessage, systemPrompt, transcriptFor, type PromptInput } from "./prompt.ts";
 import { promptJson } from "./attachmentCost.ts";
 import { computerFileTool } from "./computer-file.ts";
 import { bindLibrarySends, checkApprovedSends, LIBRARY_BINDING, libraryOwner, librarySendApproval, librarySendApprovals, libraryTools } from "./library-tools.ts";
+import { loadOrCaptureMemorySnapshot, memoryTools } from "./memory-tools.ts";
 import {
   approvalHashOf,
   computeApprovalPin,
@@ -731,10 +732,10 @@ export class ChatEngine {
       Object.assign(tools, withPlainErrors(creationTools(ctx, bot, request.viewer)));
     }
     const lease = computerOn ? new LeaseManager(ctx, coordinator!, bot.id, `chat:${conversation.id}`, this.options.heartbeatMs, conversation.title ? { holderLabel: conversation.title } : {}) : null;
+    const containsCredential = mcpServers.length ? credentialCheckForServers(mcpServers) : undefined;
     let preemptedBy: { by: string; epoch: number } | undefined;
     let unsubPreempt: (() => void) | undefined;
     if (lease) {
-      const containsCredential = mcpServers.length ? credentialCheckForServers(mcpServers) : undefined;
       Object.assign(tools, withPlainErrors(computerTools(lease, containsCredential ? { containsCredential } : {})));
       if (conversation.kind !== "bot-dm") {
         Object.assign(tools, withPlainErrors(computerImageTool(ctx, lease, conversation.id)));
@@ -742,13 +743,31 @@ export class ChatEngine {
       }
       if (bot.computer.autoStart) coordinator!.start(bot.id).catch((error) => ctx.log("chat", "computer auto-start failed", { botId: bot.id, error: String(error) }));
     }
-    // The Library of the person this turn answers; a turn with nobody behind it has none.
+    // The single person this turn acts for (direct chat owner or enabled run owner); absent in groups and bot-dm.
     const library = ctx.services.library;
-    const owner = library
+    const memory = ctx.services.memory;
+    const owner = (library || memory)
       ? await libraryOwner(ctx, { attended, ...(request.viewer ? { viewer: request.viewer } : {}), unattended: request.mode === "unattended", conversation })
       : undefined;
     const sendApprovals = librarySendApprovals();
     if (library && owner) Object.assign(tools, withPlainErrors(libraryTools(library, owner, bot.id, lease, sendApprovals)));
+    if (memory) {
+      const memoryActor = attended ? request.viewer : owner;
+      Object.assign(
+        tools,
+        withPlainErrors(
+          memoryTools({
+            memory,
+            bot,
+            conversation,
+            mode: request.mode,
+            ...(owner ? { owner } : {}),
+            ...(memoryActor ? { actor: memoryActor } : {}),
+            ...(containsCredential ? { containsCredential } : {}),
+          }),
+        ),
+      );
+    }
     const messageable = messageableBots(bot, allBots);
     if (messageable.length) {
       Object.assign(
@@ -812,7 +831,7 @@ export class ChatEngine {
           : scope === "background"
             ? (bot.backgroundApprovalProfile ?? "bot_default")
             : "bot_default");
-      const policyCtx = { scope, profile, alwaysApproved: ALWAYS_APPROVED } as const;
+      const policyCtx = { scope, profile, alwaysApproved: ALWAYS_APPROVED, multiParty: conversation.kind === "group" } as const;
 
       // Publishing to the workspace, installing and connecting new servers always wait for the person.
       const toolNames = Object.keys(tools);
@@ -1021,11 +1040,7 @@ export class ChatEngine {
             return { ...part, approval: { ...approval, approved: false, reason: "The tool call is missing its approval pin and cannot run." } };
           }
           if (toolName) {
-            const currentPolicy = evaluateToolApproval(toolName, part.input, bot, {
-              scope,
-              profile,
-              alwaysApproved: ALWAYS_APPROVED,
-            });
+            const currentPolicy = evaluateToolApproval(toolName, part.input, bot, policyCtx);
             if (currentPolicy.action === "deny") {
               return {
                 ...part,
@@ -1053,6 +1068,17 @@ export class ChatEngine {
       const fixedTokens = toolTokens + estimateTokens(system);
       const budgetTokens = Math.max(0, Math.min(inputLimit, Math.floor(window * compaction.triggerRatio) - outputReserve) - fixedTokens);
       const compactOptions: CompactOptions = { botId: bot.id, budgetTokens, settings: compaction };
+      const snapshotBoundary = source.checkpoint?.id ?? "initial";
+      const memorySnapshotText = memory
+        ? await loadOrCaptureMemorySnapshot(ctx, {
+            memory,
+            conversationId: conversation.id,
+            botId: bot.id,
+            ...(owner ? { ownerId: owner.userId } : {}),
+            boundary: snapshotBoundary,
+            webhookTriggered,
+          })
+        : "";
       const build = (from: HistorySource) => {
         const messages = continued ? from.messages.map((m) => (m.id === continued!.id ? continued! : m)) : from.messages;
         const transcript = transcriptFor(bot, messages, names);
@@ -1062,8 +1088,11 @@ export class ChatEngine {
         const settled = new Set(checkpoint ? messages.filter((m) => m.createdAt <= checkpoint.createdAt).map((m) => m.id) : []);
         const history = from.viaCompactor ? shortenSettledToolOutputs(transcript, settled, compaction.toolOutputChars, pins) : fitHistory(transcript);
         const summary = checkpoint ? summaryMessage(checkpoint) : undefined;
-        const view = summary ? [summary, ...history] : history;
+        const memSnap = memorySnapshotText ? memorySnapshotMessage(snapshotBoundary, memorySnapshotText) : undefined;
+        const prefix: UIMessage[] = [...(summary ? [summary] : []), ...(memSnap ? [memSnap] : [])];
+        const view = prefix.length ? [...prefix, ...history] : history;
         if (summary) pins.add(summary.id);
+        if (memSnap) pins.add(memSnap.id);
         return { view, pins, tokens: fixedTokens + estimateTokens(promptJson(view)) };
       };
       const built = build(source);

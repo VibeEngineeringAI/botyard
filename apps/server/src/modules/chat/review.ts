@@ -261,7 +261,7 @@ export async function runReview(ctx: AppContext, engine: ChatEngine, payload: Pa
       .map((m) => `- ${clip(messageText(m), 2000)}`)
       .join("\n");
     const written = await writeInstructions(engine.text, { bot, conversationId, material, revise: true }, ctx.log);
-    if (written && written.instructions !== bot.instructions.trim() && (await saveInstructions(ctx, botId, written, "review"))) acted.push("instructions");
+    if (written && written.instructions !== bot.instructions.trim() && (await saveInstructions(ctx, botId, written, "review", bot.setup?.revision ?? 0))) acted.push("instructions");
   }
   if (compactor && (answers.compaction ?? 0) >= settings.compactionThreshold) {
     try {

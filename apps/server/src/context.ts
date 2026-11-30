@@ -9,6 +9,7 @@ import type {
   DocumentStore,
   EventBus,
   JobQueue,
+  MemoryService,
   ModelDirectory,
   NotificationService,
   ObjectStore,
@@ -47,6 +48,7 @@ export interface Services {
   capabilities?: BotCapabilities;
   marketplace?: WorkspaceMarketplace;
   library?: Library;
+  memory?: MemoryService;
   queue?: JobQueue;
   routines?: RoutineRunner;
   webhooks?: WebhookApprovals;
@@ -100,9 +102,10 @@ export interface AppContext {
   onShutdown(fn: (remainingMs?: number) => Promise<void> | void, phase?: ShutdownPhase): void;
   /**
    * Modules that keep things owned by a person register cleanup here. The auth module runs them after deleting a
-   * user and after disabling one (re-enabling restarts nothing), so a hook must only switch things off.
+   * user and after disabling one (re-enabling restarts nothing), so a hook must only switch things off, unless
+   * `reason` is `"deleting"`: only then is the person gone for good and what they owned may be destroyed.
    */
-  userDeletedHooks: ((userId: string) => Promise<void>)[];
+  userDeletedHooks: ((userId: string, reason?: "disabling" | "deleting") => Promise<void>)[];
   log(scope: string, message: string, extra?: Record<string, unknown>): void;
 }
 

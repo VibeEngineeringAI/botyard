@@ -1,8 +1,10 @@
 /**
- * How a bot gets its instructions. Nobody writes them by hand: a new bot asks
- * what it is for (offering answers to pick from), and a small model then
- * writes its instructions from what it learned. The periodic review (review.ts)
- * uses the same writer to revise them later.
+ * How a bot gets its instructions without anyone having to write them: a new
+ * bot asks what it is for (offering answers to pick from), and a small model
+ * then writes its instructions from what it learned. The periodic review
+ * (review.ts) uses the same writer to revise them later. A bot's manager can
+ * also edit them directly (PATCH /api/bots/:id), so every automatic save here
+ * is conditional on `setup.revision`: what a manager wrote in the meantime wins.
  */
 import { tool, type ToolSet } from "ai";
 import { z } from "zod";
@@ -22,10 +24,10 @@ export const setupNotice = (botName: string) => `${botName} was just created. It
 /** Whether the bot is still on its first-run instructions. Bots from before setup existed are not. */
 export const inSetup = (bot: Pick<Bot, "setup">) => bot.setup?.state === "pending";
 
-/** The setup record of a bot that starts without instructions, or with ones an admin supplied. */
-export function initialSetup(instructions: string | undefined, now: number): BotSetup {
+/** The setup record of a bot that starts without instructions, or with ones its manager supplied. */
+export function initialSetup(instructions: string | undefined, now: number, source: "admin" | "manager" = "admin"): BotSetup {
   return instructions?.trim()
-    ? { state: "ready", purpose: "", revision: 1, source: "admin", updatedAt: now }
+    ? { state: "ready", purpose: "", revision: 1, source, updatedAt: now }
     : { state: "pending", purpose: "", revision: 0, updatedAt: now };
 }
 
@@ -126,20 +128,44 @@ export async function writeInstructions(text: TextModel, input: WriterInput, log
   }
 }
 
-/** Stores new instructions on a bot. Resolves the saved bot, or null when it is gone. */
-export async function saveInstructions(ctx: AppContext, botId: string, written: Written, source: NonNullable<BotSetup["source"]>): Promise<Bot | null> {
+/**
+ * Stores new instructions on a bot. Resolves the saved bot, or null when nothing was saved: the bot is gone
+ * or archived, or its instructions are no longer at `expectedRevision` (the `setup.revision` of the bot the
+ * instructions were written from), meaning someone changed them while the writer was working.
+ */
+export async function saveInstructions(
+  ctx: AppContext,
+  botId: string,
+  written: Written,
+  source: NonNullable<BotSetup["source"]>,
+  expectedRevision?: number,
+): Promise<Bot | null> {
+  let skipped: "missing" | "conflict" | undefined;
   const saved = await update<Bot>(ctx.docs, keys.workspace, keys.bot(botId), (bot) => {
+    skipped = undefined;
     // Gone, or archived since the review started: what is restored should be what was archived.
-    if (!bot || bot.archived) return null;
+    if (!bot || bot.archived) {
+      skipped = "missing";
+      return null;
+    }
+    const revision = bot.setup?.revision ?? 0;
+    if (expectedRevision !== undefined && revision !== expectedRevision) {
+      skipped = "conflict";
+      return null;
+    }
     const now = ctx.now();
     return {
       ...bot,
       instructions: written.instructions,
-      setup: { state: "ready", purpose: written.purpose, revision: (bot.setup?.revision ?? 0) + 1, source, updatedAt: now },
+      setup: { state: "ready", purpose: written.purpose, revision: revision + 1, source, updatedAt: now },
       updatedAt: now,
     };
   });
-  if (saved) ctx.events.publish({ type: "bot.changed", botId });
+  if (skipped === "conflict") {
+    ctx.log("chat", "new instructions were not saved: the bot's instructions changed while they were being written", { botId, source, expectedRevision });
+  }
+  if (skipped || !saved) return null;
+  ctx.events.publish({ type: "bot.changed", botId });
   return saved;
 }
 
@@ -167,8 +193,8 @@ export function finishSetupTool(ctx: AppContext, text: TextModel, bot: Bot, conv
           purpose: purpose.trim().replace(/\s+/g, " "),
           instructions: `${purpose.trim()}\n\nWhat your manager told you when they set you up:\n${brief.trim()}`.slice(0, MAX_INSTRUCTION_CHARS),
         };
-        const saved = await saveInstructions(ctx, bot.id, written, "setup");
-        if (!saved) throw new Error("The bot no longer exists.");
+        const saved = await saveInstructions(ctx, bot.id, written, "setup", bot.setup?.revision ?? 0);
+        if (!saved) throw new Error("Nothing was saved: the bot's instructions were changed elsewhere while you were setting up, or the bot was archived or deleted.");
         return { saved: true, purpose: written.purpose, note: "Your instructions are saved and apply from the user's next message. Tell the user briefly what you are set up to do, then carry on with what they asked." };
       },
     }),

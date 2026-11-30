@@ -43,6 +43,8 @@ export function ToolCall({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
       return <LookupBlock view={view} botName={ctx.bot?.name} />;
     case "library":
       return <LibraryToolBlock view={view} fallback={<GenericBlock view={view} />} />;
+    case "memory":
+      return <MemoryToolBlock view={view} ctx={ctx} />;
     case "skill":
       return <SkillLine view={view} />;
     case "choices":
@@ -71,6 +73,69 @@ export function ToolCall({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
     default:
       return <GenericBlock view={view} />;
   }
+}
+
+function MemoryToolBlock({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
+  const status = toolStatus(view);
+  const out = (view.output && typeof view.output === "object" ? view.output : {}) as Record<string, unknown>;
+  const scope = str(view.input.scope);
+  const scopeParam = scope === "user" || scope === "bot" || scope === "workspace" ? scope : undefined;
+  const entry = out.entry && typeof out.entry === "object" ? (out.entry as Record<string, unknown>) : undefined;
+  const titleText = str(entry?.title) ?? str(view.input.title);
+  const query = str(view.input.query);
+  const items = Array.isArray(out.items) ? out.items : undefined;
+
+  let heading: string;
+  if (view.name === "memory_write") {
+    const action = verb(status, {
+      running: "Saving memory",
+      done: out.action === "updated" ? "Updated memory" : "Saved memory",
+      denied: "Didn't save memory",
+      waiting: "Wants to save memory",
+      error: "Couldn't save memory",
+    });
+    heading = `${action}${scope ? ` (${scope})` : ""}${titleText ? `: ${titleText}` : ""}`;
+  } else if (view.name === "memory_delete") {
+    const action = verb(status, {
+      running: "Deleting memory",
+      done: "Deleted memory",
+      denied: "Didn't delete memory",
+      waiting: "Wants to delete memory",
+      error: "Couldn't delete memory",
+    });
+    heading = `${action}${scope ? ` (${scope})` : ""}`;
+  } else if (view.name === "memory_search") {
+    heading = `${verb(status, { running: "Searching memory", done: "Searched memory", denied: "Didn't search memory", waiting: "Wants to search memory", error: "Couldn't search memory" })}${query ? `: "${query}"` : ""}`;
+  } else {
+    heading = `${verb(status, { running: "Reading memory", done: "Checked memory", denied: "Didn't read memory", waiting: "Wants to read memory", error: "Couldn't read memory" })}${scope ? ` (${scope})` : ""}`;
+  }
+
+  const content = str(entry?.content) ?? str(view.input.content);
+  const detail = view.errorText ?? (items ? `${items.length} ${items.length === 1 ? "entry" : "entries"} found.` : content);
+
+  return (
+    <ToolBlock
+      label={`Memory tool: ${view.name}`}
+      icon={<Icon.Brain size={16} />}
+      title={heading}
+      status={status === "done" ? null : <StatusBadge status={status} />}
+      defaultOpen={status === "error"}
+    >
+      <div className="flex flex-col gap-2 bg-sunken p-3 text-[12.5px]">
+        {detail && <p className={cn("m-0 whitespace-pre-wrap break-words", status === "error" ? "text-danger" : "text-ink")}>{detail}</p>}
+        <Link
+          to="/memory"
+          search={{
+            ...(scopeParam ? { scope: scopeParam } : {}),
+            ...(scopeParam === "bot" && ctx.bot ? { botId: ctx.bot.id } : {}),
+          }}
+          className="self-start text-[12px] font-medium text-accent hover:underline"
+        >
+          Open Memory browser
+        </Link>
+      </div>
+    </ToolBlock>
+  );
 }
 
 function BrowserToolBlock({ view, ctx }: { view: ToolView; ctx: ToolContext }) {

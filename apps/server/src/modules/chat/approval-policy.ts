@@ -28,6 +28,11 @@ export interface PolicyEvaluationContext {
   scope: EvaluationScope;
   profile: ApprovalProfile;
   alwaysApproved: readonly string[];
+  /**
+   * The turn runs in a conversation several people write into (a group chat). What the bot reads there is
+   * not only from the person it is answering, so changes to memory other people rely on wait for approval.
+   */
+  multiParty?: boolean;
 }
 
 export interface PolicyDecision {
@@ -36,7 +41,37 @@ export interface PolicyDecision {
 }
 
 /** Tool-name-level set gated under the default webhook `"guarded"` profile. */
-const GUARDED_TOOLS = new Set(["computer_exec", "computer_write_file", "message_bot"]);
+const GUARDED_TOOLS = new Set(["computer_exec", "computer_write_file", "message_bot", "memory_write", "memory_delete"]);
+
+/** Memory mutation tools gated in all unattended/webhook runs unless explicitly allowed. */
+const MEMORY_MUTATION_TOOLS = new Set(["memory_write", "memory_delete"]);
+
+const SHARED_MEMORY_REASON = "Changing shared memory from a group chat needs approval, because other people's messages are part of this conversation.";
+
+const recordOf = (input: unknown): Record<string, unknown> =>
+  input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {};
+
+/**
+ * Whether a memory tool call would change memory other people rely on (`bot` or `workspace`). Anything that
+ * is not plainly the private `user` scope counts as shared, so a malformed call is not waved through.
+ */
+const mutatesSharedMemory = (toolName: string, input: unknown) =>
+  MEMORY_MUTATION_TOOLS.has(toolName) && recordOf(input).scope !== "user";
+
+const unattended = (scope: EvaluationScope) => scope === "background" || scope === "webhook";
+
+/** Whether an `allow` rule lifts the default approval for memory changes in this run (see `evaluateToolApproval`). */
+function memoryAllowedByRule(toolName: string, rules: readonly ApprovalRule[], scope: EvaluationScope): boolean {
+  return rules.some(
+    (rule) =>
+      rule.action === "allow" &&
+      rule.condition.kind === "always" &&
+      matchesScope(rule.scope, scope) &&
+      matchToolPattern(rule.tool, toolName) &&
+      // As in `evaluateToolApproval`: a webhook run is only opened up by a rule written for webhooks.
+      (scope !== "webhook" || rule.scope === "webhook"),
+  );
+}
 
 /** Read-only browser tools exempt from default `"guarded"` and `"strict"` mutation gates. */
 const READ_ONLY_BROWSER_TOOLS = new Set(["browser_snapshot", "browser_wait"]);
@@ -48,6 +83,8 @@ const STRICT_TOOLS = new Set([
   "computer_read_file",
   "computer_update",
   "message_bot",
+  "memory_write",
+  "memory_delete",
 ]);
 
 /** Verb tokens in MCP tool names (after `mcp_<server>__`) treated as mutating in `"guarded"` webhook runs. */
@@ -203,7 +240,10 @@ export function isMutatingBrowserTool(toolName: string): boolean {
 /**
  * Evaluates whether a tool call requires approval, is denied, or is allowed.
  * Strict fail-closed precedence:
- *   1. Platform invariants (`ALWAYS_APPROVED`) -> `"ask"` (cannot be weakened)
+ *   1. Platform invariants -> `"ask"` (cannot be weakened): `ALWAYS_APPROVED`, and changes to shared memory
+ *      (`bot`, `workspace`) from a multi-party conversation. There an `allow` rule does not help: the point
+ *      is that a participant who may not change that memory can word a message so the bot does it on a
+ *      manager's or admin's turn, and only the approval shows that person what is about to be saved.
  *   2. Matching `"deny"` rules -> `"deny"`
  *   3. Matching `"ask"` rules or `bot.requireApprovalFor` -> `"ask"`
  *   4. Explicit matching `"allow"` rule -> skips profile defaults below
@@ -215,6 +255,11 @@ export function evaluateToolApproval(
   bot: Pick<Bot, "requireApprovalFor" | "approvalRules">,
   context: PolicyEvaluationContext,
 ): PolicyDecision {
+  // Hard invariant: unattended and webhook runs can never mutate workspace memory (cannot be bypassed by allow rules).
+  if (MEMORY_MUTATION_TOOLS.has(toolName) && unattended(context.scope) && recordOf(input).scope === "workspace") {
+    return { action: "deny", reason: "Unattended runs cannot modify workspace memory." };
+  }
+
   const rules = bot.approvalRules ?? [];
   let askMatch: ApprovalRule | undefined;
   let allowMatch: ApprovalRule | undefined;
@@ -231,6 +276,9 @@ export function evaluateToolApproval(
 
   // Platform invariants prevent "allow" (never weaken an explicit "deny" rule above).
   if (context.alwaysApproved.includes(toolName)) return { action: "ask" };
+  if (context.multiParty && mutatesSharedMemory(toolName, input)) {
+    return { action: "ask", reason: askMatch?.reason ?? SHARED_MEMORY_REASON };
+  }
 
   if (askMatch) {
     return { action: "ask", ...(askMatch.reason ? { reason: askMatch.reason } : {}) };
@@ -257,7 +305,9 @@ export function evaluateToolApproval(
         reason:
           toolName === "message_bot"
             ? "Webhook runs require approval before messaging another bot."
-            : "Webhook runs require approval before modifying or executing commands on the bot's computer.",
+            : MEMORY_MUTATION_TOOLS.has(toolName)
+              ? "Webhook runs require approval before changing saved memory."
+              : "Webhook runs require approval before modifying or executing commands on the bot's computer.",
       };
     }
     if (isMutatingBrowserTool(toolName)) {
@@ -274,6 +324,17 @@ export function evaluateToolApproval(
     }
   }
 
+  // Unattended background runs cannot silently poison standing memory without approval or an explicit allow rule.
+  if (MEMORY_MUTATION_TOOLS.has(toolName) && unattended(context.scope)) {
+    return {
+      action: "ask",
+      reason:
+        context.scope === "webhook"
+          ? "Webhook runs require approval before changing saved memory."
+          : "Unattended runs require approval before changing saved memory.",
+    };
+  }
+
   return { action: "allow" };
 }
 
@@ -284,21 +345,32 @@ export function potentialApprovalTools(
   context: PolicyEvaluationContext,
 ): string[] {
   const out = new Set<string>();
+  const rules = bot.approvalRules ?? [];
   for (const name of toolNames) {
     if (context.alwaysApproved.includes(name) || bot.requireApprovalFor.includes(name)) {
       out.add(name);
       continue;
     }
-    const rules = bot.approvalRules ?? [];
+    if (context.multiParty && MEMORY_MUTATION_TOOLS.has(name)) {
+      out.add(name);
+      continue;
+    }
     if (rules.some((r) => r.action !== "allow" && matchesScope(r.scope, context.scope) && matchToolPattern(r.tool, name))) {
       out.add(name);
       continue;
     }
+    // An explicit allow rule lifts every default below for memory changes, as it does in `evaluateToolApproval`,
+    // so the bot is not told to expect an approval that will never be asked for.
+    if (MEMORY_MUTATION_TOOLS.has(name) && memoryAllowedByRule(name, rules, context.scope)) continue;
     if (context.profile === "strict" && (STRICT_TOOLS.has(name) || name.startsWith("mcp_") || isMutatingBrowserTool(name))) {
       out.add(name);
       continue;
     }
     if (context.profile === "guarded" && (GUARDED_TOOLS.has(name) || name.startsWith("mcp_") || isMutatingBrowserTool(name))) {
+      out.add(name);
+      continue;
+    }
+    if (MEMORY_MUTATION_TOOLS.has(name) && unattended(context.scope)) {
       out.add(name);
     }
   }
@@ -384,6 +456,14 @@ export function summarizeToolCall(toolName: string, input: unknown): string {
   }
   if (toolName === "computer_update") return "Update the bot's computer image";
   if (toolName === "message_bot") return "Message another bot";
+  if (toolName === "memory_write") {
+    const scope = typeof rec.scope === "string" && ["user", "bot", "workspace"].includes(rec.scope) ? rec.scope : "saved";
+    return typeof rec.id === "string" && rec.id ? `Update ${scope} memory` : `Save ${scope} memory`;
+  }
+  if (toolName === "memory_delete") {
+    const scope = typeof rec.scope === "string" && ["user", "bot", "workspace"].includes(rec.scope) ? rec.scope : "saved";
+    return `Delete ${scope} memory`;
+  }
   if (toolName === "library_send") {
     const dest = typeof rec.destination === "string" ? rec.destination.slice(0, 80) : "a destination";
     return `Send a Library file to ${dest}`;
@@ -430,6 +510,8 @@ export function safeNotificationActionLabel(
   if (tool === "computer_write_file") return "wants to write a file";
   if (tool === "computer_read_file") return "wants to read a file";
   if (tool === "message_bot") return "wants to message another bot";
+  if (tool === "memory_write") return "wants to save a memory";
+  if (tool === "memory_delete") return "wants to delete a memory";
   if (tool === "library_send") return "wants to send a Library file";
   if (tool.startsWith("browser_")) return "wants to use its browser";
   if (tool.startsWith("mcp_")) return "wants to use an external tool";

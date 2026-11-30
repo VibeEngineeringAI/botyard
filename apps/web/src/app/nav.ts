@@ -24,6 +24,7 @@ export const sections = [
   { to: "/computers", label: "Computers", icon: Icon.Computers, tab: true },
   { to: "/routines", label: "Routines", icon: Icon.Routines, tab: true },
   { to: "/library", label: "Library", icon: LibraryIcon, tab: false },
+  { to: "/memory", label: "Memory", icon: Icon.Brain, tab: false },
   { to: "/marketplace", label: "Marketplace", icon: Icon.Marketplace, tab: false },
   { to: "/models", label: "Models", icon: ModelsIcon, tab: false, adminOnly: true },
   { to: "/usage", label: "Usage", icon: UsageIcon, tab: false, adminOnly: true },
@@ -39,6 +40,7 @@ export const accountSection = { to: "/account", label: "Account", icon: Icon.Use
 export const moreSections = [
   { to: "/approvals", label: "Approvals", icon: Icon.Shield },
   { to: "/library", label: "Library", icon: LibraryIcon },
+  { to: "/memory", label: "Memory", icon: Icon.Brain },
   { to: "/webhooks", label: "Webhooks", icon: Icon.Webhooks },
   { to: "/marketplace", label: "Marketplace", icon: Icon.Marketplace },
   { to: "/models", label: "Models", icon: ModelsIcon, adminOnly: true },

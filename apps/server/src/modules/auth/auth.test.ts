@@ -332,6 +332,26 @@ describe("accounts", () => {
     expect(users.filter((u) => u.role === "admin" && !u.disabled)).toHaveLength(1);
   });
 
+  it("tells the cleanup hooks whether a person was disabled or deleted, so only a deletion destroys what was theirs", async () => {
+    const h = await start();
+    const admin = await h.login(ADMIN.email, ADMIN.password);
+    const user = await h.createUser(admin, { email: "u@example.org", password: "user password 1" });
+    const seen: [string, string | undefined][] = [];
+    h.ctx.userDeletedHooks.push(async () => {
+      throw new Error("one module's cleanup failed");
+    });
+    h.ctx.userDeletedHooks.push(async (userId, reason) => void seen.push([userId, reason]));
+
+    expect((await admin.request("PATCH", `/api/users/${user.id}`, { disabled: true })).status).toBe(200);
+    expect(seen).toEqual([[user.id, "disabling"]]);
+    // Enabling again, or changing something else, runs no cleanup.
+    expect((await admin.request("PATCH", `/api/users/${user.id}`, { disabled: false })).status).toBe(200);
+    expect((await admin.request("PATCH", `/api/users/${user.id}`, { name: "Renamed" })).status).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect((await admin.request("DELETE", `/api/users/${user.id}`)).status).toBe(200);
+    expect(seen).toEqual([[user.id, "disabling"], [user.id, "deleting"]]);
+  });
+
   it("ends a user's sessions when they are disabled, demoted, given a new password or deleted", async () => {
     const h = await start();
     const admin = await h.login(ADMIN.email, ADMIN.password);

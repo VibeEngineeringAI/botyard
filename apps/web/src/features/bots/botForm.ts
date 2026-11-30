@@ -30,6 +30,8 @@ export const KNOWN_TOOLS: { name: string; description: string }[] = [
   { name: "computer_read_file", description: "Read a file from its computer" },
   { name: "computer_update", description: "Restart its computer onto a newer base image" },
   { name: "message_bot", description: "Send a message to another bot" },
+  { name: "memory_write", description: "Create or update saved memory entries" },
+  { name: "memory_delete", description: "Delete saved memory entries" },
 ];
 
 export interface ModelDraft {

@@ -1,22 +1,46 @@
 import { useQuery } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import type { ApprovalAction, ApprovalCondition, ApprovalProfile, ApprovalRule, ApprovalScope, Bot, BotGlyph, Computer } from "@botyard/core";
 import { api } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { BotAvatar, Button, Checkbox, Field, Input, Mono, Pill, Select, StatusPill, Switch, glyphPaths } from "../../ui/index.ts";
+import { BotAvatar, Button, Checkbox, Field, Icon, Input, Mono, Pill, Select, StatusPill, Switch, Textarea, glyphPaths } from "../../ui/index.ts";
 import { describeSeconds } from "../../ui/DurationInput.tsx";
 import { BOT_COLORS, BOT_GLYPHS, DISK_CHOICES, KNOWN_TOOLS, MAX_APPROVAL_RULES, MEMORY_CHOICES } from "./botForm.ts";
 import { ChipsInput, FormCard, Pair, ToggleRow, type SectionProps } from "./parts.tsx";
 
+function sourceLabel(source: NonNullable<Bot["setup"]>["source"]): string | undefined {
+  switch (source) {
+    case "setup":
+      return "written from setup";
+    case "review":
+      return "updated by chat review";
+    case "admin":
+      return "edited by an admin";
+    case "manager":
+      return "edited manually";
+    case "seed":
+      return "seeded";
+    default:
+      return undefined;
+  }
+}
+
 /**
- * What the bot is for. Nobody types a bot's instructions: it asks its manager
- * what they need in chat, and Botyard writes the instructions from the answers.
+ * What the bot is for, reconciled with the server's `BOTYARD_REVIEW_REWRITE_INSTRUCTIONS` flag.
+ * Bot managers (creator or admin) can inspect and directly edit standing instructions and purpose,
+ * restart guided setup, or open the bot's shared memory. Non-managers see only the public purpose.
  */
 export function PurposeSection({
   bot,
   canManage,
+  mayManageBot = canManage,
+  archived = Boolean(bot.archived),
   showInstructions,
+  autoRewriteInstructions,
+  featuresError = false,
+  onRetryFeatures,
   confirming,
   onConfirm,
   onRestart,
@@ -24,11 +48,28 @@ export function PurposeSection({
   restarting,
   restartPaused,
   restartSending,
+  onSaveInstructions,
+  savingInstructions = false,
+  instructionsSavedSeq = 0,
+  instructionsError = null,
+  instructionsConflict = false,
+  instructionsPaused = false,
+  onCancelSaveInstructions,
+  onReloadInstructions,
 }: {
   bot: Bot;
+  /** True when the viewer may edit this bot now (manager and not archived). */
   canManage: boolean;
-  /** Admins may read the instructions Botyard wrote. */
+  /** True when the viewer is the bot's creator or an admin (even if currently archived). */
+  mayManageBot?: boolean;
+  /** True when the bot is currently archived. */
+  archived?: boolean;
+  /** True when the viewer may read standing instructions (bot creator or admin). */
   showInstructions: boolean;
+  /** Reflects `BOTYARD_REVIEW_REWRITE_INSTRUCTIONS=1` on the server; undefined while unknown/loading. */
+  autoRewriteInstructions?: boolean;
+  featuresError?: boolean;
+  onRetryFeatures?: () => void;
   confirming: boolean;
   onConfirm: () => void;
   onRestart: () => void;
@@ -36,53 +77,259 @@ export function PurposeSection({
   restarting: boolean;
   restartPaused: boolean;
   restartSending: boolean;
+  onSaveInstructions?: (input: { instructions: string; purpose: string; ifSetupRevision: number }) => void;
+  savingInstructions?: boolean;
+  /** Incremented by the parent only when `onSaveInstructions` itself succeeds. */
+  instructionsSavedSeq?: number;
+  instructionsError?: string | null;
+  instructionsConflict?: boolean;
+  instructionsPaused?: boolean;
+  onCancelSaveInstructions?: () => void;
+  onReloadInstructions?: () => void;
 }) {
   const setup = bot.setup;
   const pending = setup?.state === "pending";
-  const instructions = showInstructions ? (bot as Partial<Pick<Bot, "instructions">>).instructions?.trim() : undefined;
+  const currentRevision = setup?.revision ?? 0;
+  const rawInstructions = showInstructions ? ((bot as Partial<Pick<Bot, "instructions">>).instructions ?? "") : "";
+  const instructions = rawInstructions.trim();
+
+  const [editing, setEditing] = useState(false);
+  const [editBaseRevision, setEditBaseRevision] = useState(currentRevision);
+  const [draftInstructions, setDraftInstructions] = useState(rawInstructions);
+  const [draftPurpose, setDraftPurpose] = useState(setup?.purpose ?? "");
+
+  useEffect(() => {
+    if (!editing) {
+      setDraftInstructions(rawInstructions);
+      setDraftPurpose(setup?.purpose ?? "");
+      setEditBaseRevision(currentRevision);
+    }
+  }, [rawInstructions, setup?.purpose, currentRevision, editing]);
+
+  const dirtyInstructions = draftInstructions !== rawInstructions || draftPurpose.trim() !== (setup?.purpose ?? "").trim();
+  const changedElsewhere = editing && currentRevision !== editBaseRevision;
+
+  const startEditing = () => {
+    setDraftInstructions(rawInstructions);
+    setDraftPurpose(setup?.purpose ?? "");
+    setEditBaseRevision(currentRevision);
+    setEditing(true);
+  };
+
+  const loadLatestIntoDraft = () => {
+    onReloadInstructions?.();
+    setDraftInstructions(rawInstructions);
+    setDraftPurpose(setup?.purpose ?? "");
+    setEditBaseRevision(currentRevision);
+  };
+
+  const cancelEditing = () => {
+    onCancelSaveInstructions?.();
+    setDraftInstructions(rawInstructions);
+    setDraftPurpose(setup?.purpose ?? "");
+    setEditBaseRevision(currentRevision);
+    setEditing(false);
+  };
+
+  const saveEdit = () => {
+    if (!onSaveInstructions || !dirtyInstructions) return;
+    onSaveInstructions({
+      instructions: draftInstructions,
+      purpose: draftPurpose.trim(),
+      ifSetupRevision: editBaseRevision,
+    });
+  };
+
+  // Close editor only when our own instructions save succeeds (not on unrelated bot.updatedAt changes).
+  const prevSavedSeq = useRef(instructionsSavedSeq);
+  useEffect(() => {
+    if (instructionsSavedSeq !== prevSavedSeq.current) {
+      prevSavedSeq.current = instructionsSavedSeq;
+      setEditing(false);
+    }
+  }, [instructionsSavedSeq]);
+
+  const metaBits: string[] = [];
+  if (setup?.revision && !pending) metaBits.push(`Revision ${setup.revision}`);
+  const src = setup?.source ? sourceLabel(setup.source) : undefined;
+  if (src && !pending) metaBits.push(src);
+  if (setup?.updatedAt && !pending) {
+    metaBits.push(`Last updated ${new Date(setup.updatedAt).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })}`);
+  }
+
+  const rewriteCopy = (() => {
+    if (archived && mayManageBot) {
+      if (autoRewriteInstructions === true) {
+        return "This bot is archived. Restore it to edit standing instructions or bot memory, or let automatic chat reviews update them.";
+      }
+      if (autoRewriteInstructions === false) {
+        return "This bot is archived. Automatic instruction updates from chat are off on this server — restore it to edit standing instructions or bot memory.";
+      }
+      return "This bot is archived. Restore it to edit standing instructions or bot memory.";
+    }
+    if (autoRewriteInstructions === true) {
+      return canManage
+        ? "Initial instructions come from setup chat, and automatic chat reviews are on for this server when you ask for a lasting change in a direct chat. You can also inspect and edit standing instructions below."
+        : "Initial instructions come from setup, and automatic chat reviews can update them from its manager’s direct chats.";
+    }
+    if (autoRewriteInstructions === false) {
+      return canManage
+        ? "Initial instructions come from setup chat. Automatic instruction updates from chat are off on this server — edit standing instructions below, or save lasting facts in Bot memory."
+        : "Initial instructions come from setup. Automatic instruction updates from chat are off on this server; only this bot’s creator or an admin can edit them.";
+    }
+    return canManage
+      ? "Initial instructions come from setup chat. You can inspect and edit standing instructions below, or save lasting facts in Bot memory."
+      : "Initial instructions come from setup. Only this bot’s creator or an admin can edit standing instructions.";
+  })();
+
   return (
     <FormCard title="What it does" aside={pending ? <Pill tone="busy">Setting up</Pill> : undefined}>
       {pending ? (
         <p className="m-0 text-[14px]">
-          {bot.name} hasn&rsquo;t been told what it&rsquo;s for yet. {canManage ? "Message it and it will ask what you need." : "The person who created it has to tell it, in a chat with it."}
+          {bot.name} hasn&rsquo;t been told what it&rsquo;s for yet.{" "}
+          {canManage
+            ? "Message it and it will ask what you need, or write its standing instructions below."
+            : archived && mayManageBot
+              ? "Restore this bot to finish setting it up."
+              : "The person who created it has to set it up."}
         </p>
       ) : (
         <p className="m-0 text-[14px]">{setup?.purpose || bot.role || "No description yet."}</p>
       )}
       <p className="m-0 text-[12px] text-subtle">
-        Nobody writes a bot&rsquo;s instructions by hand. It asks what you need, and its instructions are written from your answers. Tell it about a lasting change in chat and they are updated.
-        {setup?.updatedAt && !pending ? ` Last written ${new Date(setup.updatedAt).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })}.` : ""}
+        {rewriteCopy}
+        {metaBits.length > 0 ? ` ${metaBits.join(" · ")}.` : ""}
+        {featuresError && onRetryFeatures && (
+          <>
+            {" "}
+            <button type="button" onClick={onRetryFeatures} className="cursor-pointer border-0 bg-transparent p-0 text-[12px] text-accent underline">
+              Retry server capability check
+            </button>
+          </>
+        )}
       </p>
-      {canManage && !pending && (
-        <div className="flex flex-col gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            {confirming ? (
-              <>
-                <span className="text-[13px]">It forgets what it is for and asks again. Its chats and files stay.</span>
-                <Button variant="danger" size="sm" loading={restarting} onClick={onRestart}>
-                  Start again
-                </Button>
-                <Button variant="ghost" size="sm" disabled={restartSending} onClick={onCancelRestart}>
-                  Cancel
-                </Button>
-              </>
-            ) : (
-              <Button size="sm" loading={restarting} onClick={onConfirm}>
-                Start setup again
+
+      <div className="flex flex-wrap items-center gap-2">
+        {canManage && onSaveInstructions && !editing && (
+          <Button size="sm" variant="secondary" onClick={startEditing}>
+            {instructions ? "Edit instructions" : "Write instructions"}
+          </Button>
+        )}
+        <Link
+          to="/memory"
+          search={{ scope: "bot", botId: bot.id }}
+          className="inline-flex h-8 items-center gap-1.5 rounded-control border border-line bg-surface px-3 text-[13px] font-medium text-ink hover:bg-sunken hover:no-underline"
+        >
+          <Icon.Brain size={14} />
+          {canManage ? "Manage bot memory" : "View bot memory"}
+        </Link>
+        {canManage && !pending && !editing && (
+          confirming ? (
+            <>
+              <span className="text-[13px]">It forgets what it is for and asks again. Its chats and files stay.</span>
+              <Button variant="danger" size="sm" loading={restarting} onClick={onRestart}>
+                Start again
               </Button>
-            )}
-          </div>
-          {confirming && restartPaused && (
+              <Button variant="ghost" size="sm" disabled={restartSending} onClick={onCancelRestart}>
+                Cancel
+              </Button>
+            </>
+          ) : (
+            <Button size="sm" variant="ghost" loading={restarting} onClick={onConfirm}>
+              Start setup again
+            </Button>
+          )
+        )}
+      </div>
+
+      {confirming && restartPaused && (
+        <p role="status" className="m-0 text-[13px] text-subtle">
+          You're offline. {bot.name} will restart setup when you're back online. Cancel to keep it as it is.
+        </p>
+      )}
+
+      {showInstructions && editing && canManage && onSaveInstructions && (
+        <div className="flex flex-col gap-3 rounded-control border border-line bg-sunken p-3.5">
+          {changedElsewhere && !instructionsError && (
+            <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-line bg-surface px-3 py-2 text-[13px] text-ink">
+              <span>Standing instructions were updated elsewhere (revision {currentRevision}). Your draft is still here.</span>
+              <Button size="sm" variant="secondary" onClick={loadLatestIntoDraft}>
+                Load latest
+              </Button>
+            </div>
+          )}
+          {instructionsError && (
+            <div role="alert" className="flex flex-col gap-2 rounded-control border border-danger bg-surface px-3 py-2 text-[13px] text-danger">
+              <div className="flex items-start gap-2">
+                <Icon.Alert size={15} className="mt-0.5 shrink-0" />
+                <span>{instructionsError}</span>
+              </div>
+              {instructionsConflict && (
+                <div>
+                  <Button size="sm" variant="secondary" onClick={loadLatestIntoDraft}>
+                    Load latest
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+          {instructionsPaused && (
             <p role="status" className="m-0 text-[13px] text-subtle">
-              You're offline. {bot.name} will restart setup when you're back online. Cancel to keep it as it is.
+              You're offline. Your instruction changes will save when you're back online. Cancel to keep editing.
             </p>
           )}
+          <Field label="Public summary" hint="One or two sentences shown to everyone who uses this bot (optional).">
+            {({ id, describedBy }) => (
+              <Input
+                id={id}
+                aria-describedby={describedBy}
+                maxLength={400}
+                placeholder="e.g. Researches product questions and cites primary sources."
+                value={draftPurpose}
+                onChange={(e) => setDraftPurpose(e.target.value)}
+              />
+            )}
+          </Field>
+          <Field
+            label="Standing instructions"
+            hint={`Sent at the start of every conversation (${draftInstructions.length.toLocaleString("en")} / 20,000). Clear to return to setup.`}
+          >
+            {({ id, describedBy }) => (
+              <Textarea
+                id={id}
+                aria-describedby={describedBy}
+                rows={8}
+                maxLength={20_000}
+                className="font-mono text-[12.5px] leading-relaxed"
+                placeholder="Describe what this bot does, how it should answer, and any standing rules."
+                value={draftInstructions}
+                onChange={(e) => setDraftInstructions(e.target.value)}
+              />
+            )}
+          </Field>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="primary"
+              loading={savingInstructions}
+              disabled={!dirtyInstructions}
+              onClick={saveEdit}
+            >
+              Save instructions
+            </Button>
+            <Button size="sm" variant="ghost" disabled={savingInstructions && !instructionsPaused} onClick={cancelEditing}>
+              Cancel
+            </Button>
+          </div>
         </div>
       )}
-      {instructions && (
+
+      {showInstructions && !editing && instructions && (
         <details className="rounded-control border border-line">
-          <summary className="cursor-pointer px-3 py-2 text-[13px] font-medium">Instructions Botyard wrote (admins only)</summary>
-          <pre className="m-0 max-h-80 overflow-auto whitespace-pre-wrap break-words border-t border-line px-3 py-2.5 font-mono text-[12px] leading-relaxed">{instructions}</pre>
+          <summary className="cursor-pointer px-3 py-2 text-[13px] font-medium">Standing instructions</summary>
+          <pre className="m-0 max-h-80 overflow-auto whitespace-pre-wrap break-words border-t border-line px-3 py-2.5 font-mono text-[12px] leading-relaxed">
+            {instructions}
+          </pre>
         </details>
       )}
     </FormCard>

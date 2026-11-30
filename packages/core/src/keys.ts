@@ -66,6 +66,10 @@
  * library#<ownerId>          usage                       { bytes, files }: the owner's total, kept in step with the files (quota)
  * library#<ownerId>          pending#<fileId>            an upload in progress
  * library#sweep              due#<expiresAt>#<ownerId>#<fileId>   index of unpinned files by expiry, for the retention sweep
+ * memory#user#<userId>       mem#<entryId>, meta         private user memory entries and per-scope usage totals
+ * memory#bot#<botId>         mem#<entryId>, meta         shared bot memory entries and per-scope usage totals
+ * memory#workspace           mem#<entryId>, meta         shared workspace memory entries and per-scope usage totals
+ * conv#<conversationId>      memsnap#<botId>#<boundary>  pinned-memory snapshot of the current boundary (conversation start or checkpoint); replaced when pinned text is revoked
  * queue#<name>               job#<jobId>                 Job
  * queue#<name>               due#<availableAt>#<jobId>   index of jobs waiting to run
  *
@@ -232,6 +236,18 @@ export const keys = {
   librarySweep: "library#sweep",
   libraryDue: (expiresAt: number, ownerId: string, fileId: string) => `due#${String(expiresAt).padStart(15, "0")}#${ownerId}#${fileId}`,
   libraryObject: (ownerId: string, fileId: string) => `library/${ownerId}/${fileId}`,
+  /** Private structured memory for one user (partition). */
+  userMemory: (userId: string) => `memory#user#${userId}`,
+  /** Shared structured memory for one bot (partition). */
+  botMemory: (botId: string) => `memory#bot#${botId}`,
+  /** Shared workspace-wide structured memory (partition). */
+  workspaceMemory: "memory#workspace",
+  /** One structured memory entry inside a memory partition. */
+  memoryEntry: (entryId: string) => `mem#${entryId}`,
+  /** Per-scope entry count, byte total and revocation version (`MemoryMeta`), updated atomically with every memory write. */
+  memoryMeta: "meta",
+  /** Prompt-cache-safe memory snapshot captured once per conversation boundary (`initial` or checkpoint id) in `conv#<conversationId>`. */
+  memorySnapshot: (botId: string, boundary: string) => `memsnap#${botId}#${boundary}`,
   /** A Marketplace item added from a chat (workspace partition). */
   customItem: (itemId: string) => `custom-item#${itemId}`,
   queue: (name: string) => `queue#${name}`,

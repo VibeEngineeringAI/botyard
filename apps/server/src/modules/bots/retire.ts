@@ -34,6 +34,9 @@ export async function retireBot(ctx: AppContext, botId: string, by: string) {
     ctx.events.publish({ type: "routine.changed", routineId: data.id });
   }
   await ctx.services.approvals?.cancelForBot(botId, "The bot was deleted.");
+  // The store logs each entry it could not delete; the rest of the cleanup still has to happen.
+  const purge = await ctx.services.memory?.deleteBotMemory(botId);
+  if (purge?.failed) ctx.log("bots", "Some memory of a deleted bot could not be removed.", { botId, failed: purge.failed });
   await stopComputer(ctx, botId, { force: true, snapshot: false, reason: "bot-deleted" });
 }
 

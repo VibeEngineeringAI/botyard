@@ -1,5 +1,5 @@
 import type { Context } from "hono";
-import { Bot, BOT_ARCHIVE_RETENTION_MS, BotGlyph, BotInput, BotPatch, BotRestore, computerIdForBot, differentCreators, forMemberBot, KEY_PATTERN, keys, mayManage, newId, type Computer, type TransactOp, type Viewer } from "@botyard/core";
+import { Bot, BOT_ARCHIVE_RETENTION_MS, BotGlyph, BotInput, BotPatch, BotRestore, computerIdForBot, differentCreators, forMemberBot, forMemberManagedBot, KEY_PATTERN, keys, mayManage, newId, type Computer, type TransactOp, type Viewer } from "@botyard/core";
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { isAdmin, viewerOf } from "../../lib/auth.ts";
 import { readJson, update } from "../../lib/http.ts";
@@ -32,10 +32,6 @@ async function rejectModelFields(c: Context) {
   }
   if (raw && typeof raw === "object" && MODEL_FIELDS.some((key) => Object.hasOwn(raw, key))) {
     throw new HttpError(403, "forbidden_field", "Only an admin can change how a bot chooses its model.");
-  }
-  // A bot's instructions are written from what its manager tells it in chat, never typed in.
-  if (raw && typeof raw === "object" && Object.hasOwn(raw, "instructions")) {
-    throw new HttpError(403, "forbidden_field", "A bot's instructions are not edited by hand. Tell the bot what you want in a chat with it.");
   }
 }
 
@@ -79,7 +75,10 @@ function requireManager(viewer: Viewer, bot: Bot) {
   if (!mayManage(viewer, bot.createdBy)) throw new HttpError(403, "not_owner", "Only the person who created this bot or an admin can change it.");
 }
 
-const view = (c: Context, bot: Bot) => (isAdmin(c) ? bot : forMemberBot(bot));
+const view = (c: Context, bot: Bot) => {
+  if (isAdmin(c)) return bot;
+  return mayManage(viewerOf(c), bot.createdBy) ? forMemberManagedBot(bot) : forMemberBot(bot);
+};
 
 /** Changing an archived bot is refused: what someone restores should be what was archived. */
 function requireActive(bot: Bot) {
@@ -217,7 +216,7 @@ const botsModule: ServerModule = {
         const bots = await listBots(ctx);
         const { bot: result, checks } = await validate(ctx, {
           ...input, id, createdBy, createdAt: now, updatedAt: now, computer: input.computer ?? {},
-          setup: initialSetup(input.instructions, now),
+          setup: initialSetup(input.instructions, now, isAdmin(c) ? "admin" : "manager"),
           color: input.color ?? nextValue(palette, bots.map(b => b.color.toUpperCase())),
           glyph: input.glyph ?? nextValue(BotGlyph.options, bots.map(b => b.glyph)),
         }, bots, undefined, () => true);
@@ -234,11 +233,17 @@ const botsModule: ServerModule = {
       const sk = keys.bot(id);
       if (!KEY_PATTERN.test(sk)) throw notFound("Bot");
       const viewer = viewerOf(c);
-      const { connect, disconnect, ...fields } = patch as Partial<Bot> & { connect?: string[]; disconnect?: string[] };
+      const { connect, disconnect, purpose, ifSetupRevision, ...fields } = patch as Partial<Bot> & { connect?: string[]; disconnect?: string[]; purpose?: string; ifSetupRevision?: number };
       const merge = async (current: Bot) => {
         requireManager(viewer, current);
         requireActive(current);
-        const next: Record<string, unknown> = { ...current, ...fields, updatedAt: ctx.now() };
+        // Checked against the bot as stored in the attempt that writes it, so an instruction change that
+        // lands between the editor's load and this save (another manager, setup, the review) is not overwritten.
+        if (ifSetupRevision !== undefined && (current.setup?.revision ?? 0) !== ifSetupRevision) {
+          throw new HttpError(412, "precondition_failed", "These instructions were updated elsewhere. Reload to see the latest version.");
+        }
+        const now = ctx.now();
+        const next: Record<string, unknown> = { ...current, ...fields, updatedAt: now };
         if (connect || disconnect) {
           // Against the list as stored now (this runs again on a retry), not the one the client saw.
           const drop = new Set(disconnect ?? []);
@@ -246,11 +251,20 @@ const botsModule: ServerModule = {
           next.connectedBots = [...new Set(list)].filter(id => !drop.has(id));
         }
         for (const key of clear) delete next[key];
-        // Only an admin's script reaches here with instructions (see rejectModelFields).
+        const source = viewer.role === "admin" ? "admin" as const : "manager" as const;
+        const nextPurpose = purpose !== undefined ? purpose : (current.setup?.purpose ?? "");
         if (patch.instructions !== undefined && patch.instructions !== current.instructions) {
           next.setup = patch.instructions.trim()
-            ? { state: "ready", purpose: current.setup?.purpose ?? "", revision: (current.setup?.revision ?? 0) + 1, source: "admin", updatedAt: ctx.now() }
-            : { state: "pending", purpose: "", revision: current.setup?.revision ?? 0, updatedAt: ctx.now() };
+            ? { state: "ready", purpose: nextPurpose, revision: (current.setup?.revision ?? 0) + 1, source, updatedAt: now }
+            : { state: "pending", purpose: purpose !== undefined ? nextPurpose : "", revision: (current.setup?.revision ?? 0) + 1, updatedAt: now };
+        } else if (purpose !== undefined && purpose !== (current.setup?.purpose ?? "")) {
+          next.setup = {
+            state: current.setup?.state ?? (current.instructions.trim() ? "ready" : "pending"),
+            purpose: nextPurpose,
+            revision: (current.setup?.revision ?? 0) + 1,
+            ...(current.setup?.source ? { source: current.setup.source } : { source }),
+            updatedAt: now,
+          };
         }
         return validate(ctx, next, await listBots(ctx), current, key => Object.hasOwn(patch, key));
       };
