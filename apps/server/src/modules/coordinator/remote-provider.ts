@@ -3,14 +3,16 @@
 import { randomUUID } from "node:crypto";
 import { open, rm } from "node:fs/promises";
 import { Readable } from "node:stream";
-import { CoordinatorError, type ComputerSpec, type ExecOptions, type ExecResult } from "@botyard/core";
+import { CoordinatorError, type BrowserAction, type BrowserFence, type BrowserInputEvent, type BrowserObservation, type BrowserProfileScope, type ComputerSpec, type ExecOptions, type ExecResult, type ScreenFrame } from "@botyard/core";
+import { BrowserDriverError } from "./browser.ts";
 import type { PreparedDisk } from "./disk.ts";
 import { snapshotEncoding } from "./snapshot.ts";
 import {
   DEFAULT_DETACH_GRACE_MS, MAX_DETACH_GRACE_MS, ExportError, ImportError,
-  guestFileLimit, type ComputerProvider, type DiscoveryResult, type Guest, type GuestStats, type RunnerDiskInfo, type RunningGuestInfo,
+  guestFileLimit, type ComputerProvider, type DiscoveryResult, type Guest, type GuestBrowser, type GuestStats, type RunnerDiskInfo, type RunningGuestInfo,
   type SnapshotExport, type SnapshotImport,
 } from "./provider.ts";
+import { decodeScreenFrames } from "./screen-hub.ts";
 
 type Log = (message: string, extra?: Record<string, unknown>) => void;
 
@@ -30,6 +32,12 @@ export interface RemoteProviderOptions {
   unreachableExitMs?: number;
   /** Deadline for short requests (stats, read, write, stop, kill, listing). Default 30 s. */
   requestTimeoutMs?: number;
+  /**
+   * Allows plain `http:` runner URLs on hosts other than loopback. The runner token and every browser
+   * keystroke of a human takeover cross that link, so this must only be set when the network itself is
+   * private and trusted (BOTYARD_RUNNER_ALLOW_INSECURE_HTTP=1).
+   */
+  allowInsecureHttp?: boolean;
   /**
    * Minimum watchdog window asked for on each lease renewal, 0 to 30 min. Runners already apply
    * their own BOTYARD_RUNNER_DETACH_GRACE_MS; this lets an API server ask for more. Default 5 min,
@@ -51,6 +59,24 @@ export function parseRunnerUrls(raw: string | undefined): string[] {
     if (!urls.includes(base)) urls.push(base);
   }
   return urls;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(hostname);
+}
+
+/** Refuses cleartext runner URLs off loopback unless explicitly allowed. */
+export function assertRunnerUrlsSecure(urls: string[], allowInsecureHttp: boolean): void {
+  if (allowInsecureHttp) return;
+  for (const raw of urls) {
+    const url = URL.parse(raw);
+    if (url?.protocol === "http:" && !isLoopbackHost(url.hostname)) {
+      throw new Error(
+        `The runner URL ${url.origin} uses plain http on a non-loopback host, which would send the runner token and takeover keystrokes unencrypted. `
+          + "Use https, or set BOTYARD_RUNNER_ALLOW_INSECURE_HTTP=1 if this network is private and trusted.",
+      );
+    }
+  }
 }
 
 /** An error a runner answered with, or a failure to reach it. `status` is 0 when no answer came. */
@@ -148,6 +174,7 @@ export class RemoteComputerProvider implements ComputerProvider {
   constructor(options: RemoteProviderOptions) {
     if (!options.urls.length) throw new Error("A remote computer provider needs at least one runner URL.");
     if (!options.token) throw new Error("A remote computer provider needs a runner token.");
+    assertRunnerUrlsSecure(options.urls, options.allowInsecureHttp ?? false);
     this.urls = options.urls.map(url => url.replace(/\/+$/, ""));
     this.token = options.token;
     this.name = options.name ?? "unkernel";
@@ -776,6 +803,173 @@ export class RemoteGuest implements Guest {
     const response = await this.call("GET", "stats");
     return await response.json() as GuestStats;
   }
+
+  /** Calls a browser route on the runner without marking the guest replaced on browser-level 409s (stale_fence/consent_invalidated). */
+  private async browserCall(method: "GET" | "POST", op: string, options: {
+    body?: unknown; headers?: Record<string, string>; signal?: AbortSignal; timeoutMs?: number; headersOnly?: boolean;
+  } = {}): Promise<Response> {
+    this.check();
+    try {
+      return await this.provider.request(this.base, method, `${this.path}/browser/${op}`, {
+        ...options,
+        headers: { ...options.headers, ...this.fence },
+      });
+    } catch (error) {
+      if (error instanceof RunnerError) {
+        if (
+          error.code === "stale_fence"
+          || error.code === "lifecycle_fenced"
+          || error.code === "consent_invalidated"
+          || error.code === "control_conflict"
+          || error.code === "private_takeover"
+          || error.code === "sensitive_field"
+          || error.code === "stale_ref"
+          || error.code === "invalid_url"
+          || error.code === "insufficient_memory"
+        ) {
+          throw new BrowserDriverError(error.code, error.message, { cause: error });
+        }
+        if (isGone(error)) {
+          this.markExited(goneMessage);
+          throw new CoordinatorError("not_running", "The computer has stopped.", { cause: error });
+        }
+        if (isReplaced(error)) {
+          this.markExited(replacedMessage);
+          throw new CoordinatorError("not_running", replacedMessage, { cause: error });
+        }
+      }
+      throw error;
+    }
+  }
+
+  private async decodeObservationResponse(response: Response): Promise<BrowserObservation> {
+    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+    if (contentType.includes("application/vnd.botyard.observation")) {
+      const buf = new Uint8Array(await response.arrayBuffer());
+      if (buf.byteLength < 8) {
+        throw new BrowserDriverError("protocol", "Runner browser observation payload was truncated.");
+      }
+      const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const metaLen = view.getUint32(0, false);
+      if (8 + metaLen > buf.byteLength) {
+        throw new BrowserDriverError("protocol", "Runner browser observation metadata length out of bounds.");
+      }
+      const meta = JSON.parse(Buffer.from(buf.buffer, buf.byteOffset + 4, metaLen).toString("utf8")) as Omit<BrowserObservation, "screenshot">;
+      const jpegLen = view.getUint32(4 + metaLen, false);
+      const jpegStart = 8 + metaLen;
+      if (jpegStart + jpegLen > buf.byteLength) {
+        throw new BrowserDriverError("protocol", "Runner browser observation screenshot length out of bounds.");
+      }
+      const screenshot = jpegLen > 0 ? buf.slice(jpegStart, jpegStart + jpegLen) : undefined;
+      return { ...meta, ...(screenshot ? { screenshot } : {}) };
+    }
+    return await response.json() as BrowserObservation;
+  }
+
+  readonly browser: GuestBrowser = {
+    observe: async (conversationId, options) => {
+      const response = await this.browserCall("POST", "observe", {
+        body: {
+          conversationId,
+          screenshot: options.screenshot,
+          fence: options.fence,
+          ...(options.profile ? { profile: options.profile } : {}),
+          ...(options.redact !== undefined ? { redact: options.redact } : {}),
+          ...this.fenceBody,
+        },
+        timeoutMs: 45_000,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      return this.decodeObservationResponse(response);
+    },
+    act: async (conversationId, action: BrowserAction, fence: BrowserFence, options?: { profile?: BrowserProfileScope; signal?: AbortSignal }) => {
+      const response = await this.browserCall("POST", "act", {
+        body: {
+          conversationId,
+          action,
+          fence,
+          ...(options?.profile ? { profile: options.profile } : {}),
+          ...this.fenceBody,
+        },
+        timeoutMs: 45_000,
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+      return this.decodeObservationResponse(response);
+    },
+    info: async (conversationId, options) => {
+      const q = new URLSearchParams({ session: conversationId, ...(options?.profile ? { profile: options.profile } : {}) });
+      const response = await this.browserCall("GET", `info?${q.toString()}`, {
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+      return await response.json() as { url?: string; origin?: string; title?: string; targetId?: string; mode?: import("@botyard/core").ScreenMode; epoch?: number };
+    },
+    control: async (conversationId, options) => {
+      const response = await this.browserCall("POST", "control", {
+        body: {
+          conversationId,
+          action: options.action,
+          epoch: options.epoch,
+          ...(options.controllerSession !== undefined ? { controllerSession: options.controllerSession } : {}),
+          ...(options.userId !== undefined ? { userId: options.userId } : {}),
+          ...(options.profile ? { profile: options.profile } : {}),
+          ...(options.expectedOrigin !== undefined ? { expectedOrigin: options.expectedOrigin } : {}),
+          ...(options.expectedTargetId !== undefined ? { expectedTargetId: options.expectedTargetId } : {}),
+          ...(options.force ? { reconcile: true } : {}),
+          ...(options.rollback !== undefined ? { rollback: options.rollback } : {}),
+          ...this.fenceBody,
+        },
+        timeoutMs: 45_000,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      const parsed = await response.json() as {
+        ok: true;
+        epoch: number;
+        url?: string;
+        origin?: string;
+        title?: string;
+        targetId?: string;
+        observation?: Omit<BrowserObservation, "screenshot"> & { screenshotBase64?: string };
+      };
+      if (parsed.observation) {
+        const { screenshotBase64, ...restObs } = parsed.observation;
+        const screenshot = screenshotBase64 ? new Uint8Array(Buffer.from(screenshotBase64, "base64")) : undefined;
+        return {
+          ...parsed,
+          observation: { ...restObs, ...(screenshot ? { screenshot } : {}) },
+        };
+      }
+      return parsed as { ok: true; epoch: number; url?: string; origin?: string; title?: string; targetId?: string };
+    },
+    input: async (conversationId, options: { fence: BrowserFence; events: BrowserInputEvent[]; signal?: AbortSignal }) => {
+      const response = await this.browserCall("POST", "input", {
+        body: {
+          conversationId,
+          fence: options.fence,
+          events: options.events,
+          ...this.fenceBody,
+        },
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      return await response.json() as { ok: true; epoch: number };
+    },
+    frames: async (conversationId, options): Promise<ReadableStream<ScreenFrame>> => {
+      const q = new URLSearchParams({ session: conversationId, ...(options.profile ? { profile: options.profile } : {}) });
+      const headers: Record<string, string> = {};
+      if (options.fence) {
+        headers["x-botyard-browser-actor"] = options.fence.actor;
+        headers["x-botyard-browser-epoch"] = String(options.fence.epoch);
+        if (options.fence.controllerSession) headers["x-botyard-browser-controller"] = options.fence.controllerSession;
+        if (options.fence.userId) headers["x-botyard-browser-user"] = options.fence.userId;
+      }
+      const response = await this.browserCall("GET", `frames?${q.toString()}`, {
+        headers,
+        headersOnly: true,
+        signal: options.signal,
+      });
+      if (!response.body) throw new BrowserDriverError("not_running", "Runner returned an empty browser frame stream.");
+      return decodeScreenFrames(response.body, options.signal);
+    },
+  };
 
   /** Throws when the runner now runs another incarnation, so no snapshot is taken of a disk that one is using. */
   async stop(): Promise<void> {

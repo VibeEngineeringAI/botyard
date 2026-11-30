@@ -453,6 +453,24 @@ function Badges({ c, bot }: { c: Computer; bot?: Bot }) {
         {c.bootKind === "cold" ? "Cold boot" : "Warm boot"}
       </Pill>,
     );
+  if (running && c.screenSessions && c.screenSessions.length > 0) {
+    const humanCount = c.screenSessions.filter((s) => s.mode === "human-control").length;
+    const count = c.screenSessions.length;
+    const detail = c.screenSessions
+      .map((s) => (s.conversationId ? `${s.conversationId} (${s.mode})` : s.mode))
+      .join(", ");
+    items.push(
+      <Pill
+        key="screens"
+        tone={humanCount > 0 ? "accent" : "neutral"}
+        className={badge}
+        title={`Active browser sessions: ${detail}`}
+      >
+        {count === 1 ? "1 browser" : `${count} browsers`}
+        {humanCount > 0 ? " · takeover" : ""}
+      </Pill>,
+    );
+  }
   // Only admins get host details; the server leaves them out for members.
   if (c.hostId)
     items.push(

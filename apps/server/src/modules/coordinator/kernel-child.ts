@@ -19,6 +19,9 @@ export type Request =
   | { op: "write"; path: string; content: Uint8Array | string }
   | { op: "sync"; path: string }
   | { op: "stats" }
+  | { op: "cdp.open"; userDataDir?: string }
+  | { op: "cdp.write"; data: Uint8Array }
+  | { op: "cdp.close" }
   | { op: "stop" };
 
 export type ControlMessage =
@@ -33,12 +36,172 @@ export interface Reply {
   phase?: "upgrading";
 }
 
+export type ChildEvent =
+  | { event: "cdp"; data: Uint8Array }
+  | { event: "cdp.closed"; reason: string };
+
 const writeTimeoutMs = 15_000;
 const readTimeoutMs = 10_000;
+/** Bound individual CDP pipe writes below unkernel's 15s RPC VM-kill timeout so a hung Chromium closes cleanly instead of killing the VM. */
+const cdpWriteTimeoutMs = 10_000;
+/** Bound queued parent->child CDP bytes so a stalled guest cannot exhaust child memory. */
+const cdpMaxWriteQueueBytes = 4 * 1024 * 1024;
+/** Bound unacknowledged child->parent IPC sends so stdout pumping applies backpressure and keeps watchdog responsive. */
+const cdpMaxPendingIpcSends = 32;
 
 let vm: KernelHandle;
 let disk: string;
 const inflight = new Map<number, AbortController>();
+
+interface CdpSessionState {
+  child: Subprocess;
+  writer: WritableStreamDefaultWriter<Uint8Array | string>;
+  writeChain: Promise<void>;
+  queuedWriteBytes: number;
+  closed: boolean;
+  wakePump?: () => void;
+}
+let cdpSession: CdpSessionState | undefined;
+
+function sendChildEvent(msg: ChildEvent): Promise<void> {
+  if (!process.connected || !process.send) return Promise.resolve();
+  return new Promise((resolve) => {
+    try {
+      process.send!(msg, () => resolve());
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function closeCdp(reason = "closed"): Promise<void> {
+  const active = cdpSession;
+  if (!active) return;
+  cdpSession = undefined;
+  if (!active.closed) {
+    active.closed = true;
+    active.wakePump?.();
+    active.wakePump = undefined;
+    try { active.child.kill("SIGKILL"); } catch { /* ignore */ }
+    try { await active.writer.close(); } catch { /* ignore */ }
+    try { await active.child.close(); } catch { /* ignore */ }
+    void sendChildEvent({ event: "cdp.closed", reason }).catch(() => {});
+  }
+}
+
+async function openCdp(userDataDir = "/tmp/botyard-chromium", cancelSignal?: AbortSignal): Promise<{ ok: true }> {
+  if (cancelSignal?.aborted) throw abortError(cancelSignal);
+  if (!userDataDir || userDataDir.includes("\0") || !userDataDir.startsWith("/")) {
+    throw new Error("Invalid browser profile directory.");
+  }
+  await closeCdp("reopened");
+  const script = [
+    'mkdir -p -- "$1"',
+    'exec chromium --headless=new --remote-debugging-pipe --no-first-run --no-default-browser-check --disable-gpu --disable-dev-shm-usage --renderer-process-limit=2 --no-sandbox --user-data-dir="$1" 3<&0 4>&1 2>/dev/null',
+  ].join(" && ");
+  const child = await vm.spawn("sh", ["-c", script, "sh", userDataDir], { pty: false, signal: cancelSignal });
+  // Cancel unused stderr so kwtty never buffers it.
+  void child.stderr.cancel().catch(() => {});
+  const writer = child.stdin.getWriter();
+  const state: CdpSessionState = {
+    child,
+    writer,
+    writeChain: Promise.resolve(),
+    queuedWriteBytes: 0,
+    closed: false,
+  };
+  cdpSession = state;
+
+  // Pump raw stdout bytes straight to the parent (no JSON parsing or base64 decoding on this VM thread).
+  void (async () => {
+    const reader = child.stdout.getReader();
+    let pendingSends = 0;
+    const waitPumpReady = () => new Promise<void>((resolve) => {
+      state.wakePump = () => {
+        state.wakePump = undefined;
+        resolve();
+      };
+    });
+    const yieldTick = () => new Promise<void>((resolve) => setImmediate(resolve));
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (state.closed) break;
+        if (!value || value.byteLength === 0) continue;
+        while (pendingSends >= cdpMaxPendingIpcSends && !state.closed) {
+          await waitPumpReady();
+        }
+        if (state.closed) break;
+        pendingSends++;
+        void sendChildEvent({ event: "cdp", data: value })
+          .catch(() => {})
+          .finally(() => {
+            pendingSends = Math.max(0, pendingSends - 1);
+            if (pendingSends < cdpMaxPendingIpcSends) state.wakePump?.();
+          });
+        // Yield periodically so watchdog IPC messages are never starved behind screencast bursts.
+        await yieldTick();
+      }
+    } catch {
+      // Pipe closed or process died; ended handler emits cdp.closed.
+    } finally {
+      reader.releaseLock();
+    }
+  })();
+
+  void child.ended.then((end) => {
+    if (cdpSession === state) cdpSession = undefined;
+    if (!state.closed) {
+      state.closed = true;
+      state.wakePump?.();
+      state.wakePump = undefined;
+      const reason = end.type === "exit" ? `exit:${end.code}` : end.type;
+      void sendChildEvent({ event: "cdp.closed", reason }).catch(() => {});
+    }
+  }).catch(() => {
+    if (cdpSession === state) cdpSession = undefined;
+    if (!state.closed) {
+      state.closed = true;
+      state.wakePump?.();
+      state.wakePump = undefined;
+      void sendChildEvent({ event: "cdp.closed", reason: "error" }).catch(() => {});
+    }
+  });
+
+  return { ok: true };
+}
+
+async function writeCdp(data: Uint8Array): Promise<void> {
+  const active = cdpSession;
+  if (!active || active.closed) throw new Error("Browser CDP pipe is not open.");
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (active.queuedWriteBytes + bytes.byteLength > cdpMaxWriteQueueBytes) {
+    throw new Error("Browser CDP write queue limit exceeded.");
+  }
+  active.queuedWriteBytes += bytes.byteLength;
+  const next = active.writeChain.then(async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      if (active.closed) throw new Error("Browser CDP pipe closed.");
+      await Promise.race([
+        active.writer.write(bytes),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            void closeCdp("write_timeout");
+            reject(new Error("Browser CDP write timed out."));
+          }, cdpWriteTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      active.queuedWriteBytes = Math.max(0, active.queuedWriteBytes - bytes.byteLength);
+    }
+  });
+  active.writeChain = next.catch(() => {});
+  await next;
+}
 
 function abortError(signal: AbortSignal): Error {
   if (signal.reason instanceof Error) return signal.reason;
@@ -332,7 +495,16 @@ async function handle(request: Request & { id: number }, cancelSignal?: AbortSig
       return;
     case "stats":
       return { rssBytes: process.memoryUsage().rss };
-    case "stop": vm.write("poweroff\n"); return;
+    case "cdp.open":
+      return openCdp(request.userDataDir, cancelSignal);
+    case "cdp.write":
+      return writeCdp(request.data);
+    case "cdp.close":
+      return closeCdp("requested");
+    case "stop":
+      await closeCdp("stopping");
+      vm.write("poweroff\n");
+      return;
     case "exec": return run(request.command, request.options, cancelSignal);
     case "read": return readGuestFile(request.path, cancelSignal);
     case "export": return exportGuestFile(request.path, request.target, request.maxBytes, request.timeoutMs, cancelSignal);
@@ -400,7 +572,7 @@ process.on("message", async (message: (Request & { id: number }) | ControlMessag
     inflight.get(message.id)?.abort(new Error("The operation was aborted."));
     return;
   }
-  const cancellable = message.op === "exec" || message.op === "read" || message.op === "write" || message.op === "export" || message.op === "import";
+  const cancellable = message.op === "exec" || message.op === "read" || message.op === "write" || message.op === "export" || message.op === "import" || message.op === "cdp.open";
   const controller = cancellable ? new AbortController() : undefined;
   if (controller) inflight.set(message.id, controller);
   try {

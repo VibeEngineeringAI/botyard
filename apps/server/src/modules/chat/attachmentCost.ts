@@ -38,17 +38,41 @@ function inlineChars(part: { url?: unknown; data?: unknown }): number | null {
 
 /**
  * JSON of a prompt or messages for `estimateTokens`, with every inline file
- * replaced by filler that estimates as what the file costs.
+ * (including tool-result image/media parts such as `image-data`, `file-data`, `media`,
+ * and `file` with inline bytes) replaced by filler that estimates as what the file costs.
  */
 export function promptJson(value: unknown): string {
   return JSON.stringify(value, (_key, v: unknown) => {
+    if (v && typeof v === "object") {
+      const obj = v as Record<string, unknown>;
+      // Stored browser tool outputs hold a compact `{ id, mediaType }` shot descriptor whose JPEG
+      // is hydrated by `toModelOutput`; charge IMAGE_TOKENS so pre-conversion budget math sees it.
+      if (obj.kind === "browser-observation" && obj.shot && typeof obj.shot === "object") {
+        const shot = obj.shot as { mediaType?: unknown };
+        if (typeof shot.mediaType === "string" && shot.mediaType.startsWith("image/")) {
+          return {
+            ...obj,
+            shot: { mediaType: shot.mediaType, content: "x".repeat(IMAGE_TOKENS * 4) },
+          };
+        }
+      }
+    }
     const type = v && typeof v === "object" ? (v as { type?: unknown }).type : undefined;
-    // A model's own files (an image it made while reasoning) cost the same way.
-    if (type !== "file" && type !== "reasoning-file") return v;
+    // A model's own files and tool-result image/file content parts cost the same way.
+    if (
+      type !== "file"
+      && type !== "reasoning-file"
+      && type !== "image-data"
+      && type !== "file-data"
+      && type !== "media"
+    ) {
+      return v;
+    }
     const part = v as { mediaType?: unknown; filename?: unknown; url?: unknown; data?: unknown };
     const chars = inlineChars(part);
     if (chars === null) return v;
-    const mediaType = typeof part.mediaType === "string" ? part.mediaType : "";
+    const rawMedia = typeof part.mediaType === "string" ? part.mediaType : "";
+    const mediaType = rawMedia || (type === "image-data" ? "image/jpeg" : "");
     // Plain lowercase letters estimate at four characters a token.
     return { type, mediaType, filename: part.filename, content: "x".repeat(attachmentTokens(mediaType, chars) * 4) };
   });

@@ -1,7 +1,259 @@
 import { copyFile, open, readFile, rename, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { CoordinatorError, type ComputerSpec, type ExecResult } from "@botyard/core";
-import { ExportError, ImportError, guestFileLimit, outputLimit, truncated, type ComputerProvider, type Guest, type GuestStats } from "./provider.ts";
+import { CoordinatorError, type BrowserAction, type BrowserFence, type BrowserInputEvent, type BrowserObservation, type BrowserProfileScope, type ComputerSpec, type ExecResult, type ScreenFrame } from "@botyard/core";
+import { authoritativeOriginOf, BROWSER_VIEWPORT, BrowserDriverError, sanitizePageUrl, validateBrowserUrl } from "./browser.ts";
+import { ExportError, ImportError, guestFileLimit, outputLimit, truncated, type ComputerProvider, type Guest, type GuestBrowser, type GuestStats } from "./provider.ts";
+
+/** Minimal 1x1 JPEG bytes for offline tests. */
+const MOCK_JPEG = new Uint8Array([
+  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+  0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43,
+  0x00, 0x08, 0x06, 0x06, 0x07, 0x06, 0x05, 0x08, 0x07, 0x07, 0x07, 0x09,
+  0x09, 0x08, 0x0a, 0x0c, 0x14, 0x0d, 0x0c, 0x0b, 0x0b, 0x0c, 0x19, 0x12,
+  0x13, 0x0f, 0x14, 0x1d, 0x1a, 0x1f, 0x1e, 0x1d, 0x1a, 0x1c, 0x1c, 0x20,
+  0x24, 0x2e, 0x27, 0x20, 0x22, 0x2c, 0x23, 0x1c, 0x1c, 0x28, 0x37, 0x29,
+  0x2c, 0x30, 0x31, 0x34, 0x34, 0x34, 0x1f, 0x27, 0x39, 0x3d, 0x38, 0x32,
+  0x3c, 0x2e, 0x33, 0x34, 0x32, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01,
+  0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xff, 0xc4, 0x00, 0x14, 0x00, 0x01,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x08, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00,
+  0x3f, 0x00, 0x7f, 0xff, 0xd9,
+]);
+
+function createMockBrowser(checkAlive: () => void): GuestBrowser {
+  interface ConvState {
+    url: string;
+    origin: string;
+    title: string;
+    targetId: string;
+    text: string;
+    refsEpoch: number;
+    epoch: number;
+    mode: "idle" | "bot-active" | "human-control" | "returning-to-bot";
+    controllerSession?: string;
+    controllerUserId?: string;
+    seq: number;
+    listeners: Set<MockListener>;
+  }
+  interface MockListener {
+    send: (f: ScreenFrame) => void;
+    close: () => void;
+    controllerSession?: string;
+    userId?: string;
+  }
+  // Same rule as the real driver: during human control (or the handback) only the controller's stream gets pixels.
+  const isController = (s: ConvState, l: { controllerSession?: string; userId?: string }) =>
+    Boolean(s.controllerSession) && l.controllerSession === s.controllerSession && (!s.controllerUserId || l.userId === s.controllerUserId);
+  const assertBot = (s: ConvState, fence: BrowserFence) => {
+    if (fence.actor !== "bot" || s.mode === "human-control" || s.mode === "returning-to-bot" || fence.epoch < s.epoch) {
+      throw new BrowserDriverError("stale_fence", "A person has control of the browser; bot action rejected.");
+    }
+  };
+  const convs = new Map<string, ConvState>();
+  let targetSeq = 1;
+  const getConv = (id: string): ConvState => {
+    let s = convs.get(id);
+    if (!s) {
+      s = {
+        url: "about:blank",
+        origin: "about:blank",
+        title: "New Tab",
+        targetId: `mock-target-${targetSeq++}`,
+        text: '[e1] button "Continue"\n[e2] textbox "Search"',
+        refsEpoch: 1,
+        epoch: 0,
+        mode: "idle",
+        seq: 0,
+        listeners: new Set(),
+      };
+      convs.set(id, s);
+    }
+    return s;
+  };
+  const emitFrame = (s: ConvState) => {
+    const frame: ScreenFrame = {
+      seq: ++s.seq,
+      w: BROWSER_VIEWPORT.width,
+      h: BROWSER_VIEWPORT.height,
+      ts: Date.now(),
+      mode: s.mode,
+      url: s.url,
+      origin: s.origin,
+      title: s.title,
+      targetId: s.targetId,
+      jpeg: MOCK_JPEG,
+    };
+    for (const l of [...s.listeners]) {
+      if (s.mode === "returning-to-bot") continue;
+      if (s.mode === "human-control" && !isController(s, l)) {
+        l.close();
+        continue;
+      }
+      l.send(frame);
+    }
+  };
+  const obsOf = (s: ConvState, screenshot: boolean, redact?: boolean): BrowserObservation => ({
+    url: redact ? sanitizePageUrl(s.url) ?? s.origin : s.url,
+    origin: s.origin,
+    title: s.title,
+    targetId: s.targetId,
+    tabs: [{ index: 0, title: s.title, url: s.url, active: true }],
+    text: s.text,
+    refsEpoch: s.refsEpoch,
+    ...(screenshot ? { screenshot: new Uint8Array(MOCK_JPEG) } : {}),
+    width: BROWSER_VIEWPORT.width,
+    height: BROWSER_VIEWPORT.height,
+    scale: 1,
+    ...(redact ? { redacted: true } : {}),
+  });
+  return {
+    async observe(conversationId, options) {
+      checkAlive();
+      const s = getConv(conversationId);
+      assertBot(s, options.fence);
+      s.refsEpoch++;
+      return obsOf(s, options.screenshot, options.redact);
+    },
+    async act(conversationId, action: BrowserAction, fence: BrowserFence, _opts?: { profile?: BrowserProfileScope; signal?: AbortSignal }) {
+      checkAlive();
+      const s = getConv(conversationId);
+      assertBot(s, fence);
+      if (fence.refsEpoch !== undefined && fence.refsEpoch !== s.refsEpoch && ("ref" in action && action.ref)) {
+        throw new BrowserDriverError("stale_ref", "Element references are from an earlier page state. Call browser_snapshot to get fresh refs.");
+      }
+      if (action.kind === "open") {
+        s.url = validateBrowserUrl(action.url);
+        s.origin = authoritativeOriginOf(s.url);
+        s.title = `Page at ${s.origin}`;
+        s.text = `heading "${s.title}"\n[e1] button "Submit"\n[e2] textbox "Input"`;
+      } else if (action.kind === "type") {
+        s.text = `${s.text}\nStaticText "Typed: ${action.text.slice(0, 60)}"`;
+      } else if (action.kind === "click" && action.ref && !/^e[12]$/.test(action.ref)) {
+        throw new BrowserDriverError("stale_ref", `Element reference "${action.ref}" is stale or unknown. Call browser_snapshot to get fresh refs.`);
+      }
+      s.refsEpoch++;
+      emitFrame(s);
+      return obsOf(s, false);
+    },
+    async info(conversationId) {
+      checkAlive();
+      const s = getConv(conversationId);
+      return { url: s.url, origin: s.origin, title: s.title, targetId: s.targetId, mode: s.mode, epoch: s.epoch };
+    },
+    async control(conversationId, options) {
+      checkAlive();
+      const s = getConv(conversationId);
+      if (options.action === "take") {
+        if (!options.controllerSession) {
+          throw new BrowserDriverError("stale_fence", "Controller session is required for human takeover.");
+        }
+        if (s.mode === "returning-to-bot") {
+          throw new BrowserDriverError("control_conflict", "Browser control is currently being handed back. Try again in a moment.");
+        }
+        if (s.mode === "human-control") {
+          if (s.controllerSession !== options.controllerSession || s.controllerUserId !== options.userId) {
+            throw new BrowserDriverError("control_conflict", "Another controller already has control of the browser.");
+          }
+          return { ok: true, epoch: s.epoch, url: s.url, origin: s.origin, title: s.title, targetId: s.targetId };
+        }
+        if (options.expectedOrigin !== undefined && s.origin !== options.expectedOrigin) {
+          throw new BrowserDriverError("consent_invalidated", `The page navigated to a different origin (${s.origin}) before takeover started.`);
+        }
+        if (options.expectedTargetId !== undefined && s.targetId !== options.expectedTargetId) {
+          throw new BrowserDriverError("consent_invalidated", "The browser tab changed before takeover started.");
+        }
+        s.mode = "human-control";
+        s.epoch = Math.max(s.epoch + 1, options.epoch);
+        s.controllerSession = options.controllerSession;
+        s.controllerUserId = options.userId;
+        s.refsEpoch++;
+        for (const l of [...s.listeners]) if (!isController(s, l)) l.close();
+        return { ok: true, epoch: s.epoch, url: s.url, origin: s.origin, title: s.title, targetId: s.targetId };
+      }
+      // Rollbacks and orphan reconciliation (force) are compare-and-set on the exact epoch, like the real driver.
+      if (s.mode !== "human-control" || options.epoch !== s.epoch) {
+        throw new BrowserDriverError("stale_fence", "Stale browser control epoch.");
+      }
+      if (!options.force && (!s.controllerSession || options.controllerSession !== s.controllerSession || (s.controllerUserId && options.userId !== s.controllerUserId))) {
+        throw new BrowserDriverError("stale_fence", "Controller session does not match the active takeover.");
+      }
+      s.mode = "returning-to-bot";
+      for (const l of [...s.listeners]) if (!isController(s, l)) l.close();
+      const observation = obsOf(s, true, true);
+      s.mode = "idle";
+      s.controllerSession = undefined;
+      s.controllerUserId = undefined;
+      s.epoch = Math.max(s.epoch + 1, options.epoch + 1);
+      return { ok: true, epoch: s.epoch, url: observation.url, origin: s.origin, title: s.title, targetId: s.targetId, observation };
+    },
+    async input(conversationId, options: { fence: BrowserFence; events: BrowserInputEvent[]; signal?: AbortSignal }) {
+      checkAlive();
+      const s = getConv(conversationId);
+      if (options.fence.actor !== "human" || s.mode !== "human-control" || options.fence.epoch !== s.epoch || !s.controllerSession || options.fence.controllerSession !== s.controllerSession) {
+        throw new BrowserDriverError("stale_fence", "Stale browser control epoch.");
+      }
+      if (s.controllerUserId && options.fence.userId !== s.controllerUserId) {
+        throw new BrowserDriverError("stale_fence", "Only the current controller can send browser input.");
+      }
+      emitFrame(s);
+      return { ok: true, epoch: s.epoch };
+    },
+    async frames(conversationId, options) {
+      checkAlive();
+      const s = getConv(conversationId);
+      if (s.mode === "returning-to-bot") {
+        throw new BrowserDriverError("private_takeover", "Browser control is transitioning.");
+      }
+      if (s.mode === "human-control") {
+        const f = options.fence;
+        const ok = f?.actor === "human" && f.epoch === s.epoch && Boolean(s.controllerSession) && f.controllerSession === s.controllerSession && (!s.controllerUserId || f.userId === s.controllerUserId);
+        if (!ok) {
+          throw new BrowserDriverError("private_takeover", "Another participant is using the browser privately.");
+        }
+      }
+      let listener: MockListener | undefined;
+      return new ReadableStream<ScreenFrame>({
+        start(controller) {
+          const l: MockListener = {
+            send: (f) => { try { controller.enqueue(f); } catch { /* ignore */ } },
+            close: () => {
+              s.listeners.delete(l);
+              try { controller.close(); } catch { /* ignore */ }
+            },
+            ...(options.fence?.controllerSession !== undefined ? { controllerSession: options.fence.controllerSession } : {}),
+            ...(options.fence?.userId !== undefined ? { userId: options.fence.userId } : {}),
+          };
+          listener = l;
+          s.listeners.add(l);
+          controller.enqueue({
+            seq: ++s.seq,
+            w: BROWSER_VIEWPORT.width,
+            h: BROWSER_VIEWPORT.height,
+            ts: Date.now(),
+            mode: s.mode,
+            url: s.url,
+            origin: s.origin,
+            title: s.title,
+            targetId: s.targetId,
+            jpeg: MOCK_JPEG,
+          });
+          options.signal.addEventListener("abort", () => l.close(), { once: true });
+        },
+        cancel() {
+          if (listener) s.listeners.delete(listener);
+        },
+      });
+    },
+    async fenceLifecycle() {
+      for (const s of convs.values()) {
+        s.epoch++;
+        s.mode = "idle";
+        s.controllerSession = undefined;
+        s.controllerUserId = undefined;
+      }
+    },
+  };
+}
 
 /**
  * The mock's disk is a JSON list of [path, base64] pairs. Anything else at that
@@ -77,8 +329,9 @@ export class MockProvider implements ComputerProvider {
       resolve();
       return Promise.resolve();
     }
+    const browser = createMockBrowser(check);
     const guest: Guest = {
-      image, exited, kill,
+      image, exited, kill, browser,
       ...(this.stats ? { stats: async () => ({ ...this.stats }) } : {}),
       async stop() { await flush(); await kill(); },
       async sync(copy) { check(); await flush(); await copyFile(disk, copy); },

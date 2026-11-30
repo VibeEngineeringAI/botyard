@@ -97,6 +97,9 @@ export function forMemberComputer<C extends Computer>(computer: C): C {
   return {
     ...rest,
     leases: computer.leases.map(({ holderLabel: _label, ...lease }) => ({ ...lease, holder: "in-use" })),
+    ...(computer.screenSessions
+      ? { screenSessions: computer.screenSessions.map(({ conversationId: _conv, ...session }) => session) }
+      : {}),
     ...(computer.error ? { error: "The computer reported a problem. Ask an admin for details." } : {}),
   } as unknown as C;
 }

@@ -540,7 +540,7 @@ describe("runner-server HTTP RPC", () => {
     (provider as ComputerProvider).renewHostLease = renewSpy;
 
     const runner = makeRunner({ dataDir, hostId: "runner-e2e-1", provider, maxConcurrent: 2 });
-    const remote = new RemoteComputerProvider({
+    const remote = new RemoteComputerProvider({ allowInsecureHttp: true,
       urls: ["http://runner.local"],
       token: TEST_TOKEN,
       name: "mock",
@@ -603,7 +603,7 @@ describe("runner-server HTTP RPC", () => {
     });
     await docs.put("ws#default", keys.bot(bot.id), bot);
 
-    const makeRemote = () => new RemoteComputerProvider({
+    const makeRemote = () => new RemoteComputerProvider({ allowInsecureHttp: true,
       urls: ["http://runner.local"],
       token: TEST_TOKEN,
       name: "mock",
@@ -1119,7 +1119,7 @@ describe("runner-server HTTP RPC", () => {
       throw new Error(`Simulated unreachable runner: ${url}`);
     };
 
-    const remote = new RemoteComputerProvider({
+    const remote = new RemoteComputerProvider({ allowInsecureHttp: true,
       urls: ["http://runner-a.local", "http://runner-b.local", "http://runner-down.local"],
       token: TEST_TOKEN,
       name: "mock",
@@ -1190,7 +1190,7 @@ describe("runner-server HTTP RPC", () => {
   it("exposes GET /v1/guests/:id/disk reporting { exists: false } on fresh/replaced PVC and { exists: true, bytes, stamp } after import", async () => {
     const dataDir = await makeTempDir();
     const runner = makeRunner({ dataDir, hostId: "runner-disk-1" });
-    const remote = new RemoteComputerProvider({
+    const remote = new RemoteComputerProvider({ allowInsecureHttp: true,
       urls: ["http://runner.local"],
       token: TEST_TOKEN,
       name: "mock",
@@ -2082,7 +2082,7 @@ describe("runner-server guest lifetime across API restarts and failed stops", ()
       };
 
       // Default provider (5 min detach grace): 2 min of silence is not enough to give up on the guest.
-      const remote = new RemoteComputerProvider({ urls: ["http://runner.local"], token: TEST_TOKEN, fetch: fetchStub, exitPollMs: 5000 });
+      const remote = new RemoteComputerProvider({ allowInsecureHttp: true, urls: ["http://runner.local"], token: TEST_TOKEN, fetch: fetchStub, exitPollMs: 5000 });
       const state = await attachTracked(remote);
       partitioned = true;
       await settle(125_000);
@@ -2110,7 +2110,7 @@ describe("runner-server guest lifetime across API restarts and failed stops", ()
 
       // With no detach grace on either side the old 2 min window applies...
       incarnation = "inc-1";
-      const quick = new RemoteComputerProvider({ urls: ["http://runner.local"], token: TEST_TOKEN, fetch: fetchStub, exitPollMs: 5000, detachGraceMs: 0 });
+      const quick = new RemoteComputerProvider({ allowInsecureHttp: true, urls: ["http://runner.local"], token: TEST_TOKEN, fetch: fetchStub, exitPollMs: 5000, detachGraceMs: 0 });
       const quickState = await attachTracked(quick);
       partitioned = true;
       await settle(125_000);
@@ -2119,7 +2119,7 @@ describe("runner-server guest lifetime across API restarts and failed stops", ()
       // ...but a runner that says it grants 10 min, or a 15 min lease it acknowledged, is waited out.
       partitioned = false;
       advertisedGrace = 600_000;
-      const held = new RemoteComputerProvider({ urls: ["http://runner.local"], token: TEST_TOKEN, fetch: fetchStub, exitPollMs: 5000, detachGraceMs: 0 });
+      const held = new RemoteComputerProvider({ allowInsecureHttp: true, urls: ["http://runner.local"], token: TEST_TOKEN, fetch: fetchStub, exitPollMs: 5000, detachGraceMs: 0 });
       const heldState = await attachTracked(held);
       held.renewHostLease(900_000, "api-1");
       await settle(0);
@@ -2131,7 +2131,7 @@ describe("runner-server guest lifetime across API restarts and failed stops", ()
       // Renewals sent into the outage, never answered, do not hold the guest.
       partitioned = false;
       advertisedGrace = undefined;
-      const unanswered = new RemoteComputerProvider({ urls: ["http://runner.local"], token: TEST_TOKEN, fetch: fetchStub, exitPollMs: 5000, detachGraceMs: 0 });
+      const unanswered = new RemoteComputerProvider({ allowInsecureHttp: true, urls: ["http://runner.local"], token: TEST_TOKEN, fetch: fetchStub, exitPollMs: 5000, detachGraceMs: 0 });
       const unansweredState = await attachTracked(unanswered);
       partitioned = true;
       for (let i = 0; i < 25; i++) {
@@ -2150,13 +2150,13 @@ describe("runner-server guest lifetime across API restarts and failed stops", ()
       bodies.push(JSON.parse(String(init?.body)));
       return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
     };
-    const remote = new RemoteComputerProvider({ urls: ["http://runner.local"], token: TEST_TOKEN, fetch: fetchStub, detachGraceMs: 600_000 });
+    const remote = new RemoteComputerProvider({ allowInsecureHttp: true, urls: ["http://runner.local"], token: TEST_TOKEN, fetch: fetchStub, detachGraceMs: 600_000 });
     remote.renewHostLease(25_000, "api-1");
     remote.renewHostLease(5_000_000, "api-1");
     // By default it asks for the runners' own default grace, 5 min; 0 asks for no more than each renewal.
-    const plain = new RemoteComputerProvider({ urls: ["http://runner.local"], token: TEST_TOKEN, fetch: fetchStub });
+    const plain = new RemoteComputerProvider({ allowInsecureHttp: true, urls: ["http://runner.local"], token: TEST_TOKEN, fetch: fetchStub });
     plain.renewHostLease(25_000, "api-1");
-    const off = new RemoteComputerProvider({ urls: ["http://runner.local"], token: TEST_TOKEN, fetch: fetchStub, detachGraceMs: 0 });
+    const off = new RemoteComputerProvider({ allowInsecureHttp: true, urls: ["http://runner.local"], token: TEST_TOKEN, fetch: fetchStub, detachGraceMs: 0 });
     off.renewHostLease(25_000, "api-1");
     await new Promise((r) => setTimeout(r, 20));
     expect(bodies).toEqual([
@@ -2165,7 +2165,7 @@ describe("runner-server guest lifetime across API restarts and failed stops", ()
       { remainingMs: 300_000, ownerSession: "api-1" },
       { remainingMs: 25_000, ownerSession: "api-1" },
     ]);
-    expect(() => new RemoteComputerProvider({ urls: ["http://runner.local"], token: TEST_TOKEN, detachGraceMs: 1_800_001 }))
+    expect(() => new RemoteComputerProvider({ allowInsecureHttp: true, urls: ["http://runner.local"], token: TEST_TOKEN, detachGraceMs: 1_800_001 }))
       .toThrow("detach grace");
   });
 
@@ -2181,7 +2181,7 @@ describe("runner-server guest lifetime across API restarts and failed stops", ()
       },
     };
     const runner = makeRunner({ dataDir, hostId: "runner-stuck-1", provider });
-    const remote = new RemoteComputerProvider({
+    const remote = new RemoteComputerProvider({ allowInsecureHttp: true,
       urls: ["http://runner.local"],
       token: TEST_TOKEN,
       name: "mock",
@@ -2385,7 +2385,7 @@ describe("runner-server guest lifetime across API restarts and failed stops", ()
       }) as typeof globalThis.fetch;
 
       // 1. Runner grants 600s at boot while API has default 300s grace; outage starts before any /v1/guests poll.
-      const remote1 = new RemoteComputerProvider({
+      const remote1 = new RemoteComputerProvider({ allowInsecureHttp: true,
         urls: ["http://runner-boot-grace.local"],
         token: TEST_TOKEN,
         fetch: fetchStub,
@@ -2411,7 +2411,7 @@ describe("runner-server guest lifetime across API restarts and failed stops", ()
 
       // 2. Repeated HTTP 503 error responses MUST NOT refresh lastReached and keep a stale handle alive forever.
       failMode = "none";
-      const remote2 = new RemoteComputerProvider({
+      const remote2 = new RemoteComputerProvider({ allowInsecureHttp: true,
         urls: ["http://runner-boot-grace.local"],
         token: TEST_TOKEN,
         fetch: fetchStub,
@@ -2441,7 +2441,7 @@ describe("runner-server guest lifetime across API restarts and failed stops", ()
 it("copies a host file into a remote guest through its runner, never over an existing file", async () => {
   const dataDir = await makeTempDir();
   const runner = makeRunner({ dataDir, hostId: "runner-a", maxConcurrent: 1 });
-  const remote = new RemoteComputerProvider({
+  const remote = new RemoteComputerProvider({ allowInsecureHttp: true,
     urls: ["http://runner-a.local"], token: TEST_TOKEN, name: "mock", exitPollMs: 60_000,
     fetch: async (input, init) => runner.app.fetch(new Request(input, init)),
   });
@@ -2470,7 +2470,7 @@ describe("file imports through a runner", () => {
       dataDir, hostId: "runner-a", maxConcurrent: 1,
       ...(statfsFree !== undefined ? { statfs: async () => ({ bavail: statfsFree, bsize: 1 }) } : {}),
     });
-    const remote = new RemoteComputerProvider({
+    const remote = new RemoteComputerProvider({ allowInsecureHttp: true,
       urls: ["http://runner-a.local"], token: TEST_TOKEN, name: "mock", exitPollMs: 60_000,
       fetch: async (input, init) => {
         const request = new Request(input, init);

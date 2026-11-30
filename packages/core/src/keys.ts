@@ -23,6 +23,7 @@
  * ws#default                 computer#<id>               Computer (id = `cmp_<botId>`: one per bot)
  * computer-events            evt#<eventId>               ComputerEvent (ids sort by time)
  * computer-events#<id>       evt#<eventId>               the same ComputerEvent, under the computer it is about
+ * computer-screens#<id>      conv#<conversationId>       ScreenSession mirror (expires with controller lease)
  * workspace-events           evt#<eventId>               WorkspaceEvent fan-out between server processes (expires within minutes)
  * ws#default                 policy#coordinator          CoordinatorPolicy
  * ws#default                 routine#<id>                Routine
@@ -131,6 +132,10 @@ export const keys = {
   computerEvent: (id: string) => `evt#${id}`,
   /** One computer's events, so reading them does not scan everyone's. */
   computerEventsOf: (computerId: string) => `computer-events#${computerId}`,
+  /** Browser screen sessions of one computer (partition). */
+  computerScreens: (computerId: string) => `computer-screens#${computerId}`,
+  /** One conversation's browser screen session record (sort key under `computerScreens`). */
+  screenSession: (conversationId: string) => `conv#${conversationId}`,
   coordinatorPolicy: "policy#coordinator",
   /** Live events published by each server process, tailed by the others. */
   workspaceEvents: "workspace-events",

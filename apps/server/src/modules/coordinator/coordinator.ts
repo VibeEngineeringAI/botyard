@@ -19,8 +19,10 @@ import { MiB } from "./disk.ts";
 import { clearDiskStamp, readDiskStamp, writeDiskStamp, type DiskStamp } from "./disk-stamp.ts";
 import {
   DEFAULT_DETACH_GRACE_MS, ExportError, MAX_DETACH_GRACE_MS, deadline, resolveDetachGraceMs,
-  type ComputerProvider, type DiscoveryResult, type Guest, type RunningGuestInfo,
+  type ComputerProvider, type DiscoveryResult, type Guest, type GuestBrowser, type RunningGuestInfo,
 } from "./provider.ts";
+import { BrowserDriver } from "./browser.ts";
+import { DEFAULT_TAKEOVER_MAX_MS, ScreenHub } from "./screen-hub.ts";
 import { packImage, snapshotEncoding, stallTimer, transferStallMs, unpackImage } from "./snapshot.ts";
 
 /**
@@ -425,6 +427,9 @@ export class Coordinator implements ComputerCoordinator {
   private readonly provider: ComputerProvider;
   private readonly limits: CoordinatorLimits;
   private readonly guests = new Map<string, Guest>();
+  /** Browser drivers attached to running guests (either local BrowserDriver over CDP pipe or guest.browser). */
+  private readonly browsers = new Map<string, GuestBrowser>();
+  readonly screens: ScreenHub;
   /** Memory each running guest was booted with, for the total-memory cap. */
   private readonly guestMemory = new Map<string, number>();
   private readonly session: string;
@@ -511,6 +516,37 @@ export class Coordinator implements ComputerCoordinator {
     this.transfers = new Semaphore(limits.maxDiskTransfers);
     this.onFence = options.onFence ?? (ctx.config.env.BOTYARD_EXIT_ON_FENCE === "1" ? exitOnFence : undefined);
     this.detachGraceMs = provider.remote ? resolveDetachGraceMs(ctx.config.env) : 0;
+    const envTakeoverMaxMs = Number(ctx.config.env.BOTYARD_TAKEOVER_MAX_MS);
+    this.screens = new ScreenHub(ctx, {
+      getBrowser: (computerId) => this.browserFor(computerId),
+      acquireLease: (botId, opts) => this.acquire(botId, opts),
+      getTakeoverMaxMs: async () => {
+        if (Number.isFinite(envTakeoverMaxMs) && envTakeoverMaxMs >= 60_000) return envTakeoverMaxMs;
+        const policy = await this.getPolicy();
+        return (policy.takeoverMaxSeconds ?? DEFAULT_TAKEOVER_MAX_MS / 1000) * 1000;
+      },
+    });
+  }
+  private browserFor(computerId: string): GuestBrowser | undefined {
+    const existing = this.browsers.get(computerId);
+    if (existing) return existing;
+    const guest = this.guests.get(computerId);
+    if (!guest) return undefined;
+    if (guest.browser) {
+      this.browsers.set(computerId, guest.browser);
+      return guest.browser;
+    }
+    if (guest.cdp) {
+      const driver = new BrowserDriver({
+        openPipe: (userDataDir, signal) => guest.cdp!({ userDataDir, signal }),
+        memoryMiB: this.guestMemory.get(computerId),
+        computerId,
+        now: this.ctx.now,
+      });
+      this.browsers.set(computerId, driver);
+      return driver;
+    }
+    return undefined;
   }
   // Serialize each computer's state changes. Guest I/O runs outside its queue.
   private serial<T>(key: string | symbol, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -966,7 +1002,9 @@ export class Coordinator implements ComputerCoordinator {
   /** The record as the API returns it. `updateAvailable` is worked out for each response and never stored. */
   private async view(c: StoredComputer, images?: Map<string, Promise<string | undefined>>): Promise<Computer> {
     const shown = computerView(c);
-    return this.guests.has(c.id) ? { ...shown, updateAvailable: await this.outdated(c, images) } : shown;
+    const screenSessions = this.screens.listForComputer(c.id);
+    const withScreens = screenSessions.length ? { ...shown, screenSessions } : shown;
+    return this.guests.has(c.id) ? { ...withScreens, updateAvailable: await this.outdated(c, images) } : withScreens;
   }
   getForBot(id: string) { return this.get(computerIdForBot(id)); }
   /** The policy, read from the store at most every few seconds; a change made here applies at once. */
@@ -1708,6 +1746,10 @@ export class Coordinator implements ComputerCoordinator {
     })).catch(() => this.ctx.log("coordinator", "Could not record a computer exit."));
   }
   private forget(id: string) {
+    const browser = this.browsers.get(id);
+    this.browsers.delete(id);
+    if (browser) void browser.fenceLifecycle?.("disconnect").catch(() => {});
+    void this.screens.onComputerStopped(id).catch(() => {});
     this.guests.delete(id);
     this.guestMemory.delete(id);
     this.statsAt.delete(id);
@@ -2033,6 +2075,23 @@ export class Coordinator implements ComputerCoordinator {
       writeFile: (path, content, options) => activity(vm => vm.writeFile(path, content, options), options?.signal),
       storeFile: (path, key, options) => activity(vm => this.storeFile(id, vm, path, key, options), options.signal),
       loadFile: (key, path, options) => activity(vm => this.loadFile(id, vm, key, path, options), options.signal),
+      browser: {
+        observe: (conversationId, options) => activity(async () => {
+          const b = this.browserFor(id);
+          if (!b) throw new CoordinatorError("not_running", "This computer does not support browser automation.");
+          return b.observe(conversationId, options);
+        }, options.signal),
+        act: (conversationId, action, fence, options) => activity(async () => {
+          const b = this.browserFor(id);
+          if (!b) throw new CoordinatorError("not_running", "This computer does not support browser automation.");
+          return b.act(conversationId, action, fence, options);
+        }, options?.signal),
+        info: (conversationId, options) => activity(async () => {
+          const b = this.browserFor(id);
+          if (!b) return {};
+          return b.info(conversationId, options);
+        }, options?.signal),
+      },
       heartbeat: () => this.serial(id, async () => {
         const { doc } = await leased();
         const until = this.ctx.now() + ttl;
@@ -2187,7 +2246,14 @@ export class Coordinator implements ComputerCoordinator {
     const result = await this.transfers.run(async () => {
       const began = performance.now();
       const key = `${snapshotPrefix(doc.data.id)}disk-${newId("snap", this.ctx.now())}.img`;
-      const { info, bytes, storedSha256 } = await this.pack(disk, guest, this.ctx.objects, key, {});
+      const releaseFence = guest ? await this.browsers.get(doc.data.id)?.fenceLifecycle?.("snapshot").catch(() => undefined) : undefined;
+      let packed: Awaited<ReturnType<Coordinator["pack"]>>;
+      try {
+        packed = await this.pack(disk, guest, this.ctx.objects, key, {});
+      } finally {
+        if (typeof releaseFence === "function") releaseFence();
+      }
+      const { info, bytes, storedSha256 } = packed;
       const durationMs = performance.now() - began;
       try {
         doc = await this.save(doc, {
@@ -2839,6 +2905,9 @@ export class Coordinator implements ComputerCoordinator {
       full("eventSweep", () => this.deliverEvents(true)),
       full("recoverySweep", () => this.recover(true)),
       full("maintenanceSweep", () => this.maintain(true)),
+      ...(this.screens.hasActiveSessions()
+        ? [this.screens.tick().catch(error => this.ctx.log("coordinator", "screen takeover timeout tick failed", { error: errorText(error) }))]
+        : []),
     ]);
     if (renewed.status === "rejected" && this.fenced) throw renewed.reason;
     for (const part of [events, recovered, maintained]) {

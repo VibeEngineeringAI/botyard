@@ -153,7 +153,7 @@ export function fetchImage(scopeKey: string, key: string, path: string): Promise
       return remember(key, { status: "gone", size: 0 });
     }
     const mediaType = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
-    if (!blob || mediaType !== "image/png") return remember(key, { status: "gone", size: 0 });
+    if (!blob || (mediaType !== "image/png" && mediaType !== "image/jpeg")) return remember(key, { status: "gone", size: 0 });
     return remember(key, { status: "ready", url: URL.createObjectURL(blob), size: blob.size, refs: 0, evicted: false });
   })().finally(() => {
     if (mine.get(key) === done) mine.delete(key);

@@ -18,6 +18,10 @@ data:
   # Computers run in the runner pods; this pod serves the API and drives them.
   BOTYARD_ROLE: api
   BOTYARD_RUNNER_URLS: {{ include "botyard.runnerUrls" . | quote }}
+  {{- if ne (toString .Values.runner.allowInsecureHttp) "false" }}
+  # In-cluster runner URLs use plain http over the Kubernetes pod network (or mesh mTLS).
+  BOTYARD_RUNNER_ALLOW_INSECURE_HTTP: "1"
+  {{- end }}
   BOTYARD_API_DETACH_GRACE_MS: {{ include "botyard.detachGraceMs" . | quote }}
   {{- if eq (toString .Values.computers.provider) "mock" }}
   # With mock the API keeps its computers in-process and ignores the runners, but still checks

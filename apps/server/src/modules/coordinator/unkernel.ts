@@ -4,10 +4,10 @@ import { setPriority } from "node:os";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { CoordinatorError, type ComputerSpec, type ExecResult } from "@botyard/core";
 import { chromiumImageId, preparedChromiumImage, requireChromiumImage, stockImageId } from "./alpine-image.ts";
-import type { ControlMessage, Reply, Request } from "./kernel-child.ts";
+import type { ChildEvent, ControlMessage, Reply, Request } from "./kernel-child.ts";
 import type { NetPolicySpec } from "./netfilter.ts";
 import { MiB, type PreparedDisk } from "./disk.ts";
-import { deadline, monotonicMs, type ComputerProvider, type Guest, type GuestStats } from "./provider.ts";
+import { deadline, monotonicMs, type CdpPipe, type ComputerProvider, type Guest, type GuestStats } from "./provider.ts";
 
 /**
  * The only variables the VM host process gets: enough to find the e2fsprogs
@@ -216,6 +216,7 @@ export class UnkernelProvider implements ComputerProvider {
   private readonly networkCacheTtlMs: number;
   private readonly log?: UnkernelLogger;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly cdpOpenTimeoutMs: number;
   private netCache?: { value: NetPolicySpec; expiresAt: number };
   private netInflight?: Promise<NetPolicySpec>;
 
@@ -226,7 +227,8 @@ export class UnkernelProvider implements ComputerProvider {
     alpineCpus: 1 | 2 = 1,
     requireChromium = false,
     /** `env` is where the launcher and the child's forwarded settings are read from. Default `process.env`. */
-    options: { networkCacheTtlMs?: number; log?: UnkernelLogger; env?: NodeJS.ProcessEnv } = {},
+    /** `cdpOpenTimeoutMs`: how long Chromium may take to start before the open is cancelled. Default 30 s. */
+    options: { networkCacheTtlMs?: number; log?: UnkernelLogger; env?: NodeJS.ProcessEnv; cdpOpenTimeoutMs?: number } = {},
   ) {
     this.network = network;
     this.launcher = launcher;
@@ -235,6 +237,7 @@ export class UnkernelProvider implements ComputerProvider {
     this.networkCacheTtlMs = options.networkCacheTtlMs ?? defaultNetworkCacheTtlMs;
     this.log = options.log;
     this.env = options.env ?? process.env;
+    this.cdpOpenTimeoutMs = options.cdpOpenTimeoutMs ?? 30_000;
   }
   private async resolveNetwork(): Promise<NetPolicySpec> {
     const now = performance.now();
@@ -305,6 +308,7 @@ export class UnkernelProvider implements ComputerProvider {
     const effectiveLauncher = this.launcher ?? workerLauncher(this.env);
     const guardMessage = effectiveLauncher?.includes("landlock") ? landlockFailure : guardFailure;
     const env = childEnvironment(this.env);
+    const cdpOpenTimeoutMs = this.cdpOpenTimeoutMs;
     // The child's first watchdog follows its owner session's host lease as last renewed, on the shared monotonic clock.
     const leaseExpiresAt = this.hostLeaseExpiresAt.get(options.ownerSession?.trim() || undefined);
     if (leaseExpiresAt !== undefined) env.BOTYARD_WATCHDOG_EXPIRES_AT = String(leaseExpiresAt);
@@ -333,6 +337,14 @@ export class UnkernelProvider implements ComputerProvider {
     const stderrBuf = new BoundedStderrBuffer();
     child.stderr?.on("data", (chunk: Buffer | string) => stderrBuf.push(chunk));
     const pending = new Map<number, { op: string; resolve(value: unknown): void; reject(error: Error): void; upgrading?: () => void }>();
+    const cdpDataListeners = new Set<(chunk: Uint8Array) => void>();
+    const cdpCloseListeners = new Set<(reason: string) => void>();
+    let cdpOpenState = false;
+    const emitCdpClosed = (reason: string) => {
+      if (!cdpOpenState) return;
+      cdpOpenState = false;
+      for (const listener of [...cdpCloseListeners]) listener(reason);
+    };
     // RPC ids start at one. Zero is the protected worker's startup acknowledgement.
     const ready = effectiveLauncher ? new Promise<void>((resolve, reject) => {
       pending.set(0, { op: "enroll", resolve: () => resolve(), reject });
@@ -356,6 +368,7 @@ export class UnkernelProvider implements ComputerProvider {
         const error = new CoordinatorError("not_running", message);
         for (const waiter of pending.values()) waiter.reject(error);
         pending.clear();
+        emitCdpClosed(message);
         resolve(message);
       });
     });
@@ -367,7 +380,17 @@ export class UnkernelProvider implements ComputerProvider {
       const error = new CoordinatorError("not_running", pending.has(0) ? guardMessage : "The computer process is unavailable.");
       for (const waiter of pending.values()) waiter.reject(error);
     });
-    child.on("message", (reply: Reply) => {
+    child.on("message", (msg: Reply | ChildEvent) => {
+      if ("event" in msg) {
+        if (msg.event === "cdp") {
+          const bytes = msg.data instanceof Uint8Array ? msg.data : new Uint8Array(msg.data);
+          for (const listener of [...cdpDataListeners]) listener(bytes);
+        } else if (msg.event === "cdp.closed") {
+          emitCdpClosed(msg.reason);
+        }
+        return;
+      }
+      const reply = msg;
       const waiter = pending.get(reply.id);
       if (reply.phase === "upgrading") { waiter?.upgrading?.(); return; }
       if (reply.error) {
@@ -393,7 +416,11 @@ export class UnkernelProvider implements ComputerProvider {
       killGroup();
       await exited;
     }
-    async function rpc<T = void>(request: Request, timeout = 30_000, callSignal?: AbortSignal): Promise<T> {
+    /**
+     * `onTimeout: "cancel"` is for requests whose stall says nothing about the VM's health (Chromium being slow
+     * to start): the request is cancelled in the child instead of the whole computer being killed.
+     */
+    async function rpc<T = void>(request: Request, timeout = 30_000, callSignal?: AbortSignal, onTimeout: "kill" | "cancel" = "kill"): Promise<T> {
       if (callSignal?.aborted) throw toAbortError(callSignal);
       if (!child.connected) throw new CoordinatorError("not_running", "The computer has stopped.");
       const id = ++sequence;
@@ -423,6 +450,10 @@ export class UnkernelProvider implements ComputerProvider {
           return (first === upgrading ? await deadline(reply, chromiumUpgradeTimeout, alarm) : first) as T;
         } catch (error) {
           if (error instanceof Error && error.message === alarm) {
+            if (onTimeout === "cancel") {
+              if (child.connected) child.send({ op: "cancel", id } satisfies ControlMessage);
+              throw new CoordinatorError("not_running", "The computer did not finish the request in time.");
+            }
             await kill();
             throw new CoordinatorError("not_running", alarm);
           }
@@ -492,6 +523,40 @@ export class UnkernelProvider implements ComputerProvider {
         return {
           ...(rssMiB !== undefined ? { rssMiB } : {}),
           ...(diskAllocatedBytes !== undefined ? { diskAllocatedBytes } : {}),
+        };
+      },
+      async cdp(cdpOptions?: { userDataDir?: string; signal?: AbortSignal }): Promise<CdpPipe> {
+        try {
+          await rpc<{ ok: true }>({ op: "cdp.open", ...(cdpOptions?.userDataDir ? { userDataDir: cdpOptions.userDataDir } : {}) }, cdpOpenTimeoutMs, cdpOptions?.signal, "cancel");
+        } catch (error) {
+          // A browser that opened just after the deadline must not linger unowned; the VM itself stays up.
+          if (child.connected) await rpc({ op: "cdp.close" }, 10_000).catch(() => {});
+          if (error instanceof CoordinatorError && error.code === "not_running" && child.connected) {
+            throw new CoordinatorError("not_running", "The browser did not start in time. Try again.", { cause: error });
+          }
+          throw error;
+        }
+        cdpOpenState = true;
+        return {
+          get closed() { return !cdpOpenState || !child.connected; },
+          async write(data: Uint8Array) {
+            if (!cdpOpenState || !child.connected) throw new CoordinatorError("not_running", "The browser CDP pipe is closed.");
+            await rpc({ op: "cdp.write", data }, 15_000);
+          },
+          async close() {
+            if (!cdpOpenState) return;
+            cdpOpenState = false;
+            if (child.connected) await rpc({ op: "cdp.close" }, 10_000).catch(() => {});
+            for (const listener of [...cdpCloseListeners]) listener("closed");
+          },
+          onData(listener) {
+            cdpDataListeners.add(listener);
+            return () => { cdpDataListeners.delete(listener); };
+          },
+          onClose(listener) {
+            cdpCloseListeners.add(listener);
+            return () => { cdpCloseListeners.delete(listener); };
+          },
         };
       },
       async stop() {

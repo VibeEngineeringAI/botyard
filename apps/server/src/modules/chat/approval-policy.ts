@@ -38,7 +38,10 @@ export interface PolicyDecision {
 /** Tool-name-level set gated under the default webhook `"guarded"` profile. */
 const GUARDED_TOOLS = new Set(["computer_exec", "computer_write_file", "message_bot"]);
 
-/** Tool-name-level set gated under the `"strict"` profile (plus every `mcp_*` tool). */
+/** Read-only browser tools exempt from default `"guarded"` and `"strict"` mutation gates. */
+const READ_ONLY_BROWSER_TOOLS = new Set(["browser_snapshot", "browser_wait"]);
+
+/** Tool-name-level set gated under the `"strict"` profile (plus every `mcp_*` and mutating `browser_*` tool). */
 const STRICT_TOOLS = new Set([
   "computer_exec",
   "computer_write_file",
@@ -192,6 +195,11 @@ export function isMutatingMcpTool(toolName: string): boolean {
   return tokens.some((token) => MUTATING_MCP_VERBS.has(token));
 }
 
+/** True when a `browser_*` tool performs navigation or page/tab mutation (fail-closed for unknown `browser_*` tools). */
+export function isMutatingBrowserTool(toolName: string): boolean {
+  return toolName.startsWith("browser_") && !READ_ONLY_BROWSER_TOOLS.has(toolName);
+}
+
 /**
  * Evaluates whether a tool call requires approval, is denied, or is allowed.
  * Strict fail-closed precedence:
@@ -236,7 +244,7 @@ export function evaluateToolApproval(
   }
 
   if (context.profile === "strict") {
-    if (STRICT_TOOLS.has(toolName) || toolName.startsWith("mcp_")) {
+    if (STRICT_TOOLS.has(toolName) || toolName.startsWith("mcp_") || isMutatingBrowserTool(toolName)) {
       return { action: "ask", reason: "Strict approval policy requires confirmation before running this tool." };
     }
     return { action: "allow" };
@@ -250,6 +258,12 @@ export function evaluateToolApproval(
           toolName === "message_bot"
             ? "Webhook runs require approval before messaging another bot."
             : "Webhook runs require approval before modifying or executing commands on the bot's computer.",
+      };
+    }
+    if (isMutatingBrowserTool(toolName)) {
+      return {
+        action: "ask",
+        reason: "Webhook runs require approval before interacting with the bot's browser.",
       };
     }
     if (isMutatingMcpTool(toolName)) {
@@ -280,11 +294,11 @@ export function potentialApprovalTools(
       out.add(name);
       continue;
     }
-    if (context.profile === "strict" && (STRICT_TOOLS.has(name) || name.startsWith("mcp_"))) {
+    if (context.profile === "strict" && (STRICT_TOOLS.has(name) || name.startsWith("mcp_") || isMutatingBrowserTool(name))) {
       out.add(name);
       continue;
     }
-    if (context.profile === "guarded" && (GUARDED_TOOLS.has(name) || isMutatingMcpTool(name))) {
+    if (context.profile === "guarded" && (GUARDED_TOOLS.has(name) || isMutatingMcpTool(name) || isMutatingBrowserTool(name))) {
       out.add(name);
     }
   }
@@ -378,6 +392,14 @@ export function summarizeToolCall(toolName: string, input: unknown): string {
   if (toolName === "create_routine") return "Create a routine";
   if (toolName === "register_mcp_server") return "Connect a tool server";
   if (toolName === "install_marketplace_item") return "Install a Marketplace item";
+  if (toolName === "browser_open") return "Open a page in the browser";
+  if (toolName === "browser_click") return "Click in the browser";
+  if (toolName === "browser_type") return "Type text in the browser";
+  if (toolName === "browser_key") return "Press keys in the browser";
+  if (toolName === "browser_scroll") return "Scroll in the browser";
+  if (toolName === "browser_back") return "Go back in the browser";
+  if (toolName === "browser_tabs") return "Switch browser tabs";
+  if (toolName.startsWith("browser_")) return "Use the browser";
   if (toolName.startsWith("mcp_")) {
     const sep = toolName.indexOf("__");
     if (sep > 4) {
@@ -409,6 +431,7 @@ export function safeNotificationActionLabel(
   if (tool === "computer_read_file") return "wants to read a file";
   if (tool === "message_bot") return "wants to message another bot";
   if (tool === "library_send") return "wants to send a Library file";
+  if (tool.startsWith("browser_")) return "wants to use its browser";
   if (tool.startsWith("mcp_")) return "wants to use an external tool";
   return "needs your approval";
 }

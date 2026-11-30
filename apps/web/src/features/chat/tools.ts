@@ -6,7 +6,7 @@ import type { ChatPart } from "./types.ts";
  * PROTOCOL.md; the patterns below also accept close variants so a renamed
  * tool degrades to the right block rather than the generic one.
  */
-export type ToolKind = "command" | "file" | "message-bot" | "skill" | "mcp" | "creation" | "integration" | "lookup" | "library" | "choices" | "setup" | "html" | "image" | "shared-file" | "generic";
+export type ToolKind = "command" | "file" | "message-bot" | "skill" | "mcp" | "creation" | "integration" | "lookup" | "library" | "choices" | "setup" | "html" | "image" | "shared-file" | "browser" | "takeover" | "generic";
 
 export interface ToolView {
   kind: ToolKind;
@@ -30,6 +30,8 @@ export function classifyTool(name: string, dynamic: boolean): ToolKind {
   const n = name.toLowerCase();
   if (n === "offer_choices") return "choices";
   if (n === "finish_setup") return "setup";
+  if (n === "request_human_takeover") return "takeover";
+  if (n.startsWith("browser_")) return "browser";
   if (n === "computer_show_image") return "image";
   if (n === "computer_share_file") return "shared-file";
   if (["create_skill", "create_routine", "create_webhook"].includes(n)) return "creation";
@@ -121,5 +123,6 @@ export function botyardDataPart(p: ChatPart): { kind: "status"; reason: string; 
   const d = (p as { data?: Record<string, unknown> }).data ?? {};
   if (p.type === "data-botyard-status" && d.incomplete) return { kind: "status", reason: str(d.reason) ?? "error", error: str(d.error) };
   if (p.type === "data-botyard-note" && str(d.text)) return { kind: "note", text: d.text as string };
+  if (p.type === "data-takeover" && str(d.message)) return { kind: "note", text: d.message as string };
   return null;
 }

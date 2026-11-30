@@ -4,17 +4,22 @@
  */
 import { createHash } from "node:crypto";
 import { createUIMessageStreamResponse } from "ai";
+import { stream as honoStream } from "hono/streaming";
 import { z } from "zod";
 import {
   ApprovalCancelInput,
   ApprovalInput,
+  BrowserControlInput,
+  BrowserInputRequest,
   ChatRequest,
   ConversationInput,
   ConversationPatch,
+  computerIdForBot,
   keys,
   newId,
   type BackgroundRunContext,
   type Bot,
+  type BrowserProfileScope,
   type Conversation,
   type Message,
   type PersonSummary,
@@ -22,13 +27,16 @@ import {
   type User,
   type Viewer,
   ConditionFailedError,
+  CoordinatorError,
   KEY_PATTERN,
   MAX_CONVERSATION_BOTS,
   mayManage,
   mayMessage,
 } from "@botyard/core";
-import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
-import { viewerOf } from "../../lib/auth.ts";
+import { HttpError, need, notFound, type AppContext, type ServerModule } from "../../context.ts";
+import { isParticipant, sessionIdOf, viewerOf } from "../../lib/auth.ts";
+import { encodeScreenFrame } from "../coordinator/screen-hub.ts";
+import { formatUntrustedBrowserText, sanitizeDisplayName, sanitizeHandbackUrl, scrubBrowserTitle } from "./browser-tools.ts";
 import { emailKey } from "../auth/users.ts";
 import { readJson } from "../../lib/http.ts";
 import { inboxIdle, listInbox, markRead, watchMigrationList } from "./inbox.ts";
@@ -583,10 +591,350 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         if (!/^img_[0-9a-hjkmnp-tv-z]{26}$/.test(imageId)) throw notFound("Image");
         const image = await ctx.objects.get(keys.messageParts(id, imageId));
         if (!image) throw notFound("Image");
+        const rawType = image.contentType?.split(";")[0]?.trim().toLowerCase();
+        const contentType = rawType === "image/jpeg" ? "image/jpeg" : "image/png";
         return c.body(image.body, 200, {
-          "Content-Type": "image/png", "X-Content-Type-Options": "nosniff",
+          "Content-Type": contentType, "X-Content-Type-Options": "nosniff",
           "Cache-Control": "private, no-store", "Content-Security-Policy": "default-src 'none'; sandbox",
         });
+      });
+
+      // --- Browser live screen & human takeover routes ------------------------------
+
+      /** Resolves which bot's computer serves a conversation's browser session. */
+      const resolveBrowserBot = async (conversation: Conversation, requestedBotId?: string): Promise<{ bot: Bot; computerId: string; profile: BrowserProfileScope }> => {
+        const ids = botIdsOf(conversation);
+        let bot: Bot | null = null;
+        if (requestedBotId) {
+          if (!ids.includes(requestedBotId)) throw new HttpError(400, "invalid_request", "That bot is not in this conversation.");
+          bot = await getBot(ctx, requestedBotId);
+        } else {
+          const all = await Promise.all(ids.map((bid) => getBot(ctx, bid)));
+          bot = all.find((b): b is Bot => Boolean(b && !b.archived && b.computer.enabled)) ?? all.find((b): b is Bot => Boolean(b)) ?? null;
+        }
+        if (!bot) throw notFound("Bot");
+        if (!bot.computer.enabled) throw new HttpError(409, "computer_disabled", `${bot.name} does not have a computer enabled.`);
+        return {
+          bot,
+          computerId: computerIdForBot(bot.id),
+          profile: bot.computer.browser?.profile ?? "conversation",
+        };
+      };
+
+      // Per-controller sliding-window rate limiter for browser input (<= 50 POSTs/s) and control ops.
+      const inputRates = new Map<string, { windowStart: number; count: number }>();
+      const MAX_INPUT_POSTS_PER_SEC = 50;
+      const checkInputRate = (key: string) => {
+        const now = ctx.now();
+        let entry = inputRates.get(key);
+        if (!entry || now - entry.windowStart >= 1000) {
+          entry = { windowStart: now, count: 0 };
+          inputRates.set(key, entry);
+        }
+        entry.count++;
+        if (entry.count > MAX_INPUT_POSTS_PER_SEC) {
+          throw Object.assign(new HttpError(429, "rate_limited", "Too many browser input requests. Slow down slightly."), { retryAfter: 1 });
+        }
+        if (inputRates.size > 1000) {
+          for (const [k, v] of inputRates) if (now - v.windowStart >= 5000) inputRates.delete(k);
+        }
+      };
+
+      const controlRates = new Map<string, { windowStart: number; count: number }>();
+      const checkControlRate = (key: string, limitPerMin: number) => {
+        const now = ctx.now();
+        let entry = controlRates.get(key);
+        if (!entry || now - entry.windowStart >= 60_000) {
+          entry = { windowStart: now, count: 0 };
+          controlRates.set(key, entry);
+        }
+        entry.count++;
+        if (entry.count > limitPerMin) {
+          throw Object.assign(new HttpError(429, "rate_limited", "Too many browser control requests. Please wait a moment and try again."), { retryAfter: 10 });
+        }
+        if (controlRates.size > 1000) {
+          for (const [k, v] of controlRates) if (now - v.windowStart >= 120_000) controlRates.delete(k);
+        }
+      };
+
+      app.get("/api/conversations/:id/browser", async (c) => {
+        const id = c.req.param("id");
+        const viewer = viewerOf(c);
+        const conversation = await readableConversation(ctx, viewer, id);
+        const coordinator = ctx.services.coordinator;
+        if (!coordinator?.screens) return c.json(null);
+        const requestedBotId = c.req.query("botId") || undefined;
+        let target: { bot: Bot; computerId: string; profile: BrowserProfileScope };
+        try {
+          target = await resolveBrowserBot(conversation, requestedBotId);
+        } catch (error) {
+          if (error instanceof HttpError && (error.code === "computer_disabled" || error.status === 404)) return c.json(null);
+          throw error;
+        }
+        if (target.profile === "bot" && !mayManage(viewer, target.bot.createdBy)) {
+          throw new HttpError(403, "not_owner", "Only the bot's creator or an admin can view a shared persistent browser profile.");
+        }
+        const sessionId = sessionIdOf(c) ?? viewer.userId;
+        const session = await coordinator.screens.get(target.computerId, id, { userId: viewer.userId, sessionId });
+        return c.json(session);
+      });
+
+      app.get("/api/conversations/:id/browser/stream", async (c) => {
+        const id = c.req.param("id");
+        const viewer = viewerOf(c);
+        const conversation = await readableConversation(ctx, viewer, id);
+        const coordinator = need(ctx, "coordinator");
+        if (!coordinator.screens) {
+          throw new HttpError(501, "unsupported", "Live browser streaming is not available on this server.");
+        }
+        const requestedBotId = c.req.query("botId") || undefined;
+        const { bot, computerId, profile } = await resolveBrowserBot(conversation, requestedBotId);
+        if (profile === "bot" && !mayManage(viewer, bot.createdBy)) {
+          throw new HttpError(403, "not_owner", "Only the bot's creator or an admin can watch a shared persistent browser profile.");
+        }
+        const sessionId = sessionIdOf(c) ?? viewer.userId;
+        const frameStream = await coordinator.screens.frames(computerId, id, { userId: viewer.userId, sessionId }, c.req.raw.signal);
+
+        c.header("Content-Type", "application/vnd.botyard.frames");
+        c.header("Cache-Control", "private, no-store");
+        c.header("X-Content-Type-Options", "nosniff");
+        c.header("X-Accel-Buffering", "no");
+
+        return honoStream(c, async (stream) => {
+          const reader = frameStream.getReader();
+          stream.onAbort(() => { void reader.cancel().catch(() => {}); });
+          try {
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              await stream.write(encodeScreenFrame(value));
+            }
+          } finally {
+            reader.releaseLock();
+          }
+        });
+      });
+
+      app.post("/api/conversations/:id/browser/control", async (c) => {
+        const id = c.req.param("id");
+        const viewer = viewerOf(c);
+        // Authorize BEFORE reading/parsing body so non-readers always get 404 instead of 400.
+        const conversation = await readableConversation(ctx, viewer, id);
+        if (conversation.kind !== "direct" && conversation.kind !== "group") {
+          throw new HttpError(403, "read_only", "Only participants of an interactive chat can control the browser.");
+        }
+        if (!isParticipant(conversation, viewer)) {
+          throw new HttpError(403, "forbidden", "Only participants of this conversation can control the browser.");
+        }
+        const input = await readJson(c, BrowserControlInput);
+        const coordinator = need(ctx, "coordinator");
+        if (!coordinator.screens) {
+          throw new HttpError(501, "unsupported", "Browser control is not available on this server.");
+        }
+        const { bot, computerId, profile } = await resolveBrowserBot(conversation, input.botId);
+        if (bot.archived) throw botArchived(bot);
+        await requireOpenGroup(ctx, conversation);
+        if (profile === "bot" && !mayManage(viewer, bot.createdBy)) {
+          throw new HttpError(403, "not_owner", "Only the bot's creator or an admin can control a shared persistent browser profile.");
+        }
+        const controllerSession = sessionIdOf(c) ?? viewer.userId;
+        checkControlRate(`${viewer.userId}:${computerId}:${input.action}`, input.action === "take" ? 6 : 30);
+
+        if (input.action === "take") {
+          const session = await coordinator.screens.claim(computerId, bot.id, id, {
+            userId: viewer.userId,
+            name: viewer.name,
+            controllerSession,
+            profile,
+            private: true,
+            ...(input.expectedOrigin !== undefined ? { expectedOrigin: input.expectedOrigin } : {}),
+            ...(input.expectedTargetId !== undefined ? { expectedTargetId: input.expectedTargetId } : {}),
+            signal: c.req.raw.signal,
+          });
+          return c.json(session);
+        }
+
+        if (input.action === "heartbeat") {
+          const session = await coordinator.screens.heartbeat(computerId, id, viewer.userId, controllerSession);
+          return c.json(session);
+        }
+
+        // action === "return": acquire the conversation lock BEFORE returning control so handback
+        // observations/notes are never dropped after control is already released.
+        const handbackWaitMs = Math.min(engine.options.busyWaitMs, Math.max(engine.options.busyGraceMs, 1_000));
+        const lock = await engine.lockWhenFree(id, "handback", handbackWaitMs, c.req.raw.signal);
+        if (!lock) {
+          throw new HttpError(409, "busy", "This conversation is busy finishing a turn. Wait a moment and give control back again.");
+        }
+
+        let handedOff = false;
+        try {
+          const { session, disclosure, shouldContinue } = await coordinator.screens.returnControl(computerId, id, {
+            userId: viewer.userId,
+            controllerSession,
+            ...(input.note !== undefined ? { note: input.note } : {}),
+            ...(input.continue !== undefined ? { continueBot: input.continue } : {}),
+            signal: c.req.raw.signal,
+          });
+
+          // Only persist/attach the full AX tree and handback screenshot in private 1:1 direct chats.
+          // In shared group chats, persisting them would expose the controller's private post-takeover view
+          // to every other group member, undoing controller-only takeover privacy.
+          const includePrivateSnapshot = conversation.kind === "direct";
+          const obs = disclosure.observation;
+          let handbackImageDataUrl: string | undefined;
+          let handbackImageId: string | undefined;
+          if (includePrivateSnapshot && obs?.screenshot && obs.screenshot.byteLength > 0) {
+            const botAcceptsImages = await engine.supportsImages(bot);
+            handbackImageId = newId("img", ctx.now());
+            await ctx.objects.put(keys.messageParts(id, handbackImageId), obs.screenshot, {
+              contentType: "image/jpeg",
+              ifAbsent: true,
+            });
+            // Only attach an inline file image part when the bot's model accepts images; otherwise a non-vision bot
+            // would fail every subsequent turn trying to send the image part!
+            if (botAcceptsImages) {
+              handbackImageDataUrl = `data:image/jpeg;base64,${Buffer.from(obs.screenshot.buffer, obs.screenshot.byteOffset, obs.screenshot.byteLength).toString("base64")}`;
+            }
+          }
+
+          // Strip query strings and fragments (OAuth codes, magic-link tokens) from persisted handback URLs,
+          // scrub sensitive tokens/cards/OTPs from titles, and keep untrusted content strictly inside delimiters.
+          const safeOrigin = disclosure.origin ? disclosure.origin.replace(/[\r\n<>]+/g, "") : undefined;
+          const safeDisclosureUrl = includePrivateSnapshot ? sanitizeHandbackUrl(disclosure.url) : safeOrigin;
+          const safeDisclosureTitle = disclosure.title !== undefined ? scrubBrowserTitle(disclosure.title) : undefined;
+          const safeActorName = sanitizeDisplayName(viewer.name);
+          const noteSegment = input.note?.trim() ? ` Note: ${JSON.stringify(input.note.trim())}.` : "";
+          const originSegment = safeOrigin ? ` Current origin: ${safeOrigin}.` : "";
+          const obsBlock = includePrivateSnapshot
+            ? (obs
+              ? `\n\n${formatUntrustedBrowserText({
+                url: sanitizeHandbackUrl(obs.url) ?? obs.origin ?? "",
+                origin: obs.origin,
+                title: obs.title,
+                tabs: obs.tabs.map((t) => ({ ...t, url: sanitizeHandbackUrl(t.url) ?? "" })),
+                text: obs.text,
+                refsEpoch: obs.refsEpoch,
+              })}`
+              : "")
+            : (safeOrigin || safeDisclosureTitle
+              ? `\n\n${formatUntrustedBrowserText({
+                url: safeOrigin ?? "",
+                ...(safeOrigin !== undefined ? { origin: safeOrigin } : {}),
+                title: safeDisclosureTitle ?? "",
+                tabs: [],
+                text: "(Page snapshot omitted in shared group chat.)",
+                refsEpoch: obs?.refsEpoch ?? 0,
+              })}`
+              : "");
+          const screenshotIncluded = includePrivateSnapshot && disclosure.screenshotIncluded;
+          const handbackText = `[Botyard] ${safeActorName} gave the browser back.${noteSegment}${originSegment}${obsBlock}`;
+          const handbackParts: Message["parts"] = [
+            { type: "text", text: handbackText },
+            ...(handbackImageDataUrl ? [{ type: "file", mediaType: "image/jpeg", filename: `${handbackImageId}.jpg`, url: handbackImageDataUrl }] : []),
+            {
+              type: "data-handback",
+              data: {
+                by: safeActorName,
+                ...(safeDisclosureUrl !== undefined ? { url: safeDisclosureUrl } : {}),
+                ...(safeOrigin !== undefined ? { origin: safeOrigin } : {}),
+                ...(safeDisclosureTitle !== undefined ? { title: safeDisclosureTitle } : {}),
+                screenshotIncluded,
+                redacted: disclosure.redacted,
+                ...(handbackImageId ? { imageId: handbackImageId } : {}),
+              },
+            },
+          ];
+
+          const msg: Message = {
+            id: newId("msg", ctx.now()),
+            conversationId: id,
+            author: { type: "user" },
+            role: "user",
+            userId: viewer.userId,
+            parts: handbackParts,
+            meta: {},
+            createdAt: ctx.now(),
+          };
+          await recordMessage(ctx, msg, { lock });
+          if (shouldContinue) {
+            handedOff = true;
+            engine.track(async () => {
+              let stopped = false;
+              try {
+                await engine.checkBudget(bot, viewer);
+                const turn = await engine.startTurn({
+                  conversation,
+                  bot,
+                  mode: "interactive",
+                  attached: false,
+                  useComputer: true,
+                  lock,
+                  chain: [bot.id],
+                  viewer,
+                });
+                stopped = (await turn.done).aborted;
+              } finally {
+                await settle(id, lock, stopped);
+              }
+            });
+          }
+
+          return c.json({
+            ...session,
+            disclosure: {
+              ...(safeDisclosureUrl !== undefined ? { url: safeDisclosureUrl } : {}),
+              ...(safeOrigin !== undefined ? { origin: safeOrigin } : {}),
+              ...(safeDisclosureTitle !== undefined ? { title: safeDisclosureTitle } : {}),
+              screenshotIncluded,
+              redacted: disclosure.redacted,
+              ...(handbackImageId ? { imageId: handbackImageId } : {}),
+            },
+          });
+        } finally {
+          if (!handedOff) await lock.release();
+        }
+      });
+
+      // Never log input POST bodies (may contain passwords, MFA codes, or card numbers entered during takeover).
+      app.post("/api/conversations/:id/browser/input", async (c) => {
+        const id = c.req.param("id");
+        const viewer = viewerOf(c);
+        // Authorize BEFORE reading/parsing input body so non-readers cannot probe validation or force JSON parsing.
+        const conversation = await readableConversation(ctx, viewer, id);
+        if ((conversation.kind !== "direct" && conversation.kind !== "group") || !isParticipant(conversation, viewer)) {
+          throw new HttpError(403, "forbidden", "Only participants of this conversation can send browser input.");
+        }
+        const input = await readJson(c, BrowserInputRequest);
+        const coordinator = need(ctx, "coordinator");
+        if (!coordinator.screens) {
+          throw new HttpError(501, "unsupported", "Browser input is not available on this server.");
+        }
+        const { bot, computerId, profile } = await resolveBrowserBot(conversation, input.botId);
+        if (bot.archived) throw botArchived(bot);
+        await requireOpenGroup(ctx, conversation);
+        if (profile === "bot" && !mayManage(viewer, bot.createdBy)) {
+          throw new HttpError(403, "not_owner", "Only the bot's creator or an admin can send input to a shared persistent browser profile.");
+        }
+        checkInputRate(`${viewer.userId}:${computerId}:${id}`);
+        const controllerSession = sessionIdOf(c) ?? viewer.userId;
+        try {
+          const result = await coordinator.screens.input(computerId, id, {
+            userId: viewer.userId,
+            controllerSession,
+            epoch: input.epoch,
+            events: input.events,
+            signal: c.req.raw.signal,
+          });
+          return c.json(result);
+        } catch (error) {
+          if (error instanceof HttpError) throw error;
+          if (error instanceof CoordinatorError && error.code === "not_running") {
+            throw new HttpError(409, "not_running", "The computer is not running.");
+          }
+          // Scrub unexpected driver errors so raw keystroke/input payloads can never reach 500 stack logs.
+          throw new HttpError(500, "input_failed", "Could not deliver browser input.");
+        }
       });
 
       app.get("/api/conversations/:id/files/:fileId", async (c) => {

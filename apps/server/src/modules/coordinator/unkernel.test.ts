@@ -265,6 +265,45 @@ describe("unkernel provider hardening", () => {
     }
   });
 
+  it("cancels a stalled browser start without killing the computer (audit #1 L5)", async () => {
+    folder = await mkdtemp(join(tmpdir(), "botyard-unkernel-cdp-"));
+    const workerScript = join(folder, "cdp-worker.mjs");
+    const launcherPath = join(folder, "cdp-launcher.sh");
+    const logPath = join(folder, "ops.log");
+    await writeFile(workerScript, `
+      import { appendFileSync } from "node:fs";
+      process.send?.({ id: 0 });
+      process.on("message", (msg) => {
+        if (msg.op !== "watchdog") appendFileSync(${JSON.stringify(logPath)}, msg.op + "\\n");
+        if (msg.op === "boot") return process.send?.({ id: msg.id, value: { bytes: 64 * 1024 * 1024, change: "unchanged" } });
+        if (msg.op === "cdp.open" || msg.op === "cancel" || msg.op === "watchdog") return; // Chromium never starts
+        if (msg.op === "exec") return process.send?.({ id: msg.id, value: { stdout: "alive", stderr: "", exitCode: 0, timedOut: false } });
+        if (msg.op === "stop") { process.send?.({ id: msg.id }); setTimeout(() => process.exit(0), 10); return; }
+        process.send?.({ id: msg.id, value: {} });
+      });
+    `);
+    await writeFile(launcherPath, `#!/bin/sh\nexec "$BOTYARD_WORKER_NODE" "${workerScript}"\n`);
+    await chmod(launcherPath, 0o755);
+    const provider = new UnkernelProvider(
+      async () => ({ allowHosts: [], allowRanges: [], selfAddresses: [] }),
+      undefined,
+      1,
+      false,
+      { log: () => {}, env: { PATH: process.env.PATH, BOTYARD_WORKER_LAUNCHER: launcherPath }, cdpOpenTimeoutMs: 200 },
+    );
+    const guest = await provider.boot(ComputerSpec.parse({ distro: "none", diskMiB: 64 }), join(folder, "data.img"), new AbortController().signal);
+    try {
+      const cdp = (guest as unknown as { cdp(): Promise<unknown> }).cdp;
+      await expect(cdp()).rejects.toMatchObject({ code: "not_running", message: expect.stringMatching(/browser did not start in time/) });
+      // The VM is still up and answering.
+      await expect(guest.exec("true", {})).resolves.toMatchObject({ stdout: "alive" });
+      const ops = (await readFile(logPath, "utf8")).trim().split("\n");
+      expect(ops).toEqual(expect.arrayContaining(["cdp.open", "cancel", "cdp.close", "exec"]));
+    } finally {
+      await guest.stop();
+    }
+  });
+
   it("caps child stderr to 8 KiB and scrubs secrets", () => {
     const buf = new BoundedStderrBuffer(128);
     buf.push("a".repeat(200));

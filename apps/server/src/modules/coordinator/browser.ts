@@ -1,0 +1,2173 @@
+/**
+ * Provider-agnostic Chromium CDP browser driver over a raw NUL-delimited CdpPipe.
+ *
+ * Architecture & security boundaries:
+ * - One Chromium process per computer, launched with `--remote-debugging-pipe` (no guest TCP port).
+ * - One ephemeral `BrowserContext` per conversation by default (`profile: "conversation"`),
+ *   so cookies/storage never leak across chats. `profile: "bot"` uses the persistent profile dir.
+ * - AXTree-first observation (`Accessibility.getFullAXTree`, ~100 ms) with `[eN]` element refs;
+ *   screenshots are captured on demand as JPEG (q=60, 1280x800, DPR=1).
+ * - Full driver/runner-side control fencing: validates `{ epoch, actor, controllerSession, targetId }`,
+ *   drains already-dispatched bot input before acknowledging human takeover, binds consent to
+ *   authoritative browser-reported origin/target (navigation invalidates consent), and redacts
+ *   password/OTP/payment fields on handback.
+ *
+ * Shell-isolation scope boundary (Phase 1):
+ * - Same-UID guest shell isolation (preventing `computer_exec` from inspecting Chromium memory/profile)
+ *   is explicitly out of scope for Phase 1 and delegated to the host/guest Shirudo isolation boundary.
+ *   `BrowserIsolationHook` below marks the exact integration point where Shirudo hooks in.
+ */
+import type {
+  BrowserAction,
+  BrowserFence,
+  BrowserInputEvent,
+  BrowserObservation,
+  BrowserProfileScope,
+  BrowserTab,
+  ScreenFrame,
+  ScreenMode,
+} from "@botyard/core";
+import sharp from "sharp";
+import type { CdpPipe, GuestBrowser } from "./provider.ts";
+import { scrubSecrets } from "./unkernel.ts";
+
+export const BROWSER_VIEWPORT = { width: 1280, height: 800 } as const;
+const MAX_CDP_BUFFER_BYTES = 16 * 1024 * 1024;
+const MAX_AX_TEXT_CHARS = 6_000;
+const MAX_UNACKED_SCREENCAST = 2;
+const CDP_CALL_TIMEOUT_MS = 30_000;
+const DRAIN_TIMEOUT_MS = 10_000;
+const MAX_WAIT_MS = 10_000;
+const MIN_BROWSER_MEMORY_MIB = 768;
+const MAX_TABS_PER_CONVERSATION = 16;
+/** Conversations kept with live browser state; the least recently used idle one is disposed beyond this. */
+const MAX_CONVERSATIONS = 32;
+/** Evicted conversations' fencing epochs remembered so a returning conversation never restarts at epoch 0. */
+const MAX_EVICTED_EPOCHS = 1024;
+/** After a handback, bot screenshots of the same page keep sensitive fields masked for this long... */
+const POST_HANDBACK_MASK_MS = 120_000;
+/** ...or for this many screenshots, whichever ends first (or until the tab leaves the handback origin). */
+const POST_HANDBACK_MASK_SHOTS = 5;
+/** More mask rectangles than this means the page cannot be redacted reliably: the screenshot is omitted. */
+const MAX_REDACT_RECTS = 512;
+const MAX_AX_MASK_NODES = 64;
+const REDACT_PAD_PX = 3;
+const DISPOSE_TIMEOUT_MS = 2_000;
+
+/** Explicit hook point where Shirudo shell/browser isolation plugs in (out of scope for Phase 1). */
+export interface BrowserIsolationHook {
+  /** Called before opening Chromium to resolve an isolated profile path or wrapper policy. */
+  prepareLaunch?(context: { computerId?: string; profile: BrowserProfileScope; userDataDir: string }): Promise<{ userDataDir: string }> | { userDataDir: string };
+}
+
+export class BrowserDriverError extends Error {
+  readonly code:
+    | "stale_fence"
+    | "lifecycle_fenced"
+    | "consent_invalidated"
+    | "control_conflict"
+    | "private_takeover"
+    | "sensitive_field"
+    | "stale_ref"
+    | "invalid_url"
+    | "insufficient_memory"
+    | "not_running"
+    | "protocol";
+  constructor(code: BrowserDriverError["code"], message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "BrowserDriverError";
+    this.code = code;
+  }
+}
+
+interface ScreencastSubscriber {
+  send: (frame: ScreenFrame) => void;
+  close: () => void;
+  controllerSession?: string;
+  userId?: string;
+}
+
+interface CdpResponse {
+  id?: number;
+  method?: string;
+  params?: Record<string, unknown>;
+  sessionId?: string;
+  result?: Record<string, unknown>;
+  error?: { code?: number; message?: string };
+}
+
+interface TargetTabState {
+  targetId: string;
+  sessionId: string;
+  url: string;
+  origin: string;
+  title: string;
+}
+
+interface FrameTreeNode {
+  frame?: { id?: string; parentId?: string; url?: string; urlFragment?: string };
+  childFrames?: FrameTreeNode[];
+}
+
+/** How a capture is redacted: `handback` also suppresses every field value and scrubs codes from text. */
+type RedactionMode = "handback" | "fields";
+
+interface ConversationBrowserState {
+  conversationId: string;
+  profile: BrowserProfileScope;
+  browserContextId?: string;
+  tabs: TargetTabState[];
+  activeTabIndex: number;
+  refsEpoch: number;
+  refs: Map<string, number>;
+  /** Element refs identified as password/OTP/card inputs in the latest AXTree. */
+  sensitiveRefs: Set<string>;
+  /** Monotonic fencing epoch for bot vs human arbitration. */
+  epoch: number;
+  mode: ScreenMode;
+  /** Set while a `take` is draining in-flight bot ops & verifying origin (blocks both bot & human input until committed). */
+  claiming?: { controllerSession: string; userId?: string; epoch: number };
+  controllerSession?: string;
+  controllerUserId?: string;
+  /** Authoritative origin & target bound when human takeover was granted; cross-origin navigation pauses input until re-consented. */
+  consentOrigin?: string;
+  consentTargetId?: string;
+  consentPendingOrigin?: string;
+  /** In-flight bot actions/observations; drained before acknowledging human takeover. */
+  inflightBotOps: Set<Promise<unknown>>;
+  /** In-flight human input batches; drained before releasing held keys and capturing redacted handback. */
+  inflightHumanInputs: Set<Promise<unknown>>;
+  /** Wakes an active `browser_wait` immediately when human takeover starts. */
+  waitAbort?: AbortController;
+  /** Serialises mutations on this conversation's page. */
+  opChain: Promise<void>;
+  /** Currently pressed mouse buttons / keyboard codes during human control (released on handback). */
+  heldButtons: Set<0 | 1 | 2>;
+  heldKeys: Set<string>;
+  /** Active screencast subscribers for this conversation. */
+  screencastListeners: Set<ScreencastSubscriber>;
+  screencastRunning: boolean;
+  screencastSeq: number;
+  unackedFrames: number;
+  /** Bot screenshots keep sensitive fields masked for a short while after a person hands control back. */
+  postHandbackMask?: { until: number; targetId: string; origin: string; shotsLeft: number };
+}
+
+/** Extracts an authoritative origin string from a URL (never trusts bot-supplied labels). */
+export function authoritativeOriginOf(url: string | undefined): string {
+  if (!url) return "null";
+  if (url === "about:blank") return "about:blank";
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed.origin;
+    if (parsed.protocol === "data:") return "data:";
+    return "null";
+  } catch {
+    return "null";
+  }
+}
+
+/** Validates a URL that a bot is allowed to open in the browser. */
+export function validateBrowserUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) throw new BrowserDriverError("invalid_url", "URL must not be empty.");
+  if (trimmed === "about:blank") return trimmed;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    // Allow bare hostnames like "example.com" by defaulting to https://
+    if (/^[a-z0-9.-]+\.[a-z]{2,}(?:\/.*)?$/i.test(trimmed)) {
+      parsed = new URL(`https://${trimmed}`);
+    } else {
+      throw new BrowserDriverError("invalid_url", "Provide a valid http:// or https:// URL.");
+    }
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== "http:" && protocol !== "https:") {
+    throw new BrowserDriverError("invalid_url", `Opening ${protocol} URLs is not allowed.`);
+  }
+  return parsed.href;
+}
+
+/**
+ * Field labels/names/ids/placeholders that mark a password, one-time code, recovery code or payment input.
+ * Matched against camelCase/snake_case-normalized metadata (see `normalizeFieldMeta`). Shared with the
+ * in-page detection scripts below so both sides agree.
+ */
+export const SENSITIVE_FIELD_RE = /\b(pass(word|code|phrase|wd)|pwd|otp|totp|one[- ]?time|2fa|mfa|two[- ]?(factor|step)|2[- ]?step|verification|verify\s*code|auth(entication)?\s*code|authenticator|sms\s*code|text\s*code|email\s*code|login\s*code|sign[- ]?in\s*code|access\s*code|confirmation\s*code|recovery\s*(code|key|phrase)|backup\s*code|security\s*(code|key|question|answer)|[4-8][- ]?digit|(four|five|six|seven|eight)[- ]?digit|pin|cvv2?|cvc2?|csc|card\s*(number|num|no|code|verification)|credit\s*card|debit\s*card|cc\s*(num|number|cvc|cvv|csc|exp)|expir(y|ation)|exp\s*date|iban|routing\s*number|account\s*number|ssn|social\s*security|secret|private\s*key|seed\s*phrase|mnemonic|api\s*key|token)\b/i;
+
+function normalizeFieldMeta(raw: string): string {
+  return raw
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function luhnPasses(digits: string): boolean {
+  let sum = 0;
+  let alt = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let n = digits.charCodeAt(i) - 48;
+    if (n < 0 || n > 9) return false;
+    if (alt) {
+      n *= 2;
+      if (n > 9) n -= 9;
+    }
+    sum += n;
+    alt = !alt;
+  }
+  return sum % 10 === 0;
+}
+
+/**
+ * Scrubs secrets, Luhn-valid payment card numbers, OTP-like digit runs and alphanumeric recovery/backup codes
+ * from redacted handback text and titles.
+ */
+export function scrubRedactedText(text: string): string {
+  let out = scrubSecrets(text);
+  // Mask 13-19 digit sequences that pass Luhn (credit/debit cards).
+  out = out.replace(/(?:\d[ -]?){13,19}/g, (match) => {
+    const digits = match.replace(/\D/g, "");
+    return digits.length >= 13 && digits.length <= 19 && luhnPasses(digits) ? "[REDACTED_CARD]" : match;
+  });
+  // Grouped recovery/backup codes such as `A1B2-C3D4-E5F6` or `abcde-12345` (at least one digit somewhere).
+  out = out.replace(/(?<![A-Za-z0-9_])(?=[A-Za-z0-9-]*\d)[A-Za-z0-9]{4,6}(?:-[A-Za-z0-9]{4,6}){1,7}(?![A-Za-z0-9_])/g, "[REDACTED_CODE]");
+  // Ungrouped mixed letter+digit codes of 8-24 characters (backup codes, TOTP seeds, one-time tokens).
+  out = out.replace(/(?<![A-Za-z0-9_/.:-])(?=[A-Za-z]*\d)(?=\d*[A-Za-z])[A-Za-z0-9]{8,24}(?![A-Za-z0-9_/.:-])/g, "[REDACTED_CODE]");
+  // Mask standalone 4-8 digit numeric runs (OTP / verification / PIN codes) on redacted handback.
+  out = out.replace(/(?<![A-Za-z0-9_/.:-])\d{4,8}(?![A-Za-z0-9_/.:-])/g, "[REDACTED_CODE]");
+  return out;
+}
+
+/** Strips query strings and fragments (OAuth codes, magic-link tokens) from a page URL. */
+export function sanitizePageUrl(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  if (raw === "about:blank") return raw;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return `${parsed.origin}${parsed.pathname}`;
+    }
+    return parsed.origin !== "null" ? parsed.origin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const INTERACTIVE_ROLES = new Set([
+  "button", "link", "textbox", "searchbox", "combobox", "checkbox", "radio",
+  "switch", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option",
+  "slider", "spinbutton", "listbox", "treeitem",
+]);
+
+/** Roles a person can type into; a focused one is always masked in redacted screenshots. */
+const EDITABLE_ROLES = new Set(["textbox", "searchbox", "combobox", "spinbutton"]);
+
+const STRUCTURAL_ROLES = new Set([
+  "heading", "img", "status", "alert", "dialog", "banner", "main", "navigation",
+  "form", "table", "row", "cell", "columnheader", "StaticText",
+]);
+
+interface RawAxNode {
+  nodeId?: string;
+  parentId?: string;
+  ignored?: boolean;
+  role?: { value?: string };
+  name?: { value?: string };
+  value?: { value?: string };
+  description?: { value?: string };
+  properties?: Array<{ name?: string; value?: { value?: unknown } }>;
+  backendDOMNodeId?: number;
+}
+
+function axNodeFacts(node: RawAxNode): {
+  role: string;
+  name: string;
+  props: Map<string, unknown>;
+  isProtected: boolean;
+  isSensitive: boolean;
+  focusedEditable: boolean;
+} {
+  const role = String(node.role?.value ?? "").trim();
+  const props = new Map<string, unknown>();
+  for (const prop of node.properties ?? []) {
+    if (prop.name) props.set(prop.name, prop.value?.value);
+  }
+  const name = String(node.name?.value ?? "").replace(/\s+/g, " ").trim().slice(0, 160);
+  const autocomplete = String(props.get("autocomplete") ?? "");
+  const isProtected = props.get("protected") === true
+    || props.get("invalid") === "password"
+    || /password|one-time-code|^cc-/i.test(autocomplete);
+  const interactive = INTERACTIVE_ROLES.has(role);
+  const description = String(node.description?.value ?? "");
+  const isSensitive = isProtected
+    || (interactive && SENSITIVE_FIELD_RE.test(normalizeFieldMeta(`${name} ${description}`)));
+  const focusedEditable = EDITABLE_ROLES.has(role) && props.get("focused") === true;
+  return { role, name, props, isProtected, isSensitive, focusedEditable };
+}
+
+/**
+ * Inspects the accessibility tree's focused node. The AX tree pierces closed shadow roots, which page-world
+ * and isolated-world scripts cannot see into, so this is the second guard against typing into secrets.
+ */
+export function axFocusedIsSensitive(nodes: RawAxNode[]): boolean {
+  for (const node of nodes) {
+    if (node.ignored) continue;
+    const facts = axNodeFacts(node);
+    if (facts.props.get("focused") !== true) continue;
+    if (facts.isSensitive) return true;
+  }
+  return false;
+}
+
+/**
+ * Formats Chromium's `Accessibility.getFullAXTree` response into a concise,
+ * prompt-safe text representation with `[eN]` refs for interactive elements.
+ * Protected/password/OTP/card field values are strictly omitted; when `redactValues`
+ * is true (handback captures), ALL field values are suppressed.
+ * `maskNodeIds` lists DOM nodes to cover in redacted screenshots: sensitive fields and the focused editable.
+ */
+export function formatAxTree(
+  nodes: RawAxNode[],
+  maxChars = MAX_AX_TEXT_CHARS,
+  options: { redactValues?: boolean } = {},
+): { text: string; refs: Map<string, number>; sensitiveRefs: Set<string>; maskNodeIds: number[] } {
+  const refs = new Map<string, number>();
+  const sensitiveRefs = new Set<string>();
+  const maskNodeIds: number[] = [];
+  const lines: string[] = [];
+  let refCounter = 0;
+  let totalChars = 0;
+  let truncated = false;
+  const byId = new Map<string, RawAxNode>();
+  for (const node of nodes) if (node.nodeId) byId.set(node.nodeId, node);
+  // A field's value is repeated as StaticText inside it; the field line already shows (or deliberately hides) it.
+  const insideField = (node: RawAxNode): boolean => {
+    let parentId = node.parentId;
+    for (let depth = 0; depth < 12 && parentId; depth++) {
+      const parent = byId.get(parentId);
+      if (!parent) return false;
+      const role = String(parent.role?.value ?? "");
+      if (EDITABLE_ROLES.has(role) || parent.properties?.some((p) => p.name === "editable" && p.value?.value)) return true;
+      parentId = parent.parentId;
+    }
+    return false;
+  };
+
+  for (const node of nodes) {
+    if (node.ignored) continue;
+    const { role, name, props, isProtected, isSensitive, focusedEditable } = axNodeFacts(node);
+    if (!role) continue;
+    if ((isSensitive || focusedEditable) && typeof node.backendDOMNodeId === "number") {
+      maskNodeIds.push(node.backendDOMNodeId);
+    }
+    if (truncated) continue;
+    if (role === "StaticText" && insideField(node)) continue;
+    const interactive = INTERACTIVE_ROLES.has(role);
+    const structural = STRUCTURAL_ROLES.has(role);
+    if (!interactive && !structural) continue;
+
+    // Never include the value of protected/sensitive nodes, and suppress ALL field values on redacted handback!
+    const rawVal = (isSensitive || options.redactValues)
+      ? ""
+      : String(node.value?.value ?? "").replace(/\s+/g, " ").trim().slice(0, 160);
+
+    if (!interactive && !name && !rawVal) continue;
+
+    let prefix = "";
+    if (interactive && typeof node.backendDOMNodeId === "number") {
+      const ref = `e${++refCounter}`;
+      refs.set(ref, node.backendDOMNodeId);
+      if (isSensitive) sensitiveRefs.add(ref);
+      prefix = `[${ref}] `;
+    }
+
+    const attrs: string[] = [];
+    if (props.get("focused") === true) attrs.push("focused");
+    if (props.get("disabled") === true) attrs.push("disabled");
+    if (props.get("checked") === "true" || props.get("checked") === true) attrs.push("checked");
+    if (props.get("selected") === true) attrs.push("selected");
+    if (props.get("expanded") === true) attrs.push("expanded");
+    if (isProtected) attrs.push("protected");
+
+    let line = `${prefix}${role}`;
+    if (name) line += ` ${JSON.stringify(name)}`;
+    if (rawVal && rawVal !== name) line += ` value=${JSON.stringify(rawVal)}`;
+    if (attrs.length) line += ` (${attrs.join(", ")})`;
+
+    if (totalChars + line.length + 1 > maxChars) {
+      lines.push("…[accessibility tree truncated]");
+      truncated = true;
+      continue;
+    }
+    lines.push(line);
+    totalChars += line.length + 1;
+  }
+
+  return { text: lines.join("\n"), refs, sensitiveRefs, maskNodeIds };
+}
+
+/**
+ * Field-classification helpers shared by the in-page scripts. They only ever run in an isolated world
+ * (`Page.createIsolatedWorld`), where page scripts cannot shadow globals, prototypes or `document.activeElement`.
+ */
+const FIELD_HELPERS_JS = `
+  const hintRe = new RegExp(${JSON.stringify(SENSITIVE_FIELD_RE.source)}, 'i');
+  const sel = 'input[type="password"], input[autocomplete~="one-time-code"], input[autocomplete^="cc-"], input[autocomplete*="password"]';
+  const norm = (s) => String(s || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ').replace(/\\s+/g, ' ');
+  const NON_TEXT_INPUTS = new Set(['hidden', 'button', 'submit', 'reset', 'image', 'checkbox', 'radio', 'range', 'color', 'file']);
+  const isEditable = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName;
+    if (tag === 'INPUT') return !NON_TEXT_INPUTS.has(String(el.type || 'text').toLowerCase());
+    if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (el.isContentEditable) return true;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    return role === 'textbox' || role === 'searchbox' || role === 'spinbutton' || role === 'combobox';
+  };
+  const idText = (el, attr) => {
+    const ids = (el.getAttribute(attr) || '').split(/\\s+/).filter(Boolean);
+    if (!ids.length) return '';
+    const root = el.getRootNode();
+    return ids.map((id) => {
+      const n = root && root.getElementById ? root.getElementById(id) : null;
+      return n ? (n.textContent || '') : '';
+    }).join(' ');
+  };
+  const isSensitive = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.matches && el.matches(sel)) return true;
+    if (!isEditable(el)) return false;
+    const labelText = el.labels ? Array.from(el.labels).map((l) => l.textContent || '').join(' ') : '';
+    const meta = norm([
+      el.getAttribute('name'), el.id, el.getAttribute('aria-label'), idText(el, 'aria-labelledby'),
+      idText(el, 'aria-describedby'), el.getAttribute('placeholder'), el.getAttribute('autocomplete'),
+      el.getAttribute('title'), labelText,
+    ].filter(Boolean).join(' '));
+    if (hintRe.test(meta)) return true;
+    // Split one-time-code boxes: short numeric inputs (one digit per box, or a short PIN).
+    if (el.tagName === 'INPUT') {
+      const max = el.maxLength;
+      const numeric = el.inputMode === 'numeric' || el.type === 'tel' || el.type === 'number' || /\\\\d|0-9/.test(el.pattern || '');
+      if (max >= 1 && max <= 8 && numeric) return true;
+    }
+    return false;
+  };
+`;
+
+/**
+ * Collects viewport rectangles (CSS px of the top frame) to paint over in a redacted screenshot: sensitive
+ * fields across the document, open shadow roots and same-origin frames, the focused editable element, and
+ * every frame or plugin whose document cannot be inspected (cross-origin iframes such as Stripe or an IdP
+ * are covered whole). Nothing in the page is modified; the server composites the masks onto the JPEG.
+ */
+export const REDACTION_COLLECT_SCRIPT = `(() => {
+  ${FIELD_HELPERS_JS}
+  const rects = [];
+  const push = (r, ox, oy) => {
+    if (r && r.width > 0 && r.height > 0) rects.push([r.left + ox, r.top + oy, r.width, r.height]);
+  };
+  const frameOffset = (frameEl) => {
+    const r = frameEl.getBoundingClientRect();
+    const view = frameEl.ownerDocument && frameEl.ownerDocument.defaultView;
+    const cs = view ? view.getComputedStyle(frameEl) : null;
+    const padL = cs ? parseFloat(cs.paddingLeft) || 0 : 0;
+    const padT = cs ? parseFloat(cs.paddingTop) || 0 : 0;
+    return [r.left + frameEl.clientLeft + padL, r.top + frameEl.clientTop + padT];
+  };
+  let elements = 0;
+  const visit = (root, ox, oy, depth) => {
+    if (!root || !root.querySelectorAll) return;
+    for (const el of root.querySelectorAll('*')) {
+      if (++elements > 200000) throw new Error('Document too large to redact.');
+      if (el.shadowRoot) visit(el.shadowRoot, ox, oy, depth);
+      const tag = el.tagName;
+      if (tag === 'IFRAME' || tag === 'FRAME') {
+        let inner = null;
+        try { inner = el.contentDocument; } catch { inner = null; }
+        if (inner && depth < 8) {
+          const [fx, fy] = frameOffset(el);
+          visit(inner, ox + fx, oy + fy, depth + 1);
+        } else {
+          push(el.getBoundingClientRect(), ox, oy);
+        }
+        continue;
+      }
+      if (tag === 'OBJECT' || tag === 'EMBED' || tag === 'PORTAL' || tag === 'FENCEDFRAME') {
+        push(el.getBoundingClientRect(), ox, oy);
+        continue;
+      }
+      if (isSensitive(el)) push(el.getBoundingClientRect(), ox, oy);
+    }
+  };
+  visit(document, 0, 0, 0);
+  // Defense in depth: the focused editable element is always covered, sensitive-looking or not.
+  let active = document.activeElement;
+  let ox = 0;
+  let oy = 0;
+  for (let depth = 0; depth < 16 && active; depth++) {
+    if (active.shadowRoot && active.shadowRoot.activeElement) { active = active.shadowRoot.activeElement; continue; }
+    if (active.tagName === 'IFRAME' || active.tagName === 'FRAME') {
+      let inner = null;
+      try { inner = active.contentDocument; } catch { inner = null; }
+      if (!inner || !inner.activeElement) break;
+      const [fx, fy] = frameOffset(active);
+      ox += fx;
+      oy += fy;
+      active = inner.activeElement;
+      continue;
+    }
+    break;
+  }
+  if (active && isEditable(active)) push(active.getBoundingClientRect(), ox, oy);
+  return { w: window.innerWidth, h: window.innerHeight, rects };
+})()`;
+
+/**
+ * Checks whether the currently focused element (descending into open Shadow DOM and same-origin iframes)
+ * is a password/OTP/card input. Cross-origin iframes fail closed (return true) so bots cannot type into
+ * payment/auth iframes such as Stripe or Adyen. Always evaluated in an isolated world.
+ */
+export const SENSITIVE_ACTIVE_ELEMENT_SCRIPT = `(() => {
+  ${FIELD_HELPERS_JS}
+  let el = document.activeElement;
+  for (let depth = 0; depth < 16 && el; depth++) {
+    if (el.shadowRoot && el.shadowRoot.activeElement) { el = el.shadowRoot.activeElement; continue; }
+    if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+      let inner = null;
+      try { inner = el.contentDocument; } catch { return true; }
+      if (!inner || !inner.activeElement) return true;
+      el = inner.activeElement;
+      continue;
+    }
+    break;
+  }
+  return isSensitive(el);
+})()`;
+
+const KEY_DEFS: Record<string, { key: string; code: string; keyCode: number; text?: string }> = {
+  Enter: { key: "Enter", code: "Enter", keyCode: 13, text: "\r" },
+  Tab: { key: "Tab", code: "Tab", keyCode: 9 },
+  Escape: { key: "Escape", code: "Escape", keyCode: 27 },
+  Esc: { key: "Escape", code: "Escape", keyCode: 27 },
+  Backspace: { key: "Backspace", code: "Backspace", keyCode: 8 },
+  Delete: { key: "Delete", code: "Delete", keyCode: 46 },
+  ArrowUp: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
+  ArrowDown: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
+  ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
+  ArrowRight: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
+  Home: { key: "Home", code: "Home", keyCode: 36 },
+  End: { key: "End", code: "End", keyCode: 35 },
+  PageUp: { key: "PageUp", code: "PageUp", keyCode: 33 },
+  PageDown: { key: "PageDown", code: "PageDown", keyCode: 34 },
+  Space: { key: " ", code: "Space", keyCode: 32, text: " " },
+};
+
+function parseKeyChord(chord: string): { key: string; code: string; keyCode: number; text?: string; modifiers: number } {
+  const parts = chord.split("+").map((p) => p.trim()).filter(Boolean);
+  let modifiers = 0;
+  let main = parts.at(-1) ?? chord;
+  for (const mod of parts.slice(0, -1)) {
+    const lower = mod.toLowerCase();
+    if (lower === "alt") modifiers |= 1;
+    else if (lower === "control" || lower === "ctrl") modifiers |= 2;
+    else if (lower === "meta" || lower === "cmd" || lower === "command") modifiers |= 4;
+    else if (lower === "shift") modifiers |= 8;
+  }
+  const known = KEY_DEFS[main];
+  if (known) return { ...known, modifiers };
+  if (main.length === 1) {
+    const upper = main.toUpperCase();
+    const code = /^[A-Z]$/.test(upper) ? `Key${upper}` : /^[0-9]$/.test(main) ? `Digit${main}` : main;
+    return {
+      key: main,
+      code,
+      keyCode: upper.charCodeAt(0),
+      ...(modifiers === 0 || modifiers === 8 ? { text: main } : {}),
+      modifiers,
+    };
+  }
+  return { key: main, code: main, keyCode: 0, modifiers };
+}
+
+interface RedactionRects {
+  /** Top-frame viewport size in CSS px the rectangles are relative to. */
+  w: number;
+  h: number;
+  rects: number[][];
+}
+
+function parseRedactionRects(value: unknown): RedactionRects {
+  const v = value as { w?: unknown; h?: unknown; rects?: unknown } | null;
+  const ok = v !== null && typeof v === "object"
+    && typeof v.w === "number" && Number.isFinite(v.w) && v.w > 0
+    && typeof v.h === "number" && Number.isFinite(v.h) && v.h > 0
+    && Array.isArray(v.rects) && v.rects.length <= MAX_REDACT_RECTS
+    && v.rects.every((r) => Array.isArray(r) && r.length === 4 && r.every((n) => typeof n === "number" && Number.isFinite(n)));
+  if (!ok) throw new BrowserDriverError("protocol", "The page's redaction scan returned an unusable result.");
+  return v as RedactionRects;
+}
+
+function frameSignature(tree: FrameTreeNode): string {
+  const parts: string[] = [];
+  const walk = (node: FrameTreeNode) => {
+    parts.push(`${node.frame?.id ?? "?"}=${node.frame?.url ?? ""}`);
+    for (const child of node.childFrames ?? []) walk(child);
+  };
+  walk(tree);
+  return parts.sort().join("\n");
+}
+
+/** Paints opaque boxes over the given viewport rectangles of a JPEG screenshot. */
+export async function compositeRedactions(jpeg: Buffer, lists: RedactionRects[]): Promise<Buffer> {
+  const meta = await sharp(jpeg, { failOn: "error" }).metadata();
+  const width = meta.width;
+  const height = meta.height;
+  if (!width || !height) throw new BrowserDriverError("protocol", "The screenshot could not be decoded for redaction.");
+  const overlays: Array<{ input: { create: { width: number; height: number; channels: 3; background: string } }; left: number; top: number }> = [];
+  for (const list of lists) {
+    const sx = width / list.w;
+    const sy = height / list.h;
+    for (const [x, y, w, h] of list.rects as Array<[number, number, number, number]>) {
+      const left = Math.max(0, Math.floor(x * sx) - REDACT_PAD_PX);
+      const top = Math.max(0, Math.floor(y * sy) - REDACT_PAD_PX);
+      const right = Math.min(width, Math.ceil((x + w) * sx) + REDACT_PAD_PX);
+      const bottom = Math.min(height, Math.ceil((y + h) * sy) + REDACT_PAD_PX);
+      if (right <= left || bottom <= top) continue;
+      overlays.push({
+        input: { create: { width: right - left, height: bottom - top, channels: 3, background: "#111111" } },
+        left,
+        top,
+      });
+    }
+  }
+  if (overlays.length === 0) return jpeg;
+  return sharp(jpeg, { failOn: "error" }).composite(overlays).jpeg({ quality: 60 }).toBuffer();
+}
+
+function subscriberMatches(sub: ScreencastSubscriber, controllerSession: string | undefined, userId: string | undefined): boolean {
+  return Boolean(controllerSession)
+    && sub.controllerSession === controllerSession
+    && (!userId || sub.userId === userId);
+}
+
+export interface BrowserDriverOptions {
+  openPipe: (userDataDir: string, signal?: AbortSignal) => Promise<CdpPipe>;
+  memoryMiB?: number;
+  computerId?: string;
+  profileDir?: string;
+  isolationHook?: BrowserIsolationHook;
+  now?: () => number;
+}
+
+export class BrowserDriver implements GuestBrowser {
+  private readonly openPipe: BrowserDriverOptions["openPipe"];
+  private readonly memoryMiB: number | undefined;
+  private readonly computerId: string | undefined;
+  private readonly profileDir: string;
+  private readonly isolationHook: BrowserIsolationHook | undefined;
+  private readonly now: () => number;
+
+  private pipe?: CdpPipe;
+  /** Profile scope the running Chromium was launched for (its user data dir). */
+  private pipeProfile?: BrowserProfileScope;
+  private opening?: { profile: BrowserProfileScope; promise: Promise<CdpPipe> };
+  private unsubData?: () => void;
+  private unsubClose?: () => void;
+  private rxBuffer: Buffer = Buffer.alloc(0);
+  private nextId = 1;
+  private readonly pending = new Map<number, {
+    resolve: (value: Record<string, unknown>) => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
+  private readonly conversations = new Map<string, ConversationBrowserState>();
+  private readonly sessionToConv = new Map<string, ConversationBrowserState>();
+  private readonly evictedEpochs = new Map<string, number>();
+  private snapshotFenceCount = 0;
+  private disconnected = false;
+  private closed = false;
+
+  constructor(options: BrowserDriverOptions) {
+    this.openPipe = options.openPipe;
+    this.memoryMiB = options.memoryMiB;
+    this.computerId = options.computerId;
+    this.profileDir = options.profileDir ?? "/tmp/botyard-chromium";
+    this.isolationHook = options.isolationHook;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  private async ensurePipe(profile: BrowserProfileScope, signal?: AbortSignal, requester?: ConversationBrowserState): Promise<CdpPipe> {
+    for (;;) {
+      if (this.closed) throw new BrowserDriverError("not_running", "The browser has been closed.");
+      if (this.memoryMiB !== undefined && this.memoryMiB < MIN_BROWSER_MEMORY_MIB) {
+        throw new BrowserDriverError(
+          "insufficient_memory",
+          `This computer has ${this.memoryMiB} MiB of memory. Browser automation needs at least ${MIN_BROWSER_MEMORY_MIB} MiB (1024 MiB recommended).`,
+        );
+      }
+      if (this.opening) {
+        await this.opening.promise;
+        continue;
+      }
+      if (this.pipe && !this.pipe.closed) {
+        // Conversation-scoped sessions live in their own BrowserContexts, so they run fine in a browser launched
+        // with the persistent bot profile. The reverse is not true: the bot profile is the default context of
+        // the launch directory, so a browser launched for conversations must restart to serve it.
+        if (profile !== "bot" || this.pipeProfile === "bot") return this.pipe;
+        this.assertRestartable(requester);
+        const stale = this.pipe;
+        this.handlePipeClosed("restarting with the bot's saved profile");
+        await stale.close().catch(() => {});
+        continue;
+      }
+      const promise = (async () => {
+        const baseDir = profile === "bot" ? "/data/browser/profile" : this.profileDir;
+        const prepared = this.isolationHook?.prepareLaunch
+          ? await this.isolationHook.prepareLaunch({ computerId: this.computerId, profile, userDataDir: baseDir })
+          : { userDataDir: baseDir };
+        const pipe = await this.openPipe(prepared.userDataDir, signal);
+        this.pipe = pipe;
+        this.pipeProfile = profile;
+        this.rxBuffer = Buffer.alloc(0);
+        this.unsubData = pipe.onData((chunk) => this.handleChunk(chunk));
+        this.unsubClose = pipe.onClose((reason) => this.handlePipeClosed(reason));
+        return pipe;
+      })().finally(() => {
+        this.opening = undefined;
+      });
+      this.opening = { profile, promise };
+      return promise;
+    }
+  }
+
+  /** Refuses to restart Chromium while another conversation is mid-operation or under human control. */
+  private assertRestartable(requester?: ConversationBrowserState): void {
+    for (const conv of this.conversations.values()) {
+      const busy = conv.claiming !== undefined
+        || conv.mode === "human-control"
+        || conv.mode === "returning-to-bot"
+        || conv.inflightHumanInputs.size > 0
+        || conv.screencastListeners.size > 0
+        || (conv !== requester && conv.inflightBotOps.size > 0);
+      if (busy) {
+        throw new BrowserDriverError(
+          "lifecycle_fenced",
+          "The browser is busy in another conversation. Switching to the bot's saved browser profile needs a browser restart; try again when it is idle.",
+        );
+      }
+    }
+  }
+
+  private handlePipeClosed(reason: string): void {
+    this.unsubData?.();
+    this.unsubClose?.();
+    this.unsubData = undefined;
+    this.unsubClose = undefined;
+    this.pipe = undefined;
+    this.pipeProfile = undefined;
+    const error = new BrowserDriverError("not_running", `The browser disconnected (${scrubSecrets(reason)}).`);
+    for (const waiter of this.pending.values()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(error);
+    }
+    this.pending.clear();
+    for (const conv of this.conversations.values()) {
+      conv.tabs = [];
+      conv.activeTabIndex = 0;
+      // The BrowserContext died with the browser; a restarted Chromium needs a fresh one.
+      conv.browserContextId = undefined;
+      conv.postHandbackMask = undefined;
+      conv.refs.clear();
+      conv.sensitiveRefs.clear();
+      conv.refsEpoch++;
+      conv.screencastRunning = false;
+      conv.unackedFrames = 0;
+      conv.heldButtons.clear();
+      conv.heldKeys.clear();
+      for (const sub of [...conv.screencastListeners]) sub.close();
+      conv.screencastListeners.clear();
+      conv.claiming = undefined;
+      conv.waitAbort?.abort();
+      conv.waitAbort = undefined;
+      if (conv.mode === "human-control" || conv.mode === "returning-to-bot") {
+        conv.mode = "idle";
+        conv.controllerSession = undefined;
+        conv.controllerUserId = undefined;
+        conv.consentOrigin = undefined;
+        conv.consentTargetId = undefined;
+        conv.consentPendingOrigin = undefined;
+        conv.epoch++;
+      }
+    }
+    this.sessionToConv.clear();
+  }
+
+  private handleChunk(chunk: Uint8Array): void {
+    const incoming = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    if (this.rxBuffer.byteLength + incoming.byteLength > MAX_CDP_BUFFER_BYTES) {
+      this.rxBuffer = Buffer.alloc(0);
+      void this.pipe?.close();
+      return;
+    }
+    this.rxBuffer = this.rxBuffer.byteLength === 0 ? incoming : Buffer.concat([this.rxBuffer, incoming]);
+    let offset = 0;
+    for (;;) {
+      const nul = this.rxBuffer.indexOf(0, offset);
+      if (nul === -1) break;
+      const frame = this.rxBuffer.subarray(offset, nul).toString("utf8");
+      offset = nul + 1;
+      if (!frame) continue;
+      let msg: CdpResponse;
+      try {
+        msg = JSON.parse(frame) as CdpResponse;
+      } catch {
+        continue;
+      }
+      this.handleCdpMessage(msg);
+    }
+    if (offset > 0) {
+      this.rxBuffer = offset >= this.rxBuffer.byteLength ? Buffer.alloc(0) : Buffer.from(this.rxBuffer.subarray(offset));
+    }
+  }
+
+  private handleCdpMessage(msg: CdpResponse): void {
+    if (typeof msg.id === "number") {
+      const waiter = this.pending.get(msg.id);
+      if (!waiter) return;
+      this.pending.delete(msg.id);
+      clearTimeout(waiter.timer);
+      if (msg.error) {
+        waiter.reject(new BrowserDriverError("protocol", scrubSecrets(msg.error.message ?? "CDP command failed.")));
+      } else {
+        waiter.resolve(msg.result ?? {});
+      }
+      return;
+    }
+    if (!msg.method) return;
+    if (!msg.sessionId) {
+      // Browser-level target events: a tab closed by the page (window.close), crashed out, or was detached.
+      if (msg.method === "Target.detachedFromTarget" || msg.method === "Target.targetDestroyed") {
+        const params = msg.params as { sessionId?: string; targetId?: string } | undefined;
+        this.forgetTarget(params?.sessionId, params?.targetId);
+      }
+      return;
+    }
+    const conv = this.sessionToConv.get(msg.sessionId);
+    if (!conv) return;
+    const tab = conv.tabs.find((t) => t.sessionId === msg.sessionId);
+
+    if (msg.method === "Page.frameNavigated") {
+      const frame = msg.params?.frame as { parentId?: string; url?: string; urlFragment?: string } | undefined;
+      if (frame && !frame.parentId && typeof frame.url === "string" && tab) {
+        const nextOrigin = authoritativeOriginOf(frame.url);
+        tab.url = frame.url + (frame.urlFragment ?? "");
+        tab.origin = nextOrigin;
+        conv.refs.clear();
+        conv.sensitiveRefs.clear();
+        conv.refsEpoch++;
+        // Leaving the handback origin in the handback tab ends the post-handback masking window.
+        const mask = conv.postHandbackMask;
+        if (mask && mask.targetId === tab.targetId && mask.origin !== nextOrigin) conv.postHandbackMask = undefined;
+        // Cross-origin top-level navigation during human takeover pauses input until the controller
+        // explicitly confirms the new origin (keeps the IdP/payment page private to the controller!).
+        if (conv.mode === "human-control" && conv.consentOrigin !== undefined && nextOrigin !== conv.consentOrigin) {
+          conv.consentPendingOrigin = nextOrigin;
+          void this.releaseHeldInputs(conv, tab);
+        }
+      }
+      return;
+    }
+
+    if (msg.method === "Page.screencastFrame" && tab) {
+      const params = msg.params as { data?: string; metadata?: { deviceWidth?: number; deviceHeight?: number; timestamp?: number }; sessionId?: number } | undefined;
+      const frameSessionId = params?.sessionId;
+      const base64 = params?.data;
+      if (!base64 || typeof frameSessionId !== "number") return;
+      const ack = () => this.cdpSend("Page.screencastFrameAck", { sessionId: frameSessionId }, tab.sessionId).catch(() => {});
+      if (conv.mode === "returning-to-bot") {
+        // Pixels from the handback transition are never delivered: the redacted handback capture replaces them.
+        void ack();
+        return;
+      }
+      if (conv.unackedFrames >= MAX_UNACKED_SCREENCAST) {
+        // Backpressure: drop excess frame and ack so Chromium stays paced.
+        void ack();
+        return;
+      }
+      conv.unackedFrames++;
+      const jpeg = Buffer.from(base64, "base64");
+      const frame: ScreenFrame = {
+        seq: ++conv.screencastSeq,
+        w: params?.metadata?.deviceWidth ?? BROWSER_VIEWPORT.width,
+        h: params?.metadata?.deviceHeight ?? BROWSER_VIEWPORT.height,
+        ts: this.now(),
+        mode: conv.mode,
+        url: tab.url,
+        origin: tab.origin,
+        title: tab.title,
+        targetId: tab.targetId,
+        jpeg: new Uint8Array(jpeg.buffer, jpeg.byteOffset, jpeg.byteLength),
+      };
+      // While a claim is in flight or a person has control, frames are private to that controller.
+      const privateTo = conv.claiming
+        ? { session: conv.claiming.controllerSession, userId: conv.claiming.userId }
+        : conv.mode === "human-control"
+          ? { session: conv.controllerSession, userId: conv.controllerUserId }
+          : undefined;
+      for (const sub of [...conv.screencastListeners]) {
+        if (privateTo && !subscriberMatches(sub, privateTo.session, privateTo.userId)) {
+          sub.close();
+          continue;
+        }
+        try {
+          sub.send(frame);
+        } catch {
+          // Individual viewer failure does not block others.
+        }
+      }
+      // Ack only after the hub/listeners accepted the frame.
+      void ack().finally(() => {
+        conv.unackedFrames = Math.max(0, conv.unackedFrames - 1);
+      });
+    }
+  }
+
+  /** Drops a tab whose target went away, keeping the active index pointing at a surviving tab. */
+  private forgetTarget(sessionId: string | undefined, targetId: string | undefined): void {
+    for (const conv of this.conversations.values()) {
+      const index = conv.tabs.findIndex((t) => (sessionId !== undefined && t.sessionId === sessionId) || (targetId !== undefined && t.targetId === targetId));
+      if (index === -1) continue;
+      const [removed] = conv.tabs.splice(index, 1);
+      if (removed) this.sessionToConv.delete(removed.sessionId);
+      if (index < conv.activeTabIndex) conv.activeTabIndex--;
+      conv.activeTabIndex = Math.max(0, Math.min(conv.activeTabIndex, conv.tabs.length - 1));
+      conv.refs.clear();
+      conv.sensitiveRefs.clear();
+      conv.refsEpoch++;
+      if (removed && conv.postHandbackMask?.targetId === removed.targetId) conv.postHandbackMask = undefined;
+      return;
+    }
+  }
+
+  private async cdpSend(method: string, params: Record<string, unknown> = {}, sessionId?: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    signal?.throwIfAborted();
+    const pipe = this.pipe;
+    if (!pipe || pipe.closed) throw new BrowserDriverError("not_running", "The browser CDP pipe is not open.");
+    const id = this.nextId++;
+    const payload = JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) });
+    const bytes = Buffer.concat([Buffer.from(payload, "utf8"), Buffer.from([0])]);
+
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const onAbort = () => {
+        if (this.pending.delete(id)) {
+          clearTimeout(timer);
+          reject(signal?.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
+        }
+      };
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) {
+          signal?.removeEventListener("abort", onAbort);
+          reject(new BrowserDriverError("protocol", `Browser command ${method} timed out.`));
+        }
+      }, CDP_CALL_TIMEOUT_MS);
+      timer.unref?.();
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.pending.set(id, {
+        resolve: (value) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        reject: (err) => {
+          signal?.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+        timer,
+      });
+      void pipe.write(bytes).catch((err) => {
+        if (this.pending.delete(id)) {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
+    });
+  }
+
+  private getOrCreateConvState(conversationId: string, profile: BrowserProfileScope): ConversationBrowserState {
+    let state = this.conversations.get(conversationId);
+    if (state) {
+      // Map order doubles as LRU order: move to the most recently used end.
+      this.conversations.delete(conversationId);
+      this.conversations.set(conversationId, state);
+      return state;
+    }
+    if (this.conversations.size >= MAX_CONVERSATIONS) this.evictIdleConversation();
+    const rememberedEpoch = this.evictedEpochs.get(conversationId) ?? 0;
+    this.evictedEpochs.delete(conversationId);
+    state = {
+      conversationId,
+      profile,
+      tabs: [],
+      activeTabIndex: 0,
+      refsEpoch: 0,
+      refs: new Map(),
+      sensitiveRefs: new Set(),
+      epoch: rememberedEpoch,
+      mode: "idle",
+      inflightBotOps: new Set(),
+      inflightHumanInputs: new Set(),
+      opChain: Promise.resolve(),
+      heldButtons: new Set(),
+      heldKeys: new Set(),
+      screencastListeners: new Set(),
+      screencastRunning: false,
+      screencastSeq: 0,
+      unackedFrames: 0,
+    };
+    this.conversations.set(conversationId, state);
+    return state;
+  }
+
+  private static isIdle(conv: ConversationBrowserState): boolean {
+    return conv.mode === "idle"
+      && conv.claiming === undefined
+      && conv.inflightBotOps.size === 0
+      && conv.inflightHumanInputs.size === 0
+      && conv.screencastListeners.size === 0
+      && conv.waitAbort === undefined;
+  }
+
+  /** Disposes the least recently used idle conversation (its tabs and BrowserContext). Busy ones are never evicted. */
+  private evictIdleConversation(): void {
+    for (const [conversationId, conv] of this.conversations) {
+      if (!BrowserDriver.isIdle(conv)) continue;
+      this.conversations.delete(conversationId);
+      this.evictedEpochs.set(conversationId, conv.epoch);
+      if (this.evictedEpochs.size > MAX_EVICTED_EPOCHS) {
+        const oldest = this.evictedEpochs.keys().next().value;
+        if (oldest !== undefined) this.evictedEpochs.delete(oldest);
+      }
+      void this.disposeConversation(conv);
+      return;
+    }
+  }
+
+  private async disposeConversation(conv: ConversationBrowserState): Promise<void> {
+    const tabs = conv.tabs;
+    conv.tabs = [];
+    for (const tab of tabs) this.sessionToConv.delete(tab.sessionId);
+    if (!this.pipe || this.pipe.closed) return;
+    const work: Promise<unknown>[] = tabs.map((tab) => this.cdpSend("Target.closeTarget", { targetId: tab.targetId }).catch(() => {}));
+    if (conv.browserContextId) {
+      const contextId = conv.browserContextId;
+      conv.browserContextId = undefined;
+      work.push(this.cdpSend("Target.disposeBrowserContext", { browserContextId: contextId }).catch(() => {}));
+    }
+    await Promise.all(work);
+  }
+
+  private async ensureActiveTab(state: ConversationBrowserState, signal?: AbortSignal): Promise<TargetTabState> {
+    await this.ensurePipe(state.profile, signal, state);
+    if (state.tabs.length > 0) {
+      return state.tabs[state.activeTabIndex] ?? state.tabs[0]!;
+    }
+    if (state.profile === "conversation" && !state.browserContextId) {
+      const ctxRes = await this.cdpSend("Target.createBrowserContext", { disposeOnDetach: true }, undefined, signal);
+      state.browserContextId = String(ctxRes.browserContextId ?? "");
+    }
+    const created = await this.openTab(state, "about:blank", signal);
+    return created;
+  }
+
+  private async openTab(state: ConversationBrowserState, url: string, signal?: AbortSignal): Promise<TargetTabState> {
+    if (state.tabs.length >= MAX_TABS_PER_CONVERSATION) {
+      // Evict the oldest tab that is not the active one.
+      const evictIndex = state.activeTabIndex === 0 ? 1 : 0;
+      const [evicted] = state.tabs.splice(evictIndex, 1);
+      if (evicted) {
+        this.sessionToConv.delete(evicted.sessionId);
+        void this.cdpSend("Target.closeTarget", { targetId: evicted.targetId }).catch(() => {});
+        if (evictIndex < state.activeTabIndex) state.activeTabIndex--;
+      }
+    }
+    const createRes = await this.cdpSend(
+      "Target.createTarget",
+      {
+        url,
+        ...(state.browserContextId ? { browserContextId: state.browserContextId } : {}),
+      },
+      undefined,
+      signal,
+    );
+    const targetId = String(createRes.targetId ?? "");
+    const attachRes = await this.cdpSend("Target.attachToTarget", { targetId, flatten: true }, undefined, signal);
+    const sessionId = String(attachRes.sessionId ?? "");
+    await Promise.all([
+      this.cdpSend("Page.enable", {}, sessionId, signal),
+      this.cdpSend("DOM.enable", {}, sessionId, signal),
+      this.cdpSend("Accessibility.enable", {}, sessionId, signal),
+      this.cdpSend(
+        "Emulation.setDeviceMetricsOverride",
+        { width: BROWSER_VIEWPORT.width, height: BROWSER_VIEWPORT.height, deviceScaleFactor: 1, mobile: false },
+        sessionId,
+        signal,
+      ),
+    ]);
+    const tab: TargetTabState = {
+      targetId,
+      sessionId,
+      url,
+      origin: authoritativeOriginOf(url),
+      title: "",
+    };
+    state.tabs.push(tab);
+    state.activeTabIndex = state.tabs.length - 1;
+    this.sessionToConv.set(sessionId, state);
+    return tab;
+  }
+
+  private assertBotFence(state: ConversationBrowserState, fence: BrowserFence): void {
+    if (this.disconnected || this.snapshotFenceCount > 0) {
+      throw new BrowserDriverError("lifecycle_fenced", "The browser is briefly paused for a snapshot or lifecycle transition.");
+    }
+    if (fence.actor !== "bot") {
+      throw new BrowserDriverError("stale_fence", "Expected a bot fence for this operation.");
+    }
+    if (state.claiming !== undefined || state.mode === "human-control" || state.mode === "returning-to-bot" || fence.epoch < state.epoch) {
+      throw new BrowserDriverError("stale_fence", "A person has control of the browser; bot action rejected.");
+    }
+    const active = state.tabs[state.activeTabIndex];
+    if (fence.targetId && active && fence.targetId !== active.targetId) {
+      throw new BrowserDriverError("stale_fence", "Target changed; bot action rejected.");
+    }
+  }
+
+  private assertHumanFence(state: ConversationBrowserState, fence: BrowserFence): void {
+    if (this.disconnected) {
+      throw new BrowserDriverError("lifecycle_fenced", "The browser is disconnecting.");
+    }
+    if (state.claiming !== undefined || fence.actor !== "human" || state.mode !== "human-control") {
+      throw new BrowserDriverError("stale_fence", "Human takeover is not active for this browser session.");
+    }
+    if (fence.epoch !== state.epoch) {
+      throw new BrowserDriverError("stale_fence", "Stale browser control epoch.");
+    }
+    if (!state.controllerSession || fence.controllerSession !== state.controllerSession) {
+      throw new BrowserDriverError("stale_fence", "Controller session does not match the active takeover.");
+    }
+    if (state.controllerUserId && fence.userId !== state.controllerUserId) {
+      throw new BrowserDriverError("stale_fence", "Only the current controller can send browser input.");
+    }
+    const active = state.tabs[state.activeTabIndex];
+    if (fence.targetId && active && fence.targetId !== active.targetId) {
+      throw new BrowserDriverError("stale_fence", "Target changed; human input rejected.");
+    }
+    if (state.consentTargetId !== undefined && active && active.targetId !== state.consentTargetId) {
+      throw new BrowserDriverError("consent_invalidated", "The active browser tab changed during takeover. Confirm the new tab before continuing.");
+    }
+    if (state.consentPendingOrigin !== undefined || (state.consentOrigin !== undefined && active && active.origin !== state.consentOrigin)) {
+      const nextOrigin = state.consentPendingOrigin ?? active?.origin ?? "unknown";
+      state.consentPendingOrigin = nextOrigin;
+      if (active) void this.releaseHeldInputs(state, active);
+      throw new BrowserDriverError(
+        "consent_invalidated",
+        `The page navigated to a different origin (${nextOrigin}) during takeover. Confirm the new origin to continue typing.`,
+      );
+    }
+  }
+
+  private async getFrameTree(tab: TargetTabState, signal?: AbortSignal): Promise<FrameTreeNode & { frame: { id: string; url: string } }> {
+    const res = await this.cdpSend("Page.getFrameTree", {}, tab.sessionId, signal);
+    const tree = res.frameTree as FrameTreeNode | undefined;
+    if (!tree?.frame || typeof tree.frame.id !== "string" || typeof tree.frame.url !== "string") {
+      throw new BrowserDriverError("protocol", "The browser did not report the page's frames.");
+    }
+    return tree as FrameTreeNode & { frame: { id: string; url: string } };
+  }
+
+  /**
+   * Reads the committed top-level URL from the browser's own frame tree. Nothing here runs in the page, so
+   * page scripts cannot spoof the origin used for consent binding.
+   */
+  private async refreshTabMetadata(tab: TargetTabState, signal?: AbortSignal, strict = false): Promise<boolean> {
+    let tree: Awaited<ReturnType<BrowserDriver["getFrameTree"]>>;
+    try {
+      tree = await this.getFrameTree(tab, signal);
+    } catch (error) {
+      if (!strict) return false;
+      throw new BrowserDriverError(
+        "consent_invalidated",
+        "Could not verify the current page origin. Reload the page and try again.",
+        { cause: error },
+      );
+    }
+    tab.url = tree.frame.url + (tree.frame.urlFragment ?? "");
+    tab.origin = authoritativeOriginOf(tab.url);
+    // The title is display text the page controls either way; a failed read keeps the previous one.
+    const info = await this.cdpSend("Target.getTargetInfo", { targetId: tab.targetId }, undefined, signal).catch(() => undefined);
+    const title = (info?.targetInfo as { title?: unknown } | undefined)?.title;
+    if (typeof title === "string") tab.title = title;
+    return true;
+  }
+
+  /** Creates a fresh isolated world in a frame: page scripts cannot reach its globals or prototypes. */
+  private async createIsolatedContext(tab: TargetTabState, frameId: string, signal?: AbortSignal): Promise<number> {
+    const world = await this.cdpSend(
+      "Page.createIsolatedWorld",
+      { frameId, worldName: "botyard-guard", grantUniversalAccess: false },
+      tab.sessionId,
+      signal,
+    );
+    if (typeof world.executionContextId !== "number") {
+      throw new BrowserDriverError("protocol", "The browser did not create an isolated script context.");
+    }
+    return world.executionContextId;
+  }
+
+  private async evaluateInContext(tab: TargetTabState, contextId: number, expression: string, signal?: AbortSignal): Promise<unknown> {
+    const res = await this.cdpSend("Runtime.evaluate", { expression, contextId, returnByValue: true }, tab.sessionId, signal);
+    if (res.exceptionDetails) throw new BrowserDriverError("protocol", "An in-page browser check failed.");
+    return (res.result as { value?: unknown } | undefined)?.value;
+  }
+
+  /**
+   * Two independent guards, both failing closed: the focused element as seen from an isolated world (open
+   * shadow roots, same-origin frames; cross-origin frames count as sensitive), and the accessibility tree's
+   * focused node, which also sees inside closed shadow roots.
+   */
+  private async isSensitiveFieldFocused(tab: TargetTabState, signal?: AbortSignal): Promise<boolean> {
+    try {
+      const tree = await this.getFrameTree(tab, signal);
+      const contextId = await this.createIsolatedContext(tab, tree.frame.id, signal);
+      if (await this.evaluateInContext(tab, contextId, SENSITIVE_ACTIVE_ELEMENT_SCRIPT, signal) !== false) return true;
+      const ax = await this.cdpSend("Accessibility.getFullAXTree", {}, tab.sessionId, signal);
+      if (!Array.isArray(ax.nodes)) return true;
+      return axFocusedIsSensitive(ax.nodes as RawAxNode[]);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      // Fail closed: if we cannot verify the active element, refuse bot typing/keystrokes.
+      return true;
+    }
+  }
+
+  /** Active post-handback masking for a screenshot of this tab, or undefined. Expires by time, count or origin. */
+  private postHandbackMaskFor(state: ConversationBrowserState, tab: TargetTabState): RedactionMode | undefined {
+    const mask = state.postHandbackMask;
+    if (!mask) return undefined;
+    if (this.now() >= mask.until || mask.shotsLeft <= 0) {
+      state.postHandbackMask = undefined;
+      return undefined;
+    }
+    if (mask.targetId !== tab.targetId) return undefined;
+    if (mask.origin !== tab.origin) {
+      state.postHandbackMask = undefined;
+      return undefined;
+    }
+    return "fields";
+  }
+
+  /** Viewport rectangles (CSS px) of accessibility nodes to mask; these include fields inside closed shadow roots. */
+  private async axNodeRects(tab: TargetTabState, nodeIds: number[], signal?: AbortSignal): Promise<number[][]> {
+    if (nodeIds.length > MAX_AX_MASK_NODES) {
+      throw new BrowserDriverError("protocol", "Too many sensitive fields to redact reliably.");
+    }
+    const rects: number[][] = [];
+    for (const backendNodeId of nodeIds) {
+      let res: Record<string, unknown>;
+      try {
+        res = await this.cdpSend("DOM.getBoxModel", { backendNodeId }, tab.sessionId, signal);
+      } catch (error) {
+        // A node that is not rendered has no box and cannot appear in the screenshot.
+        if (error instanceof BrowserDriverError && /box model/i.test(error.message)) continue;
+        throw error;
+      }
+      const quad = (res.model as { border?: number[] } | undefined)?.border;
+      if (!quad || quad.length < 8 || quad.some((n) => !Number.isFinite(n))) {
+        throw new BrowserDriverError("protocol", "The browser reported an unusable field position.");
+      }
+      const xs = [quad[0]!, quad[2]!, quad[4]!, quad[6]!];
+      const ys = [quad[1]!, quad[3]!, quad[5]!, quad[7]!];
+      const left = Math.min(...xs);
+      const top = Math.min(...ys);
+      rects.push([left, top, Math.max(...xs) - left, Math.max(...ys) - top]);
+    }
+    return rects;
+  }
+
+  /**
+   * Captures a screenshot with every sensitive field, the focused editable element and every uninspectable
+   * (cross-origin) frame painted over server-side. Mask positions are collected from an isolated world before
+   * and after the capture and unioned, so content that moves or appears during the round-trips is still
+   * covered; a navigation or frame change during capture fails closed. Returns undefined when redaction
+   * cannot be guaranteed: the caller then omits the screenshot.
+   */
+  private async captureMaskedScreenshot(tab: TargetTabState, axMaskNodeIds: number[], signal?: AbortSignal): Promise<Uint8Array | undefined> {
+    try {
+      const before = await this.getFrameTree(tab, signal);
+      const contextId = await this.createIsolatedContext(tab, before.frame.id, signal);
+      const first = parseRedactionRects(await this.evaluateInContext(tab, contextId, REDACTION_COLLECT_SCRIPT, signal));
+      const axRects = await this.axNodeRects(tab, axMaskNodeIds, signal);
+      const shot = await this.cdpSend("Page.captureScreenshot", { format: "jpeg", quality: 60 }, tab.sessionId, signal);
+      const second = parseRedactionRects(await this.evaluateInContext(tab, contextId, REDACTION_COLLECT_SCRIPT, signal));
+      const after = await this.getFrameTree(tab, signal);
+      if (frameSignature(before) !== frameSignature(after)) return undefined;
+      if (typeof shot.data !== "string" || shot.data.length === 0) return undefined;
+      const masked = await compositeRedactions(Buffer.from(shot.data, "base64"), [
+        first,
+        second,
+        { w: first.w, h: first.h, rects: axRects },
+      ]);
+      return new Uint8Array(masked.buffer, masked.byteOffset, masked.byteLength);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return undefined;
+    }
+  }
+
+  private async captureObservation(
+    state: ConversationBrowserState,
+    tab: TargetTabState,
+    options: { screenshot: boolean; redact?: boolean; signal?: AbortSignal },
+  ): Promise<BrowserObservation> {
+    await this.refreshTabMetadata(tab, options.signal);
+    // Within the post-handback window field values stay hidden in text too: what a person typed (an
+    // unlabelled OTP box, say) must not reappear in the bot's next snapshot.
+    const mode: RedactionMode | undefined = options.redact ? "handback" : this.postHandbackMaskFor(state, tab);
+    const axRes = await this.cdpSend("Accessibility.getFullAXTree", {}, tab.sessionId, options.signal);
+    const nodes = Array.isArray(axRes.nodes) ? (axRes.nodes as RawAxNode[]) : [];
+    const { text: rawText, refs, sensitiveRefs, maskNodeIds } = formatAxTree(nodes, MAX_AX_TEXT_CHARS, { redactValues: mode !== undefined });
+    const text = mode === "handback" ? scrubRedactedText(rawText) : rawText;
+    state.refs = refs;
+    state.sensitiveRefs = sensitiveRefs;
+    state.refsEpoch++;
+
+    let screenshot: Uint8Array | undefined;
+    let screenshotRedacted = true;
+    if (options.screenshot) {
+      if (mode) {
+        screenshot = await this.captureMaskedScreenshot(tab, maskNodeIds, options.signal);
+        screenshotRedacted = screenshot !== undefined;
+        if (mode === "fields" && state.postHandbackMask) state.postHandbackMask.shotsLeft--;
+      } else {
+        const shotRes = await this.cdpSend("Page.captureScreenshot", { format: "jpeg", quality: 60 }, tab.sessionId, options.signal);
+        if (typeof shotRes.data === "string" && shotRes.data.length > 0) {
+          const buf = Buffer.from(shotRes.data, "base64");
+          screenshot = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+        }
+      }
+    }
+
+    // A handback view never carries query strings, fragments or code-like title text.
+    const shownUrl = (raw: string) => (mode === "handback" ? sanitizePageUrl(raw) ?? authoritativeOriginOf(raw) : raw);
+    const shownTitle = (raw: string) => (mode === "handback" ? scrubRedactedText(raw) : raw);
+    const tabs: BrowserTab[] = state.tabs.map((t, index) => ({
+      index,
+      title: shownTitle(t.title),
+      url: shownUrl(t.url),
+      active: index === state.activeTabIndex,
+    }));
+    return {
+      url: shownUrl(tab.url),
+      origin: tab.origin,
+      title: shownTitle(tab.title),
+      targetId: tab.targetId,
+      tabs,
+      text,
+      refsEpoch: state.refsEpoch,
+      ...(screenshot ? { screenshot } : {}),
+      width: BROWSER_VIEWPORT.width,
+      height: BROWSER_VIEWPORT.height,
+      scale: 1,
+      // `redacted: false` means the screenshot was withheld because masking could not be guaranteed.
+      ...(mode === "handback" ? { redacted: screenshotRedacted } : {}),
+    };
+  }
+
+  private async resolveRefCenter(
+    state: ConversationBrowserState,
+    tab: TargetTabState,
+    ref: string,
+    signal?: AbortSignal,
+    expectedRefsEpoch?: number,
+  ): Promise<{ x: number; y: number; backendNodeId: number }> {
+    if (expectedRefsEpoch !== undefined && expectedRefsEpoch !== state.refsEpoch) {
+      throw new BrowserDriverError("stale_ref", `Element reference "${ref}" is from an earlier page state. Call browser_snapshot to get fresh refs.`);
+    }
+    const backendNodeId = state.refs.get(ref);
+    if (backendNodeId === undefined) {
+      throw new BrowserDriverError("stale_ref", `Element reference "${ref}" is stale or unknown. Call browser_snapshot to get fresh refs.`);
+    }
+    await this.cdpSend("DOM.scrollIntoViewIfNeeded", { backendNodeId }, tab.sessionId, signal).catch(() => {});
+    const boxRes = await this.cdpSend("DOM.getBoxModel", { backendNodeId }, tab.sessionId, signal);
+    const model = boxRes.model as { content?: number[]; border?: number[] } | undefined;
+    const quad = model?.border ?? model?.content;
+    if (!quad || quad.length < 8) {
+      throw new BrowserDriverError("stale_ref", `Element "${ref}" is no longer visible. Call browser_snapshot to refresh.`);
+    }
+    const x = (quad[0]! + quad[2]! + quad[4]! + quad[6]!) / 4;
+    const y = (quad[1]! + quad[3]! + quad[5]! + quad[7]!) / 4;
+    return { x, y, backendNodeId };
+  }
+
+  private async runSerializedBotOp<T>(
+    state: ConversationBrowserState,
+    fence: BrowserFence,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    this.assertBotFence(state, fence);
+    const task = state.opChain.then(async () => {
+      // Re-check fence right before CDP dispatch so a takeover that arrived while queued wins!
+      this.assertBotFence(state, fence);
+      state.mode = "bot-active";
+      try {
+        return await work();
+      } finally {
+        if (state.mode === "bot-active") state.mode = "idle";
+      }
+    });
+    state.inflightBotOps.add(task);
+    const settled = task.then(() => {}, () => {});
+    state.opChain = settled;
+    void settled.finally(() => state.inflightBotOps.delete(task));
+    return task;
+  }
+
+  observe(conversationId: string, options: {
+    screenshot: boolean;
+    fence: BrowserFence;
+    profile?: BrowserProfileScope;
+    redact?: boolean;
+    signal?: AbortSignal;
+  }): Promise<BrowserObservation> {
+    const state = this.getOrCreateConvState(conversationId, options.profile ?? "conversation");
+    return this.runSerializedBotOp(state, options.fence, async () => {
+      const tab = await this.ensureActiveTab(state, options.signal);
+      return this.captureObservation(state, tab, {
+        screenshot: options.screenshot,
+        redact: options.redact,
+        signal: options.signal,
+      });
+    });
+  }
+
+  act(conversationId: string, action: BrowserAction, fence: BrowserFence, options?: {
+    profile?: BrowserProfileScope;
+    signal?: AbortSignal;
+  }): Promise<BrowserObservation> {
+    const state = this.getOrCreateConvState(conversationId, options?.profile ?? "conversation");
+    const signal = options?.signal;
+    return this.runSerializedBotOp(state, fence, async () => {
+      let tab = await this.ensureActiveTab(state, signal);
+      switch (action.kind) {
+        case "open": {
+          const url = validateBrowserUrl(action.url);
+          if (action.newTab) {
+            tab = await this.openTab(state, url, signal);
+          } else {
+            await this.cdpSend("Page.navigate", { url }, tab.sessionId, signal);
+            tab.url = url;
+            tab.origin = authoritativeOriginOf(url);
+          }
+          break;
+        }
+        case "click": {
+          let x: number;
+          let y: number;
+          if (action.ref) {
+            ({ x, y } = await this.resolveRefCenter(state, tab, action.ref, signal, fence.refsEpoch));
+          } else if (typeof action.x === "number" && typeof action.y === "number") {
+            x = Math.max(0, Math.min(BROWSER_VIEWPORT.width, action.x));
+            y = Math.max(0, Math.min(BROWSER_VIEWPORT.height, action.y));
+          } else {
+            throw new BrowserDriverError("stale_ref", "Specify either a ref or x,y coordinates to click.");
+          }
+          const button = action.button ?? "left";
+          const clicks = action.double ? 2 : 1;
+          await this.cdpSend("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, tab.sessionId, signal);
+          for (let i = 1; i <= clicks; i++) {
+            await this.cdpSend("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, clickCount: i }, tab.sessionId, signal);
+            await this.cdpSend("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, clickCount: i }, tab.sessionId, signal);
+          }
+          break;
+        }
+        case "type": {
+          if (action.ref) {
+            if (state.sensitiveRefs.has(action.ref)) {
+              throw new BrowserDriverError(
+                "sensitive_field",
+                "Cannot type into a password, OTP, or payment field. Call request_human_takeover so a person can enter it directly.",
+              );
+            }
+            const { x, y, backendNodeId } = await this.resolveRefCenter(state, tab, action.ref, signal, fence.refsEpoch);
+            await this.cdpSend("DOM.focus", { backendNodeId }, tab.sessionId, signal).catch(async () => {
+              await this.cdpSend("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 }, tab.sessionId, signal);
+              await this.cdpSend("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 }, tab.sessionId, signal);
+            });
+          }
+          const sensitiveFieldError = () => new BrowserDriverError(
+            "sensitive_field",
+            "Cannot type into a password, OTP, or payment field. Call request_human_takeover so a person can enter it directly.",
+          );
+          if (await this.isSensitiveFieldFocused(tab, signal)) throw sensitiveFieldError();
+          if (action.clear) {
+            await this.dispatchKeyChord(tab.sessionId, "Control+a", signal);
+            await this.dispatchKeyChord(tab.sessionId, "Backspace", signal);
+            // The key events above run page handlers that could move focus; check again right before typing.
+            if (action.text.length > 0 && await this.isSensitiveFieldFocused(tab, signal)) throw sensitiveFieldError();
+          }
+          if (action.text.length > 0) {
+            await this.cdpSend("Input.insertText", { text: action.text }, tab.sessionId, signal);
+          }
+          if (action.submit) {
+            await this.dispatchKeyChord(tab.sessionId, "Enter", signal);
+          }
+          break;
+        }
+        case "key": {
+          const parsedKey = parseKeyChord(action.keys);
+          // Block character-by-character typing into password/OTP/card inputs via browser_key.
+          if (parsedKey.text && (await this.isSensitiveFieldFocused(tab, signal))) {
+            throw new BrowserDriverError(
+              "sensitive_field",
+              "Cannot type characters into a password, OTP, or payment field. Call request_human_takeover so a person can enter it directly.",
+            );
+          }
+          await this.dispatchKeyChord(tab.sessionId, action.keys, signal);
+          break;
+        }
+        case "scroll": {
+          if (action.ref) {
+            const { backendNodeId } = await this.resolveRefCenter(state, tab, action.ref, signal, fence.refsEpoch);
+            await this.cdpSend("DOM.scrollIntoViewIfNeeded", { backendNodeId }, tab.sessionId, signal);
+          } else {
+            await this.cdpSend("Input.dispatchMouseEvent", {
+              type: "mouseWheel",
+              x: BROWSER_VIEWPORT.width / 2,
+              y: BROWSER_VIEWPORT.height / 2,
+              deltaX: action.dx ?? 0,
+              deltaY: action.dy ?? 400,
+            }, tab.sessionId, signal);
+          }
+          break;
+        }
+        case "wait": {
+          const ms = Math.min(MAX_WAIT_MS, Math.max(0, action.ms ?? 1000));
+          const waitAc = new AbortController();
+          state.waitAbort = waitAc;
+          const waitSig = signal ? AbortSignal.any([signal, waitAc.signal]) : waitAc.signal;
+          const sleepOrWake = (delayMs: number) => new Promise<void>((resolve, reject) => {
+            if (waitSig.aborted) { reject(waitSig.reason); return; }
+            const timer = setTimeout(() => { waitSig.removeEventListener("abort", onAbort); resolve(); }, delayMs);
+            const onAbort = () => { clearTimeout(timer); reject(waitSig.reason); };
+            waitSig.addEventListener("abort", onAbort, { once: true });
+          });
+          try {
+            if (action.text) {
+              const deadlineAt = this.now() + ms;
+              const needle = action.text.toLowerCase();
+              while (this.now() < deadlineAt) {
+                this.assertBotFence(state, fence);
+                const obs = await this.captureObservation(state, tab, { screenshot: false, signal: waitSig });
+                if (obs.text.toLowerCase().includes(needle)) return obs;
+                await sleepOrWake(200);
+              }
+            } else if (ms > 0) {
+              await sleepOrWake(ms);
+            }
+          } catch (error) {
+            if (waitAc.signal.aborted && !signal?.aborted) {
+              throw new BrowserDriverError("stale_fence", "A person has control of the browser; bot wait cancelled.");
+            }
+            throw error;
+          } finally {
+            if (state.waitAbort === waitAc) state.waitAbort = undefined;
+          }
+          break;
+        }
+        case "back": {
+          const hist = await this.cdpSend("Page.getNavigationHistory", {}, tab.sessionId, signal);
+          const currentIndex = Number(hist.currentIndex ?? 0);
+          const entries = Array.isArray(hist.entries) ? (hist.entries as Array<{ id: number }>) : [];
+          if (currentIndex > 0 && entries[currentIndex - 1]) {
+            await this.cdpSend("Page.navigateToHistoryEntry", { entryId: entries[currentIndex - 1]!.id }, tab.sessionId, signal);
+          }
+          break;
+        }
+        case "tabs": {
+          if (typeof action.select === "number" && action.select >= 0 && action.select < state.tabs.length) {
+            state.activeTabIndex = action.select;
+            tab = state.tabs[state.activeTabIndex]!;
+            await this.cdpSend("Target.activateTarget", { targetId: tab.targetId }, undefined, signal).catch(() => {});
+          }
+          break;
+        }
+      }
+      // Re-check fence after action before observing (so a takeover preempting mid-action doesn't leak pixels).
+      this.assertBotFence(state, fence);
+      return this.captureObservation(state, tab, { screenshot: false, signal });
+    });
+  }
+
+  private async dispatchKeyChord(sessionId: string, chord: string, signal?: AbortSignal): Promise<void> {
+    const parsed = parseKeyChord(chord);
+    await this.cdpSend("Input.dispatchKeyEvent", {
+      type: parsed.text ? "keyDown" : "rawKeyDown",
+      key: parsed.key,
+      code: parsed.code,
+      windowsVirtualKeyCode: parsed.keyCode,
+      nativeVirtualKeyCode: parsed.keyCode,
+      modifiers: parsed.modifiers,
+      ...(parsed.text ? { text: parsed.text, unmodifiedText: parsed.text } : {}),
+    }, sessionId, signal);
+    await this.cdpSend("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      key: parsed.key,
+      code: parsed.code,
+      windowsVirtualKeyCode: parsed.keyCode,
+      nativeVirtualKeyCode: parsed.keyCode,
+      modifiers: parsed.modifiers,
+    }, sessionId, signal);
+  }
+
+  async info(conversationId: string, options?: { profile?: BrowserProfileScope; signal?: AbortSignal }): Promise<{
+    url?: string;
+    origin?: string;
+    title?: string;
+    targetId?: string;
+    mode?: ScreenMode;
+    epoch?: number;
+  }> {
+    const state = this.conversations.get(conversationId);
+    if (!state) return {};
+    if (state.tabs.length === 0) {
+      return { mode: state.mode, epoch: state.epoch };
+    }
+    const tab = state.tabs[state.activeTabIndex] ?? state.tabs[0]!;
+    let verified = false;
+    if (this.pipe && !this.pipe.closed) {
+      verified = await this.refreshTabMetadata(tab, options?.signal, false);
+    }
+    return {
+      url: tab.url,
+      ...(verified ? { origin: tab.origin } : {}),
+      title: tab.title,
+      targetId: tab.targetId,
+      mode: state.mode,
+      epoch: state.epoch,
+    };
+  }
+
+  async control(conversationId: string, options: {
+    action: "take" | "return";
+    epoch: number;
+    controllerSession?: string;
+    userId?: string;
+    profile?: BrowserProfileScope;
+    expectedOrigin?: string;
+    expectedTargetId?: string;
+    force?: boolean;
+    rollback?: boolean;
+    signal?: AbortSignal;
+  }): Promise<{
+    ok: true;
+    epoch: number;
+    url?: string;
+    origin?: string;
+    title?: string;
+    targetId?: string;
+    observation?: BrowserObservation;
+  }> {
+    if (this.disconnected) {
+      throw new BrowserDriverError("lifecycle_fenced", "The browser is disconnecting.");
+    }
+    const state = this.getOrCreateConvState(conversationId, options.profile ?? "conversation");
+
+    if (options.action === "take") {
+      if (!options.controllerSession) {
+        throw new BrowserDriverError("stale_fence", "Controller session is required for human takeover.");
+      }
+      if (state.claiming !== undefined) {
+        throw new BrowserDriverError("control_conflict", "Another takeover claim is already in progress.");
+      }
+      if (state.mode === "returning-to-bot") {
+        throw new BrowserDriverError("control_conflict", "Browser control is currently being handed back. Try again in a moment.");
+      }
+      // Reject stealing an active human takeover unless the caller is the active controller (re-consent / idempotent renew).
+      if (state.mode === "human-control") {
+        if (state.controllerSession !== options.controllerSession || state.controllerUserId !== options.userId) {
+          throw new BrowserDriverError("control_conflict", "Another controller already has control of the browser.");
+        }
+        const tab = await this.ensureActiveTab(state, options.signal);
+        await this.refreshTabMetadata(tab, options.signal, true);
+        if (options.expectedOrigin !== undefined && tab.origin !== options.expectedOrigin) {
+          throw new BrowserDriverError(
+            "consent_invalidated",
+            `The page navigated to a different origin (${tab.origin}) before takeover started. Review the new page and try again.`,
+          );
+        }
+        if (options.expectedTargetId !== undefined && tab.targetId !== options.expectedTargetId) {
+          throw new BrowserDriverError(
+            "consent_invalidated",
+            "The browser tab changed before takeover started. Review the active tab and try again.",
+          );
+        }
+        state.consentOrigin = tab.origin;
+        state.consentTargetId = tab.targetId;
+        state.consentPendingOrigin = undefined;
+        return {
+          ok: true,
+          epoch: state.epoch,
+          url: tab.url,
+          origin: tab.origin,
+          title: tab.title,
+          targetId: tab.targetId,
+        };
+      }
+
+      // 1. Enter transactional `claiming` state: blocks new bot ops AND blocks human input until drain + origin verification complete!
+      const nextEpoch = Math.max(state.epoch + 1, options.epoch);
+      state.claiming = {
+        controllerSession: options.controllerSession,
+        ...(options.userId !== undefined ? { userId: options.userId } : {}),
+        epoch: nextEpoch,
+      };
+      state.waitAbort?.abort();
+      state.refs.clear();
+      state.sensitiveRefs.clear();
+      state.refsEpoch++;
+
+      // Immediately revoke all non-controller screencast subscribers before draining.
+      for (const sub of [...state.screencastListeners]) {
+        const matches = sub.controllerSession === options.controllerSession
+          && (!options.userId || sub.userId === options.userId);
+        if (!matches) sub.close();
+      }
+
+      try {
+        // 2. Drain already-dispatched bot input BEFORE committing human takeover, bounded by deadline and caller signal.
+        if (state.inflightBotOps.size > 0) {
+          const ops = [...state.inflightBotOps];
+          await new Promise<void>((resolve, reject) => {
+            let settled = false;
+            const cleanup = () => {
+              clearTimeout(timer);
+              options.signal?.removeEventListener("abort", onAbort);
+            };
+            const finish = (err?: unknown) => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              if (err !== undefined) reject(err);
+              else resolve();
+            };
+            const onAbort = () => finish(options.signal?.reason instanceof Error ? options.signal.reason : new DOMException("Aborted", "AbortError"));
+            const timer = setTimeout(() => finish(new BrowserDriverError("protocol", "Timed out waiting for in-flight bot action to finish.")), DRAIN_TIMEOUT_MS);
+            timer.unref?.();
+            if (options.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            options.signal?.addEventListener("abort", onAbort, { once: true });
+            void Promise.allSettled(ops).then(() => finish());
+          });
+        }
+
+        // 3. Ensure active tab & read authoritative browser-reported origin/target (fail-closed).
+        const tab = await this.ensureActiveTab(state, options.signal);
+        await this.refreshTabMetadata(tab, options.signal, true);
+
+        // 4. Verify consent binding against authoritative browser-reported origin/target.
+        if (options.expectedOrigin !== undefined && tab.origin !== options.expectedOrigin) {
+          throw new BrowserDriverError(
+            "consent_invalidated",
+            `The page navigated to a different origin (${tab.origin}) before takeover started. Review the new page and try again.`,
+          );
+        }
+        if (options.expectedTargetId !== undefined && tab.targetId !== options.expectedTargetId) {
+          throw new BrowserDriverError(
+            "consent_invalidated",
+            "The browser tab changed before takeover started. Review the active tab and try again.",
+          );
+        }
+
+        // 5. Commit human-control atomically with persisted consent origin/target.
+        state.claiming = undefined;
+        state.mode = "human-control";
+        state.epoch = nextEpoch;
+        state.controllerSession = options.controllerSession;
+        state.controllerUserId = options.userId;
+        state.consentOrigin = tab.origin;
+        state.consentTargetId = tab.targetId;
+        state.consentPendingOrigin = undefined;
+
+        return {
+          ok: true,
+          epoch: state.epoch,
+          url: tab.url,
+          origin: tab.origin,
+          title: tab.title,
+          targetId: tab.targetId,
+        };
+      } catch (error) {
+        if (state.claiming?.controllerSession === options.controllerSession && state.claiming?.epoch === nextEpoch) {
+          state.claiming = undefined;
+        }
+        state.epoch = Math.max(state.epoch, nextEpoch) + 1;
+        throw error;
+      }
+    }
+
+    // action === "return"
+    if (state.mode !== "human-control") {
+      throw new BrowserDriverError("stale_fence", "Human takeover is not active for this browser session.");
+    }
+    if (options.force) {
+      // Orphan reconciliation (no hub owns this takeover any more) skips the controller identity check but is
+      // still compare-and-set on the epoch, so a stale reconcile can never end a newer takeover.
+      if (options.epoch !== state.epoch) {
+        throw new BrowserDriverError("stale_fence", "Stale browser control epoch.");
+      }
+    } else {
+      // A rollback of an aborted claim must name exactly the epoch that claim committed: `>=` would let a
+      // delayed rollback end a newer takeover the same controller started afterwards.
+      if (options.epoch !== state.epoch) {
+        throw new BrowserDriverError("stale_fence", "Stale browser control epoch.");
+      }
+      if (!state.controllerSession || options.controllerSession !== state.controllerSession) {
+        throw new BrowserDriverError("stale_fence", "Controller session does not match the active takeover.");
+      }
+      if (state.controllerUserId && options.userId !== state.controllerUserId) {
+        throw new BrowserDriverError("stale_fence", "Only the current controller can return browser control.");
+      }
+    }
+
+    // Immediately fence out further human input before any await, then drain in-flight human input batches!
+    state.mode = "returning-to-bot";
+    for (const sub of [...state.screencastListeners]) {
+      if (!subscriberMatches(sub, state.controllerSession, state.controllerUserId)) sub.close();
+    }
+    if (state.inflightHumanInputs.size > 0) {
+      await Promise.allSettled([...state.inflightHumanInputs]);
+    }
+
+    const tab = state.tabs[state.activeTabIndex];
+    if (tab && this.pipe && !this.pipe.closed) {
+      await this.releaseHeldInputs(state, tab);
+    }
+    state.refs.clear();
+    state.sensitiveRefs.clear();
+    let observation: BrowserObservation | undefined;
+    if (tab && this.pipe && !this.pipe.closed) {
+      observation = await this.captureObservation(state, tab, {
+        screenshot: true,
+        redact: true,
+        signal: options.signal,
+      }).catch(() => undefined);
+    }
+    if (tab) {
+      // Fields the person filled in (OTP, card) may still be on screen: keep masking the bot's next screenshots.
+      state.postHandbackMask = {
+        until: this.now() + POST_HANDBACK_MASK_MS,
+        targetId: tab.targetId,
+        origin: tab.origin,
+        shotsLeft: POST_HANDBACK_MASK_SHOTS,
+      };
+    }
+    state.mode = "idle";
+    state.controllerSession = undefined;
+    state.controllerUserId = undefined;
+    state.consentOrigin = undefined;
+    state.consentTargetId = undefined;
+    state.consentPendingOrigin = undefined;
+    state.epoch = Math.max(state.epoch + 1, options.epoch + 1);
+    return {
+      ok: true,
+      epoch: state.epoch,
+      url: observation?.url ?? sanitizePageUrl(tab?.url),
+      origin: observation?.origin ?? tab?.origin,
+      title: observation?.title ?? (tab ? scrubRedactedText(tab.title) : undefined),
+      targetId: tab?.targetId,
+      ...(observation ? { observation } : {}),
+    };
+  }
+
+  private async releaseHeldInputs(state: ConversationBrowserState, tab: TargetTabState): Promise<void> {
+    const buttons = [...state.heldButtons];
+    state.heldButtons.clear();
+    const mapBtn = (b: 0 | 1 | 2) => (b === 1 ? "middle" : b === 2 ? "right" : "left");
+    for (const b of buttons) {
+      await this.cdpSend("Input.dispatchMouseEvent", {
+        type: "mouseReleased", x: 0, y: 0, button: mapBtn(b), clickCount: 1,
+      }, tab.sessionId).catch(() => {});
+    }
+    const keys = [...state.heldKeys];
+    state.heldKeys.clear();
+    for (const code of keys) {
+      await this.cdpSend("Input.dispatchKeyEvent", { type: "keyUp", code, key: code }, tab.sessionId).catch(() => {});
+    }
+  }
+
+  async input(conversationId: string, options: {
+    fence: BrowserFence;
+    events: BrowserInputEvent[];
+    signal?: AbortSignal;
+  }): Promise<{ ok: true; epoch: number }> {
+    const state = this.conversations.get(conversationId);
+    if (!state) throw new BrowserDriverError("stale_fence", "No active browser session for this conversation.");
+    this.assertHumanFence(state, options.fence);
+    const tab = state.tabs[state.activeTabIndex];
+    if (!tab) throw new BrowserDriverError("not_running", "No active browser tab.");
+    const mapBtn = (b: 0 | 1 | 2) => (b === 1 ? "middle" : b === 2 ? "right" : "left");
+    // Keystrokes are what a cross-origin redirect would steal: re-read the committed origin from the browser
+    // before and after every batch that types, instead of relying only on navigation events having arrived.
+    const types = options.events.some((ev) => ev.t === "key" || ev.t === "text");
+    const verifyOrigin = async () => {
+      await this.refreshTabMetadata(tab, options.signal, true);
+      this.assertHumanFence(state, options.fence);
+    };
+
+    const run = (async () => {
+      if (types) await verifyOrigin();
+      for (const ev of options.events) {
+        this.assertHumanFence(state, options.fence);
+        if (ev.t === "move") {
+          await this.cdpSend("Input.dispatchMouseEvent", {
+            type: "mouseMoved",
+            x: Math.round(ev.x * BROWSER_VIEWPORT.width),
+            y: Math.round(ev.y * BROWSER_VIEWPORT.height),
+          }, tab.sessionId, options.signal);
+        } else if (ev.t === "down" || ev.t === "up") {
+          if (ev.t === "down") state.heldButtons.add(ev.b);
+          else state.heldButtons.delete(ev.b);
+          await this.cdpSend("Input.dispatchMouseEvent", {
+            type: ev.t === "down" ? "mousePressed" : "mouseReleased",
+            x: Math.round(ev.x * BROWSER_VIEWPORT.width),
+            y: Math.round(ev.y * BROWSER_VIEWPORT.height),
+            button: mapBtn(ev.b),
+            clickCount: 1,
+          }, tab.sessionId, options.signal);
+        } else if (ev.t === "wheel") {
+          await this.cdpSend("Input.dispatchMouseEvent", {
+            type: "mouseWheel",
+            x: Math.round(ev.x * BROWSER_VIEWPORT.width),
+            y: Math.round(ev.y * BROWSER_VIEWPORT.height),
+            deltaX: ev.dx,
+            deltaY: ev.dy,
+          }, tab.sessionId, options.signal);
+        } else if (ev.t === "key") {
+          if (ev.down) state.heldKeys.add(ev.code);
+          else state.heldKeys.delete(ev.code);
+          const printable = ev.down && ev.key.length === 1 && ((ev.mods ?? 0) & (1 | 2 | 4)) === 0;
+          await this.cdpSend("Input.dispatchKeyEvent", {
+            type: ev.down ? (printable ? "keyDown" : "rawKeyDown") : "keyUp",
+            code: ev.code,
+            key: ev.key,
+            modifiers: ev.mods ?? 0,
+            ...(printable ? { text: ev.key, unmodifiedText: ev.key } : {}),
+          }, tab.sessionId, options.signal);
+        } else if (ev.t === "text") {
+          await this.cdpSend("Input.insertText", { text: ev.s }, tab.sessionId, options.signal);
+        }
+      }
+      if (types) await verifyOrigin();
+      return { ok: true as const, epoch: state.epoch };
+    })();
+    state.inflightHumanInputs.add(run);
+    try {
+      return await run;
+    } finally {
+      state.inflightHumanInputs.delete(run);
+    }
+  }
+
+  async frames(conversationId: string, options: {
+    profile?: BrowserProfileScope;
+    fence?: BrowserFence;
+    signal: AbortSignal;
+  }): Promise<ReadableStream<ScreenFrame>> {
+    if (this.disconnected) {
+      throw new BrowserDriverError("not_running", "The browser is disconnecting.");
+    }
+    const state = this.getOrCreateConvState(conversationId, options.profile ?? "conversation");
+
+    // Enforce controller-only access at the driver boundary during claim, human takeover, or handback.
+    const assertFrameAccess = () => {
+      if (state.claiming !== undefined || state.mode === "returning-to-bot") {
+        throw new BrowserDriverError("private_takeover", "Browser control is transitioning.");
+      }
+      if (state.mode === "human-control") {
+        const f = options.fence;
+        const ok = f?.actor === "human"
+          && f.epoch === state.epoch
+          && Boolean(state.controllerSession)
+          && f.controllerSession === state.controllerSession
+          && (!state.controllerUserId || f.userId === state.controllerUserId);
+        if (!ok) {
+          throw new BrowserDriverError("private_takeover", "Another participant is using the browser privately.");
+        }
+      }
+    };
+    assertFrameAccess();
+
+    const tab = await this.ensureActiveTab(state, options.signal);
+    // Re-check after awaiting tab creation in case takeover started while connecting.
+    assertFrameAccess();
+
+    let sub: ScreencastSubscriber | undefined;
+    let pending: ScreenFrame | undefined;
+    let wake: (() => void) | undefined;
+    let closed = false;
+    const stopIfEmpty = async () => {
+      if (state.screencastListeners.size === 0 && state.screencastRunning && !this.closed && this.pipe && !this.pipe.closed) {
+        state.screencastRunning = false;
+        await this.cdpSend("Page.stopScreencast", {}, tab.sessionId).catch(() => {});
+      }
+    };
+    const closeSub = () => {
+      if (closed) return;
+      closed = true;
+      // Immediately drop any queued frame so a revoked subscriber never reads stale takeover pixels.
+      pending = undefined;
+      if (sub) state.screencastListeners.delete(sub);
+      options.signal.removeEventListener("abort", closeSub);
+      wake?.();
+      wake = undefined;
+      void stopIfEmpty();
+    };
+
+    // Pull-based single-slot latest-frame-wins queue: slow runner consumers drop older frames without accumulating JPEGs.
+    const stream = new ReadableStream<ScreenFrame>({
+      start: async () => {
+        sub = {
+          send: (frame) => {
+            if (closed) return;
+            pending = frame;
+            wake?.();
+            wake = undefined;
+          },
+          close: closeSub,
+          ...(options.fence?.controllerSession !== undefined ? { controllerSession: options.fence.controllerSession } : {}),
+          ...(options.fence?.userId !== undefined ? { userId: options.fence.userId } : {}),
+        };
+        state.screencastListeners.add(sub);
+        if (options.signal.aborted) {
+          closeSub();
+          return;
+        }
+        options.signal.addEventListener("abort", closeSub, { once: true });
+        if (!state.screencastRunning) {
+          state.screencastRunning = true;
+          try {
+            await this.cdpSend("Page.startScreencast", {
+              format: "jpeg",
+              quality: 55,
+              maxWidth: BROWSER_VIEWPORT.width,
+              maxHeight: BROWSER_VIEWPORT.height,
+              everyNthFrame: 1,
+            }, tab.sessionId, options.signal);
+          } catch {
+            state.screencastRunning = false;
+          }
+        }
+      },
+      async pull(controller) {
+        for (;;) {
+          if (closed) {
+            try { controller.close(); } catch { /* ignore */ }
+            return;
+          }
+          if (pending) {
+            const frame = pending;
+            pending = undefined;
+            controller.enqueue(frame);
+            return;
+          }
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+          });
+        }
+      },
+      cancel: () => {
+        closeSub();
+      },
+    });
+    return stream;
+  }
+
+  async fenceLifecycle(reason: "snapshot" | "restore" | "disconnect"): Promise<(() => void) | void> {
+    if (reason === "snapshot") {
+      // Live snapshots hold the bot fence across sync() without bumping human takeover epoch or dropping human keystrokes.
+      this.snapshotFenceCount++;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        this.snapshotFenceCount = Math.max(0, this.snapshotFenceCount - 1);
+      };
+      try {
+        for (const state of this.conversations.values()) {
+          if (state.inflightBotOps.size > 0) {
+            await Promise.allSettled([...state.inflightBotOps]);
+          }
+        }
+      } catch (error) {
+        release();
+        throw error;
+      }
+      return release;
+    }
+
+    this.disconnected = true;
+    for (const state of this.conversations.values()) {
+      state.claiming = undefined;
+      state.waitAbort?.abort();
+      state.waitAbort = undefined;
+      state.epoch++;
+      if (state.inflightBotOps.size > 0) {
+        await Promise.allSettled([...state.inflightBotOps]);
+      }
+      if (state.inflightHumanInputs.size > 0) {
+        await Promise.allSettled([...state.inflightHumanInputs]);
+      }
+      const tab = state.tabs[state.activeTabIndex];
+      if (tab && this.pipe && !this.pipe.closed) {
+        await this.releaseHeldInputs(state, tab);
+        if (state.screencastRunning) {
+          state.screencastRunning = false;
+          await this.cdpSend("Page.stopScreencast", {}, tab.sessionId).catch(() => {});
+        }
+      }
+      for (const sub of [...state.screencastListeners]) sub.close();
+      state.screencastListeners.clear();
+      state.mode = "idle";
+      state.controllerSession = undefined;
+      state.controllerUserId = undefined;
+      state.consentOrigin = undefined;
+      state.consentTargetId = undefined;
+      state.consentPendingOrigin = undefined;
+      state.refs.clear();
+      state.sensitiveRefs.clear();
+      state.refsEpoch++;
+    }
+    await this.close();
+  }
+
+  async close(): Promise<void> {
+    if (this.pipe && !this.pipe.closed && !this.closed) {
+      // Best effort: dispose every conversation's BrowserContext so nothing outlives the driver if Chromium does.
+      const disposals = Promise.all([...this.conversations.values()].map((conv) => this.disposeConversation(conv)));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([disposals, new Promise<void>((resolve) => { timer = setTimeout(resolve, DISPOSE_TIMEOUT_MS); })]);
+      clearTimeout(timer);
+    }
+    this.closed = true;
+    const pipe = this.pipe;
+    this.handlePipeClosed("closed");
+    if (pipe && !pipe.closed) {
+      await pipe.close().catch(() => {});
+    }
+  }
+}
