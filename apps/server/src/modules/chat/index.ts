@@ -1540,11 +1540,9 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
                   : "background";
             const profile =
               bg?.run.approvalProfile ??
-              (scope === "webhook"
-                ? "guarded"
-                : scope === "background"
-                  ? (author.backgroundApprovalProfile ?? "bot_default")
-                  : "bot_default");
+              (scope === "webhook" || scope === "background"
+                ? (author.backgroundApprovalProfile ?? "bot_default")
+                : "bot_default");
             const currentDecision = evaluateToolApproval(toolName, part.input, author, {
               scope,
               profile,

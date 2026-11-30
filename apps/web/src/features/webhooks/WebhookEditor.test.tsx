@@ -72,7 +72,7 @@ describe("WebhookEditor", () => {
       maxAttempts: 3,
       enabled: true,
       approvalMode: "pause",
-      approvalProfile: "guarded",
+      approvalProfile: "bot_default",
       approvalTtlSeconds: 86_400,
       approvalTimeoutAction: "fail",
       idempotencyKey: expect.stringMatching(/^hook-create-[0-9a-f]{32}$/),

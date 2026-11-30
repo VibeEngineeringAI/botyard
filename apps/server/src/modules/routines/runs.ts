@@ -713,7 +713,7 @@ async function execute(ctx: AppContext, job: Job<RunJob>, signal?: AbortSignal) 
   };
   const timeoutAction = routine.approvalTimeoutAction ?? "fail";
   const approvalTtlMs = resolveApprovalTtlMs(ctx.config.env, routine.approvalTtlSeconds);
-  const approvalProfile = routine.approvalProfile ?? (run.trigger === "webhook" ? "guarded" : undefined);
+  const approvalProfile = routine.approvalProfile;
   let result;
   try {
     let payload = run.payload;

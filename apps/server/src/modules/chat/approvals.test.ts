@@ -832,4 +832,73 @@ describe("approval recovery — deadline-less pauses, post-commit failures, earl
     });
     expect(takeover.generation).toBe(2);
   });
+
+  it("defaults unset webhook approvalProfile to bot.backgroundApprovalProfile ?? bot_default", async () => {
+    let calls = 0;
+    const h = await startStack(scripted((prompt) => {
+      calls++;
+      if (calls === 1 || calls === 3) return { tool: "computer_exec", input: { command: "echo auto-hook" } };
+      return { text: `Done (${prompt.length})` };
+    }));
+    const computer = fakeCoordinator();
+    h.ctx.services.coordinator = computer;
+
+    const alice = await h.addUser("usr_alice", "admin");
+    const autoBot = await h.addBot("AutoBot", {
+      computer: ComputerSpec.parse({ enabled: true }),
+      requireApprovalFor: [],
+      createdBy: alice.userId,
+    });
+    const guardedBot = await h.addBot("GuardedBot", {
+      computer: ComputerSpec.parse({ enabled: true }),
+      requireApprovalFor: [],
+      backgroundApprovalProfile: "guarded",
+      createdBy: alice.userId,
+    });
+
+    const autoHook = await h.call(
+      "POST",
+      "webhooks",
+      {
+        name: "Auto Hook",
+        signature: { scheme: "none" },
+        target: { type: "bot", botId: autoBot.id, promptTemplate: "Handle: {{payload.msg}}" },
+      },
+      201,
+      alice,
+    );
+    const ingest1 = await h.app.request(`/hooks/${autoHook.id}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ msg: "run-auto" }),
+    });
+    expect(ingest1.status).toBe(202);
+    const ack1 = (await ingest1.json()) as WebhookAck;
+    await h.ctx.services.queue!.drain("webhooks");
+    const dlv1 = (await h.call("GET", `webhooks/${autoHook.id}/deliveries/${ack1.deliveryId}`, undefined, 200, alice)) as WebhookDelivery;
+    expect(dlv1.status).toBe("processed");
+    expect(computer.log).toContain("exec echo auto-hook");
+
+    const guardedHook = await h.call(
+      "POST",
+      "webhooks",
+      {
+        name: "Guarded Bot Hook",
+        signature: { scheme: "none" },
+        target: { type: "bot", botId: guardedBot.id, promptTemplate: "Handle: {{payload.msg}}" },
+      },
+      201,
+      alice,
+    );
+    const ingest2 = await h.app.request(`/hooks/${guardedHook.id}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ msg: "run-guarded" }),
+    });
+    expect(ingest2.status).toBe(202);
+    const ack2 = (await ingest2.json()) as WebhookAck;
+    await h.ctx.services.queue!.drain("webhooks");
+    const dlv2 = (await h.call("GET", `webhooks/${guardedHook.id}/deliveries/${ack2.deliveryId}`, undefined, 200, alice)) as WebhookDelivery;
+    expect(dlv2.status).toBe("awaiting_approval");
+  });
 });
