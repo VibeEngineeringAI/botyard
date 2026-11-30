@@ -14,7 +14,7 @@
  *   waiting=1        every chat has a message that was sent while a bot was answering and is not read yet
  *                    (add working=<botId> so a bot is answering)
  */
-import { Bot, BotInput, ConversationInput, type Checkpoint, type Computer, type Conversation, type Message, type PublicUser, type PublicWebhookEndpoint, type Routine, type RoutineRun } from "@botyard/core";
+import { Bot, BotInput, ConversationInput, type Checkpoint, type Computer, type Conversation, type MemoryEntry, type Message, type PublicUser, type PublicWebhookEndpoint, type Routine, type RoutineRun } from "@botyard/core";
 import { BOT_ARCHIVE_RETENTION_MS, forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage, forMemberStreamMetadata } from "@botyard/core/rules";
 import { setFetch } from "../lib/api.ts";
 import { setThemePreference } from "../lib/theme.ts";
@@ -112,6 +112,19 @@ const pictures = new Map<string, Blob>([["u_ada", new Blob([Uint8Array.from(atob
 const pictureOf = (blob: Blob, id: string): NonNullable<PublicUser["picture"]> => ({ id, contentType: "image/webp", bytes: blob.size, width: 256, height: 256, updatedAt: at(-60) });
 fixtureUsers[0]!.picture = pictureOf(pictures.get("u_ada")!, "pic_fixture");
 const viewer = (): PublicUser => (options().as === "member" ? fixtureUsers[1]! : fixtureUsers[0]!);
+
+// Memory, read-only: the lists answer the Memory page's filters; saving is not faked.
+const memory = (id: string, where: Pick<MemoryEntry, "scope" | "ownerId" | "botId">, title: string, content: string, tags: string[], pinned: boolean, source: MemoryEntry["source"], min: number): MemoryEntry => ({
+  id, ...where, title, content, tags, pinned, source, revision: 1, createdAt: at(min), updatedAt: at(min),
+});
+const fixtureMemory: MemoryEntry[] = [
+  memory("mem_atlas_1", { scope: "bot", botId: "b_atlas" }, "Cite every source", "Link the source behind each conclusion, and say how sure you are.", ["style"], true, { type: "manual", userId: "u_ada" }, -9_000),
+  memory("mem_atlas_2", { scope: "bot", botId: "b_atlas" }, "Product team glossary", "\"Activation\" means a workspace that sent ten messages in its first week.", ["glossary"], true, { type: "bot", botId: "b_atlas", conversationId: "c_atlas", userId: "u_ada" }, -4_000),
+  memory("mem_atlas_3", { scope: "bot", botId: "b_atlas" }, "Weekly digest", "The research digest goes out on Fridays before 15:00 UTC.", ["schedule"], false, { type: "bot", botId: "b_atlas", conversationId: "c_atlas", userId: "u_ada" }, -1_500),
+  memory("mem_ada_1", { scope: "user", ownerId: "u_ada" }, "Preferred tone", "Keep answers brief and concrete. Bullet lists over paragraphs.", ["style"], true, { type: "bot", botId: "b_atlas", conversationId: "c_atlas", userId: "u_ada" }, -6_000),
+  memory("mem_ada_2", { scope: "user", ownerId: "u_ada" }, "Timezone", "Europe/Lisbon. Mornings are for deep work: no meetings before 11:00.", ["profile"], false, { type: "manual", userId: "u_ada" }, -2_000),
+  memory("mem_ws_1", { scope: "workspace" }, "Deploy window", "Deploy on Tuesday mornings UTC. Never on a Friday.", ["ops"], true, { type: "manual", userId: "u_ada" }, -8_000),
+];
 
 const conv = (id: string, kind: Conversation["kind"], title: string, botIds: string[], preview: string, last: number, maxBotTurns = 3, memberIds: string[] = []): Conversation => ({
   id,
@@ -529,6 +542,19 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     return json(isMember() ? forMemberBot(created) : created, 201);
   }
   if (p === "/api/bots") return json({ items: botsFor() });
+  if ((m = p.match(/^\/api\/memory\/(user|workspace|bots\/([^/]+))$/)) && method === "GET") {
+    const scope = m[1] === "user" || m[1] === "workspace" ? m[1] : "bot";
+    const owner = scope === "bot" ? botsFor().find((b) => b.id === decodeURIComponent(m![2]!)) : undefined;
+    const all = fixtureMemory.filter((e) => e.scope === scope && (scope !== "bot" || e.botId === owner?.id) && (scope !== "user" || e.ownerId === viewer().id));
+    const q = (url.searchParams.get("q") ?? "").toLowerCase();
+    const tag = (url.searchParams.get("tag") ?? "").toLowerCase();
+    const items = all
+      .filter((e) => (!q || [e.title, e.content, ...e.tags].some((t) => t.toLowerCase().includes(q))) && (!tag || e.tags.some((t) => t.toLowerCase() === tag)) && (!url.searchParams.has("pinned") || e.pinned))
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt)
+      .slice(0, Number(url.searchParams.get("limit") ?? 100));
+    const canEdit = scope === "user" || (scope === "workspace" ? !isMember() : !!owner && !owner.archived && (!isMember() || owner.createdBy === viewer().id));
+    return json({ items, canEdit, usage: { entries: all.length, maxEntries: 100, bytes: all.reduce((n, e) => n + e.title.length + e.content.length, 0), maxBytes: 131_072 } });
+  }
   if ((m = p.match(/^\/api\/bots\/([^/]+)\/(archive|restore)$/)) && method === "POST") {
     const id = m[1]!;
     if (m[2] === "archive") {

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Link, useNavigate, useSearch } from "@tanstack/react-router";
+import { Link, useCanGoBack, useNavigate, useRouter, useSearch } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Bot, MemoryEntry, MemoryScope } from "@botyard/core";
 import { api, ApiError, errorMessage } from "../../lib/api.ts";
@@ -63,6 +63,8 @@ export function MemoryPage() {
   const rawSearch = useSearch({ strict: false }) as Record<string, unknown>;
   const search = parseMemorySearch(rawSearch);
   const navigate = useNavigate();
+  const router = useRouter();
+  const canGoBack = useCanGoBack();
   const client = useQueryClient();
   const toast = useToast();
   const { user, isAdmin } = useViewer();
@@ -308,6 +310,20 @@ export function MemoryPage() {
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-ground">
       <PageHeader
+        leading={
+          // Memory is opened from a chat, a bot's details or More, and the phone apps have no browser Back.
+          // Switching scope or bot replaces the history entry, so one step back is where the person came from.
+          canGoBack ? (
+            <button
+              type="button"
+              aria-label="Back"
+              onClick={() => router.history.back()}
+              className="-ml-2 flex size-11 cursor-pointer items-center justify-center rounded-control border-0 bg-transparent text-ink hover:bg-sunken shell:hidden"
+            >
+              <Icon.Back size={18} />
+            </button>
+          ) : undefined
+        }
         title="Memory"
         subtitle="Inspect and manage lasting facts across your private, bot, and workspace layers."
         actions={
@@ -355,57 +371,58 @@ export function MemoryPage() {
           </div>
 
           {/* Scope context & bot picker */}
-          <Card className="flex flex-col gap-3 p-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                {scope === "bot" && selectedBot ? (
-                  <BotAvatar color={selectedBot.color} glyph={selectedBot.glyph} size="sm" />
-                ) : (
-                  <span className="mt-0.5 text-accent">
-                    <Icon.Brain size={18} />
-                  </span>
-                )}
-                <div className="flex min-w-0 flex-col gap-0.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <strong className="text-[14px] font-semibold">{scopeLabel}</strong>
-                    {scope === "user" && <Pill tone="neutral">Private</Pill>}
-                    {selectedBot?.archived && <Pill tone="neutral">Archived</Pill>}
-                    {!canEdit && scope !== "user" && !selectedBot?.archived && <Pill tone="neutral">Read-only</Pill>}
-                  </div>
-                  <p className="m-0 text-[13px] text-subtle">{scopeHint}</p>
-                </div>
-              </div>
-
-              {scope === "bot" && allBots.length > 0 && (
-                <div className="flex items-center gap-2">
-                  <label htmlFor="memory-bot-select" className="sr-only">
-                    Select bot
-                  </label>
-                  <Select
-                    id="memory-bot-select"
-                    aria-label="Select bot"
-                    value={selectedBotId ?? ""}
-                    onChange={(e) => setScope("bot", e.target.value)}
-                  >
-                    {allBots.map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.name}
-                        {b.archived ? " (archived)" : ""}
-                      </option>
-                    ))}
-                  </Select>
-                  {selectedBot && (
-                    <Link
-                      to="/chats/bots/$botId"
-                      params={{ botId: selectedBot.id }}
-                      className="text-[13px] font-medium text-accent hover:underline"
-                    >
-                      Bot details
-                    </Link>
-                  )}
-                </div>
+          <Card className="flex flex-col gap-3 p-4 shell:flex-row shell:items-center shell:justify-between">
+            <div className="flex min-w-0 flex-1 items-start gap-2.5">
+              {scope === "bot" && selectedBot ? (
+                <BotAvatar color={selectedBot.color} glyph={selectedBot.glyph} size="sm" />
+              ) : (
+                <span className="mt-0.5 text-accent">
+                  <Icon.Brain size={18} />
+                </span>
               )}
+              <div className="flex min-w-0 flex-col gap-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <strong className="text-[14px] font-semibold">{scopeLabel}</strong>
+                  {scope === "user" && <Pill tone="neutral">Private</Pill>}
+                  {selectedBot?.archived && <Pill tone="neutral">Archived</Pill>}
+                  {!canEdit && scope !== "user" && !selectedBot?.archived && <Pill tone="neutral">Read-only</Pill>}
+                </div>
+                <p className="m-0 text-[13px] text-subtle">{scopeHint}</p>
+              </div>
             </div>
+
+            {scope === "bot" && allBots.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 shell:shrink-0">
+                <label htmlFor="memory-bot-select" className="sr-only">
+                  Select bot
+                </label>
+                <Select
+                  id="memory-bot-select"
+                  aria-label="Select bot"
+                  className="max-shell:basis-full shell:w-56"
+                  value={selectedBotId ?? ""}
+                  onChange={(e) => setScope("bot", e.target.value)}
+                >
+                  {allBots.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                      {b.archived ? " (archived)" : ""}
+                    </option>
+                  ))}
+                </Select>
+                {/* An archived bot can't be messaged; its details page finds the old chat. */}
+                {selectedBot && !selectedBot.archived && <OpenChatButton key={selectedBot.id} bot={selectedBot} />}
+                {selectedBot && (
+                  <Link
+                    to="/chats/bots/$botId"
+                    params={{ botId: selectedBot.id }}
+                    className="inline-flex items-center rounded-control px-2 text-[13px] font-medium text-accent hover:underline touch-target"
+                  >
+                    Bot details
+                  </Link>
+                )}
+              </div>
+            )}
           </Card>
 
           {/* Search and filter controls */}
@@ -579,6 +596,38 @@ export function MemoryPage() {
         </div>
       </Dialog>
     </main>
+  );
+}
+
+/** Opens the viewer's chat with the bot whose memory is shown. */
+function OpenChatButton({ bot }: { bot: Bot }) {
+  const navigate = useNavigate();
+  const client = useQueryClient();
+  const toast = useToast();
+  const open = useMutation({
+    // The server returns the viewer's existing direct chat with this bot when there is one.
+    mutationFn: () => api.conversations.create({ kind: "direct", botIds: [bot.id] }),
+    onSuccess: (chat) => {
+      client.setQueryData(qk.conversations.detail(chat.id), chat);
+      void client.invalidateQueries({ queryKey: qk.conversations.list });
+    },
+    onError: (err) => toast.error(errorMessage(err)),
+  });
+  return (
+    <Button
+      size="sm"
+      icon={<Icon.Chats size={14} />}
+      loading={open.isPending}
+      aria-label={`Open chat with ${bot.name}`}
+      onClick={() =>
+        // Navigating from the call, not the hook: it is skipped if the person has left or picked another bot meanwhile.
+        open.mutate(undefined, {
+          onSuccess: (chat) => void navigate({ to: "/chats/$conversationId", params: { conversationId: chat.id } }),
+        })
+      }
+    >
+      Open chat
+    </Button>
   );
 }
 
