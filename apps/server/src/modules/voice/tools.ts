@@ -17,7 +17,7 @@ import { ALWAYS_APPROVED } from "../chat/creation.ts";
 import { libraryOwner, libraryTools } from "../chat/library-tools.ts";
 import { memoryTools } from "../chat/memory-tools.ts";
 import { recordMessage } from "../chat/store.ts";
-import { cap, computerTools, credentialCheckForServers, LeaseManager, ToolError, withPlainErrors } from "../chat/tools.ts";
+import { cap, computerTools, connectMcp, credentialCheckForServers, LeaseManager, type McpConnection, ToolError, withPlainErrors } from "../chat/tools.ts";
 import type { VoiceToolDeclaration } from "./adapters.ts";
 
 export const VOICE_TOOL_OUTPUT_CHARS = 8_000;
@@ -214,18 +214,53 @@ function newLease(scope: VoiceToolScope): LeaseManager | null {
   return new LeaseManager(scope.ctx, coordinator, scope.bot.id, `voice:${scope.sessionId}`, LEASE_HEARTBEAT_MS, scope.conversation.title ? { holderLabel: scope.conversation.title } : {});
 }
 
+async function connectVoiceMcp(scope: VoiceToolScope, signal: AbortSignal, fetch?: typeof globalThis.fetch): Promise<McpConnection | undefined> {
+  const { ctx, bot } = scope;
+  const capabilities = ctx.services.capabilities;
+  if (!capabilities) return;
+  try {
+    const { mcpServers } = await capabilities.forBot(bot.id);
+    const servers = mcpServers.flatMap((server) => {
+      if (server.spec.transport !== "http") return [];
+      // Custom headers can carry credentials even if the install did not mark individual values as secrets.
+      return [{ ...server, secretValues: server.secretValues ?? Object.values(server.spec.headers) }];
+    });
+    if (servers.length) return await connectMcp(ctx, servers, { scope: bot.id, signal, ...(fetch ? { fetch } : {}) });
+  } catch {
+    ctx.log("voice", "Could not load the bot's installed MCP tools.", { botId: bot.id });
+  }
+}
+
 /** What the live model is told it may call. */
-export async function voiceToolDeclarations(scope: VoiceToolScope): Promise<VoiceToolDeclaration[]> {
+export async function voiceToolDeclarations(scope: VoiceToolScope, signal: AbortSignal, mcpFetch?: typeof fetch): Promise<{
+  tools: VoiceToolDeclaration[];
+  mcpBindings: Record<string, string>;
+}> {
   const tools = await buildTools(scope, newLease(scope), false);
   // A post_to_chat the policy always stops would only teach the model to promise posts that never happen.
   if (decide(scope, "post_to_chat", { text: "" }).action !== "allow") delete tools.post_to_chat;
-  const declarations: VoiceToolDeclaration[] = [];
-  for (const [name, definition] of Object.entries(tools)) {
-    const { $schema: _schema, ...parameters } = (await asSchema(definition.inputSchema).jsonSchema) as Record<string, unknown>;
-    const description = typeof definition.description === "string" ? definition.description : "";
-    declarations.push({ name, description, parameters });
+  const mcp = await connectVoiceMcp(scope, signal, mcpFetch);
+  try {
+    const mcpBindings: Record<string, string> = {};
+    if (mcp) {
+      for (const [name, definition] of Object.entries(mcp.tools)) {
+        const binding = mcp.bindings.get(name);
+        // Argument-specific rules are evaluated when the model actually calls the tool.
+        if (!binding || decide(scope, name, {}).action !== "allow") continue;
+        tools[name] = definition;
+        mcpBindings[name] = binding;
+      }
+    }
+    const declarations: VoiceToolDeclaration[] = [];
+    for (const [name, definition] of Object.entries(tools)) {
+      const { $schema: _schema, ...parameters } = await asSchema(definition.inputSchema).jsonSchema;
+      const description = typeof definition.description === "string" ? definition.description : "";
+      declarations.push({ name, description, parameters });
+    }
+    return { tools: declarations, mcpBindings };
+  } finally {
+    await mcp?.close();
   }
-  return declarations;
 }
 
 export interface VoiceToolResult {
@@ -264,7 +299,13 @@ function parseArguments(raw: string | Record<string, unknown>): unknown {
 }
 
 /** Runs one tool call from the live model. Never throws: every outcome is a sentence or output the model can say. */
-export async function runVoiceTool(scope: VoiceToolScope, name: string, rawArguments: string | Record<string, unknown>, callId?: string): Promise<VoiceToolResult> {
+export async function runVoiceTool(
+  scope: VoiceToolScope,
+  name: string,
+  rawArguments: string | Record<string, unknown>,
+  callId: string,
+  mcpOptions: { binding?: string; fetch?: typeof fetch },
+): Promise<VoiceToolResult> {
   const input = parseArguments(rawArguments);
   if (input === undefined) return { ok: false, output: "The tool arguments were not valid JSON." };
 
@@ -272,17 +313,33 @@ export async function runVoiceTool(scope: VoiceToolScope, name: string, rawArgum
   const decision = decide(scope, name, input);
   if (decision.action !== "allow") return { ok: false, output: APPROVAL_REFUSAL };
 
+  const binding = mcpOptions.binding;
+  if (binding && (input === null || typeof input !== "object" || Array.isArray(input))) {
+    return { ok: false, output: `The arguments for ${name} are not valid.` };
+  }
   const lease = COMPUTER_VOICE_TOOLS.has(name) ? newLease(scope) : null;
+  const signal = AbortSignal.any([AbortSignal.timeout(TOOL_TIMEOUT_MS), scope.ctx.shutdownSignal]);
+  let mcp: McpConnection | undefined;
   try {
-    const tools = await buildTools(scope, lease, true, callId);
+    let tools: ToolSet;
+    if (binding) {
+      mcp = await connectVoiceMcp(scope, signal, mcpOptions.fetch);
+      const current = mcp?.bindings.get(name);
+      if (!mcp || !current) return { ok: false, output: `The ${name} MCP tool is unavailable.`, retryable: true };
+      if (current !== binding) return { ok: false, output: `The ${name} MCP tool changed. Start a new voice call to use it.` };
+      tools = withPlainErrors(mcp.tools);
+    } else {
+      tools = await buildTools(scope, lease, true, callId);
+    }
     const definition = tools[name];
     if (!definition?.execute) return { ok: false, output: `There is no tool called ${name} in this voice call.` };
     const schema = asSchema(definition.inputSchema);
     const valid = schema.validate ? await schema.validate(input) : { success: true as const, value: input };
     if (!valid.success) return { ok: false, output: `The arguments for ${name} are not valid.` };
-    const signal = AbortSignal.any([AbortSignal.timeout(TOOL_TIMEOUT_MS), scope.ctx.shutdownSignal]);
-    const result = await definition.execute(valid.value as never, { toolCallId: callId || `voice_${scope.sessionId}`, messages: [], context: {}, abortSignal: signal });
-    return { ok: true, output: cap(serialize(result), VOICE_TOOL_OUTPUT_CHARS).text };
+    signal.throwIfAborted();
+    const result = await definition.execute(valid.value as never, { toolCallId: callId, messages: [], context: {}, abortSignal: signal });
+    const failed = Boolean(binding && result && typeof result === "object" && "isError" in result && result.isError === true);
+    return { ok: !failed, output: cap(serialize(result), VOICE_TOOL_OUTPUT_CHARS).text };
   } catch (error) {
     const errorName = (error as { name?: string })?.name;
     if (errorName === "TimeoutError" || errorName === "AbortError") return { ok: false, output: `The ${name} tool took too long and was stopped.` };
@@ -294,6 +351,10 @@ export async function runVoiceTool(scope: VoiceToolScope, name: string, rawArgum
       ...(error instanceof RetryableToolError ? { retryable: true } : {}),
     };
   } finally {
-    await lease?.release();
+    try {
+      await mcp?.close();
+    } finally {
+      await lease?.release();
+    }
   }
 }

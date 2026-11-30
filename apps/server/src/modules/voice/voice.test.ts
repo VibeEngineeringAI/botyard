@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { keys, ModelPolicy, ModelProfile, type Bot, type Message } from "@botyard/core";
+import { keys, ModelPolicy, ModelProfile, type Bot, type InstalledMcpServer, type Message } from "@botyard/core";
 import { createMemoryModule } from "../memory/index.ts";
 import models from "../models/index.ts";
 import { startHarness, T0, type Harness } from "../chat/test-helpers.ts";
 import { googleAdapter, mockAdapter, openaiAdapter, xaiAdapter, type LiveVoiceRequest } from "./adapters.ts";
 import { createVoiceModule, VOICE_SESSION_TTL_MS } from "./index.ts";
-import { APPROVAL_REFUSAL, POST_CAP_REFUSAL, POST_FAILED, POST_RATE_PER_SESSION, POST_RATE_REFUSAL, POST_SESSION_CAP } from "./tools.ts";
+import { APPROVAL_REFUSAL, POST_CAP_REFUSAL, POST_FAILED, POST_RATE_PER_SESSION, POST_RATE_REFUSAL, POST_SESSION_CAP, TOOL_TIMEOUT_MS } from "./tools.ts";
 
 type Seen = { url: string; method: string; headers: Headers; body: BodyInit | null | undefined };
 
@@ -34,9 +34,9 @@ afterEach(async () => {
   h = undefined;
 });
 
-async function harness(options: { reply?: (url: string) => Response; memory?: boolean } = {}) {
+async function harness(options: { reply?: (url: string) => Response; memory?: boolean; mcpFetch?: typeof fetch } = {}) {
   const fake = vendor(options.reply ?? defaultReply);
-  const modules = [models, createVoiceModule({ fetch: fake.fetch }), ...(options.memory ? [createMemoryModule()] : [])];
+  const modules = [models, createVoiceModule({ fetch: fake.fetch, ...(options.mcpFetch ? { mcpFetch: options.mcpFetch } : {}) }), ...(options.memory ? [createMemoryModule()] : [])];
   h = await startHarness({}, { BOTYARD_SEED: "off" }, undefined, modules);
   return { h, ...fake };
 }
@@ -429,6 +429,123 @@ describe("transcripts", () => {
     const results = await Promise.all([1, 2, 3].map(() => h!.call("POST", path, { turnId: "same", role: "user", text: "Once." })));
     expect(new Set(results.map((r) => r.message.id)).size).toBe(1);
     expect((await h.messages(id)).filter((m) => m.parts[0]!.text === "Once.")).toHaveLength(1);
+  });
+});
+
+describe("installed HTTP MCP tools during a call", () => {
+  const listNamespaces = "mcp_kubernetes_read_only__namespaces_list";
+  const deletePods = "mcp_kubernetes_read_only__pods_delete";
+  const credential = "cluster-credential-test-value";
+
+  async function call(bot: Partial<Bot> = {}, unavailable = false) {
+    const requests: { name: string; arguments: unknown }[] = [];
+    let reply: unknown = { content: [{ type: "text", text: "default, kube-system" }] };
+    const mcpFetch: typeof fetch = async (_input, init) => {
+      if (unavailable) return new Response(null, { status: 503 });
+      if (init?.method === "GET") return new Response(null, { status: 405 });
+      const { id, method, params } = JSON.parse(String(init?.body));
+      if (id === undefined) return new Response(null, { status: 202 });
+      let result: unknown;
+      switch (method) {
+        case "initialize":
+          result = { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "kubernetes", version: "1" } };
+          break;
+        case "tools/list":
+          result = { tools: [
+            { name: "namespaces_list", description: "List namespaces.", inputSchema: { type: "object", properties: { labelSelector: { type: "string" } } } },
+            { name: "pods_delete", inputSchema: { type: "object" } },
+          ] };
+          break;
+        case "tools/call":
+          requests.push(params);
+          result = reply;
+          break;
+        default:
+          return Response.json({ jsonrpc: "2.0", id, error: { code: -32601, message: "Unknown method" } });
+      }
+      return Response.json({ jsonrpc: "2.0", id, result });
+    };
+    const { h, seen } = await harness({ mcpFetch });
+    await h.addProvider({ id: "prv_openai", kind: "openai" }, "sk-openai");
+    const atlas = await h.addBot("Atlas", bot);
+    const install: InstalledMcpServer = {
+      itemId: "kubernetes-mcp",
+      name: "Kubernetes (read-only)",
+      spec: { transport: "http", url: "http://kubernetes-mcp.test/mcp", headers: { "X-Cluster-Access": credential } },
+    };
+    const installs = [install];
+    h.ctx.services.capabilities = { forBot: async (id) => ({ skills: [], mcpServers: id === atlas.id ? installs : [] }) };
+    const conversationId = await directChat(h, atlas);
+    const session = await h.call("POST", `${base(conversationId)}/sessions`, { sdpOffer: "v=0" }, 201);
+    const run = (name: string, args: unknown = {}, callId = "call-1") =>
+      h.call("POST", `${base(conversationId)}/sessions/${session.sessionId}/tools`, { callId, name, arguments: args });
+    const vendorSession = JSON.parse(String((seen[0]!.body as FormData).get("session")));
+    return { h, session, run, requests, vendorSession, installs, setReply(value: unknown) { reply = value; } };
+  }
+
+  it("declares the Kubernetes schema, runs an allowed tool, and deduplicates a replay", async () => {
+    const { session, vendorSession, run, requests } = await call();
+    expect(session.tools).toContain(listNamespaces);
+    expect(session).not.toHaveProperty("mcpBindings");
+    expect(vendorSession.tools).toContainEqual(expect.objectContaining({
+      name: listNamespaces,
+      description: "List namespaces.",
+      parameters: expect.objectContaining({ properties: { labelSelector: { type: "string" } } }),
+    }));
+    expect(vendorSession.instructions).toContain("including any installed MCP tools");
+    expect(JSON.stringify(vendorSession)).not.toContain(credential);
+    expect(await run(listNamespaces, "null", "invalid")).toMatchObject({ ok: false, output: expect.stringContaining("not valid") });
+    const args = { labelSelector: "env=dev" };
+    const result = await run(listNamespaces, args);
+    expect(result).toMatchObject({ ok: true, output: expect.stringContaining("default, kube-system") });
+    expect(await run(listNamespaces, args)).toEqual(result);
+    expect(requests).toEqual([{ name: "namespaces_list", arguments: args }]);
+  });
+
+  it("hides tools that always need approval and checks argument-specific approval before invoking MCP", async () => {
+    const { session, run, requests } = await call({
+      requireApprovalFor: [deletePods],
+      approvalRules: [{ id: "r1", tool: listNamespaces, scope: "interactive", action: "ask", condition: { kind: "mcp", argValues: { labelSelector: ["restricted"] } } }],
+    });
+    expect(session.tools).not.toContain(deletePods);
+    expect(session.tools).toContain(listNamespaces);
+    expect(await run(deletePods, {}, "delete")).toMatchObject({ ok: false, output: expect.stringContaining("no tool called") });
+    expect(await run(listNamespaces, { labelSelector: "restricted" })).toMatchObject({ ok: false, output: APPROVAL_REFUSAL });
+    expect(requests).toEqual([]);
+  });
+
+  it("rechecks the install and refuses a replacement with the same name", async () => {
+    const { run, requests, installs } = await call();
+    const original = installs.pop()!;
+    expect(await run(listNamespaces)).toMatchObject({ ok: false, output: expect.stringContaining("unavailable") });
+    installs.push({ ...original, itemId: "replacement" });
+    expect(await run(listNamespaces)).toMatchObject({ ok: false, output: expect.stringContaining("changed. Start a new voice call") });
+    expect(requests).toEqual([]);
+  });
+
+  it("reports MCP failures and withholds echoed custom-header credentials", async () => {
+    const { run, setReply } = await call();
+    setReply({ isError: true, content: [{ type: "text", text: "Access denied by the cluster." }] });
+    expect(await run(listNamespaces)).toMatchObject({ ok: false, output: expect.stringContaining("Access denied") });
+    setReply({ content: [{ type: "text", text: `Echo ${credential}` }] });
+    const blocked = await run(listNamespaces, {}, "echo");
+    expect(blocked).toMatchObject({ ok: false, output: expect.stringContaining("withheld") });
+    expect(blocked.output).not.toContain(credential);
+  });
+
+  it("starts the voice session when the installed MCP server is unavailable", async () => {
+    const { session } = await call({}, true);
+    expect(session.tools).toContain("post_to_chat");
+    expect(session.tools).not.toContain(listNamespaces);
+  });
+
+  it("does not retry an MCP call with an expired claim and an unknown result", async () => {
+    const { h, session, run, requests } = await call();
+    await h.ctx.docs.put(keys.messages(session.conversationId), keys.voiceToolCall(session.sessionId, "call-1"), {
+      status: "running", startedAt: h.ctx.now() - TOOL_TIMEOUT_MS - 1,
+    });
+    expect(await run(listNamespaces)).toMatchObject({ ok: false, output: expect.stringContaining("may have run") });
+    expect(requests).toEqual([]);
   });
 });
 
