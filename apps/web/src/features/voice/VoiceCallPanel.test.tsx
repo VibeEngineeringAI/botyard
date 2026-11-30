@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Bot, Message, VoiceSessionResponse, VoiceStatus } from "@botyard/core";
 import { mockApi, resetFetch } from "../../test/mockApi.ts";
 import { renderWithProviders, testAdmin, testMember } from "../../test/render.tsx";
+import { KNOWN_TOOLS } from "../bots/botForm.ts";
 import { MessageView } from "../chat/MessageView.tsx";
 import { resolveAuthor, toChatMessage } from "../chat/types.ts";
 import { useVoiceCall } from "./useVoiceCall.ts";
@@ -324,6 +325,143 @@ describe("VoiceCallPanel & useVoiceCall", () => {
       />,
     );
     const article = await screen.findByRole("article", { name: "Atlas said" });
-    expect(within(article).getByText("Voice · via Alice")).toBeTruthy();
+    const marker = within(article).getByText("Voice · via Alice");
+    expect(marker).toBeTruthy();
+    expect(marker.getAttribute("title")).toBe("From Alice's live voice call");
+  });
+
+  it("renders clickable markdown links in a voice-posted message and shows Posting to chat… while active", async () => {
+    const bots = new Map<string, Bot>([[atlas.id, atlas]]);
+    const stored: Message = {
+      id: "m_voice_link",
+      conversationId: "c_atlas",
+      author: { type: "bot", botId: atlas.id },
+      role: "assistant",
+      parts: [{ type: "text", text: "Try [Allrecipes Search](https://www.allrecipes.com/search)." }],
+      meta: { voice: true, voiceReportedBy: "u_alice" },
+      createdAt: Date.UTC(2026, 10, 25, 10, 42),
+    };
+    const chatMsg = toChatMessage(stored);
+    renderWithProviders(
+      <>
+        <MessageView
+          message={chatMsg}
+          author={resolveAuthor(chatMsg, bots, atlas.id)}
+          bots={bots}
+        />
+        <VoiceCallPanel
+          bots={[atlas]}
+          selectedBotId={atlas.id}
+          onSelectBotId={() => {}}
+          onClose={() => {}}
+          voice={{
+            status: { available: true, transport: "webrtc", voice: "alloy", voices: ["alloy"] },
+            statusLoading: false,
+            statusError: null,
+            retryStatus: () => {},
+            callState: "thinking",
+            active: true,
+            muted: false,
+            getAudioLevel: () => 0,
+            subscribeAudioLevel: () => () => {},
+            activeTool: "post_to_chat",
+            liveCaption: null,
+            transcriptWarning: null,
+            error: null,
+            protocol: "openai-webrtc",
+            session: {
+              sessionId: "vs_1",
+              conversationId: "c_atlas",
+              botId: atlas.id,
+              botName: atlas.name,
+              voice: "alloy",
+              expiresAt: Date.now() + 60_000,
+              tools: ["post_to_chat"],
+              connection: { protocol: "openai-webrtc", sdpAnswer: "v=0", dataChannelLabel: "oai-events" },
+            },
+            selectedVoice: "alloy",
+            setSelectedVoice: () => {},
+            startCall: async () => {},
+            endCall: async () => {},
+            toggleMute: () => {},
+            interrupt: () => {},
+            simulateSpeech: () => {},
+            clearError: () => {},
+          }}
+        />
+      </>,
+    );
+    const link = await screen.findByRole("button", { name: "Allrecipes Search" });
+    expect(link.getAttribute("data-streamdown")).toBe("link");
+    expect(screen.getByText("Voice").getAttribute("title")).toBe("From a live voice call");
+    expect(screen.getByText("Posting to chat…")).toBeTruthy();
+  });
+
+  it("opens Streamdown's link safety confirmation dialog showing the full URL instead of navigating immediately", async () => {
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    try {
+      const bots = new Map<string, Bot>([[atlas.id, atlas]]);
+      const destination = "https://www.allrecipes.com/search?q=pasta";
+      const stored: Message = {
+        id: "m_voice_safety",
+        conversationId: "c_atlas",
+        author: { type: "bot", botId: atlas.id },
+        role: "assistant",
+        parts: [{ type: "text", text: `Open [Pasta Recipes](${destination}) for details.` }],
+        meta: { voice: true },
+        createdAt: Date.UTC(2026, 10, 25, 10, 42),
+      };
+      const chatMsg = toChatMessage(stored);
+      renderWithProviders(
+        <MessageView
+          message={chatMsg}
+          author={resolveAuthor(chatMsg, bots, atlas.id)}
+          bots={bots}
+        />,
+      );
+
+      const link = await screen.findByRole("button", { name: "Pasta Recipes" });
+      await userEvent.click(link);
+
+      expect(openSpy).not.toHaveBeenCalled();
+      const modal = document.querySelector('[data-streamdown="link-safety-modal"]');
+      expect(modal).toBeTruthy();
+      expect(within(modal as HTMLElement).getByText("Open external link?")).toBeTruthy();
+      expect(within(modal as HTMLElement).getByText(destination)).toBeTruthy();
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it("does not render executable javascript: links in voice-posted messages", async () => {
+    const bots = new Map<string, Bot>([[atlas.id, atlas]]);
+    const stored: Message = {
+      id: "m_voice_xss",
+      conversationId: "c_atlas",
+      author: { type: "bot", botId: atlas.id },
+      role: "assistant",
+      parts: [{ type: "text", text: "Check [Click me](javascript:alert(1)) now." }],
+      meta: { voice: true },
+      createdAt: Date.UTC(2026, 10, 25, 10, 42),
+    };
+    const chatMsg = toChatMessage(stored);
+    const { container } = renderWithProviders(
+      <MessageView
+        message={chatMsg}
+        author={resolveAuthor(chatMsg, bots, atlas.id)}
+        bots={bots}
+      />,
+    );
+
+    await screen.findByText(/Check/);
+    expect(container.querySelector('a[href^="javascript:" i]')).toBeNull();
+    expect(container.querySelector('button[data-streamdown="link"]')).toBeNull();
+  });
+
+  it("lists post_to_chat in KNOWN_TOOLS so approvals can disable it in voice", () => {
+    expect(KNOWN_TOOLS).toContainEqual({
+      name: "post_to_chat",
+      description: "Post links, code, or lists into chat during a voice call",
+    });
   });
 });

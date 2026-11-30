@@ -1,6 +1,6 @@
 import { Link } from "@tanstack/react-router";
 import { memo, useState, type ReactNode } from "react";
-import { Streamdown, defaultComponents, type Components } from "streamdown";
+import { Streamdown, defaultComponents, type Components, type LinkSafetyConfig } from "streamdown";
 import type { Bot, Conversation } from "@botyard/core";
 import { clockTime } from "../../lib/format.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
@@ -105,7 +105,7 @@ function HandoffNote({ result, text, bots, at }: { result: HandoffResult; text: 
       </header>
       {result.ok ? (
         <div className="md text-[14px]">
-          <Streamdown components={markdownComponents} mode="static" controls={false} lineNumbers={false}>
+          <Streamdown components={markdownComponents} mode="static" controls={false} lineNumbers={false} linkSafety={markdownLinkSafety}>
             {reply}
           </Streamdown>
         </div>
@@ -321,7 +321,7 @@ function VoiceMarker({ reportedBy }: { reportedBy?: string }) {
   return (
     <span
       className="inline-flex items-center gap-1 text-[12px] text-subtle"
-      title={reportedBy ? `Transcribed from ${reportedBy}'s live voice call` : "Transcribed from a live voice call"}
+      title={reportedBy ? `From ${reportedBy}'s live voice call` : "From a live voice call"}
     >
       <Icon.Mic size={12} />
       {reportedBy ? `Voice · via ${reportedBy}` : "Voice"}
@@ -420,6 +420,9 @@ const markdownComponents: Components = {
   img: ({ src, alt }) => <SafeImage src={src} alt={alt} className="max-h-[320px] max-w-full rounded-panel border border-line" />,
 };
 
+/** Pinned explicitly so Streamdown's link safety confirmation cannot silently disable on a future upgrade. */
+const markdownLinkSafety: LinkSafetyConfig = { enabled: true };
+
 function PartView({
   part,
   ctx,
@@ -440,7 +443,7 @@ function PartView({
       if (!part.text) return null;
       return (
         <div className="md">
-          <Streamdown components={markdownComponents} mode={streaming ? "streaming" : "static"} isAnimating={streaming} controls={false} lineNumbers={false}>
+          <Streamdown components={markdownComponents} mode={streaming ? "streaming" : "static"} isAnimating={streaming} controls={false} lineNumbers={false} linkSafety={markdownLinkSafety}>
             {part.text}
           </Streamdown>
         </div>

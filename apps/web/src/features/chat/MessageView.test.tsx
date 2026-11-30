@@ -425,6 +425,38 @@ it("renders inert markdown without script elements or javascript links", async (
   expect(view.container.querySelector('a[href^="javascript:" i]')).toBeNull();
 });
 
+it("confirms external markdown links in bot replies and handoff notes before opening them", async () => {
+  const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+  try {
+    const botUrl = "https://docs.example/guide?ref=bot";
+    const first = show(botMessage([{ type: "text", text: `Read [the guide](${botUrl}).` }]));
+    await userEvent.click(await screen.findByRole("button", { name: "the guide" }));
+    expect(openSpy).not.toHaveBeenCalled();
+    const botModal = document.querySelector('[data-streamdown="link-safety-modal"]') as HTMLElement | null;
+    expect(botModal).toBeTruthy();
+    expect(within(botModal!).getByText(botUrl)).toBeTruthy();
+    first.unmount();
+
+    const handoffUrl = "https://status.example/deploy/42";
+    show({
+      id: "n_link",
+      role: "system",
+      parts: [
+        { type: "text", text: `Botyard passed it on. Juno replied:\n\nSee [deploy 42](${handoffUrl}).` },
+        { type: "data-botyard-handoff-result", data: { for: "m1", botId: "b_juno", ok: true } },
+      ] as unknown as ChatPart[],
+      metadata: { author: { type: "system" }, createdAt: Date.UTC(2026, 10, 25, 10, 42) },
+    });
+    await userEvent.click(await screen.findByRole("button", { name: "deploy 42" }));
+    expect(openSpy).not.toHaveBeenCalled();
+    const handoffModal = document.querySelector('[data-streamdown="link-safety-modal"]') as HTMLElement | null;
+    expect(handoffModal).toBeTruthy();
+    expect(within(handoffModal!).getByText(handoffUrl)).toBeTruthy();
+  } finally {
+    openSpy.mockRestore();
+  }
+});
+
 it.each([true, false])("copies only the text parts and reports the clipboard result (success=%s)", async (success) => {
   const write = vi.spyOn(navigator.clipboard, "writeText");
   if (success) write.mockResolvedValue(undefined);
