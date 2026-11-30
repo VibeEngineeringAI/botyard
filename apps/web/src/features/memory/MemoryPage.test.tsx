@@ -247,6 +247,72 @@ describe("MemoryPage", () => {
   });
 });
 
+describe("MemoryPage ways back", () => {
+  it("opens the chat with the bot whose memory is shown, and links to its details", async () => {
+    const server = mockApi({
+      "GET /api/bots": () => ({ items: [atlas] }),
+      "GET /api/memory/bots/bot_atlas": () => listBody([], true),
+      "POST /api/conversations": () => ({ id: "conv_7", kind: "direct", botIds: ["bot_atlas"], ownerId: testAdmin.id, createdAt: 1, updatedAt: 1 }),
+    });
+    const { router } = renderWithProviders(<MemoryPage />, undefined, { viewer: testAdmin, path: "/memory?scope=bot&botId=bot_atlas" });
+
+    expect((await screen.findByRole("link", { name: "Bot details" })).getAttribute("href")).toBe("/chats/bots/bot_atlas");
+    await userEvent.click(screen.getByRole("button", { name: "Open chat with Atlas" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/chats/conv_7"));
+    expect(server.writes()).toEqual([{ method: "POST", path: "/api/conversations", body: { kind: "direct", botIds: ["bot_atlas"] } }]);
+  });
+
+  it("says why the chat could not be opened and stays on the page", async () => {
+    mockApi({
+      "GET /api/bots": () => ({ items: [atlas] }),
+      "GET /api/memory/bots/bot_atlas": () => listBody([], true),
+      "POST /api/conversations": () => apiError(503, "unavailable", "The chat store is offline."),
+    });
+    const { router } = renderWithProviders(<MemoryPage />, undefined, { viewer: testAdmin, path: "/memory?scope=bot&botId=bot_atlas" });
+    await userEvent.click(await screen.findByRole("button", { name: "Open chat with Atlas" }));
+    expect(await screen.findByText("The chat store is offline.")).toBeTruthy();
+    expect(router.state.location.pathname).toBe("/memory");
+  });
+
+  it("offers no chat for an archived bot, only its details", async () => {
+    const archivedAtlas: Bot = { ...atlas, archived: { at: 100, by: testAdmin.id, byName: "Admin", purgeAt: 1000 } };
+    mockApi({
+      "GET /api/bots": () => ({ items: [archivedAtlas] }),
+      "GET /api/memory/bots/bot_atlas": () => listBody([], false),
+    });
+    renderWithProviders(<MemoryPage />, undefined, { viewer: testAdmin, path: "/memory?scope=bot&botId=bot_atlas" });
+    expect(await screen.findByRole("link", { name: "Bot details" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Open chat/ })).toBeNull();
+  });
+
+  it("goes back to where Memory was opened from, even after switching scope", async () => {
+    mockApi({
+      "GET /api/bots": () => ({ items: [atlas] }),
+      "GET /api/memory/bots/bot_atlas": () => listBody([], true),
+      "GET /api/memory/user": () => listBody([sampleUserEntry], true),
+    });
+    const { router } = renderWithProviders(<MemoryPage />, undefined, { viewer: testAdmin, path: "/chats/conv_42" });
+    await router.navigate({ to: "/memory", search: { scope: "bot", botId: "bot_atlas" } } as never);
+
+    await screen.findByRole("button", { name: "Back" });
+    await userEvent.click(screen.getByRole("tab", { name: "My memory" }));
+    expect(await screen.findByText("Preferred tone")).toBeTruthy();
+
+    await userEvent.click(screen.getByRole("button", { name: "Back" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/chats/conv_42"));
+  });
+
+  it("shows no Back when Memory is the first page opened", async () => {
+    mockApi({
+      "GET /api/bots": () => ({ items: [atlas] }),
+      "GET /api/memory/user": () => listBody([sampleUserEntry], true),
+    });
+    renderWithProviders(<MemoryPage />, undefined, { viewer: testMember, path: "/memory" });
+    expect(await screen.findByText("Preferred tone")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+  });
+});
+
 describe("parseMemorySlashCommand & validateTagsInput", () => {
   it("parses /memory commands with quotes, tags, aliases, and //memory escape", () => {
     expect(parseMemorySlashCommand("hello")).toBeNull();
