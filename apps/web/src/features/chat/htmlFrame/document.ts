@@ -51,9 +51,9 @@ const TOKENS: Record<FrameTheme, Record<string, string>> = {
   },
 };
 
-/** The colour behind a page in the chat, for a picture of it. */
-export function frameBackground(theme: FrameTheme): string {
-  return TOKENS[theme].background!;
+/** The colours of a picture of a page: what is behind it in the chat, and the edge of the card it is drawn on. */
+export function frameColors(theme: FrameTheme): { background: string; border: string } {
+  return { background: TOKENS[theme].background!, border: TOKENS[theme].border! };
 }
 
 function baseStyles(theme: FrameTheme): string {

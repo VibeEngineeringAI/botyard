@@ -195,7 +195,7 @@ describe("HtmlFrame", () => {
     await userEvent.click(screen.getByRole("menuitem", { name: "Copy image" }));
     expect(shot.copy).toHaveBeenCalledTimes(1);
     expect(shot.copy.mock.calls[0]![0]).toBeInstanceOf(Promise);
-    expect(shot.png).toHaveBeenCalledWith(built.doc, expect.objectContaining({ height: 312, background: expect.stringMatching(/^#/) }));
+    expect(shot.png).toHaveBeenCalledWith(built.doc, expect.objectContaining({ height: 312, background: expect.stringMatching(/^#/), border: expect.stringMatching(/^#/) }));
     await waitFor(() => expect(screen.getByText("Image copied.")).toBeTruthy());
   });
 
