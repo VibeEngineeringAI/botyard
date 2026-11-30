@@ -304,6 +304,7 @@ describe("sessions", () => {
     expect(instructions).toContain("You help with travel.");
     expect(instructions).toContain("Warm and upbeat.");
     expect(instructions).toContain("Plan a trip to Lisbon.");
+    expect(instructions).toContain("you can use only the tools you were given here");
   });
 
   it("are only for people in the conversation, and only their own", async () => {

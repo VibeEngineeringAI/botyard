@@ -144,7 +144,12 @@ async function instructionsFor(ctx: AppContext, bot: Bot, conversation: Conversa
   const callRules =
     `You are in a live voice call with ${viewer.name}. Speak naturally and keep answers short, as in conversation. ` +
     "Do not read out links, code or long lists; offer to put them in the text chat instead. " +
-    "If a tool says an action needs approval in text chat, tell the person so.";
+    "If a tool says an action needs approval in text chat, tell the person so. " +
+    // Seen live: with only the chat history to go on, a realtime model said it had retried adding a tool
+    // server and repeated the old error, although no such tool exists in a call.
+    "In this call you can use only the tools you were given here. Anything else the text chat can do, " +
+    "such as adding or using tool servers, installing integrations or sending files, is not available: " +
+    "say it needs the text chat, and never say you tried it or describe a result you did not get from a tool.";
 
   const history = await recentMessages(ctx, conversation.id, HISTORY_MESSAGES);
   const names = new Map((await listBots(ctx)).map((b) => [b.id, b.name]));

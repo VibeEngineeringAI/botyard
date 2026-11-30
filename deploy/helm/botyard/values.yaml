@@ -212,6 +212,23 @@ computers:
 seed: true              # create the built-in demo model provider on first start
 sampleBots: false       # with seed, also create four sample bots (Atlas, Juno, Pike, Wren) on first start
 registries: []          # extra marketplace registries (https URLs)
+# Hosts, addresses or CIDR ranges (BOTYARD_MCP_ALLOW) that tool servers from a registry or added in
+# chat may use although they are private or plain http. Without it they must be public https.
+# Tailscale: every device on your tailnet, by its MagicDNS name (list both, since names resolve
+# to both families):
+#   mcpAllow: ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
+# In-cluster: a Service name, e.g. my-mcp.my-namespace.svc.cluster.local
+mcpAllow: []
+# Items added to the built-in Marketplace catalog, each mounted as catalog/<id>/item.json. They
+# count as built-in: their tool server addresses are not checked against mcpAllow, and anyone
+# who may install built-in items can install them. Give `item` (written to a ConfigMap by the
+# chart) or `configMap` (an existing ConfigMap in this namespace with the key item.json):
+#   catalogItems:
+#     - id: kubernetes-mcp
+#       configMap: kubernetes-mcp-catalog
+#     - id: team-wiki
+#       item: { id: team-wiki, type: mcp, name: Team wiki, ... }
+catalogItems: []
 
 server:
   # Computers live in the server pod (unless runner.enabled) and requests for a computer on

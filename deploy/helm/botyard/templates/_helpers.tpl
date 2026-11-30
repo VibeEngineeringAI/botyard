@@ -427,3 +427,40 @@ password: the secret key, 48 random characters unless set by hand, is hashed in 
 {{- define "botyard.secretChecksum" -}}
 {{- printf "%s\n%s" (include "botyard.secretKey" .) (include "botyard.secretData" .) | sha256sum -}}
 {{- end -}}
+
+{{/*
+catalogItems entry checks and names. Called with (list $ entry).
+The ConfigMap is the chart's own (<fullname>-catalog-<id>) for `item`, or the one named by `configMap`.
+The volume takes the ConfigMap's name, so a ConfigMap first mounted by hand keeps its volume.
+*/}}
+{{- define "botyard.catalogEntry" -}}
+{{- $entry := index . 1 -}}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9-]{1,62}$" (toString $entry.id)) -}}
+{{- fail (printf "catalogItems: id %q must be lowercase letters, digits and dashes (2-63 characters)" (toString $entry.id)) -}}
+{{- end -}}
+{{- if eq (empty $entry.item) (empty $entry.configMap) -}}
+{{- fail (printf "catalogItems: %s needs exactly one of item or configMap" $entry.id) -}}
+{{- end -}}
+{{- if and $entry.item $entry.item.id (ne (toString $entry.item.id) (toString $entry.id)) -}}
+{{- fail (printf "catalogItems: %s has item.id %q; they must match" $entry.id (toString $entry.item.id)) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "botyard.catalogConfigMap" -}}
+{{- $root := index . 0 -}}
+{{- $entry := index . 1 -}}
+{{- include "botyard.catalogEntry" . -}}
+{{- if $entry.configMap -}}
+{{- $entry.configMap -}}
+{{- else -}}
+{{- printf "%s-catalog-%s" (include "botyard.fullname" $root) $entry.id | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "botyard.catalogVolume" -}}
+{{- $name := include "botyard.catalogConfigMap" . -}}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $name) -}}
+{{- fail (printf "catalogItems: ConfigMap name %q must be a DNS label (no dots, at most 63 characters)" $name) -}}
+{{- end -}}
+{{- $name -}}
+{{- end -}}
