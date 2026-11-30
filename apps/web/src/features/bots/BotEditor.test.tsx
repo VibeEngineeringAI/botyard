@@ -376,32 +376,145 @@ describe("BotEditor", () => {
     expect(server.calls.some((c) => c.path.startsWith("/api/providers") || c.path.startsWith("/api/models"))).toBe(false);
   });
 
-  it("shows what a bot is for instead of a prompt, and lets its manager start setup again", async () => {
+  it("reconciles copy with server auto-rewrite flag, lets managers inspect/edit standing instructions, and lets them restart setup", async () => {
     const ready: Bot = { ...atlas, instructions: "You research things carefully.", setup: { state: "ready", purpose: "Researches questions and cites sources.", revision: 2, source: "setup", updatedAt: 1_700_000_000_000 } };
-    const server = mockApi({ "POST /api/bots/bot_atlas/setup/restart": () => ({ ...ready, instructions: "", setup: { state: "pending", purpose: "", revision: 2 }, updatedAt: 9 }) });
+    const server = mockApi({
+      "GET /api/features": () => ({ autoRewriteInstructions: false, memory: true }),
+      "PATCH /api/bots/bot_atlas": (body) => ({
+        ...ready,
+        instructions: (body as { instructions?: string }).instructions ?? ready.instructions,
+        setup: {
+          ...ready.setup!,
+          purpose: (body as { purpose?: string }).purpose ?? ready.setup!.purpose,
+          revision: 3,
+          source: "admin",
+          updatedAt: 1_700_000_001_000,
+        },
+        updatedAt: 10,
+      }),
+      "POST /api/bots/bot_atlas/setup/restart": () => ({ ...ready, instructions: "", setup: { state: "pending", purpose: "", revision: 3 }, updatedAt: 11 }),
+    });
     renderEditor(ready);
     const card = await screen.findByRole("region", { name: "What it does" });
     expect(within(card).getByText("Researches questions and cites sources.")).toBeTruthy();
-    expect(within(card).getByText(/Nobody writes a bot.s instructions by hand/)).toBeTruthy();
-    // Admins can read what Botyard wrote; there is nothing to type into.
+    // Honest copy when automatic chat rewrites are off (the server default).
+    expect(await within(card).findByText(/Automatic instruction updates from chat are off on this server/)).toBeTruthy();
     expect(within(card).getByText("You research things carefully.")).toBeTruthy();
-    expect(screen.queryByRole("textbox", { name: /instructions|prompt/i })).toBeNull();
+    expect(within(card).getByRole("link", { name: "Manage bot memory" }).getAttribute("href")).toContain("/memory");
+
+    // Manager can directly edit standing instructions and public summary.
+    await userEvent.click(within(card).getByRole("button", { name: "Edit instructions" }));
+    const box = within(card).getByRole("textbox", { name: "Standing instructions" });
+    await userEvent.clear(box);
+    await userEvent.type(box, "Always verify sources twice.");
+    const summaryBox = within(card).getByRole("textbox", { name: "Public summary" });
+    await userEvent.clear(summaryBox);
+    await userEvent.type(summaryBox, "Verifies research twice.");
+    await userEvent.click(within(card).getByRole("button", { name: "Save instructions" }));
+    await waitFor(() =>
+      expect(server.writes()).toContainEqual({
+        method: "PATCH",
+        path: "/api/bots/bot_atlas",
+        body: { instructions: "Always verify sources twice.", purpose: "Verifies research twice.", ifSetupRevision: 2 },
+      }),
+    );
+    expect(await screen.findByText("Instructions saved.")).toBeTruthy();
+
     await userEvent.click(within(card).getByRole("button", { name: "Start setup again" }));
-    expect(server.writes()).toEqual([]);
     await userEvent.click(within(card).getByRole("button", { name: "Start again" }));
-    await waitFor(() => expect(server.writes().map((w) => w.path)).toEqual(["/api/bots/bot_atlas/setup/restart"]));
+    await waitFor(() => expect(server.writes().at(-1)?.path).toBe("/api/bots/bot_atlas/setup/restart"));
     expect(await within(card).findByText("Setting up")).toBeTruthy();
     expect(within(card).getByText(/hasn.t been told what it.s for yet/)).toBeTruthy();
   });
 
-  it("does not show members the instructions, and offers no restart to someone who cannot manage the bot", async () => {
-    mockApi({});
+  it("reflects enabled auto-rewrite flag and lets a member creator edit their own bot's standing instructions", async () => {
+    const owned: Bot = {
+      ...juno,
+      routing: undefined,
+      createdBy: testMember.id,
+      instructions: "Keep notes crisp.",
+      setup: { state: "ready", purpose: "Takes crisp notes.", revision: 1, source: "setup" },
+    };
+    const server = mockApi({
+      "GET /api/features": () => ({ autoRewriteInstructions: true, memory: true }),
+      "PATCH /api/bots/bot_juno": (body) => ({
+        ...owned,
+        instructions: (body as { instructions?: string }).instructions ?? owned.instructions,
+        setup: { ...owned.setup!, revision: 2, source: "manager" },
+        updatedAt: 20,
+      }),
+    });
+    renderWithProviders(<BotEditor bot={owned} providers={[]} bots={[owned]} />, undefined, { viewer: testMember });
+    const card = await screen.findByRole("region", { name: "What it does" });
+    expect(await within(card).findByText(/automatic chat reviews are on for this server/i)).toBeTruthy();
+    expect(within(card).getByText("Keep notes crisp.")).toBeTruthy();
+    await userEvent.click(within(card).getByRole("button", { name: "Edit instructions" }));
+    const box = within(card).getByRole("textbox", { name: "Standing instructions" });
+    await userEvent.clear(box);
+    await userEvent.type(box, "Keep notes in bullets.");
+    await userEvent.click(within(card).getByRole("button", { name: "Save instructions" }));
+    await waitFor(() =>
+      expect(server.writes()).toContainEqual({
+        method: "PATCH",
+        path: "/api/bots/bot_juno",
+        body: { instructions: "Keep notes in bullets.", purpose: "Takes crisp notes.", ifSetupRevision: 1 },
+      }),
+    );
+  });
+
+  it("keeps unsaved instruction drafts open when saving another bot field and shows archived copy for managers", async () => {
+    const owned: Bot = {
+      ...juno,
+      routing: undefined,
+      createdBy: testMember.id,
+      instructions: "Keep notes crisp.",
+      setup: { state: "ready", purpose: "Takes crisp notes.", revision: 1, source: "setup" },
+    };
+    mockApi({
+      "GET /api/features": () => apiError(503, "unavailable", "Features endpoint unavailable."),
+      "PATCH /api/bots/bot_juno": (body) => ({ ...owned, ...(body as object), updatedAt: 99 }),
+    });
+    renderWithProviders(<BotEditor bot={owned} providers={[]} bots={[owned]} />, undefined, { viewer: testMember });
+    const card = await screen.findByRole("region", { name: "What it does" });
+    // Failed /api/features renders neutral copy + retry, never falsely asserting auto-rewrite is off.
+    expect(await within(card).findByRole("button", { name: "Retry server capability check" })).toBeTruthy();
+    expect(within(card).queryByText(/Automatic instruction updates from chat are off/i)).toBeNull();
+
+    await userEvent.click(within(card).getByRole("button", { name: "Edit instructions" }));
+    const box = within(card).getByRole("textbox", { name: "Standing instructions" });
+    await userEvent.type(box, " Unsaved draft.");
+    await userEvent.type(screen.getByRole("textbox", { name: "Role" }), " lead");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true));
+    // Saving the main form bumped bot.updatedAt, but the instructions draft is preserved!
+    expect((within(card).getByRole("textbox", { name: "Standing instructions" }) as HTMLTextAreaElement).value).toContain("Unsaved draft.");
+  });
+
+  it("shows an error alert when saving standing instructions fails", async () => {
+    const ready: Bot = { ...atlas, instructions: "Initial.", setup: { state: "ready", purpose: "Helps.", revision: 1 } };
+    mockApi({
+      "GET /api/features": () => ({ autoRewriteInstructions: false, memory: true }),
+      "PATCH /api/bots/bot_atlas": () => apiError(500, "server_error", "Could not save right now."),
+    });
+    renderEditor(ready);
+    const card = await screen.findByRole("region", { name: "What it does" });
+    await userEvent.click(within(card).getByRole("button", { name: "Edit instructions" }));
+    const box = within(card).getByRole("textbox", { name: "Standing instructions" });
+    await userEvent.type(box, " More.");
+    await userEvent.click(within(card).getByRole("button", { name: "Save instructions" }));
+    expect((await within(card).findByRole("alert")).textContent).toContain("Could not save right now.");
+  });
+
+  it("does not show non-manager members the instructions, and offers no edit or restart controls", async () => {
+    mockApi({ "GET /api/features": () => ({ autoRewriteInstructions: false, memory: true }) });
     const theirs: Bot = { ...juno, routing: undefined, createdBy: "someone_else", setup: { state: "ready", purpose: "Writes release notes.", revision: 1 } };
     renderWithProviders(<BotEditor bot={{ ...theirs, instructions: "SECRET-PROMPT" }} providers={[]} bots={[theirs]} />, undefined, { viewer: testMember });
     const card = await screen.findByRole("region", { name: "What it does" });
     expect(within(card).getByText("Writes release notes.")).toBeTruthy();
     expect(screen.queryByText("SECRET-PROMPT")).toBeNull();
+    expect(within(card).queryByRole("button", { name: "Edit instructions" })).toBeNull();
     expect(within(card).queryByRole("button", { name: "Start setup again" })).toBeNull();
+    expect(within(card).getByRole("link", { name: "View bot memory" })).toBeTruthy();
   });
 
   it("deletes after confirmation and opens the direct chat", async () => {

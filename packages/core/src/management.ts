@@ -496,6 +496,7 @@ export const ADMIN_ROUTES: readonly { methods: "*" | readonly string[]; pattern:
   { methods: ["PUT"], pattern: /^\/api\/coordinator\/policy$/ },
   { methods: ["POST"], pattern: /^\/api\/marketplace\/refresh$/ },
   { methods: ["PUT"], pattern: /^\/api\/conversations\/[^/]+\/tier$/ },
+  { methods: ["POST", "PATCH", "DELETE"], pattern: /^\/api\/memory\/workspace(\/|$)/ },
 ];
 
 export function isPublicRoute(path: string): boolean {

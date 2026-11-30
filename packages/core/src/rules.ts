@@ -25,6 +25,14 @@ export const DEFAULT_APPROVAL_TTL_MS = DEFAULT_APPROVAL_TTL_SECONDS * 1000;
 export const MAX_RUN_APPROVAL_PAUSES = 5;
 export const MAX_PENDING_APPROVALS_PER_ROUTINE = 5;
 
+/** Structured memory entry and per-scope quota bounds. */
+export const MAX_MEMORY_TITLE_CHARS = 120;
+export const MAX_MEMORY_CONTENT_CHARS = 2_000;
+export const MAX_MEMORY_TAGS = 8;
+export const MAX_MEMORY_TAG_CHARS = 32;
+export const DEFAULT_MEMORY_MAX_ENTRIES = 100;
+export const DEFAULT_MEMORY_MAX_BYTES = 128 * 1024;
+
 /** Deterministic JSON serialization with sorted object keys and undefined properties omitted. */
 export function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
@@ -60,15 +68,24 @@ export const TIERED_TASKS: readonly (typeof TASK_KINDS)[number][] = ["chat", "to
 
 export const COMPLEXITY_ORDER: readonly ComplexityTier[] = ["simple", "standard", "complex"];
 
-/** A bot as a member sees it: no routing, no policy. */
+/** A bot as a non-manager member sees it: no routing, no policy, no instructions. */
 export type MemberBot = Omit<Bot, "routing" | "modelPolicyId" | "pinnedTier" | "instructions">;
+
+/** A bot as its creator (when a member) sees it: no model or policy fields, but standing instructions stay readable and editable. */
+export type MemberManagedBot = Omit<Bot, "routing" | "modelPolicyId" | "pinnedTier">;
 
 const MEMBER_HIDDEN_META = ["provider", "model", "fellBack", "inputTokens", "cacheReadTokens", "outputTokens", "routingId"] as const;
 
-/** Removes everything a member must not learn about models from a bot, and its instructions (nobody edits those by hand). */
+/** Removes everything a member must not learn about models from a bot, and its instructions (for non-managers). */
 export function forMemberBot<B extends Bot>(bot: B): MemberBot {
   const { routing: _routing, modelPolicyId: _policy, pinnedTier: _tier, instructions: _instructions, ...rest } = bot as B & { modelPolicyId?: unknown; pinnedTier?: unknown };
   return rest as unknown as MemberBot;
+}
+
+/** Removes model and routing fields from a bot while keeping standing instructions for its creator. */
+export function forMemberManagedBot<B extends Bot>(bot: B): MemberManagedBot {
+  const { routing: _routing, modelPolicyId: _policy, pinnedTier: _tier, ...rest } = bot as B & { modelPolicyId?: unknown; pinnedTier?: unknown };
+  return rest as unknown as MemberManagedBot;
 }
 
 /** A conversation as a member sees it: without the routing state an admin may have pinned. */

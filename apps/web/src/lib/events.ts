@@ -19,6 +19,7 @@ import { api, ApiError, authedFetch, type List } from "./api.ts";
 import { apiUrl, captureSession } from "./connection.ts";
 import { clearInboxUnread, refreshInbox } from "../features/chat/inbox.ts";
 import { refreshHistory } from "./history.ts";
+import { memoryQk } from "./memory.ts";
 import { qk } from "./queryKeys.ts";
 import { endSession } from "./session.ts";
 
@@ -264,6 +265,9 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
     case "install.changed":
       queueInvalidation(client, qk.marketplace.all);
       queueInvalidation(client, qk.bots.capabilitiesAll);
+      return;
+    case "memory.changed":
+      queueInvalidation(client, memoryQk.lists);
       return;
   }
 }

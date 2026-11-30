@@ -21,6 +21,7 @@
  *   GET    /api/health                               -> Health
  *   GET    /api/health/live                          -> Health
  *   GET    /api/health/ready                         -> Health
+ *   GET    /api/features                             -> WorkspaceFeatures
  *   GET    /api/settings                             -> SettingsView                      [admin]
  *   POST   /api/settings/storage/test                -> StorageTestResult                 [admin]
  *   GET    /api/events                               -> text/event-stream of WorkspaceEvent (`data: <json>`); named events `ready`, `ping`,
@@ -245,6 +246,26 @@
  *   DELETE /api/notifications/channels/:id           -> { ok: true }
  *   POST   /api/notifications/channels/:id/test      -> { ok: boolean, message: string }
  *   GET    /api/notifications/vapid-key              -> { publicKey: string }
+ *
+ * [memory]   (layered structured memory: user is private to caller, bot is readable by all & editable by bot manager, workspace is readable by all & editable by admins)
+ *   GET    /api/memory/user                          -> MemoryListResponse                (?q=, ?tag=, ?pinned=1, ?limit=)
+ *   POST   /api/memory/user          MemoryEntryInput -> MemoryEntry                      (201; 507 `quota_exceeded`)
+ *   GET    /api/memory/user/:id                      -> MemoryEntry
+ *   PATCH  /api/memory/user/:id      MemoryEntryPatch -> MemoryEntry                      (412 `precondition_failed` when `ifRevision` differs)
+ *   DELETE /api/memory/user/:id                      -> { ok: true }                      (?ifRevision=, 412 `precondition_failed`)
+ *   GET    /api/memory/bots/:botId                   -> MemoryListResponse                (?q=, ?tag=, ?pinned=1, ?limit=)
+ *   POST   /api/memory/bots/:botId   MemoryEntryInput -> MemoryEntry                      (bot creator or admin; 403 `not_owner`, 409 `archived`)
+ *   GET    /api/memory/bots/:botId/:id               -> MemoryEntry
+ *   PATCH  /api/memory/bots/:botId/:id MemoryEntryPatch -> MemoryEntry                    (bot creator or admin; 403 `not_owner`, 409 `archived`)
+ *   DELETE /api/memory/bots/:botId/:id               -> { ok: true }                      (?ifRevision=; bot creator or admin; 403 `not_owner`, 409 `archived`)
+ *   GET    /api/memory/workspace                     -> MemoryListResponse                (?q=, ?tag=, ?pinned=1, ?limit=)
+ *   POST   /api/memory/workspace     MemoryEntryInput -> MemoryEntry                      [admin]
+ *   GET    /api/memory/workspace/:id                 -> MemoryEntry
+ *   PATCH  /api/memory/workspace/:id MemoryEntryPatch -> MemoryEntry                      [admin]
+ *   DELETE /api/memory/workspace/:id                 -> { ok: true }                      (?ifRevision=) [admin]
+ *   A PATCH that only pins or unpins keeps the entry's `source`; changing title, content or tags makes it `manual` by the caller.
+ *   Bot and workspace entries come back without `source.userId` / `source.conversationId` unless the caller is an admin,
+ *   the person the entry came from, or (bot memory) the bot's manager.
  */
 import { z } from "zod";
 import {
@@ -252,6 +273,7 @@ import {
   Conversation,
   LibraryFile,
   MarketplaceItem,
+  MemoryEntry,
   NotificationChannelKind,
   NotificationWebhookFormat,
   Provider,
@@ -259,6 +281,7 @@ import {
   WebhookEndpoint,
   type PublicInstall,
 } from "./domain.ts";
+import type { MemoryUsage } from "./services.ts";
 
 export interface ApiError {
   error: { code: string; message: string };
@@ -291,6 +314,14 @@ export interface SettingsView {
   storage: { documents: string; objects: string; drivers: StorageDriverView[] };
 }
 
+/** Non-secret server feature flags readable by any signed-in user. */
+export interface WorkspaceFeatures {
+  /** Whether periodic chat reviews automatically rewrite bot instructions (`BOTYARD_REVIEW_REWRITE_INSTRUCTIONS=1`). */
+  autoRewriteInstructions: boolean;
+  /** Whether structured memory routes and tools are enabled on this server. */
+  memory: boolean;
+}
+
 export interface StorageTestResult {
   documents: { ok: boolean; message: string; latencyMs: number };
   objects: { ok: boolean; message: string; latencyMs: number };
@@ -305,8 +336,8 @@ export const ProviderPatch = ProviderInput.partial().extend({ apiKey: z.string()
 export type ProviderPatch = z.infer<typeof ProviderPatch>;
 
 /**
- * `instructions` is accepted from admins only (scripts and seeding); a member who sends it gets 403
- * `forbidden_field`. A bot created without instructions starts in setup (`setup.state: "pending"`).
+ * `instructions` is accepted from the bot's manager (its creator or an admin).
+ * A bot created without instructions starts in setup (`setup.state: "pending"`).
  */
 export const BotInput = Bot.omit({ id: true, createdAt: true, updatedAt: true, setup: true, archived: true }).partial({
   role: true,
@@ -326,11 +357,15 @@ export type BotRestore = z.input<typeof BotRestore>;
  * `connect` / `disconnect` add bots to `connectedBots` or remove them, applied to the stored list, so two
  * people editing at once cannot undo each other's change (a stale full `connectedBots` could reconnect a
  * bot someone just disconnected). Disconnecting wins when an id is in both.
+ * `purpose` updates `setup.purpose` (the 1-2 sentence public summary shown to everyone who uses the bot).
  */
 export const BotPatch = BotInput.partial().extend({
   routing: BotInput.shape.routing.nullable().optional(),
   modelPolicyId: z.string().nullable().optional(),
   pinnedTier: BotInput.shape.pinnedTier.nullable().optional(),
+  purpose: z.string().trim().max(400).optional(),
+  /** Optional CAS guard checked against `bot.setup?.revision ?? 0` (returns 412 `precondition_failed` on mismatch). */
+  ifSetupRevision: z.number().int().nonnegative().optional(),
   connect: z.array(z.string()).optional(),
   disconnect: z.array(z.string()).optional(),
 });
@@ -574,6 +609,33 @@ export interface LibraryUsage {
   maxFileBytes: number;
   /** Days an unpinned file is kept. */
   retentionDays: number;
+}
+
+/** `MemoryEntry.tags` without its `[]` default: in a request, tags that were not sent must stay absent, not become "no tags". */
+const MemoryTagsInput = MemoryEntry.shape.tags.unwrap().optional();
+
+export const MemoryEntryInput = z.object({
+  title: MemoryEntry.shape.title,
+  content: MemoryEntry.shape.content,
+  tags: MemoryTagsInput,
+  pinned: z.boolean().optional(),
+});
+export type MemoryEntryInput = z.input<typeof MemoryEntryInput>;
+
+export const MemoryEntryPatch = z.object({
+  title: MemoryEntry.shape.title.optional(),
+  content: MemoryEntry.shape.content.optional(),
+  tags: MemoryTagsInput,
+  pinned: z.boolean().optional(),
+  /** Optimistic concurrency guard: if the stored entry's revision differs, returns 412 `precondition_failed`. */
+  ifRevision: z.number().int().min(1).optional(),
+});
+export type MemoryEntryPatch = z.input<typeof MemoryEntryPatch>;
+
+export interface MemoryListResponse {
+  items: MemoryEntry[];
+  usage: MemoryUsage;
+  canEdit: boolean;
 }
 
 /** Who added a tool server from a chat (items with `source: "workspace:chat"`). */

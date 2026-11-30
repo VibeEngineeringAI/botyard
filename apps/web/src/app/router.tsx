@@ -6,6 +6,7 @@
 import { createRootRoute, createRoute, createRouter, createHashHistory, createBrowserHistory, redirect } from "@tanstack/react-router";
 import { Shell } from "./Shell.tsx";
 import { parseBrowseSearch, parseItemSearch } from "../features/marketplace/logic.ts";
+import { parseMemorySearch } from "../features/memory/logic.ts";
 import { parseUsageSearch } from "../features/usage/logic.ts";
 import { AppRoot } from "../features/auth/AuthGate.tsx";
 import { SignInPage, parseSignInSearch } from "../features/auth/SignInPage.tsx";
@@ -26,6 +27,7 @@ const ArchivedIndex = lazyPage(() => import("../features/bots/ArchivedBots.tsx")
 const ComputersPage = lazyPage(() => import("../features/computers/ComputersPage.tsx"), "ComputersPage");
 const ApprovalsPage = lazyPage(() => import("../features/approvals/ApprovalsPage.tsx"), "ApprovalsPage");
 const LibraryPage = lazyPage(() => import("../features/library/LibraryPage.tsx"), "LibraryPage");
+const MemoryPage = lazyPage(() => import("../features/memory/MemoryPage.tsx"), "MemoryPage");
 const RoutinesPage = lazyPage(() => import("../features/routines/RoutinesPage.tsx"), "RoutinesPage");
 const RoutinesIndex = lazyPage(() => import("../features/routines/RoutinesPage.tsx"), "RoutinesIndex");
 const NewRoutinePage = lazyPage(() => import("../features/routines/RoutineEditor.tsx"), "NewRoutinePage");
@@ -126,6 +128,7 @@ const oldBotRoute = createRoute({
 const computersRoute = createRoute({ getParentRoute: () => rootRoute, path: "/computers", component: ComputersPage });
 const approvalsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/approvals", component: ApprovalsPage });
 const libraryRoute = createRoute({ getParentRoute: () => rootRoute, path: "/library", component: LibraryPage });
+const memoryRoute = createRoute({ getParentRoute: () => rootRoute, path: "/memory", component: MemoryPage, validateSearch: parseMemorySearch });
 const routinesRoute = createRoute({ getParentRoute: () => rootRoute, path: "/routines", component: RoutinesPage });
 const routinesIndexRoute = createRoute({ getParentRoute: () => routinesRoute, path: "/", component: RoutinesIndex });
 const routineNewRoute = createRoute({ getParentRoute: () => routinesRoute, path: "new", component: NewRoutinePage });
@@ -170,6 +173,7 @@ const children = [
   computersRoute,
   approvalsRoute,
   libraryRoute,
+  memoryRoute,
   routinesRoute.addChildren([routinesIndexRoute, routineNewRoute, routineRoute]),
   webhooksRoute.addChildren([webhooksIndexRoute, webhookNewRoute, webhookRoute]),
   marketplaceRoute.addChildren([marketplaceIndexRoute, marketplaceItemRoute]),

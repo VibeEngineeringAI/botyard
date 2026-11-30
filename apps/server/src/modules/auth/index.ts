@@ -638,13 +638,16 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         return c.json({ ok: true });
       });
 
-      /** Runs the modules' hooks that stop what a person owns (routines, webhooks). One failing does not stop the others. */
+      /**
+       * Runs the modules' hooks that stop what a person owns (routines, webhooks) and, after a deletion, remove
+       * what was private to them (their memory). One failing does not stop the others.
+       */
       async function stopOwnedBy(userId: string, after: "disabling" | "deleting") {
         for (const hook of ctx.userDeletedHooks) {
           try {
-            await hook(userId);
+            await hook(userId, after);
           } catch (error) {
-            ctx.log("auth", `Cleanup after ${after} a user failed; their routines or webhooks may still be enabled.`, { error: String(error) });
+            ctx.log("auth", `Cleanup after ${after} a user failed; their routines or webhooks may still be enabled, or some of their data may remain.`, { userId, error: String(error) });
           }
         }
       }

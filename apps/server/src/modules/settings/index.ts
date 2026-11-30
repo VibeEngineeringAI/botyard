@@ -11,6 +11,7 @@ import {
   type StoragePlugin,
   type Viewer,
   type WorkspaceEvent,
+  type WorkspaceFeatures,
 } from "@botyard/core";
 import { HttpError, type AppContext, type ServerModule } from "../../context.ts";
 import { isParticipant, optionalViewer, sessionIdOf, viewerOf } from "../../lib/auth.ts";
@@ -148,6 +149,8 @@ export function eventFilter(ctx: AppContext, viewer: Viewer): (event: WorkspaceE
     }
     // A Library is private to its owner, admins included.
     if (event.type === "library.changed") return event.ownerId === viewer.userId;
+    // User memory is strictly private to its owner (never delivered to other users or admins); bot & workspace memory are shared.
+    if (event.type === "memory.changed") return event.scope === "user" ? event.ownerId === viewer.userId : true;
     if (!CONVERSATION_EVENTS.has(event.type)) return true;
     const conversationId = (event as { conversationId: string }).conversationId;
     return safely(() => cache.get(`conv:${conversationId}`, viewerKey, async () => {
@@ -298,6 +301,15 @@ export function createSettingsModule(options: SettingsOptions = {}): ServerModul
         modules: ctx.modules,
       };
       return c.json(health, status);
+    });
+
+    // Signed-in feature flags (no secrets or admin routing details).
+    app.get("/api/features", (c) => {
+      const features: WorkspaceFeatures = {
+        autoRewriteInstructions: ctx.config.env.BOTYARD_REVIEW_REWRITE_INSTRUCTIONS === "1",
+        memory: Boolean(ctx.services.memory),
+      };
+      return c.json(features);
     });
 
     app.get("/api/settings", async (c) => {

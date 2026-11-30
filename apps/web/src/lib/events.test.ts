@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Computer, ComputerEvent } from "@botyard/core";
 import { applyEventToCache, dispatchWorkspaceEvent, readEventStream, resetWorkingBots, useWorkingBots } from "./events.ts";
 import { api } from "./api.ts";
+import { memoryQk } from "./memory.ts";
 import { qk } from "./queryKeys.ts";
 
 function streamOf(...chunks: string[]) {
@@ -112,6 +113,12 @@ describe("applyEventToCache", () => {
     const { client, keys } = setup();
     applyEventToCache(client, { type: "approval.changed", conversationId: "c1", userIds: ["u1"], pending: true });
     expect(keys()).toEqual([qk.approvals.list, qk.conversations.detail("c1"), qk.conversations.list]);
+  });
+
+  it("memory.changed invalidates memory lists globally", () => {
+    const { client, keys } = setup();
+    applyEventToCache(client, { type: "memory.changed", scope: "bot", botId: "bot_1", entryId: "mem_1" });
+    expect(keys()).toEqual([memoryQk.lists]);
   });
 
   it("computer.changed patches the state in place before refetching", () => {

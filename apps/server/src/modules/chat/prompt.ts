@@ -67,7 +67,7 @@ function firstRunInstructions(bot: Bot, mode: NonNullable<PromptInput["firstRun"
     "- Whenever the answers can be listed, ask with offer_choices and give two to five short options, your best guess first. The user can pick one or type their own answer.",
     "- If the user asks for something straight away, do it under your best guess first. Ask afterwards, or not at all if their request already told you enough.",
     "- As soon as you know enough, or the user wants to get going, call finish_setup with what you learned. Do not wait to be asked, and do not announce it first. Afterwards, tell the user in a sentence or two what you are now set up to do.",
-    "Never tell the user to write or edit instructions or a system prompt: there is no such screen. They set you up by talking to you.",
+    "They can set you up by talking to you here, or edit your standing instructions anytime in your bot details.",
   ];
 }
 
@@ -188,6 +188,11 @@ export function systemPrompt(input: PromptInput): string {
   if (input.toolNames.includes("show_html")) {
     lines.push("- show_html: show a chart, table, diagram or mockup as a page in the chat. Static HTML, CSS and inline SVG only: scripts and network requests do not work in it.");
   }
+  if (input.toolNames.includes("memory_list")) {
+    lines.push(
+      "- memory_list, memory_search, memory_write, memory_delete: structured cross-conversation memory in three scopes — `user` (private to the current user in direct chats), `bot` (standing facts/conventions for this bot), and `workspace` (shared workspace conventions). Use memory for lasting facts and preferences; never store passwords, API keys, tokens or other secrets. Check live memory with memory_search or memory_list when needed.",
+    );
+  }
   if (input.toolNames.includes("library_list")) lines.push(...libraryGuidance(input));
   const setup = ["create_skill", "create_routine", "create_webhook", "register_mcp_server", "install_marketplace_item"].filter((name) => input.toolNames.includes(name));
   if (setup.length) {
@@ -263,6 +268,19 @@ export function summaryMessage(checkpoint: { id: string; summary: string; messag
     checkpoint.summary.trim(),
   ].join("\n");
   return { id: `checkpoint-${checkpoint.id}`, role: "user", parts: [{ type: "text", text }] };
+}
+
+/**
+ * A boundary-scoped pinned-memory snapshot captured once at conversation start or at a compaction
+ * checkpoint. Stays byte-identical across turns so provider prompt caches remain warm.
+ */
+export function memorySnapshotMessage(boundary: string, snapshot: string): UIMessage {
+  const text = [
+    "[Botyard] Pinned memory snapshot (captured at conversation start or checkpoint; call memory_list or memory_search for live changes):",
+    "",
+    snapshot.trim(),
+  ].join("\n");
+  return { id: `memory-snapshot-${boundary}`, role: "user", parts: [{ type: "text", text }] };
 }
 
 type Part = Record<string, unknown>;

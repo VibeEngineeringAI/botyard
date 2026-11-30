@@ -249,6 +249,23 @@ describe("the bot's instructions", () => {
     expect((await conversationOf(id)).review!.last).toEqual({ instructions: 0.9, acted: ["instructions"] });
   });
 
+  it("are not rewritten over an edit the manager saved while the review was writing", async () => {
+    const { open, talk, review, model, bot } = await setup({ decide: { instructions: 0.9 }, oneShot: (system) => (isWriter(system) ? REVISED : "A title") });
+    const id = await open();
+    await talk(id, ["What is on the launch list?", "From now on, always answer in French.", "Merci", "And the date?"]);
+    const answer = model.doGenerate;
+    model.doGenerate = async (call) => {
+      if (isWriter(String(call.prompt.find((m) => m.role === "system")?.content ?? ""))) {
+        await h!.ctx.docs.put(keys.workspace, keys.bot(bot.id), { ...(await botOf(bot.id)), instructions: "Edited by hand.", setup: { state: "ready", purpose: "By hand.", revision: 2, source: "manager" } });
+      }
+      return answer(call);
+    };
+    await review(id);
+
+    expect(await botOf(bot.id)).toMatchObject({ instructions: "Edited by hand.", setup: { revision: 2, source: "manager", purpose: "By hand." } });
+    expect((await conversationOf(id)).review!.last).toEqual({ instructions: 0.9, acted: [] });
+  });
+
   it("are left alone below the threshold, so the cached prompt stays valid", async () => {
     const { open, talk, review, model, bot } = await setup({ decide: { instructions: 0.6 } });
     const id = await open();

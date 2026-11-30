@@ -22,6 +22,8 @@ import type {
   MarketplaceItem,
   MarketplaceItemType,
   McpSpec,
+  MemoryEntry,
+  MemorySource,
   Message,
   PendingActionKind,
   PendingApprovalCall,
@@ -616,6 +618,65 @@ export interface Library {
   /** The destinations this person may send to. */
   destinations(viewer: Viewer): PublicDestination[];
   send(viewer: Viewer, fileId: string, input: { destination: string; folder?: string; name?: string; signal?: AbortSignal }): Promise<LibrarySendResult>;
+}
+
+// --- Structured memory (implemented by the memory module) --------------------
+
+export type MemoryTarget =
+  | { scope: "user"; ownerId: string }
+  | { scope: "bot"; botId: string }
+  | { scope: "workspace" };
+
+export interface MemoryUsage {
+  entries: number;
+  maxEntries: number;
+  bytes: number;
+  maxBytes: number;
+}
+
+export interface MemoryService {
+  list(target: MemoryTarget, options?: { q?: string; tag?: string; pinnedOnly?: boolean; limit?: number }): Promise<MemoryEntry[]>;
+  get(target: MemoryTarget, entryId: string): Promise<MemoryEntry | null>;
+  usage(target: MemoryTarget): Promise<MemoryUsage>;
+  create(
+    target: MemoryTarget,
+    input: { title: string; content: string; tags?: string[]; pinned?: boolean; source: MemorySource },
+  ): Promise<MemoryEntry>;
+  update(
+    target: MemoryTarget,
+    entryId: string,
+    patch: { title?: string; content?: string; tags?: string[]; pinned?: boolean; source?: MemorySource; ifRevision?: number },
+  ): Promise<MemoryEntry>;
+  remove(target: MemoryTarget, entryId: string, options?: { ifRevision?: number }): Promise<boolean>;
+  /** Builds a bounded, plain-text summary of pinned memories for boundary-scoped prompt injection. */
+  snapshot(options: { botId: string; userId?: string; maxEntries?: number; maxChars?: number }): Promise<string>;
+  /**
+   * A cheap token over the scopes a `snapshot()` with the same options reads. It changes only when text that was
+   * pinned is taken back (a pinned entry edited, unpinned or deleted, or a scope purged), never when entries are
+   * added or unpinned entries change, so a stored snapshot stays valid for as long as its token matches.
+   */
+  revocationToken(options: { botId: string; userId?: string }): Promise<string>;
+  /** Deletes every memory entry belonging to a deleted bot. `failed` counts entries that could not be deleted. */
+  deleteBotMemory(botId: string): Promise<MemoryPurgeResult>;
+  /** Deletes every private memory entry of a permanently deleted user. */
+  deleteUserMemory(userId: string): Promise<MemoryPurgeResult>;
+}
+
+export interface MemoryPurgeResult {
+  deleted: number;
+  failed: number;
+}
+
+/**
+ * The `meta` document of a memory partition. `revocationVersion` only ever grows (see
+ * `MemoryService.revocationToken`). `purged` marks the partition of a deleted bot or user: the document
+ * stays behind as a tombstone so the version cannot restart at 0 and no late write can land there.
+ */
+export interface MemoryMeta {
+  entries: number;
+  bytes: number;
+  revocationVersion?: number;
+  purged?: true;
 }
 
 // --- Background jobs (implemented by @botyard/queue) -------------------------

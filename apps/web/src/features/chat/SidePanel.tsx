@@ -7,6 +7,7 @@ import type { Bot, Computer, Conversation, Routine } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { useDiscardableMutation } from "../../lib/discardable.ts";
 import { bytes, countdown, duration } from "../../lib/format.ts";
+import { memoryApi, memoryQk } from "../../lib/memory.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useTakeBack } from "../../lib/takeBack.ts";
 import { useViewer } from "../../lib/viewer.tsx";
@@ -52,6 +53,7 @@ export function DirectPanel({
   const detailsContent = (
     <div className="flex flex-col gap-5">
       <ComputerCard bot={bot} computer={computer} loading={computerLoading} conversationId={conversationId} />
+      <BotMemoryPanel bot={bot} />
       <Capabilities botId={bot.id} />
       <BotRoutines botId={bot.id} />
     </div>
@@ -239,6 +241,57 @@ function snapshotWhen(at: number, now: number) {
   const d = new Date(at);
   const t = d.toTimeString().slice(0, 5);
   return new Date(now).toDateString() === d.toDateString() ? `today ${t}` : `${d.toLocaleDateString(undefined, { day: "numeric", month: "short" })} ${t}`;
+}
+
+function BotMemoryPanel({ bot }: { bot: Bot }) {
+  const q = useQuery({
+    queryKey: memoryQk.scope("bot", bot.id, "", "", true, 3),
+    queryFn: ({ signal }) => memoryApi.list("bot", { botId: bot.id, query: { pinned: true, limit: 3 }, signal }),
+    retry: false,
+  });
+  const pinned = q.data?.items ?? [];
+  const total = q.data?.usage.entries ?? 0;
+  return (
+    <PanelSection
+      title="Memory"
+      action={
+        <Link to="/memory" search={{ scope: "bot", botId: bot.id }} className="text-[13px]">
+          Browse
+        </Link>
+      }
+    >
+      {q.isPending ? (
+        <Skeleton className="h-14 w-full" />
+      ) : q.error ? (
+        <div className="flex items-center justify-between gap-2 text-[12.5px] text-subtle">
+          <span>Couldn't load memory: {errorMessage(q.error)}</span>
+          <Button size="sm" variant="ghost" onClick={() => void q.refetch()}>
+            Retry
+          </Button>
+        </div>
+      ) : pinned.length > 0 ? (
+        <ul className="m-0 flex list-none flex-col gap-1.5 p-0 text-[12.5px]">
+          {pinned.map((entry) => (
+            <li key={entry.id} className="rounded-control border border-line bg-ground px-2.5 py-1.5">
+              <div className="truncate font-medium text-ink">{entry.title}</div>
+              <div className="line-clamp-2 text-[12px] text-subtle">{entry.content}</div>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="m-0 text-[12.5px] text-subtle">
+          {total > 0
+            ? `${total} ${total === 1 ? "entry" : "entries"} saved for ${bot.name}.`
+            : `No bot memory saved for ${bot.name} yet.`}
+        </p>
+      )}
+      <div className="flex items-center gap-3 text-[12.5px]">
+        <Link to="/memory" search={{ scope: "user" }} className="text-accent hover:underline">
+          My private memory
+        </Link>
+      </div>
+    </PanelSection>
+  );
 }
 
 function Capabilities({ botId }: { botId: string }) {

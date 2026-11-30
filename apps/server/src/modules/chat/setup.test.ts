@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { keys, type Bot } from "@botyard/core";
 import type { LanguageModelV4 } from "./router.ts";
-import { parseWritten } from "./setup.ts";
+import { parseWritten, saveInstructions } from "./setup.ts";
 import { lastUserText, readChunks, scripted, startHarness, streamedText, type Harness, type Step } from "./test-helpers.ts";
 
 let h: Harness | undefined;
@@ -139,6 +139,58 @@ describe("a new bot", () => {
     expect(systemOf(call.prompt)).toContain("## You are not set up yet");
     expect(systemOf(call.prompt)).not.toContain("Getting set up");
     expect(toolNames(call)).toEqual(["offer_choices", "show_html"]);
+  });
+});
+
+describe("instructions a manager edited in the meantime", () => {
+  const written = { purpose: "Written by the model.", instructions: "Model-written instructions." };
+
+  it("are not overwritten by a save that was written from an older revision", async () => {
+    h = await startHarness({});
+    const logged: string[] = [];
+    h.ctx.log = (scope, message) => void logged.push(`${scope}: ${message}`);
+    const bot = await h.addBot("Atlas", { instructions: "By the manager.", setup: { state: "ready", purpose: "Manager's.", revision: 3, source: "manager" } });
+
+    for (const source of ["review", "setup"] as const) expect(await saveInstructions(h.ctx, bot.id, written, source, 2)).toBeNull();
+    expect(await storedBot(bot.id)).toMatchObject({ instructions: "By the manager.", setup: { revision: 3, source: "manager", purpose: "Manager's." } });
+    expect(h.events.filter((e) => e.type === "bot.changed")).toEqual([]);
+    expect(logged.filter((line) => line.includes("instructions changed while they were being written"))).toHaveLength(2);
+
+    // From the current revision it saves, once: the save itself moves the revision on.
+    const [a, b] = await Promise.all([saveInstructions(h.ctx, bot.id, written, "review", 3), saveInstructions(h.ctx, bot.id, { ...written, instructions: "The other writer." }, "review", 3)]);
+    expect([a, b].filter(Boolean)).toHaveLength(1);
+    expect((await storedBot(bot.id)).setup).toMatchObject({ revision: 4, source: "review" });
+    expect(h.events.filter((e) => e.type === "bot.changed")).toHaveLength(1);
+
+    // An archived or missing bot is "not saved" too, and says nothing changed.
+    await h.ctx.docs.put(keys.workspace, keys.bot(bot.id), { ...(await storedBot(bot.id)), archived: { at: 1, by: "ada", byName: "Ada", purgeAt: 2 } });
+    expect(await saveInstructions(h.ctx, bot.id, written, "review", 4)).toBeNull();
+    expect(await saveInstructions(h.ctx, "bot_missing", written, "review")).toBeNull();
+    expect(h.events.filter((e) => e.type === "bot.changed")).toHaveLength(1);
+  });
+
+  it("win over finish_setup when they land while the writer is working", async () => {
+    const model = botModel([
+      { tool: "finish_setup", input: { purpose: "Sends a digest.", brief: "Top five stories each morning." } },
+      { text: "Your manager has already written my instructions." },
+    ], (system) => (isWriter(system) ? WRITTEN : "A title"));
+    h = await startHarness({ resolveModel: () => model as LanguageModelV4 });
+    const ada = await h.addUser("ada");
+    const { bot, id } = await newBot(h, ada);
+    // The manager saves hand-written instructions while the writer model is still answering.
+    const answer = model.doGenerate;
+    model.doGenerate = async (call) => {
+      if (isWriter(String(call.prompt.find((m) => m.role === "system")?.content ?? ""))) {
+        const current = await storedBot(bot.id);
+        await h!.ctx.docs.put(keys.workspace, keys.bot(bot.id), { ...current, instructions: "Hand-written by Ada.", setup: { state: "ready", purpose: "Ada's.", revision: 1, source: "manager" } });
+      }
+      return answer(call);
+    };
+
+    const chunks = await readChunks(await h.send(id, "Top five each morning", {}, ada));
+    await h.idle();
+    expect(String(chunks.find((c) => c.type === "tool-output-error")?.errorText)).toContain("instructions were changed elsewhere");
+    expect(await storedBot(bot.id)).toMatchObject({ instructions: "Hand-written by Ada.", setup: { revision: 1, source: "manager", purpose: "Ada's." } });
   });
 });
 

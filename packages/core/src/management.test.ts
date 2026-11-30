@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { forMemberMessage, mayMessage } from "./rules.ts";
-import type { Message } from "./domain.ts";
+import { forMemberBot, forMemberManagedBot, forMemberMessage, mayMessage } from "./rules.ts";
+import { Bot, ComputerSpec, MemoryEntry, type Message } from "./domain.ts";
+import { keys } from "./keys.ts";
+import { isAdminRoute, isPublicRoute } from "./management.ts";
 
 it("forMemberMessage removes what names the model or provider, from the metadata and from the parts", () => {
   const message: Message = {
@@ -53,5 +55,70 @@ describe("mayMessage", () => {
     // A workspace bot (no creator) is someone else's to a person's bot.
     expect(mayMessage(b("a", undefined), b("b", "u2"))).toBe(false);
     expect(mayMessage(b("a", undefined, "all", ["b"]), b("b", "u2", "all", ["a"]))).toBe(true);
+  });
+});
+
+describe("bot views and structured memory contracts", () => {
+  it("forMemberManagedBot strips model fields while preserving instructions for the bot creator", () => {
+    const bot = Bot.parse({
+      id: "bot_1",
+      name: "Atlas",
+      role: "Research",
+      instructions: "Always cite sources.",
+      color: "#3867C8",
+      glyph: "circle",
+      routing: { primary: { provider: "prv_1", model: "secret-model" }, fallbacks: [] },
+      modelPolicyId: "pol_1",
+      pinnedTier: "complex",
+      computer: ComputerSpec.parse({ enabled: false }),
+      createdBy: "usr_alice",
+      createdAt: 1,
+      updatedAt: 2,
+    });
+    const memberView = forMemberBot(bot);
+    expect(memberView).not.toHaveProperty("instructions");
+    expect(memberView).not.toHaveProperty("routing");
+    expect(memberView).not.toHaveProperty("modelPolicyId");
+    expect(memberView).not.toHaveProperty("pinnedTier");
+
+    const managerView = forMemberManagedBot(bot);
+    expect(managerView.instructions).toBe("Always cite sources.");
+    expect(managerView).not.toHaveProperty("routing");
+    expect(managerView).not.toHaveProperty("modelPolicyId");
+    expect(managerView).not.toHaveProperty("pinnedTier");
+  });
+
+  it("classifies workspace memory writes as admin-only while reads and features stay member-accessible", () => {
+    expect(isAdminRoute("GET", "/api/memory/workspace")).toBe(false);
+    expect(isAdminRoute("GET", "/api/memory/workspace/mem_1")).toBe(false);
+    expect(isAdminRoute("POST", "/api/memory/workspace")).toBe(true);
+    expect(isAdminRoute("PATCH", "/api/memory/workspace/mem_1")).toBe(true);
+    expect(isAdminRoute("DELETE", "/api/memory/workspace/mem_1")).toBe(true);
+    expect(isAdminRoute("POST", "/api/memory/user")).toBe(false);
+    expect(isAdminRoute("POST", "/api/memory/bots/bot_1")).toBe(false);
+    expect(isAdminRoute("GET", "/api/features")).toBe(false);
+    expect(isPublicRoute("/api/features")).toBe(false);
+  });
+
+  it("validates MemoryEntry bounds and builds partition keys", () => {
+    const entry = MemoryEntry.parse({
+      id: "mem_1",
+      scope: "user",
+      ownerId: "usr_1",
+      title: "Tone",
+      content: "Keep replies concise.",
+      tags: ["style"],
+      pinned: true,
+      source: { type: "manual", userId: "usr_1" },
+      createdAt: 100,
+      updatedAt: 100,
+    });
+    expect(entry.revision).toBe(1);
+    expect(keys.userMemory("usr_1")).toBe("memory#user#usr_1");
+    expect(keys.botMemory("bot_1")).toBe("memory#bot#bot_1");
+    expect(keys.workspaceMemory).toBe("memory#workspace");
+    expect(keys.memorySnapshot("bot_1", "initial")).toBe("memsnap#bot_1#initial");
+    expect(() => MemoryEntry.parse({ ...entry, title: "" })).toThrow();
+    expect(() => MemoryEntry.parse({ ...entry, content: "x".repeat(2001) })).toThrow();
   });
 });

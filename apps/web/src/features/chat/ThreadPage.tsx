@@ -31,7 +31,8 @@ import { CheckpointMarker, latestCheckpointOptions, markerPlacement, Unavailable
 import { botSubtitle } from "./modelInfo.ts";
 import { conversationPeople, namesMissing, peopleLabel, personLabel, useDirectory, usePeopleNames } from "./people.ts";
 import { ChoiceContext, choiceAnswers, choicesIn, type ChoiceState } from "./choices.tsx";
-import { Composer } from "./Composer.tsx";
+import { Composer, type ComposerSend } from "./Composer.tsx";
+import { parseMemorySlashCommand, unescapeMemorySlashCommand } from "../memory/logic.ts";
 import { messageHistoryOptions, useBots, useComputersByBot, useConversation } from "./hooks.ts";
 import { handoffResultOf, MessageView, Thinking } from "./MessageView.tsx";
 import { DirectPanel, GroupPanel, type SidePanelTab } from "./SidePanel.tsx";
@@ -142,6 +143,7 @@ function Thread({
   botsLookup: BotsLookup;
 }) {
   const wide = useMediaQuery(BREAKPOINTS.wide);
+  const navigate = useNavigate();
   const [panelOpen, setPanelOpen] = useState(false);
   const [panelTab, setPanelTab] = useState<SidePanelTab>("details");
   const [pendingConsent, setPendingConsent] = useState<{ expectedOrigin?: string; expectedTargetId?: string; autoTake?: boolean } | undefined>(undefined);
@@ -494,7 +496,21 @@ function Thread({
               computerName={directComputer?.name}
               busy={answering}
               answering={answeringBots.length ? answeringBots : answering && directBot ? [directBot] : undefined}
-              onSend={send}
+              onSend={(msg: ComposerSend) => {
+                if (!msg.files?.length) {
+                  const unescaped = unescapeMemorySlashCommand(msg.text);
+                  if (unescaped !== null) {
+                    send({ ...msg, text: unescaped });
+                    return;
+                  }
+                  const memCmd = parseMemorySlashCommand(msg.text, directBot?.id);
+                  if (memCmd) {
+                    void navigate({ to: "/memory", search: memCmd });
+                    return;
+                  }
+                }
+                send(msg);
+              }}
               onStop={() => void stop()}
               choices={offered?.options}
               onChoiceMatch={setHighlighted}
@@ -761,6 +777,10 @@ function ThreadHeader({
         }
         items={[
           ...(bot ? [{ label: "Bot details", onSelect: () => void navigate({ to: "/chats/bots/$botId", params: { botId: bot.id } }) }] : []),
+          {
+            label: "Open memory",
+            onSelect: () => void navigate({ to: "/memory", search: bot ? { scope: "bot", botId: bot.id } : { scope: "user" } }),
+          },
           { label: "Summarise older messages now", onSelect: () => compact.mutate() },
         ]}
       />
