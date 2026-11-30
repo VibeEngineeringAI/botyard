@@ -61,11 +61,15 @@ export interface StoredVoiceSession {
   voice: string;
   /** Tool names the live model was given; only these may be run. */
   tools: string[];
+  /** Opaque bindings for the installed MCP tools declared when the call began. */
+  mcpBindings?: Record<string, string>;
 }
 
 export interface VoiceOptions {
   /** Used for every vendor call (tests replace it). */
   fetch?: typeof fetch;
+  /** Used for installed HTTP MCP servers (tests replace it). */
+  mcpFetch?: typeof fetch;
   /** Replace an adapter (tests). */
   adapters?: Partial<Record<VoiceProtocol, LiveVoiceAdapter>>;
 }
@@ -166,9 +170,9 @@ async function instructionsFor(
     "If a tool says an action needs approval in text chat, tell the person so. " +
     // Seen live: with only the chat history to go on, a realtime model said it had retried adding a tool
     // server and repeated the old error, although no such tool exists in a call.
-    "In this call you can use only the tools you were given here. Anything else the text chat can do, " +
-    "such as adding or using tool servers, installing integrations or sending files, is not available: " +
-    "say it needs the text chat, and never say you tried it or describe a result you did not get from a tool.";
+    "In this call you can use only the tools you were given here, including any installed MCP tools on that list. " +
+    "Adding tool servers, installing integrations and sending files require text chat. " +
+    "For a tool unavailable in this call, say it needs the text chat. Only report a result you received from a tool.";
 
   const history = await recentMessages(ctx, conversation.id, HISTORY_MESSAGES);
   const names = new Map((await listBots(ctx)).map((b) => [b.id, b.name]));
@@ -279,7 +283,9 @@ export function createVoiceModule(options: VoiceOptions = {}): ServerModule {
         const sessionId = newId("vcs", now);
         const voice = pickVoice(candidate.defaults, input.voice, bot.voice?.name);
         const scope = { ctx, bot, conversation, viewer, sessionId, providerId: candidate.provider.id, model: candidate.model };
-        const tools = candidate.kind === "mock" ? [] : await voiceToolDeclarations(scope);
+        const { tools, mcpBindings } = candidate.kind === "mock"
+          ? { tools: [], mcpBindings: {} }
+          : await voiceToolDeclarations(scope, AbortSignal.any([c.req.raw.signal, ctx.shutdownSignal]), options.mcpFetch);
         const apiKey = candidate.provider.apiKeyEnc ? ctx.secrets.decrypt(candidate.provider.apiKeyEnc) : undefined;
         const prompts = await instructionsFor(ctx, bot, conversation, viewer, { canPostToChat: tools.some((tool) => tool.name === "post_to_chat") });
         const connection = await adapters[candidate.defaults.protocol].connect({
@@ -313,6 +319,7 @@ export function createVoiceModule(options: VoiceOptions = {}): ServerModule {
           model: candidate.model,
           voice,
           tools: tools.map((tool) => tool.name),
+          mcpBindings,
         };
         await ctx.docs.put(keys.messages(conversation.id), keys.voiceSession(sessionId), session, { condition: "absent", expiresAt: session.expiresAt });
 
@@ -384,6 +391,7 @@ export function createVoiceModule(options: VoiceOptions = {}): ServerModule {
           return c.json({ callId: input.callId, ok: false, output: `There is no tool called ${input.name} in this voice call.` });
         }
         const pk = keys.messages(conversation.id);
+        const binding = session.mcpBindings?.[input.name];
         const callKey = keys.voiceToolCall(session.sessionId, input.callId);
         if (!KEY_PATTERN.test(callKey)) throw new HttpError(400, "invalid_request", "callId contains characters that cannot be used.");
         type StoredToolCall =
@@ -401,6 +409,8 @@ export function createVoiceModule(options: VoiceOptions = {}): ServerModule {
           const existing = existingDoc?.data;
           if (existing?.status === "done") return c.json({ callId: input.callId, ...existing.result });
           if (existing?.status === "running" && existingDoc && claimNow - existing.startedAt > TOOL_TIMEOUT_MS) {
+            // An MCP server could have applied the action before the original request lost its result.
+            if (binding) return c.json({ callId: input.callId, ok: false, output: "The earlier MCP call may have run. Check its result before trying again." });
             try {
               const taken = await ctx.docs.put<StoredToolCall>(pk, callKey, { status: "running", startedAt: claimNow }, { condition: { version: existingDoc.version }, expiresAt: callExpiresAt });
               claimVersion = taken.version;
@@ -427,9 +437,10 @@ export function createVoiceModule(options: VoiceOptions = {}): ServerModule {
           input.name,
           input.arguments,
           input.callId,
+          { ...(binding ? { binding } : {}), ...(options.mcpFetch ? { fetch: options.mcpFetch } : {}) },
         );
         if (retryable) {
-          // A rate-limited call may be retried with the same callId once the window passes, so release the claim.
+          // No action ran, so a retry with the same callId may safely claim it again.
           try {
             await ctx.docs.delete(pk, callKey, { condition: { version: claimVersion } });
           } catch (error) {
