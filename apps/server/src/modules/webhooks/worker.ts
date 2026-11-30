@@ -4,7 +4,7 @@ import { flushPendingResume, resolveApprovalTtlMs, settleResumingApproval } from
 import { NotDeliveredError } from "../chat/engine.ts";
 import { TurnInProgressError } from "../chat/store.ts";
 import {
-  backoff, change, clearPending, flushChatResult, parkedKey, pendingMarker, reconcileRoutineDelivery,
+  backoff, change, chatFlushErrorMeta, clearPending, flushChatResult, parkedKey, pendingMarker, reconcileRoutineDelivery,
   type Backlog, type Delivery, type Reference,
 } from "./deliveries.ts";
 import type { ChatResult } from "./chat-result.ts";
@@ -16,6 +16,7 @@ class Refused extends Error {}
 
 export { backoff };
 export type RoutineTracker = (routineId: string, runId: string, ref: Reference) => void;
+export type BusyChatTracker = (conversationId: string, ref: Reference) => void;
 
 /** Extracts a safe, non-secret event hint from stored webhook headers (e.g. `x-github-event`). */
 function safeSenderSummary(headers: Record<string, string>): string | undefined {
@@ -30,7 +31,7 @@ function safeSenderSummary(headers: Record<string, string>): string | undefined 
 export async function processDelivery(
   ctx: AppContext,
   job: Job<Reference>,
-  options: { signal?: AbortSignal; onRoutineRun?: RoutineTracker } = {},
+  options: { signal?: AbortSignal; onRoutineRun?: RoutineTracker; onBusyChat?: BusyChatTracker } = {},
 ) {
   const ref = job.payload;
   const resume = ref.resume;
@@ -268,9 +269,12 @@ export async function processDelivery(
   // If this delete is lost, the periodic sweep removes it.
   if (done.status === "processed") {
     if (chatResult) {
-      await flushChatResult(ctx, done).catch(() => {
-        ctx.log("webhooks", "Could not post the webhook result to chat. The pending sweep will retry.", { deliveryId: done.id });
-      });
+      try {
+        const outcome = await flushChatResult(ctx, done);
+        if (!outcome.posted) options.onBusyChat?.(outcome.conversationId, { endpointId: done.endpointId, deliveryId: done.id });
+      } catch (error) {
+        ctx.log("webhooks", "Could not post the webhook result to chat. The pending sweep will retry.", chatFlushErrorMeta(done, error));
+      }
     } else {
       await clearPending(ctx, done);
     }

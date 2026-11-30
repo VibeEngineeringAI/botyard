@@ -373,8 +373,15 @@ function partKey(p: ChatPart, i: number): string {
  */
 function showsNothing(part: ChatPart): boolean {
   if (part.type === "text" || part.type === "reasoning") return !part.text.trim();
+  if (part.type === "data-webhook-run") return !webhookRunId(part);
   if (part.type === "file" || part.type === "source-url" || part.type === "data-botyard-status" || part.type === "data-botyard-note" || unavailableReason(part)) return false;
   return !isToolPart(part);
+}
+
+/** The run behind a webhook report (see the server's webhooks/chat-result.ts). */
+function webhookRunId(part: ChatPart): string | undefined {
+  const data = "data" in part ? (part.data as { conversationId?: unknown } | undefined) : undefined;
+  return typeof data?.conversationId === "string" && data.conversationId ? data.conversationId : undefined;
 }
 
 export function Thinking({ label = "Thinking" }: { label?: string }) {
@@ -433,6 +440,16 @@ function PartView({
     }
     case "step-start":
       return null;
+    case "data-webhook-run": {
+      const runId = webhookRunId(part);
+      if (!runId) return null;
+      return (
+        <Link to="/chats/$conversationId" params={{ conversationId: runId }} className="inline-flex items-center gap-1.5 self-start text-[13px]">
+          <Icon.Webhooks size={14} />
+          Open webhook run
+        </Link>
+      );
+    }
     case "data-botyard-status":
     case "data-botyard-note": {
       const d = botyardDataPart(part);

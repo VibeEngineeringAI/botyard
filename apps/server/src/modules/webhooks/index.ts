@@ -19,13 +19,16 @@ import type { z } from "zod";
 import { HttpError, need, notFound, type ServerModule } from "../../context.ts";
 import { viewerOf } from "../../lib/auth.ts";
 import { queryAll } from "../../lib/http.ts";
+import { isLocked, onTurnLockReleased } from "../chat/store.ts";
 import { fingerprint, IDEMPOTENCY_TTL_MS, IdempotencyKey, idempotencyKeyOf, idempotencySk } from "../routines/idempotency.ts";
 import {
   change,
   changeIfPresent,
+  chatFlushErrorMeta,
   clearPending,
   type Delivery,
   enqueueDelivery,
+  flushPendingChatResult,
   type Reference,
   pendingMarker,
   reconcileRoutineDelivery,
@@ -76,13 +79,140 @@ const detail = `${deliveries}/:deliveryId` as const;
  * only covers a crash after the answer, where five minutes' delay is fine.
  */
 export const RECOVERY_SWEEP_MS = 5 * 60_000;
+const CHAT_FLUSH_INITIAL_MS = 500;
+const CHAT_FLUSH_MAX_MS = 5_000;
+const MAX_IMMEDIATE_FLUSH_ERRORS = 6;
 
 export default {
   name: "webhooks",
   setup(app, ctx) {
     let worker: { stop(): Promise<void> } | undefined;
+    let shuttingDown = false;
     const waitingRuns = new Map<string, Map<string, Reference>>();
     const reconciling = new Set<Promise<void>>();
+    type WaitingChat = { ref: Reference; busyChecks: number; errors: number; nextRetryAt: number };
+    const waitingChats = new Map<string, Map<string, WaitingChat>>();
+    const flushingChats = new Map<string, { again: boolean }>();
+    const flushingTasks = new Set<Promise<void>>();
+    let chatRetryTimer: ReturnType<typeof setTimeout> | undefined;
+
+    function scheduleChatRetry() {
+      clearTimeout(chatRetryTimer);
+      chatRetryTimer = undefined;
+      if (shuttingDown || waitingChats.size === 0) return;
+      let earliest = Infinity;
+      for (const [conversationId, entries] of waitingChats) {
+        if (flushingChats.has(conversationId)) continue;
+        for (const entry of entries.values()) {
+          if (entry.nextRetryAt < earliest) earliest = entry.nextRetryAt;
+        }
+      }
+      if (!Number.isFinite(earliest)) return;
+      const delay = Math.max(50, earliest - Date.now());
+      chatRetryTimer = setTimeout(() => {
+        chatRetryTimer = undefined;
+        if (shuttingDown) return;
+        const now = Date.now();
+        for (const [conversationId, entries] of [...waitingChats.entries()]) {
+          if ([...entries.values()].some((entry) => entry.nextRetryAt <= now)) {
+            flushConversation(conversationId);
+          }
+        }
+        scheduleChatRetry();
+      }, delay);
+      chatRetryTimer.unref?.();
+    }
+
+    function flushConversation(conversationId: string) {
+      if (shuttingDown) return;
+      const running = flushingChats.get(conversationId);
+      if (running) {
+        running.again = true;
+        return;
+      }
+      if (!waitingChats.get(conversationId)?.size) return;
+      const state = { again: false };
+      flushingChats.set(conversationId, state);
+      const task = (async () => {
+        try {
+          do {
+            state.again = false;
+            const entries = waitingChats.get(conversationId);
+            if (!entries?.size || shuttingDown) break;
+            for (const [key, entry] of [...entries.entries()]) {
+              if (shuttingDown) break;
+              try {
+                const outcome = await flushPendingChatResult(ctx, entry.ref);
+                if (outcome.posted) {
+                  entries.delete(key);
+                } else if (outcome.conversationId !== conversationId) {
+                  entries.delete(key);
+                  trackBusyChat(outcome.conversationId, entry.ref);
+                } else {
+                  entry.errors = 0;
+                  entry.busyChecks++;
+                  entry.nextRetryAt = Date.now() + Math.min(CHAT_FLUSH_MAX_MS, CHAT_FLUSH_INITIAL_MS * 2 ** Math.min(4, entry.busyChecks - 1));
+                }
+              } catch (error) {
+                entry.errors++;
+                ctx.log(
+                  "webhooks",
+                  "Could not post the webhook result to chat. The pending sweep will retry.",
+                  chatFlushErrorMeta({ endpointId: entry.ref.endpointId, id: entry.ref.deliveryId }, error),
+                );
+                if (entry.errors >= MAX_IMMEDIATE_FLUSH_ERRORS) {
+                  entries.delete(key);
+                } else {
+                  entry.nextRetryAt = Date.now() + Math.min(CHAT_FLUSH_MAX_MS, CHAT_FLUSH_INITIAL_MS * 2 ** Math.min(4, entry.errors - 1));
+                }
+              }
+            }
+            if (entries.size === 0) waitingChats.delete(conversationId);
+          } while (state.again && !shuttingDown && waitingChats.get(conversationId)?.size);
+        } finally {
+          flushingChats.delete(conversationId);
+          scheduleChatRetry();
+        }
+      })().finally(() => {
+        flushingTasks.delete(task);
+      });
+      flushingTasks.add(task);
+    }
+
+    function trackBusyChat(conversationId: string, ref: Reference) {
+      if (shuttingDown) return;
+      let entries = waitingChats.get(conversationId);
+      if (!entries) {
+        entries = new Map();
+        waitingChats.set(conversationId, entries);
+      }
+      const key = `${ref.endpointId}#${ref.deliveryId}`;
+      if (!entries.has(key)) {
+        entries.set(key, {
+          ref,
+          busyChecks: 0,
+          errors: 0,
+          nextRetryAt: Date.now() + CHAT_FLUSH_INITIAL_MS,
+        });
+      }
+      // Close the race where the lock released after postChatResult saw it busy but before tracking registered.
+      const probe = isLocked(ctx, conversationId)
+        .then((locked) => {
+          if (!locked) flushConversation(conversationId);
+          else scheduleChatRetry();
+        }, () => {
+          scheduleChatRetry();
+        })
+        .finally(() => {
+          flushingTasks.delete(probe);
+        });
+      flushingTasks.add(probe);
+    }
+
+    const unsubscribeLockReleases = onTurnLockReleased(ctx, (conversationId) => {
+      if (waitingChats.has(conversationId)) flushConversation(conversationId);
+    });
+
     const runKey = (routineId: string, runId: string) => `${routineId}#${runId}`;
     function trackRoutineRun(routineId: string, runId: string, ref: Reference) {
       const key = runKey(routineId, runId);
@@ -94,6 +224,10 @@ export default {
       refs.set(`${ref.endpointId}#${ref.deliveryId}`, ref);
     }
     const unsubscribeRuns = ctx.events.subscribe((event) => {
+      if (event.type === "bot.working") {
+        if (!event.active && waitingChats.has(event.conversationId)) flushConversation(event.conversationId);
+        return;
+      }
       if (event.type !== "routine.run") return;
       const key = runKey(event.routineId, event.runId);
       const refs = waitingRuns.get(key);
@@ -227,7 +361,7 @@ export default {
       if (worker || !ctx.services.queue) return;
       worker = need(ctx, "queue").process<Reference>(
         "webhooks",
-        (job, jobContext) => processDelivery(ctx, job, { signal: jobContext?.signal, onRoutineRun: trackRoutineRun }),
+        (job, jobContext) => processDelivery(ctx, job, { signal: jobContext?.signal, onRoutineRun: trackRoutineRun, onBusyChat: trackBusyChat }),
         {
           backoffMs: backoff,
           async onFailed(job) {
@@ -264,19 +398,24 @@ export default {
     const recovery = setInterval(() => {
       if (!ctx.services.queue) return;
       start();
-      recovering ??= sweepPending(ctx, { onRoutineRun: trackRoutineRun })
+      recovering ??= sweepPending(ctx, { onRoutineRun: trackRoutineRun, onBusyChat: trackBusyChat })
         .catch((error) => ctx.log("webhooks", "Could not enqueue pending webhook deliveries.", { error: String(error) }))
         .finally(() => {
           recovering = undefined;
         });
     }, RECOVERY_SWEEP_MS).unref();
     ctx.onShutdown(async () => {
+      shuttingDown = true;
       clearImmediate(startup);
       clearInterval(sweeper);
       clearInterval(recovery);
+      clearTimeout(chatRetryTimer);
+      chatRetryTimer = undefined;
       unsubscribeRuns();
+      unsubscribeLockReleases();
       waitingRuns.clear();
-      await Promise.all([worker?.stop(), sweeping, recovering, ...reconciling]);
+      waitingChats.clear();
+      await Promise.all([worker?.stop(), sweeping, recovering, ...reconciling, ...flushingTasks]);
     }, "drain");
 
     function view({ secretEnc, defaultKeySource: _defaultKeySource, ...endpoint }: Endpoint): PublicWebhookEndpoint {

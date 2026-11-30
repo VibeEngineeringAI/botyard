@@ -105,7 +105,7 @@ it("posts a completed bot result once after a busy direct chat becomes available
   const messages = await recentMessages(ctx, conversation.id);
   expect(messages).toHaveLength(1);
   expect(messages[0]).toMatchObject({ author: { type: "bot", botId: "bot" }, parts: [
-    { type: "text", text: "Deploy\n\nDone\n\n[Open webhook run](/chats/conversation)" },
+    { type: "text", text: "Deploy\n\nDone" },
     { type: "data-webhook-run", data: { conversationId: "conversation", messageId: "message" } },
   ] });
   expect(run).toHaveBeenCalledTimes(1);

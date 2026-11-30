@@ -414,12 +414,20 @@ export const refuseDownloads: Experimental_DownloadFunction = async (downloads) 
  * their tool calls), the user's messages as user turns, and other bots'
  * messages as user turns prefixed with the bot's name.
  */
+/** The run a webhook report links to, as posted by webhooks/chat-result.ts. */
+export function webhookRunOf(message: Message): { conversationId: string; messageId: string } | undefined {
+  const data = message.parts.find(p => p.type === "data-webhook-run")?.data as { conversationId?: unknown; messageId?: unknown } | undefined;
+  return typeof data?.conversationId === "string" && typeof data.messageId === "string" ? { conversationId: data.conversationId, messageId: data.messageId } : undefined;
+}
+
 export function transcriptFor(bot: Bot, messages: Message[], names: Map<string, string>): UIMessage[] {
   const out: UIMessage[] = [];
   for (const message of messages) {
     const author = message.author;
     if (author.type === "bot" && message.meta?.trigger?.startsWith("webhook-result:")) {
-      const text = `[Automated webhook report from ${names.get(author.botId) ?? "the bot"}]\n${messageText(message)}`;
+      const run = webhookRunOf(message);
+      const header = [`[${timeStamp(message.createdAt)}] [Automated webhook report from ${names.get(author.botId) ?? "the bot"}`, run && `run ID ${run.conversationId}`].filter(Boolean).join(", ");
+      const text = `${header}]\n${messageText(message)}`;
       out.push({ id: message.id, role: "user", parts: [{ type: "text", text }] });
       continue;
     }
