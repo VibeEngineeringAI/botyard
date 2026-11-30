@@ -59,6 +59,31 @@ export interface ExecOptions {
   signal?: AbortSignal;
 }
 
+export interface SpawnProcessOptions {
+  cwd?: string;
+  env?: Record<string, string>;
+  /** Abort spawning the process (does not kill an already-spawned process). */
+  signal?: AbortSignal;
+}
+
+/**
+ * A raw stdio byte-stream process running inside a leased computer (`pty: false`, no shell).
+ * Always runs as the computer image's default unprivileged user without exposing any guest TCP port.
+ */
+export interface GuestProcess {
+  readonly closed: boolean;
+  /** Writes raw bytes to the process's stdin with bounded backpressure. */
+  write(data: Uint8Array, options?: { signal?: AbortSignal }): Promise<void>;
+  /** Subscribes to raw stdout chunks. Returns an unsubscribe function. */
+  onData(listener: (chunk: Uint8Array) => void): () => void;
+  /** Subscribes to bounded stderr chunks (optional). Returns an unsubscribe function. */
+  onStderr?(listener: (chunk: Uint8Array) => void): () => void;
+  /** Subscribes to process exit or pipe closure. Returns an unsubscribe function. */
+  onClose(listener: (reason: string) => void): () => void;
+  /** Kills the process and closes the pipe. Safe to call multiple times. */
+  close(): Promise<void>;
+}
+
 export interface StoreFileOptions {
   maxBytes: number;
   contentType?: string;
@@ -272,6 +297,11 @@ export interface ComputerHandle {
   loadFile?(key: string, path: string, options: { maxBytes: number; signal?: AbortSignal }): Promise<{ bytes: number }>;
   /** Built-in Chromium CDP browser driver attached to this running computer, when supported. */
   browser?: BrowserHandle;
+  /**
+   * Spawns a raw stdio process (`pty: false`, no shell) directly inside the computer.
+   * Counts as activity. Optional: providers without it cannot host stdio MCP servers.
+   */
+  spawn?(command: string, args: string[], options?: SpawnProcessOptions): Promise<GuestProcess>;
   /** Extends the lease. Long-running holders call this well inside the lease TTL. */
   heartbeat(): Promise<void>;
   /** Gives the lease back. Safe to call twice. */
@@ -336,6 +366,23 @@ export class CoordinatorError extends Error {
     super(message, options);
     this.name = "CoordinatorError";
     this.code = code;
+  }
+}
+
+const spawnFailures = {
+  not_found: "The command was not found on the computer.",
+  permission_denied: "The command on the computer is not executable.",
+  limit_exceeded: "Too many stdio processes are already open on the computer.",
+  invalid: "The command or arguments are invalid.",
+} as const;
+
+/** Why a guest stdio process could not be started. The message holds no guest env, path, or secret. */
+export class SpawnError extends Error {
+  readonly reason: keyof typeof spawnFailures;
+  constructor(reason: keyof typeof spawnFailures, options?: { cause?: unknown }) {
+    super(spawnFailures[reason], options);
+    this.name = "SpawnError";
+    this.reason = reason;
   }
 }
 
@@ -522,6 +569,8 @@ export interface InstalledMcpServer {
   name: string;
   /** The item's spec with `${SECRET}` templates already expanded. */
   spec: McpSpec;
+  /** Decrypted secret values from the install's `secretsEnc`, for output/diagnostic redaction regardless of env/header names. */
+  secretValues?: string[];
 }
 
 export interface BotCapabilities {

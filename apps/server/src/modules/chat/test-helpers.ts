@@ -11,11 +11,13 @@ import {
   type ComputerCoordinator,
   type ComputerHandle,
   type ExecResult,
+  type GuestProcess,
   type InstalledMcpServer,
   type InstalledSkill,
   type Message,
   type ObjectStore,
   type Provider,
+  type SpawnProcessOptions,
   type Viewer,
   type WorkspaceEvent,
 } from "@botyard/core";
@@ -153,6 +155,7 @@ export interface FakeComputer extends ComputerCoordinator {
   heartbeats: number;
   leasesHeld: number;
   exec: (command: string) => Promise<ExecResult> | ExecResult;
+  spawn?: (command: string, args: string[], options?: SpawnProcessOptions) => Promise<GuestProcess> | GuestProcess;
   files: Map<string, Uint8Array>;
   /** Where storeFile puts files. Set it to the test app's object store. */
   objects?: ObjectStore;
@@ -162,7 +165,7 @@ export interface FakeComputer extends ComputerCoordinator {
 }
 
 export function fakeCoordinator(): FakeComputer {
-  const fake = {
+  const fake: FakeComputer = {
     log: [] as string[],
     heartbeats: 0,
     leasesHeld: 0,
@@ -173,6 +176,7 @@ export function fakeCoordinator(): FakeComputer {
     files: new Map<string, Uint8Array>(),
     objects: undefined as ObjectStore | undefined,
     exec: (command: string): ExecResult => ({ stdout: `ran: ${command}\n`, stderr: "", exitCode: 0, timedOut: false }),
+    spawn: undefined,
     async acquire(botId: string, options: { holder: string }): Promise<ComputerHandle> {
       fake.log.push(`acquire ${botId} ${options.holder}`);
       if (fake.acquireDelayMs) await new Promise((r) => setTimeout(r, fake.acquireDelayMs));
@@ -186,6 +190,14 @@ export function fakeCoordinator(): FakeComputer {
           await fake.execGate;
           return fake.exec(command);
         },
+        ...(fake.spawn
+          ? {
+              spawn: async (command, args, spawnOptions) => {
+                fake.log.push(`spawn ${command} ${args.join(" ")}`.trim());
+                return fake.spawn!(command, args, spawnOptions);
+              },
+            }
+          : {}),
         writeFile: async (path, content) => {
           fake.files.set(path, Buffer.from(content));
         },

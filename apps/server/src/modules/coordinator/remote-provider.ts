@@ -3,16 +3,20 @@
 import { randomUUID } from "node:crypto";
 import { open, rm } from "node:fs/promises";
 import { Readable } from "node:stream";
-import { CoordinatorError, type BrowserAction, type BrowserFence, type BrowserInputEvent, type BrowserObservation, type BrowserProfileScope, type ComputerSpec, type ExecOptions, type ExecResult, type ScreenFrame } from "@botyard/core";
+import { CoordinatorError, type BrowserAction, type BrowserFence, type BrowserInputEvent, type BrowserObservation, type BrowserProfileScope, type ComputerSpec, type ExecOptions, type ExecResult, type GuestProcess, type ScreenFrame, type SpawnProcessOptions } from "@botyard/core";
 import { BrowserDriverError } from "./browser.ts";
 import type { PreparedDisk } from "./disk.ts";
 import { snapshotEncoding } from "./snapshot.ts";
 import {
-  DEFAULT_DETACH_GRACE_MS, MAX_DETACH_GRACE_MS, ExportError, ImportError,
+  DEFAULT_DETACH_GRACE_MS, MAX_DETACH_GRACE_MS, ExportError, ImportError, SpawnError,
   guestFileLimit, type ComputerProvider, type DiscoveryResult, type Guest, type GuestBrowser, type GuestStats, type RunnerDiskInfo, type RunningGuestInfo,
   type SnapshotExport, type SnapshotImport,
 } from "./provider.ts";
 import { decodeScreenFrames } from "./screen-hub.ts";
+import {
+  STDIO_FRAME_CLOSED, STDIO_FRAME_STDERR, STDIO_FRAME_STDOUT,
+  createGuestProcessController, readStdioFrames,
+} from "./stdio-pipe.ts";
 
 type Log = (message: string, extra?: Record<string, unknown>) => void;
 
@@ -107,6 +111,8 @@ interface Health { ok: boolean; hostId: string; runningCount: number; maxConcurr
 interface RequestOptions {
   /** A JSON body. */
   body?: unknown;
+  /** A raw binary body (e.g. stdio stdin chunk). */
+  rawBody?: Uint8Array;
   /** A raw streamed body, sent as it is read, with `headers`. */
   stream?: ReadableStream<Uint8Array>;
   headers?: Record<string, string>;
@@ -195,7 +201,7 @@ export class RemoteComputerProvider implements ComputerProvider {
 
   /** One request to a runner. Resolves with the response when it is 2xx; otherwise throws a RunnerError. */
   async request(base: string, method: "GET" | "POST", path: string,
-    { body, stream, headers = {}, signal, timeoutMs = this.requestTimeoutMs, headersOnly = false }: RequestOptions = {}): Promise<Response> {
+    { body, rawBody, stream, headers = {}, signal, timeoutMs = this.requestTimeoutMs, headersOnly = false }: RequestOptions = {}): Promise<Response> {
     const deadline = new AbortController();
     const timer = Number.isFinite(timeoutMs)
       ? setTimeout(() => deadline.abort(new Error("The computer runner did not answer in time.")), timeoutMs)
@@ -207,7 +213,7 @@ export class RemoteComputerProvider implements ComputerProvider {
       headers: {
         authorization: `Bearer ${this.token}`,
         ...(body === undefined ? {} : { "content-type": "application/json" }),
-        ...(stream ? { "content-type": "application/octet-stream" } : {}),
+        ...(stream || rawBody ? { "content-type": "application/octet-stream" } : {}),
         ...headers,
       },
       signal: combined,
@@ -216,6 +222,8 @@ export class RemoteComputerProvider implements ComputerProvider {
       init.body = stream;
       // Required by fetch for a streamed request body.
       init.duplex = "half";
+    } else if (rawBody !== undefined) {
+      init.body = new Uint8Array(rawBody);
     } else if (body !== undefined) {
       init.body = JSON.stringify(body);
     }
@@ -613,6 +621,7 @@ export class RemoteGuest implements Guest {
   readonly ownerSession?: string;
   private resolveExited!: (reason: string | void) => void;
   private ended = false;
+  private readonly activeStdio = new Set<(reason: string) => void>();
   private readonly path: string;
   readonly provider: RemoteComputerProvider;
   readonly base: string;
@@ -635,6 +644,10 @@ export class RemoteGuest implements Guest {
   markExited(reason: string | undefined) {
     if (this.ended) return;
     this.ended = true;
+    for (const stop of [...this.activeStdio]) {
+      stop(reason ?? goneMessage);
+    }
+    this.activeStdio.clear();
     this.resolveExited(reason);
   }
 
@@ -802,6 +815,155 @@ export class RemoteGuest implements Guest {
   async stats(): Promise<GuestStats> {
     const response = await this.call("GET", "stats");
     return await response.json() as GuestStats;
+  }
+
+  /** Calls a stdio route on the runner without marking the guest exited on session-level 404/409s. */
+  private async stdioCall(method: "GET" | "POST", op: string, options: {
+    body?: unknown; rawBody?: Uint8Array; headers?: Record<string, string>; signal?: AbortSignal; timeoutMs?: number; headersOnly?: boolean;
+  } = {}): Promise<Response> {
+    this.check();
+    try {
+      return await this.provider.request(this.base, method, `${this.path}/stdio/${op}`, {
+        ...options,
+        headers: { ...options.headers, ...this.fence },
+      });
+    } catch (error) {
+      if (error instanceof RunnerError) {
+        if (error.code === "spawn_not_found") throw new SpawnError("not_found");
+        if (error.code === "spawn_permission_denied") throw new SpawnError("permission_denied");
+        if (error.code === "spawn_limit_exceeded") throw new SpawnError("limit_exceeded");
+        if (error.code === "spawn_invalid") throw new SpawnError("invalid");
+        if (error.code === "stdio_not_found" || error.code === "stdio_already_attached") throw error;
+        // Version skew: an older runner without /stdio/* routes answers 404 with code "not_found".
+        // Do not mark a healthy computer as exited on a missing route.
+        if (error.status === 404 && error.code === "not_found") {
+          throw new Error("This computer runner does not support stdio processes.");
+        }
+        if (isGone(error)) {
+          this.markExited(goneMessage);
+          throw new CoordinatorError("not_running", "The computer has stopped.", { cause: error });
+        }
+        if (isReplaced(error)) {
+          this.markExited(replacedMessage);
+          throw new CoordinatorError("not_running", replacedMessage, { cause: error });
+        }
+      }
+      throw error;
+    }
+  }
+
+  async spawn(command: string, args: string[], options: SpawnProcessOptions = {}): Promise<GuestProcess> {
+    this.check();
+    options.signal?.throwIfAborted();
+    const openResp = await this.stdioCall("POST", "open", {
+      body: {
+        command,
+        args,
+        ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+        ...(options.env !== undefined ? { env: options.env } : {}),
+        ...this.fenceBody,
+      },
+      timeoutMs: 30_000,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    const { sessionId } = await openResp.json() as { sessionId?: string };
+    if (!sessionId) throw new Error("Runner did not return a stdio session id.");
+    const encodedId = encodeURIComponent(sessionId);
+
+    // AbortController for the long-lived stream; options.signal only cancels the initial handshake.
+    const streamAbort = new AbortController();
+    const onSpawnAbort = () => streamAbort.abort(options.signal?.reason);
+    options.signal?.addEventListener("abort", onSpawnAbort, { once: true });
+    let streamResp: Response;
+    try {
+      streamResp = await this.stdioCall("GET", `${encodedId}/stream`, {
+        headersOnly: true,
+        timeoutMs: 30_000,
+        signal: streamAbort.signal,
+      });
+    } catch (error) {
+      options.signal?.removeEventListener("abort", onSpawnAbort);
+      void this.provider.request(this.base, "POST", `${this.path}/stdio/${encodedId}/close`, {
+        body: this.fenceBody ?? {},
+        headers: this.fence,
+        timeoutMs: 5_000,
+      }).catch(() => {});
+      throw error;
+    }
+    options.signal?.removeEventListener("abort", onSpawnAbort);
+    if (!streamResp.body) {
+      void this.provider.request(this.base, "POST", `${this.path}/stdio/${encodedId}/close`, {
+        body: this.fenceBody ?? {},
+        headers: this.fence,
+        timeoutMs: 5_000,
+      }).catch(() => {});
+      throw new Error("Runner returned an empty stdio stream.");
+    }
+
+    const decoder = new TextDecoder();
+    let closeRemotePromise: Promise<void> | undefined;
+    const closeRemote = () => {
+      if (!closeRemotePromise) {
+        this.activeStdio.delete(onGuestExit);
+        if (!streamAbort.signal.aborted) streamAbort.abort();
+        closeRemotePromise = this.ended
+          ? Promise.resolve()
+          : this.provider.request(this.base, "POST", `${this.path}/stdio/${encodedId}/close`, {
+              body: this.fenceBody ?? {},
+              headers: this.fence,
+              timeoutMs: 5_000,
+            }).then(() => {}, () => {});
+      }
+      return closeRemotePromise;
+    };
+
+    const controller = createGuestProcessController({
+      write: async (data, writeSignal) => {
+        try {
+          await this.stdioCall("POST", `${encodedId}/write`, {
+            rawBody: data,
+            timeoutMs: 15_000,
+            ...(writeSignal ? { signal: writeSignal } : {}),
+          });
+        } catch (error) {
+          if (error instanceof RunnerError && error.code === "stdio_not_found") {
+            controller.emitClose("closed");
+            throw new CoordinatorError("not_running", "The guest stdio process is closed.", { cause: error });
+          }
+          throw error;
+        }
+      },
+      close: closeRemote,
+    });
+
+    const onGuestExit = (reason: string) => {
+      if (!streamAbort.signal.aborted) streamAbort.abort();
+      controller.emitClose(reason);
+    };
+    this.activeStdio.add(onGuestExit);
+
+    void readStdioFrames(
+      streamResp.body,
+      (type, payload) => {
+        if (type === STDIO_FRAME_STDOUT) {
+          controller.pushData(payload);
+        } else if (type === STDIO_FRAME_STDERR) {
+          controller.pushStderr(payload);
+        } else if (type === STDIO_FRAME_CLOSED) {
+          this.activeStdio.delete(onGuestExit);
+          controller.emitClose(decoder.decode(payload) || "closed");
+        }
+      },
+      streamAbort.signal,
+    ).catch(() => {
+      void closeRemote();
+      controller.emitClose(streamAbort.signal.aborted ? "closed" : "stream_error");
+    }).finally(() => {
+      this.activeStdio.delete(onGuestExit);
+      controller.emitClose("eof");
+    });
+
+    return controller.process;
   }
 
   /** Calls a browser route on the runner without marking the guest replaced on browser-level 409s (stale_fence/consent_invalidated). */

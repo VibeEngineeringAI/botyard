@@ -2,12 +2,13 @@ import { fork, type ChildProcess } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
 import { setPriority } from "node:os";
 import { dirname, isAbsolute, resolve } from "node:path";
-import { CoordinatorError, type ComputerSpec, type ExecResult } from "@botyard/core";
+import { CoordinatorError, type ComputerSpec, type ExecResult, type GuestProcess, type SpawnProcessOptions } from "@botyard/core";
 import { chromiumImageId, preparedChromiumImage, requireChromiumImage, stockImageId } from "./alpine-image.ts";
 import type { ChildEvent, ControlMessage, Reply, Request } from "./kernel-child.ts";
 import type { NetPolicySpec } from "./netfilter.ts";
 import { MiB, type PreparedDisk } from "./disk.ts";
-import { deadline, monotonicMs, type CdpPipe, type ComputerProvider, type Guest, type GuestStats } from "./provider.ts";
+import { deadline, monotonicMs, SpawnError, type CdpPipe, type ComputerProvider, type Guest, type GuestStats } from "./provider.ts";
+import { createGuestProcessController, type GuestProcessController } from "./stdio-pipe.ts";
 
 /**
  * The only variables the VM host process gets: enough to find the e2fsprogs
@@ -345,6 +346,14 @@ export class UnkernelProvider implements ComputerProvider {
       cdpOpenState = false;
       for (const listener of [...cdpCloseListeners]) listener(reason);
     };
+    let stdioSeq = 0;
+    const stdioSessions = new Map<number, GuestProcessController>();
+    const closeAllStdio = (reason: string) => {
+      for (const [id, session] of [...stdioSessions]) {
+        stdioSessions.delete(id);
+        session.emitClose(reason);
+      }
+    };
     // RPC ids start at one. Zero is the protected worker's startup acknowledgement.
     const ready = effectiveLauncher ? new Promise<void>((resolve, reject) => {
       pending.set(0, { op: "enroll", resolve: () => resolve(), reject });
@@ -369,6 +378,7 @@ export class UnkernelProvider implements ComputerProvider {
         for (const waiter of pending.values()) waiter.reject(error);
         pending.clear();
         emitCdpClosed(message);
+        closeAllStdio(message);
         resolve(message);
       });
     });
@@ -387,6 +397,16 @@ export class UnkernelProvider implements ComputerProvider {
           for (const listener of [...cdpDataListeners]) listener(bytes);
         } else if (msg.event === "cdp.closed") {
           emitCdpClosed(msg.reason);
+        } else if (msg.event === "stdio.data") {
+          const bytes = msg.data instanceof Uint8Array ? msg.data : new Uint8Array(msg.data);
+          stdioSessions.get(msg.streamId)?.pushData(bytes);
+        } else if (msg.event === "stdio.stderr") {
+          const bytes = msg.data instanceof Uint8Array ? msg.data : new Uint8Array(msg.data);
+          stdioSessions.get(msg.streamId)?.pushStderr(bytes);
+        } else if (msg.event === "stdio.closed") {
+          const session = stdioSessions.get(msg.streamId);
+          stdioSessions.delete(msg.streamId);
+          session?.emitClose(msg.reason);
         }
         return;
       }
@@ -399,7 +419,7 @@ export class UnkernelProvider implements ComputerProvider {
             debugError: scrubSecrets(reply.debugError),
           });
         }
-        waiter?.reject(new Error(reply.error));
+        waiter?.reject(reply.spawnReason ? new SpawnError(reply.spawnReason) : new Error(reply.error));
       } else {
         waiter?.resolve(reply.value);
       }
@@ -558,6 +578,36 @@ export class UnkernelProvider implements ComputerProvider {
             return () => { cdpCloseListeners.delete(listener); };
           },
         };
+      },
+      async spawn(command: string, args: string[], spawnOptions: SpawnProcessOptions = {}): Promise<GuestProcess> {
+        const { signal: spawnSignal, ...wireOptions } = spawnOptions;
+        const streamId = ++stdioSeq;
+        const controller = createGuestProcessController({
+          write: async (data, writeSignal) => {
+            if (!child.connected) throw new CoordinatorError("not_running", "The guest stdio pipe is closed.");
+            await rpc({ op: "stdio.write", streamId, data }, 15_000, writeSignal, "cancel");
+          },
+          close: async () => {
+            stdioSessions.delete(streamId);
+            if (child.connected) await rpc({ op: "stdio.close", streamId }, 10_000, undefined, "cancel").catch(() => {});
+          },
+        });
+        // Register before sending stdio.open so immediate output/exit events are captured in early buffers.
+        stdioSessions.set(streamId, controller);
+        try {
+          await rpc<{ ok: true }>(
+            { op: "stdio.open", streamId, command, args, options: wireOptions },
+            30_000,
+            spawnSignal,
+            "cancel",
+          );
+        } catch (error) {
+          stdioSessions.delete(streamId);
+          controller.emitClose("open_failed");
+          if (child.connected) await rpc({ op: "stdio.close", streamId }, 10_000, undefined, "cancel").catch(() => {});
+          throw error;
+        }
+        return controller.process;
       },
       async stop() {
         if (child.connected) await rpc({ op: "stop" });

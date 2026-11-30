@@ -266,10 +266,10 @@ export function evaluateToolApproval(
         reason: "Webhook runs require approval before interacting with the bot's browser.",
       };
     }
-    if (isMutatingMcpTool(toolName)) {
+    if (toolName.startsWith("mcp_")) {
       return {
         action: "ask",
-        reason: "Webhook runs require approval before invoking a mutating external tool.",
+        reason: "Guarded approval policy requires confirmation before invoking an external MCP tool.",
       };
     }
   }
@@ -298,7 +298,7 @@ export function potentialApprovalTools(
       out.add(name);
       continue;
     }
-    if (context.profile === "guarded" && (GUARDED_TOOLS.has(name) || isMutatingMcpTool(name) || isMutatingBrowserTool(name))) {
+    if (context.profile === "guarded" && (GUARDED_TOOLS.has(name) || name.startsWith("mcp_") || isMutatingBrowserTool(name))) {
       out.add(name);
     }
   }

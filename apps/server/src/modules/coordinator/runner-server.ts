@@ -1,6 +1,7 @@
 // Standalone HTTP RPC server for Botyard's VM runner role (BOTYARD_ROLE=runner).
-// Holds zero API secrets, SQLite databases, or OIDC/auth credentials — only the
-// bearer token shared with API servers and the local VM provider.
+// Holds zero API store/database or OIDC/auth credentials — only the bearer token shared
+// with API servers and the local VM provider (per-turn guest stdio env vars are forwarded
+// transiently to the guest process in memory and never persisted or logged).
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { lstat, mkdir, open, readdir, realpath, rename, rm, stat, statfs } from "node:fs/promises";
@@ -10,7 +11,7 @@ import { serve, type ServerType } from "@hono/node-server";
 import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
-import { BrowserInputEventSchema, BrowserProfileScope, ComputerSpec, CoordinatorError, type BrowserAction, type BrowserFence, type BrowserObservation } from "@botyard/core";
+import { BrowserInputEventSchema, BrowserProfileScope, ComputerSpec, CoordinatorError, type BrowserAction, type BrowserFence, type BrowserObservation, type GuestProcess } from "@botyard/core";
 import { HttpError } from "../../context.ts";
 import { HEADERS_TIMEOUT_MS, requestDeadline } from "../../lib/request-deadline.ts";
 import { requireChromiumImage } from "./alpine-image.ts";
@@ -20,11 +21,15 @@ import { clearDiskStamp, readDiskStamp, writeDiskStamp, type DiskStamp } from ".
 import { MockProvider } from "./mock.ts";
 import { localAddresses, parseNetAllow, type NetPolicySpec } from "./netfilter.ts";
 import {
-  DEFAULT_DETACH_GRACE_MS, MAX_DETACH_GRACE_MS, ExportError, ImportError, parseDetachGraceMsValue,
+  DEFAULT_DETACH_GRACE_MS, MAX_DETACH_GRACE_MS, ExportError, ImportError, SpawnError, parseDetachGraceMsValue,
   deadline, guestFileLimit, type ComputerProvider, type Guest, type GuestBrowser, type GuestStats, type RunnerDiskInfo, type RunningGuestInfo,
 } from "./provider.ts";
 import { encodeScreenFrame } from "./screen-hub.ts";
 import { packImage, snapshotEncoding, stallTimer, transferStallMs, unpackImage } from "./snapshot.ts";
+import {
+  MAX_GUEST_STDIO_SESSIONS, STDIO_FRAME_CLOSED, STDIO_FRAME_HEARTBEAT, STDIO_FRAME_STDERR, STDIO_FRAME_STDOUT,
+  STDIO_MAX_BUFFER_BYTES, encodeStdioChunks, encodeStdioFrame,
+} from "./stdio-pipe.ts";
 import { UnkernelProvider, workerLauncher } from "./unkernel.ts";
 
 const COMPUTER_ID_RE = /^[A-Za-z0-9_.-]{1,128}$/;
@@ -45,10 +50,36 @@ export const MAX_RUNNER_LEASE_MS = MAX_DETACH_GRACE_MS;
 
 export type RunnerLogger = (scope: string, message: string, extra?: Record<string, unknown>) => void;
 
+const STDIO_SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+/** Reap a runner stdio session if the API never opens its `/stream` within this window. */
+const STDIO_UNCLAIMED_MS = 30_000;
+/** Heartbeat interval on open runner stdio streams so idle proxies do not drop the connection. */
+const STDIO_HEARTBEAT_MS = 15_000;
+
+/** High-water mark for the Web ReadableStream queue on an attached stdio stream (256 KiB). */
+const STDIO_STREAM_HIGH_WATER_BYTES = 256 * 1024;
+
+interface RunnerStdioSession {
+  id: string;
+  proc: GuestProcess;
+  attached: boolean;
+  closed: boolean;
+  forceClosing: boolean;
+  closeReason?: string;
+  pendingFrames: Uint8Array[];
+  pendingBytes: number;
+  streamController?: ReadableStreamDefaultController<Uint8Array>;
+  heartbeatTimer?: ReturnType<typeof setInterval>;
+  unclaimedTimer?: ReturnType<typeof setTimeout>;
+  close(reason: string): Promise<void>;
+}
+
 export interface RunningGuestEntry {
   computerId: string;
   guest: Guest;
   browser?: GuestBrowser;
+  stdioSessions?: Map<string, RunnerStdioSession>;
+  pendingStdioOpens?: number;
   spec: ComputerSpec;
   disk: string;
   bootedAt: number;
@@ -135,6 +166,14 @@ const execOptionsSchema = z.object({
 const execBodySchema = z.object({
   command: z.string(),
   options: execOptionsSchema.default({}),
+  ...fenceFields,
+});
+
+const stdioOpenBodySchema = z.object({
+  command: z.string().min(1),
+  args: z.array(z.string()).default([]),
+  cwd: z.string().min(1).optional(),
+  env: z.record(z.string(), z.string()).optional(),
   ...fenceFields,
 });
 
@@ -417,6 +456,10 @@ function runnerErrorResponse(error: unknown): { status: number; body: { error: {
     const status = error.reason === "too_large" ? 413 : error.reason === "timeout" ? 408 : 422;
     return { status, body: { error: { code: `export_${error.reason}`, message: error.message } } };
   }
+  if (error instanceof SpawnError) {
+    const status = error.reason === "invalid" ? 400 : error.reason === "limit_exceeded" ? 429 : 422;
+    return { status, body: { error: { code: `spawn_${error.reason}`, message: error.message } } };
+  }
   if (isAbortError(error)) {
     return { status: 408, body: { error: { code: "aborted", message: error instanceof Error ? error.message : "The operation was aborted." } } };
   }
@@ -603,9 +646,18 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
     if (effectiveMs > 0) provider.renewHostLease?.(effectiveMs, ownerSession);
   }
 
+  function closeGuestStdio(entry: RunningGuestEntry, reason: string): Promise<void> {
+    const sessions = entry.stdioSessions;
+    if (!sessions || sessions.size === 0) return Promise.resolve();
+    const list = [...sessions.values()];
+    sessions.clear();
+    return Promise.allSettled(list.map((s) => s.close(reason))).then(() => {});
+  }
+
   /** Unregisters a guest known to have ended, unless a newer run of it has taken its place. */
   function forget(entry: RunningGuestEntry): void {
     void entry.browser?.fenceLifecycle?.("disconnect").catch(() => {});
+    void closeGuestStdio(entry, "guest_exited");
     if (guests.get(entry.computerId)?.guest === entry.guest) {
       guests.delete(entry.computerId);
     }
@@ -858,6 +910,9 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
     const entry = requireRunning(computerId);
     if (entry.ownerSession !== body.expectedOwnerSession) {
       throw new HttpError(409, "owner_mismatch", `Guest ${entry.computerId} is owned by a different session.`);
+    }
+    if (entry.ownerSession !== body.ownerSession) {
+      await closeGuestStdio(entry, "owner_changed");
     }
     entry.ownerSession = body.ownerSession;
     (provider as OwnerAssignableProvider).setOwnerSession?.(entry.computerId, body.ownerSession);
@@ -1521,12 +1576,282 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
     });
   });
 
+  // --- Stdio process RPC routes (guest MCP stdio bridge, never logged) --------
+
+  function requireStdioSession(entry: RunningGuestEntry, sessionId: string): RunnerStdioSession {
+    if (!STDIO_SESSION_ID_RE.test(sessionId)) {
+      throw new HttpError(400, "invalid_request", "Invalid stdio session id.");
+    }
+    const session = entry.stdioSessions?.get(sessionId);
+    if (!session) {
+      throw new HttpError(404, "stdio_not_found", "The guest stdio session is no longer active.");
+    }
+    return session;
+  }
+
+  function flushStdioStream(session: RunnerStdioSession): void {
+    const ctrl = session.streamController;
+    if (!ctrl) return;
+    while (session.pendingFrames.length > 0 && (ctrl.desiredSize ?? 0) > 0) {
+      const frame = session.pendingFrames.shift()!;
+      session.pendingBytes = Math.max(0, session.pendingBytes - frame.byteLength);
+      try {
+        ctrl.enqueue(frame);
+      } catch {
+        void session.close("stream_closed");
+        return;
+      }
+    }
+    if (session.closed && session.pendingFrames.length === 0) {
+      session.streamController = undefined;
+      try { ctrl.close(); } catch { /* ignore */ }
+    }
+  }
+
+  // Never log request bodies: `env` may contain expanded install secrets.
+  app.post("/v1/guests/:computerId/stdio/open", async (c) => {
+    const computerId = validateComputerId(c.req.param("computerId"));
+    const body = await readJsonBody(c, stdioOpenBodySchema);
+    const entry = requireRunning(computerId);
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession, body);
+    if (!entry.guest.spawn) {
+      throw new HttpError(501, "unsupported", "This computer does not support stdio processes.");
+    }
+    const sessions = entry.stdioSessions ?? (entry.stdioSessions = new Map());
+    const pendingOpens = entry.pendingStdioOpens ?? 0;
+    if (sessions.size + pendingOpens >= MAX_GUEST_STDIO_SESSIONS) {
+      throw new SpawnError("limit_exceeded");
+    }
+
+    const expectedIncarnation = entry.incarnation;
+    const expectedOwnerSession = entry.ownerSession;
+    entry.pendingStdioOpens = pendingOpens + 1;
+    let proc: GuestProcess;
+    try {
+      proc = await entry.guest.spawn(body.command, body.args, {
+        ...(body.cwd !== undefined ? { cwd: body.cwd } : {}),
+        ...(body.env !== undefined ? { env: body.env } : {}),
+        signal: c.req.raw.signal,
+      });
+
+      // Re-verify guest liveness & ownership after async spawn so takeover/stop cannot race open.
+      if (
+        shuttingDown
+        || guests.get(computerId) !== entry
+        || entry.incarnation !== expectedIncarnation
+        || entry.ownerSession !== expectedOwnerSession
+      ) {
+        await proc.close().catch(() => {});
+        if (guests.get(computerId) !== entry) {
+          throw new HttpError(404, "not_running", `Guest ${computerId} is not running.`);
+        }
+        throw new HttpError(409, "stale_incarnation", `Guest ${computerId} ownership changed while opening stdio.`);
+      }
+
+      const sessionId = randomUUID();
+      const enqueueOrBuffer = (session: RunnerStdioSession, frame: Uint8Array) => {
+        if (session.pendingBytes + frame.byteLength > STDIO_MAX_BUFFER_BYTES) {
+          void session.close("stdout_buffer_overflow");
+          return;
+        }
+        session.pendingFrames.push(frame);
+        session.pendingBytes += frame.byteLength;
+        flushStdioStream(session);
+      };
+
+      const finishStream = (session: RunnerStdioSession, reason: string, immediate: boolean) => {
+        if (session.heartbeatTimer) {
+          clearInterval(session.heartbeatTimer);
+          session.heartbeatTimer = undefined;
+        }
+        // Keep unclaimedTimer alive if /stream has not attached yet so terminal unclaimed sessions still expire.
+        if (session.attached && session.unclaimedTimer) {
+          clearTimeout(session.unclaimedTimer);
+          session.unclaimedTimer = undefined;
+        }
+        const closeFrame = encodeStdioFrame(STDIO_FRAME_CLOSED, new TextEncoder().encode(reason));
+        if (immediate && session.streamController) {
+          const ctrl = session.streamController;
+          session.streamController = undefined;
+          session.pendingFrames = [];
+          session.pendingBytes = 0;
+          try { ctrl.enqueue(closeFrame); } catch { /* ignore */ }
+          try { ctrl.close(); } catch { /* ignore */ }
+          return;
+        }
+        session.pendingFrames.push(closeFrame);
+        session.pendingBytes += closeFrame.byteLength;
+        flushStdioStream(session);
+      };
+
+      const session: RunnerStdioSession = {
+        id: sessionId,
+        proc,
+        attached: false,
+        closed: false,
+        forceClosing: false,
+        pendingFrames: [],
+        pendingBytes: 0,
+        async close(reason: string) {
+          if (session.forceClosing) return;
+          session.forceClosing = true;
+          const wasClosed = session.closed;
+          session.closed = true;
+          session.closeReason ??= reason;
+          sessions.delete(sessionId);
+          if (session.unclaimedTimer) {
+            clearTimeout(session.unclaimedTimer);
+            session.unclaimedTimer = undefined;
+          }
+          if (!wasClosed || session.streamController) {
+            finishStream(session, reason, true);
+          }
+          await proc.close().catch(() => {});
+        },
+      };
+
+      sessions.set(sessionId, session);
+      session.unclaimedTimer = setTimeout(() => {
+        if (!session.attached) {
+          sessions.delete(sessionId);
+          void session.close("unclaimed_timeout");
+        }
+      }, STDIO_UNCLAIMED_MS);
+      session.unclaimedTimer.unref?.();
+
+      proc.onData((chunk) => {
+        if (session.closed) return;
+        for (const frame of encodeStdioChunks(STDIO_FRAME_STDOUT, chunk)) {
+          enqueueOrBuffer(session, frame);
+          if (session.closed) return;
+        }
+      });
+      proc.onStderr?.((chunk) => {
+        if (session.closed) return;
+        for (const frame of encodeStdioChunks(STDIO_FRAME_STDERR, chunk)) {
+          enqueueOrBuffer(session, frame);
+          if (session.closed) return;
+        }
+      });
+      proc.onClose((reason) => {
+        if (session.closed) return;
+        session.closed = true;
+        session.closeReason = reason;
+        if (session.attached) sessions.delete(sessionId);
+        finishStream(session, reason, false);
+      });
+
+      return c.json({ sessionId });
+    } finally {
+      entry.pendingStdioOpens = Math.max(0, (entry.pendingStdioOpens ?? 1) - 1);
+    }
+  });
+
+  app.get("/v1/guests/:computerId/stdio/:sessionId/stream", async (c) => {
+    const entry = requireRunning(c.req.param("computerId"));
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession);
+    const session = requireStdioSession(entry, c.req.param("sessionId"));
+    if (session.attached) {
+      throw new HttpError(409, "stdio_already_attached", "The guest stdio stream is already attached.");
+    }
+    session.attached = true;
+    if (session.unclaimedTimer) {
+      clearTimeout(session.unclaimedTimer);
+      session.unclaimedTimer = undefined;
+    }
+    if (session.closed) {
+      entry.stdioSessions?.delete(session.id);
+    }
+
+    const out = new ReadableStream<Uint8Array>(
+      {
+        start(controller) {
+          session.streamController = controller;
+          flushStdioStream(session);
+          if (session.closed) return;
+          session.heartbeatTimer = setInterval(() => {
+            if (session.closed || !session.streamController) return;
+            if (session.pendingFrames.length === 0 && (session.streamController.desiredSize ?? 0) > 0) {
+              try {
+                session.streamController.enqueue(encodeStdioFrame(STDIO_FRAME_HEARTBEAT));
+              } catch {
+                void session.close("stream_closed");
+              }
+            }
+          }, STDIO_HEARTBEAT_MS);
+          session.heartbeatTimer.unref?.();
+          c.req.raw.signal.addEventListener("abort", () => {
+            void session.close("stream_aborted");
+          }, { once: true });
+        },
+        pull() {
+          flushStdioStream(session);
+        },
+        cancel() {
+          void session.close("stream_cancelled");
+        },
+      },
+      {
+        highWaterMark: STDIO_STREAM_HIGH_WATER_BYTES,
+        size: (chunk) => chunk.byteLength,
+      },
+    );
+
+    return new Response(out, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/vnd.botyard.stdio",
+        "Cache-Control": "no-store",
+        "X-Accel-Buffering": "no",
+      },
+    });
+  });
+
+  // Never log raw stdin bytes (may contain tool arguments or secrets).
+  app.post("/v1/guests/:computerId/stdio/:sessionId/write", async (c) => {
+    const entry = requireRunning(c.req.param("computerId"));
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession);
+    const session = requireStdioSession(entry, c.req.param("sessionId"));
+    if (session.closed || session.proc.closed) {
+      throw new HttpError(404, "stdio_not_found", "The guest stdio session is closed.");
+    }
+    const bytes = new Uint8Array(await c.req.arrayBuffer());
+    if (bytes.byteLength > STDIO_MAX_BUFFER_BYTES) {
+      throw new HttpError(413, "body_too_large", "Stdio write payload exceeds limit.");
+    }
+    try {
+      await session.proc.write(bytes);
+    } catch (error) {
+      if (session.closed || session.proc.closed) {
+        throw new HttpError(404, "stdio_not_found", "The guest stdio session is closed.");
+      }
+      throw error;
+    }
+    return c.json({ ok: true });
+  });
+
+  app.post("/v1/guests/:computerId/stdio/:sessionId/close", async (c) => {
+    const entry = requireRunning(c.req.param("computerId"));
+    const body = await readOptionalJsonBody(c, fenceBodySchema);
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession, body);
+    const sessionId = c.req.param("sessionId");
+    if (!STDIO_SESSION_ID_RE.test(sessionId)) {
+      throw new HttpError(400, "invalid_request", "Invalid stdio session id.");
+    }
+    const session = entry.stdioSessions?.get(sessionId);
+    if (session) {
+      await session.close("requested");
+    }
+    return c.json({ ok: true });
+  });
+
   app.post("/v1/guests/:computerId/stop", async (c) => {
     const computerId = validateComputerId(c.req.param("computerId"));
     const body = await readOptionalJsonBody(c, fenceBodySchema);
     const entry = requireRunning(computerId);
     assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession, body);
     await entry.browser?.fenceLifecycle?.("disconnect").catch(() => {});
+    await closeGuestStdio(entry, "stopping");
     // A failed stop may leave the guest running on its disk: it stays registered (so boots, imports and
     // stopped exports keep refusing, and the caller can fall back to /kill) until it exits.
     await entry.guest.stop();
@@ -1726,9 +2051,11 @@ export async function startRunner(
     });
     instance.once("error", rejectServer);
   });
-  // Streamed disk and file uploads from the API server are bounded by their own stall timers.
+  // Streamed disk/file uploads and long-lived browser/stdio streams are bounded by their own timers/signals.
   requestDeadline(server as unknown as import("node:http").Server, {
-    exempt: (method, path) => method === "POST" && /^\/v1\/guests\/[^/]+\/(file|snapshot)\/import$/.test(path),
+    exempt: (method, path) =>
+      (method === "POST" && /^\/v1\/guests\/[^/]+\/(file|snapshot)\/import$/.test(path))
+      || (method === "GET" && /^\/v1\/guests\/[^/]+\/(browser\/frames|stdio\/[^/]+\/stream)$/.test(path)),
   });
 
   let closingListener: Promise<void> | undefined;

@@ -6,7 +6,7 @@ import { Readable } from "node:stream";
 import {
   ConditionFailedError, CoordinatorError, CoordinatorPolicy, DEFAULT_COMPUTER_DISK_MIB, computerIdForBot, keys, newId,
   type Bot, type Computer, type ComputerBackup, type ComputerBackups, type ComputerCoordinator, type ComputerEvent, type ComputerHandle, type ComputerUpdate,
-  type Doc, type Lease, type ObjectStore, type StoreFileOptions, type TransactOp,
+  type Doc, type GuestProcess, type Lease, type ObjectStore, type SpawnProcessOptions, type StoreFileOptions, type TransactOp,
 } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { queryAll, update } from "../../lib/http.ts";
@@ -2065,6 +2065,10 @@ export class Coordinator implements ComputerCoordinator {
       }
       return result;
     };
+    // Processes spawned under this lease handle are tracked so releasing the lease tears down any stragglers,
+    // including spawns that were still in flight when release() was called.
+    const handleProcesses = new Set<GuestProcess>();
+    let handleReleased = false;
     return {
       computerId: id, leaseId,
       exec: (command, options = {}) => activity(vm => {
@@ -2075,6 +2079,39 @@ export class Coordinator implements ComputerCoordinator {
       writeFile: (path, content, options) => activity(vm => vm.writeFile(path, content, options), options?.signal),
       storeFile: (path, key, options) => activity(vm => this.storeFile(id, vm, path, key, options), options.signal),
       loadFile: (key, path, options) => activity(vm => this.loadFile(id, vm, key, path, options), options.signal),
+      spawn: async (command: string, args: string[], options: SpawnProcessOptions = {}) => {
+        if (handleReleased) throw unavailable();
+        let spawnedProc: GuestProcess | undefined;
+        try {
+          const proc = await activity(async (vm) => {
+            options.signal?.throwIfAborted();
+            if (handleReleased) throw unavailable();
+            if (!vm.spawn) throw new CoordinatorError("not_running", "This computer does not support stdio processes.");
+            const p = await vm.spawn(command, args, options);
+            spawnedProc = p;
+            if (handleReleased) {
+              await p.close().catch(() => {});
+              throw unavailable();
+            }
+            return p;
+          }, options.signal);
+          if (handleReleased) {
+            await proc.close().catch(() => {});
+            throw unavailable();
+          }
+          handleProcesses.add(proc);
+          proc.onClose(() => {
+            handleProcesses.delete(proc);
+          });
+          return proc;
+        } catch (error) {
+          if (spawnedProc) {
+            handleProcesses.delete(spawnedProc);
+            await spawnedProc.close().catch(() => {});
+          }
+          throw error;
+        }
+      },
       browser: {
         observe: (conversationId, options) => activity(async () => {
           const b = this.browserFor(id);
@@ -2098,18 +2135,26 @@ export class Coordinator implements ComputerCoordinator {
         await this.save(doc, { leases: doc.data.leases.map(l => l.id === leaseId ? { ...l, expiresAt: until } : l) });
         expiresAt = until;
       }),
-      release: () => this.serial(id, async () => {
-        let doc = await this.required(id);
-        if (doc.data.hostId !== this.ctx.config.hostId || !doc.data.leases.some(l => l.id === leaseId)) return;
-        const policy = await this.getPolicy();
-        doc = await this.expire(doc, policy);
-        if (!doc.data.leases.some(l => l.id === leaseId)) return;
-        const leases = doc.data.leases.filter(l => l.id !== leaseId);
-        const at = this.ctx.now();
-        const idle = leases.length ? {} : await this.idleFields(doc, policy, at);
-        await transition(this.ctx, this.session, doc, { leases, ...idle, lastActivityAt: at },
-          leases.length ? [{ type: "released" }] : [{ type: "released" }, { type: "idle" }]);
-      }),
+      release: async () => {
+        handleReleased = true;
+        const lingering = [...handleProcesses];
+        handleProcesses.clear();
+        if (lingering.length > 0) {
+          await Promise.allSettled(lingering.map((proc) => proc.close()));
+        }
+        return this.serial(id, async () => {
+          let doc = await this.required(id);
+          if (doc.data.hostId !== this.ctx.config.hostId || !doc.data.leases.some(l => l.id === leaseId)) return;
+          const policy = await this.getPolicy();
+          doc = await this.expire(doc, policy);
+          if (!doc.data.leases.some(l => l.id === leaseId)) return;
+          const leases = doc.data.leases.filter(l => l.id !== leaseId);
+          const at = this.ctx.now();
+          const idle = leases.length ? {} : await this.idleFields(doc, policy, at);
+          await transition(this.ctx, this.session, doc, { leases, ...idle, lastActivityAt: at },
+            leases.length ? [{ type: "released" }] : [{ type: "released" }, { type: "idle" }]);
+        });
+      },
     };
   }
   /**

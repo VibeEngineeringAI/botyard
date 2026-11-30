@@ -516,7 +516,7 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
               <>
                 <p className="m-0 max-w-[80ch] text-[13px] text-subtle">
                   Webhook payloads come from outside Botyard. Guarded mode requires your approval before running shell commands,
-                  messaging other bots, or using mutating MCP tools — even when the bot allows them in interactive chats.
+                  messaging other bots, or using MCP tools — even when the bot allows them in interactive chats.
                 </p>
                 <div className="grid grid-cols-1 gap-x-6 gap-y-4 min-[1000px]:grid-cols-2">
                   <Field label="When a tool needs approval">
