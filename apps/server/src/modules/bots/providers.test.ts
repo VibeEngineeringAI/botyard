@@ -87,3 +87,42 @@ it("does not carry one kind's address over when only the kind is changed", async
     await close();
   }
 });
+
+it("reads Google's model list with x-goog-api-key and xAI's with a bearer token", async () => {
+  const { app, close } = await createTestApp({ modules: [bots], config: { env: { BOTYARD_SEED: "off" } } });
+  try {
+    const seen: { url: string; headers: Headers }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      seen.push({ url, headers: new Headers(init?.headers) });
+      return Response.json(url.includes("googleapis")
+        ? { models: [{ name: "models/gemini-3.8-live", displayName: "Gemini Live", inputTokenLimit: 131_072 }, { name: "models/gemini-3-pro" }] }
+        : { object: "list", data: [{ id: "grok-voice-latest", object: "model" }] });
+    });
+    const create = (body: object) => app.request("/api/providers", { method: "POST", body: JSON.stringify(body), headers: { "Content-Type": "application/json" } });
+
+    const google = await (await create({ name: "Google", kind: "google", apiKey: "g-fixture" })).json();
+    expect(google).toMatchObject({ kind: "google", baseUrl: "https://generativelanguage.googleapis.com", hasApiKey: true });
+    expect(await (await app.request(`/api/providers/${google.id}/models`)).json()).toEqual({
+      items: [{ id: "gemini-3.8-live", name: "Gemini Live", contextLength: 131_072 }, { id: "gemini-3-pro" }],
+    });
+    expect(seen[0]!.url).toBe("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000");
+    expect(seen[0]!.headers.get("x-goog-api-key")).toBe("g-fixture");
+    expect(seen[0]!.headers.has("authorization")).toBe(false);
+
+    const xai = await (await create({ name: "xAI", kind: "xai", apiKey: "xai-fixture" })).json();
+    expect(xai).toMatchObject({ kind: "xai", baseUrl: "https://api.x.ai/v1" });
+    expect(await (await app.request(`/api/providers/${xai.id}/models`)).json()).toEqual({ items: [{ id: "grok-voice-latest" }] });
+    expect(seen[1]!.url).toBe("https://api.x.ai/v1/models");
+    expect(seen[1]!.headers.get("authorization")).toBe("Bearer xai-fixture");
+
+    // A model list that echoes the key is refused, as for the other vendors.
+    vi.mocked(globalThis.fetch).mockImplementation(async () => Response.json({ models: [{ name: "models/g-fixture" }] }));
+    await app.request(`/api/providers/${google.id}`, { method: "PATCH", body: JSON.stringify({ name: "Google 2" }), headers: { "Content-Type": "application/json" } });
+    const leaked = await app.request(`/api/providers/${google.id}/models`);
+    expect(leaked.status).toBe(502);
+    expect(JSON.stringify(await leaked.json())).not.toContain("g-fixture");
+  } finally {
+    await close();
+  }
+});

@@ -9,14 +9,19 @@
  */
 import type {
   AccountPatch,
+  ApprovalCancelInput,
   ApprovalInput,
   AuthConfig,
   Checkpoint,
   ExchangeInput,
   LoginInput,
   MemberCheckpoint,
+  NotificationChannelInput,
+  NotificationChannelPatch,
+  PendingApprovalItem,
   PersonSummary,
   LoginResult,
+  PublicNotificationChannel,
   PublicUser,
   SetupInput,
   UserInput,
@@ -25,8 +30,11 @@ import type {
   BotInput,
   BotPatch,
   Computer,
+  ComputerBackups,
   ComputerEvent,
+  ComputerUpdate,
   Conversation,
+  ConversationListItem,
   ConversationInput,
   ConversationKind,
   ConversationPatch,
@@ -72,8 +80,15 @@ import type {
   UsageDimension,
   UsageReport,
   UsageSubjectMonth,
+  VoiceSessionCreateInput,
+  VoiceSessionResponse,
+  VoiceStatus,
+  VoiceToolCallInput,
+  VoiceToolCallResult,
+  VoiceTranscriptInput,
+  VoiceUsageSummary,
 } from "@botyard/core";
-import { apiUrl, authHeaders, fetchCredentials } from "./connection.ts";
+import { apiUrl, authHeaders, captureSession, fetchCredentials } from "./connection.ts";
 import { endSession } from "./session.ts";
 
 export interface List<T> {
@@ -171,6 +186,8 @@ function withQuery(path: string, query?: Query): string {
 const enc = encodeURIComponent;
 
 export async function request<T>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
+  // The session these credentials belong to: a 401 for it must not end a newer one.
+  const session = captureSession();
   const headers: Record<string, string> = {
     Accept: "application/json",
     ...(opts.auth === false || opts.signIn ? {} : authHeaders()),
@@ -207,7 +224,7 @@ export async function request<T>(method: string, path: string, opts: RequestOpti
     }
   }
   if (!res.ok) {
-    if (res.status === 401 && opts.auth !== false && !opts.signIn) endSession("expired");
+    if (res.status === 401 && opts.auth !== false && !opts.signIn) endSession("expired", session);
     throw toApiError(res.status, data);
   }
   return data as T;
@@ -218,10 +235,11 @@ export async function request<T>(method: string, path: string, opts: RequestOpti
  * stream (which need the raw Response). A 401 ends the session like `request`.
  */
 export async function authedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  const session = captureSession();
   const headers = new Headers(init.headers);
   for (const [k, v] of Object.entries(authHeaders())) headers.set(k, v);
   const res = await fetchImpl(input, { ...init, headers, credentials: fetchCredentials() });
-  if (res.status === 401) endSession("expired");
+  if (res.status === 401) endSession("expired", session);
   return res;
 }
 
@@ -320,22 +338,31 @@ export const api = {
   },
 
   bots: {
-    list: () => get<List<Bot>>("/api/bots"),
+    list: ({ signal }: { signal?: AbortSignal } = {}) => get<List<Bot>>("/api/bots", undefined, signal),
     get: (id: string) => get<Bot>(`/api/bots/${enc(id)}`),
     create: (input: BotInput) => post<Bot>("/api/bots", input),
     update: (id: string, input: BotPatch) => patch<Bot>(`/api/bots/${enc(id)}`, input),
     remove: (id: string) => del(`/api/bots/${enc(id)}`),
+    /** Stops it answering, pauses its routines and stops its computer with its files saved. Idempotent. */
+    archive: (id: string) => post<Bot>(`/api/bots/${enc(id)}/archive`),
+    /** Undoes `archive` until `archived.purgeAt`; 404 after that. Idempotent. */
+    /** With `archivedAt`, restores only that archive (409 `changed` otherwise). */
+    restore: (id: string, archivedAt?: number) => post<Bot>(`/api/bots/${enc(id)}/restore`, archivedAt === undefined ? undefined : { archivedAt }),
     /** Back to the first-run instructions: the bot asks again what it is for. */
     restartSetup: (id: string) => post<Bot>(`/api/bots/${enc(id)}/setup/restart`),
     capabilities: (id: string) => get<BotCapabilities>(`/api/bots/${enc(id)}/capabilities`),
   },
 
   conversations: {
-    list: (q?: { kind?: ConversationKind }) => get<List<Conversation>>("/api/conversations", q),
+    list: (q?: { kind?: ConversationKind; shared?: boolean; limit?: number; cursor?: string }, signal?: AbortSignal) =>
+      get<List<ConversationListItem>>("/api/conversations", q && { ...q, shared: q.shared ? 1 : undefined }, signal),
+    read: (id: string, signal?: AbortSignal) => request<Ok>("POST", `/api/conversations/${enc(id)}/read`, { body: {}, signal }),
     get: (id: string) => get<Conversation>(`/api/conversations/${enc(id)}`),
     create: (input: ConversationInput) => post<Conversation>("/api/conversations", input),
     update: (id: string, input: ConversationPatch) => patch<Conversation>(`/api/conversations/${enc(id)}`, input),
     remove: (id: string) => del(`/api/conversations/${enc(id)}`),
+    /** A group member who did not start the chat leaves it. 409 for its owner, who deletes it instead. */
+    leave: (id: string) => post<Ok>(`/api/conversations/${enc(id)}/leave`),
     /**
      * Oldest first within a page. With `latest: true` the first page is the
      * newest messages and `cursor` pages older ones; without it `cursor` pages newer.
@@ -345,6 +372,7 @@ export const api = {
     /** An empty chat with a bot in setup: the bot speaks first. Does nothing otherwise. */
     kickoff: (id: string) => post<{ started: boolean }>(`/api/conversations/${enc(id)}/kickoff`),
     answerApproval: (id: string, input: ApprovalInput) => post<Ok>(`/api/conversations/${enc(id)}/approvals`, input),
+    cancelApproval: (id: string, input: ApprovalCancelInput = {}) => post<Ok>(`/api/conversations/${enc(id)}/approvals/cancel`, input),
     /** Stops the turn running in the conversation, from any device. `stopped: false` when nothing was running. */
     stop: (id: string) => post<{ stopped: boolean }>(`/api/conversations/${enc(id)}/stop`),
     /** Whether a bot is answering right now, for a client that lost its stream or its events. */
@@ -359,13 +387,37 @@ export const api = {
       put<Message>(`/api/conversations/${enc(id)}/messages/${enc(messageId)}/pin`, { pinned }),
   },
 
+  approvals: {
+    list: () => get<List<PendingApprovalItem>>("/api/approvals"),
+  },
+
+  notifications: {
+    channels: () => get<List<PublicNotificationChannel>>("/api/notifications/channels"),
+    createChannel: (input: NotificationChannelInput) => post<PublicNotificationChannel>("/api/notifications/channels", input),
+    updateChannel: (id: string, input: NotificationChannelPatch) => patch<PublicNotificationChannel>(`/api/notifications/channels/${enc(id)}`, input),
+    removeChannel: (id: string) => del(`/api/notifications/channels/${enc(id)}`),
+    testChannel: (id: string) => post<{ ok: boolean; message: string }>(`/api/notifications/channels/${enc(id)}/test`),
+    vapidKey: () => get<{ publicKey: string }>("/api/notifications/vapid-key"),
+  },
+
   computers: {
-    list: () => get<List<Computer>>("/api/computers"),
+    list: ({ signal }: { signal?: AbortSignal } = {}) => get<List<Computer>>("/api/computers", undefined, signal),
     get: (id: string) => get<Computer>(`/api/computers/${enc(id)}`),
-    start: (botId: string) => post<Computer>(`/api/bots/${enc(botId)}/computer/start`),
+    /** `cold: true` boots with a fresh disk instead of the saved one; `discardDirty: true` discards unsaved local changes and restores the last snapshot (creator or admin). */
+    start: (botId: string, body: { cold?: boolean; discardDirty?: boolean } = {}) => post<Computer>(`/api/bots/${enc(botId)}/computer/start`, body),
     stop: (id: string, opts: { force?: boolean; snapshot?: boolean } = {}) => post<Computer>(`/api/computers/${enc(id)}/stop`, opts),
+    /** Stops it if it runs, then boots it again. `force`, `cold`, and `discardDirty` need the bot's creator or an admin. */
+    restart: (id: string, body: { force?: boolean; snapshot?: boolean; cold?: boolean; discardDirty?: boolean } = {}) => post<Computer>(`/api/computers/${enc(id)}/restart`, body),
     snapshot: (id: string) => post<Computer>(`/api/computers/${enc(id)}/snapshot`),
-    exec: (id: string, input: { command: string; timeoutMs?: number }) => post<ExecResult>(`/api/computers/${enc(id)}/exec`, input),
+    /** Restarts a running computer onto the newest base image. 409 `leased` while in use, unless `force` (bot creator or admin). */
+    update: (id: string, opts: { force?: boolean } = {}) => post<ComputerUpdate>(`/api/computers/${enc(id)}/update`, opts),
+    /** Pre-update backups, newest first. `configured` is false when the server has no backup bucket. */
+    backups: (id: string) => get<ComputerBackups>(`/api/computers/${enc(id)}/backups`),
+    /** Makes a backup the stopped computer's saved disk (bot creator or admin). */
+    restoreBackup: (id: string, backupId: string) => post<Computer>(`/api/computers/${enc(id)}/backups/${enc(backupId)}/restore`),
+    /** Aborting `signal` stops waiting for the answer; the command itself runs on until it exits or times out. */
+    exec: (id: string, input: { command: string; timeoutMs?: number }, signal?: AbortSignal) =>
+      request<ExecResult>("POST", `/api/computers/${enc(id)}/exec`, { body: input, signal }),
     events: (q?: { limit?: number; computerId?: string }) => get<List<ComputerEvent>>("/api/computers/events", q),
   },
 
@@ -457,6 +509,28 @@ export const api = {
     report: (q: UsageQuery) => get<UsageReport>("/api/usage", { ...q, by: q.by?.join(",") }),
     /** One person's or one bot's totals for a UTC month (`YYYY-MM`, default the current one). */
     subject: (kind: "user" | "bot", id: string, month?: string) => get<UsageSubjectMonth>(`/api/usage/subjects/${kind}/${enc(id)}`, { month }),
+  },
+
+  /** Live audio-to-audio voice sessions for a conversation. */
+  voice: {
+    status: (conversationId: string, botId?: string) =>
+      get<VoiceStatus>(`/api/conversations/${enc(conversationId)}/voice/status`, botId ? { botId } : undefined),
+    createSession: (conversationId: string, input: VoiceSessionCreateInput) =>
+      post<VoiceSessionResponse>(`/api/conversations/${enc(conversationId)}/voice/sessions`, input),
+    recordTranscript: (conversationId: string, sessionId: string, input: VoiceTranscriptInput) =>
+      post<{ message: Message; duplicate: boolean }>(
+        `/api/conversations/${enc(conversationId)}/voice/sessions/${enc(sessionId)}/transcript`,
+        input,
+      ),
+    runTool: (conversationId: string, sessionId: string, input: VoiceToolCallInput) =>
+      post<VoiceToolCallResult>(
+        `/api/conversations/${enc(conversationId)}/voice/sessions/${enc(sessionId)}/tools`,
+        input,
+      ),
+    endSession: (conversationId: string, sessionId: string) =>
+      del(`/api/conversations/${enc(conversationId)}/voice/sessions/${enc(sessionId)}`),
+    /** Admin only: daily voice spend and duration tracked separately from text chat budgets. */
+    usage: (day?: string) => get<VoiceUsageSummary>("/api/voice/usage", day ? { day } : undefined),
   },
 } as const;
 

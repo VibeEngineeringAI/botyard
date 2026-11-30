@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { idTimePart, keys, type RoutingDecision, type RoutingSummary } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import modelsModule from "./index.ts";
@@ -107,13 +107,18 @@ it("summarizes calls by tier and model and reuses the cached totals", async () =
   for (let i = 0; i < 7; i++) await service.record(decision(now - i * DAY, i));
   const summary = async () => await (await app.app.request("/api/routing/summary?days=6")).json() as RoutingSummary;
   const totals = await summary();
-  expect(totals).toEqual({ days: 6, turns: 0, decisions: 6, byTier: { simple: 2, complex: 2, standard: 0 }, fallbacks: 3, escalations: 2,
+  // The decision exactly six days old is on the window's (exclusive) start.
+  expect(totals).toEqual({ days: 6, from: now - 6 * DAY, to: now, turns: 0, decisions: 6, byTier: { simple: 2, complex: 2, standard: 0 }, fallbacks: 3, escalations: 2,
     byModel: ["two", "one"].map((model, i) => ({ model, provider: "p", profileId: i ? "pr1" : "pr2",
-      decisions: 3, inputTokens: 30, outputTokens: 60, costUsd: 0.75 })) });
+      // A cost stored without saying where it came from, on a provider that is not OpenRouter, is an estimate (as the usage totals count it).
+      decisions: 3, inputTokens: 30, outputTokens: 60, costUsd: 0.75, estimatedUsd: 0.75, unpricedRequests: 0, unpricedTokens: 0, unknownRequests: 0, pendingRequests: 0 })) });
   const query = vi.spyOn(app.ctx.docs, "query");
   expect(await summary()).toEqual(totals);
   expect(query).not.toHaveBeenCalled();
   await service.record(decision(now - 10));
+  expect(await summary()).toEqual(totals);
+  expect(query.mock.calls.filter(([pk]) => pk.startsWith("routing#"))).toHaveLength(0);
+  now += 5000;
   expect((await summary()).decisions).toBe(7);
   expect((await app.app.request("/api/routing/summary?days=0")).status).toBe(400);
 });
@@ -135,7 +140,7 @@ it("returns a marked, cached summary when the scan hits 10,000 decisions", async
     const res = await app.app.request(url);
     expect(res.status).toBe(200);
     expect(res.headers.get("X-Botyard-Summary-Limited")).toBe("true");
-    expect(await res.json()).toMatchObject({ decisions: 10_000 });
+    expect(await res.json()).toMatchObject({ decisions: 10_000, limited: true });
     expect(count).toBe(10_000);
   }
 });
@@ -164,4 +169,105 @@ it("a recorded chat call publishes one stored-decision event", async () => {
   const d = decision(now);
   await Promise.all([recordDecision(app.ctx, d), recordDecision(app.ctx, d)]);
   expect(events).toEqual([d.id]);
+});
+
+it("covers the last 24 hours, not the UTC day, just after midnight", async () => {
+  const service = await setup();
+  now = Date.UTC(2026, 1, 3, 0, 5);
+  for (const at of [now - 25 * 3_600_000, now - DAY, now - 65 * 60_000, now - 3 * 60_000]) await service.record(decision(at, 1));
+  const res = await app.app.request("/api/routing/summary?days=1");
+  expect(res.headers.get("X-Botyard-Summary-Limited")).toBeNull();
+  const totals = await res.json() as RoutingSummary & { from: number; to: number; limited?: boolean };
+  expect(totals).toMatchObject({ days: 1, from: now - DAY, to: now, decisions: 2 });
+  expect(totals.limited).toBeUndefined();
+  // The list beside it, read for the same window, shows the same calls.
+  const listed = await (await app.app.request(`/api/routing/decisions?since=${totals.from + 1}`)).json() as { items: RoutingDecision[] };
+  expect(listed.items).toHaveLength(totals.decisions);
+});
+
+it("counts a turn of several calls once in its tier, at its newest call's tier", async () => {
+  const service = await setup();
+  const base = decision(now - 3, 1);
+  const turn = { ...base, messageId: "answer" };
+  await service.record(turn);
+  await service.record({ ...turn, id: decision(now - 2).id, task: "tool-use" as const });
+  await service.record({ ...turn, id: decision(now - 1).id, assessment: { ...turn.assessment!, tier: "standard" as const } });
+  await service.record({ ...base, id: decision(now).id });
+  const totals = await (await app.app.request("/api/routing/summary?days=1")).json() as RoutingSummary;
+  expect(totals).toMatchObject({ decisions: 4, turns: 1, byTier: { simple: 0, standard: 1, complex: 1 } });
+});
+
+it("keeps estimates and unpriced calls apart in the summary, agreeing with the usage totals", async () => {
+  const service = await setup();
+  const chosen = { profileId: "pf_house", provider: "p", model: "m" };
+  const call = (index: number, extra: Partial<RoutingDecision>) => ({ ...decision(now - index), chosen, attempts: [{ ...chosen, ok: true }], ...extra });
+  const unpriced = { ...call(3, {}), costUsd: undefined };
+  await service.record(call(1, { costUsd: 0.5, costEstimated: false }));
+  await service.record(call(2, { costUsd: 0.25, costEstimated: true }));
+  await service.record(unpriced);
+  // Two calls with no tokens and no cost are free, not unpriced.
+  await service.record({ ...call(4, {}), costUsd: undefined, inputTokens: 0, outputTokens: 0 });
+  // Pricing the profile afterwards prices later calls, not the one already counted without a price.
+  await app.ctx.docs.put(keys.workspace, keys.modelProfile("pf_house"), { id: "pf_house", provider: "p", model: "m", price: { inputPerMTok: 1000, outputPerMTok: 1000 } });
+  const totals = await (await app.app.request("/api/routing/summary?days=1")).json() as RoutingSummary;
+  const row = totals.byModel.find((m) => m.model === "m");
+  expect(row).toMatchObject({ decisions: 4, costUsd: 0.75, estimatedUsd: 0.25, unpricedRequests: 1, unpricedTokens: 30 });
+  const report = await (await app.app.request("/api/usage?from=2026-02-02&to=2026-02-02&bucket=all&by=model")).json() as import("@botyard/core").UsageReport;
+  const counted = report.rows.find((r) => r.model === "m")!;
+  expect(row).toMatchObject({ costUsd: counted.costUsd, estimatedUsd: counted.estimatedUsd, unpricedRequests: counted.unpricedRequests, unpricedTokens: counted.unpricedTokens });
+  expect(counted.requests).toBe(row!.decisions);
+});
+
+describe("calls stored without a cost", () => {
+  const chosen = { profileId: "pf_late", provider: "p", model: "late" };
+  const uncosted = (at: number) => ({ ...decision(at), chosen, attempts: [{ ...chosen, ok: true }], costUsd: undefined });
+  const lateRow = async () => (await (await app.app.request("/api/routing/summary?days=1")).json() as RoutingSummary).byModel.find((m) => m.model === "late");
+  const usageRow = async () => ((await (await app.app.request("/api/usage?from=2026-02-02&to=2026-02-02&bucket=all&by=model")).json()) as import("@botyard/core").UsageReport).rows.find((r) => r.model === "late");
+  const putDecision = (d: RoutingDecision, expiresAt?: number) =>
+    app.ctx.docs.put(keys.routingDay("2026-02-02"), keys.routingDecision(d.id), d, expiresAt === undefined ? {} : { expiresAt });
+
+  it("are never priced at today's price: unpriced once counted, unknown for old markers, pending before they are counted", async () => {
+    await setup();
+    const { usageStore } = await import("./usage.ts");
+    const store = usageStore(app.ctx, 30);
+    // The profile has a price today; the calls below were stored without a cost.
+    await app.ctx.docs.put(keys.workspace, keys.modelProfile("pf_late"), { id: "pf_late", provider: "p", model: "late", price: { inputPerMTok: 1000, outputPerMTok: 1000 } });
+    // Counted by the periodic check: booked as unpriced, not at the profile's price.
+    const counted = uncosted(now - 3);
+    await putDecision(counted, counted.at + 30 * DAY);
+    expect(await store.count(counted, counted.at + 30 * DAY)).toBe(true);
+    // Counted by an older version, which may have priced it: its marker says only when.
+    const legacy = uncosted(now - 2);
+    await putDecision(legacy);
+    await app.ctx.docs.put(keys.usageMonth("2026-02"), keys.usageCounted("02", legacy.id), { at: legacy.at });
+    // Stored and not counted yet.
+    await putDecision(uncosted(now - 1));
+
+    const row = await lateRow();
+    expect(row).toMatchObject({ decisions: 3, costUsd: 0, estimatedUsd: 0, unpricedRequests: 1, unpricedTokens: 30, unknownRequests: 1, pendingRequests: 1, inputTokens: 30, outputTokens: 60 });
+    const totals = await usageRow();
+    // The summary states no cost the totals do not hold, and the totals hold no cost for these calls.
+    expect(totals).toMatchObject({ costUsd: 0, estimatedUsd: 0 });
+    expect(row!.costUsd).toBe(totals!.costUsd);
+  });
+
+  it("keep their marker until the stored decision expires, whatever retention says later", async () => {
+    await setup();
+    const { usageStore } = await import("./usage.ts");
+    const d = uncosted(now - 1);
+    const source = d.at + 30 * DAY;
+    await putDecision(d, source);
+    expect(await usageStore(app.ctx, 3).count(d, source)).toBe(true);
+    const marker = await app.ctx.docs.get(keys.usageMonth("2026-02"), keys.usageCounted("02", d.id));
+    expect(marker?.expiresAt).toBe(source);
+    expect(marker?.data).toMatchObject({ at: d.at, booked: { requests: 1, unpricedRequests: 1 } });
+    // Long after a three-day retention would have expired the marker, the check still finds the call counted.
+    now += 10 * DAY;
+    expect(await usageStore(app.ctx, 30).check(Math.floor(d.at / DAY), Math.floor(d.at / DAY))).toBe(0);
+    // A decision stored without an expiry gets a marker without one.
+    const forever = uncosted(now - 10 * DAY - 2);
+    await putDecision(forever);
+    expect(await usageStore(app.ctx, 3).check(Math.floor(forever.at / DAY), Math.floor(forever.at / DAY))).toBe(1);
+    expect((await app.ctx.docs.get(keys.usageMonth("2026-02"), keys.usageCounted("02", forever.id)))?.expiresAt).toBeUndefined();
+  });
 });

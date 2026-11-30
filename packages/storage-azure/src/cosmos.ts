@@ -1,5 +1,6 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
-import { CosmosClient, type Container, type OperationInput, type SqlQuerySpec } from "@azure/cosmos";
+import { CosmosClient, type Container, type OperationInput, type PatchOperation, type SqlQuerySpec } from "@azure/cosmos";
 import { DefaultAzureCredential, type TokenCredential } from "@azure/identity";
 import {
   assertKey,
@@ -42,11 +43,11 @@ type Row = {
 };
 export const itemId = (sk: string) => Buffer.from(sk).toString("base64url");
 
-function live(row: Row | undefined, now: number) {
+function live<T extends { expiresAt?: number }>(row: T | undefined, now: number) {
   return row && (row.expiresAt === undefined || now < row.expiresAt) ? row : undefined;
 }
 
-function check(row: Row | undefined, condition?: Condition) {
+function check(row: { version: number } | undefined, condition?: Condition) {
   if (condition === undefined) return;
   if (condition === "absent") {
     if (row) throw new ConditionFailedError();
@@ -64,7 +65,7 @@ function replacement(
   pk: string,
   sk: string,
   json: string,
-  previous: Row | undefined,
+  previous: { version: number } | undefined,
   now: number,
   expiresAt?: number,
 ): Row {
@@ -80,6 +81,66 @@ function replacement(
     updatedAt: now,
     ...(expiresAt === undefined ? {} : { expiresAt, ttl: seconds <= 2147483647 ? seconds : -1 }),
   };
+}
+
+function livePredicate(now: number, condition?: Condition) {
+  const live = `(NOT IS_DEFINED(c.expiresAt) OR c.expiresAt > ${now})`;
+  if (typeof condition !== "object") return `FROM c WHERE ${live}`;
+  if (!Number.isSafeInteger(condition.version) || condition.version < 1) throw new ConditionFailedError();
+  return `FROM c WHERE ${live} AND c.version = ${condition.version}`;
+}
+
+function guardLive(sk: string, condition: Condition, now: number): OperationInput {
+  return { operationType: "Patch", id: itemId(sk), resourceBody: {
+    condition: livePredicate(now, condition), operations: [{ op: "set", path: "/sk", value: sk }],
+  } };
+}
+
+function writePatch(row: Row, predicate: string, reset: boolean) {
+  const operations: PatchOperation[] = [
+    { op: reset ? "set" : "incr", path: "/version", value: 1 },
+    { op: "set", path: "/updatedAt", value: row.updatedAt },
+    { op: "set", path: "/json", value: row.json },
+    { op: "set", path: "/ttl", value: row.ttl ?? -1 },
+    { op: "set", path: "/expiresAt", value: row.expiresAt ?? null },
+  ];
+  // Removing a missing path fails, so set it first when clearing a previous TTL.
+  if (row.expiresAt === undefined) operations.push({ op: "remove", path: "/expiresAt" });
+  return { condition: predicate, operations };
+}
+
+function backoff(attempt: number) {
+  return delay(1 + Math.floor(Math.random() * Math.min(100, 5 * 2 ** attempt)));
+}
+
+async function queryPartition<T extends Record<string, unknown>>(container: Container, pk: string, spec: SqlQuerySpec, maxItemCount: number) {
+  const options = { partitionKey: pk, maxItemCount };
+  const iterator = container.items.query<T>(spec, options);
+  // 4.10.2 prefetches a plan even for a partition-scoped gateway query. The
+  // iterator only consumes its result if the gateway explicitly requires a plan.
+  // Keep the workaround on this iterator and let the SDK plan that rare retry.
+  const planRequired = new Error("The gateway requires a query plan.");
+  Object.assign(iterator, { fetchQueryPlan: async () => planRequired });
+  try {
+    return (await iterator.fetchAll()).resources;
+  } catch (error) {
+    if (error !== planRequired) throw error;
+    return (await container.items.query<T>(spec, options).fetchAll()).resources;
+  }
+}
+
+async function submitBatch(container: Container, pk: string, operations: OperationInput[], includeReadBody = false) {
+  try {
+    const reply = await container.items.batch(operations, pk, includeReadBody ? {} : { contentResponseOnWriteEnabled: false });
+    const results = reply.result ?? [];
+    let failed = results.findIndex(op => op.statusCode >= 400 && op.statusCode !== 424);
+    if (failed < 0) failed = results.findIndex(op => op.statusCode >= 400);
+    return { code: results[failed]?.statusCode ?? reply.code ?? 500, failed, results };
+  } catch (error) {
+    const code = status(error);
+    if (code === undefined) throw error;
+    return { code, failed: -1, results: [] };
+  }
 }
 
 export function buildQuery(pk: string, options: QueryOptions, now: number): SqlQuerySpec {
@@ -168,26 +229,38 @@ export class CosmosDocumentStore implements DocumentStore {
     const json = encodeData(data);
     return azure("write the document", async () => {
       const container = await this.container();
-      for (;;) {
-        const raw = await this.read(container, pk, sk);
+      const item = container.item(itemId(sk), pk);
+      const condition = options.condition;
+      let action: "create" | "update" | "reclaim" = condition === "absent" ? "create" : "update";
+      for (let attempt = 0; attempt < 8; attempt++) {
         const now = this.now();
-        const current = live(raw, now);
-        check(current, options.condition);
-        const row = replacement(pk, sk, json, current, now, options.expiresAt);
+        const row = replacement(pk, sk, json, undefined, now, options.expiresAt);
         try {
-          if (raw)
-            await container
-              .item(row.id, pk)
-              .replace(row, { accessCondition: { type: "IfMatch", condition: raw._etag } });
-          else await container.items.create(row);
+          if (action === "create") {
+            await container.items.create(row);
+          } else if (action === "update") {
+            const result = await item.patch<Row>(writePatch(row, livePredicate(now, condition), false));
+            return doc<T>(result.resource!);
+          } else {
+            // A physical row can outlive its application TTL. Reclaim it atomically.
+            await item.patch(writePatch(row, `FROM c WHERE c.expiresAt <= ${now}`, true));
+          }
           return doc<T>(row);
         } catch (error) {
           const code = status(error);
-          if (options.condition !== undefined && (code === 409 || code === 412)) throw new ConditionFailedError();
-          // A physical TTL deletion may race a replace. Read again before choosing create or replace.
-          if (!(raw && code === 404) && code !== 409 && code !== 412 && code !== 449) throw error;
+          if (code === 409 && action === "create") {
+            action = condition === "absent" ? "reclaim" : "update";
+          } else if ((code === 404 || code === 412) && action !== "create") {
+            if (condition !== undefined && !(action === "reclaim" && code === 404)) throw new ConditionFailedError();
+            if (code === 404) action = "create";
+            else action = action === "update" ? "reclaim" : "update";
+          } else if (code !== 449) {
+            throw error;
+          }
+          if (attempt < 7 && (attempt > 0 || code === 449)) await backoff(attempt);
         }
       }
+      throw new StorageError("conflict", "The document changed repeatedly during the write.");
     });
   }
 
@@ -196,20 +269,27 @@ export class CosmosDocumentStore implements DocumentStore {
     assertKey(sk);
     return azure("delete the document", async () => {
       const container = await this.container();
-      for (;;) {
-        const raw = await this.read(container, pk, sk);
-        const row = live(raw, this.now());
-        check(row, options.condition);
-        if (!row || !raw) return false;
-        try {
-          await container.item(raw.id, pk).delete({ accessCondition: { type: "IfMatch", condition: raw._etag } });
-          return true;
-        } catch (error) {
-          const code = status(error);
-          if (options.condition !== undefined && (code === 404 || code === 412)) throw new ConditionFailedError();
-          if (code !== 404 && code !== 412 && code !== 449) throw error;
+      const id = itemId(sk);
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const now = this.now();
+        const guard: OperationInput = options.condition
+          ? guardLive(sk, options.condition, now)
+          : { operationType: "Read", id };
+        const { code, results } = await submitBatch(container, pk, [guard, { operationType: "Delete", id }], !options.condition);
+        if (code < 300) {
+          if (options.condition) return true;
+          const previous = results[0]?.resourceBody;
+          if (!previous) throw new StorageError("azure_error", "Azure omitted the deleted document.");
+          return previous.expiresAt === undefined || Number(previous.expiresAt) > now;
         }
+        if (code === 404 || code === 412) {
+          if (options.condition) throw new ConditionFailedError();
+          return false;
+        }
+        if (code !== 449) throw { code };
+        if (attempt < 7) await backoff(attempt);
       }
+      throw new StorageError("conflict", "The document changed repeatedly during deletion.");
     });
   }
 
@@ -218,7 +298,7 @@ export class CosmosDocumentStore implements DocumentStore {
     const limit = clampLimit(options.limit);
     const spec = buildQuery(pk, options, this.now());
     return azure("query the partition", async () => {
-      const { resources } = await (await this.container()).items.query<Row>(spec, { partitionKey: pk }).fetchAll();
+      const resources = await queryPartition<Row>(await this.container(), pk, spec, limit + 1);
       const items = resources.slice(0, limit).map(doc<T>);
       return resources.length > limit ? { items, cursor: encodeCursor(items[limit - 1]!.sk) } : { items };
     });
@@ -227,12 +307,28 @@ export class CosmosDocumentStore implements DocumentStore {
   async transact(pk: string, ops: TransactOp[]) {
     assertKey(pk);
     assertTransact(ops);
+    const only = ops[0]!;
+    if (ops.length === 1 && only.type === "check") {
+      return azure("check the document", async () => {
+        const raw = await this.read(await this.container(), pk, only.sk);
+        check(live(raw, this.now()), only.condition);
+      });
+    }
     const payload = ops.map((op) => (op.type === "put" ? encodeData(op.data) : ""));
+    const parameters = ops.filter(op => !op.condition || op.condition === "absent")
+      .map((op, i) => ({ name: `@sk${i}`, value: op.sk }));
+    const snapshotQuery = {
+      query: `SELECT c.sk, c.version, c.expiresAt, c._etag FROM c WHERE c.sk IN (${parameters.map(p => p.name).join(", ")})`,
+      parameters,
+    };
     await azure("apply the document transaction", async () => {
       const container = await this.container();
-      // Retry only when the op that lost a race had no condition of its own.
       for (let attempt = 0; attempt < 10; attempt++) {
-        const rows = await Promise.all(ops.map((op) => this.read(container, pk, op.sk)));
+        // Project just the fields needed to decide a write, even when a checked
+        // document itself approaches the item-size limit.
+        type Snapshot = Pick<Row, "sk" | "version" | "expiresAt"> & { _etag: string };
+        const rows = parameters.length ? await queryPartition<Snapshot>(container, pk, snapshotQuery, parameters.length) : [];
+        const byKey = new Map(rows.map(row => [row.sk, row]));
         const now = this.now();
         const batch: OperationInput[] = [];
         const owners: number[] = [];
@@ -241,10 +337,20 @@ export class CosmosDocumentStore implements DocumentStore {
           owners.push(...operations.map(() => owner));
         };
         for (const [i, op] of ops.entries()) {
-          const raw = rows[i];
+          const id = itemId(op.sk);
+          if (op.condition && op.condition !== "absent") {
+            if (op.type === "put") {
+              const row = replacement(pk, op.sk, payload[i]!, undefined, now, op.expiresAt);
+              add(i, { operationType: "Patch", id, resourceBody: writePatch(row, livePredicate(now, op.condition), false) });
+            } else {
+              add(i, guardLive(op.sk, op.condition, now));
+              if (op.type === "delete") add(i, { operationType: "Delete", id });
+            }
+            continue;
+          }
+          const raw = byKey.get(op.sk);
           const current = live(raw, now);
           check(current, op.condition);
-          const id = itemId(op.sk);
           if (op.type === "put") {
             const resourceBody = replacement(pk, op.sk, payload[i]!, current, now, op.expiresAt);
             add(i, raw
@@ -253,28 +359,21 @@ export class CosmosDocumentStore implements DocumentStore {
           } else if (!raw) {
             // Create proves absence at commit. Deleting in the same batch leaves no visible marker.
             add(i, { operationType: "Create", resourceBody: { pk, id } }, { operationType: "Delete", id });
-          } else if (op.type === "delete" || !current) {
+          } else {
             const guardedDelete = { operationType: "Delete" as const, id, ifMatch: raw._etag };
             add(i, guardedDelete);
-          } else {
-            add(i, { operationType: "Replace", id, ifMatch: raw._etag, resourceBody: { ...raw } });
           }
         }
-        let code: number | undefined;
-        let owner: number | undefined;
-        try {
-          const reply = await container.items.batch(batch, pk);
-          const results = reply.result ?? [];
-          let index = results.findIndex((result) => result.statusCode >= 400 && result.statusCode !== 424);
-          if (index < 0) index = results.findIndex((result) => result.statusCode >= 400);
-          code = index >= 0 ? results[index]!.statusCode : reply.code;
-          owner = index >= 0 ? owners[index] : undefined;
-          if (code && code < 400) return;
-        } catch (error) {
-          code = status(error);
-        }
-        if (![404, 409, 412, 424, 449].includes(code ?? 0)) throw { code };
-        if (code !== 449 && (owner === undefined || ops[owner]!.condition !== undefined)) throw new ConditionFailedError();
+        // The SDK also escapes the two JavaScript line separators on the wire.
+        const wire = JSON.stringify(batch).replaceAll("\u2028", "\\u2028").replaceAll("\u2029", "\\u2029");
+        if (Buffer.byteLength(wire) > 2 * 1024 * 1024) throw new StorageError("too_large", "The Azure batch exceeds 2 MiB.");
+        const { code, failed } = await submitBatch(container, pk, batch);
+        if (code < 300) return;
+        if (![404, 409, 412, 424, 449].includes(code)) throw { code };
+        const owner = owners[failed];
+        const condition = owner === undefined ? undefined : ops[owner]!.condition;
+        if ((code === 404 || code === 412) && condition && condition !== "absent") throw new ConditionFailedError();
+        if (attempt < 9) await backoff(attempt);
       }
       throw new StorageError("conflict", "The documents changed repeatedly during the transaction.");
     });

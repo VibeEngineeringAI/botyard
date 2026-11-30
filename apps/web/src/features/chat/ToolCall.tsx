@@ -1,21 +1,30 @@
-/** Tool call blocks: computer command, bot hand-off, skill load, MCP and generic tools. */
+/** Tool call blocks: computer command, shared file, bot hand-off, skill load, MCP and generic tools. */
 import { Link } from "@tanstack/react-router";
-import { useId, type ReactNode } from "react";
 import type { Bot } from "@botyard/core";
 import { bytes, shortDuration } from "../../lib/format.ts";
 import { cn } from "../../lib/cn.ts";
-import { BotAvatar, Button, Icon, Pill, Spinner } from "../../ui/index.ts";
-import { useDetailOpen } from "./detailState.ts";
+import { BotAvatar, Icon, Spinner } from "../../ui/index.ts";
 import { ChoiceCard, SetupLine } from "./choices.tsx";
+import { ComputerImage } from "./ComputerImage.tsx";
 import { HtmlFrame } from "./htmlFrame/HtmlFrame.tsx";
-import { num, splitMcpName, str, toolStatus, type ToolStatus, type ToolView } from "./tools.ts";
+import { redactForDisplay } from "./redact.ts";
+import { IntegrationResult, LookupBlock, WebhookAddress } from "./integrations.tsx";
+import { LibraryToolBlock } from "./libraryTools.tsx";
+import { parseSharedFile, SharedFile } from "./SharedFile.tsx";
+import { TakeoverCard } from "./TakeoverCard.tsx";
+import { stripBidiOptional } from "../browser/originDisplay.ts";
+import { StatusBadge, ToolBlock, verb } from "./toolBlock.tsx";
+import { num, splitMcpName, str, toolStatus, type ToolView } from "./tools.ts";
 
 export interface ToolContext {
+  conversationId?: string;
   /** The bot that made the call. */
   bot?: Bot;
   /** Display name of that bot's computer, e.g. `atlas-01`. */
   computerName?: string;
   bots: ReadonlyMap<string, Bot>;
+  /** Why no one can answer an approval in this chat (it is read-only), if so. */
+  approvalsBlocked?: string;
 }
 
 export function ToolCall({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
@@ -26,79 +35,155 @@ export function ToolCall({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
       return <FileBlock view={view} ctx={ctx} />;
     case "message-bot":
       return <HandoffLine view={view} ctx={ctx} />;
+    case "creation":
+      return <CreationResult view={view} />;
+    case "integration":
+      return <IntegrationResult view={view} botName={ctx.bot?.name} fallback={<GenericBlock view={view} />} />;
+    case "lookup":
+      return <LookupBlock view={view} botName={ctx.bot?.name} />;
+    case "library":
+      return <LibraryToolBlock view={view} fallback={<GenericBlock view={view} />} />;
+    case "memory":
+      return <MemoryToolBlock view={view} ctx={ctx} />;
     case "skill":
       return <SkillLine view={view} />;
     case "choices":
       return <ChoiceCard view={view} />;
     case "setup":
       return <SetupLine view={view} />;
+    case "image": {
+      const output = view.output as { imageId?: unknown; alt?: unknown; width?: unknown; height?: unknown } | null;
+      if (toolStatus(view) !== "done" || !ctx.conversationId || typeof output?.imageId !== "string"
+        || !/^img_[0-9a-hjkmnp-tv-z]{26}$/.test(output.imageId)) return <GenericBlock view={view} />;
+      return <ComputerImage key={`${ctx.conversationId}/${output.imageId}`} conversationId={ctx.conversationId}
+        imageId={output.imageId} alt={str(output.alt) ?? "Computer image"} width={num(output.width)} height={num(output.height)} />;
+    }
+    case "shared-file": {
+      if (toolStatus(view) !== "done") return <ShareBlock view={view} ctx={ctx} />;
+      const file = ctx.conversationId ? parseSharedFile(view.output) : null;
+      if (!file) return <GenericBlock view={view} />;
+      return <SharedFile key={`${ctx.conversationId}/${file.fileId}`} conversationId={ctx.conversationId!} file={file} />;
+    }
     case "html":
       return <HtmlFrame view={view} />;
+    case "takeover":
+      return <TakeoverCard view={view} botName={ctx.bot?.name} />;
+    case "browser":
+      return <BrowserToolBlock view={view} ctx={ctx} />;
     default:
       return <GenericBlock view={view} />;
   }
 }
 
-function StatusBadge({ status, exitCode }: { status: ToolStatus; exitCode?: number | null }) {
-  if (status === "running")
-    return (
-      <Pill tone="busy">
-        <Spinner size={11} />
-        Running
-      </Pill>
-    );
-  if (status === "error") return <Pill tone="danger" dot>Error</Pill>;
-  if (status === "denied") return <Pill tone="idle" dot="hollow">Denied</Pill>;
-  if (status === "awaiting-approval") return <Pill tone="accent">Needs approval</Pill>;
-  if (exitCode === 0) return null;
-  if (exitCode !== undefined && exitCode !== null)
-    return (
-      <Pill tone="danger" dot mono={false}>
-        exit {exitCode}
-      </Pill>
-    );
-  return <Pill tone="ready" dot>Done</Pill>;
+function MemoryToolBlock({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
+  const status = toolStatus(view);
+  const out = (view.output && typeof view.output === "object" ? view.output : {}) as Record<string, unknown>;
+  const scope = str(view.input.scope);
+  const scopeParam = scope === "user" || scope === "bot" || scope === "workspace" ? scope : undefined;
+  const entry = out.entry && typeof out.entry === "object" ? (out.entry as Record<string, unknown>) : undefined;
+  const titleText = str(entry?.title) ?? str(view.input.title);
+  const query = str(view.input.query);
+  const items = Array.isArray(out.items) ? out.items : undefined;
+
+  let heading: string;
+  if (view.name === "memory_write") {
+    const action = verb(status, {
+      running: "Saving memory",
+      done: out.action === "updated" ? "Updated memory" : "Saved memory",
+      denied: "Didn't save memory",
+      waiting: "Wants to save memory",
+      error: "Couldn't save memory",
+    });
+    heading = `${action}${scope ? ` (${scope})` : ""}${titleText ? `: ${titleText}` : ""}`;
+  } else if (view.name === "memory_delete") {
+    const action = verb(status, {
+      running: "Deleting memory",
+      done: "Deleted memory",
+      denied: "Didn't delete memory",
+      waiting: "Wants to delete memory",
+      error: "Couldn't delete memory",
+    });
+    heading = `${action}${scope ? ` (${scope})` : ""}`;
+  } else if (view.name === "memory_search") {
+    heading = `${verb(status, { running: "Searching memory", done: "Searched memory", denied: "Didn't search memory", waiting: "Wants to search memory", error: "Couldn't search memory" })}${query ? `: "${query}"` : ""}`;
+  } else {
+    heading = `${verb(status, { running: "Reading memory", done: "Checked memory", denied: "Didn't read memory", waiting: "Wants to read memory", error: "Couldn't read memory" })}${scope ? ` (${scope})` : ""}`;
+  }
+
+  const content = str(entry?.content) ?? str(view.input.content);
+  const detail = view.errorText ?? (items ? `${items.length} ${items.length === 1 ? "entry" : "entries"} found.` : content);
+
+  return (
+    <ToolBlock
+      label={`Memory tool: ${view.name}`}
+      icon={<Icon.Brain size={16} />}
+      title={heading}
+      status={status === "done" ? null : <StatusBadge status={status} />}
+      defaultOpen={status === "error"}
+    >
+      <div className="flex flex-col gap-2 bg-sunken p-3 text-[12.5px]">
+        {detail && <p className={cn("m-0 whitespace-pre-wrap break-words", status === "error" ? "text-danger" : "text-ink")}>{detail}</p>}
+        <Link
+          to="/memory"
+          search={{
+            ...(scopeParam ? { scope: scopeParam } : {}),
+            ...(scopeParam === "bot" && ctx.bot ? { botId: ctx.bot.id } : {}),
+          }}
+          className="self-start text-[12px] font-medium text-accent hover:underline"
+        >
+          Open Memory browser
+        </Link>
+      </div>
+    </ToolBlock>
+  );
 }
 
-/** Collapsible tool block shell shared by command / MCP / generic tools. */
-function ToolBlock({
-  label,
-  icon,
-  title,
-  status,
-  meta,
-  defaultOpen,
-  children,
-}: {
-  label: string;
-  icon: ReactNode;
-  title: ReactNode;
-  status: ReactNode;
-  meta?: ReactNode;
-  defaultOpen: boolean;
-  children?: ReactNode;
-}) {
-  const [open, setOpen] = useDetailOpen(defaultOpen);
-  const bodyId = useId();
+function BrowserToolBlock({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
+  const status = toolStatus(view);
+  const out = (view.output && typeof view.output === "object" ? view.output : {}) as Record<string, unknown>;
+  const shot = out.shot && typeof out.shot === "object" ? (out.shot as { id?: unknown; w?: unknown; h?: unknown }) : undefined;
+  const shotId = typeof shot?.id === "string" && /^img_[0-9a-hjkmnp-tv-z]{26}$/.test(shot.id) ? shot.id : undefined;
+  const url = stripBidiOptional(str(out.url) ?? str(view.input.url));
+  const title = stripBidiOptional(str(out.title));
+  const text = str(out.text) ?? str(out.message) ?? str(out.preview);
+  const action = view.name.replace(/^browser_/, "");
   return (
-    <section aria-label={label} className="overflow-hidden rounded-panel border border-line bg-surface">
-      <div className="flex flex-wrap items-center gap-2.5 py-2 pl-3 pr-2">
-        <span className="text-subtle">{icon}</span>
-        <span className="min-w-0 flex-1 truncate text-[13px]">{title}</span>
-        {status}
-        {meta && <span className="font-mono text-[12px] text-subtle">{meta}</span>}
-        {children && (
-          <Button size="sm" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen(!open)}>
-            {open ? "Collapse" : "Expand"}
-          </Button>
+    <ToolBlock
+      label={`Browser tool: ${action}`}
+      icon={<Icon.Monitor size={16} />}
+      title={
+        <>
+          Browser · <span className="font-mono">{action}</span>
+          {url && (
+            <>
+              {" "}
+              <bdi dir="ltr" className="break-all font-mono text-subtle">{url.length > 60 ? `${url.slice(0, 60)}…` : url}</bdi>
+            </>
+          )}
+        </>
+      }
+      status={<StatusBadge status={status} />}
+      defaultOpen={status === "error" || Boolean(shotId)}
+    >
+      <div className="flex flex-col gap-2 bg-sunken p-3">
+        {title && <div className="break-words text-[12px] font-medium text-ink"><bdi>{title}</bdi></div>}
+        {shotId && ctx.conversationId && (
+          <ComputerImage
+            key={`${ctx.conversationId}/${shotId}`}
+            conversationId={ctx.conversationId}
+            imageId={shotId}
+            alt={title ? `Browser screenshot: ${title}` : "Browser screenshot"}
+            width={num(shot?.w)}
+            height={num(shot?.h)}
+          />
+        )}
+        {(view.errorText || text) && (
+          <pre className={cn("m-0 max-h-[240px] overflow-auto whitespace-pre-wrap break-words font-mono text-[12px] leading-[1.5]", status === "error" ? "text-danger" : "text-ink")}>
+            {view.errorText ?? text}
+          </pre>
         )}
       </div>
-      {children && open && (
-        <div id={bodyId} className="border-t border-line">
-          {children}
-        </div>
-      )}
-    </section>
+    </ToolBlock>
   );
 }
 
@@ -135,13 +220,10 @@ function CommandBlock({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
       label={`Tool call: run command${ctx.computerName ? ` on ${ctx.computerName}` : ""}`}
       icon={<Icon.Terminal size={16} />}
       title={
-        status === "running" ? (
-          <>Running command{where}</>
-        ) : status === "awaiting-approval" || status === "denied" ? (
-          <>Command{where}</>
-        ) : (
-          <>Ran command{where}</>
-        )
+        <>
+          {verb(status, { running: "Running command", done: "Ran command", denied: "Didn't run command", waiting: "Wants to run command" })}
+          {where}
+        </>
       }
       status={<StatusBadge status={status} exitCode={exitCode} />}
       meta={duration !== undefined ? shortDuration(duration) : undefined}
@@ -165,14 +247,16 @@ function FileBlock({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
   const content = writing ? str(view.input.content) : str(out.content);
   const size = num(out.bytes);
   const body = status === "error" ? view.errorText : content && (out.truncated ? `${content}\n[truncated]` : content);
-  const verb = writing ? (status === "running" ? "Writing" : "Wrote") : status === "running" ? "Reading" : "Read";
+  const action = writing
+    ? verb(status, { running: "Writing", done: "Wrote", denied: "Didn't write", waiting: "Wants to write", error: "Couldn't write" })
+    : verb(status, { running: "Reading", done: "Read", denied: "Didn't read", waiting: "Wants to read", error: "Couldn't read" });
   return (
     <ToolBlock
       label={`Tool call: ${writing ? "write" : "read"} file${ctx.computerName ? ` on ${ctx.computerName}` : ""}`}
       icon={<Icon.Terminal size={16} />}
       title={
         <>
-          {verb} <span className="font-mono">{path}</span>
+          {action} <span className="font-mono">{path}</span>
           {ctx.computerName && (
             <>
               {" "}
@@ -188,6 +272,33 @@ function FileBlock({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
       {body ? (
         <pre className={cn("m-0 max-h-[360px] overflow-auto whitespace-pre-wrap break-words bg-sunken px-3.5 py-3 font-mono text-[12.5px] leading-[1.6]", status === "error" ? "text-danger" : "text-ink")}>
           {body}
+        </pre>
+      ) : undefined}
+    </ToolBlock>
+  );
+}
+
+/** computer_share_file until it has finished: copying a large file off the computer can take a minute or more. */
+function ShareBlock({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
+  const status = toolStatus(view);
+  const name = str(view.input.name) ?? str(str(view.input.path)?.split(/[\\/]/).pop()) ?? "file";
+  return (
+    <ToolBlock
+      label={`Tool call: share file${ctx.computerName ? ` from ${ctx.computerName}` : ""}`}
+      icon={<Icon.File size={16} />}
+      title={
+        <>
+          {verb(status, { running: "Copying", done: "Shared", denied: "Didn't share", waiting: "Wants to share", error: "Couldn't share" })}{" "}
+          <span className="font-mono">{name}</span>
+          {status === "running" && ` from ${ctx.bot ? `${ctx.bot.name}'s` : "the bot's"} computer…`}
+        </>
+      }
+      status={<StatusBadge status={status} />}
+      defaultOpen={status === "error"}
+    >
+      {status === "error" && view.errorText ? (
+        <pre className="m-0 max-h-[360px] overflow-auto whitespace-pre-wrap break-words bg-sunken px-3.5 py-3 font-mono text-[12.5px] leading-[1.6] text-danger">
+          {view.errorText}
         </pre>
       ) : undefined}
     </ToolBlock>
@@ -238,6 +349,24 @@ function HandoffLine({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
   );
 }
 
+function CreationResult({ view }: { view: ToolView }) {
+  const result = view.output as { id?: string; name?: string; created?: boolean; url?: unknown } | undefined;
+  if (toolStatus(view) !== "done" || !result?.id) return <GenericBlock view={view} />;
+  const { id, name } = result;
+  const label = name ?? str(view.input.name) ?? id;
+  const kind = view.name.slice("create_".length);
+  return (
+    <div role="note" className="text-[13px] text-subtle">
+      {result.created ? "Created" : "Already saved"} {kind} · {" "}
+      {kind === "skill" ? <Link to="/marketplace/$itemId" params={{ itemId: id }} search={{}}>{label}</Link> :
+        kind === "routine" ? <Link to="/routines/$routineId" params={{ routineId: id }}>{label}</Link> :
+        <Link to="/webhooks/$endpointId" params={{ endpointId: id }}>{label}</Link>}
+      {kind === "webhook" && result.created && <span> · Open the endpoint and choose Rotate secret to connect a sender.</span>}
+      {kind === "webhook" && str(result.url) && <WebhookAddress url={result.url as string} />}
+    </div>
+  );
+}
+
 function SkillLine({ view }: { view: ToolView }) {
   const status = toolStatus(view);
   const name = str(view.input.name) ?? str(view.input.skill) ?? str(view.input.id) ?? view.name;
@@ -246,7 +375,9 @@ function SkillLine({ view }: { view: ToolView }) {
     <div role="note" className="flex items-center gap-2 text-[13px] text-subtle">
       <Icon.Skill size={15} />
       <span>
-        {path ? (status === "error" ? "Couldn't read " : "Read ") : status === "running" ? "Loading skill " : status === "error" ? "Couldn't load skill " : "Loaded skill "}
+        {path
+          ? verb(status, { running: "Reading ", done: "Read ", denied: "Didn't read ", waiting: "Wants to read ", error: "Couldn't read " })
+          : verb(status, { running: "Loading skill ", done: "Loaded skill ", denied: "Didn't load skill ", waiting: "Wants to load skill ", error: "Couldn't load skill " })}
         {path && (
           <>
             <span className="font-mono text-ink">{path}</span> from{" "}
@@ -256,6 +387,7 @@ function SkillLine({ view }: { view: ToolView }) {
       </span>
       {status === "running" && <Spinner size={12} className="text-busy" />}
       {status === "error" && view.errorText && <span className="text-danger">· {view.errorText}</span>}
+      {status === "denied" && <span>· denied</span>}
     </div>
   );
 }
@@ -274,15 +406,16 @@ function GenericBlock({ view }: { view: ToolView }) {
   const status = toolStatus(view);
   const isMcp = view.kind === "mcp";
   const { server, tool } = isMcp ? splitMcpName(view.name) : { server: undefined, tool: view.name };
-  const input = Object.keys(view.input).length ? json(view.input) : "";
-  const output = status === "error" ? (view.errorText ?? "") : json(view.output);
+  // Masked the same way as the approval card, so a finished or reloaded call never shows what its approval hid.
+  const input = Object.keys(view.input).length ? json(redactForDisplay(view.input)) : "";
+  const output = status === "error" ? (view.errorText ?? "") : json(redactForDisplay(view.output));
   return (
     <ToolBlock
       label={`Tool call: ${view.title ?? tool}`}
       icon={isMcp ? <Icon.Plug size={16} /> : <Icon.Tool size={16} />}
       title={
         <>
-          {status === "running" ? "Using " : "Used "}
+          {verb(status, { running: "Using ", done: "Used ", denied: "Didn't use ", waiting: "Wants to use ", error: "Tried to use " })}
           <span className="font-mono">{view.title ?? tool}</span>
           {server && <span className="text-subtle"> · {server}</span>}
         </>

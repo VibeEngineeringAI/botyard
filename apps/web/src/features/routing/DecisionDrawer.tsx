@@ -1,11 +1,13 @@
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import type { Bot, ComplexityTier, ModelProfile, RoutingDecision } from "@botyard/core";
-import { COMPLEXITY_ORDER } from "@botyard/core";
+import { COMPLEXITY_ORDER } from "@botyard/core/rules";
 import { api, errorMessage } from "../../lib/api.ts";
 import { Button, DefinitionList, Drawer, Icon, Mono, Pill, SectionLabel, useToast } from "../../ui/index.ts";
 import { usePolicies } from "../models/hooks.ts";
-import { COMPLEXITY_LABEL, METHOD_TEXT, TASK_INFO, reasonText, signalFacts, tokens, usd } from "../models/logic.ts";
+import { COMPLEXITY_LABEL, METHOD_TEXT, TASK_INFO, reasonText, signalFacts, tokens } from "../models/logic.ts";
+import { nameLists } from "../usage/names.ts";
+import { botLabel, useCallCost } from "./cost.ts";
 import { choiceLabel } from "../models/PreviewPanel.tsx";
 import { ScoreTrack } from "../models/ScoreTrack.tsx";
 
@@ -17,6 +19,10 @@ export function DecisionDrawer({ decision: d, bot, profiles, onClose }: { decisi
   const policy = policies.data?.items.find((p) => p.id === d.policyId);
   const a = d.assessment;
   const thresholds = policy?.complexity.thresholds ?? DEFAULT_THRESHOLDS;
+  const cost = useCallCost()(d);
+  // The same cached list the pages read, with the abort signal: whether it loaded decides between "deleted" and "unknown".
+  const bots = useQuery(nameLists.bots);
+  const botName = bot?.name ?? botLabel(d.botId, bots);
 
   return (
     <Drawer open onClose={onClose} title="Routing decision" className="shell:w-[min(440px,100vw)]">
@@ -29,7 +35,7 @@ export function DecisionDrawer({ decision: d, bot, profiles, onClose }: { decisi
         <DefinitionList
           items={[
             ["When", new Date(d.at).toLocaleString()],
-            ["Bot", bot?.name ?? "Deleted bot"],
+            ["Bot", botName],
             ["Task", TASK_INFO[d.task]?.label ?? d.task],
             [
               "Policy",
@@ -105,7 +111,7 @@ export function DecisionDrawer({ decision: d, bot, profiles, onClose }: { decisi
               ["Context sent", d.contextTokens !== undefined ? `${tokens(d.contextTokens)} tokens` : "—"],
               ["Older messages", d.usedCheckpointId ? "A checkpoint summary stood in for them" : "Sent as they are"],
               ["Tokens in / out", d.inputTokens !== undefined || d.outputTokens !== undefined ? `${(d.inputTokens ?? 0).toLocaleString()} / ${(d.outputTokens ?? 0).toLocaleString()}` : "—"],
-              ["Cost", usd(d.costUsd)],
+              ["Cost", cost.startsWith("≈") ? `${cost} (estimated from a price list)` : cost === "No cost recorded" ? "No cost recorded with this call. It is not priced afterwards at a later price." : cost],
             ]}
           />
         </section>
@@ -177,6 +183,7 @@ function PinTier({ conversationId, pinnedAtTheTime }: { conversationId: string; 
         <Button size="sm" variant="ghost" disabled={pin.isPending} onClick={() => pin.mutate(null)}>
           Clear pin
         </Button>
+        {pin.isPending && <span role="status" className="self-center text-[12px] text-subtle">Saving pin…</span>}
       </div>
     </section>
   );

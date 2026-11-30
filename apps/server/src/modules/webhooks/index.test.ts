@@ -11,6 +11,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { MemoryDocumentStore, type DocumentStore } from "@botyard/core";
 import { createTestApp } from "../../app.ts";
 import queueModule from "../queue/index.ts";
+import { SERVICE_VIEWER } from "../../lib/auth.ts";
+import { findDirect, findOrCreateDirect, recentMessages, tryLock } from "../chat/store.ts";
+import { sweepPending } from "./deliveries.ts";
 import webhooksModule from "./index.ts";
 
 const initial = 1_700_000_000_000;
@@ -83,6 +86,41 @@ async function setup(env: Record<string, string> = {}, docs?: MemoryDocumentStor
     drain: () => ctx.services.queue!.drain("webhooks"),
   };
 }
+
+it("posts a completed bot result once after a busy direct chat becomes available", async () => {
+  const { create, ctx, send, run, drain, delivery, advance } = await setup();
+  const hook = await create();
+  const { conversation } = await findOrCreateDirect(ctx, SERVICE_VIEWER, "bot");
+  const lock = await tryLock(ctx, conversation.id, 60_000, "interactive-test");
+  expect(lock).toBeTruthy();
+  const ack = await (await send(hook.id)).json() as WebhookAck;
+  await drain();
+  expect((await delivery(hook.id, ack.deliveryId)).status).toBe("processed");
+  expect(await recentMessages(ctx, conversation.id)).toHaveLength(0);
+  await lock!.release();
+  advance(61_000);
+  await Promise.all([sweepPending(ctx), sweepPending(ctx)]);
+  await send(hook.id);
+  await drain();
+  const messages = await recentMessages(ctx, conversation.id);
+  expect(messages).toHaveLength(1);
+  expect(messages[0]).toMatchObject({ author: { type: "bot", botId: "bot" }, parts: [
+    { type: "text", text: "Deploy\n\nDone" },
+    { type: "data-webhook-run", data: { conversationId: "conversation", messageId: "message" } },
+  ] });
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+it("preserves an explicit chat opt-out across unrelated endpoint edits", async () => {
+  const { create, ctx, api, send, drain, run } = await setup();
+  const hook = await create();
+  expect(await (await api("/" + hook.id, "PATCH", { postToChat: false })).json()).toMatchObject({ postToChat: false });
+  expect(await (await api("/" + hook.id, "PATCH", { name: "Renamed" })).json()).toMatchObject({ postToChat: false });
+  await send(hook.id);
+  await drain();
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(await findDirect(ctx, SERVICE_VIEWER, "bot")).toBeNull();
+});
 
 it.each(["hmac-sha256", "github", "stripe"] as const)(
   "verifies %s over raw bytes before persisting anything",
@@ -162,13 +200,14 @@ it("atomically accepts one of 50 identical requests and returns the stored outco
   expect((await delivery(e.id, id)).duplicateCount).toBe(49);
   expect((await ctx.docs.query(keys.queue("webhooks"), { prefix: "job#" })).items).toHaveLength(1);
   expect(await drain()).toBe(1);
-  expect(run).toHaveBeenCalledExactlyOnceWith({
+  expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     botId: "bot",
     prompt: "Value first",
     trigger: { type: "webhook", ref: id },
     title: "Deploy",
     ownerId: "service",
-  });
+    signal: expect.any(AbortSignal),
+  }));
   expect(await (await post()).json()).toMatchObject({
     status: "duplicate",
     deliveryId: id,
@@ -239,14 +278,16 @@ it("records retries, terminal failure and manual redelivery with a fresh job", a
   run.mockRejectedValueOnce(Error("Try later")).mockRejectedValueOnce(Error("Still unavailable"));
   const { deliveryId: id } = await (await send(e.id)).json() as WebhookAck;
   await drain();
-  expect(await delivery(e.id, id)).toMatchObject({
+  const retrying = await delivery(e.id, id);
+  expect(retrying).toMatchObject({
     status: "retrying",
-    nextAttemptAt: initial + 2000,
     attempts: 1,
     error: "Try later",
   });
+  expect(retrying.nextAttemptAt).toBeGreaterThanOrEqual(initial + 1500);
+  expect(retrying.nextAttemptAt).toBeLessThanOrEqual(initial + 2500);
   expect(await drain()).toBe(0);
-  advance(2000);
+  advance(3000);
   await drain();
   expect(await delivery(e.id, id)).toMatchObject({ status: "failed", attempts: 2, result: { ok: false } });
   const retry = await api(`/${e.id}/deliveries/${id}/retry`, "POST");
@@ -278,7 +319,7 @@ it.each(["bot", "routine"] as const)(
     const routineRuns = new Set<string>();
     ctx.services.routines = {
       trigger: vi.fn(async (_id, request) => {
-        expect(request).toEqual({ trigger: "webhook", dedupeKey: "dlv:" + id, payload: { id: "first" } });
+        expect(request).toMatchObject({ trigger: "webhook", dedupeKey: "dlv:" + id, payload: { id: "first" } });
         const created = !routineRuns.has(request.dedupeKey);
         routineRuns.add(request.dedupeKey);
         return { run: completed, created };
@@ -299,7 +340,7 @@ it.each(["bot", "routine"] as const)(
     await drain();
     fault.mockRestore();
     faultTx.mockRestore();
-    advance(2000);
+    advance(3000);
     await drain();
     if (target === "bot") {
       expect(run).toHaveBeenCalledTimes(1);
@@ -309,7 +350,8 @@ it.each(["bot", "routine"] as const)(
       });
     } else {
       expect(routineRuns.size).toBe(1);
-      expect(ctx.services.routines.waitFor).toHaveBeenCalledTimes(2);
+      expect(ctx.services.routines.trigger).toHaveBeenCalledTimes(2);
+      expect(ctx.services.routines.waitFor).not.toHaveBeenCalled();
       expect(await delivery(e.id, id)).toMatchObject({ status: "processed", result: { runId: "run" } });
     }
   },
@@ -629,4 +671,166 @@ it("stores only allow-listed headers and redacts anything that looks like a cred
   });
   expect(JSON.stringify(request)).not.toContain("k-secret");
   expect(JSON.stringify(request)).not.toContain("k-dropped");
+});
+
+it.each(["hmac-sha256", "github"] as const)("refuses a captured %s request replayed with a fresh key within the duplicate window", async (scheme) => {
+  const { create, send, drain, run, advance } = await setup();
+  const endpoint = await create({ signature: { scheme }, secret: signingKey });
+  const body = '{"action":"deploy production"}';
+  const mac = createHmac("sha256", signingKey).update(body).digest("hex");
+  const signature: Record<string, string> = scheme === "github" ? { "x-hub-signature-256": `sha256=${mac}` } : { "x-signature": mac };
+  const keyHeader = scheme === "github" ? "x-github-delivery" : "idempotency-key";
+  const first = await send(endpoint.id, body, { ...signature, [keyHeader]: "original" });
+  expect(first.status).toBe(202);
+  const original = await first.json() as WebhookAck;
+  for (const key of ["replay-1", "replay-2"]) {
+    const replay = await send(endpoint.id, body, { ...signature, [keyHeader]: key });
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({ status: "duplicate", deliveryId: original.deliveryId, idempotencyKey: "original" });
+  }
+  expect((await send(endpoint.id, body, signature)).status).toBe(200);
+  await drain();
+  expect(run).toHaveBeenCalledTimes(1);
+  // A different event is accepted as usual.
+  const other = '{"action":"deploy staging"}';
+  const otherMac = createHmac("sha256", signingKey).update(other).digest("hex");
+  expect((await send(endpoint.id, other, scheme === "github" ? { "x-hub-signature-256": `sha256=${otherMac}`, [keyHeader]: "next" } : { "x-signature": otherMac, [keyHeader]: "next" })).status).toBe(202);
+  // After the endpoint's duplicate window (a day by default), the same body is a new event: a sender that posts a
+  // fixed signed body for each deploy keeps working.
+  advance(25 * 3_600_000);
+  expect((await send(endpoint.id, body, { ...signature, [keyHeader]: "next-day" })).status).toBe(202);
+});
+
+it("remembers a signed body for as long as the endpoint's duplicate window says", async () => {
+  const { create, send, advance } = await setup();
+  const endpoint = await create({ signature: { scheme: "hmac-sha256" }, secret: signingKey, idempotency: { source: "header", ttlSeconds: 30 * 86_400 } });
+  const body = '{"action":"deploy production"}';
+  const signature = { "x-signature": createHmac("sha256", signingKey).update(body).digest("hex") };
+  expect((await send(endpoint.id, body, { ...signature, "idempotency-key": "original" })).status).toBe(202);
+  advance(25 * 86_400_000);
+  expect((await send(endpoint.id, body, { ...signature, "idempotency-key": "replay" })).status).toBe(200);
+});
+
+it("accepts one of several concurrent replays of a signed body with different keys", async () => {
+  const { signed, sendSigned, drain, run } = await setup();
+  const endpoint = await signed();
+  const answers = await Promise.all(Array.from({ length: 8 }, (_, i) => sendSigned(endpoint.id, '{"id":"same"}', { "idempotency-key": `key-${i}` })));
+  const statuses = answers.map((res) => res.status).sort();
+  expect(statuses).toEqual([200, 200, 200, 200, 200, 200, 200, 202]);
+  const ids = new Set(await Promise.all(answers.map(async (res) => (await res.json() as WebhookAck).deliveryId)));
+  expect(ids.size).toBe(1);
+  await drain();
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+it("answers 404 for an endpoint whose creator is disabled or deleted, and refuses its queued deliveries", async () => {
+  const { ctx, signed, sendSigned, drain, run, delivery } = await setup();
+  const now = ctx.now();
+  const member = (disabled: boolean) => ({ id: "usr_m", email: "m@example.test", name: "M", role: "member", disabled, createdAt: now, updatedAt: now });
+  await ctx.docs.put(keys.workspace, keys.user("usr_m"), member(false));
+  const endpoint = await signed();
+  // Owned by the member, as if they had created it.
+  const doc = await ctx.docs.get<Record<string, unknown>>(keys.workspace, keys.hook(endpoint.id));
+  await ctx.docs.put(keys.workspace, keys.hook(endpoint.id), { ...doc!.data, createdBy: "usr_m" });
+  const queued = await sendSigned(endpoint.id, '{"id":"queued"}');
+  expect(queued.status).toBe(202);
+  const { deliveryId } = await queued.json() as WebhookAck;
+  await ctx.docs.put(keys.workspace, keys.user("usr_m"), member(true));
+  expect((await sendSigned(endpoint.id, '{"id":"later"}')).status).toBe(404);
+  await drain();
+  expect(run).not.toHaveBeenCalled();
+  expect(await delivery(endpoint.id, deliveryId)).toMatchObject({ status: "failed", error: "The account of the person who created this webhook is disabled." });
+  await ctx.docs.delete(keys.workspace, keys.user("usr_m"));
+  expect((await sendSigned(endpoint.id, '{"id":"gone"}')).status).toBe(404);
+});
+
+it("looks for lost enqueues every five minutes, not every thirty seconds", async () => {
+  vi.useFakeTimers();
+  try {
+    const { ctx, signed } = await setup();
+    await signed();
+    let queries = 0;
+    const query = ctx.docs.query.bind(ctx.docs);
+    // Only the webhook module's own reads (the event bus and the queue poll the store too).
+    ctx.docs.query = ((...args: Parameters<typeof query>) => {
+      if (args[0].startsWith("hook#") || args[1]?.prefix === keys.hook("")) queries++;
+      return query(...args);
+    }) as typeof ctx.docs.query;
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    // One endpoint: the endpoint list plus its pending markers, 12 times an hour (was 120 times).
+    expect(queries).toBe(24);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("frees the webhook worker slot immediately for routine targets and reconciles via events or sweepPending", async () => {
+  const { sweepPending } = await import("./deliveries.ts");
+  const { create, send, ctx, drain, delivery, run, advance } = await setup();
+  const routineHook = await create({ maxAttempts: 2, target: { type: "routine", routineId: "r_async" } });
+  const botHook = await create();
+  const runs = new Map<string, RoutineRun>();
+  ctx.services.routines = {
+    trigger: vi.fn(async (_routineId, request) => {
+      let current = runs.get(request.dedupeKey);
+      const created = !current;
+      current ??= {
+        id: "run_" + runs.size,
+        routineId: "r_async",
+        botId: "bot",
+        status: "queued",
+        queuedAt: ctx.now(),
+        trigger: "webhook",
+        dedupeKey: request.dedupeKey,
+      };
+      runs.set(request.dedupeKey, current);
+      return { run: current, created };
+    }),
+    waitFor: vi.fn(async () => {
+      throw new Error("waitFor must not be called by the webhook worker");
+    }),
+    getRun: vi.fn(async (_routineId, runId) => [...runs.values()].find((r) => r.id === runId) ?? null),
+  };
+
+  // Enqueue a routine-targeted webhook and a bot-targeted webhook together.
+  const firstAck = await (await send(routineHook.id, '{"id":"slow"}')).json() as WebhookAck;
+  const secondAck = await (await send(botHook.id, '{"id":"fast"}')).json() as WebhookAck;
+  // drain() finishes BOTH jobs immediately without waiting for the routine to finish.
+  expect(await drain()).toBe(2);
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(await delivery(botHook.id, secondAck.deliveryId)).toMatchObject({ status: "processed" });
+  expect(await delivery(routineHook.id, firstAck.deliveryId)).toMatchObject({ status: "processing" });
+  expect(ctx.services.routines.waitFor).not.toHaveBeenCalled();
+
+  // Complete the routine and publish routine.run -> delivery transitions asynchronously.
+  const firstRun = [...runs.values()][0]!;
+  runs.set(firstRun.dedupeKey, { ...firstRun, status: "succeeded", finishedAt: ctx.now() });
+  ctx.events.publish({ type: "routine.run", routineId: "r_async", runId: firstRun.id, status: "succeeded" });
+  await vi.waitFor(async () => {
+    expect(await delivery(routineHook.id, firstAck.deliveryId)).toMatchObject({
+      status: "processed",
+      result: { ok: true, runId: firstRun.id },
+    });
+  });
+
+  // Also test sweepPending reconciliation when an event was missed and the routine failed -> retries & succeeds.
+  const missedAck = await (await send(routineHook.id, '{"id":"missed"}')).json() as WebhookAck;
+  expect(await drain()).toBe(1);
+  const secondRun = [...runs.values()].at(-1)!;
+  runs.set(secondRun.dedupeKey, { ...secondRun, status: "failed", error: "transient", finishedAt: ctx.now() });
+  advance(61_000);
+  expect(await sweepPending(ctx, { graceMs: 60_000 })).toBe(1);
+  expect(await delivery(routineHook.id, missedAck.deliveryId)).toMatchObject({ status: "retrying", attempts: 1 });
+  advance(5000);
+  expect(await drain()).toBe(1);
+  const retryRun = [...runs.values()].at(-1)!;
+  runs.set(retryRun.dedupeKey, { ...retryRun, status: "succeeded", finishedAt: ctx.now() });
+  ctx.events.publish({ type: "routine.run", routineId: "r_async", runId: retryRun.id, status: "succeeded" });
+  await vi.waitFor(async () => {
+    expect(await delivery(routineHook.id, missedAck.deliveryId)).toMatchObject({
+      status: "processed",
+      attempts: 2,
+      result: { ok: true, runId: retryRun.id },
+    });
+  });
 });

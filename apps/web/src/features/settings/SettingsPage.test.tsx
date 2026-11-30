@@ -69,6 +69,26 @@ describe("provider form", () => {
     expect(toProviderPatch(or, switched)).toMatchObject({ kind: "anthropic", baseUrl: "https://api.anthropic.com/v1" });
     const saved = { ...or, kind: "anthropic" as const, baseUrl: "https://api.anthropic.com/v1" };
     expect(providerToDraft(saved).baseUrl).toBe("");
+
+    const google = { ...emptyProviderDraft(), name: "Google Gemini", kind: "google" as const, apiKey: "AIza-test" };
+    expect(validateProvider(google)).toEqual({});
+    expect(toProviderInput(google)).toEqual({
+      name: "Google Gemini",
+      kind: "google",
+      baseUrl: "https://generativelanguage.googleapis.com",
+      headers: {},
+      apiKey: "AIza-test",
+    });
+
+    const xai = { ...emptyProviderDraft(), name: "xAI Grok", kind: "xai" as const, apiKey: "xai-test" };
+    expect(validateProvider(xai)).toEqual({});
+    expect(toProviderInput(xai)).toEqual({
+      name: "xAI Grok",
+      kind: "xai",
+      baseUrl: "https://api.x.ai/v1",
+      headers: {},
+      apiKey: "xai-test",
+    });
   });
 
   it("validates base URLs and headers", () => {
@@ -82,6 +102,23 @@ describe("provider form", () => {
 });
 
 describe("ProvidersSection", () => {
+  it("keeps a dirty provider draft through cancel and route changes until discarded", async () => {
+    mockApi({ "GET /api/providers": () => ({ items: [or] }) });
+    const { router } = renderWithProviders(<ProvidersSection />);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    const editor = within(screen.getByRole("dialog", { name: "Edit OpenRouter" }));
+    await userEvent.type(editor.getByLabelText("Name"), " test");
+    await userEvent.click(editor.getByRole("button", { name: "Cancel" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Keep editing" }));
+    expect(editor.getByDisplayValue("OpenRouter test")).toBeTruthy();
+    void router.navigate({ to: "/chats" });
+    await userEvent.click(await screen.findByRole("button", { name: "Keep editing" }));
+    expect(router.state.location.pathname).toBe("/");
+    await userEvent.click(editor.getByRole("button", { name: "Close" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Discard changes" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("adds a provider with a write-only key and extra headers", async () => {
     const server = mockApi({
       "GET /api/providers": () => ({ items: [demo] }),
@@ -178,13 +215,15 @@ describe("storage", () => {
       }),
     });
     renderWithProviders(<SettingsPage />);
+    expect(await screen.findByRole("button", { name: "Save server address", description: "No changes" })).toHaveProperty("disabled", true);
     const aws = await screen.findByLabelText("AWS environment variables");
     expect(within(aws).getByText("BOTYARD_DYNAMODB_TABLE").parentElement!.textContent).toContain("not set");
     expect(within(aws).getByText("BOTYARD_S3_BUCKET").parentElement!.textContent).not.toContain("not set");
     expect(screen.getByText(/not from this screen/)).toBeTruthy();
     expect(screen.getByText("Set")).toBeTruthy();
     expect(screen.getByText("https://botyard.example.com")).toBeTruthy();
-    expect(screen.getByText("No providers yet")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Models → Providers" }).getAttribute("href")).toBe("/models/providers");
+    expect(screen.queryByRole("button", { name: "Add provider" })).toBeNull();
 
     await userEvent.click(within(screen.getByRole("region", { name: "Storage backend" })).getByRole("button", { name: "Test connection" }));
     const result = await screen.findByRole("status");

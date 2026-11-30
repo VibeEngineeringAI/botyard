@@ -102,6 +102,12 @@ export function devFramePolicy(): Plugin {
   };
 }
 
+/** Vendor WebSocket origins used by browser-direct live voice transports (Gemini Live, xAI Grok Voice). */
+export const VOICE_WSS_ORIGINS = [
+  "wss://generativelanguage.googleapis.com",
+  "wss://api.x.ai",
+] as const;
+
 export function contentSecurityPolicy(env: { apiUrl?: string; extraConnect?: string } = {}): Plugin {
   let native = false;
   let connect: string[] = [];
@@ -110,9 +116,10 @@ export function contentSecurityPolicy(env: { apiUrl?: string; extraConnect?: str
     apply: "build",
     config(config) {
       native = config.base === "./";
-      connect = native ? ["https:", "http:"] : connectOrigins(env.apiUrl, env.extraConnect);
-      // The client checks a typed server address against this list (web build only).
-      return native ? {} : { define: { "import.meta.env.BOTYARD_CSP_CONNECT": JSON.stringify(connect) } };
+      const apiConnect = native ? [] : connectOrigins(env.apiUrl, env.extraConnect);
+      connect = native ? ["https:", "http:", "wss:"] : [...apiConnect, ...VOICE_WSS_ORIGINS];
+      // The client checks a typed server address against the HTTP(S) API origins only (web build).
+      return native ? {} : { define: { "import.meta.env.BOTYARD_CSP_CONNECT": JSON.stringify(apiConnect) } };
     },
     transformIndexHtml: {
       order: "post",

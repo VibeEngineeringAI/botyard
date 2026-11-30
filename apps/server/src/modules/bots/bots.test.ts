@@ -1,14 +1,19 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BotGlyph, ComputerSpec, MemoryDocumentStore, keys, type Bot, type Conversation, type Provider } from "@botyard/core";
+import { BotGlyph, ComputerSpec, INBOX_WORKSPACE, MemoryDocumentStore, keys, type Bot, Conversation, type Provider } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
+import { providersFor } from "./provider-store.ts";
 import botsModule from "./index.ts";
+import chatModule from "../chat/index.ts";
+import { backfillInbox, retryDeliveries } from "../chat/maintenance.ts";
+import { workPrefix } from "../chat/inbox.ts";
+import { createConversation } from "../chat/store.ts";
 
 const apps: BotyardApp[] = [];
 const secret = "sk-private-fixture-never-echo";
 let time = 1_700_000_000_000;
-async function start(env: Record<string, string> = { BOTYARD_SEED: "off" }, docs?: MemoryDocumentStore) {
-  const instance = await createTestApp({ modules: [botsModule], now: () => time, config: { env }, docs: docs ?? new MemoryDocumentStore(), silent: false });
+async function start(env: Record<string, string> = { BOTYARD_SEED: "off" }, docs?: MemoryDocumentStore, modules = [botsModule]) {
+  const instance = await createTestApp({ modules, now: () => time, config: { env }, docs: docs ?? new MemoryDocumentStore(), silent: false });
   apps.push(instance);
   async function call(method: string, path: string, body?: unknown, status = 200) {
     const res = await instance.app.request("/api/" + path, {
@@ -51,6 +56,19 @@ describe("providers", () => {
     expect(await stored()).not.toHaveProperty("apiKeyEnc");
     expect(await call("DELETE", path)).toEqual({ ok: true });
     expect(await call("GET", "providers")).toEqual({ items: [] });
+  });
+
+  it("refreshes cached provider credentials on a peer event with the cache clock frozen", async () => {
+    const docs = new MemoryDocumentStore({ now: () => time });
+    const writer = await start(undefined, docs);
+    const reader = await start(undefined, docs);
+    const { id } = await writer.call("POST", "providers", { name: "Router", kind: "openrouter", apiKey: "first" }, 201);
+    const cachedKey = async () => (await providersFor(reader.ctx)).get(id)?.apiKeyEnc;
+    expect(reader.ctx.secrets.decrypt((await cachedKey())!)).toBe("first");
+    await writer.call("PATCH", "providers/" + id, { apiKey: "second" });
+    await vi.waitFor(async () => expect(reader.ctx.secrets.decrypt((await cachedKey())!)).toBe("second"), { timeout: 3000 });
+    await writer.call("DELETE", "providers/" + id);
+    await vi.waitFor(async () => expect(await cachedKey()).toBeUndefined(), { timeout: 3000 });
   });
 
   it("validates URLs on creation and merged updates", async () => {
@@ -150,12 +168,13 @@ describe("bots", () => {
     expect(await call("GET", path)).toEqual(bots[0]);
     expect(await call("PATCH", path, { glyph: "ring", color: "#F0A020" })).toMatchObject({ glyph: "ring", color: "#F0A020" });
     expect(await call("DELETE", path)).toEqual({ ok: true });
-    expect(events).toHaveLength(10);
+    expect(events[0]).toEqual({ type: "models.changed" });
+    expect(events).toHaveLength(12);
     expect(events.slice(-2)).toEqual(Array(2).fill({ type: "bot.changed", botId: bots[0].id }));
   });
 
   it("checks names and every reference on creates and merged patches", async () => {
-    const { call } = await start({});
+    const { call } = await start({ BOTYARD_SEED: "on" });
     await call("POST", "bots", botInput("aTLas"), 409);
     await call("PATCH", "bots/bot_atlas", { name: "JUNO" }, 409);
     await call("POST", "bots", { ...botInput("New"), color: "red" }, 400);
@@ -171,8 +190,34 @@ describe("bots", () => {
     expect(await call("PATCH", "bots/bot_atlas", { canMessage: ["bot_juno"] })).toMatchObject({ canMessage: ["bot_juno"] });
   });
 
+  it("connects a bot only to bots of other creators that exist", async () => {
+    const { call } = await start({ BOTYARD_SEED: "on" });
+    // Seeded bots have no creator: to a person's bot they belong to someone else.
+    const scout = await call("POST", "bots", { ...botInput("Scout"), connectedBots: ["bot_atlas", "bot_atlas"] }, 201);
+    expect(scout.connectedBots).toEqual(["bot_atlas"]);
+    expect((await call("PATCH", "bots/bot_atlas", { connectedBots: ["bot_juno"] }, 400)).error.message).toBe(
+      "connectedBots: Juno has the same creator as Atlas. Choose it under who Atlas may message instead.",
+    );
+    expect((await call("PATCH", `bots/${scout.id}`, { connectedBots: [scout.id] }, 400)).error.message).toContain("itself");
+    expect((await call("PATCH", `bots/${scout.id}`, { connectedBots: ["missing"] }, 400)).error.message).toContain("missing");
+    expect(await call("PATCH", "bots/bot_atlas", { connectedBots: [scout.id] })).toMatchObject({ connectedBots: [scout.id] });
+    // A connected bot that is deleted drops out instead of blocking later edits.
+    await call("DELETE", `bots/${scout.id}`);
+    expect(await call("PATCH", "bots/bot_atlas", { role: "Research and more" })).toMatchObject({ connectedBots: [] });
+  });
+
+  it("applies connect and disconnect to the stored list, so a stale editor cannot reconnect a bot", async () => {
+    const { call } = await start({ BOTYARD_SEED: "on" });
+    const scout = await call("POST", "bots", { ...botInput("Scout"), connectedBots: ["bot_atlas"] }, 201);
+    // One editor disconnects Atlas; another, who still saw it connected, adds Juno.
+    expect(await call("PATCH", `bots/${scout.id}`, { disconnect: ["bot_atlas"] })).toMatchObject({ connectedBots: [] });
+    expect(await call("PATCH", `bots/${scout.id}`, { connect: ["bot_juno"] })).toMatchObject({ connectedBots: ["bot_juno"] });
+    expect(await call("PATCH", `bots/${scout.id}`, { connect: ["bot_pike"], disconnect: ["bot_pike", "bot_juno"] })).toMatchObject({ connectedBots: [] });
+    expect((await call("PATCH", `bots/${scout.id}`, { connect: ["missing"] }, 400)).error.message).toContain("missing");
+  });
+
   it("names the field and the problem when the merged bot is invalid", async () => {
-    const { call, ctx } = await start({});
+    const { call, ctx } = await start({ BOTYARD_SEED: "on" });
     const stored = await ctx.docs.get<Bot>(keys.workspace, keys.bot("bot_atlas"));
     // A record written by an older version, with a value the current schema rejects.
     await ctx.docs.put(keys.workspace, keys.bot("bot_atlas"), { ...stored!.data, color: "teal" });
@@ -182,8 +227,8 @@ describe("bots", () => {
 
   it("preserves concurrent edits from two servers and enforces unique names across records", async () => {
     const docs = new MemoryDocumentStore();
-    const a = await start({}, docs);
-    const b = await start({}, docs);
+    const a = await start({ BOTYARD_SEED: "on" }, docs);
+    const b = await start({ BOTYARD_SEED: "on" }, docs);
     await Promise.all([
       a.call("PATCH", "bots/bot_atlas", { role: "Analyst" }),
       b.call("PATCH", "bots/bot_atlas", { instructions: "Check the sources." }),
@@ -198,8 +243,8 @@ describe("bots", () => {
 
   it("keeps provider deletion and routing changes consistent across servers", async () => {
     const docs = new MemoryDocumentStore();
-    const a = await start({}, docs);
-    const b = await start({}, docs);
+    const a = await start({ BOTYARD_SEED: "on" }, docs);
+    const b = await start({ BOTYARD_SEED: "on" }, docs);
     const provider = await a.call("POST", "providers", { kind: "mock", name: "Spare" }, 201);
     const [patch, remove] = await Promise.all([
       a.app.request("/api/bots/bot_atlas", { method: "PATCH", body: JSON.stringify({ routing: { primary: ref(provider.id) } }) }),
@@ -218,7 +263,7 @@ describe("bots", () => {
   });
 
   it("guards primary, fallback and cheap providers and preserves conversations on deletion", async () => {
-    const { call, ctx } = await start({});
+    const { call, ctx } = await start({ BOTYARD_SEED: "on" });
     const p = await call("POST", "providers", { name: "Backup", kind: "mock" }, 201);
     await call("PATCH", "bots/bot_atlas", { routing: { primary: ref(p.id) } });
     await call("PATCH", "bots/bot_juno", { routing: { primary: ref("prv_demo"), fallbacks: [ref(p.id)] } });
@@ -248,8 +293,23 @@ describe("bots", () => {
 });
 
 describe("first run", () => {
-  it.each([false, true])("seeds once across concurrent starts and restarts (OpenRouter %s)", async keyed => {
+  it.each([false, true])("starts with providers and no sample bots or chats by default (OpenRouter %s)", async keyed => {
     const env: Record<string, string> = keyed ? { OPENROUTER_API_KEY: secret } : {};
+    const docs = new MemoryDocumentStore();
+    const { call } = await start(env, docs);
+    expect((await call("GET", "bots")).items).toEqual([]);
+    expect((await docs.query(keys.workspace, { prefix: keys.conversation("") })).items).toEqual([]);
+    expect((await call("GET", "providers")).items.map((p: Provider) => p.id).sort()).toEqual(
+      keyed ? ["prv_demo", "prv_openrouter"] : ["prv_demo"],
+    );
+    const bot = await call("POST", "bots", botInput("Wren"), 201);
+    await start(env, docs);
+    expect((await call("GET", "bots")).items).toEqual([bot]);
+  });
+
+  it.each([false, true])("seeds once across concurrent starts and restarts (OpenRouter %s)", async keyed => {
+    const env: Record<string, string> = { BOTYARD_SEED: "on" };
+    if (keyed) env.OPENROUTER_API_KEY = secret;
     const docs = new MemoryDocumentStore();
     const [a] = await Promise.all([start(env, docs), start(env, docs)]);
     const before = await docs.query(keys.workspace);
@@ -262,7 +322,7 @@ describe("first run", () => {
     expect(new Set(bots.map(b => b.glyph)).size).toBe(4);
     for (const bot of bots) {
       expect(bot.routing).toEqual(keyed ? { primary: { provider: "prv_openrouter", model: "openrouter/auto" }, fallbacks: [ref("prv_demo")] } : { primary: ref("prv_demo"), fallbacks: [] });
-      expect(bot.computer).toMatchObject({ enabled: true, memoryMiB: 256, distro: "alpine" });
+      expect(bot.computer).toMatchObject({ enabled: true, memoryMiB: 512, distro: "alpine" });
     }
     expect((await a.call("GET", "providers")).items).toHaveLength(keyed ? 2 : 1);
     if (keyed) {
@@ -282,14 +342,122 @@ describe("first run", () => {
     expect((await docs.query(keys.workspace)).items).toEqual([]);
     await call("POST", "providers", { name: "Existing", kind: "mock" }, 201);
     const before = await docs.query(keys.workspace);
-    await start({}, docs);
+    await start({ BOTYARD_SEED: "on" }, docs);
     expect(await docs.query(keys.workspace)).toEqual(before);
+  });
+});
+
+describe("sample chats in the shared inbox", () => {
+  const withChat = (env: Record<string, string>, docs: MemoryDocumentStore) => start(env, docs, [botsModule, chatModule]);
+  const sharedIds = async (call: Awaited<ReturnType<typeof start>>["call"]) =>
+    ((await call("GET", "conversations?shared=1&limit=50")).items as Conversation[]).map(c => c.id).sort();
+  const samples = ["conv_atlas", "conv_juno", "conv_launch", "conv_pike", "conv_wren"];
+
+  it("lists them when the inbox backfill finished before the team was seeded, keeps existing chats, and survives restarts", async () => {
+    const docs = new MemoryDocumentStore();
+    const off = await withChat({ BOTYARD_SEED: "off" }, docs);
+    await backfillInbox(off.ctx);
+    expect((await docs.get<{ done?: boolean }>(keys.workspace, keys.inboxBackfill))?.data.done).toBe(true);
+    const existing = await createConversation(off.ctx, { kind: "group", botIds: [], title: "Existing" });
+    await off.close();
+
+    time++;
+    const on = await withChat({ BOTYARD_SEED: "on" }, docs);
+    expect((await on.call("GET", "bots")).items).toHaveLength(4);
+    expect(await sharedIds(on.call)).toEqual([...samples, existing.id].sort());
+    expect((await docs.query(keys.workspace, { prefix: workPrefix })).items).toEqual([]);
+    const inbox = await docs.query(keys.inbox(INBOX_WORKSPACE));
+    await on.close();
+
+    time++;
+    const again = await withChat({ BOTYARD_SEED: "on" }, docs);
+    expect(await sharedIds(again.call)).toEqual([...samples, existing.id].sort());
+    expect(await docs.query(keys.inbox(INBOX_WORKSPACE))).toEqual(inbox);
+  });
+
+  it("lists them once when several servers seed at the same time", async () => {
+    const docs = new MemoryDocumentStore();
+    await backfillInbox((await withChat({ BOTYARD_SEED: "off" }, docs)).ctx);
+    const [a] = await Promise.all([withChat({ BOTYARD_SEED: "on" }, docs), withChat({ BOTYARD_SEED: "on" }, docs)]);
+    expect(await sharedIds(a.call)).toEqual(samples);
+    expect((await docs.query(keys.inbox(INBOX_WORKSPACE), { prefix: "act#" })).items).toHaveLength(5);
+    expect((await docs.query(keys.workspace, { prefix: workPrefix })).items).toEqual([]);
+  });
+
+  it("delivers them later when the first delivery fails", async () => {
+    const docs = new MemoryDocumentStore();
+    await backfillInbox((await withChat({ BOTYARD_SEED: "off" }, docs)).ctx);
+    const transact = docs.transact.bind(docs);
+    const spy = vi.spyOn(docs, "transact").mockImplementation(async (pk, ops) => {
+      if (pk === keys.inbox(INBOX_WORKSPACE)) throw new Error("Inbox unavailable");
+      return transact(pk, ops);
+    });
+    const on = await withChat({ BOTYARD_SEED: "on" }, docs);
+    expect((await docs.query(keys.workspace, { prefix: workPrefix })).items).toHaveLength(5);
+    spy.mockRestore();
+    await retryDeliveries(on.ctx);
+    expect(await sharedIds(on.call)).toEqual(samples);
+    expect((await docs.query(keys.workspace, { prefix: workPrefix })).items).toEqual([]);
+  });
+
+  it("repairs a store the old seed left unlisted, once, keeping removed samples removed and other inbox rows as they were", async () => {
+    const docs = new MemoryDocumentStore();
+    const first = await withChat({ BOTYARD_SEED: "off" }, docs);
+    await backfillInbox(first.ctx);
+    const shared = await createConversation(first.ctx, { kind: "group", botIds: [], title: "Shared" });
+    const personal = await createConversation(first.ctx, { kind: "group", botIds: [], title: "Mine", ownerId: "alice" });
+    await first.close();
+    // What the old seed wrote: the records, with no inbox work.
+    time++;
+    const sample = (id: string, kind: "direct" | "group", botIds: string[]) =>
+      docs.put(keys.workspace, keys.conversation(id), Conversation.parse({ id, kind, title: id, botIds, createdAt: time, updatedAt: time }));
+    for (const name of ["atlas", "juno", "pike"]) await sample("conv_" + name, "direct", ["bot_" + name]);
+    await sample("conv_launch", "group", ["bot_atlas"]);
+    // conv_wren was deleted by someone; a later edit bumped conv_juno's version and activity.
+    const juno = (await docs.get<Conversation>(keys.workspace, keys.conversation("conv_juno")))!;
+    await docs.put(keys.workspace, juno.sk, { ...juno.data, lastMessageAt: time + 5 }, { condition: { version: juno.version } });
+    // An existing entry keeps its read state.
+    const entrySk = keys.inboxEntry(shared.id);
+    const entry = (await docs.get<{ readAt?: number }>(keys.inbox(INBOX_WORKSPACE), entrySk))!;
+    await docs.put(entry.pk, entrySk, { ...entry.data, readAt: 42 }, { condition: { version: entry.version } });
+    const personalInbox = await docs.query(keys.inbox("alice"));
+
+    const repaired = await withChat({}, docs);
+    expect(await sharedIds(repaired.call)).toEqual(["conv_atlas", "conv_juno", "conv_launch", "conv_pike", shared.id].sort());
+    expect((await docs.get(keys.workspace, keys.conversation("conv_wren")))).toBeNull();
+    expect((await docs.get<{ readAt?: number }>(keys.inbox(INBOX_WORKSPACE), entrySk))!.data.readAt).toBe(42);
+    expect((await docs.get<{ activitySk: string; revision: number }>(keys.inbox(INBOX_WORKSPACE), keys.inboxEntry("conv_juno")))!.data)
+      .toMatchObject({ activitySk: keys.inboxActivity("chat", time + 5, "conv_juno"), revision: 2 });
+    expect(await docs.query(keys.inbox("alice"))).toEqual(personalInbox);
+    expect(personal.ownerId).toBe("alice");
+    expect((await docs.query(keys.workspace, { prefix: workPrefix })).items).toEqual([]);
+    const inbox = await docs.query(keys.inbox(INBOX_WORKSPACE));
+    await repaired.close();
+
+    time++;
+    const again = await withChat({ BOTYARD_SEED: "on" }, docs);
+    expect(await docs.query(keys.inbox(INBOX_WORKSPACE))).toEqual(inbox);
+    expect((await again.call("GET", "bots")).items).toEqual([]);
+  });
+
+  it("leaves a workspace that did not opt in alone", async () => {
+    const docs = new MemoryDocumentStore();
+    const first = await withChat({}, docs);
+    await backfillInbox(first.ctx);
+    // Chat maintenance keeps its own progress records; compare everything else.
+    const records = async () => (await docs.query(keys.workspace)).items.filter(doc => !doc.sk.startsWith("inbox#"));
+    const before = await records();
+    time++;
+    const on = await withChat({ BOTYARD_SEED: "on" }, docs);
+    expect(await records()).toEqual(before);
+    expect((await on.call("GET", "bots")).items).toEqual([]);
+    expect(await sharedIds(on.call)).toEqual([]);
   });
 });
 
 describe("computer disk size", () => {
   it("defaults to 2 GiB, grows freely and refuses a size below the disk the computer already has", async () => {
-    const { call, ctx } = await start({});
+    const { call, ctx } = await start({ BOTYARD_SEED: "on" });
     expect((await call("GET", "bots/bot_atlas")).computer.diskMiB).toBe(2048);
     // Nothing has booted yet: any size is only a wish.
     expect((await call("PATCH", "bots/bot_atlas", { computer: { diskMiB: 4096 } })).computer.diskMiB).toBe(4096);
@@ -314,7 +482,7 @@ describe("computer disk size", () => {
 
 describe("bot deletion", () => {
   it("keeps bots that could message a deleted bot editable", async () => {
-    const { call } = await start({});
+    const { call } = await start({ BOTYARD_SEED: "on" });
     await call("PATCH", "bots/bot_juno", { canMessage: ["bot_atlas", "bot_wren"] });
     await call("DELETE", "bots/bot_atlas");
     expect(await call("PATCH", "bots/bot_juno", { instructions: "Keep going." }))
@@ -323,7 +491,7 @@ describe("bot deletion", () => {
   });
 
   it("stops and removes the bot's computer and disables its routines", async () => {
-    const { call, ctx } = await start({});
+    const { call, ctx } = await start({ BOTYARD_SEED: "on" });
     const computer = {
       id: "cmp_bot_atlas", botId: "bot_atlas", name: "Atlas-01", provider: "mock", state: "busy", leases: [],
       distro: "alpine", memoryMiB: 512, createdAt: time, updatedAt: time,

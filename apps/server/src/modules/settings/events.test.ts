@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { Conversation, keys, type WorkspaceEvent } from "@botyard/core";
+import { Conversation, keys, type Viewer, type WorkspaceEvent } from "@botyard/core";
+import { createTestApp } from "../../app.ts";
+import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import { ADMIN, startAuth, type AuthHarness, type Client } from "../auth/test-helpers.ts";
+import { createAuthModule } from "../auth/index.ts";
+import botsModule from "../bots/index.ts";
+import { createSettingsModule } from "./index.ts";
 
 const harnesses: AuthHarness[] = [];
 afterEach(async () => {
@@ -54,8 +59,10 @@ async function open(h: AuthHarness, client: Client) {
   };
 }
 
-async function setup() {
-  const h = await startAuth();
+async function setup(limits: { maxPendingEvents?: number; maxStreamsPerSession?: number; maxStreams?: number } = {}) {
+  const h = await startAuth({
+    modules: [createSettingsModule({ sessionCheckMs: 20, pingMs: 1000, ...limits }), createAuthModule({ passwordCost: 2 ** 10 }), botsModule],
+  });
   harnesses.push(h);
   const admin = await h.bearer(ADMIN.email, ADMIN.password);
   const memberUser = await h.createUser(admin, { email: "m@example.org", password: "member password 1" });
@@ -115,7 +122,7 @@ describe("live events", () => {
     await adminStream.close();
   });
 
-  it("removes lease and conversation ids from computer event details for members", async () => {
+  it("removes lease and conversation ids from computer event details for members, and words stop reasons plainly", async () => {
     const { h, admin, member } = await setup();
     const memberStream = await open(h, member);
     const adminStream = await open(h, admin);
@@ -126,8 +133,9 @@ describe("live events", () => {
     await adminStream.until(() => adminStream.events().length === 2);
     expect(memberStream.events()).toEqual([
       { type: "computer.event", event: { ...base, id: "evt_1", type: "lease-expired" } },
-      { type: "computer.event", event: { ...base, id: "evt_2", type: "stopping", detail: "evicted" } },
+      { type: "computer.event", event: { ...base, id: "evt_2", type: "stopping", detail: "Stopped to make room for another computer." } },
     ]);
+    expect(JSON.stringify(adminStream.events())).toContain('"detail":"evicted"');
     expect(JSON.stringify(adminStream.events())).toContain("chat:conv_admin");
     await memberStream.close();
     await adminStream.close();
@@ -165,5 +173,154 @@ describe("live events", () => {
     const stream = await open(h, member);
     expect((await admin.request("PATCH", `/api/users/${memberId}`, { disabled: true })).status).toBe(200);
     await stream.until(() => stream.done);
+  });
+
+  it("closes a stream whose reader stopped reading, instead of keeping every later event", async () => {
+    const { h, member } = await setup({ maxPendingEvents: 10 });
+    const res = await h.app.request("/api/events", { headers: { authorization: `Bearer ${member.bearer}` } });
+    const reader = res.body!.getReader();
+    await reader.read(); // "ready", then the reader stalls
+    for (let i = 0; i < 500; i++) h.ctx.events.publish({ type: "bot.changed", botId: `bot_${i}` });
+    // What was already written can still be read; then the stream ends.
+    let events = 0;
+    const deadline = Date.now() + 2000;
+    for (;;) {
+      const chunk = await Promise.race([reader.read(), new Promise<never>((_, reject) => setTimeout(() => reject(new Error("the stream stayed open")), deadline - Date.now()))]);
+      if (chunk.done) break;
+      events += new TextDecoder().decode(chunk.value).split("\n\n").filter((block) => block.startsWith("data:")).length;
+    }
+    expect(events).toBeLessThan(20);
+  });
+
+  it("releases its subscriptions and session slot when the session check fails", async () => {
+    const { h, member } = await setup({ maxStreamsPerSession: 1 });
+    const auth = h.ctx.services.auth!;
+    // Count the listeners the events route holds on the event bus and on session ends.
+    const busListeners = new Set<unknown>();
+    const subscribe = h.ctx.events.subscribe.bind(h.ctx.events);
+    h.ctx.events.subscribe = (listener) => {
+      busListeners.add(listener);
+      const unsubscribe = subscribe(listener);
+      return () => {
+        busListeners.delete(listener);
+        unsubscribe();
+      };
+    };
+    const endListeners = new Set<unknown>();
+    const onSessionEnded = auth.onSessionEnded.bind(auth);
+    auth.onSessionEnded = (listener) => {
+      endListeners.add(listener);
+      const stop = onSessionEnded(listener);
+      return () => {
+        endListeners.delete(listener);
+        stop();
+      };
+    };
+    const isSessionActive = auth.isSessionActive.bind(auth);
+    const checks: string[] = [];
+
+    for (let round = 0; round < 3; round++) {
+      const stream = await open(h, member);
+      const otherTab = await open(h, member);
+      // The second stream for this session (limit 1) closed the first.
+      await stream.until(() => stream.done);
+      expect(busListeners.size).toBe(1);
+      expect(endListeners.size).toBe(1);
+      auth.isSessionActive = async (sessionId) => {
+        checks.push(sessionId);
+        throw new Error("the store is unavailable");
+      };
+      await otherTab.until(() => otherTab.done);
+      auth.isSessionActive = isSessionActive;
+      // A failed check is not a sign-out.
+      expect(otherTab.received.some((r) => r.event === "signed-out")).toBe(false);
+      expect(busListeners.size).toBe(0);
+      expect(endListeners.size).toBe(0);
+    }
+    expect(checks.length).toBeGreaterThanOrEqual(3);
+
+    // The failed streams left no slot behind: two new streams still close only the older one.
+    const fresh = await open(h, member);
+    const newer = await open(h, member);
+    await fresh.until(() => fresh.done);
+    h.ctx.events.publish({ type: "bot.changed", botId: "bot_x" });
+    await newer.until(() => newer.events().length === 1);
+    expect(newer.done).toBe(false);
+    await newer.close();
+  });
+
+  it("keeps a few streams per session open and closes the oldest", async () => {
+    const { h, member, admin } = await setup({ maxStreamsPerSession: 2 });
+    const first = await open(h, member);
+    const second = await open(h, member);
+    const other = await open(h, admin);
+    const third = await open(h, member);
+    await first.until(() => first.done);
+    h.ctx.events.publish({ type: "bot.changed", botId: "bot_x" });
+    for (const stream of [second, third, other]) await stream.until(() => stream.events().length === 1);
+    expect(second.done || third.done || other.done).toBe(false);
+    for (const stream of [second, third, other]) await stream.close();
+  });
+
+  it("ends every open stream as shutdown begins and refuses new ones", async () => {
+    const { h, admin, member } = await setup();
+    const streams = [await open(h, member), await open(h, admin)];
+    let afterSignal: { status: number; done: boolean[] } | undefined;
+    h.ctx.onShutdown(async () => {
+      const res = await h.app.request("/api/events", { headers: { authorization: `Bearer ${member.bearer}` } });
+      afterSignal = { status: res.status, done: streams.map((stream) => stream.done) };
+    }, "drain");
+    const started = Date.now();
+    expect((await h.shutdown()).ok).toBe(true);
+    expect(Date.now() - started).toBeLessThan(1500);
+    expect(afterSignal).toEqual({ status: 503, done: [true, true] });
+  });
+
+  it("caps open streams across the process, but lets a session replace its own oldest", async () => {
+    const { h, admin, member } = await setup({ maxStreams: 2, maxStreamsPerSession: 1 });
+    const first = await open(h, member);
+    const other = await open(h, admin);
+    // A new session finds the process full.
+    const another = await h.bearer("m@example.org", "member password 1");
+    const refused = await h.app.request("/api/events", { headers: { authorization: `Bearer ${another.bearer}` } });
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get("retry-after")).toBe("5");
+    expect((await refused.json()).error.code).toBe("too_many_streams");
+    // The member's own session swaps its stream rather than adding one.
+    const second = await open(h, member);
+    await first.until(() => first.done);
+    h.ctx.events.publish({ type: "bot.changed", botId: "bot_x" });
+    for (const stream of [second, other]) await stream.until(() => stream.events().length === 1);
+    // Once one closes, a new session gets in.
+    await other.close();
+    const third = await open(h, another);
+    await third.close();
+    await second.close();
+  });
+});
+
+describe("live event stream limits", () => {
+  const service: Viewer = { userId: "svc", role: "admin", name: "svc", email: "svc@example.test", via: "service" };
+
+  it("reads the process-wide cap from BOTYARD_MAX_SSE_STREAMS", async () => {
+    const app = await createTestApp({ modules: [createSettingsModule({ sessionCheckMs: 20 })], config: { env: { BOTYARD_MAX_SSE_STREAMS: "1" } } });
+    try {
+      const headers = { [TEST_VIEWER_HEADER]: JSON.stringify(service) };
+      const first = await app.app.request("/api/events", { headers });
+      expect(first.status).toBe(200);
+      const reader = first.body!.getReader();
+      await reader.read();
+      expect((await app.app.request("/api/events", { headers })).status).toBe(429);
+      await reader.cancel();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("refuses to start with a cap that is not a positive whole number", async () => {
+    for (const value of ["0", "-3", "many", "1.5"]) {
+      await expect(createTestApp({ modules: [createSettingsModule()], config: { env: { BOTYARD_MAX_SSE_STREAMS: value } } }))
+        .rejects.toThrow(`BOTYARD_MAX_SSE_STREAMS must be a positive whole number, not "${value}".`);
+    }
   });
 });

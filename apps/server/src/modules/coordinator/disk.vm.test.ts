@@ -88,14 +88,15 @@ it.skipIf(!vm)("restores a 64 MiB image saved before disks had a size, grows it 
     await service.stop(id, { snapshot: false });
 
     // What an install from before this change holds: the bot has no disk size, the record
-    // none either, and the snapshot is the plain 64 MiB image with its checksum.
+    // none either (nor a disk writer), and the snapshot is the plain 64 MiB image with its
+    // checksum, saved powered off and so current.
     const plain = await readFile(image);
     expect(plain.length).toBe(64 * MiB);
     const key = `computers/${id}/disk.img`;
     await objects.put(key, plain, { metadata: { sha256: createHash("sha256").update(plain).digest("hex") } });
-    const record = (await docs.get<Computer>(keys.workspace, keys.computer(id)))!;
-    const { diskMiB: _unset, ...before } = record.data;
-    await docs.put(keys.workspace, record.sk, { ...before, lastSnapshot: { key, bytes: plain.length, at: Date.now() } });
+    const record = (await docs.get<Computer & { diskWriter?: unknown }>(keys.workspace, keys.computer(id)))!;
+    const { diskMiB: _unset, diskWriter: _writer, ...before } = record.data;
+    await docs.put(keys.workspace, record.sk, { ...before, lastSnapshot: { key, bytes: plain.length, at: Date.now() }, snapshotCurrent: true });
     const { diskMiB: _none, ...spec } = ComputerSpec.parse({});
     await docs.put(keys.workspace, keys.bot("old"), { id: "old", name: "Old", computer: spec });
     await rm(folder, { recursive: true });
@@ -114,7 +115,9 @@ it.skipIf(!vm)("restores a 64 MiB image saved before disks had a size, grows it 
     expect(live.lastSnapshot!.bytes).toBe(2048 * MiB);
     expect(live.lastSnapshot!.storedBytes).toBeGreaterThan(300_000_000);
     expect(live.lastSnapshot!.storedBytes).toBeLessThan(420_000_000);
-    expect((await objects.head(key))!).toMatchObject({ size: live.lastSnapshot!.storedBytes, metadata: { encoding: "zstd" } });
+    expect((await objects.head(live.lastSnapshot!.key))!).toMatchObject({ size: live.lastSnapshot!.storedBytes, metadata: { encoding: "zstd" } });
+    // Each snapshot is a new object; the one it replaced (here the plain image from before) is gone.
+    expect(await objects.head(key)).toBeNull();
     await lease.release();
     const stopped = await timed("stop with a snapshot", () => service.stop(id, { snapshot: true }));
     expect(stopped.lastSnapshot!.bytes).toBe(2048 * MiB);

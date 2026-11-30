@@ -1,22 +1,46 @@
 // A computer's data disk on the host: one sparse ext4 image file, labelled kwdata.
-import { execFile } from "node:child_process";
-import { closeSync, constants, copyFileSync, ftruncateSync, openSync, readSync, rmSync, writeSync } from "node:fs";
-import { copyFile, open, rename, rm, stat, type FileHandle } from "node:fs/promises";
-import { promisify } from "node:util";
+import { execFile, type ChildProcess } from "node:child_process";
+import { closeSync, constants, copyFileSync, fstatSync, ftruncateSync, openSync, readSync, rmSync, writeSync } from "node:fs";
+import { chmod, copyFile, open, rename, rm, stat, type FileHandle } from "node:fs/promises";
 
 export const MiB = 1024 ** 2;
-const run = promisify(execFile);
+/**
+ * Longest one file system tool may run. A check or resize of a few gigabytes takes
+ * seconds; one that hangs is killed rather than left holding the disk image.
+ */
+export const toolTimeoutMs = 150_000;
+const tools = new Set<ChildProcess>();
+
+/** Kills the file system tools still running, for a process that is about to exit. */
+export function killTools() {
+  for (const tool of tools) tool.kill("SIGKILL");
+}
+
+function runTool(tool: string, args: string[], env: NodeJS.ProcessEnv | undefined, timeoutMs: number) {
+  return new Promise<void>((resolve, reject) => {
+    const child = execFile(tool, args, { env, timeout: timeoutMs, killSignal: "SIGKILL" }, error => {
+      tools.delete(child);
+      if (error) reject(error);
+      else resolve();
+    });
+    tools.add(child);
+  });
+}
 const chunkBytes = MiB;
 const pieceBytes = 64 * 1024;
-const zeros = Buffer.alloc(chunkBytes);
+/** Shared immutable 1 MiB zero buffer for fast memcmp hole detection and zero-chunk emission. */
+export const zeroChunk = Buffer.alloc(chunkBytes);
 
 /** A refusal whose message is a plain sentence made only of sizes, so it is safe to show to people. */
 export class DiskError extends Error {}
 
 export function isZero(chunk: Uint8Array) {
-  for (let offset = 0; offset < chunk.length; offset += chunkBytes) {
-    const end = Math.min(chunk.length, offset + chunkBytes);
-    if (zeros.compare(chunk, offset, end, 0, end - offset) !== 0) return false;
+  const len = chunk.length;
+  if (len === 0) return true;
+  if (len <= chunkBytes) return zeroChunk.compare(chunk, 0, len, 0, len) === 0;
+  for (let offset = 0; offset < len; offset += chunkBytes) {
+    const end = Math.min(len, offset + chunkBytes);
+    if (zeroChunk.compare(chunk, offset, end, 0, end - offset) !== 0) return false;
   }
   return true;
 }
@@ -27,6 +51,8 @@ export function isZero(chunk: Uint8Array) {
  * borders of the image, so a little data in a large chunk does not make all of it count.
  */
 export function* dataRuns(chunk: Uint8Array, position: number): Generator<[number, number]> {
+  // Fast-path: an entire zero chunk yields no data runs without allocating piece subarrays.
+  if (isZero(chunk)) return;
   let start = -1;
   for (let offset = 0; offset < chunk.length;) {
     const end = Math.min(chunk.length, offset + pieceBytes - (position + offset) % pieceBytes);
@@ -48,9 +74,11 @@ export class SparseWriter {
   private readonly file: FileHandle;
   constructor(file: FileHandle) { this.file = file; }
   async write(chunk: Uint8Array) {
-    for (const [start, end] of dataRuns(chunk, this.position)) {
-      for (let done = start; done < end;) {
-        done += (await this.file.write(chunk, done, end - done, this.position + done)).bytesWritten;
+    if (!isZero(chunk)) {
+      for (const [start, end] of dataRuns(chunk, this.position)) {
+        for (let done = start; done < end;) {
+          done += (await this.file.write(chunk, done, end - done, this.position + done)).bytesWritten;
+        }
       }
     }
     this.position += chunk.length;
@@ -64,19 +92,35 @@ export async function copyImage(source: string, target: string) {
     await copyFile(source, target, constants.COPYFILE_FICLONE_FORCE);
     return;
   } catch {
-    // No copy-on-write here (ext4, for one): copy the data by hand, below.
+    // No copy-on-write here (ext4, for one): try kernel hole-skipping cp on Linux, or copy by hand below.
     await rm(target, { force: true });
+  }
+  if (process.platform === "linux") {
+    try {
+      await runTool("cp", ["--sparse=always", "--reflink=auto", "--", source, target], undefined, toolTimeoutMs);
+      await chmod(target, 0o600);
+      return;
+    } catch {
+      await rm(target, { force: true });
+    }
   }
   const input = await open(source, "r");
   try {
+    const info = await input.stat();
     const output = await open(target, "w", 0o600);
     try {
+      if (info.blocks === 0) {
+        await output.truncate(info.size);
+        return;
+      }
       const writer = new SparseWriter(output);
       const buffer = Buffer.allocUnsafe(chunkBytes);
       for (;;) {
         const { bytesRead } = await input.read(buffer, 0, chunkBytes, writer.position);
         if (!bytesRead) break;
-        await writer.write(buffer.subarray(0, bytesRead));
+        const view = buffer.subarray(0, bytesRead);
+        if (isZero(view)) writer.position += bytesRead;
+        else await writer.write(view);
       }
       await writer.end();
     } finally { await output.close(); }
@@ -84,8 +128,8 @@ export async function copyImage(source: string, target: string) {
 }
 
 /**
- * The same copy without yielding. The VM's kernel runs on the calling thread,
- * so the guest does not move while this runs and the copy is one point in its time.
+ * The same copy without yielding. The calling thread services the guest block device.
+ * Holding that thread through the copy keeps the on-disk bytes stable even with multiple guest CPUs.
  */
 export function copyImageSync(source: string, target: string) {
   try {
@@ -96,15 +140,23 @@ export function copyImageSync(source: string, target: string) {
   }
   const input = openSync(source, "r");
   try {
+    const info = fstatSync(input);
     const output = openSync(target, "w", 0o600);
     try {
+      if (info.blocks === 0) {
+        ftruncateSync(output, info.size);
+        return;
+      }
       const buffer = Buffer.allocUnsafe(chunkBytes);
       let position = 0;
       for (;;) {
         const count = readSync(input, buffer, 0, chunkBytes, position);
         if (!count) break;
-        for (const [start, end] of dataRuns(buffer.subarray(0, count), position)) {
-          for (let done = start; done < end;) done += writeSync(output, buffer, done, end - done, position + done);
+        const view = buffer.subarray(0, count);
+        if (!isZero(view)) {
+          for (const [start, end] of dataRuns(view, position)) {
+            for (let done = start; done < end;) done += writeSync(output, buffer, done, end - done, position + done);
+          }
         }
         position += count;
       }
@@ -118,7 +170,15 @@ async function setLength(path: string, bytes: number) {
   try { await file.truncate(bytes); } finally { await file.close(); }
 }
 
+async function syncFile(path: string) {
+  const file = await open(path, "r+");
+  try { await file.sync(); } finally { await file.close(); }
+}
+
 export interface PreparedDisk {
+  warning?: string;
+  /** The boot replaced the disk with a copy that had software installed (see chromium-upgrade.ts). */
+  upgraded?: boolean;
   bytes: number;
   change: "created" | "grown" | "unchanged" | "grow-failed";
 }
@@ -133,10 +193,14 @@ export interface PreparedDisk {
  * If the file system cannot be checked or resized, the computer still boots at
  * its old size (`grow-failed`) and the next boot tries again.
  */
-export async function prepareDisk(disk: string, sizeMiB: number, env?: NodeJS.ProcessEnv): Promise<PreparedDisk> {
+export async function prepareDisk(disk: string, sizeMiB: number, env?: NodeJS.ProcessEnv, timeoutMs = toolTimeoutMs): Promise<PreparedDisk> {
+  const run = (tool: string, args: string[]) => runTool(tool, args, env, timeoutMs);
   const wanted = sizeMiB * MiB;
   const tmp = `${disk}.new-${process.pid}`;
-  const current = await stat(disk, { throwIfNoEntry: false });
+  const current = await stat(disk).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
   if (current && current.size === wanted) return { bytes: wanted, change: "unchanged" };
   if (current && current.size > wanted) {
     const have = Math.ceil(current.size / MiB);
@@ -148,7 +212,8 @@ export async function prepareDisk(disk: string, sizeMiB: number, env?: NodeJS.Pr
       try { await file.truncate(wanted); } finally { await file.close(); }
       // mkfs would write the journal out as zeros (64 MiB on a 2 GiB disk). The new file reads
       // as zeros already, so leaving that out is safe and a disk starts at under 2 MiB on the host.
-      await run("mkfs.ext4", ["-q", "-L", "kwdata", "-E", "lazy_journal_init=1", tmp], { env });
+      await run("mkfs.ext4", ["-q", "-L", "kwdata", "-E", "lazy_journal_init=1", tmp]);
+      await syncFile(tmp);
       await rename(tmp, disk);
       return { bytes: wanted, change: "created" };
     }
@@ -156,14 +221,15 @@ export async function prepareDisk(disk: string, sizeMiB: number, env?: NodeJS.Pr
     try {
       // resize2fs wants a file system that was just checked. -p replays the journal of an
       // image copied from a running guest and repairs only what is safe; exit code 1 means it did.
-      await run("e2fsck", ["-f", "-p", tmp], { env }).catch(error => {
+      await run("e2fsck", ["-f", "-p", tmp]).catch(error => {
         if ((error as { code?: unknown }).code !== 1) throw error;
       });
       await setLength(tmp, wanted);
-      await run("resize2fs", [tmp], { env });
+      await run("resize2fs", [tmp]);
     } catch {
       return { bytes: current.size, change: "grow-failed" };
     }
+    await syncFile(tmp);
     await rename(tmp, disk);
     return { bytes: wanted, change: "grown" };
   } finally { await rm(tmp, { force: true }); }

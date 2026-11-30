@@ -3,7 +3,8 @@
  * rows fold into the groups the charts and the table show, and how a figure is
  * worded so an estimate or an unknown cost is never shown as a plain amount.
  */
-import { TaskKind, USAGE_DIMENSIONS, type UsageBucket, type UsageCounters, type UsageDimension, type UsageRow } from "@botyard/core";
+import type { TaskKind, UsageBucket, UsageCounters, UsageDimension, UsageReport, UsageRow } from "@botyard/core";
+import { TASK_KINDS, USAGE_DIMENSIONS } from "@botyard/core/rules";
 import { tokens } from "../models/logic.ts";
 
 const HOUR = 3_600_000;
@@ -49,9 +50,9 @@ export function parseUsageSearch(raw: Record<string, unknown>): UsageSearch {
   const text = (value: unknown) => (typeof value === "string" && value ? value : typeof value === "number" ? String(value) : undefined);
   const range = RANGES.find((r) => r.id === raw.range)?.id ?? "30d";
   const by = USAGE_DIMENSIONS.find((d) => d === raw.by) ?? "user";
-  const task = TaskKind.safeParse(raw.task);
+  const task = TASK_KINDS.find((kind) => kind === raw.task);
   const filters: [keyof UsageSearch, string | undefined][] = [["userId", text(raw.userId)], ["botId", text(raw.botId)], ["provider", text(raw.provider)], ["model", text(raw.model)], ["open", text(raw.open)]];
-  return { range, by, ...(task.success ? { task: task.data } : {}), ...Object.fromEntries(filters.filter(([, value]) => value !== undefined)) };
+  return { range, by, ...(task ? { task } : {}), ...Object.fromEntries(filters.filter(([, value]) => value !== undefined)) };
 }
 
 export interface Span {
@@ -144,6 +145,17 @@ export function filterOf(ref: GroupRef): { userId?: string; botId?: string; prov
     ...(ref.model !== undefined ? { model: ref.model } : {}),
     ...(ref.task !== undefined ? { task: ref.task } : {}),
   };
+}
+
+/**
+ * What the page may show while the report for `bucket` split by `dimension`
+ * loads: the previous report only when it is counted in the same kind of
+ * period and split the same way. Daily rows folded against hourly periods match
+ * none of them and would read as "no calls"; rows split by person folded by bot
+ * would all land in one nameless group.
+ */
+export function comparableReport(previous: UsageReport | undefined, bucket: UsageBucket, dimension: UsageDimension): UsageReport | undefined {
+  return previous?.bucket === bucket && previous.by.length === 1 && previous.by[0] === dimension ? previous : undefined;
 }
 
 export interface Folded {
@@ -244,10 +256,10 @@ export function spend(c: UsageCounters): Spend {
 export function spendNotes(c: UsageCounters): string[] {
   const notes: string[] = [];
   const reported = c.costUsd - c.estimatedUsd;
-  if (c.estimatedUsd > 0 && reported > 1e-9) notes.push(`${money(c.estimatedUsd)} estimated from your price lists, ${money(reported)} reported by the provider.`);
-  else if (c.estimatedUsd > 0) notes.push("Estimated from the prices on your model profiles.");
+  if (c.estimatedUsd > 0 && reported > 1e-9) notes.push(`${money(c.estimatedUsd)} estimated from published or your own prices, ${money(reported)} reported by the provider.`);
+  else if (c.estimatedUsd > 0) notes.push("Estimated from published API prices, or your own where a profile sets one.");
   else if (c.costUsd > 0) notes.push("As reported by the provider.");
-  if (c.unpricedRequests > 0) notes.push(`${c.costUsd > 0 ? "Not included: " : ""}${calls(c.unpricedRequests)} (${tokens(c.unpricedTokens)} tokens) to models with no price${c.costUsd > 0 ? "" : ", so the cost is not known"}.`);
+  if (c.unpricedRequests > 0) notes.push(`${c.costUsd > 0 ? "Not included: " : ""}${calls(c.unpricedRequests)} (${tokens(c.unpricedTokens)} tokens) with no price on record${c.costUsd > 0 ? "" : ", so the cost is not known"}.`);
   return notes;
 }
 

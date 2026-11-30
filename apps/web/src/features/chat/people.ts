@@ -6,7 +6,7 @@
  */
 import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
-import type { Conversation, PublicUser } from "@botyard/core";
+import { ConversationInput, type Conversation, type PublicUser } from "@botyard/core";
 import { api, ApiError } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
@@ -20,18 +20,47 @@ export interface Person {
   isOwner: boolean;
 }
 
-/** Everyone in the workspace, for admins only (members get undefined and no request is made). */
-export function useDirectory(): ReadonlyMap<string, PublicUser> | undefined {
+/**
+ * Everyone in the workspace, for admins only (members get undefined and no request is made).
+ * `needed`: false until something on screen would show it, so nothing is asked for before then;
+ * a list already loaded is still returned.
+ */
+export function useDirectory(needed = true): ReadonlyMap<string, PublicUser> | undefined {
   const { isAdmin } = useViewer();
-  const q = useQuery({ queryKey: qk.users.list, queryFn: api.users.list, enabled: isAdmin, staleTime: 60_000, retry: false });
+  const q = useQuery({ queryKey: qk.users.list, queryFn: api.users.list, enabled: isAdmin && needed, staleTime: 60_000, retry: false });
   return useMemo(() => (isAdmin && q.data ? new Map(q.data.items.map((u) => [u.id, u])) : undefined), [isAdmin, q.data]);
+}
+
+export type PeopleNames = ReadonlyMap<string, string> & {
+  /** The route answered (a failed refresh keeps its last answer): someone it does not list has left the chat. */
+  loaded: boolean;
+  /** The route failed: names are unknown, not gone. */
+  failed: boolean;
+  retry: () => void;
+};
+
+/**
+ * Whether the admin directory is needed to name the people with these ids: someone other than
+ * the viewer whom the conversation's own people route did not name. In a group this waits only
+ * while that route is still loading; once it has answered or failed, the directory is the fallback.
+ */
+export function namesMissing(
+  ids: Iterable<string | undefined>,
+  viewerId: string,
+  names: ReadonlyMap<string, string> & Pick<PeopleNames, "loaded" | "failed">,
+  isGroup: boolean,
+): boolean {
+  if (isGroup && !names.loaded && !names.failed) return false;
+  for (const id of ids) if (id && id !== viewerId && !names.has(id)) return true;
+  return false;
 }
 
 /**
  * Names of the people in a conversation, by user id, from the participants'
- * own route. Empty for direct chats (no one else is in them) and while loading.
+ * own route. Empty for direct chats (no one else is in them), while loading
+ * and when the lookup failed.
  */
-export function usePeopleNames(conversation: Pick<Conversation, "id" | "kind">): ReadonlyMap<string, string> & { loaded: boolean } {
+export function usePeopleNames(conversation: Pick<Conversation, "id" | "kind">): PeopleNames {
   const q = useQuery({
     queryKey: qk.conversations.people(conversation.id),
     queryFn: async () => {
@@ -47,7 +76,26 @@ export function usePeopleNames(conversation: Pick<Conversation, "id" | "kind">):
     staleTime: 60_000,
     retry: false,
   });
-  return useMemo(() => Object.assign(new Map((q.data ?? []).map((p) => [p.id, p.name])), { loaded: q.isSuccess || q.isError }), [q.data, q.isSuccess, q.isError]);
+  const { data, isError, refetch } = q;
+  return useMemo(
+    () => Object.assign(new Map((data ?? []).map((p) => [p.id, p.name])), { loaded: data !== undefined, failed: isError, retry: () => void refetch() }),
+    [data, isError, refetch],
+  );
+}
+
+/**
+ * What to call another person in a group: their name from the people route,
+ * else from the admin directory (also when the route failed). The route alone
+ * decides membership: "A former member" only once it answered without them.
+ * "…" (wait) only while the route is still loading; once it failed, the
+ * directory or "Someone" stands in, and `names.retry` asks again.
+ */
+export function personLabel(id: string, names: PeopleNames, directory?: ReadonlyMap<string, PublicUser>): string {
+  const name = names.get(id) ?? directory?.get(id)?.name;
+  if (name) return name;
+  if (names.loaded) return "A former member";
+  if (!names.failed) return "…";
+  return "Someone";
 }
 
 /** The owner first, then the other members, with the viewer marked. */
@@ -91,4 +139,96 @@ export function unknownAddresses(err: unknown, emails: string[]): string[] {
 
 export function parseEmails(text: string): string[] {
   return [...new Set(text.split(/[\s,;]+/).map((s) => s.trim().toLowerCase()).filter((s) => /^[^@\s]+@[^@\s]+$/.test(s)))];
+}
+
+/** The server's own rule for one address, so the dialog never sends what the server would refuse. */
+const serverEmail = ConversationInput.shape.memberEmails.unwrap().element;
+/** `ConversationInput.memberEmails` takes at most this many addresses. */
+export const MAX_PEOPLE_BY_EMAIL = 50;
+
+export interface RecipientCheck {
+  /** Valid addresses, lowercased, each once, in the order typed. */
+  emails: string[];
+  /** Tokens that are not email addresses, as typed, each once. */
+  invalid: string[];
+  /** Valid addresses typed more than once (they are sent once). */
+  duplicates: string[];
+  /** More addresses than one request may carry. */
+  tooMany: boolean;
+}
+
+/**
+ * Every token typed or pasted into an "Add people by email" field, sorted into
+ * what will be sent and what will not. Entries are separated by commas,
+ * semicolons or line breaks, and the addresses in one entry by spaces. An
+ * entry shaped `Sam Reyes <sam@example.com>` or `"Reyes, Sam" <sam@…>` counts
+ * as its address; any other text is checked as an address in its own right,
+ * so nothing typed is ever dropped without being named.
+ */
+export function checkRecipients(text: string): RecipientCheck {
+  const tokens = splitEntries(text).flatMap(entryTokens);
+  const emails: string[] = [];
+  const invalid: string[] = [];
+  const duplicates: string[] = [];
+  for (const token of tokens) {
+    const email = token.toLowerCase();
+    if (!serverEmail.safeParse(email).success) {
+      if (!invalid.includes(token)) invalid.push(token);
+    } else if (emails.includes(email)) {
+      if (!duplicates.includes(email)) duplicates.push(email);
+    } else {
+      emails.push(email);
+    }
+  }
+  return { emails, invalid, duplicates, tooMany: emails.length > MAX_PEOPLE_BY_EMAIL };
+}
+
+/** What stops a recipient list from being sent, as one sentence; undefined when it can be sent. */
+export function recipientProblem(check: RecipientCheck): string | undefined {
+  if (check.invalid.length === 1) return `“${check.invalid[0]}” is not an email address. Fix or remove it.`;
+  if (check.invalid.length > 1) return `These are not email addresses: ${check.invalid.map((t) => `“${t}”`).join(", ")}. Fix or remove them.`;
+  if (check.tooMany) return `You can add up to ${MAX_PEOPLE_BY_EMAIL} people at once; this lists ${check.emails.length}.`;
+  return undefined;
+}
+
+/** Split on `,` `;` and line breaks, except inside double quotes or angle brackets. */
+function splitEntries(text: string): string[] {
+  const out: string[] = [];
+  let current = "";
+  let quoted = false;
+  let bracketed = false;
+  for (const ch of text) {
+    if (ch === '"' && !bracketed) quoted = !quoted;
+    else if (ch === "<" && !quoted) bracketed = true;
+    else if (ch === ">" && !quoted) bracketed = false;
+    if (!quoted && !bracketed && /[,;\r\n]/.test(ch)) {
+      out.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  out.push(current);
+  return out;
+}
+
+/** A word that reads as an address or a domain, so it cannot be part of someone's display name. */
+const addressLike = /@|\w\.\w/;
+
+function entryTokens(entry: string): string[] {
+  const named = /^\s*(?:"([^"]*)"|([^"<>]*?))\s*<([^<>]*)>\s*$/.exec(entry);
+  if (named) {
+    const [, quotedName, bareName = "", address = ""] = named;
+    const nameWords = bareName.split(/\s+/).filter(Boolean);
+    const addr = address.trim() || `<${address}>`;
+    if (quotedName !== undefined || !nameWords.some((w) => addressLike.test(w))) return [addr];
+    // "alice@example.com Bob <bob@…>": the words before the brackets are not a name; check each one.
+    return [...nameWords, addr];
+  }
+  // A lone `<addr>` among other words still counts as its address.
+  // Splitting on separators again covers an unclosed quote or bracket that kept the rest of the text in one entry.
+  return entry
+    .split(/[\s,;]+/)
+    .filter(Boolean)
+    .map((w) => /^<[^<>]+>$/.test(w) ? w.slice(1, -1) : w);
 }

@@ -22,11 +22,11 @@ import { HttpError, notFound, type AppContext, type ServerModule } from "../../c
 import { requireAdmin, sessionIdOf, viewerOf } from "../../lib/auth.ts";
 import { readJson, update } from "../../lib/http.ts";
 import { clearCookie, cookieValue, sessionCookie } from "../../lib/cookies.ts";
-import { clientAddress, loadAuthSettings, type AuthSettings } from "../../lib/security.ts";
+import { clientBucket, loadAuthSettings, type AuthSettings } from "../../lib/security.ts";
 import { createOidc, OidcError, type Identity, type Oidc } from "./oidc.ts";
 import { createHash } from "node:crypto";
 import { readPicture } from "./pictures.ts";
-import { DEFAULT_COST, hashPassword, needsRehash, randomToken, secretEquals, sha256, verifyPassword } from "./passwords.ts";
+import { configureHashing, DEFAULT_COST, hashPassword, needsRehash, randomToken, secretEquals, sha256, verifyPassword } from "./passwords.ts";
 import { createSessionStore, type SessionStore } from "./sessions.ts";
 import { countAttempt, countPasswordAttempt, resetPasswordAttempts } from "./throttle.ts";
 import {
@@ -89,12 +89,39 @@ function setupCode(): string {
 }
 const normalizeCode = (code: string) => code.toUpperCase().replace(/[^A-Z0-9]/g, "");
 
+/**
+ * Browser single sign-on always ends on BOTYARD_PUBLIC_URL: the provider calls
+ * back there, the session cookie is set there, and the visitor lands on a page
+ * there. A web client served from any other address (a separate web host, or
+ * the Vite dev server while the public URL names the API) never gets that
+ * session, so say so at startup instead of letting the first sign-in find out.
+ */
+function warnAboutBrowserReturn(ctx: AppContext, settings: AuthSettings): void {
+  if (ctx.config.env.BOTYARD_PUBLIC_URL === undefined) {
+    ctx.log(
+      "auth",
+      `BOTYARD_PUBLIC_URL is not set, so single sign-on in a browser returns to ${settings.publicOrigin}. ` +
+        "Set it to the address people open Botyard at, and register <that address>/api/auth/oidc/callback at the provider.",
+    );
+  }
+  const others = [...settings.trustedOrigins].filter((origin) => origin !== settings.publicOrigin);
+  if (others.length) {
+    ctx.log(
+      "auth",
+      `Single sign-on in a browser returns only to ${settings.publicOrigin}. Pages opened from ${others.join(", ")} ` +
+        (settings.localLogin ? "can sign in with a password, or " : "cannot sign in, because passwords are off; ") +
+        "open Botyard at the public address to use single sign-on. The desktop and mobile apps are not affected.",
+    );
+  }
+}
+
 export function createAuthModule(options: AuthOptions = {}): ServerModule {
   return {
     name: "auth",
     async setup(app, ctx) {
       const settings = loadAuthSettings(ctx.config);
       const cost = options.passwordCost ?? DEFAULT_COST;
+      configureHashing(ctx.config.env);
       const sessions = createSessionStore(ctx, settings);
       ctx.services.auth = sessions;
       const oidc = settings.oidc ? createOidc(settings.oidc, ctx.now, options.fetch) : undefined;
@@ -105,6 +132,7 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
       if (ctx.config.env.BOTYARD_LOCAL_LOGIN === "0" && !settings.oidc) {
         ctx.log("auth", "BOTYARD_LOCAL_LOGIN=0 is ignored because single sign-on is not configured.");
       }
+      if (settings.oidc) warnAboutBrowserReturn(ctx, settings);
       await ensureFirstAdmin(ctx, cost, options.onSetupCode);
 
       async function signIn(c: Context, user: User, method: Session["method"]): Promise<LoginResult> {
@@ -134,7 +162,20 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
 
       app.post("/api/auth/setup", async (c) => {
         const input = await readJson(c, SetupInput);
-        await countAttempt(ctx, [{ kind: "setup-ip", value: clientAddress(c, settings), max: SETUP_ADDRESS_LIMIT }]);
+        await countAttempt(ctx, [{ kind: "setup-ip", value: clientBucket(c, settings), max: SETUP_ADDRESS_LIMIT }]);
+        const code = sha256(normalizeCode(input.code));
+        /** Throws unless setup is still open and `code` is one of its codes. */
+        const checkSetup = <D extends { data: SetupDoc }>(setup: D | null, anyUser: boolean): D => {
+          if (anyUser || !setup || setup.data.state !== "pending") {
+            throw new HttpError(409, "setup_done", "This workspace is already set up. Sign in instead.");
+          }
+          // Compare against every stored code without stopping at the first match.
+          const matches = setup.data.codes.map((entry) => secretEquals(code, entry.hash));
+          if (!matches.includes(true)) throw new HttpError(403, "invalid_setup_code", "The setup code is wrong. Use the code printed in the server log.");
+          return setup;
+        };
+        // Checked before hashing, so a caller without the code cannot make the server compute one.
+        checkSetup(await ctx.docs.get<SetupDoc>(keys.workspace, keys.authSetup), await anyUserExists(ctx));
         const now = ctx.now();
         const user: User = {
           id: newId("usr", now),
@@ -146,15 +187,8 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
           createdAt: now,
           updatedAt: now,
         };
-        const code = sha256(normalizeCode(input.code));
         await changeUsers(ctx, async (users) => {
-          const setup = await ctx.docs.get<SetupDoc>(keys.workspace, keys.authSetup);
-          if (users.length || !setup || setup.data.state !== "pending") {
-            throw new HttpError(409, "setup_done", "This workspace is already set up. Sign in instead.");
-          }
-          // Compare against every stored code without stopping at the first match.
-          const matches = setup.data.codes.map((entry) => secretEquals(code, entry.hash));
-          if (!matches.includes(true)) throw new HttpError(403, "invalid_setup_code", "The setup code is wrong. Use the code printed in the server log.");
+          const setup = checkSetup(await ctx.docs.get<SetupDoc>(keys.workspace, keys.authSetup), users.length > 0);
           return {
             ops: [{ type: "put", sk: keys.authSetup, data: { state: "done" } satisfies SetupDoc, condition: { version: setup.version } }, ...createUserOps(user)],
             result: true,
@@ -168,7 +202,7 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         if (!settings.localLogin) throw new HttpError(403, "local_login_disabled", `Sign in with ${settings.oidc?.name ?? "single sign-on"}.`);
         const input = await readJson(c, LoginInput);
         const email = normalizeEmail(input.email);
-        const address = clientAddress(c, settings);
+        const address = clientBucket(c, settings);
         await countPasswordAttempt(ctx, email, address);
         const doc = await findByEmail(ctx, email);
         let user = doc?.data;
@@ -226,7 +260,7 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
           if (!current.data.passwordHash) {
             throw new HttpError(400, "no_password", "Your account signs in through single sign-on. Ask an admin to set a password.");
           }
-          await countPasswordAttempt(ctx, current.data.email, clientAddress(c, settings));
+          await countPasswordAttempt(ctx, current.data.email, clientBucket(c, settings));
           if (!patch.currentPassword || !(await verifyPassword(patch.currentPassword, current.data.passwordHash))) {
             throw new HttpError(403, "wrong_password", "Your current password is wrong.");
           }
@@ -310,6 +344,8 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
 
       // --- Single sign-on ---------------------------------------------------
 
+      const publicOrigin = new URL(settings.publicOrigin).origin;
+
       function parseRedirect(raw: string | undefined): Redirect | null {
         if (raw === undefined || raw === "") return { kind: "path", value: "/" };
         if (raw.length > 1000) return null;
@@ -317,7 +353,10 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         // A path on this server only: no scheme, no authority, no backslashes or control characters.
         if (!raw.startsWith("/") || raw.startsWith("//") || /[\\\u0000-\u001f\u007f-\u009f]/.test(raw)) return null;
         const url = URL.parse(raw, settings.publicOrigin);
-        if (!url || url.origin !== new URL(settings.publicOrigin).origin) return null;
+        if (!url || url.origin !== publicOrigin) return null;
+        // Dot segments ("/.//host", "/%2e//host", "/a/..//host") normalize to "//host", which a
+        // later resolution reads as another server.
+        if (url.pathname.startsWith("//") || url.pathname.includes("\\")) return null;
         return { kind: "path", value: url.pathname + url.search + url.hash };
       }
 
@@ -328,6 +367,8 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
           return url.href;
         }
         const url = new URL(redirect.value, settings.publicOrigin);
+        // parseRedirect only lets same-origin paths through; this guards against that ever changing.
+        if (url.origin !== publicOrigin) throw new Error("A sign-in redirect resolved to another origin.");
         for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
         return url.href;
       }
@@ -351,7 +392,7 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         if (redirect.kind === "app" && (challenge === undefined || !CHALLENGE.test(challenge))) {
           throw new HttpError(400, "challenge_required", "App sign-in needs a challenge: the base64url SHA-256 of a random verifier.");
         }
-        await countAttempt(ctx, [{ kind: "oidc-start-ip", value: clientAddress(c, settings), max: OIDC_START_ADDRESS_LIMIT }]);
+        await countAttempt(ctx, [{ kind: "oidc-start-ip", value: clientBucket(c, settings), max: OIDC_START_ADDRESS_LIMIT }]);
         let request;
         try {
           request = await provider.begin(callbackUrl);
@@ -560,6 +601,8 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
           return { ops, result: { before: doc.data, after: next } };
         });
         if (passwordHash || before.role !== after.role || (!before.disabled && after.disabled)) await sessions.endAllFor(id);
+        // A disabled person's routines and webhooks stop like a deleted person's. Enabling the account again does not restart them.
+        if (!before.disabled && after.disabled) await stopOwnedBy(id, "disabling");
         return c.json(publicUser(after));
       });
 
@@ -591,15 +634,23 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         // Their conversations stay (owner id kept); only the ability to sign in goes.
         await sessions.endAllFor(id);
         await dropPicture(id, removed.picture);
-        for (const hook of ctx.userDeletedHooks) {
-          try {
-            await hook(id);
-          } catch (error) {
-            ctx.log("auth", "Cleanup after deleting a user failed; their routines or webhooks may still be enabled.", { error: String(error) });
-          }
-        }
+        await stopOwnedBy(id, "deleting");
         return c.json({ ok: true });
       });
+
+      /**
+       * Runs the modules' hooks that stop what a person owns (routines, webhooks) and, after a deletion, remove
+       * what was private to them (their memory). One failing does not stop the others.
+       */
+      async function stopOwnedBy(userId: string, after: "disabling" | "deleting") {
+        for (const hook of ctx.userDeletedHooks) {
+          try {
+            await hook(userId, after);
+          } catch (error) {
+            ctx.log("auth", `Cleanup after ${after} a user failed; their routines or webhooks may still be enabled, or some of their data may remain.`, { userId, error: String(error) });
+          }
+        }
+      }
     },
   };
 }

@@ -1,48 +1,104 @@
-import { useMutation } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Computer, ExecResult } from "@botyard/core";
-import { api, errorMessage } from "../../lib/api.ts";
-import { Button, CodeBlock, Drawer, Field, Input, Pill, Select } from "../../ui/index.ts";
+import { cn } from "../../lib/cn.ts";
+import { clockTime, duration } from "../../lib/format.ts";
+import { Button, CodeBlock, Drawer, Field, Pill, Select, Spinner, Textarea, useToast } from "../../ui/index.ts";
+import { ActionHint } from "../settings/ActionHint.tsx";
+import { cancelCommand, clearHistory, getDraft, runCommand, setDraft, useExecHistory, useSessionScope, type ExecEntry } from "./execSessions.ts";
+import { useNow } from "./time.ts";
 
 const TIMEOUTS = [10, 30, 60, 300] as const;
 
 /** "Run a command" on one computer through POST /api/computers/:id/exec. */
 export function ExecDrawer({ computer, open, onClose }: { computer: Computer; open: boolean; onClose: () => void }) {
   return (
-    <Drawer open={open} onClose={onClose} title={`Run a command on ${computer.name}`} className="shell:w-[min(560px,100vw)]">
+    <Drawer open={open} onClose={onClose} title={`Run a command on ${computer.name}`} className="shell:w-[min(640px,100vw)]">
       {open && <ExecForm computer={computer} />}
     </Drawer>
   );
 }
 
-interface Ran {
-  command: string;
-  result: ExecResult;
+/**
+ * The form and this sign-in session's history for one computer. History and the
+ * unsent command survive closing the drawer, but not a sign-out or a switch of
+ * account or server (see execSessions.ts).
+ */
+export function ExecForm({ computer }: { computer: Computer }) {
+  // A new session remounts the form, so a command typed before signing out is not left on screen.
+  return <SessionExecForm key={useSessionScope()} computer={computer} />;
 }
 
-export function ExecForm({ computer }: { computer: Computer }) {
-  const [command, setCommand] = useState("");
+function SessionExecForm({ computer }: { computer: Computer }) {
+  const history = useExecHistory(computer.id);
+  const [command, setCommandState] = useState(() => getDraft(computer.id));
   const [timeout, setTimeoutSec] = useState<number>(60);
-  const [ran, setRan] = useState<Ran | null>(null);
-  const exec = useMutation({
-    mutationFn: (c: string) => api.computers.exec(computer.id, { command: c, timeoutMs: timeout * 1000 }),
-    onSuccess: (result, c) => setRan({ command: c, result }),
-  });
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selected = history.find((e) => e.id === selectedId) ?? history[0];
+  const toast = useToast();
+  const shown = useRef(false);
+  const hasRunning = useRef(false);
+  hasRunning.current = history.some((e) => e.status === "running");
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+      if (hasRunning.current) toast.show(`The command was already sent to ${computer.name}, so it may still run. Reopen this drawer to see its output.`, "info");
+    };
+  }, [toast, computer.name]);
+  const setCommand = (v: string) => {
+    setCommandState(v);
+    setDraft(computer.id, v);
+  };
+  const run = (c: string, timeoutMs = timeout * 1000) =>
+    setSelectedId(
+      runCommand(computer.id, c, timeoutMs, {
+        onSettled: (outcome) => {
+          if (shown.current) return;
+          if (outcome.kind === "failed") {
+            toast.error(`“${c}” did not run on ${computer.name}. ${outcome.error}`);
+            return;
+          }
+          const { result } = outcome;
+          const ended = result.timedOut ? "timed out" : result.exitCode === null ? "was killed by a signal" : `exited with code ${result.exitCode}`;
+          if (result.exitCode === 0 && !result.timedOut) toast.success(`“${c}” on ${computer.name} ${ended}.`);
+          else toast.error(`“${c}” on ${computer.name} ${ended}.`);
+        },
+      }),
+    );
+  const submit = () => {
+    if (command.trim()) run(command.trim());
+  };
   return (
     <div className="flex flex-col gap-4 p-4">
       <p className="m-0 text-[13px] text-subtle">
-        Runs once with a short lease, as the bot's user, and returns when it exits. The computer boots first if it is stopped.
+        Runs once as the bot's user, and returns when it exits. The computer boots first if it is stopped.
       </p>
       <form
         className="flex flex-col gap-3"
         onSubmit={(e) => {
           e.preventDefault();
-          if (command.trim()) exec.mutate(command.trim());
+          submit();
         }}
       >
-        <Field label="Command">
-          {({ id }) => (
-            <Input id={id} className="font-mono" autoComplete="off" spellCheck={false} placeholder="uname -a" value={command} onChange={(e) => setCommand(e.target.value)} />
+        <Field label="Command" hint="Several lines run as one shell script. Press ⌘ Enter or Ctrl Enter to run.">
+          {({ id, describedBy }) => (
+            <Textarea
+              id={id}
+              aria-describedby={describedBy}
+              rows={3}
+              className="font-mono text-[13px]"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="uname -a"
+              value={command}
+              onChange={(e) => setCommand(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                  e.preventDefault();
+                  submit();
+                }
+              }}
+            />
           )}
         </Field>
         <div className="flex items-end gap-3">
@@ -57,18 +113,118 @@ export function ExecForm({ computer }: { computer: Computer }) {
               </Select>
             )}
           </Field>
-          <Button type="submit" variant="primary" loading={exec.isPending} disabled={!command.trim()}>
-            Run
-          </Button>
+          <ActionHint reason={!command.trim() && "Enter a command"}>
+            <Button type="submit" variant="primary" disabled={!command.trim()}>
+              Run
+            </Button>
+          </ActionHint>
         </div>
       </form>
-      {exec.error && (
-        <p role="alert" className="m-0 text-[13px] text-danger">
-          {errorMessage(exec.error)}
-        </p>
+      {selected && <EntryView entry={selected} onRerun={() => run(selected.command, selected.timeoutMs)} onEdit={() => setCommand(selected.command)} />}
+      {history.length > 1 && (
+        <section aria-labelledby="exec-history-h" className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between">
+            <h3 id="exec-history-h" className="m-0 label-caps">
+              This session
+            </h3>
+            <Button size="sm" variant="ghost" onClick={() => (clearHistory(computer.id), setSelectedId(null))}>
+              Clear
+            </Button>
+          </div>
+          <ol className="m-0 flex list-none flex-col p-0">
+            {history.map((e) => (
+              <li key={e.id}>
+                <button
+                  type="button"
+                  aria-current={e.id === selected?.id || undefined}
+                  className={cn(
+                    "flex w-full items-center gap-2 rounded-control px-2 py-1.5 text-left font-mono text-[12px] hover:bg-sunken",
+                    e.id === selected?.id && "bg-sunken",
+                  )}
+                  onClick={() => setSelectedId(e.id)}
+                >
+                  <span className="w-[64px] shrink-0 text-subtle">{clockTime(e.startedAt)}</span>
+                  <span className="min-w-0 flex-1 truncate">$ {e.command.split("\n")[0]}</span>
+                  <span className={cn("shrink-0", entryTone(e) === "danger" ? "text-danger" : "text-subtle")}>{entryStatus(e)}</span>
+                </button>
+              </li>
+            ))}
+          </ol>
+        </section>
       )}
-      {ran && <ExecOutput command={ran.command} result={ran.result} />}
     </div>
+  );
+}
+
+function entryTone(e: ExecEntry): "danger" | "neutral" {
+  return e.status === "failed" || (e.status === "done" && (e.result!.exitCode !== 0 || e.result!.timedOut)) ? "danger" : "neutral";
+}
+
+/** Short status for the history list. Lowercase so it never reads as the output's own pills. */
+function entryStatus(e: ExecEntry): string {
+  switch (e.status) {
+    case "running":
+      return "running";
+    case "cancelled":
+      return "cancelled";
+    case "failed":
+      return "not run";
+    case "done":
+      return e.result!.timedOut ? "timed out" : e.result!.exitCode === null ? "signal" : `exit ${e.result!.exitCode}`;
+  }
+}
+
+function EntryView({ entry, onRerun, onEdit }: { entry: ExecEntry; onRerun: () => void; onEdit: () => void }) {
+  const actions = (
+    <div className="flex gap-2">
+      <Button size="sm" onClick={onRerun}>
+        Run again
+      </Button>
+      <Button size="sm" variant="ghost" onClick={onEdit}>
+        Edit command
+      </Button>
+    </div>
+  );
+  if (entry.status === "running") return <RunningView entry={entry} />;
+  return (
+    <div className="flex flex-col gap-2">
+      {entry.status === "done" && <ExecOutput command={entry.command} result={entry.result!} />}
+      {entry.status === "failed" && (
+        <>
+          <span className="min-w-0 truncate font-mono text-[12px] text-subtle">$ {entry.command}</span>
+          <p role="alert" className="m-0 text-[13px] text-danger">
+            {entry.error}
+          </p>
+        </>
+      )}
+      {entry.status === "cancelled" && (
+        <>
+          <span className="min-w-0 truncate font-mono text-[12px] text-subtle">$ {entry.command}</span>
+          <p className="m-0 text-[13px] text-subtle">
+            Cancelled. The computer was asked to stop the command; one that ignores the request can keep running until it exits or reaches its time limit. Its output is not shown.
+          </p>
+        </>
+      )}
+      {actions}
+    </div>
+  );
+}
+
+function RunningView({ entry }: { entry: ExecEntry }) {
+  const now = useNow(true);
+  return (
+    <section aria-label="Running command" className="flex flex-col gap-2 rounded-panel border border-line px-3 py-2.5">
+      <span className="min-w-0 truncate font-mono text-[12px] text-subtle">$ {entry.command}</span>
+      <div className="flex items-center gap-2 text-[13px]">
+        <Spinner />
+        <span>
+          Running · <span className="font-mono">{duration(now - entry.startedAt)}</span> of {Math.round(entry.timeoutMs / 1000)}s limit
+        </span>
+        <Button size="sm" variant="danger" className="ml-auto" onClick={() => cancelCommand(entry.id)}>
+          Cancel
+        </Button>
+      </div>
+    </section>
   );
 }
 

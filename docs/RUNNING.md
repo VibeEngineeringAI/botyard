@@ -5,28 +5,59 @@ Everything below was run on Linux (Node 26.8.1, pnpm 12) on 2026-11-25.
 ## Host prerequisites
 
 - **Node 26** (`package.json` allows ≥ 24; only 26 was tested) and **pnpm** (`packageManager` in `package.json`).
-- **`mkfs.ext4`, `e2fsck` and `resize2fs`** (e2fsprogs) on `PATH` for real computers: the coordinator formats each bot's data disk and grows it when the bot's disk size is raised. Computers are [unkernel](https://github.com/pithings/unkernel) VMs (Linux compiled to WebAssembly), so no KVM or root is needed.
-- **Docker** and `curl` for the cloud emulators. **`openssl`** for the Cosmos DB emulator certificate.
+- **`openssl`** (or Node) to generate `BOTYARD_SECRET_KEY`, and for the Cosmos DB emulator certificate.
+- **`mkfs.ext4`, `e2fsck` and `resize2fs`** (e2fsprogs) on `PATH` for real computers: the coordinator formats each bot's data disk and grows it when the bot's disk size is raised. Computers are [unkernel](https://github.com/pithings/unkernel) VMs (Linux compiled to WebAssembly), so no KVM or root is needed. Without e2fsprogs, start the server with `BOTYARD_COMPUTERS=mock`.
+- **Docker** and `curl` for the cloud emulators.
+- **A `.tmp/` directory in the repository** for the commands below that write there (`TMPDIR=$PWD/.tmp` for the tests, the smoke state, the Cosmos certificate, Alpine build inputs). It is gitignored and a fresh clone does not have it: run `mkdir -p .tmp` once. A `TMPDIR` that does not exist makes every test that creates a temporary directory fail with `ENOENT`.
 
-## Run the server locally
+## First run: from an empty data dir to signing in
+
+The server answers only the API (`/api`, `/hooks`); `http://localhost:8787/` in a browser shows only a JSON error. The web app is a separate Vite build. For development the Vite dev server serves it on `http://localhost:5181` and proxies `/api` and `/hooks` to the server, and the server must trust that origin or it refuses the sign-in and setup requests the page sends. From the repository root:
 
 ```bash
 pnpm install
-export BOTYARD_SECRET_KEY=$(openssl rand -hex 32)   # required; keep the same value across restarts
-pnpm --filter @botyard/server start   # or: pnpm dev:server
+mkdir -p .tmp
+
+# Once: a secret key that stays the same across restarts (losing it makes stored provider keys and webhook secrets unreadable).
+mkdir -p ~/.config/botyard
+[ -s ~/.config/botyard/secret-key ] || (umask 077 && openssl rand -hex 32 > ~/.config/botyard/secret-key)
+
+export BOTYARD_SECRET_KEY="$(cat ~/.config/botyard/secret-key)"
+export BOTYARD_TRUSTED_ORIGINS=http://localhost:5181   # the web app's origin; without it sign-in and setup answer 403
+pnpm dev                                               # server on :8787 and web app on :5181, in one terminal
 ```
 
-The server refuses to start without `BOTYARD_SECRET_KEY` unless `BOTYARD_DOCUMENTS=memory`. Store the key with your other secrets: a new key makes the stored provider keys and webhook secrets unreadable. With the Vite dev server (`pnpm dev`), also set `BOTYARD_TRUSTED_ORIGINS=http://localhost:5181` so the browser can sign in.
-
-It listens on `http://localhost:8787`, stores documents in SQLite and objects on disk under `apps/server/.data`, seeds four demo bots on the key-less demo model and runs real computers. `SIGTERM`/`SIGINT` stops it cleanly: running computers are snapshotted to the object store first. The server exits 30 seconds after the signal whatever is still going on; a computer whose snapshot was not finished by then keeps its disk in the data dir and boots from it next time.
-
-On first start there are no accounts. Either set `BOTYARD_ADMIN_EMAIL` and `BOTYARD_ADMIN_PASSWORD` (the admin is created at startup, once), or look for this line in the server log and enter the code in the app's setup screen (`POST /api/auth/setup`):
+Open `http://localhost:5181`. On a workspace without accounts it goes to the setup screen, which asks for your name, email, a password (at least 10 characters) and the one-time setup code from the server's output:
 
 ```
 [auth] No accounts exist yet. Create the first admin in the app with this one-time setup code: ABCDE-FGHJK-MNPQR-STVWX
 ```
 
-Each process that starts before setup prints its own code; any of them works until the first admin exists. Only a hash of the code is stored.
+Setup signs you in as the first admin. From then on the same page shows the sign-in screen. Each process that starts before setup prints its own code; the five most recent codes work until the first admin exists, so use one from the latest start. Only a hash of the code is stored.
+
+**Skipping the code.** Set the first admin's credentials in the environment instead, before the first start (they are ignored once any account exists):
+
+```bash
+export BOTYARD_ADMIN_EMAIL=admin@example.org BOTYARD_ADMIN_PASSWORD='a long password'
+pnpm dev
+```
+
+and sign in at `http://localhost:5181` with them. The same variables let `scripts/smoke.mjs` sign in (see [Smoke test](#smoke-test)).
+
+**Setup without a browser.** `curl` sends no `Origin`, so the API accepts setup from it without a trusted origin, but this only creates the account; to use it in a browser you still need the web app and `BOTYARD_TRUSTED_ORIGINS` as above.
+
+```bash
+curl -sS -X POST http://localhost:8787/api/auth/setup -H 'content-type: application/json' \
+  -d '{"code":"ABCDE-FGHJK-MNPQR-STVWX","email":"admin@example.org","name":"Admin","password":"a long password"}'
+```
+
+### What the server does
+
+`pnpm dev` runs `pnpm dev:server` (the server, restarted on code changes) and `pnpm dev:web` together; either can be run alone, and `pnpm --filter @botyard/server start` runs the server without watching. The server refuses to start without `BOTYARD_SECRET_KEY` unless `BOTYARD_DOCUMENTS=memory`.
+
+It listens on `http://localhost:8787`, stores documents in SQLite and objects on disk under `apps/server/.data` (pnpm runs it in `apps/server`; set `BOTYARD_DATA_DIR` to an absolute path to put them elsewhere), creates the key-less demo model provider (no bots: the Chats page offers "Create your first bot", or start with `BOTYARD_SEED=on` for four sample bots) and runs real computers. `SIGTERM`/`SIGINT` stops it cleanly: running computers are snapshotted to the object store first. The server exits 30 seconds after the signal whatever is still going on; a computer whose snapshot was not finished by then keeps its disk in the data dir and boots from it next time.
+
+To serve the web app without Vite's dev server, build it (`pnpm --filter @botyard/web build`) and serve `apps/web/dist` from the server's own origin behind a reverse proxy that sends `/api` and `/hooks` to the server, with `BOTYARD_PUBLIC_URL` set to the URL people open (see [Headers for the web build](#headers-for-the-web-build)). `pnpm --filter @botyard/web preview` serves the build on `:5181` with the same proxy and needs the same `BOTYARD_TRUSTED_ORIGINS`.
 
 ## Environment
 
@@ -40,7 +71,7 @@ Each process that starts before setup prints its own code; any of them works unt
 | `BOTYARD_API_TOKEN` | unset | A service token for scripts: `Authorization: Bearer <token>` acts as an admin. Tokens in the query string are never accepted. |
 | `BOTYARD_DATA_DIR` | `.data` (relative to the working directory) | SQLite file, local objects and computer disks. |
 | `BOTYARD_HOST_ID` | random per process | Identifies this process as a computer host and as the sender of live events. Must be unique per running process. |
-| `BOTYARD_SEED` | on | `off` skips seeding the demo bots and provider. |
+| `BOTYARD_SEED` | unset | Read on first start only. Unset: creates the built-in demo model provider. `on`: also creates four sample bots (Atlas, Juno, Pike, Wren) and their chats. `off`: creates neither. |
 | `BOTYARD_DEMO_DELAY_MS` | `25` | Delay between streamed chunks of the demo model. |
 
 ### Accounts and sign-in
@@ -62,16 +93,19 @@ Browsers sign in with an `HttpOnly`, `SameSite=Lax` session cookie (`Secure` and
 | `BOTYARD_APP_REDIRECTS` | `botyard://auth` | Exact deep links single sign-on may return to (desktop and mobile apps). |
 | `BOTYARD_TRUST_PROXY` | unset | `1` takes the client address for sign-in throttling and webhook rate limits from the last `X-Forwarded-For` entry. Set it only behind a reverse proxy you run. |
 | `BOTYARD_LOCAL_LOGIN` | on | `0` turns off email + password sign-in. Honoured only when single sign-on is configured. |
+| `BOTYARD_PASSWORD_HASH_CONCURRENCY` | `2` | Password hashes one process computes at once (1–64). Each takes 128 MiB and a libuv thread; Node has 4 such threads (`UV_THREADPOOL_SIZE`), shared with file reads and DNS lookups. |
 
-Sign-in limits live in expiring documents shared by every process; past a limit the server answers `429 too_many_attempts` with `Retry-After`. Per 15-minute window:
+Sign-in limits live in expiring documents shared by every process; past a limit the server answers `429 too_many_attempts` with `Retry-After`. A "client address" is one IPv4 address or one IPv6 /64 (one subscriber usually holds a whole /64). Per 15-minute window:
 
 - **One email from one client address: 10 attempts**, then that pair is locked for the rest of the window. Locking the pair, not the email, means someone hammering an account cannot lock its owner out from elsewhere. A successful sign-in clears the pair's count.
 - **One client address: 100 attempts** across all emails (offices behind one NAT).
 - **One email from everywhere: past 50 attempts** the account is treated as under attack. Nothing is locked; addresses that have already tried it without success get one attempt per minute, while an address that has not been failing (the owner) signs in normally.
 
-Starting single sign-on is limited to 30 per client address per 15 minutes. Passwords are hashed with scrypt N = 2^17, r = 8 (128 MiB each); older, weaker hashes are replaced at the next successful sign-in. At most 4 hashes are computed at once and up to 200 more wait (then `503 busy`), so a burst of sign-ins cannot exhaust memory.
+Starting single sign-on is limited to 30 per client address per 15 minutes. Passwords are hashed with scrypt N = 2^17, r = 8 (128 MiB each); older, weaker hashes are replaced at the next successful sign-in. At most 2 hashes (`BOTYARD_PASSWORD_HASH_CONCURRENCY`) are computed at once and up to 200 more wait (then `503 busy`), so a burst of sign-ins cannot exhaust memory or every libuv thread. Setup checks its one-time code before hashing anything.
 
-`POST /api/auth/logout-all` ends every session of the caller. Changing a password, changing someone's role, disabling or deleting them ends their sessions (a person changing their own password stays signed in on that device). The last enabled admin cannot be demoted, disabled or deleted.
+`POST /api/auth/logout-all` ends every session of the caller. Changing a password, changing someone's role, disabling or deleting them ends their sessions (a person changing their own password stays signed in on that device). The last enabled admin cannot be demoted, disabled or deleted. Disabling or deleting someone also turns off their routines and webhook endpoints (admins still see them); enabling the account again leaves them off, so the person or an admin turns back on what should run. Nothing runs for a disabled account in the meantime: its endpoints answer 404 and its queued runs and deliveries fail saying why.
+
+Request bodies under `/api` may be at most 1 MiB (`413 body_too_large`), checked before sign-in, also for streamed bodies without `Content-Length`. The largest legitimate ones, a chat message with inline attachments (about 200 KB) and a profile picture (512 KiB), fit. Webhook ingest has its own 1 MiB limit.
 
 State-changing requests authenticated by the cookie must be same-origin by the browser's own `Sec-Fetch-Site` header, or carry an `Origin` that is `BOTYARD_PUBLIC_URL` or a trusted origin; bearer requests are exempt. Sign-in, setup and the code exchange (public, no cookie yet) accept only an `Origin` that is the public URL, a trusted origin or an app origin, not `Sec-Fetch-Site: same-origin` alone: a DNS-rebinding page (another site whose name has been pointed at this server) is "same-origin" with the server in the browser's eyes, and would otherwise be able to guess passwords or race the setup code from the visitor's browser against a server that is only reachable locally. Its `Origin` names the other site, so it is refused. The Vite dev server's proxy keeps the page's `Origin` (`http://localhost:5181`), so in development start the server with `BOTYARD_TRUSTED_ORIGINS=http://localhost:5181`.
 
@@ -130,7 +164,7 @@ Several processes can share one document store and object store. Live events (`G
 
 ### Model providers
 
-The demo model (`prv_demo`, model `demo`) needs no key. With `OPENROUTER_API_KEY` set on first start, the seed also creates an OpenRouter provider and routes the demo bots to `openrouter/auto` with the demo model as fallback. Other providers are created through `POST /api/providers` or the web client (Settings → Model providers): `openrouter`, `openai` (OpenAI's Responses API; requests are sent with `store: false`, so OpenAI keeps no copy to continue from), `anthropic` (Anthropic's Messages API) or any `openai-compatible` endpoint. The first three need only a key; a base URL is for a gateway in front of them. Each bot routes through `routing.primary`, then `routing.fallbacks` in order.
+The demo model (`prv_demo`, model `demo`) needs no key. With `OPENROUTER_API_KEY` set on first start, the seed also creates an OpenRouter provider and routes the sample bots (with `BOTYARD_SEED=on`) to `openrouter/auto` with the demo model as fallback. Other providers are created through `POST /api/providers` or the web client (Settings → Model providers): `openrouter`, `openai` (OpenAI's Responses API; requests are sent with `store: false`, so OpenAI keeps no copy to continue from), `anthropic` (Anthropic's Messages API) or any `openai-compatible` endpoint. The first three need only a key; a base URL is for a gateway in front of them. Each bot routes through `routing.primary`, then `routing.fallbacks` in order.
 
 ### Bot setup, reviews and prompt caching
 
@@ -138,32 +172,45 @@ Nobody writes a bot's system prompt. A new bot knows only its name: it opens the
 
 Every few messages a conversation is reviewed by the model assigned to the **Review** task (a small model with a decisions endpoint, such as `gpt-6-luna`, suits it). It decides whether the bot's instructions need a lasting change the manager asked for, and whether older messages can be replaced by a summary. Both rewrite the start of the prompt, which the model provider would otherwise serve from its cache at a fraction of the price, so a review waits until the conversation has been quiet for longer than the cache lives and acts only when the reviewer is clearly sure. The settings are on each policy's **Reviews** tab.
 
-Prompts are built so that a conversation only ever appends to what was sent before; Anthropic and OpenAI calls are marked for caching. The routing log shows how much of each call was read from the cache. To have cost estimates reflect that, give a model profile's price a `cacheReadPerMTok` and `cacheWritePerMTok`; without them cached input is counted at the full input price.
+Prompts are built so that a conversation only ever appends to what was sent before; Anthropic and OpenAI calls are marked for caching. The routing log shows how much of each call was read from the cache. Cost estimates reflect that: the published prices include the cache rates (reading from the cache, and writing to it where the provider charges for that: Anthropic, and OpenAI from GPT-5.6 on), and a profile's own price can carry a `cacheReadPerMTok` (the "Cached input price" field) and a `cacheWritePerMTok`; without them a profile's own price counts cached input at the full input price.
 
 ### Usage
 
 Admins get a Usage page (`/usage`, `GET /api/usage`): spend, tokens and requests over time, by person, bot, model, provider and task. Every model call is counted, including titles, the complexity judge, group routing, summaries, reviews and instruction writing (they show under their own task). The figures are approximate and say so:
 
-- A cost is what the provider reported (OpenRouter) or an estimate from the model profile's price (every other provider kind). Estimates are marked "≈".
-- A model whose profile has no price has no cost. Its calls and tokens are counted and shown as "No price", and no total includes a guess for them. Give the profile a price to have later calls estimated; earlier calls stay unpriced.
+- A cost is what the provider reported (OpenRouter) or an estimate from a price per token (every other provider kind). Estimates are marked "≈".
+- The price is the model profile's own when it has one. Otherwise it is the provider's published API price for the model, for providers of kind `anthropic` and `openai` (`packages/core/src/pricing.ts`: standard tier, with cache rates and the higher rates for long prompts, checked on the date in that file). Published prices know nothing of a discount you negotiated, batch or fast tiers, or regional pricing; set the profile's price (Models, then Profiles, then Edit) if you pay something else, and empty its price fields to go back to the published one. Prices change: the table has to be updated by hand when a provider changes its prices or adds a model.
+- A model with neither (an `openai-compatible` endpoint, or a model that is not in the table) has no cost. Its calls and tokens are counted and shown as "No price", and no total includes a guess for them. Give the profile a price to have later calls estimated.
+- A bot's `maxDailyUsd` counts the same estimates, so it now also limits bots on Anthropic and OpenAI models that have no price of their own. Review calls are charged the same way, with one difference: a review asked through a provider's decisions endpoint reports only its token totals, so input it read from or wrote to the cache counts as plain input. (A review asked in plain text, for a model without that endpoint, is an ordinary call and is charged with its cache figures.)
 - Times are UTC: a day is a UTC day, like a bot's daily budget.
 
 A call nobody asked for directly (a routine or webhook run, a bot-to-bot message, a review or a summary) is counted for the person its conversation belongs to: the creator of the routine or webhook, or the person whose chat it happened in. Calls in conversations that belong to nobody show as "No person".
 
-The totals are written as each call is recorded and are kept for good; hourly figures are kept for a week. The single calls behind them are the routing decisions, kept for `BOTYARD_ROUTING_RETENTION_DAYS` (default 30). On start, and every hour after, each server checks the stored decisions against the totals and adds any that are missing, so a server that starts on data from before the totals existed fills them in from the decisions that are still stored (the server log says how many it added). Nothing older than that can be recovered. Several server processes can share a store: a call is counted once whichever of them records or re-checks it.
+The totals are written as each call is recorded and are kept for good; hourly figures are kept for a week. The single calls behind them are the routing decisions, kept for `BOTYARD_ROUTING_RETENTION_DAYS` (default 30). On start, and every hour after, each server checks the stored decisions against the totals and adds any that are missing, so a server that starts on data from before the totals existed fills them in from the decisions that are still stored (the server log says how many it added). Decisions stored without a cost are counted at today's price for their model (the profile's own if the profile still names that model, else the published one), marked as estimates. Nothing older than that can be recovered. Several server processes can share a store: a call is counted once whichever of them records or re-checks it.
 
 ### Computers
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `BOTYARD_COMPUTERS` | `unkernel` | `unkernel` for real VMs, `mock` for an in-process fake (tests, demos). Each keeps its own local disk file, so switching on one data dir is safe. |
+| `BOTYARD_REQUIRE_CHROMIUM` | Docker `1`, native unset | Verify the required Chromium image at server startup and at guest boot. Set this to `1` on native servers that must always provide Chromium. |
+| `BOTYARD_ALPINE_VCPUS` | `1` | Number of CPUs per Alpine VM, either `1` or `2`. A change takes effect on the next guest boot. In Helm, set `computers.alpineVcpus`. |
 | `BOTYARD_COMPUTER_NET_ALLOW` | unset | Hosts, addresses or CIDR ranges (comma-separated) a computer may reach although they are private, e.g. a self-hosted model server: `192.168.1.50,10.20.0.0/16,models.lan`. A host name opens whatever addresses it resolves to when a guest looks it up, for as long as that computer runs, so only list names whose DNS you control; prefer an address or a narrow range. Ranges broader than /8 (IPv4) or /32 (IPv6) are refused at startup. |
 | `BOTYARD_COMPUTER_MAX_MEMORY_MIB` | `1024` | Most memory a bot's computer may boot with. A bot asking for more fails to start with a message saying so. |
 | `BOTYARD_COMPUTER_MAX_DISK_MIB` | `5120` | Largest data disk a bot's computer may boot with, and the largest disk image a restore accepts. A bot asking for more fails to start with a message saying so. |
 | `BOTYARD_COMPUTER_MIN_FREE_MIB` | `1024` | No computer starts while the data dir's volume has less free space than this; the refusal says so. `0` turns the check off. |
 | `BOTYARD_COMPUTER_MAX_RECORDS` | `50` | Most computers (one per bot that has used one) the workspace may hold. Each keeps its disk and one snapshot; deleting the bot frees both. |
+| `BOTYARD_COMPUTER_EXEC_PER_PERSON` | `2` | Most commands one person runs at once through `POST /api/computers/:id/exec`; more are refused (429) until one finishes. Counted per server process. |
+| `BOTYARD_COMPUTER_EXEC_PER_COMPUTER` | `4` | Most commands that route runs at once on one computer, whoever asks. |
+| `BOTYARD_SHARED_FILE_MAX_MIB` | `1024` | Largest file a bot may give to a chat with `computer_share_file`. A larger file is refused. |
+| `BOTYARD_SHARED_FILES_PER_CHAT_MIB` | `5120` | Most shared files one conversation keeps, in total. Never below the file limit. Files go when the conversation is deleted. |
+| `BOTYARD_COMPUTER_BACKUP_S3_BUCKET` | unset | S3-compatible bucket for disk backups taken before image updates, separate from `BOTYARD_OBJECTS`. Without it, idle computers are not updated automatically. In Helm, set `computers.updateBackup.s3`. |
+| `BOTYARD_COMPUTER_BACKUP_S3_ENDPOINT`, `_PREFIX`, `_REGION` | unset | Endpoint for a store other than AWS S3 (for example `http://s3.seaweedfs.svc:8333`), key prefix, and region (`us-east-1` when an endpoint is set). |
+| `BOTYARD_COMPUTER_BACKUP_S3_FORCE_PATH_STYLE`, `_CREATE_BUCKET` | unset | `1` for path-style addressing (SeaweedFS, MinIO) and to create the bucket at first use. |
+| `BOTYARD_COMPUTER_BACKUP_S3_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY` | unset | Keys for the backup bucket. Set both or neither; with neither, the AWS SDK finds its own credentials. In Helm, put them in a Secret of your own with keys `access-key-id` and `secret-access-key` and name it in `computers.updateBackup.s3.existingSecret`, so they never appear in Helm values. |
+| `BOTYARD_COMPUTER_BACKUP_DAYS` | `7` | How long backups are kept, 1 to 365 days. |
 
-Disks live in `<data dir>/computers/<computerId>/`; snapshots in the object store at `computers/<computerId>/disk.img`. A computer whose local disk is missing is restored from its snapshot on the next boot.
+Disks live in `<data dir>/computers/<computerId>/`; snapshots in the object store at `computers/<computerId>/disk-<snapshotId>.img` (one object per snapshot). A computer whose local disk is missing is restored from its snapshot on the next boot.
 
 **Disk size.** A computer has one data disk, which holds everything it changes: its files and the software installed on it (the system's root is an overlay on that disk). Its size is the bot's `computer.diskMiB`, 2048 unless changed (64 to 65536, and at most `BOTYARD_COMPUTER_MAX_DISK_MIB`); the bot editor has it next to memory. The image is a sparse file: a new 2 GiB disk takes under 2 MiB on the host and grows as the guest writes. Space the guest frees again is not given back to the host.
 
@@ -171,9 +218,58 @@ A disk grows, never shrinks. When a computer boots with a disk smaller than its 
 
 Nothing stops running computers from writing their disks full, and on a default install those files share a volume with the SQLite database and the local object store. Budget the data dir for the disks you expect to fill plus their snapshots, or lower the ceiling; `BOTYARD_COMPUTER_MIN_FREE_MIB` only keeps new computers from starting on a nearly full volume.
 
-**Installing software, browsers.** Commands run as the user `user`, who has `sudo` without a password inside the VM, so a bot installs packages with `sudo apk add <package>` (Alpine) or `sudo apt-get install -y <package>` (Debian); its instructions tell it so. Alpine starts with only the `main` repository; `sudo /etc/kw-apk-enable` adds `community`. Root inside the VM gets a bot nothing outside it: the network rules below are applied by the server, not by the guest.
+**Chromium in Alpine guests.** The Docker server ships Chromium and DejaVu fonts in the read-only Alpine image. Each bot starts its own browser and stores its profile on its own disk. Run Chromium as the default guest user. The GPU helper needs `--disable-gpu-sandbox` under unkernel; the page renderers keep their sandbox.
 
-Measured on a 2 GiB disk with 1024 MiB of memory (Alpine 3.24, aarch64 under emulation, one CPU): `sudo apk add chromium` takes 45–75 s and 820 MiB of disk. `chromium --headless --disable-gpu --disable-gpu-sandbox --dump-dom https://example.com` (or `--screenshot=shot.png`) takes about 30 s on a quiet host and uses about 230 MiB of memory; a long Wikipedia article took 4.5 minutes. Without `--disable-gpu-sandbox` Chromium aborts: its GPU helper process is killed by its own system-call filter in this VM. The page renderers stay sandboxed. It also runs with 512 MiB of memory; with 256 MiB, the default, it did not finish a page in 8 minutes. A text browser is the practical choice for reading pages: `sudo apk add lynx` takes 3 s and `lynx -dump <url>` 2 s.
+```sh
+chromium --headless --disable-gpu --disable-gpu-sandbox \
+  --window-size=1280,720 --screenshot=/tmp/page.png https://example.com
+```
+
+For a native install, run the following from the repository root as the server user, with the same `UNKERNEL_CACHE_DIR` as the server. The builder requires Node 26, the installed workspace dependencies, e2fsprogs, and access to the package sources at build time. The resulting cache can be provisioned before starting an offline server.
+
+```sh
+node apps/server/src/modules/coordinator/build-alpine-chromium.ts
+BOTYARD_TEST_CHROMIUM=1 pnpm --filter @botyard/server test chromium.vm.test.ts
+```
+
+If a bot installed packages on an older Alpine image, its first Chromium boot reconciles its existing package database using signed packages bundled with the image. This works with guest networking disabled. Allow space on the host for a staged copy of the data disk and roughly 900 MiB free inside the guest. A 2 GiB data disk is a reasonable starting point. If the host lacks space for staging or the APK transaction fails, the bot boots its original data disk and records the reason in its boot event. Free host space, increase the guest disk size, or repair the package constraints inside the running bot. The next boot retries the update. User files and custom repositories persist. On a later browser package revision the coordinator reconciles older installed browser packages against the signed local repository again, including for guests with networking disabled. Upper-layer APK pins and explicit removals remain in effect. A package migration has a separate 15-minute boot budget.
+
+The read-only Chromium root has a logical size of 2 GiB and is packaged once per server image. Each bot writes to its own separate data disk.
+
+**Archived build inputs.** The pinned tar contains all 255 ARM64 APKs and both signed package indexes. Its SHA-256 is recorded in `alpine-build-inputs.ts`. CI looks for `alpine-chromium-apks.tar` in the repository release `alpine-chromium-inputs-5e7700911585` and verifies its checksum. Building from the local archive works after Alpine's live mirror retires a pinned revision. Until the archive is provisioned, the builder can also fetch the locked packages from the live mirror.
+
+Place the tar in a directory such as `.tmp/apk-context`. When the private release is available, a user with repository read access can download it with `gh release download alpine-chromium-inputs-5e7700911585 --pattern alpine-chromium-apks.tar --dir .tmp/apk-context`. For native or Docker builds, use the corresponding command below.
+
+```sh
+BOTYARD_ALPINE_ARCHIVE="$PWD/.tmp/apk-context/alpine-chromium-apks.tar" \
+  node apps/server/src/modules/coordinator/build-alpine-chromium.ts
+docker build --build-context alpine-apks=.tmp/apk-context \
+  -f deploy/docker/server.Dockerfile -t botyard-server .
+```
+
+For an unpacked archive, point `BOTYARD_ALPINE_REPOSITORY` at the directory containing `main/aarch64/` and `community/aarch64/`. To refresh Chromium, or to add a package to the image, change `basePackages` in `alpine-build-inputs.ts` if the package list changes, then resolve those packages recursively against Alpine v3.24 aarch64. Refresh `alpine-chromium.packages` with each archive's SHA-256 and repository-relative path. Verify the signed indexes and final APK identities, then update the installed-set and archive digests in `alpine-build-inputs.ts` and the release tag and cache key in the CI workflow. Package the two repository directories with the signed indexes as a tar file, verify its checksum, and attach it as `alpine-chromium-apks.tar` to the matching GitHub release. Build and test the new cache before distribution. A native host should restrict cache writes to trusted operators. Each bot gets a base package it has never been offered on its next boot, unless its `/etc/apk/world` forbids it (`!name`). A base package it was offered and removed stays removed. The marker `/data/distros/alpine/.botyard-chromium-v1` records the revision and the packages offered.
+
+**Rolling out a new image.** A computer runs the image it booted. Its record names that image (`image`, for example `alpine-chromium:<sha256>` or `debian:v<unkernel version>`). Changing any build input changes the image's identity. On a native host, the build check then rejects the cached image as stale until you rebuild it. When the server that hosts a running computer has a different image, `GET /api/computers` sets `updateAvailable` on it and the Computers page shows "New image". A Docker or Helm release restarts the server, which stops every computer, so they all boot the new image. On a native host that rebuilds while the server runs, running computers move to the new image in any of these ways:
+
+- **When idle, automatically.** This is on by default (policy `autoUpdateIdle`) and needs a backup bucket (`BOTYARD_COMPUTER_BACKUP_S3_BUCKET`). Without one, the server logs once that it is not updating idle computers. The coordinator restarts each idle computer onto the new image, one at a time per host. It skips computers whose disk takes more than `autoUpdateMaxDiskMiB` (2048 by default) on the host, because their snapshot would be slow. Those move on their next ordinary restart. Programs running in the guest stop, as they would at its idle shutdown.
+- **On request.** Use Update on the Computers page or `POST /api/computers/:id/update`. A leased computer is refused (409 `leased`) unless `force` is set, which needs the bot's creator or an admin.
+- **From the bot.** The `computer_update` tool gives back the turn's own lease and asks for the same update. Other conversations' leases still refuse it.
+
+With a backup bucket, every update first copies the running computer's disk to it, crash-consistent like `POST /api/computers/:id/snapshot`. If that copy fails, nothing else happens: the computer keeps running its current image, a manual update answers 502 `backup_failed`, and an automatic one waits 15 minutes before it tries again (as after any failed automatic update). An automatic update that waited in the queue checks the policy again before it starts, and an update first makes the same memory, disk and free-space checks a start makes, so a refusal leaves the computer running. Each backup is stored as `update-backups/<computer id>/<backup id>.img`, compressed, followed by a small manifest `<backup id>.json` with its sizes, base image and the SHA-256 of the stored bytes; an image without its manifest is incomplete, is never listed or restored, and expires like the rest. A restore copies the backup into the server's object store under a new snapshot key, checks it against the manifest on the way, and switches the computer's record to it only if the computer did not change meanwhile. They are deleted after `BOTYARD_COMPUTER_BACKUP_DAYS`, by a sweep that runs hourly, and when their computer is deleted. `GET /api/computers/:id/backups` lists them, and so does Backups on the Computers page. `POST /api/computers/:id/backups/:backupId/restore` makes one the stopped computer's saved disk, so its next boot starts from it on any host; this needs the bot's creator or an admin. In Helm, keys set in `computers.updateBackup.s3` live in the chart's Secret, and changing them restarts the server pod. Keys in a Secret of your own (`existingSecret`) are read only when the pod starts: after rotating them, run `kubectl -n <namespace> rollout restart deployment/<fullname>-server` (e.g. `deployment/botyard-server`).
+
+Next, the update powers the guest off cleanly and snapshots its disk to object storage before booting the new image. If the new image fails to boot, the computer ends `failed` and its local disk is deleted. Its next start restores the snapshot taken before the update. It still boots the new image, because the old one may no longer exist. A snapshot that fails leaves the computer `failed` with its local disk intact, the same as a failed stop.
+
+To free the space that earlier builds take, run `node apps/server/src/modules/coordinator/prune-alpine-images.ts` (add `--dry-run` to only list) as the server user with the server's `UNKERNEL_CACHE_DIR`, after a build has finished. It deletes every `alpine-chromium-*.ext4` in the current release directory except the one the manifest names and any that a process still has open, which it lists. Run it again once those computers have restarted. It reads `/proc`, so it runs on Linux only.
+
+One vCPU is the default. With two 1 GiB guests simultaneously launching separate browsers and capturing 1280 × 720 offline pages, both screenshots finished in 16.3 seconds at one vCPU each and 10.0 seconds at two vCPUs each on the test host. A second CPU per VM also increases host CPU demand when several bots browse at once. Size the server pod's CPU requests and limits and the coordinator's concurrency for the number of active browsers. Reuse a browser within a batch to avoid paying startup time for each page.
+
+Bots can install additional packages with `sudo apk add <package>` on Alpine or `sudo apt-get install -y <package>` on Debian. The Chromium image enables Alpine's community repository. On stock Alpine, `sudo /etc/kw-apk-enable` enables it. The default 512 MiB guest can run Chromium; allow more memory for complex pages.
+
+**Video and downloads.** A bot whose computer has network access is told that saving video, audio and subtitles for the person's own use is allowed, YouTube included, and to do it with `yt-dlp` rather than refuse or scrape pages. That is this project's default, and whoever runs the server answers for how it is used: a site's terms may forbid downloading, and what may be done with someone else's video depends on its licence and the local law. The bot gives such a caution once, in a sentence, and then does the job. The built-in skill "YouTube and web video" (Marketplace) holds the detailed commands; the prompt alone is enough for a simple download.
+
+What was measured on 2026-11-28 with a 512 MiB Alpine computer on a home connection: `sudo apk add yt-dlp` takes about 12 seconds and brings ffmpeg and Deno (about 430 MiB of the data disk); listing a video's formats takes about 40 seconds, most of it solving YouTube's JavaScript challenge; a 181 MB 720p video downloads and merges in 69 seconds; `computer_share_file` copies that file out of the guest in under a second. YouTube asked for no sign-in. One request pattern was refused: fetching many subtitle languages in a row got "HTTP Error 429", and one language with yt-dlp's `-t sleep` pacing did not. On Debian the bot installs yt-dlp with pipx and Deno from its release archive, because Debian's own packages are too old (about 6 minutes, 800 MiB). A server in a data centre is more likely to be asked to sign in than a home connection; that case was not tested, and neither was the `cookies.txt` route the skill describes for it.
+
+A file reaches people through `computer_share_file`: the server copies it out of the guest, stores it with the conversation's other objects (`chat/<conversation>/parts/file_…`) and serves it at `GET /api/conversations/:id/files/:fileId` to whoever can read the conversation, always as an attachment, with byte ranges so MP4 and WebM play and seek in the chat. Copying needs twice the file limit free on the data volume above `BOTYARD_COMPUTER_MIN_FREE_MIB`. Shared files are deleted with their conversation and not before, so budget the object store for them. The desktop and mobile apps sign in with a token a media element cannot send; there the chat shows the file's name and asks for a web browser.
 
 **Network.** A bot with `computer.network: true` may reach the public internet and nothing else. Its connections leave through the server's own sockets, and every one is checked against the address it actually goes to: loopback, link-local (including the cloud metadata address 169.254.169.254 and fe80::/10), private (10/8, 172.16/12, 192.168/16), carrier-grade NAT (100.64/10), unique-local (fc00::/7), unspecified, multicast, reserved and documentation ranges are refused, for IPv4, IPv6 and IPv4 inside IPv6 (mapped, compatible, NAT64, 6to4), and so are this server's own addresses (its interfaces and what `BOTYARD_PUBLIC_URL` resolves to). The guest's DNS answers leave such addresses out, and the address that was checked is the one connected to, so a name pointing inside (or rebinding) does not get around it. The guest has no IPv6 and no UDP beyond DNS.
 
@@ -181,9 +277,9 @@ Measured on a 2 GiB disk with 1024 MiB of memory (Alpine 3.24, aarch64 under emu
 
 **Leases and commands.** A lease never lasts longer than the policy's `leaseTtlSeconds` without a heartbeat, whatever a caller asks for, and one command runs for at most 10 minutes (`POST /api/computers/:id/exec` refuses a longer `timeoutMs`; that route renews its lease while the command runs). Members see computers without lease holders or host details; force-stopping a computer needs the bot's creator or an admin.
 
-**Snapshots.** A snapshot is the whole disk image, compressed with zstd as it is uploaded (object metadata `encoding: zstd`), so the empty part of a disk costs nothing: an empty 2 GiB disk is stored as about 70 KiB. The object's metadata records the SHA-256 of the image; a restore refuses an image that does not match it, cannot be unpacked, is larger or smaller than recorded or larger than `BOTYARD_COMPUTER_MAX_DISK_MIB`, and the computer ends `failed` with the reason. Restored images are written sparse. Uploads and restores have no fixed time limit; they are given up when no data has moved for 30 seconds. Plain images stored by earlier versions restore as before; a server from before compression cannot restore a compressed snapshot (it reports the saved disk as incomplete).
+**Snapshots.** A snapshot is the whole disk image, compressed with zstd as it is uploaded (object metadata `encoding: zstd`), so the empty part of a disk costs nothing: an empty 2 GiB disk is stored as about 70 KiB. Each snapshot is a new object (`computers/<id>/disk-<snapshot id>.img`); the computer record names it with the SHA-256 of its stored bytes, and the object it replaced is deleted afterwards. A stop uploads nothing when nobody has leased the computer since its last snapshot after power-off. A snapshot of a running computer is refused when copying its disk would leave less than `BOTYARD_COMPUTER_MIN_FREE_MIB` free. A restore refuses an object that does not match its checksum (older snapshots: the image's SHA-256 in the object's metadata), cannot be unpacked, is larger or smaller than recorded or larger than `BOTYARD_COMPUTER_MAX_DISK_MIB`, and the computer ends `failed` with the reason. Restored images are written sparse. Uploads and restores have no fixed time limit; they are given up when no data has moved for 30 seconds. Plain images stored by earlier versions restore as before; a server from before compression cannot restore a compressed snapshot (it reports the saved disk as incomplete).
 
-Measured with SQLite, local objects and a 2 GiB disk: with the disk nearly empty, a snapshot takes 1–2 s and a restore with boot 3–4 s. Holding 1.5 GiB (Chromium plus 700 MB of random data, stored as 1.0 GiB), a snapshot takes 5–9 s and a restore with boot 3–7 s when the host's disk is free: about 1.2 s to checksum, 3 s to pack or unpack. On a host whose disk was saturated by other work the same operations took up to a minute. A snapshot taken when a computer stops (forced stops included) is copied after the guest has powered off, so it holds a cleanly unmounted file system. A snapshot of a running computer (`POST /api/computers/:id/snapshot`) flushes the guest's disks and copies the image in one step of guest time (the VM runs on the thread doing the copy): a crash-consistent image, like after a power cut. The journal makes the file system consistent on the next boot, but a file being written at that moment may be partial; the guest image has no `fsfreeze`, so the server cannot quiesce applications. Snapshots from before checksums existed restore with a size check only.
+Measured with SQLite, local objects and a 2 GiB disk: with the disk nearly empty, a snapshot takes 1–2 s and a restore with boot 3–4 s. Holding 1.5 GiB (Chromium plus 700 MB of random data, stored as 1.0 GiB), a snapshot takes 5–9 s and a restore with boot 3–7 s when the host's disk is free: about 1.2 s to checksum, 3 s to pack or unpack. On a host whose disk was saturated by other work the same operations took up to a minute. A snapshot taken when a computer stops (forced stops included) is copied after the guest has powered off, so it holds a cleanly unmounted file system. A snapshot of a running computer (`POST /api/computers/:id/snapshot`) flushes the guest's disks and copies the image while the thread that serves guest block writes is paused, including when Alpine runs with two vCPUs: a crash-consistent image, like after a power cut. The journal makes the file system consistent on the next boot, but a file being written at that moment may be partial; the guest image has no `fsfreeze`, so the server cannot quiesce applications. Snapshots from before checksums existed restore with a size check only.
 
 ### Marketplace
 
@@ -191,6 +287,15 @@ Measured with SQLite, local objects and a 2 GiB disk: with the disk nearly empty
 |---|---|
 | `BOTYARD_REGISTRIES` | Comma-separated https URLs of extra registries (`{ "items": MarketplaceItem[] }`). Built-in items are always available. |
 | `BOTYARD_ALLOW_HOST_MCP` | `1` lets installed MCP servers with a local command run on the server host. |
+| `BOTYARD_MCP_ALLOW` | Hosts, addresses or CIDR ranges (comma-separated, as in `BOTYARD_COMPUTER_NET_ALLOW`) that MCP servers from a registry or added in chat may use although they are private or plain http, e.g. `models.lan,10.20.0.0/16`, or `100.64.0.0/10,fd7a:115c:a1e0::/48` for every device on a Tailscale tailnet (Helm: `mcpAllow`). Without it, such a tool server must be an https URL whose address (and every address its name resolves to) is public and not this server; others are not listed, installed or handed to bots. |
+
+### Routines
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BOTYARD_MAX_ROUTINES_PER_PERSON` | `50` | Routines one person (or the service token) may have; beyond it creating one answers `409 too_many_routines`. |
+
+A routine runs at most once a minute: a six-field cron (with seconds) must name one second, e.g. `30 * * * * *`. Routines saved before this rule run at most once a minute too. Each process keeps the next due time of every scheduled routine in memory, so its 5-second poll reads nothing while nothing is due; changes reach it through live events, and it re-reads all routines every 5 minutes in case one was missed.
 
 ### Webhooks
 
@@ -200,19 +305,21 @@ Measured with SQLite, local objects and a 2 GiB disk: with the disk nearly empty
 | `BOTYARD_WEBHOOK_RATE_PER_ADDRESS_PER_MINUTE` | `60` | Requests per minute one endpoint accepts from one client address. |
 | `BOTYARD_WEBHOOK_MAX_BACKLOG` | `100` | Deliveries of one endpoint that may wait to be processed; beyond it new ones get `429 backlog_full`. |
 
-Limits are counted in expiring documents, so they hold across processes; past one, `POST /hooks/:endpointId` answers `429` with `Retry-After`. Only `accept`, `content-*`, `user-agent` and a few event headers (GitHub, GitLab, `x-event-type`, `x-request-id`) are stored with a delivery; headers whose names look like credentials (containing authorization, cookie, key, token, secret, signature, password, credential, session or auth) are stored as `[redacted]`, everything else is dropped. A repeat with the same idempotency key and the same body is answered as a duplicate; the same key with a different body gets `409 idempotency_key_conflict` with only the first delivery's id, and nothing is processed. Endpoints without a signature ignore caller-supplied keys (header or JSON path) and deduplicate by the body's SHA-256.
+Limits are counted in expiring documents, so they hold across processes; past one, `POST /hooks/:endpointId` answers `429` with `Retry-After`. Only `accept`, `content-*`, `user-agent` and a few event headers (GitHub, GitLab, `x-event-type`, `x-request-id`) are stored with a delivery; headers whose names look like credentials (containing authorization, cookie, key, token, secret, signature, password, credential, session or auth) are stored as `[redacted]`, everything else is dropped. A repeat with the same idempotency key and the same body is answered as a duplicate; the same key with a different body gets `409 idempotency_key_conflict` with only the first delivery's id, and nothing is processed. Endpoints without a signature ignore caller-supplied keys (header or JSON path) and deduplicate by the body's SHA-256. GitHub and HMAC signatures cover only the body, not a time, so on those endpoints a body that was already accepted is answered as a duplicate for as long as deliveries are kept (30 days), whatever idempotency key comes with it: a captured request cannot be replayed with a fresh key. A sender that sends byte-identical bodies for distinct events needs a field that differs (an id or a timestamp). Stripe signatures carry a timestamp and keep their tolerance instead. A delivery to a routine created by someone else (an admin's endpoint) keeps only the run id, not the answer, its conversation or its error.
+
+Creating an endpoint (`POST /api/webhooks`) takes an optional idempotency key (the `Idempotency-Key` header or an `idempotencyKey` body field), scoped to the person and remembered for 24 hours. A retry with the same key, after an answer was lost, gets the endpoint the first request made instead of a second one. That answer has `secretShown: false` and no secret: the generated secret is shown only in the first answer and is not kept anywhere it could be shown again, so rotate the secret to get one you can use. The web editor sends one key per new-endpoint form and keeps it until the server definitely refuses a create.
 
 ### Storage
 
-Pick a driver with `BOTYARD_DOCUMENTS` and `BOTYARD_OBJECTS` (independently). Each package's README lists every variable and the IAM/role setup.
+Pick a driver with `BOTYARD_DOCUMENTS` and `BOTYARD_OBJECTS` (independently). Each package's README lists every variable and the IAM/role setup. The examples below `export` the variables, so run them in the shell that then starts the server (`pnpm dev` or `pnpm --filter @botyard/server start`), or put the assignments in front of that command on the same line. Bare `NAME=value` lines on their own only set shell variables the server never sees, and it starts on SQLite and local files without saying so; the startup line `Botyard listening on … {"documents":…,"objects":…}` shows which drivers it picked.
 
 **Local** (default) — `BOTYARD_DOCUMENTS=sqlite BOTYARD_OBJECTS=fs`, files under `BOTYARD_DATA_DIR`. `memory` is also accepted for both (lost on restart).
 
 **AWS** — DynamoDB + S3 ([packages/storage-aws/README.md](../packages/storage-aws/README.md)):
 
 ```bash
-BOTYARD_DOCUMENTS=dynamodb BOTYARD_OBJECTS=s3 AWS_REGION=us-east-1 \
-BOTYARD_DYNAMODB_TABLE=botyard BOTYARD_S3_BUCKET=my-botyard-bucket
+export BOTYARD_DOCUMENTS=dynamodb BOTYARD_OBJECTS=s3 AWS_REGION=us-east-1 \
+  BOTYARD_DYNAMODB_TABLE=botyard BOTYARD_S3_BUCKET=my-botyard-bucket
 # optional: BOTYARD_DYNAMODB_CREATE_TABLE=1, BOTYARD_S3_CREATE_BUCKET=1, BOTYARD_S3_PREFIX,
 #           BOTYARD_DYNAMODB_ENDPOINT, BOTYARD_S3_ENDPOINT, BOTYARD_S3_FORCE_PATH_STYLE=1 (MinIO)
 ```
@@ -220,7 +327,7 @@ BOTYARD_DYNAMODB_TABLE=botyard BOTYARD_S3_BUCKET=my-botyard-bucket
 **Google Cloud** — Firestore + Cloud Storage ([packages/storage-gcp/README.md](../packages/storage-gcp/README.md)); credentials from ADC:
 
 ```bash
-BOTYARD_DOCUMENTS=firestore BOTYARD_OBJECTS=gcs GOOGLE_CLOUD_PROJECT=my-project BOTYARD_GCS_BUCKET=my-botyard-bucket
+export BOTYARD_DOCUMENTS=firestore BOTYARD_OBJECTS=gcs GOOGLE_CLOUD_PROJECT=my-project BOTYARD_GCS_BUCKET=my-botyard-bucket
 # optional: BOTYARD_FIRESTORE_COLLECTION, BOTYARD_FIRESTORE_DATABASE, BOTYARD_GCS_PREFIX,
 #           FIRESTORE_EMULATOR_HOST, STORAGE_EMULATOR_HOST (emulators)
 ```
@@ -230,9 +337,9 @@ Against the emulators the Google auth library logs a harmless `MetadataLookupWar
 **Azure** — Cosmos DB + Blob Storage ([packages/storage-azure/README.md](../packages/storage-azure/README.md)):
 
 ```bash
-BOTYARD_DOCUMENTS=cosmos BOTYARD_OBJECTS=azure-blob \
-BOTYARD_COSMOS_ENDPOINT=https://my-account.documents.azure.com BOTYARD_COSMOS_KEY=... \
-BOTYARD_AZURE_STORAGE_CONNECTION_STRING='...' BOTYARD_AZURE_BLOB_CONTAINER=botyard
+export BOTYARD_DOCUMENTS=cosmos BOTYARD_OBJECTS=azure-blob \
+  BOTYARD_COSMOS_ENDPOINT=https://my-account.documents.azure.com BOTYARD_COSMOS_KEY=... \
+  BOTYARD_AZURE_STORAGE_CONNECTION_STRING='...' BOTYARD_AZURE_BLOB_CONTAINER=botyard
 # optional: BOTYARD_COSMOS_CREATE=1, BOTYARD_AZURE_BLOB_CREATE=1, BOTYARD_COSMOS_DATABASE, BOTYARD_COSMOS_CONTAINER,
 #           BOTYARD_AZURE_STORAGE_ACCOUNT_URL (managed identity instead of a connection string)
 ```
@@ -242,6 +349,7 @@ The blob container must exist unless `BOTYARD_AZURE_BLOB_CREATE=1`. `POST /api/s
 ## Tests
 
 ```bash
+mkdir -p .tmp   # TMPDIR must exist
 TMPDIR=$PWD/.tmp pnpm -r --workspace-concurrency=1 --filter '!@botyard/web' --filter '!@botyard/desktop' --filter '!@botyard/mobile' test
 pnpm -r --filter '!@botyard/web' --filter '!@botyard/desktop' --filter '!@botyard/mobile' typecheck
 ```
@@ -252,6 +360,8 @@ Emulator and VM suites are skipped by default:
 packages/storage-aws/scripts/emulators.sh up                     # DynamoDB Local :18000, MinIO :18001
 BOTYARD_TEST_AWS=1 pnpm --filter @botyard/storage-aws test
 packages/storage-aws/scripts/emulators.sh down
+# Emulators on other ports: BOTYARD_TEST_AWS_DYNAMODB_ENDPOINT, BOTYARD_TEST_AWS_S3_ENDPOINT,
+# BOTYARD_TEST_AZURE_COSMOS_ENDPOINT, BOTYARD_TEST_AZURE_BLOB_ENDPOINT
 
 packages/storage-gcp/scripts/emulators.sh env BOTYARD_TEST_GCP=1 pnpm --filter @botyard/storage-gcp test
 # runs the command against fresh Firestore + fake-gcs containers and removes them;
@@ -266,18 +376,30 @@ BOTYARD_TEST_VM=1 pnpm --filter @botyard/server exec vitest run src/modules/coor
 
 ## Smoke test
 
-`scripts/smoke.mjs` drives a running server through the main paths (health, bots, a provider and a bot with primary + fallback routing, streamed chat, a command on the bot's computer, messages, computers, a routine run, a GitHub-signed webhook sent twice, a marketplace install, the storage test) and exits non-zero on the first failure:
+`scripts/smoke.mjs` drives a running server through the main paths (health, bots, a provider and a bot with primary + fallback routing, streamed chat, a command on the bot's computer, messages, computers, a routine run, a GitHub-signed webhook sent twice, a marketplace install, the storage test) and exits non-zero on the first failure. It works on a brand-new workspace: it makes its own provider and bot and needs no sample bots, only the demo model provider the server creates on first start (so not `BOTYARD_SEED=off`):
 
 ```bash
-export BOTYARD_ADMIN_EMAIL=admin@example.org BOTYARD_ADMIN_PASSWORD='a long password'   # same values the server started with
-node scripts/smoke.mjs http://localhost:8787 [--state state.json]
-node scripts/smoke.mjs http://localhost:8787 --check state.json     # after a restart: everything is still there
-node scripts/smoke.mjs http://localhost:8787 --auth-only            # only sign-in and member checks, on the seeded bots
+export BOTYARD_ADMIN_EMAIL=admin@example.org BOTYARD_ADMIN_PASSWORD='a long password'   # an admin of that server, e.g. the values it first started with
+node scripts/smoke.mjs http://localhost:8787                # one pass over the main paths
+node scripts/smoke.mjs http://localhost:8787 --auth-only    # only sign-in and member checks (makes a demo bot if there is none)
 ```
+
+To check that everything survives a restart, save the ids the first run created, restart the server on the same stores, and check them:
+
+```bash
+mkdir -p .tmp
+node scripts/smoke.mjs http://localhost:8787 --state .tmp/smoke-state.json
+# stop the server (SIGTERM), start it again with the same environment, then:
+node scripts/smoke.mjs http://localhost:8787 --check .tmp/smoke-state.json
+```
+
+Add `--expect-restore` to the `--check` command when the computer disks were deleted in between (`scripts/smoke-cycle.sh <label> --wipe-disks`, for example `scripts/smoke-cycle.sh local --wipe-disks`, does all of this). The script refuses arguments it does not know, so a flag copied with its brackets from a usage line stops it instead of being ignored.
+
+**Which model answers the smoke bot.** The smoke bot pins a primary model on a provider that cannot be reached and the demo model as its fallback. On a fresh workspace the default model policy ("Standard") routes no models (unless an OpenRouter provider already existed when the workspace first needed a model, e.g. from `OPENROUTER_API_KEY` at first start, or an admin has since put models in it), so the bot's pinned routing is used as written: the primary fails and the demo fallback answers, which the script checks (`fellBack=true`). When the default policy does route chat to models, those answer and the pins are only a last resort; the script then skips the fallback check, and its checks that the reply names the bot and runs a command assume the demo model, so run it against a workspace without such a policy.
 
 It signs in as that admin (or uses `--token $BOTYARD_API_TOKEN` when no admin credentials are set) and also checks the account rules: anonymous callers get 401 and a terse health; a new member can list bots and chat, but no bot, message or stream chunk they receive carries `routing`, `modelPolicyId`, `pinnedTier`, `provider`, `model`, token counts or routing ids; the member gets 403 on providers, model profiles and policies, routing decisions, usage, users and settings, and 404 on the admin's conversation; the member sees computers without lease holders or hosts and gets `403 not_owner` force-stopping the admin's bot's computer; `logout-all` ends both of two sessions. It checks that the usage totals equal the sum of the stored routing decisions, and again after the restart. It also checks the security headers, that a command longer than 10 minutes is refused, that a webhook with a reused delivery id and another body gets `409 idempotency_key_conflict` and stored headers are redacted, and (with real VMs) that the computer cannot reach the metadata address, the host gateway or the server's LAN address.
 
-`scripts/smoke-cycle.sh <label> [--wipe-disks]` starts the server with the current environment (`BOTYARD_DATA_DIR` required, `BOTYARD_PORT` default 8811, admin credentials default to `smoke-admin@botyard.test` with a password kept in `<data dir>/<label>-admin-password`), runs the smoke test, stops it with SIGTERM, optionally deletes the local computer disks, starts it again and runs the persistence check. Example against the AWS emulators:
+`scripts/smoke-cycle.sh <label> [--wipe-disks]` starts the server with the current environment (`BOTYARD_DATA_DIR` required, `BOTYARD_PORT` default 8811, admin credentials default to `smoke-admin@botyard.test` with a password kept in `<data dir>/<label>-admin-password`), runs the smoke test, stops it with SIGTERM, optionally deletes the local computer disks, starts it again and runs the persistence check. It stops with exit 2 and the usage line when the label is missing or starts with `-`, or when the second argument is not `--wipe-disks`. A relative `BOTYARD_DATA_DIR` is resolved against the directory you run the script in and handed to the server as an absolute path, so the server (which runs in `apps/server`) and the wipe use the same directory; use a disposable one, not your real data dir. With `--wipe-disks` it first checks that the smoke bot's disk is in `<data dir>/computers/<id>/` (it stops if not, since deleting the wrong directory would prove nothing), deletes it, and the persistence check then fails unless the computer was restored from its snapshot after the first run (`smoke.mjs --check … --expect-restore`). Example against the AWS emulators:
 
 ```bash
 packages/storage-aws/scripts/emulators.sh up

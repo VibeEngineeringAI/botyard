@@ -2,7 +2,7 @@ import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AuthConfig, LoginResult } from "@botyard/core";
-import { getSessionToken, setApiBaseUrl, setSessionToken } from "../../lib/connection.ts";
+import { getApiBaseUrl, getSessionToken, setApiBaseUrl, setSessionToken } from "../../lib/connection.ts";
 import { endSession } from "../../lib/session.ts";
 import { beginSsoFlow, challengeFor, hasPendingSsoFlow } from "../../lib/sso.ts";
 import { renderApp } from "../../test/app.tsx";
@@ -108,6 +108,45 @@ describe("sign-in", () => {
     expect(screen.getByLabelText("Password")).toBeTruthy();
   });
 
+  it("does not send a browser on another origin than the API to single sign-on it cannot finish", async () => {
+    setApiBaseUrl("https://api.example.com");
+    mockApi({ "GET /api/auth/config": () => config({ oidc: { enabled: true, name: "Pocket ID" } }) });
+    const assign = vi.fn();
+    vi.spyOn(window, "location", "get").mockReturnValue({ ...window.location, assign, protocol: "http:", origin: window.location.origin, href: window.location.href });
+    renderApp("/sign-in");
+    expect(await screen.findByLabelText("Password")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Continue with/ })).toBeNull();
+    expect(screen.getByRole("status").textContent).toBe(
+      "Signing in with Pocket ID only works when Botyard is opened from the server's own address. Here, sign in with your email and password.",
+    );
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it("explains why a browser on another origin than the API cannot sign in when only single sign-on is on", async () => {
+    setApiBaseUrl("https://api.example.com");
+    mockApi({ "GET /api/auth/config": () => config({ local: { enabled: false }, oidc: { enabled: true, name: "Pocket ID" } }) });
+    renderApp("/sign-in");
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("only works when Botyard is opened from the server's own address, and this server has passwords turned off");
+    expect(alert.textContent).not.toContain("no way to sign in");
+    expect(screen.queryByRole("button", { name: /Continue with/ })).toBeNull();
+    expect(screen.queryByLabelText("Password")).toBeNull();
+  });
+
+  it("keeps single sign-on in the desktop app when its server is on another address", async () => {
+    const openExternal = vi.fn(async () => {});
+    (globalThis as { botyardDesktop?: unknown }).botyardDesktop = { openExternal };
+    setApiBaseUrl("https://api.example.com");
+    mockApi({ "GET /api/auth/config": () => config({ oidc: { enabled: true, name: "Pocket ID" } }) });
+    renderApp("/sign-in");
+    await userEvent.click(await screen.findByRole("button", { name: "Continue with Pocket ID" }));
+    await waitFor(() => expect(openExternal).toHaveBeenCalledTimes(1));
+    const opened = new URL((openExternal.mock.calls[0] as unknown as [string])[0]);
+    expect(opened.origin + opened.pathname).toBe("https://api.example.com/api/auth/oidc/start");
+    expect(opened.searchParams.get("redirect")).toBe("botyard://auth");
+    expect(screen.queryByText(/only works when Botyard is opened/)).toBeNull();
+  });
+
   it("opens the system browser for single sign-on in the desktop app", async () => {
     const openExternal = vi.fn(async () => {});
     (globalThis as { botyardDesktop?: unknown }).botyardDesktop = { openExternal };
@@ -186,18 +225,27 @@ describe("session end", () => {
     mockApi({ "GET /api/auth/config": () => config(), "GET /api/auth/me": () => testMember });
     const { router } = renderApp("/chats?x=1");
     expect(await screen.findByText("Signed in as Mo Member")).toBeTruthy();
+    sessionStorage.setItem("botyard.chat.draft.kept", "half-written");
     act(() => endSession("expired"));
     expect(await screen.findByText(/Your session ended/)).toBeTruthy();
     expect(router.state.location.pathname).toBe("/sign-in");
     expect(router.state.location.search).toMatchObject({ redirect: "/chats?x=1", reason: "expired" });
+    // The same person signs back in and comes back to it.
+    expect(sessionStorage.getItem("botyard.chat.draft.kept")).toBe("half-written");
+    sessionStorage.clear();
   });
 
   it("says you're signed out after signing out", async () => {
     mockApi({ "GET /api/auth/config": () => config(), "GET /api/auth/me": () => testMember });
     renderApp("/chats");
     expect(await screen.findByText("Signed in as Mo Member")).toBeTruthy();
+    sessionStorage.setItem("botyard.chat.draft.legacy", "old draft");
+    sessionStorage.setItem("botyard.chat.draft.another", "another draft");
+    sessionStorage.setItem("unrelated", "keep");
     act(() => endSession("signed-out"));
     expect(await screen.findByText("You're signed out.")).toBeTruthy();
+    await waitFor(() => expect(sessionStorage.length).toBe(1));
+    expect(sessionStorage.getItem("unrelated")).toBe("keep");
   });
 
   it("keeps the app usable when the server is down", async () => {
@@ -390,6 +438,104 @@ describe("single sign-on on mobile (appUrlOpen)", () => {
     cap.open("botyard://auth?code=good12345678");
     expect(await screen.findByText("Signed in as Mo Member")).toBeTruthy();
     expect(api.writes()).toHaveLength(1);
+  });
+});
+
+describe("single sign-on in the apps keeps the page it was started for", () => {
+  function fakeCapacitor() {
+    const listeners: Record<string, (e: { url: string }) => void> = {};
+    (globalThis as { Capacitor?: unknown }).Capacitor = {
+      isNativePlatform: () => true,
+      Plugins: {
+        App: {
+          addListener: (event: string, cb: (e: { url: string }) => void) => {
+            listeners[event] = cb;
+            return { remove: () => delete listeners[event] };
+          },
+          exitApp: () => {},
+        },
+      },
+    };
+    return { open: (url: string) => act(() => listeners.appUrlOpen?.({ url })) };
+  }
+  afterEach(() => delete (globalThis as { Capacitor?: unknown }).Capacitor);
+  const flowRedirect = () => (JSON.parse(sessionStorage.getItem("botyard.ssoFlow")!) as { redirect: string }).redirect;
+
+  it("mobile: cancel, retry, and land on /chats?tab=inbox", async () => {
+    setApiBaseUrl("https://botyard.example.com");
+    const cap = fakeCapacitor();
+    const api = mockApi({
+      "GET /api/auth/config": () => config({ local: { enabled: false }, oidc: { enabled: true, name: "Pocket ID" } }),
+      "GET /api/auth/me": () => signedOut(),
+      "POST /api/auth/exchange": () => login(),
+    });
+    vi.spyOn(window, "location", "get").mockReturnValue({ ...window.location, assign: vi.fn(), protocol: "http:", origin: window.location.origin, href: window.location.href });
+    const { router } = renderApp("/sign-in?redirect=%2Fchats%3Ftab%3Dinbox");
+    await userEvent.click(await screen.findByRole("button", { name: "Continue with Pocket ID" }));
+    await waitFor(() => expect(hasPendingSsoFlow()).toBe(true));
+    expect(flowRedirect()).toBe("/chats?tab=inbox");
+
+    cap.open("botyard://auth?authError=sso_cancelled");
+    expect((await screen.findByRole("alert")).textContent).toMatch(/cancelled/);
+    expect(hasPendingSsoFlow()).toBe(false);
+    expect(router.state.location.search).toMatchObject({ redirect: "/chats?tab=inbox" });
+
+    await userEvent.click(screen.getByRole("button", { name: "Continue with Pocket ID" }));
+    await waitFor(() => expect(hasPendingSsoFlow()).toBe(true));
+    expect(flowRedirect()).toBe("/chats?tab=inbox");
+    cap.open("botyard://auth?code=good12345678");
+    expect(await screen.findByText("Signed in as Mo Member")).toBeTruthy();
+    expect(router.state.location.href).toBe("/chats?tab=inbox");
+    expect(api.writes()).toHaveLength(1);
+    // Used up by the successful sign-in.
+    expect(hasPendingSsoFlow()).toBe(false);
+  });
+
+  it("desktop: a failure on /auth keeps the page, and a retry returns there", async () => {
+    const openExternal = vi.fn(async () => {});
+    (globalThis as { botyardDesktop?: unknown }).botyardDesktop = { openExternal };
+    setApiBaseUrl("https://botyard.example.com");
+    mockApi({
+      "GET /api/auth/config": () => config({ oidc: { enabled: true, name: "Pocket ID" } }),
+      "GET /api/auth/me": () => signedOut(),
+      "POST /api/auth/exchange": () => login(),
+    });
+    await beginSsoFlow("/chats?tab=inbox");
+    // The desktop shell turns botyard://auth?authError=… into this address.
+    const { router } = renderApp("/auth?authError=sso_cancelled");
+    expect((await screen.findByRole("alert")).textContent).toMatch(/cancelled/);
+    await waitFor(() => expect(router.state.location.pathname).toBe("/sign-in"));
+    expect(router.state.location.search).toMatchObject({ redirect: "/chats?tab=inbox" });
+    expect(hasPendingSsoFlow()).toBe(false);
+
+    await userEvent.click(screen.getByRole("button", { name: "Continue with Pocket ID" }));
+    await waitFor(() => expect(openExternal).toHaveBeenCalledTimes(1));
+    expect(flowRedirect()).toBe("/chats?tab=inbox");
+    await act(() => router.navigate({ to: "/auth", search: { code: "desk12345678" }, replace: true }));
+    expect(await screen.findByText("Signed in as Mo Member")).toBeTruthy();
+    expect(router.state.location.href).toBe("/chats?tab=inbox");
+    expect(hasPendingSsoFlow()).toBe(false);
+  });
+
+  it("never carries an unsafe saved page into the sign-in screen", async () => {
+    sessionStorage.setItem("botyard.ssoFlow", JSON.stringify({ verifier: "v".repeat(43), redirect: "https://evil.example/chats", startedAt: Date.now(), server: getApiBaseUrl() }));
+    mockApi({ "GET /api/auth/config": () => config({ oidc: { enabled: true, name: "Pocket ID" } }) });
+    const { router } = renderApp("/auth?authError=sso_cancelled");
+    await waitFor(() => expect(router.state.location.pathname).toBe("/sign-in"));
+    expect(router.state.location.search).toMatchObject({ redirect: "/chats" });
+    expect(JSON.stringify(router.state.location.search)).not.toContain("evil");
+  });
+
+  it("forgets a pending sign-on when this device signs out", async () => {
+    setSessionToken("tok_current");
+    setApiBaseUrl("https://botyard.example.com");
+    mockApi({ "GET /api/auth/config": () => config(), "GET /api/auth/me": () => testMember });
+    renderApp("/chats");
+    expect(await screen.findByText("Signed in as Mo Member")).toBeTruthy();
+    await beginSsoFlow("/chats?tab=inbox");
+    act(() => endSession("signed-out"));
+    expect(await screen.findByLabelText("Email")).toBeTruthy();
+    expect(hasPendingSsoFlow()).toBe(false);
   });
 });
 

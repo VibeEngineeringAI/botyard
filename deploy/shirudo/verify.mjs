@@ -16,6 +16,14 @@ function checkAccess() {
   assert.match(readFileSync("/proc/self/status", "utf8"), /^NoNewPrivs:\s+1$/m);
   const foreign = join(peer, "secret");
   assert.equal(readFileSync(join(own, "secret"), "utf8"), "fixture");
+  // A Chromium upgrade replaces a single-linked disk with a staged file in the same directory.
+  const committed = join(own, "test-disk");
+  const staged = committed + ".chromium-upgrade";
+  writeFileSync(committed, "old");
+  writeFileSync(staged, "upgraded");
+  renameSync(staged, committed);
+  assert.equal(readFileSync(committed, "utf8"), "upgraded");
+  unlinkSync(committed);
   for (const operation of [
     () => readFileSync(foreign),
     () => openSync(foreign, "r+"),

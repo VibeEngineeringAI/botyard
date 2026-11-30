@@ -12,6 +12,7 @@ import {
   cellsFor,
   contextSpread,
   emptyRoute,
+  hasEntry,
   isTiered,
   normalizeTasks,
   policyWarnings,
@@ -73,7 +74,7 @@ export function PolicyMatrix({ tasks, onChange, profiles }: PolicyMatrixProps) {
             <div className="flex flex-col gap-0.5">
               <h3 className="m-0 text-[14px] font-semibold">{TASK_INFO[task].label}</h3>
               <p className="m-0 text-[12.5px] text-subtle">{TASK_INFO[task].description}</p>
-              {!tasks[task] && task !== "chat" && <p className="m-0 mt-1 text-[12px] text-subtle">No models of its own: it uses Chat's.</p>}
+              {!hasEntry(tasks, task) && task !== "chat" && <p className="m-0 mt-1 text-[12px] text-subtle">No models of its own: it uses Chat's.</p>}
             </div>
             <div className={cn("grid grid-cols-1 gap-2", isTiered(task) && "@[640px]:grid-cols-3")}>
               {cellsFor(task).map((tier) => (
@@ -118,20 +119,30 @@ function CellEditor({ task, tier, tasks, profiles, byId, onChange, announce }: C
   const name = cellName(task, tier);
   const resolved = resolveCell(tasks, task, tier, byId);
   const spread = contextSpread(ids, byId);
-  const listRef = useRef<HTMLOListElement>(null);
-  const pendingFocus = useRef<{ id: string; control: "up" | "down" | "remove" } | "add" | null>(null);
+  const sectionRef = useRef<HTMLElement>(null);
+  /**
+   * Where focus goes after a change re-renders the cell: a row's control, or
+   * the picker. The picker is gone once the cell is full or every profile is
+   * listed, and the list is gone once it is empty, so each falls back to the other,
+   * and to the cell itself when neither is left.
+   */
+  const pendingFocus = useRef<{ id: string; control: "up" | "down" | "remove" } | { add: true; id?: string } | null>(null);
 
   useEffect(() => {
     const p = pendingFocus.current;
     if (!p) return;
     pendingFocus.current = null;
-    if (p === "add") {
-      listRef.current?.parentElement?.querySelector<HTMLElement>("[data-control=add] select")?.focus();
+    const section = sectionRef.current;
+    if (!section) return;
+    const picker = () => section.querySelector<HTMLElement>("[data-control=add] select");
+    const row = (id: string | undefined) => (id === undefined ? null : section.querySelector<HTMLElement>(`[data-profile="${CSS.escape(id)}"]`));
+    const btn = (r: HTMLElement | null, c: string) => r?.querySelector<HTMLElement>(`button[data-control="${c}"]:not(:disabled)`);
+    if ("add" in p) {
+      (picker() ?? btn(row(p.id), "remove") ?? section).focus();
       return;
     }
-    const row = listRef.current?.querySelector<HTMLElement>(`[data-profile="${CSS.escape(p.id)}"]`);
-    const btn = (c: string) => row?.querySelector<HTMLElement>(`button[data-control="${c}"]:not(:disabled)`);
-    (btn(p.control) ?? btn(p.control === "up" ? "down" : "up") ?? btn("remove"))?.focus();
+    const r = row(p.id);
+    (btn(r, p.control) ?? btn(r, p.control === "up" ? "down" : "up") ?? btn(r, "remove") ?? picker() ?? section).focus();
   });
 
   const label = (id: string) => byId.get(id)?.label ?? id;
@@ -143,13 +154,13 @@ function CellEditor({ task, tier, tasks, profiles, byId, onChange, announce }: C
   };
   const remove = (i: number) => {
     const next = ids[i + 1] ?? ids[i - 1];
-    pendingFocus.current = next ? { id: next, control: "remove" } : "add";
+    pendingFocus.current = next ? { id: next, control: "remove" } : { add: true };
     onChange(ids.filter((_, j) => j !== i));
     announce(`Removed ${label(ids[i]!)} from ${name}.`);
   };
   const add = (id: string) => {
     if (!id || ids.includes(id) || ids.length >= MAX_PER_CELL) return;
-    pendingFocus.current = "add";
+    pendingFocus.current = { add: true, id };
     onChange([...ids, id]);
     announce(`Added ${label(id)} to ${name}.`);
   };
@@ -163,10 +174,10 @@ function CellEditor({ task, tier, tasks, profiles, byId, onChange, announce }: C
   const toolTask = task === "tool-use";
 
   return (
-    <section aria-label={name} className="flex min-w-0 flex-col gap-1.5 rounded-control border border-line bg-ground p-2">
+    <section ref={sectionRef} tabIndex={-1} aria-label={name} className="flex min-w-0 flex-col gap-1.5 rounded-control border border-line bg-ground p-2">
       {isTiered(task) && <h4 className="m-0 px-1 label-caps">{COMPLEXITY_LABEL[tier]}</h4>}
       {ids.length > 0 && (
-        <ol ref={listRef} aria-label={`${name} models`} className="m-0 flex list-none flex-col gap-1 p-0">
+        <ol aria-label={`${name} models`} className="m-0 flex list-none flex-col gap-1 p-0">
           {ids.map((id, i) => {
             const p = byId.get(id);
             return (
@@ -176,8 +187,8 @@ function CellEditor({ task, tier, tasks, profiles, byId, onChange, announce }: C
                 onKeyDown={onRowKey(i)}
                 className={cn("flex items-center gap-1.5 rounded-control border border-line bg-surface py-1 pl-2 pr-0.5", (!p || !p.enabled) && "text-subtle")}
               >
-                <span className="w-4 shrink-0 text-center font-mono text-[11.5px] text-subtle" aria-hidden="true">
-                  {i + 1}
+                <span className="shrink-0 text-center font-mono text-[11.5px] text-subtle" aria-hidden="true">
+                  {i + 1}/{ids.length}
                 </span>
                 <span className="flex min-w-0 flex-1 flex-col">
                   <span className="truncate text-[13px] font-medium">{p?.label ?? "Missing profile"}</span>
@@ -247,7 +258,7 @@ function EffectiveNote({ task, tier, hasOwn, resolved }: { task: TaskKind; tier:
   if (!resolved.borrowed && resolved.profiles.length > 0) return null;
   let text: string;
   if (resolved.profiles.length === 0) {
-    text = "Nothing in this policy covers it: the bot's pinned model is used, or the built-in demo model.";
+    text = "Nothing in this policy covers it: the bot's pinned model is used. Without one it fails, unless the workspace has no provider of its own yet (then the built-in demo model answers).";
   } else {
     const from = resolved.task !== task ? `Chat · ${COMPLEXITY_LABEL[resolved.tier]}` : COMPLEXITY_LABEL[resolved.tier];
     text = `Uses ${from}: ${resolved.profiles.map((p) => p.label).join(", ")}.`;

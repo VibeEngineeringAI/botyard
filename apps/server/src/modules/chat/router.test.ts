@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { keys, type ModelRef } from "@botyard/core";
 import { lastUserText, readChunks, scripted, startHarness, streamedText, type Harness, type Step } from "./test-helpers.ts";
-import { estimateCharge, REASONING_OUTPUT_FLOOR, type LanguageModelV4 } from "./router.ts";
+import { estimateCharge, estimateTokens, FailoverModel, REASONING_OUTPUT_FLOOR, type CallRecord, type LanguageModelV4 } from "./router.ts";
 
 let h: Harness | undefined;
 afterEach(async () => {
@@ -147,6 +147,20 @@ describe("model routing", () => {
     expect(answer.meta).toMatchObject({ provider: "prv_local", model: "good", fellBack: true, inputTokens: 7, outputTokens: 3 });
   });
 
+  it("answers text turns through xAI's and Google's OpenAI-compatible endpoints", async () => {
+    const http = mockHttp(() => sse("hello"));
+    h = await startHarness({ fetch: http.fetch });
+    await h.addProvider({ id: "prv_xai", kind: "xai" }, "xai-secret");
+    await h.addProvider({ id: "prv_google", kind: "google" }, "g-secret");
+    const grok = await h.addBot("Grok", { routing: { primary: { provider: "prv_xai", model: "grok-5" }, fallbacks: [] } });
+    const gem = await h.addBot("Gem", { routing: { primary: { provider: "prv_google", model: "gemini-3-pro" }, fallbacks: [] } });
+    expect(streamedText(await readChunks(await h.send(await direct(h, grok.id), "hi")))).toBe("hello");
+    expect(streamedText(await readChunks(await h.send(await direct(h, gem.id), "hi")))).toBe("hello");
+    const turns = http.seen.filter((s) => s.body.stream);
+    expect(turns[0]).toMatchObject({ url: "https://api.x.ai/v1/chat/completions", headers: { authorization: "Bearer xai-secret" }, body: { model: "grok-5" } });
+    expect(turns[1]).toMatchObject({ url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", headers: { authorization: "Bearer g-secret" }, body: { model: "gemini-3-pro" } });
+  });
+
   it("does not fail over once content has streamed, and stores what was produced as incomplete", async () => {
     const fallback = scripted([{ text: "should not be used" }]);
     h = await startHarness({ resolveModel: scriptedRouter({ a: scripted([{ partial: "Half an answ", fail: "connection reset" }]), b: fallback }) });
@@ -230,6 +244,9 @@ describe("model routing", () => {
     const title = http.seen.find((s) => !s.body.stream)!;
     expect(title.body).toMatchObject({ store: false, max_output_tokens: REASONING_OUTPUT_FLOOR });
     expect(await h.call("GET", `conversations/${id}`)).toMatchObject({ title: "A short title" });
+    // No price was set anywhere: both calls are charged at OpenAI's published price for the model
+    // ($8 in, $40 out per million), so the bot's daily budget counts them. 7 + 5 tokens in, 3 + 3 out.
+    expect((await h.ctx.docs.get<{ usd: number }>(keys.workspace, `spend#${bot.id}#${new Date(h.clock.time).toISOString().slice(0, 10)}`))?.data.usd).toBeCloseTo((12 * 8 + 6 * 40) / 1_000_000, 10);
   });
 
   it("calls OpenRouter with the bot's routing preferences, records the reported cost and enforces maxDailyUsd", async () => {
@@ -345,7 +362,7 @@ it("records the client id so repeated user messages can be reconciled", async ()
   const bot = await h.addBot("Atlas");
   const id = await direct(h, bot.id);
   await readChunks(await h.send(id, "again"));
-  expect((await h.messages(id))[0]!.parts).toContainEqual({ type: "data-botyard-client-id", data: "client-msg" });
+  expect((await h.messages(id))[0]!.parts).toContainEqual({ type: "data-botyard-client-id", data: "client-msg-1" });
 });
 
 it("falls back if a provider closes the stream before any content", async () => {
@@ -434,4 +451,123 @@ it("prices input read from the provider's cache at the cache rate", () => {
   expect(estimateCharge({ inputPerMTok: 2, outputPerMTok: 10 }, usage)).toBeCloseTo(0.03);
   // 500 fresh at $2, 9000 read at $0.10, 500 written at $2.50, 1000 out at $10.
   expect(estimateCharge({ inputPerMTok: 2, outputPerMTok: 10, cacheReadPerMTok: 0.1, cacheWritePerMTok: 2.5 }, usage)).toBeCloseTo(0.001 + 0.0009 + 0.00125 + 0.01);
+});
+
+describe("FailoverModel within one turn", () => {
+  type Part = Parameters<ReadableStreamDefaultController<unknown>["enqueue"]>[0];
+  const usage = { inputTokens: { total: 5, noCache: 5, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 2, text: 2, reasoning: undefined } };
+  const call = { prompt: [{ role: "user" as const, content: [{ type: "text" as const, text: "hi" }] }] };
+  const candidate = { provider: "prv", model: "m" };
+
+  /** A model whose every stream sends `parts` and then, unless `end`, nothing more. */
+  function model(parts: Part[], end: boolean) {
+    const signals: AbortSignal[] = [];
+    const fake = {
+      specificationVersion: "v4" as const, provider: "fake", modelId: "m", supportedUrls: {},
+      doGenerate: async () => { throw new Error("not used"); },
+      doStream: async (options: { abortSignal?: AbortSignal }) => {
+        signals.push(options.abortSignal!);
+        return { stream: new ReadableStream({ start(c) { for (const p of parts) c.enqueue(p); if (end) c.close(); } }) };
+      },
+    };
+    return { model: fake as unknown as LanguageModelV4, signals };
+  }
+  const answer = (text: string): Part[] => [
+    { type: "stream-start", warnings: [] }, { type: "text-start", id: "1" }, { type: "text-delta", id: "1", delta: text },
+    { type: "text-end", id: "1" }, { type: "finish", usage, finishReason: { unified: "stop", raw: "stop" } },
+  ];
+  async function drain(stream: ReadableStream<any>) {
+    const parts: any[] = [];
+    const reader = stream.getReader();
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) return parts;
+      parts.push(next.value);
+    }
+  }
+
+  it("ends an answer that stops arriving midway with a timeout, and cuts off the provider", async () => {
+    const { model: stalls, signals } = model(answer("Half an ans").slice(0, 3), false);
+    const calls: CallRecord[] = [];
+    const failover = new FailoverModel({
+      task: "chat", initial: [candidate], plan: async () => [candidate], firstChunkTimeoutMs: 1_000, chunkTimeoutMs: 30,
+      resolve: async (ref) => ({ ref, kind: "openai-compatible", model: stalls }), newCallId: () => "dec_1", onCall: (record) => calls.push(record),
+    });
+    const started = performance.now();
+    const parts = await drain((await failover.doStream(call as never)).stream);
+    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(parts.map((p) => p.type)).toEqual(["stream-start", "text-start", "text-delta", "error"]);
+    expect(parts.at(-1).error).toMatchObject({ category: "timeout", message: expect.stringContaining("stopped answering") });
+    expect(signals[0]!.aborted).toBe(true);
+    expect(calls).toEqual([expect.objectContaining({ failedAfterContent: "timeout", attempts: [expect.objectContaining({ ok: false, error: "timeout" })] })]);
+  });
+
+  it("gives a locked model's later step the same deadline to start answering", async () => {
+    const signals: AbortSignal[] = [];
+    let steps = 0;
+    const hangsOnSecondStep = {
+      specificationVersion: "v4" as const, provider: "fake", modelId: "m", supportedUrls: {},
+      doGenerate: async () => { throw new Error("not used"); },
+      doStream: async (options: { abortSignal?: AbortSignal }) => {
+        signals.push(options.abortSignal!);
+        if (++steps === 1) return { stream: new ReadableStream({ start(c) { for (const p of answer("step one")) c.enqueue(p); c.close(); } }) };
+        // Never sends response headers, and ignores the abort.
+        return new Promise<never>(() => {});
+      },
+    } as unknown as LanguageModelV4;
+    const calls: CallRecord[] = [];
+    const failover = new FailoverModel({
+      task: "chat", initial: [candidate], plan: async () => [candidate], firstChunkTimeoutMs: 50, newCallId: () => "dec",
+      resolve: async (ref) => ({ ref, kind: "openai-compatible", model: hangsOnSecondStep }), onCall: (record) => calls.push(record),
+    });
+    expect((await drain((await failover.doStream(call as never)).stream)).map((p) => p.type)).toContain("text-delta");
+    const started = performance.now();
+    await expect(failover.doStream(call as never)).rejects.toMatchObject({ category: "timeout", message: expect.stringContaining("did not start answering") });
+    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(steps).toBe(2);
+    expect(signals[1]!.aborted).toBe(true);
+    expect(calls.at(-1)).toMatchObject({ attempts: [expect.objectContaining({ ok: false, error: "timeout" })] });
+  });
+
+  it("resolves each candidate once per turn, and again only after resolving it failed", async () => {
+    const { model: answers } = model(answer("ok"), true);
+    let resolved = 0;
+    let broken = true;
+    const failover = new FailoverModel({
+      task: "chat", initial: [candidate], plan: async () => [candidate], firstChunkTimeoutMs: 1_000, newCallId: () => "dec",
+      resolve: async (ref) => {
+        resolved++;
+        if (broken) throw new Error("The provider has no API key.");
+        return { ref, kind: "openai-compatible", model: answers };
+      },
+    });
+    await expect(failover.doStream(call as never)).rejects.toThrow("no API key");
+    broken = false;
+    for (let step = 0; step < 3; step++) await drain((await failover.doStream(call as never)).stream);
+    expect(resolved).toBe(2);
+  });
+});
+
+it("estimates tokens exactly as the regular-expression version did", () => {
+  const reference = (text: string) => {
+    let tokens = 0;
+    for (const match of text.matchAll(/[A-Za-z0-9+/=_-]+|\s+|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+|[^]/gu)) {
+      const run = match[0];
+      if (/^\s/u.test(run)) tokens += Math.max(Buffer.byteLength(run) / 6, (run.match(/[\n\t]/g)?.length ?? 0) / 2);
+      else if (/^[A-Za-z0-9+/=_-]/.test(run)) tokens += run.length >= 24 && /[\d+/=_-]|[a-z][A-Z]/.test(run) ? run.length * 0.9 : Math.ceil(run.length / 4);
+      else if (/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(run)) tokens += 2 * [...run].length;
+      else tokens += Math.max(1, Buffer.byteLength(run) * 0.8);
+    }
+    return Math.ceil(tokens);
+  };
+  const samples = [
+    "", "hello world", "  \n\t\n  ", JSON.stringify({ a: [1, 2, 3], b: "x".repeat(40) }), "sk-ABCdefGHIjklMNOpqrSTUvwxYZ0123456789",
+    "camelCaseIdentifierThatIsLong", "手順を確認してください。それから한국어 テキスト", "emoji 🎉👩‍💻 and  nbsp em　ideographic﻿",
+    "lone \ud800 surrogate \udc00 halves", "Привет, мир! Ünïcödé — “quotes”", "a-b_c=d/e+f".repeat(5), "𠀀𠀁 extension B and 𝒜 math",
+  ];
+  let seed = 7;
+  const random = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
+  const alphabet = ["a", "Z", "0", "-", " ", "\n", "\t", "手", "ア", "한", "é", "🎉", " ", " ", "{", "\"", "\ud800", "x", "Y", "/"];
+  for (let i = 0; i < 300; i++) samples.push(Array.from({ length: Math.floor(random() * 80) }, () => alphabet[Math.floor(random() * alphabet.length)]).join(""));
+  for (const sample of samples) expect(estimateTokens(sample), JSON.stringify(sample)).toBe(reference(sample));
 });

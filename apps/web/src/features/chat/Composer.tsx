@@ -1,10 +1,16 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
+import { Link } from "@tanstack/react-router";
+import type { FileUIPart } from "ai";
 import { matchChoice, type ChoiceOption } from "./choices.tsx";
 import { botModel } from "./modelInfo.ts";
 import { steersInGroup, type WhenBusy } from "./steer.ts";
+import { ATTACHMENT_ACCEPT, ATTACHMENT_BUDGET, AttachmentError, budgetUsed, MAX_ATTACHMENTS, MESSAGE_LIMIT_BYTES, messageBytes, readAttachment, sizeLabel, type Attachment } from "./attachments.ts";
 import type { Bot } from "@botyard/core";
+import { getApiBaseUrl } from "../../lib/connection.ts";
+import { useViewer } from "../../lib/viewer.tsx";
 import { cn } from "../../lib/cn.ts";
-import { BotAvatar, Button, Icon, IconButton, Switch } from "../../ui/index.ts";
+import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
+import { BotAvatar, Button, Drawer, Icon, Spinner, Switch } from "../../ui/index.ts";
 
 export interface ComposerSend {
   text: string;
@@ -12,15 +18,30 @@ export interface ComposerSend {
   useComputer?: boolean;
   /** Set when the person asked for the message to wait for the bot's current answer. */
   whenBusy?: WhenBusy;
+  /** Images, PDFs and text files sent with the message, as `data:` URLs. Absent when there are none. */
+  files?: FileUIPart[];
 }
 
 export interface ComposerProps {
+  conversationId?: string;
   /** "Atlas" or "Launch room". */
   targetName: string;
-  /** Bots that can be @mentioned (group chats). Empty for direct chats. */
+  /**
+   * Bots that can be @mentioned. In a group chat, the members: a mention picks who answers.
+   * In a direct chat, the bots this chat's bot may message: a mention asks it to bring that bot in.
+   */
   mentionable: Bot[];
+  /** Every bot, to read which one an @Name means where names overlap ("Ops", "Ops Lead"). Defaults to `mentionable`. */
+  knownBots?: Bot[];
+  /**
+   * A group chat: every @Name in the text is sent as `mentions` and decides who answers.
+   * In a direct chat only bots picked from the list are sent: Botyard passes the message to each
+   * before the chat's bot answers. A typed @Name is left to the bot to judge (it may only be a quote).
+   */
+  group?: boolean;
   /** The answering bot in a direct chat: shows its model and computer toggle. */
   bot?: Bot;
+  mayManageBot?: boolean;
   computerName?: string;
   /**
    * A bot is answering in this conversation, whether or not this tab reads its stream
@@ -39,40 +60,100 @@ export interface ComposerProps {
   choices?: readonly ChoiceOption[] | undefined;
   /** Tells the thread which option the text would pick, so it can light it up. */
   onChoiceMatch?: ((index: number | null) => void) | undefined;
+  /** Optional 1-tap voice call control placed in the composer action bar for thumb reach. */
+  voiceControl?: ReactNode;
 }
 
-/** Bot ids whose `@Name` appears in the text, in the order they first appear. */
+/**
+ * Bot ids whose `@Name` appears in the text, in the order they first appear. Where one name
+ * starts another ("Ops" and "Ops Lead"), the longest one at a spot is the mention (as on the server).
+ */
 export function findMentions(text: string, bots: Bot[]): string[] {
-  return bots
-    .map((b) => ({ id: b.id, at: text.search(new RegExp(`(^|[^\\w])@${b.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i")) }))
-    .filter((m) => m.at >= 0)
-    .sort((x, y) => x.at - y.at)
-    .map((m) => m.id);
-}
-
-const MENTION_QUERY = /(^|\s)@([\w-]*)$/;
-
-/** What happens to a message sent now, while bots are answering. Shown above the box. */
-export function steeringHint(answering: readonly Bot[], group: boolean, mentions: readonly string[], afterAnswer: boolean): string {
-  const first = answering[0]?.name ?? "The bot";
-  if (!group) return afterAnswer ? `${first} is working. It reads your message after its current answer.` : `${first} is working. It reads your message at its next step.`;
-  if (steersInGroup(mentions, answering)) {
-    const name = answering.find((b) => b.id === mentions[0])!.name;
-    return `${name} reads this at its next step.`;
+  const lower = text.toLowerCase();
+  const hits: { id: string; at: number; end: number }[] = [];
+  for (const b of bots) {
+    const needle = `@${b.name.toLowerCase()}`;
+    for (let at = lower.indexOf(needle); at !== -1; at = lower.indexOf(needle, at + 1)) {
+      const before = at === 0 ? "" : lower[at - 1]!;
+      const after = lower[at + needle.length] ?? "";
+      if (!/[\p{L}\p{N}_]/u.test(before) && !/[\p{L}\p{N}_-]/u.test(after)) hits.push({ id: b.id, at, end: at + needle.length });
+    }
   }
-  return `The bots read your message when they have finished answering. Mention only @${first} to reach it now.`;
+  hits.sort((x, y) => x.at - y.at || y.end - x.end);
+  const found: string[] = [];
+  let covered = -1;
+  for (const hit of hits) {
+    if (hit.at < covered) continue;
+    covered = hit.end;
+    if (!found.includes(hit.id)) found.push(hit.id);
+  }
+  return found;
 }
 
-export function Composer({ targetName, mentionable, bot, computerName, busy, answering, onSend, onStop, disabled, choices, onChoiceMatch }: ComposerProps) {
-  const [text, setText] = useState("");
+// The name typed so far after an @. Letters, digits and combining marks in any script, so "@É" (typed
+// precomposed or as E plus an accent, as some input methods send it) still finds "Équipe".
+const MENTION_QUERY = /(^|\s)@([\p{L}\p{M}\p{N}_-]*)$/u;
+const MENTION_TAIL = /@[\p{L}\p{M}\p{N}_-]*$/u;
+/** Compares typed text with bot names whatever form the accents arrived in. */
+const fold = (s: string) => s.normalize("NFC").toLowerCase();
+
+/** Round icon buttons in the composer's toolbar. Their own class list, so nothing fights over the radius. */
+const roundButton =
+  "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border p-0 transition-colors touch-target disabled:cursor-not-allowed disabled:opacity-40";
+
+export function Composer(props: ComposerProps) {
+  if (!props.conversationId) return <ComposerForm {...props} />;
+  return <ConversationComposer {...props} conversationId={props.conversationId} />;
+}
+
+function ConversationComposer(props: ComposerProps & { conversationId: string }) {
+  const { user } = useViewer();
+  const draftKey = "botyard.chat.draft." + JSON.stringify([getApiBaseUrl(), user.id, props.conversationId]);
+  return <ComposerForm key={draftKey} {...props} draftKey={draftKey} />;
+}
+
+function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = false, bot, mayManageBot, computerName, busy, answering, onSend, onStop, disabled, choices, onChoiceMatch, voiceControl }: ComposerProps & { draftKey?: string }) {
+  const [text, setText] = useState(() => {
+    try {
+      return (draftKey && sessionStorage.getItem(draftKey)) || "";
+    } catch {
+      return "";
+    }
+  });
+  useEffect(() => {
+    if (!draftKey) return;
+    try {
+      if (text) sessionStorage.setItem(draftKey, text);
+      else sessionStorage.removeItem(draftKey);
+    } catch {
+      // Storage may be blocked or full. Keep the draft in the mounted composer.
+    }
+  }, [draftKey, text]);
   const [useComputer, setUseComputer] = useState(true);
   const [afterAnswer, setAfterAnswer] = useState(false);
   const [caret, setCaret] = useState(0);
   const [active, setActive] = useState(0);
   const [dismissed, setDismissed] = useState<string | null>(null);
+  /** Bots chosen from the @ list since the last send (direct chats send only these). */
+  const [picked, setPicked] = useState<string[]>([]);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [reading, setReading] = useState(0);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [dragging, setDragging] = useState(false);
   const ref = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (window.matchMedia?.("(pointer: fine)").matches) ref.current?.focus({ preventScroll: true });
+  }, []);
+  const fileInput = useRef<HTMLInputElement>(null);
+  // Files are read one after another, each against what is left of the budget, so the latest list is needed between awaits.
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+  const nextId = useRef(0);
+  // Files are read one at a time, across picks, pastes and drops, so each is measured against what the earlier ones left.
+  const readQueue = useRef<Promise<void>>(Promise.resolve());
   const inputId = useId();
   const listId = useId();
+  const errorId = useId();
 
   // Grow with content up to ~8 lines.
   useLayoutEffect(() => {
@@ -85,32 +166,80 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
   const query = useMemo(() => {
     if (!mentionable.length) return null;
     const m = MENTION_QUERY.exec(text.slice(0, caret));
-    return m ? m[2]!.toLowerCase() : null;
+    return m ? fold(m[2]!) : null;
   }, [text, caret, mentionable.length]);
   const options = useMemo(
-    () => (query === null || dismissed === text ? [] : mentionable.filter((b) => b.name.toLowerCase().startsWith(query))),
+    () => (query === null || dismissed === text ? [] : mentionable.filter((b) => fold(b.name).startsWith(query))),
     [query, mentionable, dismissed, text],
   );
   const open = options.length > 0;
   const activeIndex = Math.min(active, Math.max(0, options.length - 1));
 
   const pick = (b: Bot) => {
-    const before = text.slice(0, caret).replace(/@([\w-]*)$/, `@${b.name} `);
+    setPicked((p) => (p.includes(b.id) ? p : [...p, b.id]));
+    // Spliced rather than String.replace, so a name holding "$&" or "$1" goes in as written.
+    const head = text.slice(0, caret);
+    const before = head.slice(0, MENTION_TAIL.exec(head)?.index ?? head.length) + `@${b.name} `;
     const next = before + text.slice(caret);
     setText(next);
     setActive(0);
-    requestAnimationFrame(() => {
-      ref.current?.focus();
-      ref.current?.setSelectionRange(before.length, before.length);
-      setCaret(before.length);
-    });
+    // Set now so the list closes on this render whatever activated the pick.
+    setCaret(before.length);
+    pendingCaret.current = before.length;
+  };
+  // Put the caret after the picked name before the browser paints the new text. Waiting a frame
+  // would leave the caret at the end, where anything typed in between would land.
+  const pendingCaret = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const at = pendingCaret.current;
+    const el = ref.current;
+    if (at === null || !el) return;
+    pendingCaret.current = null;
+    el.focus();
+    el.setSelectionRange(at, at);
+  });
+
+  const addFiles = (files: readonly File[]) => {
+    if (!files.length || disabled) return;
+    setAttachError(null);
+    setReading((n) => n + files.length);
+    for (const file of files) {
+      readQueue.current = readQueue.current.then(async () => {
+        try {
+          if (attachmentsRef.current.length >= MAX_ATTACHMENTS) {
+            setAttachError(`${file.name} wasn't attached. A message can carry at most ${MAX_ATTACHMENTS} files.`);
+            return;
+          }
+          const added = await readAttachment(file, ATTACHMENT_BUDGET - budgetUsed(attachmentsRef.current), `a${nextId.current++}`);
+          attachmentsRef.current = [...attachmentsRef.current, added];
+          setAttachments(attachmentsRef.current);
+        } catch (error) {
+          setAttachError(error instanceof AttachmentError ? error.message : `${file.name} could not be read.`);
+        } finally {
+          setReading((n) => n - 1);
+        }
+      });
+    }
+  };
+  const removeAttachment = (id: string) => {
+    setAttachError(null);
+    attachmentsRef.current = attachmentsRef.current.filter((a) => a.id !== id);
+    setAttachments(attachmentsRef.current);
+    ref.current?.focus();
   };
 
   const hasComputer = !!bot?.computer.enabled;
   const steering = (answering?.length ?? 0) > 0;
   // A bot that is answering takes the message into its turn, so sending is never held back for it.
-  const canSend = text.trim().length > 0 && !disabled && (steering || !busy);
-  const mentionsNow = useMemo(() => (steering && mentionable.length ? findMentions(text, mentionable) : []), [steering, text, mentionable]);
+  // The server needs words with every message, attachments or not.
+  const canSend = text.trim().length > 0 && reading === 0 && !disabled && (steering || !busy);
+  const mentionsNow = useMemo(() => (steering && group ? findMentions(text, mentionable) : []), [steering, group, text, mentionable]);
+  // Direct chats: picked bots whose @Name is still in the text. Matched against every bot, so a pick
+  // edited into a longer name ("@Ops" to "@Ops Lead") no longer counts.
+  const pickedNow = useMemo(
+    () => (group ? [] : findMentions(text, knownBots ?? mentionable).filter((id) => picked.includes(id))),
+    [group, text, knownBots, mentionable, picked],
+  );
   const matched = choices?.length ? matchChoice(text, choices) : null;
   useEffect(() => {
     onChoiceMatch?.(matched);
@@ -119,19 +248,32 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
 
   const submit = () => {
     if (!canSend) return;
+    // A letter, a number or the start of an option stands for the whole option.
+    const outgoing = matched !== null ? choices![matched]!.label : text.trim();
+    if (messageBytes(outgoing, attachments.map((a) => a.part)) > MESSAGE_LIMIT_BYTES) {
+      setAttachError(attachments.length ? "This message is too long to send with these attachments. Shorten it or remove one." : "This message is too long to send. Shorten it or split it in two.");
+      return;
+    }
     onSend({
-      // A letter, a number or the start of an option stands for the whole option.
-      text: matched !== null ? choices![matched]!.label : text.trim(),
-      mentions: findMentions(text, mentionable),
+      text: outgoing,
+      mentions: group ? findMentions(text, mentionable) : pickedNow,
       useComputer: hasComputer ? useComputer : undefined,
-      ...(steering && afterAnswer ? { whenBusy: "queue" as const } : {}),
+      ...(steering && (afterAnswer || pickedNow.length) ? { whenBusy: "queue" as const } : {}),
+      ...(attachments.length ? { files: attachments.map((a) => a.part) } : {}),
     });
     setText("");
+    setPicked([]);
     setCaret(0);
     setAfterAnswer(false);
+    attachmentsRef.current = [];
+    setAttachments([]);
+    setAttachError(null);
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    // While an input method is composing, Enter, Tab, arrows and Escape belong to its candidate list.
+    // Safari sends the confirming Enter after compositionend, flagged only by keyCode 229.
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (open) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
@@ -150,13 +292,80 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
         return;
       }
     }
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+    // On-screen keyboards have no Shift+Enter, so on touch screens Enter is a new line and the Send button sends.
+    if (e.key === "Enter" && !e.shiftKey && !window.matchMedia?.("(hover: none) and (pointer: coarse)").matches) {
       e.preventDefault();
       submit();
     }
   };
 
+  // A pasted screenshot or file becomes an attachment; pasted text stays text.
+  const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = [...e.clipboardData.files];
+    if (!files.length) return;
+    e.preventDefault();
+    addFiles(files);
+  };
+  const hasFiles = (e: DragEvent) => [...e.dataTransfer.types].includes("Files");
+  const onDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasFiles(e) || disabled) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    setDragging(true);
+  };
+  const onDrop = (e: DragEvent<HTMLDivElement>) => {
+    setDragging(false);
+    if (!hasFiles(e) || disabled) return;
+    e.preventDefault();
+    addFiles([...e.dataTransfer.files]);
+  };
+
   const model = botModel(bot);
+  // The @ hint does not fit on one line on a phone.
+  const roomy = useMediaQuery(BREAKPOINTS.shell);
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const mobileOptions = !roomy && (hasComputer || (steering && !!bot));
+  const steeringBot = group ? answering?.find((b) => b.id === mentionsNow[0]) : answering?.[0];
+  const showHint = steeringBot && !afterAnswer && !pickedNow.length && (!group || steersInGroup(mentionsNow, answering ?? []));
+  const attachmentInput = (
+    <input
+      ref={fileInput}
+      type="file"
+      multiple
+      accept={ATTACHMENT_ACCEPT}
+      tabIndex={-1}
+      aria-hidden="true"
+      className="hidden"
+      onChange={(e) => {
+        const files = [...(e.target.files ?? [])];
+        // Picking the same file again after removing it should still fire a change.
+        e.target.value = "";
+        addFiles(files);
+        setOptionsOpen(false);
+      }}
+    />
+  );
+  const switches = (
+    <>
+      {hasComputer && (
+        <Switch
+          pill={roomy}
+          className="min-w-0 max-w-full"
+          checked={useComputer}
+          onChange={setUseComputer}
+          label={<span className="truncate">Use computer{computerName && <span className="font-mono"> {computerName}</span>}</span>}
+        />
+      )}
+      {steering && bot && <Switch pill={roomy} checked={afterAnswer} onChange={setAfterAnswer} label="After this answer" />}
+    </>
+  );
+  const placeholder = attachments.length
+    ? "Add a message to send with it"
+    : mentionable.length && roomy
+      ? group
+        ? `Message ${targetName} — type @ to mention a bot`
+        : `Message ${targetName} — type @ to bring in another bot`
+      : `Message ${targetName}`;
 
   return (
     <form
@@ -164,14 +373,14 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
         e.preventDefault();
         submit();
       }}
-      className="relative flex flex-col gap-2.5 rounded-panel border border-line bg-surface p-3 max-shell:rounded-none max-shell:border-x-0 max-shell:border-b-0 max-shell:px-3 max-shell:pb-[max(12px,env(safe-area-inset-bottom))] max-shell:pt-2"
+      className="relative flex flex-col gap-1.5 max-shell:px-2.5 max-shell:pb-[max(10px,env(safe-area-inset-bottom))] max-shell:pt-1.5"
     >
       {open && (
         <ul
           id={listId}
           role="listbox"
           aria-label="Mention a bot"
-          className="absolute bottom-full left-3 z-20 mb-1 flex max-h-60 w-64 flex-col overflow-y-auto rounded-panel border border-line bg-surface p-1"
+          className="absolute bottom-full left-3 z-20 mb-1 flex max-h-60 w-64 flex-col overflow-y-auto rounded-[14px] border border-line bg-surface p-1 shadow-lg"
         >
           {options.map((b, i) => (
             <li
@@ -179,12 +388,12 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
               id={`${listId}-${b.id}`}
               role="option"
               aria-selected={i === activeIndex}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                pick(b);
-              }}
+              // Keep focus and the caret in the textarea; the pick happens on click, which every
+              // pointer, screen reader and voice control sends, and which mousedown alone is not.
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => pick(b)}
               onMouseEnter={() => setActive(i)}
-              className={cn("flex cursor-pointer items-center gap-2.5 rounded-control px-2 py-1.5 touch-target", i === activeIndex && "bg-sunken")}
+              className={cn("flex cursor-pointer items-center gap-2.5 rounded-[10px] px-2 py-1.5 touch-target", i === activeIndex && "bg-sunken")}
             >
               <BotAvatar color={b.color} glyph={b.glyph} size="sm" />
               <span className="flex min-w-0 flex-col">
@@ -196,7 +405,7 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
         </ul>
       )}
       {choices?.length ? (
-        <p aria-live="polite" className="m-0 truncate text-[12px] text-subtle">
+        <p aria-live="polite" className="m-0 truncate px-3 text-[12px] text-subtle">
           {matched !== null ? (
             <>
               Enter sends <strong className="font-semibold text-ink">{choices[matched]!.label}</strong>
@@ -206,84 +415,147 @@ export function Composer({ targetName, mentionable, bot, computerName, busy, ans
           )}
         </p>
       ) : null}
-      {steering && (
-        <p role="status" className="m-0 flex items-start gap-1.5 text-[12px] leading-4 text-subtle">
+      {showHint && (
+        <p role="status" className="m-0 flex items-start gap-1.5 px-3 text-[12px] leading-4 text-subtle">
           <Icon.Send size={12} className="mt-0.5 shrink-0" />
-          <span>{steeringHint(answering!, mentionable.length > 0, mentionsNow, afterAnswer)}</span>
+          <span>Guide {steeringBot.name}’s current answer.</span>
         </p>
       )}
-      <label htmlFor={inputId} className="sr-only">
-        Message {targetName}
-      </label>
-      <div className="flex items-end gap-2">
+      <div
+        onDragOver={onDragOver}
+        onDragLeave={() => setDragging(false)}
+        onDrop={onDrop}
+        className={cn(
+          "flex flex-col rounded-[22px] border bg-surface shadow-[0_1px_2px_rgb(0_0_0/0.04),0_4px_16px_-8px_rgb(0_0_0/0.12)] transition-colors focus-within:border-[color-mix(in_srgb,var(--accent)_45%,var(--line))]",
+          dragging ? "border-accent border-dashed" : "border-line",
+        )}
+      >
+        {(attachments.length > 0 || reading > 0) && (
+          <ul aria-label="Attachments" className="m-0 flex list-none gap-2 overflow-x-auto px-3 pt-3 shell:flex-wrap">
+            {attachments.map((a) => (
+              <AttachmentChip key={a.id} attachment={a} onRemove={() => removeAttachment(a.id)} />
+            ))}
+            {reading > 0 && (
+              <li className="flex h-14 shrink-0 items-center gap-2 rounded-[14px] border border-line bg-sunken px-3 text-[12px] text-subtle">
+                <Spinner size={14} /> Reading…
+              </li>
+            )}
+          </ul>
+        )}
+        <label htmlFor={inputId} className="sr-only">
+          Message {targetName}
+        </label>
         <textarea
           ref={ref}
           id={inputId}
-          rows={2}
+          rows={1}
           value={text}
           disabled={disabled}
-          placeholder={mentionable.length ? `Message ${targetName} — type @ to mention a bot` : `Message ${targetName}`}
+          placeholder={placeholder}
           role={mentionable.length ? "combobox" : undefined}
           aria-expanded={mentionable.length ? open : undefined}
           aria-controls={open ? listId : undefined}
           aria-autocomplete={mentionable.length ? "list" : undefined}
           aria-activedescendant={open ? `${listId}-${options[activeIndex]!.id}` : undefined}
+          aria-describedby={attachError ? errorId : undefined}
           onChange={(e) => {
-            setText(e.target.value);
+            const next = e.target.value;
+            setText(next);
             setCaret(e.target.selectionStart);
+            // A pick lasts only while its @Name does: retyping the name later (in a quote, say) is not a pick.
+            if (picked.length) {
+              const still = findMentions(next, knownBots ?? mentionable);
+              setPicked((p) => p.filter((id) => still.includes(id)));
+            }
           }}
           onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
           onKeyDown={onKeyDown}
-          className="max-h-[200px] min-h-11 flex-1 resize-none border-0 bg-transparent py-1 leading-[1.45] outline-offset-4 placeholder:text-subtle max-shell:rounded-panel max-shell:border max-shell:border-line max-shell:bg-sunken max-shell:px-3 max-shell:py-[11px]"
+          onPaste={onPaste}
+          className="block max-h-[200px] min-h-[52px] w-full resize-none border-0 bg-transparent px-4 pb-1 pt-3.5 leading-[1.45] outline-none placeholder:text-subtle max-shell:min-h-11 max-shell:pt-3 max-shell:text-[16px]"
         />
-        <span className="flex gap-2 shell:hidden">
+        <div className="flex min-w-0 items-center gap-1.5 px-2 pb-2 pt-1">
+          <button
+            type="button"
+            aria-label={mobileOptions ? "Message options" : "Attach files"}
+            aria-haspopup={mobileOptions ? "dialog" : undefined}
+            title={mobileOptions ? "Message options" : "Attach images, PDFs or text files"}
+            disabled={disabled}
+            onClick={() => mobileOptions ? setOptionsOpen(true) : fileInput.current?.click()}
+            className={cn(roundButton, "border-transparent bg-transparent text-subtle hover:bg-sunken hover:text-ink")}
+          >
+            <Icon.Plus size={18} />
+          </button>
+          {!mobileOptions && attachmentInput}
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+            {roomy && model && bot && (mayManageBot ? (
+              <Link to="/chats/bots/$botId" params={{ botId: bot.id }} title={`${bot.name}’s details`}
+                className="inline-flex h-[30px] min-w-0 max-w-[260px] items-center rounded-full border border-line px-2.5 font-mono text-[12px] font-medium text-subtle hover:bg-sunken">
+                <span className="truncate">{model}</span>
+              </Link>
+            ) : <span className="truncate font-mono text-[12px] text-subtle">{model}</span>)}
+            {roomy && switches}
+            {group && mentionable.length > 0 && <span className="truncate text-[12px] text-subtle max-shell:hidden">Replies from: {mentionable.map((b) => b.name).join(", ")}</span>}
+          </div>
+          {voiceControl}
           {busy && (
-            <IconButton label="Stop" variant="secondary" size="lg" onClick={onStop}>
-              <Icon.Stop size={18} />
-            </IconButton>
+            <button type="button" aria-label="Stop" title="Stop" onClick={onStop} className={cn(roundButton, "border-line bg-surface text-ink hover:bg-sunken")}>
+              <Icon.Stop size={16} />
+            </button>
           )}
           {(steering || !busy) && (
-            <IconButton label="Send" type="submit" variant="primary" size="lg" disabled={!canSend}>
-              <Icon.Send size={18} />
-            </IconButton>
+            <button type="submit" aria-label="Send" title="Send" disabled={!canSend} className={cn(roundButton, "border-accent bg-accent text-on-accent hover:opacity-90")}>
+              <Icon.Send size={17} className="-rotate-90" />
+            </button>
           )}
-        </span>
+        </div>
       </div>
-      <div className={cn("flex flex-wrap items-center gap-2 max-shell:order-first", !model && !hasComputer && !(steering && bot) && "max-shell:hidden")}>
-        {model && (
-          <span title="Model this bot answers with" className="inline-flex h-[30px] max-w-[260px] items-center truncate rounded-full border border-line bg-surface px-2.5 font-mono text-[12px] font-medium">
-            {model}
-          </span>
-        )}
-        {hasComputer && (
-          <Switch
-            pill
-            checked={useComputer}
-            onChange={setUseComputer}
-            label={
-              <span className="truncate">
-                <span className="max-shell:hidden">Use computer</span>
-                <span className="shell:hidden">Computer</span>
-                {computerName && <span className="font-mono max-shell:hidden"> {computerName}</span>}
-              </span>
-            }
-          />
-        )}
-        {steering && bot && <Switch pill checked={afterAnswer} onChange={setAfterAnswer} label={<span className="truncate">After this answer</span>} />}
-        {!bot && mentionable.length > 0 && <span className="text-[12px] text-subtle max-shell:hidden">Replies from: {mentionable.map((b) => b.name).join(", ")}</span>}
-        <span className="ml-auto flex gap-2 max-shell:hidden">
-          {busy && (
-            <Button icon={<Icon.Stop size={14} />} onClick={onStop}>
-              Stop
-            </Button>
-          )}
-          {(steering || !busy) && (
-            <Button type="submit" variant="primary" disabled={!canSend}>
-              Send
-            </Button>
-          )}
-        </span>
-      </div>
+      {mobileOptions && (
+        <Drawer side="bottom" title="Message options" open={optionsOpen} onClose={() => setOptionsOpen(false)}>
+          <div className="flex flex-col items-start gap-2 p-4">
+            {attachmentInput}
+            <Button icon={<Icon.Plus size={16} />} onClick={() => fileInput.current?.click()}>Attach files</Button>
+            {switches}
+          </div>
+        </Drawer>
+      )}
+      {attachError && (
+        <p id={errorId} role="alert" className="m-0 flex items-start gap-1.5 px-3 text-[12px] leading-4 text-danger">
+          <Icon.Alert size={12} className="mt-0.5 shrink-0" />
+          <span>{attachError}</span>
+        </p>
+      )}
     </form>
+  );
+}
+
+function AttachmentChip({ attachment, onRemove }: { attachment: Attachment; onRemove: () => void }) {
+  const { part, kind } = attachment;
+  const name = part.filename ?? "File";
+  return (
+    <li className="group relative flex h-14 max-w-[220px] shrink-0 items-center gap-2.5 rounded-[14px] border border-line bg-sunken pr-8 text-[12px]">
+      {kind === "image" ? (
+        // A data: URL made on this device from the person's own file: safe to show as is.
+        <img src={part.url} alt="" className="size-14 shrink-0 rounded-l-[13px] object-cover" />
+      ) : (
+        <span className="ml-2.5 flex size-9 shrink-0 items-center justify-center rounded-[10px] bg-surface text-subtle">
+          <Icon.File size={18} />
+        </span>
+      )}
+      <span className="flex min-w-0 flex-col">
+        <span className="truncate font-medium text-ink">{name}</span>
+        <span className="text-subtle">
+          {kind === "pdf" ? "PDF" : kind === "text" ? "Text" : "Image"} · {sizeLabel(part.url.length)}
+        </span>
+      </span>
+      <button
+        type="button"
+        aria-label={`Remove ${name}`}
+        title="Remove"
+        onClick={onRemove}
+        className="absolute right-1.5 top-1.5 inline-flex size-6 cursor-pointer items-center justify-center rounded-full border border-line bg-surface p-0 text-subtle hover:text-ink pointer-coarse:size-8"
+      >
+        <Icon.Close size={12} />
+      </button>
+    </li>
   );
 }

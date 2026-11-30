@@ -1,4 +1,4 @@
-import { fireEvent, screen, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { Bot } from "@botyard/core";
@@ -21,11 +21,106 @@ function show(message: ChatMessage, props: Partial<Parameters<typeof MessageView
 }
 
 describe("MessageView", () => {
+  it("shows a picked bot's reply as a card that links to the bots' conversation", async () => {
+    const note = (data: Record<string, unknown>, text: string): ChatMessage => ({
+      id: "n", role: "system", parts: [{ type: "text", text }, { type: "data-botyard-handoff-result", data }] as unknown as ChatPart[],
+      metadata: { author: { type: "system" }, createdAt: Date.UTC(2026, 10, 25, 10, 42) },
+    });
+    show(note({ for: "m1", botId: "b_juno", ok: true, conversationId: "dm_1" }, "The person picked Juno for their message above, so Botyard passed it on. Juno replied:\n\nStaging is **green**."));
+    const card = await screen.findByRole("region", { name: "Juno replied" });
+    // The reply, not the sentence written for the chat's bot.
+    expect(within(card).getByText("green").getAttribute("data-streamdown")).toBe("strong");
+    expect(card.textContent).not.toContain("Botyard passed it on");
+    expect(within(card).getByRole("link", { name: "Open the bots’ conversation" }).getAttribute("href")).toBe("/chats/dm_1");
+  });
+
+  it("shows a bot being asked while it works on the reply", async () => {
+    show({ id: "n", role: "system", parts: [{ type: "text", text: "Asking Juno…" }, { type: "data-botyard-handoff-result", data: { for: "m1", botId: "b_juno", state: "asking", ok: false } }] as unknown as ChatPart[], metadata: { author: { type: "system" } } });
+    expect((await screen.findByRole("status")).textContent).toContain("Asking Juno…");
+  });
+
+  it("says when a picked bot could not answer", async () => {
+    const text = "Juno could not answer the person's message: Juno is busy answering another message from Atlas. Try again shortly.";
+    show({ id: "n", role: "system", parts: [{ type: "text", text }, { type: "data-botyard-handoff-result", data: { for: "m1", botId: "b_juno", ok: false } }] as unknown as ChatPart[], metadata: { author: { type: "system" } } });
+    const card = await screen.findByRole("region", { name: "Juno could not answer" });
+    expect(card.textContent).toContain("Try again shortly.");
+    expect(within(card).queryByRole("link")).toBeNull();
+  });
+
+  it("links a webhook report to its run inside the app", async () => {
+    const user = userEvent.setup();
+    const { router } = show(botMessage([{ type: "text", text: "Deploy\n\nDone" }, { type: "data-webhook-run", data: { conversationId: "run_1", messageId: "m1" } }]));
+    const link = await screen.findByRole("link", { name: "Open webhook run" });
+    expect(link.getAttribute("href")).toBe("/chats/run_1");
+    await user.click(link);
+    await waitFor(() => expect(router.state.location.pathname).toBe("/chats/run_1"));
+  });
+
   it("shows the bot's name, model slug and markdown text", async () => {
     show(botMessage([{ type: "text", text: "All **three** runs pass." }]));
     const article = await screen.findByRole("article", { name: "Atlas said" });
     expect(within(article).getByText("anthropic/claude-sonnet-5.5")).toBeTruthy();
     expect(within(article).getByText("three").getAttribute("data-streamdown")).toBe("strong");
+  });
+
+  it("opens mobile group metadata in the message actions and keeps pinning available", async () => {
+    const match = window.matchMedia.bind(window);
+    const media = vi.spyOn(window, "matchMedia").mockImplementation((q) => Object.defineProperty(match(q), "matches", { value: false }));
+    try {
+      const pin = vi.fn();
+      show(botMessage([{ type: "text", text: "Done." }], { inputTokens: 2000, outputTokens: 252 }), {
+        showRole: true, turnLabel: "bot turn 1 of 3", onTogglePin: pin,
+      });
+      const actions = await screen.findByRole("button", { name: "Actions for Atlas's message" });
+      expect(screen.queryByText(/2,252 tokens/)).toBeNull();
+      await userEvent.click(actions);
+      const sheet = within(screen.getByRole("dialog", { name: "Message details" }));
+      expect(sheet.getByText("anthropic/claude-sonnet-5.5 · 2,252 tokens")).toBeTruthy();
+      expect(sheet.getByText("Research · bot turn 1 of 3")).toBeTruthy();
+      await userEvent.click(sheet.getByRole("button", { name: "Always keep in the bot's memory" }));
+      expect(pin).toHaveBeenCalledWith({ messageId: "m", pinned: true });
+    } finally {
+      media.mockRestore();
+    }
+  });
+
+  it("links bot-created items to their management pages", async () => {
+    const resources = [
+      { kind: "skill", path: "/marketplace/skill-id" },
+      { kind: "routine", path: "/routines/routine-id" },
+      { kind: "webhook", path: "/webhooks/webhook-id" },
+    ];
+    show(botMessage(resources.map(({ kind }) => ({
+      type: `tool-create_${kind}`, toolCallId: kind, state: "output-available",
+      input: { name: kind }, output: { id: `${kind}-id`, name: `My ${kind}`, created: true },
+    }))));
+    for (const { kind, path } of resources) {
+      expect((await screen.findByRole("link", { name: `My ${kind}` })).getAttribute("href")).toBe(path);
+    }
+  });
+
+  it("shows the full skill instructions and workspace audience before approval", async () => {
+    const instructions = "A".repeat(200) + "END";
+    show(botMessage([{
+      type: "tool-create_skill", toolCallId: "skill", state: "approval-requested",
+      input: { name: "Weekly digest", instructions }, approval: { id: "approval" },
+    }]));
+    expect(await screen.findByText(/everyone in this workspace can read/)).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Skill instructions" }).textContent).toBe(instructions);
+    expect(screen.getByText(/installs the skill on Atlas/)).toBeTruthy();
+  });
+
+  it("shows the prompt, schedule, timezone and first run before a routine starts", async () => {
+    show(botMessage([{
+      type: "tool-create_routine", toolCallId: "schedule", state: "approval-requested",
+      input: { name: "Daily digest", cron: "0 9 * * *", prompt: "Summarize yesterday's tickets." },
+      approval: { id: "approval", requestReason: "If approved now, the first scheduled run is Wednesday at 9:00 AM (UTC)." },
+    }]));
+    expect(await screen.findByText("Atlas wants to start a scheduled routine")).toBeTruthy();
+    expect(screen.getByText("UTC")).toBeTruthy();
+    expect(screen.getByText("0 9 * * *")).toBeTruthy();
+    expect(screen.getByText("Summarize yesterday's tickets.")).toBeTruthy();
+    expect(screen.getByText(/first scheduled run is Wednesday/)).toBeTruthy();
   });
 
   it("renders user text with @mentions highlighted", async () => {
@@ -334,4 +429,52 @@ it("offers image actions for attachments and linked markdown images", async () =
   show(botMessage([{ type: "file", mediaType: "image/png", filename: "Plot", url: PIXEL }, { type: "text", text: `[![Graph](/files/graph.png)](https://example.com/report)` }]));
   expect(await screen.findAllByRole("button", { name: "Copy image" })).toHaveLength(2);
   expect(screen.getAllByRole("button", { name: "Download" })).toHaveLength(2);
+});
+
+it("confirms external markdown links in bot replies and handoff notes before opening them", async () => {
+  const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+  try {
+    const botUrl = "https://docs.example/guide?ref=bot";
+    const first = show(botMessage([{ type: "text", text: `Read [the guide](${botUrl}).` }]));
+    await userEvent.click(await screen.findByRole("button", { name: "the guide" }));
+    expect(openSpy).not.toHaveBeenCalled();
+    const botModal = document.querySelector('[data-streamdown="link-safety-modal"]') as HTMLElement | null;
+    expect(botModal).toBeTruthy();
+    expect(within(botModal!).getByText(botUrl)).toBeTruthy();
+    first.unmount();
+
+    const handoffUrl = "https://status.example/deploy/42";
+    show({
+      id: "n_link",
+      role: "system",
+      parts: [
+        { type: "text", text: `Botyard passed it on. Juno replied:\n\nSee [deploy 42](${handoffUrl}).` },
+        { type: "data-botyard-handoff-result", data: { for: "m1", botId: "b_juno", ok: true } },
+      ] as unknown as ChatPart[],
+      metadata: { author: { type: "system" }, createdAt: Date.UTC(2026, 10, 25, 10, 42) },
+    });
+    await userEvent.click(await screen.findByRole("button", { name: "deploy 42" }));
+    expect(openSpy).not.toHaveBeenCalled();
+    const handoffModal = document.querySelector('[data-streamdown="link-safety-modal"]') as HTMLElement | null;
+    expect(handoffModal).toBeTruthy();
+    expect(within(handoffModal!).getByText(handoffUrl)).toBeTruthy();
+  } finally {
+    openSpy.mockRestore();
+  }
+});
+
+it.each([true, false])("copies only the text parts and reports the clipboard result (success=%s)", async (success) => {
+  const write = vi.spyOn(navigator.clipboard, "writeText");
+  if (success) write.mockResolvedValue(undefined);
+  else write.mockRejectedValue(new Error("Permission denied"));
+  try {
+    show(botMessage([{ type: "text", text: "One" }, { type: "reasoning", text: "internal" }, { type: "text", text: "Two" }]), { onTogglePin: vi.fn() });
+    fireEvent.click(await screen.findByRole("button", { name: "Actions for Atlas's message" }));
+    expect(screen.getByRole("menuitem", { name: "Always keep in the bot's memory" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy text" }));
+    expect(write).toHaveBeenCalledWith("One\nTwo");
+    await screen.findByText(success ? "Text copied." : "Couldn’t copy the text.");
+  } finally {
+    write.mockRestore();
+  }
 });

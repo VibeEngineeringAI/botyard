@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Bot, PublicProvider } from "@botyard/core";
 import { ApiError } from "../../lib/api.ts";
-import { isDirty, newDraft, serverError, toDraft, toInput, toPatch, validate } from "./botForm.ts";
+import { isDirty, newDraft, quickDraftState, readQuickDraft, serverError, toDraft, toInput, toPatch, validate } from "./botForm.ts";
 import { filterModels } from "./ModelCombobox.tsx";
 import { moveItem } from "./RoutingSection.tsx";
 
@@ -37,7 +37,12 @@ describe("bot form model", () => {
     const input = toInput(toDraft(atlas), providers);
     // Instructions are not part of the form: nobody types them.
     const { id: _id, createdAt: _c, updatedAt: _u, instructions: _i, ...rest } = atlas;
-    expect(input).toEqual(rest);
+    expect(input).toEqual({
+      ...rest,
+      connectedBots: [],
+      approvalRules: [],
+      backgroundApprovalProfile: "bot_default",
+    });
     expect(toDraft(atlas).computer.idleMinutes).toBe("1.5");
   });
 
@@ -160,11 +165,57 @@ describe("bot form model", () => {
     expect(serverError(new ApiError(400, "invalid_request", "This bot's computer already has a 4096 MiB disk, and a disk cannot be made smaller. Choose 4096 MiB or more.")).field).toBe("disk");
   });
 
+  it("trims approval rule tool patterns and drops blank rules on save", () => {
+    const d = toDraft(atlas);
+    d.approvalRules = [
+      { id: "r1", tool: "  mcp_github__*  ", scope: "background", action: "ask", condition: { kind: "always" } },
+      { id: "r2", tool: "   ", scope: "all", action: "deny", condition: { kind: "always" } },
+    ];
+    expect(toInput(d, providers).approvalRules).toEqual([
+      { id: "r1", tool: "mcp_github__*", scope: "background", action: "ask", condition: { kind: "always" } },
+    ]);
+  });
+
+  it("round-trips, clears with null, and validates bot voice preferences for both admins and members", () => {
+    const withVoice: Bot = { ...atlas, voice: { name: "coral", instructions: "Keep spoken replies brief." } };
+    const d = toDraft(withVoice);
+    expect(d.voice).toEqual({ name: "coral", instructions: "Keep spoken replies brief." });
+    expect(toInput(d, providers).voice).toEqual({ name: "coral", instructions: "Keep spoken replies brief." });
+
+    // Clearing voice sends `voice: null` even for member creators (models: false).
+    d.voice = { name: "", instructions: "   " };
+    expect(toPatch(withVoice, d, providers)).toEqual({ voice: null });
+    const { routing: _r, ...memberWithVoice } = withVoice;
+    expect(toPatch(memberWithVoice, d, [], { models: false })).toEqual({ voice: null });
+
+    // Validation bounds
+    d.voice = { name: "x".repeat(61), instructions: "y".repeat(1001) };
+    const errs = validate(d, providers);
+    expect(errs["voice.name"]).toMatch(/60/);
+    expect(errs["voice.instructions"]).toMatch(/1,000/);
+  });
+
   it("filters models by every typed word and moves items", () => {
     const models = [{ id: "anthropic/claude-sonnet-5.5", name: "Claude Sonnet" }, { id: "openai/gpt-6-mini" }];
     expect(filterModels(models, "claude son").map((m) => m.id)).toEqual(["anthropic/claude-sonnet-5.5"]);
     expect(filterModels(models, "")).toHaveLength(2);
     expect(moveItem(["a", "b", "c"], 2, 0)).toEqual(["c", "a", "b"]);
     expect(moveItem(["a", "b"], 0, -1)).toEqual(["a", "b"]);
+  });
+});
+
+describe("quick draft history state", () => {
+  it("round-trips only the name, colour and shape", () => {
+    const draft = { ...newDraft(providers, []), name: "Invoice checker", color: "#854FB2", glyph: "hex" as const, role: "Finance" };
+    const state = quickDraftState(draft);
+    expect(state).toEqual({ newBotDraft: { name: "Invoice checker", color: "#854FB2", glyph: "hex" } });
+    expect(readQuickDraft({ ...state, key: "k", __TSR_index: 1 })).toEqual({ name: "Invoice checker", color: "#854FB2", glyph: "hex" });
+  });
+
+  it("ignores missing or unexpected state field by field", () => {
+    for (const nothing of [undefined, null, "x", {}, { key: "k", __TSR_index: 0 }, { newBotDraft: "x" }, { newBotDraft: { color: "#000000", glyph: "star", name: 4 } }]) {
+      expect(readQuickDraft(nothing)).toBeUndefined();
+    }
+    expect(readQuickDraft({ newBotDraft: { name: "x".repeat(60), color: "#854fb2", glyph: "star", role: "kept out" } })).toEqual({ name: "x".repeat(40), color: "#854FB2" });
   });
 });

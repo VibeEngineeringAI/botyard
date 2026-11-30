@@ -10,9 +10,11 @@ import { createAnthropic } from "@ai-sdk/anthropic";
 import { getModelCapabilities as anthropicCapabilities } from "@ai-sdk/anthropic/internal";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import { keys, type Bot, type ComplexityTier, type ModelChoice, type ModelProfile, type ModelRef, type Provider, type TaskKind } from "@botyard/core";
+import { keys, listPrice, tokenCharge, type Bot, type ComplexityTier, type ModelChoice, type ModelProfile, type ModelRef, type Provider, type TaskKind } from "@botyard/core";
+import { providersFor } from "../bots/provider-store.ts";
 import type { AppContext } from "../../context.ts";
 import { DemoModel, type DemoContext } from "./demo.ts";
+import { promptJson } from "./attachmentCost.ts";
 
 export type LanguageModelV4 = Extract<LanguageModel, { specificationVersion: "v4" }>;
 export type CallOptions = Parameters<LanguageModelV4["doStream"]>[0];
@@ -85,9 +87,9 @@ export function memberErrorSentence(category: ErrorCategory | string | undefined
 }
 
 async function loadProvider(ctx: AppContext, id: string): Promise<Provider> {
-  const doc = await ctx.docs.get<Provider>(keys.workspace, keys.provider(id));
-  if (!doc) throw new ModelUnavailableError(`The model provider "${id}" does not exist. Pick another model in the bot's routing.`, { category: "not_configured" });
-  return doc.data;
+  const provider = (await providersFor(ctx)).get(id);
+  if (!provider) throw new ModelUnavailableError(`The model provider "${id}" does not exist. Pick another model in the bot's routing.`, { category: "not_configured" });
+  return provider;
 }
 
 function apiKey(ctx: AppContext, provider: Provider): string | undefined {
@@ -127,6 +129,11 @@ export async function resolveModel(
     ref = { ...ref, supports: profile.supports, price: profile.price, contextTokens: profile.contextTokens, maxOutputTokens: profile.maxOutputTokens };
   }
   const provider = await loadProvider(ctx, ref.provider);
+  // A model without a price of its own is charged at the provider's published price, where one is known.
+  if (!ref.price) {
+    const published = listPrice(provider.kind, ref.model);
+    if (published) ref = { ...ref, price: published };
+  }
   const override = options.resolveModel?.(provider, ref);
   if (override) return { ref, kind: provider.kind, model: override };
   const fetchOption = options.fetch ? { fetch: options.fetch } : {};
@@ -186,6 +193,24 @@ export async function resolveModel(
       });
       return { ref, kind: provider.kind, model: compatible.chatModel(ref.model) as LanguageModelV4 };
     }
+    // xAI and Google both serve OpenAI chat completions, so text turns need no vendor SDK of their own.
+    case "xai":
+    case "google": {
+      const key = apiKey(ctx, provider);
+      if (!key) throw new ModelUnavailableError(`The provider "${provider.name}" has no API key. Add one in Settings.`, { category: "auth" });
+      const baseURL = provider.kind === "xai"
+        ? (provider.baseUrl ?? "https://api.x.ai/v1")
+        : `${(provider.baseUrl ?? "https://generativelanguage.googleapis.com").replace(/\/+$/, "")}/v1beta/openai`;
+      const compatible = createOpenAICompatible({
+        name: provider.id,
+        baseURL,
+        apiKey: key,
+        headers: provider.headers,
+        includeUsage: true,
+        ...fetchOption,
+      });
+      return { ref, kind: provider.kind, model: compatible.chatModel(ref.model) as LanguageModelV4 };
+    }
   }
 }
 
@@ -195,7 +220,7 @@ export async function resolveModel(
  * output). Undefined for providers that have no such thing.
  */
 export async function resolveDecisionModel(ctx: AppContext, ref: ModelRef, options: Pick<RouterOptions, "fetch" | "resolveDecision">): Promise<Experimental_DecisionModel | undefined> {
-  const provider = (await ctx.docs.get<Provider>(keys.workspace, keys.provider(ref.provider)))?.data;
+  const provider = (await providersFor(ctx)).get(ref.provider);
   const override = provider && options.resolveDecision?.(provider, ref);
   if (override) return override;
   const key = provider && apiKey(ctx, provider);
@@ -208,8 +233,7 @@ export async function resolveDecisionModel(ctx: AppContext, ref: ModelRef, optio
 
 /** The kind of provider a ref points at, or undefined when it does not exist. */
 export async function providerKind(ctx: AppContext, ref: ModelRef): Promise<Provider["kind"] | undefined> {
-  const doc = await ctx.docs.get<Provider>(keys.workspace, keys.provider(ref.provider));
-  return doc?.data.kind;
+  return (await providersFor(ctx)).kindOf(ref.provider);
 }
 
 /** A model the router may use, with what is known about it. */
@@ -276,17 +300,68 @@ function abortError(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 }
 
-/** Approximate tokenizer headroom for serialized prompts without a model-specific vocabulary. */
+/** [A-Za-z0-9+/=_-] */
+const isWordCode = (c: number) => (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 43 || c === 47 || c === 61 || c === 95 || c === 45;
+/** Inside a word: a digit or one of +/=_- (what makes a long run look like an id, key or hash). */
+const isMarkCode = (c: number) => (c >= 48 && c <= 57) || c === 43 || c === 47 || c === 61 || c === 95 || c === 45;
+/** What `\s` matches in a Unicode regular expression. */
+const isSpaceCode = (c: number) =>
+  (c >= 9 && c <= 13) || c === 32 || c === 0xa0 || c === 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
+  c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000 || c === 0xfeff;
+const utf8Length = (codePoint: number) => (codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4);
+const CJK_AT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/uy;
+
+/**
+ * Approximate tokenizer headroom for serialized prompts without a model-specific vocabulary.
+ * Runs of ASCII word characters count a quarter token per character (nearly one per character
+ * for long opaque ids, keys and hashes), whitespace a sixth per byte (half per newline or tab),
+ * CJK two per character, and anything else about one per character. One pass, no allocation.
+ */
 export function estimateTokens(text: string): number {
   let tokens = 0;
-  for (const match of text.matchAll(/[A-Za-z0-9+/=_-]+|\s+|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+|[^]/gu)) {
-    const run = match[0];
-    if (/^\s/u.test(run)) tokens += Math.max(Buffer.byteLength(run) / 6, (run.match(/[\n\t]/g)?.length ?? 0) / 2);
-    else if (/^[A-Za-z0-9+/=_-]/.test(run)) {
-      const opaque = run.length >= 24 && /[\d+/=_-]|[a-z][A-Z]/.test(run);
-      tokens += opaque ? run.length * 0.9 : Math.ceil(run.length / 4);
-    } else if (/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(run)) tokens += 2 * [...run].length;
-    else tokens += Math.max(1, Buffer.byteLength(run) * 0.8);
+  const length = text.length;
+  let i = 0;
+  while (i < length) {
+    const code = text.charCodeAt(i);
+    if (isWordCode(code)) {
+      const start = i;
+      let marked = false;
+      let previous = 0;
+      for (; i < length; i++) {
+        const next = text.charCodeAt(i);
+        if (!isWordCode(next)) break;
+        // A lowercase letter followed by an uppercase one (camelCase, base64) also marks it.
+        if (!marked && (isMarkCode(next) || (previous >= 97 && previous <= 122 && next >= 65 && next <= 90))) marked = true;
+        previous = next;
+      }
+      const run = i - start;
+      tokens += run >= 24 && marked ? run * 0.9 : Math.ceil(run / 4);
+      continue;
+    }
+    const codePoint = text.codePointAt(i)!;
+    if (isSpaceCode(codePoint)) {
+      let bytes = 0;
+      let breaks = 0;
+      for (; i < length; i++) {
+        const space = text.charCodeAt(i);
+        if (!isSpaceCode(space)) break;
+        bytes += utf8Length(space);
+        if (space === 10 || space === 9) breaks++;
+      }
+      tokens += Math.max(bytes / 6, breaks / 2);
+      continue;
+    }
+    const width = codePoint > 0xffff ? 2 : 1;
+    if (codePoint >= 0x80) {
+      CJK_AT.lastIndex = i;
+      if (CJK_AT.test(text)) {
+        tokens += 2;
+        i += width;
+        continue;
+      }
+    }
+    tokens += Math.max(1, utf8Length(codePoint) * 0.8);
+    i += width;
   }
   return Math.ceil(tokens);
 }
@@ -303,16 +378,11 @@ export function defaultOutputBudget(window: number): number {
 export const REASONING_OUTPUT_FLOOR = 1024;
 
 /**
- * What a call costs at a profile's rates. Input read from the provider's cache
- * and input written to it have their own rates; each falls back to the plain
- * input rate when the profile has none.
+ * What a call costs at a candidate's price: the profile's own, or the
+ * provider's published one (which may charge more for a long prompt).
  */
 export function estimateCharge(price: NonNullable<ModelProfile["price"]>, tokens: { input: number; cacheRead: number; cacheWrite: number; output: number }): number {
-  const fresh = Math.max(0, tokens.input - tokens.cacheRead - tokens.cacheWrite);
-  return (fresh * price.inputPerMTok
-    + tokens.cacheRead * (price.cacheReadPerMTok ?? price.inputPerMTok)
-    + tokens.cacheWrite * (price.cacheWritePerMTok ?? price.inputPerMTok)
-    + tokens.output * price.outputPerMTok) / 1_000_000;
+  return tokenCharge(price, tokens);
 }
 
 type PromptMessage = CallOptions["prompt"][number];
@@ -390,7 +460,16 @@ function optionsFor(resolved: ResolvedModel, call: CallOptions, inputTokens: num
     throw new ModelUnavailableError("This model does not support the tools in this request.", { category: "bad_request" });
   }
   if (candidate.supports?.images === false && options.prompt.some(m => m.role !== "system" &&
-    m.content.some(p => p.type === "file" && p.mediaType.startsWith("image/")))) {
+    m.content.some(p => {
+      if (p.type === "file" && p.mediaType.startsWith("image/")) return true;
+      if (p.type === "tool-result" && p.output.type === "content") {
+        return p.output.value.some(v =>
+          (v.type === "file" && v.mediaType.startsWith("image/"))
+          || (v as { type?: string }).type === "image-data",
+        );
+      }
+      return false;
+    }))) {
     throw new ModelUnavailableError("This model does not support the image in this request.", { category: "bad_request" });
   }
   if (!candidate.contextTokens) return options;
@@ -427,6 +506,12 @@ export interface FailoverOptions {
   initial: Candidate[];
   resolve: (candidate: Candidate) => Promise<ResolvedModel>;
   firstChunkTimeoutMs: number;
+  /**
+   * How long an answer that has started may go without a chunk before it is ended with a timeout
+   * error. Without it a provider that stops mid-answer holds the turn (its conversation lock and
+   * computer lease) until the turn's own limit. Default 90 seconds.
+   */
+  chunkTimeoutMs?: number;
   newCallId: () => string;
   /** Called once per model call when it has finished (or failed). Must not throw. */
   onCall?: (record: CallRecord) => void;
@@ -458,6 +543,11 @@ export class FailoverModel implements LanguageModelV4 {
   private locked?: { candidate: Candidate; task: TaskKind };
   private readonly options: FailoverOptions;
   private readonly plans = new Map<TaskKind, Promise<Candidate[]>>();
+  /**
+   * Resolved models by candidate, for the steps of this turn: resolving reads the profile and the
+   * provider, decrypts its key and builds a client, none of which changes between steps.
+   */
+  private readonly models = new Map<string, Promise<ResolvedModel>>();
 
   constructor(options: FailoverOptions) {
     if (options.initial.length === 0) throw new Error("FailoverModel needs at least one candidate");
@@ -487,6 +577,20 @@ export class FailoverModel implements LanguageModelV4 {
     return prompt.at(-1)?.role === "tool" ? "tool-use" : "chat";
   }
 
+  private resolve(candidate: Candidate): Promise<ResolvedModel> {
+    const key = JSON.stringify([candidate.provider, candidate.model, candidate.profileId ?? null]);
+    let resolved = this.models.get(key);
+    if (!resolved) {
+      resolved = this.options.resolve(candidate);
+      this.models.set(key, resolved);
+      // A candidate that could not be resolved may be fixed by the next step (a key added meanwhile).
+      resolved.catch(() => {
+        if (this.models.get(key) === resolved) this.models.delete(key);
+      });
+    }
+    return resolved;
+  }
+
   private candidatesFor(task: TaskKind): Promise<Candidate[]> {
     let plan = this.plans.get(task);
     if (!plan) {
@@ -497,7 +601,7 @@ export class FailoverModel implements LanguageModelV4 {
   }
 
   private begin(task: TaskKind, options: CallOptions): CallRecord {
-    const record: CallRecord = { id: this.options.newCallId(), task, attempts: [], inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, contextTokens: estimateTokens(JSON.stringify(options.prompt)) + (options.tools?.length ? estimateTokens(JSON.stringify(options.tools)) : 0) };
+    const record: CallRecord = { id: this.options.newCallId(), task, attempts: [], inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, contextTokens: estimateTokens(promptJson(options.prompt)) + (options.tools?.length ? estimateTokens(JSON.stringify(options.tools)) : 0) };
     this.calls.push(record);
     return record;
   }
@@ -569,7 +673,7 @@ export class FailoverModel implements LanguageModelV4 {
       const { candidate } = this.locked!;
       const started = performance.now();
       try {
-        const resolved = await this.options.resolve(candidate);
+        const resolved = await this.resolve(candidate);
         const result = await generateOnce(resolved.model, optionsFor(resolved, options, record.contextTokens));
         record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
         record.chosen = resolved.ref;
@@ -592,7 +696,7 @@ export class FailoverModel implements LanguageModelV4 {
       }
       const started = performance.now();
       try {
-        const resolved = await this.options.resolve(candidate);
+        const resolved = await this.resolve(candidate);
         const result = await generateOnce(resolved.model, optionsFor(resolved, options, record.contextTokens));
         record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
         this.lock(resolved.ref, task, index, record);
@@ -618,14 +722,34 @@ export class FailoverModel implements LanguageModelV4 {
     if (await this.keepLocked(task)) {
       const { candidate } = this.locked!;
       const started = performance.now();
+      // Its own signal, so a stalled answer can be cut off without aborting the turn.
+      const attempt = new AbortController();
+      const onAbort = () => attempt.abort(options.abortSignal?.reason);
+      if (options.abortSignal?.aborted) onAbort();
+      else options.abortSignal?.addEventListener("abort", onAbort, { once: true });
+      const detach = () => options.abortSignal?.removeEventListener("abort", onAbort);
+      // The same deadline as the candidate loop for the response to start; after that passThrough's chunk timeout applies.
+      const { firstChunkTimeoutMs } = this.options;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timedOut = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const error = new ModelUnavailableError(`It did not start answering within ${Math.round(firstChunkTimeoutMs / 1000)} seconds.`, { category: "timeout" });
+          attempt.abort(error);
+          reject(error);
+        }, firstChunkTimeoutMs);
+      });
+      timedOut.catch(() => {}); // it is only awaited inside the race below
       try {
-        const resolved = await this.options.resolve(candidate);
-        const result = await resolved.model.doStream(optionsFor(resolved, options, record.contextTokens));
+        const resolved = await this.resolve(candidate);
+        const result = await Promise.race([resolved.model.doStream({ ...optionsFor(resolved, options, record.contextTokens), abortSignal: attempt.signal }), timedOut]);
+        clearTimeout(timer);
         record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
         record.chosen = resolved.ref;
         record.chosenIndex = 0;
-        return this.passThrough(record, result, []);
+        return this.passThrough(record, result, [], { cleanup: detach, abort: (reason) => attempt.abort(reason) });
       } catch (error) {
+        clearTimeout(timer);
+        detach();
         this.failed(record, candidate, error, started);
         this.finish(record);
         throw error;
@@ -653,7 +777,7 @@ export class FailoverModel implements LanguageModelV4 {
       timedOut.catch(() => {}); // it is only awaited inside the races below
       let reader: ReadableStreamDefaultReader<StreamPart> | undefined;
       try {
-        const resolved = await this.options.resolve(candidate);
+        const resolved = await this.resolve(candidate);
         const result = await Promise.race([resolved.model.doStream({ ...optionsFor(resolved, options, record.contextTokens), abortSignal: attempt.signal }), timedOut]);
         reader = result.stream.getReader();
         const buffered: StreamPart[] = [];
@@ -669,9 +793,11 @@ export class FailoverModel implements LanguageModelV4 {
         clearTimeout(timer);
         record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
         this.lock(resolved.ref, task, index, record);
-        return this.passThrough(record, { ...result, stream: undefined as never }, buffered, reader, () =>
-          options.abortSignal?.removeEventListener("abort", onAbort),
-        );
+        return this.passThrough(record, { ...result, stream: undefined as never }, buffered, {
+          reader,
+          cleanup: () => options.abortSignal?.removeEventListener("abort", onAbort),
+          abort: (reason) => attempt.abort(reason),
+        });
       } catch (error) {
         clearTimeout(timer);
         options.abortSignal?.removeEventListener("abort", onAbort);
@@ -691,22 +817,24 @@ export class FailoverModel implements LanguageModelV4 {
     record: CallRecord,
     result: StreamResult,
     buffered: StreamPart[],
-    reader: ReadableStreamDefaultReader<StreamPart> = result.stream.getReader(),
-    cleanup: () => void = () => {},
+    hooks: { reader?: ReadableStreamDefaultReader<StreamPart>; cleanup?: () => void; abort?: (reason: unknown) => void } = {},
   ): StreamResult {
+    const reader = hooks.reader ?? result.stream.getReader();
+    const chunkTimeoutMs = this.options.chunkTimeoutMs ?? 90_000;
     let finished = false;
     let reported = false;
     const report = () => {
       if (reported) return;
       reported = true;
-      cleanup();
+      hooks.cleanup?.();
       this.finish(record);
     };
-    let outputEstimate = 0;
+    // Output is estimated only when the provider reports no usage, from text kept until the call finishes.
+    const output: string[] = [];
     const observe = (part: StreamPart) => {
       if (record.chosen?.price) {
-        if (part.type === "text-delta" || part.type === "reasoning-delta") outputEstimate += estimateTokens(part.delta);
-        if (part.type === "tool-call") outputEstimate += estimateTokens(part.toolName + part.input);
+        if (part.type === "text-delta" || part.type === "reasoning-delta") output.push(part.delta);
+        if (part.type === "tool-call") output.push(part.toolName + part.input);
       }
       if (part.type === "finish" || part.type === "error") finished = true;
       if (part.type === "error") {
@@ -714,7 +842,16 @@ export class FailoverModel implements LanguageModelV4 {
         const last = record.attempts.at(-1);
         if (last) Object.assign(last, { ok: false, error: record.failedAfterContent });
       }
-      this.observe(record, part, outputEstimate);
+      const estimate = part.type === "finish" && output.length && part.usage.outputTokens.total === undefined ? estimateTokens(output.join("")) : 0;
+      this.observe(record, part, estimate);
+    };
+    const end = (controller: ReadableStreamDefaultController<StreamPart>, error: unknown) => {
+      if (!finished) {
+        observe({ type: "error", error });
+        controller.enqueue({ type: "error", error });
+      }
+      report();
+      controller.close();
     };
     const stream = new ReadableStream<StreamPart>({
       start(controller) {
@@ -724,16 +861,21 @@ export class FailoverModel implements LanguageModelV4 {
         }
       },
       async pull(controller) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const stalled = new Promise<"stalled">((resolve) => {
+          timer = setTimeout(() => resolve("stalled"), chunkTimeoutMs);
+        });
         try {
-          const next = await reader.read();
+          const next = await Promise.race([reader.read(), stalled]);
+          if (next === "stalled") {
+            const error = new ModelUnavailableError(`It stopped answering for ${Math.round(chunkTimeoutMs / 1000)} seconds.`, { category: "timeout" });
+            hooks.abort?.(error);
+            reader.cancel(error).catch(() => {});
+            end(controller, error);
+            return;
+          }
           if (next.done) {
-            if (!finished) {
-              const error = new ModelUnavailableError("The provider closed the stream before finishing the answer.", { category: "unavailable" });
-              observe({ type: "error", error });
-              controller.enqueue({ type: "error", error });
-            }
-            report();
-            controller.close();
+            end(controller, new ModelUnavailableError("The provider closed the stream before finishing the answer.", { category: "unavailable" }));
             return;
           }
           observe(next.value);
@@ -742,6 +884,8 @@ export class FailoverModel implements LanguageModelV4 {
           observe({ type: "error", error });
           report();
           controller.error(error);
+        } finally {
+          clearTimeout(timer);
         }
       },
       cancel(reason) {

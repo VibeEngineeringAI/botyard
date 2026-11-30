@@ -7,16 +7,21 @@ import { createMemoryHistory, createRootRoute, createRoute, createRouter, Router
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
-import { forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage, type Bot, type Checkpoint, type Conversation, type Message, type PublicUser } from "@botyard/core";
+import type { Bot, Checkpoint, Conversation, ConversationPatch, Message, PublicUser } from "@botyard/core";
+import { forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage } from "@botyard/core/rules";
 import { fixtureBots, fixtureComputers, fixtureConversations, fixtureMessages } from "../../dev/fixtures.ts";
+import { applyEventToCache, resetWorkingBots } from "../../lib/events.ts";
 import { ViewerProvider } from "../../lib/viewer.tsx";
 import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
 import { testAdmin, testMember } from "../../test/viewers.ts";
 import { ToastProvider } from "../../ui/index.ts";
-import { NewChatDialog } from "./NewChatDialog.tsx";
+import { NewGroupDialog } from "./NewGroupDialog.tsx";
 import { ThreadPage } from "./ThreadPage.tsx";
 
-afterEach(resetFetch);
+afterEach(() => {
+  resetFetch();
+  resetWorkingBots();
+});
 
 /** Everything a member must never see. */
 const MODEL_WORDS = [
@@ -62,7 +67,7 @@ const checkpoints: Checkpoint[] = [
 /** What a member gets: `MemberCheckpoint`, without the model or token counts. */
 const memberCheckpoints = checkpoints.map(forMemberCheckpoint);
 
-function serve(viewer: PublicUser, over: Record<string, (b: unknown) => unknown> = {}) {
+function serve(viewer: PublicUser, over: Record<string, (b: unknown, url: URL) => unknown> = {}) {
   const member = viewer.role === "member";
   const bots: Bot[] = member ? fixtureBots.map((b) => forMemberBot(b) as Bot) : fixtureBots;
   const messages = (id: string): Message[] => (fixtureMessages[id] ?? []).map((m) => (member ? forMemberMessage(m) : m));
@@ -85,12 +90,13 @@ function serve(viewer: PublicUser, over: Record<string, (b: unknown) => unknown>
   });
 }
 
-function renderThread(conversationId: string, viewer: PublicUser) {
+/** `staleTime`: the app's own client uses 15s, so a thread reuses what its page prefetched. */
+function renderThread(conversationId: string, viewer: PublicUser, { staleTime = 0 }: { staleTime?: number } = {}) {
   const rootRoute = createRootRoute();
   const thread = createRoute({ getParentRoute: () => rootRoute, path: "/chats/$conversationId", component: ThreadPage });
   const router = createRouter({ routeTree: rootRoute.addChildren([thread]), history: createMemoryHistory({ initialEntries: [`/chats/${conversationId}`] }) });
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime } } });
+  const view = render(
     <QueryClientProvider client={client}>
       <ToastProvider>
         <ViewerProvider user={viewer}>
@@ -99,6 +105,7 @@ function renderThread(conversationId: string, viewer: PublicUser) {
       </ToastProvider>
     </QueryClientProvider>,
   );
+  return Object.assign(view, { client });
 }
 
 const pageText = () => document.body.textContent ?? "";
@@ -125,6 +132,30 @@ describe("a direct chat", () => {
     expect(within(answer).getByText(/anthropic\/claude-sonnet-5\.5 · 2,252 tokens/)).toBeTruthy();
     expect(within(answer).getByTitle(/provider p_or/)).toBeTruthy();
     expect(within(screen.getByRole("banner")).getByText("anthropic/claude-sonnet-5.5")).toBeTruthy();
+  });
+
+  it("shows a single handoff status and keeps delivery timing on the pending message", async () => {
+    serve(testAdmin, {
+      "GET /api/conversations/c_juno": () => fixtureConversations.find((c) => c.id === "c_juno"),
+      "GET /api/conversations/c_juno/turn": () => ({ active: true, botId: "b_juno" }),
+      "GET /api/conversations/c_juno/checkpoints": () => ({ items: [] }),
+      "GET /api/conversations/c_juno/messages": () => ({
+        items: fixtureMessages.c_juno,
+        waiting: [{
+          id: "waiting", conversationId: "c_juno", author: { type: "user" }, role: "user", createdAt: 1, meta: {},
+          parts: [{ type: "text", text: "Use staging." }, { type: "data-botyard-waiting", data: { mode: "queue" } }],
+        }],
+      }),
+    });
+    renderThread("c_juno", testAdmin);
+    await screen.findByText("Guide Juno’s current answer.");
+    expect(screen.getAllByText("Asking Atlas…")).toHaveLength(1);
+    expect(screen.queryByText("Juno is working…")).toBeNull();
+    const form = screen.getByLabelText("Message Juno").closest("form")!;
+    expect(within(form).getByRole("button", { name: "Stop" })).toBeTruthy();
+    const pending = screen.getByText("Use staging.").closest("[data-pending]")!;
+    expect(within(pending as HTMLElement).getByRole("status").textContent).toBe("Juno reads this after its current answer.");
+    expect(screen.getAllByText(/after its current answer/)).toHaveLength(1);
   });
 
   it("marks the newest checkpoint after the last message it covers, and opens the summary and its chain", async () => {
@@ -222,6 +253,142 @@ describe("a direct chat", () => {
     expect(screen.queryByRole("note", { name: "Summary checkpoint" })).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
   });
+
+  /** Serves the chain, answering `?limit=n` with the newest n, and records which reads were made. */
+  function serveChain(items: Checkpoint[], over: Parameters<typeof serve>[1] = {}) {
+    const reads: string[] = [];
+    const api = serve(testAdmin, {
+      "GET /api/conversations/c_atlas/checkpoints": (_b, url) => {
+        const limit = url.searchParams.get("limit");
+        reads.push(limit ? "limit=" + limit : "all");
+        return { items: limit ? items.slice(0, Number(limit)) : items };
+      },
+      ...over,
+    });
+    return { api, reads };
+  }
+
+  it("reads only the newest checkpoint to open the thread, and the chain when its viewer opens", async () => {
+    const { reads } = serveChain(checkpoints);
+    renderThread("c_atlas", testAdmin, { staleTime: 15_000 });
+    const marker = await screen.findByRole("note", { name: "Summary checkpoint" });
+    const articles = screen.getAllByRole("article");
+    expect(articles[1]!.compareDocumentPosition(marker) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    expect(reads).toEqual(["limit=1"]);
+
+    await userEvent.click(within(marker).getByRole("button", { name: "View summary" }));
+    const drawer = await screen.findByRole("dialog", { name: "What the bot remembers" });
+    // The newest summary shows at once; the earlier one arrives with the chain.
+    expect(within(drawer).getByText("Atlas verified the retry fix: three green runs.")).toBeTruthy();
+    const chain = within(drawer).getByRole("list", { name: /Summary checkpoints/ });
+    await waitFor(() => expect(within(chain).getAllByRole("listitem")).toHaveLength(2));
+    expect(within(drawer).queryByRole("status")).toBeNull();
+    expect(reads).toEqual(["limit=1", "all"]);
+  });
+
+  it("does not read a chain when the newest checkpoint is the first", async () => {
+    const { reads } = serveChain([{ ...checkpoints[0]!, previousId: undefined }]);
+    renderThread("c_atlas", testAdmin, { staleTime: 15_000 });
+    await userEvent.click(within(await screen.findByRole("note", { name: "Summary checkpoint" })).getByRole("button", { name: "View summary" }));
+    const drawer = await screen.findByRole("dialog", { name: "What the bot remembers" });
+    expect(within(within(drawer).getByRole("list", { name: /Summary checkpoints/ })).getAllByRole("listitem")).toHaveLength(1);
+    expect(within(drawer).queryByRole("alert")).toBeNull();
+    expect(within(drawer).queryByRole("status")).toBeNull();
+    expect(reads).toEqual(["limit=1"]);
+  });
+
+  it("says when earlier summaries could not be loaded, rather than showing none, and retries", async () => {
+    let failing = true;
+    const reads: string[] = [];
+    serve(testAdmin, {
+      "GET /api/conversations/c_atlas/checkpoints": (_b, url) => {
+        const limit = url.searchParams.get("limit");
+        reads.push(limit ? "limit=" + limit : "all");
+        if (limit) return { items: checkpoints.slice(0, 1) };
+        return failing ? apiError(503, "unavailable", "The server is busy. Try again in a moment.") : { items: checkpoints };
+      },
+    });
+    renderThread("c_atlas", testAdmin);
+    await userEvent.click(within(await screen.findByRole("note", { name: "Summary checkpoint" })).getByRole("button", { name: "View summary" }));
+    const drawer = await screen.findByRole("dialog", { name: "What the bot remembers" });
+    const alert = await within(drawer).findByRole("alert");
+    expect(alert.textContent).toContain("Earlier summaries couldn't be loaded.");
+    // The summary in use stays readable.
+    expect(within(drawer).getByText("Atlas verified the retry fix: three green runs.")).toBeTruthy();
+    failing = false;
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    const chain = within(drawer).getByRole("list", { name: /Summary checkpoints/ });
+    await waitFor(() => expect(within(chain).getAllByRole("listitem")).toHaveLength(2));
+    expect(within(drawer).queryByRole("alert")).toBeNull();
+  });
+
+  it.each([
+    ["is gone", () => apiError(404, "not_found", "Conversation not found.")],
+    ["lacks the summary in use", () => ({ items: checkpoints.slice(1) })],
+  ])("treats a chain that %s as unavailable, not empty", async (_case, all) => {
+    serve(testAdmin, {
+      "GET /api/conversations/c_atlas/checkpoints": (_b, url) => (url.searchParams.get("limit") ? { items: checkpoints.slice(0, 1) } : all()),
+    });
+    renderThread("c_atlas", testAdmin);
+    await userEvent.click(within(await screen.findByRole("note", { name: "Summary checkpoint" })).getByRole("button", { name: "View summary" }));
+    const drawer = await screen.findByRole("dialog", { name: "What the bot remembers" });
+    expect((await within(drawer).findByRole("alert")).textContent).toContain("Earlier summaries couldn't be loaded.");
+    expect(within(within(drawer).getByRole("list", { name: /Summary checkpoints/ })).getAllByRole("listitem")).toHaveLength(1);
+  });
+
+  it("marks a summarised chat whose newest checkpoint could not be read, and retries", async () => {
+    let failing = true;
+    const conversation = { ...fixtureConversations.find((c) => c.id === "c_atlas")!, latestCheckpointId: "cp2" };
+    serve(testAdmin, {
+      "GET /api/conversations/c_atlas": () => conversation,
+      "GET /api/conversations/c_atlas/checkpoints": () => (failing ? apiError(503, "unavailable", "The server is busy.") : { items: checkpoints.slice(0, 1) }),
+    });
+    renderThread("c_atlas", testAdmin);
+    const marker = await screen.findByRole("note", { name: "Summary checkpoint" });
+    expect(marker.textContent).toContain("the summary couldn't be loaded");
+    expect(screen.getAllByRole("article")[0]!.compareDocumentPosition(marker) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    failing = false;
+    await userEvent.click(within(marker).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(screen.getByRole("note", { name: "Summary checkpoint" }).textContent).toContain("Nothing was removed."));
+    expect(screen.getByRole("note", { name: "Summary checkpoint" }).textContent).not.toContain("couldn't");
+    expect(within(screen.getByRole("note", { name: "Summary checkpoint" })).getByRole("button", { name: "View summary" })).toBeTruthy();
+  });
+
+  it("shows no marker when the read fails for a chat that was never summarised", async () => {
+    serve(testAdmin, { "GET /api/conversations/c_atlas/checkpoints": () => apiError(503, "unavailable", "The server is busy.") });
+    renderThread("c_atlas", testAdmin);
+    await screen.findAllByRole("article");
+    await waitFor(() => expect(screen.queryByRole("note", { name: "Summary checkpoint" })).toBeNull());
+  });
+
+  it("moves the marker as soon as a new checkpoint is made, by request or by event", async () => {
+    let items: Checkpoint[] = [];
+    serve(testAdmin, {
+      "GET /api/conversations/c_atlas/checkpoints": (_b, url) => ({ items: url.searchParams.get("limit") ? items.slice(0, 1) : items }),
+      "POST /api/conversations/c_atlas/compact": () => {
+        items = [{ ...checkpoints[1]!, previousId: undefined }];
+        return items[0];
+      },
+    });
+    const { client } = renderThread("c_atlas", testAdmin);
+    await screen.findAllByRole("article");
+    expect(screen.queryByRole("note", { name: "Summary checkpoint" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Chat options" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Summarise older messages now" }));
+    // Right after your first message (m1), so before Atlas's first answer.
+    const first = await screen.findByRole("note", { name: "Summary checkpoint" });
+    expect(first.compareDocumentPosition(screen.getAllByRole("article")[0]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    items = checkpoints;
+    applyEventToCache(client, { type: "checkpoint.created", conversationId: "c_atlas", checkpointId: "cp2" });
+    await waitFor(() => {
+      const marker = screen.getByRole("note", { name: "Summary checkpoint" });
+      // After m2, between Atlas's two answers.
+      const articles = screen.getAllByRole("article");
+      expect(articles[0]!.compareDocumentPosition(marker) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(marker.compareDocumentPosition(articles[1]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+  });
 });
 
 describe("a group chat", () => {
@@ -274,9 +441,9 @@ describe("a group chat", () => {
   });
 });
 
-describe("new chat dialog", () => {
+describe("new group dialog", () => {
   function renderDialog(viewer: PublicUser) {
-    const rootRoute = createRootRoute({ component: () => <NewChatDialog open onClose={() => {}} /> });
+    const rootRoute = createRootRoute({ component: () => <NewGroupDialog open onClose={() => {}} /> });
     const router = createRouter({ routeTree: rootRoute, history: createMemoryHistory({ initialEntries: ["/"] }) });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     return render(
@@ -295,7 +462,6 @@ describe("new chat dialog", () => {
     renderDialog(testMember);
     await screen.findByText("Atlas");
     for (const word of MODEL_WORDS) expect(pageText().toLowerCase()).not.toContain(word.toLowerCase());
-    await userEvent.click(screen.getByRole("radio", { name: "Group" }));
     await userEvent.click(screen.getByRole("checkbox", { name: /Atlas/ }));
     await userEvent.click(screen.getByRole("checkbox", { name: /Juno/ }));
     await userEvent.type(screen.getByLabelText("Add people by email"), "Sam@Example.com, kit@example.com");
@@ -311,7 +477,6 @@ describe("new chat dialog", () => {
     const api = serve(testAdmin, { "POST /api/conversations": (b) => ({ ...fixtureConversations[4]!, ...(b as object), id: "g_new" }) });
     renderDialog(testAdmin);
     expect(await screen.findAllByText("anthropic/claude-sonnet-5.5")).toBeTruthy();
-    await userEvent.click(screen.getByRole("radio", { name: "Group" }));
     await userEvent.click(screen.getByRole("checkbox", { name: /Atlas/ }));
     await userEvent.click(screen.getByRole("checkbox", { name: /Juno/ }));
     await userEvent.click(await screen.findByRole("checkbox", { name: /Mo Member/ }));
@@ -324,8 +489,7 @@ describe("new chat dialog", () => {
   it("names each address the server could not find", async () => {
     serve(testMember, { "POST /api/conversations": () => apiError(400, "unknown_member", "No account uses kit@example.com.") });
     renderDialog(testMember);
-    await userEvent.click(await screen.findByRole("radio", { name: "Group" }));
-    await userEvent.click(screen.getByRole("checkbox", { name: /Atlas/ }));
+    await userEvent.click(await screen.findByRole("checkbox", { name: /Atlas/ }));
     await userEvent.click(screen.getByRole("checkbox", { name: /Juno/ }));
     await userEvent.type(screen.getByLabelText("Add people by email"), "sam@example.com, kit@example.com");
     await userEvent.click(screen.getByRole("button", { name: "Create group" }));
@@ -340,8 +504,8 @@ describe("adding people to a group", () => {
   it("lets the group's owner add people by email and shows unknown addresses", async () => {
     let attempt = 0;
     const api = serve(testAdmin, {
-      "PATCH /api/conversations/g_launch": (b) =>
-        attempt++ === 0 ? apiError(400, "unknown_member", "No account uses nobody@example.com.") : { ...fixtureConversations.find((c) => c.id === "g_launch")!, ownerId: testAdmin.id, memberIds: [testMember.id, "u_sam", "u_kit"], ...(b as object) },
+      "PATCH /api/conversations/g_launch": () =>
+        attempt++ === 0 ? apiError(400, "unknown_member", "No account uses nobody@example.com.") : { ...fixtureConversations.find((c) => c.id === "g_launch")!, ownerId: testAdmin.id, memberIds: [testMember.id, "u_sam", "u_kit"] },
     });
     renderThread("g_launch", testAdmin);
     const header = await screen.findByRole("banner");
@@ -356,7 +520,150 @@ describe("adding people to a group", () => {
     await userEvent.type(field, "kit@example.com");
     await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
     expect(await screen.findByText("Added kit@example.com.")).toBeTruthy();
-    expect(api.writes().map((w) => w.body)).toEqual([{ memberEmails: ["nobody@example.com"] }, { memberEmails: ["kit@example.com"] }]);
+    // Only the new addresses: the server adds them to the list as it has it when saving.
+    expect(api.writes().map((w) => w.body)).toEqual([{ addMemberEmails: ["nobody@example.com"] }, { addMemberEmails: ["kit@example.com"] }]);
+  });
+
+  const group = () => fixtureConversations.find((c) => c.id === "g_launch")!;
+  const openMembers = async () => {
+    const header = await screen.findByRole("banner");
+    await userEvent.click(within(header).getByRole("button", { name: "Members" }));
+    return screen.findByRole("dialog", { name: "Members" });
+  };
+
+  it("does not bring back someone who leaves while the addition is being saved", async () => {
+    // The page shows Mo and Sam. Once Add is pressed, Sam leaves right after the panel reads the list, before
+    // the save lands. The mock keeps the list the way the server does (PROTOCOL.md): `memberIds`/`memberEmails`
+    // replace it, `addMemberEmails` adds to it as it is then.
+    let roster = [testMember.id, "u_sam"];
+    let saving = false;
+    const idOf = (emails: string[] = []) => emails.map((email) => (email === "kit@example.com" ? "u_kit" : `u_${email}`));
+    const api = serve(testAdmin, {
+      "GET /api/conversations/g_launch": () => {
+        const read = { ...group(), ownerId: testAdmin.id, memberIds: [...roster] };
+        if (saving) roster = roster.filter((id) => id !== "u_sam");
+        return read;
+      },
+      "PATCH /api/conversations/g_launch": (b) => {
+        const patch = b as ConversationPatch;
+        if (patch.memberIds || patch.memberEmails) roster = [...(patch.memberIds ?? []), ...idOf(patch.memberEmails)];
+        for (const id of idOf(patch.addMemberEmails)) if (!roster.includes(id)) roster = [...roster, id];
+        return { ...group(), ownerId: testAdmin.id, memberIds: [...roster] };
+      },
+    });
+    renderThread("g_launch", testAdmin);
+    const drawer = await openMembers();
+    await userEvent.type(within(drawer).getByLabelText("Add people by email"), "kit@example.com");
+    saving = true;
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    expect(await screen.findByText("Added kit@example.com.")).toBeTruthy();
+    expect(roster).toEqual([testMember.id, "u_kit"]);
+    expect(api.writes().map((w) => w.body)).toEqual([{ addMemberEmails: ["kit@example.com"] }]);
+    expect((within(drawer).getByLabelText("Add people by email") as HTMLInputElement).value).toBe("");
+  });
+
+  it("leaves the address in the field when saving fails, and saves it on retry", async () => {
+    let attempt = 0;
+    const api = serve(testAdmin, {
+      "PATCH /api/conversations/g_launch": () =>
+        attempt++ === 0 ? apiError(503, "unavailable", "The server is busy. Try again.") : { ...group(), ownerId: testAdmin.id, memberIds: [testMember.id, "u_sam", "u_kit"] },
+    });
+    renderThread("g_launch", testAdmin);
+    const drawer = await openMembers();
+    const field = within(drawer).getByLabelText("Add people by email") as HTMLInputElement;
+    await userEvent.type(field, "kit@example.com");
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    expect((await within(drawer).findByRole("alert")).textContent).toContain("The server is busy. Try again.");
+    expect(field.value).toBe("kit@example.com");
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    expect(await screen.findByText("Added kit@example.com.")).toBeTruthy();
+    expect(field.value).toBe("");
+    expect(api.writes().map((w) => w.body)).toEqual([{ addMemberEmails: ["kit@example.com"] }, { addMemberEmails: ["kit@example.com"] }]);
+  });
+
+  it("sends nothing for the owner's own address", async () => {
+    const api = serve(testAdmin);
+    renderThread("g_launch", testAdmin);
+    const drawer = await openMembers();
+    await userEvent.type(within(drawer).getByLabelText("Add people by email"), "Admin@Example.com");
+    expect(within(drawer).getByText("You started this chat, so you're already in it.")).toBeTruthy();
+    expect((within(drawer).getByRole("button", { name: "Add" }) as HTMLButtonElement).disabled).toBe(true);
+    await userEvent.type(within(drawer).getByLabelText("Add people by email"), "{Enter}");
+    expect(api.writes()).toEqual([]);
+  });
+
+  it("counts only the people who were not there yet", async () => {
+    serve(testAdmin, { "PATCH /api/conversations/g_launch": () => ({ ...group(), ownerId: testAdmin.id, memberIds: [testMember.id, "u_sam", "u_kit"] }) });
+    renderThread("g_launch", testAdmin);
+    const drawer = await openMembers();
+    await userEvent.type(within(drawer).getByLabelText("Add people by email"), "kit@example.com, mo@example.com");
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    expect(await screen.findByText("Added 1 person. The rest were already in this chat.")).toBeTruthy();
+  });
+
+  it("saves one addition at a time and keeps what was typed meanwhile", async () => {
+    let release!: () => void;
+    const saved = new Promise<void>((resolve) => (release = resolve));
+    const api = serve(testAdmin, {
+      "PATCH /api/conversations/g_launch": async () => (await saved, { ...group(), ownerId: testAdmin.id, memberIds: [testMember.id, "u_sam", "u_kit"] }),
+    });
+    renderThread("g_launch", testAdmin);
+    const drawer = await openMembers();
+    const field = within(drawer).getByLabelText("Add people by email") as HTMLInputElement;
+    await userEvent.type(field, "kit@example.com");
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(api.writes()).toHaveLength(1));
+    await userEvent.type(field, ", lee@example.com{Enter}");
+    expect(api.writes()).toHaveLength(1);
+    release();
+    expect(await screen.findByText("Added kit@example.com.")).toBeTruthy();
+    expect(field.value).toBe("kit@example.com, lee@example.com");
+  });
+
+  it("names what is not an email address and sends nothing until it is fixed", async () => {
+    const api = serve(testAdmin, { "PATCH /api/conversations/g_launch": () => ({ ...group(), ownerId: testAdmin.id, memberIds: [testMember.id, "u_sam", "u_kit"] }) });
+    renderThread("g_launch", testAdmin);
+    const drawer = await openMembers();
+    const field = within(drawer).getByLabelText("Add people by email") as HTMLInputElement;
+    await userEvent.type(field, "sam.example.com, kit@example.com");
+    const problem = "“sam.example.com” is not an email address. Fix or remove it.";
+    expect(within(drawer).queryByText(problem)).toBeNull();
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    expect(within(drawer).getByText(problem)).toBeTruthy();
+    expect(field.getAttribute("aria-invalid")).toBe("true");
+    expect(document.activeElement).toBe(field);
+    await userEvent.type(field, "{Enter}");
+    expect(api.writes()).toEqual([]);
+    await userEvent.clear(field);
+    await userEvent.type(field, "kit@example.com{Enter}");
+    expect(await screen.findByText("Added kit@example.com.")).toBeTruthy();
+    expect(api.writes().map((w) => w.body)).toEqual([{ addMemberEmails: ["kit@example.com"] }]);
+  });
+
+  it("refuses an address the server would refuse, and sends a named address as the address alone", async () => {
+    const api = serve(testAdmin, { "PATCH /api/conversations/g_launch": () => ({ ...group(), ownerId: testAdmin.id, memberIds: [testMember.id, "u_sam", "u_kit"] }) });
+    renderThread("g_launch", testAdmin);
+    const drawer = await openMembers();
+    const field = within(drawer).getByLabelText("Add people by email") as HTMLInputElement;
+    await userEvent.type(field, "a@b");
+    await userEvent.tab();
+    expect(within(drawer).getByText("“a@b” is not an email address. Fix or remove it.")).toBeTruthy();
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    expect(api.writes()).toEqual([]);
+    await userEvent.clear(field);
+    await userEvent.type(field, "Kit Lane <kit@example.com>");
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    expect(await screen.findByText("Added kit@example.com.")).toBeTruthy();
+    expect(api.writes().map((w) => w.body)).toEqual([{ addMemberEmails: ["kit@example.com"] }]);
+  });
+
+  it("says so when the person is already in the chat", async () => {
+    serve(testAdmin, { "PATCH /api/conversations/g_launch": () => ({ ...group(), ownerId: testAdmin.id, memberIds: [testMember.id, "u_sam"] }) });
+    renderThread("g_launch", testAdmin);
+    const drawer = await openMembers();
+    await userEvent.type(within(drawer).getByLabelText("Add people by email"), "mo@example.com");
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    expect(await screen.findByText("mo@example.com is already in this chat.")).toBeTruthy();
   });
 
   it("is not offered to someone who did not start the group", async () => {
@@ -366,5 +673,32 @@ describe("adding people to a group", () => {
     await userEvent.click(within(header).getByRole("button", { name: "Members" }));
     const drawer = await screen.findByRole("dialog", { name: "Members" });
     expect(within(drawer).queryByLabelText("Add people by email")).toBeNull();
+  });});
+
+describe("leaving a group", () => {
+  const openMembers = async () => {
+    const header = await screen.findByRole("banner");
+    await userEvent.click(within(header).getByRole("button", { name: "Members" }));
+    return screen.findByRole("dialog", { name: "Members" });
+  };
+
+  it("lets a member leave after confirming", async () => {
+    const api = serve(testMember, { "POST /api/conversations/g_launch/leave": () => ({ ok: true }) });
+    renderThread("g_launch", testMember);
+    const drawer = await openMembers();
+    await userEvent.click(within(drawer).getByRole("button", { name: "Leave group" }));
+    expect(api.writes()).toEqual([]);
+    await userEvent.click(within(drawer).getByRole("button", { name: "Cancel" }));
+    await userEvent.click(within(drawer).getByRole("button", { name: "Leave group" }));
+    await userEvent.click(within(drawer).getByRole("button", { name: "Leave" }));
+    expect(await screen.findByText("You left the group.")).toBeTruthy();
+    expect(api.writes().map((w) => `${w.method} ${w.path}`)).toEqual(["POST /api/conversations/g_launch/leave"]);
+  });
+
+  it("is not offered to the person who started the group", async () => {
+    serve(testAdmin);
+    renderThread("g_launch", testAdmin);
+    const drawer = await openMembers();
+    expect(within(drawer).queryByRole("button", { name: "Leave group" })).toBeNull();
   });
 });

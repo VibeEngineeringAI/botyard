@@ -1,8 +1,11 @@
-import { ConditionFailedError, keys, newId, type Checkpoint, type CompactOptions } from "@botyard/core";
+import { ConditionFailedError, keys, newId, type Checkpoint, type CompactOptions, type Conversation } from "@botyard/core";
 import { HttpError, need, type AppContext } from "../../context.ts";
 import { acquire } from "./lease.ts";
 import { context, conversationDoc, messages } from "./store.ts";
 import { chooseCut, contextTokens, entryFor, summaryBudget, safeCuts, speakerNames, summarize } from "./summary.ts";
+
+const RETRY = keys.compactionRetry;
+const MAX_DELAY = 15 * 60_000;
 
 type Options = CompactOptions & { reason: Checkpoint["reason"]; force?: boolean; signal?: AbortSignal };
 
@@ -12,7 +15,14 @@ export async function compact(ctx: AppContext, id: string, options: Options, inv
     if (typeof invocation === "string") throw new HttpError(409, "busy", "A compaction is already running for this conversation.");
     return null;
   }
+  const pk = keys.messages(id);
+  let delay = 0;
   try {
+    const retry = await ctx.docs.get<{ retryAt: number; delay: number }>(pk, RETRY);
+    if (retry) {
+      if (typeof invocation !== "string" && ctx.now() < retry.data.retryAt) return null;
+      delay = retry.data.delay;
+    }
     const doc = await conversationDoc(ctx, id);
     if (typeof invocation === "object" && invocation.expectedPointer !== (doc.data.latestCheckpointId ?? null)) return null;
     const history = await context(ctx, doc.data);
@@ -47,7 +57,6 @@ export async function compact(ctx: AppContext, id: string, options: Options, inv
       ...(previous && { previousId: previous.id }), summary: generated.text, model: generated.choice,
       tokensBefore: before, tokensAfter: estimate(generated.text, [...pinned, ...history.messages.slice(rebuilding ? 0 : count)]),
     };
-    const pk = keys.messages(id);
     try {
       await ctx.docs.transact(pk, [
         { type: "check", sk: lease.holder, condition: "exists" },
@@ -57,18 +66,58 @@ export async function compact(ctx: AppContext, id: string, options: Options, inv
       if (error instanceof ConditionFailedError) return null;
       throw error;
     }
-    try {
-      await ctx.docs.put(doc.pk, doc.sk, { ...doc.data, latestCheckpointId: item.id }, {
-        condition: { version: doc.version }, expiresAt: doc.expiresAt,
-      });
-    } catch (error) {
-      // Only a definite CAS failure proves this checkpoint was never linked.
-      if (!(error instanceof ConditionFailedError)) throw error;
+    const MAX_LINK_RETRIES = 5;
+    const expectedPointer = doc.data.latestCheckpointId;
+    let linked = false;
+    let current = doc;
+    for (let attempt = 0; attempt <= MAX_LINK_RETRIES; attempt++) {
+      if (attempt > 0) {
+        if (lease.signal.aborted) break;
+        const latest = await ctx.docs.get<Conversation>(doc.pk, doc.sk);
+        if (!latest || latest.data.latestCheckpointId !== expectedPointer) break;
+        current = latest;
+      }
+      try {
+        await ctx.docs.put(current.pk, current.sk, { ...current.data, latestCheckpointId: item.id }, {
+          condition: { version: current.version }, expiresAt: current.expiresAt,
+        });
+        linked = true;
+        break;
+      } catch (error) {
+        // Only a definite CAS failure proves this checkpoint was not linked by this attempt.
+        if (!(error instanceof ConditionFailedError)) throw error;
+      }
+    }
+    if (!linked) {
       await ctx.docs.delete(pk, keys.checkpoint(item.id), { condition: { version: 1 } });
       return null;
     }
+    if (retry) {
+      try {
+        await ctx.docs.transact(pk, [
+          { type: "check", sk: lease.holder, condition: "exists" },
+          { type: "delete", sk: RETRY, condition: { version: retry.version } },
+        ]);
+      } catch (error) {
+        if (!(error instanceof ConditionFailedError)) ctx.log("compaction", "Could not clear retry delay.", { conversationId: id, error: String(error) });
+      }
+    }
     ctx.events.publish({ type: "checkpoint.created", conversationId: id, checkpointId: item.id });
     return item;
+  } catch (error) {
+    if (!options.signal?.aborted && !lease.signal.aborted) {
+      const nextDelay = Math.min(MAX_DELAY, Math.max(60_000, delay * 2));
+      const retryAt = ctx.now() + nextDelay;
+      try {
+        await ctx.docs.transact(pk, [
+          { type: "check", sk: lease.holder, condition: "exists" },
+          { type: "put", sk: RETRY, data: { retryAt, delay: nextDelay }, expiresAt: retryAt + MAX_DELAY },
+        ]);
+      } catch (writeError) {
+        if (!(writeError instanceof ConditionFailedError)) ctx.log("compaction", "Could not save retry delay.", { conversationId: id, error: String(writeError) });
+      }
+    }
+    throw error;
   } finally {
     await lease.release();
   }

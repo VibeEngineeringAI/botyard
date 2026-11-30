@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import {
   BlobServiceClient,
+  type BlockBlobClient,
+  type BlockBlobParallelUploadOptions,
   BlobSASPermissions,
   AnonymousCredential,
   StorageSharedKeyCredential,
@@ -15,6 +17,10 @@ import {
   encodeCursor,
   normalizeMetadata,
   readAll,
+  resolveObjectRange,
+  StorageError,
+  type ObjectBody,
+  type ObjectGetOptions,
   type ObjectInfo,
   type ObjectListOptions,
   type ObjectPutOptions,
@@ -57,6 +63,40 @@ function info(key: string, props: Properties, metadata: Record<string, string> =
   };
 }
 
+async function uploadStream(client: BlockBlobClient, body: ReadableStream<Uint8Array>, options: BlockBlobParallelUploadOptions) {
+  const reader = body.getReader();
+  const prefix = Buffer.allocUnsafe(1024 * 1024);
+  let size = 0;
+  try {
+    let next = await reader.read();
+    while (!next.done && size + next.value.byteLength <= prefix.length) {
+      prefix.set(next.value, size);
+      size += next.value.byteLength;
+      next = await reader.read();
+    }
+    if (next.done) return { result: await client.uploadData(prefix.subarray(0, size), options), size };
+    async function* chunks() {
+      if (size) yield prefix.subarray(0, size);
+      while (!next.done) {
+        size += next.value.byteLength;
+        yield next.value;
+        next = await reader.read();
+      }
+    }
+    const source = Readable.from(chunks(), { objectMode: false });
+    try {
+      return { result: await client.uploadStream(source, 4 * 1024 * 1024, 4, options), size };
+    } finally {
+      source.destroy();
+    }
+  } catch (error) {
+    await reader.cancel();
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export class AzureBlobObjectStore implements ObjectStore {
   private readonly service: BlobServiceClient;
   private readonly container;
@@ -97,49 +137,66 @@ export class AzureBlobObjectStore implements ObjectStore {
     );
     return azure("upload the blob", async () => {
       await this.init();
-      let size = 0;
-      async function* count() {
-        if (body instanceof Uint8Array) {
-          size = body.byteLength;
-          yield body;
-        } else
-          for await (const chunk of body) {
-            size += chunk.byteLength;
-            yield chunk;
-          }
-      }
-      const stream = Readable.from(count(), { objectMode: false });
+      const client = this.container.getBlockBlobClient(this.prefix + key);
       const contentType = options.contentType ?? "application/octet-stream";
+      const upload = {
+        metadata: headers,
+        blobHTTPHeaders: { blobContentType: contentType },
+        conditions: options.ifAbsent ? { ifNoneMatch: "*" } : undefined,
+      };
       try {
-        const result = await this.container
-          .getBlockBlobClient(this.prefix + key)
-          .uploadStream(stream, 4 * 1024 * 1024, 4, {
-            metadata: headers,
-            blobHTTPHeaders: { blobContentType: contentType },
-            conditions: options.ifAbsent ? { ifNoneMatch: "*" } : undefined,
-          });
+        const { size, result } = body instanceof Uint8Array
+          ? { size: body.byteLength, result: await client.uploadData(body, upload) }
+          : await uploadStream(client, body, upload);
         return { key, size, updatedAt: result.lastModified!.getTime(), etag: result.etag!, contentType, metadata };
       } catch (error) {
         if (options.ifAbsent && [409, 412].includes(status(error) ?? 0)) throw new ConditionFailedError();
         throw error;
-      } finally {
-        stream.destroy();
       }
     });
   }
 
-  async get(key: string) {
+  async get(key: string, options: ObjectGetOptions = {}): Promise<ObjectBody | null> {
     assertObjectKey(key);
+    const { range } = options;
+    // An invalid range is refused before any request, so also for a missing object.
+    if (range) resolveObjectRange(range, 0);
     return azure("download the blob", async () => {
       await this.init();
-      try {
-        const response = await this.container.getBlobClient(this.prefix + key).download();
-        const body = Readable.toWeb(response.readableStreamBody as Readable) as ReadableStream<Uint8Array>;
-        return { ...info(key, response, response.metadata), body, bytes: () => readAll(body) };
-      } catch (error) {
-        if (status(error) === 404) return null;
-        throw error;
+      const client = this.container.getBlobClient(this.prefix + key);
+      // Azure clamps a count past the end of the blob itself, so one request serves every range that
+      // holds bytes. A start at or past the end (any range of an empty blob) is answered with 416;
+      // the properties then describe the blob. An overwrite between the two requests can leave bytes
+      // in the range after all, and then the read is repeated.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const count = range?.end === undefined ? undefined : range.end - range.start + 1;
+          const response = await client.download(range?.start, count);
+          const object = info(key, response, response.metadata);
+          const body = Readable.toWeb(response.readableStreamBody as Readable) as ReadableStream<Uint8Array>;
+          // contentLength counts the bytes of a range; the blob's size is the total in `bytes 0-9/200`.
+          // A whole read, also one from 0 without an end (the SDK sends that without a range), has none.
+          if (response.contentRange !== undefined) {
+            const total = /^bytes \d+-\d+\/(\d+)$/.exec(response.contentRange)?.[1];
+            if (total === undefined) throw new Error("Unreadable Azure blob content range.");
+            object.size = Number(total);
+          }
+          return { ...object, body, bytes: () => readAll(body) };
+        } catch (error) {
+          if (status(error) === 404) return null;
+          if (!range || status(error) !== 416) throw error;
+          const props = await client.getProperties().catch((failure: unknown) => {
+            if (status(failure) === 404) return null;
+            throw failure;
+          });
+          if (!props) return null;
+          const object = info(key, props, props.metadata);
+          if (resolveObjectRange(range, object.size)) continue;
+          const body = new ReadableStream<Uint8Array>({ start: (controller) => controller.close() });
+          return { ...object, body, bytes: async () => new Uint8Array() };
+        }
       }
+      throw new StorageError("azure_error", "Azure could not download the blob: its size kept changing.");
     });
   }
 

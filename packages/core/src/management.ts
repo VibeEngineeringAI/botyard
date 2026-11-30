@@ -15,6 +15,7 @@
  */
 import { z } from "zod";
 import type { Bot, Computer, Conversation, Message } from "./domain.ts";
+import { TASK_KINDS } from "./rules.ts";
 
 // --- Accounts ---------------------------------------------------------------
 
@@ -167,7 +168,10 @@ export const ModelProfile = z.object({
   supports: z
     .object({ tools: z.boolean().default(true), images: z.boolean().default(false), reasoning: z.boolean().default(false) })
     .default({ tools: true, images: false, reasoning: false }),
-  /** USD per million tokens. Used for cost estimates when the provider reports no cost. */
+  /**
+   * USD per million tokens. Used for cost estimates when the provider reports no cost. Absent: the
+   * provider's published price for the model is used where one is known (see pricing.ts).
+   */
   price: z
     .object({
       inputPerMTok: z.number().nonnegative(),
@@ -185,25 +189,12 @@ export const ModelProfile = z.object({
 export type ModelProfile = z.infer<typeof ModelProfile>;
 
 /** What a model call is for. A policy lists the models allowed for each. */
-export const TaskKind = z.enum([
-  "chat", // answering a person
-  "tool-use", // a turn that is using the bot's computer, skills or MCP tools
-  "unattended", // routine and webhook runs, bot-to-bot messages
-  "summarize", // writing compaction checkpoints
-  "title", // naming a conversation
-  "classify", // the complexity judge
-  "route", // choosing which bot answers in a group
-  "review", // the periodic check: do the bot's instructions or the conversation's history need rewriting?
-  "instruct", // writing a bot's instructions
-]);
+export const TaskKind = z.enum(TASK_KINDS);
 export type TaskKind = z.infer<typeof TaskKind>;
 
-/** Tasks whose model depends on the turn's complexity. The others use the `standard` list only. */
-export const TIERED_TASKS: readonly TaskKind[] = ["chat", "tool-use", "unattended"];
 
 export const ComplexityTier = z.enum(["simple", "standard", "complex"]);
 export type ComplexityTier = z.infer<typeof ComplexityTier>;
-export const COMPLEXITY_ORDER: readonly ComplexityTier[] = ["simple", "standard", "complex"];
 
 /**
  * Model profile ids per complexity tier, each list in order of preference
@@ -304,7 +295,8 @@ export const ModelProfileInput = ModelProfile.omit({ id: true, createdAt: true, 
   notes: true,
 });
 export type ModelProfileInput = z.input<typeof ModelProfileInput>;
-export const ModelProfilePatch = ModelProfileInput.partial();
+/** `price: null` removes the profile's own price, so the provider's published price applies again (see pricing.ts). */
+export const ModelProfilePatch = ModelProfileInput.partial().extend({ price: ModelProfileInput.shape.price.nullable() });
 export type ModelProfilePatch = z.input<typeof ModelProfilePatch>;
 
 export const ModelPolicyInput = ModelPolicy.omit({ id: true, createdAt: true, updatedAt: true, isDefault: true }).partial({
@@ -479,89 +471,18 @@ export type CheckpointInfo = Omit<Checkpoint, "summary">;
 
 // --- Member-safe shapes -----------------------------------------------------
 
-/** A bot as a member sees it: no routing, no policy. */
-export type MemberBot = Omit<Bot, "routing" | "modelPolicyId" | "pinnedTier" | "instructions">;
-
-const MEMBER_HIDDEN_META = ["provider", "model", "fellBack", "inputTokens", "cacheReadTokens", "outputTokens", "routingId"] as const;
-
-/** Removes everything a member must not learn about models from a bot, and its instructions (nobody edits those by hand). */
-export function forMemberBot<B extends Bot>(bot: B): MemberBot {
-  const { routing: _routing, modelPolicyId: _policy, pinnedTier: _tier, instructions: _instructions, ...rest } = bot as B & { modelPolicyId?: unknown; pinnedTier?: unknown };
-  return rest as unknown as MemberBot;
-}
-
-/** A conversation as a member sees it: without the routing state an admin may have pinned. */
-export type MemberConversation = Omit<Conversation, "pinnedTier" | "complexity" | "complexityByBot" | "review">;
-
-export function forMemberConversation<C extends Conversation>(conversation: C): MemberConversation {
-  const { pinnedTier: _pinned, complexity: _complexity, complexityByBot: _byBot, review: _review, ...rest } = conversation;
-  return rest as unknown as MemberConversation;
-}
-
-/** A checkpoint as a member sees it: the summary, without the model that wrote it or token counts. */
-export type MemberCheckpoint = Omit<Checkpoint, "model" | "tokensBefore" | "tokensAfter">;
-
-export function forMemberCheckpoint(checkpoint: Checkpoint): MemberCheckpoint {
-  const { model: _model, tokensBefore: _before, tokensAfter: _after, ...rest } = checkpoint;
-  return rest;
-}
-
-/**
- * A computer as a member sees it: who holds each lease is replaced by a plain
- * marker (holders embed other people's conversation ids), and host details and
- * raw error text are removed.
- */
-export function forMemberComputer<C extends Computer>(computer: C): C {
-  const { hostId: _host, ...rest } = computer;
-  return {
-    ...rest,
-    leases: computer.leases.map((lease) => ({ ...lease, holder: "in-use" })),
-    ...(computer.error ? { error: "The computer reported a problem. Ask an admin for details." } : {}),
-  } as unknown as C;
-}
-
-/** May this viewer change or delete something a person created? Its creator or an admin; things with no creator are admin-only. */
-export function mayManage(viewer: Pick<Viewer, "userId" | "role">, createdBy: string | undefined): boolean {
-  return viewer.role === "admin" || (createdBy !== undefined && createdBy === viewer.userId);
-}
-
-const isProviderKey = (key: string) => /providermetadata$/i.test(key);
-
-/**
- * Removes model, provider, token and routing details from a message: from its
- * metadata, and from its parts, where providers leave their own marks (a
- * `providerMetadata` object keyed by vendor, and `custom` parts named after one).
- */
-export function forMemberMessage<M extends Pick<Message, "meta"> & Partial<Pick<Message, "parts">>>(message: M): M {
-  const meta: Record<string, unknown> = { ...message.meta };
-  for (const key of MEMBER_HIDDEN_META) delete meta[key];
-  if (!message.parts) return { ...message, meta };
-  const parts = message.parts
-    .filter((part) => part.type !== "custom")
-    .map((part) => (Object.keys(part).some(isProviderKey) ? Object.fromEntries(Object.entries(part).filter(([key]) => !isProviderKey(key))) : part));
-  return { ...message, meta, parts };
-}
-
-/**
- * The same rule for the metadata object the chat stream attaches to a message
- * (`{ botId, createdAt, model, provider, ... }`).
- */
-export function forMemberStreamMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
-  const safe: Record<string, unknown> = { ...metadata };
-  for (const key of MEMBER_HIDDEN_META) delete safe[key];
-  delete safe.routing;
-  delete safe.usage;
-  return safe;
-}
+// Member shapes, mayManage and mayMessage live in rules.ts (no zod there, so the web client can import them).
 
 // --- Who may call what --------------------------------------------------------
 
 /** Routes that need no sign-in. Matched against the request path. */
 export const PUBLIC_ROUTES: readonly RegExp[] = [
-  /^\/api\/health$/,
+  /^\/api\/health(\/(live|ready))?$/,
   /^\/api\/auth\/(config|login|setup|exchange)$/,
   /^\/api\/auth\/oidc\/(start|callback)$/,
   /^\/hooks\//,
+  // A Library download link: its token is the authority (see api.ts [library]).
+  /^\/api\/library\/download\/[^/]+$/,
 ];
 
 /** Routes only an admin may call. `methods: "*"` means every method. Everything else needs any signed-in user. */
@@ -570,11 +491,13 @@ export const ADMIN_ROUTES: readonly { methods: "*" | readonly string[]; pattern:
   { methods: "*", pattern: /^\/api\/models(\/|$)/ },
   { methods: "*", pattern: /^\/api\/routing(\/|$)/ },
   { methods: "*", pattern: /^\/api\/usage(\/|$)/ },
+  { methods: ["GET"], pattern: /^\/api\/voice\/usage$/ },
   { methods: "*", pattern: /^\/api\/users(\/|$)/ },
   { methods: "*", pattern: /^\/api\/settings(\/|$)/ },
   { methods: ["PUT"], pattern: /^\/api\/coordinator\/policy$/ },
   { methods: ["POST"], pattern: /^\/api\/marketplace\/refresh$/ },
   { methods: ["PUT"], pattern: /^\/api\/conversations\/[^/]+\/tier$/ },
+  { methods: ["POST", "PATCH", "DELETE"], pattern: /^\/api\/memory\/workspace(\/|$)/ },
 ];
 
 export function isPublicRoute(path: string): boolean {

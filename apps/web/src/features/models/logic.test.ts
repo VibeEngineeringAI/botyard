@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ModelPolicy, ModelProfile } from "@botyard/core";
-import { contextSpread, normalizeTasks, policiesUsing, policyWarnings, resolveCell, tierForScore, tierSearchOrder, tokens, warningText } from "./logic.ts";
+import { contextSpread, normalizeTasks, policiesUsing, policyWarnings, resolveCell, TASKS, TASK_INFO, tierForScore, tierSearchOrder, tokens, warningText } from "./logic.ts";
 
 const profile = (id: string, over: Partial<ModelProfile> = {}): ModelProfile => ({
   id,
@@ -54,9 +54,21 @@ describe("resolveCell", () => {
     expect(r.profiles.map((p) => p.id)).toEqual(["a"]);
   });
 
-  it("does not fall back to chat when the task has an entry, even an empty one", () => {
+  it("treats an entry with nothing the task reads as no entry, as the server routes it", () => {
     const r = resolveCell({ chat: route(["a"], [], []), "tool-use": route([], [], []) }, "tool-use", "simple", profiles);
-    expect(r).toMatchObject({ task: "tool-use", profiles: [] });
+    expect(r).toMatchObject({ task: "chat", tier: "simple", borrowed: true });
+    expect(r.profiles.map((p) => p.id)).toEqual(["a"]);
+    // A light task reads only `standard`: lists in its other tiers do not stop it using chat's.
+    expect(resolveCell({ chat: route([], ["b"], []), title: route(["a"], [], []) }, "title", "standard", profiles)).toMatchObject({ task: "chat", borrowed: true });
+    // An entry whose models are all off is still the task's own: it does not borrow.
+    expect(resolveCell({ chat: route(["a"], [], []), "tool-use": route(["off"], [], []) }, "tool-use", "simple", profiles)).toMatchObject({ task: "tool-use", profiles: [] });
+  });
+
+  it("drops entries that read nothing, and lists a light task never reads", () => {
+    expect(normalizeTasks({ chat: route(["a"], [], []), "tool-use": route([], [], []), title: route(["a"], ["b"], ["c"]), route: route(["a"], [], []) })).toEqual({
+      chat: route(["a"], [], []),
+      title: route([], ["b"], []),
+    });
   });
 
   it("uses only the standard list for tasks that are not tiered", () => {
@@ -69,6 +81,13 @@ describe("resolveCell", () => {
 
   it("returns nothing for a policy with no entries", () => {
     expect(resolveCell({}, "chat", "standard", profiles)).toMatchObject({ profiles: [], borrowed: false });
+  });
+
+  it("includes voice as a non-tiered task using its standard list", () => {
+    expect(TASKS).toContain("voice");
+    expect(TASK_INFO.voice.label).toBe("Voice");
+    expect(resolveCell({ voice: route(["a"], ["b"], []) }, "voice", "complex", profiles).profiles.map((p) => p.id)).toEqual(["b"]);
+    expect(normalizeTasks({ voice: route(["a"], ["b"], ["c"]) })).toEqual({ voice: route([], ["b"], []) });
   });
 });
 

@@ -12,15 +12,18 @@ import { queryAll, update } from "../../lib/http.ts";
 export function deliveryView(viewer: Viewer, endpoint: Pick<WebhookEndpoint, "createdBy">, delivery: WebhookDelivery): WebhookDelivery {
   if (endpoint.createdBy === viewer.userId) return delivery;
   const { summary: _summary, conversationId: _conversation, ...result } = delivery.result ?? { ok: false };
+  const safeApproval = delivery.approval
+    ? (({ conversationId: _c, messageId: _m, ...rest }) => rest)(delivery.approval)
+    : undefined;
   return {
     ...delivery,
     request: { ...delivery.request, headers: {}, bodyPreview: "" },
     ...(delivery.result ? { result } : {}),
+    ...(safeApproval ? { approval: safeApproval } : {}),
   };
 }
 
 export const ROUTINE_NOT_ALLOWED = "This webhook cannot run a routine that belongs to someone else.";
-export const CREATOR_GONE = "The person who created this webhook no longer has an account.";
 
 /**
  * Whether an endpoint created by `creatorId` may run `routine`: one person must
@@ -35,10 +38,17 @@ export async function mayTriggerRoutine(ctx: AppContext, creatorId: string | und
   return creator?.role === "admin" && !creator.disabled;
 }
 
-/** Whether a creator's account is gone. The service token (an admin with no account) never is. */
-export async function creatorGone(ctx: AppContext, creatorId: string | undefined): Promise<boolean> {
-  if (creatorId === undefined || creatorId === SERVICE_VIEWER.userId) return false;
-  return !(await ctx.docs.get(keys.workspace, keys.user(creatorId)));
+/**
+ * Why nothing may run for this creator (their account is deleted or
+ * disabled), or null when it may. The service token (an admin with no
+ * account) and older records with no creator always may.
+ */
+export async function creatorRefusal(ctx: AppContext, creatorId: string | undefined, what: "routine" | "webhook"): Promise<string | null> {
+  if (creatorId === undefined || creatorId === SERVICE_VIEWER.userId) return null;
+  const creator = await ctx.docs.get<User>(keys.workspace, keys.user(creatorId));
+  if (!creator) return `The person who created this ${what} no longer has an account.`;
+  if (creator.data.disabled) return `The account of the person who created this ${what} is disabled.`;
+  return null;
 }
 
 /** Whether `viewer` may point an endpoint at this routine: the same rule as for running it. */

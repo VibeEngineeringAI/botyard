@@ -1,0 +1,109 @@
+import type { UIMessage } from "ai";
+import { afterEach, describe, expect, it } from "vitest";
+import type { ModelRef } from "@botyard/core";
+import { promptJson } from "./attachmentCost.ts";
+import { fitHistory, textFileAsText } from "./prompt.ts";
+import { estimateTokens, type LanguageModelV4 } from "./router.ts";
+import { readChunks, scripted, startHarness, streamedText, type Harness } from "./test-helpers.ts";
+
+const base64 = (text: string) => Buffer.from(text, "utf8").toString("base64");
+
+describe("attachments in the prompt", () => {
+  it("gives the model an attached text file as text, named", () => {
+    const part = { type: "file", mediaType: "text/plain", filename: "notes.md", url: `data:text/plain;base64,${base64("# Plan\nShip on Thursday — ✓")}` };
+    expect(textFileAsText(part)).toEqual({ type: "text", text: '<attached_file name="notes.md">\n# Plan\nShip on Thursday — ✓\n</attached_file>' });
+  });
+
+  it("reads percent-encoded text data URLs too", () => {
+    expect(textFileAsText({ type: "file", mediaType: "text/csv", url: "data:text/csv,a%2Cb%0A1%2C2" })).toEqual({ type: "text", text: '<attached_file name="file">\na,b\n1,2\n</attached_file>' });
+  });
+
+  it("says so instead of passing on bytes that are not UTF-8", () => {
+    const part = { type: "file", mediaType: "text/plain", filename: "x.txt", url: `data:text/plain;base64,${Buffer.from([0xff, 0xfe, 0x00]).toString("base64")}` };
+    expect(textFileAsText(part)).toEqual({ type: "text", text: '[Attached file "x.txt" could not be read as text.]' });
+  });
+
+  it("leaves images, PDFs and linked files alone", () => {
+    const image = { type: "file", mediaType: "image/png", url: "data:image/png;base64,iVBORw0KGgo=" };
+    const pdf = { type: "file", mediaType: "application/pdf", url: "data:application/pdf;base64,JVBERi0=" };
+    const linked = { type: "file", mediaType: "text/plain", url: "https://example.com/a.txt" };
+    expect(textFileAsText(image)).toBe(image);
+    expect(textFileAsText(pdf)).toBe(pdf);
+    expect(textFileAsText(linked)).toBe(linked);
+  });
+
+  it("keeps a photo in the history on the next turn, rather than counting its base64", () => {
+    const photo: UIMessage = {
+      id: "m1",
+      role: "user",
+      parts: [{ type: "text", text: "what is this?" }, { type: "file", mediaType: "image/jpeg", url: `data:image/jpeg;base64,${"A".repeat(140_000)}` }],
+    };
+    const answer: UIMessage = { id: "m2", role: "assistant", parts: [{ type: "text", text: "A heron." }] };
+    const follow: UIMessage = { id: "m3", role: "user", parts: [{ type: "text", text: "and its wingspan?" }] };
+    expect(fitHistory([photo, answer, follow]).map((m) => m.id)).toEqual(["m1", "m2", "m3"]);
+  });
+});
+
+describe("a chat with attachments", () => {
+  let h: Harness | undefined;
+  afterEach(async () => {
+    await h?.close();
+    h = undefined;
+  });
+
+  it("sends a full-size photo and a text file to the model, and keeps the photo for the next turn", async () => {
+    const eye = scripted([{ text: "A heron." }, { text: "About 1.8 m." }]);
+    h = await startHarness({ resolveModel: (_p: unknown, ref: ModelRef) => (ref.model === "eye" ? eye : undefined) as LanguageModelV4 | undefined });
+    const bot = await h.addBot("Atlas", { routing: { primary: { provider: "prv_demo", model: "eye" }, fallbacks: [] } });
+    const { id } = await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201);
+    // As big as the composer allows: its base64 alone would estimate at ~130,000 tokens.
+    const photo = { type: "file", mediaType: "image/jpeg", filename: "bird.jpg", url: `data:image/jpeg;base64,${"/9j/4AAQSkZJRg".repeat(10_000)}` };
+    const notes = { type: "file", mediaType: "text/plain", filename: "notes.txt", url: `data:text/plain;base64,${base64("seen at dawn")}` };
+    const res = await h.send(id, "what is this?", { message: { id: "m1", role: "user", parts: [{ type: "text", text: "what is this?" }, photo, notes] } });
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(streamedText(await readChunks(res))).toBe("A heron.");
+    const parts = (eye.doStreamCalls[0]!.prompt.at(-1)!.content as { type: string; text?: string; mediaType?: string }[]);
+    expect(parts.map((p) => p.type)).toEqual(["text", "text", "file", "text"]);
+    expect(parts[3]!.text).toBe('<attached_file name="notes.txt">\nseen at dawn\n</attached_file>');
+
+    expect(streamedText(await readChunks(await h.send(id, "and its wingspan?")))).toBe("About 1.8 m.");
+    const second = eye.doStreamCalls[1]!.prompt;
+    expect(second.some((m) => Array.isArray(m.content) && m.content.some((p) => p.type === "file"))).toBe(true);
+    expect(JSON.stringify(second)).not.toContain("left out to fit");
+  });
+});
+
+describe("promptJson", () => {
+  it("counts an inline photo at about 1,500 tokens whatever its size", () => {
+    const big = { type: "file", mediaType: "image/png", url: `data:image/png;base64,${"A".repeat(140_000)}` };
+    expect(estimateTokens(promptJson([big]))).toBeLessThan(1_600);
+    // The model prompt's own shape: bytes wrapped in { type: "data" }.
+    const bytes = { type: "file", mediaType: "application/pdf", data: { type: "data", data: new Uint8Array(90_000) } };
+    // 90,000 bytes are 120,000 base64 characters: about 10,000 tokens, not 108,000.
+    expect(estimateTokens(promptJson([bytes]))).toBeGreaterThanOrEqual(10_000);
+    expect(estimateTokens(promptJson([bytes]))).toBeLessThan(10_100);
+  });
+});
+
+describe("attachments in compaction", () => {
+  it("gives the summarizer an inline text file's contents, and an image's name only", async () => {
+    const { entryFor } = await import("../compaction/summary.ts");
+    const message = {
+      id: "m1", conversationId: "c", role: "user", author: { type: "user" }, userId: "u", createdAt: 0,
+      parts: [
+        { type: "text", text: "Keep this order number for later" },
+        { type: "file", mediaType: "text/plain", filename: "notes.txt", url: `data:text/plain;base64,${base64("order 88-1234")}` },
+        { type: "file", mediaType: "image/png", filename: "a.png", url: `data:image/png;base64,${"A".repeat(5_000)}` },
+      ],
+    } as unknown as Parameters<typeof entryFor>[0];
+    const { text } = entryFor(message, new Map(), 2_000);
+    expect(text).toContain('<attached_file name="notes.txt">\norder 88-1234\n</attached_file>');
+    expect(text).toContain('"filename":"a.png"');
+    expect(text).not.toContain("AAAA");
+  });
+
+  it("counts a model's own reasoning image like any other image", () => {
+    const part = { type: "reasoning-file", mediaType: "image/png", data: { type: "data", data: "A".repeat(140_000) } };
+    expect(estimateTokens(promptJson([part]))).toBeLessThan(1_600);
+  });
+});

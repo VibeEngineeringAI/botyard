@@ -7,12 +7,16 @@ export const DEFAULT_URL: Partial<Record<ProviderKind, string>> = {
   openrouter: OPENROUTER_URL,
   openai: "https://api.openai.com/v1",
   anthropic: "https://api.anthropic.com/v1",
+  google: "https://generativelanguage.googleapis.com",
+  xai: "https://api.x.ai/v1",
 };
 
 export const kindLabel: Record<ProviderKind, string> = {
   openrouter: "OpenRouter",
   openai: "OpenAI",
   anthropic: "Anthropic",
+  google: "Google Gemini",
+  xai: "xAI Grok",
   "openai-compatible": "OpenAI-compatible",
   mock: "Built-in demo",
 };

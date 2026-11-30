@@ -7,16 +7,21 @@ import {
   ComputerSpec,
   keys,
   type BotCapabilities,
+  type Computer,
   type ComputerCoordinator,
   type ComputerHandle,
   type ExecResult,
+  type GuestProcess,
   type InstalledMcpServer,
   type InstalledSkill,
   type Message,
+  type ObjectStore,
   type Provider,
+  type SpawnProcessOptions,
   type Viewer,
   type WorkspaceEvent,
 } from "@botyard/core";
+import type { ServerModule } from "../../context.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import { createChatModule, type ChatModule, type ChatOptions } from "./index.ts";
@@ -44,15 +49,16 @@ export interface Harness extends BotyardApp {
  * `shared`: another harness whose stores and clock this one uses, as a second
  * server process on the same database would.
  */
-export async function startHarness(options: ChatOptions = {}, env: Record<string, string> = {}, shared?: Harness): Promise<Harness> {
+export async function startHarness(options: ChatOptions = {}, env: Record<string, string> = {}, shared?: Harness, modules: ServerModule[] = []): Promise<Harness> {
   const chat = createChatModule({ demoDelayMs: 0, ...options });
   const clock = shared?.clock ?? { time: T0 };
   const app = await createTestApp({
-    modules: [chat], now: () => clock.time, testViewers: true,
+    modules: [chat, ...modules], now: () => clock.time, testViewers: true,
     config: { env, ...(shared ? { hostId: "second-process" } : {}) },
     ...(shared ? { docs: shared.ctx.docs, objects: shared.ctx.objects } : {}),
   });
   const events: WorkspaceEvent[] = [];
+  let sent = 0;
   app.ctx.events.subscribe((event) => events.push(event));
   const harness: Harness = {
     ...app,
@@ -76,7 +82,8 @@ export async function startHarness(options: ChatOptions = {}, env: Record<string
         app.app.request("/api/chat", {
           method: "POST",
           headers: { "content-type": "application/json", ...(viewer ? { [TEST_VIEWER_HEADER]: JSON.stringify(viewer) } : {}) },
-          body: JSON.stringify({ id: conversationId, message: { id: "client-msg", role: "user", parts: [{ type: "text", text }] }, ...extra }),
+          // A new id per message, as clients send them: the server takes a repeated id as a resend.
+          body: JSON.stringify({ id: conversationId, message: { id: `client-msg-${++sent}`, role: "user", parts: [{ type: "text", text }] }, ...extra }),
         }),
       );
     },
@@ -148,18 +155,28 @@ export interface FakeComputer extends ComputerCoordinator {
   heartbeats: number;
   leasesHeld: number;
   exec: (command: string) => Promise<ExecResult> | ExecResult;
-  files: Map<string, string>;
+  spawn?: (command: string, args: string[], options?: SpawnProcessOptions) => Promise<GuestProcess> | GuestProcess;
+  files: Map<string, Uint8Array>;
+  /** Where storeFile puts files. Set it to the test app's object store. */
+  objects?: ObjectStore;
   acquireDelayMs: number;
+  releaseDelayMs: number;
+  execGate?: Promise<void>;
 }
 
 export function fakeCoordinator(): FakeComputer {
-  const fake = {
+  const fake: FakeComputer = {
     log: [] as string[],
     heartbeats: 0,
     leasesHeld: 0,
     acquireDelayMs: 0,
-    files: new Map<string, string>(),
+    releaseDelayMs: 0,
+    /** When set, every exec waits for it. */
+    execGate: undefined as Promise<void> | undefined,
+    files: new Map<string, Uint8Array>(),
+    objects: undefined as ObjectStore | undefined,
     exec: (command: string): ExecResult => ({ stdout: `ran: ${command}\n`, stderr: "", exitCode: 0, timedOut: false }),
+    spawn: undefined,
     async acquire(botId: string, options: { holder: string }): Promise<ComputerHandle> {
       fake.log.push(`acquire ${botId} ${options.holder}`);
       if (fake.acquireDelayMs) await new Promise((r) => setTimeout(r, fake.acquireDelayMs));
@@ -170,15 +187,32 @@ export function fakeCoordinator(): FakeComputer {
         leaseId: `lease_${fake.log.length}`,
         exec: async (command) => {
           fake.log.push(`exec ${command}`);
+          await fake.execGate;
           return fake.exec(command);
         },
+        ...(fake.spawn
+          ? {
+              spawn: async (command, args, spawnOptions) => {
+                fake.log.push(`spawn ${command} ${args.join(" ")}`.trim());
+                return fake.spawn!(command, args, spawnOptions);
+              },
+            }
+          : {}),
         writeFile: async (path, content) => {
-          fake.files.set(path, typeof content === "string" ? content : new TextDecoder().decode(content));
+          fake.files.set(path, Buffer.from(content));
         },
         readFile: async (path) => {
           const value = fake.files.get(path);
           if (value === undefined) throw new Error("The file does not exist.");
-          return new TextEncoder().encode(value);
+          return value;
+        },
+        storeFile: async (path, key, { maxBytes, contentType, metadata }) => {
+          fake.log.push(`store ${path}`);
+          const value = fake.files.get(path);
+          if (value === undefined) throw new Error("Could not read the file. Choose a regular file that the computer's user can read.");
+          if (value.byteLength > maxBytes) throw new Error("The file is larger than the limit for one shared file.");
+          if (!fake.objects) throw new Error("The fake computer has no object store.");
+          return fake.objects.put(key, value, { ifAbsent: true, ...(contentType ? { contentType } : {}), ...(metadata ? { metadata } : {}) });
         },
         heartbeat: async () => {
           fake.heartbeats++;
@@ -186,6 +220,7 @@ export function fakeCoordinator(): FakeComputer {
         release: async () => {
           if (released) return;
           released = true;
+          if (fake.releaseDelayMs) await new Promise((r) => setTimeout(r, fake.releaseDelayMs));
           fake.leasesHeld--;
           fake.log.push(`release ${botId}`);
         },
@@ -202,6 +237,10 @@ export function fakeCoordinator(): FakeComputer {
     },
     snapshot: async () => {
       throw new Error("not used");
+    },
+    update: async (computerId: string) => {
+      fake.log.push(`update ${computerId} with ${fake.leasesHeld} leases held`);
+      return { outcome: "updated" as const, computer: { id: computerId, image: "mock-alpine:2" } as Computer };
     },
     events: async () => [],
     getPolicy: async () => {

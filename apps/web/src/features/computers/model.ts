@@ -36,7 +36,8 @@ export interface HolderView {
  */
 export const IN_USE_HOLDER = "in-use";
 
-export function holderView(holder: string, conversations: ReadonlyMap<string, ConversationRef> = new Map()): HolderView {
+/** `label` is the lease's `holderLabel`, which the server sets so views need no lookup. */
+export function holderView(holder: string, conversations: ReadonlyMap<string, ConversationRef> = new Map(), label?: string): HolderView {
   if (holder === IN_USE_HOLDER) return { kind: "In use" };
   const i = holder.indexOf(":");
   const prefix = i < 0 ? holder : holder.slice(0, i);
@@ -45,12 +46,12 @@ export function holderView(holder: string, conversations: ReadonlyMap<string, Co
     case "chat": {
       const c = conversations.get(rest);
       // Routine and webhook runs talk to the bot through a "run" conversation.
-      return { kind: c?.kind === "run" ? "Run" : "Chat", detail: c?.title || rest, conversationId: rest };
+      return { kind: c?.kind === "run" ? "Run" : "Chat", detail: c?.title || label || rest, conversationId: rest };
     }
     case "routine":
-      return { kind: "Routine run", detail: rest };
+      return { kind: "Routine run", detail: label || rest };
     case "webhook":
-      return { kind: "Webhook delivery", detail: rest };
+      return { kind: "Webhook delivery", detail: label || rest };
     case "api":
       return rest === "exec" ? { kind: "Command from this page or the API" } : { kind: "API", detail: rest };
     default:
@@ -89,6 +90,9 @@ export const eventTone: Record<ComputerEventType, Tone> = {
   stopping: "idle",
   stopped: "idle",
   evicted: "busy",
+  "backed-up": "ready",
+  updating: "accent",
+  updated: "ready",
   failed: "danger",
 };
 
@@ -96,16 +100,48 @@ export const eventLabel: Record<ComputerEventType, string> = {
   booting: "booting",
   booted: "booted",
   restored: "restored",
-  leased: "leased",
-  released: "released",
-  "lease-expired": "lease expired",
+  leased: "in use",
+  released: "free",
+  "lease-expired": "hold timed out",
   idle: "idle",
   snapshot: "snapshot saved",
   stopping: "stopping",
   stopped: "stopped",
-  evicted: "evicted",
+  evicted: "stopped to make room",
+  "backed-up": "backed up",
+  updating: "updating",
+  updated: "updated",
   failed: "failed",
 };
+
+/** Chat leases whose title must still be fetched: those the server did not label. */
+export function unlabelledChatIds(computers: Pick<Computer, "leases">[]): string[] {
+  const ids = computers.flatMap((c) => c.leases.filter((l) => !l.holderLabel && l.holder.startsWith("chat:") && l.holder.length > 5).map((l) => l.holder.slice(5)));
+  return [...new Set(ids)];
+}
+
+/** "14:02:11" today, "25 Nov 14:02:11" on any other day. */
+export function eventStamp(at: number, now: number): string {
+  const d = new Date(at);
+  if (d.toDateString() === new Date(now).toDateString()) return clockSeconds(at);
+  return `${d.toLocaleDateString(undefined, { day: "numeric", month: "short" })} ${clockSeconds(at)}`;
+}
+
+/** "restoring" → "Restoring". Phases are free-form words from the coordinator. */
+export function phaseLabel(phase: string): string {
+  const words = phase.replace(/[-_]+/g, " ").trim();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/** "Chromium image d108a144", "Debian, unkernel v0.2.0-…": a short name for `Computer.image`. */
+export function imageLabel(image: string): string {
+  const i = image.indexOf(":");
+  const kind = i < 0 ? image : image.slice(0, i);
+  const version = i < 0 ? "" : image.slice(i + 1);
+  if (kind === "alpine-chromium") return `Chromium image ${version.slice(0, 8)}`;
+  const name = kind.charAt(0).toUpperCase() + kind.slice(1);
+  return version ? `${name} ${version}` : name;
+}
 
 /** HH:MM:SS in local time. */
 export function clockSeconds(ts: number): string {
@@ -116,3 +152,6 @@ export function clockSeconds(ts: number): string {
 /** The note shown wherever a bot's computer is: it is one machine for everyone who uses that bot. */
 export const SHARED_COMPUTER_NOTE =
   "A bot's computer is shared by everyone who uses that bot. Files you or the bot put on it are visible to them, and they can run commands on it.";
+
+/** Members only ever see "In use", never who holds a computer, so "In use by" would read "In use by: In use". */
+export const inUseLabel = (isAdmin: boolean) => (isAdmin ? "In use by" : "Activity");

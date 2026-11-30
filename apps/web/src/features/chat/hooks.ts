@@ -1,8 +1,11 @@
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
-import type { Bot, Computer } from "@botyard/core";
+import { infiniteQueryOptions, replaceEqualDeep, useInfiniteQuery, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
+import { useCallback, useMemo } from "react";
+import type { Bot, Computer, Conversation, Message } from "@botyard/core";
 import { api } from "../../lib/api.ts";
+import { MESSAGE_PAGE_SIZE } from "../../lib/history.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useNow as useSharedNow } from "../computers/time.ts";
+import { fetchInboxPage, type Inbox } from "./inbox.ts";
 import { toChatMessage, type ChatMessage } from "./types.ts";
 
 export function useBots() {
@@ -11,12 +14,82 @@ export function useBots() {
   return { ...query, byId };
 }
 
-export function useConversations() {
-  return useQuery({ queryKey: qk.conversations.list, queryFn: () => api.conversations.list() });
+export function useConversations(section: "personal" | "bot-dm" | "shared" = "personal") {
+  const query = useInfiniteQuery({
+    queryKey: qk.conversations.inbox(section),
+    queryFn: ({ pageParam, signal, client }) => fetchInboxPage(client, section, pageParam, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.cursor || undefined,
+    structuralSharing: keepRowsById,
+  });
+  const data = useMemo(() => {
+    if (!query.data) return undefined;
+    const seen = new Set<string>();
+    const items = query.data.pages.flatMap((page) => page.items).filter((row) => {
+      if (seen.has(row.id)) return false;
+      seen.add(row.id);
+      return true;
+    });
+    return { items, firstPage: query.data.pages[0]!.items };
+  }, [query.data]);
+  return { ...query, data };
 }
 
+/**
+ * Structural sharing for the inbox that matches rows by id, not by position:
+ * a new message moves its chat to the top, and the default (by index) would
+ * then hand every row below it a new object and redraw it.
+ */
+export function keepRowsById(old: unknown, next: unknown): unknown {
+  const prev = old as Inbox | undefined;
+  const fresh = next as Inbox;
+  if (!prev) return next;
+  // First wins, as in useConversations: a row seen twice across pages is shown from the earlier page.
+  const byId = new Map<string, Inbox["pages"][number]["items"][number]>();
+  for (const page of prev.pages) for (const row of page.items) if (!byId.has(row.id)) byId.set(row.id, row);
+  let same = prev.pages.length === fresh.pages.length && replaceEqualDeep(prev.pageParams, fresh.pageParams) === prev.pageParams;
+  const pages = fresh.pages.map((page, i) => {
+    const items = page.items.map((row) => {
+      const was = byId.get(row.id);
+      return was ? replaceEqualDeep(was, row) : row;
+    });
+    const before = prev.pages[i];
+    if (before && before.cursor === page.cursor && before.items.length === items.length && items.every((row, j) => row === before.items[j])) return before;
+    same = false;
+    return { ...page, items };
+  });
+  return same ? prev : { ...fresh, pages };
+}
+
+export function useBotToBotChats() {
+  return useConversations("bot-dm");
+}
+
+/**
+ * One conversation. While it loads, its row from an inbox page already in the
+ * cache stands in, so a chat opened from the list shows at once; the server's
+ * answer still replaces it, and a 404 still ends on "Chat not found".
+ */
 export function useConversation(id: string) {
-  return useQuery({ queryKey: qk.conversations.detail(id), queryFn: () => api.conversations.get(id) });
+  const client = useQueryClient();
+  return useQuery({
+    queryKey: qk.conversations.detail(id),
+    queryFn: () => api.conversations.get(id),
+    placeholderData: () => listedConversation(client.getQueriesData<Inbox>({ queryKey: qk.conversations.inboxPages }), id),
+  });
+}
+
+function listedConversation(pages: [unknown, Inbox | undefined][], id: string): Conversation | undefined {
+  for (const [, data] of pages) {
+    for (const page of data?.pages ?? []) {
+      const row = page.items.find((item) => item.id === id);
+      if (row) {
+        const { unread: _unread, ...conversation } = row;
+        return conversation;
+      }
+    }
+  }
+  return undefined;
 }
 
 /** Computers keyed by bot id (each bot has at most one). */
@@ -39,24 +112,32 @@ export function useTurnState(conversationId: string, watch: boolean) {
       const askedAt = Date.now();
       return { ...(await api.conversations.turn(conversationId)), askedAt };
     },
-    staleTime: 0,
+    staleTime: watch ? 0 : 10_000,
     refetchInterval: watch ? 15_000 : false,
   });
 }
 
-export const MESSAGE_PAGE_SIZE = 50;
+export { MESSAGE_PAGE_SIZE } from "../../lib/history.ts";
+
+/** One page of stored messages, newest first by page: the history query and its page retry ask the same way. */
+function fetchHistoryPage(conversationId: string, cursor: string | undefined, signal?: AbortSignal) {
+  return api.conversations.messages(conversationId, { latest: true, limit: MESSAGE_PAGE_SIZE, cursor }, signal);
+}
 
 /**
  * Stored messages, newest page first in `pages`; `history` is oldest-first.
  * `fetchNextPage()` loads older messages.
  */
-export function useMessageHistory(conversationId: string) {
-  const query = useInfiniteQuery({
+export const messageHistoryOptions = (conversationId: string) =>
+  infiniteQueryOptions({
     queryKey: qk.conversations.messages(conversationId),
-    queryFn: ({ pageParam, signal }) => api.conversations.messages(conversationId, { latest: true, limit: MESSAGE_PAGE_SIZE, cursor: pageParam }, signal),
+    queryFn: ({ pageParam, signal }) => fetchHistoryPage(conversationId, pageParam, signal),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.cursor || undefined,
   });
+
+export function useMessageHistory(conversationId: string) {
+  const query = useInfiniteQuery(messageHistoryOptions(conversationId));
   const history = useMemo<ChatMessage[]>(() => {
     const pages = query.data?.pages ?? [];
     const seen = new Set<string>();
@@ -70,7 +151,41 @@ export function useMessageHistory(conversationId: string) {
     }
     return out;
   }, [query.data]);
-  return { ...query, history };
+  const client = useQueryClient();
+  const { refetch, fetchNextPage, isFetchNextPageError } = query;
+  /**
+   * Asks again for exactly the page holding `messageId`, with the cursor it was first fetched with,
+   * and puts it in that page's place. The newest page is refetched with everything after it, since
+   * new messages move its boundary; so is any page whose boundary changed meanwhile.
+   */
+  const retryPageOf = useCallback(async (messageId: string) => {
+    const key = qk.conversations.messages(conversationId);
+    type Pages = InfiniteData<Awaited<ReturnType<typeof fetchHistoryPage>>, string | undefined>;
+    const data = client.getQueryData<Pages>(key);
+    const index = data?.pages.findIndex((page) => page.items.some((m: Message) => m.id === messageId)) ?? -1;
+    // Not cached (still placeholder data) or the newest page: refetch from the top.
+    if (!data || index <= 0) {
+      await refetch({ throwOnError: true });
+      return;
+    }
+    const cursor = data.pageParams[index];
+    const page = await fetchHistoryPage(conversationId, cursor);
+    let placed = false;
+    client.setQueryData<Pages>(key, (old) => {
+      if (!old || old.pageParams[index] !== cursor || old.pages[index]?.cursor !== page.cursor) return old;
+      placed = true;
+      return { ...old, pages: old.pages.map((p, i) => (i === index ? page : p)) };
+    });
+    if (!placed) await refetch({ throwOnError: true });
+  }, [client, conversationId, refetch]);
+  /**
+   * After an older page failed, fetch that same page again (the last loaded page's cursor), not
+   * the newest page: `refetch()` would only reload what is already shown.
+   */
+  const retry = useCallback(() => {
+    void (isFetchNextPageError ? fetchNextPage() : refetch());
+  }, [isFetchNextPageError, fetchNextPage, refetch]);
+  return { ...query, history, retryPageOf, retry };
 }
 
 export function useBotCapabilities(botId: string | undefined) {
@@ -85,12 +200,7 @@ export function useRoutines() {
   return useQuery({ queryKey: qk.routines.list, queryFn: api.routines.list });
 }
 
-/** Current time, updated every `intervalMs` while mounted. For uptime and countdowns. */
+/** Current time, backed by the shared one-second clock. For uptime and countdowns. */
 export function useNow(intervalMs = 1000): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), intervalMs);
-    return () => clearInterval(t);
-  }, [intervalMs]);
-  return now;
+  return useSharedNow(intervalMs > 0);
 }

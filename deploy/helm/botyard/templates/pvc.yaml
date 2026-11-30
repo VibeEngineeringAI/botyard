@@ -18,3 +18,25 @@ spec:
     requests:
       storage: {{ .Values.persistence.size }}
 {{- end }}
+{{- $sep := .Values.computers.separateVolume | default dict }}
+{{- if and (not .Values.runner.enabled) $sep.enabled (eq (toString $sep.type) "persistentVolumeClaim") (not $sep.existingClaim) }}
+---
+# Disks of computers, mounted at /data/computers, apart from the volume that holds SQLite.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "botyard.fullname" . }}-computers
+  labels:
+    {{- include "botyard.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+    - {{ $sep.accessMode }}
+  {{- with $sep.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $sep.size }}
+{{- end }}

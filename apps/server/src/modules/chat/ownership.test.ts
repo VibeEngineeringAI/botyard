@@ -236,7 +236,8 @@ describe("attachments", () => {
     ["file:///etc/passwd", 400],
     ["javascript:alert(1)", 400],
     ["//evil.example/x.png", 400],
-    ["https://example.com/cat.png", 200],
+    // Links are refused too: the server would fetch them for the model (S1).
+    ["https://example.com/cat.png", 400],
     ["data:image/png;base64,iVBORw0KGgo=", 200],
   ])("a file part with %s answers %i", async (url, status) => {
     h = await startHarness();

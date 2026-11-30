@@ -88,7 +88,7 @@ const none: ChoiceState = { highlighted: null, answers: new Map(), choose: () =>
 export const ChoiceContext = createContext<ChoiceState>(none);
 
 /** What each earlier `offer_choices` call was answered with: the text of the person's next message. */
-export function choiceAnswers(messages: readonly ChatMessage[]): Map<string, string> {
+export function choiceAnswers(messages: readonly ChatMessage[], previous?: Map<string, string>): Map<string, string> {
   const answers = new Map<string, string>();
   messages.forEach((message, index) => {
     const choices = choicesIn(message);
@@ -97,6 +97,7 @@ export function choiceAnswers(messages: readonly ChatMessage[]): Map<string, str
     const text = next.parts.map((p) => (p.type === "text" ? p.text : "")).join("").trim();
     if (text) answers.set(choices.toolCallId, text);
   });
+  if (previous?.size === answers.size && [...answers].every(([id, label]) => previous.get(id) === label)) return previous;
   return answers;
 }
 

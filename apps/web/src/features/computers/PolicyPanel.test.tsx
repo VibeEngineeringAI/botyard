@@ -7,15 +7,15 @@ import { renderWithProviders } from "../../test/render.tsx";
 import { PolicyPanel, validatePolicy } from "./PolicyPanel.tsx";
 import { apiError, fakeApi } from "./testApi.ts";
 
-const policy: CoordinatorPolicy = { maxConcurrent: 4, idleTimeoutSeconds: 600, evictLruWhenFull: true, snapshotOnShutdown: true, maxLifetimeSeconds: 0, leaseTtlSeconds: 120 };
+const policy: CoordinatorPolicy = { maxConcurrent: 4, idleTimeoutSeconds: 600, evictLruWhenFull: true, snapshotOnShutdown: true, maxLifetimeSeconds: 0, leaseTtlSeconds: 120, autoUpdateIdle: true, autoUpdateMaxDiskMiB: 2048 };
 
 afterEach(() => setFetch((...a) => globalThis.fetch(...a)));
 
 describe("validatePolicy", () => {
   it("mirrors the server's limits", () => {
     expect(validatePolicy(policy)).toEqual({});
-    const e = validatePolicy({ ...policy, maxConcurrent: 0, idleTimeoutSeconds: 5, maxLifetimeSeconds: -1, leaseTtlSeconds: NaN });
-    expect(Object.keys(e).sort()).toEqual(["idleTimeoutSeconds", "leaseTtlSeconds", "maxConcurrent", "maxLifetimeSeconds"]);
+    const e = validatePolicy({ ...policy, maxConcurrent: 0, idleTimeoutSeconds: 5, maxLifetimeSeconds: -1, leaseTtlSeconds: NaN, autoUpdateMaxDiskMiB: 70_000 });
+    expect(Object.keys(e).sort()).toEqual(["autoUpdateMaxDiskMiB", "idleTimeoutSeconds", "leaseTtlSeconds", "maxConcurrent", "maxLifetimeSeconds"]);
   });
 });
 
@@ -39,6 +39,23 @@ describe("PolicyPanel", () => {
     await user.click(save);
     expect(await screen.findByText("Policy saved.")).toBeTruthy();
     expect(api.calls.find((c) => c.method === "PUT")!.body).toEqual({ ...policy, idleTimeoutSeconds: 900, evictLruWhenFull: false });
+  });
+
+  it("saves the automatic image update settings, and greys out the disk limit while updates are off", async () => {
+    const api = fakeApi({
+      "GET /api/coordinator/policy": policy,
+      "PUT /api/coordinator/policy": (r: { body: unknown }) => r.body,
+    });
+    const user = userEvent.setup();
+    renderWithProviders(<PolicyPanel />);
+    const limit = (await screen.findByLabelText("Largest disk to update automatically")) as HTMLInputElement;
+    await user.clear(limit);
+    await user.type(limit, "512");
+    await user.click(screen.getByRole("switch", { name: "Update idle computers to a new image" }));
+    expect(limit.disabled).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Save policy" }));
+    expect(await screen.findByText("Policy saved.")).toBeTruthy();
+    expect(api.calls.find((c) => c.method === "PUT")!.body).toEqual({ ...policy, autoUpdateIdle: false, autoUpdateMaxDiskMiB: 512 });
   });
 
   it("shows validation errors and does not send an invalid policy", async () => {

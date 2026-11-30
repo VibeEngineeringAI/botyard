@@ -13,15 +13,30 @@ const MAX_MEMORY = 256 * 1024 * 1024;
 /**
  * At most this many hashes are computed at once (each holds 128 MiB at the
  * default cost), so a burst of sign-ins queues instead of exhausting memory.
+ * scrypt runs on libuv's thread pool (4 threads unless UV_THREADPOOL_SIZE says
+ * otherwise), which file reads and DNS lookups share: two leaves them room.
  * Beyond MAX_WAITING queued requests, sign-in answers 503.
  */
-export const MAX_CONCURRENT_HASHES = 4;
+export const DEFAULT_CONCURRENT_HASHES = 2;
 const MAX_WAITING = 200;
+let maxConcurrent = DEFAULT_CONCURRENT_HASHES;
 let running = 0;
 const waiting: (() => void)[] = [];
 
+/** Reads BOTYARD_PASSWORD_HASH_CONCURRENCY. The limit is per process. */
+export function configureHashing(env: Record<string, string | undefined>): void {
+  const raw = env.BOTYARD_PASSWORD_HASH_CONCURRENCY;
+  if (raw === undefined || raw === "") {
+    maxConcurrent = DEFAULT_CONCURRENT_HASHES;
+    return;
+  }
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1 || value > 64) throw new Error("BOTYARD_PASSWORD_HASH_CONCURRENCY must be a whole number from 1 to 64.");
+  maxConcurrent = value;
+}
+
 async function bounded<T>(work: () => Promise<T>): Promise<T> {
-  if (running >= MAX_CONCURRENT_HASHES) {
+  if (running >= maxConcurrent) {
     if (waiting.length >= MAX_WAITING) {
       const error = new HttpError(503, "busy", "The server is busy signing people in. Try again in a moment.");
       (error as HttpError & { retryAfter?: number }).retryAfter = 5;

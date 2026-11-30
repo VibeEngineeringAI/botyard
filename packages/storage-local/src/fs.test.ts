@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describeObjectStore } from "@botyard/core/testing";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it, vi } from "vitest";
 import { FsObjectStore } from "./fs.ts";
 
 const root = await mkdtemp(join(tmpdir(), "botyard-storage-local-fs-"));
@@ -65,9 +65,12 @@ it("lists a page without reading objects outside it", async () => {
   const [late] = (await readdir(dir)).filter((name) => !before.has(name));
   // A damaged object far from the first page must not be opened to list it.
   await writeFile(join(dir, late!), "");
+  const reads = vi.spyOn(store as unknown as { headPath(path: string): Promise<unknown> }, "headPath");
   const page = await store.list("a/", { limit: 3 });
+  expect(reads).toHaveBeenCalledTimes(3);
   expect(page.items.map((item) => item.key)).toEqual(["a/0", "a/1", "a/2"]);
   const next = await store.list("a/", { limit: 3, cursor: page.cursor });
+  expect(reads).toHaveBeenCalledTimes(6);
   expect(next.items.map((item) => item.key)).toEqual(["a/3", "a/4", "a/5"]);
 });
 
@@ -90,4 +93,63 @@ it("still reads, lists and replaces objects stored under the earlier hashed name
   expect(await store.delete("old/key")).toBe(true);
   expect(await store.delete(long)).toBe(true);
   expect(await readdir(dir)).toHaveLength(0);
+});
+
+it("sweeps stale orphaned temp files asynchronously on startup while keeping recent ones", async () => {
+  const dir = join(root, "stale-tmp");
+  await mkdir(dir, { recursive: true });
+  const stale = join(dir, "stale.tmp");
+  const fresh = join(dir, "fresh.tmp");
+  await writeFile(stale, "orphan");
+  await writeFile(fresh, "in-flight");
+  const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  await utimes(stale, twoHoursAgo, twoHoursAgo);
+  new FsObjectStore({ root: dir });
+  await vi.waitFor(async () => {
+    expect(await readdir(dir)).toEqual(["fresh.tmp"]);
+  });
+});
+
+it("aborts in-flight stream puts via signal and cleans up temp files", async () => {
+  const dir = join(root, "abort-put");
+  const store = new FsObjectStore({ root: dir });
+  const original = await store.put("a", Buffer.from("original"));
+  const controller = new AbortController();
+  const stalled = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(Buffer.from("partial"));
+    },
+    pull() {
+      return new Promise(() => {});
+    },
+  });
+  const pending = store.put("a", stalled, { signal: controller.signal });
+  setTimeout(() => controller.abort(new Error("Upload cancelled")), 10);
+  await expect(pending).rejects.toThrow("Upload cancelled");
+  expect(await store.head("a")).toEqual(original);
+  expect((await readdir(dir)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+});
+
+it("readOnly mode skips stale temp sweeps, leaves missing dirs uncreated, and rejects writes", async () => {
+  const dir = join(root, "read-only");
+  const writer = new FsObjectStore({ root: dir });
+  await writer.put("doc/a", Buffer.from("hello"));
+  const stale = join(dir, "stale.tmp");
+  await writeFile(stale, "orphan");
+  const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  await utimes(stale, twoHoursAgo, twoHoursAgo);
+
+  const reader = new FsObjectStore({ root: dir, readOnly: true });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  expect(Buffer.from(await (await reader.get("doc/a"))!.bytes()).toString()).toBe("hello");
+  expect((await reader.list("doc/")).items.map((item) => item.key)).toEqual(["doc/a"]);
+  await reader.ping();
+  await expect(reader.put("doc/b", Buffer.from("nope"))).rejects.toMatchObject({ code: "read_only" });
+  await expect(reader.delete("doc/a")).rejects.toMatchObject({ code: "read_only" });
+  expect((await readdir(dir)).filter((name) => name.endsWith(".tmp"))).toEqual(["stale.tmp"]);
+
+  const missing = join(root, "never-created-ro");
+  const missingReader = new FsObjectStore({ root: missing, readOnly: true });
+  await expect(missingReader.ping()).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(readdir(missing)).rejects.toMatchObject({ code: "ENOENT" });
 });

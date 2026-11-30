@@ -33,3 +33,26 @@ spec:
     - name: http
       port: {{ .Values.service.port }}
       targetPort: http
+{{- if .Values.runner.enabled }}
+---
+# Headless: each runner pod gets a stable name (<fullname>-runner-0.<fullname>-runner...) that
+# the API addresses directly, since a computer lives on one particular runner.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-runner
+  labels:
+    {{- include "botyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runner
+spec:
+  clusterIP: None
+  # The API must reach the runner that owns a computer even while it starts or drains.
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "botyard.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: runner
+  ports:
+    - name: http
+      port: {{ .Values.runner.port }}
+      targetPort: http
+{{- end }}

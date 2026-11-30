@@ -12,11 +12,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Message, WorkspaceEvent } from "@botyard/core";
 import { fixtureBots, fixtureConversations } from "../../dev/fixtures.ts";
 import { applyEventToCache, dispatchWorkspaceEvent, resetWorkingBots } from "../../lib/events.ts";
+import { qk } from "../../lib/queryKeys.ts";
 import { ViewerProvider } from "../../lib/viewer.tsx";
 import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
 import { testAdmin } from "../../test/viewers.ts";
 import { ToastProvider } from "../../ui/index.ts";
 import { STREAM_SILENCE_MS, watchFetch, type StreamWatch } from "./streamWatch.ts";
+import { MessageView, type MessageViewProps } from "./MessageView.tsx";
 import { ThreadPage } from "./ThreadPage.tsx";
 
 afterEach(() => {
@@ -131,7 +133,7 @@ function renderThread() {
 }
 
 async function say(text: string) {
-  const box = await screen.findByPlaceholderText("Message Atlas");
+  const box = await screen.findByLabelText("Message Atlas");
   await userEvent.type(box, `${text}{Enter}`);
 }
 
@@ -364,4 +366,58 @@ describe("watchFetch", () => {
     await expect(unreachable("http://test/api/chat")).rejects.toThrow("Failed to fetch");
     expect(seen[2]).toMatchObject({ state: "broken", opened: false });
   });
+});
+
+it("renders only the streaming bot message on a text delta", async () => {
+  // Instrument the component inside React.memo so bailouts do not count as renders.
+  const renders = vi.spyOn(MessageView as unknown as { type: (props: MessageViewProps) => unknown }, "type");
+  const srv = server();
+  for (let i = 0; i < 26; i++) {
+    srv.state.messages.push({
+      id: `stored_${i}`, conversationId: CONVERSATION, role: "assistant", author: { type: "bot", botId: BOT },
+      parts: [{ type: "text", text: `Earlier reply ${i}` }], meta: {}, createdAt: i + 1,
+    });
+  }
+  const { client } = renderThread();
+  const inbox = qk.conversations.inbox("personal");
+  client.setQueryData(inbox, { pages: [{ items: [] }], pageParams: [undefined] });
+  await screen.findByText("Earlier reply 25");
+  await say("continue");
+  await waitFor(() => expect(srv.state.stream).toBeDefined());
+  act(() => srv.begin());
+  await screen.findByText("Running the long command now.");
+  expect(screen.queryByText("Atlas replied")).toBeNull();
+  renders.mockClear();
+  act(() => srv.state.stream!.enqueue(sse({ type: "text-delta", id: "t", delta: " Still running." })));
+  await screen.findByText("Running the long command now. Still running.");
+  const botRenders = renders.mock.calls.filter(([props]) => props.message.role === "assistant");
+  expect(botRenders).toHaveLength(1);
+  expect(botRenders[0]![0].message.id).toBe(ANSWER_ID);
+
+  // Deliver each token in its own React update, one millisecond apart.
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  renders.mockClear();
+  try {
+    for (let i = 0; i < 200; i++) {
+      await act(async () => {
+        srv.state.stream!.enqueue(sse({ type: "text-delta", id: "t", delta: "x" }));
+        await vi.advanceTimersByTimeAsync(1);
+      });
+    }
+    await act(async () => vi.advanceTimersByTimeAsync(50));
+    expect(screen.getByText(`Running the long command now. Still running.${"x".repeat(200)}`)).toBeTruthy();
+    const burst = renders.mock.calls.filter(([props]) => props.message.role === "assistant");
+    expect(burst.length).toBeGreaterThan(0);
+    expect(burst.length).toBeLessThanOrEqual(5);
+    expect(burst.every(([props]) => props.message.id === ANSWER_ID)).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+
+  srv.finish();
+  await act(async () => srv.state.stream!.close());
+  await screen.findByText("The chart is ready: 42 rows plotted.");
+  await screen.findByText("Atlas replied");
+  // No live events here, so the list's newest page is refreshed in their place; it is not on screen, so nothing is fetched.
+  expect(srv.api.calls.filter((call) => call.method === "GET" && call.path === "/api/conversations")).toEqual([]);
 });

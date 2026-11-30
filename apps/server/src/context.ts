@@ -1,19 +1,25 @@
 import type { Hono } from "hono";
 import type {
   BotCapabilities,
+  WorkspaceMarketplace,
+  Library,
   BotRunner,
   Compactor,
   ComputerCoordinator,
   DocumentStore,
   EventBus,
   JobQueue,
+  MemoryService,
   ModelDirectory,
+  NotificationService,
   ObjectStore,
+  PendingActionService,
   RoutineRunner,
   Secrets,
   StoragePlugin,
   TextModel,
   Viewer,
+  WebhookApprovals,
 } from "@botyard/core";
 
 export interface Config {
@@ -40,8 +46,14 @@ export interface Services {
   coordinator?: ComputerCoordinator;
   runner?: BotRunner;
   capabilities?: BotCapabilities;
+  marketplace?: WorkspaceMarketplace;
+  library?: Library;
+  memory?: MemoryService;
   queue?: JobQueue;
   routines?: RoutineRunner;
+  webhooks?: WebhookApprovals;
+  approvals?: PendingActionService;
+  notifications?: NotificationService;
   models?: ModelDirectory;
   text?: TextModel;
   compactor?: Compactor;
@@ -67,6 +79,8 @@ export interface AuthenticatedSession {
   renewedUntil?: number;
 }
 
+export type ShutdownPhase = "signal" | "drain" | "compute" | "store";
+
 export interface AppContext {
   config: Config;
   docs: DocumentStore;
@@ -80,10 +94,18 @@ export interface AppContext {
   services: Services;
   /** Names of the modules that finished setup. */
   modules: string[];
-  /** Registers cleanup to run when the server stops, in reverse order of registration. */
-  onShutdown(fn: () => Promise<void> | void): void;
-  /** Modules that keep things owned by a person register cleanup here; the auth module runs them after deleting a user. */
-  userDeletedHooks: ((userId: string) => Promise<void>)[];
+  /** Aborted as soon as server shutdown begins so streams, turns, and workers can cancel promptly. */
+  shutdownSignal: AbortSignal;
+  /** True once server shutdown has started. */
+  isClosing(): boolean;
+  /** Registers cleanup to run when the server stops in explicit phases (signal -> drain -> compute -> store). */
+  onShutdown(fn: (remainingMs?: number) => Promise<void> | void, phase?: ShutdownPhase): void;
+  /**
+   * Modules that keep things owned by a person register cleanup here. The auth module runs them after deleting a
+   * user and after disabling one (re-enabling restarts nothing), so a hook must only switch things off, unless
+   * `reason` is `"deleting"`: only then is the person gone for good and what they owned may be destroyed.
+   */
+  userDeletedHooks: ((userId: string, reason?: "disabling" | "deleting") => Promise<void>)[];
   log(scope: string, message: string, extra?: Record<string, unknown>): void;
 }
 

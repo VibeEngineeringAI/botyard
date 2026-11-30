@@ -1,10 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useMemo, useState, type ReactNode } from "react";
-import type { Bot, Computer, ComputerState } from "@botyard/core";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { Bot, Computer, ComputerState, CoordinatorPolicy } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { bytes, duration, shortWhen } from "../../lib/format.ts";
+import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import {
@@ -18,6 +19,7 @@ import {
   IconButton,
   Menu,
   PageHeader,
+  Pill,
   QueryState,
   SectionLabel,
   Select,
@@ -31,12 +33,18 @@ import {
   ColumnHeader,
   sideNavItem,
 } from "../../ui/index.ts";
+import { ActionHint } from "../settings/ActionHint.tsx";
 import { EventLog } from "./EventLog.tsx";
 import { ExecDrawer } from "./ExecDrawer.tsx";
 import { useBotMap, useConversationRefs } from "./hooks.ts";
-import { canOperate, holderView, humanSpan, isRunning, SHARED_COMPUTER_NOTE, shutdownCountdown, type ConversationRef } from "./model.ts";
+import { canOperate, holderView, humanSpan, imageLabel, inUseLabel, isRunning, phaseLabel, SHARED_COMPUTER_NOTE, shutdownCountdown, type ConversationRef } from "./model.ts";
 import { PolicyPanel } from "./PolicyPanel.tsx";
+import { RestartDialog } from "./RestartDialog.tsx";
+import { oneShot } from "./oneShot.ts";
 import { StopDialog } from "./StopDialog.tsx";
+import { snapshotDefaultChangedNotice, stopShortfall } from "./stopOutcome.ts";
+import { UpdateDialog } from "./UpdateDialog.tsx";
+import { BackupsDialog } from "./BackupsDialog.tsx";
 import { useNow } from "./time.ts";
 
 type StateFilter = "all" | "busy" | "ready" | "idle" | "transition" | "stopped" | "failed";
@@ -55,15 +63,26 @@ interface Filter {
   botId: string;
 }
 
-/** /computers: the coordinator's fleet. Filter column, table (cards on phones), event log, policy panel. */
+/** /computers: the coordinator's fleet. Filter column, table (cards on phones), event log, and for admins the policy panel. */
 export function ComputersPage() {
   const { isAdmin } = useViewer();
+  // Mount the policy panel once: in the side column on wide screens, inline otherwise.
+  const wide = useMediaQuery(BREAKPOINTS.wide);
   const computers = useQuery({ queryKey: qk.computers.list, queryFn: api.computers.list });
   const policy = useQuery({ queryKey: qk.computers.policy, queryFn: api.coordinator.policy });
   const { byId: bots, bots: botList } = useBotMap();
   const [filter, setFilter] = useState<Filter>({ state: "all", botId: "" });
   const [startOpen, setStartOpen] = useState(false);
   const [stopIdleOpen, setStopIdleOpen] = useState(false);
+  const [logComputerId, setLogComputerId] = useState("");
+  const logRef = useRef<HTMLDivElement>(null);
+  const viewEvents = (c: Computer) => {
+    setLogComputerId(c.id);
+    requestAnimationFrame(() => {
+      logRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      logRef.current?.focus({ preventScroll: true });
+    });
+  };
 
   const items = computers.data?.items ?? [];
   const running = items.filter(isRunning).length;
@@ -80,13 +99,15 @@ export function ComputersPage() {
       <FilterColumn computers={items} bots={bots} filter={filter} onChange={setFilter} />
       <main className="flex min-w-0 flex-1 flex-col overflow-y-auto bg-ground">
         <PageHeader
-          title="Fleet"
+          title="Computers"
           subtitle={max !== undefined ? `${running} of ${max} running` : computers.isPending ? "Loading…" : `${running} running`}
           actions={
             <>
-              <Button className="max-shell:hidden" disabled={idle.length === 0} onClick={() => setStopIdleOpen(true)}>
-                Stop all idle
-              </Button>
+              <ActionHint reason={idle.length === 0 && (computers.isPending ? "Loading computers…" : computers.isError ? "Computers unavailable" : "No idle computers")}>
+                <Button disabled={idle.length === 0} onClick={() => setStopIdleOpen(true)}>
+                  Stop all idle
+                </Button>
+              </ActionHint>
               <Button variant="primary" icon={<Icon.Play size={14} />} onClick={() => setStartOpen(true)}>
                 <span className="max-shell:sr-only">Start computer</span>
               </Button>
@@ -147,21 +168,23 @@ export function ComputersPage() {
                   <EmptyState title="Nothing matches this filter" action={<Button onClick={() => setFilter({ state: "all", botId: "" })}>Show all</Button>} />
                 </Card>
               ) : (
-                <ComputerList computers={shown} bots={bots} snapshotOnShutdown={policy.data?.snapshotOnShutdown ?? true} />
+                <ComputerList computers={shown} bots={bots} snapshotOnShutdown={policy.data?.snapshotOnShutdown ?? true} onViewEvents={viewEvents} />
               )
             }
           </QueryState>
-          <EventLog computers={items} />
-          {/* Changing the policy is admin-only (PUT /api/coordinator/policy). */}
-          {isAdmin && (
-            <Card className="p-4 wide:hidden">
+          <div ref={logRef} tabIndex={-1} className="scroll-mt-4 outline-none">
+            <EventLog computers={items} computerId={logComputerId} onComputerIdChange={setLogComputerId} />
+          </div>
+          {/* The policy is an admin's concern (PUT /api/coordinator/policy is admin-only); members see only its consequences. */}
+          {isAdmin && !wide && (
+            <Card className="p-4">
               <PolicyPanel />
             </Card>
           )}
         </div>
       </main>
-      {isAdmin && (
-        <aside aria-label="Fleet policy" className="hidden w-[320px] shrink-0 overflow-y-auto border-l border-line bg-surface p-4 wide:block">
+      {isAdmin && wide && (
+        <aside aria-label="Computer policy" className="w-[320px] shrink-0 overflow-y-auto border-l border-line bg-surface p-4">
           <PolicyPanel />
         </aside>
       )}
@@ -241,19 +264,43 @@ function FilterColumn({ computers, bots, filter, onChange }: { computers: Comput
 
 // --- The list ----------------------------------------------------------------
 
-type Overlay = { kind: "stop" | "exec"; computer: Computer } | null;
+type OverlayKind = "stop" | "exec" | "restart" | "cold" | "restore" | "update" | "backups";
+type Overlay = { kind: OverlayKind; computer: Computer } | null;
 
-function ComputerList({ computers, bots, snapshotOnShutdown }: { computers: Computer[]; bots: ReadonlyMap<string, Bot>; snapshotOnShutdown: boolean }) {
-  const { mayManage } = useViewer();
-  const now = useNow();
-  const conversations = useConversationRefs();
+interface ListProps {
+  computers: Computer[];
+  bots: ReadonlyMap<string, Bot>;
+  snapshotOnShutdown: boolean;
+  onViewEvents: (c: Computer) => void;
+}
+
+/**
+ * The table on wide screens, cards on phones; only one is mounted. No clock
+ * here: each countdown cell subscribes to the shared clock itself, so a tick
+ * re-renders a few cells instead of the whole list.
+ */
+function ComputerList({ computers, bots, snapshotOnShutdown, onViewEvents }: ListProps) {
+  const { mayManage, isAdmin } = useViewer();
+  const wide = useMediaQuery(BREAKPOINTS.shell);
+  const conversations = useConversationRefs(computers);
   const [overlay, setOverlay] = useState<Overlay>(null);
-  const open = (kind: "stop" | "exec") => (computer: Computer) => setOverlay({ kind, computer });
+  const open = (kind: OverlayKind) => (computer: Computer) => setOverlay({ kind, computer });
+  const handlers: RowHandlers = {
+    onStop: open("stop"),
+    onExec: open("exec"),
+    onRestart: open("restart"),
+    onColdBoot: open("cold"),
+    onRestoreSnapshot: open("restore"),
+    onUpdate: open("update"),
+    onBackups: open("backups"),
+    onViewEvents,
+  };
   // Keep the overlay pointed at the freshest copy of its computer.
   const current = overlay && (computers.find((c) => c.id === overlay.computer.id) ?? overlay.computer);
+  const mayForce = current ? mayManage(bots.get(current.botId)?.createdBy) : false;
   return (
     <>
-      <div className="hidden shell:block">
+      {wide ? (
         <Table
           aria-label="Computers"
           // The actions column stays in view while a narrow window scrolls the table sideways.
@@ -263,9 +310,10 @@ function ComputerList({ computers, bots, snapshotOnShutdown }: { computers: Comp
             <tr>
               <th scope="col">Computer</th>
               <th scope="col">State</th>
-              <th scope="col">Lease holder</th>
+              <th scope="col">{inUseLabel(isAdmin)}</th>
               <th scope="col">Uptime · idle</th>
               <th scope="col">Shuts down in</th>
+              <th scope="col">Memory · disk</th>
               <th scope="col">Last snapshot</th>
               <th scope="col">
                 <span className="sr-only">Actions</span>
@@ -274,66 +322,179 @@ function ComputerList({ computers, bots, snapshotOnShutdown }: { computers: Comp
           </thead>
           <tbody>
             {computers.map((c) => (
-              <ComputerRow key={c.id} c={c} bot={bots.get(c.botId)} now={now} conversations={conversations} onStop={open("stop")} onExec={open("exec")} />
+              <ComputerRow key={c.id} c={c} bot={bots.get(c.botId)} conversations={conversations} {...handlers} />
             ))}
           </tbody>
         </Table>
-      </div>
-      <ul aria-label="Computers" className="m-0 flex list-none flex-col gap-3 p-0 shell:hidden">
-        {computers.map((c) => (
-          <ComputerCard key={c.id} c={c} bot={bots.get(c.botId)} now={now} conversations={conversations} onStop={open("stop")} onExec={open("exec")} />
-        ))}
-      </ul>
+      ) : (
+        <ul aria-label="Computers" className="m-0 flex list-none flex-col gap-3 p-0">
+          {computers.map((c) => (
+            <ComputerCard key={c.id} c={c} bot={bots.get(c.botId)} conversations={conversations} {...handlers} />
+          ))}
+        </ul>
+      )}
       {current && (
         <StopDialog
-          key={current.id}
+          key={`stop-${current.id}`}
           computer={current}
-          mayForce={mayManage(bots.get(current.botId)?.createdBy)}
+          mayForce={mayForce}
           conversations={conversations}
           defaultSnapshot={snapshotOnShutdown}
           open={overlay.kind === "stop"}
           onClose={() => setOverlay(null)}
         />
       )}
+      {current && (overlay.kind === "restart" || overlay.kind === "cold" || overlay.kind === "restore") && (
+        <RestartDialog
+          key={`${overlay.kind}-${current.id}`}
+          computer={current}
+          cold={overlay.kind === "cold"}
+          defaultDiscardDirty={overlay.kind === "restore"}
+          mayForce={mayForce}
+          conversations={conversations}
+          defaultSnapshot={snapshotOnShutdown}
+          open
+          onClose={() => setOverlay(null)}
+        />
+      )}
       {current && <ExecDrawer computer={current} open={overlay.kind === "exec"} onClose={() => setOverlay(null)} />}
+      {current && (
+        <UpdateDialog
+          key={`update-${current.id}`}
+          computer={current}
+          mayForce={mayManage(bots.get(current.botId)?.createdBy)}
+          conversations={conversations}
+          open={overlay.kind === "update"}
+          onClose={() => setOverlay(null)}
+        />
+      )}
+      {current && (
+        <BackupsDialog
+          key={`backups-${current.id}`}
+          computer={current}
+          mayRestore={mayManage(bots.get(current.botId)?.createdBy)}
+          open={overlay.kind === "backups"}
+          onClose={() => setOverlay(null)}
+        />
+      )}
     </>
   );
 }
 
-interface RowProps {
-  c: Computer;
-  bot?: Bot;
-  now: number;
-  conversations: ReadonlyMap<string, ConversationRef>;
+interface RowHandlers {
   onStop: (c: Computer) => void;
   onExec: (c: Computer) => void;
+  onRestart: (c: Computer) => void;
+  onColdBoot: (c: Computer) => void;
+  onRestoreSnapshot: (c: Computer) => void;
+  onUpdate: (c: Computer) => void;
+  onBackups: (c: Computer) => void;
+  onViewEvents: (c: Computer) => void;
+}
+
+interface RowProps extends RowHandlers {
+  c: Computer;
+  bot?: Bot;
+  conversations: ReadonlyMap<string, ConversationRef>;
+}
+
+function mib(n: number) {
+  return n >= 1024 ? bytes(n * 1024 * 1024) : `${n} MiB`;
 }
 
 function Identity({ c, bot }: { c: Computer; bot?: Bot }) {
+  const specs = [`${c.memoryMiB} MiB`, c.diskMiB !== undefined ? `${mib(c.diskMiB)} disk` : null, c.image ? imageLabel(c.image) : distroName(c.distro)].filter(Boolean).join(" · ");
   return (
     <div className="flex min-w-0 items-center gap-2.5">
       {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} size="sm" /> : <span className="size-7 shrink-0 rounded-[7px] bg-sunken" />}
-      <span className="flex min-w-0 flex-col">
+      <span className="flex min-w-0 flex-col gap-0.5">
         <span className="truncate font-mono text-[13px]">{c.name}</span>
-        <span className="truncate text-[12px] text-subtle">
-          {bot?.name ?? "Deleted bot"} · {c.memoryMiB} MiB · {distroName(c.distro)}
+        <span className="truncate text-[12px] text-subtle" title={c.image}>
+          {bot ? (
+            <Link to="/chats/bots/$botId" params={{ botId: c.botId }} title={`Open ${bot.name}'s settings, including its computer`}>
+              {bot.name}
+            </Link>
+          ) : (
+            "Deleted bot"
+          )}{" "}
+          · {specs}
         </span>
+        <Badges c={c} bot={bot} />
       </span>
     </div>
   );
+}
+
+const badge = "h-[18px] px-1.5 text-[11px]";
+
+/** Facts an operator scans for: simulated, network, how it last booted, which host runs it. */
+function Badges({ c, bot }: { c: Computer; bot?: Bot }) {
+  const running = isRunning(c);
+  const items: ReactNode[] = [];
+  if (c.provider === "mock")
+    items.push(
+      <Pill key="mock" tone="accent" className={badge} title="Simulated computer: commands run against a stand-in, not a VM.">
+        Mock
+      </Pill>,
+    );
+  if (bot)
+    items.push(
+      <Pill key="net" className={badge} title={bot.computer.network ? "The computer can reach the network." : "The computer has no network access."}>
+        {bot.computer.network ? "Network" : "No network"}
+      </Pill>,
+    );
+  if (running && c.bootKind)
+    items.push(
+      <Pill
+        key="boot"
+        className={badge}
+        title={c.bootKind === "cold" ? "Booted with a fresh disk: no saved disk was restored." : "Booted from its saved disk."}
+      >
+        {c.bootKind === "cold" ? "Cold boot" : "Warm boot"}
+      </Pill>,
+    );
+  if (running && c.screenSessions && c.screenSessions.length > 0) {
+    const humanCount = c.screenSessions.filter((s) => s.mode === "human-control").length;
+    const count = c.screenSessions.length;
+    const detail = c.screenSessions
+      .map((s) => (s.conversationId ? `${s.conversationId} (${s.mode})` : s.mode))
+      .join(", ");
+    items.push(
+      <Pill
+        key="screens"
+        tone={humanCount > 0 ? "accent" : "neutral"}
+        className={badge}
+        title={`Active browser sessions: ${detail}`}
+      >
+        {count === 1 ? "1 browser" : `${count} browsers`}
+        {humanCount > 0 ? " · takeover" : ""}
+      </Pill>,
+    );
+  }
+  // Only admins get host details; the server leaves them out for members.
+  if (c.hostId)
+    items.push(
+      <span key="host" className="font-mono text-[11px] text-subtle" title="Host running this computer">
+        on {c.hostId}
+      </span>,
+    );
+  if (items.length === 0) return null;
+  return <span className="flex flex-wrap items-center gap-1">{items}</span>;
 }
 
 function distroName(d: string) {
   return d === "none" ? "No distro" : d.charAt(0).toUpperCase() + d.slice(1);
 }
 
-function Leases({ c, now, conversations }: Pick<RowProps, "c" | "now" | "conversations">) {
-  if (c.leases.length === 0) return <span className="text-subtle">{c.state === "idle" ? "Released" : "No lease"}</span>;
+function Leases({ c, conversations }: Pick<RowProps, "c" | "conversations">) {
+  // The expiry countdown reveals the lease length, a policy value only admins see.
+  const { isAdmin } = useViewer();
+  // Only a computer that is up and settled is free for work; booting or stopping ones are neither.
+  if (c.leases.length === 0) return <span className="text-subtle">{c.state === "ready" || c.state === "idle" ? "Free" : "—"}</span>;
   return (
     <ul className="m-0 flex list-none flex-col gap-1 p-0">
       {c.leases.map((l) => {
-        const h = holderView(l.holder, conversations);
-        const left = l.expiresAt - now;
+        const h = holderView(l.holder, conversations, l.holderLabel);
         return (
           <li key={l.id} className="flex flex-col leading-tight">
             <span className="text-[13px]">
@@ -350,9 +511,7 @@ function Leases({ c, now, conversations }: Pick<RowProps, "c" | "now" | "convers
                   <span className="text-subtle"> · {h.detail}</span>
                 ))}
             </span>
-            <span className={cn("font-mono text-[12px]", left <= 0 ? "text-danger" : "text-subtle")} title={`Held since ${new Date(l.acquiredAt).toLocaleTimeString()}`}>
-              {left <= 0 ? "expired, not renewed" : `expires in ${humanSpan(left)}`}
-            </span>
+            {isAdmin && <LeaseExpiry acquiredAt={l.acquiredAt} expiresAt={l.expiresAt} />}
           </li>
         );
       })}
@@ -360,9 +519,20 @@ function Leases({ c, now, conversations }: Pick<RowProps, "c" | "now" | "convers
   );
 }
 
-function Uptime({ c, now }: { c: Computer; now: number }) {
-  const up = isRunning(c) && c.startedAt ? duration(now - c.startedAt) : null;
-  const idle = c.idleSince && c.state === "idle" ? humanSpan(now - c.idleSince) : null;
+function LeaseExpiry({ acquiredAt, expiresAt }: { acquiredAt: number; expiresAt: number }) {
+  const left = expiresAt - useNow(true);
+  return (
+    <span className={cn("font-mono text-[12px]", left <= 0 ? "text-danger" : "text-subtle")} title={`Held since ${new Date(acquiredAt).toLocaleTimeString()}`}>
+      {left <= 0 ? "expired, not renewed" : `expires in ${humanSpan(left)}`}
+    </span>
+  );
+}
+
+function Uptime({ c }: { c: Computer }) {
+  const ticking = isRunning(c) && !!c.startedAt;
+  const now = useNow(ticking);
+  const up = ticking ? duration(now - c.startedAt!) : null;
+  const idle = ticking && c.idleSince && c.state === "idle" ? humanSpan(now - c.idleSince) : null;
   return (
     <span className="flex flex-col font-mono leading-tight">
       <span className={up ? "" : "text-subtle"}>{up ?? "—"}</span>
@@ -371,8 +541,10 @@ function Uptime({ c, now }: { c: Computer; now: number }) {
   );
 }
 
-function Countdown({ c, now }: { c: Computer; now: number }) {
-  const cd = c.state === "idle" ? shutdownCountdown(c.shutdownAt, now) : null;
+function Countdown({ c }: { c: Computer }) {
+  const ticking = c.state === "idle" && c.shutdownAt !== undefined;
+  const now = useNow(ticking);
+  const cd = ticking ? shutdownCountdown(c.shutdownAt, now) : null;
   if (!cd) return <span className="font-mono text-subtle">—</span>;
   return (
     <span className={cn("font-mono", cd.soon ? "font-medium text-busy" : "text-ink")} aria-label={`Shuts down in ${cd.text}`}>
@@ -381,48 +553,108 @@ function Countdown({ c, now }: { c: Computer; now: number }) {
   );
 }
 
-function Snapshot({ c }: { c: Computer }) {
-  if (!c.lastSnapshot) return <span className="font-mono text-subtle">—</span>;
+/** "Restoring · 0:12": what the coordinator is doing right now, and for how long. */
+function Phase({ c }: { c: Computer }) {
+  const now = useNow(!!c.phase && c.phaseStartedAt !== undefined);
+  if (!c.phase) return null;
   return (
-    <span className="flex flex-col font-mono leading-tight" title={new Date(c.lastSnapshot.at).toLocaleString()}>
-      <span>{shortWhen(c.lastSnapshot.at)}</span>
-      <span className="text-[12px] text-subtle">{bytes(c.lastSnapshot.storedBytes ?? c.lastSnapshot.bytes)}</span>
+    <span className="font-mono text-[12px] text-subtle">
+      {phaseLabel(c.phase)}
+      {c.phaseStartedAt !== undefined && ` · ${humanSpan(now - c.phaseStartedAt)}`}
     </span>
   );
 }
 
-function stateLabel(c: Computer): ReactNode {
-  return <StatusPill state={c.state} />;
+function StateCell({ c, align = "start" }: { c: Computer; align?: "start" | "end" }) {
+  return (
+    <span className={cn("flex flex-col gap-1", align === "end" ? "items-end" : "items-start")}>
+      <span className="inline-flex items-center gap-1.5">
+        <StatusPill state={c.state} />
+        <UpdateBadge c={c} />
+      </span>
+      <Phase c={c} />
+    </span>
+  );
 }
 
-function ComputerRow({ c, bot, now, conversations, onStop, onExec }: RowProps) {
+/** Live resource use, when the host reports it. */
+function Usage({ c }: { c: Computer }) {
+  const rss = c.rssMiB !== undefined && isRunning(c) ? `${Math.round(c.rssMiB)} of ${c.memoryMiB} MiB` : null;
+  const disk = c.diskAllocatedBytes !== undefined ? `${bytes(c.diskAllocatedBytes)}${c.diskMiB !== undefined ? ` of ${mib(c.diskMiB)}` : ""} disk` : null;
+  if (!rss && !disk) return <span className="font-mono text-subtle">—</span>;
+  return (
+    <span className="flex flex-col font-mono leading-tight">
+      {rss && <span title="Memory the computer's process uses now">{rss}</span>}
+      {disk && (
+        <span className="text-[12px] text-subtle" title="Disk blocks actually written">
+          {disk}
+        </span>
+      )}
+    </span>
+  );
+}
+
+function Snapshot({ c }: { c: Computer }) {
+  const s = c.lastSnapshot;
+  return (
+    <span className="flex flex-col items-start gap-1">
+      {s ? (
+        <span className="flex flex-col font-mono leading-tight" title={[new Date(s.at).toLocaleString(), s.sha256 && `sha256 ${s.sha256}`].filter(Boolean).join("\n")}>
+          <span>{shortWhen(s.at)}</span>
+          <span className="text-[12px] text-subtle">{bytes(s.storedBytes ?? s.bytes)}</span>
+        </span>
+      ) : (
+        <span className="font-mono text-subtle">—</span>
+      )}
+      {c.dirtyLocal && (
+        <Pill
+          tone="busy"
+          dot
+          className={badge}
+          title="This host's disk has changes the last snapshot does not. Booting on another host, or a cold boot, would lose them; snapshot now to keep them."
+        >
+          Local newer than snapshot
+        </Pill>
+      )}
+    </span>
+  );
+}
+
+const COLUMNS = 8;
+
+function ComputerRow({ c, bot, conversations, ...handlers }: RowProps) {
   return (
     <>
-      <tr className={c.error && c.state === "failed" ? "[&>td]:!border-b-0" : undefined}>
+      <tr className={c.error ? "[&>td]:!border-b-0" : undefined}>
         <td>
           <Identity c={c} bot={bot} />
         </td>
-        <td>{stateLabel(c)}</td>
+        <td>
+          <StateCell c={c} />
+        </td>
         <td className="!whitespace-normal">
-          <Leases c={c} now={now} conversations={conversations} />
+          <Leases c={c} conversations={conversations} />
         </td>
         <td>
-          <Uptime c={c} now={now} />
+          <Uptime c={c} />
         </td>
         <td>
-          <Countdown c={c} now={now} />
+          <Countdown c={c} />
+        </td>
+        <td>
+          <Usage c={c} />
         </td>
         <td>
           <Snapshot c={c} />
         </td>
         <td className="text-right">
-          <Actions c={c} bot={bot} onStop={onStop} onExec={onExec} />
+          <Actions c={c} bot={bot} {...handlers} />
         </td>
       </tr>
-      {c.error && c.state === "failed" && (
+      {c.error && (
         <tr>
-          <td colSpan={7} className="!static !whitespace-normal !pt-0">
-            <ErrorLine message={c.error} />
+          <td colSpan={COLUMNS} className="!static !whitespace-normal !pt-0">
+            <ErrorLine message={c.error} failed={c.state === "failed"} onViewEvents={() => handlers.onViewEvents(c)} />
           </td>
         </tr>
       )}
@@ -430,17 +662,33 @@ function ComputerRow({ c, bot, now, conversations, onStop, onExec }: RowProps) {
   );
 }
 
-function ErrorLine({ message }: { message: string }) {
+/** The server answering this page has a newer base image than the one the computer booted. */
+function UpdateBadge({ c }: { c: Computer }) {
+  if (!c.updateAvailable || !canOperate(c)) return null;
   return (
-    <p className="m-0 flex items-start gap-1.5 text-[13px] text-danger">
+    <Pill tone="accent" title="A newer base image is available. The computer moves onto it at its next restart.">
+      New image
+    </Pill>
+  );
+}
+
+/** A computer's last error, on any state: a running computer can still carry one (a failed snapshot, a degraded boot). */
+function ErrorLine({ message, failed, onViewEvents }: { message: string; failed: boolean; onViewEvents: () => void }) {
+  return (
+    <p className={cn("m-0 flex items-start gap-1.5 text-[13px]", failed ? "text-danger" : "text-busy")}>
       <Icon.Alert size={14} className="mt-0.5 shrink-0" />
-      {message}
+      <span className="min-w-0">
+        {message}{" "}
+        <button type="button" className="text-accent underline-offset-2 hover:underline" onClick={onViewEvents}>
+          View events
+        </button>
+      </span>
     </p>
   );
 }
 
-function ComputerCard({ c, bot, now, conversations, onStop, onExec }: RowProps) {
-  const cd = c.state === "idle" ? shutdownCountdown(c.shutdownAt, now) : null;
+function ComputerCard({ c, bot, conversations, ...handlers }: RowProps) {
+  const { isAdmin } = useViewer();
   return (
     <li>
       <Card className="flex flex-col gap-3 p-4">
@@ -448,23 +696,28 @@ function ComputerCard({ c, bot, now, conversations, onStop, onExec }: RowProps) 
           <div className="min-w-0 flex-1">
             <Identity c={c} bot={bot} />
           </div>
-          {stateLabel(c)}
+          <StateCell c={c} align="end" />
         </div>
         <dl className="m-0 grid grid-cols-2 gap-x-4 gap-y-2 text-[13px]">
-          <CardFact label="Lease holder" wide>
-            <Leases c={c} now={now} conversations={conversations} />
+          <CardFact label={inUseLabel(isAdmin)} wide>
+            <Leases c={c} conversations={conversations} />
           </CardFact>
           <CardFact label="Uptime">
-            <Uptime c={c} now={now} />
+            <Uptime c={c} />
           </CardFact>
-          <CardFact label="Shuts down in">{cd ? <Countdown c={c} now={now} /> : <span className="font-mono text-subtle">—</span>}</CardFact>
+          <CardFact label="Shuts down in">
+            <Countdown c={c} />
+          </CardFact>
+          <CardFact label="Memory · disk">
+            <Usage c={c} />
+          </CardFact>
           <CardFact label="Last snapshot">
             <Snapshot c={c} />
           </CardFact>
         </dl>
-        {c.error && c.state === "failed" && <ErrorLine message={c.error} />}
+        {c.error && <ErrorLine message={c.error} failed={c.state === "failed"} onViewEvents={() => handlers.onViewEvents(c)} />}
         <div className="flex justify-end">
-          <Actions c={c} bot={bot} onStop={onStop} onExec={onExec} />
+          <Actions c={c} bot={bot} {...handlers} />
         </div>
       </Card>
     </li>
@@ -480,36 +733,70 @@ function CardFact({ label, children, wide }: { label: string; children: ReactNod
   );
 }
 
-function Actions({ c, bot, onStop, onExec }: { c: Computer; bot?: Bot; onStop: (c: Computer) => void; onExec: (c: Computer) => void }) {
+function Actions({ c, bot, onStop, onExec, onRestart, onColdBoot, onRestoreSnapshot, onUpdate, onBackups, onViewEvents }: { c: Computer; bot?: Bot } & RowHandlers) {
+  const { mayManage } = useViewer();
   const client = useQueryClient();
   const toast = useToast();
   const refresh = () => void client.invalidateQueries({ queryKey: qk.computers.all });
   const start = useMutation({
+    ...oneShot,
     mutationFn: () => api.computers.start(c.botId),
     onSuccess: () => (refresh(), toast.success(`${c.name} is running.`)),
     onError: (err) => (refresh(), toast.error(errorMessage(err))),
   });
   const snapshot = useMutation({
+    ...oneShot,
     mutationFn: () => api.computers.snapshot(c.id),
     onSuccess: (r) => (refresh(), toast.success(r.lastSnapshot ? `Snapshot saved (${bytes(r.lastSnapshot.storedBytes ?? r.lastSnapshot.bytes)}).` : "Snapshot saved.")),
     onError: (err) => toast.error(errorMessage(err)),
   });
   const startable = c.state === "stopped" || c.state === "failed";
+  // An archived bot's computer stays stopped until the bot is restored.
+  const archived = !!bot?.archived;
+  const unavailable = !bot ? "Bot unavailable" : !bot.computer.enabled ? "Computer disabled for this bot" : undefined;
+  const commandReason = archived ? "Restore the archived bot first" : c.state === "stopping" ? "Shutdown in progress" : unavailable;
+  const runningReason = canOperate(c) ? undefined : `Computer is ${c.state}`;
+  const snapshotReason = snapshot.isPending ? "Saving snapshot…" : runningReason;
+  const restartReason = archived ? "Restore the archived bot first" : unavailable ?? runningReason;
+  // A cold boot throws the disk away, so the server allows it only to the bot's creator or an admin.
+  const mayCold = mayManage(bot?.createdBy);
+  const coldReason =
+    archived ? "Restore the archived bot first" : unavailable ?? (startable || canOperate(c) ? undefined : `Computer is ${c.state}`);
+  const updateReason = runningReason ?? (c.updateAvailable ? undefined : "Already on the current image");
   const items: MenuItem[] = [
-    { label: "Run a command…", onSelect: () => onExec(c), disabled: c.state === "stopping" || !bot?.computer.enabled },
-    { label: "Snapshot now", onSelect: () => snapshot.mutate(), disabled: !canOperate(c) || snapshot.isPending },
-    { label: "Stop…", onSelect: () => onStop(c), disabled: !canOperate(c), danger: true },
+    { label: menuLabel("Run a command…", commandReason), onSelect: () => onExec(c), disabled: !!commandReason },
+    { label: menuLabel("Snapshot now", snapshotReason), onSelect: () => snapshot.mutate(), disabled: !!snapshotReason },
+    { label: menuLabel("Restart…", restartReason), onSelect: () => onRestart(c), disabled: !!restartReason },
+    { label: menuLabel("Update to the new image…", updateReason), onSelect: () => onUpdate(c), disabled: !!updateReason },
+    { label: "Backups…", onSelect: () => onBackups(c) },
+    ...(mayCold && c.dirtyLocal && c.lastSnapshot
+      ? [{ label: menuLabel("Restore last snapshot…", coldReason), onSelect: () => onRestoreSnapshot(c), disabled: !!coldReason, danger: true }]
+      : []),
+    ...(mayCold ? [{ label: menuLabel("Cold boot (skip snapshot)…", coldReason), onSelect: () => onColdBoot(c), disabled: !!coldReason, danger: true }] : []),
+    { label: "View events", onSelect: () => onViewEvents(c) },
+    { label: menuLabel("Stop…", runningReason), onSelect: () => onStop(c), disabled: !!runningReason, danger: true },
   ];
   return (
     <div className="inline-flex items-center gap-1">
-      {startable ? (
-        <Button size="sm" loading={start.isPending} disabled={bot ? !bot.computer.enabled : true} onClick={() => start.mutate()}>
-          Start
-        </Button>
+      {startable && archived ? (
+        <span className="px-1 text-[12px] text-subtle">{bot!.name} is archived</span>
+      ) : startable ? (
+        <ActionHint reason={unavailable}>
+          <Button size="sm" loading={start.isPending} disabled={!!unavailable} onClick={() => start.mutate()}>
+            Start
+          </Button>
+        </ActionHint>
       ) : canOperate(c) ? (
-        <Button size="sm" onClick={() => onStop(c)}>
-          Stop
-        </Button>
+        <>
+          {c.updateAvailable && (
+            <Button size="sm" onClick={() => onUpdate(c)}>
+              Update
+            </Button>
+          )}
+          <Button size="sm" onClick={() => onStop(c)}>
+            Stop
+          </Button>
+        </>
       ) : null}
       <Menu
         trigger={
@@ -525,34 +812,43 @@ function Actions({ c, bot, onStop, onExec }: { c: Computer; bot?: Bot; onStop: (
 
 // --- Dialogs -----------------------------------------------------------------
 
+function menuLabel(label: string, reason?: string) {
+  if (!reason) return label;
+  return <span>{label}<small className="block text-subtle">{reason}</small></span>;
+}
+
 function StartDialog({ open, onClose, bots, computers }: { open: boolean; onClose: () => void; bots: Bot[]; computers: Computer[] }) {
   const client = useQueryClient();
   const toast = useToast();
   const byBot = useMemo(() => new Map(computers.map((c) => [c.botId, c])), [computers]);
-  const startable = bots.filter((b) => b.computer.enabled && !isRunning(byBot.get(b.id) ?? { state: "stopped" }));
+  // An archived bot's computer stays stopped until the bot is restored.
+  const startable = bots.filter((b) => !b.archived && b.computer.enabled && !isRunning(byBot.get(b.id) ?? { state: "stopped" }));
   const [botId, setBotId] = useState("");
   const chosen = startable.find((b) => b.id === botId) ?? startable[0];
   const start = useMutation({
+    ...oneShot,
     mutationFn: (id: string) => api.computers.start(id),
-    onSuccess: (c) => {
-      void client.invalidateQueries({ queryKey: qk.computers.all });
-      toast.success(`${c.name} is running.`);
-      onClose();
-    },
-    onError: () => void client.invalidateQueries({ queryKey: qk.computers.all }),
+    onSuccess: (c) => toast.success(`${c.name} is running.`),
+    onSettled: () => void client.invalidateQueries({ queryKey: qk.computers.all }),
   });
+  // reset() detaches a dismissed attempt, so its result cannot close the dialog reopened later.
+  const close = () => {
+    if (start.isPending) toast.show("The start request was already sent, so the computer may still boot.", "info");
+    start.reset();
+    onClose();
+  };
   return (
     <Dialog
       open={open}
-      onClose={() => (start.reset(), onClose())}
+      onClose={close}
       title="Start a computer"
       description="Boots the bot's computer now, restoring its last snapshot, instead of waiting for it to need one."
       footer={
         <>
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" onClick={close}>
             Cancel
           </Button>
-          <Button variant="primary" disabled={!chosen} loading={start.isPending} onClick={() => chosen && start.mutate(chosen.id)}>
+          <Button variant="primary" disabled={!chosen} loading={start.isPending} onClick={() => chosen && start.mutate(chosen.id, { onSuccess: onClose })}>
             Start
           </Button>
         </>
@@ -584,38 +880,123 @@ function StartDialog({ open, onClose, bots, computers }: { open: boolean; onClos
   );
 }
 
+/** The computers and option the user confirmed in "Stop all idle". */
+interface StopBatch {
+  computers: { id: string; name: string }[];
+  snapshot: boolean;
+  /** This press. Cancel aborts it; `sent` says whether any stop already left. */
+  attempt: StopAttempt;
+}
+interface StopAttempt {
+  controller: AbortController;
+  sent: boolean;
+}
+
 function StopIdleDialog({ open, onClose, idle, snapshot }: { open: boolean; onClose: () => void; idle: Computer[]; snapshot: boolean }) {
   const client = useQueryClient();
   const toast = useToast();
+  const attempt = useRef<StopAttempt | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  // What the user confirmed is frozen when Stop is pressed: the ids listed and the
+  // snapshot option. Live updates may change `idle` meanwhile; they never add to it.
   const stopAll = useMutation({
-    mutationFn: async () => {
-      const results = await Promise.allSettled(idle.map((c) => api.computers.stop(c.id, { snapshot })));
-      return results.flatMap((r, i) => (r.status === "rejected" ? [`${idle[i]!.name}: ${errorMessage(r.reason)}`] : []));
+    ...oneShot,
+    mutationFn: async ({ computers, snapshot, attempt }: StopBatch) => {
+      const { signal } = attempt.controller;
+      // Check each confirmed computer is still idle, from the server rather than the
+      // cache. If that check fails or the user cancels during it, nothing is sent.
+      // The snapshot choice here is the policy's, so the policy is read again too: if it
+      // changed elsewhere, nothing is sent and the dialog shows the new choice.
+      const [list, policy] = await Promise.all([api.computers.list({ signal }), api.coordinator.policy()]);
+      client.setQueryData<CoordinatorPolicy>(qk.computers.policy, policy);
+      signal.throwIfAborted();
+      if (policy.snapshotOnShutdown !== snapshot) return { kind: "policy-changed" as const, snapshotOnShutdown: policy.snapshotOnShutdown };
+      const now = new Map(list.items.map((c) => [c.id, c]));
+      const targets = computers.filter((c) => now.get(c.id)?.state === "idle");
+      const skipped = computers.filter((c) => !targets.includes(c)).map((c) => c.name);
+      // Sent together; each is checked against Cancel as it goes, so no stop leaves after it.
+      const results = await Promise.allSettled(
+        targets.map((c) => {
+          signal.throwIfAborted();
+          attempt.sent = true;
+          return api.computers.stop(c.id, { snapshot });
+        }),
+      );
+      // Only an answer showing the computer stopped (with a snapshot, if asked) counts as stopped.
+      const failed = results.flatMap((r, i) =>
+        r.status === "rejected" ? [`${targets[i]!.name}: ${errorMessage(r.reason)}`] : (stopShortfall(r.value, snapshot) ?? []),
+      );
+      return { kind: "done" as const, stopped: targets.length - failed.length, skipped, failed };
     },
-    onSuccess: (failures) => {
-      void client.invalidateQueries({ queryKey: qk.computers.all });
-      if (failures.length) toast.error(`Some computers did not stop. ${failures.join(" ")}`);
-      else toast.success(`Stopped ${idle.length} idle computer${idle.length === 1 ? "" : "s"}.`);
-      onClose();
+    onSuccess: (r) => {
+      if (r.kind !== "done") return;
+      const { stopped, skipped, failed } = r;
+      const parts = [
+        stopped ? `Stopped ${stopped} idle computer${stopped === 1 ? "" : "s"}.` : "No computers stopped.",
+        skipped.length ? `Left alone because no longer idle: ${skipped.join(", ")}.` : "",
+        failed.length ? `Did not stop: ${failed.join(" ")}` : "",
+      ].filter(Boolean);
+      if (failed.length) toast.error(parts.join(" "));
+      else if (skipped.length || !stopped) toast.show(parts.join(" "), "info");
+      else toast.success(parts[0]);
     },
+    onSettled: () => void client.invalidateQueries({ queryKey: qk.computers.all }),
   });
+  const press = () => {
+    const a: StopAttempt = { controller: new AbortController(), sent: false };
+    attempt.current = a;
+    setNotice(null);
+    stopAll.mutate(
+      { computers: idle.map(({ id, name }) => ({ id, name })), snapshot, attempt: a },
+      { onSuccess: (r) => (r.kind === "done" ? onClose() : setNotice(snapshotDefaultChangedNotice(r.snapshotOnShutdown))) },
+    );
+  };
+  /** Stops anything not yet sent. Returns whether stops had already left. */
+  const cancel = () => {
+    const a = attempt.current;
+    attempt.current = null;
+    a?.controller.abort();
+    return !!a?.sent;
+  };
+  // Leaving the page cancels the same way.
+  useEffect(() => () => void cancel(), []);
+  // Stops already sent cannot be recalled; their results still arrive as a toast.
+  // reset() detaches the attempt, so it cannot close or change the dialog when reopened.
+  const close = () => {
+    if (stopAll.isPending && cancel()) toast.show("The stop requests were already sent, so those computers may still stop.", "info");
+    else if (stopAll.isPending) toast.show("Cancelled. No computers were stopped.", "info");
+    stopAll.reset();
+    setNotice(null);
+    onClose();
+  };
   return (
     <Dialog
       open={open}
-      onClose={onClose}
+      onClose={close}
       title="Stop all idle computers?"
-      description={snapshot ? "Each one saves a snapshot first, as the policy says." : "The policy has snapshots off, so no snapshot is saved."}
+      description={snapshot ? "Each one saves a snapshot first." : "No snapshot is saved."}
       footer={
         <>
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" onClick={close}>
             Cancel
           </Button>
-          <Button variant="danger" loading={stopAll.isPending} disabled={idle.length === 0} onClick={() => stopAll.mutate()}>
+          <Button variant="danger" loading={stopAll.isPending} disabled={idle.length === 0} onClick={press}>
             Stop {idle.length}
           </Button>
         </>
       }
     >
+      {idle.length === 0 && <p className="text-[13px] text-subtle">No idle computers to stop.</p>}
+      {notice && (
+        <p role="alert" className="m-0 mb-2 text-[13px] text-danger">
+          {notice}
+        </p>
+      )}
+      {stopAll.error && (
+        <p role="alert" className="m-0 mb-2 text-[13px] text-danger">
+          Nothing was stopped. {errorMessage(stopAll.error)}
+        </p>
+      )}
       <ul className="m-0 flex list-none flex-col gap-1 p-0 font-mono text-[13px]">
         {idle.map((c) => (
           <li key={c.id}>{c.name}</li>

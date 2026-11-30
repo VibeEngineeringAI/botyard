@@ -52,7 +52,19 @@ show those only when present (`features/chat/modelInfo.ts`), never a placeholder
 
 **Ownership** (the server answers 403 `not_owner` or 404; the UI does not offer what it would refuse).
 `mayManage(createdBy)` is the server's rule: the creator or an admin; nothing with no creator is a member's.
-- Bots: everyone chats with every bot. The editor is read-only (a disabled fieldset and a line saying who can change
+- Bots: a bot and your chat with it are one thing. The Chats list has one row per bot (the server keeps one direct
+  chat per person and bot), "+" makes a new bot (name, colour, shape) and opens its chat, and the bot's name at the top
+  of its chat opens its details. Group chats and chats between bots are listed below the bots; ownerless direct
+  chats from before accounts are listed apart, never as yours. The old `/bots` addresses redirect. The list shows
+  your bots and workspace bots (no creator); someone else's bot appears only once you have a chat with it. Bots of
+  different creators talk only while both creators tick each other's bot (`connectedBots`, "Other people's bots" in
+  the details), and either can untick it at any time. `mayMessage` in core is the rule, shared with the server. A
+  bot's row shows how many such requests wait for you.
+- @mentions: in a group they pick who answers. In a direct chat the @ list offers the bots this bot may message;
+  each one picked is sent as `mentions`, and before the bot answers the server passes the message to it and stores
+  its reply as a Botyard note, shown as a card linking to the bots' own chat (`apps/server/src/modules/chat/handoff.ts`).
+  A message with picks sent while the bot is answering waits for that answer. A typed @Name that was not picked is
+  left to the bot to judge (it may be a quote). The editor is read-only (a disabled fieldset and a line saying who can change
   it) unless `mayManage(bot.createdBy)`; Delete likewise. Force stop on a computer needs the same.
 - Computers: members get lease holders as `in-use` and see "In use". The Computers page and the chat side panel say a
   bot's computer is shared by everyone who uses the bot.
@@ -63,7 +75,8 @@ show those only when present (`features/chat/modelInfo.ts`), never a placeholder
 - Marketplace: changing an install (bots, secrets, version) or uninstalling needs `mayManage(install.installedBy)`.
   Items that run on the server host (`mcp.runsOn: "host"`, or a bundle with one) say "Admin install only" to members.
 - Group chats: names come from `GET /api/conversations/:id/people`; the group's owner adds people by email
-  (`memberEmails`), and each address the server could not find is listed.
+  (`addMemberEmails`, which adds to the list as the server has it rather than replacing it), and each address the
+  server could not find is listed.
 
 ## Layout
 
@@ -93,7 +106,8 @@ src/
     account/            /account: the signed-in person's page (picture, role and what it allows, name, password, sign out); PersonAvatar
     auth/               AuthGate (root: public screens bare, the rest behind sign-in), sign-in, setup, SSO return
     chat/               chat list, thread, composer, tool blocks, approvals, side panels; choices.tsx (a bot's question with answers to pick)
-    bots/ computers/ routines/ webhooks/ marketplace/ settings/ more/
+    bots/               a bot's details (/chats/bots/:botId), the full new-chat form (/chats/new), NewBotDialog
+    computers/ routines/ webhooks/ marketplace/ settings/ more/
   dev/                  DEV-ONLY fixtures (never in production builds)
   test/                 setup, renderWithProviders() (signed in as testAdmin; pass { viewer: testMember }), renderApp()
                         (real auth gate), mockApi()
@@ -101,11 +115,11 @@ src/
 
 ## Adding a page
 
-1. Write the component in `src/features/<section>/`. The placeholders (`BotsPage.tsx`, `ComputersPage.tsx`, …) are
+1. Write the component in `src/features/<section>/`. The placeholders (`ComputersPage.tsx`, …) are
    already routed; replace their bodies. Keep `<DeviceSettings />` on the Settings page: it is the only place to
    switch theme and set the server address/token.
-2. New routes go in `src/app/router.tsx` (`createRoute({ getParentRoute: () => rootRoute, path: "/bots/$botId", component })`,
-   then add it to `children`). `<Link to="/bots/$botId" params={{ botId }}>` is type-checked against the tree.
+2. New routes go in `src/app/router.tsx` (`createRoute({ getParentRoute: () => rootRoute, path: "/routines/$routineId", component })`,
+   then add it to `children`). `<Link to="/routines/$routineId" params={{ routineId }}>` is type-checked against the tree.
 3. A page is `<main className="flex min-w-0 flex-1 flex-col bg-ground">` with a `<PageHeader>` first. For a list +
    detail page copy `features/chat/ChatsLayout.tsx`: a 280px column topped by `<ColumnHeader>`, with `shell:`
    classes and an `<Outlet />`. A new top-level section also needs its entry in `app/nav.ts`.
@@ -116,6 +130,10 @@ src/
 5. Errors are `ApiError` (`status`, `code`, `message`). `errorMessage(err)` gives a sentence for any thrown value;
    show it with `useToast().error(...)` or `<ErrorState>`. Every endpoint may 404 while the server is being built:
    that becomes "This isn't available on the server yet." and must never crash a page.
+
+**Importing from core.** Take runtime helpers and constants (`mayManage`, `isArchived`, prices, `TASK_KINDS`, …) from
+`@botyard/core/rules`, which has no zod in it. A runtime import from `@botyard/core` builds every schema and puts zod
+in the page that imports it; type imports (`import type`) from `@botyard/core` cost nothing.
 
 ## Primitives (`src/ui`)
 
@@ -154,6 +172,15 @@ dropped (the server stores user messages under its own ids, so those are matched
 `/api/conversations/:id/approvals`; the continuation, group follow-ups and "X is working…" rows arrive as live events.
 Tool parts are classified in `features/chat/tools.ts` (`computer_exec`, `computer_read_file`/`write_file`,
 `message_bot`, `load_skill`/`read_skill_file`, `mcp_<server>__<tool>`, anything else generic).
+`register_mcp_server` / `install_marketplace_item` are "integration" calls (`features/chat/integrations.tsx`): the
+approval shows the server's full address and which header its key goes in, and the result links to the item's
+Marketplace page, opening its install form when a key is still needed (keys are never given in chat).
+`find_marketplace_items` / `list_integrations` are "lookup" blocks listing what was found with links. Items a bot
+registered from a chat (`source: "workspace:chat"`) say so on their page and, for their creator or an admin, offer
+Remove from Marketplace once uninstalled (`features/marketplace/ChatOrigin.tsx`).
+A finished `computer_share_file` call is a `SharedFile`: a `<video>`/`<audio>` player and a download link that load
+`/api/conversations/:id/files/:fileId` themselves, so a large file streams and seeks. That needs the session cookie:
+where the session is a bearer token (the apps, another API address) it shows the name and says to open a browser.
 
 ## Sending while a bot answers
 
@@ -189,7 +216,13 @@ month so far, and the single calls that are still stored (each opens the routing
 the open row are the address's search (`/usage?range=7d&by=bot&botId=…&open=…`).
 - One request drives the charts and the table: `api.usage.report({ from, to, bucket, by: [dimension], …filters })`;
   `logic.ts` folds the rows (`fold`), picks the periods (`spanOf`) and words every cost (`spend`): "≈" for an amount
-  estimated from a price list, "No price" for a model whose cost is unknown. Never print `costUsd` without it.
+  estimated from a price per token, "No price" for a model whose cost is unknown. Never print `costUsd` without it.
+- Prices: a profile's own, else the provider's published one (`listPrice(kind, model)` from `@botyard/core`). The
+  profile editor shows the published price as the placeholder of its three price fields and sends `price: null` when
+  an existing profile's fields are emptied; the profiles list says "Published", "Your price" or "Unknown". Once an
+  input or output price is typed, the cached field's placeholder is "Same as input", because that is what an own
+  price without a cached rate charges. The usage drawer prices a call that has no cost with `callPrice`, the rule the
+  server counts with: a profile's price only while the profile still names the call's model.
 - Charts are plain flex columns (`UsageChart.tsx`), no charting library. Series colours are the seven `--series-n`
   variables in `usage.css`, a fixed order checked for colour-blind separation on both surfaces; an eighth series folds
   into "Other". `assignSlots` keeps a series' colour while it stays on screen.
@@ -203,5 +236,7 @@ sign-in and first-run screens, `sso=1` to offer single sign-on). The fixtures ca
 created by the admin and Juno by the member, routines belong to three people, computers reach members with `in-use`
 holders, and the Launch room has a message from Sam with a remote image. The tab then runs against a fake API (`src/dev/fixtures.ts`) until closed.
 `to=/usage%3Fby%3Dbot%26range%3D7d%26open%3Db_atlas` opens the Usage page on a made-up year of calls
-(`src/dev/usageFixtures.ts`: one model with reported costs, one estimated, one with no price).
+`to=/chats/c_pike` shows files a bot shared (the fake API passes that route to the dev server's proxy).
+(`src/dev/usageFixtures.ts`: one model with reported costs, two estimated from published prices, one with no price);
+`to=/models/profiles` lists profiles at a published price, at the admin's own and with none.
 The fixtures route and data are imported only under `import.meta.env.DEV`, so they are not in `dist/`.

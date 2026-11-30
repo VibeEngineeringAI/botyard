@@ -2,7 +2,7 @@ Botyard is installing.
 
   Address:   {{ .Values.publicUrl }}
   Storage:   documents on {{ .Values.storage.documents.driver }}, files on {{ .Values.storage.objects.driver }}
-  Computers: {{ .Values.computers.provider }}, inside the server pod
+  Computers: {{ .Values.computers.provider }}, {{ if .Values.runner.enabled }}in {{ .Values.runner.replicas }} runner pod(s) ({{ include "botyard.fullname" . }}-runner){{ else }}inside the server pod{{ end }}
 
 {{- if not (or .Values.ingress.enabled .Values.httpRoute.enabled) }}
 
@@ -27,6 +27,13 @@ No first admin was given. Read the one-time setup code from the server log and f
 
 The key that encrypts stored secrets is in Secret {{ include "botyard.fullname" . }} (key "secret-key"). Back it up:
 without it, saved provider keys and webhook secrets cannot be read. The Secret and the data volume are kept on uninstall.
+{{- end }}
+
+{{- if and .Values.runner.enabled .Values.auth.existingSecret (not .Values.runner.existingSecret) }}
+
+auth.existingSecret is set but runner.existingSecret is not: the runner's Secret
+{{ include "botyard.fullname" . }}-runner was generated and holds only object-store keys given in values.
+For GitOps, manage it yourself (keys runner-token and any object-store keys) and set runner.existingSecret.
 {{- end }}
 
 Check the install:   helm -n {{ .Release.Namespace }} test {{ .Release.Name }}

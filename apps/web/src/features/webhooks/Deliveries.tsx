@@ -10,7 +10,9 @@ import { Button, CodeBlock, EmptyState, Pill, QueryState, SectionLabel, Select, 
 import { CopyButton } from "../../ui/CopyButton.tsx";
 import { humanSpan } from "../computers/model.ts";
 import { useNow } from "../computers/time.ts";
-import { deliveryStatusView, prettyBody } from "./model.ts";
+import { RunConversationLink } from "../routines/RunHistory.tsx";
+import { BODY_PREVIEW_CHARS, bodyPreviewView, deliveryStatusView, prettyBody } from "./model.ts";
+import { failureTag, replayLostRetry, retryDelivery } from "./retry.ts";
 
 export const DELIVERY_PAGE_SIZE = 25;
 
@@ -43,6 +45,7 @@ export function Deliveries({ endpointId, othersItem = false }: { endpointId: str
         </label>
         <Select id="dlv-filter" className="!w-[170px]" value={filter} onChange={(e) => setFilter(e.target.value as StatusFilter)}>
           <option value="all">All statuses</option>
+          <option value="awaiting_approval">Needs approval</option>
           <option value="failed">Failed</option>
           <option value="retrying">Retrying</option>
           <option value="processing">Processing</option>
@@ -115,7 +118,7 @@ export function DeliveryStatus({ d }: { d: WebhookDelivery }) {
         <Pill
           tone="accent"
           className="border-dashed"
-          title={`${d.duplicateCount} later request${d.duplicateCount === 1 ? "" : "s"} with the same key ${d.duplicateCount === 1 ? "was" : "were"} answered from this delivery and not processed again.`}
+          title={`${d.duplicateCount} later request${d.duplicateCount === 1 ? "" : "s"} with the same key (or, on a signed endpoint, the same body) ${d.duplicateCount === 1 ? "was" : "were"} answered from this delivery and not processed again.`}
         >
           Duplicate × {d.duplicateCount}
         </Pill>
@@ -125,7 +128,7 @@ export function DeliveryStatus({ d }: { d: WebhookDelivery }) {
 }
 
 function Attempts({ d }: { d: WebhookDelivery }) {
-  const now = useNow();
+  const now = useNow(d.status === "retrying" && d.nextAttemptAt !== undefined);
   const next = d.status === "retrying" && d.nextAttemptAt ? d.nextAttemptAt - now : null;
   return (
     <span className="font-mono">
@@ -154,6 +157,11 @@ export function DeliveryRow({ endpointId, d, othersItem = false }: { endpointId:
         <td className="whitespace-nowrap font-mono max-shell:hidden">{when(d.receivedAt)}</td>
         <td>
           <DeliveryStatus d={d} />
+          {d.result?.conversationId && !othersItem && (
+            <div>
+              <RunConversationLink conversationId={d.result.conversationId} activityAt={d.processedAt ?? d.receivedAt} />
+            </div>
+          )}
         </td>
         <td className="whitespace-nowrap max-shell:hidden">
           <Attempts d={d} />
@@ -178,21 +186,26 @@ export function DeliveryRow({ endpointId, d, othersItem = false }: { endpointId:
 export function DeliveryDetails({ endpointId, d, othersItem = false }: { endpointId: string; d: WebhookDelivery; othersItem?: boolean }) {
   const client = useQueryClient();
   const toast = useToast();
+  // The tag is taken at the click, so a repeat of a lost request names the same failure.
   const retry = useMutation({
-    mutationFn: () => api.webhooks.retryDelivery(endpointId, d.id),
-    onSuccess: () => {
-      void client.invalidateQueries({ queryKey: qk.webhooks.deliveries(endpointId) });
-      toast.success("Delivery queued again.");
+    mutationFn: (tag: string) => retryDelivery(endpointId, d.id, tag),
+    retry: replayLostRetry,
+    retryDelay: 1000,
+    onSuccess: (next) => {
+      if (next.status === "failed") toast.success("This failure was retried already, and that attempt failed too.");
+      else if (next.status === "processed") toast.success("This failure was retried already, and that attempt succeeded.");
+      else toast.success("Delivery queued again.");
     },
     onError: (e) => toast.error(errorMessage(e)),
+    // Whatever the answer (or none), show where the delivery now stands. Returned so Retry
+    // stays busy until the refreshed delivery is in, and cannot be clicked on the old failure.
+    onSettled: () => client.invalidateQueries({ queryKey: qk.webhooks.deliveries(endpointId) }),
   });
   const headers = Object.entries(d.request.headers)
     .map(([k, v]) => `${k}: ${v}`)
     .join("\n");
-  // Someone else's delivery reaches an admin without its body.
-  const preview = typeof d.request.bodyPreview === "string" ? d.request.bodyPreview : null;
-  const body = preview === null ? null : prettyBody(preview, d.request.contentType);
-  const truncated = preview !== null && d.request.bodyBytes > preview.length;
+  const preview = bodyPreviewView(d.request);
+  const withheld = preview.kind === "withheld" || othersItem;
   return (
     <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
       <div className="flex min-w-0 flex-col gap-1.5">
@@ -200,32 +213,57 @@ export function DeliveryDetails({ endpointId, d, othersItem = false }: { endpoin
           <span className="text-[12px] font-medium text-subtle">Request · {bytes(d.request.bodyBytes)}</span>
         </span>
         <CodeBlock label="Request headers and body" className="max-h-[320px] overflow-y-auto rounded-control border border-line !bg-surface">
-          {headers}
-          {"\n\n"}
-          {body ?? <span className="text-subtle">The body is visible only to the person who created this endpoint.</span>}
-          {truncated && <span className="text-subtle">{"\n"}… first {preview!.length} characters shown</span>}
+          {headers ? `${headers}\n\n` : null}
+          {preview.kind === "shown" ? (
+            <>
+              {prettyBody(preview.text, d.request.contentType)}
+              {preview.cut !== "no" && (
+                <span className="text-subtle">
+                  {"\n"}… first {BODY_PREVIEW_CHARS.toLocaleString("en-GB")} characters
+                  {preview.cut === "yes" ? ` of ${bytes(d.request.bodyBytes)} shown` : " shown; the body has bytes that are not text, so it may continue"}
+                </span>
+              )}
+            </>
+          ) : preview.kind === "empty" ? (
+            <span className="text-subtle">{withheld && !headers ? "Headers are visible only to the person who created this endpoint.\n\n" : ""}The request had an empty body.</span>
+          ) : (
+            <span className="text-subtle">
+              {headers ? "The body is" : "Headers and body are"} visible only to the person who created this endpoint.
+            </span>
+          )}
         </CodeBlock>
         <span className="text-[12px] text-subtle">Signature, authorization and cookie headers are redacted before storage.</span>
       </div>
       <div className="flex min-w-0 flex-col gap-1.5">
         <span className="text-[12px] font-medium text-subtle">Outcome</span>
         <div className="flex flex-col gap-2 rounded-control border border-line bg-surface p-3 text-[13px]">
-          {d.result ? (
+          {d.status === "awaiting_approval" ? (
+            <>
+              <span className="font-medium text-accent">Paused waiting for approval</span>
+              {d.approval && (
+                <p className="m-0 text-subtle">
+                  Waiting for {d.approval.pendingCount === 1 ? "1 pending tool call" : `${d.approval.pendingCount} pending tool calls`}.
+                </p>
+              )}
+              {d.approval?.conversationId && !othersItem && (
+                <Link
+                  to="/chats/$conversationId"
+                  params={{ conversationId: d.approval.conversationId }}
+                  className="self-start text-[13px] font-medium text-accent"
+                >
+                  Review approval
+                </Link>
+              )}
+            </>
+          ) : d.result ? (
             <>
               <span className={d.result.ok ? "text-ready" : "text-danger"}>{d.result.ok ? "Processed" : "Did not succeed"}</span>
               {d.result.summary && <p className="m-0 whitespace-pre-wrap break-words">{d.result.summary}</p>}
-              <span className="flex flex-wrap gap-x-3 text-[12px] text-subtle">
-                {d.result.runId && (
-                  <span>
-                    Run <span className="font-mono">{d.result.runId}</span>
-                  </span>
-                )}
-                {d.result.conversationId && !othersItem && (
-                  <Link to="/chats/$conversationId" params={{ conversationId: d.result.conversationId }}>
-                    Open conversation
-                  </Link>
-                )}
-              </span>
+              {d.result.runId && (
+                <span className="text-[12px] text-subtle">
+                  Run <span className="font-mono">{d.result.runId}</span>
+                </span>
+              )}
             </>
           ) : d.status === "failed" || d.status === "retrying" ? null : (
             <span className="text-subtle">{d.status === "processed" ? "No result recorded." : "Not finished yet."}</span>
@@ -242,7 +280,7 @@ export function DeliveryDetails({ endpointId, d, othersItem = false }: { endpoin
             </p>
           )}
           {d.status === "failed" && (
-            <Button size="sm" className="self-start" loading={retry.isPending} onClick={() => retry.mutate()}>
+            <Button size="sm" className="self-start" loading={retry.isPending} onClick={() => retry.mutate(failureTag(d))}>
               Retry
             </Button>
           )}

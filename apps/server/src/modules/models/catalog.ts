@@ -19,6 +19,13 @@ function remove(doc: Doc<unknown>): TransactOp {
   return { type: "delete", sk: doc.sk, condition: { version: doc.version } };
 }
 
+/**
+ * `updatedAt` doubles as the policy's version for `ifUpdatedAt`, so it must
+ * move forward on every write even when two writes land in the same
+ * millisecond or a server's clock lags behind the one that wrote last.
+ */
+const nextVersion = (now: number, old?: { updatedAt: number }) => Math.max(now, old ? old.updatedAt + 1 : now);
+
 function invalid(message: string): never {
   throw new HttpError(400, "invalid_request", message);
 }
@@ -55,8 +62,10 @@ export function catalog(ctx: AppContext) {
     return mutate(async () => {
       const old = id ? await get<ModelProfile>(keys.modelProfile(id), "Model profile") : undefined;
       const now = ctx.now();
+      // A patch with `price: null` removes the profile's own price.
+      const { price, ...rest } = input;
       const profile = ModelProfile.parse({
-        createdAt: now, id: id ?? newId("mpf", now), ...old?.data, ...input, updatedAt: now,
+        createdAt: now, id: id ?? newId("mpf", now), ...old?.data, ...rest, ...(price === null ? { price: undefined } : price !== undefined ? { price } : {}), updatedAt: now,
       });
       const provider = await ctx.docs.get(ws, keys.provider(profile.provider));
       if (!provider) invalid(`Provider ${profile.provider} does not exist.`);
@@ -67,13 +76,17 @@ export function catalog(ctx: AppContext) {
     });
   }
 
-  async function savePolicy(input: ModelPolicyInput | ModelPolicyPatch, id?: string) {
+  /** `ifUpdatedAt`: refuse with 412 unless the stored policy is still that version (the put below is conditioned on it). */
+  async function savePolicy(input: ModelPolicyInput | ModelPolicyPatch, id?: string, ifUpdatedAt?: number) {
     return mutate(async defaultId => {
       const old = id ? await get<ModelPolicy>(keys.modelPolicy(id), "Model policy") : undefined;
+      if (old && ifUpdatedAt !== undefined && old.data.updatedAt !== ifUpdatedAt) {
+        throw new HttpError(412, "precondition_failed", "Someone else changed this policy since you opened it.");
+      }
       const now = ctx.now();
       const policy = ModelPolicy.parse({
         createdAt: now, id: id ?? newId("mpl", now), complexity: ComplexitySettings.parse({}),
-        compaction: CompactionSettings.parse({}), review: ReviewSettings.parse({}), ...old?.data, ...input, updatedAt: now, isDefault: !defaultId || defaultId === id,
+        compaction: CompactionSettings.parse({}), review: ReviewSettings.parse({}), ...old?.data, ...input, updatedAt: nextVersion(now, old?.data), isDefault: !defaultId || defaultId === id,
       });
       const available = new Set((await profiles()).map(doc => doc.data.id));
       for (const task of TaskKind.options) {
@@ -99,12 +112,12 @@ export function catalog(ctx: AppContext) {
     return mutate(async defaultId => {
       const target = await get<ModelPolicy>(keys.modelPolicy(id), "Model policy");
       if (id === defaultId) return { ops: [], result: target.data };
-      const updatedAt = ctx.now();
-      const next = { ...target.data, isDefault: true, updatedAt };
+      const now = ctx.now();
+      const next = { ...target.data, isDefault: true, updatedAt: nextVersion(now, target.data) };
       const ops = [put(target.sk, next, target)];
       if (defaultId) {
         const old = await get<ModelPolicy>(keys.modelPolicy(defaultId), "Model policy");
-        ops.push(put(old.sk, { ...old.data, isDefault: false, updatedAt }, old));
+        ops.push(put(old.sk, { ...old.data, isDefault: false, updatedAt: nextVersion(now, old.data) }, old));
       }
       return { ops, defaultId: id, result: next };
     });
@@ -156,7 +169,8 @@ export function catalog(ctx: AppContext) {
     // Keep the demo profile available for deliberate selection. Empty tasks
     // use the directory fallback until a real provider is configured.
     const ids = models.filter(p => p.provider !== "prv_demo").slice(0, 8).map(p => p.id);
-    const tasks = Object.fromEntries((ids.length ? TaskKind.options : []).map(task => [task, TIERED_TASKS.includes(task)
+    // Voice needs a live audio model, which none of these chat profiles is; voice finds its own (see the voice module).
+    const tasks = Object.fromEntries((ids.length ? TaskKind.options.filter(task => task !== "voice") : []).map(task => [task, TIERED_TASKS.includes(task)
       ? { simple: ids, standard: ids, complex: ids } : { standard: ids.slice(0, 1) }]));
     const policy = ModelPolicy.parse({
       ...stamps, id: newId("mpl", now), name: "Standard", tasks, compaction: {}, complexity: {}, isDefault: !defaultId,

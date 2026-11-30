@@ -1,6 +1,10 @@
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
+import { Fragment } from "react";
 import type { RoutingDecision, UsageCounters, UsageDimension } from "@botyard/core";
-import { api, type UsageQuery } from "../../lib/api.ts";
+import { api, errorMessage, type UsageQuery } from "../../lib/api.ts";
+import { useCallCost } from "../routing/cost.ts";
+import { GapNotice, ScanStatus, searchedText } from "../routing/PagingStatus.tsx";
+import { useDecisionPages } from "../routing/useDecisionPages.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, DefinitionList, Drawer, Icon, QueryState, SectionLabel } from "../../ui/index.ts";
 import { tokens } from "../models/logic.ts";
@@ -8,6 +12,7 @@ import { DIMENSIONS, count, filterOf, fold, money, periodLabel, sortValue, spend
 import type { Named } from "./names.ts";
 
 const CALLS_PAGE = 20;
+const CALLS = { one: "call", many: "calls" };
 
 interface UsageDrawerProps {
   group: Group;
@@ -48,13 +53,9 @@ export function UsageDrawer({ group, dimension, span, rangeLabel, filters, named
   const month = useQuery({ queryKey: qk.usage.subject(subject?.kind ?? "none", subject?.id ?? ""), queryFn: () => api.usage.subject(subject!.kind, subject!.id), enabled: subject !== undefined });
 
   const callFilters = { ...filters, ...own, since: span.since, until: span.until };
-  const calls = useInfiniteQuery({
-    queryKey: qk.usage.calls(callFilters),
-    queryFn: ({ pageParam }) => api.routing.decisions({ ...callFilters, limit: CALLS_PAGE, cursor: pageParam }),
-    initialPageParam: undefined as string | undefined,
-    getNextPageParam: (last) => last.cursor,
-  });
-  const items = calls.data?.pages.flatMap((page) => page.items) ?? [];
+  const calls = useDecisionPages(qk.usage.calls(callFilters), { ...callFilters, limit: CALLS_PAGE });
+  const { items } = calls;
+  const costOf = useCallCost();
   const t = group.total;
 
   return (
@@ -127,49 +128,53 @@ export function UsageDrawer({ group, dimension, span, rangeLabel, filters, named
         <section aria-label="Calls" className="flex flex-col gap-2">
           <SectionLabel as="h3">Calls, newest first</SectionLabel>
           <QueryState
-            query={calls}
-            isEmpty={() => items.length === 0}
+            query={calls.query}
+            isEmpty={() => items.length === 0 && !calls.hasNextPage && calls.gapAt === undefined}
             empty={<p className="m-0 text-[13px] text-subtle">No single calls are stored for this period. The server keeps each call for a limited time; the totals above stay.</p>}
           >
             {() => (
               <ul aria-label="Calls" className="m-0 flex list-none flex-col p-0">
-                {items.map((d) => (
-                  <li key={d.id} className="border-b border-line last:border-b-0">
-                    <button type="button" onClick={() => onOpenDecision(d)} className="flex w-full items-center gap-3 py-2 text-left text-[13px] hover:bg-sunken">
-                      <span className="flex min-w-0 flex-1 flex-col">
-                        <span className="truncate">
-                          {named({ task: d.task }).label} · {named({ botId: d.botId }).label}
+                {items.map((d, i) => (
+                  <Fragment key={d.id}>
+                    {i === calls.gapAt && (
+                      <li className="py-2">
+                        <GapNotice pages={calls} noun={CALLS} />
+                      </li>
+                    )}
+                    <li className="border-b border-line last:border-b-0">
+                      <button type="button" onClick={() => onOpenDecision(d)} className="flex w-full items-center gap-3 py-2 text-left text-[13px] hover:bg-sunken">
+                        <span className="flex min-w-0 flex-1 flex-col">
+                          <span className="truncate">
+                            {named({ task: d.task }).label} · {named({ botId: d.botId }).label}
+                          </span>
+                          <span className="truncate font-mono text-[12px] text-subtle">
+                            {new Date(d.at).toLocaleString("en-GB", { timeZone: "UTC", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })} · {d.chosen.model}
+                          </span>
                         </span>
-                        <span className="truncate font-mono text-[12px] text-subtle">
-                          {new Date(d.at).toLocaleString("en-GB", { timeZone: "UTC", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })} · {d.chosen.model}
+                        <span className="flex shrink-0 flex-col items-end font-mono text-[12px]">
+                          <span>{costOf(d)}</span>
+                          <span className="text-subtle">
+                            {tokens(d.inputTokens ?? 0)} / {tokens(d.outputTokens ?? 0)}
+                          </span>
                         </span>
-                      </span>
-                      <span className="flex shrink-0 flex-col items-end font-mono text-[12px]">
-                        <span>{callCost(d)}</span>
-                        <span className="text-subtle">
-                          {tokens(d.inputTokens ?? 0)} / {tokens(d.outputTokens ?? 0)}
-                        </span>
-                      </span>
-                      <Icon.ChevronRight size={14} className="shrink-0 text-subtle" />
-                    </button>
-                  </li>
+                        <Icon.ChevronRight size={14} className="shrink-0 text-subtle" />
+                      </button>
+                    </li>
+                  </Fragment>
                 ))}
+                {calls.gapAt === items.length && (
+                  <li className="py-2">
+                    <GapNotice pages={calls} noun={CALLS} />
+                  </li>
+                )}
+                {items.length === 0 && <li className="py-2 text-[13px] text-subtle">{searchedText(calls, CALLS)}</li>}
               </ul>
             )}
           </QueryState>
-          {calls.hasNextPage && (
-            <Button size="sm" className="self-center" loading={calls.isFetchingNextPage} onClick={() => void calls.fetchNextPage()}>
-              Load older calls
-            </Button>
-          )}
+          {calls.historyError && <p role="alert" className="text-danger">{errorMessage(calls.historyError)}</p>}
+          {calls.query.data && <ScanStatus pages={calls} noun={CALLS} hasItems={items.length > 0} size="sm" />}
         </section>
       </div>
     </Drawer>
   );
-}
-
-/** One call's cost in the same words as the totals: "≈" for an estimate, "No price" when unknown. */
-export function callCost(d: RoutingDecision): string {
-  if (d.costUsd === undefined) return (d.inputTokens ?? 0) + (d.outputTokens ?? 0) > 0 ? "No price" : "$0";
-  return `${d.costEstimated ? "≈ " : ""}${money(d.costUsd)}`;
 }

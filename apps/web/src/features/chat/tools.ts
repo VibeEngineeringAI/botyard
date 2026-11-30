@@ -1,3 +1,4 @@
+import { ApiError } from "../../lib/api.ts";
 import type { ChatPart } from "./types.ts";
 
 /**
@@ -5,7 +6,7 @@ import type { ChatPart } from "./types.ts";
  * PROTOCOL.md; the patterns below also accept close variants so a renamed
  * tool degrades to the right block rather than the generic one.
  */
-export type ToolKind = "command" | "file" | "message-bot" | "skill" | "mcp" | "choices" | "setup" | "html" | "generic";
+export type ToolKind = "command" | "file" | "message-bot" | "skill" | "mcp" | "creation" | "integration" | "lookup" | "library" | "memory" | "choices" | "setup" | "html" | "image" | "shared-file" | "browser" | "takeover" | "generic";
 
 export interface ToolView {
   kind: ToolKind;
@@ -16,6 +17,8 @@ export interface ToolView {
   output: unknown;
   errorText?: string;
   approval?: { id: string; approved?: boolean; reason?: string; requestReason?: string };
+  /** Short hash of the server's cryptographic approval pin, echoed back on submit. */
+  approvalHash?: string;
   title?: string;
 }
 
@@ -27,6 +30,17 @@ export function classifyTool(name: string, dynamic: boolean): ToolKind {
   const n = name.toLowerCase();
   if (n === "offer_choices") return "choices";
   if (n === "finish_setup") return "setup";
+  if (n === "request_human_takeover") return "takeover";
+  if (n.startsWith("browser_")) return "browser";
+  if (n === "computer_show_image") return "image";
+  if (n === "computer_share_file") return "shared-file";
+  if (["create_skill", "create_routine", "create_webhook"].includes(n)) return "creation";
+  // Adding tool servers and Marketplace items to the bot; always asks first.
+  if (n === "register_mcp_server" || n === "install_marketplace_item") return "integration";
+  // Read-only looks at the Marketplace and at what the bot has.
+  if (n === "find_marketplace_items" || n === "list_integrations") return "lookup";
+  if (n === "library_save" || n === "library_load" || n === "library_list" || n === "library_send") return "library";
+  if (n === "memory_list" || n === "memory_search" || n === "memory_write" || n === "memory_delete") return "memory";
   if (n === "show_html") return "html";
   if (n.startsWith("mcp_") || n.startsWith("mcp__")) return "mcp";
   if (/^computer_(read|write)_file$/.test(n)) return "file";
@@ -48,6 +62,7 @@ export function toToolView(p: ChatPart): ToolView | null {
     output?: unknown;
     errorText?: string;
     approval?: ToolView["approval"];
+    botyardApprovalHash?: string;
     title?: string;
   };
   const dynamic = raw.type === "dynamic-tool";
@@ -62,6 +77,7 @@ export function toToolView(p: ChatPart): ToolView | null {
     output: raw.output,
     errorText: raw.errorText,
     approval: raw.approval,
+    ...(typeof raw.botyardApprovalHash === "string" ? { approvalHash: raw.botyardApprovalHash } : {}),
     title: raw.title,
   };
 }
@@ -85,6 +101,11 @@ export function toolStatus(v: ToolView): ToolStatus {
   }
 }
 
+/** The approvals route's answer when another tab or person decided first. */
+export function isAlreadyAnswered(error: unknown): boolean {
+  return error instanceof ApiError && error.code === "already_answered";
+}
+
 export const str = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
 export const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 
@@ -103,5 +124,6 @@ export function botyardDataPart(p: ChatPart): { kind: "status"; reason: string; 
   const d = (p as { data?: Record<string, unknown> }).data ?? {};
   if (p.type === "data-botyard-status" && d.incomplete) return { kind: "status", reason: str(d.reason) ?? "error", error: str(d.error) };
   if (p.type === "data-botyard-note" && str(d.text)) return { kind: "note", text: d.text as string };
+  if (p.type === "data-takeover" && str(d.message)) return { kind: "note", text: d.message as string };
   return null;
 }

@@ -2,6 +2,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Checkpoint, CompactionSettings, Conversation, Message, ModelPolicy, forMemberCheckpoint, keys, type TextModel } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
+import { estimateTokens } from "../chat/router.ts";
+import { summarize } from "./summary.ts";
+import { compact } from "./compact.ts";
+import { context as loadContext, MAX_UNCHECKPOINTED_MESSAGES } from "./store.ts";
 import queue from "../queue/index.ts";
 import compaction, { rebuildCheckpoint } from "./index.ts";
 
@@ -191,6 +195,65 @@ it.each(["empty", "oversized", "failure"])("leaves no checkpoint after a later c
   expect(await h.ctx.docs.get(pk, "lock#compaction")).toBeNull();
 });
 
+it("packs the same complete lines as greedy whole-prompt estimation across rolls", async () => {
+  h.ctx.services.text!.estimateTokens = estimateTokens;
+  const entries = Array.from({ length: 75 }, (_, i) => ({
+    speaker: i % 2 ? "user" : "bot", text: `手順 ${i} "<tag>"\n` + "detail ".repeat(i % 7),
+  }));
+  const encode = (entry: typeof entries[number]) => JSON.stringify(entry).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e") + "\n";
+  const wrap = (body: string) => "<material>\n" + body + "</material>";
+  const expected = [];
+  const allowance = 400;
+  let body = "";
+  for (const entry of entries) {
+    if (estimateTokens(wrap(body + encode(entry))) > allowance) {
+      expected.push(wrap(body));
+      body = encode({ speaker: "Previous summary", text: "Brief." });
+    }
+    body += encode(entry);
+  }
+  expected.push(wrap(body));
+  await summarize(h.ctx, id, options, entries, allowance, 50, new AbortController().signal, false);
+  expect(generate.mock.calls.map(([call]) => call.prompt)).toEqual(expected);
+});
+
+it("summarizes 420 messages within 150 ms using the chat token estimator", async () => {
+  h.ctx.services.text!.estimateTokens = estimateTokens;
+  const entries = Array.from({ length: 420 }, (_, i) => ({
+    speaker: "user", text: "Please keep this detail in the handoff. ".repeat(17) + i,
+  }));
+  // Allow for transient contention with other test workers on shared CI hosts.
+  let elapsed = Infinity;
+  for (let i = 0; i < 3 && elapsed >= 150; i++) {
+    const start = performance.now();
+    await summarize(h.ctx, id, options, entries, 113_000, 512, new AbortController().signal, false);
+    elapsed = performance.now() - start;
+  }
+  expect(elapsed).toBeLessThan(150);
+  expect(generate.mock.lastCall![0].prompt).toContain(entries.at(-1)!.text);
+});
+
+it("backs off queued and overflow attempts before reading history, caps the delay, and resets on success", async () => {
+  await series(1, 5);
+  generate.mockRejectedValue(new Error("unavailable"));
+  const query = vi.spyOn(h.ctx.docs, "query");
+  for (const minutes of [1, 2, 4, 8, 15, 15]) {
+    await expect(service().compact(id, { ...options, reason: "overflow" })).rejects.toThrow(/summary/);
+    now += minutes * 60_000 - 1;
+    query.mockClear();
+    expect(await compact(h.ctx, id, options, { expectedPointer: null })).toBeNull();
+    expect(await service().compact(id, { ...options, reason: "overflow" })).toBeNull();
+    expect(query).not.toHaveBeenCalled();
+    now++;
+  }
+  generate.mockResolvedValueOnce({ text: "Brief.", choice });
+  expect(await force()).toBeTruthy();
+  await write(6);
+  await expect(force()).rejects.toThrow(/summary/);
+  now += 60_000;
+  await expect(force()).rejects.toThrow(/summary/);
+});
+
 it("refuses a summary longer than its source even within the output limit", async () => {
   await series(1, 3);
   generate.mockResolvedValueOnce({ text: "x".repeat(80), choice });
@@ -220,19 +283,45 @@ it("serializes concurrent callers and distinguishes a busy manual request", asyn
   expect(generate).toHaveBeenCalledTimes(1);
 });
 
-it("preserves a competing conversation write and the old chain on a lost CAS", async () => {
+it("retries CAS on a competing metadata write so paid summaries are preserved alongside the update", async () => {
   await series(1, 5);
   const first = await force();
   await series(6, 8);
   generate.mockImplementationOnce(async () => {
     const doc = (await conversation())!;
     await h.ctx.docs.put(doc.pk, doc.sk, { ...doc.data, title: "New title" }, { condition: { version: doc.version } });
-    return { text: "Lost.", choice };
+    return { text: "Kept.", choice };
+  });
+  const second = await force();
+  expect(second).toMatchObject({ previousId: first!.id, summary: "Kept." });
+  expect((await conversation())!.data).toMatchObject({ title: "New title", latestCheckpointId: second!.id });
+  expect((await h.ctx.docs.query(pk, { prefix: "ckpt#" })).items).toHaveLength(2);
+});
+
+it("discards and cleans up its checkpoint when a newer checkpoint superseded the pointer concurrently", async () => {
+  await series(1, 5);
+  const first = await force();
+  await series(6, 8);
+  generate.mockImplementationOnce(async () => {
+    const doc = (await conversation())!;
+    await h.ctx.docs.put(doc.pk, doc.sk, { ...doc.data, title: "Other", latestCheckpointId: "ckpt_superseded" }, { condition: { version: doc.version } });
+    return { text: "Stale.", choice };
   });
   expect(await force()).toBeNull();
-  expect((await conversation())!.data).toMatchObject({ title: "New title", latestCheckpointId: first!.id });
+  expect((await conversation())!.data).toMatchObject({ title: "Other", latestCheckpointId: "ckpt_superseded" });
   expect((await h.ctx.docs.query(pk, { prefix: "ckpt#" })).items).toHaveLength(1);
-  expect((await force())!.previousId).toBe(first!.id);
+  expect((await h.ctx.docs.query(pk, { prefix: "ckpt#" })).items[0]!.sk).toBe(keys.checkpoint(first!.id));
+});
+
+it("does not recreate a deleted conversation if it is deleted during summarization", async () => {
+  await series(1, 5);
+  generate.mockImplementationOnce(async () => {
+    await h.ctx.docs.delete(keys.workspace, keys.conversation(id));
+    return { text: "Deleted.", choice };
+  });
+  expect(await force()).toBeNull();
+  expect(await conversation()).toBeNull();
+  expect((await h.ctx.docs.query(pk, { prefix: "ckpt#" })).items).toHaveLength(0);
 });
 
 it("collapses scheduled checks per latest message and the running worker checkpoints once", async () => {
@@ -306,6 +395,22 @@ it("pins hydrated messages atomically, preserves expiry, redacts member metadata
   expect(events).toContainEqual(expect.objectContaining({ type: "checkpoint.created", conversationId: id }));
 });
 
+it("keeps the cooldown when manual compaction loses the checkpoint pointer race", async () => {
+  await series(1, 5);
+  const retry = await h.ctx.docs.put(pk, "compaction#retry", { retryAt: now + 60_000, delay: 60_000 });
+  generate.mockImplementationOnce(async () => {
+    const doc = (await conversation())!;
+    await h.ctx.docs.put(doc.pk, doc.sk, { ...doc.data, title: "Renamed", latestCheckpointId: "ckpt_other" }, { condition: { version: doc.version } });
+    return { text: "Brief.", choice };
+  });
+  expect(await compact(h.ctx, id, options, "manual")).toBeNull();
+  expect(await h.ctx.docs.get(pk, retry.sk)).toEqual(retry);
+  expect(await force()).toBeNull();
+  expect(generate).toHaveBeenCalledTimes(1);
+  expect(await compact(h.ctx, id, options, "manual")).toBeTruthy();
+  expect(await h.ctx.docs.get(pk, retry.sk)).toBeNull();
+});
+
 it("an expired holder cannot publish or release its successor's lock", async () => {
   await series(1, 5);
   let finishFirst!: () => void;
@@ -330,6 +435,19 @@ it("an expired holder cannot publish or release its successor's lock", async () 
   }
   expect((await second)?.summary).toBe("Winner.");
   expect((await h.ctx.docs.query(pk, { prefix: "ckpt#" })).items).toHaveLength(1);
+});
+
+it("an expired holder cannot impose a retry delay after a successor succeeds", async () => {
+  await series(1, 5);
+  generate.mockImplementationOnce(async () => {
+    now += 100_000;
+    await force();
+    throw new Error("expired attempt failed");
+  });
+  await expect(force()).rejects.toThrow(/summary/);
+  expect((await service().contextFor(id)).checkpoint?.coversThrough).toBe(mid(3));
+  await write(6);
+  expect((await force())?.coversThrough).toBe(mid(4));
 });
 
 it("replaying an acknowledged checkpoint job cannot compact newer turns", async () => {
@@ -420,7 +538,7 @@ it("manual compaction uses default settings when the model directory is absent",
   expect((await request(root + "/compact", "POST")).status).toBe(200);
 });
 
-it("a new turn appended while summarizing stays visible after a retry", async () => {
+it("a new turn appended while summarizing stays visible and the paid summary is preserved via CAS retry", async () => {
   const { recordMessage } = await import("../chat/store.ts");
   await series(1, 5);
   const newest = Message.parse({ id: mid(6), conversationId: id, role: "user", author: { type: "user" },
@@ -429,7 +547,10 @@ it("a new turn appended while summarizing stays visible after a retry", async ()
     await recordMessage(h.ctx, newest);
     return { text: "Brief.", choice };
   });
-  expect(await force()).toBeNull();
+  const linked = await force();
+  expect(linked?.coversThrough).toBe(mid(3));
+  expect((await conversation())!.data).toMatchObject({ latestCheckpointId: linked!.id, lastMessageAt: 6 });
+  expect((await service().contextFor(id)).messages.at(-1)).toEqual(newest);
   expect((await force())?.coversThrough).toBe(mid(4));
   expect((await service().contextFor(id)).messages.at(-1)).toEqual(newest);
 });
@@ -443,6 +564,8 @@ it("a turn from a slower server sorts after the cut, with its answer at the stre
   h.ctx.services.text = { generate, estimateTokens: text => Math.ceil(text.length / 4) };
   const bot = Bot.parse({ id: "writer", name: "Writer", role: "", color: "#000000", glyph: "circle", computer: {}, createdAt: now, updatedAt: now });
   await h.ctx.docs.put(keys.workspace, keys.bot(bot.id), bot);
+  // The group's other bot must exist too: a group chat with a deleted bot is read-only.
+  await h.ctx.docs.put(keys.workspace, keys.bot("reviewer"), { ...bot, id: "reviewer", name: "Reviewer" });
   await h.ctx.docs.put(keys.workspace, keys.provider("prv_demo"), { id: "prv_demo", name: "Demo", kind: "mock" });
   // Simulate a previous server independently allocating IDs a minute ahead.
   for (let i = 1; i <= 5; i++) await write(i, { id: "msg_" + idTimePart(now + 60_000 + i) + "0".repeat(16) });
@@ -535,4 +658,103 @@ it("a queued check respects an admin disabling compaction before the worker runs
   await h.ctx.services.queue!.drain("compaction");
   expect(generate).not.toHaveBeenCalled();
   expect((await conversation())!.data.latestCheckpointId).toBeUndefined();
+});
+
+it("hydrates externalized parts directly from object storage without re-reading message docs", async () => {
+  const first = await write(1, { parts: [{ type: "text", text: "External message 1" }] }, true);
+  const second = await write(2, { parts: [{ type: "text", text: "External message 2" }] }, true);
+  const docsGet = vi.spyOn(h.ctx.docs, "get");
+  const objectsGet = vi.spyOn(h.ctx.objects, "get");
+  const ctxResult = await service().contextFor(id);
+  expect(ctxResult.messages).toEqual([first, second]);
+  // Only the conversation doc is fetched via docs.get; no message docs are re-read.
+  const messageDocReads = docsGet.mock.calls.filter(([partition, sk]) => partition === pk && sk.startsWith("msg#"));
+  expect(messageDocReads).toHaveLength(0);
+  expect(objectsGet).toHaveBeenCalledTimes(2);
+});
+
+it("caps un-checkpointed history reads to the newest messages in chronological order", async () => {
+  await series(1, 12);
+  const doc = (await conversation())!;
+  const capped = await loadContext(h.ctx, doc.data, 5);
+  expect(capped.checkpoint).toBeUndefined();
+  expect(capped.messages.map(m => m.id)).toEqual([mid(8), mid(9), mid(10), mid(11), mid(12)]);
+  expect(MAX_UNCHECKPOINTED_MESSAGES).toBeGreaterThanOrEqual(205);
+});
+
+/** A long-running chat: `count` linked checkpoints, each with a summary of about 2 KB. */
+async function checkpointFixture(count: number) {
+  let previous: Checkpoint | undefined;
+  for (let n = 1; n <= count; n++) {
+    const item = Checkpoint.parse({
+      id: "ckpt_" + n.toString().padStart(4, "0"), conversationId: id, coversThrough: mid(n * 10), messagesCovered: n * 10,
+      ...(previous && { previousId: previous.id }), summary: `Checkpoint ${n}. ` + "Decisions, open questions and files touched so far. ".repeat(40),
+      tokensBefore: 20_000 + n, tokensAfter: 2_000 + n, model: choice, reason: n % 5 ? "threshold" : "manual", createdAt: n,
+    });
+    await h.ctx.docs.put(pk, keys.checkpoint(item.id), item);
+    previous = item;
+  }
+  const doc = (await conversation())!;
+  await h.ctx.docs.put(doc.pk, doc.sk, { ...doc.data, latestCheckpointId: previous?.id });
+  return previous;
+}
+
+function countReads() {
+  const get = vi.spyOn(h.ctx.docs, "get");
+  const query = vi.spyOn(h.ctx.docs, "query");
+  return () => ({
+    gets: get.mock.calls.filter(([partition, sk]) => partition === pk && sk.startsWith(keys.checkpoint(""))).length,
+    queries: query.mock.calls.filter(([partition, opts]) => partition === pk && opts?.prefix === keys.checkpoint("")).length,
+  });
+}
+
+it("serves the newest checkpoint alone for opening a thread and the whole chain in one query for its history", async () => {
+  const newest = (await checkpointFixture(48))!;
+  // An orphan that lost a pointer race is never part of the chain.
+  await h.ctx.docs.put(pk, keys.checkpoint("ckpt_9999"), { ...newest, id: "ckpt_9999", previousId: undefined });
+
+  let reads = countReads();
+  const open = await request(root + "/checkpoints?limit=1");
+  const openBody = await open.text();
+  expect(JSON.parse(openBody).items).toEqual([forMemberCheckpoint(newest)]);
+  expect(reads()).toEqual({ gets: 1, queries: 0 });
+  vi.restoreAllMocks();
+
+  reads = countReads();
+  const expand = await request(root + "/checkpoints");
+  const expandBody = await expand.text();
+  const items = JSON.parse(expandBody).items as Checkpoint[];
+  expect(items).toHaveLength(48);
+  expect(items.map(item => item.id)).toEqual(Array.from({ length: 48 }, (_, i) => "ckpt_" + (48 - i).toString().padStart(4, "0")));
+  expect(reads()).toEqual({ gets: 0, queries: 1 });
+  expect(openBody.length * 40).toBeLessThan(expandBody.length);
+});
+
+it("pages a chain longer than one query page and still reports a broken chain", async () => {
+  await checkpointFixture(130);
+  const reads = countReads();
+  const items = (await (await request(root + "/checkpoints")).json() as { items: Checkpoint[] }).items;
+  expect(items).toHaveLength(130);
+  expect(items.at(-1)).not.toHaveProperty("previousId");
+  expect(reads()).toEqual({ gets: 0, queries: 2 });
+  expect((await (await request(root + "/checkpoints?limit=3")).json() as { items: Checkpoint[] }).items.map(item => item.id))
+    .toEqual(["ckpt_0130", "ckpt_0129", "ckpt_0128"]);
+  vi.restoreAllMocks();
+  const bounded = countReads();
+  const many = (await (await request(root + "/checkpoints?limit=101")).json() as { items: Checkpoint[] }).items;
+  expect(many.map(item => item.id)).toEqual(items.slice(0, 101).map(item => item.id));
+  expect(bounded()).toEqual({ gets: 0, queries: 2 });
+
+  await h.ctx.docs.delete(pk, keys.checkpoint("ckpt_0007"));
+  expect((await request(root + "/checkpoints")).status).toBe(409);
+  expect((await request(root + "/checkpoints?limit=2")).status).toBe(200);
+});
+
+it("rejects a limit that is not a positive whole number", async () => {
+  for (const limit of ["0", "-1", "1.5", "all", ""]) {
+    expect((await request(root + "/checkpoints?limit=" + limit)).status).toBe(400);
+  }
+  expect(await (await request(root + "/checkpoints?limit=1")).json()).toEqual({ items: [] });
+  // Someone outside the conversation learns nothing from a bad limit either.
+  expect((await request(root + "/checkpoints?limit=0", "GET", "stranger")).status).toBe(404);
 });

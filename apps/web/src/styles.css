@@ -26,6 +26,11 @@
   --danger: #b42318;
   --idle: #5b6370;
   --scrim: rgb(20 22 26 / 0.4);
+  /* Swipe actions behind a list row: the same in both themes, always with white text. */
+  --act-archive: #4a5260;
+  --act-delete: #b42318;
+  --act-restore: #2f5bea;
+  --on-act: #ffffff;
   color-scheme: light;
 }
 
@@ -65,6 +70,10 @@
   --color-danger: var(--danger);
   --color-idle: var(--idle);
   --color-scrim: var(--scrim);
+  --color-act-archive: var(--act-archive);
+  --color-act-delete: var(--act-delete);
+  --color-act-restore: var(--act-restore);
+  --color-on-act: var(--on-act);
 
   /* Aliases for the shadcn-style names Streamdown uses. */
   --color-background: var(--surface);

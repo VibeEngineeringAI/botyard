@@ -7,3 +7,6 @@ export * from "./api.ts";
 export * from "./template.ts";
 export * from "./management.ts";
 export * from "./usage.ts";
+export * from "./pricing.ts";
+export * from "./rules.ts";
+export * from "./voice.ts";

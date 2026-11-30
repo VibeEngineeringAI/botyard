@@ -6,10 +6,13 @@
  *   keys.directIndex(botId)          -> { conversationId }   legacy: the one direct chat with a bot from before accounts (read-only now)
  *   keys.botDmIndex(a, b)            -> { conversationId }   bot-to-bot chat
  *   keys.spendKey(botId, day)        -> { usd }              provider-reported spend per UTC day
- *   keys.turnLock, keys.turnHolder   -> { owner, at, holder, botId? }   one running turn per conversation (expires)
- *   STOP_SK                          -> { holder, by, at }   someone asked for the turn of that holder to stop (expires)
+ *   keys.turnLock, keys.turnHolder   -> { owner, at, holder, answer?, botId? }   one running turn per conversation (expires)
+ *   STOP_SK                          -> { holder, by, at }   someone asked that holder's whole turn to stop (expires)
+ *   answerStopKey(answer)            -> { holder, answer, by, at }   someone asked one answer in that holder's turn to stop (expires)
  *   waitingKey(id)                   -> WaitingMessage       a message sent while a turn was running, until the turn takes it
  *   keys.messageParts(conv, id)      (object store)          parts of a message too large for a document
+ *   GONE_SK                          -> who took part in a deleted conversation, for a few minutes (expires)
+ *   sentKey(userId, clientId)        -> SentRecord           a person's message by the id their client gave it, so a resend is not taken twice (expires)
  */
 import {
   ConditionFailedError,
@@ -21,21 +24,45 @@ import {
   newId,
   type Bot,
   type Conversation,
-  type Message,
+  Message,
   type TransactOp,
   type Viewer,
 } from "@botyard/core";
+import { createHash } from "node:crypto";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
-import { queryAll, update } from "../../lib/http.ts";
+import { inboxWork, readers, scheduleInbox } from "./inbox.ts";
+import { queryAll } from "../../lib/http.ts";
+import { cleanupDeletedConversationApprovals } from "./approvals.ts";
 
 export const MESSAGE_PREFIX = "msg#";
-const { directIndex, botDmIndex, spendKey, turnLock: LOCK_SK } = keys;
+export const { retentionClaim: RETIREMENT, waitingPrefix: WAITING_PREFIX, turnStop: STOP_SK } = keys;
+/** Stops for one answer each have their own record, so none overwrites another or a whole-turn stop. */
+export const answerStopKey = (answer: string) => `stop#answer#${answer}`;
+const HOLDER_ID = /^holder#turn_[0-9a-hjkmnp-tv-z]{26}$/;
+const ANSWER_ID = /^answer_[0-9a-hjkmnp-tv-z]{26}$/;
+const { directIndex, directIndexFor, botDmIndex, spendKey, turnLock: LOCK_SK, waiting: waitingKey } = keys;
 
 /**
- * A person's direct conversation with a bot (workspace partition). Lives here
- * until keys.ts has it (contract request: `keys.directIndexFor(userId, botId)`).
+ * Strips server-only integrity pins and internal binding metadata from message parts
+ * before returning messages to any HTTP client.
  */
-export const directIndexFor = (userId: string, botId: string) => `chatidx#direct#${userId}#${botId}`;
+export function sanitizeClientMessage(message: Message): Message {
+  let changed = false;
+  const parts = message.parts.map((part) => {
+    if (!("botyardApprovalPin" in part) && !("botyardMcpBinding" in part) && !("botyardLibraryBinding" in part)) {
+      return part;
+    }
+    changed = true;
+    const {
+      botyardApprovalPin: _pin,
+      botyardMcpBinding: _mcp,
+      botyardLibraryBinding: _lib,
+      ...rest
+    } = part;
+    return rest;
+  });
+  return changed ? { ...message, parts } : message;
+}
 
 export async function getBot(ctx: AppContext, id: string): Promise<Bot | null> {
   return (await ctx.docs.get<Bot>(keys.workspace, keys.bot(id)))?.data ?? null;
@@ -77,7 +104,9 @@ async function createIndexed(ctx: AppContext, indexSk: string | null, conversati
   const ops: TransactOp[] = [{ type: "put", sk: keys.conversation(conversation.id), data: conversation, condition: "absent" }];
   if (indexSk) ops.push({ type: "put", sk: indexSk, data: { conversationId: conversation.id }, condition: "absent" });
   try {
+    ops.push(inboxWork(1, conversation));
     await ctx.docs.transact(keys.workspace, ops);
+    scheduleInbox(ctx, conversation.id, conversation);
     return { conversation, created: true };
   } catch (error) {
     if (!(error instanceof ConditionFailedError) || !indexSk) throw error;
@@ -128,15 +157,24 @@ async function findOrCreate(
  * existed stay listed for everyone but are adopted only by the service
  * identity (the server's API token), which is who created them.
  */
+const directWith = (viewer: Viewer, botId: string) => (c: Conversation) =>
+  c.kind === "direct" && c.botIds.length === 1 && c.botIds[0] === botId &&
+  (c.ownerId === viewer.userId || (viewer.via === "service" && !c.ownerId));
+
 export function findOrCreateDirect(ctx: AppContext, viewer: Viewer, botId: string, title?: string) {
   return findOrCreate(
     ctx,
     directIndexFor(viewer.userId, botId),
-    (c) =>
-      c.kind === "direct" && c.botIds.length === 1 && c.botIds[0] === botId &&
-      (c.ownerId === viewer.userId || (viewer.via === "service" && !c.ownerId)),
+    directWith(viewer, botId),
     () => newConversation(ctx, { kind: "direct", botIds: [botId], ownerId: viewer.userId, ...(title ? { title } : {}) }),
   );
+}
+
+/** The caller's direct conversation with a bot, if they have one; never creates it. */
+export async function findDirect(ctx: AppContext, viewer: Viewer, botId: string): Promise<Conversation | null> {
+  const indexed = await fromIndex(ctx, directIndexFor(viewer.userId, botId));
+  if (indexed) return indexed;
+  return (await listConversations(ctx)).filter(directWith(viewer, botId)).sort((a, b) => a.createdAt - b.createdAt)[0] ?? null;
 }
 
 /**
@@ -167,6 +205,8 @@ const botDmIndexFor = (from: string, to: string, sourceId: string) => `${botDmIn
 /** How deep a chain of bot-to-bot chats is followed back to the conversation people take part in. */
 const MAX_SOURCE_DEPTH = 8;
 
+export type Participants = Pick<Conversation, "kind" | "ownerId" | "memberIds" | "sourceConversationId">;
+
 const takesPart = (conversation: Pick<Conversation, "ownerId" | "memberIds">, viewer: Viewer) =>
   conversation.ownerId === viewer.userId || (conversation.memberIds ?? []).includes(viewer.userId);
 
@@ -179,7 +219,7 @@ const takesPart = (conversation: Pick<Conversation, "ownerId" | "memberIds">, vi
  * - Ownerless runs and source-less ownerless bot-to-bot chats: nobody but the service token.
  */
 export async function mayRead(
-  conversation: Conversation,
+  conversation: Participants,
   viewer: Viewer,
   load: (id: string) => Promise<Conversation | null>,
   depth = 0,
@@ -202,15 +242,27 @@ export async function mayRead(
 }
 
 /** The person who may delete a conversation: its owner, or for a bot-to-bot chat the owner of the conversation it came from. */
-export async function ownerOf(conversation: Conversation, load: (id: string) => Promise<Conversation | null>, depth = 0): Promise<string | undefined> {
-  if (conversation.kind !== "bot-dm" || !conversation.sourceConversationId || depth >= MAX_SOURCE_DEPTH) return conversation.ownerId;
+export async function ownerOf(conversation: Participants, load: (id: string) => Promise<Conversation | null>, depth = 0): Promise<string | undefined> {
+  if (conversation.kind !== "bot-dm" || !conversation.sourceConversationId) return conversation.ownerId;
+  if (depth >= MAX_SOURCE_DEPTH) return undefined;
   const source = await load(conversation.sourceConversationId);
   return source ? ownerOf(source, load, depth + 1) : undefined;
 }
 
-/** Live events and anything else that needs the same rule by id. Missing conversations are visible to nobody. */
+/**
+ * Who took part in a deleted conversation (conversation partition), kept for a few minutes so the
+ * live event that announces the deletion still reaches them (`conversationVisibleTo`). Nothing they wrote is kept.
+ */
+export const GONE_SK = "gone#conversation";
+const GONE_TTL_MS = 5 * 60_000;
+
+/**
+ * Live events and anything else that needs the same rule by id. A conversation deleted in the last
+ * few minutes stays visible to whoever could read it, so they hear that it is gone; it is never readable.
+ */
 export async function conversationVisibleTo(ctx: AppContext, viewer: Viewer, conversationId: string): Promise<boolean> {
-  const conversation = await getConversation(ctx, conversationId);
+  const conversation: Participants | null =
+    (await getConversation(ctx, conversationId)) ?? (await ctx.docs.get<Participants>(keys.messages(conversationId), GONE_SK))?.data ?? null;
   return Boolean(conversation && (await mayRead(conversation, viewer, (id) => getConversation(ctx, id))));
 }
 
@@ -225,30 +277,126 @@ export async function createConversation(ctx: AppContext, input: Pick<Conversati
   return (await createIndexed(ctx, null, newConversation(ctx, input))).conversation;
 }
 
-export async function changeConversation(ctx: AppContext, id: string, change: (current: Conversation) => Conversation | null): Promise<Conversation> {
-  const result = await update<Conversation>(ctx.docs, keys.workspace, keys.conversation(id), (current) => (current ? change(current) : null));
-  if (!result) throw notFound("Conversation");
-  return result;
+type ConversationChange = (current: Conversation) => Conversation | null;
+
+export async function changeConversation(ctx: AppContext, id: string, change: ConversationChange, message?: Message): Promise<Conversation> {
+  const prefix = keys.inboxPendingPrefix;
+  // Oldest first and bounded: while a delivery keeps failing, markers pile up,
+  // and every change would otherwise read them all. Later changes take the rest.
+  const { items: pending } = await ctx.docs.query(keys.messages(id), { prefix, limit: 25 });
+  for (const marker of pending) {
+    const messageId = marker.sk.slice(prefix.length);
+    if (messageId !== message?.id) await commitChange(ctx, id, () => null, messageId);
+  }
+  return commitChange(ctx, id, change, message?.id, message);
 }
 
-export async function deleteConversation(ctx: AppContext, conversation: Conversation): Promise<void> {
-  const pk = keys.messages(conversation.id);
-  for (;;) {
-    const page = await ctx.docs.query(pk, { prefix: MESSAGE_PREFIX, limit: 25 });
-    if (page.items.length === 0) break;
-    await ctx.docs.transact(pk, page.items.map((doc) => ({ type: "delete" as const, sk: doc.sk })));
+/** Tries at saving one conversation change before giving up with the conflict (a 409 over HTTP). */
+const CHANGE_ATTEMPTS = 8;
+
+// One revision and receipt per claimed message keeps recovery within the
+// single-partition transaction limit, however many messages accumulated.
+async function commitChange(ctx: AppContext, id: string, change: ConversationChange, messageId?: string, message?: Message): Promise<Conversation> {
+  const sk = keys.conversation(id);
+  for (let attempt = 1; ; attempt++) {
+    const doc = await ctx.docs.get<Conversation>(keys.workspace, sk);
+    if (!doc) throw notFound("Conversation");
+    let current = doc.data;
+    const ops: TransactOp[] = [];
+    let increment;
+    let delivering = false;
+    if (messageId) {
+      // Delivery removes the transcript marker before releasing the receipt.
+      // Read the receipt first, then recheck the marker even on a stale scan.
+      const receipt = keys.inboxCounting(id, messageId);
+      delivering = !!await ctx.docs.get(keys.workspace, receipt);
+      if (!delivering) {
+        const marker = await ctx.docs.get<{ readers?: string[]; touch?: boolean }>(keys.messages(id), keys.inboxPending(messageId));
+        if (marker) {
+          const saved = message ?? (await getMessage(ctx, id, messageId))?.message;
+          if (saved) {
+            increment = { id: saved.id, authorId: saved.author.type === "user" ? saved.userId : undefined, readers: marker.data.readers };
+            ops.push({ type: "put", sk: receipt, data: {}, condition: "absent" });
+            if (marker.data.touch !== false && saved.createdAt >= (current.lastMessageAt ?? 0)) {
+              const summary = preview(messageText(saved));
+              current = { ...current, lastMessageAt: saved.createdAt, ...(summary && { lastMessagePreview: summary }) };
+            }
+            // The stored copy is current: an answered request no longer asks.
+            const approval = !message && approvalOf(saved);
+            if (approval && approval.since >= (current.awaitingApproval?.since ?? 0)) current = { ...current, awaitingApproval: approval };
+          }
+        }
+      }
+    }
+    const next = change(current) ?? (increment ? current : null);
+    if (!next) return doc.data;
+    ops.push({ type: "put", sk, data: next, condition: { version: doc.version } });
+    if (increment || next.lastMessageAt !== doc.data.lastMessageAt || next.memberIds !== doc.data.memberIds) {
+      ops.push(inboxWork(doc.version + 1, next, doc.data, increment));
+    }
+    try {
+      await ctx.docs.transact(keys.workspace, ops);
+    } catch (error) {
+      if (!(error instanceof ConditionFailedError) || attempt >= CHANGE_ATTEMPTS) throw error;
+      // Jittered, so writers that collided do not collide again in step.
+      await new Promise((resolve) => setTimeout(resolve, Math.random() * Math.min(100, 5 * 2 ** attempt)));
+      continue;
+    }
+    if (ops.length > 1 || delivering) scheduleInbox(ctx, id);
+    // Only activity: who takes part did not change, so live-event filters need not check again.
+    else if (message) ctx.events.publish({ type: "conversation.changed", conversationId: id, messageOnly: true });
+    return next;
   }
+}
+
+export async function deleteTranscript(ctx: AppContext, id: string) {
+  const pk = keys.messages(id);
+  let cursor: string | undefined;
+  do {
+    const page = await ctx.docs.query(pk, { limit: 25, cursor });
+    const content = page.items.filter(doc => doc.sk !== LOCK_SK && doc.sk !== RETIREMENT && !doc.sk.startsWith(keys.turnHolder("")));
+    if (content.length) await ctx.docs.transact(pk, content.map(doc => ({ type: "delete", sk: doc.sk })));
+    cursor = page.cursor;
+  } while (cursor);
   for (;;) {
-    const page = await ctx.docs.query(pk, { prefix: WAITING_PREFIX, limit: 25 });
-    if (page.items.length === 0) break;
-    await ctx.docs.transact(pk, page.items.map((doc) => ({ type: "delete" as const, sk: doc.sk })));
-  }
-  for (;;) {
-    const { items } = await ctx.objects.list(keys.messagePartsPrefix(conversation.id), { limit: 100 });
+    const { items } = await ctx.objects.list(keys.messagePartsPrefix(id), { limit: 100 });
     if (!items.length) break;
     await Promise.all(items.map(item => ctx.objects.delete(item.key)));
   }
-  await ctx.docs.delete(keys.workspace, keys.conversation(conversation.id));
+}
+
+/** Release only a retention lock. A late worker cannot release a normal turn's lock. */
+export async function finishRunRetirement(ctx: AppContext, id: string) {
+  try {
+    await ctx.docs.transact(keys.messages(id), [
+      { type: "delete", sk: RETIREMENT, condition: "exists" },
+      { type: "delete", sk: LOCK_SK },
+    ]);
+  } catch (error) {
+    if (!(error instanceof ConditionFailedError)) throw error;
+  }
+}
+
+export async function deleteConversation(ctx: AppContext, conversation: Conversation): Promise<void> {
+  await cleanupDeletedConversationApprovals(ctx, conversation.id);
+  if (conversation.kind !== "run") await deleteTranscript(ctx, conversation.id);
+  const { kind, ownerId, memberIds, sourceConversationId } = conversation;
+  const gone: Participants = { kind, memberIds, ...(ownerId ? { ownerId } : {}), ...(sourceConversationId ? { sourceConversationId } : {}) };
+  await ctx.docs.put(keys.messages(conversation.id), GONE_SK, gone, { expiresAt: ctx.now() + GONE_TTL_MS });
+  for (;;) {
+    const doc = await ctx.docs.get<Conversation>(keys.workspace, keys.conversation(conversation.id));
+    if (!doc) break;
+    try {
+      await ctx.docs.transact(keys.workspace, [
+        { type: "delete", sk: doc.sk, condition: { version: doc.version } },
+        inboxWork(doc.version + 1, null, doc.data),
+      ]);
+      break;
+    } catch (error) {
+      if (!(error instanceof ConditionFailedError)) throw error;
+    }
+  }
+  scheduleInbox(ctx, conversation.id);
   const indexKeys: string[] = [];
   if (conversation.kind === "direct" && conversation.botIds.length === 1) {
     const botId = conversation.botIds[0]!;
@@ -272,7 +420,11 @@ export async function deleteConversation(ctx: AppContext, conversation: Conversa
 
 type StoredMessage = Message & { partsObject?: string };
 
-export async function putMessage(ctx: AppContext, message: Message, options: { lock?: TurnLock; version?: number; with?: TransactOp[] } = {}): Promise<void> {
+/**
+ * `fresh`: the message's id was just made, so it is written as new without first reading it
+ * (when it does exist after all, the write fails its condition and is retried the usual way).
+ */
+export async function putMessage(ctx: AppContext, message: Message, options: { lock?: TurnLock; updated?: boolean; touch?: boolean; version?: number; with?: TransactOp[]; fresh?: boolean } = {}) {
   let stored: StoredMessage = message;
   if (Buffer.byteLength(JSON.stringify(message)) > MAX_DOC_BYTES) {
     const partsObject = keys.messageParts(message.conversationId, newId("parts", ctx.now()));
@@ -282,19 +434,26 @@ export async function putMessage(ctx: AppContext, message: Message, options: { l
   const pk = keys.messages(message.conversationId);
   const sk = keys.message(message.id);
   for (let attempt = 0; ; attempt++) {
-    const current = await ctx.docs.get<StoredMessage>(pk, sk);
+    const current = attempt === 0 && options.fresh && options.version === undefined ? null : await ctx.docs.get<StoredMessage>(pk, sk);
     const version = options.version ?? current?.version;
     const data = current ? { ...stored, pinned: current.data.pinned } : stored;
     const write = { type: "put" as const, sk, data, condition: version === undefined ? "absent" as const : { version }, expiresAt: current?.expiresAt };
     try {
-      if (options.lock) {
-        await ctx.docs.transact(pk, [{ type: "check", sk: options.lock.holder, condition: "exists" }, write, ...(options.with ?? [])]);
-      } else if (options.with?.length) {
-        await ctx.docs.transact(pk, [write, ...options.with]);
-      } else {
-        await ctx.docs.put(pk, sk, data, write);
+      const ops: TransactOp[] = [write, ...(options.with ?? [])];
+      if (!current && !options.updated) {
+        const conversation = await getConversation(ctx, message.conversationId);
+        const audience = conversation ? await readers(conversation, id => getConversation(ctx, id)) : [];
+        ops.push({ type: "put", sk: keys.inboxPending(message.id), data: { readers: audience, touch: options.touch }, condition: "absent" });
       }
-      return;
+      if (options.lock) ops.push({ type: "check", sk: options.lock.holder, condition: "exists" });
+      if (ops.length > 1) await ctx.docs.transact(pk, ops);
+      else await ctx.docs.put(pk, sk, data, write);
+      // An older oversized answer keeps its approval parts in object storage.
+      // Reconcile against the remaining transcript when that answer is replaced.
+      const replacedApproval = current?.data.partsObject
+        ? current.data.role === "assistant"
+        : !!current && !!approvalOf(current.data);
+      return { inserted: !current, replacedApproval };
     } catch (error) {
       if (!(error instanceof ConditionFailedError) || options.version !== undefined || attempt >= 7) throw error;
       // The lock check also uses ConditionFailedError. Retry only a message race.
@@ -311,6 +470,58 @@ async function hydrate(ctx: AppContext, stored: StoredMessage): Promise<Message>
   return { ...message, parts: JSON.parse(new TextDecoder().decode(await object.bytes())) };
 }
 
+/**
+ * Why a listed message's content could not be shown. `missing` and `damaged` are permanent (the
+ * offloaded parts object is gone, or is not a list of parts that each have a `type`); `failed` is a read error that may pass.
+ */
+export type UnavailableReason = "missing" | "damaged" | "failed";
+export const UNAVAILABLE_PART = "data-botyard-unavailable";
+
+/**
+ * The stored parts shape, with the `type` every UI message part has (member redaction and the
+ * client switch on it). Unknown part types stay: they are records like any other.
+ */
+const StoredParts = Message.shape.parts.refine(
+  (parts) => parts.every((part) => typeof part.type === "string"),
+  "Every part needs a type.",
+);
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Like `hydrate`, for a transcript a person reads: an answer whose offloaded content cannot be
+ * read comes back with only an `UNAVAILABLE_PART` saying so, so one bad message does not hide the
+ * rest of its page. Never hand the result to a model or write it back: model prompts, approvals,
+ * compaction and edits keep using `hydrate`, which throws.
+ */
+async function hydrateForReading(ctx: AppContext, stored: StoredMessage): Promise<Message> {
+  if (!stored.partsObject) return stored;
+  const { partsObject, ...message } = stored;
+  let reason: UnavailableReason;
+  let text: string | undefined;
+  try {
+    const object = await ctx.objects.get(partsObject);
+    if (object) text = new TextDecoder().decode(await object.bytes());
+    reason = "missing";
+  } catch {
+    // Not logged: a store's error text can carry request details (URLs, headers). The ids and the reason are enough.
+    reason = "failed";
+  }
+  if (text !== undefined) {
+    const parts = StoredParts.safeParse(parseJson(text));
+    if (parts.success) return { ...message, parts: parts.data };
+    reason = "damaged";
+  }
+  ctx.log("chat", "stored message content is unavailable", { conversationId: message.conversationId, messageId: message.id, reason });
+  return { ...message, parts: [{ type: UNAVAILABLE_PART, data: { reason } }] };
+}
+
 export async function getMessage(ctx: AppContext, conversationId: string, id: string): Promise<{ message: Message; version: number } | null> {
   const doc = await ctx.docs.get<StoredMessage>(keys.messages(conversationId), keys.message(id));
   return doc ? { message: await hydrate(ctx, doc.data), version: doc.version } : null;
@@ -319,7 +530,7 @@ export async function getMessage(ctx: AppContext, conversationId: string, id: st
 export async function pageMessages(
   ctx: AppContext,
   conversationId: string,
-  options: { limit: number; cursor?: string; latest: boolean },
+  options: { limit: number; cursor?: string; latest: boolean; forReading?: boolean },
 ): Promise<{ items: Message[]; cursor?: string }> {
   const page = await ctx.docs.query<StoredMessage>(keys.messages(conversationId), {
     prefix: MESSAGE_PREFIX,
@@ -327,7 +538,8 @@ export async function pageMessages(
     reverse: options.latest,
     ...(options.cursor ? { cursor: options.cursor } : {}),
   });
-  const items = await Promise.all(page.items.map(doc => hydrate(ctx, doc.data)));
+  const load = options.forReading ? hydrateForReading : hydrate;
+  const items = await Promise.all(page.items.map(doc => load(ctx, doc.data)));
   if (options.latest) items.reverse();
   return page.cursor ? { items, cursor: page.cursor } : { items };
 }
@@ -335,6 +547,24 @@ export async function pageMessages(
 /** The newest `limit` messages, oldest first. */
 export async function recentMessages(ctx: AppContext, conversationId: string, limit = 200): Promise<Message[]> {
   return (await pageMessages(ctx, conversationId, { limit, latest: true })).items;
+}
+
+/**
+ * Every message after the newest assistant message, oldest first, however many there are:
+ * unlike `recentMessages`, never cut off at a page.
+ */
+export async function messagesSinceAnswer(ctx: AppContext, conversationId: string): Promise<Message[]> {
+  const newestFirst: Message[] = [];
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await pageMessages(ctx, conversationId, { limit: 100, latest: true, ...(cursor ? { cursor } : {}) });
+    for (const message of [...page.items].reverse()) {
+      if (message.role === "assistant") return newestFirst.reverse();
+      newestFirst.push(message);
+    }
+    if (!page.cursor) return newestFirst.reverse();
+    cursor = page.cursor;
+  }
 }
 
 export function messageText(message: Pick<Message, "parts">): string {
@@ -350,51 +580,107 @@ export function preview(text: string): string {
   return flat.length > 200 ? `${flat.slice(0, 199)}…` : flat;
 }
 
-/** Under the turn lock, keep appends ordered even if the previous writer's clock was ahead. */
-export async function nextMessageId(ctx: AppContext, lock: TurnLock, proposed = newId("msg", ctx.now())): Promise<string> {
-  const page = await ctx.docs.query(keys.messages(lock.conversationId), { prefix: MESSAGE_PREFIX, reverse: true, limit: 1 });
+/** Keeps appends ordered even if the previous writer's clock was ahead. */
+export async function nextMessageId(ctx: AppContext, lock: TurnLock | string, proposed = newId("msg", ctx.now())): Promise<string> {
+  const conversationId = typeof lock === "string" ? lock : lock.conversationId;
+  const page = await ctx.docs.query(keys.messages(conversationId), { prefix: MESSAGE_PREFIX, reverse: true, limit: 1 });
   const last = page.items[0]?.sk.slice(MESSAGE_PREFIX.length);
   if (!last || proposed > last || !/^msg_[0-9a-hjkmnp-tv-z]{26}$/.test(last)) return proposed;
   return "msg_" + idTimePart(idTime(last) + 1) + proposed.slice(-16);
+}
+
+function approvalOf(message: Message): Conversation["awaitingApproval"] {
+  const requested = message.parts.filter(part => part.state === "approval-requested" &&
+    typeof part.type === "string" && (part.type === "dynamic-tool" || part.type.startsWith("tool-")));
+  if (!requested.length) return undefined;
+  const continuation = message.parts.find(p => p.type === "data-botyard-continuation")?.data as
+    | { generation?: number; background?: { generation?: number; expiresAt?: number; run?: { source?: NonNullable<Conversation["awaitingApproval"]>["source"] } } }
+    | undefined;
+  const bg = continuation?.background;
+  if (!bg) {
+    return {
+      since: message.createdAt,
+      ...(message.author.type === "bot" && { botId: message.author.botId }),
+      ...(requested.length > 1 ? { count: requested.length } : {}),
+    };
+  }
+  return {
+    since: message.createdAt,
+    ...(message.author.type === "bot" && { botId: message.author.botId }),
+    kind: "tool_approval",
+    ...(bg.generation !== undefined ? { generation: bg.generation } : {}),
+    ...(bg.expiresAt !== undefined ? { expiresAt: bg.expiresAt } : {}),
+    count: requested.length,
+    ...(bg.run?.source ? { source: bg.run.source } : {}),
+  };
+}
+
+/**
+ * The newest approval still open, looked for among recent messages only. A new user message denies the
+ * open approvals in the last few messages (expirePendingApprovals), so an older one cannot be waiting.
+ */
+export async function newestApproval(ctx: AppContext, id: string) {
+  const page = await ctx.docs.query<StoredMessage>(keys.messages(id), { prefix: MESSAGE_PREFIX, reverse: true, limit: 50 });
+  for (const { data } of page.items) {
+    if (data.role !== "assistant") continue;
+    const approval = approvalOf(await hydrate(ctx, data));
+    if (approval) return approval;
+  }
+  return undefined;
 }
 
 /**
  * Stores a message, moves the conversation's activity marker, and publishes the events:
  * `message.created` for a new message, `message.updated` when `updated` says it replaces a stored one.
  */
-export async function recordMessage(ctx: AppContext, message: Message, options: { touch?: boolean; lock?: TurnLock; updated?: boolean; with?: TransactOp[] } = {}): Promise<Message> {
+export async function recordMessage(ctx: AppContext, message: Message, options: { touch?: boolean; lock?: TurnLock; updated?: boolean; version?: number; with?: TransactOp[] } = {}): Promise<Message> {
   // Assistant IDs are allocated before streaming so the client sees the same ID.
   if (options.lock && !options.updated && message.role !== "assistant") {
-    message = { ...message, id: await nextMessageId(ctx, options.lock, message.id) };
+    const ordered = await nextMessageId(ctx, options.lock, message.id);
+    if (ordered !== message.id && !await ctx.docs.get(keys.messages(message.conversationId), keys.message(message.id))) {
+      // A client can retry the proposed ID even after successful delivery.
+      // Keep the alias for the transcript's lifetime. deleteTranscript removes both.
+      const aliasKey = keys.orderedMessage(message.id);
+      const alias = await ctx.docs.get<{ id: string }>(keys.messages(message.conversationId), aliasKey);
+      if (!alias) {
+        options = { ...options, with: [...(options.with ?? []),
+          { type: "put", sk: aliasKey, data: { id: ordered }, condition: "absent" }] };
+      }
+      message = { ...message, id: alias?.data.id ?? ordered };
+    }
   }
-  await putMessage(ctx, message, options);
-  if (options.touch !== false) {
-    const text = messageText(message);
-    await changeConversation(ctx, message.conversationId, (current) => ({
-      ...current,
-      lastMessageAt: Math.max(current.lastMessageAt ?? 0, message.createdAt),
-      ...(text ? { lastMessagePreview: preview(text) } : {}),
-      // New messages count toward the next periodic review (see review.ts).
-      ...(options.updated ? {} : { review: { ...current.review, pending: (current.review?.pending ?? 0) + 1 } }),
-      updatedAt: ctx.now(),
-    })).catch((error) => {
-      // The conversation was deleted while the bot was answering; the message is orphaned but harmless.
-      if (!(error instanceof HttpError && error.status === 404)) throw error;
-    });
-  }
+  const { replacedApproval } = await putMessage(ctx, message, { ...options, fresh: !options.updated });
+  const pending = approvalOf(message);
+  // Approval decisions and continuations hold the conversation turn lock.
+  // On resolution an older message, including one from before inboxes existed,
+  // may still need a decision.
+  const resolving = replacedApproval && !pending;
+  const approval = resolving ? await newestApproval(ctx, message.conversationId) : pending;
+  const touch = options.touch !== false;
+  const text = messageText(message);
+  await changeConversation(ctx, message.conversationId, current => {
+    const next = { ...current };
+    if (approval) {
+      if (resolving || !next.awaitingApproval || approval.since >= next.awaitingApproval.since) next.awaitingApproval = approval;
+    } else if (resolving) {
+      delete next.awaitingApproval;
+    }
+    if (touch) {
+      next.lastMessageAt = Math.max(current.lastMessageAt ?? 0, message.createdAt);
+      if (text && message.createdAt >= (current.lastMessageAt ?? 0)) next.lastMessagePreview = preview(text);
+      if (!options.updated) next.review = { ...current.review, pending: (current.review?.pending ?? 0) + 1 };
+      next.updatedAt = ctx.now();
+    }
+    return next;
+  }, message).catch(error => {
+    if (!(error instanceof HttpError && error.status === 404)) throw error;
+  });
   ctx.events.publish({ type: options.updated ? "message.updated" : "message.created", conversationId: message.conversationId, messageId: message.id });
-  ctx.events.publish({ type: "conversation.changed", conversationId: message.conversationId });
   return message;
 }
 
 // --- Messages sent while a turn is running -------------------------------------
 
-/**
- * Sort keys of waiting messages (in the conversation's message partition, next
- * to the turn lock). Lives here until keys.ts has it (contract request).
- */
-export const WAITING_PREFIX = "waiting#";
-const waitingKey = (id: string) => `${WAITING_PREFIX}${id}`;
 
 /**
  * A message a person sent while a bot was answering. It waits here, in the
@@ -424,21 +710,69 @@ export interface WaitingMessage {
 
 /**
  * Leaves a message for the running turn. False when no turn holds the
- * conversation any more (the caller then starts a turn itself). The check and
+ * conversation any more (the caller then starts a turn itself), or when a write
+ * in `with_` failed its condition (the caller tells which). The check and
  * the write are one transaction, so a message is never left behind a turn
  * that has already released the conversation.
  */
-export async function acceptWaiting(ctx: AppContext, conversationId: string, waiting: WaitingMessage): Promise<boolean> {
+export async function acceptWaiting(ctx: AppContext, conversationId: string, waiting: WaitingMessage, with_: TransactOp[] = []): Promise<boolean> {
   try {
     await ctx.docs.transact(keys.messages(conversationId), [
       { type: "check", sk: LOCK_SK, condition: "exists" },
       { type: "put", sk: waitingKey(waiting.id), data: waiting, condition: "absent" },
+      ...with_,
     ]);
     return true;
   } catch (error) {
     if (error instanceof ConditionFailedError) return false;
     throw error;
   }
+}
+
+// --- Messages a client sends again -----------------------------------------------
+
+const SENT_PREFIX = "sent#";
+/** Long enough to cover a resend after a lost response, a restart, or a phone that was offline for days. */
+const SENT_TTL_MS = 7 * 24 * 60 * 60_000;
+
+/**
+ * A person's message, by the id their client gave it (`ChatRequest.message.id`). It is
+ * written in the same transaction that accepts the message (as waiting or stored), on the
+ * condition that it is absent, so the same message from the same person is taken once,
+ * whichever process gets it and whenever it is sent again.
+ */
+export interface SentRecord {
+  clientId: string;
+  userId: string;
+  /** Set when it was accepted as a waiting message; it is stored later under a new id. */
+  waitingId?: string;
+  /** SHA-256 of what was sent (parts and choices): a resend must match it to be taken for the same message. */
+  fingerprint: string;
+  at: number;
+}
+
+/** Scoped to the sender: another person reusing an id neither collides with nor reads this one. */
+function sentKey(userId: string, clientId: string): string {
+  return SENT_PREFIX + createHash("sha256").update(`${userId}\n${clientId}`).digest("hex");
+}
+
+/** The write that claims a client id; add it to the transaction that accepts the message. */
+export function claimSent(ctx: AppContext, record: SentRecord): TransactOp {
+  return { type: "put", sk: sentKey(record.userId, record.clientId), data: record, condition: "absent", expiresAt: ctx.now() + SENT_TTL_MS };
+}
+
+export async function findSent(ctx: AppContext, conversationId: string, userId: string, clientId: string): Promise<SentRecord | null> {
+  return (await ctx.docs.get<SentRecord>(keys.messages(conversationId), sentKey(userId, clientId)))?.data ?? null;
+}
+
+export async function getWaiting(ctx: AppContext, conversationId: string, waitingId: string): Promise<WaitingMessage | null> {
+  return (await ctx.docs.get<WaitingMessage>(keys.messages(conversationId), waitingKey(waitingId)))?.data ?? null;
+}
+
+/** The client id a stored or waiting message was sent with. */
+export function clientIdOf(message: Pick<Message, "parts">): string | undefined {
+  const data = message.parts.find((part) => part.type === "data-botyard-client-id")?.data;
+  return typeof data === "string" ? data : undefined;
 }
 
 /** Waiting messages, oldest first. */
@@ -480,8 +814,13 @@ export interface TurnLock {
   /** Aborts when the lock is lost, or when someone asked for the turn to stop (`requestStop`). */
   readonly signal: AbortSignal;
   readonly holder: string;
-  /** Records which bot is answering under this lock (null: none right now), for `turnState`. Resolves once stored. */
-  answering(botId: string | null): Promise<void>;
+  /**
+   * Records which bot is answering under this lock (null: none right now), for `turnState`. Resolves once
+   * stored. Each change, to another bot or to none, starts a new answer id. If the write fails or the lock
+   * is lost first, `signal` aborts, and the call rejects when it was starting an answer.
+   * @param computer the person's choice about the computer the turn runs with; absent when no computers are set up.
+   */
+  answering(botId: string | null, computer?: boolean): Promise<void>;
   release(): Promise<void>;
 }
 
@@ -491,12 +830,31 @@ export class TurnInProgressError extends HttpError {
   }
 }
 
-/**
- * A request to stop the turn that holds the lock (conversation partition). It names
- * the holder, so one that arrives late cannot stop the next turn.
- * Lives here until keys.ts has it (contract request: `keys.turnStop`).
- */
-export const STOP_SK = "stop#turn";
+const lockReleaseListeners = new WeakMap<AppContext, Set<(conversationId: string) => void>>();
+
+/** Subscribes to in-process turn-lock releases on this AppContext, called after the lock document is removed. */
+export function onTurnLockReleased(ctx: AppContext, listener: (conversationId: string) => void): () => void {
+  let set = lockReleaseListeners.get(ctx);
+  if (!set) lockReleaseListeners.set(ctx, set = new Set());
+  set.add(listener);
+  return () => {
+    set?.delete(listener);
+    if (set?.size === 0) lockReleaseListeners.delete(ctx);
+  };
+}
+
+function notifyTurnLockReleased(ctx: AppContext, conversationId: string): void {
+  const listeners = lockReleaseListeners.get(ctx);
+  if (!listeners) return;
+  for (const listener of [...listeners]) {
+    try {
+      listener(conversationId);
+    } catch {
+      // A broken listener must not break lock release.
+    }
+  }
+}
+
 const STOP_TTL_MS = 10 * 60_000;
 
 interface LockRecord {
@@ -504,11 +862,17 @@ interface LockRecord {
   at: number;
   /** Absent on locks written by a server from before stop requests existed. */
   holder?: string;
+  /** Changes with each answer under the lock, so a stop can name one answer. */
+  answer?: string;
   botId?: string;
+  /** The person's choice about the computer the answering turn runs with; absent when no computers are set up. */
+  computer?: boolean;
 }
 
 interface StopRecord {
   holder: string;
+  /** Only on answer stops (`answerStopKey`). */
+  answer?: string;
   /** Who asked (a user id). */
   by: string;
   at: number;
@@ -529,15 +893,44 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
   // Document versions restart at one after expiry. A unique companion key
   // fences renewal and release even when the next holder has the same version.
   const holder = keys.turnHolder(newId("turn", ctx.now()));
+  let answer = newId("answer", ctx.now());
   let botId: string | undefined;
-  const write = (initial: boolean) => {
+  let computer: boolean | undefined;
+  const ended = new AbortController();
+  let released = false;
+  let lost = false;
+  let expiry: ReturnType<typeof setTimeout> | undefined;
+  let renew: ReturnType<typeof setInterval> | undefined;
+  const lockLost = () => new Error("The conversation lock was lost.");
+  // Settles pending `answering` calls once the lock is lost or released, whatever write they wait behind.
+  let onEnd!: (error: Error) => void;
+  const whenEnded = new Promise<never>((_resolve, reject) => { onEnd = reject; });
+  whenEnded.catch(() => undefined);
+  const loseLock = () => {
+    if (lost) return;
+    lost = true;
+    clearInterval(renew);
+    clearTimeout(expiry);
+    ended.abort(new DOMException("The conversation lock was lost.", "AbortError"));
+    onEnd(lockLost());
+  };
+  const write = async (initial: boolean) => {
     const at = ctx.now();
     const condition = initial ? "absent" : "exists";
-    const data: LockRecord = { owner, at, holder, ...(botId ? { botId } : {}) };
-    return ctx.docs.transact(pk, [
+    const data: LockRecord = { owner, at, holder, answer, ...(botId ? { botId } : {}), ...(botId && computer !== undefined ? { computer } : {}) };
+    await ctx.docs.transact(pk, [
       { type: "put", sk: LOCK_SK, data, condition, expiresAt: at + ttlMs },
       { type: "put", sk: holder, data: {}, condition, expiresAt: at + ttlMs },
     ]);
+    if (released || lost) return;
+    // Past the lease the store last confirmed, another server may hold the lock, whatever this one still waits on.
+    clearTimeout(expiry);
+    expiry = setTimeout(() => {
+      if (released) return;
+      ctx.log("chat", "a conversation lock ran out before it was renewed", { conversationId });
+      loseLock();
+    }, Math.max(0, at + ttlMs - ctx.now()));
+    expiry.unref?.();
   };
   try {
     await write(true);
@@ -545,40 +938,88 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
     if (error instanceof ConditionFailedError) return null;
     throw error;
   }
-  const ended = new AbortController();
-  let released = false;
+  // Renewals and answering writes go one at a time, so an older answer never lands after a newer one.
+  // A failed write is dealt with (`onFailure`, or losing the lock when it is gone) before any write
+  // queued behind it runs, so none of them stores what the failed one was refused.
+  let writes: Promise<unknown> = Promise.resolve();
+  const rewrite = (onFailure: (error: unknown) => void) => {
+    if (lost) return Promise.reject(lockLost());
+    const run = writes.then(() => {
+      if (lost) throw lockLost();
+      return released ? undefined : write(false);
+    });
+    writes = run.catch((error) => {
+      if (lost) return;
+      if (error instanceof ConditionFailedError) loseLock();
+      else onFailure(error);
+    });
+    return run;
+  };
+  const abortTurn = () => ended.abort(new DOMException("The turn was stopped.", "AbortError"));
+  // Each record is looked at on its own, so one failed read never hides a stop the other found.
   const checkStop = () => {
     if (released || ended.signal.aborted) return;
-    ctx.docs.get<StopRecord>(pk, STOP_SK).then((stop) => {
-      if (!released && stop?.data.holder === holder) ended.abort(new DOMException("The turn was stopped.", "AbortError"));
-    }, (error) => ctx.log("chat", "could not look for a stop request", { conversationId, error: String(error) }));
+    const asked = answer;
+    const failed = (error: unknown) => ctx.log("chat", "could not look for a stop request", { conversationId, error: String(error) });
+    ctx.docs.get<StopRecord>(pk, STOP_SK).then((turn) => {
+      if (!released && turn?.data.holder === holder) abortTurn();
+    }, failed);
+    ctx.docs.get<StopRecord>(pk, answerStopKey(asked)).then((one) => {
+      if (!released && answer === asked && one?.data.holder === holder) abortTurn();
+    }, failed);
   };
   const unsubscribe = ctx.events.subscribe((event) => {
-    if (event.type === "conversation.changed" && event.conversationId === conversationId) checkStop();
+    if (event.type === "conversation.changed" && event.conversationId === conversationId && !event.messageOnly) checkStop();
   });
-  const renew = setInterval(() => {
-    write(false).then(checkStop, (error) => {
-      clearInterval(renew);
-      ended.abort(new DOMException("The conversation lock was lost.", "AbortError"));
+  let renewing = false;
+  renew = setInterval(() => {
+    if (renewing || released || lost) return;
+    renewing = true;
+    rewrite((error) => {
+      if (released) return;
       ctx.log("chat", "could not renew a conversation lock", { conversationId, error: String(error) });
-    });
+      loseLock();
+    }).then(checkStop, () => undefined).finally(() => { renewing = false; });
   }, Math.max(1, Math.floor(ttlMs / 3)));
   renew.unref?.();
   return {
     conversationId,
     signal: ended.signal,
     holder,
-    async answering(id) {
-      if (released || botId === (id ?? undefined)) return;
+    async answering(id, uses) {
+      if (released) return;
+      if (lost) {
+        if (id) throw lockLost();
+        return;
+      }
+      const next = id ? uses : undefined;
+      if (botId === (id ?? undefined) && computer === next) return;
+      if (botId !== (id ?? undefined)) answer = newId("answer", ctx.now());
       botId = id ?? undefined;
-      // The next renewal writes it again; a lost lock is reported there.
-      await write(false).catch((error) => {
-        if (!(error instanceof ConditionFailedError)) ctx.log("chat", "could not record the answering bot", { conversationId, error: String(error) });
-      });
+      computer = next;
+      const started = answer;
+      // A start the store did not take is refused, and the lock goes back to no bot answering: an
+      // answer the lock does not show could not be stopped by its id. A failed clear is written
+      // again by the next renewal; only a lock that is gone ends the turn.
+      const refuse = () => {
+        if (answer !== started) return;
+        botId = undefined;
+        computer = undefined;
+        answer = newId("answer", ctx.now());
+      };
+      try {
+        await Promise.race([rewrite(id ? refuse : () => undefined), whenEnded]);
+      } catch (error) {
+        if (!lost && !released) ctx.log("chat", "could not record the answering bot", { conversationId, error: String(error) });
+        if (id) throw error;
+      }
     },
     async release() {
+      const wasReleased = released;
       released = true;
       clearInterval(renew);
+      clearTimeout(expiry);
+      onEnd(new Error("The conversation lock was released."));
       unsubscribe();
       await ctx.docs.transact(pk, [
         { type: "delete", sk: holder, condition: "exists" },
@@ -586,20 +1027,47 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
       ]).catch((error) => {
         if (!(error instanceof ConditionFailedError)) throw error;
       });
+      if (!wasReleased) notifyTurnLockReleased(ctx, conversationId);
     },
   };
 }
 
 /**
- * Asks the turn running in a conversation to stop, whichever server process
- * runs it. False when no turn is running. The caller checks who may ask.
+ * Asks the turn running in a conversation to stop; false when none is running or `only` declines it.
+ * `only` is asked about the turn read from the lock, and the request is written only while that turn
+ * still holds the lock. A stop `only` approved is acted on only while that answer runs (it then ends
+ * the turn), and is declined on locks without an answer id (written by older servers). The caller
+ * checks who may ask.
  */
-export async function requestStop(ctx: AppContext, conversationId: string, userId: string): Promise<boolean> {
+export async function requestStop(
+  ctx: AppContext,
+  conversationId: string,
+  userId: string,
+  only?: (turn: { botId?: string; answer: string }) => boolean | Promise<boolean>,
+): Promise<boolean> {
   const pk = keys.messages(conversationId);
   const lock = await ctx.docs.get<LockRecord>(pk, LOCK_SK);
-  if (!lock?.data.holder) return false;
+  if (!lock) return false;
+  const { holder, botId, answer } = lock.data;
+  if (typeof holder !== "string" || !HOLDER_ID.test(holder)) return false;
+  let sk: string = STOP_SK;
+  let stop: Omit<StopRecord, "by" | "at"> = { holder };
+  if (only) {
+    if (typeof answer !== "string" || !ANSWER_ID.test(answer)) return false;
+    if (!(await only({ ...(typeof botId === "string" && botId ? { botId } : {}), answer }))) return false;
+    sk = answerStopKey(answer);
+    stop = { holder, answer };
+  }
   const at = ctx.now();
-  await ctx.docs.put<StopRecord>(pk, STOP_SK, { holder: lock.data.holder, by: userId, at }, { expiresAt: at + STOP_TTL_MS });
+  try {
+    await ctx.docs.transact(pk, [
+      { type: "check", sk: holder, condition: "exists" },
+      { type: "put", sk, data: { ...stop, by: userId, at } satisfies StopRecord, expiresAt: at + STOP_TTL_MS },
+    ]);
+  } catch (error) {
+    if (error instanceof ConditionFailedError) return false;
+    throw error;
+  }
   // The holder reads the request when it hears this (see `tryLock`).
   ctx.events.publish({ type: "conversation.changed", conversationId });
   return true;
@@ -613,6 +1081,13 @@ export async function turnState(ctx: AppContext, conversationId: string): Promis
   const lock = await ctx.docs.get<LockRecord>(keys.messages(conversationId), LOCK_SK);
   if (!lock) return { active: false };
   return { active: true, ...(lock.data.botId ? { botId: lock.data.botId } : {}) };
+}
+
+/** The bot answering now and the computer choice its turn runs with, for telling which waiting messages it can take. */
+export async function runningTurn(ctx: AppContext, conversationId: string): Promise<{ botId?: string; computer?: boolean } | null> {
+  const lock = await ctx.docs.get<LockRecord>(keys.messages(conversationId), LOCK_SK);
+  if (!lock) return null;
+  return { ...(lock.data.botId ? { botId: lock.data.botId } : {}), ...(lock.data.computer !== undefined ? { computer: lock.data.computer } : {}) };
 }
 
 export async function isLocked(ctx: AppContext, conversationId: string): Promise<boolean> {

@@ -47,8 +47,9 @@ async function setup(env: Record<string, string> = {}) {
     config: { env: { NODE_ENV: "test", ...env } },
   });
   const local = app;
-  await local.ctx.docs.put(keys.workspace, keys.bot("bot_a"), { id: "bot_a" });
-  await local.ctx.docs.put(keys.workspace, keys.bot("bot_b"), { id: "bot_b" });
+  await local.ctx.docs.put(keys.workspace, keys.bot("bot_a"), { id: "bot_a", createdBy: "alice" });
+  await local.ctx.docs.put(keys.workspace, keys.bot("bot_b"), { id: "bot_b", createdBy: "bob" });
+  for (const person of [alice, bob, admin]) await local.ctx.docs.put(keys.workspace, keys.user(person.userId), { id: person.userId, role: person.role });
   return async (method: string, path: string, body?: unknown, as?: Viewer) => {
     const res = await local.app.request(`/api/${path}`, {
       method,
@@ -71,6 +72,14 @@ describe("installs", () => {
       expect(denied.status).toBe(403);
       expect(denied.body.error.code).toBe("not_owner");
     }
+    // Nor may they change its version, even while taking nothing else off it.
+    const record = await app!.ctx.docs.get<Record<string, unknown>>(keys.workspace, keys.install("github-mcp"));
+    await app!.ctx.docs.put(keys.workspace, keys.install("github-mcp"), { ...record!.data, version: "0.9.0" });
+    const moved = await call("PUT", "installs/github-mcp", { botIds: ["bot_a"], version: "1.0.0" }, bob);
+    expect(moved.status).toBe(403);
+    expect(moved.body.error.code).toBe("not_owner");
+    await app!.ctx.docs.put(keys.workspace, keys.install("github-mcp"), record!.data);
+
     const removal = await call("DELETE", "installs/github-mcp", undefined, bob);
     expect(removal.status).toBe(403);
     expect(removal.body.error.code).toBe("not_owner");
@@ -78,7 +87,7 @@ describe("installs", () => {
 
     // Everyone can still see what is installed.
     expect((await call("GET", "installs", undefined, bob)).body.items.map((i: { itemId: string }) => i.itemId)).toEqual(["github-mcp"]);
-    expect((await call("PUT", "installs/github-mcp", { botIds: ["bot_a", "bot_b"] }, alice)).body.installedBy).toBe("alice");
+    expect((await call("PUT", "installs/github-mcp", { botIds: ["bot_a"] }, alice)).body.installedBy).toBe("alice");
     const byAdmin = await call("PUT", "installs/github-mcp", { botIds: "all" }, admin);
     expect(byAdmin.status).toBe(200);
     expect(byAdmin.body.installedBy).toBe("alice");
@@ -106,11 +115,11 @@ describe("installs", () => {
   it.each<Record<string, string>>([{}, { BOTYARD_ALLOW_HOST_MCP: "1" }])("items that run on the host need an admin (env %o)", async (env) => {
     const call = await setup(env);
     for (const id of ["host-tool", "host-bundle"]) {
-      const denied = await call("PUT", `installs/${id}`, { botIds: "all" }, alice);
+      const denied = await call("PUT", `installs/${id}`, { botIds: ["bot_a"] }, alice);
       expect(denied.status, id).toBe(403);
       expect(denied.body.error).toEqual({ code: "forbidden", message: "Only an admin can install items that run on the server itself." });
     }
-    expect((await call("PUT", "installs/time-mcp", { botIds: "all" }, alice)).status).toBe(200);
+    expect((await call("PUT", "installs/time-mcp", { botIds: ["bot_a"] }, alice)).status).toBe(200);
     expect((await call("PUT", "installs/host-tool", { botIds: "all" }, admin)).status).toBe(200);
   });
   it("a host-run tool server reaches bots only while an admin's install stands behind it", async () => {
@@ -149,6 +158,124 @@ describe("installs", () => {
     });
     expect((await fresh.ctx.services.capabilities!.forBot("bot_a")).mcpServers.map((server) => server.itemId)).not.toContain("host-tool");
   });
+  it("a member puts an install only on bots they manage, never on every bot; a bot's creator can take their bot off anyone's install", async () => {
+    const call = await setup();
+    const docs = app!.ctx.docs;
+    await docs.put(keys.workspace, keys.bot("bot_a2"), { id: "bot_a2", createdBy: "alice" });
+    const token = { GITHUB_PERSONAL_ACCESS_TOKEN: "alice-token" };
+    expect(await call("PUT", "installs/github-mcp", { botIds: ["bot_a", "bot_b"], secrets: token }, alice)).toMatchObject({ status: 403, body: { error: { code: "not_owner" } } });
+    expect(await call("PUT", "installs/github-mcp", { botIds: "all", secrets: token }, alice)).toMatchObject({ status: 403, body: { error: { code: "forbidden" } } });
+    expect((await call("PUT", "installs/code-review-kit", { botIds: ["bot_b"], secrets: token }, alice)).status).toBe(403);
+    expect((await call("GET", "installs", undefined, alice)).body.items).toEqual([]);
+
+    expect((await call("PUT", "installs/github-mcp", { botIds: ["bot_a", "bot_a2"], secrets: token }, alice)).status).toBe(200);
+    // Alice cannot add Bob's bot later either. An admin can list it, but a member's install still
+    // reaches only the bots that member manages.
+    expect((await call("PUT", "installs/github-mcp", { botIds: ["bot_a", "bot_a2", "bot_b"] }, alice)).status).toBe(403);
+    expect((await call("PUT", "installs/github-mcp", { botIds: ["bot_a", "bot_a2", "bot_b"] }, admin)).status).toBe(200);
+    const servers = async (botId: string) => (await app!.ctx.services.capabilities!.forBot(botId)).mcpServers.map((server) => server.itemId);
+    expect(await servers("bot_b")).toEqual([]);
+    expect(await servers("bot_a")).toEqual(["github-mcp"]);
+
+    // Bob takes his bot off; nothing else about Alice's install changes.
+    const before = (await docs.get<Record<string, unknown>>(keys.workspace, keys.install("github-mcp")))!.data;
+    for (const body of [{ botIds: ["bot_a"] }, { botIds: ["bot_a", "bot_a2", "bot_b", "bot_x"] }, { botIds: ["bot_a", "bot_a2"], secrets: { GITHUB_PERSONAL_ACCESS_TOKEN: "bob-token" } }]) {
+      expect(await call("PUT", "installs/github-mcp", body, bob), JSON.stringify(body)).toMatchObject({ status: 403, body: { error: { code: "not_owner" } } });
+    }
+    const takenOff = await call("PUT", "installs/github-mcp", { botIds: ["bot_a", "bot_a2"] }, bob);
+    expect(takenOff.status).toBe(200);
+    expect(takenOff.body).toMatchObject({ installedBy: "alice", botIds: ["bot_a", "bot_a2"], secretNames: ["GITHUB_PERSONAL_ACCESS_TOKEN"] });
+    const after = (await docs.get<Record<string, unknown>>(keys.workspace, keys.install("github-mcp")))!.data;
+    expect({ ...after, botIds: before.botIds, updatedAt: before.updatedAt }).toEqual(before);
+    // Saving the same list again changes nothing.
+    expect((await call("PUT", "installs/github-mcp", { botIds: ["bot_a", "bot_a2"] }, bob)).status).toBe(200);
+
+    // Bundles follow the same rule: Bob takes his bot off an admin's bundle, and the bundle's members leave it too.
+    expect((await call("PUT", "installs/release-notes", { botIds: ["bot_b"] }, admin)).status).toBe(200);
+    expect((await call("PUT", "installs/code-review-kit", { botIds: ["bot_a", "bot_b"] }, admin)).status).toBe(200);
+    expect(await servers("bot_b")).toEqual(["github-mcp"]);
+    expect((await call("PUT", "installs/code-review-kit", { botIds: ["bot_b"] }, bob)).status).toBe(403);
+    expect((await call("PUT", "installs/code-review-kit", { botIds: ["bot_a"] }, bob)).status).toBe(200);
+    expect(await servers("bot_b")).toEqual([]);
+    expect((await app!.ctx.services.capabilities!.forBot("bot_b")).skills.map((skill) => skill.itemId)).toEqual(["release-notes"]);
+  });
+
+  it("an \"all\" install a member made before only admins could choose it reaches only the bots they manage", async () => {
+    const call = await setup();
+    const docs = app!.ctx.docs;
+    expect((await call("PUT", "installs/time-mcp", { botIds: ["bot_a"] }, alice)).status).toBe(200);
+    expect((await call("PUT", "installs/release-notes", { botIds: ["bot_a"] }, alice)).status).toBe(200);
+    for (const id of ["time-mcp", "release-notes"]) {
+      const doc = (await docs.get<Record<string, unknown>>(keys.workspace, keys.install(id)))!;
+      await docs.put(keys.workspace, doc.sk, { ...doc.data, botIds: "all" });
+    }
+    const reach = async (botId: string) => {
+      const fresh = await createTestApp({
+        modules: [createMarketplaceModule({ catalogDir: dir, refreshOnStartup: false })],
+        docs, objects: app!.ctx.objects, config: { env: { NODE_ENV: "test" } },
+      });
+      try {
+        const found = await fresh.ctx.services.capabilities!.forBot(botId);
+        return [...found.mcpServers, ...found.skills].map((entry) => entry.itemId).sort();
+      } finally { await fresh.close(); }
+    };
+    expect(await reach("bot_a")).toEqual(["release-notes", "time-mcp"]);
+    expect(await reach("bot_b")).toEqual([]);
+    // Once its installer is an admin, "all" means every bot.
+    await docs.put(keys.workspace, keys.user("alice"), { id: "alice", role: "admin" });
+    expect(await reach("bot_b")).toEqual(["release-notes", "time-mcp"]);
+    // Disabled, they no longer stand behind it for anyone else's bot.
+    await docs.put(keys.workspace, keys.user("alice"), { id: "alice", role: "admin", disabled: true });
+    expect(await reach("bot_b")).toEqual([]);
+    expect(await reach("bot_a")).toEqual(["release-notes", "time-mcp"]);
+  });
+
+  it("a member cannot turn an old \"all\" install into a list of other people's bots, and an old list naming them reaches only the member's bots", async () => {
+    const call = await setup();
+    const docs = app!.ctx.docs;
+    expect((await call("PUT", "installs/github-mcp", { botIds: ["bot_a"], secrets: { GITHUB_PERSONAL_ACCESS_TOKEN: "alice-token" } }, alice)).status).toBe(200);
+    const record = (await docs.get<Record<string, unknown>>(keys.workspace, keys.install("github-mcp")))!;
+    await docs.put(keys.workspace, record.sk, { ...record.data, botIds: "all" });
+    expect(await call("PUT", "installs/github-mcp", { botIds: ["bot_b"] }, alice)).toMatchObject({ status: 403, body: { error: { code: "not_owner" } } });
+    expect(await call("PUT", "installs/github-mcp", { botIds: ["bot_a", "bot_b"] }, alice)).toMatchObject({ status: 403 });
+    expect((await call("PUT", "installs/github-mcp", { botIds: ["bot_a"] }, alice)).status).toBe(200);
+
+    // A list written before the check, naming Bob's bot: Alice's credentials stay off it.
+    const current = (await docs.get<Record<string, unknown>>(keys.workspace, keys.install("github-mcp")))!;
+    await docs.put(keys.workspace, current.sk, { ...current.data, botIds: ["bot_a", "bot_b"] });
+    const fresh = await createTestApp({
+      modules: [createMarketplaceModule({ catalogDir: dir, refreshOnStartup: false })],
+      docs, objects: app!.ctx.objects, config: { env: { NODE_ENV: "test" } },
+    });
+    try {
+      const reach = async (botId: string) => (await fresh.ctx.services.capabilities!.forBot(botId)).mcpServers.map((server) => server.itemId);
+      expect(await reach("bot_a")).toEqual(["github-mcp"]);
+      expect(await reach("bot_b")).toEqual([]);
+    } finally { await fresh.close(); }
+  });
+
+  it("an install's stored credentials stop reaching bots once its installer is disabled or deleted", async () => {
+    const call = await setup();
+    const docs = app!.ctx.docs;
+    expect((await call("PUT", "installs/github-mcp", { botIds: ["bot_a"], secrets: { GITHUB_PERSONAL_ACCESS_TOKEN: "alice-token" } }, alice)).status).toBe(200);
+    expect((await call("PUT", "installs/time-mcp", { botIds: ["bot_a"] }, alice)).status).toBe(200);
+    const servers = async () => {
+      const fresh = await createTestApp({
+        modules: [createMarketplaceModule({ catalogDir: dir, refreshOnStartup: false })],
+        docs, objects: app!.ctx.objects, config: { env: { NODE_ENV: "test" } },
+      });
+      try { return (await fresh.ctx.services.capabilities!.forBot("bot_a")).mcpServers.map((server) => server.itemId); }
+      finally { await fresh.close(); }
+    };
+    expect(await servers()).toEqual(["github-mcp", "time-mcp"]);
+    await docs.put(keys.workspace, keys.user("alice"), { id: "alice", role: "member", disabled: true });
+    expect(await servers()).toEqual(["time-mcp"]);
+    await docs.delete(keys.workspace, keys.user("alice"));
+    expect(await servers()).toEqual(["time-mcp"]);
+    await docs.put(keys.workspace, keys.user("alice"), { id: "alice", role: "member" });
+    expect(await servers()).toEqual(["github-mcp", "time-mcp"]);
+  });
+
   it("a bundle cannot extend another person's install, and its secrets, to more bots", async () => {
     const call = await setup();
     expect((await call("PUT", "installs/github-mcp", { botIds: ["bot_a"], secrets: { GITHUB_PERSONAL_ACCESS_TOKEN: "alice-token" } }, alice)).status).toBe(200);
@@ -157,9 +284,9 @@ describe("installs", () => {
     expect(denied.body.error.code).toBe("not_owner");
     expect((await app!.ctx.services.capabilities!.forBot("bot_b")).mcpServers).toEqual([]);
     expect((await call("GET", "installs", undefined, bob)).body.items.map((install: { itemId: string }) => install.itemId)).toEqual(["github-mcp"]);
-    // The owner, or an admin, can still install the bundle; and the owner can then remove what is theirs.
-    expect((await call("PUT", "installs/code-review-kit", { botIds: ["bot_b"] }, alice)).status).toBe(200);
-    expect((await app!.ctx.services.capabilities!.forBot("bot_b")).mcpServers.map((server) => server.itemId)).toContain("github-mcp");
+    // The owner can still install the bundle on their own bots, and can then remove what is theirs.
+    expect((await call("PUT", "installs/code-review-kit", { botIds: ["bot_a"] }, alice)).status).toBe(200);
+    expect((await app!.ctx.services.capabilities!.forBot("bot_a")).mcpServers.map((server) => server.itemId)).toContain("github-mcp");
     expect((await call("DELETE", "installs/code-review-kit", undefined, alice)).status).toBe(200);
     expect((await call("DELETE", "installs/github-mcp", undefined, alice)).status).toBe(200);
   });

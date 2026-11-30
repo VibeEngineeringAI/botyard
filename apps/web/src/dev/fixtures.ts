@@ -6,6 +6,7 @@
  * Open http://localhost:5181/dev/fixtures?to=/chats/c_atlas&theme=dark
  * Fixture mode then lasts for the tab (sessionStorage) until you close it.
  *
+ *   empty=1          an empty inbox workspace for the first-chat checklist
  *   as=member        sign in as a member (member-shaped bots, messages, stream)
  *   auth=signed-out  no session: the app shows sign-in
  *   auth=setup       a server with no users yet: the app shows first-run setup
@@ -13,7 +14,8 @@
  *   waiting=1        every chat has a message that was sent while a bot was answering and is not read yet
  *                    (add working=<botId> so a bot is answering)
  */
-import { forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage, forMemberStreamMetadata, type Bot, type Checkpoint, type Computer, type Conversation, type Message, type PublicUser, type PublicWebhookEndpoint, type Routine, type RoutineRun } from "@botyard/core";
+import { Bot, BotInput, ConversationInput, type Checkpoint, type Computer, type Conversation, type MemoryEntry, type Message, type PublicUser, type PublicWebhookEndpoint, type Routine, type RoutineRun } from "@botyard/core";
+import { BOT_ARCHIVE_RETENTION_MS, forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage, forMemberStreamMetadata } from "@botyard/core/rules";
 import { setFetch } from "../lib/api.ts";
 import { setThemePreference } from "../lib/theme.ts";
 import { fixtureDecisions, fixtureUsage, fixtureUsageSubject } from "./usageFixtures.ts";
@@ -26,6 +28,9 @@ interface FixtureOptions {
   auth: "signed-in" | "signed-out" | "setup";
   sso: boolean;
   waiting?: boolean;
+  empty?: boolean;
+  /** `archive=b_atlas,b_wren`: those bots are archived, and two more archived bots (Quill, Moss) exist. */
+  archive?: string[];
 }
 function options(): FixtureOptions {
   try {
@@ -56,8 +61,9 @@ const bot = (id: string, name: string, role: string, color: string, glyph: Bot["
 });
 
 export const fixtureBots: Bot[] = [
-  { ...bot("b_atlas", "Atlas", "Research", "#6D4AD9", "circle", "anthropic/claude-sonnet-5.5"), createdBy: "u_ada" },
-  { ...bot("b_juno", "Juno", "Ops", "#2E6F9E", "triangle", "openai/gpt-6-mini"), createdBy: "u_mo" },
+  // Ada's and Mo's bots: Atlas and Juno are connected; Juno also asks to talk with Ada's Hacker News Bot.
+  { ...bot("b_atlas", "Atlas", "Research", "#6D4AD9", "circle", "anthropic/claude-sonnet-5.5"), createdBy: "u_ada", connectedBots: ["b_juno"] },
+  { ...bot("b_juno", "Juno", "Ops", "#2E6F9E", "triangle", "openai/gpt-6-mini"), createdBy: "u_mo", connectedBots: ["b_atlas", "b_digest"] },
   bot("b_pike", "Pike", "Support triage", "#9C3D78", "hex", "google/gemini-3-flash"),
   bot("b_wren", "Wren", "Release notes", "#6B7A1E", "bars", "openrouter/auto"),
   // Just created: still asking what it is for.
@@ -88,7 +94,10 @@ export const fixtureComputers = (): Computer[] => [
     lastSnapshot: { key: "snap/atlas", at: at(-88), bytes: 48_000_000 },
   }),
   comp("k_juno", "b_juno", "juno-01", "ready", { startedAt: now() - 3_600_000 }),
-  comp("k_pike", "b_pike", "pike-01", "idle", { startedAt: now() - 7_200_000, idleSince: now() - 60_000, shutdownAt: now() + 9 * 60_000 + 41_000 }),
+  comp("k_pike", "b_pike", "pike-01", "idle", {
+    startedAt: now() - 7_200_000, idleSince: now() - 60_000, shutdownAt: now() + 9 * 60_000 + 41_000,
+    image: "alpine-chromium:d108a1442cee06df5c89c0df37ed8052402a203868b1ed87c9ff1905268f5357", updateAvailable: true,
+  }),
 ];
 
 export const fixtureUsers: PublicUser[] = [
@@ -103,6 +112,19 @@ const pictures = new Map<string, Blob>([["u_ada", new Blob([Uint8Array.from(atob
 const pictureOf = (blob: Blob, id: string): NonNullable<PublicUser["picture"]> => ({ id, contentType: "image/webp", bytes: blob.size, width: 256, height: 256, updatedAt: at(-60) });
 fixtureUsers[0]!.picture = pictureOf(pictures.get("u_ada")!, "pic_fixture");
 const viewer = (): PublicUser => (options().as === "member" ? fixtureUsers[1]! : fixtureUsers[0]!);
+
+// Memory, read-only: the lists answer the Memory page's filters; saving is not faked.
+const memory = (id: string, where: Pick<MemoryEntry, "scope" | "ownerId" | "botId">, title: string, content: string, tags: string[], pinned: boolean, source: MemoryEntry["source"], min: number): MemoryEntry => ({
+  id, ...where, title, content, tags, pinned, source, revision: 1, createdAt: at(min), updatedAt: at(min),
+});
+const fixtureMemory: MemoryEntry[] = [
+  memory("mem_atlas_1", { scope: "bot", botId: "b_atlas" }, "Cite every source", "Link the source behind each conclusion, and say how sure you are.", ["style"], true, { type: "manual", userId: "u_ada" }, -9_000),
+  memory("mem_atlas_2", { scope: "bot", botId: "b_atlas" }, "Product team glossary", "\"Activation\" means a workspace that sent ten messages in its first week.", ["glossary"], true, { type: "bot", botId: "b_atlas", conversationId: "c_atlas", userId: "u_ada" }, -4_000),
+  memory("mem_atlas_3", { scope: "bot", botId: "b_atlas" }, "Weekly digest", "The research digest goes out on Fridays before 15:00 UTC.", ["schedule"], false, { type: "bot", botId: "b_atlas", conversationId: "c_atlas", userId: "u_ada" }, -1_500),
+  memory("mem_ada_1", { scope: "user", ownerId: "u_ada" }, "Preferred tone", "Keep answers brief and concrete. Bullet lists over paragraphs.", ["style"], true, { type: "bot", botId: "b_atlas", conversationId: "c_atlas", userId: "u_ada" }, -6_000),
+  memory("mem_ada_2", { scope: "user", ownerId: "u_ada" }, "Timezone", "Europe/Lisbon. Mornings are for deep work: no meetings before 11:00.", ["profile"], false, { type: "manual", userId: "u_ada" }, -2_000),
+  memory("mem_ws_1", { scope: "workspace" }, "Deploy window", "Deploy on Tuesday mornings UTC. Never on a Friday.", ["ops"], true, { type: "manual", userId: "u_ada" }, -8_000),
+];
 
 const conv = (id: string, kind: Conversation["kind"], title: string, botIds: string[], preview: string, last: number, maxBotTurns = 3, memberIds: string[] = []): Conversation => ({
   id,
@@ -119,13 +141,16 @@ const conv = (id: string, kind: Conversation["kind"], title: string, botIds: str
 });
 
 export const fixtureConversations: Conversation[] = [
-  conv("c_atlas", "direct", "Atlas", ["b_atlas"], "Wants to send an email — needs approval", at(6)),
+  { ...conv("c_atlas", "direct", "Atlas", ["b_atlas"], "Wants to send an email — needs approval", at(6)), awaitingApproval: { botId: "b_atlas", since: at(6) } },
   conv("c_juno", "direct", "Juno", ["b_juno"], "Staging deploy check passed.", at(4)),
   conv("c_pike", "direct", "Pike", ["b_pike"], "Tagged 6 new tickets as billing.", at(-42)),
   conv("c_wren", "direct", "Wren", ["b_wren"], "Draft for v2.4 is ready to review.", at(-1500)),
   conv("c_digest", "direct", "Hacker News Bot", ["b_digest"], "What should I send you?", at(7)),
   conv("g_launch", "group", "Launch room", ["b_atlas", "b_juno", "b_wren"], "3 of 3 bot turns used — waiting for you", at(205), 3, ["u_mo", "u_sam"]),
   conv("g_support", "group", "Support rota", ["b_pike", "b_juno"], "Pike: Escalated one to Juno.", at(-2900)),
+  // Juno asked Atlas on the person's behalf (an @ pick in the chat with Juno).
+  { ...conv("dm_juno_atlas", "bot-dm", "Juno ↔ Atlas", ["b_juno", "b_atlas"], "Both rollbacks came from the same retry change.", at(5)), ownerId: undefined, sourceConversationId: "c_juno" },
+  { ...conv("g_shared", "group", "Workspace notes", ["b_wren"], "Notes from the original workspace.", at(-3100)), ownerId: undefined },
 ];
 
 const msg = (id: string, conversationId: string, author: Message["author"], parts: Record<string, unknown>[], createdAt: number, model?: string): Message => ({
@@ -172,6 +197,7 @@ const fixtureCheckpoints: Record<string, Checkpoint[]> = {
 const user = { type: "user" } as const;
 const b = (botId: string) => ({ type: "bot", botId }) as const;
 const text = (t: string) => ({ type: "text", text: t, state: "done" });
+const sharedFileId = (n: number) => `file_01k${"0".repeat(22)}${n}`;
 /** A model that keeps its reasoning to itself still sends the part: no text, only the provider's signature. */
 const sealedReasoning = () => ({ type: "reasoning", text: "", state: "done", providerMetadata: { anthropic: { signature: "c2VhbGVk" } } });
 
@@ -194,6 +220,36 @@ export const fixtureMessages: Record<string, Message[]> = {
       { type: "tool-show_html", toolCallId: "html1", state: "output-available", input: { title: "Deploys last week", html: DEPLOY_CHART }, output: { shown: true } },
       text("Thursday carried a third of the week's deploys. Both rollbacks were on Friday, one each in harbor-api and billing-worker."),
     ], at(4), "openai/gpt-6-mini"),
+    // The person picked Atlas with @: Botyard asked it first and stored its reply as a note.
+    msg("j3", "c_juno", user, [text("@Atlas do both rollbacks have the same cause?"), { type: "data-botyard-handoff", data: { botIds: ["b_atlas"] } }], at(4.5)),
+    msg("j4", "c_juno", { type: "system" }, [
+      text("The person picked Atlas for their message above, so Botyard passed it on. Atlas replied:\n\nYes. Both came from the **retry change** in `harbor-common` 2.3.1: it retried non-idempotent POSTs. Pinning 2.3.0 fixed both services."),
+      { type: "data-botyard-handoff-result", data: { for: "j3", botId: "b_atlas", state: "done", ok: true, conversationId: "dm_juno_atlas" } },
+    ], at(5)),
+    msg("j5", "c_juno", { type: "bot", botId: "b_juno" }, [text("Atlas traced both to the same retry change, so it's one fix: keep `harbor-common` pinned at 2.3.0 until 2.3.2 ships.")], at(5.2), "openai/gpt-6-mini"),
+    // Still being asked: the note before the reply comes back.
+    msg("j6", "c_juno", user, [text("@Atlas is 2.3.2 out yet?"), { type: "data-botyard-handoff", data: { botIds: ["b_atlas"] } }], at(5.5)),
+    msg("j7", "c_juno", { type: "system" }, [text("Asking Atlas…"), { type: "data-botyard-handoff-result", data: { for: "j6", botId: "b_atlas", state: "asking", ok: false } }], at(5.6)),
+  ],
+  // Files Pike shared from its computer: one refused, then a video and audio with players, a plain download and one still copying.
+  c_pike: [
+    msg("p1", "c_pike", user, [text("Can you send me the raw screen capture from yesterday's support call?")], at(-50)),
+    msg("p2", "c_pike", b("b_pike"), [
+      { type: "tool-computer_share_file", toolCallId: "sf1", state: "output-error", input: { path: "captures/raw-screen-capture.mkv" }, errorText: "That file is 2.3 GiB. Files shared in a chat can be up to 1024 MiB each." },
+      text("The raw capture is too large to share here. I can send the call's audio and transcript instead."),
+    ], at(-49), "google/gemini-3-flash"),
+    msg("p3", "c_pike", user, [text("Do that. And download the Big Buck Bunny trailer and the full film for the support page.")], at(-46)),
+    msg("p4", "c_pike", b("b_pike"), [
+      text("Here's the trailer at 720p, then the call and its transcript. The full film is still copying."),
+      { type: "tool-computer_share_file", toolCallId: "sf2", state: "output-available", input: { path: "videos/Big Buck Bunny [aqz-KE-bpKQ].mp4" }, output: { fileId: sharedFileId(1), name: "Big Buck Bunny [aqz-KE-bpKQ].mp4", mediaType: "video/mp4", bytes: 50_541_363 } },
+      { type: "tool-computer_share_file", toolCallId: "sf3", state: "output-available", input: { path: "calls/2026-11-27.m4a", name: "Support call 27 Nov, billing escalation.m4a" }, output: { fileId: sharedFileId(2), name: "Support call 27 Nov, billing escalation.m4a", mediaType: "audio/mp4", bytes: 18_874_368 } },
+      { type: "tool-computer_share_file", toolCallId: "sf4", state: "output-available", input: { path: "calls/2026-11-27-transcript.pdf" }, output: { fileId: sharedFileId(3), name: "2026-11-27-transcript.pdf", mediaType: "application/pdf", bytes: 412_806 } },
+      { type: "tool-computer_share_file", toolCallId: "sf5", state: "input-available", input: { path: "videos/Big Buck Bunny (full film) [YE7VzlLtp-4].mp4" } },
+    ], at(-42), "google/gemini-3-flash"),
+  ],
+  dm_juno_atlas: [
+    msg("x1", "dm_juno_atlas", { type: "bot", botId: "b_juno" }, [text("The person I am chatting with picked you to answer this (Botyard passed it on):\n\n@Atlas do both rollbacks have the same cause?")], at(4.6)),
+    msg("x2", "dm_juno_atlas", { type: "bot", botId: "b_atlas" }, [text("Yes. Both came from the **retry change** in `harbor-common` 2.3.1: it retried non-idempotent POSTs. Pinning 2.3.0 fixed both services.")], at(5), "anthropic/claude-sonnet-5.5"),
   ],
   c_digest: [
     msg("d0", "c_digest", { type: "system" }, [text("Hacker News Bot was just created. It starts by asking what it is for.")], at(6)),
@@ -378,7 +434,39 @@ function chatStream(): Response {
 
 const isMember = () => options().as === "member";
 const streamMeta = (meta: Record<string, unknown>) => (isMember() ? forMemberStreamMetadata(meta) : meta);
-const botsFor = () => (isMember() ? fixtureBots.map((b) => forMemberBot(b) as Bot) : fixtureBots);
+/** Archive state in this tab, seeded from `archive=`; archive/restore change it until reload. */
+let archivedState: Map<string, NonNullable<Bot["archived"]>> | undefined;
+function archiveState() {
+  if (archivedState) return archivedState;
+  const DAY = 86_400_000;
+  const mark = (days: number, by = "u_ada", byName = "Ada Okafor") => {
+    const at = Date.now() - days * DAY;
+    return { at, by, byName, purgeAt: at + BOT_ARCHIVE_RETENTION_MS };
+  };
+  archivedState = new Map((options().archive ?? []).map((id) => [id, mark(3)] as const));
+  if (options().archive) {
+    archivedState.set("b_quill", mark(3));
+    archivedState.set("b_moss", mark(26, "u_sam", "Sam Reyes"));
+  }
+  return archivedState;
+}
+const archivedExtras = (): Bot[] =>
+  options().archive
+    ? [
+        { ...bot("b_quill", "Quill", "Drafts", "#B3366B", "diamond", "anthropic/claude-haiku-5.5"), createdBy: "u_ada" },
+        { ...bot("b_moss", "Moss", "Data pulls", "#7A6A12", "bars", "openai/gpt-6-mini"), createdBy: "u_sam" },
+      ]
+    : [];
+const withArchive = (b: Bot): Bot => {
+  const a = archiveState().get(b.id);
+  const { archived: _gone, ...rest } = b;
+  return a ? { ...rest, archived: a } : rest;
+};
+const createdBots: Bot[] = [];
+const createdChats: Conversation[] = [];
+const chatsFor = () => options().empty ? createdChats : [...fixtureConversations, ...createdChats];
+const botsFor = () => (options().empty ? createdBots : [...fixtureBots, ...archivedExtras(), ...createdBots])
+  .map(withArchive).map((b) => (isMember() ? (forMemberBot(b) as Bot) : b));
 /** A message sent while a bot was answering (PROTOCOL.md §15), as the messages route lists it. */
 const waitingFor = (id: string, textOf = "Use the staging numbers, not production."): Message => ({
   ...msg(`wait_${id}`, id, user, [text(textOf)], Date.now()),
@@ -389,6 +477,11 @@ const messagesFor = (id: string) => (fixtureMessages[id] ?? []).map((m) => (isMe
 const checkpointsFor = (id: string) =>
   (fixtureCheckpoints[id] ?? []).map((cp) => (isMember() ? forMemberCheckpoint(cp) : cp));
 const forbidden = () => json({ error: { code: "forbidden", message: "Only an admin can do this." } }, 403);
+
+const computerOverrides = new Map<string, Partial<Computer>>();
+const computersFor = (): Computer[] => fixtureComputers().map((c) => ({ ...c, ...computerOverrides.get(c.id) }));
+const readChats = new Set<string>();
+const unreadCounts: Record<string, number> = { c_atlas: 2, c_juno: 1, g_launch: 3 };
 
 export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.origin);
@@ -405,6 +498,8 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
   }
   if (opts.auth !== "signed-in" && p.startsWith("/api/")) return json({ error: { code: "unauthorized", message: "Sign in to continue." } }, 401);
   if (p === "/api/auth/me") return json(viewer());
+  // A player or download link loads a shared file from the page's own server, past this fake. Ask the same place whether the file is there.
+  if (/^\/api\/conversations\/[^/]+\/files\/[^/]+$/.test(p)) return fetch(input, init);
   if ((m = p.match(/^\/api\/(?:auth\/me|users\/([^/]+))\/picture$/))) {
     const user = m[1] ? fixtureUsers.find((u) => u.id === m![1]) : viewer();
     if (m[1] && isMember()) return forbidden();
@@ -427,33 +522,124 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     return json({ ok: true });
   }
   if (p === "/api/users") return isMember() ? forbidden() : json({ items: fixtureUsers });
+  if (p === "/api/approvals") return json({ items: [] });
+  if (p === "/api/notifications/channels") return json({ items: [] });
   if (p === "/api/events") return new Response(new ReadableStream({ start() {} }), { headers: { "Content-Type": "text/event-stream" } });
   if (p === "/api/chat" && method === "POST") {
     const sent = JSON.parse(String(init?.body ?? "{}")) as { id?: string; detached?: boolean; message?: { parts?: { text?: string }[] } };
     if (sent.detached) return json({ waiting: waitingFor(sent.id ?? "c_atlas", sent.message?.parts?.[0]?.text) }, 202);
     return chatStream();
   }
+  if (p === "/api/bots" && method === "POST") {
+    const input = BotInput.parse(JSON.parse(String(init?.body)));
+    const stamp = Date.now();
+    const created = Bot.parse({
+      color: "#6D4AD9", glyph: "circle", computer: computer(),
+      ...input, id: crypto.randomUUID(), createdBy: viewer().id, createdAt: stamp, updatedAt: stamp,
+      setup: { state: "pending", purpose: "", revision: 0 },
+    });
+    createdBots.push(created);
+    return json(isMember() ? forMemberBot(created) : created, 201);
+  }
   if (p === "/api/bots") return json({ items: botsFor() });
+  if ((m = p.match(/^\/api\/memory\/(user|workspace|bots\/([^/]+))$/)) && method === "GET") {
+    const scope = m[1] === "user" || m[1] === "workspace" ? m[1] : "bot";
+    const owner = scope === "bot" ? botsFor().find((b) => b.id === decodeURIComponent(m![2]!)) : undefined;
+    const all = fixtureMemory.filter((e) => e.scope === scope && (scope !== "bot" || e.botId === owner?.id) && (scope !== "user" || e.ownerId === viewer().id));
+    const q = (url.searchParams.get("q") ?? "").toLowerCase();
+    const tag = (url.searchParams.get("tag") ?? "").toLowerCase();
+    const items = all
+      .filter((e) => (!q || [e.title, e.content, ...e.tags].some((t) => t.toLowerCase().includes(q))) && (!tag || e.tags.some((t) => t.toLowerCase() === tag)) && (!url.searchParams.has("pinned") || e.pinned))
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt)
+      .slice(0, Number(url.searchParams.get("limit") ?? 100));
+    const canEdit = scope === "user" || (scope === "workspace" ? !isMember() : !!owner && !owner.archived && (!isMember() || owner.createdBy === viewer().id));
+    return json({ items, canEdit, usage: { entries: all.length, maxEntries: 100, bytes: all.reduce((n, e) => n + e.title.length + e.content.length, 0), maxBytes: 131_072 } });
+  }
+  if ((m = p.match(/^\/api\/bots\/([^/]+)\/(archive|restore)$/)) && method === "POST") {
+    const id = m[1]!;
+    if (m[2] === "archive") {
+      const at = Date.now();
+      archiveState().set(id, { at, by: viewer().id, byName: viewer().name, purgeAt: at + BOT_ARCHIVE_RETENTION_MS });
+    } else archiveState().delete(id);
+    const b = botsFor().find((x) => x.id === id);
+    return b ? json(b) : json({ error: { code: "not_found", message: "That bot doesn't exist." } }, 404);
+  }
   if ((m = p.match(/^\/api\/bots\/([^/]+)$/))) {
     const b = botsFor().find((x) => x.id === m![1]);
     return b ? json(b) : json({ error: { code: "not_found", message: "That bot doesn't exist." } }, 404);
   }
-  if (p === "/api/computers") return json({ items: isMember() ? fixtureComputers().map(forMemberComputer) : fixtureComputers() });
+  if (p === "/api/computers") return json({ items: opts.empty ? [] : isMember() ? computersFor().map(forMemberComputer) : computersFor() });
   if (p === "/api/computers/events") return json({ items: [] });
+  if ((m = p.match(/^\/api\/computers\/([^/]+)\/backups$/))) {
+    const image = "alpine-chromium:4289d0616f29e794dde9821c03bb18d039b84683a8bbefa856ebbd542e30f794";
+    return json({ configured: true, retentionDays: 7, items: [{ id: "bak_01fixture", computerId: m[1], at: at(-2 * 24 * 60), image, bytes: 2_147_483_648, storedBytes: 412_000_000 }] });
+  }
+  if ((m = p.match(/^\/api\/computers\/([^/]+)\/backups\/([^/]+)\/restore$/)) && method === "POST") {
+    const c = computersFor().find((x) => x.id === m![1]);
+    if (!c) return json({ error: { code: "not_found", message: "No such computer." } }, 404);
+    const owner = fixtureBots.find((x) => x.id === c.botId)?.createdBy;
+    if (isMember() && owner !== viewer().id) return json({ error: { code: "not_owner", message: "Only the bot's creator or an admin can restore a backup." } }, 403);
+    if (c.state !== "stopped" && c.state !== "failed") return json({ error: { code: "leased", message: "Stop the computer before restoring a backup." } }, 409);
+    const patch: Partial<Computer> = {
+      state: "stopped",
+      lastSnapshot: { key: `computers/${c.id}/disk-${m[2]}.img`, at: Date.now(), bytes: 2_147_483_648, storedBytes: 412_000_000 },
+      updatedAt: Date.now(),
+    };
+    computerOverrides.set(c.id, { ...computerOverrides.get(c.id), ...patch });
+    const restored = { ...c, ...patch };
+    return json(isMember() ? forMemberComputer(restored) : restored);
+  }
+  if ((m = p.match(/^\/api\/computers\/([^/]+)\/update$/)) && method === "POST") {
+    const c = computersFor().find((x) => x.id === m![1]);
+    if (!c) return json({ error: { code: "not_found", message: "No such computer." } }, 404);
+    const force = (JSON.parse(String(init?.body ?? "{}")) as { force?: boolean }).force === true;
+    const owner = fixtureBots.find((x) => x.id === c.botId)?.createdBy;
+    if (force && isMember() && owner !== viewer().id) return json({ error: { code: "not_owner", message: "Only the bot's creator or an admin can force an update." } }, 403);
+    if (c.leases.length && !force) return json({ error: { code: "leased", message: "The computer is in use." } }, 409);
+    if (c.state === "stopped" || c.state === "failed") return json({ outcome: "next-boot", computer: isMember() ? forMemberComputer(c) : c });
+    if (!c.updateAvailable) return json({ outcome: "current", computer: isMember() ? forMemberComputer(c) : c });
+    const stamp = Date.now();
+    const backup = { id: `bak_${stamp}`, computerId: c.id, at: stamp, image: c.image, bytes: 2_147_483_648, storedBytes: 412_000_000 };
+    const patch: Partial<Computer> = {
+      state: "idle",
+      leases: [],
+      updateAvailable: false,
+      image: "alpine-chromium:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      updatedAt: stamp,
+    };
+    computerOverrides.set(c.id, { ...computerOverrides.get(c.id), ...patch });
+    const updated = { ...c, ...patch };
+    return json({ outcome: "updated", computer: isMember() ? forMemberComputer(updated) : updated, backup });
+  }
   if ((m = p.match(/^\/api\/computers\/([^/]+)\/stop$/))) {
-    const c = fixtureComputers().find((x) => x.id === m![1]);
+    const c = computersFor().find((x) => x.id === m![1]);
     const force = (JSON.parse(String(init?.body ?? "{}")) as { force?: boolean }).force === true;
     if (c && c.leases.length && !force) return json({ error: { code: "leased", message: "The computer is in use." } }, 409);
-    return c ? json({ ...c, state: "stopped", leases: [] }) : json({ error: { code: "not_found", message: "No such computer." } }, 404);
+    if (!c) return json({ error: { code: "not_found", message: "No such computer." } }, 404);
+    const patch: Partial<Computer> = { state: "stopped", leases: [] };
+    computerOverrides.set(c.id, { ...computerOverrides.get(c.id), ...patch });
+    const stopped = { ...c, ...patch };
+    return json(isMember() ? forMemberComputer(stopped) : stopped);
   }
-  if (p === "/api/coordinator/policy") return json({ maxConcurrent: 4, idleTimeoutSeconds: 600, evictLruWhenFull: true, snapshotOnShutdown: true, maxLifetimeSeconds: 0, leaseTtlSeconds: 120 });
+  if (p === "/api/coordinator/policy") return json({ maxConcurrent: 4, idleTimeoutSeconds: 600, evictLruWhenFull: true, snapshotOnShutdown: true, maxLifetimeSeconds: 0, leaseTtlSeconds: 120, autoUpdateIdle: true, autoUpdateMaxDiskMiB: 2048 });
   if (p === "/api/providers" || p.startsWith("/api/models/")) {
     if (isMember()) return forbidden();
+    if (opts.empty && ["/api/providers", "/api/models/profiles", "/api/models/policies"].includes(p)) return json({ items: [] });
     if (p === "/api/providers") {
       const provider = (id: string, name: string, kind: string, baseUrl: string) => ({ id, name, kind, baseUrl, headers: {}, hasApiKey: true, createdAt: at(-20_000), updatedAt: at(-20_000) });
-      return json({ items: [provider("p_or", "OpenRouter", "openrouter", "https://openrouter.ai/api/v1"), provider("p_ant", "Anthropic", "anthropic", "https://api.anthropic.com/v1"), provider("p_oai", "OpenAI", "openai", "https://api.openai.com/v1")] });
+      return json({ items: [provider("p_or", "OpenRouter", "openrouter", "https://openrouter.ai/api/v1"), provider("p_ant", "Anthropic", "anthropic", "https://api.anthropic.com/v1"), provider("p_oai", "OpenAI", "openai", "https://api.openai.com/v1"), provider("p_local", "Workshop server", "openai-compatible", "http://workshop.internal:11434/v1")] });
     }
-    if (p === "/api/models/policies" || p === "/api/models/profiles") return json({ items: [] });
+    if (p === "/api/models/policies") return json({ items: [] });
+    if (p === "/api/models/profiles") {
+      // One priced by the admin, two at the provider's published price, one nobody publishes a price for.
+      const profile = (id: string, label: string, provider: string, model: string, tier: string, price?: object) => ({ id, label, provider, model, tier, contextTokens: 1_000_000, supports: { tools: true, images: true, reasoning: true }, ...(price ? { price } : {}), enabled: true, notes: "", createdAt: at(-20_000), updatedAt: at(-20_000) });
+      return json({ items: [
+        profile("pf_opus", "Claude Opus 5.5", "p_ant", "claude-opus-5-5", "large"),
+        profile("pf_mini", "GPT-5.4 mini", "p_oai", "gpt-5.4-mini", "small"),
+        profile("pf_astra", "GPT-6.2 Astra", "p_oai", "gpt-6.2-astra", "large", { inputPerMTok: 6, outputPerMTok: 30, cacheReadPerMTok: 0.3 }),
+        profile("pf_local", "Qwen (workshop)", "p_local", "qwen3-coder:30b", "small"),
+      ] });
+    }
   }
   if (/^\/api\/providers\/[^/]+\/models$/.test(p)) return json({ items: [] });
   // Usage and the calls behind it: admins only, like on the server.
@@ -463,18 +649,56 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     if ((m = p.match(/^\/api\/usage\/subjects\/(user|bot)\/([^/]+)$/))) return json(fixtureUsageSubject(m[1] as "user" | "bot", decodeURIComponent(m[2]!), url.searchParams.get("month") ?? undefined));
     if (p === "/api/routing/decisions") return json(fixtureDecisions(url.searchParams));
   }
-  if (p === "/api/conversations") return json({ items: fixtureConversations });
+  if (p === "/api/conversations" && method === "POST") {
+    const input = ConversationInput.parse(JSON.parse(String(init?.body)));
+    const ownerId = viewer().id;
+    const existing = input.kind === "direct" && chatsFor().find((c) =>
+      c.kind === "direct" && c.ownerId === ownerId && c.botIds[0] === input.botIds[0]);
+    if (existing) return json(existing);
+    const stamp = Date.now();
+    const chat: Conversation = {
+      id: crypto.randomUUID(), kind: input.kind, ownerId, botIds: input.botIds,
+      title: input.title ?? botsFor().find((b) => b.id === input.botIds[0])?.name ?? "",
+      maxBotTurns: input.maxBotTurns ?? 3, memberIds: input.memberIds ?? [], createdAt: stamp, updatedAt: stamp,
+    };
+    createdChats.push(chat);
+    return json(chat, 201);
+  }
+  // Like the server: chats between bots only when asked for.
+  if (p === "/api/conversations") {
+    const kind = url.searchParams.get("kind");
+    const shared = url.searchParams.get("shared") === "1";
+    const viewerId = viewer().id;
+    const rows = chatsFor().filter((c) => {
+      if (kind && c.kind !== kind) return false;
+      if (c.kind === "bot-dm") return !shared && kind === "bot-dm" && !isMember();
+      return shared ? !c.ownerId : c.ownerId === viewerId || c.memberIds.includes(viewerId);
+    }).sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0));
+    const offset = Number(url.searchParams.get("cursor") ?? 0);
+    const limit = Number(url.searchParams.get("limit") ?? 100);
+    return json({
+      items: rows.slice(offset, offset + limit).map((c) => ({ ...c, unread: shared || readChats.has(viewerId + ":" + c.id) ? 0 : unreadCounts[c.id] ?? 0 })),
+      cursor: offset + limit < rows.length ? String(offset + limit) : undefined,
+    });
+  }
+  if ((m = p.match(/^\/api\/conversations\/([^/]+)\/read$/)) && method === "POST") {
+    readChats.add(viewer().id + ":" + m[1]);
+    return json({ ok: true });
+  }
   if (/^\/api\/conversations\/[^/]+\/kickoff$/.test(p)) return json({ started: false });
   // No turn outlives its stream here: Stop finds none and the client drops the stream it is reading.
   if (/^\/api\/conversations\/[^/]+\/turn$/.test(p)) return json({ active: false });
   if (/^\/api\/conversations\/[^/]+\/stop$/.test(p)) return json({ stopped: false });
+  if (/^\/api\/conversations\/[^/]+\/voice\/status$/.test(p)) {
+    return json({ available: true, transport: "mock", voice: "demo", voices: ["demo"] });
+  }
   if ((m = p.match(/^\/api\/bots\/([^/]+)\/setup\/restart$/))) {
     const b = fixtureBots.find((x) => x.id === m![1]);
     if (!b) return json({ error: { code: "not_found", message: "That bot doesn't exist." } }, 404);
     Object.assign(b, { instructions: "", setup: { state: "pending", purpose: "", revision: b.setup?.revision ?? 0 }, updatedAt: Date.now() });
     return json(b);
   }
-  if (p === "/api/routines") return json({ items: ownedFor(routines) });
+  if (p === "/api/routines") return json({ items: opts.empty ? [] : ownedFor(routines) });
   if (p === "/api/routines/describe-cron") return json({ valid: true, description: "Every weekday at 08:00", next: [at(1440), at(2880)] });
   if ((m = p.match(/^\/api\/routines\/([^/]+)\/runs$/))) {
     const r = ownedFor(routines).find((x) => x.id === m![1]);
@@ -484,19 +708,19 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     const r = ownedFor(routines).find((x) => x.id === m![1]);
     return r ? json(r) : json({ error: { code: "not_found", message: "That routine doesn't exist." } }, 404);
   }
-  if (p === "/api/webhooks") return json({ items: ownedFor(endpoints) });
+  if (p === "/api/webhooks") return json({ items: opts.empty ? [] : ownedFor(endpoints) });
   if ((m = p.match(/^\/api\/webhooks\/([^/]+)\/deliveries$/))) return json({ items: [] });
   if ((m = p.match(/^\/api\/webhooks\/([^/]+)$/))) {
     const e = ownedFor(endpoints).find((x) => x.id === m![1]);
     return e ? json(e) : json({ error: { code: "not_found", message: "That endpoint doesn't exist." } }, 404);
   }
   if ((m = p.match(/^\/api\/conversations\/([^/]+)\/people$/))) {
-    const c = fixtureConversations.find((x) => x.id === m![1]);
+    const c = chatsFor().find((x) => x.id === m![1]);
     const ids = c ? [c.ownerId, ...(c.memberIds ?? [])] : [];
     return json({ items: fixtureUsers.filter((u) => ids.includes(u.id)).map((u) => ({ id: u.id, name: u.name })) });
   }
   if ((m = p.match(/^\/api\/conversations\/([^/]+)$/))) {
-    const c = fixtureConversations.find((x) => x.id === m![1]);
+    const c = chatsFor().find((x) => x.id === m![1]);
     return c ? json(c) : json({ error: { code: "not_found", message: "That chat doesn't exist." } }, 404);
   }
   if ((m = p.match(/^\/api\/conversations\/([^/]+)\/messages$/))) return json({ items: messagesFor(m[1]!), ...(opts.waiting ? { waiting: [waitingFor(m[1]!)] } : {}) });
@@ -533,6 +757,9 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
 export function maybeInstallFixtures(): void {
   const params = new URLSearchParams(location.search);
   if (location.pathname.startsWith("/dev/fixtures")) {
+    createdBots.length = 0;
+    createdChats.length = 0;
+    readChats.clear();
     sessionStorage.setItem(FLAG, "1");
     const auth = params.get("auth");
     sessionStorage.setItem(
@@ -541,7 +768,9 @@ export function maybeInstallFixtures(): void {
         as: params.get("as") === "member" ? "member" : "admin",
         auth: auth === "signed-out" || auth === "setup" ? auth : "signed-in",
         sso: params.get("sso") === "1",
+        empty: params.get("empty") === "1",
         waiting: params.get("waiting") === "1",
+        ...(params.get("archive") !== null ? { archive: params.get("archive")!.split(",").filter(Boolean) } : {}),
       } satisfies FixtureOptions),
     );
   }

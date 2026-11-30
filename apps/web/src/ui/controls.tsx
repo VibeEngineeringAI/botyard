@@ -170,7 +170,7 @@ export function Switch({ checked, onChange, label, disabled, className, pill, ..
     >
       <span
         aria-hidden="true"
-        className={cn("relative inline-block h-4 w-[26px] shrink-0 rounded-full transition-colors", checked ? "bg-accent" : "bg-line")}
+        className={cn("relative inline-block h-4 w-[26px] shrink-0 rounded-full transition-colors", checked ? "bg-accent" : "bg-idle")}
       >
         <span
           className={cn(

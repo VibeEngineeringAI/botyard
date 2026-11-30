@@ -8,7 +8,7 @@
  * - Every /api route needs a signed-in user: a session cookie (browsers) or `Authorization: Bearer <session token>`
  *   (desktop and mobile apps). The server's BOTYARD_API_TOKEN, when set, is also accepted as a bearer and acts as an admin
  *   (for scripts). Public exceptions: /api/health, /api/auth/config, /api/auth/login, /api/auth/setup,
- *   /api/auth/oidc/*, /api/auth/exchange, and /hooks/*.
+ *   /api/auth/oidc/*, /api/auth/exchange, /api/library/download/:token, and /hooks/*.
  * - Two roles (see management.ts). Routes marked [admin] answer 403 `forbidden` to members. Members also get reduced
  *   shapes wherever models could show: bots as `MemberBot`, messages and the chat stream without model, provider, token
  *   or routing metadata, and no admin-only live events.
@@ -19,6 +19,9 @@
  *
  * [settings]
  *   GET    /api/health                               -> Health
+ *   GET    /api/health/live                          -> Health
+ *   GET    /api/health/ready                         -> Health
+ *   GET    /api/features                             -> WorkspaceFeatures
  *   GET    /api/settings                             -> SettingsView                      [admin]
  *   POST   /api/settings/storage/test                -> StorageTestResult                 [admin]
  *   GET    /api/events                               -> text/event-stream of WorkspaceEvent (`data: <json>`); named events `ready`, `ping`,
@@ -50,12 +53,17 @@
  * [models]  (types in management.ts; every route is [admin])
  *   GET    /api/models/profiles                      -> { items: ModelProfile[] }
  *   POST   /api/models/profiles      ModelProfileInput -> ModelProfile
- *   PATCH  /api/models/profiles/:id  ModelProfilePatch -> ModelProfile
+ *   PATCH  /api/models/profiles/:id  ModelProfilePatch -> ModelProfile                (`price: null` goes back to the provider's published price)
  *   DELETE /api/models/profiles/:id                  -> { ok: true }                      (409 while a policy lists it)
  *   GET    /api/models/policies                      -> { items: ModelPolicy[] }
  *   POST   /api/models/policies      ModelPolicyInput -> ModelPolicy
  *   GET    /api/models/policies/:id                  -> ModelPolicy
- *   PATCH  /api/models/policies/:id  ModelPolicyPatch -> ModelPolicy
+ *   PATCH  /api/models/policies/:id  ModelPolicyPatch -> ModelPolicy                      (optional ?ifUpdatedAt=<the policy's updatedAt as read>:
+ *                                                       if the stored policy's updatedAt differs, nothing is written and the answer is
+ *                                                       412 { error: { code: "precondition_failed", message } }; GET the policy for the
+ *                                                       newer version. A value that is not an integer answers 400 `invalid_request`. Every
+ *                                                       write moves updatedAt forward, so it serves as the version. Without the parameter
+ *                                                       the last write wins)
  *   DELETE /api/models/policies/:id                  -> { ok: true }                      (409 for the default, or while a bot uses it)
  *   POST   /api/models/policies/:id/default          -> ModelPolicy                       (makes it the workspace default)
  *   POST   /api/models/policies/:id/preview PolicyPreviewInput -> PolicyPreview
@@ -78,22 +86,57 @@
  *   GET    /api/providers/:id/models                 -> { items: { id: string, name?: string, contextLength?: number }[] }
  *   (Bots: admins get `Bot`; members get `MemberBot`. A member's POST or PATCH that carries `routing`,
  *    `modelPolicyId` or `pinnedTier` answers 403 `forbidden_field`; a bot they create uses the default policy.)
- *   GET    /api/bots                                 -> { items: Bot[] }
+ *   GET    /api/bots                                 -> { items: Bot[] }                  (archived bots included, with `archived` set, so their names still resolve)
  *   POST   /api/bots                 BotInput        -> Bot
  *   GET    /api/bots/:id                             -> Bot
- *   PATCH  /api/bots/:id             BotPatch        -> Bot
- *   DELETE /api/bots/:id                             -> { ok: true }
+ *   PATCH  /api/bots/:id             BotPatch        -> Bot                               (409 `archived` while the bot is archived)
+ *   DELETE /api/bots/:id                             -> { ok: true }                      (deletes for good, archived or not)
+ *   POST   /api/bots/:id/archive                     -> Bot                               (creator or admin. Stops its computer with a snapshot and
+ *                                                                                          pauses its routines. Idempotent: again on an archived bot
+ *                                                                                          keeps the first `archived` and finishes any undone step)
+ *   POST   /api/bots/:id/restore    BotRestore      -> Bot                               (creator or admin. Turns back on the routines the archive
+ *                                                                                          paused. Idempotent; 404 once `archived.purgeAt` has passed;
+ *                                                                                          409 `changed` when `archivedAt` no longer matches)
+ *   An archived bot answers nobody. `POST /api/chat` to it, and approving one of its tool calls, answer 409
+ *   `bot_archived` (in a group chat it is skipped, and the 409 comes only when every bot is archived);
+ *   kickoff answers `{ started: false }`; `message_bot` to it fails with a sentence; a new group chat
+ *   with it, or adding it to one, is 409 `bot_archived`. Opening the direct chat with it still works, so
+ *   its history can be read. Routine and webhook runs are accepted as usual (they are queued) and the
+ *   run fails with the same sentence. Turning on a routine of an archived bot is 409 `bot_archived`.
+ *   Archiving stops a turn it is answering. Its name stays taken until it is deleted. Bots are deleted
+ *   for good at `archived.purgeAt` (`BOT_ARCHIVE_RETENTION_MS` after archiving). A DELETE first sets
+ *   `archived.purgeAt` to now, so from then on it cannot be restored, and the purge finishes a delete
+ *   that stopped part-way.
+ *   A group chat with a deleted bot in it (or one whose `archived.purgeAt` has passed) is read-only for
+ *   good, for the bots still in it too: `POST /api/chat`, approving a tool call and changing its `botIds`
+ *   answer 409 `read_only`. It can still be read, renamed and deleted. Deleting stops a turn running there.
  *   POST   /api/bots/:id/setup/restart               -> Bot                               (creator or admin: back to the first-run instructions)
  *
  * [chat]
- *   GET    /api/conversations                        -> { items: Conversation[] }   (newest activity first; excludes kind "run" unless ?kind=run)
+ *   GET    /api/conversations                        -> { items: ConversationListItem[], cursor? }
+ *            Newest activity first, paged from the caller's inbox (`keys.inbox`): ?limit (default CONVERSATION_PAGE_SIZE,
+ *            at most CONVERSATION_PAGE_MAX) and ?cursor. ?kind=direct|group (default: both), bot-dm or run.
+ *            ?shared=1 lists the ownerless direct and group chats from before accounts instead (the INBOX_WORKSPACE inbox;
+ *            `unread` is always 0 there). A page may hold fewer than `limit` items (an entry whose conversation is gone, or
+ *            whose kind does not match ?kind within its group, is skipped); keep going while `cursor` is present.
+ *   POST   /api/conversations/:id/read               -> { ok: true }   (readers; sets the caller's unread count to 0)
  *   POST   /api/conversations        ConversationInput -> Conversation
  *   GET    /api/conversations/:id                    -> Conversation
  *   PATCH  /api/conversations/:id    ConversationPatch -> Conversation
- *   DELETE /api/conversations/:id                    -> { ok: true }
+ *   DELETE /api/conversations/:id                    -> { ok: true }                      (its owner; an admin too when the owner's account is gone)
+ *   POST   /api/conversations/:id/leave              -> { ok: true }                      (a group member who is not its owner; removes only the caller)
  *   GET    /api/conversations/:id/messages           -> { items: Message[], cursor? }  (oldest first; ?limit, ?cursor)
+ *   GET    /api/conversations/:id/images/:imageId    -> image/png | image/jpeg  (conversation readers; 404 if missing or inaccessible)
+ *   GET    /api/conversations/:id/browser            -> ScreenSession | null    (conversation readers)
+ *   GET    /api/conversations/:id/browser/stream     -> application/vnd.botyard.frames (conversation readers; controller-only during human takeover)
+ *   POST   /api/conversations/:id/browser/control    BrowserControlInput -> ScreenSession | { session, disclosure } (participants; bot-profile: +mayManage)
+ *   POST   /api/conversations/:id/browser/input      BrowserInputRequest -> { ok: true, epoch: number } (current controller only; body never logged)
+ *   GET    /api/conversations/:id/files/:fileId      -> the file a bot shared with computer_share_file, always as an attachment
+ *                                                       (conversation readers; honours one `Range`, 206/416; 404 if missing or inaccessible)
  *   POST   /api/chat                 ChatRequest     -> AI SDK UI message stream (what `useChat` + DefaultChatTransport consume)
+ *   GET    /api/approvals                            -> { items: PendingApprovalItem[] }   (pending approvals and human takeovers visible to the caller)
  *   POST   /api/conversations/:id/approvals ApprovalInput -> { ok: true }   (answers a pending tool approval)
+ *   POST   /api/conversations/:id/approvals/cancel ApprovalCancelInput -> { ok: true }   (cancels a paused background run's pending action)
  *   POST   /api/conversations/:id/stop               -> { stopped: boolean }              (participants; stops the turn running in the conversation, from any
  *                                                                                          device and on whichever server process runs it; false when none is.
  *                                                                                          Closing the chat stream's connection does not stop a turn.)
@@ -101,10 +144,22 @@
  *   POST   /api/conversations/:id/kickoff            -> { started: boolean }              (an empty direct chat with a bot in setup, opened by
  *                                                                                          someone who may manage it: the bot speaks first)
  *   GET    /api/conversations/:id/people             -> { items: PersonSummary[] }        (participants; the owner and members, by name)
- *   GET    /api/conversations/:id/checkpoints        -> { items: Checkpoint[] }           (participants; newest first; members get `MemberCheckpoint`, here and below)
+ *   GET    /api/conversations/:id/checkpoints        -> { items: Checkpoint[] }           (participants; newest first; members get `MemberCheckpoint`, here and below.
+ *                                                                                          ?limit=n: only the newest n, a whole number of at least 1 with no upper bound; without it,
+ *                                                                                          the whole chain. Any other value (0, 1.5, empty) is 400 invalid_request, checked after
+ *                                                                                          access, so a non-participant still gets 404. 409 invalid_chain if a checkpoint it has to
+ *                                                                                          read is missing; a limit that stops before the gap still answers.)
  *   POST   /api/conversations/:id/compact            -> Checkpoint                        (participants; compacts now, 409 if there is nothing to compact)
  *   PUT    /api/conversations/:id/messages/:messageId/pin { pinned: boolean } -> Message  (participants)
  *   POST   /api/conversations/:id/checkpoints/rebuild -> Checkpoint                       (participants; recomputes the newest checkpoint from the original messages only)
+ *
+ * [voice]   (types in voice.ts; participants only; members never see provider/model details)
+ *   GET    /api/conversations/:id/voice/status       -> VoiceStatus                       (?botId= optional for direct chats, required/default-first for group)
+ *   POST   /api/conversations/:id/voice/sessions     VoiceSessionCreateInput -> VoiceSessionResponse  (201; mints live session / SDP answer)
+ *   POST   /api/conversations/:id/voice/sessions/:sessionId/transcript VoiceTranscriptInput -> { message: Message, duplicate: boolean }
+ *   POST   /api/conversations/:id/voice/sessions/:sessionId/tools VoiceToolCallInput -> VoiceToolCallResult
+ *   DELETE /api/conversations/:id/voice/sessions/:sessionId -> { ok: true }
+ *   GET    /api/voice/usage                          -> VoiceUsageSummary                 [admin] (?day=YYYY-MM-DD UTC; separate voice spend tracker)
  *
  * Ownership (see `mayManage` in management.ts)
  *   Bots: everyone may list, chat with and use a bot. PATCH, DELETE and force-stopping its computer need its creator or an admin (403 `not_owner`).
@@ -116,9 +171,13 @@
  * [coordinator]   (members get computers through `forMemberComputer`: lease holders and host details removed)
  *   GET    /api/computers                            -> { items: Computer[] }
  *   GET    /api/computers/:id                        -> Computer
- *   POST   /api/bots/:id/computer/start              -> Computer
+ *   POST   /api/bots/:id/computer/start { cold?: boolean, discardDirty?: boolean } -> Computer
  *   POST   /api/computers/:id/stop   { force?: boolean, snapshot?: boolean } -> Computer
+ *   POST   /api/computers/:id/restart { force?: boolean, snapshot?: boolean, cold?: boolean, discardDirty?: boolean } -> Computer
  *   POST   /api/computers/:id/snapshot               -> Computer
+ *   POST   /api/computers/:id/update { force?: boolean } -> ComputerUpdate   (409 `leased` while in use unless force; force needs the bot's creator or an admin)
+ *   GET    /api/computers/:id/backups                -> ComputerBackups   ({ configured, retentionDays?, items } newest first)
+ *   POST   /api/computers/:id/backups/:backupId/restore -> Computer   (bot's creator or an admin; 409 `leased` unless stopped or failed)
  *   POST   /api/computers/:id/exec   { command: string, timeoutMs?: number } -> ExecResult   (takes a short lease)
  *   GET    /api/computers/events                     -> { items: ComputerEvent[] }   (newest first; ?limit, ?computerId)
  *   GET    /api/coordinator/policy                   -> CoordinatorPolicy
@@ -136,7 +195,18 @@
  *
  * [webhooks]
  *   GET    /api/webhooks                             -> { items: PublicWebhookEndpoint[] }
- *   POST   /api/webhooks             WebhookInput    -> PublicWebhookEndpoint & { secret?: string }   (secret shown once)
+ *   POST   /api/webhooks             WebhookInput & { idempotencyKey?: string }
+ *          -> PublicWebhookEndpoint & { secret?: string, secretShown?: boolean }   (201; secret shown once)
+ *          (optional idempotency key, in the `Idempotency-Key` header or the `idempotencyKey` field: 1 to 255
+ *          printable ASCII characters without spaces. A header that breaks this, or one that differs from the
+ *          field, is 400 `invalid_idempotency_key`; a field that breaks it fails body validation, 400 `invalid_request`.
+ *          It is scoped to the caller and remembered for 24 hours. The first create with a key answers with
+ *          `secret` and `secretShown: true`. A repeat with the same key and the same input answers 201 with
+ *          the endpoint that create made, `secretShown: false`, no `secret` (it is never shown again; rotate
+ *          it to get a usable one) and `Idempotent-Replayed: true`. A supplied `secret` must equal the
+ *          endpoint's current one to replay. The same key with other input is 409 `idempotency_key_conflict`,
+ *          and after that endpoint was deleted 409 `idempotency_key_used`. Without a key every request
+ *          creates an endpoint and the answer has no `secretShown`.)
  *   GET    /api/webhooks/:id                         -> PublicWebhookEndpoint
  *   PATCH  /api/webhooks/:id         WebhookPatch    -> PublicWebhookEndpoint
  *   DELETE /api/webhooks/:id                         -> { ok: true }
@@ -144,27 +214,82 @@
  *   GET    /api/webhooks/:id/deliveries              -> { items: WebhookDelivery[], cursor? }   (newest first)
  *   GET    /api/webhooks/:id/deliveries/:deliveryId  -> WebhookDelivery
  *   POST   /api/webhooks/:id/deliveries/:deliveryId/retry -> WebhookDelivery
+ *          (optional `If-Match: "<attempts>-<processedAt>"` names the failure being retried; a repeat
+ *          of a retried failure starts nothing and answers 200 with `Idempotent-Replayed: true`;
+ *          a tag naming no failure of this delivery is 412)
  *   POST   /hooks/:endpointId                        -> WebhookAck   (public ingest; no API token)
+ *
+ * [library]   (every route acts on the signed-in person's own Library; nobody else's, admins included)
+ *   GET    /api/library                              -> { items: LibraryFile[], cursor? }   (newest first; ?q= filters by name)
+ *   GET    /api/library/usage                        -> LibraryUsage
+ *   POST   /api/library?name=<file name>             raw body, Content-Type kept -> LibraryFile   (201; 413 `too_large`, 507 `quota_exceeded`)
+ *   GET    /api/library/:id                          -> LibraryFile
+ *   GET    /api/library/:id/content                  -> the bytes (Range supported; Content-Disposition attachment)
+ *   POST   /api/library/:id/link                     -> LibraryLink   (a download link that works without a session, for apps signed in
+ *                                                       with a bearer token: opened in the system browser instead of read into memory)
+ *   GET    /api/library/download/:token              -> the bytes, as /content   (public; the token is the authority: it names one file
+ *                                                       of one owner, expires after a few minutes, and stops working once the file is gone)
+ *   PATCH  /api/library/:id          LibraryPatch    -> LibraryFile   (rename, pin or unpin; unpinning sets a fresh expiry)
+ *   DELETE /api/library/:id                          -> { ok: true }
+ *   POST   /api/library/:id/send     LibrarySend     -> LibrarySendResult   (403 `forbidden` for a destination the person may not use;
+ *                                                       409 `exists` when the target file is already there; 400 `invalid_folder`)
+ *   GET    /api/destinations                         -> { items: PublicDestination[] }   (those the person may send to)
  *
  * [marketplace]
  *   GET    /api/marketplace/items                    -> { items: MarketplaceItemSummary[] }   (?type, ?q, ?category)
  *   GET    /api/marketplace/items/:id                -> MarketplaceItem & { install?: PublicInstall }
+ *   DELETE /api/marketplace/items/:id                -> { ok: true }   (a tool server added from a chat, `bot-mcp-…`; its adder or an admin,
+ *                                                       only while it is not installed: 409 `installed`; other items 404)
  *   POST   /api/marketplace/refresh                  -> { registries: RegistryReport[] }   [admin] (re-fetches BOTYARD_REGISTRIES)
  *   GET    /api/installs                             -> { items: PublicInstall[] }
  *   PUT    /api/installs/:itemId     InstallInput    -> PublicInstall   (idempotent: installs or updates)
+ *   GET    /api/installs/:itemId/grants              -> InstallGrants   (what puts it on bots and what DELETE would do; type lives in the marketplace module for now)
  *   DELETE /api/installs/:itemId                     -> { ok: true }
  *   GET    /api/bots/:id/capabilities                -> { skills: { itemId, name, description }[], mcpServers: { itemId, name, transport }[] }
+ *
+ * [notifications]   (every route acts on the signed-in person's own notification channels)
+ *   GET    /api/notifications/channels               -> { items: PublicNotificationChannel[] }
+ *   POST   /api/notifications/channels NotificationChannelInput -> PublicNotificationChannel
+ *   PATCH  /api/notifications/channels/:id NotificationChannelPatch -> PublicNotificationChannel
+ *   DELETE /api/notifications/channels/:id           -> { ok: true }
+ *   POST   /api/notifications/channels/:id/test      -> { ok: boolean, message: string }
+ *   GET    /api/notifications/vapid-key              -> { publicKey: string }
+ *
+ * [memory]   (layered structured memory: user is private to caller, bot is readable by all & editable by bot manager, workspace is readable by all & editable by admins)
+ *   GET    /api/memory/user                          -> MemoryListResponse                (?q=, ?tag=, ?pinned=1, ?limit=)
+ *   POST   /api/memory/user          MemoryEntryInput -> MemoryEntry                      (201; 507 `quota_exceeded`)
+ *   GET    /api/memory/user/:id                      -> MemoryEntry
+ *   PATCH  /api/memory/user/:id      MemoryEntryPatch -> MemoryEntry                      (412 `precondition_failed` when `ifRevision` differs)
+ *   DELETE /api/memory/user/:id                      -> { ok: true }                      (?ifRevision=, 412 `precondition_failed`)
+ *   GET    /api/memory/bots/:botId                   -> MemoryListResponse                (?q=, ?tag=, ?pinned=1, ?limit=)
+ *   POST   /api/memory/bots/:botId   MemoryEntryInput -> MemoryEntry                      (bot creator or admin; 403 `not_owner`, 409 `archived`)
+ *   GET    /api/memory/bots/:botId/:id               -> MemoryEntry
+ *   PATCH  /api/memory/bots/:botId/:id MemoryEntryPatch -> MemoryEntry                    (bot creator or admin; 403 `not_owner`, 409 `archived`)
+ *   DELETE /api/memory/bots/:botId/:id               -> { ok: true }                      (?ifRevision=; bot creator or admin; 403 `not_owner`, 409 `archived`)
+ *   GET    /api/memory/workspace                     -> MemoryListResponse                (?q=, ?tag=, ?pinned=1, ?limit=)
+ *   POST   /api/memory/workspace     MemoryEntryInput -> MemoryEntry                      [admin]
+ *   GET    /api/memory/workspace/:id                 -> MemoryEntry
+ *   PATCH  /api/memory/workspace/:id MemoryEntryPatch -> MemoryEntry                      [admin]
+ *   DELETE /api/memory/workspace/:id                 -> { ok: true }                      (?ifRevision=) [admin]
+ *   A PATCH that only pins or unpins keeps the entry's `source`; changing title, content or tags makes it `manual` by the caller.
+ *   Bot and workspace entries come back without `source.userId` / `source.conversationId` unless the caller is an admin,
+ *   the person the entry came from, or (bot memory) the bot's manager.
  */
 import { z } from "zod";
 import {
   Bot,
   Conversation,
+  LibraryFile,
   MarketplaceItem,
+  MemoryEntry,
+  NotificationChannelKind,
+  NotificationWebhookFormat,
   Provider,
   Routine,
   WebhookEndpoint,
   type PublicInstall,
 } from "./domain.ts";
+import type { MemoryUsage } from "./services.ts";
 
 export interface ApiError {
   error: { code: string; message: string };
@@ -173,6 +298,8 @@ export interface ApiError {
 export interface Health {
   ok: boolean;
   version: string;
+  ready?: boolean;
+  reason?: string;
   /** Only admins are told how the server is built. */
   storage?: { documents: string; objects: string };
   modules?: string[];
@@ -195,6 +322,14 @@ export interface SettingsView {
   storage: { documents: string; objects: string; drivers: StorageDriverView[] };
 }
 
+/** Non-secret server feature flags readable by any signed-in user. */
+export interface WorkspaceFeatures {
+  /** Whether periodic chat reviews automatically rewrite bot instructions (`BOTYARD_REVIEW_REWRITE_INSTRUCTIONS=1`). */
+  autoRewriteInstructions: boolean;
+  /** Whether structured memory routes and tools are enabled on this server. */
+  memory: boolean;
+}
+
 export interface StorageTestResult {
   documents: { ok: boolean; message: string; latencyMs: number };
   objects: { ok: boolean; message: string; latencyMs: number };
@@ -209,10 +344,10 @@ export const ProviderPatch = ProviderInput.partial().extend({ apiKey: z.string()
 export type ProviderPatch = z.infer<typeof ProviderPatch>;
 
 /**
- * `instructions` is accepted from admins only (scripts and seeding); a member who sends it gets 403
- * `forbidden_field`. A bot created without instructions starts in setup (`setup.state: "pending"`).
+ * `instructions` is accepted from the bot's manager (its creator or an admin).
+ * A bot created without instructions starts in setup (`setup.state: "pending"`).
  */
-export const BotInput = Bot.omit({ id: true, createdAt: true, updatedAt: true, setup: true }).partial({
+export const BotInput = Bot.omit({ id: true, createdAt: true, updatedAt: true, setup: true, archived: true }).partial({
   role: true,
   instructions: true,
   color: true,
@@ -222,17 +357,35 @@ export const BotInput = Bot.omit({ id: true, createdAt: true, updatedAt: true, s
   requireApprovalFor: true,
 });
 export type BotInput = z.input<typeof BotInput>;
-/** `null` on a model field clears it (the bot then falls back to its policy, or to the workspace default). */
+/** `archivedAt`: restore only that archive (an Undo must not undo a later archive). */
+export const BotRestore = z.object({ archivedAt: z.number().optional() });
+export type BotRestore = z.input<typeof BotRestore>;
+/**
+ * `null` on a model field clears it (the bot then falls back to its policy, or to the workspace default).
+ * `connect` / `disconnect` add bots to `connectedBots` or remove them, applied to the stored list, so two
+ * people editing at once cannot undo each other's change (a stale full `connectedBots` could reconnect a
+ * bot someone just disconnected). Disconnecting wins when an id is in both.
+ * `purpose` updates `setup.purpose` (the 1-2 sentence public summary shown to everyone who uses the bot).
+ */
 export const BotPatch = BotInput.partial().extend({
   routing: BotInput.shape.routing.nullable().optional(),
   modelPolicyId: z.string().nullable().optional(),
   pinnedTier: BotInput.shape.pinnedTier.nullable().optional(),
+  purpose: z.string().trim().max(400).optional(),
+  /** Optional CAS guard checked against `bot.setup?.revision ?? 0` (returns 412 `precondition_failed` on mismatch). */
+  ifSetupRevision: z.number().int().nonnegative().optional(),
+  voice: BotInput.shape.voice.nullable().optional(),
+  connect: z.array(z.string()).optional(),
+  disconnect: z.array(z.string()).optional(),
 });
 export type BotPatch = z.input<typeof BotPatch>;
 
+/** The most bots one conversation can hold. */
+export const MAX_CONVERSATION_BOTS = 20;
+
 export const ConversationInput = z.object({
   kind: z.enum(["direct", "group"]),
-  botIds: z.array(z.string()).min(1),
+  botIds: z.array(z.string().max(100)).min(1).max(MAX_CONVERSATION_BOTS),
   title: z.string().max(120).optional(),
   maxBotTurns: z.number().int().min(1).max(12).optional(),
   /** Other people to add to a group chat (user ids). */
@@ -244,10 +397,17 @@ export type ConversationInput = z.infer<typeof ConversationInput>;
 /** Only the fields present in the request change. (Built by hand: `.partial()` on the stored schema would keep its defaults and wipe absent fields.) */
 export const ConversationPatch = z.object({
   title: z.string().max(120).optional(),
-  botIds: z.array(z.string()).min(1).optional(),
+  botIds: z.array(z.string().max(100)).min(1).max(MAX_CONVERSATION_BOTS).optional(),
   maxBotTurns: z.number().int().min(1).max(12).optional(),
+  /** Replace the member list: these people (and the addresses below) become everyone besides the owner. */
   memberIds: z.array(z.string()).max(50).optional(),
   memberEmails: z.array(z.string().email()).max(50).optional(),
+  /**
+   * Add people to the member list as it is when the change is saved, so a concurrent leave or addition
+   * is kept. Cannot be combined with `memberIds`/`memberEmails`.
+   */
+  addMemberIds: z.array(z.string()).max(50).optional(),
+  addMemberEmails: z.array(z.string().email()).max(50).optional(),
 });
 export type ConversationPatch = z.infer<typeof ConversationPatch>;
 
@@ -274,12 +434,63 @@ export const ApprovalInput = z.object({
   toolCallId: z.string(),
   /** Ties the decision to the approval request shown on screen, so it cannot be applied to a different call. */
   approvalId: z.string().optional(),
+  /** Optional truncated HMAC pin displayed on screen; verified with timingSafeEqual when supplied. */
+  approvalHash: z.string().min(1).max(64).optional(),
   approved: z.boolean(),
   reason: z.string().optional(),
 });
 export type ApprovalInput = z.infer<typeof ApprovalInput>;
 
-export const RoutineInput = Routine.pick({ name: true, botId: true, prompt: true, trigger: true, enabled: true }).partial({ enabled: true });
+export const BrowserControlInput = z.object({
+  action: z.enum(["take", "return", "heartbeat"]),
+  /** Optional handback note passed to the bot (<= 500 chars). */
+  note: z.string().max(500).optional(),
+  /** Whether the bot should automatically continue after handback. */
+  continue: z.boolean().optional(),
+  /** Human takeover streams are controller-only (private) by default. */
+  private: z.boolean().optional(),
+  /** Authoritative browser-reported origin bound to takeover consent. */
+  expectedOrigin: z.string().max(500).optional(),
+  /** Authoritative browser-reported targetId bound to takeover consent. */
+  expectedTargetId: z.string().max(256).optional(),
+  /** Explicit bot id in group chats when multiple bots have computers. */
+  botId: z.string().max(100).optional(),
+});
+export type BrowserControlInput = z.infer<typeof BrowserControlInput>;
+
+export const BrowserInputEventSchema = z.discriminatedUnion("t", [
+  z.object({ t: z.literal("move"), x: z.number().min(0).max(1), y: z.number().min(0).max(1) }),
+  z.object({ t: z.literal("down"), b: z.union([z.literal(0), z.literal(1), z.literal(2)]), x: z.number().min(0).max(1), y: z.number().min(0).max(1) }),
+  z.object({ t: z.literal("up"), b: z.union([z.literal(0), z.literal(1), z.literal(2)]), x: z.number().min(0).max(1), y: z.number().min(0).max(1) }),
+  z.object({ t: z.literal("wheel"), dx: z.number().finite(), dy: z.number().finite(), x: z.number().min(0).max(1), y: z.number().min(0).max(1) }),
+  z.object({ t: z.literal("key"), code: z.string().min(1).max(64), key: z.string().max(64), down: z.boolean(), mods: z.number().int().min(0).max(15).optional() }),
+  z.object({ t: z.literal("text"), s: z.string().min(1).max(2000) }),
+]);
+
+export const BrowserInputRequest = z.object({
+  epoch: z.number().int().nonnegative(),
+  events: z.array(BrowserInputEventSchema).min(1).max(200),
+  botId: z.string().max(100).optional(),
+});
+export type BrowserInputRequest = z.infer<typeof BrowserInputRequest>;
+
+export const ApprovalCancelInput = z.object({
+  reason: z.string().max(300).optional(),
+});
+export type ApprovalCancelInput = z.infer<typeof ApprovalCancelInput>;
+
+export const RoutineInput = Routine.pick({
+  name: true,
+  botId: true,
+  prompt: true,
+  trigger: true,
+  enabled: true,
+  approvalMode: true,
+  approvalTtlSeconds: true,
+  approvalTimeoutAction: true,
+  approvalProfile: true,
+  overlapPolicy: true,
+}).partial({ enabled: true });
 export type RoutineInput = z.input<typeof RoutineInput>;
 export const RoutinePatch = RoutineInput.partial();
 export type RoutinePatch = z.input<typeof RoutinePatch>;
@@ -291,6 +502,11 @@ export const WebhookInput = WebhookEndpoint.pick({
   target: true,
   enabled: true,
   maxAttempts: true,
+  postToChat: true,
+  approvalMode: true,
+  approvalTtlSeconds: true,
+  approvalTimeoutAction: true,
+  approvalProfile: true,
 })
   .partial({ signature: true, idempotency: true, enabled: true, maxAttempts: true })
   .extend({
@@ -300,6 +516,38 @@ export const WebhookInput = WebhookEndpoint.pick({
 export type WebhookInput = z.input<typeof WebhookInput>;
 export const WebhookPatch = WebhookInput.partial();
 export type WebhookPatch = z.input<typeof WebhookPatch>;
+
+export const PushSubscriptionInput = z.object({
+  endpoint: z.string().url().max(2000),
+  keys: z.object({
+    p256dh: z.string().min(1).max(300),
+    auth: z.string().min(1).max(300),
+  }),
+});
+export type PushSubscriptionInput = z.infer<typeof PushSubscriptionInput>;
+
+export const NotificationChannelInput = z.object({
+  name: z.string().trim().min(1).max(80),
+  kind: NotificationChannelKind,
+  enabled: z.boolean().optional(),
+  graceDelaySeconds: z.number().int().min(0).max(300).optional(),
+  webhookFormat: NotificationWebhookFormat.optional(),
+  url: z.string().url().max(2000).optional(),
+  secret: z.string().min(1).max(500).optional(),
+  pushSubscription: PushSubscriptionInput.optional(),
+});
+export type NotificationChannelInput = z.input<typeof NotificationChannelInput>;
+
+export const NotificationChannelPatch = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  enabled: z.boolean().optional(),
+  graceDelaySeconds: z.number().int().min(0).max(300).optional(),
+  webhookFormat: NotificationWebhookFormat.optional(),
+  url: z.string().url().max(2000).optional(),
+  secret: z.string().min(1).max(500).nullable().optional(),
+  pushSubscription: PushSubscriptionInput.optional(),
+});
+export type NotificationChannelPatch = z.input<typeof NotificationChannelPatch>;
 
 /**
  * Response of POST /hooks/:endpointId.
@@ -342,5 +590,72 @@ export interface RegistryReport {
   problems: string[];
 }
 
-export type MarketplaceItemDetail = z.infer<typeof MarketplaceItem> & { install?: PublicInstall };
+export const LibraryPatch = z.object({
+  name: LibraryFile.shape.name.optional(),
+  pinned: z.boolean().optional(),
+});
+export type LibraryPatch = z.infer<typeof LibraryPatch>;
+
+export const LibrarySend = z.object({
+  destination: z.string().min(1),
+  /** One of the destination's `folders`, or (when it allows `subfolders`) a path below one. Omit for its root. */
+  folder: z.string().max(500).optional(),
+  /** File name at the destination. Default: the Library file's name. */
+  name: LibraryFile.shape.name.optional(),
+});
+export type LibrarySend = z.infer<typeof LibrarySend>;
+
+export interface LibraryLink {
+  /** Absolute URL. */
+  url: string;
+  expiresAt: number;
+}
+
+export interface LibraryUsage {
+  bytes: number;
+  files: number;
+  quotaBytes: number;
+  /** Largest single file accepted, in bytes. */
+  maxFileBytes: number;
+  /** Days an unpinned file is kept. */
+  retentionDays: number;
+}
+
+/** `MemoryEntry.tags` without its `[]` default: in a request, tags that were not sent must stay absent, not become "no tags". */
+const MemoryTagsInput = MemoryEntry.shape.tags.unwrap().optional();
+
+export const MemoryEntryInput = z.object({
+  title: MemoryEntry.shape.title,
+  content: MemoryEntry.shape.content,
+  tags: MemoryTagsInput,
+  pinned: z.boolean().optional(),
+});
+export type MemoryEntryInput = z.input<typeof MemoryEntryInput>;
+
+export const MemoryEntryPatch = z.object({
+  title: MemoryEntry.shape.title.optional(),
+  content: MemoryEntry.shape.content.optional(),
+  tags: MemoryTagsInput,
+  pinned: z.boolean().optional(),
+  /** Optimistic concurrency guard: if the stored entry's revision differs, returns 412 `precondition_failed`. */
+  ifRevision: z.number().int().min(1).optional(),
+});
+export type MemoryEntryPatch = z.input<typeof MemoryEntryPatch>;
+
+export interface MemoryListResponse {
+  items: MemoryEntry[];
+  usage: MemoryUsage;
+  canEdit: boolean;
+}
+
+/** Who added a tool server from a chat (items with `source: "workspace:chat"`). */
+export interface CustomItemDetail {
+  createdBy?: string;
+  /** The bot that added it. */
+  botId: string;
+  createdAt: number;
+  /** The viewer may remove it now: they added it (or are an admin) and nothing has it installed. */
+  removable: boolean;
+}
+export type MarketplaceItemDetail = z.infer<typeof MarketplaceItem> & { install?: PublicInstall; custom?: CustomItemDetail };
 

@@ -5,16 +5,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ApprovalInput, Message } from "@botyard/core";
 import { api, authedFetch, errorMessage, type List } from "../../lib/api.ts";
 import { apiUrl } from "../../lib/connection.ts";
-import { syncWorkingBots, useWorkingBots } from "../../lib/events.ts";
+import { eventStreamOpen, syncWorkingBots, useWorkingBots } from "../../lib/events.ts";
 import { onAppWake } from "../../lib/native.ts";
+import { refreshHistory } from "../../lib/history.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useToast } from "../../ui/index.ts";
 import type { ComposerSend } from "./Composer.tsx";
 import { useMessageHistory, useTurnState } from "./hooks.ts";
 import { acceptedAsEmptyStream, clientIdOf, pendingMessages, pruneOutbox, sendWhileBusy, sentById, splitSteered, waitingIn, type Outgoing } from "./steer.ts";
 import { idleWatch, STREAM_SILENCE_MS, watchFetch, type StreamWatch } from "./streamWatch.ts";
-import type { ToolView } from "./tools.ts";
+import { isAlreadyAnswered, type ToolView } from "./tools.ts";
 import { mergeMessages, type ChatMessage } from "./types.ts";
+import { refreshInbox } from "./inbox.ts";
 
 /**
  * The transport for POST /api/chat. It sends only the newest message; the
@@ -76,7 +78,7 @@ export function useConversationChat(conversationId: string) {
   const toast = useToast();
   const historyQuery = useMessageHistory(conversationId);
   const working = useWorkingBots(conversationId);
-  const messagesKey = qk.conversations.messages(conversationId);
+  const messagesKey = useMemo(() => qk.conversations.messages(conversationId), [conversationId]);
   const [outbox, setOutbox] = useState<Outgoing[]>([]);
   const outboxRef = useRef(outbox);
   outboxRef.current = outbox;
@@ -111,7 +113,7 @@ export function useConversationChat(conversationId: string) {
   const resync = useCallback(
     () =>
       Promise.all([
-        queryClient.invalidateQueries({ queryKey: qk.conversations.messages(conversationId) }),
+        refreshHistory(queryClient, conversationId),
         queryClient.invalidateQueries({ queryKey: qk.conversations.turn(conversationId) }),
       ]).then(() => undefined),
     [queryClient, conversationId],
@@ -120,6 +122,7 @@ export function useConversationChat(conversationId: string) {
   const chat = useChat<ChatMessage>({
     id: conversationId,
     transport,
+    throttle: 50,
     onFinish: async ({ isError }) => {
       // The connection failed, which says nothing about the turn. If the server never started
       // answering, find out whether it has the message before calling the send failed.
@@ -128,7 +131,7 @@ export function useConversationChat(conversationId: string) {
       if (lost && !unsure) setLostAt(Date.now());
       if (unsure) setChecking(true);
       try {
-        await (lost ? resync() : queryClient.invalidateQueries({ queryKey: messagesKey }));
+        await (lost ? resync() : refreshHistory(queryClient, conversationId));
       } finally {
         if (unsure) setChecking(false);
       }
@@ -137,7 +140,10 @@ export function useConversationChat(conversationId: string) {
       const waiting = new Set(outboxRef.current.map((entry) => entry.clientId));
       // Once the answer is stored, everything before it is too: hand the thread back to history.
       chat.setMessages((live) => (live.some((m) => m.role === "assistant" && stored.has(m.id)) ? [] : live.filter((m) => !stored.has(m.id) && !waiting.has(m.id))));
-      void queryClient.invalidateQueries({ queryKey: qk.conversations.list });
+      // Live events refresh the chat list; without them, refresh its newest pages here.
+      if (!eventStreamOpen()) {
+        for (const section of ["personal", "bot-dm", "shared"] as const) void refreshInbox(queryClient, section, new Map());
+      }
     },
   });
 
@@ -155,6 +161,8 @@ export function useConversationChat(conversationId: string) {
 
   /** A bot is answering: in this tab's stream, or on the server (follow-ups, continuations, another tab's turn, a turn whose stream was lost). */
   const answering = busy || working.size > 0 || assumed;
+  const answeringRef = useRef(answering);
+  answeringRef.current = answering;
   const waiting = useMemo(() => waitingIn(historyQuery.data?.pages[0]), [historyQuery.data]);
   // A message the server took as waiting is shown as pending, not as an optimistic chat message.
   const live = useMemo(() => (outbox.length ? chat.messages.filter((m) => !outbox.some((entry) => entry.clientId === m.id)) : chat.messages), [chat.messages, outbox]);
@@ -164,8 +172,8 @@ export function useConversationChat(conversationId: string) {
 
   const stored = useMemo(() => storedIds(historyQuery.history), [historyQuery.history]);
   const lastSent = useMemo(() => chat.messages.findLast((m) => m.role === "user")?.id, [chat.messages]);
-  /** The server has the message this client sent last, so its turn exists whatever became of the connection. */
-  const accepted = lastSent !== undefined && stored.clientIds.has(lastSent);
+  /** The server has the message this client sent last (stored, or waiting for a bot), so it was not lost whatever became of the connection. */
+  const accepted = lastSent !== undefined && (stored.clientIds.has(lastSent) || waiting.some((m) => clientIdOf(m.parts) === lastSent));
   /** The connection broke after the server took the message: the turn runs on, and that is not an error. */
   const lostStream = watch.current.state === "broken" && (watch.current.opened || accepted);
 
@@ -239,7 +247,7 @@ export function useConversationChat(conversationId: string) {
       try {
         const accepted = await sendWhileBusy(conversationId, entry);
         setOutbox((all) => all.map((e) => (e.clientId === entry.clientId ? { ...e, state: "accepted", waiting: accepted } : e)));
-        void queryClient.invalidateQueries({ queryKey: messagesKey });
+        void refreshHistory(queryClient, conversationId);
       } catch (error) {
         setOutbox((all) => all.map((e) => (e.clientId === entry.clientId ? { ...e, state: "failed", error: errorMessage(error) } : e)));
       }
@@ -247,10 +255,17 @@ export function useConversationChat(conversationId: string) {
     [conversationId, messagesKey, queryClient],
   );
 
+  /**
+   * The last message sent through `useChat`, with the choices it was sent with, for Retry.
+   * It goes again under the same id: the server takes it once, and answers it again only
+   * when its answer failed.
+   */
+  const lastSend = useRef<{ message: ChatMessage; body: Record<string, unknown> } | undefined>(undefined);
+
   const send = useCallback(
-    ({ text, mentions, useComputer, whenBusy }: ComposerSend) => {
-      if (answering) {
-        const entry: Outgoing = { clientId: `c_${generateId()}`, text, mentions, useComputer, whenBusy: whenBusy ?? "steer", createdAt: Date.now(), state: "sending" };
+    ({ text, mentions, useComputer, whenBusy, files }: ComposerSend) => {
+      if (answeringRef.current) {
+        const entry: Outgoing = { clientId: `c_${generateId()}`, text, ...(files?.length ? { files } : {}), mentions, useComputer, whenBusy: whenBusy ?? "steer", createdAt: Date.now(), state: "sending" };
         setOutbox((all) => [...all, entry]);
         void deliver(entry);
         return;
@@ -258,10 +273,34 @@ export function useConversationChat(conversationId: string) {
       const body: Record<string, unknown> = {};
       if (mentions.length) body.mentions = mentions;
       if (useComputer !== undefined) body.useComputer = useComputer;
-      void chat.sendMessage({ text, metadata: { author: { type: "user" }, createdAt: Date.now() } }, { body });
+      // Attachments first, then the text: the order `sendMessage({ text, files })` uses.
+      const message: ChatMessage = { id: generateId(), role: "user", parts: [...(files ?? []), { type: "text", text }], metadata: { author: { type: "user" }, createdAt: Date.now() } };
+      lastSend.current = { message, body };
+      void chatRef.current.sendMessage(message, { body });
     },
-    [chat, answering, deliver],
+    [deliver],
   );
+
+  /**
+   * The error banner's Retry: the last message again, with the same id, computer choice and
+   * mentions. `regenerate()` would send neither, and has nothing to send once the failed
+   * answer has been handed back to history.
+   */
+  const retry = useCallback(() => {
+    const last = lastSend.current;
+    const live = chatRef.current;
+    if (!last) {
+      void live.regenerate();
+      return;
+    }
+    // Drop the copy still on screen (and the failed answer after it), then send it again. The function
+    // form reads `useChat`'s current list: a refetch may have emptied it since this render.
+    live.setMessages((messages) => {
+      const at = messages.findIndex((m) => m.id === last.message.id);
+      return at < 0 ? messages : messages.slice(0, at);
+    });
+    void live.sendMessage(last.message, { body: last.body });
+  }, []);
 
   /** Sends a message that failed to reach the server again, or drops it. */
   const retrySend = useCallback(
@@ -300,17 +339,30 @@ export function useConversationChat(conversationId: string) {
     async (view: ToolView, approved: boolean) => {
       const decision = approvalDecision(view, approved);
       const approvalId = decision.approvalId;
-      await api.conversations.answerApproval(conversationId, decision);
-      if (approvalId && chat.messages.some((m) => m.parts.some((p) => (p as { toolCallId?: string }).toolCallId === view.toolCallId))) {
-        void chat.addToolApprovalResponse({ id: approvalId, approved });
+      try {
+        await api.conversations.answerApproval(conversationId, decision);
+      } catch (error) {
+        // Another tab or person answered first (or the approval expired). Fetch the recorded decision so the card shows it.
+        if (isAlreadyAnswered(error) || (error instanceof Error && "code" in error && (error as { code?: string }).code === "approval_expired")) {
+          await refreshHistory(queryClient, conversationId);
+          void queryClient.invalidateQueries({ queryKey: qk.approvals.list });
+          void queryClient.invalidateQueries({ queryKey: qk.conversations.detail(conversationId) });
+        }
+        throw error;
+      }
+      const latest = chatRef.current;
+      if (approvalId && latest.messages.some((m) => m.parts.some((p) => (p as { toolCallId?: string }).toolCallId === view.toolCallId))) {
+        void latest.addToolApprovalResponse({ id: approvalId, approved });
       } else {
         queryClient.setQueryData<InfiniteData<List<Message>>>(messagesKey, (old) =>
           old ? { ...old, pages: old.pages.map((pg) => ({ ...pg, items: pg.items.map((m) => markAnswered(m, view.toolCallId, approved)) })) } : old,
         );
       }
-      void queryClient.invalidateQueries({ queryKey: messagesKey });
+      void refreshHistory(queryClient, conversationId);
+      void queryClient.invalidateQueries({ queryKey: qk.approvals.list });
+      void queryClient.invalidateQueries({ queryKey: qk.conversations.detail(conversationId) });
     },
-    [chat, conversationId, messagesKey, queryClient],
+    [conversationId, messagesKey, queryClient],
   );
 
   return {
@@ -325,9 +377,11 @@ export function useConversationChat(conversationId: string) {
     assumed,
     /** True while this client reads the answer as it is written. */
     busy,
+    liveFinished: chat.status === "ready" && watch.current.state === "ended",
     /** What to show as the chat's error: nothing while a broken stream is being looked into. */
     error: checking || lostStream ? undefined : chat.error,
     send,
+    retry,
     stop,
     retrySend,
     discardSend,
@@ -335,10 +389,15 @@ export function useConversationChat(conversationId: string) {
   };
 }
 
-/** The body for the approvals route; `approvalId` binds the answer to the request on screen when the server gave one. */
-export function approvalDecision(view: Pick<ToolView, "toolCallId" | "approval">, approved: boolean): ApprovalInput {
+/** The body for the approvals route; `approvalId` and `approvalHash` bind the answer to the exact request on screen. */
+export function approvalDecision(view: Pick<ToolView, "toolCallId" | "approval" | "approvalHash">, approved: boolean): ApprovalInput {
   const approvalId = view.approval?.id;
-  return approvalId ? { toolCallId: view.toolCallId, approvalId, approved } : { toolCallId: view.toolCallId, approved };
+  return {
+    toolCallId: view.toolCallId,
+    ...(approvalId ? { approvalId } : {}),
+    ...(view.approvalHash ? { approvalHash: view.approvalHash } : {}),
+    approved,
+  };
 }
 
 function markAnswered(m: Message, toolCallId: string, approved: boolean): Message {

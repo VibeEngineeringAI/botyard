@@ -15,6 +15,7 @@ import {
   type ReactNode,
 } from "react";
 import { cn } from "../lib/cn.ts";
+import { closeModalDialog, showModalDialog } from "../lib/modals.ts";
 import { IconButton } from "./controls.tsx";
 import { Icon } from "./icons.tsx";
 
@@ -35,17 +36,35 @@ interface ModalProps {
 
 function useNativeDialog(open: boolean) {
   const ref = useRef<HTMLDialogElement>(null);
+  // What had focus before it opened, read during render (before an autoFocus field in the same commit takes focus).
+  // Closing returns focus there natively; a dialog removed while open does not, so the unmount below does it.
+  const opener = useRef<Element | null>(null);
+  const wasOpen = useRef(false);
+  if (open && !wasOpen.current && typeof document !== "undefined") opener.current = document.activeElement;
+  useEffect(() => {
+    wasOpen.current = open;
+  }, [open]);
   useEffect(() => {
     const d = ref.current;
     if (!d) return;
     if (open && !d.open) {
-      if (typeof d.showModal === "function") d.showModal();
-      else d.setAttribute("open", "");
+      showModalDialog(d);
     } else if (!open && d.open) {
-      if (typeof d.close === "function") d.close();
-      else d.removeAttribute("open");
+      closeModalDialog(d);
     }
   }, [open]);
+  // Unmounting while open (a page that renders the dialog conditionally) takes it out of the top layer.
+  useEffect(() => {
+    const d = ref.current;
+    return () => {
+      if (d?.open) closeModalDialog(d);
+      // Only a dialog removed while open gives focus back; one that had closed already did so when it closed.
+      if (!wasOpen.current) return;
+      const back = opener.current;
+      const lost = document.activeElement === null || document.activeElement === document.body || !document.activeElement.isConnected;
+      if (back instanceof HTMLElement && back.isConnected && lost) back.focus();
+    };
+  }, []);
   return ref;
 }
 
@@ -159,6 +178,8 @@ export interface MenuItem {
   onSelect: () => void;
   danger?: boolean;
   disabled?: boolean;
+  /** Draws a separator line above this item. */
+  separatorBefore?: boolean;
 }
 
 interface Box {
@@ -184,18 +205,28 @@ export function fitWithin(popover: Box, trigger: Box, bounds: Box, margin = 8): 
   return { shiftX, above };
 }
 
+function viewportBox(): Box {
+  // clientWidth leaves out a vertical scrollbar; it is 0 where nothing is laid out.
+  return { left: 0, top: 0, right: document.documentElement.clientWidth || window.innerWidth, bottom: window.innerHeight };
+}
+
+// Some environments without layout (happy-dom) report an empty string for unset overflow.
+const clips = (overflow: string) => overflow !== "visible" && overflow !== "";
+
 /** The part of the viewport an element can show in: clipped by every scrolling or hidden-overflow ancestor. */
 function visibleBounds(element: HTMLElement): Box {
-  const bounds: Box = { left: 0, top: 0, right: document.documentElement.clientWidth, bottom: window.innerHeight };
+  const bounds: Box = viewportBox();
   for (let node = element.parentElement; node && node !== document.body; node = node.parentElement) {
     const style = getComputedStyle(node);
-    if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+    const clipsX = clips(style.overflowX);
+    const clipsY = clips(style.overflowY);
+    if (!clipsX && !clipsY) continue;
     const rect = node.getBoundingClientRect();
-    if (style.overflowX !== "visible") {
+    if (clipsX) {
       bounds.left = Math.max(bounds.left, rect.left);
       bounds.right = Math.min(bounds.right, rect.right);
     }
-    if (style.overflowY !== "visible") {
+    if (clipsY) {
       bounds.top = Math.max(bounds.top, rect.top);
       bounds.bottom = Math.min(bounds.bottom, rect.bottom);
     }
@@ -204,11 +235,47 @@ function visibleBounds(element: HTMLElement): Box {
 }
 
 /**
+ * Where to put a fixed-position popover of `size` next to `trigger`, inside
+ * `viewport`: below the trigger, aligned to one of its edges, moved sideways to
+ * stay on screen, above the trigger when only that fits, and otherwise on the
+ * roomier side with `maxHeight` set so it scrolls instead of running off.
+ */
+export function placePopover(
+  size: { width: number; height: number },
+  trigger: Box,
+  viewport: Box,
+  align: "start" | "end",
+  gap = 4,
+  margin = 8,
+): { left: number; top: number; maxHeight?: number } {
+  const left = align === "end" ? trigger.right - size.width : trigger.left;
+  const below: Box = { left, right: left + size.width, top: trigger.bottom + gap, bottom: trigger.bottom + gap + size.height };
+  const fit = fitWithin(below, trigger, viewport, margin);
+  const x = left + fit.shiftX;
+  if (fit.above) return { left: x, top: trigger.top - gap - size.height };
+  if (below.bottom <= viewport.bottom - margin) return { left: x, top: below.top };
+  const roomBelow = viewport.bottom - margin - below.top;
+  const roomAbove = trigger.top - gap - (viewport.top + margin);
+  if (roomAbove > roomBelow) {
+    const height = Math.max(roomAbove, 0);
+    return { left: x, top: trigger.top - gap - height, maxHeight: height };
+  }
+  return { left: x, top: below.top, maxHeight: Math.max(roomBelow, 0) };
+}
+
+function intersects(a: Box, b: Box): boolean {
+  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}
+
+/**
  * A dropdown menu. `trigger` must be a button element; it gets the aria wiring.
- * Arrow keys move, Enter/Space selects, Esc closes and returns focus. The menu
- * opens below its trigger, aligned to one of its edges, and then moves itself
- * to stay on screen: a trigger near the left edge of a phone would otherwise
- * push an end-aligned menu off it.
+ * Arrow keys, Home and End move, Enter/Space selects, Esc closes and returns
+ * focus, Tab and a press outside close it. The menu opens in the browser's top
+ * layer (a manual popover) at a fixed position beside its trigger, so tables,
+ * scrolling lists and dialogs that clip their overflow cannot cut it off. It
+ * follows the trigger when anything scrolls or the window resizes, and closes
+ * once the trigger itself is scrolled out of sight. It stays the trigger's DOM
+ * child, so focus-within, hover and outside-press checks still see it there.
  */
 export function Menu({ trigger, items, align = "end" }: { trigger: ReactElement<Record<string, unknown>>; items: MenuItem[]; align?: "start" | "end" }) {
   const [open, setOpen] = useState(false);
@@ -216,37 +283,59 @@ export function Menu({ trigger, items, align = "end" }: { trigger: ReactElement<
   const wrap = useRef<HTMLDivElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
-  const [above, setAbove] = useState(false);
-
-  // Before the browser paints the open menu, and again if the window changes, move it into view.
-  useLayoutEffect(() => {
-    if (!open) {
-      setAbove(false);
-      return;
-    }
-    const place = () => {
-      const el = menu.current;
-      const trigger = wrap.current;
-      if (!el || !trigger) return;
-      el.style.transform = "";
-      const fit = fitWithin(el.getBoundingClientRect(), trigger.getBoundingClientRect(), visibleBounds(el));
-      el.style.transform = fit.shiftX ? `translateX(${fit.shiftX}px)` : "";
-      // Once above, stay above: measuring from there would flip it back and forth.
-      if (fit.above) setAbove(true);
-    };
-    place();
-    window.addEventListener("resize", place);
-    return () => window.removeEventListener("resize", place);
-  }, [open, above]);
 
   const close = useCallback((refocus: boolean) => {
     setOpen(false);
     if (refocus) wrap.current?.querySelector<HTMLElement>("[aria-haspopup]")?.focus();
   }, []);
 
+  // Before the browser paints the open menu, lift it into the top layer and place it; follow the trigger after.
+  useLayoutEffect(() => {
+    if (!open) return;
+    const el = menu.current;
+    if (!el) return;
+    if (typeof el.showPopover === "function" && !el.matches(":popover-open")) el.showPopover();
+    const place = () => {
+      const anchor = wrap.current;
+      if (!anchor) return;
+      const rect = anchor.getBoundingClientRect();
+      // Close once the trigger is gone from the layout (a layout switch on resize) or scrolled out of its pane.
+      const sized = rect.width > 0 || rect.height > 0;
+      if (anchor.getClientRects().length === 0 || (sized && !intersects(rect, visibleBounds(anchor)))) {
+        close(false);
+        return;
+      }
+      // Measure at full height, then cap it again; keep where a long menu was scrolled to.
+      const scrolled = el.scrollTop;
+      el.style.maxHeight = "";
+      const spot = placePopover({ width: el.offsetWidth, height: el.offsetHeight }, rect, viewportBox(), align);
+      el.style.left = `${spot.left}px`;
+      el.style.top = `${spot.top}px`;
+      if (spot.maxHeight !== undefined) el.style.maxHeight = `${spot.maxHeight}px`;
+      el.scrollTop = scrolled;
+    };
+    place();
+    // Items whose labels change while it is open (a reason appearing) change its size.
+    const resized = typeof ResizeObserver === "function" ? new ResizeObserver(() => place()) : null;
+    resized?.observe(el, { box: "border-box" });
+    const onScroll = (e: Event) => {
+      // The menu's own scrolling does not move its trigger.
+      if (e.target instanceof Node && el.contains(e.target)) return;
+      place();
+    };
+    window.addEventListener("resize", place);
+    document.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    return () => {
+      resized?.disconnect();
+      window.removeEventListener("resize", place);
+      document.removeEventListener("scroll", onScroll, { capture: true });
+    };
+  }, [open, align, close]);
+
   useEffect(() => {
     if (!open) return;
-    itemRefs.current.find((el) => el && !el.disabled)?.focus();
+    // With nothing to pick, focus the menu itself so Esc and Tab still reach it.
+    (itemRefs.current.find((el) => el && !el.disabled) ?? menu.current)?.focus();
     const onDown = (e: PointerEvent) => {
       if (!wrap.current?.contains(e.target as Node)) close(false);
     };
@@ -263,8 +352,16 @@ export function Menu({ trigger, items, align = "end" }: { trigger: ReactElement<
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       els[(i - 1 + els.length) % els.length]?.focus();
-    } else if (e.key === "Escape") {
+    } else if (e.key === "Home") {
       e.preventDefault();
+      els[0]?.focus();
+    } else if (e.key === "End") {
+      e.preventDefault();
+      els[els.length - 1]?.focus();
+    } else if (e.key === "Escape") {
+      // Only the menu closes, not a dialog it sits in.
+      e.preventDefault();
+      e.stopPropagation();
       close(true);
     } else if (e.key === "Tab") {
       close(false);
@@ -284,15 +381,16 @@ export function Menu({ trigger, items, align = "end" }: { trigger: ReactElement<
           ref={menu}
           id={menuId}
           role="menu"
+          popover="manual"
+          tabIndex={-1}
           onKeyDown={onKeyDown}
-          className={cn(
-            // As wide as its longest item, but never wider than the screen.
-            "absolute z-30 flex w-max min-w-[180px] max-w-[calc(100vw-16px)] flex-col rounded-panel border border-line bg-surface p-1",
-            above ? "bottom-full mb-1" : "top-full mt-1",
-            align === "end" ? "right-0" : "left-0",
-          )}
+          // Placed by the layout effect before paint; until then it sits at the corner, unseen.
+          style={{ left: 0, top: 0, right: "auto", bottom: "auto" }}
+          // As wide as its longest item, but never wider than the screen.
+          className="fixed z-50 m-0 flex h-auto w-max min-w-[180px] max-w-[calc(100vw-16px)] flex-col overflow-y-auto rounded-panel border border-line bg-surface p-1 text-ink outline-none"
         >
-          {items.map((item, i) => (
+          {items.map((item, i) => [
+            item.separatorBefore && <div key={`sep-${i}`} role="separator" className="my-1 h-px shrink-0 bg-line" />,
             <button
               key={i}
               ref={(el) => {
@@ -306,13 +404,13 @@ export function Menu({ trigger, items, align = "end" }: { trigger: ReactElement<
                 item.onSelect();
               }}
               className={cn(
-                "flex min-h-9 items-center rounded-control px-2.5 py-1.5 text-left text-[13px] hover:bg-sunken focus-visible:bg-sunken focus-visible:outline-none disabled:opacity-50 touch-target",
+                "flex min-h-9 shrink-0 items-center rounded-control px-2.5 py-1.5 text-left text-[13px] hover:bg-sunken focus-visible:bg-sunken focus-visible:outline-none disabled:opacity-50 touch-target",
                 item.danger ? "text-danger" : "text-ink",
               )}
             >
               {item.label}
-            </button>
-          ))}
+            </button>,
+          ])}
         </div>
       )}
     </div>

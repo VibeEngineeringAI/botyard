@@ -6,10 +6,12 @@ import { cn } from "../../lib/cn.ts";
 import { shortWhen } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { BotAvatar, EmptyState, Icon, QueryState, StatusDot, Switch, toneText, useToast } from "../../ui/index.ts";
+import { ActionHint } from "../settings/ActionHint.tsx";
 import { useBotMap } from "../computers/hooks.ts";
 import { AutomationColumn, AutomationLayout, PickOne } from "./AutomationColumn.tsx";
-import { useCronDescription } from "./model.ts";
+import { updateRoutine, useCronDescription } from "./model.ts";
 import { OwnedList, useOwnership } from "./ownership.tsx";
+import { RunConversations } from "./RunConversations.tsx";
 
 /** /routines: the routine list column + the selected routine. */
 export function RoutinesPage() {
@@ -50,12 +52,14 @@ function RoutineList() {
       >
         {(d) => (
           <OwnedList
+            base="/routines"
             label="Routines"
             items={[...d.items].sort((a, b) => a.name.localeCompare(b.name))}
             render={(r) => <RoutineRow key={r.id} r={r} bot={bots.get(r.botId)} endpoint={r.trigger.type === "webhook" ? endpoints.get(r.trigger.endpointId) : undefined} />}
           />
         )}
       </QueryState>
+      <RunConversations />
     </AutomationColumn>
   );
 }
@@ -85,7 +89,7 @@ function RoutineRow({ r, bot, endpoint }: { r: Routine; bot?: Bot; endpoint?: Pu
           {r.name}
         </Link>
         <span className="text-[13px] text-subtle">
-          {bot?.name ?? "Deleted bot"} · {trigger.words}
+          {r.id.startsWith("rtn_bot_") && "Bot-created · "}{bot?.name ?? "Deleted bot"} · {trigger.words}
         </span>
         {trigger.raw && <span className="truncate font-mono text-[12px] text-subtle">{trigger.raw}</span>}
         {owner.othersItem && <span className="truncate text-[12px] text-subtle">Created by {owner.creator}</span>}
@@ -107,26 +111,36 @@ function RoutineRow({ r, bot, endpoint }: { r: Routine; bot?: Bot; endpoint?: Pu
   );
 }
 
+/**
+ * The switch shows what the server has, never the request: until the server
+ * answers, the scheduler still runs (or still does not run) the routine. The
+ * request is sent at once, also offline, so a lost connection fails it with a
+ * message instead of holding it back to apply later.
+ */
 export function EnabledSwitch({ r, withLabel }: { r: Routine; withLabel?: boolean }) {
   const client = useQueryClient();
   const toast = useToast();
   const toggle = useMutation({
-    mutationFn: (enabled: boolean) => api.routines.update(r.id, { enabled }),
-    onMutate: (enabled) => {
-      client.setQueryData<List<Routine>>(qk.routines.list, (old) => old && { ...old, items: old.items.map((x) => (x.id === r.id ? { ...x, enabled } : x)) });
+    networkMode: "always",
+    // Through updateRoutine so a slow answer cannot replace a newer copy of the routine in the cache.
+    mutationFn: async (enabled: boolean) => (await updateRoutine(client, r.id, { enabled })).saved,
+    onSuccess: (updated) => {
+      client.setQueryData<List<Routine>>(qk.routines.list, (old) => old && { ...old, items: old.items.map((x) => (x.id === updated.id ? updated : x)) });
     },
-    onSuccess: (updated) => client.setQueryData(qk.routines.detail(r.id), updated),
-    onError: (err) => toast.error(errorMessage(err)),
+    onError: (err, enabled) =>
+      toast.error(`${r.name} was not ${enabled ? "turned on" : "paused"}: ${errorMessage(err)} It is still ${r.enabled ? "enabled" : "paused"}.`),
     onSettled: () => void client.invalidateQueries({ queryKey: qk.routines.all }),
   });
+  const pending = toggle.isPending && (toggle.variables ? "Turning on…" : "Pausing…");
   return (
-    <Switch
-      checked={r.enabled}
-      disabled={toggle.isPending}
-      aria-label={withLabel ? undefined : `${r.name} enabled`}
-      label={withLabel ? (r.enabled ? "Enabled" : "Paused") : undefined}
-      onChange={(v) => toggle.mutate(v)}
-    />
+    <ActionHint reason={pending}>
+      <Switch
+        checked={r.enabled}
+        disabled={toggle.isPending}
+        aria-label={withLabel ? undefined : `${r.name} enabled`}
+        label={withLabel ? (r.enabled ? "Enabled" : "Paused") : undefined}
+        onChange={(v) => toggle.mutate(v)}
+      />
+    </ActionHint>
   );
 }
-

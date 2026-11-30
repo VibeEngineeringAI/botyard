@@ -8,6 +8,11 @@ metadata:
     app.kubernetes.io/component: web
 spec:
   replicas: {{ .Values.web.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       {{- include "botyard.selectorLabels" . | nindent 6 }}
@@ -24,6 +29,8 @@ spec:
         {{- end }}
     spec:
       automountServiceAccountToken: false
+      # nginx (STOPSIGNAL SIGQUIT) finishes open requests, then exits; event streams reconnect.
+      terminationGracePeriodSeconds: {{ .Values.web.terminationGracePeriodSeconds | default 30 }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -50,6 +57,13 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+          {{- with .Values.web.preStopSleepSeconds }}
+          lifecycle:
+            # Keep serving until the Service and ingress controller have dropped this pod.
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep {{ int . }}"]
+          {{- end }}
           readinessProbe:
             httpGet:
               path: /healthz
@@ -74,7 +88,8 @@ spec:
           configMap:
             name: {{ $fullname }}-web
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: {{ .Values.web.tmpSizeLimit | default "64Mi" }}
       {{- with .Values.web.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

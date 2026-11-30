@@ -2,11 +2,10 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { StoragePlugin } from "@botyard/core";
 import { SqliteDocumentStore } from "./sqlite.ts";
-import { FsObjectStore } from "./fs.ts";
+import { FsObjectStore, readFsObjectTrailer, type FsObjectTrailer } from "./fs.ts";
+import { env as driverEnv } from "./drivers.ts";
 
-export { FsObjectStore, SqliteDocumentStore };
-
-const directory = [{ name: "BOTYARD_DATA_DIR", required: false, description: "Local storage directory. Defaults to .data." }];
+export { FsObjectStore, readFsObjectTrailer, SqliteDocumentStore, type FsObjectTrailer };
 
 export default {
   documentStores: {
@@ -19,5 +18,5 @@ export default {
   objectStores: {
     fs: async (env) => new FsObjectStore({ root: join(env.BOTYARD_DATA_DIR ?? ".data", "objects") }),
   },
-  env: { sqlite: directory, fs: directory },
+  env: driverEnv,
 } satisfies StoragePlugin;

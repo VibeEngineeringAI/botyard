@@ -7,6 +7,8 @@ import { renderWithProviders, testAdmin, testMember } from "../../test/render.ts
 import { initialsOf } from "../../ui/index.ts";
 import { MorePage } from "../more/MorePage.tsx";
 import { AccountPage } from "./AccountPage.tsx";
+import { NotificationChannelsCard } from "./NotificationChannelsCard.tsx";
+import { passwordAndSso, passwordOnly } from "./testAuthConfig.ts";
 
 // jsdom has no image decoder or canvas; the page only needs "a prepared image".
 vi.mock("./picture.ts", async (original) => ({
@@ -22,7 +24,7 @@ const png = () => new Response(new Blob([new Uint8Array([1, 2, 3])], { type: "im
 describe("Account page", () => {
   it("shows a member who they are, what their role allows and how they sign in", async () => {
     const mo: PublicUser = { ...testMember, lastLoginAt: Date.UTC(2026, 10, 20, 9, 30) };
-    const api = mockApi({});
+    const api = mockApi({ "GET /api/auth/config": passwordOnly, "GET /api/notifications/channels": () => ({ items: [] }) });
     renderWithProviders(<AccountPage />, undefined, { viewer: mo });
     expect(await screen.findByRole("heading", { name: "Mo Member" })).toBeTruthy();
     expect(screen.getAllByText("mo@example.com").length).toBeGreaterThan(0);
@@ -32,22 +34,23 @@ describe("Account page", () => {
     expect(within(role).getByText("An admin can change your role.")).toBeTruthy();
     expect(within(role).getByText(/Only admins choose the models bots use/)).toBeTruthy();
     expect(within(role).queryByText(/Add and remove people/)).toBeNull();
-    expect(screen.getByText("Signs in with").nextElementSibling!.textContent).toBe("Password");
+    await waitFor(() => expect(screen.getByText("Signs in with").nextElementSibling!.textContent).toBe("Password"));
     expect(screen.getByText("Last signed in").nextElementSibling!.textContent).toContain("2026");
     // No picture: initials, and nothing is fetched for one.
     expect(screen.getByText("MM")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Add a picture" })).toBeTruthy();
-    expect(api.calls).toEqual([]);
+    // Only sign-in options and the person's notification channels are read.
+    expect(api.calls.map((c) => c.path).sort()).toEqual(["/api/auth/config", "/api/notifications/channels"]);
   });
 
   it("tells an admin what admins can do, and names single sign-on when that is how they sign in", async () => {
-    mockApi({});
+    mockApi({ "GET /api/auth/config": passwordAndSso });
     renderWithProviders(<AccountPage />, undefined, { viewer: { ...testAdmin, hasPassword: false, oidc: { issuer: "https://id.example.com", subject: "abc" } } });
     const role = await screen.findByRole("region", { name: "Your role" });
     expect(within(role).getByText("Admin.")).toBeTruthy();
     expect(within(role).getByText(/Add and remove people/)).toBeTruthy();
     expect(within(role).getByText(/not the text of other people's chats/)).toBeTruthy();
-    expect(screen.getByText("Signs in with").nextElementSibling!.textContent).toBe("Single sign-on");
+    await waitFor(() => expect(screen.getByText("Signs in with").nextElementSibling!.textContent).toBe("Pocket ID"));
     expect(screen.getByText("Last signed in").nextElementSibling!.textContent).toBe("Never");
   });
 
@@ -108,5 +111,149 @@ describe("finding your account", () => {
     expect(initialsOf("  mo  ")).toBe("M");
     expect(initialsOf("Jean Luc van Damme")).toBe("JD");
     expect(initialsOf("")).toBe("?");
+  });
+
+  it("shows a pending approvals pill on the More page Approvals row", async () => {
+    mockApi({
+      "GET /api/approvals": () => ({
+        items: [
+          {
+            conversationId: "conv_1",
+            conversationKind: "run",
+            conversationTitle: "Nightly",
+            messageId: "m1",
+            botId: "b1",
+            botName: "Atlas",
+            kind: "tool_approval",
+            generation: 1,
+            requestedAt: 1000,
+            calls: [],
+          },
+          {
+            conversationId: "conv_2",
+            conversationKind: "direct",
+            conversationTitle: "Chat",
+            messageId: "m2",
+            botId: "b1",
+            botName: "Atlas",
+            kind: "tool_approval",
+            generation: 1,
+            requestedAt: 2000,
+            calls: [],
+          },
+        ],
+      }),
+    });
+    renderWithProviders(<MorePage />, undefined, { viewer: testMember });
+    const approvalsLink = await screen.findByRole("link", { name: "Approvals, 2 pending" });
+    expect(approvalsLink.getAttribute("href")).toBe("/approvals");
+    expect(within(approvalsLink).getByText("2")).toBeTruthy();
+  });
+});
+
+describe("NotificationChannelsCard", () => {
+  it("shows an error banner with Retry instead of masking fetch errors as empty", async () => {
+    let fail = true;
+    mockApi({
+      "GET /api/notifications/channels": () =>
+        fail
+          ? apiError(500, "internal", "Database offline.")
+          : {
+              items: [
+                {
+                  id: "ch_1",
+                  userId: testMember.id,
+                  name: "Ops Slack",
+                  kind: "webhook",
+                  webhookFormat: "slack",
+                  urlHost: "hooks.slack.com",
+                  graceDelaySeconds: 20,
+                  enabled: true,
+                  hasUrl: true,
+                  hasSecret: false,
+                  hasSubscription: false,
+                  createdAt: 1000,
+                  updatedAt: 1000,
+                },
+              ],
+            },
+      "POST /api/notifications/channels/ch_1/test": () => ({ ok: true, message: "Delivered to Slack." }),
+    });
+    renderWithProviders(<NotificationChannelsCard email={testMember.email} />, undefined, { viewer: testMember });
+
+    expect((await screen.findByRole("alert")).textContent).toContain("Database offline.");
+    expect(screen.queryByText("No notification channels configured yet.")).toBeNull();
+
+    fail = false;
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Ops Slack")).toBeTruthy();
+    expect(screen.getByText("20s delay")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Remove Ops Slack" })).toBeTruthy();
+
+    await userEvent.click(screen.getByRole("button", { name: "Test Ops Slack" }));
+    const row = screen.getByRole("listitem");
+    expect((await within(row).findByRole("status")).textContent).toContain("Delivered to Slack.");
+  });
+
+  it("validates HTTPS URL inline, adjusts grace delay and secret visibility by type/format, and submits", async () => {
+    const api = mockApi({
+      "GET /api/notifications/channels": () => ({ items: [] }),
+      "POST /api/notifications/channels": (body) => ({
+        id: "ch_new",
+        userId: testMember.id,
+        ...(body as Record<string, unknown>),
+        hasUrl: true,
+        hasSecret: false,
+        hasSubscription: false,
+        createdAt: 1000,
+        updatedAt: 1000,
+      }),
+    });
+    const user = userEvent.setup();
+    renderWithProviders(<NotificationChannelsCard email={testMember.email} />, undefined, { viewer: testMember });
+    await screen.findByText("No notification channels configured yet.");
+
+    await user.click(screen.getByRole("button", { name: "Add channel" }));
+    const delayInput = screen.getByLabelText("Grace delay (seconds)") as HTMLInputElement;
+    expect(delayInput.value).toBe("15");
+
+    // Switching to email updates default grace delay to 60s; switching back restores 15s.
+    await user.selectOptions(screen.getByLabelText("Channel type"), "email");
+    expect(delayInput.value).toBe("60");
+    await user.selectOptions(screen.getByLabelText("Channel type"), "webhook");
+    expect(delayInput.value).toBe("15");
+
+    // Secret field is shown for generic and ntfy, hidden for slack/discord.
+    expect(screen.getByLabelText("Signing secret or token (optional)")).toBeTruthy();
+    await user.selectOptions(screen.getByLabelText("Format"), "slack");
+    expect(screen.queryByLabelText("Signing secret or token (optional)")).toBeNull();
+    expect((screen.getByLabelText("HTTPS URL") as HTMLInputElement).placeholder).toContain("hooks.slack.com");
+
+    // Rejects non-HTTPS URL inline without calling the API.
+    await user.type(screen.getByLabelText("HTTPS URL"), "http://hooks.slack.com/services/1");
+    await user.click(screen.getByRole("button", { name: "Save channel" }));
+    expect(await screen.findByText(/must start with https:\/\//i)).toBeTruthy();
+    expect(api.writes()).toHaveLength(0);
+
+    // Submitting a valid HTTPS URL and custom grace delay sends the expected payload.
+    await user.clear(screen.getByLabelText("HTTPS URL"));
+    await user.type(screen.getByLabelText("HTTPS URL"), "https://hooks.slack.com/services/T/B/X");
+    await user.clear(delayInput);
+    await user.type(delayInput, "45");
+    await user.click(screen.getByRole("button", { name: "Save channel" }));
+
+    await waitFor(() => expect(api.writes()).toHaveLength(1));
+    expect(api.writes()[0]).toEqual({
+      method: "POST",
+      path: "/api/notifications/channels",
+      body: {
+        name: "slack webhook",
+        kind: "webhook",
+        webhookFormat: "slack",
+        url: "https://hooks.slack.com/services/T/B/X",
+        graceDelaySeconds: 45,
+        enabled: true,
+      },
+    });
   });
 });

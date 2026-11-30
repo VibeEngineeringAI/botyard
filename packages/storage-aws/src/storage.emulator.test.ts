@@ -4,12 +4,15 @@ import { ConditionFailedError } from "@botyard/core";
 import { DynamoDocumentStore, S3ObjectStore } from "./index.ts";
 
 const region = "us-east-1";
+// scripts/emulators.sh serves these ports; the variables point the suite at emulators started elsewhere.
+const dynamoEndpoint = process.env.BOTYARD_TEST_AWS_DYNAMODB_ENDPOINT ?? "http://127.0.0.1:18000";
+const s3Endpoint = process.env.BOTYARD_TEST_AWS_S3_ENDPOINT ?? "http://127.0.0.1:18001";
 const dynamo = (now = Date.now) => new DynamoDocumentStore({
-  now, region, endpoint: "http://127.0.0.1:18000", tableName: "botyard", createTable: true,
+  now, region, endpoint: dynamoEndpoint, tableName: "botyard", createTable: true,
   credentials: { accessKeyId: "local", secretAccessKey: "local" },
 });
 const minio = () => new S3ObjectStore({
-  region, endpoint: "http://127.0.0.1:18001", bucket: "botyard", createBucket: true,
+  region, endpoint: s3Endpoint, bucket: "botyard", createBucket: true,
   prefix: "integration", forcePathStyle: true, credentials: { accessKeyId: "minioadmin", secretAccessKey: "minioadmin" },
 });
 
@@ -51,14 +54,14 @@ describe.skipIf(process.env.BOTYARD_TEST_AWS !== "1")("AWS emulators", { timeout
     } finally { await store.close(); }
   });
 
-  it("preserves metadata whitespace through head, list and get", async () => {
+  it("preserves metadata whitespace through head and get", async () => {
     const store = minio();
     const key = crypto.randomUUID();
     const metadata = { padded: " a b ", marker: "~abc~", empty: "" };
     try {
       await store.put(key, new Uint8Array(), { metadata });
       expect((await store.head(key))?.metadata).toEqual(metadata);
-      expect((await store.list(key)).items[0]?.metadata).toEqual(metadata);
+      expect((await store.list(key)).items[0]).not.toHaveProperty("metadata");
       const got = await store.get(key);
       expect(got?.metadata).toEqual(metadata);
       await got?.body.cancel();

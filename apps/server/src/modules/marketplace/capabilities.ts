@@ -5,15 +5,48 @@
  * records; it is dropped when this process changes an install (`invalidate`)
  * and, for changes made by other server processes sharing the store, when a
  * revalidation (at most every `revalidateMs`) finds the records changed. In
- * the steady state a call does no I/O at all.
+ * the steady state only bot-created skill permissions, and who stands behind
+ * tool servers (read at most every `revalidateMs`), need fresh reads.
  */
-import { KEY_PATTERN, keys, type BotCapabilities, type InstalledMcpServer, type InstalledSkill, type MarketplaceItem } from "@botyard/core";
+import { KEY_PATTERN, keys, mayManage, type Bot, type BotCapabilities, type InstalledMcpServer, type InstalledSkill, type MarketplaceItem } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { readSkill, readSnapshot } from "./installed.ts";
-import { contentId, effectiveBots, type BotList, type InstallService, type Installs } from "./installs.ts";
-import { expandSpec } from "./validate.ts";
+import { contentId, effectiveBots, type BotList, type BundleIndex, type InstallService, type Installs } from "./installs.ts";
+import { AuthoredAssignments, isAuthored, readAuthored } from "./authored.ts";
+import type { ToolServerGuard } from "./toolservers.ts";
+import { expandSpec, parseSkillMarkdown } from "./validate.ts";
 
 type Result = { skills: InstalledSkill[]; mcpServers: InstalledMcpServer[] };
+/** A tool server, with what decides whether it may be handed to a bot right now. */
+interface Candidate {
+  server: InstalledMcpServer;
+  item: MarketplaceItem;
+  installedBy: string | undefined;
+  /** Runs on the server host: needs an admin's install behind it. */
+  hostRun: boolean;
+  /** Carries the installer's stored secrets: needs its installer's account to be active. */
+  credentialed: boolean;
+}
+type Computed = { skills: InstalledSkill[]; mcpServers: Candidate[] };
+type Installer = { active: boolean; admin: boolean };
+/** One install record that puts an item on bots: the item's own, or a bundle containing it. */
+type Grant = { botIds: BotList; installedBy: string | undefined };
+
+/** For each item a bot can get, the install records that put it on bots. */
+function grantsOf(installs: Installs, bundles: BundleIndex): Map<string, Grant[]> {
+  const grants = new Map<string, Grant[]>();
+  for (const [id, doc] of installs) {
+    if (doc.data.type === "bundle" || isAuthored(doc.data)) continue;
+    // A record a bundle installed holds the union of its bundles' bots: those bundles are its grants.
+    const list: Grant[] = doc.data.viaBundle ? [] : [{ botIds: doc.data.botIds, installedBy: doc.data.installedBy }];
+    for (const [bundleId, members] of bundles) {
+      const bundle = installs.get(bundleId);
+      if (bundle && members.includes(id)) list.push({ botIds: bundle.data.botIds, installedBy: bundle.data.installedBy });
+    }
+    grants.set(id, list);
+  }
+  return grants;
+}
 
 interface View {
   /** Value of `invalidate`'s counter when this view was loaded or last confirmed. */
@@ -23,22 +56,28 @@ interface View {
   checkedAt: number;
   installs: Installs;
   effective: Map<string, BotList>;
-  perBot: Map<string, Promise<Result>>;
+  grants: Map<string, Grant[]>;
+  perBot: Map<string, Promise<Computed>>;
   content: Map<string, Promise<InstalledSkill | MarketplaceItem | null>>;
+  /** Reasons already logged, so a skipped server is reported once per view rather than every turn. */
+  logged: Set<string>;
 }
 
 export class CapabilityCache implements BotCapabilities {
   private readonly ctx: AppContext;
   private readonly installs: InstallService;
   private readonly revalidateMs: number;
+  private readonly guard: ToolServerGuard;
+  private readonly installers = new Map<string, { at: number; value: Promise<Installer> }>();
   private view: View | null = null;
   private generation = 0;
   private loading: { generation: number; promise: Promise<View> } | null = null;
 
-  constructor(ctx: AppContext, installs: InstallService, revalidateMs: number) {
+  constructor(ctx: AppContext, installs: InstallService, revalidateMs: number, guard: ToolServerGuard) {
     this.ctx = ctx;
     this.installs = installs;
     this.revalidateMs = revalidateMs;
+    this.guard = guard;
   }
 
   /** Call after this process changed an install. */
@@ -54,7 +93,75 @@ export class CapabilityCache implements BotCapabilities {
       view.perBot.set(botId, result);
       result.catch(() => view.perBot.delete(botId));
     }
-    return structuredClone(await result);
+    const candidates = await result;
+    const assignments = new AuthoredAssignments(this.ctx.docs);
+    let creator: Promise<string | undefined> | undefined;
+    const createdBy = () => creator ??= (async () => KEY_PATTERN.test(keys.bot(botId))
+      ? (await this.ctx.docs.get<Bot>(keys.workspace, keys.bot(botId)))?.data.createdBy : undefined)();
+    const allowed = await Promise.all(candidates.skills.map(skill => {
+      const install = view.installs.get(skill.itemId)!.data;
+      return isAuthored(install) ? assignments.allows(install, botId) : this.reaches(view, skill.itemId, botId, createdBy);
+    }));
+    const usable = await Promise.all(candidates.mcpServers.map(async candidate =>
+      await this.reaches(view, candidate.server.itemId, botId, createdBy) && await this.usable(view, candidate)));
+    return structuredClone({
+      skills: candidates.skills.filter((_, i) => allowed[i]),
+      mcpServers: candidates.mcpServers.filter((_, i) => usable[i]).map(candidate => candidate.server),
+    });
+  }
+
+  /**
+   * Whether an install record puts the item on this bot: its list names the bot, or is "all".
+   * A record whose installer is not an active admin reaches only the bots that person manages,
+   * whatever its list says (older records may name other people's bots, or "all").
+   * Records from before installs had an owner keep their list.
+   */
+  private async reaches(view: View, itemId: string, botId: string, createdBy: () => Promise<string | undefined>): Promise<boolean> {
+    for (const { botIds, installedBy } of view.grants.get(itemId) ?? []) {
+      if (botIds !== "all" && !botIds.includes(botId)) continue;
+      if (installedBy === undefined || (await this.installer(installedBy)).admin) return true;
+      if (mayManage({ userId: installedBy, role: "member" }, await createdBy())) return true;
+    }
+    return false;
+  }
+
+  private async usable(view: View, candidate: Candidate): Promise<boolean> {
+    const skip = (message: string) => {
+      const key = `${candidate.server.itemId}:${message}`;
+      if (!view.logged.has(key)) this.ctx.log("marketplace", message, { itemId: candidate.server.itemId });
+      view.logged.add(key);
+      return false;
+    };
+    // A tool server that runs on the server HOST is only handed to bots when an admin installed it.
+    // Installs made before installs had an owner, or by someone who is not (or no longer) an admin, are skipped.
+    if (candidate.hostRun && !(await this.installer(candidate.installedBy)).admin) {
+      return skip("a host-run MCP server was not installed by an admin; skipping it until an admin installs it again");
+    }
+    // Stored credentials are their installer's: once that account is disabled or deleted, bots stop using them.
+    // Installs from before installs had an owner cannot be told apart and keep working.
+    if (candidate.credentialed && candidate.installedBy !== undefined && !(await this.installer(candidate.installedBy)).active) {
+      return skip("an MCP server's installer is disabled or deleted; skipping it until someone installs it again with their own secrets");
+    }
+    const problem = await this.guard.problem(candidate.item);
+    if (problem) return skip(`a registry MCP server's address was refused: ${problem}`);
+    return true;
+  }
+
+  /** Whether a person's account is active and an admin, read at most every `revalidateMs`. */
+  private installer(userId: string | undefined): Promise<Installer> {
+    if (userId === undefined) return Promise.resolve({ active: false, admin: false });
+    if (userId === "service") return Promise.resolve({ active: true, admin: true });
+    const cached = this.installers.get(userId);
+    if (cached && this.ctx.now() - cached.at < this.revalidateMs) return cached.value;
+    const value = (async (): Promise<Installer> => {
+      if (!KEY_PATTERN.test(keys.user(userId))) return { active: false, admin: false };
+      const user = await this.ctx.docs.get<{ role?: string; disabled?: boolean }>(keys.workspace, keys.user(userId));
+      const active = Boolean(user && !user.data.disabled);
+      return { active, admin: active && user!.data.role === "admin" };
+    })();
+    this.installers.set(userId, { at: this.ctx.now(), value });
+    value.catch(() => this.installers.delete(userId));
+    return value;
   }
 
   private async current(): Promise<View> {
@@ -82,7 +189,7 @@ export class CapabilityCache implements BotCapabilities {
       return previous;
     }
     const bundles = await this.installs.bundleIndex(installs);
-    const view: View = { generation, records, checkedAt, installs, effective: effectiveBots(installs, bundles), perBot: new Map(), content: new Map() };
+    const view: View = { generation, records, checkedAt, installs, effective: effectiveBots(installs, bundles), grants: grantsOf(installs, bundles), perBot: new Map(), content: new Map(), logged: new Set() };
     if (generation === this.generation) this.view = view;
     return view;
   }
@@ -97,17 +204,9 @@ export class CapabilityCache implements BotCapabilities {
     return entry;
   }
 
-  private async installedByAdmin(userId: string | undefined): Promise<boolean> {
-    if (!userId) return false;
-    if (userId === "service") return true;
-    if (!KEY_PATTERN.test(keys.user(userId))) return false;
-    const user = await this.ctx.docs.get<{ role?: string; disabled?: boolean }>(keys.workspace, keys.user(userId));
-    return Boolean(user && user.data.role === "admin" && !user.data.disabled);
-  }
-
-  private async compute(view: View, botId: string): Promise<Result> {
+  private async compute(view: View, botId: string): Promise<Computed> {
     const skills: InstalledSkill[] = [];
-    const mcpServers: InstalledMcpServer[] = [];
+    const mcpServers: Candidate[] = [];
     for (const [itemId, doc] of [...view.installs].sort(([a], [b]) => a.localeCompare(b))) {
       const install = doc.data;
       if (install.type === "bundle") continue;
@@ -116,6 +215,17 @@ export class CapabilityCache implements BotCapabilities {
       const contentKey = `${install.type}:${itemId}@${install.version}`;
 
       if (install.type === "skill") {
+        if (install.authoredItem !== undefined) {
+          const item = readAuthored(install);
+          const main = item?.skill?.files.find((file) => file.path === "SKILL.md");
+          const parsed = main && parseSkillMarkdown(main.content);
+          if (!item || !parsed) {
+            this.ctx.log("marketplace", "a bot-created skill record is malformed; skipping it", { itemId });
+            continue;
+          }
+          skills.push({ itemId, name: item.name, description: item.description, instructions: parsed.body, files: {} });
+          continue;
+        }
         const skill = await this.cached(view, contentKey, () => readSkill(this.ctx.objects, itemId, contentId(install)));
         if (skill) skills.push(skill);
         else this.ctx.log("marketplace", "installed skill has no readable SKILL.md in the object store; skipping it", { itemId, version: install.version });
@@ -138,13 +248,25 @@ export class CapabilityCache implements BotCapabilities {
           readable = false;
         }
       }
-      // A tool server that runs on the server HOST is only handed to bots when an admin installed it.
-      // Installs made before installs had an owner, or by someone who is not (or no longer) an admin, are skipped.
-      if (readable && snapshot.mcp.transport === "stdio" && snapshot.mcp.runsOn === "host" && !(await this.installedByAdmin(install.installedBy))) {
-        this.ctx.log("marketplace", "a host-run MCP server was not installed by an admin; skipping it until an admin installs it again", { itemId });
-        readable = false;
+      if (readable) {
+        const secretValues = Object.values(secrets).filter(Boolean);
+        const server: InstalledMcpServer = {
+          itemId,
+          name: snapshot.name,
+          spec: expandSpec(snapshot.mcp, secrets),
+        };
+        if (secretValues.length > 0) {
+          // Non-enumerable so accidental JSON.stringify or object spread never serializes raw secret values.
+          Object.defineProperty(server, "secretValues", { value: secretValues, enumerable: false });
+        }
+        mcpServers.push({
+          server,
+          item: snapshot,
+          installedBy: install.installedBy,
+          hostRun: snapshot.mcp.transport === "stdio" && snapshot.mcp.runsOn === "host",
+          credentialed: Object.keys(install.secretsEnc).length > 0,
+        });
       }
-      if (readable) mcpServers.push({ itemId, name: snapshot.name, spec: expandSpec(snapshot.mcp, secrets) });
     }
     return { skills, mcpServers };
   }

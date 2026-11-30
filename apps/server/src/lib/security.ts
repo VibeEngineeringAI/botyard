@@ -3,6 +3,7 @@
  * in front of every module: CORS, CSRF and the caller's address.
  */
 import { createHash, timingSafeEqual } from "node:crypto";
+import { isIPv6 } from "node:net";
 import type { Context, MiddlewareHandler } from "hono";
 import type { Config } from "../context.ts";
 
@@ -155,7 +156,8 @@ export function corsMiddleware(settings: AuthSettings): MiddlewareHandler {
       apply(headers);
       if (allowed) {
         headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE");
-        headers.set("Access-Control-Allow-Headers", "authorization, content-type");
+        // if-match: a webhook retry names the failure it is for, so a repeat cannot start a second run.
+        headers.set("Access-Control-Allow-Headers", "authorization, content-type, if-match");
         headers.set("Access-Control-Max-Age", "600");
       }
       return new Response(null, { status: 204, headers });
@@ -199,6 +201,29 @@ export function clientAddress(c: Context, settings: AuthSettings): string {
   }
   const incoming = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming;
   return incoming?.socket?.remoteAddress ?? "unknown";
+}
+
+/**
+ * The caller as rate limits count it. One IPv6 subscriber usually holds a
+ * whole /64 and can pick any address in it, so IPv6 addresses count per /64;
+ * IPv4 addresses (also when written IPv4-mapped) count one by one.
+ */
+export function clientBucket(c: Context, settings: AuthSettings): string {
+  return addressBucket(clientAddress(c, settings));
+}
+
+export function addressBucket(address: string): string {
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(address);
+  if (mapped) return mapped[1]!;
+  const bare = address.split("%")[0]!;
+  if (!isIPv6(bare)) return address;
+  // An embedded IPv4 tail stands for two groups; only the first four groups matter here.
+  const groups = (part: string) => (part ? part.split(":").flatMap((group) => (group.includes(".") ? ["0", "0"] : [group])) : []);
+  const [head = "", tail] = bare.split("::");
+  const left = groups(head);
+  const right = tail === undefined ? [] : groups(tail);
+  const all = [...left, ...Array<string>(8 - left.length - right.length).fill("0"), ...right];
+  return `${all.slice(0, 4).map((group) => parseInt(group, 16).toString(16)).join(":")}::/64`;
 }
 
 /**

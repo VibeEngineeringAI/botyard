@@ -18,6 +18,7 @@ export const qk = {
     list: ["users", "list"] as const,
   },
 
+  /** The `models.changed` live event refreshes `qk.providers.all` too (lib/events.ts). */
   providers: {
     all: ["providers"] as const,
     models: (id: string) => ["providers", id, "models"] as const,
@@ -34,6 +35,9 @@ export const qk = {
   conversations: {
     all: ["conversations"] as const,
     list: ["conversations", "list"] as const,
+    holder: (id: string) => ["conversations", "holder", id] as const,
+    inboxPages: ["conversations", "list", "pages"] as const,
+    inbox: (section: "personal" | "bot-dm" | "shared") => ["conversations", "list", "pages", section] as const,
     detail: (id: string) => ["conversations", "detail", id] as const,
     messages: (id: string) => ["conversations", "messages", id] as const,
     checkpoints: (id: string) => ["conversations", "checkpoints", id] as const,
@@ -41,10 +45,22 @@ export const qk = {
     turn: (id: string) => ["conversations", "turn", id] as const,
   },
 
+  approvals: {
+    all: ["approvals"] as const,
+    list: ["approvals", "list"] as const,
+  },
+
+  notifications: {
+    all: ["notifications"] as const,
+    channels: ["notifications", "channels"] as const,
+    vapid: ["notifications", "vapid"] as const,
+  },
+
   computers: {
     all: ["computers"] as const,
     list: ["computers", "list"] as const,
     detail: (id: string) => ["computers", "detail", id] as const,
+    backups: (id: string) => ["computers", "backups", id] as const,
     events: ["computers", "events"] as const,
     policy: ["coordinator", "policy"] as const,
   },
@@ -81,6 +97,7 @@ export const qk = {
   /** Admin only. The `routing.decision` live event refreshes `qk.routing.all` (lib/events.ts). */
   routing: {
     all: ["routing"] as const,
+    history: (key: readonly unknown[]) => ["routing", "history", key] as const,
     decisions: (filters: { botId?: string; tier?: string; task?: string; profileId?: string } = {}) => ["routing", "decisions", filters] as const,
     decision: (id: string) => ["routing", "decision", id] as const,
     summary: (days: number) => ["routing", "summary", days] as const,
@@ -93,4 +110,6 @@ export const qk = {
     subject: (kind: string, id: string, month?: string) => ["usage", "subject", kind, id, month ?? "current"] as const,
     calls: (filters: object) => ["usage", "calls", filters] as const,
   },
+
+  voiceStatus: (conversationId: string, botId?: string) => ["voice", "status", conversationId, botId ?? "default"] as const,
 } as const;

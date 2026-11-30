@@ -5,27 +5,52 @@
  */
 import { createRootRoute, createRoute, createRouter, createHashHistory, createBrowserHistory, redirect } from "@tanstack/react-router";
 import { Shell } from "./Shell.tsx";
-import { ChatsLayout, ChatsIndex } from "../features/chat/ChatsLayout.tsx";
-import { ThreadPage } from "../features/chat/ThreadPage.tsx";
-import { BotsPage, BotsIndex } from "../features/bots/BotsPage.tsx";
-import { BotPage, NewBotPage } from "../features/bots/BotEditor.tsx";
-import { ComputersPage } from "../features/computers/ComputersPage.tsx";
-import { RoutinesPage, RoutinesIndex } from "../features/routines/RoutinesPage.tsx";
-import { NewRoutinePage, RoutineDetailPage } from "../features/routines/RoutineEditor.tsx";
-import { WebhooksPage, WebhooksIndex } from "../features/webhooks/WebhooksPage.tsx";
-import { NewWebhookPage, WebhookDetailPage } from "../features/webhooks/WebhookEditor.tsx";
-import { MarketplacePage } from "../features/marketplace/MarketplacePage.tsx";
-import { MarketplaceBrowseRoute, MarketplaceItemRoute, parseBrowseSearch, parseItemSearch } from "../features/marketplace/routes.tsx";
-import { SettingsPage } from "../features/settings/SettingsPage.tsx";
-import { AccountPage } from "../features/account/AccountPage.tsx";
-import { MorePage } from "../features/more/MorePage.tsx";
-import { ModelsRoute, PoliciesIndex, PolicyRoute, ProfilesPage, RoutingRoute } from "../features/models/routes.tsx";
-import { parseUsageSearch, UsageRoute } from "../features/usage/routes.tsx";
+import { parseBrowseSearch, parseItemSearch } from "../features/marketplace/logic.ts";
+import { parseMemorySearch } from "../features/memory/logic.ts";
+import { parseUsageSearch } from "../features/usage/logic.ts";
 import { AppRoot } from "../features/auth/AuthGate.tsx";
-import { AuthCallbackPage } from "../features/auth/AuthCallbackPage.tsx";
-import { SetupPage } from "../features/auth/SetupPage.tsx";
-import { parseSignInSearch, SignInPage } from "../features/auth/SignInPage.tsx";
+import { SignInPage, parseSignInSearch } from "../features/auth/SignInPage.tsx";
+import { ListSkeleton } from "../ui/index.ts";
 import { NotFound } from "./NotFound.tsx";
+import { followDesktopLinks } from "./desktopLinks.ts";
+import { lazyPage } from "./routeLoading.ts";
+import { RouteError } from "./RouteError.tsx";
+
+// Pages load their code on first visit; see routeLoading.ts for what happens when that fails.
+
+const ChatsLayout = lazyPage(() => import("../features/chat/ChatsLayout.tsx"), "ChatsLayout");
+const ChatsIndex = lazyPage(() => import("../features/chat/ChatsLayout.tsx"), "ChatsIndex");
+const ThreadPage = lazyPage(() => import("../features/chat/ThreadPage.tsx"), "ThreadPage");
+const BotPage = lazyPage(() => import("../features/bots/BotEditor.tsx"), "BotPage");
+const NewBotPage = lazyPage(() => import("../features/bots/BotEditor.tsx"), "NewBotPage");
+const ArchivedIndex = lazyPage(() => import("../features/bots/ArchivedBots.tsx"), "ArchivedIndex");
+const ComputersPage = lazyPage(() => import("../features/computers/ComputersPage.tsx"), "ComputersPage");
+const ApprovalsPage = lazyPage(() => import("../features/approvals/ApprovalsPage.tsx"), "ApprovalsPage");
+const LibraryPage = lazyPage(() => import("../features/library/LibraryPage.tsx"), "LibraryPage");
+const MemoryPage = lazyPage(() => import("../features/memory/MemoryPage.tsx"), "MemoryPage");
+const RoutinesPage = lazyPage(() => import("../features/routines/RoutinesPage.tsx"), "RoutinesPage");
+const RoutinesIndex = lazyPage(() => import("../features/routines/RoutinesPage.tsx"), "RoutinesIndex");
+const NewRoutinePage = lazyPage(() => import("../features/routines/RoutineEditor.tsx"), "NewRoutinePage");
+const RoutineDetailPage = lazyPage(() => import("../features/routines/RoutineEditor.tsx"), "RoutineDetailPage");
+const WebhooksPage = lazyPage(() => import("../features/webhooks/WebhooksPage.tsx"), "WebhooksPage");
+const WebhooksIndex = lazyPage(() => import("../features/webhooks/WebhooksPage.tsx"), "WebhooksIndex");
+const NewWebhookPage = lazyPage(() => import("../features/webhooks/WebhookEditor.tsx"), "NewWebhookPage");
+const WebhookDetailPage = lazyPage(() => import("../features/webhooks/WebhookEditor.tsx"), "WebhookDetailPage");
+const MarketplacePage = lazyPage(() => import("../features/marketplace/MarketplacePage.tsx"), "MarketplacePage");
+const MarketplaceBrowseRoute = lazyPage(() => import("../features/marketplace/BrowseRoute.tsx"), "MarketplaceBrowseRoute");
+const MarketplaceItemRoute = lazyPage(() => import("../features/marketplace/ItemRoute.tsx"), "MarketplaceItemRoute");
+const SettingsPage = lazyPage(() => import("../features/settings/SettingsPage.tsx"), "SettingsPage");
+const AccountPage = lazyPage(() => import("../features/account/AccountPage.tsx"), "AccountPage");
+const MorePage = lazyPage(() => import("../features/more/MorePage.tsx"), "MorePage");
+const ProvidersPage = lazyPage(() => import("../features/settings/ProvidersSection.tsx"), "ProvidersSection");
+const ModelsRoute = lazyPage(() => import("../features/models/routes.tsx"), "ModelsRoute");
+const PoliciesIndex = lazyPage(() => import("../features/models/routes.tsx"), "PoliciesIndex");
+const PolicyRoute = lazyPage(() => import("../features/models/routes.tsx"), "PolicyRoute");
+const ProfilesPage = lazyPage(() => import("../features/models/routes.tsx"), "ProfilesPage");
+const RoutingRoute = lazyPage(() => import("../features/models/routes.tsx"), "RoutingRoute");
+const UsageRoute = lazyPage(() => import("../features/usage/routes.tsx"), "UsageRoute");
+const AuthCallbackPage = lazyPage(() => import("../features/auth/AuthCallbackPage.tsx"), "AuthCallbackPage");
+const SetupPage = lazyPage(() => import("../features/auth/SetupPage.tsx"), "SetupPage");
 
 /**
  * Every route hangs off the root. The root renders /sign-in, /setup and /auth
@@ -58,12 +83,52 @@ const indexRoute = createRoute({
 export const chatsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/chats", component: ChatsLayout });
 const chatsIndexRoute = createRoute({ getParentRoute: () => chatsRoute, path: "/", component: ChatsIndex });
 export const threadRoute = createRoute({ getParentRoute: () => chatsRoute, path: "$conversationId", component: ThreadPage });
+// A bot and your chat with it are one thing, so a bot's details and the full new-bot form live under /chats too.
+const chatNewRoute = createRoute({ getParentRoute: () => chatsRoute, path: "new", component: NewBotPage });
+export const botDetailsRoute = createRoute({ getParentRoute: () => chatsRoute, path: "bots/$botId", component: BotPage });
+// Archived bots: the list replaces the chat list's column; an archived bot's details stay at /chats/bots/$botId.
+const chatsArchivedRoute = createRoute({ getParentRoute: () => chatsRoute, path: "archived", component: ArchivedIndex });
 
-const botsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/bots", component: BotsPage });
-const botsIndexRoute = createRoute({ getParentRoute: () => botsRoute, path: "/", component: BotsIndex });
-const botNewRoute = createRoute({ getParentRoute: () => botsRoute, path: "new", component: NewBotPage });
-const botRoute = createRoute({ getParentRoute: () => botsRoute, path: "$botId", component: BotPage });
+// The old Bots section's addresses, for links and bookmarks made before it joined Chats.
+const botsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/bots",
+  beforeLoad: () => {
+    throw redirect({ to: "/chats" });
+  },
+});
+const oldBotNewRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/bots/new",
+  beforeLoad: () => {
+    throw redirect({ to: "/chats/new" });
+  },
+});
+const oldArchivedRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/bots/archived",
+  beforeLoad: () => {
+    throw redirect({ to: "/chats/archived" });
+  },
+});
+const oldArchivedBotRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/bots/archived/$botId",
+  beforeLoad: ({ params }) => {
+    throw redirect({ to: "/chats/bots/$botId", params: { botId: params.botId } });
+  },
+});
+const oldBotRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/bots/$botId",
+  beforeLoad: ({ params }) => {
+    throw redirect({ to: "/chats/bots/$botId", params: { botId: params.botId } });
+  },
+});
 const computersRoute = createRoute({ getParentRoute: () => rootRoute, path: "/computers", component: ComputersPage });
+const approvalsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/approvals", component: ApprovalsPage });
+const libraryRoute = createRoute({ getParentRoute: () => rootRoute, path: "/library", component: LibraryPage });
+const memoryRoute = createRoute({ getParentRoute: () => rootRoute, path: "/memory", component: MemoryPage, validateSearch: parseMemorySearch });
 const routinesRoute = createRoute({ getParentRoute: () => rootRoute, path: "/routines", component: RoutinesPage });
 const routinesIndexRoute = createRoute({ getParentRoute: () => routinesRoute, path: "/", component: RoutinesIndex });
 const routineNewRoute = createRoute({ getParentRoute: () => routinesRoute, path: "new", component: NewRoutinePage });
@@ -75,11 +140,19 @@ const webhookRoute = createRoute({ getParentRoute: () => webhooksRoute, path: "$
 const marketplaceRoute = createRoute({ getParentRoute: () => rootRoute, path: "/marketplace", component: MarketplacePage });
 const marketplaceIndexRoute = createRoute({ getParentRoute: () => marketplaceRoute, path: "/", component: MarketplaceBrowseRoute, validateSearch: parseBrowseSearch });
 const marketplaceItemRoute = createRoute({ getParentRoute: () => marketplaceRoute, path: "$itemId", component: MarketplaceItemRoute, validateSearch: parseItemSearch });
-const settingsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings", component: SettingsPage });
+const settingsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/settings",
+  component: SettingsPage,
+  beforeLoad: ({ location }) => {
+    if (location.hash === "providers") throw redirect({ to: "/models/providers", replace: true });
+  },
+});
 const accountRoute = createRoute({ getParentRoute: () => rootRoute, path: "/account", component: AccountPage });
 const moreRoute = createRoute({ getParentRoute: () => rootRoute, path: "/more", component: MorePage });
 const modelsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/models", component: ModelsRoute });
 const modelsIndexRoute = createRoute({ getParentRoute: () => modelsRoute, path: "/", component: ProfilesPage });
+const providersRoute = createRoute({ getParentRoute: () => modelsRoute, path: "providers", component: ProvidersPage });
 const profilesRoute = createRoute({ getParentRoute: () => modelsRoute, path: "profiles", component: ProfilesPage });
 const policiesRoute = createRoute({ getParentRoute: () => modelsRoute, path: "policies", component: PoliciesIndex });
 const policyRoute = createRoute({ getParentRoute: () => modelsRoute, path: "policies/$policyId", component: PolicyRoute });
@@ -91,16 +164,23 @@ const children = [
   signInRoute,
   setupRoute,
   authCallbackRoute,
-  chatsRoute.addChildren([chatsIndexRoute, threadRoute]),
-  botsRoute.addChildren([botsIndexRoute, botNewRoute, botRoute]),
+  chatsRoute.addChildren([chatsIndexRoute, chatNewRoute, chatsArchivedRoute, botDetailsRoute, threadRoute]),
+  botsRoute,
+  oldBotNewRoute,
+  oldArchivedRoute,
+  oldArchivedBotRoute,
+  oldBotRoute,
   computersRoute,
+  approvalsRoute,
+  libraryRoute,
+  memoryRoute,
   routinesRoute.addChildren([routinesIndexRoute, routineNewRoute, routineRoute]),
   webhooksRoute.addChildren([webhooksIndexRoute, webhookNewRoute, webhookRoute]),
   marketplaceRoute.addChildren([marketplaceIndexRoute, marketplaceItemRoute]),
   settingsRoute,
   accountRoute,
   moreRoute,
-  modelsRoute.addChildren([modelsIndexRoute, profilesRoute, policiesRoute, policyRoute]),
+  modelsRoute.addChildren([modelsIndexRoute, providersRoute, profilesRoute, policiesRoute, policyRoute]),
   routingRoute,
   usageRoute,
 ];
@@ -125,7 +205,12 @@ export const router = createRouter({
   routeTree,
   history: useHash ? createHashHistory() : createBrowserHistory(),
   defaultPreload: "intent",
+  defaultPendingMs: 1000,
+  defaultPendingComponent: () => <ListSkeleton rows={3} label="Loading page" />,
+  defaultErrorComponent: RouteError,
 });
+
+followDesktopLinks((href) => router.navigate({ href }));
 
 declare module "@tanstack/react-router" {
   interface Register {

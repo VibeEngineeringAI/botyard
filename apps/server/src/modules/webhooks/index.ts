@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   ConditionFailedError,
   KEY_PATTERN,
@@ -6,6 +6,7 @@ import {
   mayManage,
   newId,
   type PublicWebhookEndpoint,
+  type ResumeDispatchOutcome,
   type Routine,
   type Viewer,
   WebhookDelivery,
@@ -14,54 +15,375 @@ import {
   WebhookPatch,
 } from "@botyard/core";
 import type { Context } from "hono";
+import type { z } from "zod";
 import { HttpError, need, notFound, type ServerModule } from "../../context.ts";
 import { viewerOf } from "../../lib/auth.ts";
-import { queryAll, readJson } from "../../lib/http.ts";
+import { queryAll } from "../../lib/http.ts";
+import { isLocked, onTurnLockReleased } from "../chat/store.ts";
+import { fingerprint, IDEMPOTENCY_TTL_MS, IdempotencyKey, idempotencyKeyOf, idempotencySk } from "../routines/idempotency.ts";
 import {
   change,
+  changeIfPresent,
+  chatFlushErrorMeta,
+  clearPending,
   type Delivery,
   enqueueDelivery,
+  flushPendingChatResult,
   type Reference,
   pendingMarker,
+  reconcileRoutineDelivery,
   sweepBodies,
   sweepPending,
 } from "./deliveries.ts";
 import { createIngest } from "./ingest.ts";
 import { deliveryView, mayTarget } from "./owners.ts";
+import { decide, parseIfMatch, recordRetry } from "./retry.ts";
 import { backoff, processDelivery } from "./worker.ts";
+
+async function readJsonWithRaw<S extends z.ZodType>(c: Context, schema: S): Promise<{ data: z.output<S>; raw: Record<string, unknown> }> {
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    throw new HttpError(400, "invalid_json", "Request body is not valid JSON");
+  }
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const where = issue?.path.length ? `${issue.path.join(".")}: ` : "";
+    throw new HttpError(400, "invalid_request", `${where}${issue?.message ?? "Invalid request"}`);
+  }
+  return { data: parsed.data, raw: (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown> };
+}
 
 type Endpoint = WebhookEndpoint & { defaultKeySource?: boolean };
 const secret = () => randomBytes(32).toString("hex");
+/**
+ * Remembers which endpoint a create with an idempotency key made, written in
+ * the same transaction as the endpoint. Not under `hook#`, so endpoint
+ * listings never see it. It holds nothing derived from the signing secret.
+ */
+type CreateRecord = { endpointId: string; requestSha256: string };
+const createRecordKey = (userId: string, key: string) => idempotencySk("hookcreate", userId, key);
+/** The create body: an endpoint, and optionally the idempotency key for browsers that cannot send the header. */
+const CreateBody = WebhookInput.extend({ idempotencyKey: IdempotencyKey.optional() });
+const digest = (text: string) => createHash("sha256").update(text).digest();
 const base = "/api/webhooks";
 const route = `${base}/:id` as const;
 const deliveries = `${route}/deliveries` as const;
 const detail = `${deliveries}/:deliveryId` as const;
+/**
+ * How often acknowledged deliveries whose enqueue was lost (the process
+ * stopped in between) are looked for. Each pass costs a query per endpoint.
+ * A sender that got an error retries and is enqueued by that retry, so this
+ * only covers a crash after the answer, where five minutes' delay is fine.
+ */
+export const RECOVERY_SWEEP_MS = 5 * 60_000;
+const CHAT_FLUSH_INITIAL_MS = 500;
+const CHAT_FLUSH_MAX_MS = 5_000;
+const MAX_IMMEDIATE_FLUSH_ERRORS = 6;
 
 export default {
   name: "webhooks",
   setup(app, ctx) {
     let worker: { stop(): Promise<void> } | undefined;
+    let shuttingDown = false;
+    const waitingRuns = new Map<string, Map<string, Reference>>();
+    const reconciling = new Set<Promise<void>>();
+    type WaitingChat = { ref: Reference; busyChecks: number; errors: number; nextRetryAt: number };
+    const waitingChats = new Map<string, Map<string, WaitingChat>>();
+    const flushingChats = new Map<string, { again: boolean }>();
+    const flushingTasks = new Set<Promise<void>>();
+    let chatRetryTimer: ReturnType<typeof setTimeout> | undefined;
+
+    function scheduleChatRetry() {
+      clearTimeout(chatRetryTimer);
+      chatRetryTimer = undefined;
+      if (shuttingDown || waitingChats.size === 0) return;
+      let earliest = Infinity;
+      for (const [conversationId, entries] of waitingChats) {
+        if (flushingChats.has(conversationId)) continue;
+        for (const entry of entries.values()) {
+          if (entry.nextRetryAt < earliest) earliest = entry.nextRetryAt;
+        }
+      }
+      if (!Number.isFinite(earliest)) return;
+      const delay = Math.max(50, earliest - Date.now());
+      chatRetryTimer = setTimeout(() => {
+        chatRetryTimer = undefined;
+        if (shuttingDown) return;
+        const now = Date.now();
+        for (const [conversationId, entries] of [...waitingChats.entries()]) {
+          if ([...entries.values()].some((entry) => entry.nextRetryAt <= now)) {
+            flushConversation(conversationId);
+          }
+        }
+        scheduleChatRetry();
+      }, delay);
+      chatRetryTimer.unref?.();
+    }
+
+    function flushConversation(conversationId: string) {
+      if (shuttingDown) return;
+      const running = flushingChats.get(conversationId);
+      if (running) {
+        running.again = true;
+        return;
+      }
+      if (!waitingChats.get(conversationId)?.size) return;
+      const state = { again: false };
+      flushingChats.set(conversationId, state);
+      const task = (async () => {
+        try {
+          do {
+            state.again = false;
+            const entries = waitingChats.get(conversationId);
+            if (!entries?.size || shuttingDown) break;
+            for (const [key, entry] of [...entries.entries()]) {
+              if (shuttingDown) break;
+              try {
+                const outcome = await flushPendingChatResult(ctx, entry.ref);
+                if (outcome.posted) {
+                  entries.delete(key);
+                } else if (outcome.conversationId !== conversationId) {
+                  entries.delete(key);
+                  trackBusyChat(outcome.conversationId, entry.ref);
+                } else {
+                  entry.errors = 0;
+                  entry.busyChecks++;
+                  entry.nextRetryAt = Date.now() + Math.min(CHAT_FLUSH_MAX_MS, CHAT_FLUSH_INITIAL_MS * 2 ** Math.min(4, entry.busyChecks - 1));
+                }
+              } catch (error) {
+                entry.errors++;
+                ctx.log(
+                  "webhooks",
+                  "Could not post the webhook result to chat. The pending sweep will retry.",
+                  chatFlushErrorMeta({ endpointId: entry.ref.endpointId, id: entry.ref.deliveryId }, error),
+                );
+                if (entry.errors >= MAX_IMMEDIATE_FLUSH_ERRORS) {
+                  entries.delete(key);
+                } else {
+                  entry.nextRetryAt = Date.now() + Math.min(CHAT_FLUSH_MAX_MS, CHAT_FLUSH_INITIAL_MS * 2 ** Math.min(4, entry.errors - 1));
+                }
+              }
+            }
+            if (entries.size === 0) waitingChats.delete(conversationId);
+          } while (state.again && !shuttingDown && waitingChats.get(conversationId)?.size);
+        } finally {
+          flushingChats.delete(conversationId);
+          scheduleChatRetry();
+        }
+      })().finally(() => {
+        flushingTasks.delete(task);
+      });
+      flushingTasks.add(task);
+    }
+
+    function trackBusyChat(conversationId: string, ref: Reference) {
+      if (shuttingDown) return;
+      let entries = waitingChats.get(conversationId);
+      if (!entries) {
+        entries = new Map();
+        waitingChats.set(conversationId, entries);
+      }
+      const key = `${ref.endpointId}#${ref.deliveryId}`;
+      if (!entries.has(key)) {
+        entries.set(key, {
+          ref,
+          busyChecks: 0,
+          errors: 0,
+          nextRetryAt: Date.now() + CHAT_FLUSH_INITIAL_MS,
+        });
+      }
+      // Close the race where the lock released after postChatResult saw it busy but before tracking registered.
+      const probe = isLocked(ctx, conversationId)
+        .then((locked) => {
+          if (!locked) flushConversation(conversationId);
+          else scheduleChatRetry();
+        }, () => {
+          scheduleChatRetry();
+        })
+        .finally(() => {
+          flushingTasks.delete(probe);
+        });
+      flushingTasks.add(probe);
+    }
+
+    const unsubscribeLockReleases = onTurnLockReleased(ctx, (conversationId) => {
+      if (waitingChats.has(conversationId)) flushConversation(conversationId);
+    });
+
+    const runKey = (routineId: string, runId: string) => `${routineId}#${runId}`;
+    function trackRoutineRun(routineId: string, runId: string, ref: Reference) {
+      const key = runKey(routineId, runId);
+      let refs = waitingRuns.get(key);
+      if (!refs) {
+        refs = new Map();
+        waitingRuns.set(key, refs);
+      }
+      refs.set(`${ref.endpointId}#${ref.deliveryId}`, ref);
+    }
+    const unsubscribeRuns = ctx.events.subscribe((event) => {
+      if (event.type === "bot.working") {
+        if (!event.active && waitingChats.has(event.conversationId)) flushConversation(event.conversationId);
+        return;
+      }
+      if (event.type !== "routine.run") return;
+      const key = runKey(event.routineId, event.runId);
+      const refs = waitingRuns.get(key);
+      if (!refs) return;
+      const isTerminal = event.status === "succeeded" || event.status === "failed";
+      if (isTerminal) waitingRuns.delete(key);
+      for (const ref of refs.values()) {
+        const task = reconcileRoutineDelivery(ctx, ref)
+          .then(() => undefined, (error) => {
+            ctx.log("webhooks", "Could not reconcile routine webhook delivery.", {
+              endpointId: ref.endpointId,
+              deliveryId: ref.deliveryId,
+              error: String(error),
+            });
+          })
+          .finally(() => {
+            reconciling.delete(task);
+          });
+        reconciling.add(task);
+      }
+    });
+
+    ctx.services.webhooks = {
+      async resumeDelivery(endpointId, deliveryId, resume) {
+        const jobId = `${deliveryId}.resume.${resume.generation}`;
+        const state: { outcome: ResumeDispatchOutcome } = { outcome: "terminal" };
+        const updated = await changeIfPresent(
+          ctx,
+          { endpointId, deliveryId },
+          (d) => {
+            state.outcome = "already_active";
+            if (d.status === "processed" || d.status === "failed") {
+              state.outcome = "terminal";
+              return null;
+            }
+            if (d.status === "received" && d.jobId === jobId) {
+              state.outcome = "dispatched";
+              return null;
+            }
+            if (
+              d.jobId === jobId ||
+              (d.botResumeStartedGen ?? 0) >= resume.generation ||
+              (d.botRun?.generation ?? 0) > resume.generation
+            ) {
+              state.outcome = "already_active";
+              return null;
+            }
+            // The job that paused has not parked the delivery at this generation yet: keep the outbox.
+            if (d.status !== "awaiting_approval" || d.botRun?.generation !== resume.generation) {
+              state.outcome = "retry";
+              return null;
+            }
+            state.outcome = "dispatched";
+            return {
+              ...d,
+              status: "received",
+              jobId,
+              jobAttempt: 0,
+              approval: undefined,
+            };
+          },
+          (next) => [pendingMarker(next, ctx.now(), jobId)],
+        );
+        if (!updated) return "terminal";
+        if (state.outcome !== "dispatched") return state.outcome;
+        start();
+        await need(ctx, "queue").enqueue<Reference>(
+          "webhooks",
+          { endpointId, deliveryId, resume },
+          { id: jobId, maxAttempts: 2 },
+        );
+        await clearPending(ctx, updated);
+        return "dispatched";
+      },
+      async failPausedDelivery(endpointId, deliveryId, failure) {
+        let changed = false;
+        const updated = await changeIfPresent(ctx, { endpointId, deliveryId }, (d) => {
+          changed = false;
+          if (d.status === "processed" || d.status === "failed") return null;
+          const gen = d.botRun?.generation ?? d.approval?.generation ?? 0;
+          if (gen > failure.generation) return null;
+          if (d.status !== "awaiting_approval") return null;
+          changed = true;
+          return {
+            ...d,
+            status: "failed",
+            error: failure.error.slice(0, 2000),
+            processedAt: ctx.now(),
+            result: { ok: false },
+            approval: undefined,
+            botRun: undefined,
+          };
+        });
+        if (updated && changed) await clearPending(ctx, updated);
+        return changed;
+      },
+      async syncPausedDelivery(endpointId, deliveryId, pending) {
+        let changed = false;
+        const resumeJobId = `${deliveryId}.resume.${pending.generation}`;
+        await changeIfPresent(
+          ctx,
+          { endpointId, deliveryId },
+          (d) => {
+            changed = false;
+            if (d.status === "processed" || d.status === "failed") return null;
+            const gen = d.botRun?.generation ?? d.approval?.generation ?? 0;
+            if (gen > pending.generation) return null;
+            // Never repark a delivery that already accepted or started resuming this generation (in any status).
+            if (d.jobId === resumeJobId || (d.botResumeStartedGen ?? 0) >= pending.generation) return null;
+            changed = true;
+            return {
+              ...d,
+              status: "awaiting_approval",
+              botRun: { conversationId: pending.conversationId, messageId: pending.messageId, generation: pending.generation },
+              approval: {
+                conversationId: pending.conversationId,
+                messageId: pending.messageId,
+                requestedAt: pending.requestedAt,
+                expiresAt: pending.expiresAt,
+                pendingCount: pending.pendingCount,
+                generation: pending.generation,
+              },
+            };
+          },
+          (next) => [pendingMarker(next, ctx.now())],
+        );
+        return changed;
+      },
+    };
     function start() {
       if (worker || !ctx.services.queue) return;
-      worker = need(ctx, "queue").process<Reference>("webhooks", (job) => processDelivery(ctx, job), {
-        backoffMs: backoff,
-        async onFailed(job) {
-          const ref = job.payload as Reference;
-          await change(ctx, ref, (d) =>
-            d.jobId === job.id && d.status !== "processed" && d.status !== "failed"
-              ? {
-                ...d,
-                status: "failed",
-                error: job.lastError,
-                nextAttemptAt: undefined,
-                processedAt: ctx.now(),
-                result: { ok: false },
-                attempts: d.attempts + Math.max(0, job.attempts - d.jobAttempt),
-                jobAttempt: job.attempts,
-              }
-              : null);
+      worker = need(ctx, "queue").process<Reference>(
+        "webhooks",
+        (job, jobContext) => processDelivery(ctx, job, { signal: jobContext?.signal, onRoutineRun: trackRoutineRun, onBusyChat: trackBusyChat }),
+        {
+          backoffMs: backoff,
+          async onFailed(job) {
+            const ref = job.payload as Reference;
+            // A delivery that is gone has nothing left to mark; throwing here would leave the job unsettled.
+            await changeIfPresent(ctx, ref, (d) =>
+              d.jobId === job.id && d.status !== "processed" && d.status !== "failed"
+                ? {
+                  ...d,
+                  status: "failed",
+                  error: job.lastError,
+                  nextAttemptAt: undefined,
+                  processedAt: ctx.now(),
+                  result: { ok: false },
+                  routineRun: undefined,
+                  attempts: d.attempts + Math.max(0, job.attempts - d.jobAttempt),
+                  jobAttempt: job.attempts,
+                }
+                : null);
+          },
         },
-      });
+      );
     }
     const startup = setImmediate(start);
     let sweeping: Promise<unknown> | undefined;
@@ -76,18 +398,25 @@ export default {
     const recovery = setInterval(() => {
       if (!ctx.services.queue) return;
       start();
-      recovering ??= sweepPending(ctx)
+      recovering ??= sweepPending(ctx, { onRoutineRun: trackRoutineRun, onBusyChat: trackBusyChat })
         .catch((error) => ctx.log("webhooks", "Could not enqueue pending webhook deliveries.", { error: String(error) }))
         .finally(() => {
           recovering = undefined;
         });
-    }, 30_000).unref();
+    }, RECOVERY_SWEEP_MS).unref();
     ctx.onShutdown(async () => {
+      shuttingDown = true;
       clearImmediate(startup);
       clearInterval(sweeper);
       clearInterval(recovery);
-      await Promise.all([worker?.stop(), sweeping, recovering]);
-    });
+      clearTimeout(chatRetryTimer);
+      chatRetryTimer = undefined;
+      unsubscribeRuns();
+      unsubscribeLockReleases();
+      waitingRuns.clear();
+      waitingChats.clear();
+      await Promise.all([worker?.stop(), sweeping, recovering, ...reconciling, ...flushingTasks]);
+    }, "drain");
 
     function view({ secretEnc, defaultKeySource: _defaultKeySource, ...endpoint }: Endpoint): PublicWebhookEndpoint {
       return { ...endpoint, hasSecret: Boolean(secretEnc), url: ctx.config.publicUrl + "/hooks/" + endpoint.id };
@@ -140,15 +469,50 @@ export default {
     );
     app.post(base, async (c) => {
       const viewer = viewerOf(c);
-      const { secret: supplied, ...input } = await readJson(c, WebhookInput);
+      const { data: parsed, raw } = await readJsonWithRaw(c, CreateBody);
+      const { secret: supplied, idempotencyKey: bodyKey, ...input } = parsed;
+      const rawIdempotency = raw.idempotency && typeof raw.idempotency === "object"
+        ? (raw.idempotency as Record<string, unknown>)
+        : undefined;
+      const defaultKeySource = rawIdempotency?.source === undefined;
+      // A retry after a lost response, sent with the same key, gets the endpoint the first request made.
+      // Without a key every request is a new endpoint, as before.
+      const key = idempotencyKeyOf(c, bodyKey);
+      const record = key === undefined
+        ? undefined
+        : {
+          sk: createRecordKey(viewer.userId, key),
+          // A supplied secret is compared with the endpoint's own on replay instead, so no copy or hash of it is kept.
+          requestSha256: fingerprint({ ...input, defaultKeySource, secretSupplied: supplied !== undefined }),
+        };
+      /**
+       * The answer to a retry: the endpoint this key already made, or undefined if it made none.
+       * Its secret went out once, in the first answer, and is never sent again.
+       */
+      const replay = async () => {
+        if (!record) return undefined;
+        const earlier = await ctx.docs.get<CreateRecord>(keys.workspace, record.sk);
+        if (!earlier) return undefined;
+        const conflict = () => new HttpError(409, "idempotency_key_conflict", "This idempotency key was already used to create a different webhook endpoint.");
+        if (earlier.data.requestSha256 !== record.requestSha256) throw conflict();
+        const created = await ctx.docs.get<Endpoint>(keys.workspace, keys.hook(earlier.data.endpointId));
+        if (!created) throw new HttpError(409, "idempotency_key_used", "The webhook endpoint this request created has since been deleted.");
+        if (supplied !== undefined) {
+          const current = created.data.secretEnc ? ctx.secrets.decrypt(created.data.secretEnc) : "";
+          if (!timingSafeEqual(digest(current), digest(supplied))) throw conflict();
+        }
+        c.header("Idempotent-Replayed", "true");
+        return c.json({ ...view(created.data), secretShown: false }, 201);
+      };
+      // Before the checks below: what the first request made stands even if, say, its routine was deleted since.
+      const replayed = await replay();
+      if (replayed) return replayed;
       validateHeader(input.signature?.header);
       validateHeader(input.idempotency?.header);
       requireSigned(viewer, input.signature?.scheme ?? "none");
       await validateTarget(viewer, input.target);
       const plain = supplied ?? secret();
       const time = ctx.now();
-      const raw = await c.req.json<WebhookInput>();
-      const defaultKeySource = raw.idempotency?.source === undefined;
       const data = WebhookEndpoint.parse({
         ...input,
         id: newId("hook", time),
@@ -164,26 +528,49 @@ export default {
             : input.idempotency?.source ?? "header",
         },
       });
-      await ctx.docs.put(keys.workspace, keys.hook(data.id), { ...data, defaultKeySource }, { condition: "absent" });
-      return c.json({ ...view(data), secret: plain }, 201);
+      const stored: Endpoint = { ...data, defaultKeySource };
+      if (!record) {
+        await ctx.docs.put(keys.workspace, keys.hook(data.id), stored, { condition: "absent" });
+        return c.json({ ...view(data), secret: plain }, 201);
+      }
+      try {
+        await ctx.docs.transact(keys.workspace, [
+          { type: "put", sk: keys.hook(data.id), data: stored, condition: "absent" },
+          {
+            type: "put", sk: record.sk, condition: "absent", expiresAt: time + IDEMPOTENCY_TTL_MS,
+            data: { endpointId: data.id, requestSha256: record.requestSha256 } satisfies CreateRecord,
+          },
+        ]);
+      } catch (error) {
+        // The same key got in first: this very request sent twice at once, perhaps to another process.
+        if (error instanceof ConditionFailedError) {
+          const replayed = await replay();
+          if (replayed) return replayed;
+        }
+        throw error;
+      }
+      return c.json({ ...view(data), secret: plain, secretShown: true }, 201);
     });
     app.get(route, async (c) => c.json(view((await owned(c, c.req.param("id"))).data)));
     app.patch(route, async (c) => {
       const viewer = viewerOf(c);
-      const { secret: plain, ...patch } = await readJson(c, WebhookPatch);
+      const { data: parsed, raw } = await readJsonWithRaw(c, WebhookPatch);
+      const { secret: plain, ...patch } = parsed;
       validateHeader(patch.signature?.header);
       validateHeader(patch.idempotency?.header);
       const current = (await owned(c, c.req.param("id"))).data;
       if (patch.signature && current.signature.scheme !== "none") requireSigned(viewer, patch.signature.scheme);
       await validateTarget(viewer, patch.target);
-      const raw = await c.req.json<WebhookPatch>();
+      const rawIdempotency = raw.idempotency && typeof raw.idempotency === "object"
+        ? (raw.idempotency as Record<string, unknown>)
+        : undefined;
       // Zod applies field defaults even inside the partial schema.
       if (!Object.hasOwn(raw, "enabled")) delete patch.enabled;
       if (!Object.hasOwn(raw, "maxAttempts")) delete patch.maxAttempts;
       return c.json(view(
         await modify(c, c.req.param("id"), (d) => {
           const scheme = patch.signature?.scheme ?? d.signature.scheme;
-          const defaultKeySource = patch.idempotency ? raw.idempotency?.source === undefined : d.defaultKeySource;
+          const defaultKeySource = patch.idempotency ? rawIdempotency?.source === undefined : d.defaultKeySource;
           const config = patch.idempotency ?? d.idempotency;
           return {
             ...d,
@@ -208,6 +595,7 @@ export default {
         if (!(error instanceof ConditionFailedError)) throw error;
       }
       await ctx.docs.delete(doc.pk, doc.sk, { condition: "exists" });
+      await ctx.services.approvals?.cancelForResource("webhook", doc.data.id, "The webhook endpoint was deleted.");
       // Bodies written by ingests that committed before the fence are caught by the periodic sweep.
       await sweepBodies(ctx, doc.data.id);
       return c.json({ ok: true });
@@ -238,17 +626,24 @@ export default {
       const hook = (await owned(c, c.req.param("id"))).data;
       const endpointId = hook.id;
       const deliveryId = c.req.param("deliveryId");
-      const existing = await ctx.docs.get<Delivery>(keys.hookPartition(endpointId), keys.delivery(deliveryId));
-      if (!existing) throw notFound("Webhook delivery");
-      // Written first so a crash between the status change and the enqueue is recovered by the sweep.
-      if (existing.data.status === "failed" || existing.data.status === "received") {
-        const marker = pendingMarker(existing.data, ctx.now());
-        await ctx.docs.put(keys.hookPartition(endpointId), marker.sk, marker.data, { expiresAt: marker.expiresAt });
-      }
+      const tags = parseIfMatch(c.req.header("if-match"));
+      let replayed = false;
+      // An accepted retry commits with its pending marker, naming its job, so a stop before the
+      // enqueue is recovered by the sweep. A refused or replayed request writes no marker.
       const d = await change(ctx, { endpointId, deliveryId }, (current) => {
+        replayed = false;
         const jobId = deliveryId + "." + current.attempts;
-        if (current.status === "received" && current.jobId === jobId) return null;
-        if (current.status !== "failed") throw new HttpError(409, "conflict", "Only failed deliveries can be retried.");
+        const decision = decide(current, tags);
+        if (decision === "already-retried") {
+          replayed = true;
+          return null;
+        }
+        // An unconditional repeat while the retry it started is still queued.
+        if (tags === null && current.status === "received" && current.jobId === jobId) return null;
+        if (decision === "stale") {
+          if (tags === null) throw new HttpError(409, "conflict", "Only failed deliveries can be retried.");
+          throw new HttpError(412, "precondition_failed", "This delivery changed since it was shown. Refresh it to see where it stands.");
+        }
         return {
           ...current,
           status: "received",
@@ -257,10 +652,16 @@ export default {
           error: undefined,
           result: undefined,
           processedAt: undefined,
+          routineRun: undefined,
+          retriedFrom: recordRetry(current),
         };
-      });
-      start();
-      await enqueueDelivery(ctx, d);
+      }, (next) => [pendingMarker(next, ctx.now(), next.jobId)]);
+      // A repeat still re-enqueues a queued retry (by its job id, so at most once) in case the first call stopped before it.
+      if (d.status === "received") {
+        start();
+        await enqueueDelivery(ctx, d);
+      }
+      if (replayed) c.header("Idempotent-Replayed", "true");
       return c.json(deliveryView(viewerOf(c), hook, WebhookDelivery.parse(d)));
     });
 

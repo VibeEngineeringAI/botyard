@@ -67,11 +67,17 @@ const transport = new DefaultChatTransport<BotyardUIMessage>({
 
 Body (`ChatRequest`): `{ id: string, message: { id, role: "user", parts }, mentions?: string[], useComputer?: boolean, whenBusy?: "steer" | "queue" | "refuse", detached?: boolean }`.
 `whenBusy` says what happens when a bot is already answering (default `steer`; §15).
+`useComputer: false` covers everything done for that message: the chat's bot answers without computer tools, and so
+does every bot that works on the message for it — a bot picked with @ in a direct chat (the pick stores the choice in
+`data-botyard-handoff`, so it holds whichever turn passes the message on; picks stored before have none and follow
+that turn), a bot the chat's bot asks with `message_bot`, and bots those ask in turn. Routines and webhooks are not
+affected: they run with the bot's computer as before.
 User message `parts` may contain `{ type: "text", text }` (required: at least one non-empty text part)
 and `{ type: "file", mediaType, url, filename? }` parts (whole message ≤ ~150 KB for now, else `413 too_large`;
-other part types are dropped). A file part's `url` must be a `data:` URL or an `https:` address; anything else
-(`http:`, `file:`, `blob:`, `javascript:`, relative or `//host` addresses) answers `400 invalid_attachment`.
-Clients should still not load remote (`https:`) attachments automatically: show a link or ask first. **The server stores the user message under its own time-ordered id**. Each stored user message includes a server-generated
+other part types are dropped). A file part's `url` must be a `data:` URL (the file itself, inside the message); any
+link (`https:` too) answers `400 invalid_attachment`, and so do more than 10 files in one message. The server never
+fetches a link for a model: a link stored by an earlier version reaches the model as a note naming it. Clients should
+still not load remote attachments automatically: show a link or ask first. **The server stores the user message under its own time-ordered id**. Each stored user message includes a server-generated
 `{ type: "data-botyard-client-id", data: <submitted id> }` part for matching the optimistic message. After the stream ends, refetch the messages and replace your
 local list (`setMessages(items.map(toUI))`); the assistant message keeps the id it had in the stream.
 
@@ -84,6 +90,19 @@ local list (`setMessages(items.map(toUI))`); the assistant message keeps the id 
   parser (`eventsource-parser`) skips them, and a hand-written reader must skip lines that start with `:` too. A client
   may treat a stream that stays silent for 45 seconds as dead.
 - `202` — a bot was already answering, and the message was accepted for it: JSON `{ waiting: Message }`, no stream (§15).
+  Also the answer to a **resend**: the same `message.id` from the same person again (a response that was lost). The
+  message is not stored or answered a second time; the response carries the header `Idempotent-Replayed: true` and the
+  message as it was accepted. The one exception is the Retry of a message whose answer failed with an error (nothing
+  but failed answers after it, and the notes of bots picked with @ that were asked for it): that is answered again,
+  under the resent `useComputer` and `mentions`, without a second copy. A client id is remembered for 7 days, per person
+  and conversation. A resend is not a new message: it never denies a tool call waiting for approval, and messages
+  waiting with that approval keep waiting.
+  Also the answer when the chat is idle but messages left waiting (with an approval this message walks past, or by a
+  server that went away) include one that chose differently about the computer: this message waits behind them, and
+  they are answered in the order sent (§15).
+- `409 client_id_reused` — that `message.id` was already sent by this person with different parts, `mentions`,
+  `useComputer` or `whenBusy`. Nothing is stored, nothing is confirmed, and a pending approval is left as it was; send
+  the edited message under a new id.
 - `400 invalid_request` (bad body / empty text), `400 read_only` (a `bot-dm` or `run` conversation: watch only),
   `404 not_found` (conversation, or every bot in it, is gone), `429 budget_exceeded` (the bot hit `maxDailyUsd` today;
   members read "<Bot> cannot answer more today.", admins the amount and where to change it), `400 invalid_attachment` (above),
@@ -194,9 +213,38 @@ Tools a bot may have (only those that apply to it):
 | `computer_exec` | `{ command, cwd?, timeoutMs? }` | `{ exitCode: number \| null, stdout, stderr, timedOut, truncated: boolean }` |
 | `computer_write_file` | `{ path, content }` | `{ ok: true, path, bytes }` |
 | `computer_read_file` | `{ path }` | `{ path, content, bytes, truncated }` |
+| `computer_show_image` | `{ path, alt }` | `{ imageId, alt, width, height, bytes }` |
 | `message_bot` | `{ bot, message }` (bot name or id) | `{ botId, botName, conversationId, reply }` |
 | `load_skill` | `{ name }` | `{ name, instructions, files: string[] }` |
+| `create_skill` | `{ name, description, instructions }` | `{ id, name, created }` |
+| `create_routine` | `{ name, prompt, cron?, timezone? }` | `{ id, name, created }` |
+| `create_webhook` | `{ name, prompt }` | `{ id, name, created, url, page }` |
+| `register_mcp_server` | `{ name, description, url, auth?: { header?, scheme: "bearer" \| "plain", label } }` | `{ id, name, created, outcome, page, message, secrets? }` |
+| `install_marketplace_item` | `{ item }` (id or exact name) | `{ id, name, type, outcome, page, message, secrets? }` |
+| `find_marketplace_items` | `{ query?, type? }` | `{ items: { id, name, type, publisher, description, onThisBot, needsSecrets: string[] }[], more }` |
+| `list_integrations` | `{}` | `{ skills, mcpServers: { itemId, name, address? }[], routines: { id, name, enabled, schedule?, page }[], webhooks: { id, name, enabled, url, page }[] }` |
 | `read_skill_file` | `{ skill, path }` | `{ path, content }` |
+| `library_list` | `{ query? }` | `{ items: { id, name, bytes, contentType, pinned, createdAt }[], destinations: PublicDestination[] }` |
+| `library_send` | `{ file, destination, folder?, name? }` (file: id or exact name) | `LibrarySendResult & { message }`: `{ destination, destinationName, path, bytes, next?, message }` |
+| `library_save` | `{ path, name? }` | `{ id, name, bytes, contentType, expiresAt? }` |
+| `library_load` | `{ file, path }` | `{ path, bytes }` |
+
+`outcome` is `installed`, `already_installed` or `needs_secrets`. With `needs_secrets` nothing was installed: `secrets` lists `{ name, label }` of the keys the item needs, and the user enters them on `page` (`/marketplace/<id>`), never in chat. `register_mcp_server` adds an HTTP tool server to the workspace Marketplace (`source: "workspace:chat"`, id `bot-mcp-…`) and installs it on the bot; its address must pass the registry rule (public https unless `BOTYARD_MCP_ALLOW`), which is checked before the user is asked, and `approval.requestReason` names the host it will talk to. `register_mcp_server` and `install_marketplace_item` always need approval.
+
+Creation tools are available in a direct chat with a bot manager. The result links to the resource. A matching live resource returns `created: false`. Skill publication always needs approval. Display the full instructions, the workspace audience and the bot receiving the install. A routine with a cron schedule always needs approval. Display its prompt, cron, timezone (UTC by default) and the server's first-run estimate in `approval.requestReason`. Approval activates the schedule at the next occurrence after the decision. Manual routines and signed webhooks follow the bot's configured tool approvals.
+
+The `library_*` tools act on the Library of the one person the turn answers: the owner of a direct chat
+while they read it, or the owner of a routine or webhook run. A group chat has none of them (its transcript and
+the bots' computers are shared with its members), nor does a bot-to-bot turn, and `library_save`/`library_load`
+come only with the computer. `library_send` waits for approval when its destination has `requireApproval`
+(or the bot's settings list it); `approval.requestReason` names the file, the destination (by name) and the path
+it will land at, e.g. `If approved, "Episode 01.mp4" (512.0 MiB) is sent to Ferrofin media as shows/Danny Go!/Episode 01.mp4.`
+Such a send is bound to the file it named when it asked (the part keeps `botyardLibraryBinding: { ownerId, fileId,
+sha256 }`, never shown to the model): once approved it sends that file by id, or fails when it is gone, and an
+approval without a binding for the person's own Library is turned into a denial. A send that needs approval
+while its file is not in the Library (a `library_save` in the same step, say) is denied at once with the reason.
+In an unattended run such a send is denied. The result carries `destinationName` beside `destination` (the id).
+A Library file changing (added, renamed, pinned, deleted) sends `library.changed` to its owner only.
 
 MCP tools are **dynamic** tools: `type: "dynamic-tool"`, with `toolName: "mcp_<server>__<tool>"` (server name
 lowercased, non-alphanumerics → `_`), same states and fields. Their `output` is the MCP result
@@ -211,6 +259,7 @@ Data parts the server adds (render or ignore; they are never sent to the model):
   that did not finish (`category` is the error category above; members get `error` as the category's plain sentence and no `category`). Show a small "stopped" / "failed" marker. New messages also carry `meta.incomplete: true`; the
   status part is still written for older clients and is the only marker on messages stored before `meta.incomplete` existed.
 - `data-botyard-note`: `{ text: string }` — e.g. "The GitHub MCP server could not be reached; its tools were unavailable for this answer."
+- `data-botyard-unavailable`: `{ reason: "missing" | "damaged" | "failed" }` — only in `GET /api/conversations/:id/messages`, and then the message's only part. An oversized message keeps its parts in object storage; when they cannot be read the message is listed with this part instead of failing the page, so the page's cursor and every older page still load. `missing` (the stored content is gone) and `damaged` (it is not a list of parts that each have a `type`) are permanent; `failed` was a read error, so asking for the same page again (same `cursor`) may return the content. Reading never writes it back, and the model, approvals, compaction and pins never see it: those paths still fail on such a message rather than act on content they do not have.
 
 ## 4. Tool approvals
 
@@ -253,7 +302,7 @@ If continuing after an approval fails outright, the message gets `meta.incomplet
   (`@Atlas`, case-insensitive, by bot name), else one bot picked by the conversation's first bot's `route` model
   (its policy's `route` task; without a policy its `routing.cheap`; demo model: keyword match on bot name/role/instructions), else the first bot.
 - People: the person who created the group (`ownerId`) and the people in `memberIds` can all read and send. Only the owner
-  changes `memberIds` or `memberEmails` or deletes the group (`403 forbidden` for other members).
+  changes who is in it (`memberIds`, `memberEmails`, `addMemberIds`, `addMemberEmails`) or deletes the group (`403 forbidden` for other members).
   `GET /api/conversations/:id/people` shows who they are (§7).
 - The **first** responder streams in the `/api/chat` response (its `metadata.botId` tells you who it is).
 - After that stream ends, further turns run **on the server**:
@@ -278,7 +327,7 @@ Emitted by the chat module:
 |---|---|---|
 | `message.created {conversationId, messageId}` | a new message stored (user, assistant, system; follow-ups; runs; bot-dm), or accepted to wait for a running turn (§15; `messageId` is then its waiting id) | refetch that conversation's messages (upsert by id; replace `waiting`) |
 | `message.updated {conversationId, messageId}` | a stored message changed: an approval decision, an approval continuation, a pending approval closed by a new message | refetch and replace that message by id |
-| `conversation.changed {conversationId}` | created, renamed/titled, `lastMessageAt`/preview changed, deleted | refetch the conversation list / header; a 404 on refetch means it was deleted |
+| `conversation.changed {conversationId, messageOnly?}` | created, renamed/titled, people changed, deleted; with `messageOnly: true` only `lastMessageAt`/preview changed (a message was stored) | refetch the conversation list / header; a 404 on refetch means it was deleted |
 | `bot.working {conversationId, botId, active}` | a bot starts/stops answering: every turn, including the one streamed in a `/api/chat` response (other devices, and a client whose stream broke, show the bot at work from this) | typing indicator and Stop button; `GET .../turn` gives the same after a gap |
 | `routing.decision {decisionId}` | **admins only**: a model call's routing decision was stored (one per model call: each step of a turn, titles, group routing, the complexity judge) | refresh routing views |
 
@@ -292,6 +341,11 @@ message and for the assistant message once stored. A stop request publishes `con
 
 Events reach clients connected to any server process that shares the stores: each process also writes its events
 to the `workspace-events` partition and tails the others' (typically within 0.1–1 s).
+
+A deleted conversation's `conversation.changed` reaches the people who could read it (for a few minutes after the
+deletion the server remembers who took part, nothing else). A stream whose reader has fallen about 100 events behind is
+closed, and each session keeps at most 8 streams open in one server process (opening another closes the oldest);
+reconnect and refetch as after any gap.
 
 ## 7. Conversations
 
@@ -315,14 +369,27 @@ to the `workspace-events` partition and tails the others' (typically within 0.1�
   `memberEmails` (addresses, case-insensitive; the owner is dropped from the list). An address that does not belong to
   an active account answers `400 unknown_email` "No one in this workspace has the address x." — the same for unknown
   and disabled accounts. Unknown bot ids → 400. `memberIds`/`memberEmails` on a direct conversation → 400.
-- `PATCH /api/conversations/:id` `{ title?, botIds?, maxBotTurns?, memberIds?, memberEmails? }`: **only fields present
-  in the body change** (renaming a group keeps its members). botIds only for groups, ≥ 2; `memberIds`/`memberEmails`
-  only for groups, only by the owner; when either is present the two together replace the member list (`[]` empties it).
+- `PATCH /api/conversations/:id` `{ title?, botIds?, maxBotTurns?, memberIds?, memberEmails?, addMemberIds?, addMemberEmails? }`:
+  **only fields present in the body change** (renaming a group keeps its members). botIds only for groups, ≥ 2.
+  The member fields are only for groups, only by the owner, and are checked like those of `POST` (unknown ids → 400,
+  unknown addresses → `400 unknown_email`, at most 50 other people):
+  - `addMemberIds`/`addMemberEmails` **add** people to the list as it is when the change is saved; this is how to
+    invite someone (the web client's "Add people" does it). People already in the chat, and the owner, are skipped.
+    Someone who was in the chat when the request arrived and leaves before it is saved stays out, and two additions
+    saved at the same time both land.
+  - `memberIds`/`memberEmails` together **replace** the member list (`[]` empties it). A member who leaves, or an
+    addition made elsewhere, between the caller's read and this write is overwritten, so do not use it to invite.
+    People already in the chat whose account was deleted since may be sent back.
+  - Sending both forms in one request → 400.
 - `GET /api/conversations/:id/people` → `{ items: PersonSummary[] }` (`{ id, name }`): the owner first, then the members
   (for a `bot-dm`, the people of its source; for a `run`, its owner). A deleted account shows as "Deleted account".
   Readers only (404 otherwise). Use it to show names in group chats; members cannot list users.
 - `DELETE /api/conversations/:id` → `{ ok: true }` (deletes its messages too). 409 while a bot is answering in it;
   403 for anyone but the owner (for a `bot-dm`, the owner of its source; ownerless direct and group chats: anyone who can read them).
+  When the owner's account no longer exists, an admin may delete it too, without being able to read it.
+- `POST /api/conversations/:id/leave` → `{ ok: true }`: a group member who is not its owner removes themselves (nobody
+  else); the chat goes on for the others. The owner gets `409 owner_cannot_leave` ("…Delete it instead."); anyone
+  who is not a member of that group, 404.
 - Every route with a conversation id (get, patch, delete, people, messages, chat, stop, turn, approvals, checkpoints, compact, pins) answers 404 to anyone who may not read it.
 - New conversations have `title: ""` until the first exchange, after which the server titles them (the bot's `title` model; demo: first words of the message) and publishes `conversation.changed`.
 - `PUT /api/conversations/:id/tier` `{ tier: "simple" | "standard" | "complex" | null }` → `{ ok: true }` — **admins only**
@@ -334,7 +401,9 @@ Key-less and deterministic, so the product works out of the box. It answers in t
 demo model. In the latest message it reacts to: a `` `backticked command` `` or a line starting with `run ...`
 (calls `computer_exec`, then summarises the output), `ask <BotName> ...` (calls `message_bot`), `use the <name> skill`
 (calls `load_skill`), and `hand off to @Name` / `pass it to Name` (ends its answer with `@Name, over to you.`, which
-triggers that bot in a group chat). Streaming speed: `BOTYARD_DEMO_DELAY_MS` (default 25 ms between chunks).
+triggers that bot in a group chat). In an eligible direct chat, `create a skill "Name": instructions`,
+`create a routine "Name": prompt`, and `create a webhook "Name": prompt` exercise the creation tools. The demo creates manual routines.
+Streaming speed: `BOTYARD_DEMO_DELAY_MS` (default 25 ms between chunks).
 
 ## 9. How history reaches the model
 
@@ -493,7 +562,7 @@ answer, the turn continues with one more step instead of ending.
 
 `POST /api/chat` answers **`202 { waiting: Message }`** instead of a stream: the message as accepted, under a
 *waiting id* (`wait_…`), with `createdAt` (the time it was sent), the usual `data-botyard-client-id` part and
-`{ type: "data-botyard-waiting", data: { mode: "steer" | "queue", addressed: string[] } }`. `message.created` is
+`{ type: "data-botyard-waiting", data: { mode: "steer" | "queue", addressed: string[], ownTurn?: true } }`. `message.created` is
 published with that id, and the messages route lists it under `waiting` until a turn takes it. Show it at once, after
 the newest message, as sent but not yet read.
 
@@ -504,6 +573,15 @@ the newest message, as sent but not yet read.
 | `steer` (default) | the bot reads it at its next step |
 | `queue` | the bot reads it after it has finished its current answer (its next reply with no tool call), then continues in the same turn |
 | `refuse` | `409 turn_in_progress`, nothing is stored (for scripts that want one request per turn) |
+
+**A different choice about the computer.** The tools of a running turn are fixed. A message for the answering bot
+whose `useComputer` differs from that turn's (the choice it was started with, even when that bot has no computer: the
+choice also covers the bots it asks) is not handed to it: it waits and is answered in a turn of its own (with
+or without the computer, as it asked) once the current one ends, and so is every later message for that bot, so they
+are answered in the order they were sent. Such messages carry `ownTurn: true` in `data-botyard-waiting`, in the `202`
+and in the `waiting` list (which says what the turn running *now* will do: refetch on `message.created` and
+`bot.working`). Say so instead of "at its next step". Waiting messages that agree with each other are answered
+together; a run of them that chose differently starts the next round.
 
 `detached: true` (request body) asks for the `202` whatever the chat is doing: a client that believes a bot is
 answering (it may have just finished) reads no stream. If the chat is idle the message is taken as if a turn had
@@ -546,3 +624,23 @@ is just finishing, so that it gets an ordinary streamed answer rather than a tur
 **The prompt still only grows** (§9). The model receives the message as `[<time sent>]` + its parts, exactly what a
 later turn builds from the stored message, and the stored order is the order it was sent in. A steer therefore adds
 to the end of what the provider has cached and changes nothing before it; it costs the tokens of the message itself.
+
+## Images from the bot's computer
+
+In a human-readable chat with computer use enabled, `computer_show_image({ path, alt })`
+publishes a PNG from the current bot's leased VM to this conversation. The bot's disk is
+shared across its conversations. Everyone who can read the destination conversation can
+see the published image. The tool result contains `{ imageId, alt, width, height, bytes }`.
+The stored copy remains available after the VM stops and is deleted with the chat.
+
+`GET /api/conversations/:id/images/:imageId` serves the re-encoded PNG to current readers
+with private, no-store caching. A missing image or inaccessible conversation returns 404.
+Clients use their authenticated API fetch and display the resulting blob. No guest URL or
+storage credential is needed. Input and output are limited to 5 MiB. Supported PNGs are
+static and non-interlaced, with up to 4,194,304 pixels and at most 8192 pixels per side.
+The decoder applies EXIF rotation and mirroring to the pixels. It converts profiled colors
+to sRGB and preserves numeric gamma and chromaticity when those define the source colors.
+Chat stores an 8-bit preview. EXIF, embedded profiles and text are removed. Animated PNGs
+require the bot to export one frame. HDR PNGs require an SDR sRGB export.
+If a freshly encoded preview exceeds 5 MiB, the server tries an exact palette of up to
+256 RGBA colors. If that cannot fit, the tool reports the encoded size and dimensions.

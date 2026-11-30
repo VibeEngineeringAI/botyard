@@ -23,6 +23,17 @@ export function schedule(cron: string, timezone: string) {
   }
 }
 
+/** Routines run at most once a minute. */
+export const MIN_INTERVAL_MS = 60_000;
+
+/** Five fields cannot fire more than once a minute; six fields can, unless the seconds field names one second. */
+export function checkFrequency(cron: string) {
+  const fields = cron.trim().split(/\s+/);
+  if (fields.length === 6 && !/^\d{1,2}$/.test(fields[0]!)) {
+    throw new HttpError(400, "invalid_cron", "A routine can run at most once a minute. Use five fields, or a single number in the seconds field.");
+  }
+}
+
 export function nextTime(cron: Cron, now: number) {
   const next = cron.nextRun(new Date(now));
   if (!next) throw new HttpError(400, "invalid_cron", "The cron expression has no future occurrences.");
@@ -61,6 +72,7 @@ function describePattern(cron: string) {
 export function describeCron(cron: string, timezone: string, now: number) {
   try {
     const parsed = schedule(cron, timezone);
+    checkFrequency(cron);
     nextTime(parsed, now);
     return { valid: true, description: `${describePattern(parsed.getPattern() ?? cron)} (${timezone})`, next: parsed.nextRuns(5, new Date(now)).map(Number) };
   } catch (error) {

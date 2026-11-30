@@ -4,9 +4,20 @@
 #   helm upgrade --install botyard deploy/helm/botyard -n botyard --create-namespace \
 #     -f deploy/helm/values-k3s-tailscale.example.yaml \
 #     --set auth.adminPassword='<choose one>' --set image.server.tag=<tag> --set image.web.tag=<tag>
+#
+# Later upgrades: pass the same -f/--set flags, or use --reset-then-reuse-values (Helm 3.14+).
+# Plain --reuse-values skips defaults for keys added to the chart since install.
+#
+# With Argo CD / Flux, create the Secret yourself and set auth.existingSecret (see values.yaml):
+# `lookup` does not work there and a new secret-key would be generated on every sync.
 
 # Tailscale serves the name under `ingress.tls` as https://<name>.<your-tailnet>.ts.net
 publicUrl: https://botyard.YOUR-TAILNET.ts.net
+
+# Let bots use MCP tool servers on your tailnet (https://<name>.<your-tailnet>.ts.net), registered
+# from the Marketplace or a chat. This opens every tailnet device as a tool server address; each
+# one is still added only with someone's approval. List single hosts instead to narrow it.
+# mcpAllow: ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
 
 image:
   server:
@@ -16,6 +27,7 @@ image:
 
 auth:
   adminEmail: you@example.com
+  # existingSecret: botyard-secrets
 
 ingress:
   enabled: true
@@ -28,6 +40,32 @@ ingress:
 
 web:
   hsts: true
+  # Believe X-Forwarded-For only from k3s pod addresses (the Tailscale ingress proxy runs as a
+  # pod in the `tailscale` namespace), not from the whole tailnet or LAN. Pair it with
+  # networkPolicy.enabled below so no other pod can reach the web pod.
+  trustedProxies:
+    - 10.42.0.0/16
+
+# Restrict traffic (k3s enforces NetworkPolicies out of the box).
+networkPolicy:
+  enabled: true
+  web:
+    ingressNamespaces: [tailscale, kube-system]
+  egress:
+    # The server may not open connections into the cluster's pod and service networks (which
+    # also covers the Kubernetes API through its service address). Allow what it needs there
+    # explicitly under server.extraEgress — SeaweedFS, for the storage settings below.
+    blockCidrs:
+      - 10.42.0.0/16
+      - 10.43.0.0/16
+  server:
+    extraEgress:
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: seaweedfs
+        ports:
+          - port: 8333
 
 # local-path volumes live on one node, so the server pod stays on that node. The size is only
 # a label there: the volume is a folder on the node's disk and can use all of it, and the claim
@@ -35,14 +73,99 @@ web:
 persistence:
   size: 30Gi
 
-# Files on an S3-compatible store in the cluster instead of the volume (SeaweedFS, MinIO):
-# storage:
-#   objects:
-#     driver: s3
-#     s3:
-#       bucket: botyard
-#       endpoint: http://s3.seaweedfs.svc:8333
-#       forcePathStyle: true
-#       createBucket: true
-#       accessKeyId: "<key>"
-#       secretAccessKey: "<secret>"
+server:
+  resources:
+    requests:
+      cpu: 500m
+      # Request what normally runs: ~300 MiB for the server plus ~700 MiB per computer that is
+      # usually up (a 512 MiB computer running Chromium measured 716 MiB). 2Gi suits one or
+      # two bots working at once; the limit below covers four of the largest computers.
+      memory: 2Gi
+      ephemeral-storage: 256Mi
+    limits:
+      cpu: "4"
+      memory: 6Gi
+      ephemeral-storage: 2Gi
+
+# Keep VM disks off the volume SQLite lives on, so a bot filling its disk cannot stop the
+# database writing. On local-path both are folders on the same node disk, so this mainly
+# separates them for accounting; computers.minFreeMiB still guards the node's free space.
+computers:
+  minFreeMiB: 4096
+  # The k3s nodes run Linux 6.x (Landlock ABI >= 3): fail closed rather than run VMs unconfined.
+  landlock: required
+  separateVolume:
+    enabled: true
+    size: 50Gi
+
+# Files on SeaweedFS's S3 gateway instead of the volume. Needed for the runner below. Only the
+# server pod talks to SeaweedFS (and holds these keys); runners stream snapshots through it.
+storage:
+  objects:
+    driver: s3
+    s3:
+      bucket: botyard
+      endpoint: http://seaweedfs-s3.seaweedfs.svc:8333
+      forcePathStyle: true
+      createBucket: true
+      # Or keys aws-access-key-id / aws-secret-access-key in auth.existingSecret.
+      accessKeyId: "<key>"
+      secretAccessKey: "<secret>"
+
+# Snapshots on shutdown: computers are snapshotted to the object store when they stop, so a
+# restarted pod (or another runner) can bring them back. This is the coordinator policy
+# `snapshotOnShutdown` (on by default), set in the policy panel on the Computers page or
+# PUT /api/coordinator/policy, not a chart value. The chart gives the server
+# terminationGracePeriodSeconds (120 s) and BOTYARD_SHUTDOWN_TIMEOUT_MS (100 s) so those
+# snapshots finish before Kubernetes kills the pod; raise both together for many large disks.
+
+# Nightly copy of the SQLite database to SeaweedFS (a different bucket from the live files).
+backup:
+  enabled: true
+  s3:
+    provider: SeaweedFS
+    endpoint: http://seaweedfs-s3.seaweedfs.svc:8333
+    bucket: botyard-backup
+    # Uses aws-access-key-id / aws-secret-access-key from the Botyard Secret unless set.
+    # existingSecret: botyard-backup-s3
+
+# --- Optional: run computers on separate runner pods -------------------------------------
+# The API pod (SQLite, sign-in, chat) then restarts without stopping VMs, and guest traffic
+# leaves from a pod without API secrets or storage credentials. Requires the s3 objects above
+# (the API keeps snapshots there; runners never reach SeaweedFS, they stream snapshots through
+# the API pod, so their NetworkPolicy needs no extra egress), and turn off
+# computers.separateVolume (runner pods have their own disk volumes).
+# Runners use updateStrategy OnDelete: `helm upgrade` never powers off VMs by itself. Pin the
+# runner image so API-only deploys (a new image.server.tag) leave the runners alone, and roll
+# a runner on purpose with `kubectl -n botyard delete pod botyard-runner-0` when it is idle.
+#
+# image:                 # merge into `image:` at the top
+#   runner:
+#     tag: <tag the runners run now>
+# runner:
+#   enabled: true
+#   replicas: 2
+#   persistence:
+#     size: 60Gi
+#   # One runner per eligible node; keep them off the node that runs the registry and SeaweedFS.
+#   affinity:
+#     nodeAffinity:
+#       requiredDuringSchedulingIgnoredDuringExecution:
+#         nodeSelectorTerms:
+#           - matchExpressions:
+#               - key: kubernetes.io/hostname
+#                 operator: In
+#                 values: [ajs-mini-pc-02, mini-pc-03]
+#     podAntiAffinity:
+#       requiredDuringSchedulingIgnoredDuringExecution:
+#         - topologyKey: kubernetes.io/hostname
+#           labelSelector:
+#             matchLabels:
+#               app.kubernetes.io/name: botyard
+#               app.kubernetes.io/component: runner
+# computers:
+#   separateVolume:
+#     enabled: false
+# podDisruptionBudget:
+#   runner:
+#     enabled: true

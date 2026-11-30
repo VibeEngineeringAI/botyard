@@ -41,6 +41,11 @@ it.skipIf(process.env.BOTYARD_TEST_VM !== "1")("powers off a real Alpine child a
     const bytes = Uint8Array.from([0, 42, 255, 10]);
     await lease.writeFile(path, bytes);
     expect([...await lease.readFile(path)]).toEqual([...bytes]);
+    expect((await lease.exec("mkfifo /tmp/read-pipe && truncate -s 5242881 /tmp/large-file")).exitCode).toBe(0);
+    for (const refused of ["/tmp/read-pipe", "/dev/null", "/tmp/large-file"]) {
+      await expect(lease.readFile(refused)).rejects.toThrow("regular guest file");
+    }
+    expect([...await lease.readFile(path)]).toEqual([...bytes]);
     expect(await lease.exec("sleep 5", { timeoutMs: 200 })).toMatchObject({ timedOut: true, exitCode: null });
     const noisy = await lease.exec("head -c 300000 /dev/zero");
     expect(noisy.stdout.length).toBeLessThan(263000);
@@ -54,6 +59,10 @@ it.skipIf(process.env.BOTYARD_TEST_VM !== "1")("powers off a real Alpine child a
     await service.stop(lease.computerId, { snapshot: false });
     expect(() => process.kill(pid, 0)).toThrow();
     await rm(join(dataDir, "computers", lease.computerId, "data.img"));
+    // The disk it last wrote is gone and was not saved after the live snapshot, so starting from
+    // that snapshot is an admin's choice (BOTYARD_COMPUTER_ABANDON_DISK, read at each start).
+    const { diskWriter } = (await server.ctx.docs.get<{ diskWriter: { generation: string } }>(keys.workspace, keys.computer(lease.computerId)))!.data;
+    server.ctx.config.env.BOTYARD_COMPUTER_ABANDON_DISK = `${lease.computerId}:${diskWriter.generation}`;
     const next = await service.acquire("real", { holder: "restore" });
     const nextPid = await childPid();
     expect([...await next.readFile(path)]).toEqual([...bytes]);
@@ -114,8 +123,9 @@ it.skipIf(process.env.BOTYARD_TEST_VM !== "1")("keeps a guest off the host's net
     const environ = (await readFile(`/proc/${await childPid()}/environ`, "utf8")).split("\0").filter(Boolean);
     const names = environ.map(entry => entry.slice(0, entry.indexOf("=")));
     console.info({ childEnvironment: names });
-    // NODE_CHANNEL_* are the IPC channel Node adds for a forked child.
-    expect(names.filter(name => !["PATH", "HOME", "TMPDIR", "UNKERNEL_CACHE_DIR", "XDG_CACHE_HOME", "NODE_CHANNEL_FD", "NODE_CHANNEL_SERIALIZATION_MODE"].includes(name))).toEqual([]);
+    // NODE_CHANNEL_* are the IPC channel Node adds for a forked child; BOTYARD_WATCHDOG_EXPIRES_AT is
+    // when the host lease runs out, which caps the child's first watchdog.
+    expect(names.filter(name => !["PATH", "HOME", "TMPDIR", "UNKERNEL_CACHE_DIR", "XDG_CACHE_HOME", "NODE_CHANNEL_FD", "NODE_CHANNEL_SERIALIZATION_MODE", "BOTYARD_WATCHDOG_EXPIRES_AT"].includes(name))).toEqual([]);
     expect(environ.join("\n")).not.toContain("canary-value-that-must-not-leak");
 
     const get = (url: string) => lease.exec(`wget -q -O - -T 8 '${url}'`, { timeoutMs: 20_000 });

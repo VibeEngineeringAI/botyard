@@ -4,10 +4,12 @@ import type { PublicProvider } from "@botyard/core";
 import { api, ApiError, errorMessage } from "../../lib/api.ts";
 import { clockTime } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { Button, Card, Dialog, EmptyState, Icon, ListSkeleton, Mono, Pill, QueryState, useToast } from "../../ui/index.ts";
+import { useDiscardableMutation } from "../../lib/discardable.ts";
+import { useTakeBack } from "../../lib/takeBack.ts";
+import { Button, Card, Dialog, EmptyState, Icon, ListSkeleton, Mono, PageHeader, Pill, QueryState, useToast } from "../../ui/index.ts";
 import { ProviderDialog } from "./ProviderDialog.tsx";
 import { DEFAULT_URL, kindLabel } from "./providerForm.ts";
-import { SettingsSection } from "./SettingsSection.tsx";
+import { BackToModels } from "../models/ModelsLayout.tsx";
 
 export function ProvidersSection() {
   const providers = useQuery({ queryKey: qk.providers.all, queryFn: api.providers.list });
@@ -15,41 +17,44 @@ export function ProvidersSection() {
   const [deleting, setDeleting] = useState<PublicProvider | null>(null);
 
   return (
-    <SettingsSection
-      id="providers"
-      title="Model providers"
-      description="Where bots send model calls. Each bot picks a primary model and fallbacks from these."
-      action={
-        <Button icon={<Icon.Plus size={14} />} onClick={() => setEditing("new")}>
-          Add provider
-        </Button>
-      }
-    >
-      <QueryState
-        query={providers}
-        loading={<ListSkeleton rows={2} label="Loading providers" />}
-        isEmpty={(d) => d.items.length === 0}
-        empty={
-          <Card>
-            <EmptyState icon={<Icon.Plug />} title="No providers yet" action={<Button variant="primary" onClick={() => setEditing("new")}>Add provider</Button>}>
-              Add OpenRouter or any OpenAI-compatible server so your bots have a model to talk to.
-            </EmptyState>
-          </Card>
+    <main className="flex min-w-0 flex-1 flex-col bg-ground">
+      <PageHeader
+        leading={<BackToModels />}
+        title="Providers"
+        subtitle="Model API connections"
+        actions={
+          <Button icon={<Icon.Plus size={14} />} onClick={() => setEditing("new")}>
+            Add provider
+          </Button>
         }
-      >
-        {(data) => (
-          <ul className="m-0 flex list-none flex-col gap-3 p-0">
-            {data.items.map((p) => (
-              <li key={p.id}>
-                <ProviderCard provider={p} onEdit={() => setEditing(p)} onDelete={() => setDeleting(p)} />
-              </li>
-            ))}
-          </ul>
-        )}
-      </QueryState>
+      />
+      <div className="min-h-0 flex-1 overflow-y-auto p-4 shell:p-6">
+        <QueryState
+          query={providers}
+          loading={<ListSkeleton rows={2} label="Loading providers" />}
+          isEmpty={(d) => d.items.length === 0}
+          empty={
+            <Card>
+              <EmptyState icon={<Icon.Plug />} title="No providers yet" action={<Button variant="primary" onClick={() => setEditing("new")}>Add provider</Button>}>
+                Add OpenRouter or any OpenAI-compatible server so your bots have a model to talk to.
+              </EmptyState>
+            </Card>
+          }
+        >
+          {(data) => (
+            <ul className="m-0 flex list-none flex-col gap-3 p-0">
+              {data.items.map((p) => (
+                <li key={p.id}>
+                  <ProviderCard provider={p} onEdit={() => setEditing(p)} onDelete={() => setDeleting(p)} />
+                </li>
+              ))}
+            </ul>
+          )}
+        </QueryState>
+      </div>
       {editing && <ProviderDialog provider={editing === "new" ? undefined : editing} onClose={() => setEditing(null)} />}
       {deleting && <DeleteProviderDialog provider={deleting} onClose={() => setDeleting(null)} />}
-    </SettingsSection>
+    </main>
   );
 }
 
@@ -57,6 +62,8 @@ const kindHint: Record<PublicProvider["kind"], string> = {
   openrouter: "Hosted router · many vendors",
   openai: "OpenAI's own API",
   anthropic: "Anthropic's own API",
+  google: "Google Gemini API",
+  xai: "xAI Grok API",
   "openai-compatible": "Self-hosted server or gateway",
   mock: "Canned replies · no key needed",
 };
@@ -124,28 +131,35 @@ function TestResult({ result, at }: { result: { ok: boolean; message: string; la
   );
 }
 
+/** A Delete confirmed offline is taken back by Cancel, closing or leaving (see lib/takeBack.ts). */
 function DeleteProviderDialog({ provider, onClose }: { provider: PublicProvider; onClose: () => void }) {
   const client = useQueryClient();
   const toast = useToast();
-  const remove = useMutation({
-    mutationFn: () => api.providers.remove(provider.id),
+  const remove = useDiscardableMutation({
+    mutationFn: (_: void) => api.providers.remove(provider.id),
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: qk.providers.all });
       toast.success(`${provider.name} deleted.`);
-      onClose();
+      if (guard.shown.current) onClose();
+    },
+    onError: (err) => {
+      if (!guard.shown.current) toast.error(`${provider.name} was not deleted. ${errorMessage(err)}`);
     },
   });
+  const guard = useTakeBack(true, [remove], onClose);
   const inUse = remove.error instanceof ApiError && remove.error.status === 409;
   return (
     <Dialog
       open
-      onClose={onClose}
+      onClose={guard.close}
       title={`Delete ${provider.name}?`}
       footer={
         <>
-          <Button onClick={onClose}>{inUse ? "Close" : "Cancel"}</Button>
+          <Button disabled={guard.sending} onClick={guard.close}>
+            {inUse ? "Close" : "Cancel"}
+          </Button>
           {!inUse && (
-            <Button variant="danger" loading={remove.isPending} onClick={() => remove.mutate()}>
+            <Button variant="danger" loading={remove.isPending} onClick={() => guard.once(() => remove.mutate())}>
               Delete provider
             </Button>
           )}
@@ -164,6 +178,11 @@ function DeleteProviderDialog({ provider, onClose }: { provider: PublicProvider;
       ) : (
         <p className="m-0 text-[14px]">
           Bots can no longer use {provider.name}. {provider.hasApiKey && "Its saved API key is deleted too. "}This can't be undone.
+        </p>
+      )}
+      {remove.isPaused && (
+        <p role="status" className="m-0 mt-3 text-[13px] text-subtle">
+          You're offline. {provider.name} will be deleted when you're back online. Cancel to keep it.
         </p>
       )}
     </Dialog>

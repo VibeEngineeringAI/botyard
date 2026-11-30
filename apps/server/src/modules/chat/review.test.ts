@@ -1,8 +1,9 @@
 /** The periodic review: when it runs, what it asks, and what it does with the answers. */
 import { afterEach, describe, expect, it } from "vitest";
-import { keys, type Bot, type Checkpoint, type Compactor, type Conversation, type Message } from "@botyard/core";
+import { keys, listPrice, type Bot, type Checkpoint, type Compactor, type Conversation, type Message, type ModelDirectory, type Provider, type RoutingDecision } from "@botyard/core";
 import type { LanguageModelV4 } from "./router.ts";
 import { REVIEW_QUEUE, runReview } from "./review.ts";
+import { spentToday } from "./store.ts";
 import { lastUserText, readChunks, scripted, startHarness, type Harness } from "./test-helpers.ts";
 
 let h: Harness | undefined;
@@ -32,7 +33,7 @@ function botModel(oneShot: (system: string) => string = () => "A title") {
 }
 
 /** A decision model that answers every yes/no question it is asked with the given probability. */
-function decider(probabilities: Record<string, number>) {
+function decider(probabilities: Record<string, number>, usage = { inputTokens: 900, outputTokens: 4 }) {
   const calls: { state: any; questions: Record<string, any> }[] = [];
   const model = {
     specificationVersion: "v4" as const,
@@ -46,7 +47,7 @@ function decider(probabilities: Record<string, number>) {
       const asked = Array.isArray(options.questions) ? options.questions.map((q: any) => q.id) : Object.keys(options.questions);
       return {
         answers: Object.fromEntries(asked.map((id: string) => [id, { type: "boolean" as const, probability: probabilities[id] ?? 0 }])),
-        usage: { inputTokens: 900, outputTokens: 4 },
+        usage,
         warnings: [],
       };
     },
@@ -90,16 +91,29 @@ function fakeCompactor(harness: Harness, earlier: Message[] = []) {
 const conversationOf = async (id: string) => (await h!.ctx.docs.get<Conversation>(keys.workspace, keys.conversation(id)))!.data;
 const botOf = async (id: string) => (await h!.ctx.docs.get<Bot>(keys.workspace, keys.bot(id)))!.data;
 
-async function setup(options: { decide?: Record<string, number>; oneShot?: (system: string) => string; hook?: boolean } = {}) {
+interface SetupOptions {
+  decide?: Record<string, number>;
+  oneShot?: (system: string) => string;
+  hook?: boolean;
+  /** The bot's provider and model, and what a review call reports it used. */
+  kind?: Provider["kind"];
+  modelName?: string;
+  usage?: { inputTokens: number; outputTokens: number };
+  /** BOTYARD_REVIEW_REWRITE_INSTRUCTIONS: on unless a test says otherwise. */
+  rewriteInstructions?: boolean;
+}
+
+async function setup(options: SetupOptions = {}) {
   const model = botModel(options.oneShot);
-  const { model: decisionModel, calls } = decider(options.decide ?? {});
-  h = await startHarness({ resolveModel: () => model as LanguageModelV4, ...(options.hook === false ? {} : { resolveDecision: () => decisionModel as never }) });
-  await h.addProvider({ id: "prv_x", kind: "openai-compatible", baseUrl: "http://unused.invalid/v1" });
+  const { model: decisionModel, calls } = decider(options.decide ?? {}, options.usage);
+  const env: Record<string, string> = options.rewriteInstructions === false ? {} : { BOTYARD_REVIEW_REWRITE_INSTRUCTIONS: "1" };
+  h = await startHarness({ resolveModel: () => model as LanguageModelV4, ...(options.hook === false ? {} : { resolveDecision: () => decisionModel as never }) }, env);
+  await h.addProvider({ id: "prv_x", kind: options.kind ?? "openai-compatible", baseUrl: "http://unused.invalid/v1" });
   const ada = await h.addUser("ada");
   const bob = await h.addUser("bob");
   const bot = await h.addBot("Atlas", {
     createdBy: "ada", instructions: "You help with the launch plan.", setup: { state: "ready", purpose: "Helps with the launch.", revision: 1, source: "setup" },
-    routing: { primary: { provider: "prv_x", model: "m" }, fallbacks: [] },
+    routing: { primary: { provider: "prv_x", model: options.modelName ?? "m" }, fallbacks: [] },
   });
   const open = async (viewer = ada) => (await h!.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201, viewer)).id as string;
   const talk = async (id: string, texts: string[], viewer = ada) => {
@@ -156,6 +170,60 @@ describe("when a review runs", () => {
   });
 });
 
+describe("what a review costs", () => {
+  /**
+   * The models service as the directory answers for a bot whose model has no price of its own:
+   * the candidate carries the provider's published price, long-prompt prices included.
+   */
+  function publishedPrices(harness: Harness, model: string) {
+    const decisions: RoutingDecision[] = [];
+    const models: ModelDirectory = {
+      policyForBot: async () => undefined,
+      resolve: async () => ({ candidates: [{ provider: "prv_x", model, contextTokens: 200_000, supports: { tools: true, images: false, reasoning: false }, price: listPrice("anthropic", model)! }] }),
+      record: async (decision) => void decisions.push(decision),
+    };
+    harness.ctx.services.models = models;
+    return decisions;
+  }
+
+  // claude-haiku-5-5 is published at $0.10 in and $0.50 out, and at $0.50 and $2.50 for a prompt over 100,000 tokens.
+  it("is charged like any other call, at a published price's long-prompt prices when the prompt is that long", async () => {
+    const { open, talk, review, bot } = await setup({ decide: { instructions: 0.1 }, kind: "anthropic", modelName: "claude-haiku-5-5", usage: { inputTokens: 150_000, outputTokens: 4 } });
+    const decisions = publishedPrices(h!, "claude-haiku-5-5");
+    const id = await open();
+    await talk(id, ["one", "two", "three", "four"]);
+    const before = await spentToday(h!.ctx, bot.id);
+    await review(id);
+    await h!.idle();
+    const decision = decisions.find((d) => d.task === "review")!;
+    expect(decision).toMatchObject({ inputTokens: 150_000, outputTokens: 4, costEstimated: true });
+    expect(decision.costUsd).toBeCloseTo(0.075 + 0.00001, 10);
+    // The same amount counts against the bot's daily budget.
+    expect((await spentToday(h!.ctx, bot.id)) - before).toBeCloseTo(0.075 + 0.00001, 10);
+  });
+
+  it("is charged at the published price when the models service is not there to say so", async () => {
+    // Without the service a review runs on the bot's pinned routing, whose candidates carry no price.
+    const { open, talk, review, bot } = await setup({ decide: { instructions: 0.1 }, kind: "anthropic", modelName: "claude-haiku-5-5", usage: { inputTokens: 150_000, outputTokens: 4 } });
+    const id = await open();
+    await talk(id, ["one", "two", "three", "four"]);
+    const before = await spentToday(h!.ctx, bot.id);
+    await review(id);
+    await h!.idle();
+    expect((await spentToday(h!.ctx, bot.id)) - before).toBeCloseTo(0.075 + 0.00001, 10);
+  });
+
+  it("is charged at the ordinary prices below that size", async () => {
+    const { open, talk, review } = await setup({ decide: { instructions: 0.1 }, kind: "anthropic", modelName: "claude-haiku-5-5", usage: { inputTokens: 100_000, outputTokens: 4 } });
+    const decisions = publishedPrices(h!, "claude-haiku-5-5");
+    const id = await open();
+    await talk(id, ["one", "two", "three", "four"]);
+    await review(id);
+    await h!.idle();
+    expect(decisions.find((d) => d.task === "review")!.costUsd).toBeCloseTo(0.01 + 0.000002, 10);
+  });
+});
+
 describe("the bot's instructions", () => {
   it("are rewritten when the reviewer is clear that the manager asked for a lasting change", async () => {
     const { open, talk, review, calls, model, bot } = await setup({ decide: { instructions: 0.9 }, oneShot: (system) => (isWriter(system) ? REVISED : "A title") });
@@ -181,6 +249,23 @@ describe("the bot's instructions", () => {
     expect((await conversationOf(id)).review!.last).toEqual({ instructions: 0.9, acted: ["instructions"] });
   });
 
+  it("are not rewritten over an edit the manager saved while the review was writing", async () => {
+    const { open, talk, review, model, bot } = await setup({ decide: { instructions: 0.9 }, oneShot: (system) => (isWriter(system) ? REVISED : "A title") });
+    const id = await open();
+    await talk(id, ["What is on the launch list?", "From now on, always answer in French.", "Merci", "And the date?"]);
+    const answer = model.doGenerate;
+    model.doGenerate = async (call) => {
+      if (isWriter(String(call.prompt.find((m) => m.role === "system")?.content ?? ""))) {
+        await h!.ctx.docs.put(keys.workspace, keys.bot(bot.id), { ...(await botOf(bot.id)), instructions: "Edited by hand.", setup: { state: "ready", purpose: "By hand.", revision: 2, source: "manager" } });
+      }
+      return answer(call);
+    };
+    await review(id);
+
+    expect(await botOf(bot.id)).toMatchObject({ instructions: "Edited by hand.", setup: { revision: 2, source: "manager", purpose: "By hand." } });
+    expect((await conversationOf(id)).review!.last).toEqual({ instructions: 0.9, acted: [] });
+  });
+
   it("are left alone below the threshold, so the cached prompt stays valid", async () => {
     const { open, talk, review, model, bot } = await setup({ decide: { instructions: 0.6 } });
     const id = await open();
@@ -189,6 +274,17 @@ describe("the bot's instructions", () => {
     expect(model.oneShots.some((c) => isWriter(c.system))).toBe(false);
     expect(await botOf(bot.id)).toMatchObject({ instructions: "You help with the launch plan.", setup: { revision: 1 } });
     expect((await conversationOf(id)).review!.last).toEqual({ instructions: 0.6, acted: [] });
+  });
+
+  it("are never asked about or rewritten unless the server opts in, so every conversation's cache stays valid", async () => {
+    const { open, talk, review, calls, model, bot } = await setup({ rewriteInstructions: false, decide: { instructions: 1 }, oneShot: (system) => (isWriter(system) ? REVISED : "A title") });
+    const id = await open();
+    await talk(id, ["From now on, always answer in French.", "b", "c", "d"]);
+    await review(id);
+    expect(calls).toHaveLength(0);
+    expect(model.oneShots.some((c) => isWriter(c.system))).toBe(false);
+    expect(await botOf(bot.id)).toMatchObject({ instructions: "You help with the launch plan.", setup: { revision: 1 } });
+    expect((await conversationOf(id)).review).toMatchObject({ pending: 0, last: { acted: [], skipped: "Nothing to ask: automatic instruction changes are off and the older part is small." } });
   });
 
   it("cannot be changed by someone who does not manage the bot", async () => {
@@ -236,6 +332,17 @@ describe("compaction", () => {
     expect(older.preview[0].text.length).toBeLessThanOrEqual(161);
     expect(compactions).toEqual([expect.objectContaining({ conversationId: id, reason: "review", force: true })]);
     expect((await conversationOf(id)).review!.last).toEqual({ instructions: 0.1, compaction: 0.8, acted: ["compaction"] });
+  });
+
+  it("is still asked about when instruction changes are off", async () => {
+    const { open, talk, review, calls } = await setup({ rewriteInstructions: false, decide: { instructions: 1, compaction: 0.8 } });
+    const compactions = fakeCompactor(h!, Array.from({ length: 30 }, (_, i) => old(i)));
+    const id = await open();
+    await talk(id, ["From now on, always answer in French.", "b", "c", "d"]);
+    await review(id);
+    expect(Object.keys(calls[0]!.questions)).toEqual(["compaction"]);
+    expect(compactions).toHaveLength(1);
+    expect((await conversationOf(id)).review!.last).toEqual({ compaction: 0.8, acted: ["compaction"] });
   });
 
   it("is not done when the reviewer thinks the older messages are still needed", async () => {

@@ -1,5 +1,6 @@
 /** Test fixtures and a routed fake fetch for the marketplace tests. */
 import type { Bot, MarketplaceItemDetail, MarketplaceItemSummary, PublicInstall } from "@botyard/core";
+import type { ItemDetail, MemberState } from "./logic.ts";
 import { vi } from "vitest";
 import { setFetch } from "../../lib/api.ts";
 
@@ -54,7 +55,7 @@ export function summary(over: Partial<MarketplaceItemSummary> & { id: string }):
   };
 }
 
-export function detail(over: Partial<MarketplaceItemDetail> & { id: string }): MarketplaceItemDetail {
+export function detail(over: Partial<ItemDetail> & { id: string }): ItemDetail {
   return {
     type: "skill",
     name: over.id,
@@ -75,3 +76,14 @@ export function detail(over: Partial<MarketplaceItemDetail> & { id: string }): M
 export function install(over: Partial<PublicInstall> & { itemId: string }): PublicInstall {
   return { id: over.itemId, type: "skill", version: "1.0.0", botIds: "all", installedAt: 1, updatedAt: 1, secretNames: [], ...over };
 }
+
+/** Bundle members as loaded; `missing` ids answered 404. */
+export function loadedMembers(members: ItemDetail[], missing: string[] = []): MemberState {
+  return { status: "ready", byId: new Map(members.map((m) => [m.id, m])), missing };
+}
+
+/** The last request that was not a read (installs refetch their grants after every change). */
+export const lastWrite = (server: { calls: Call[] }) => server.calls.filter((c) => c.method !== "GET").at(-1);
+
+/** Replies to `GET /api/installs/:itemId/grants` with a server report (see logic.ts `InstallGrants`). */
+export const grantsRoute = (itemId: string, reply: (call: Call) => { status?: number; body: unknown }) => on("GET", `/api/installs/${itemId}/grants`, reply);

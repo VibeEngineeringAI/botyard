@@ -332,6 +332,26 @@ describe("accounts", () => {
     expect(users.filter((u) => u.role === "admin" && !u.disabled)).toHaveLength(1);
   });
 
+  it("tells the cleanup hooks whether a person was disabled or deleted, so only a deletion destroys what was theirs", async () => {
+    const h = await start();
+    const admin = await h.login(ADMIN.email, ADMIN.password);
+    const user = await h.createUser(admin, { email: "u@example.org", password: "user password 1" });
+    const seen: [string, string | undefined][] = [];
+    h.ctx.userDeletedHooks.push(async () => {
+      throw new Error("one module's cleanup failed");
+    });
+    h.ctx.userDeletedHooks.push(async (userId, reason) => void seen.push([userId, reason]));
+
+    expect((await admin.request("PATCH", `/api/users/${user.id}`, { disabled: true })).status).toBe(200);
+    expect(seen).toEqual([[user.id, "disabling"]]);
+    // Enabling again, or changing something else, runs no cleanup.
+    expect((await admin.request("PATCH", `/api/users/${user.id}`, { disabled: false })).status).toBe(200);
+    expect((await admin.request("PATCH", `/api/users/${user.id}`, { name: "Renamed" })).status).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect((await admin.request("DELETE", `/api/users/${user.id}`)).status).toBe(200);
+    expect(seen).toEqual([[user.id, "disabling"], [user.id, "deleting"]]);
+  });
+
   it("ends a user's sessions when they are disabled, demoted, given a new password or deleted", async () => {
     const h = await start();
     const admin = await h.login(ADMIN.email, ADMIN.password);
@@ -431,17 +451,26 @@ describe("sign-in hardening", () => {
     expect((await h.docs.get<User>(user.pk, user.sk))!.data.passwordHash).toBe(upgraded);
   });
 
-  it("computes at most four hashes at once", async () => {
-    const { hashesRunning, MAX_CONCURRENT_HASHES } = await import("./passwords.ts");
+  it("computes at most two hashes at once, leaving libuv threads for file reads and DNS", async () => {
+    const { configureHashing, hashesRunning, DEFAULT_CONCURRENT_HASHES } = await import("./passwords.ts");
+    configureHashing({});
     let peak = 0;
     const watch = setInterval(() => { peak = Math.max(peak, hashesRunning()); }, 1);
     const hashes = await Promise.all(Array.from({ length: 12 }, (_, i) => hashPassword(`password ${i}`, 2 ** 14)));
     clearInterval(watch);
     expect(hashes).toHaveLength(12);
-    expect(MAX_CONCURRENT_HASHES).toBe(4);
+    expect(DEFAULT_CONCURRENT_HASHES).toBe(2);
     expect(peak).toBeGreaterThan(0);
-    expect(peak).toBeLessThanOrEqual(4);
+    expect(peak).toBeLessThanOrEqual(2);
     expect(hashesRunning()).toBe(0);
+    expect(() => configureHashing({ BOTYARD_PASSWORD_HASH_CONCURRENCY: "0" })).toThrow(/whole number from 1 to 64/);
+    configureHashing({ BOTYARD_PASSWORD_HASH_CONCURRENCY: "1" });
+    peak = 0;
+    const one = setInterval(() => { peak = Math.max(peak, hashesRunning()); }, 1);
+    await Promise.all(Array.from({ length: 4 }, (_, i) => hashPassword(`password ${i}`, 2 ** 14)));
+    clearInterval(one);
+    configureHashing({});
+    expect(peak).toBe(1);
   });
 
   it("ends every session of the caller with logout-all", async () => {

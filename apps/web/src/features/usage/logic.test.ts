@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { UsageCounters, UsageRow } from "@botyard/core";
-import { SERIES_SLOTS, ZERO, assignSlots, filterOf, fold, money, niceCeiling, parseUsageSearch, periodLabel, spanOf, spend, spendNotes, weight } from "./logic.ts";
+import type { UsageCounters, UsageReport, UsageRow } from "@botyard/core";
+import { decision } from "../models/testkit.ts";
+import { callCost } from "../routing/cost.ts";
+import { SERIES_SLOTS, ZERO, assignSlots, comparableReport, filterOf, fold, money, niceCeiling, parseUsageSearch, periodLabel, spanOf, spend, spendNotes, weight } from "./logic.ts";
 
 const counters = (over: Partial<UsageCounters>): UsageCounters => ({ ...ZERO, ...over });
 const row = (over: Partial<UsageRow>): UsageRow => ({ ...ZERO, requests: 1, ...over });
@@ -92,16 +94,28 @@ describe("the words for a cost", () => {
   });
   it("say where a total comes from and what it leaves out", () => {
     expect(spendNotes(counters({ costUsd: 3, estimatedUsd: 1, unpricedRequests: 4, unpricedTokens: 2_000_000 }))).toEqual([
-      "$1.00 estimated from your price lists, $2.00 reported by the provider.",
-      "Not included: 4 calls (2M tokens) to models with no price.",
+      "$1.00 estimated from published or your own prices, $2.00 reported by the provider.",
+      "Not included: 4 calls (2M tokens) with no price on record.",
     ]);
-    expect(spendNotes(counters({ costUsd: 3, estimatedUsd: 3 }))).toEqual(["Estimated from the prices on your model profiles."]);
+    expect(spendNotes(counters({ costUsd: 3, estimatedUsd: 3 }))).toEqual(["Estimated from published API prices, or your own where a profile sets one."]);
     expect(spendNotes(counters({ costUsd: 3 }))).toEqual(["As reported by the provider."]);
-    expect(spendNotes(counters({ unpricedRequests: 2, unpricedTokens: 900 }))).toEqual(["2 calls (900 tokens) to models with no price, so the cost is not known."]);
+    expect(spendNotes(counters({ unpricedRequests: 2, unpricedTokens: 900 }))).toEqual(["2 calls (900 tokens) with no price on record, so the cost is not known."]);
     expect(spendNotes(ZERO)).toEqual([]);
   });
   it("format amounts of any size", () => {
     expect([money(0), money(0.00421), money(3.2), money(1240.4)]).toEqual(["$0", "$0.0042", "$3.20", "$1,240"]);
+  });
+});
+
+describe("one call's cost", () => {
+  it("is the cost recorded with the call, or unknown when none was: never a price of today", () => {
+    const tokens = { inputTokens: 100_000, cacheReadTokens: 40_000, outputTokens: 10_000 };
+    expect(callCost(decision("a", { costUsd: 0.2, costEstimated: false }))).toBe("$0.20");
+    expect(callCost(decision("b", { costUsd: 0.2, costEstimated: true }))).toBe("≈ $0.20");
+    // Its profile (Sonnet, $3 / $15 per MTok) is priced today; the call still has no cost on record.
+    expect(callCost(decision("c", { ...tokens, costUsd: undefined }))).toBe("No cost recorded");
+    expect(callCost(decision("d", { ...tokens, costUsd: 0 }))).toBe("$0");
+    expect(callCost(decision("e", { inputTokens: 0, outputTokens: 0, costUsd: undefined }))).toBe("$0");
   });
 });
 
@@ -116,5 +130,17 @@ describe("parseUsageSearch", () => {
     expect(parseUsageSearch({})).toEqual({ range: "30d", by: "user" });
     expect(parseUsageSearch({ range: "12m", by: "model", botId: "b_1", task: "title", open: "b_1", userId: "none" })).toEqual({ range: "12m", by: "model", botId: "b_1", task: "title", open: "b_1", userId: "none" });
     expect(parseUsageSearch({ range: "1y", by: "colour", task: "dance", botId: "", model: 5 })).toEqual({ range: "30d", by: "user", model: "5" });
+  });
+});
+
+describe("comparableReport", () => {
+  const report = (bucket: UsageReport["bucket"], by: UsageReport["by"]): UsageReport => ({ from: "2026-11-01", to: "2026-11-28", bucket, by, rows: [], hourlyDays: 7 });
+  it("keeps the previous report only when it has the same periods and split", () => {
+    const daily = report("day", ["user"]);
+    expect(comparableReport(daily, "day", "user")).toBe(daily);
+    expect(comparableReport(daily, "hour", "user")).toBeUndefined();
+    expect(comparableReport(daily, "day", "bot")).toBeUndefined();
+    expect(comparableReport(report("day", ["user", "bot"]), "day", "user")).toBeUndefined();
+    expect(comparableReport(undefined, "day", "user")).toBeUndefined();
   });
 });

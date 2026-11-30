@@ -2,9 +2,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
 import type { ModelPolicy, ModelProfile, PublicProvider } from "@botyard/core";
+import { listPrice } from "@botyard/core/rules";
 import { api, errorMessage, type List } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useDiscardableMutation } from "../../lib/discardable.ts";
+import { useTakeBack } from "../../lib/takeBack.ts";
 import { Button, Card, Dialog, EmptyState, Icon, IconButton, Menu, Mono, PageHeader, Pill, QueryState, Switch, Table, useToast } from "../../ui/index.ts";
+import { ActionHint } from "../settings/ActionHint.tsx";
 import { ModelsIcon } from "../../ui/modelIcons.tsx";
 import { usePolicies, useProfiles } from "./hooks.ts";
 import { MODEL_TIER_LABEL, perMTok, policiesUsing, tokens } from "./logic.ts";
@@ -31,10 +35,12 @@ export function ProfilesPage() {
             <Link to="/routing" className="hidden text-[13px] font-medium wide:inline">
               Routing log
             </Link>
-            <Button variant="primary" icon={<Icon.Plus size={14} />} onClick={() => setEditing("new")} disabled={!providers.data}>
-              <span className="max-shell:hidden">New profile</span>
-              <span className="shell:hidden">New</span>
-            </Button>
+            <ActionHint reason={!providers.data && (providers.isError ? "Couldn’t load providers" : "Loading providers…")}>
+              <Button variant="primary" icon={<Icon.Plus size={14} />} onClick={() => setEditing("new")} disabled={!providers.data}>
+                <span className="max-shell:hidden">New profile</span>
+                <span className="shell:hidden">New</span>
+              </Button>
+            </ActionHint>
           </>
         }
       />
@@ -77,6 +83,12 @@ interface TableProps {
 
 function ProfileTable({ profiles, policies, providers, onEdit, onDelete }: TableProps) {
   const providerName = (id: string) => providers.find((p) => p.id === id)?.name ?? id;
+  /** The price calls are charged at: the profile's own, else the provider's published one, else none. */
+  const priceOf = (p: ModelProfile) => {
+    const published = p.price ? undefined : listPrice(providers.find((x) => x.id === p.provider)?.kind, p.model);
+    const price = p.price ?? published;
+    return price ? { text: `${perMTok(price.inputPerMTok)} / ${perMTok(price.outputPerMTok)}`, source: published ? "Published" : "Your price" } : undefined;
+  };
   const sorted = [...profiles].sort((a, b) => tierRank(a) - tierRank(b) || a.label.localeCompare(b.label));
   return (
     <>
@@ -116,7 +128,18 @@ function ProfileTable({ profiles, policies, providers, onEdit, onDelete }: Table
                 <td className="min-w-[200px]">
                   <Supports profile={p} />
                 </td>
-                <td className="whitespace-nowrap text-right font-mono">{p.price ? `${perMTok(p.price.inputPerMTok)} / ${perMTok(p.price.outputPerMTok)}` : <span className="text-subtle">—</span>}</td>
+                <td className="whitespace-nowrap text-right">
+                  {priceOf(p) ? (
+                    <span className="flex flex-col items-end">
+                      <span className="font-mono">{priceOf(p)!.text}</span>
+                      <span className="text-[11.5px] text-subtle">{priceOf(p)!.source}</span>
+                    </span>
+                  ) : (
+                    <span className="text-subtle" title="No price is known for this model, so its cost is not counted">
+                      Unknown
+                    </span>
+                  )}
+                </td>
                 <td>
                   <UsedBy profile={p} policies={policies} />
                 </td>
@@ -130,7 +153,7 @@ function ProfileTable({ profiles, policies, providers, onEdit, onDelete }: Table
             ))}
           </tbody>
         </Table>
-        <p className="m-0 mt-2 text-[12px] text-subtle">Prices are US dollars per million tokens, used for cost estimates when the provider reports none.</p>
+        <p className="m-0 mt-2 text-[12px] text-subtle">Prices are US dollars per million tokens, used to estimate a cost when the provider reports none. "Published" is the provider's public API price; edit a profile to set your own.</p>
       </div>
       <ul aria-label="Model profiles" className="m-0 flex list-none flex-col gap-2 p-0 shell:hidden">
         {sorted.map((p) => (
@@ -148,7 +171,7 @@ function ProfileTable({ profiles, policies, providers, onEdit, onDelete }: Table
                 <span>{providerName(p.provider)}</span>
                 <span>{MODEL_TIER_LABEL[p.tier]}</span>
                 <span className="font-mono">{tokens(p.contextTokens)} ctx</span>
-                {p.price && <span className="font-mono">{`${perMTok(p.price.inputPerMTok)} / ${perMTok(p.price.outputPerMTok)} per M`}</span>}
+                {priceOf(p) ? <span className="font-mono">{`${priceOf(p)!.text} per M`}</span> : <span>No price</span>}
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <Supports profile={p} />
@@ -202,7 +225,11 @@ function EnabledSwitch({ profile }: { profile: ModelProfile }) {
     onError: (err) => toast.error(errorMessage(err)),
     onSettled: () => void client.invalidateQueries({ queryKey: qk.models.all }),
   });
-  return <Switch aria-label={`${profile.label} enabled`} checked={profile.enabled} disabled={toggle.isPending} onChange={(v) => toggle.mutate(v)} />;
+  return (
+    <ActionHint reason={toggle.isPending && "Saving…"}>
+      <Switch aria-label={`${profile.label} enabled`} checked={profile.enabled} disabled={toggle.isPending} onChange={(v) => toggle.mutate(v)} />
+    </ActionHint>
+  );
 }
 
 function RowMenu({ profile, onEdit, onDelete }: { profile: ModelProfile; onEdit: (p: ModelProfile) => void; onDelete: (p: ModelProfile) => void }) {
@@ -221,27 +248,34 @@ function RowMenu({ profile, onEdit, onDelete }: { profile: ModelProfile; onEdit:
   );
 }
 
+/** A Delete confirmed offline is taken back by Cancel, closing or leaving (see lib/takeBack.ts). */
 function DeleteProfileDialog({ profile, onClose }: { profile: ModelProfile; onClose: () => void }) {
   const client = useQueryClient();
   const toast = useToast();
-  const remove = useMutation({
-    mutationFn: () => api.models.removeProfile(profile.id),
+  const remove = useDiscardableMutation({
+    mutationFn: (_: void) => api.models.removeProfile(profile.id),
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: qk.models.all });
       toast.success(`${profile.label} deleted.`);
-      onClose();
+      if (guard.shown.current) onClose();
+    },
+    onError: (err) => {
+      if (!guard.shown.current) toast.error(`${profile.label} was not deleted. ${errorMessage(err)}`);
     },
   });
+  const guard = useTakeBack(true, [remove], onClose);
   return (
     <Dialog
       open
-      onClose={onClose}
+      onClose={guard.close}
       title={`Delete ${profile.label}?`}
       description="This can't be undone."
       footer={
         <>
-          <Button onClick={onClose}>Cancel</Button>
-          <Button variant="danger" loading={remove.isPending} onClick={() => remove.mutate()}>
+          <Button disabled={guard.sending} onClick={guard.close}>
+            Cancel
+          </Button>
+          <Button variant="danger" loading={remove.isPending} onClick={() => guard.once(() => remove.mutate())}>
             Delete profile
           </Button>
         </>
@@ -250,6 +284,11 @@ function DeleteProfileDialog({ profile, onClose }: { profile: ModelProfile; onCl
       <p className="m-0 text-[14px]">
         Past routing decisions keep the model slug. A profile that a policy still lists can't be deleted: remove it from those policies first, or switch it off instead.
       </p>
+      {remove.isPaused && (
+        <p role="status" className="m-0 mt-3 text-[13px] text-subtle">
+          You're offline. {profile.label} will be deleted when you're back online. Cancel to keep it.
+        </p>
+      )}
       {remove.error && (
         <p role="alert" className="m-0 mt-3 text-[13px] text-danger">
           {errorMessage(remove.error)}

@@ -268,7 +268,7 @@ it("keeps profile references valid when policy creation races deletion", async (
 });
 
 it("the directory and preview agree on task inheritance, enabled profiles, and tier order", async () => {
-  const { policyCandidates } = await import("../chat/routing.ts");
+  const { routeCandidates, providerAvailability } = await import("./directory.ts");
   const a = await setup();
   await provider(a.ctx.docs);
   const small = await a.profile("small");
@@ -286,6 +286,120 @@ it("the directory and preview agree on task inheritance, enabled profiles, and t
   ] as const) {
     const live = (await a.service.resolve("bot", task, tier)).candidates;
     expect(live.flatMap(c => c.profileId ? [c.profileId] : [])).toEqual(expected);
-    expect(policyCandidates(pol, task, tier, profiles).map(c => c.profileId)).toEqual(expected);
+    expect(routeCandidates(profiles, pol, undefined, task, tier, await providerAvailability(a.ctx)).map(c => c.profileId)).toEqual(expected);
   }
+});
+
+it("prices a candidate at the provider's published price unless its profile sets one", async () => {
+  const a = await setup();
+  await provider(a.ctx.docs, "p", "openai");
+  await provider(a.ctx.docs, "gateway", "openai-compatible");
+  const listed = await a.profile("gpt-5.4-mini");
+  const custom = await a.profile("gpt-6.2-astra", { price: { inputPerMTok: 6, outputPerMTok: 30 } });
+  const unknown = await a.profile("house-model");
+  const elsewhere = await a.profile("gpt-5.4-mini", { provider: "gateway" });
+  const chosen = await a.policy("Priced", { chat: { standard: [listed.id, custom.id, unknown.id, elsewhere.id] } });
+  expect((await a.request("POST", `policies/${chosen.id}/default`)).status).toBe(200);
+  await a.ctx.docs.put(keys.workspace, keys.bot("b"), bot());
+  const prices = Object.fromEntries((await a.service.resolve("b", "chat", "standard")).candidates.map(c => [`${c.provider}/${c.model}`, c.price]));
+  expect(prices).toEqual({
+    "p/gpt-5.4-mini": { inputPerMTok: 0.75, outputPerMTok: 4.5, cacheReadPerMTok: 0.075 },
+    // The profile's own price wins, as written.
+    "p/gpt-6.2-astra": { inputPerMTok: 6, outputPerMTok: 30 },
+    // Not a published model, and not a first-party endpoint: no price, so the cost stays unknown.
+    "p/house-model": undefined,
+    "gateway/gpt-5.4-mini": undefined,
+  });
+});
+
+it("removes a profile's own price with price: null and keeps it when the patch says nothing", async () => {
+  const a = await setup();
+  await provider(a.ctx.docs, "p", "openai");
+  const made = await a.profile("gpt-5.4-mini", { price: { inputPerMTok: 1, outputPerMTok: 2, cacheReadPerMTok: 0.5 } });
+  const patch = async (body: object) => (await (await a.request("PATCH", `profiles/${made.id}`, body)).json()) as ModelProfile;
+  expect((await patch({ label: "Mini" })).price).toEqual({ inputPerMTok: 1, outputPerMTok: 2, cacheReadPerMTok: 0.5 });
+  const cleared = await patch({ price: null });
+  expect(cleared).not.toHaveProperty("price");
+  expect(cleared.label).toBe("Mini");
+  expect((await a.ctx.docs.get<ModelProfile>(keys.workspace, keys.modelProfile(made.id)))!.data).not.toHaveProperty("price");
+  expect((await a.request("POST", "profiles", { label: "x", provider: "p", model: "m", tier: "small", price: null })).status).toBe(400);
+});
+
+it("does not re-run seed queries on every /api/models/* request", async () => {
+  const docs = new MemoryDocumentStore();
+  await provider(docs, "prv_demo");
+  const a = await setup({ docs, config: { env: {} } });
+  const query = vi.spyOn(docs, "query");
+  const put = vi.spyOn(docs, "put");
+  const transact = vi.spyOn(docs, "transact");
+  for (let i = 0; i < 5; i++) {
+    expect((await a.request("GET", "profiles")).status).toBe(200);
+  }
+  // Each GET /api/models/profiles reads profiles once; seed should not touch providers or transact.
+  const providerQueries = query.mock.calls.filter(([, opts]) => opts?.prefix === keys.provider(""));
+  expect(providerQueries).toHaveLength(0);
+  expect(put).not.toHaveBeenCalled();
+  expect(transact).not.toHaveBeenCalled();
+});
+
+it("retries lazy seeding on the next request if the first lazy attempt fails", async () => {
+  const docs = new MemoryDocumentStore();
+  const a = await setup({ docs, config: { env: {} } });
+  await provider(docs, "prv_demo");
+  const realQuery = docs.query.bind(docs);
+  const querySpy = vi.spyOn(docs, "query").mockImplementationOnce(async () => {
+    throw new Error("transient storage failure");
+  });
+  expect((await a.request("GET", "profiles")).status).toBe(500);
+  querySpy.mockImplementation(realQuery);
+  const res = await a.request("GET", "profiles");
+  expect(res.status).toBe(200);
+  const body = await res.json() as { items: ModelProfile[] };
+  expect(body.items).toHaveLength(1);
+  // Subsequent requests do not trigger seeding again.
+  querySpy.mockClear();
+  expect((await a.request("GET", "profiles")).status).toBe(200);
+  expect(querySpy.mock.calls.filter(([, opts]) => opts?.prefix === keys.provider(""))).toHaveLength(0);
+});
+
+it("refuses a policy edit made against an older version when ifUpdatedAt is sent", async () => {
+  let clock = 1000;
+  const a = await setup({ now: () => clock });
+  await provider(a.ctx.docs);
+  const p = await a.profile("p");
+  const q = await a.profile("q");
+  const base = await a.policy("Shared", { chat: { simple: [p.id], standard: [p.id], complex: [p.id] } });
+  const patch = (body: object, version?: string | number) =>
+    a.request("PATCH", "policies/" + base.id + (version === undefined ? "" : "?ifUpdatedAt=" + version), body);
+  clock = 2000;
+  const first = await patch({ tasks: { chat: { simple: [q.id], standard: [p.id], complex: [p.id] } } }, base.updatedAt);
+  expect(first.status).toBe(200);
+  const saved = ModelPolicy.parse(await first.json());
+  clock = 3000;
+  // A second admin still holding the original version is refused rather than overwriting the first one's cell.
+  const stale = await patch({ tasks: { chat: { simple: [p.id], standard: [p.id], complex: [q.id] } } }, base.updatedAt);
+  expect(stale.status).toBe(412);
+  expect(await stale.json()).toMatchObject({ error: { code: "precondition_failed" } });
+  expect((await (await a.request("GET", "policies/" + base.id)).json()).tasks.chat.simple).toEqual([q.id]);
+  expect((await patch({ description: "x" }, saved.updatedAt)).status).toBe(200);
+  expect((await patch({ description: "y" }, "soon")).status).toBe(400);
+  // Without it the old last-write-wins behaviour stays.
+  expect((await patch({ description: "z" })).status).toBe(200);
+});
+
+it("gives every policy write a new version, even in the same millisecond", async () => {
+  const a = await setup({ now: () => 5000 });
+  await provider(a.ctx.docs);
+  const p = await a.profile("p");
+  const q = await a.profile("q");
+  const base = await a.policy("Same ms", { chat: { simple: [p.id] } });
+  const body = (simple: string[]) => ({ tasks: { chat: { simple, standard: [], complex: [] } } });
+  const [x, y] = await Promise.all([
+    a.request("PATCH", `policies/${base.id}?ifUpdatedAt=${base.updatedAt}`, body([p.id, q.id])),
+    a.request("PATCH", `policies/${base.id}?ifUpdatedAt=${base.updatedAt}`, body([q.id])),
+  ]);
+  // Both were made against the same version: exactly one may win.
+  expect([x.status, y.status].sort()).toEqual([200, 412]);
+  const won = ModelPolicy.parse(await (x.status === 200 ? x : y).json());
+  expect(won.updatedAt).toBeGreaterThan(base.updatedAt);
 });

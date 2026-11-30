@@ -1,12 +1,13 @@
 import { Link } from "@tanstack/react-router";
 import { useState, type ReactNode } from "react";
-import type { MarketplaceItemDetail, McpSpec } from "@botyard/core";
+import type { McpSpec, PublicInstall } from "@botyard/core";
 import { errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { Button, Card, CodeBlock, Drawer, EmptyState, ErrorState, Icon, SectionLabel, Skeleton } from "../../ui/index.ts";
-import { useBotList, useMarketplaceItem, useMarketplaceItemsById, useMediaQuery } from "./hooks.ts";
+import { useBotList, useBundleMembers, useInstallGrants, useMarketplaceItem, useMarketplaceItemsById, useMediaQuery } from "./hooks.ts";
+import { ChatOrigin } from "./ChatOrigin.tsx";
 import { InstallPanel } from "./InstallPanel.tsx";
-import { hasUpdate, installedLabel, isRemote, typeLabel } from "./logic.ts";
+import { BOT_SOURCE, CHAT_SOURCE, isRemote, typeLabel, versionChange, type BotList, type ItemDetail, type MemberState } from "./logic.ts";
 import { InstalledLine, ItemIcon, SourceMarker, TypeBadge } from "./parts.tsx";
 import { Readme } from "./Readme.tsx";
 
@@ -20,12 +21,16 @@ const plural = { skill: "Skills", mcp: "MCP servers", bundle: "Bundles" } as con
  */
 export function ItemPage({ itemId, openInstall = false }: { itemId: string; openInstall?: boolean }) {
   const query = useMarketplaceItem(itemId);
-  const item = query.data;
-  const memberIds = item?.type === "bundle" ? (item.bundle?.items ?? []) : [];
-  const memberQueries = useMarketplaceItemsById(memberIds);
-  const members = memberQueries.every((q) => q.data) ? memberQueries.map((q) => q.data!) : undefined;
+  // A refetch that 404s keeps the old data; the 404 is the current answer (a registry refresh delisted it).
+  const notFound = (query.error as { status?: number } | null)?.status === 404;
+  const item = notFound ? undefined : query.data;
+  // The catalog's members and the installed bundle's, so the form can show either version without loading again.
+  const memberIds = item?.type === "bundle" ? [...new Set([...(item.bundle?.items ?? []), ...(item.installed?.bundle?.items ?? [])])] : [];
+  const members = useBundleMembers(memberIds);
   const viaBundle = useMarketplaceItemsById(item?.install?.viaBundle ? [item.install.viaBundle] : [])[0]?.data;
   const bots = useBotList();
+  // The server's account of what puts it on bots; for an item missing from the catalog, whether it is still installed at all.
+  const grants = useInstallGrants(itemId, notFound || (!!item?.install && item.source !== BOT_SOURCE));
   const desktop = useMediaQuery("(min-width: 900px)");
   const wide = useMediaQuery("(min-width: 1240px)");
   const [sheet, setSheet] = useState(openInstall);
@@ -75,15 +80,29 @@ export function ItemPage({ itemId, openInstall = false }: { itemId: string; open
       </main>
     );
   }
-  if (!item) {
-    const notFound = (query.error as { status?: number } | null)?.status === 404;
+  // Not in the catalog any more, but still installed: bots keep it, so it must stay visible and removable.
+  // A failed re-read (the 404 after an uninstall included) must not keep showing old data as current.
+  const shown = item ?? (notFound && grants.data && !grants.isError ? delistedDetail(grants.data.install, grants.data.names[itemId] ?? itemId) : undefined);
+  if (!shown) {
+    // Only the server saying "not installed" (404) establishes that nothing is left; a failed read does not.
+    const absent = notFound && (grants.error as { status?: number } | null)?.status === 404;
     return (
       <main className="flex min-w-0 flex-1 flex-col bg-ground">
         {crumbs}
-        {notFound ? (
+        {notFound && grants.isPending ? (
+          <div role="status" aria-label="Loading item" className="p-4 shell:p-6">
+            <Skeleton className="h-40 w-full rounded-panel" />
+          </div>
+        ) : absent ? (
           <EmptyState icon={<Icon.Marketplace />} title="Item not found" action={<Link to="/marketplace" search={{}} className="text-[13px] font-medium text-accent hover:underline">Back to Browse</Link>}>
-            It is not in the catalog. A registry may have removed it.
+            It is not in the catalog and not installed. A registry may have removed it.
           </EmptyState>
+        ) : notFound ? (
+          <ErrorState
+            title="Couldn't check this item"
+            message={`It is not in the catalog, and whether it is still installed could not be checked. ${errorMessage(grants.error)}`}
+            onRetry={() => void grants.refetch()}
+          />
         ) : (
           <ErrorState message={errorMessage(query.error)} onRetry={() => void query.refetch()} />
         )}
@@ -91,6 +110,49 @@ export function ItemPage({ itemId, openInstall = false }: { itemId: string; open
     );
   }
 
+  const reach = shown.install && shown.source !== BOT_SOURCE ? (grants.isError ? null : (grants.data?.reach ?? null)) : (shown.install?.botIds ?? null);
+  return <ItemView item={shown} delisted={!item} members={item ? members : NO_MEMBERS} viaBundleName={viaBundle?.name ?? (shown.install?.viaBundle ? grants.data?.names[shown.install.viaBundle] : undefined)} bots={bots} reach={reach} crumbs={crumbs} wide={wide} desktop={desktop} sheet={sheet} setSheet={setSheet} />;
+}
+
+/** A delisted item has no catalog entry to list members from. */
+const NO_MEMBERS: MemberState = { status: "ready", byId: new Map(), missing: [] };
+
+/** A detail stand-in for an installed item whose catalog entry is gone: the server still has its install record. */
+function delistedDetail(install: PublicInstall, name: string): ItemDetail {
+  return {
+    id: install.itemId,
+    type: install.type,
+    name,
+    publisher: "Unknown",
+    description: "This item is installed but no longer in the catalog.",
+    version: install.version,
+    categories: [],
+    icon: { glyph: "circle", color: "var(--idle)" },
+    readme: "",
+    permissions: [],
+    tools: [],
+    secrets: [],
+    source: "unknown",
+    install,
+  };
+}
+
+interface ItemViewProps {
+  item: ItemDetail;
+  delisted: boolean;
+  members: MemberState;
+  viaBundleName: string | undefined;
+  bots: ReturnType<typeof useBotList>;
+  /** What bots have it through all its grants, as the server reports; null while unknown or not installed. */
+  reach: BotList | null;
+  crumbs: ReactNode;
+  wide: boolean;
+  desktop: boolean;
+  sheet: boolean;
+  setSheet: (open: boolean) => void;
+}
+
+function ItemView({ item, delisted, members, viaBundleName, bots, reach, crumbs, wide, desktop, sheet, setSheet }: ItemViewProps) {
   const panel = bots.error ? (
     <ErrorState title="Couldn't load bots" message={errorMessage(bots.error)} onRetry={() => void bots.refetch()} className="py-6" />
   ) : !bots.data ? (
@@ -100,7 +162,15 @@ export function ItemPage({ itemId, openInstall = false }: { itemId: string; open
       <Skeleton className="h-11 w-full" />
     </div>
   ) : (
-    <InstallPanel item={item} members={item.type === "bundle" ? members : undefined} bots={bots.data.items} viaBundleName={viaBundle?.name} onDone={() => setSheet(false)} />
+    <InstallPanel
+      key={item.id}
+      item={item}
+      members={item.type === "bundle" ? members : undefined}
+      bots={bots.data.items}
+      viaBundleName={viaBundleName}
+      delisted={delisted}
+      onDone={() => setSheet(false)}
+    />
   );
   const panelTitle = item.install ? "Installed" : item.type === "bundle" ? "Install bundle" : "Install on bots";
 
@@ -109,16 +179,29 @@ export function ItemPage({ itemId, openInstall = false }: { itemId: string; open
       <main className="flex min-w-0 flex-1 flex-col bg-ground">
         {crumbs}
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <ItemBody item={item} members={members} membersError={memberQueries.find((q) => q.error)?.error} />
+          {delisted ? (
+            <div className="flex w-full max-w-[880px] flex-col gap-2 p-4 shell:p-6">
+              <h1 className="m-0 font-display text-[26px] font-semibold leading-[1.15]">{item.name}</h1>
+              <span className="font-mono text-[13px] text-subtle">{item.id}</span>
+              <p className="m-0 max-w-[680px] text-[15px]">
+                This {typeLabel[item.type].toLowerCase()} is no longer in the catalog: its registry stopped listing it, or the registry was removed. It is
+                still installed, and bots keep using the copy saved at install time until it is uninstalled.
+              </p>
+            </div>
+          ) : (
+            <ItemBody item={item} members={members} />
+          )}
           {/* Narrow screens: a bar that opens the install sheet. */}
           <div className="sticky bottom-0 flex items-center gap-3 border-t border-line bg-surface px-4 py-3 wide:hidden">
             <div className="min-w-0 flex-1 text-[13px]">
-              {item.install ? (
-                <InstalledLine installedOn={item.install.botIds} />
+              {reach ? (
+                <InstalledLine installedOn={reach} />
+              ) : item.install ? (
+                <span className="text-subtle">Installed</span>
               ) : (
                 <span className="text-subtle">Not installed</span>
               )}
-              {hasUpdate(item.version, item.install) && <span className="block text-[12px] text-accent">v{item.version} available</span>}
+              {versionChange(item) && <span className="block text-[12px] text-accent">{versionChange(item) === "update" ? `v${item.version} available` : `Catalog has v${item.version}`}</span>}
             </div>
             <Button variant={item.install ? "secondary" : "primary"} onClick={() => setSheet(true)}>
               {item.install ? "Manage" : item.type === "bundle" ? "Install bundle" : "Install"}
@@ -141,7 +224,7 @@ export function ItemPage({ itemId, openInstall = false }: { itemId: string; open
   );
 }
 
-function ItemBody({ item, members, membersError }: { item: MarketplaceItemDetail; members?: MarketplaceItemDetail[]; membersError?: unknown }) {
+function ItemBody({ item, members }: { item: ItemDetail; members: MemberState }) {
   return (
     <div className="flex w-full max-w-[880px] flex-col gap-5 p-4 shell:p-6">
       <header className="flex flex-wrap items-start gap-4">
@@ -155,7 +238,7 @@ function ItemBody({ item, members, membersError }: { item: MarketplaceItemDetail
             {isRemote(item.source) ? (
               <SourceMarker source={item.source} size="md" />
             ) : (
-              <span className="inline-flex h-[22px] items-center rounded-full border border-line px-2 text-[12px]">Built-in</span>
+              <span className="inline-flex h-[22px] items-center rounded-full border border-line px-2 text-[12px]">{item.source === BOT_SOURCE ? "Bot-created" : item.source === CHAT_SOURCE ? "Added from a chat" : "Built-in"}</span>
             )}
           </div>
         </div>
@@ -170,6 +253,8 @@ function ItemBody({ item, members, membersError }: { item: MarketplaceItemDetail
           </span>
         </p>
       )}
+
+      {item.custom && <ChatOrigin item={item} custom={item.custom} />}
 
       {item.readme.trim() && (
         <Section title="About">
@@ -216,15 +301,19 @@ function ItemBody({ item, members, membersError }: { item: MarketplaceItemDetail
       {item.type === "mcp" && item.mcp && <McpDetails spec={item.mcp} item={item} />}
       {item.type === "bundle" && (
         <Section title={`Includes · ${item.bundle?.items.length ?? 0}`}>
-          {membersError ? (
-            <p role="alert" className="m-0 text-[13px] text-danger">
-              {errorMessage(membersError)}
-            </p>
-          ) : !members ? (
+          {members.status === "error" ? (
+            <ErrorState title="Couldn't load the bundle's items" message={errorMessage(members.error)} onRetry={members.retry} className="py-4" />
+          ) : members.status === "pending" ? (
             <Skeleton className="h-20 w-full rounded-panel" />
           ) : (
             <ul className="m-0 grid list-none grid-cols-[repeat(auto-fill,minmax(min(240px,100%),1fr))] gap-3 p-0">
-              {members.map((m) => (
+              {(item.bundle?.items ?? []).filter((id) => members.missing.includes(id)).map((id) => (
+                <li key={id} className="flex h-full flex-col gap-0.5 rounded-panel border border-line bg-surface p-3 text-[13px]">
+                  <span className="truncate font-mono">{id}</span>
+                  <span className="text-[12px] text-danger">No longer in the catalog</span>
+                </li>
+              ))}
+              {(item.bundle?.items ?? []).flatMap((id) => members.byId.get(id) ?? []).map((m) => (
                 <li key={m.id}>
                   <Link
                     to="/marketplace/$itemId"
@@ -235,7 +324,8 @@ function ItemBody({ item, members, membersError }: { item: MarketplaceItemDetail
                     <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                       <span className="truncate font-semibold">{m.name}</span>
                       <span className="text-[12px] text-subtle">{typeLabel[m.type]}</span>
-                      {m.install && <span className="text-[12px] font-medium text-ready">{installedLabel(m.install.botIds)}</span>}
+                      {/* Its page says which bots have it and through what. */}
+                      {m.install && <span className="text-[12px] font-medium text-ready">Installed</span>}
                     </span>
                   </Link>
                 </li>
@@ -292,7 +382,7 @@ function SkillFiles({ files }: { files: { path: string; content: string }[] }) {
   );
 }
 
-function McpDetails({ spec, item }: { spec: McpSpec; item: MarketplaceItemDetail }) {
+function McpDetails({ spec, item }: { spec: McpSpec; item: ItemDetail }) {
   const rows: [string, ReactNode][] =
     spec.transport === "http"
       ? [
@@ -302,7 +392,7 @@ function McpDetails({ spec, item }: { spec: McpSpec; item: MarketplaceItemDetail
         ]
       : [
           ["Transport", "stdio (local process)"],
-          ["Runs on", spec.runsOn === "host" ? "The Botyard server host" : "The bot's computer (started when a tool is called)"],
+          ["Runs on", spec.runsOn === "host" ? "The Botyard server host" : "The bot's computer (runs when the computer is enabled for a turn)"],
         ];
   const templates = spec.transport === "http" ? Object.entries(spec.headers) : Object.entries(spec.env);
   return (

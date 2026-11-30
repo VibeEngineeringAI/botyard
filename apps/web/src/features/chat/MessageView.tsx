@@ -1,20 +1,25 @@
-import { Children, isValidElement, memo, type ReactNode } from "react";
-import { Streamdown, defaultComponents, type Components } from "streamdown";
-import type { Bot } from "@botyard/core";
+import { Link } from "@tanstack/react-router";
+import { Children, isValidElement, memo, useState, type ReactNode } from "react";
+import { Streamdown, defaultComponents, type Components, type LinkSafetyConfig } from "streamdown";
+import type { Bot, Conversation } from "@botyard/core";
 import { clockTime } from "../../lib/format.ts";
+import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { clickableUrl } from "../../lib/remoteMedia.ts";
-import { BotAvatar, Icon, IconButton, Menu, SafeImage, Spinner, UserAvatar } from "../../ui/index.ts";
+import { BotAvatar, Button, Drawer, Icon, IconButton, Menu, SafeImage, Spinner, useToast, UserAvatar } from "../../ui/index.ts";
 import { ImageActions } from "../../ui/ImageActions.tsx";
 import { inlineImageSrc } from "../../lib/remoteMedia.ts";
 import { ChatImageActions, ImageInsideLink } from "../../ui/SafeImage.tsx";
 import { DetailKey, useDetailOpen } from "./detailState.ts";
+import { ApprovalAnchor } from "./ApprovalAnchor.tsx";
 import { ApprovalCard } from "./ApprovalCard.tsx";
 import { answerModel } from "./modelInfo.ts";
 import { ToolCall, type ToolContext } from "./ToolCall.tsx";
 import { botyardDataPart, isToolPart, toToolView, type ToolView } from "./tools.ts";
-import type { ChatMessage, ChatPart, ResolvedAuthor } from "./types.ts";
+import { UnavailableContent, unavailableReason } from "./unavailable.tsx";
+import { messageText, type ChatMessage, type ChatPart, type ResolvedAuthor } from "./types.ts";
 
 export interface MessageViewProps {
+  conversationId?: string;
   message: ChatMessage;
   author: ResolvedAuthor;
   bots: ReadonlyMap<string, Bot>;
@@ -22,6 +27,7 @@ export interface MessageViewProps {
   computerName?: string;
   /** True while this message is still streaming in. */
   streaming?: boolean;
+  showThinking?: boolean;
   /** Group chats: "bot turn 2 of 3". */
   turnLabel?: string;
   /** Group chats: show the bot's role next to its name. */
@@ -29,18 +35,93 @@ export interface MessageViewProps {
   /** Names to highlight as @mentions in user text. */
   mentionNames?: string[];
   onApproval?: (view: ToolView, approved: boolean) => Promise<void>;
+  /** Set when approvals can't be answered in this chat: shown instead of Approve and Deny. */
+  approvalsBlocked?: string;
+  /** Pending-approval metadata from the conversation, for provenance and expiry countdown. */
+  awaitingApproval?: Conversation["awaitingApproval"];
   /** Group chats: the name of the other person who wrote this user message (absent for your own). */
   personName?: string;
+  /** Group chats: name of the participant whose live voice call submitted this bot transcript. */
+  voiceReportedByName?: string;
   /** Stored messages only: pins or unpins the message in the bot's memory. */
-  onTogglePin?: (pinned: boolean) => void;
+  onTogglePin?: (update: { messageId: string; pinned: boolean }) => void;
 }
 
 export const MessageView = memo(function MessageView(props: MessageViewProps) {
   const { message, author } = props;
   if (author.type === "user") return <ChatImageActions value={true}><UserMessage {...props} /></ChatImageActions>;
-  if (author.type === "system") return <SystemNotice text={textOf(message.parts)} at={message.metadata?.createdAt} />;
+  if (author.type === "system") {
+    // The server could not read this note's stored content: say so, as for any other message.
+    const lost = message.parts.map(unavailableReason).find((reason) => reason !== null);
+    if (lost) return <UnavailableContent messageId={message.id} reason={lost} />;
+    const handoff = handoffResultOf(message.parts);
+    if (handoff) return <HandoffNote result={handoff} text={textOf(message.parts)} bots={props.bots} at={message.metadata?.createdAt} />;
+    return <SystemNotice text={textOf(message.parts)} at={message.metadata?.createdAt} />;
+  }
   return <ChatImageActions value={true}><BotMessage {...props} bot={author.bot} /></ChatImageActions>;
 });
+
+interface HandoffResult {
+  for: string;
+  botId: string;
+  /** `asking` until the bot has answered (or could not). */
+  state?: "asking" | "done";
+  ok: boolean;
+  conversationId?: string;
+}
+
+/** A Botyard note answering a bot picked with @ (see the server's handoff.ts). */
+export function handoffResultOf(parts: ChatPart[]): HandoffResult | undefined {
+  const part = parts.find((p) => p.type === "data-botyard-handoff-result") as { data?: Partial<HandoffResult> } | undefined;
+  const data = part?.data;
+  return data && typeof data.botId === "string" && typeof data.ok === "boolean" ? (data as HandoffResult) : undefined;
+}
+
+/**
+ * A picked bot's reply, passed back into this chat: who answered, what it said, and a link to
+ * the two bots' own chat. The note's text is written for the chat's bot; the reply is what
+ * follows its first blank line.
+ */
+function HandoffNote({ result, text, bots, at }: { result: HandoffResult; text: string; bots: ReadonlyMap<string, Bot>; at?: number }) {
+  const bot = bots.get(result.botId);
+  const name = bot?.name ?? "A bot";
+  const split = text.indexOf("\n\n");
+  const reply = result.ok && split >= 0 ? text.slice(split + 2).trim() : "";
+  if (result.state === "asking") {
+    return (
+      <div role="status" className="flex items-center gap-2 text-[13px] text-subtle">
+        {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} size="xs" /> : <Icon.Handoff size={14} />}
+        <Spinner size={12} className="text-busy" />
+        Asking {name}…
+      </div>
+    );
+  }
+  return (
+    <section aria-label={result.ok ? `${name} replied` : `${name} could not answer`} className="flex flex-col gap-2 rounded-panel border border-line bg-surface px-3.5 py-3">
+      <header className="flex items-center gap-2 text-[12.5px] text-subtle">
+        {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} size="xs" /> : <Icon.Handoff size={14} />}
+        <span className="min-w-0 flex-1 truncate">
+          <strong className="font-semibold text-ink">{name}</strong> {result.ok ? "replied to your message" : "could not answer"}
+        </span>
+        {at && <span className="font-mono text-[12px]">{clockTime(at)}</span>}
+      </header>
+      {result.ok ? (
+        <div className="md text-[14px]">
+          <Streamdown components={markdownComponents} mode="static" controls={false} lineNumbers={false} linkSafety={markdownLinkSafety}>
+            {reply}
+          </Streamdown>
+        </div>
+      ) : (
+        <p className="m-0 text-[13px] text-subtle">{text}</p>
+      )}
+      {result.conversationId && (
+        <Link to="/chats/$conversationId" params={{ conversationId: result.conversationId }} className="self-start text-[12.5px]">
+          Open the bots&rsquo; conversation
+        </Link>
+      )}
+    </section>
+  );
+}
 
 function textOf(parts: ChatPart[]): string {
   return parts.map((p) => (p.type === "text" ? p.text : "")).join("\n").trim();
@@ -50,9 +131,14 @@ function UserMessage({ message, mentionNames = [], onTogglePin, personName }: Me
   if (personName) return <OtherPersonMessage message={message} mentionNames={mentionNames} onTogglePin={onTogglePin} personName={personName} />;
   return (
     <div className="group flex items-start justify-end gap-1.5">
-      <MessageMenu pinned={!!message.metadata?.pinned} onTogglePin={onTogglePin} label="your message" />
+      <MessageMenu message={message} onTogglePin={onTogglePin} label="your message" />
       <div className="flex max-w-[min(560px,85%)] flex-col items-end gap-2">
-        {message.metadata?.pinned && <PinMarker />}
+        {(message.metadata?.pinned || message.metadata?.voice) && (
+          <div className="flex items-center gap-2">
+            {message.metadata?.voice && <VoiceMarker />}
+            {message.metadata?.pinned && <PinMarker />}
+          </div>
+        )}
         {message.parts.map((p, i) =>
           p.type === "text" ? (
             <div key={i} className="whitespace-pre-wrap break-words rounded-panel border border-line bg-surface px-3.5 py-2.5">
@@ -60,6 +146,8 @@ function UserMessage({ message, mentionNames = [], onTogglePin, personName }: Me
             </div>
           ) : p.type === "file" ? (
             <FileCard key={i} part={p} />
+          ) : unavailableReason(p) ? (
+            <UnavailableContent key={i} messageId={message.id} reason={unavailableReason(p)!} />
           ) : null,
         )}
       </div>
@@ -74,11 +162,12 @@ function OtherPersonMessage({ message, mentionNames = [], onTogglePin, personNam
     <article aria-label={`${personName} said`} className="group flex gap-3">
       <UserAvatar initials={initialsOf(personName)} />
       <div className="flex min-w-0 max-w-[min(560px,85%)] flex-col gap-2">
-        <div className="flex flex-wrap items-baseline gap-x-2">
-          <strong className="font-semibold">{personName}</strong>
+        <div className="flex items-center gap-x-2 shell:flex-wrap shell:items-baseline">
+          <strong className="font-semibold max-shell:truncate">{personName}</strong>
           {at && <span className="font-mono text-[12px] text-subtle">{clockTime(at)}</span>}
+          {message.metadata?.voice && <VoiceMarker />}
           {message.metadata?.pinned && <PinMarker />}
-          <MessageMenu pinned={!!message.metadata?.pinned} onTogglePin={onTogglePin} label={`${personName}'s message`} />
+          <MessageMenu message={message} onTogglePin={onTogglePin} label={`${personName}'s message`} />
         </div>
         {message.parts.map((p, i) =>
           p.type === "text" ? (
@@ -87,6 +176,8 @@ function OtherPersonMessage({ message, mentionNames = [], onTogglePin, personNam
             </div>
           ) : p.type === "file" ? (
             <FileCard key={i} part={p} />
+          ) : unavailableReason(p) ? (
+            <UnavailableContent key={i} messageId={message.id} reason={unavailableReason(p)!} />
           ) : null,
         )}
       </div>
@@ -147,38 +238,54 @@ export function SystemNote({ text, at }: { text: string; at?: number }) {
   );
 }
 
-function BotMessage({ message, bot, bots, computerName, streaming, turnLabel, showRole, onApproval, onTogglePin }: MessageViewProps & { bot: Bot | undefined }) {
+function BotMessage({ message, bot, bots, conversationId, computerName, streaming, showThinking = true, turnLabel, showRole, onApproval, approvalsBlocked, awaitingApproval, voiceReportedByName, onTogglePin }: MessageViewProps & { bot: Bot | undefined }) {
   const name = bot?.name ?? "Bot";
+  const roomy = useMediaQuery(BREAKPOINTS.shell);
   const model = answerModel(message.metadata, bot);
   const at = message.metadata?.createdAt;
   const origin = message.parts.find((part) => part.type === "data-botyard-stream-row");
   const detailRow = origin && "data" in origin && typeof origin.data === "string" ? origin.data : message.id;
-  const ctx: ToolContext = { bot, computerName, bots };
+  const ctx: ToolContext = { bot, computerName, bots, conversationId, ...(approvalsBlocked ? { approvalsBlocked } : {}) };
   const lastIndex = message.parts.length - 1;
   const lastPart = message.parts[lastIndex];
   let reasoningIndex = 0;
+  const role = showRole ? bot?.role : undefined;
+  const modelDetail = model && (
+    <span
+      className={roomy ? "min-w-0 truncate font-mono text-[12px] text-subtle" : "break-all font-mono text-[12px] text-subtle"}
+      title={[model.fellBack ? "A fallback model answered" : "Model", model.provider && `provider ${model.provider}`].filter(Boolean).join(" · ")}
+    >
+      {model.model}{model.fellBack && " (fell back)"}{model.tokens !== undefined && ` · ${model.tokens.toLocaleString("en-US")} tokens`}
+    </span>
+  );
+  const mobileDetails = !roomy && (role || turnLabel || model) ? (
+    <>
+      {(role || turnLabel) && <span>{[role, turnLabel].filter(Boolean).join(" · ")}</span>}
+      {modelDetail}
+    </>
+  ) : undefined;
   return (
     <article aria-label={`${name} said`} className="group flex gap-3">
       {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} /> : <span className="size-8 shrink-0 rounded-control bg-sunken" aria-hidden="true" />}
       <div className="flex min-w-0 flex-1 flex-col gap-2.5">
-        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-          <strong className="font-semibold">{name}</strong>
-          {showRole && bot?.role && <span className="text-[12px] text-subtle">{bot.role}</span>}
-          {at && <span className="font-mono text-[12px] text-subtle">{clockTime(at)}</span>}
-          {model && (
-            <span
-              className="min-w-0 truncate font-mono text-[12px] text-subtle"
-              title={[model.fellBack ? "A fallback model answered" : "Model", model.provider && `provider ${model.provider}`].filter(Boolean).join(" · ")}
-            >
-              {model.model}
-              {model.fellBack && " (fell back)"}
-              {model.tokens !== undefined && ` · ${model.tokens.toLocaleString("en-US")} tokens`}
-            </span>
-          )}
+        <div className="flex items-center gap-x-2 gap-y-0.5 shell:flex-wrap shell:items-baseline">
+          <strong className="font-semibold max-shell:truncate">{name}</strong>
+          {roomy && role && <span className="text-[12px] text-subtle">{role}</span>}
+          {at && <span className="shrink-0 font-mono text-[12px] text-subtle">{clockTime(at)}</span>}
+          {roomy && modelDetail}
+          {message.metadata?.voice && <VoiceMarker reportedBy={voiceReportedByName} />}
           {message.metadata?.pinned && <PinMarker />}
-          <span className="ml-auto flex items-center gap-1.5">
-            {turnLabel && <span className="font-mono text-[12px] text-subtle">{turnLabel}</span>}
-            {!streaming && <MessageMenu pinned={!!message.metadata?.pinned} onTogglePin={onTogglePin} label={`${name}'s message`} />}
+          <span className="ml-auto flex items-center gap-1.5 max-shell:shrink-0">
+            {roomy && turnLabel && <span className="font-mono text-[12px] text-subtle">{turnLabel}</span>}
+            {(!streaming || mobileDetails) && (
+              <MessageMenu
+                message={message}
+                onTogglePin={onTogglePin}
+                label={`${name}'s message`}
+                detailsOnly={streaming}
+                details={mobileDetails}
+              />
+            )}
           </span>
         </div>
         {message.parts.map((p, i) => {
@@ -186,11 +293,15 @@ function BotMessage({ message, bot, bots, computerName, streaming, turnLabel, sh
           const key = `botyard.chat.detail.${JSON.stringify([detailRow, partId])}`;
           return (
             <DetailKey key={key} value={key}>
-              <PartView part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} />
+              {unavailableReason(p) ? (
+                <UnavailableContent messageId={message.id} reason={unavailableReason(p)!} />
+              ) : (
+                <PartView part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} awaitingApproval={awaitingApproval} />
+              )}
             </DetailKey>
           );
         })}
-        {streaming && (!lastPart || showsNothing(lastPart)) && <Thinking />}
+        {showThinking && streaming && (!lastPart || showsNothing(lastPart)) && <Thinking />}
         {message.metadata?.incomplete && !streaming && !message.parts.some((p) => p.type === "data-botyard-status") && (
           <IncompleteMarker reason="error" />
         )}
@@ -208,9 +319,57 @@ function PinMarker() {
   );
 }
 
+function VoiceMarker({ reportedBy }: { reportedBy?: string }) {
+  return (
+    <span
+      className="inline-flex items-center gap-1 text-[12px] text-subtle"
+      title={reportedBy ? `From ${reportedBy}'s live voice call` : "From a live voice call"}
+    >
+      <Icon.Mic size={12} />
+      {reportedBy ? `Voice · via ${reportedBy}` : "Voice"}
+    </span>
+  );
+}
+
 /** The per-message menu. Hidden until hover or focus on pointer devices; always shown on touch screens. */
-function MessageMenu({ pinned, onTogglePin, label }: { pinned: boolean; onTogglePin?: (pinned: boolean) => void; label: string }) {
-  if (!onTogglePin) return null;
+function MessageMenu({ message, onTogglePin, label, details, detailsOnly }: Pick<MessageViewProps, "message" | "onTogglePin"> & { label: string; details?: ReactNode; detailsOnly?: boolean | undefined }) {
+  const toast = useToast();
+  const hasText = message.parts.some((part) => part.type === "text" && part.text.length > 0);
+  const [open, setOpen] = useState(false);
+  if (!details && !onTogglePin && !hasText) return null;
+  const pinned = !!message.metadata?.pinned;
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(messageText(message));
+      toast.success("Text copied.");
+    } catch {
+      toast.error("Couldn’t copy the text.");
+    }
+  };
+  const items = [
+    ...(onTogglePin ? [{
+      label: pinned ? "Stop always keeping in the bot's memory" : "Always keep in the bot's memory",
+      onSelect: () => onTogglePin({ messageId: message.id, pinned: !pinned }),
+    }] : []),
+    ...(hasText ? [{ label: "Copy text", onSelect: copy }] : []),
+  ];
+  if (details) {
+    return (
+      <>
+        <IconButton label={`Actions for ${label}`} size="sm" aria-haspopup="dialog" onClick={() => setOpen(true)}>
+          <Icon.More size={16} />
+        </IconButton>
+        <Drawer side="bottom" title="Message details" open={open} onClose={() => setOpen(false)}>
+          <div className="flex flex-col items-start gap-2 p-4 text-[13px] text-subtle">
+            {details}
+            {!detailsOnly && items.map((item) => (
+              <Button key={item.label} variant="ghost" onClick={() => { setOpen(false); item.onSelect(); }}>{item.label}</Button>
+            ))}
+          </div>
+        </Drawer>
+      </>
+    );
+  }
   return (
     <span className="opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
       <Menu
@@ -219,11 +378,7 @@ function MessageMenu({ pinned, onTogglePin, label }: { pinned: boolean; onToggle
             <Icon.More size={16} />
           </IconButton>
         }
-        items={[
-          pinned
-            ? { label: "Stop always keeping in the bot's memory", onSelect: () => onTogglePin(false) }
-            : { label: "Always keep in the bot's memory", onSelect: () => onTogglePin(true) },
-        ]}
+        items={items}
       />
     </span>
   );
@@ -241,8 +396,15 @@ function partKey(p: ChatPart, i: number): string {
  */
 function showsNothing(part: ChatPart): boolean {
   if (part.type === "text" || part.type === "reasoning") return !part.text.trim();
-  if (part.type === "file" || part.type === "source-url" || part.type === "data-botyard-status" || part.type === "data-botyard-note") return false;
+  if (part.type === "data-webhook-run") return !webhookRunId(part);
+  if (part.type === "file" || part.type === "source-url" || part.type === "data-botyard-status" || part.type === "data-botyard-note" || unavailableReason(part)) return false;
   return !isToolPart(part);
+}
+
+/** The run behind a webhook report (see the server's webhooks/chat-result.ts). */
+function webhookRunId(part: ChatPart): string | undefined {
+  const data = "data" in part ? (part.data as { conversationId?: unknown } | undefined) : undefined;
+  return typeof data?.conversationId === "string" && data.conversationId ? data.conversationId : undefined;
 }
 
 export function Thinking({ label = "Thinking" }: { label?: string }) {
@@ -268,25 +430,30 @@ const markdownComponents: Components = {
   img: ({ src, alt }) => <SafeImage src={src} alt={alt} className="max-h-[320px] max-w-full rounded-panel border border-line" />,
 };
 
+/** Pinned explicitly so Streamdown's link safety confirmation cannot silently disable on a future upgrade. */
+const markdownLinkSafety: LinkSafetyConfig = { enabled: true };
+
 function PartView({
   part,
   ctx,
   botName,
   streaming,
   onApproval,
+  awaitingApproval,
 }: {
   part: ChatPart;
   ctx: ToolContext;
   botName: string;
   streaming: boolean;
   onApproval?: (view: ToolView, approved: boolean) => Promise<void>;
+  awaitingApproval?: Conversation["awaitingApproval"];
 }) {
   switch (part.type) {
     case "text":
       if (!part.text) return null;
       return (
         <div className="md">
-          <Streamdown components={markdownComponents} mode={streaming ? "streaming" : "static"} isAnimating={streaming} controls={false} lineNumbers={false}>
+          <Streamdown components={markdownComponents} mode={streaming ? "streaming" : "static"} isAnimating={streaming} controls={false} lineNumbers={false} linkSafety={markdownLinkSafety}>
             {part.text}
           </Streamdown>
         </div>
@@ -307,6 +474,16 @@ function PartView({
     }
     case "step-start":
       return null;
+    case "data-webhook-run": {
+      const runId = webhookRunId(part);
+      if (!runId) return null;
+      return (
+        <Link to="/chats/$conversationId" params={{ conversationId: runId }} className="inline-flex items-center gap-1.5 self-start text-[13px]">
+          <Icon.Webhooks size={14} />
+          Open webhook run
+        </Link>
+      );
+    }
     case "data-botyard-status":
     case "data-botyard-note": {
       const d = botyardDataPart(part);
@@ -323,17 +500,26 @@ function PartView({
     default: {
       const view = toToolView(part);
       if (!view) return null; // data-* and future part types are not shown.
-      if (view.approval && (view.state === "approval-requested" || view.state === "approval-responded")) {
-        return (
-          <ApprovalCard
-            view={view}
-            botName={botName}
-            computerName={ctx.computerName}
-            onRespond={(ok) => (onApproval ? onApproval(view, ok) : Promise.reject(new Error("Approvals aren't available here.")))}
-          />
-        );
-      }
-      return <ToolCall view={view} ctx={ctx} />;
+      if (!view.approval) return <ToolCall view={view} ctx={ctx} />;
+      const deciding = view.state === "approval-requested" || view.state === "approval-responded";
+      // The anchor stays for the call's whole life, so keyboard focus survives the card becoming the finished call.
+      return (
+        <ApprovalAnchor label={`Approval for ${view.title ?? view.name}`} resolved={!deciding}>
+          {deciding ? (
+            <ApprovalCard
+              view={view}
+              botName={botName}
+              computerName={ctx.computerName}
+              source={awaitingApproval?.source}
+              expiresAt={awaitingApproval?.expiresAt}
+              blockedReason={ctx.bot?.archived ? `Restore ${ctx.bot.name} to answer this.` : ctx.approvalsBlocked}
+              onRespond={(ok) => (onApproval ? onApproval(view, ok) : Promise.reject(new Error("Approvals aren't available here.")))}
+            />
+          ) : (
+            <ToolCall view={view} ctx={ctx} />
+          )}
+        </ApprovalAnchor>
+      );
     }
   }
 }

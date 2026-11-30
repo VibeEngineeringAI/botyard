@@ -5,12 +5,18 @@ metadata:
   name: {{ $fullname }}-test
   labels:
     {{- include "botyard.labels" . | nindent 4 }}
+    # Lets the web NetworkPolicy admit the test.
+    app.kubernetes.io/component: test
   annotations:
     helm.sh/hook: test
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 spec:
   restartPolicy: Never
   automountServiceAccountToken: false
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   securityContext:
     runAsNonRoot: true
     runAsUser: 101
@@ -20,6 +26,7 @@ spec:
     - name: check
       # The web image already has a shell and wget; no extra image to pull.
       image: {{ include "botyard.webImage" . | quote }}
+      imagePullPolicy: {{ .Values.image.web.pullPolicy }}
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
@@ -27,9 +34,21 @@ spec:
           drop: ["ALL"]
       command:
         - sh
-        - -ec
+        - -c
+        # Each check fails the test on its own. No pipes: sh has no pipefail, so a failed
+        # request piped into grep, or a check inside an && list, would not stop the script.
         - |
           base=http://{{ $fullname }}:{{ .Values.service.port }}
-          echo "web client:"; wget -q -O - "$base/" | grep -q "<div id=\"root\"" && echo "  ok"
-          echo "API through the web pod:"; wget -q -O - "$base/api/health" | grep -q '"ok":true' && echo "  ok"
-          echo "sign-in settings:"; wget -q -O - "$base/api/auth/config" | grep -q '"local"' && echo "  ok"
+          check() {
+            if ! body=$(wget -q -T 10 -O - "$base$2"); then
+              echo "$1: FAILED, request to $2 failed"; exit 1
+            fi
+            case $body in
+              *"$3"*) echo "$1: ok" ;;
+              *) echo "$1: FAILED, $2 did not contain $3"; exit 1 ;;
+            esac
+          }
+          check "web client" / '<div id="root"'
+          check "API through the web pod" /api/health '"ok":true'
+          check "sign-in settings" /api/auth/config '"local"'
+          echo "all checks passed"

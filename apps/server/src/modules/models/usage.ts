@@ -12,23 +12,35 @@
  * marker makes counting a decision idempotent: the live path, the first fill
  * from decisions stored before this existed, and the periodic check that finds
  * decisions stored but not counted (a process died between the two writes) all
- * call `count` and none can count a call twice. The marker expires with the
- * decision, the only thing that could offer the call again.
+ * call `count` and none can count a call twice. The marker expires when the
+ * stored decision does, the only thing that could offer the call again, so a
+ * later change to the retention setting cannot let a call be counted twice.
+ *
+ * The marker also keeps what that transaction booked (`booked`): the call's
+ * exact share of the totals. Counting never prices a call: one stored without
+ * a cost is booked as unpriced (its cost unknown), whatever the model costs
+ * today. Markers written before this hold only `at`; an older version priced
+ * such calls when it counted them, so what they booked is not recoverable.
  *
  * Three grains because the page reads three kinds of range: a day by hour, a
  * month or quarter by day, a year by month. Each reads documents of its own
  * grain, so a year is twelve small queries rather than every day of it.
  */
 import {
+  assertTransact,
+  MAX_TRANSACT_OPS,
+  callPrice,
   ConditionFailedError,
   idTime,
   keys,
   TaskKind,
+  tokenCharge,
   USAGE_BUCKETS,
   USAGE_DIMENSIONS,
   type Conversation,
-  type Doc,
-  type Provider,
+  type ListPrice,
+  type Condition,
+  type ModelProfile,
   type RoutingDecision,
   type TransactOp,
   type UsageBucket,
@@ -40,6 +52,7 @@ import {
 } from "@botyard/core";
 import { HttpError, type AppContext } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
+import { providersFor } from "../bots/provider-store.ts";
 
 const DAY = 86_400_000;
 /** Hourly figures are kept for the last week; older days keep their day and month figures. */
@@ -55,7 +68,7 @@ const COUNT_ATTEMPTS = 12;
 
 const FIELDS = ["requests", "failed", "inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens", "costNano", "estimatedNano", "unpricedRequests", "unpricedTokens"] as const;
 /** Counters as stored: whole numbers, zero fields left out. */
-type Tally = Partial<Record<(typeof FIELDS)[number], number>>;
+export type Tally = Partial<Record<(typeof FIELDS)[number], number>>;
 
 interface CellKey {
   /** UTC hour 0..23; only in the hourly documents. */
@@ -76,6 +89,13 @@ interface SubjectDoc {
   total: Tally;
   days: Record<string, Tally>;
 }
+/** The `seen#` marker. `booked` is absent on markers written before it was kept. */
+interface Marker {
+  at: number;
+  booked?: Tally;
+}
+/** What the totals hold for a call: its booked share, "unrecorded" when it was counted before shares were kept. Absent: not counted yet. */
+export type Booked = Tally | "unrecorded";
 interface State {
   since: number;
   checkedThrough: number;
@@ -86,7 +106,7 @@ const dateOf = (day: number) => new Date(day * DAY).toISOString().slice(0, 10);
 const whole = (value: number | undefined) => (value !== undefined && Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0);
 const bad = (message: string) => new HttpError(400, "invalid_request", message);
 
-function plus(a: Tally, b: Tally): Tally {
+export function plus(a: Tally, b: Tally): Tally {
   const sum: Tally = {};
   for (const field of FIELDS) {
     const value = (a[field] ?? 0) + (b[field] ?? 0);
@@ -95,7 +115,7 @@ function plus(a: Tally, b: Tally): Tally {
   return sum;
 }
 
-function counters(tally: Tally): UsageCounters {
+export function counters(tally: Tally): UsageCounters {
   return {
     requests: tally.requests ?? 0,
     failed: tally.failed ?? 0,
@@ -186,8 +206,51 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
     return undefined;
   });
 
-  /** OpenRouter reports what a call cost. Every other kind of provider is charged from the profile's price list. */
-  const reportsCost = remembered(ctx, async (providerId) => (await ctx.docs.get<Provider>(keys.workspace, keys.provider(providerId)))?.data.kind === "openrouter");
+  const providerKind = async (providerId: string) => (await providersFor(ctx)).kindOf(providerId);
+  // Read each time, not remembered: a profile can be given another model or price at any moment,
+  // and a call is counted once, at whatever this returns.
+  const profileOf = async (profileId: string) => (await ctx.docs.get<ModelProfile>(keys.workspace, keys.modelProfile(profileId)))?.data;
+
+  /**
+   * The price a call to this model is charged at when the provider reported no
+   * cost: its profile's own, else the published one. A profile that has since
+   * been pointed at another model does not price it.
+   */
+  async function priceOf(chosen: RoutingDecision["chosen"]): Promise<ListPrice | undefined> {
+    const profile = chosen.profileId ? await profileOf(chosen.profileId) : undefined;
+    // The provider is only read when the profile does not settle the price.
+    return callPrice(chosen, profile, undefined) ?? callPrice(chosen, undefined, await providerKind(chosen.provider));
+  }
+
+  /**
+   * The decision with an estimated cost, where the provider reported none and
+   * the model has a price. Only for a call being recorded as it ends: the price
+   * is the one in force when the call was made, and it is stored with the call,
+   * marked as an estimate, so nothing works it out again later. A decision
+   * already stored is never passed here: today's price need not be the one its
+   * call was made at.
+   */
+  async function priced(decision: RoutingDecision): Promise<RoutingDecision> {
+    const input = decision.inputTokens ?? 0;
+    const output = decision.outputTokens ?? 0;
+    if (decision.costUsd !== undefined || input + output <= 0) return decision;
+    const found = await priceOf(decision.chosen);
+    if (!found) return decision;
+    const costUsd = tokenCharge(found, { input, cacheRead: decision.cacheReadTokens ?? 0, cacheWrite: decision.cacheWriteTokens ?? 0, output });
+    return { ...decision, costUsd, costEstimated: true };
+  }
+
+  /**
+   * The decision saying whether its cost is an estimate. Decisions written
+   * before `costEstimated` existed carry a cost without saying where it came
+   * from: OpenRouter reports what a call cost, every other kind of provider is
+   * charged from a price list. Never prices a call: a stored call with no cost
+   * keeps none, as the totals counted it.
+   */
+  async function marked(decision: RoutingDecision): Promise<RoutingDecision> {
+    if (decision.costUsd === undefined || decision.costEstimated !== undefined) return decision;
+    return { ...decision, costEstimated: (await providerKind(decision.chosen.provider)) !== "openrouter" };
+  }
 
   /** The decision with the person it is counted for filled in, when nobody asked for the call directly. */
   async function attributed(decision: RoutingDecision): Promise<RoutingDecision> {
@@ -196,11 +259,111 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
     return ownerId ? { ...decision, ownerId } : decision;
   }
 
+  type Contribution = {
+    marker: string;
+    at: number;
+    /** When the marker expires: with the stored decision. Absent: never, like a decision stored without an expiry. */
+    expiresAt?: number;
+    day: string;
+    delta: Tally;
+    owner: Pick<CellDoc, "userId" | "botId">;
+    cells: { sk: string; key: CellKey; expiresAt?: number }[];
+    subjects: string[];
+    resolve: (added: boolean) => void;
+    reject: (error: unknown) => void;
+  };
+  const queues = new Map<string, Contribution[]>();
+
+  async function commit(pk: string, batch: Contribution[]) {
+    try {
+      for (let attempt = 1; batch.length; attempt++) {
+        const cellKeys = new Set(batch.flatMap(item => item.cells.map(cell => cell.sk)));
+        const subjectKeys = new Set(batch.flatMap(item => item.subjects));
+        const cells = new Map<string, CellDoc>();
+        const subjects = new Map<string, SubjectDoc>();
+        const conditions = new Map<string, Condition>();
+        async function read<T>(sk: string, into: Map<string, T>) {
+          const doc = await ctx.docs.get<T>(pk, sk);
+          conditions.set(sk, doc ? { version: doc.version } : "absent");
+          if (doc) into.set(sk, doc.data);
+        }
+        await Promise.all([...Array.from(cellKeys, sk => read(sk, cells)), ...Array.from(subjectKeys, sk => read(sk, subjects))]);
+        const puts = new Map<string, TransactOp>();
+        for (const item of batch) {
+          const marker: Marker = { at: item.at, booked: item.delta };
+          puts.set(item.marker, { type: "put", sk: item.marker, data: marker, condition: "absent", ...(item.expiresAt !== undefined && { expiresAt: item.expiresAt }) });
+          for (const { sk, key, expiresAt } of item.cells) {
+            const data = withCell(cells.get(sk), item.owner, key, item.delta);
+            cells.set(sk, data);
+            puts.set(sk, { type: "put", sk, data, condition: conditions.get(sk)!, ...(expiresAt !== undefined && { expiresAt }) });
+          }
+          for (const sk of item.subjects) {
+            const data = withDay(subjects.get(sk), item.day, item.delta);
+            subjects.set(sk, data);
+            puts.set(sk, { type: "put", sk, data, condition: conditions.get(sk)! });
+          }
+        }
+        const ops = [...puts.values()];
+        try {
+          assertTransact(ops);
+        } catch (error) {
+          // Existing cells can be large. Split before sending any oversized write,
+          // isolating a single invalid contribution from its neighbours.
+          if (batch.length === 1) throw error;
+          const half = Math.floor(batch.length / 2);
+          await commit(pk, batch.slice(0, half));
+          await commit(pk, batch.slice(half));
+          return;
+        }
+        try {
+          await ctx.docs.transact(pk, ops);
+          for (const item of batch) item.resolve(true);
+          return;
+        } catch (error) {
+          if (!(error instanceof ConditionFailedError)) throw error;
+          const markers = await Promise.all(batch.map(item => ctx.docs.get(pk, item.marker)));
+          batch = batch.filter((item, i) => {
+            if (!markers[i]) return true;
+            item.resolve(false);
+            return false;
+          });
+          if (attempt >= COUNT_ATTEMPTS) throw error;
+          if (batch.length) await new Promise(resolve => setTimeout(resolve, Math.min(250, 4 * 2 ** attempt) * Math.random()));
+        }
+      }
+    } catch (error) {
+      for (const item of batch) item.reject(error);
+    }
+  }
+
+  async function flush(pk: string, pending: Contribution[]) {
+    while (pending.length) {
+      const keys = new Set<string>();
+      let size = 0;
+      for (const item of pending) {
+        // A repeated id needs its own result: its marker will already exist
+        // if the preceding batch commits.
+        if (keys.has(item.marker)) break;
+        keys.add(item.marker);
+        for (const cell of item.cells) keys.add(cell.sk);
+        for (const subject of item.subjects) keys.add(subject);
+        if (keys.size > MAX_TRANSACT_OPS) break;
+        size++;
+      }
+      await commit(pk, pending.splice(0, size));
+    }
+    queues.delete(pk);
+  }
+
   /**
    * Adds a stored decision to the totals. Resolves false when it was already
    * counted. Safe to call for the same decision from any number of processes.
+   * `sourceExpiresAt` is when the stored decision expires (null: never); left
+   * out, it is assumed to expire after the current retention.
    */
-  async function count(decision: RoutingDecision): Promise<boolean> {
+  async function count(stored: RoutingDecision, sourceExpiresAt?: number | null): Promise<boolean> {
+    // Never priced here: a stored call without a cost is counted as unpriced, not at today's price.
+    const decision = await marked(stored);
     const at = idTime(decision.id);
     const iso = new Date(at).toISOString();
     const day = iso.slice(8, 10);
@@ -208,9 +371,7 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
     const userId = decision.userId ?? decision.ownerId;
     const owner = { ...(userId ? { userId } : {}), botId: decision.botId };
     const key: CellKey = { task: decision.task, provider: decision.chosen.provider, model: decision.chosen.model };
-    // Decisions written before the flag existed carry a cost without saying where it came from.
-    const estimated = decision.costUsd !== undefined && (decision.costEstimated ?? !(await reportsCost(decision.chosen.provider)));
-    const delta = tallyOf(decision, estimated);
+    const delta = tallyOf(decision, decision.costEstimated === true);
     const marker = keys.usageCounted(day, decision.id);
     const hoursExpire = (dayOf(at) + 1 + HOURLY_DAYS) * DAY;
 
@@ -221,34 +382,18 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
     ];
     const subjectTargets = [keys.usageBot(decision.botId), ...(userId ? [keys.usageUser(userId)] : [])];
 
-    for (let attempt = 1; ; attempt++) {
-      const [cellDocs, subjectDocs] = await Promise.all([
-        Promise.all(cellTargets.map((target) => ctx.docs.get<CellDoc>(pk, target.sk))),
-        Promise.all(subjectTargets.map((sk) => ctx.docs.get<SubjectDoc>(pk, sk))),
-      ]);
-      const unchanged = (doc: Doc | null) => (doc ? { version: doc.version } : ("absent" as const));
-      const ops: TransactOp[] = [
-        { type: "put", sk: marker, data: { at: decision.at }, condition: "absent", expiresAt: decision.at + retentionDays * DAY },
-        ...cellTargets.map((target, index): TransactOp => ({
-          type: "put",
-          sk: target.sk,
-          data: withCell(cellDocs[index]?.data, owner, target.key, delta),
-          condition: unchanged(cellDocs[index]!),
-          ...("expiresAt" in target ? { expiresAt: target.expiresAt } : {}),
-        })),
-        ...subjectTargets.map((sk, index): TransactOp => ({ type: "put", sk, data: withDay(subjectDocs[index]?.data, day, delta), condition: unchanged(subjectDocs[index]!) })),
-      ];
-      try {
-        await ctx.docs.transact(pk, ops);
-        return true;
-      } catch (error) {
-        if (!(error instanceof ConditionFailedError)) throw error;
-        // Either someone counted this decision, or another call changed one of the totals first.
-        if (await ctx.docs.get(pk, marker)) return false;
-        if (attempt >= COUNT_ATTEMPTS) throw error;
-        await new Promise((resolve) => setTimeout(resolve, Math.min(250, 4 * 2 ** attempt) * Math.random()));
+    return new Promise<boolean>((resolve, reject) => {
+      let pending = queues.get(pk);
+      if (!pending) {
+        const queue: Contribution[] = [];
+        queues.set(pk, queue);
+        pending = queue;
+        // Coalesce this turn's arrivals and those received during each commit.
+        setImmediate(() => { void flush(pk, queue); });
       }
-    }
+      const expiresAt = sourceExpiresAt === undefined ? decision.at + retentionDays * DAY : sourceExpiresAt ?? undefined;
+      pending.push({ marker, at: decision.at, ...(expiresAt !== undefined && { expiresAt }), day, delta, owner, cells: cellTargets, subjects: subjectTargets, resolve, reject });
+    });
   }
 
   /** Counts every stored decision of these UTC days that is not in the totals yet. Returns how many it added. */
@@ -264,7 +409,7 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
         const page = await ctx.docs.query<RoutingDecision>(keys.routingDay(date), { prefix: keys.routingDecision(""), limit: 1000, ...(cursor ? { cursor } : {}) });
         for (const doc of page.items) {
           if (seen.has(keys.usageCounted(dd, doc.data.id)) || stopped) continue;
-          if (await count(await attributed(doc.data))) added++;
+          if (await count(await attributed(doc.data), doc.expiresAt ?? null)) added++;
         }
         cursor = page.cursor;
       } while (cursor && !stopped);
@@ -317,6 +462,29 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
       clearInterval(timer);
     });
     run();
+  }
+
+  /**
+   * What the totals booked for these calls, by decision id. Reads each UTC
+   * day's markers once, so it suits many calls of a few days.
+   */
+  async function booked(decisions: readonly RoutingDecision[]): Promise<Map<string, Booked>> {
+    const wanted = new Map<string, Set<string>>();
+    for (const d of decisions) {
+      const date = new Date(idTime(d.id)).toISOString().slice(0, 10);
+      const ids = wanted.get(date) ?? new Set<string>();
+      ids.add(d.id);
+      wanted.set(date, ids);
+    }
+    const found = new Map<string, Booked>();
+    await Promise.all(Array.from(wanted, async ([date, ids]) => {
+      const prefix = keys.usageCounted(date.slice(8), "");
+      for (const doc of await queryAll<Marker>(ctx.docs, keys.usageMonth(date.slice(0, 7)), { prefix, limit: 1000 })) {
+        const id = doc.sk.slice(prefix.length);
+        if (ids.has(id)) found.set(id, doc.data.booked ?? "unrecorded");
+      }
+    }));
+    return found;
   }
 
   async function entries(fromDay: number, toDay: number, bucket: UsageBucket): Promise<Entry[]> {
@@ -415,5 +583,5 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
     };
   }
 
-  return { attributed, count, check, checkRecent, start, report, subject };
+  return { attributed, priced, marked, booked, count, check, checkRecent, start, report, subject };
 }

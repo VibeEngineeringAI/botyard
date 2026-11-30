@@ -5,7 +5,9 @@ import { describeDocumentStore, describeObjectStore } from "@botyard/core/testin
 import { AzureBlobObjectStore, CosmosDocumentStore } from "./index.ts";
 
 describe.skipIf(process.env.BOTYARD_TEST_AZURE !== "1")("Azure emulators", () => {
-  const endpoint = "https://localhost:18020";
+  // scripts/emulators.sh serves these ports; the variables point the suite at emulators started elsewhere.
+  const endpoint = process.env.BOTYARD_TEST_AZURE_COSMOS_ENDPOINT ?? "https://localhost:18020";
+  const blobEndpoint = process.env.BOTYARD_TEST_AZURE_BLOB_ENDPOINT ?? "http://127.0.0.1:18021/devstoreaccount1";
   const key = "C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==";
   const docs = (now = Date.now) =>
     new CosmosDocumentStore({
@@ -19,7 +21,7 @@ describe.skipIf(process.env.BOTYARD_TEST_AZURE !== "1")("Azure emulators", () =>
   describe("Cosmos", () => {
     const roots = getCACertificates();
     beforeAll(() => {
-      const pem = execFileSync("openssl", ["s_client", "-connect", "127.0.0.1:18020", "-showcerts"], {
+      const pem = execFileSync("openssl", ["s_client", "-connect", `127.0.0.1:${new URL(endpoint).port}`, "-showcerts"], {
         input: "",
         encoding: "utf8",
         stdio: ["pipe", "pipe", "ignore"],
@@ -91,12 +93,26 @@ describe.skipIf(process.env.BOTYARD_TEST_AZURE !== "1")("Azure emulators", () =>
   const blobs = (now = Date.now) =>
     new AzureBlobObjectStore({
       container: "botyard",
-      connectionString: `DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=${accountKey};BlobEndpoint=http://127.0.0.1:18021/devstoreaccount1`,
+      connectionString: `DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=${accountKey};BlobEndpoint=${blobEndpoint}`,
       prefix: "suite/",
       createIfMissing: true,
       now,
     });
   describeObjectStore("Azurite", async ({ now }) => blobs(now));
+  it("reads nothing from a range the service refuses with 416", async () => {
+    // Azurite answers a start at the end of a blob with an empty 206 where Azure answers 416;
+    // a bounded range of an empty blob is refused by both.
+    const store = blobs();
+    const key = crypto.randomUUID();
+    const written = await store.put(key, new Uint8Array(0));
+    try {
+      const got = await store.get(key, { range: { start: 0, end: 5 } });
+      expect(got).toMatchObject({ key, size: 0, etag: written.etag });
+      expect((await got!.bytes()).byteLength).toBe(0);
+    } finally {
+      await store.delete(key);
+    }
+  });
   it("returns identical metadata and etags through put, head and list", async () => {
     const store = blobs();
     const key = crypto.randomUUID();
