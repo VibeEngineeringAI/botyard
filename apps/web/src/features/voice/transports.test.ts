@@ -357,8 +357,35 @@ describe("openaiWebRtcTransport", () => {
       { type: "response.create" },
     ]);
 
-    // Benign cancel error ignored; real error surfaced
+    // Tool result arriving while response.created is still active queues response.create until response.done
+    pc.channel!.sent = [];
+    pc.channel!.simulateMessage({ type: "response.created", response: { id: "resp_1" } });
+    pc.channel!.simulateMessage({
+      type: "response.function_call_arguments.done",
+      call_id: "call_fast",
+      name: "memory_list",
+      arguments: "{}",
+    });
+    transport.sendToolResult("call_fast", "ok");
+    expect(pc.channel!.sent.map((s) => JSON.parse(s))).toEqual([
+      { type: "conversation.item.create", item: { type: "function_call_output", call_id: "call_fast", output: "ok" } },
+    ]);
+    pc.channel!.simulateMessage({ type: "response.done" });
+    expect(pc.channel!.sent.map((s) => JSON.parse(s))).toEqual([
+      { type: "conversation.item.create", item: { type: "function_call_output", call_id: "call_fast", output: "ok" } },
+      { type: "response.create" },
+    ]);
+    pc.channel!.simulateMessage({ type: "response.done" });
+
+    // Benign cancel & active-response race errors ignored; real error surfaced
     pc.channel!.simulateMessage({ type: "error", error: { code: "response_cancel_not_active", message: "No active response" } });
+    pc.channel!.simulateMessage({
+      type: "error",
+      error: {
+        code: "conversation_already_has_active_response",
+        message: "Conversation already has an active response in progress: resp_123.",
+      },
+    });
     expect(callbacks.onError).not.toHaveBeenCalled();
     pc.channel!.simulateMessage({ type: "error", error: { code: "rate_limit", message: "Rate limit reached." } });
     expect(callbacks.onError).toHaveBeenCalledWith("Rate limit reached.");

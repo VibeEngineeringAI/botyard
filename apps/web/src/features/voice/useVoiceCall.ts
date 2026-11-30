@@ -273,6 +273,10 @@ export function useVoiceCall({ conversationId, botId, enabled = true }: UseVoice
         onStateChange: (next) => {
           if (!isCurrent()) return;
           setCallState(next);
+          // Clear any transient warning once the live call recovers cleanly.
+          if (next === "speaking" || next === "listening") {
+            setError(null);
+          }
         },
         onUserTranscript: (event) => {
           if (!isCurrent()) return;

@@ -94,6 +94,7 @@ export function VoiceCallPanel({
   onClose,
 }: VoiceCallPanelProps) {
   const [simText, setSimText] = useState("");
+  const captionRef = useRef<HTMLDivElement | null>(null);
   const roomy = useMediaQuery(BREAKPOINTS.shell);
   const activeBot = bots.find((b) => b.id === (voice.session?.botId ?? selectedBotId)) ?? bots[0];
   const isLive = voice.active;
@@ -101,6 +102,12 @@ export function VoiceCallPanel({
   const badge = statusDisplay(voice.callState, voice.activeTool, voice.muted);
   const voicePresets = voice.status?.voices ?? [];
   const effectiveVoice = voice.selectedVoice || voice.status?.voice || "";
+
+  // Auto-scroll live captions to the newest words as the bot speaks.
+  useEffect(() => {
+    const el = captionRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [voice.liveCaption?.text]);
 
   const handleSimulateSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -168,7 +175,7 @@ export function VoiceCallPanel({
           )}
         </div>
 
-        {/* Desktop live controls (on mobile, a dedicated ≥44px thumb row renders below) */}
+        {/* Desktop live controls; on mobile keep an immediate top-right End/Close button alongside the bottom thumb row */}
         {isLive ? (
           roomy ? (
             <div className="flex shrink-0 items-center gap-1.5">
@@ -196,11 +203,22 @@ export function VoiceCallPanel({
                 variant="danger"
                 icon={<Icon.PhoneOff size={14} />}
                 onClick={handleEndCall}
+                className="!border-danger !bg-danger !text-white hover:opacity-90"
               >
                 End call
               </Button>
             </div>
-          ) : null
+          ) : (
+            <IconButton
+              size="sm"
+              label="End and close voice call"
+              title="End voice call"
+              onClick={handleEndCall}
+              className="shrink-0"
+            >
+              <Icon.Close size={16} />
+            </IconButton>
+          )
         ) : (
           <div className="flex shrink-0 items-center gap-1.5">
             {!isUnavailable && !voice.statusError && activeBot && (
@@ -312,10 +330,17 @@ export function VoiceCallPanel({
         <div role="alert" className="flex flex-wrap items-center gap-2 rounded-control border border-danger px-3 py-2 text-[13px]">
           <Icon.Alert size={15} className="shrink-0 text-danger" />
           <span className="min-w-0 flex-1">{voice.error}</span>
-          {!isUnavailable && activeBot && (
-            <Button size="sm" variant="secondary" onClick={() => handleStartCall()}>
-              Try again
+          {isLive ? (
+            <Button size="sm" variant="secondary" onClick={voice.clearError}>
+              Dismiss
             </Button>
+          ) : (
+            !isUnavailable &&
+            activeBot && (
+              <Button size="sm" variant="secondary" onClick={() => handleStartCall()}>
+                Try again
+              </Button>
+            )
           )}
         </div>
       )}
@@ -328,23 +353,24 @@ export function VoiceCallPanel({
         </div>
       )}
 
-      {/* Live caption strip (scroll-bounded, quiet aria-live while streaming) */}
+      {/* Live caption strip (full-width text, auto-scrolled to latest words) */}
       {voice.liveCaption && (
         <div
+          ref={captionRef}
           aria-live={voice.liveCaption.final ? "polite" : "off"}
-          className="flex max-h-24 items-baseline gap-2 overflow-y-auto rounded-control bg-sunken px-3 py-2 text-[13px]"
+          className="flex max-h-24 flex-col gap-0.5 overflow-y-auto rounded-control bg-sunken px-3 py-2 text-[13px]"
         >
-          <span className="shrink-0 text-[11px] font-semibold uppercase tracking-wide text-subtle">
+          <span className="text-[11px] font-semibold uppercase tracking-wide text-subtle">
             {voice.liveCaption.role === "user" ? "You" : activeBot?.name ?? "Bot"}
           </span>
-          <span
+          <p
             className={cn(
-              "min-w-0 flex-1 break-words",
+              "m-0 break-words leading-snug",
               voice.liveCaption.final ? "text-subtle" : "text-ink",
             )}
           >
             {voice.liveCaption.text}
-          </span>
+          </p>
         </div>
       )}
 
@@ -393,9 +419,9 @@ export function VoiceCallPanel({
             aria-label="End call"
             icon={<Icon.PhoneOff size={15} />}
             onClick={handleEndCall}
-            className="h-11 justify-center"
+            className="h-11 justify-center !border-danger !bg-danger !text-white hover:opacity-90"
           >
-            End
+            End call
           </Button>
         </div>
       )}
@@ -499,8 +525,10 @@ function VoiceWaveform({
   const barRefs = useRef<Array<HTMLSpanElement | null>>([]);
 
   useEffect(() => {
+    let realSignalAt = 0;
     const applyLevel = (raw: number) => {
       const effective = muted && state === "listening" ? 0 : raw;
+      if (effective > 0.03) realSignalAt = Date.now();
       for (let i = 0; i < BAR_WEIGHTS.length; i++) {
         const bar = barRefs.current[i];
         if (!bar) continue;
@@ -514,7 +542,32 @@ function VoiceWaveform({
       applyLevel(0);
       return;
     }
-    return subscribeAudioLevel(applyLevel);
+    const unsub = subscribeAudioLevel(applyLevel);
+
+    // WebKit/iOS Safari often reports zeros from AnalyserNode on remote WebRTC
+    // MediaStreams; gently animate the speaking bars when no live RMS arrives.
+    const reduced = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    let phase = 0;
+    const fallbackTimer =
+      state === "speaking" && !reduced
+        ? setInterval(() => {
+            if (Date.now() - realSignalAt < 400) return;
+            phase += 0.55;
+            for (let i = 0; i < BAR_WEIGHTS.length; i++) {
+              const bar = barRefs.current[i];
+              if (!bar) continue;
+              const wave = 0.45 + 0.45 * Math.sin(phase + i * 0.9);
+              const scale = Math.max(0.22, Math.min(1, 0.2 + wave * 0.75 * BAR_WEIGHTS[i]!));
+              bar.style.transform = `scaleY(${scale.toFixed(3)})`;
+              bar.style.opacity = "1";
+            }
+          }, 110)
+        : null;
+
+    return () => {
+      unsub();
+      if (fallbackTimer) clearInterval(fallbackTimer);
+    };
   }, [muted, state, subscribeAudioLevel]);
 
   const useBotColor = state === "speaking" && Boolean(botColor);

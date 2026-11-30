@@ -30,6 +30,8 @@ export function createXaiRealtimeWsTransport(connection: XaiRealtimeConnection, 
   let onSessionReady: (() => void) | null = null;
   let pendingToolCalls = 0;
   let activeResponseId: string | null = null;
+  let responseActive = false;
+  let pendingResponseCreate = false;
   let dropAudioAfterInterrupt = false;
   const cancelledResponses = new Set<string>();
   let turnSeq = 0;
@@ -42,6 +44,16 @@ export function createXaiRealtimeWsTransport(connection: XaiRealtimeConnection, 
   const sendJson = (payload: Record<string, unknown>) => {
     if (!ws || ws.readyState !== WebSocket.OPEN || closed) return;
     ws.send(JSON.stringify(payload));
+  };
+
+  const requestResponseCreate = () => {
+    if (responseActive) {
+      pendingResponseCreate = true;
+      return;
+    }
+    pendingResponseCreate = false;
+    responseActive = true;
+    sendJson({ type: "response.create" });
   };
 
   const cleanup = (notifyClose: boolean) => {
@@ -176,6 +188,7 @@ export function createXaiRealtimeWsTransport(connection: XaiRealtimeConnection, 
         const resp = event.response as { id?: unknown } | undefined;
         const id = asString(resp?.id) ?? asString(event.response_id);
         if (id) activeResponseId = id;
+        responseActive = true;
         dropAudioAfterInterrupt = false;
         break;
       }
@@ -240,6 +253,11 @@ export function createXaiRealtimeWsTransport(connection: XaiRealtimeConnection, 
           activeResponseId = null;
           dropAudioAfterInterrupt = false;
         }
+        responseActive = false;
+        if (pendingResponseCreate && pendingToolCalls === 0) {
+          requestResponseCreate();
+          break;
+        }
         if (pendingToolCalls === 0 && !playback?.isPlaying) {
           callbacks.onStateChange("listening");
         }
@@ -258,9 +276,17 @@ export function createXaiRealtimeWsTransport(connection: XaiRealtimeConnection, 
       case "error": {
         const errObj = event.error as { code?: unknown; message?: unknown } | undefined;
         const code = asString(errObj?.code);
+        const rawMessage = asString(errObj?.message) ?? asString(event.message);
         if (code === "response_cancel_not_active") break;
-        const message = asString(errObj?.message) ?? asString(event.message) ?? "The live voice session reported an error.";
-        callbacks.onError(message);
+        if (
+          code === "conversation_already_has_active_response" ||
+          (rawMessage && /already has an active response/i.test(rawMessage))
+        ) {
+          responseActive = true;
+          pendingResponseCreate = true;
+          break;
+        }
+        callbacks.onError(rawMessage ?? "The live voice session reported an error.");
         break;
       }
       default:
@@ -364,6 +390,8 @@ export function createXaiRealtimeWsTransport(connection: XaiRealtimeConnection, 
 
     interrupt() {
       if (activeResponseId) cancelledResponses.add(activeResponseId);
+      responseActive = false;
+      pendingResponseCreate = false;
       dropAudioAfterInterrupt = true;
       assistantBuffers.clear();
       playback?.flush();
@@ -382,7 +410,7 @@ export function createXaiRealtimeWsTransport(connection: XaiRealtimeConnection, 
         },
       });
       if (pendingToolCalls === 0) {
-        sendJson({ type: "response.create" });
+        requestResponseCreate();
       }
     },
 
@@ -397,7 +425,7 @@ export function createXaiRealtimeWsTransport(connection: XaiRealtimeConnection, 
           content: [{ type: "input_text", text: trimmed }],
         },
       });
-      sendJson({ type: "response.create" });
+      requestResponseCreate();
     },
 
     disconnect() {

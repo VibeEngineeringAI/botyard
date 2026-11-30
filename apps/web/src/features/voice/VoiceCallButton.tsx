@@ -23,9 +23,11 @@ export function VoiceCallButton({
 }: VoiceCallButtonProps) {
   const isLive = callState !== "idle" && callState !== "error";
   const isSpeaking = callState === "speaking";
-  const label = isLive ? "Voice call active" : panelOpen ? "Close voice call panel" : "Start voice call";
+  const label = isLive ? (panelOpen ? "End voice call" : "Show active voice call") : panelOpen ? "Close voice call panel" : "Start voice call";
   const title = isLive
-    ? "Voice call active"
+    ? panelOpen
+      ? "End voice call"
+      : "Show active voice call"
     : available === false
       ? unavailableReason ?? "Voice calls aren't available"
       : "Start voice call";

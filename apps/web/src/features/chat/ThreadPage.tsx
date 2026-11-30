@@ -236,10 +236,15 @@ function Thread({
     botId: activeVoiceBotId || undefined,
     enabled: voiceEligible,
   });
-  // Direct chats start a live call in 1 tap (Grok-style); group chats open the picker chips first.
+  // Direct chats start a live call in 1 tap (Grok-style); tapping again while open ends the call.
   const handleVoiceTrigger = () => {
     if (voice.active) {
-      setVoicePanelOpen(true);
+      if (voicePanelOpen) {
+        void voice.endCall();
+        setVoicePanelOpen(false);
+      } else {
+        setVoicePanelOpen(true);
+      }
       return;
     }
     if (!isGroup && voiceBots.length === 1) {
@@ -581,11 +586,11 @@ function Thread({
                   voiceEligible ? (
                     <button
                       type="button"
-                      aria-label={voice.active ? "Voice call active" : "Talk by voice"}
+                      aria-label={voice.active ? "End voice call" : "Talk by voice"}
                       aria-pressed={voice.active || voicePanelOpen}
                       title={
                         voice.active
-                          ? "Voice call active"
+                          ? "End voice call"
                           : voice.status?.available === false
                             ? (voice.status.reason ?? "Voice calls aren't available")
                             : "Talk by voice"
@@ -594,14 +599,12 @@ function Thread({
                       className={cn(
                         "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border p-0 transition-colors touch-target",
                         voice.active
-                          ? voice.callState === "speaking"
-                            ? "border-accent bg-sunken text-accent"
-                            : "border-ready bg-sunken text-ready"
+                          ? "border-danger bg-danger text-white hover:opacity-90"
                           : "border-transparent bg-transparent text-subtle hover:bg-sunken hover:text-ink",
                         !voice.active && voice.status?.available === false && "opacity-60",
                       )}
                     >
-                      <Icon.Mic size={17} />
+                      {voice.active ? <Icon.PhoneOff size={16} /> : <Icon.Mic size={17} />}
                     </button>
                   ) : undefined
                 }
