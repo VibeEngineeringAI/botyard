@@ -493,6 +493,7 @@ export const WebhookInput = WebhookEndpoint.pick({
   target: true,
   enabled: true,
   maxAttempts: true,
+  postToChat: true,
   approvalMode: true,
   approvalTtlSeconds: true,
   approvalTimeoutAction: true,

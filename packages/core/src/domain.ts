@@ -806,6 +806,8 @@ export const WebhookEndpoint = z.object({
   target: WebhookTarget,
   enabled: z.boolean().default(true),
   maxAttempts: z.number().int().min(1).max(10).default(5),
+  /** Post successful bot deliveries to the creator’s direct chat. Omitted means enabled. */
+  postToChat: z.boolean().optional(),
   /** Whether approval-gated tools pause and notify the owner (`pause`, default) or auto-deny (`deny`). */
   approvalMode: ApprovalMode.optional(),
   /** How long a paused approval waits before expiring (seconds). */

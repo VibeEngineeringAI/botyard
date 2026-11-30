@@ -49,6 +49,7 @@ describe("Deliveries", () => {
     const table = await screen.findByRole("table", { name: "Deliveries" });
     const row = (key: string) => within(table).getByText(key).closest("tr")!;
 
+    expect(within(row("key-dup")).getByRole("link", { name: "Open conversation" }).getAttribute("href")).toBe("/chats/conv_9");
     expect(within(row("key-dup")).getByText("Processed")).toBeTruthy();
     expect(within(row("key-dup")).getByText("Duplicate × 2")).toBeTruthy();
     expect(within(row("key-retry")).getByText("Retrying 2/5")).toBeTruthy();

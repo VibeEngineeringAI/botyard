@@ -29,6 +29,7 @@ export interface EndpointDraft {
   ttlSeconds: number;
   maxAttempts: number;
   enabled: boolean;
+  postToChat: boolean;
   approvalMode: ApprovalMode;
   approvalProfile: ApprovalProfile;
   approvalTtlSeconds: number;
@@ -53,6 +54,7 @@ export function draftFrom(e?: PublicWebhookEndpoint): EndpointDraft {
     ttlSeconds: e?.idempotency.ttlSeconds ?? 86_400,
     maxAttempts: e?.maxAttempts ?? 5,
     enabled: e?.enabled ?? true,
+    postToChat: e?.postToChat ?? true,
     approvalMode: e?.approvalMode ?? "pause",
     approvalProfile: e?.approvalProfile ?? "guarded",
     approvalTtlSeconds: e?.approvalTtlSeconds ?? DEFAULT_APPROVAL_TTL_SECONDS,
@@ -84,6 +86,7 @@ export function toInput(d: EndpointDraft, creating: boolean): WebhookInput {
     },
     maxAttempts: d.maxAttempts,
     enabled: d.enabled,
+    ...(d.targetType === "bot" && { postToChat: d.postToChat }),
     approvalMode: d.approvalMode,
     approvalProfile: d.approvalProfile,
     approvalTtlSeconds:

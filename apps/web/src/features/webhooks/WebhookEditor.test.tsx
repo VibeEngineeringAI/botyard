@@ -39,6 +39,17 @@ describe("WebhookEditor", () => {
     await waitFor(() => expect(router.state.location.pathname).toBe("/chats"));
   });
 
+  it("defaults bot results to chat and saves an explicit opt-out", async () => {
+    const hook = { ...endpoint, target: { type: "bot" as const, botId: "b_atlas", promptTemplate: "{{payload}}" } };
+    const api = fakeApi({ ...base, "PATCH /api/webhooks/hook_1": { ...hook, postToChat: false } });
+    renderWithProviders(<WebhookEditor endpoint={hook} />);
+    const toggle = await screen.findByRole("switch", { name: /Post results to the creator/ });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    await userEvent.click(toggle);
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.calls.find(c => c.method === "PATCH")?.body).toMatchObject({ postToChat: false }));
+  });
+
   it("creates an endpoint with the chosen scheme, key source and target", async () => {
     const api = fakeApi({ ...base, "POST /api/webhooks": (r: { body: object }) => ({ ...endpoint, ...r.body, id: "hook_new", secret: "whsec_once" }) });
     const user = userEvent.setup();

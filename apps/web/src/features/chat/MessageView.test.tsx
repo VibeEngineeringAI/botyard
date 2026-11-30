@@ -1,4 +1,4 @@
-import { fireEvent, screen, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { Bot } from "@botyard/core";
@@ -45,6 +45,15 @@ describe("MessageView", () => {
     const card = await screen.findByRole("region", { name: "Juno could not answer" });
     expect(card.textContent).toContain("Try again shortly.");
     expect(within(card).queryByRole("link")).toBeNull();
+  });
+
+  it("links a webhook report to its run inside the app", async () => {
+    const user = userEvent.setup();
+    const { router } = show(botMessage([{ type: "text", text: "Deploy\n\nDone" }, { type: "data-webhook-run", data: { conversationId: "run_1", messageId: "m1" } }]));
+    const link = await screen.findByRole("link", { name: "Open webhook run" });
+    expect(link.getAttribute("href")).toBe("/chats/run_1");
+    await user.click(link);
+    await waitFor(() => expect(router.state.location.pathname).toBe("/chats/run_1"));
   });
 
   it("shows the bot's name, model slug and markdown text", async () => {

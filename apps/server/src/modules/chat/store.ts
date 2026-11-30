@@ -253,7 +253,7 @@ export async function ownerOf(conversation: Participants, load: (id: string) => 
  * Who took part in a deleted conversation (conversation partition), kept for a few minutes so the
  * live event that announces the deletion still reaches them (`conversationVisibleTo`). Nothing they wrote is kept.
  */
-const GONE_SK = "gone#conversation";
+export const GONE_SK = "gone#conversation";
 const GONE_TTL_MS = 5 * 60_000;
 
 /**
@@ -580,9 +580,10 @@ export function preview(text: string): string {
   return flat.length > 200 ? `${flat.slice(0, 199)}…` : flat;
 }
 
-/** Under the turn lock, keep appends ordered even if the previous writer's clock was ahead. */
-export async function nextMessageId(ctx: AppContext, lock: TurnLock, proposed = newId("msg", ctx.now())): Promise<string> {
-  const page = await ctx.docs.query(keys.messages(lock.conversationId), { prefix: MESSAGE_PREFIX, reverse: true, limit: 1 });
+/** Keeps appends ordered even if the previous writer's clock was ahead. */
+export async function nextMessageId(ctx: AppContext, lock: TurnLock | string, proposed = newId("msg", ctx.now())): Promise<string> {
+  const conversationId = typeof lock === "string" ? lock : lock.conversationId;
+  const page = await ctx.docs.query(keys.messages(conversationId), { prefix: MESSAGE_PREFIX, reverse: true, limit: 1 });
   const last = page.items[0]?.sk.slice(MESSAGE_PREFIX.length);
   if (!last || proposed > last || !/^msg_[0-9a-hjkmnp-tv-z]{26}$/.test(last)) return proposed;
   return "msg_" + idTimePart(idTime(last) + 1) + proposed.slice(-16);
@@ -829,6 +830,31 @@ export class TurnInProgressError extends HttpError {
   }
 }
 
+const lockReleaseListeners = new WeakMap<AppContext, Set<(conversationId: string) => void>>();
+
+/** Subscribes to in-process turn-lock releases on this AppContext, called after the lock document is removed. */
+export function onTurnLockReleased(ctx: AppContext, listener: (conversationId: string) => void): () => void {
+  let set = lockReleaseListeners.get(ctx);
+  if (!set) lockReleaseListeners.set(ctx, set = new Set());
+  set.add(listener);
+  return () => {
+    set?.delete(listener);
+    if (set?.size === 0) lockReleaseListeners.delete(ctx);
+  };
+}
+
+function notifyTurnLockReleased(ctx: AppContext, conversationId: string): void {
+  const listeners = lockReleaseListeners.get(ctx);
+  if (!listeners) return;
+  for (const listener of [...listeners]) {
+    try {
+      listener(conversationId);
+    } catch {
+      // A broken listener must not break lock release.
+    }
+  }
+}
+
 const STOP_TTL_MS = 10 * 60_000;
 
 interface LockRecord {
@@ -989,6 +1015,7 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
       }
     },
     async release() {
+      const wasReleased = released;
       released = true;
       clearInterval(renew);
       clearTimeout(expiry);
@@ -1000,6 +1027,7 @@ export async function tryLock(ctx: AppContext, conversationId: string, ttlMs: nu
       ]).catch((error) => {
         if (!(error instanceof ConditionFailedError)) throw error;
       });
+      if (!wasReleased) notifyTurnLockReleased(ctx, conversationId);
     },
   };
 }

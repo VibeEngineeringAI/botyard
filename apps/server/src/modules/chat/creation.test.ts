@@ -5,6 +5,8 @@ import queue from "../queue/index.ts";
 import marketplace from "../marketplace/index.ts";
 import routines from "../routines/index.ts";
 import webhooks from "../webhooks/index.ts";
+import { getConversation } from "./store.ts";
+import { webhookRunTool } from "./webhook-run-tool.ts";
 import { creationTools } from "./creation.ts";
 import type { ChatOptions } from "./engine.ts";
 import { readChunks, scripted, startHarness, type Harness } from "./test-helpers.ts";
@@ -77,9 +79,31 @@ it("creates visible owner-scoped automations and keeps webhook secrets out of ch
       expect(response.status).toBe(202);
       await h.ctx.services.queue!.drain("webhooks");
       const deliveries = await h.call("GET", `webhooks/${result.id}/deliveries`, undefined, 200, alice);
-      expect(deliveries.items[0].status).toBe("processed");
+      const delivery = deliveries.items[0];
+      expect(delivery.status).toBe("processed");
+      const messages = await h.messages(id, alice);
+      const report = messages.filter(m => m.meta.trigger === "webhook-result:" + delivery.id);
+      expect(report).toHaveLength(1);
+      expect(report[0]!.parts[0]?.text).toContain(delivery.result.summary);
+      const chat = (await getConversation(h.ctx, id))!;
+      const read = webhookRunTool(h.ctx, chat, bot.id, alice, messages).read_webhook_run!.execute!;
+      const options = { toolCallId: "read", messages: [], context: {} };
+      await expect(read({ conversationId: delivery.result.conversationId } as never, options)).resolves.toHaveProperty("text");
+      await expect(read({ conversationId: id } as never, options)).rejects.toThrow("unavailable");
+      expect(webhookRunTool(h.ctx, chat, bot.id, bob, messages)).toEqual({});
     }
   }
+});
+
+it("lets the bot honor a request to keep webhook results out of chat", async () => {
+  const { alice, bot } = await setup();
+  const create = creationTools(h.ctx, bot, alice).create_webhook!.execute!;
+  const options = { toolCallId: "create", messages: [], context: {} };
+  const input = { name: "Quiet", prompt: "Summarize {{payload}}", postToChat: false };
+  await create(input as never, options);
+  const hooks = await h.call("GET", "webhooks", undefined, 200, alice);
+  expect(hooks.items).toMatchObject([{ name: "Quiet", postToChat: false }]);
+  await expect(create({ ...input, postToChat: true } as never, options)).rejects.toThrow("different settings");
 });
 
 it("enforces the cap under concurrent calls, reclaims deleted slots, and validates cadence", async () => {
