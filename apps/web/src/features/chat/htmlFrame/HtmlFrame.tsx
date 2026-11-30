@@ -7,6 +7,7 @@
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { useTheme } from "../../../lib/theme.ts";
 import { MediaViewer } from "../../../ui/MediaViewer.tsx";
+import { SafeImage } from "../../../ui/SafeImage.tsx";
 import { Icon } from "../../../ui/index.ts";
 import { useDetailOpen } from "../detailState.ts";
 import { str, type ToolView } from "../tools.ts";
@@ -38,6 +39,15 @@ export function HtmlFrame({ view }: { view: ToolView }) {
   // Sanitised and wrapped once per page and theme; null when it cannot be made safe here.
   const doc = useMemo(() => (ready && html ? buildFrame(html, theme) : null), [ready, html, theme]);
 
+  // Extract only images from the already sanitised document. The frame stays isolated.
+  const images = useMemo(() => {
+    if (!doc) return [];
+    const parsed = new DOMParser().parseFromString(doc, 'text/html');
+    return Array.from(parsed.querySelectorAll('img')).flatMap((image) => {
+      const src = image.getAttribute('src');
+      return src?.startsWith('data:image/') ? [{ src, alt: image.getAttribute('alt') || 'Page image' }] : [];
+    });
+  }, [doc]);
   const [expanded, setExpanded] = useState(false);
   const isExpanded = useEffectEvent(() => expanded);
   const expandButton = useRef<HTMLButtonElement>(null);
@@ -170,6 +180,7 @@ export function HtmlFrame({ view }: { view: ToolView }) {
           This page can&rsquo;t be shown safely in this browser, so it isn&rsquo;t shown. Its source is below.
         </p>
       )}
+      {images.length > 0 && <details className="border-t border-line px-3 py-2"><summary className="cursor-pointer text-[13px]">Page images</summary><div className="flex flex-wrap gap-3 py-2">{images.map((image, index) => <SafeImage key={index} src={image.src} alt={image.alt} className="max-h-40 max-w-full" />)}</div></details>}
       {!expanded && linkNotice}
       {(showSource || !doc) && (
         <pre className="m-0 max-h-80 overflow-auto whitespace-pre-wrap break-words border-t border-line bg-surface px-3 py-2.5 font-mono text-[12px] leading-relaxed">{html}</pre>

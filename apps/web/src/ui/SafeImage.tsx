@@ -1,7 +1,10 @@
 import { createContext, useContext, useState } from "react";
+import { ImageActions } from "./ImageActions.tsx";
 import { MediaViewer } from "./MediaViewer.tsx";
 import { clickableUrl, inlineImageSrc } from "../lib/remoteMedia.ts";
 import { Icon } from "./icons.tsx";
+
+export const ChatImageActions = createContext(false);
 
 export const ImageInsideLink = createContext(false);
 
@@ -12,22 +15,24 @@ export const ImageInsideLink = createContext(false);
  * the person must click to open. Nothing is fetched until then.
  */
 export function SafeImage({ src, alt, className }: { src: unknown; alt?: string; className?: string }) {
+  const actions = useContext(ChatImageActions);
   const insideLink = useContext(ImageInsideLink);
   const [open, setOpen] = useState(false);
   const label = alt?.trim() || "Image";
   const inline = inlineImageSrc(src);
   if (inline && insideLink) return <img src={inline} alt={alt ?? "Image"} referrerPolicy="no-referrer" className={className} />;
   if (inline) return (
-    <>
+    <span className="group/image inline-flex max-w-full flex-col items-start gap-1">
       <button type="button" aria-haspopup="dialog" aria-label={`Enlarge ${label}`}
         className="inline-block max-w-full cursor-zoom-in self-start rounded-panel align-middle"
         onClick={() => setOpen(true)}>
         <img src={inline} alt={alt ?? "Image"} referrerPolicy="no-referrer" className={className} />
       </button>
+      {actions && <ImageActions src={inline} name={alt} />}
       {open && <MediaViewer title={label} onClose={() => setOpen(false)}>
         <img src={inline} alt={alt ?? "Image"} referrerPolicy="no-referrer" className="size-full object-contain" />
       </MediaViewer>}
-    </>
+    </span>
   );
   const link = clickableUrl(src);
   if (!link) {
@@ -40,7 +45,7 @@ export function SafeImage({ src, alt, className }: { src: unknown; alt?: string;
   }
   if (insideLink) return <span>{label} — image on {link.host}</span>;
   return (
-    <a
+    <span className="group/image inline-flex flex-col items-start gap-1"><a
       href={link.href}
       target="_blank"
       rel="noopener noreferrer nofollow"
@@ -51,6 +56,6 @@ export function SafeImage({ src, alt, className }: { src: unknown; alt?: string;
       <span className="truncate">
         {label} <span className="text-subtle">— image on {link.host}</span>
       </span>
-    </a>
+    </a>{actions && <ImageActions src={link.href} name={alt} />}</span>
   );
 }

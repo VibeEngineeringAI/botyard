@@ -1,10 +1,12 @@
-import { memo, type ReactNode } from "react";
+import { Children, isValidElement, memo, type ReactNode } from "react";
 import { Streamdown, defaultComponents, type Components } from "streamdown";
 import type { Bot } from "@botyard/core";
 import { clockTime } from "../../lib/format.ts";
 import { clickableUrl } from "../../lib/remoteMedia.ts";
 import { BotAvatar, Icon, IconButton, Menu, SafeImage, Spinner, UserAvatar } from "../../ui/index.ts";
-import { ImageInsideLink } from "../../ui/SafeImage.tsx";
+import { ImageActions } from "../../ui/ImageActions.tsx";
+import { inlineImageSrc } from "../../lib/remoteMedia.ts";
+import { ChatImageActions, ImageInsideLink } from "../../ui/SafeImage.tsx";
 import { DetailKey, useDetailOpen } from "./detailState.ts";
 import { ApprovalCard } from "./ApprovalCard.tsx";
 import { answerModel } from "./modelInfo.ts";
@@ -35,9 +37,9 @@ export interface MessageViewProps {
 
 export const MessageView = memo(function MessageView(props: MessageViewProps) {
   const { message, author } = props;
-  if (author.type === "user") return <UserMessage {...props} />;
+  if (author.type === "user") return <ChatImageActions value={true}><UserMessage {...props} /></ChatImageActions>;
   if (author.type === "system") return <SystemNotice text={textOf(message.parts)} at={message.metadata?.createdAt} />;
-  return <BotMessage {...props} bot={author.bot} />;
+  return <ChatImageActions value={true}><BotMessage {...props} bot={author.bot} /></ChatImageActions>;
 });
 
 function textOf(parts: ChatPart[]): string {
@@ -252,9 +254,17 @@ export function Thinking({ label = "Thinking" }: { label?: string }) {
   );
 }
 
+function linkedImages(children: ReactNode): { src: string; alt?: string }[] {
+  return Children.toArray(children).flatMap((child) => {
+    if (!isValidElement<{ src?: string; alt?: string; children?: ReactNode }>(child)) return [];
+    const src = inlineImageSrc(child.props.src) ?? clickableUrl(child.props.src)?.href;
+    return src ? [{ src, alt: child.props.alt }] : linkedImages(child.props.children);
+  });
+}
+
 /** Markdown images follow the same rule as attachments: only carried or same-server images load by themselves. */
 const markdownComponents: Components = {
-  a: (props) => <ImageInsideLink value={true}><defaultComponents.a {...props} /></ImageInsideLink>,
+  a: (props) => <span className="group/image inline-flex flex-col items-start"><ImageInsideLink value={true}><defaultComponents.a {...props} /></ImageInsideLink>{linkedImages(props.children).map((image, index) => <ImageActions key={index} src={image.src} name={image.alt} />)}</span>,
   img: ({ src, alt }) => <SafeImage src={src} alt={alt} className="max-h-[320px] max-w-full rounded-panel border border-line" />,
 };
 

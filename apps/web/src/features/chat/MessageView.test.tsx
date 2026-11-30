@@ -329,3 +329,9 @@ it("renders inert markdown without script elements or javascript links", async (
   expect(view.container.querySelector("script")).toBeNull();
   expect(view.container.querySelector('a[href^="javascript:" i]')).toBeNull();
 });
+
+it("offers image actions for attachments and linked markdown images", async () => {
+  show(botMessage([{ type: "file", mediaType: "image/png", filename: "Plot", url: PIXEL }, { type: "text", text: `[![Graph](/files/graph.png)](https://example.com/report)` }]));
+  expect(await screen.findAllByRole("button", { name: "Copy image" })).toHaveLength(2);
+  expect(screen.getAllByRole("button", { name: "Download" })).toHaveLength(2);
+});
