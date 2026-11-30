@@ -13,7 +13,7 @@ import { imageFilename } from "../../../ui/imageActions.ts";
 import { Icon, IconButton, Menu, useToast, type MenuItem } from "../../../ui/index.ts";
 import { useDetailOpen } from "../detailState.ts";
 import { str, type ToolView } from "../tools.ts";
-import { buildFrame, frameBackground, FRAME_MIN_HEIGHT, FRAME_SANDBOX, openableLink, readFrameMessage } from "./document.ts";
+import { buildFrame, frameColors, FRAME_MIN_HEIGHT, FRAME_SANDBOX, openableLink, readFrameMessage } from "./document.ts";
 import { copySnapshot, saveBlob, snapshotPng, snapshotWidth } from "./snapshot.ts";
 
 /** How tall the frame is before its page has reported a height. */
@@ -65,7 +65,7 @@ export function HtmlFrame({ view }: { view: ToolView }) {
   const picture = () => {
     if (!doc) return Promise.reject(new Error("The page is not shown."));
     const width = snapshotWidth(frame.current?.clientWidth || 640);
-    return snapshotPng(doc, { width, height: Math.max(FRAME_MIN_HEIGHT, height), background: frameBackground(theme) });
+    return snapshotPng(doc, { width, height: Math.max(FRAME_MIN_HEIGHT, height), ...frameColors(theme) });
   };
   const actions: MenuItem[] = [
     ...(doc

@@ -6,11 +6,14 @@
  * the sanitised document, laid out at the same width, draws the same thing.
  * It is drawn as an SVG image (`<foreignObject>`), and a document shown as an
  * image runs nothing and loads nothing, whatever it holds. Then it is copied
- * onto a canvas to make a PNG.
+ * onto a canvas to make a PNG: a card with the chat's rounded corners, like a message.
  */
 
 /** Browsers refuse canvases much larger than this (iOS: 16.7 million pixels). */
 const MAX_PIXELS = 16_000_000;
+/** Room around the page in the picture, and the card's corner radius (the composer's), in CSS pixels. */
+export const CARD_PADDING = 8;
+export const CARD_RADIUS = 22;
 
 /** The page as an SVG document of the given size. `doc` must come from buildFrame. */
 export function snapshotSvg(doc: string, width: number, height: number): string {
@@ -44,28 +47,44 @@ export function snapshotScale(width: number, height: number, devicePixelRatio = 
 }
 
 export interface SnapshotSize {
+  /** The page's size as laid out in the chat. The picture adds CARD_PADDING on every side. */
   width: number;
   height: number;
   /** Painted behind the page, which is transparent in the chat. */
   background: string;
+  /** The card's 1px edge. */
+  border: string;
 }
 
 /** The page as a PNG. */
-export async function snapshotPng(doc: string, { width, height, background }: SnapshotSize): Promise<Blob> {
+export async function snapshotPng(doc: string, { width, height, background, border }: SnapshotSize): Promise<Blob> {
   const image = new Image();
   image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(snapshotSvg(doc, width, height))}`;
   await image.decode();
   // WebKit can decode the SVG before the page's own data: images inside it are ready; give them a moment.
   await new Promise((resolve) => setTimeout(resolve, 100));
-  const scale = snapshotScale(width, height, window.devicePixelRatio);
+  const cardWidth = width + 2 * CARD_PADDING;
+  const cardHeight = height + 2 * CARD_PADDING;
+  const scale = snapshotScale(cardWidth, cardHeight, window.devicePixelRatio);
   const canvas = document.createElement("canvas");
-  canvas.width = Math.round(width * scale);
-  canvas.height = Math.round(height * scale);
+  canvas.width = Math.round(cardWidth * scale);
+  canvas.height = Math.round(cardHeight * scale);
   const context = canvas.getContext("2d");
   if (!context) throw new Error("This browser can't draw the page as a picture.");
+  // Everything in device pixels (no context.scale), so the SVG is rasterised at full resolution.
+  const line = Math.max(1, Math.round(scale));
+  const card = new Path2D();
+  card.roundRect(line / 2, line / 2, canvas.width - line, canvas.height - line, CARD_RADIUS * scale);
   context.fillStyle = background;
-  context.fillRect(0, 0, canvas.width, canvas.height);
-  context.drawImage(image, 0, 0, canvas.width, canvas.height);
+  context.fill(card);
+  context.save();
+  context.clip(card);
+  const inset = Math.round(CARD_PADDING * scale);
+  context.drawImage(image, inset, inset, canvas.width - 2 * inset, canvas.height - 2 * inset);
+  context.restore();
+  context.lineWidth = line;
+  context.strokeStyle = border;
+  context.stroke(card);
   return new Promise<Blob>((resolve, reject) =>
     canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("The picture of the page could not be made."))), "image/png"),
   );
