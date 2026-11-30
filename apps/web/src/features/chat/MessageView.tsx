@@ -1,12 +1,14 @@
 import { Link } from "@tanstack/react-router";
-import { memo, useState, type ReactNode } from "react";
+import { Children, isValidElement, memo, useState, type ReactNode } from "react";
 import { Streamdown, defaultComponents, type Components, type LinkSafetyConfig } from "streamdown";
 import type { Bot, Conversation } from "@botyard/core";
 import { clockTime } from "../../lib/format.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { clickableUrl } from "../../lib/remoteMedia.ts";
 import { BotAvatar, Button, Drawer, Icon, IconButton, Menu, SafeImage, Spinner, useToast, UserAvatar } from "../../ui/index.ts";
-import { ImageInsideLink } from "../../ui/SafeImage.tsx";
+import { ImageActions } from "../../ui/ImageActions.tsx";
+import { inlineImageSrc } from "../../lib/remoteMedia.ts";
+import { ChatImageActions, ImageInsideLink } from "../../ui/SafeImage.tsx";
 import { DetailKey, useDetailOpen } from "./detailState.ts";
 import { ApprovalAnchor } from "./ApprovalAnchor.tsx";
 import { ApprovalCard } from "./ApprovalCard.tsx";
@@ -47,7 +49,7 @@ export interface MessageViewProps {
 
 export const MessageView = memo(function MessageView(props: MessageViewProps) {
   const { message, author } = props;
-  if (author.type === "user") return <UserMessage {...props} />;
+  if (author.type === "user") return <ChatImageActions value={true}><UserMessage {...props} /></ChatImageActions>;
   if (author.type === "system") {
     // The server could not read this note's stored content: say so, as for any other message.
     const lost = message.parts.map(unavailableReason).find((reason) => reason !== null);
@@ -56,7 +58,7 @@ export const MessageView = memo(function MessageView(props: MessageViewProps) {
     if (handoff) return <HandoffNote result={handoff} text={textOf(message.parts)} bots={props.bots} at={message.metadata?.createdAt} />;
     return <SystemNotice text={textOf(message.parts)} at={message.metadata?.createdAt} />;
   }
-  return <BotMessage {...props} bot={author.bot} />;
+  return <ChatImageActions value={true}><BotMessage {...props} bot={author.bot} /></ChatImageActions>;
 });
 
 interface HandoffResult {
@@ -414,9 +416,17 @@ export function Thinking({ label = "Thinking" }: { label?: string }) {
   );
 }
 
+function linkedImages(children: ReactNode): { src: string; alt?: string }[] {
+  return Children.toArray(children).flatMap((child) => {
+    if (!isValidElement<{ src?: string; alt?: string; children?: ReactNode }>(child)) return [];
+    const src = inlineImageSrc(child.props.src) ?? clickableUrl(child.props.src)?.href;
+    return src ? [{ src, alt: child.props.alt }] : linkedImages(child.props.children);
+  });
+}
+
 /** Markdown images follow the same rule as attachments: only carried or same-server images load by themselves. */
 const markdownComponents: Components = {
-  a: (props) => <ImageInsideLink value={true}><defaultComponents.a {...props} /></ImageInsideLink>,
+  a: (props) => <span className="group/image inline-flex flex-col items-start"><ImageInsideLink value={true}><defaultComponents.a {...props} /></ImageInsideLink>{linkedImages(props.children).map((image, index) => <ImageActions key={index} src={image.src} name={image.alt} />)}</span>,
   img: ({ src, alt }) => <SafeImage src={src} alt={alt} className="max-h-[320px] max-w-full rounded-panel border border-line" />,
 };
 
