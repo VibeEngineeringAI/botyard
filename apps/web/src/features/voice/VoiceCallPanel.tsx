@@ -36,11 +36,18 @@ export interface VoiceCallPanelProps {
 const BAR_WEIGHTS = [0.38, 0.72, 1, 0.86, 0.96, 0.68, 0.42] as const;
 
 const TOOL_LABELS: Record<string, string> = {
+  post_to_chat: "Posting to chat…",
   computer_exec: "Running command…",
   computer_read: "Reading file…",
+  computer_read_file: "Reading file…",
   computer_write: "Writing file…",
+  computer_write_file: "Writing file…",
+  library_list: "Checking Library…",
+  memory_list: "Checking memory…",
   memory_search: "Checking memory…",
   memory_save: "Saving note…",
+  memory_write: "Saving note…",
+  memory_delete: "Updating memory…",
   web_search: "Searching web…",
   web_fetch: "Reading page…",
   bot_message: "Asking teammate…",

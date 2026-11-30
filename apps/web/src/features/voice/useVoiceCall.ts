@@ -315,6 +315,9 @@ export function useVoiceCall({ conversationId, botId, enabled = true }: UseVoice
               if (!isCurrent()) return;
               activeToolsRef.current.delete(event.callId);
               syncActiveTool();
+              if (result.ok && event.name === "post_to_chat") {
+                void refreshHistory(queryClient, currentSession.conversationId);
+              }
               transportRef.current?.sendToolResult(event.callId, result.output);
             })
             .catch((err) => {

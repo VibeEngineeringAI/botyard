@@ -1,24 +1,42 @@
 /**
  * The tools a bot may use while on a live voice call, and running them when the
- * browser relays a call from the vendor. They are the chat module's own tools
- * (memory, the Library's file list, the bot's computer), so behaviour and
- * permissions match text chat. Nobody can approve anything mid-call, so a call
- * the approval policy would stop for (`ask`) or refuse (`deny`) never runs here.
+ * browser relays a call from the vendor. Besides `post_to_chat` (so the bot can
+ * drop clickable links, code or lists into the thread instead of reading them
+ * aloud), they are the chat module's own tools (memory, the Library's file list,
+ * the bot's computer), so behaviour and permissions match text chat. Nobody can
+ * approve anything mid-call, so a call the approval policy would stop for (`ask`)
+ * or refuse (`deny`) never runs here.
  */
-import { asSchema, type ToolSet } from "ai";
-import type { Bot, Conversation, Viewer } from "@botyard/core";
-import type { AppContext } from "../../context.ts";
+import { asSchema, tool, type ToolSet } from "ai";
+import { z } from "zod";
+import { ConditionFailedError, KEY_PATTERN, keys, newId, type Bot, type Conversation, type Message, type Viewer } from "@botyard/core";
+import { HttpError, type AppContext } from "../../context.ts";
+import { incrementCounter, limitRate } from "../../lib/ratelimit.ts";
 import { evaluateToolApproval } from "../chat/approval-policy.ts";
 import { ALWAYS_APPROVED } from "../chat/creation.ts";
 import { libraryOwner, libraryTools } from "../chat/library-tools.ts";
 import { memoryTools } from "../chat/memory-tools.ts";
-import { cap, computerTools, credentialCheckForServers, LeaseManager, withPlainErrors } from "../chat/tools.ts";
+import { recordMessage } from "../chat/store.ts";
+import { cap, computerTools, credentialCheckForServers, LeaseManager, ToolError, withPlainErrors } from "../chat/tools.ts";
 import type { VoiceToolDeclaration } from "./adapters.ts";
 
 export const VOICE_TOOL_OUTPUT_CHARS = 8_000;
+export const POST_TO_CHAT_MAX_CHARS = 8_000;
 export const APPROVAL_REFUSAL = "This action requires approval in text chat and cannot run automatically during a voice call.";
 export const TOOL_TIMEOUT_MS = 60_000;
 const LEASE_HEARTBEAT_MS = 30_000;
+const POST_MARKER_FALLBACK_TTL_MS = 24 * 60 * 60_000;
+const POSTED_CONFIRMATION = "Posted to the chat thread. Do not read the URLs or full text aloud; briefly tell the person you posted it in chat.";
+export const POST_RATE_PER_SESSION = 5;
+export const POST_RATE_PER_CONVERSATION = 10;
+const POST_RATE_WINDOW_MS = 60_000;
+export const POST_SESSION_CAP = 20;
+export const POST_RATE_REFUSAL = "Too many messages were posted to chat during this call. Wait a moment before posting more.";
+export const POST_CAP_REFUSAL = "This voice call has reached its limit for posting messages to chat.";
+export const POST_FAILED = "Could not post the message to chat right now.";
+
+/** A refusal that a retry of the same call may get past later, so its result must not be cached. */
+export class RetryableToolError extends ToolError {}
 
 /** Library tools that only read; sending a file has approval rules of its own, which need the text chat. */
 const LIBRARY_VOICE_TOOLS = new Set(["library_list"]);
@@ -31,26 +49,143 @@ export interface VoiceToolScope {
   conversation: Conversation;
   viewer: Viewer;
   sessionId: string;
+  /** When the call's session ends; the per-call post cap expires with it. */
+  sessionExpiresAt?: number;
+  providerId?: string;
+  model?: string;
+  /** Expiry timestamp for idempotency markers tied to this call. */
+  callExpiresAt?: number;
 }
 
 function pick(tools: ToolSet, names: ReadonlySet<string>): ToolSet {
   return Object.fromEntries(Object.entries(tools).filter(([name]) => names.has(name)));
 }
 
+function postToChatTool(
+  scope: VoiceToolScope,
+  callId: string | undefined,
+  containsCredential: ((value: unknown) => boolean) | undefined,
+) {
+  const { ctx, bot, conversation, viewer } = scope;
+  return tool({
+    description:
+      "Post a written markdown message directly into this chat thread. Use this for clickable links ([Label](https://...)), URLs, code snippets, recipes, commands, or lists instead of reading them aloud.",
+    inputSchema: z.object({
+      text: z
+        .string()
+        .trim()
+        .min(1)
+        .max(POST_TO_CHAT_MAX_CHARS)
+        .describe("Markdown text to post in the chat thread, such as clickable links ([Title](https://example.com)), URLs, code snippets, or lists."),
+    }),
+    execute: async ({ text }) => {
+      if (containsCredential?.(text)) {
+        throw new ToolError("The message contained a stored credential and was rejected. Never post secrets in chat.");
+      }
+      const pk = keys.messages(conversation.id);
+      // Its own prefix: `voiceturn#` keys take a caller-chosen turnId and must never collide with these.
+      const rawMarker = callId ? `voicetoolpost#${scope.sessionId}#${callId}` : undefined;
+      const markerKey = rawMarker && KEY_PATTERN.test(rawMarker) ? rawMarker : undefined;
+      if (markerKey) {
+        const existing = await ctx.docs.get<{ messageId: string }>(pk, markerKey);
+        if (existing?.data.messageId) return POSTED_CONFIRMATION;
+      }
+      await limitPosts(scope);
+      const now = ctx.now();
+      const message: Message = {
+        id: newId("msg", now),
+        conversationId: conversation.id,
+        role: "assistant",
+        author: { type: "bot", botId: bot.id },
+        parts: [{ type: "text", text }],
+        meta: {
+          voice: true,
+          voiceReportedBy: viewer.userId,
+          ...(scope.providerId ? { provider: scope.providerId } : {}),
+          ...(scope.model ? { model: scope.model } : {}),
+        },
+        createdAt: now,
+      };
+      try {
+        await recordMessage(
+          ctx,
+          message,
+          markerKey
+            ? {
+                with: [
+                  {
+                    type: "put",
+                    sk: markerKey,
+                    data: { messageId: message.id },
+                    condition: "absent",
+                    expiresAt: scope.callExpiresAt ?? now + POST_MARKER_FALLBACK_TTL_MS,
+                  },
+                ],
+              }
+            : {},
+        );
+      } catch (error) {
+        if (markerKey && error instanceof ConditionFailedError) {
+          const raced = await ctx.docs.get<{ messageId: string }>(pk, markerKey);
+          if (raced?.data.messageId) return POSTED_CONFIRMATION;
+        }
+        if (error instanceof ToolError) throw error;
+        // Storage errors can carry backend detail; the browser and the vendor's model get a plain sentence.
+        ctx.log("voice", "Could not post a voice message to chat.", {
+          sessionId: scope.sessionId,
+          conversationId: conversation.id,
+          error: error instanceof Error ? error.name : typeof error,
+        });
+        throw new ToolError(POST_FAILED, { cause: error });
+      }
+      return POSTED_CONFIRMATION;
+    },
+  });
+}
+
+/**
+ * Counts one post against the per-minute rates (this call, and the whole
+ * conversation so parallel calls cannot flood it) and the call's total cap.
+ */
+async function limitPosts(scope: VoiceToolScope): Promise<void> {
+  const { ctx, conversation, sessionId } = scope;
+  const pk = keys.messages(conversation.id);
+  try {
+    await limitRate(
+      ctx,
+      pk,
+      [
+        { key: `voicepostrate#${sessionId}`, max: POST_RATE_PER_SESSION },
+        { key: "voicepostrate#conversation", max: POST_RATE_PER_CONVERSATION },
+      ],
+      POST_RATE_WINDOW_MS,
+      () => new HttpError(429, "voice_post_rate", POST_RATE_REFUSAL),
+    );
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 429) throw new RetryableToolError(POST_RATE_REFUSAL);
+    throw error;
+  }
+  const expiresAt = scope.sessionExpiresAt ?? ctx.now() + POST_MARKER_FALLBACK_TTL_MS;
+  if ((await incrementCounter(ctx, pk, `voicepostcap#${sessionId}`, expiresAt)) > POST_SESSION_CAP) {
+    throw new ToolError(POST_CAP_REFUSAL);
+  }
+}
+
 /**
  * The tool set for one call. `lease` is only used when a computer tool actually
  * runs; building the set takes no computer.
  */
-async function buildTools(scope: VoiceToolScope, lease: LeaseManager | null, includeCredentials: boolean): Promise<ToolSet> {
+async function buildTools(scope: VoiceToolScope, lease: LeaseManager | null, includeCredentials: boolean, callId?: string): Promise<ToolSet> {
   const { ctx, bot, conversation, viewer } = scope;
   const tools: ToolSet = {};
   const library = ctx.services.library;
   const memory = ctx.services.memory;
   let containsCredential: ((value: unknown) => boolean) | undefined;
-  if (includeCredentials && ctx.services.capabilities && (memory || lease)) {
+  if (includeCredentials && ctx.services.capabilities) {
     const { mcpServers } = await ctx.services.capabilities.forBot(bot.id);
     if (mcpServers.length) containsCredential = credentialCheckForServers(mcpServers);
   }
+  tools.post_to_chat = postToChatTool(scope, callId, containsCredential);
   // Same rule as text chat: only the owner of a direct chat brings their Library and private memory.
   const owner = library || memory ? await libraryOwner(ctx, { attended: true, viewer, unattended: false, conversation }) : undefined;
   if (memory) {
@@ -82,6 +217,8 @@ function newLease(scope: VoiceToolScope): LeaseManager | null {
 /** What the live model is told it may call. */
 export async function voiceToolDeclarations(scope: VoiceToolScope): Promise<VoiceToolDeclaration[]> {
   const tools = await buildTools(scope, newLease(scope), false);
+  // A post_to_chat the policy always stops would only teach the model to promise posts that never happen.
+  if (decide(scope, "post_to_chat", { text: "" }).action !== "allow") delete tools.post_to_chat;
   const declarations: VoiceToolDeclaration[] = [];
   for (const [name, definition] of Object.entries(tools)) {
     const { $schema: _schema, ...parameters } = (await asSchema(definition.inputSchema).jsonSchema) as Record<string, unknown>;
@@ -94,6 +231,17 @@ export async function voiceToolDeclarations(scope: VoiceToolScope): Promise<Voic
 export interface VoiceToolResult {
   ok: boolean;
   output: string;
+  /** The call was refused for now (a rate limit); a retry with the same callId may succeed, so do not cache it. */
+  retryable?: boolean;
+}
+
+function decide(scope: VoiceToolScope, name: string, input: unknown) {
+  return evaluateToolApproval(name, input, scope.bot, {
+    scope: "interactive",
+    profile: "bot_default",
+    alwaysApproved: ALWAYS_APPROVED,
+    multiParty: scope.conversation.kind === "group",
+  });
 }
 
 function serialize(value: unknown): string {
@@ -121,17 +269,12 @@ export async function runVoiceTool(scope: VoiceToolScope, name: string, rawArgum
   if (input === undefined) return { ok: false, output: "The tool arguments were not valid JSON." };
 
   // Before anything else, so a refused call does not even take the computer.
-  const decision = evaluateToolApproval(name, input, scope.bot, {
-    scope: "interactive",
-    profile: "bot_default",
-    alwaysApproved: ALWAYS_APPROVED,
-    multiParty: scope.conversation.kind === "group",
-  });
+  const decision = decide(scope, name, input);
   if (decision.action !== "allow") return { ok: false, output: APPROVAL_REFUSAL };
 
   const lease = COMPUTER_VOICE_TOOLS.has(name) ? newLease(scope) : null;
   try {
-    const tools = await buildTools(scope, lease, true);
+    const tools = await buildTools(scope, lease, true, callId);
     const definition = tools[name];
     if (!definition?.execute) return { ok: false, output: `There is no tool called ${name} in this voice call.` };
     const schema = asSchema(definition.inputSchema);
@@ -145,7 +288,11 @@ export async function runVoiceTool(scope: VoiceToolScope, name: string, rawArgum
     if (errorName === "TimeoutError" || errorName === "AbortError") return { ok: false, output: `The ${name} tool took too long and was stopped.` };
     // withPlainErrors made tool failures plain sentences, as text chat shows them.
     const text = error instanceof Error ? error.message : "";
-    return { ok: false, output: cap(text || `The ${name} tool failed.`, VOICE_TOOL_OUTPUT_CHARS).text };
+    return {
+      ok: false,
+      output: cap(text || `The ${name} tool failed.`, VOICE_TOOL_OUTPUT_CHARS).text,
+      ...(error instanceof RetryableToolError ? { retryable: true } : {}),
+    };
   } finally {
     await lease?.release();
   }
