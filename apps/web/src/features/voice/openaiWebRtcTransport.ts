@@ -54,6 +54,8 @@ export function createOpenAiWebRtcTransport(options: OpenAiWebRtcOptions): LiveV
   let remoteMeter: VolumeMeterHandle | null = null;
   let muted = false;
   let audioPlaying = false;
+  let responseActive = false;
+  let pendingResponseCreate = false;
   let closed = false;
   let closeNotified = false;
   let pendingToolCalls = 0;
@@ -69,9 +71,26 @@ export function createOpenAiWebRtcTransport(options: OpenAiWebRtcOptions): LiveV
     dc.send(JSON.stringify(payload));
   };
 
+  /**
+   * Queues `response.create` if a response is still in flight so fast tool
+   * completions or concurrent VAD turns never trigger OpenAI's
+   * `conversation_already_has_active_response` error.
+   */
+  const requestResponseCreate = () => {
+    if (responseActive) {
+      pendingResponseCreate = true;
+      return;
+    }
+    pendingResponseCreate = false;
+    responseActive = true;
+    sendEvent({ type: "response.create" });
+  };
+
   const cleanup = (notifyClose: boolean) => {
     closed = true;
     audioPlaying = false;
+    responseActive = false;
+    pendingResponseCreate = false;
     if (meter) {
       meter.stop();
       meter = null;
@@ -190,6 +209,10 @@ export function createOpenAiWebRtcTransport(options: OpenAiWebRtcOptions): LiveV
         }
         break;
       }
+      case "response.created": {
+        responseActive = true;
+        break;
+      }
       case "output_audio_buffer.started": {
         audioPlaying = true;
         callbacks.onStateChange("speaking");
@@ -203,12 +226,17 @@ export function createOpenAiWebRtcTransport(options: OpenAiWebRtcOptions): LiveV
       case "output_audio_buffer.stopped":
       case "output_audio_buffer.cleared": {
         audioPlaying = false;
-        if (pendingToolCalls === 0) {
+        if (pendingToolCalls === 0 && !pendingResponseCreate) {
           callbacks.onStateChange("listening");
         }
         break;
       }
       case "response.done": {
+        responseActive = false;
+        if (pendingResponseCreate && pendingToolCalls === 0) {
+          requestResponseCreate();
+          break;
+        }
         // On WebRTC, response.done fires when generation finishes, before
         // playback completes; wait for output_audio_buffer.stopped when audio is playing.
         if (pendingToolCalls === 0 && !audioPlaying) {
@@ -229,10 +257,20 @@ export function createOpenAiWebRtcTransport(options: OpenAiWebRtcOptions): LiveV
       case "error": {
         const errObj = event.error as { code?: unknown; message?: unknown } | undefined;
         const code = asString(errObj?.code);
+        const rawMessage = asString(errObj?.message) ?? asString(event.message);
         // Canceling when no response is active is benign during barge-in.
         if (code === "response_cancel_not_active") break;
-        const message = asString(errObj?.message) ?? asString(event.message) ?? "The live voice session reported an error.";
-        callbacks.onError(message);
+        // Overlapping response.create race (e.g. tool finished before response.done):
+        // defer until response.done instead of showing a raw error banner mid-call.
+        if (
+          code === "conversation_already_has_active_response" ||
+          (rawMessage && /already has an active response/i.test(rawMessage))
+        ) {
+          responseActive = true;
+          pendingResponseCreate = true;
+          break;
+        }
+        callbacks.onError(rawMessage ?? "The live voice session reported an error.");
         break;
       }
       default:
@@ -371,6 +409,8 @@ export function createOpenAiWebRtcTransport(options: OpenAiWebRtcOptions): LiveV
 
     interrupt() {
       audioPlaying = false;
+      responseActive = false;
+      pendingResponseCreate = false;
       assistantBuffers.clear();
       sendEvent({ type: "response.cancel" });
       sendEvent({ type: "output_audio_buffer.clear" });
@@ -388,7 +428,7 @@ export function createOpenAiWebRtcTransport(options: OpenAiWebRtcOptions): LiveV
         },
       });
       if (pendingToolCalls === 0) {
-        sendEvent({ type: "response.create" });
+        requestResponseCreate();
       }
     },
 
@@ -403,7 +443,7 @@ export function createOpenAiWebRtcTransport(options: OpenAiWebRtcOptions): LiveV
           content: [{ type: "input_text", text: trimmed }],
         },
       });
-      sendEvent({ type: "response.create" });
+      requestResponseCreate();
     },
 
     disconnect() {
