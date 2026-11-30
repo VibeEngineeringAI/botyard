@@ -14,6 +14,11 @@
 # Tailscale serves the name under `ingress.tls` as https://<name>.<your-tailnet>.ts.net
 publicUrl: https://botyard.YOUR-TAILNET.ts.net
 
+# Let bots use MCP tool servers on your tailnet (https://<name>.<your-tailnet>.ts.net), registered
+# from the Marketplace or a chat. This opens every tailnet device as a tool server address; each
+# one is still added only with someone's approval. List single hosts instead to narrow it.
+# mcpAllow: ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
+
 image:
   server:
     repository: localhost:5000/botyard-server

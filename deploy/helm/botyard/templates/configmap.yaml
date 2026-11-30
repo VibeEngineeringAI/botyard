@@ -65,6 +65,9 @@ data:
   {{- with .Values.registries }}
   BOTYARD_REGISTRIES: {{ join "," . | quote }}
   {{- end }}
+  {{- with .Values.mcpAllow }}
+  BOTYARD_MCP_ALLOW: {{ join "," . | quote }}
+  {{- end }}
   {{- with .Values.auth.adminEmail }}
   BOTYARD_ADMIN_EMAIL: {{ . | quote }}
   {{- end }}

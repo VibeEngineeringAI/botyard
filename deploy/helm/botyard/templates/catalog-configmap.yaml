@@ -1,0 +1,13 @@
+{{- range .Values.catalogItems }}
+{{- if .item }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "botyard.catalogConfigMap" (list $ .) }}
+  labels:
+    {{- include "botyard.labels" $ | nindent 4 }}
+data:
+  item.json: {{ merge (deepCopy .item) (dict "id" .id) | toJson | quote }}
+{{- end }}
+{{- end }}

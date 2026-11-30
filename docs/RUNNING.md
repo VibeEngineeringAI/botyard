@@ -287,7 +287,7 @@ Measured with SQLite, local objects and a 2 GiB disk: with the disk nearly empty
 |---|---|
 | `BOTYARD_REGISTRIES` | Comma-separated https URLs of extra registries (`{ "items": MarketplaceItem[] }`). Built-in items are always available. |
 | `BOTYARD_ALLOW_HOST_MCP` | `1` lets installed MCP servers with a local command run on the server host. |
-| `BOTYARD_MCP_ALLOW` | Hosts, addresses or CIDR ranges (comma-separated, as in `BOTYARD_COMPUTER_NET_ALLOW`) that registry MCP servers may use although they are private or plain http, e.g. `models.lan,10.20.0.0/16`. Without it, a registry tool server must be an https URL whose address (and every address its name resolves to) is public and not this server; others are not listed, installed or handed to bots. |
+| `BOTYARD_MCP_ALLOW` | Hosts, addresses or CIDR ranges (comma-separated, as in `BOTYARD_COMPUTER_NET_ALLOW`) that MCP servers from a registry or added in chat may use although they are private or plain http, e.g. `models.lan,10.20.0.0/16`, or `100.64.0.0/10,fd7a:115c:a1e0::/48` for every device on a Tailscale tailnet (Helm: `mcpAllow`). Without it, such a tool server must be an https URL whose address (and every address its name resolves to) is public and not this server; others are not listed, installed or handed to bots. |
 
 ### Routines
 

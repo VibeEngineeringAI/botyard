@@ -48,6 +48,7 @@ spec:
         {{- end }}
       annotations:
         checksum/env: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/catalog: {{ include (print $.Template.BasePath "/catalog-configmap.yaml") . | sha256sum }}
         {{- if not .Values.auth.existingSecret }}
         checksum/secret: {{ include "botyard.secretChecksum" . }}
         {{- end }}
@@ -236,6 +237,11 @@ spec:
             {{- end }}
             - name: tmp
               mountPath: /tmp
+            {{- range .Values.catalogItems }}
+            - name: {{ include "botyard.catalogVolume" (list $ .) }}
+              mountPath: /app/apps/server/src/modules/marketplace/catalog/{{ .id }}
+              readOnly: true
+            {{- end }}
             {{- with .Values.server.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -260,6 +266,11 @@ spec:
           persistentVolumeClaim:
             claimName: {{ default (printf "%s-computers" $fullname) $sep.existingClaim }}
           {{- end }}
+        {{- end }}
+        {{- range .Values.catalogItems }}
+        - name: {{ include "botyard.catalogVolume" (list $ .) }}
+          configMap:
+            name: {{ include "botyard.catalogConfigMap" (list $ .) }}
         {{- end }}
         {{- with .Values.server.extraVolumes }}
         {{- toYaml . | nindent 8 }}
