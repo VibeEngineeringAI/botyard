@@ -35,9 +35,13 @@ async function rejectModelFields(c: Context) {
   }
 }
 
+/** Fields a patch may set to `null` to remove. `voice` is not a model field: any manager may clear it. */
+const CLEARABLE_FIELDS = [...MODEL_FIELDS, "voice"] as const;
+
 /**
  * BotPatch, plus `null` for the model fields to remove them (an admin moving a
- * bot from pinned routing to a policy, or back to the workspace default).
+ * bot from pinned routing to a policy, or back to the workspace default), and
+ * for `voice` to go back to the default voice.
  */
 async function readBotPatch(c: Context) {
   let raw: unknown;
@@ -46,10 +50,10 @@ async function readBotPatch(c: Context) {
   } catch {
     throw new HttpError(400, "invalid_json", "Request body is not valid JSON");
   }
-  const clear: (typeof MODEL_FIELDS)[number][] = [];
+  const clear: (typeof CLEARABLE_FIELDS)[number][] = [];
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
     const body = { ...(raw as Record<string, unknown>) };
-    for (const key of MODEL_FIELDS) {
+    for (const key of CLEARABLE_FIELDS) {
       if (body[key] === null) {
         clear.push(key);
         delete body[key];
@@ -270,7 +274,7 @@ const botsModule: ServerModule = {
       };
       // Changes visible to other bots' validation/default selection must also
       // advance the workspace revision. Ordinary edits only need the bot CAS.
-      const shared = clear.length > 0 || ["name", "routing", "modelPolicyId", "canMessage", "connectedBots", "connect", "disconnect", "color", "glyph"].some(key => Object.hasOwn(patch, key));
+      const shared = clear.some(key => key !== "voice") || ["name", "routing", "modelPolicyId", "canMessage", "connectedBots", "connect", "disconnect", "color", "glyph"].some(key => Object.hasOwn(patch, key));
       const bot = shared ? await changeWorkspace(ctx, async () => {
         const doc = await ctx.docs.get<Bot>(keys.workspace, sk);
         if (!doc) throw notFound("Bot");

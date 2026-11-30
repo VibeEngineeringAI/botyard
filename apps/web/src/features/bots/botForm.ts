@@ -80,6 +80,12 @@ export interface BotDraft {
     distro: "alpine" | "debian" | "none";
     network: boolean;
   };
+  voice: {
+    /** Preferred live voice preset (empty = workspace/provider default). */
+    name: string;
+    /** Optional speaking-style guidance for live voice calls. */
+    instructions: string;
+  };
   canMessageAll: boolean;
   canMessage: string[];
   /** Other people's bots this bot's creator agrees to it talking with (both sides must agree). */
@@ -143,6 +149,10 @@ export function toDraft(bot: Bot | MemberBot): BotDraft {
       distro: bot.computer.distro,
       network: bot.computer.network,
     },
+    voice: {
+      name: bot.voice?.name ?? "",
+      instructions: bot.voice?.instructions ?? "",
+    },
     canMessageAll: bot.canMessage === "all",
     canMessage: bot.canMessage === "all" ? [] : [...bot.canMessage],
     connectedBots: [...(bot.connectedBots ?? [])],
@@ -182,6 +192,7 @@ export function newDraft(providers: PublicProvider[], existing: (Bot | MemberBot
     maxDailyUsd: "",
     openrouter: emptyOpenRouter(),
     computer: { enabled: true, autoStart: false, idleMinutes: "", memoryMiB: 512, diskMiB: DEFAULT_COMPUTER_DISK_MIB, distro: "alpine", network: true },
+    voice: { name: "", instructions: "" },
     canMessageAll: true,
     canMessage: [],
     connectedBots: [],
@@ -261,6 +272,15 @@ function modelFields(draft: BotDraft, providers: PublicProvider[]): Pick<BotInpu
 /** The full request body for this draft. Call `validate` first. Members' bodies carry no model fields. */
 export function toInput(draft: BotDraft, providers: PublicProvider[], scope: FormScope = ADMIN): BotInput {
   const idle = draft.computer.idleMinutes.trim();
+  const voiceName = draft.voice.name.trim();
+  const voiceInstructions = draft.voice.instructions.trim();
+  const voice =
+    voiceName || voiceInstructions
+      ? {
+          ...(voiceName && { name: voiceName }),
+          ...(voiceInstructions && { instructions: voiceInstructions }),
+        }
+      : undefined;
   return {
     name: draft.name.trim(),
     role: draft.role.trim(),
@@ -276,6 +296,7 @@ export function toInput(draft: BotDraft, providers: PublicProvider[], scope: For
       distro: draft.computer.distro,
       network: draft.computer.network,
     },
+    ...(voice && { voice }),
     canMessage: draft.canMessageAll ? "all" : [...draft.canMessage],
     connectedBots: [...draft.connectedBots],
     requireApprovalFor: [...draft.requireApprovalFor],
@@ -290,14 +311,15 @@ export function toInput(draft: BotDraft, providers: PublicProvider[], scope: For
 const CLEARABLE = ["routing", "modelPolicyId", "pinnedTier"] as const;
 
 /**
- * A PATCH body: `BotPatch`, plus `null` for a model field that is being
+ * A PATCH body: `BotPatch`, plus `null` for a model or voice field that is being
  * cleared (switching to the default policy, unpinning a tier, dropping a
- * pinned model). See the contract request in the web-models report.
+ * pinned model, or clearing voice preferences).
  */
-export type BotPatchBody = Omit<BotPatch, (typeof CLEARABLE)[number]> & {
+export type BotPatchBody = Omit<BotPatch, (typeof CLEARABLE)[number] | "voice"> & {
   routing?: BotPatch["routing"] | null;
   modelPolicyId?: string | null;
   pinnedTier?: ComplexityTier | null;
+  voice?: BotPatch["voice"] | null;
 };
 
 /** Only the top-level fields that differ from `original`, for PATCH. */
@@ -309,6 +331,7 @@ export function toPatch(original: Bot | MemberBot, draft: BotDraft, providers: P
     if (JSON.stringify(next[key]) !== JSON.stringify(base[key])) patch[key] = next[key];
   }
   if (scope.models) for (const key of CLEARABLE) if (key in base && !(key in next)) patch[key] = null;
+  if ("voice" in base && !("voice" in next)) patch.voice = null;
   // Connections go as changes, so saving cannot reconnect a bot someone else disconnected meanwhile.
   if (patch.connectedBots) {
     const before = new Set(base.connectedBots ?? []);
@@ -367,6 +390,8 @@ export function validate(draft: BotDraft, providers: PublicProvider[], scope: Fo
   if (!Number.isInteger(mem) || mem < 64 || mem > 4096) errors.memory = "Memory must be between 64 and 4096 MiB.";
   const disk = draft.computer.diskMiB;
   if (!Number.isInteger(disk) || disk < 64 || disk > 65_536) errors.disk = "Disk size must be between 64 MiB and 64 GiB.";
+  if (draft.voice.name.trim().length > 60) errors["voice.name"] = "Keep the voice name to 60 characters or fewer.";
+  if (draft.voice.instructions.length > 1000) errors["voice.instructions"] = "Keep speaking style instructions to 1,000 characters or fewer.";
   return errors;
 }
 
@@ -382,6 +407,9 @@ const serverPaths: [RegExp, string][] = [
   [/^modelPolicyId\b/, "modelPolicyId"],
   [/^computer\.idleShutdownSeconds\b/, "idle"],
   [/^computer\.memoryMiB\b/, "memory"],
+  [/^voice\.name\b/, "voice.name"],
+  [/^voice\.instructions\b/, "voice.instructions"],
+  [/^voice\b/, "voice.name"],
 ];
 
 /**

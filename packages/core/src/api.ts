@@ -153,6 +153,14 @@
  *   PUT    /api/conversations/:id/messages/:messageId/pin { pinned: boolean } -> Message  (participants)
  *   POST   /api/conversations/:id/checkpoints/rebuild -> Checkpoint                       (participants; recomputes the newest checkpoint from the original messages only)
  *
+ * [voice]   (types in voice.ts; participants only; members never see provider/model details)
+ *   GET    /api/conversations/:id/voice/status       -> VoiceStatus                       (?botId= optional for direct chats, required/default-first for group)
+ *   POST   /api/conversations/:id/voice/sessions     VoiceSessionCreateInput -> VoiceSessionResponse  (201; mints live session / SDP answer)
+ *   POST   /api/conversations/:id/voice/sessions/:sessionId/transcript VoiceTranscriptInput -> { message: Message, duplicate: boolean }
+ *   POST   /api/conversations/:id/voice/sessions/:sessionId/tools VoiceToolCallInput -> VoiceToolCallResult
+ *   DELETE /api/conversations/:id/voice/sessions/:sessionId -> { ok: true }
+ *   GET    /api/voice/usage                          -> VoiceUsageSummary                 [admin] (?day=YYYY-MM-DD UTC; separate voice spend tracker)
+ *
  * Ownership (see `mayManage` in management.ts)
  *   Bots: everyone may list, chat with and use a bot. PATCH, DELETE and force-stopping its computer need its creator or an admin (403 `not_owner`).
  *   Routines and webhooks: visible only to their creator and to admins (404 otherwise). Run conversations belong to the creator.
@@ -366,6 +374,7 @@ export const BotPatch = BotInput.partial().extend({
   purpose: z.string().trim().max(400).optional(),
   /** Optional CAS guard checked against `bot.setup?.revision ?? 0` (returns 412 `precondition_failed` on mismatch). */
   ifSetupRevision: z.number().int().nonnegative().optional(),
+  voice: BotInput.shape.voice.nullable().optional(),
   connect: z.array(z.string()).optional(),
   disconnect: z.array(z.string()).optional(),
 });

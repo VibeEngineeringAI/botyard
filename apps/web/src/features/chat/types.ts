@@ -24,6 +24,10 @@ export interface ChatMeta {
   pinned?: boolean;
   /** The answer stopped early (stored `meta.incomplete`, or the stream's `finish` metadata). */
   incomplete?: boolean;
+  /** True when this message was transcribed from a live voice conversation. */
+  voice?: boolean;
+  /** User id of the participant whose live voice session reported an assistant transcript. */
+  voiceReportedBy?: string;
 }
 
 export type ChatMessage = UIMessage<ChatMeta>;
@@ -48,6 +52,8 @@ export function toChatMessage(m: Message): ChatMessage {
       outputTokens: m.meta?.outputTokens,
       trigger: m.meta?.trigger,
       incomplete: m.meta?.incomplete,
+      voice: m.meta?.voice,
+      voiceReportedBy: m.meta?.voiceReportedBy,
       pinned: m.pinned,
       userId: m.userId,
       createdAt: m.createdAt,

@@ -7,7 +7,7 @@ import type { Bot, ComplexityReason, ComplexitySignals, ComplexityTier, ListPric
 import { TIERED_TASKS } from "@botyard/core/rules";
 import { COMPLEXITY_ORDER } from "@botyard/core/rules";
 
-export const TASKS: readonly TaskKind[] = ["chat", "tool-use", "unattended", "summarize", "title", "classify", "route", "review", "instruct"];
+export const TASKS: readonly TaskKind[] = ["chat", "tool-use", "unattended", "summarize", "title", "classify", "route", "review", "instruct", "voice"];
 
 export const TASK_INFO: Record<TaskKind, { label: string; description: string }> = {
   chat: { label: "Chat", description: "Answering a person in a direct or group chat." },
@@ -19,6 +19,7 @@ export const TASK_INFO: Record<TaskKind, { label: string; description: string }>
   route: { label: "Route", description: "Choosing which bot answers in a group chat." },
   review: { label: "Review", description: "The periodic check: do a bot's instructions or a long chat's history need rewriting? Best on a small model with a decisions endpoint." },
   instruct: { label: "Write instructions", description: "Writing a bot's instructions from what its manager told it." },
+  voice: { label: "Voice", description: "Live audio-to-audio conversations with a bot (OpenAI Realtime, Gemini Live, xAI Grok Voice)." },
 };
 
 export const COMPLEXITY_LABEL: Record<ComplexityTier, string> = { simple: "Simple", standard: "Standard", complex: "Complex" };

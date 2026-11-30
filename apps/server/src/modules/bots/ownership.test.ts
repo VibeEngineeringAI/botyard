@@ -143,3 +143,19 @@ describe("bot ownership", () => {
     expect((await call("PATCH", `bots/${fresh.body.id}`, { instructions: "Hand-written.", ifSetupRevision: 0 }, alice)).body.setup).toMatchObject({ state: "ready", revision: 1 });
   });
 });
+
+describe("bot voice", () => {
+  it("may be set and cleared by the bot's creator, who is not an admin, and not by others", async () => {
+    const call = await setup();
+    const created = await call("POST", "bots", { name: "Speaker" }, alice);
+    const id = created.body.id;
+    const set = await call("PATCH", `bots/${id}`, { voice: { name: "coral", instructions: "Calm." } }, alice);
+    expect(set.status).toBe(200);
+    expect(set.body.voice).toEqual({ name: "coral", instructions: "Calm." });
+    expect((await call("PATCH", `bots/${id}`, { voice: { name: "ash" } }, bob)).status).toBe(403);
+    const cleared = await call("PATCH", `bots/${id}`, { voice: null }, alice);
+    expect(cleared.status).toBe(200);
+    expect(cleared.body).not.toHaveProperty("voice");
+    expect((await app!.ctx.docs.get<Bot>(keys.workspace, keys.bot(id)))!.data).not.toHaveProperty("voice");
+  });
+});

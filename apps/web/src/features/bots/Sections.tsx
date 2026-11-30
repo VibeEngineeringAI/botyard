@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import type { ApprovalAction, ApprovalCondition, ApprovalProfile, ApprovalRule, ApprovalScope, Bot, BotGlyph, Computer } from "@botyard/core";
+import { LIVE_PROVIDER_DEFAULTS } from "@botyard/core/rules";
 import { api } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
@@ -951,5 +952,124 @@ function CommaListInput({
       onChange={(e) => handleChange(e.target.value)}
       onBlur={(e) => handleBlur(e.target.value)}
     />
+  );
+}
+
+const VOICE_GROUPS: readonly { label: string; voices: readonly string[] }[] = [
+  { label: "OpenAI", voices: LIVE_PROVIDER_DEFAULTS.openai?.voices ?? [] },
+  { label: "Google Gemini", voices: LIVE_PROVIDER_DEFAULTS.google?.voices ?? [] },
+  { label: "xAI Grok", voices: LIVE_PROVIDER_DEFAULTS.xai?.voices ?? [] },
+];
+const ALL_VOICE_PRESETS = new Set(VOICE_GROUPS.flatMap((g) => g.voices));
+const CUSTOM_VOICE = "__custom__";
+
+/** Optional live audio voice preset and speaking-style guidance for a bot. */
+export function VoiceSection({
+  draft,
+  update,
+  errors,
+  showVendorGroups = false,
+}: SectionProps & { showVendorGroups?: boolean }) {
+  const name = draft.voice.name;
+  const isPreset = name === "" || ALL_VOICE_PRESETS.has(name);
+  const [customMode, setCustomMode] = useState(!isPreset);
+  const lastLocalName = useRef(name);
+
+  useEffect(() => {
+    if (name !== lastLocalName.current) {
+      lastLocalName.current = name;
+      setCustomMode(!isPreset);
+    }
+  }, [name, isPreset]);
+
+  const selectValue = customMode || !isPreset ? CUSTOM_VOICE : name;
+
+  const setVoice = (patch: Partial<typeof draft.voice>) => {
+    if (patch.name !== undefined) lastLocalName.current = patch.name;
+    update((d) => ({ ...d, voice: { ...d.voice, ...patch } }));
+  };
+
+  return (
+    <FormCard title="Voice">
+      <p className="m-0 text-[12px] text-subtle">
+        Optional preferences for live audio-to-audio calls with this bot. Leave empty to use the workspace default.
+      </p>
+      <Field
+        label="Voice preset"
+        hint="Choose a built-in voice or enter a custom preset name."
+        error={selectValue === CUSTOM_VOICE ? undefined : errors["voice.name"]}
+      >
+        {({ id, describedBy, invalid }) => (
+          <Select
+            id={id}
+            aria-describedby={describedBy}
+            aria-invalid={invalid || undefined}
+            value={selectValue}
+            onChange={(e) => {
+              const v = e.target.value;
+              if (v === CUSTOM_VOICE) {
+                setCustomMode(true);
+              } else {
+                setCustomMode(false);
+                setVoice({ name: v });
+              }
+            }}
+          >
+            <option value="">Workspace default</option>
+            {showVendorGroups ? (
+              VOICE_GROUPS.map((group) => (
+                <optgroup key={group.label} label={group.label}>
+                  {group.voices.map((voice) => (
+                    <option key={voice} value={voice}>
+                      {voice}
+                    </option>
+                  ))}
+                </optgroup>
+              ))
+            ) : (
+              VOICE_GROUPS.flatMap((group) => group.voices).map((voice) => (
+                <option key={voice} value={voice}>
+                  {voice}
+                </option>
+              ))
+            )}
+            <option value={CUSTOM_VOICE}>Custom voice…</option>
+          </Select>
+        )}
+      </Field>
+      {selectValue === CUSTOM_VOICE && (
+        <Field label="Custom voice name" hint="Up to 60 characters." error={errors["voice.name"]}>
+          {({ id, describedBy, invalid }) => (
+            <Input
+              id={id}
+              aria-describedby={describedBy}
+              aria-invalid={invalid || undefined}
+              maxLength={60}
+              placeholder="e.g. cedar"
+              value={name}
+              onChange={(e) => setVoice({ name: e.target.value })}
+            />
+          )}
+        </Field>
+      )}
+      <Field
+        label="Speaking style"
+        hint={`Optional speaking-style guidance for live voice calls (${draft.voice.instructions.length.toLocaleString("en")} / 1,000).`}
+        error={errors["voice.instructions"]}
+      >
+        {({ id, describedBy, invalid }) => (
+          <Textarea
+            id={id}
+            aria-describedby={describedBy}
+            aria-invalid={invalid || undefined}
+            rows={3}
+            maxLength={1000}
+            placeholder="e.g. Speak warmly and concisely. Keep spoken answers brief unless asked for detail."
+            value={draft.voice.instructions}
+            onChange={(e) => setVoice({ instructions: e.target.value })}
+          />
+        )}
+      </Field>
+    </FormCard>
   );
 }

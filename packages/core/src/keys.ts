@@ -102,6 +102,10 @@ export const keys = {
   botDmIndexFor: (sourceConversationId: string, a: string, b: string) => `chatidx#botdm#${sourceConversationId}#${[a, b].sort().join("#")}`,
   /** A bot's model spend for one day, `day` as YYYY-MM-DD (workspace partition). */
   spendKey: (botId: string, day: string) => `spend#${botId}#${day}`,
+  /** A bot's live voice spend and duration for one UTC day (tracked separately from text chat spend). */
+  voiceSpendKey: (botId: string, day: string) => `voice-spend#${botId}#${day}`,
+  /** Prefix for scanning all bots' voice spend for a given UTC day (`YYYY-MM-DD`). */
+  voiceSpendPrefix: "voice-spend#",
   /** The one-turn-at-a-time lock of a conversation, and its expiring holder record (conversation partition). */
   turnLock: "lock#turn",
   turnHolder: (id: string) => `holder#${id}`,
@@ -224,6 +228,12 @@ export const keys = {
   inboxRunSweep: "inbox#run-sweep",
   /** Compaction checkpoints live in the conversation's partition. */
   checkpoint: (id: string) => `ckpt#${id}`,
+  /** Active live voice session in a conversation's partition (expires automatically). */
+  voiceSession: (sessionId: string) => `voice#${sessionId}`,
+  /** Idempotency marker for a voice transcript turn in a conversation's partition. */
+  voiceTranscript: (sessionId: string, turnId: string) => `voiceturn#${sessionId}#${turnId}`,
+  /** Idempotency & replay guard for a voice tool call in a conversation's partition. */
+  voiceToolCall: (sessionId: string, callId: string) => `voicetool#${sessionId}#${callId}`,
   catalog: "catalog",
   catalogItem: (id: string) => `item#${id}`,
   install: (itemId: string) => `install#${itemId}`,

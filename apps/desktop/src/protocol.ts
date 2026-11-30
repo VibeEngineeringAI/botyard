@@ -32,7 +32,7 @@ export async function serve(root: string, request: Request): Promise<Response> {
     }
     const csp = [
       "default-src 'none'", "script-src 'self' " + hashes.join(" "), "style-src 'self' 'unsafe-inline'",
-      "img-src 'self' data: blob:", "font-src 'self' data:", "connect-src 'self' http: https:",
+      "img-src 'self' data: blob:", "font-src 'self' data:", "connect-src 'self' http: https: wss:",
       "manifest-src 'self'", "frame-ancestors 'none'", "base-uri 'none'", "form-action 'none'",
     ].join("; ");
     return new Response(request.method === "HEAD" ? null : new Uint8Array(data), {

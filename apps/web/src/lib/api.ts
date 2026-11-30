@@ -80,6 +80,13 @@ import type {
   UsageDimension,
   UsageReport,
   UsageSubjectMonth,
+  VoiceSessionCreateInput,
+  VoiceSessionResponse,
+  VoiceStatus,
+  VoiceToolCallInput,
+  VoiceToolCallResult,
+  VoiceTranscriptInput,
+  VoiceUsageSummary,
 } from "@botyard/core";
 import { apiUrl, authHeaders, captureSession, fetchCredentials } from "./connection.ts";
 import { endSession } from "./session.ts";
@@ -502,6 +509,28 @@ export const api = {
     report: (q: UsageQuery) => get<UsageReport>("/api/usage", { ...q, by: q.by?.join(",") }),
     /** One person's or one bot's totals for a UTC month (`YYYY-MM`, default the current one). */
     subject: (kind: "user" | "bot", id: string, month?: string) => get<UsageSubjectMonth>(`/api/usage/subjects/${kind}/${enc(id)}`, { month }),
+  },
+
+  /** Live audio-to-audio voice sessions for a conversation. */
+  voice: {
+    status: (conversationId: string, botId?: string) =>
+      get<VoiceStatus>(`/api/conversations/${enc(conversationId)}/voice/status`, botId ? { botId } : undefined),
+    createSession: (conversationId: string, input: VoiceSessionCreateInput) =>
+      post<VoiceSessionResponse>(`/api/conversations/${enc(conversationId)}/voice/sessions`, input),
+    recordTranscript: (conversationId: string, sessionId: string, input: VoiceTranscriptInput) =>
+      post<{ message: Message; duplicate: boolean }>(
+        `/api/conversations/${enc(conversationId)}/voice/sessions/${enc(sessionId)}/transcript`,
+        input,
+      ),
+    runTool: (conversationId: string, sessionId: string, input: VoiceToolCallInput) =>
+      post<VoiceToolCallResult>(
+        `/api/conversations/${enc(conversationId)}/voice/sessions/${enc(sessionId)}/tools`,
+        input,
+      ),
+    endSession: (conversationId: string, sessionId: string) =>
+      del(`/api/conversations/${enc(conversationId)}/voice/sessions/${enc(sessionId)}`),
+    /** Admin only: daily voice spend and duration tracked separately from text chat budgets. */
+    usage: (day?: string) => get<VoiceUsageSummary>("/api/voice/usage", day ? { day } : undefined),
   },
 } as const;
 

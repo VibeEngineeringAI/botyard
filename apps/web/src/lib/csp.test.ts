@@ -34,14 +34,16 @@ describe("content security policy", () => {
     expect(meta).toBeTruthy();
     expect(html.indexOf("charset")).toBeLessThan(html.indexOf("Content-Security-Policy"));
     expect(html.indexOf("Content-Security-Policy")).toBeLessThan(html.indexOf("<script>"));
-    expect(meta![1]).toContain("connect-src 'self' https://api.example.com https://other.example.org;");
+    expect(meta![1]).toContain(
+      "connect-src 'self' https://api.example.com https://other.example.org wss://generativelanguage.googleapis.com wss://api.x.ai;",
+    );
     expect(meta![1]).toContain(inlineScriptHashes(page)[0]);
     expect(JSON.parse(define!["import.meta.env.BOTYARD_CSP_CONNECT"]!)).toEqual(["https://api.example.com", "https://other.example.org"]);
   });
 
-  it("lets the native build reach any http(s) server, since the address is chosen per device", () => {
+  it("lets the native build reach any http(s) server and wss voice origins, since the address is chosen per device", () => {
     const { html, define } = transform("./");
-    expect(html).toContain("connect-src 'self' https: http:;");
+    expect(html).toContain("connect-src 'self' https: http: wss:;");
     expect(define).toBeUndefined();
   });
 

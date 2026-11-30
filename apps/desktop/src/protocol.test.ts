@@ -21,7 +21,7 @@ it("serves the shell with a hash for the inline theme script and explicit fetch 
   const res = await serve(root, new Request(appUrl));
   expect(await res.text()).toBe("<script>test()</script>");
   expect(res.headers.get("Content-Security-Policy")).toMatch(/script-src 'self' 'sha256-[^']+'/);
-  expect(res.headers.get("Content-Security-Policy")).toContain("connect-src 'self' http: https:");
+  expect(res.headers.get("Content-Security-Policy")).toContain("connect-src 'self' http: https: wss:");
   // Vite inlines the smallest font files as data: URLs.
   expect(res.headers.get("Content-Security-Policy")).toContain("font-src 'self' data:");
 });

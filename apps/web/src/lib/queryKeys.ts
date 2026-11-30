@@ -110,4 +110,6 @@ export const qk = {
     subject: (kind: string, id: string, month?: string) => ["usage", "subject", kind, id, month ?? "current"] as const,
     calls: (filters: object) => ["usage", "calls", filters] as const,
   },
+
+  voiceStatus: (conversationId: string, botId?: string) => ["voice", "status", conversationId, botId ?? "default"] as const,
 } as const;

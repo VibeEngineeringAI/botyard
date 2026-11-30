@@ -1,9 +1,10 @@
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useMutation, usePrefetchInfiniteQuery, usePrefetchQuery, useQueryClient } from "@tanstack/react-query";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Bot, Computer, Conversation } from "@botyard/core";
 import { mayMessage } from "@botyard/core/rules";
 import { api, errorMessage, ApiError } from "../../lib/api.ts";
+import { cn } from "../../lib/cn.ts";
 import { humanSpan } from "../computers/model.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { qk } from "../../lib/queryKeys.ts";
@@ -45,6 +46,9 @@ import { useMarkRead } from "./useMarkRead.ts";
 import { useConversationChat } from "./useConversationChat.ts";
 import { RetryMessageContext } from "./unavailable.tsx";
 import { FocusHandoffContext, useFocusHandoff } from "./focusHandoff.ts";
+import { useVoiceCall } from "../voice/useVoiceCall.ts";
+import { VoiceCallButton } from "../voice/VoiceCallButton.tsx";
+import { VoiceCallPanel } from "../voice/VoiceCallPanel.tsx";
 
 export function ThreadPage() {
   const { conversationId } = useParams({ from: "/chats/$conversationId" });
@@ -173,15 +177,28 @@ function Thread({
   const latestCheckpoint = useLatestCheckpoint(conversation.id);
   const { mutate: togglePin } = usePinMessage(conversation.id);
   const storedIds = useMemo(() => new Set(historyQuery.history.map((m) => m.id)), [historyQuery.history]);
-  const { user: me, mayManage } = useViewer();
+  const { user: me, isAdmin, mayManage } = useViewer();
+  const toast = useToast();
   const names = usePeopleNames(conversation);
   // The user list only names people the people route does not: authors in old shared direct chats, and former members.
   const directory = useDirectory(
-    namesMissing([...messages, ...pending.map((p) => p.message)].map((m) => m.metadata?.userId), me.id, names, conversation.kind === "group"),
+    namesMissing(
+      [...messages, ...pending.map((p) => p.message)].flatMap((m) => [m.metadata?.userId, m.metadata?.voiceReportedBy]),
+      me.id,
+      names,
+      conversation.kind === "group",
+    ),
   );
   /** Another person's name for their messages in a group; undefined for yours. */
   const personName = (m: ChatMessage) => {
     const id = m.metadata?.userId;
+    if (!id || id === me.id) return undefined;
+    return personLabel(id, names, directory);
+  };
+  /** Group chats: another person's name when they submitted a bot's live voice transcript. */
+  const voiceReporterName = (m: ChatMessage) => {
+    if (!isGroup) return undefined;
+    const id = m.metadata?.voiceReportedBy;
     if (!id || id === me.id) return undefined;
     return personLabel(id, names, directory);
   };
@@ -206,6 +223,48 @@ function Thread({
   const knownBots = useMemo(() => [...bots.values()], [bots]);
   const mentionNames = useMemo(() => [...new Set([...members, ...mentionable].map((b) => b.name))], [members, mentionable]);
   const directComputer = directBot ? computers.byBot.get(directBot.id) : undefined;
+  const voiceBots = useMemo(
+    () => (directBot && !directBot.archived ? [directBot] : isGroup ? members.filter((b) => !b.archived) : []),
+    [directBot, isGroup, members],
+  );
+  const voiceEligible = !readOnly && !archivedBot && !closedGroup && !groupArchived && !deletedBot && voiceBots.length > 0;
+  const [voicePanelOpen, setVoicePanelOpen] = useState(false);
+  const [voiceBotId, setVoiceBotId] = useState("");
+  const activeVoiceBotId = voiceBots.some((b) => b.id === voiceBotId) ? voiceBotId : (voiceBots[0]?.id ?? "");
+  const voice = useVoiceCall({
+    conversationId: conversation.id,
+    botId: activeVoiceBotId || undefined,
+    enabled: voiceEligible,
+  });
+  // Direct chats start a live call in 1 tap (Grok-style); group chats open the picker chips first.
+  const handleVoiceTrigger = () => {
+    if (voice.active) {
+      setVoicePanelOpen(true);
+      return;
+    }
+    if (!isGroup && voiceBots.length === 1) {
+      if (voicePanelOpen) {
+        voice.clearError();
+        setVoicePanelOpen(false);
+        return;
+      }
+      setVoicePanelOpen(true);
+      if (voice.status?.available !== false && activeVoiceBotId) {
+        void voice.startCall({ botId: activeVoiceBotId });
+      }
+      return;
+    }
+    setVoicePanelOpen((open) => !open);
+  };
+  const activeSessionBotId = voice.session?.botId;
+  const activeSessionBotEligible = !activeSessionBotId || voiceBots.some((b) => b.id === activeSessionBotId);
+  useEffect(() => {
+    if (voice.active && (!voiceEligible || !activeSessionBotEligible)) {
+      void voice.endCall();
+      setVoicePanelOpen(false);
+      toast.show("Voice call ended because this bot is no longer available.");
+    }
+  }, [activeSessionBotEligible, toast, voice.active, voice.endCall, voiceEligible]);
   // `||`: a direct chat nobody named is stored with an empty title.
   const title = isGroup ? conversation.title || "Group chat" : directBot?.name || conversation.title || "Chat";
   const groupBrowserBots = isGroup
@@ -341,6 +400,17 @@ function Thread({
           computer={directComputer}
           canOpenPanel={!!panel && !wide}
           onOpenPanel={() => setPanelOpen(true)}
+          voiceControl={
+            voiceEligible ? (
+              <VoiceCallButton
+                callState={voice.callState}
+                panelOpen={voicePanelOpen}
+                available={voice.status?.available}
+                unavailableReason={voice.status?.reason}
+                onClick={handleVoiceTrigger}
+              />
+            ) : undefined
+          }
         />
         <LookupNotice
           failed={[...(botsLookup.failed ? ["bot details"] : []), ...(isGroup && names.failed ? ["people's names"] : [])]}
@@ -415,6 +485,7 @@ function Thread({
                         : undefined
                     }
                     personName={author.type === "user" ? personName(message) : undefined}
+                    voiceReportedByName={author.type === "bot" ? voiceReporterName(message) : undefined}
                     onTogglePin={storedIds.has(message.id) ? togglePin : undefined}
                   />
                   </div>
@@ -485,36 +556,76 @@ function Thread({
               </p>
             )
           ) : (
-            <Composer
-              conversationId={conversation.id}
-              targetName={title}
-              mentionable={mentionable}
-              knownBots={knownBots}
-              group={isGroup}
-              bot={directBot}
-              mayManageBot={!!directBot && mayManage(directBot.createdBy)}
-              computerName={directComputer?.name}
-              busy={answering}
-              answering={answeringBots.length ? answeringBots : answering && directBot ? [directBot] : undefined}
-              onSend={(msg: ComposerSend) => {
-                if (!msg.files?.length) {
-                  const unescaped = unescapeMemorySlashCommand(msg.text);
-                  if (unescaped !== null) {
-                    send({ ...msg, text: unescaped });
-                    return;
-                  }
-                  const memCmd = parseMemorySlashCommand(msg.text, directBot?.id);
-                  if (memCmd) {
-                    void navigate({ to: "/memory", search: memCmd });
-                    return;
-                  }
+            <>
+              {voiceEligible && (voicePanelOpen || voice.active) && (
+                <VoiceCallPanel
+                  bots={voiceBots}
+                  selectedBotId={activeVoiceBotId}
+                  onSelectBotId={setVoiceBotId}
+                  voice={voice}
+                  isAdmin={isAdmin}
+                  onClose={() => setVoicePanelOpen(false)}
+                />
+              )}
+              <Composer
+                conversationId={conversation.id}
+                targetName={title}
+                mentionable={mentionable}
+                knownBots={knownBots}
+                group={isGroup}
+                bot={directBot}
+                mayManageBot={!!directBot && mayManage(directBot.createdBy)}
+                computerName={directComputer?.name}
+                busy={answering}
+                voiceControl={
+                  voiceEligible ? (
+                    <button
+                      type="button"
+                      aria-label={voice.active ? "Voice call active" : "Talk by voice"}
+                      aria-pressed={voice.active || voicePanelOpen}
+                      title={
+                        voice.active
+                          ? "Voice call active"
+                          : voice.status?.available === false
+                            ? (voice.status.reason ?? "Voice calls aren't available")
+                            : "Talk by voice"
+                      }
+                      onClick={handleVoiceTrigger}
+                      className={cn(
+                        "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border p-0 transition-colors touch-target",
+                        voice.active
+                          ? voice.callState === "speaking"
+                            ? "border-accent bg-sunken text-accent"
+                            : "border-ready bg-sunken text-ready"
+                          : "border-transparent bg-transparent text-subtle hover:bg-sunken hover:text-ink",
+                        !voice.active && voice.status?.available === false && "opacity-60",
+                      )}
+                    >
+                      <Icon.Mic size={17} />
+                    </button>
+                  ) : undefined
                 }
-                send(msg);
-              }}
-              onStop={() => void stop()}
-              choices={offered?.options}
-              onChoiceMatch={setHighlighted}
-            />
+                answering={answeringBots.length ? answeringBots : answering && directBot ? [directBot] : undefined}
+                onSend={(msg: ComposerSend) => {
+                  if (!msg.files?.length) {
+                    const unescaped = unescapeMemorySlashCommand(msg.text);
+                    if (unescaped !== null) {
+                      send({ ...msg, text: unescaped });
+                      return;
+                    }
+                    const memCmd = parseMemorySlashCommand(msg.text, directBot?.id);
+                    if (memCmd) {
+                      void navigate({ to: "/memory", search: memCmd });
+                      return;
+                    }
+                  }
+                  send(msg);
+                }}
+                onStop={() => void stop()}
+                choices={offered?.options}
+                onChoiceMatch={setHighlighted}
+              />
+            </>
           )}
         </div>
       </main>
@@ -697,6 +808,7 @@ function ThreadHeader({
   computer,
   canOpenPanel,
   onOpenPanel,
+  voiceControl,
 }: {
   conversation: Conversation;
   title: string;
@@ -706,6 +818,7 @@ function ThreadHeader({
   /** True when the details panel is not shown inline and opens as a drawer. */
   canOpenPanel: boolean;
   onOpenPanel: () => void;
+  voiceControl?: ReactNode;
 }) {
   const isGroup = conversation.kind === "group";
   const state = computer?.state ?? "stopped";
@@ -764,6 +877,7 @@ function ThreadHeader({
           <ComputerPill state={state} computer={computer} />
         ))}
       {isGroup && canOpenPanel && <Button onClick={onOpenPanel}>Members</Button>}
+      {voiceControl}
       {!isGroup && canOpenPanel && (
         <IconButton label="Show details" className="max-shell:hidden" onClick={onOpenPanel}>
           <Icon.Panel size={18} />

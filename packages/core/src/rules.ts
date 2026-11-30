@@ -3,7 +3,7 @@
  * schemas, which the main entry builds when it is imported. Everything here is also exported from
  * `@botyard/core`. Only type imports from the schema modules, so nothing of theirs runs.
  */
-import type { Bot, Computer, Conversation, Message } from "./domain.ts";
+import type { Bot, Computer, Conversation, Message, ProviderKind } from "./domain.ts";
 import type { Checkpoint, ComplexityTier, Viewer } from "./management.ts";
 
 export * from "./pricing.ts";
@@ -61,7 +61,72 @@ export const TASK_KINDS = [
   "route", // choosing which bot answers in a group
   "review", // the periodic check: do the bot's instructions or the conversation's history need rewriting?
   "instruct", // writing a bot's instructions
+  "voice", // live audio-to-audio conversation with a bot
 ] as const;
+
+export type LiveVoiceProtocol = "openai-webrtc" | "gemini-live-ws" | "xai-realtime-ws" | "mock";
+export type LiveVoiceTransportKind = "webrtc" | "websocket" | "mock";
+
+export interface LiveProviderDefaults {
+  protocol: LiveVoiceProtocol;
+  transport: LiveVoiceTransportKind;
+  defaultModel: string;
+  models: readonly string[];
+  defaultVoice: string;
+  voices: readonly string[];
+}
+
+/** Built-in live audio model and voice defaults per live-capable provider kind (zero-zod, safe for web bundle). */
+export const LIVE_PROVIDER_DEFAULTS: Partial<Record<ProviderKind, LiveProviderDefaults>> = {
+  openai: {
+    protocol: "openai-webrtc",
+    transport: "webrtc",
+    defaultModel: "gpt-realtime-2.1",
+    models: [
+      "gpt-realtime-2.1",
+      "gpt-realtime-2.1-mini",
+      "gpt-live-1",
+      "gpt-live-1-mini",
+      "gpt-realtime",
+      "gpt-4o-realtime-preview",
+    ],
+    defaultVoice: "alloy",
+    voices: ["alloy", "ash", "ballad", "cedar", "coral", "echo", "marin", "sage", "shimmer", "verse"],
+  },
+  google: {
+    protocol: "gemini-live-ws",
+    transport: "websocket",
+    defaultModel: "gemini-3.8-live",
+    models: [
+      "gemini-3.8-live",
+      "gemini-2.5-flash-native-audio-preview-12-2025",
+    ],
+    defaultVoice: "Puck",
+    voices: ["Puck", "Charon", "Kore", "Fenrir", "Aoede"],
+  },
+  xai: {
+    protocol: "xai-realtime-ws",
+    transport: "websocket",
+    defaultModel: "grok-voice-latest",
+    models: ["grok-voice-latest", "grok-voice-think-fast-1.0"],
+    defaultVoice: "eve",
+    voices: ["eve", "ara", "rex", "sal", "leo"],
+  },
+  mock: {
+    protocol: "mock",
+    transport: "mock",
+    defaultModel: "demo",
+    models: ["demo"],
+    defaultVoice: "demo",
+    voices: ["demo"],
+  },
+};
+
+export const LIVE_PROVIDER_KINDS: readonly ProviderKind[] = ["openai", "google", "xai", "mock"];
+
+export function isLiveProviderKind(kind: ProviderKind | undefined): kind is "openai" | "google" | "xai" | "mock" {
+  return kind !== undefined && Object.hasOwn(LIVE_PROVIDER_DEFAULTS, kind);
+}
 
 /** Tasks whose model depends on the turn's complexity. The others use the `standard` list only. */
 export const TIERED_TASKS: readonly (typeof TASK_KINDS)[number][] = ["chat", "tool-use", "unattended"];
@@ -78,8 +143,9 @@ const MEMBER_HIDDEN_META = ["provider", "model", "fellBack", "inputTokens", "cac
 
 /** Removes everything a member must not learn about models from a bot, and its instructions (for non-managers). */
 export function forMemberBot<B extends Bot>(bot: B): MemberBot {
-  const { routing: _routing, modelPolicyId: _policy, pinnedTier: _tier, instructions: _instructions, ...rest } = bot as B & { modelPolicyId?: unknown; pinnedTier?: unknown };
-  return rest as unknown as MemberBot;
+  const { routing: _routing, modelPolicyId: _policy, pinnedTier: _tier, instructions: _instructions, voice, ...rest } = bot as B & { modelPolicyId?: unknown; pinnedTier?: unknown };
+  const safeVoice = voice?.name ? { name: voice.name } : undefined;
+  return (safeVoice ? { ...rest, voice: safeVoice } : rest) as unknown as MemberBot;
 }
 
 /** Removes model and routing fields from a bot while keeping standing instructions for its creator. */

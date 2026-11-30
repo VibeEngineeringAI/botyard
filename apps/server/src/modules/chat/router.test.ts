@@ -147,6 +147,20 @@ describe("model routing", () => {
     expect(answer.meta).toMatchObject({ provider: "prv_local", model: "good", fellBack: true, inputTokens: 7, outputTokens: 3 });
   });
 
+  it("answers text turns through xAI's and Google's OpenAI-compatible endpoints", async () => {
+    const http = mockHttp(() => sse("hello"));
+    h = await startHarness({ fetch: http.fetch });
+    await h.addProvider({ id: "prv_xai", kind: "xai" }, "xai-secret");
+    await h.addProvider({ id: "prv_google", kind: "google" }, "g-secret");
+    const grok = await h.addBot("Grok", { routing: { primary: { provider: "prv_xai", model: "grok-5" }, fallbacks: [] } });
+    const gem = await h.addBot("Gem", { routing: { primary: { provider: "prv_google", model: "gemini-3-pro" }, fallbacks: [] } });
+    expect(streamedText(await readChunks(await h.send(await direct(h, grok.id), "hi")))).toBe("hello");
+    expect(streamedText(await readChunks(await h.send(await direct(h, gem.id), "hi")))).toBe("hello");
+    const turns = http.seen.filter((s) => s.body.stream);
+    expect(turns[0]).toMatchObject({ url: "https://api.x.ai/v1/chat/completions", headers: { authorization: "Bearer xai-secret" }, body: { model: "grok-5" } });
+    expect(turns[1]).toMatchObject({ url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", headers: { authorization: "Bearer g-secret" }, body: { model: "gemini-3-pro" } });
+  });
+
   it("does not fail over once content has streamed, and stores what was produced as incomplete", async () => {
     const fallback = scripted([{ text: "should not be used" }]);
     h = await startHarness({ resolveModel: scriptedRouter({ a: scripted([{ partial: "Half an answ", fail: "connection reset" }]), b: fallback }) });
