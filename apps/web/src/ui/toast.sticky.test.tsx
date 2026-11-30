@@ -1,4 +1,4 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { ToastProvider, useToast } from "./feedback.tsx";
@@ -35,5 +35,6 @@ it("keeps a sticky toast with an action until it is used: no timeout, no evictio
   expect(within(sticky).queryByRole("button", { name: "Dismiss" })).toBeNull();
   await userEvent.click(within(sticky).getByRole("button", { name: "Cancel" }));
   expect(onCancel).toHaveBeenCalledOnce();
-  expect(screen.queryByText("Waiting for the connection.")).toBeNull();
+  expect(sticky.getAttribute("data-leaving")).toBe("true");
+  await waitFor(() => expect(screen.queryByText("Waiting for the connection.")).toBeNull());
 });
