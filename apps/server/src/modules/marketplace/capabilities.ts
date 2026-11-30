@@ -249,8 +249,18 @@ export class CapabilityCache implements BotCapabilities {
         }
       }
       if (readable) {
+        const secretValues = Object.values(secrets).filter(Boolean);
+        const server: InstalledMcpServer = {
+          itemId,
+          name: snapshot.name,
+          spec: expandSpec(snapshot.mcp, secrets),
+        };
+        if (secretValues.length > 0) {
+          // Non-enumerable so accidental JSON.stringify or object spread never serializes raw secret values.
+          Object.defineProperty(server, "secretValues", { value: secretValues, enumerable: false });
+        }
         mcpServers.push({
-          server: { itemId, name: snapshot.name, spec: expandSpec(snapshot.mcp, secrets) },
+          server,
           item: snapshot,
           installedBy: install.installedBy,
           hostRun: snapshot.mcp.transport === "stdio" && snapshot.mcp.runsOn === "host",

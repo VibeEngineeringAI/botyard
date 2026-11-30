@@ -230,10 +230,14 @@ export async function toolServerApproval(input: unknown, marketplace: WorkspaceM
 }
 
 /** Why an installed tool server's tools will not reach the bot on this server, or null. Kept in step with `connectMcp`. */
-function unusableHere(ctx: AppContext, item: MarketplaceItem): string | null {
+function unusableHere(ctx: AppContext, bot: Bot, item: MarketplaceItem): string | null {
   const spec = item.mcp;
   if (spec?.transport !== "stdio") return null;
-  if (spec.runsOn === "computer") return "MCP servers that run inside a bot's computer are not supported yet, so its tools will not appear.";
+  if (spec.runsOn === "computer") {
+    if (!ctx.services.coordinator) return "This server has bot computers turned off, so its tools will not appear.";
+    if (!bot.computer.enabled) return "The bot's computer is turned off, so its tools will not appear until its computer is enabled.";
+    return null;
+  }
   if (ctx.config.env.BOTYARD_ALLOW_HOST_MCP !== "1") return "Running MCP servers on the server host is turned off (BOTYARD_ALLOW_HOST_MCP), so its tools will not appear.";
   return null;
 }
@@ -242,7 +246,7 @@ function outcomeMessage(ctx: AppContext, bot: Bot, name: string, result: Install
   switch (result.outcome) {
     case "installed": {
       if (result.item.type !== "mcp") return `${name} is installed on ${bot.name}.`;
-      const problem = unusableHere(ctx, result.item);
+      const problem = unusableHere(ctx, bot, result.item);
       return problem ? `${name} is installed on ${bot.name}, but ${problem.charAt(0).toLowerCase()}${problem.slice(1)}` : `${name} is installed on ${bot.name}. Its tools are available from the next message.`;
     }
     case "already_installed":

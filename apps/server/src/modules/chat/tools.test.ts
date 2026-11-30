@@ -437,7 +437,7 @@ describe("MCP servers", () => {
     expect(toolNames).toEqual(["offer_choices", "show_html", "mcp_weather__get_weather"]);
     const system = String(model.doStreamCalls[0]!.prompt[0]!.content);
     expect(system).toContain("The Down Service tools are not available right now: the server could not be reached.");
-    expect(system).toContain("The VM Tool tools are not available: MCP servers that run inside the bot's computer are not supported yet.");
+    expect(system).toContain("The VM Tool tools are not available: this server has bot computers turned off.");
     expect(system).toContain("The Host Tool tools are not available: running MCP servers on the host is turned off (BOTYARD_ALLOW_HOST_MCP).");
     const notes = chunks.filter((c) => c.type === "data-botyard-note").map((c) => c.data.text);
     expect(notes).toHaveLength(3);

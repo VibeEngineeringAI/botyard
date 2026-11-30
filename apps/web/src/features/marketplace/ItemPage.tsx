@@ -392,7 +392,7 @@ function McpDetails({ spec, item }: { spec: McpSpec; item: ItemDetail }) {
         ]
       : [
           ["Transport", "stdio (local process)"],
-          ["Runs on", spec.runsOn === "host" ? "The Botyard server host" : "The bot's computer (started when a tool is called)"],
+          ["Runs on", spec.runsOn === "host" ? "The Botyard server host" : "The bot's computer (runs when the computer is enabled for a turn)"],
         ];
   const templates = spec.transport === "http" ? Object.entries(spec.headers) : Object.entries(spec.env);
   return (

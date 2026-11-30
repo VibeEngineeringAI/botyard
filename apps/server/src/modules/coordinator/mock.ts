@@ -1,8 +1,9 @@
 import { copyFile, open, readFile, rename, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { CoordinatorError, type BrowserAction, type BrowserFence, type BrowserInputEvent, type BrowserObservation, type BrowserProfileScope, type ComputerSpec, type ExecResult, type ScreenFrame } from "@botyard/core";
+import { CoordinatorError, type BrowserAction, type BrowserFence, type BrowserInputEvent, type BrowserObservation, type BrowserProfileScope, type ComputerSpec, type ExecResult, type GuestProcess, type ScreenFrame, type SpawnProcessOptions } from "@botyard/core";
 import { authoritativeOriginOf, BROWSER_VIEWPORT, BrowserDriverError, sanitizePageUrl, validateBrowserUrl } from "./browser.ts";
-import { ExportError, ImportError, guestFileLimit, outputLimit, truncated, type ComputerProvider, type Guest, type GuestBrowser, type GuestStats } from "./provider.ts";
+import { ExportError, ImportError, SpawnError, guestFileLimit, outputLimit, truncated, type ComputerProvider, type Guest, type GuestBrowser, type GuestStats } from "./provider.ts";
+import { MAX_GUEST_STDIO_SESSIONS } from "./stdio-pipe.ts";
 
 /** Minimal 1x1 JPEG bytes for offline tests. */
 const MOCK_JPEG = new Uint8Array([
@@ -287,6 +288,18 @@ async function readMockDisk(disk: string): Promise<Map<string, string> | null> {
   return null;
 }
 
+export type MockSpawnHandler = (
+  command: string,
+  args: string[],
+  options: SpawnProcessOptions,
+  context: {
+    checkAlive: () => void;
+    lifetime: AbortSignal;
+    readFile: (path: string) => Promise<Uint8Array>;
+    writeFile: (path: string, content: string | Uint8Array) => Promise<void>;
+  },
+) => Promise<GuestProcess> | GuestProcess;
+
 export class MockProvider implements ComputerProvider {
   readonly name = "mock";
   boots = 0;
@@ -296,6 +309,8 @@ export class MockProvider implements ComputerProvider {
   stats?: GuestStats;
   /** Raise it to give later boots a new base image. */
   imageVersion = 1;
+  /** Optional handler for `guest.spawn()` in offline tests (e.g. mock stdio MCP servers). */
+  onSpawn?: MockSpawnHandler;
   currentImage(distro: string) {
     return Promise.resolve(distro === "none" ? undefined : `mock-${distro}:${this.imageVersion}`);
   }
@@ -326,13 +341,63 @@ export class MockProvider implements ComputerProvider {
     }
     function kill() {
       lifetime.abort();
+      for (const proc of [...activeProcesses]) {
+        void proc.close();
+      }
+      activeProcesses.clear();
       resolve();
       return Promise.resolve();
     }
+    const activeProcesses = new Set<GuestProcess>();
+    let pendingSpawns = 0;
+    const onSpawn = this.onSpawn;
     const browser = createMockBrowser(check);
     const guest: Guest = {
       image, exited, kill, browser,
       ...(this.stats ? { stats: async () => ({ ...this.stats }) } : {}),
+      async spawn(command: string, args: string[], spawnOptions: SpawnProcessOptions = {}): Promise<GuestProcess> {
+        check();
+        spawnOptions.signal?.throwIfAborted();
+        if (!command || command.includes("\0") || args.some((a) => a.includes("\0"))) {
+          throw new SpawnError("invalid");
+        }
+        if (spawnOptions.cwd !== undefined && (!spawnOptions.cwd || spawnOptions.cwd.includes("\0"))) {
+          throw new SpawnError("invalid");
+        }
+        if (spawnOptions.env !== undefined) {
+          for (const [k, v] of Object.entries(spawnOptions.env)) {
+            if (!k || k.includes("\0") || k.includes("=") || typeof v !== "string" || v.includes("\0")) {
+              throw new SpawnError("invalid");
+            }
+          }
+        }
+        if (activeProcesses.size + pendingSpawns >= MAX_GUEST_STDIO_SESSIONS) {
+          throw new SpawnError("limit_exceeded");
+        }
+        if (!onSpawn) {
+          throw new SpawnError("not_found");
+        }
+        pendingSpawns++;
+        try {
+          const proc = await onSpawn(command, args, spawnOptions, {
+            checkAlive: check,
+            lifetime: lifetime.signal,
+            readFile: (path) => guest.readFile(path),
+            writeFile: (path, content) => guest.writeFile(path, content),
+          });
+          if (lifetime.signal.aborted) {
+            await proc.close().catch(() => {});
+            check();
+          }
+          activeProcesses.add(proc);
+          proc.onClose(() => {
+            activeProcesses.delete(proc);
+          });
+          return proc;
+        } finally {
+          pendingSpawns = Math.max(0, pendingSpawns - 1);
+        }
+      },
       async stop() { await flush(); await kill(); },
       async sync(copy) { check(); await flush(); await copyFile(disk, copy); },
       async readFile(path) {

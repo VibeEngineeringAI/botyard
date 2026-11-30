@@ -129,7 +129,22 @@ it("finds and installs catalog items, and reports what needs a key or cannot run
 
   const time = await run(bot, alice, "install_marketplace_item", { item: "time-mcp" });
   expect(time).toMatchObject({ outcome: "installed" });
-  expect(time.message).toContain("not supported yet");
+  expect(time.message).toContain("computers turned off");
+
+  // With a coordinator and a bot whose computer is enabled, computer MCP servers are immediately usable.
+  const { fakeCoordinator } = await import("./test-helpers.ts");
+  h.ctx.services.coordinator = fakeCoordinator();
+  const offBot = await h.addBot("Bramble", { createdBy: alice.userId });
+  const offResult = await run(offBot, alice, "install_marketplace_item", { item: "fetch-mcp" });
+  expect(offResult).toMatchObject({ outcome: "installed" });
+  expect(offResult.message).toContain("computer is turned off");
+
+  const { ComputerSpec } = await import("@botyard/core");
+  const onBot = await h.addBot("Clover", { createdBy: alice.userId, computer: ComputerSpec.parse({ enabled: true }) });
+  const onResult = await run(onBot, alice, "install_marketplace_item", { item: "git-mcp" });
+  expect(onResult).toMatchObject({ outcome: "installed" });
+  expect(onResult.message).toContain("Its tools are available from the next message.");
+
   await expect(run(bot, alice, "install_marketplace_item", { item: "no such thing" })).rejects.toThrow(/no Marketplace item/);
 
   // Adding a bot to someone else's install follows the install rules: a member cannot change it.

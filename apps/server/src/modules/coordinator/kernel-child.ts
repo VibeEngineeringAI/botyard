@@ -1,14 +1,16 @@
 // One inline kernel per child. Its main thread services host block I/O for every guest CPU.
 import { createKernel, fetchDistro, type KernelHandle, type Subprocess } from "unkernel/node";
-import type { ComputerSpec, ExecOptions, ExecResult } from "@botyard/core";
+import type { ComputerSpec, ExecOptions, ExecResult, SpawnProcessOptions } from "@botyard/core";
 import { upgradeAlpineDisk } from "./chromium-upgrade.ts";
 import { copyImageSync, DiskError, killTools, prepareDisk } from "./disk.ts";
 import { createNetPolicy, filteredBackend, type NetPolicySpec } from "./netfilter.ts";
 import { randomBytes } from "node:crypto";
 import { open, rm } from "node:fs/promises";
-import { ExportError, ImportError, guestFileLimit, monotonicMs, outputLimit, truncated } from "./provider.ts";
+import { ExportError, ImportError, SpawnError, guestFileLimit, monotonicMs, outputLimit, truncated } from "./provider.ts";
+import { MAX_GUEST_STDIO_SESSIONS, STDIO_MAX_BUFFER_BYTES, STDIO_MAX_STDERR_BYTES } from "./stdio-pipe.ts";
 
 export type ExecWireOptions = Omit<ExecOptions, "signal">;
+export type SpawnWireOptions = Omit<SpawnProcessOptions, "signal">;
 
 export type Request =
   | { op: "boot"; alpineImage?: string; spec: ComputerSpec; disk: string; net: NetPolicySpec; cpus: 1 | 2; keepFreeBytes?: number; sentAt?: number }
@@ -22,6 +24,9 @@ export type Request =
   | { op: "cdp.open"; userDataDir?: string }
   | { op: "cdp.write"; data: Uint8Array }
   | { op: "cdp.close" }
+  | { op: "stdio.open"; streamId: number; command: string; args: string[]; options?: SpawnWireOptions }
+  | { op: "stdio.write"; streamId: number; data: Uint8Array }
+  | { op: "stdio.close"; streamId: number }
   | { op: "stop" };
 
 export type ControlMessage =
@@ -32,13 +37,17 @@ export interface Reply {
   id: number;
   value?: unknown;
   error?: string;
+  spawnReason?: SpawnError["reason"];
   debugError?: string;
   phase?: "upgrading";
 }
 
 export type ChildEvent =
   | { event: "cdp"; data: Uint8Array }
-  | { event: "cdp.closed"; reason: string };
+  | { event: "cdp.closed"; reason: string }
+  | { event: "stdio.data"; streamId: number; data: Uint8Array }
+  | { event: "stdio.stderr"; streamId: number; data: Uint8Array }
+  | { event: "stdio.closed"; streamId: number; reason: string };
 
 const writeTimeoutMs = 15_000;
 const readTimeoutMs = 10_000;
@@ -190,6 +199,237 @@ async function writeCdp(data: Uint8Array): Promise<void> {
           timer = setTimeout(() => {
             void closeCdp("write_timeout");
             reject(new Error("Browser CDP write timed out."));
+          }, cdpWriteTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      active.queuedWriteBytes = Math.max(0, active.queuedWriteBytes - bytes.byteLength);
+    }
+  });
+  active.writeChain = next.catch(() => {});
+  await next;
+}
+
+interface StdioSessionState {
+  streamId: number;
+  child: Subprocess;
+  writer: WritableStreamDefaultWriter<Uint8Array | string>;
+  writeChain: Promise<void>;
+  queuedWriteBytes: number;
+  closed: boolean;
+  wakePumps: Set<() => void>;
+}
+const stdioSessions = new Map<number, StdioSessionState>();
+const openingStdioIds = new Set<number>();
+const cancelledStdioIds = new Set<number>();
+let pendingStdioOpens = 0;
+
+function validateStdioSpawn(streamId: number, command: string, args: string[], options?: SpawnWireOptions): void {
+  if (!Number.isSafeInteger(streamId) || streamId <= 0) throw new SpawnError("invalid");
+  if (!command || command.includes("\0")) throw new SpawnError("invalid");
+  if (!Array.isArray(args) || args.some((a) => typeof a !== "string" || a.includes("\0"))) throw new SpawnError("invalid");
+  if (options?.cwd !== undefined && (!options.cwd || options.cwd.includes("\0"))) throw new SpawnError("invalid");
+  if (options?.env !== undefined) {
+    for (const [k, v] of Object.entries(options.env)) {
+      if (!k || k.includes("\0") || k.includes("=") || typeof v !== "string" || v.includes("\0")) {
+        throw new SpawnError("invalid");
+      }
+    }
+  }
+}
+
+async function closeStdio(streamId: number, reason = "closed"): Promise<void> {
+  if (openingStdioIds.has(streamId)) {
+    cancelledStdioIds.add(streamId);
+  }
+  const active = stdioSessions.get(streamId);
+  if (!active) return;
+  stdioSessions.delete(streamId);
+  if (!active.closed) {
+    active.closed = true;
+    for (const wake of active.wakePumps) wake();
+    active.wakePumps.clear();
+    // Kill and close the subprocess/vsock connection FIRST so a stalled stdin write unblocks immediately
+    // instead of hanging writer.close() until the parent RPC timeout kills the whole VM.
+    try { active.child.kill("SIGKILL"); } catch { /* ignore */ }
+    try { await active.child.close(); } catch { /* ignore */ }
+    try { await active.writer.abort().catch(() => {}); } catch { /* ignore */ }
+    void sendChildEvent({ event: "stdio.closed", streamId, reason }).catch(() => {});
+  }
+}
+
+async function closeAllStdio(reason = "closed"): Promise<void> {
+  for (const id of openingStdioIds) cancelledStdioIds.add(id);
+  const ids = [...stdioSessions.keys()];
+  await Promise.allSettled(ids.map((streamId) => closeStdio(streamId, reason)));
+}
+
+async function openStdio(
+  streamId: number,
+  command: string,
+  args: string[],
+  options: SpawnWireOptions | undefined,
+  cancelSignal?: AbortSignal,
+): Promise<{ ok: true }> {
+  if (cancelSignal?.aborted) throw abortError(cancelSignal);
+  validateStdioSpawn(streamId, command, args, options);
+  if (stdioSessions.has(streamId)) await closeStdio(streamId, "reopened");
+  if (stdioSessions.size + pendingStdioOpens >= MAX_GUEST_STDIO_SESSIONS) throw new SpawnError("limit_exceeded");
+
+  // Reserve capacity synchronously before awaiting vm.spawn so concurrent opens cannot bypass the cap.
+  pendingStdioOpens++;
+  openingStdioIds.add(streamId);
+  cancelledStdioIds.delete(streamId);
+  let child: Subprocess;
+  try {
+    try {
+      child = await vm.spawn(command, args, {
+        pty: false,
+        cwd: options?.cwd,
+        env: options?.env,
+        signal: cancelSignal,
+      });
+    } catch (error) {
+      if (cancelSignal?.aborted) throw abortError(cancelSignal);
+      const code = (error as { code?: string })?.code ?? "";
+      const msg = error instanceof Error ? error.message : String(error);
+      if (code === "ENOENT" || /no such file or directory|not found|enoent/i.test(msg)) {
+        throw new SpawnError("not_found");
+      }
+      if (code === "EACCES" || /permission denied|eacces/i.test(msg)) {
+        throw new SpawnError("permission_denied");
+      }
+      throw error;
+    }
+
+    // If cancelled or closed while vm.spawn was in flight, kill immediately so no orphan survives.
+    if (cancelSignal?.aborted || cancelledStdioIds.has(streamId)) {
+      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      try { await child.close(); } catch { /* ignore */ }
+      throw cancelSignal?.aborted ? abortError(cancelSignal) : new Error("The operation was aborted.");
+    }
+
+    const writer = child.stdin.getWriter();
+    const state: StdioSessionState = {
+      streamId,
+      child,
+      writer,
+      writeChain: Promise.resolve(),
+      queuedWriteBytes: 0,
+      closed: false,
+      wakePumps: new Set(),
+    };
+    stdioSessions.set(streamId, state);
+
+    let pendingSends = 0;
+    const waitPumpReady = () => new Promise<void>((resolve) => {
+      const wake = () => {
+        state.wakePumps.delete(wake);
+        resolve();
+      };
+      state.wakePumps.add(wake);
+    });
+    const notifyPumpReady = () => {
+      for (const wake of [...state.wakePumps]) wake();
+    };
+    const yieldTick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+    const pumpStream = async (
+      stream: ReadableStream<Uint8Array>,
+      eventName: "stdio.data" | "stdio.stderr",
+      byteLimit?: number,
+    ) => {
+      const reader = stream.getReader();
+      let forwardedBytes = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done || state.closed) break;
+          if (!value || value.byteLength === 0) continue;
+          // Always keep draining stderr even after hitting byteLimit so kwtty never blocks stdout.
+          let chunk: Uint8Array | undefined = value;
+          if (byteLimit !== undefined) {
+            const remaining = byteLimit - forwardedBytes;
+            if (remaining <= 0) {
+              chunk = undefined;
+            } else {
+              chunk = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+              forwardedBytes += chunk.byteLength;
+            }
+          }
+          if (chunk) {
+            while (pendingSends >= cdpMaxPendingIpcSends && !state.closed) {
+              await waitPumpReady();
+            }
+            if (state.closed) break;
+            pendingSends++;
+            void sendChildEvent({ event: eventName, streamId, data: chunk })
+              .catch(() => {})
+              .finally(() => {
+                pendingSends = Math.max(0, pendingSends - 1);
+                if (pendingSends < cdpMaxPendingIpcSends) notifyPumpReady();
+              });
+          }
+          await yieldTick();
+        }
+      } catch {
+        // Pipe closed or process died; ended handler emits stdio.closed.
+      } finally {
+        reader.releaseLock();
+      }
+    };
+
+    const stdoutDone = pumpStream(child.stdout, "stdio.data");
+    const stderrDone = pumpStream(child.stderr, "stdio.stderr", STDIO_MAX_STDERR_BYTES);
+
+    void child.ended.then(async (end) => {
+      // Wait for stdout/stderr pumps to drain final bytes before marking closed & emitting stdio.closed.
+      await Promise.allSettled([stdoutDone, stderrDone]);
+      if (stdioSessions.get(streamId) === state) stdioSessions.delete(streamId);
+      if (!state.closed) {
+        state.closed = true;
+        notifyPumpReady();
+        const reason = end.type === "exit" ? `exit:${end.code}` : end.type;
+        void sendChildEvent({ event: "stdio.closed", streamId, reason }).catch(() => {});
+      }
+    }).catch(async () => {
+      await Promise.allSettled([stdoutDone, stderrDone]);
+      if (stdioSessions.get(streamId) === state) stdioSessions.delete(streamId);
+      if (!state.closed) {
+        state.closed = true;
+        notifyPumpReady();
+        void sendChildEvent({ event: "stdio.closed", streamId, reason: "error" }).catch(() => {});
+      }
+    });
+
+    return { ok: true };
+  } finally {
+    pendingStdioOpens = Math.max(0, pendingStdioOpens - 1);
+    openingStdioIds.delete(streamId);
+    cancelledStdioIds.delete(streamId);
+  }
+}
+
+async function writeStdio(streamId: number, data: Uint8Array): Promise<void> {
+  const active = stdioSessions.get(streamId);
+  if (!active || active.closed) throw new Error("Guest stdio pipe is not open.");
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (active.queuedWriteBytes + bytes.byteLength > STDIO_MAX_BUFFER_BYTES) {
+    throw new Error("Guest stdio write queue limit exceeded.");
+  }
+  active.queuedWriteBytes += bytes.byteLength;
+  const next = active.writeChain.then(async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      if (active.closed) throw new Error("Guest stdio pipe closed.");
+      await Promise.race([
+        active.writer.write(bytes),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            void closeStdio(streamId, "write_timeout");
+            reject(new Error("Guest stdio write timed out."));
           }, cdpWriteTimeoutMs);
           timer.unref?.();
         }),
@@ -501,8 +741,15 @@ async function handle(request: Request & { id: number }, cancelSignal?: AbortSig
       return writeCdp(request.data);
     case "cdp.close":
       return closeCdp("requested");
+    case "stdio.open":
+      return openStdio(request.streamId, request.command, request.args, request.options, cancelSignal);
+    case "stdio.write":
+      return writeStdio(request.streamId, request.data);
+    case "stdio.close":
+      return closeStdio(request.streamId, "requested");
     case "stop":
       await closeCdp("stopping");
+      await closeAllStdio("stopping");
       vm.write("poweroff\n");
       return;
     case "exec": return run(request.command, request.options, cancelSignal);
@@ -572,22 +819,27 @@ process.on("message", async (message: (Request & { id: number }) | ControlMessag
     inflight.get(message.id)?.abort(new Error("The operation was aborted."));
     return;
   }
-  const cancellable = message.op === "exec" || message.op === "read" || message.op === "write" || message.op === "export" || message.op === "import" || message.op === "cdp.open";
+  const cancellable = message.op === "exec" || message.op === "read" || message.op === "write" || message.op === "export" || message.op === "import" || message.op === "cdp.open" || message.op === "stdio.open";
   const controller = cancellable ? new AbortController() : undefined;
   if (controller) inflight.set(message.id, controller);
   try {
     const value = await handle(message, controller?.signal);
     process.send?.({ id: message.id, value } satisfies Reply);
   } catch (error) {
-    // Guest output, paths, environment and commands may contain secrets. DiskError and ExportError hold only safe messages.
-    const safe = error instanceof DiskError || error instanceof ExportError || error instanceof ImportError ? error.message
+    // Guest output, paths, environment and commands may contain secrets. DiskError, ExportError, ImportError and SpawnError hold only safe messages.
+    const safe = error instanceof DiskError || error instanceof ExportError || error instanceof ImportError || error instanceof SpawnError ? error.message
       : message.op === "read"
         ? "Could not read the file. Choose a regular guest file up to 5 MiB that can be read within 10 seconds."
         : message.op === "write"
           ? "Could not write the file. Choose a regular guest file path that can be written within 15 seconds."
           : "The computer could not complete the " + message.op + " operation.";
     const debugError = error instanceof Error ? (error.stack ?? error.message) : String(error);
-    process.send?.({ id: message.id, error: safe, debugError } satisfies Reply);
+    process.send?.({
+      id: message.id,
+      error: safe,
+      ...(error instanceof SpawnError ? { spawnReason: error.reason } : {}),
+      debugError,
+    } satisfies Reply);
   } finally {
     if (controller) inflight.delete(message.id);
   }

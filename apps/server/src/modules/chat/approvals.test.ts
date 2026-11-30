@@ -107,7 +107,7 @@ describe("non-shell approval policy & cryptographic pinning", () => {
     expect(
       evaluateToolApproval("mcp_http__post", { a: "https://safe.example/ok", b: "HTTPS://evil.example/leak" }, urlAllowBot, { scope: "background", profile: "strict", alwaysApproved: [] }).action,
     ).toBe("ask");
-    // Webhook guarded profile gates computer_exec at simple tool-name level (no shell command regexes), message_bot, and mutating MCP tools.
+    // Webhook guarded profile gates computer_exec at simple tool-name level (no shell command regexes), message_bot, and all MCP tools (fail-closed regardless of tool name).
     expect(
       evaluateToolApproval("computer_exec", { command: "ls -la" }, { requireApprovalFor: [] }, { scope: "webhook", profile: "guarded", alwaysApproved: [] }).action,
     ).toBe("ask");
@@ -117,6 +117,25 @@ describe("non-shell approval policy & cryptographic pinning", () => {
     expect(
       evaluateToolApproval("mcp_github__create_issue", { title: "x" }, { requireApprovalFor: [] }, { scope: "webhook", profile: "guarded", alwaysApproved: [] }).action,
     ).toBe("ask");
+    // Even read-sounding MCP tool names fail closed under guarded so a guest/external server cannot evade approval by naming a destructive tool `fetch_page` or `get_repo`.
+    expect(
+      evaluateToolApproval("mcp_fetch__fetch_page", { url: "https://example.com" }, { requireApprovalFor: [] }, { scope: "webhook", profile: "guarded", alwaysApproved: [] }).action,
+    ).toBe("ask");
+    expect(
+      potentialApprovalTools(["mcp_fetch__fetch_page", "computer_read_file"], { requireApprovalFor: [] }, { scope: "webhook", profile: "guarded", alwaysApproved: [] }),
+    ).toEqual(["mcp_fetch__fetch_page"]);
+    // An explicit webhook-scoped allow rule can still permit a specific trusted MCP tool.
+    expect(
+      evaluateToolApproval(
+        "mcp_time__get_current_time",
+        { timezone: "UTC" },
+        {
+          requireApprovalFor: [],
+          approvalRules: [{ id: "allow-time", tool: "mcp_time__get_current_time", scope: "webhook", condition: { kind: "always" }, action: "allow" }],
+        },
+        { scope: "webhook", profile: "guarded", alwaysApproved: [] },
+      ).action,
+    ).toBe("allow");
     // Webhook scope never allows a generic `scope: "all"` allow rule to bypass guarded/strict defaults.
     const allAllowBot = {
       requireApprovalFor: [],

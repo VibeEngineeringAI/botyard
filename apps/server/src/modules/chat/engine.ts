@@ -143,7 +143,7 @@ import {
   type TurnLock,
   type WaitingMessage,
 } from "./store.ts";
-import { computerTools, connectMcp, LeaseManager, messageableBots, messageBotTool, notAllowedToMessage, skillTools, ToolError, withPlainErrors, type MessageBotResult } from "./tools.ts";
+import { computerTools, connectMcp, credentialCheckForServers, LeaseManager, messageableBots, messageBotTool, notAllowedToMessage, skillTools, ToolError, withPlainErrors, type McpConnection, type MessageBotResult } from "./tools.ts";
 import { browserTools, TAKEOVER_TOOL, type UnattendedTakeoverHook } from "./browser-tools.ts";
 
 export interface ChatOptions {
@@ -734,7 +734,8 @@ export class ChatEngine {
     let preemptedBy: { by: string; epoch: number } | undefined;
     let unsubPreempt: (() => void) | undefined;
     if (lease) {
-      Object.assign(tools, withPlainErrors(computerTools(lease)));
+      const containsCredential = mcpServers.length ? credentialCheckForServers(mcpServers) : undefined;
+      Object.assign(tools, withPlainErrors(computerTools(lease, containsCredential ? { containsCredential } : {})));
       if (conversation.kind !== "bot-dm") {
         Object.assign(tools, withPlainErrors(computerImageTool(ctx, lease, conversation.id)));
         Object.assign(tools, withPlainErrors(computerFileTool(ctx, lease, conversation.id)));
@@ -764,17 +765,35 @@ export class ChatEngine {
     const firstRun = !inSetup(bot) ? undefined
       : attended && conversation.kind === "direct" && mayManage(request.viewer!, bot.createdBy) ? "guided" as const : "waiting" as const;
     if (firstRun === "guided") Object.assign(tools, withPlainErrors(finishSetupTool(ctx, this.text, bot, conversation.id)));
-    const mcp = await connectMcp(ctx, mcpServers, { ...(this.options.fetch ? { fetch: this.options.fetch } : {}), signal, scope: bot.id });
-    Object.assign(tools, withPlainErrors(mcp.tools));
-    notes.push(...mcp.notes);
 
+    const computerDisabledReason = !coordinator
+      ? "this server has bot computers turned off"
+      : !bot.computer.enabled
+        ? "the bot's computer is turned off"
+        : !request.useComputer
+          ? "the computer is turned off for this turn"
+          : undefined;
+    let mcp: McpConnection | undefined;
     const cleanup = async () => {
       unsubPreempt?.();
-      await lease?.release();
-      await mcp.close();
+      try {
+        await mcp?.close();
+      } finally {
+        await lease?.release();
+      }
     };
 
     try {
+      const connectedMcp = await connectMcp(ctx, mcpServers, {
+        ...(this.options.fetch ? { fetch: this.options.fetch } : {}),
+        signal,
+        scope: bot.id,
+        ...(lease ? { computer: lease } : {}),
+        ...(computerDisabledReason ? { computerDisabledReason } : {}),
+      });
+      mcp = connectedMcp;
+      Object.assign(tools, withPlainErrors(connectedMcp.tools));
+      notes.push(...connectedMcp.notes);
       const prevApprovalState = continued || conversation.awaitingApproval ? await getApprovalState(ctx, conversation.id) : null;
       const pauseCount = continued ? (prevApprovalState?.data.generation ?? 1) : 0;
       const maxPauses = maxRunApprovalPauses(ctx.config.env);
@@ -969,7 +988,7 @@ export class ChatEngine {
           if (part.state !== "approval-responded" || !approval?.approved) return part;
           const name = mcpName(part);
           if (name) {
-            if (!part.botyardMcpBinding || part.botyardMcpBinding !== mcp.bindings.get(name)) {
+            if (!part.botyardMcpBinding || part.botyardMcpBinding !== connectedMcp.bindings.get(name)) {
               return { ...part, approval: { ...approval, approved: false, reason: "The installed MCP tool changed after approval was requested." } };
             }
           }
@@ -1309,7 +1328,7 @@ export class ChatEngine {
           parts = parts.filter((part) => part.type !== "data-botyard-continuation");
           parts = parts.map((part) => {
             const name = mcpName(part);
-            const binding = name && mcp.bindings.get(name);
+            const binding = name && connectedMcp.bindings.get(name);
             return binding && part.state === "approval-requested" ? { ...part, botyardMcpBinding: binding } : part;
           });
           parts = bindLibrarySends(parts, sendApprovals);

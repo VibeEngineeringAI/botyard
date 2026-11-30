@@ -1,5 +1,6 @@
 import type { PreparedDisk } from "./disk.ts";
-import type { BrowserAction, BrowserFence, BrowserInputEvent, BrowserObservation, BrowserProfileScope, ComputerSpec, ExecOptions, ExecResult, ScreenFrame, ScreenMode } from "@botyard/core";
+import { SpawnError, type BrowserAction, type BrowserFence, type BrowserInputEvent, type BrowserObservation, type BrowserProfileScope, type ComputerSpec, type ExecOptions, type ExecResult, type GuestProcess, type ScreenFrame, type ScreenMode, type SpawnProcessOptions } from "@botyard/core";
+export { SpawnError };
 
 /** Raw byte-stream pipe connected to guest Chromium's `--remote-debugging-pipe` (fd 3 in / fd 4 out). */
 export interface CdpPipe {
@@ -158,6 +159,8 @@ export interface Guest {
   stats?(): Promise<GuestStats>;
   /** Optional raw CDP pipe to Chromium inside the guest (local unkernel guests). */
   cdp?(options?: { userDataDir?: string; signal?: AbortSignal }): Promise<CdpPipe>;
+  /** Optional raw stdio process spawn (`pty: false`, no shell) inside the guest. */
+  spawn?(command: string, args: string[], options?: SpawnProcessOptions): Promise<GuestProcess>;
   /** Optional high-level browser surface (remote runners and mock guests). */
   browser?: GuestBrowser;
   stop(): Promise<void>;

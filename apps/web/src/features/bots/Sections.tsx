@@ -519,7 +519,7 @@ export function ApprovalsSection({ draft, update }: SectionProps) {
       <div className="flex flex-col gap-3 border-t border-line pt-3">
         <Field
           label="Background run approval profile"
-          hint="Applies during routines and webhooks. Guarded asks before shell commands (computer_exec), file writes (computer_write_file), bot messaging, and mutating MCP tools."
+          hint="Applies during routines and webhooks. Guarded asks before shell commands (computer_exec), file writes (computer_write_file), bot messaging, and MCP tools."
         >
           {({ id, describedBy }) => (
             <Select
@@ -529,7 +529,7 @@ export function ApprovalsSection({ draft, update }: SectionProps) {
               onChange={(e) => update((d) => ({ ...d, backgroundApprovalProfile: e.target.value as ApprovalProfile }))}
             >
               <option value="bot_default">Bot default (use ticked tools and rules)</option>
-              <option value="guarded">Guarded (shell, file writes, bot messaging &amp; mutating MCP)</option>
+              <option value="guarded">Guarded (shell, file writes, bot messaging &amp; MCP)</option>
               <option value="strict">Strict (require approval for all side-effecting tools)</option>
             </Select>
           )}
