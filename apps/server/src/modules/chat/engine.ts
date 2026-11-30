@@ -831,11 +831,9 @@ export class ChatEngine {
         request.mode === "interactive" ? "interactive" : webhookTriggered ? "webhook" : "background";
       const profile: ApprovalProfile =
         request.approvalProfile ??
-        (scope === "webhook"
-          ? "guarded"
-          : scope === "background"
-            ? (bot.backgroundApprovalProfile ?? "bot_default")
-            : "bot_default");
+        (scope === "webhook" || scope === "background"
+          ? (bot.backgroundApprovalProfile ?? "bot_default")
+          : "bot_default");
       const policyCtx = { scope, profile, alwaysApproved: ALWAYS_APPROVED, multiParty: conversation.kind === "group" } as const;
 
       // Publishing to the workspace, installing and connecting new servers always wait for the person.

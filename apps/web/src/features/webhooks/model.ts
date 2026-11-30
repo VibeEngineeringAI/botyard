@@ -56,7 +56,7 @@ export function draftFrom(e?: PublicWebhookEndpoint): EndpointDraft {
     enabled: e?.enabled ?? true,
     postToChat: e?.postToChat ?? true,
     approvalMode: e?.approvalMode ?? "pause",
-    approvalProfile: e?.approvalProfile ?? "guarded",
+    approvalProfile: e?.approvalProfile ?? "bot_default",
     approvalTtlSeconds: e?.approvalTtlSeconds ?? DEFAULT_APPROVAL_TTL_SECONDS,
     approvalTimeoutAction: e?.approvalTimeoutAction ?? "fail",
     secret: "",

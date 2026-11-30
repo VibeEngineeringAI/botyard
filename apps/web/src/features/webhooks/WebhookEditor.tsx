@@ -532,12 +532,12 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
                       </Select>
                     )}
                   </Field>
-                  <Field label="Approval profile" hint="Guarded adds extra protection against prompt injection in external payloads.">
+                  <Field label="Approval profile" hint="Defaults to the bot's settings (auto-approve unless rules require approval). Guarded and Strict add approval gates for external payloads.">
                     {({ id, describedBy }) => (
                       <Select id={id} aria-describedby={describedBy} value={draft.approvalProfile} onChange={(e) => set("approvalProfile", e.target.value as ApprovalProfile)}>
-                        <option value="guarded">Guarded (recommended)</option>
+                        <option value="bot_default">Use bot defaults (auto-approve)</option>
+                        <option value="guarded">Guarded (ask for shell, writes, bot messaging &amp; MCP)</option>
                         <option value="strict">Strict (ask for all side-effecting tools)</option>
-                        <option value="bot_default">Use bot defaults</option>
                       </Select>
                     )}
                   </Field>

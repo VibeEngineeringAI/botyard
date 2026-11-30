@@ -140,7 +140,7 @@ export async function processDelivery(
         parked < limits.maxParked;
       const approvalTtlMs = resolveApprovalTtlMs(ctx.config.env, endpoint.approvalTtlSeconds);
       const timeoutAction = endpoint.approvalTimeoutAction ?? "fail";
-      const approvalProfile = endpoint.approvalProfile ?? "guarded";
+      const approvalProfile = endpoint.approvalProfile;
 
       try {
         const run = await runner.run({
@@ -159,7 +159,7 @@ export async function processDelivery(
           ...(creatorId ? { ownerId: creatorId } : {}),
           approvalMode: canPause ? "pause" : "deny",
           approvalTtlMs,
-          approvalProfile,
+          ...(approvalProfile ? { approvalProfile } : {}),
           ...(canPause
             ? {
                 backgroundRun: {
@@ -168,7 +168,7 @@ export async function processDelivery(
                   executionId: delivery.id,
                   source: webhookSource,
                   timeoutAction,
-                  approvalProfile,
+                  ...(approvalProfile ? { approvalProfile } : {}),
                 },
               }
             : {}),
