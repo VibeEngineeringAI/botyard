@@ -418,6 +418,11 @@ export function transcriptFor(bot: Bot, messages: Message[], names: Map<string, 
   const out: UIMessage[] = [];
   for (const message of messages) {
     const author = message.author;
+    if (author.type === "bot" && message.meta?.trigger?.startsWith("webhook-result:")) {
+      const text = `[Automated webhook report from ${names.get(author.botId) ?? "the bot"}]\n${messageText(message)}`;
+      out.push({ id: message.id, role: "user", parts: [{ type: "text", text }] });
+      continue;
+    }
     if (author.type === "bot" && author.botId === bot.id && message.role === "assistant") {
       const parts = ownParts(message.parts).map(linkedFileAsNote);
       if (parts.length) out.push({ id: message.id, role: "assistant", parts: parts as UIMessage["parts"] });

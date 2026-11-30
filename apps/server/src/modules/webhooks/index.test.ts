@@ -11,6 +11,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { MemoryDocumentStore, type DocumentStore } from "@botyard/core";
 import { createTestApp } from "../../app.ts";
 import queueModule from "../queue/index.ts";
+import { SERVICE_VIEWER } from "../../lib/auth.ts";
+import { findDirect, findOrCreateDirect, recentMessages, tryLock } from "../chat/store.ts";
+import { sweepPending } from "./deliveries.ts";
 import webhooksModule from "./index.ts";
 
 const initial = 1_700_000_000_000;
@@ -83,6 +86,41 @@ async function setup(env: Record<string, string> = {}, docs?: MemoryDocumentStor
     drain: () => ctx.services.queue!.drain("webhooks"),
   };
 }
+
+it("posts a completed bot result once after a busy direct chat becomes available", async () => {
+  const { create, ctx, send, run, drain, delivery, advance } = await setup();
+  const hook = await create();
+  const { conversation } = await findOrCreateDirect(ctx, SERVICE_VIEWER, "bot");
+  const lock = await tryLock(ctx, conversation.id, 60_000, "interactive-test");
+  expect(lock).toBeTruthy();
+  const ack = await (await send(hook.id)).json() as WebhookAck;
+  await drain();
+  expect((await delivery(hook.id, ack.deliveryId)).status).toBe("processed");
+  expect(await recentMessages(ctx, conversation.id)).toHaveLength(0);
+  await lock!.release();
+  advance(61_000);
+  await Promise.all([sweepPending(ctx), sweepPending(ctx)]);
+  await send(hook.id);
+  await drain();
+  const messages = await recentMessages(ctx, conversation.id);
+  expect(messages).toHaveLength(1);
+  expect(messages[0]).toMatchObject({ author: { type: "bot", botId: "bot" }, parts: [
+    { type: "text", text: "Deploy\n\nDone\n\n[Open webhook run](/chats/conversation)" },
+    { type: "data-webhook-run", data: { conversationId: "conversation", messageId: "message" } },
+  ] });
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+it("preserves an explicit chat opt-out across unrelated endpoint edits", async () => {
+  const { create, ctx, api, send, drain, run } = await setup();
+  const hook = await create();
+  expect(await (await api("/" + hook.id, "PATCH", { postToChat: false })).json()).toMatchObject({ postToChat: false });
+  expect(await (await api("/" + hook.id, "PATCH", { name: "Renamed" })).json()).toMatchObject({ postToChat: false });
+  await send(hook.id);
+  await drain();
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(await findDirect(ctx, SERVICE_VIEWER, "bot")).toBeNull();
+});
 
 it.each(["hmac-sha256", "github", "stripe"] as const)(
   "verifies %s over raw bytes before persisting anything",

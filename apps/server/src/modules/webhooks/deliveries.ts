@@ -5,6 +5,8 @@ import {
 import { type AppContext, need, notFound } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
 
+import { postChatResult, type ChatResult } from "./chat-result.ts";
+
 export type PendingRoutineRun = {
   routineId: string;
   runId: string;
@@ -160,7 +162,16 @@ export function pendingMarker(d: Pick<Delivery, "id" | "receivedAt">, at: number
     expiresAt: d.receivedAt + retention,
   };
 }
-type PendingMarker = { deliveryId: string; at: number; jobId?: string };
+type PendingMarker = { deliveryId: string; at: number; jobId?: string; chatResult?: ChatResult };
+
+export async function flushChatResult(ctx: AppContext, delivery: Delivery) {
+  const pk = keys.hookPartition(delivery.endpointId);
+  const marker = await ctx.docs.get<PendingMarker>(pk, keys.deliveryPending(delivery.id));
+  if (!marker?.data.chatResult || !await postChatResult(ctx, delivery, marker.data.chatResult)) return;
+  await ctx.docs.delete(pk, marker.sk, { condition: { version: marker.version } }).catch(error => {
+    if (!(error instanceof ConditionFailedError)) throw error;
+  });
+}
 
 /**
  * Removes the marker once `d.jobId` is queued. A marker written for a newer
@@ -170,7 +181,7 @@ type PendingMarker = { deliveryId: string; at: number; jobId?: string };
 export async function clearPending(ctx: AppContext, d: Pick<Delivery, "endpointId" | "id"> & { jobId?: string }) {
   const pk = keys.hookPartition(d.endpointId);
   const marker = await ctx.docs.get<PendingMarker>(pk, keys.deliveryPending(d.id));
-  if (!marker || (marker.data.jobId !== undefined && marker.data.jobId !== d.jobId)) return;
+  if (!marker || marker.data.chatResult || (marker.data.jobId !== undefined && marker.data.jobId !== d.jobId)) return;
   await ctx.docs.delete(pk, marker.sk, { condition: { version: marker.version } }).catch((error) => {
     if (!(error instanceof ConditionFailedError)) throw error;
   });
@@ -351,14 +362,14 @@ async function pendingPage(ctx: AppContext, endpointId: string, limit: number, c
   const options = { prefix: keys.deliveryPending(""), limit };
   const cursor = cursors.get(endpointId);
   let page = cursor
-    ? await ctx.docs.query<{ deliveryId: string; at: number }>(pk, { ...options, cursor }).catch((error) => {
+    ? await ctx.docs.query<PendingMarker>(pk, { ...options, cursor }).catch((error) => {
       if (error instanceof StorageError && error.code === "invalid_cursor") return null;
       throw error;
     })
     : null;
   // No saved cursor, or one that is no longer valid or runs past the end
   // because the markers after it are gone: read from the front.
-  if (!page?.items.length) page = await ctx.docs.query<{ deliveryId: string; at: number }>(pk, options);
+  if (!page?.items.length) page = await ctx.docs.query<PendingMarker>(pk, options);
   if (page.cursor) cursors.set(endpointId, page.cursor);
   else cursors.delete(endpointId);
   return page.items;
@@ -395,6 +406,14 @@ export async function sweepPending(
         await ctx.docs.delete(pk, marker.sk, { condition: { version: marker.version } }).catch((error) => {
           if (!(error instanceof ConditionFailedError)) throw error;
         });
+        continue;
+      }
+      if (marker.data.chatResult && doc.data.status === "processed") {
+        try {
+          await flushChatResult(ctx, doc.data);
+        } catch {
+          ctx.log("webhooks", "Could not post the webhook result to chat. The pending sweep will retry.", { deliveryId: doc.data.id });
+        }
         continue;
       }
       if ((doc.data.status === "processing" || doc.data.status === "awaiting_approval") && doc.data.routineRun) {

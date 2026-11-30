@@ -151,17 +151,17 @@ export function creationTools(ctx: AppContext, bot: Bot, viewer: Viewer): ToolSe
   }
   if (ctx.modules.includes("webhooks")) {
     tools.create_webhook = tool({
-      description: "Create an HMAC-SHA256 signed webhook that sends a prompt to you. The user can obtain a signing secret with Rotate secret on the endpoint page. Use {{payload}} for the incoming body.",
-      inputSchema: z.object({ name: nameField, prompt: promptField }),
+      description: "Create an HMAC-SHA256 signed webhook that sends a prompt to you. The user can obtain a signing secret with Rotate secret on the endpoint page. Use {{payload}} for the incoming body. Results are posted to this chat by default. Set postToChat to false when the user asks to opt out.",
+      inputSchema: z.object({ name: nameField, prompt: promptField, postToChat: z.boolean().optional() }),
       execute: input => createResource<WebhookEndpoint>(ctx, bot, viewer, "webhook", (id, now) => {
         const endpoint = WebhookEndpoint.parse({
           id, name: input.name, createdBy: viewer.userId, createdAt: now, updatedAt: now,
-          signature: { scheme: "hmac-sha256" }, secretEnc: ctx.secrets.encrypt(randomBytes(32).toString("hex")),
+          postToChat: input.postToChat, signature: { scheme: "hmac-sha256" }, secretEnc: ctx.secrets.encrypt(randomBytes(32).toString("hex")),
           idempotency: {}, target: { type: "bot", botId: bot.id, promptTemplate: input.prompt },
         });
         return { ...endpoint, defaultKeySource: true };
       }, e => ({
-        name: e.name, settings: [e.target, e.enabled, e.signature, e.idempotency, e.maxAttempts, Boolean(e.secretEnc)],
+        name: e.name, settings: [e.target, e.enabled, e.signature, e.idempotency, e.maxAttempts, e.postToChat ?? true, Boolean(e.secretEnc)],
       })).then(created => ({ ...created, url: webhookUrl(ctx, created.id), page: `/webhooks/${created.id}` })),
     });
   }

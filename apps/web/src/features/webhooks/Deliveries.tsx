@@ -157,6 +157,11 @@ export function DeliveryRow({ endpointId, d, othersItem = false }: { endpointId:
         <td className="whitespace-nowrap font-mono max-shell:hidden">{when(d.receivedAt)}</td>
         <td>
           <DeliveryStatus d={d} />
+          {d.result?.conversationId && !othersItem && (
+            <div>
+              <RunConversationLink conversationId={d.result.conversationId} activityAt={d.processedAt ?? d.receivedAt} />
+            </div>
+          )}
         </td>
         <td className="whitespace-nowrap max-shell:hidden">
           <Attempts d={d} />
@@ -254,16 +259,11 @@ export function DeliveryDetails({ endpointId, d, othersItem = false }: { endpoin
             <>
               <span className={d.result.ok ? "text-ready" : "text-danger"}>{d.result.ok ? "Processed" : "Did not succeed"}</span>
               {d.result.summary && <p className="m-0 whitespace-pre-wrap break-words">{d.result.summary}</p>}
-              <span className="flex flex-wrap gap-x-3 text-[12px] text-subtle">
-                {d.result.runId && (
-                  <span>
-                    Run <span className="font-mono">{d.result.runId}</span>
-                  </span>
-                )}
-                {d.result.conversationId && !othersItem && (
-                  <RunConversationLink conversationId={d.result.conversationId} activityAt={d.processedAt ?? d.receivedAt} />
-                )}
-              </span>
+              {d.result.runId && (
+                <span className="text-[12px] text-subtle">
+                  Run <span className="font-mono">{d.result.runId}</span>
+                </span>
+              )}
             </>
           ) : d.status === "failed" || d.status === "retrying" ? null : (
             <span className="text-subtle">{d.status === "processed" ? "No result recorded." : "Not finished yet."}</span>

@@ -4,9 +4,10 @@ import { flushPendingResume, resolveApprovalTtlMs, settleResumingApproval } from
 import { NotDeliveredError } from "../chat/engine.ts";
 import { TurnInProgressError } from "../chat/store.ts";
 import {
-  backoff, change, clearPending, parkedKey, pendingMarker, reconcileRoutineDelivery,
+  backoff, change, clearPending, flushChatResult, parkedKey, pendingMarker, reconcileRoutineDelivery,
   type Backlog, type Delivery, type Reference,
 } from "./deliveries.ts";
+import type { ChatResult } from "./chat-result.ts";
 import { ingestLimits } from "./ingest.ts";
 import { creatorRefusal, mayTriggerRoutine, ROUTINE_NOT_ALLOWED } from "./owners.ts";
 
@@ -44,6 +45,7 @@ export async function processDelivery(
   const owns = (d: Delivery) => d.jobId === job.id && d.jobAttempt === job.attempts && d.status === "processing";
   if (!owns(delivery)) return;
   let result: WebhookDelivery["result"];
+  let chatResult: ChatResult | undefined;
   let runnerRejected = false;
   try {
     const endpoint = (await ctx.docs.get<WebhookEndpoint>(keys.workspace, keys.hook(ref.endpointId)))?.data;
@@ -205,6 +207,7 @@ export async function processDelivery(
           ).catch(() => undefined);
           return;
         }
+        if (creatorId && endpoint.postToChat !== false) chatResult = { ownerId: creatorId, sourceMessageId: run.messageId };
         result = { ok: true, conversationId: run.conversationId, summary: run.text.slice(0, 500) };
       } catch (error) {
         // For resumed runs, only clear the unknown-outcome fence on explicit pre-execution refusals (before tools could run).
@@ -256,11 +259,21 @@ export async function processDelivery(
         botRun: undefined,
         routineRun: undefined,
       }
-      : null);
+      : null, (next) => {
+        if (!chatResult) return [];
+        const marker = pendingMarker(next, ctx.now());
+        return [{ ...marker, data: { ...marker.data, chatResult } }];
+      });
   // Only failed deliveries can be retried, so a processed body is no longer needed.
   // If this delete is lost, the periodic sweep removes it.
   if (done.status === "processed") {
-    await clearPending(ctx, done);
+    if (chatResult) {
+      await flushChatResult(ctx, done).catch(() => {
+        ctx.log("webhooks", "Could not post the webhook result to chat. The pending sweep will retry.", { deliveryId: done.id });
+      });
+    } else {
+      await clearPending(ctx, done);
+    }
     if (delivery.request.bodyKey) await ctx.objects.delete(delivery.request.bodyKey);
   }
 }

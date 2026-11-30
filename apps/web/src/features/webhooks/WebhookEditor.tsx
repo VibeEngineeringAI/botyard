@@ -421,6 +421,11 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
                         <Textarea id={id} rows={4} className="font-mono text-[13px]" aria-describedby={describedBy} aria-invalid={invalid || undefined} value={draft.promptTemplate} onChange={(e) => set("promptTemplate", e.target.value)} />
                       )}
                     </Field>
+                    <Switch
+                      label="Post results to the creator’s chat with this bot"
+                      checked={draft.postToChat}
+                      onChange={(v) => set("postToChat", v)}
+                    />
                   </>
                 )}
                 {draft.targetType === "routine" && (
