@@ -1,14 +1,26 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, render as renderBare, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toToolView } from "../tools.ts";
 import type { ChatPart } from "../types.ts";
 import { FRAME_MAX_HEIGHT } from "./document.ts";
 import { HtmlFrame } from "./HtmlFrame.tsx";
+import { ToastProvider } from "../../../ui/index.ts";
+import type { ReactElement } from "react";
+
+const render = (ui: ReactElement) => renderBare(ui, { wrapper: ToastProvider });
 
 // The test DOM cannot sanitise (see document.test.ts), so the real builder returns null here.
 // What the builder produces is covered in a real browser by frame.browser.test.ts.
 const built = vi.hoisted(() => ({ doc: "<!doctype html><body>SAFE</body>" as string | null }));
+// The test DOM has no canvas: the picture itself is covered by snapshot.test.ts and checked in a real browser.
+const shot = vi.hoisted(() => ({ png: vi.fn(), copy: vi.fn(), save: vi.fn() }));
+vi.mock("./snapshot.ts", async (original) => ({
+  ...(await original<typeof import("./snapshot.ts")>()),
+  snapshotPng: shot.png,
+  copySnapshot: shot.copy,
+  saveBlob: shot.save,
+}));
 vi.mock("./document.ts", async (original) => ({
   ...(await original<typeof import("./document.ts")>()),
   buildFrame: vi.fn(() => built.doc),
@@ -22,6 +34,9 @@ const post = (data: unknown, source: unknown) => act(() => void window.dispatchE
 
 beforeEach(() => {
   built.doc = "<!doctype html><body>SAFE</body>";
+  shot.png.mockReset().mockResolvedValue(new Blob(["png"], { type: "image/png" }));
+  shot.copy.mockReset().mockResolvedValue(undefined);
+  shot.save.mockReset();
 });
 afterEach(() => vi.useRealTimers());
 /** Lets a pending height change be applied (they are applied at most every 200 ms). */
@@ -171,5 +186,39 @@ describe("HtmlFrame", () => {
     rerender(<HtmlFrame view={part({ state: "output-error", errorText: "The page is too large." })} />);
     expect(container.querySelector("iframe")).toBeNull();
     expect(screen.getByRole("note").textContent).toContain("The page is too large.");
+  });
+
+  it("copies a picture of the page as laid out in the chat, starting the clipboard write in the click", async () => {
+    render(<HtmlFrame view={part()} />);
+    post({ botyardFrame: "size", height: 312 }, frame().contentWindow);
+    await userEvent.click(screen.getByRole("button", { name: "Copy or save “Q3 sales”" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Copy image" }));
+    expect(shot.copy).toHaveBeenCalledTimes(1);
+    expect(shot.copy.mock.calls[0]![0]).toBeInstanceOf(Promise);
+    expect(shot.png).toHaveBeenCalledWith(built.doc, expect.objectContaining({ height: 312, background: expect.stringMatching(/^#/) }));
+    await waitFor(() => expect(screen.getByText("Image copied.")).toBeTruthy());
+  });
+
+  it("saves the picture under the page's title and says so when it can't copy one", async () => {
+    render(<HtmlFrame view={part()} />);
+    await userEvent.click(screen.getByRole("button", { name: "Copy or save “Q3 sales”" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Save image" }));
+    await waitFor(() => expect(shot.save).toHaveBeenCalledWith(expect.any(Blob), "Q3 sales.png"));
+    shot.copy.mockRejectedValue(new Error("no image clipboard"));
+    await userEvent.click(screen.getByRole("button", { name: "Copy or save “Q3 sales”" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Copy image" }));
+    await waitFor(() => expect(screen.getByText(/Couldn.t copy the image here/)).toBeTruthy());
+  });
+
+  it("copies the HTML the bot wrote, even when the page can't be shown", async () => {
+    built.doc = null;
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    render(<HtmlFrame view={part()} />);
+    await userEvent.click(screen.getByRole("button", { name: "Copy or save “Q3 sales”" }));
+    expect(screen.queryByRole("menuitem", { name: "Copy image" })).toBeNull();
+    await userEvent.click(screen.getByRole("menuitem", { name: "Copy HTML" }));
+    expect(writeText).toHaveBeenCalledWith("<h1>Sales</h1>");
+    await waitFor(() => expect(screen.getByText("HTML copied.")).toBeTruthy());
   });
 });

@@ -2,16 +2,19 @@
  * A page of HTML a bot wrote (the `show_html` tool), shown inline in the chat.
  * Everything about keeping that page harmless is in document.ts, policy.ts
  * and sanitize.ts. This component only places the frame and listens to the
- * frame’s size reports and clicks on links or graphics.
+ * frame’s size reports and clicks on links or graphics, and offers the page
+ * as a picture (snapshot.ts) or as its source.
  */
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { useTheme } from "../../../lib/theme.ts";
 import { MediaViewer } from "../../../ui/MediaViewer.tsx";
 import { SafeImage } from "../../../ui/SafeImage.tsx";
-import { Icon } from "../../../ui/index.ts";
+import { imageFilename } from "../../../ui/imageActions.ts";
+import { Icon, IconButton, Menu, useToast, type MenuItem } from "../../../ui/index.ts";
 import { useDetailOpen } from "../detailState.ts";
 import { str, type ToolView } from "../tools.ts";
-import { buildFrame, FRAME_MIN_HEIGHT, FRAME_SANDBOX, openableLink, readFrameMessage } from "./document.ts";
+import { buildFrame, frameBackground, FRAME_MIN_HEIGHT, FRAME_SANDBOX, openableLink, readFrameMessage } from "./document.ts";
+import { copySnapshot, saveBlob, snapshotPng, snapshotWidth } from "./snapshot.ts";
 
 /** How tall the frame is before its page has reported a height. */
 const STARTING_HEIGHT = 120;
@@ -56,6 +59,46 @@ export function HtmlFrame({ view }: { view: ToolView }) {
   const [height, setHeight] = useState(STARTING_HEIGHT);
   const [link, setLink] = useState<string | null>(null);
   const [showSource, setShowSource] = useDetailOpen(false);
+  const toast = useToast();
+
+  /** A picture of the page as it is laid out in the chat now. */
+  const picture = () => {
+    if (!doc) return Promise.reject(new Error("The page is not shown."));
+    const width = snapshotWidth(frame.current?.clientWidth || 640);
+    return snapshotPng(doc, { width, height: Math.max(FRAME_MIN_HEIGHT, height), background: frameBackground(theme) });
+  };
+  const actions: MenuItem[] = [
+    ...(doc
+      ? [
+          {
+            label: "Copy image",
+            // Called straight from the click: the clipboard write has to start inside it.
+            onSelect: () =>
+              copySnapshot(picture()).then(
+                () => toast.success("Image copied."),
+                () => toast.error("Couldn’t copy the image here. Try Save image."),
+              ),
+          },
+          {
+            label: "Save image",
+            onSelect: () =>
+              picture().then(
+                (png) => saveBlob(png, imageFilename(title, png.type)),
+                () => toast.error("Couldn’t make an image of this page."),
+              ),
+          },
+        ]
+      : []),
+    {
+      label: "Copy HTML",
+      separatorBefore: Boolean(doc),
+      onSelect: () =>
+        navigator.clipboard.writeText(html).then(
+          () => toast.success("HTML copied."),
+          () => toast.error("Couldn’t copy the HTML. Open Source and copy it from there."),
+        ),
+    },
+  ];
 
   useEffect(() => {
     if (!doc) return;
@@ -161,6 +204,14 @@ export function HtmlFrame({ view }: { view: ToolView }) {
           className="shrink-0 cursor-zoom-in rounded-control px-1.5 py-0.5 font-medium text-ink hover:bg-sunken">
           Expand
         </button>}
+        <Menu
+          trigger={
+            <IconButton label={`Copy or save “${title}”`} size="sm" className="-my-1 shrink-0">
+              <Icon.More size={16} />
+            </IconButton>
+          }
+          items={actions}
+        />
         <button type="button" aria-expanded={showSource} onClick={() => setShowSource(!showSource)} className="shrink-0 cursor-pointer rounded-control px-1.5 py-0.5 font-medium text-ink hover:bg-sunken">
           {showSource ? "Hide source" : "Source"}
         </button>

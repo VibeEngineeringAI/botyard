@@ -51,6 +51,11 @@ const TOKENS: Record<FrameTheme, Record<string, string>> = {
   },
 };
 
+/** The colour behind a page in the chat, for a picture of it. */
+export function frameBackground(theme: FrameTheme): string {
+  return TOKENS[theme].background!;
+}
+
 function baseStyles(theme: FrameTheme): string {
   const tokens = Object.entries(TOKENS[theme]).map(([name, value]) => `--${name}:${value}`).join(";");
   return (
