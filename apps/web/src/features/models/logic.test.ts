@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ModelPolicy, ModelProfile } from "@botyard/core";
-import { contextSpread, normalizeTasks, policiesUsing, policyWarnings, resolveCell, tierForScore, tierSearchOrder, tokens, warningText } from "./logic.ts";
+import { contextSpread, normalizeTasks, policiesUsing, policyWarnings, resolveCell, TASKS, TASK_INFO, tierForScore, tierSearchOrder, tokens, warningText } from "./logic.ts";
 
 const profile = (id: string, over: Partial<ModelProfile> = {}): ModelProfile => ({
   id,
@@ -81,6 +81,13 @@ describe("resolveCell", () => {
 
   it("returns nothing for a policy with no entries", () => {
     expect(resolveCell({}, "chat", "standard", profiles)).toMatchObject({ profiles: [], borrowed: false });
+  });
+
+  it("includes voice as a non-tiered task using its standard list", () => {
+    expect(TASKS).toContain("voice");
+    expect(TASK_INFO.voice.label).toBe("Voice");
+    expect(resolveCell({ voice: route(["a"], ["b"], []) }, "voice", "complex", profiles).profiles.map((p) => p.id)).toEqual(["b"]);
+    expect(normalizeTasks({ voice: route(["a"], ["b"], ["c"]) })).toEqual({ voice: route([], ["b"], []) });
   });
 });
 

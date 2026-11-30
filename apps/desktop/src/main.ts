@@ -100,8 +100,17 @@ else {
       const root = await realpath(web);
       protocol.handle("app", req => serve(root, req));
     }
-    session.defaultSession.setPermissionCheckHandler(() => false);
-    session.defaultSession.setPermissionRequestHandler((_wc, _permission, done) => done(false));
+    const allowMic = (permission: string, requestingOrigin: string, mediaTypes?: string[], requireExplicit = false) =>
+      permission === "media" &&
+      trustedPage(requestingOrigin, entry) &&
+      (mediaTypes ? mediaTypes.length > 0 && mediaTypes.every(type => type === "audio") : !requireExplicit);
+    session.defaultSession.setPermissionCheckHandler((_wc, permission, requestingOrigin, details) =>
+      allowMic(permission, requestingOrigin, details.mediaType ? [details.mediaType] : undefined, false));
+    session.defaultSession.setPermissionRequestHandler((wc, permission, done, details) => {
+      const origin = details.requestingUrl || wc.getURL();
+      const mediaTypes = "mediaTypes" in details && Array.isArray(details.mediaTypes) ? details.mediaTypes : undefined;
+      done(allowMic(permission, origin, mediaTypes, true));
+    });
     for (const channel of ["botyard:version", "botyard:open-external", "botyard:route-links"]) {
       ipcMain.handle(channel, (event, input: unknown) => {
         if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame ||

@@ -14,6 +14,8 @@ export const defaultBaseUrl: Partial<Record<Provider["kind"], string>> = {
   openrouter: openRouterUrl,
   openai: "https://api.openai.com/v1",
   anthropic: "https://api.anthropic.com/v1",
+  google: "https://generativelanguage.googleapis.com",
+  xai: "https://api.x.ai/v1",
 };
 /** The Anthropic API version the model list is read with. */
 const ANTHROPIC_VERSION = "2023-06-01";
@@ -52,14 +54,35 @@ const catalog = z.object({
     context_length: z.number().nullish(), max_input_tokens: z.number().nullish(),
   })),
 });
+// Google's names: `name` is `models/<id>`, `displayName` the label, `inputTokenLimit` the context window.
+const googleCatalog = z.object({
+  models: z.array(z.object({
+    name: z.string(), displayName: z.string().nullish(), inputTokenLimit: z.number().nullish(),
+  })).default([]),
+});
 type Model = { id: string; name?: string; contextLength?: number };
+
+function parseModels(kind: Provider["kind"], raw: unknown): { id: string; name?: string | null; contextLength?: number | null }[] | null {
+  if (kind === "google") {
+    const parsed = googleCatalog.safeParse(raw);
+    if (!parsed.success) return null;
+    return parsed.data.models.map(model => ({
+      id: model.name.replace(/^models\//, ""), name: model.displayName, contextLength: model.inputTokenLimit,
+    }));
+  }
+  const parsed = catalog.safeParse(raw);
+  if (!parsed.success) return null;
+  return parsed.data.data.map(model => ({
+    id: model.id, name: model.name ?? model.display_name, contextLength: model.context_length ?? model.max_input_tokens,
+  }));
+}
 
 async function fetchModels(ctx: AppContext, provider: Provider): Promise<Model[]> {
   if (provider.kind === "mock") return [{ id: "demo" }];
   const signal = AbortSignal.timeout(10_000);
   try {
     const url = new URL(provider.baseUrl ?? defaultBaseUrl[provider.kind] ?? openRouterUrl);
-    url.pathname = url.pathname.replace(/\/+$/, "") + "/models";
+    url.pathname = url.pathname.replace(/\/+$/, "") + (provider.kind === "google" ? "/v1beta/models" : "/models");
     const headers = new Headers(provider.headers);
     const key = provider.apiKeyEnc && ctx.secrets.decrypt(provider.apiKeyEnc);
     if (provider.kind === "anthropic") {
@@ -67,6 +90,9 @@ async function fetchModels(ctx: AppContext, provider: Provider): Promise<Model[]
       url.searchParams.set("limit", "1000");
       headers.set("anthropic-version", ANTHROPIC_VERSION);
       if (key) headers.set("x-api-key", key);
+    } else if (provider.kind === "google") {
+      url.searchParams.set("pageSize", "1000");
+      if (key) headers.set("x-goog-api-key", key);
     } else if (key) headers.set("Authorization", `Bearer ${key}`);
     const response = await fetch(url, { method: "GET", headers, signal, redirect: "manual" });
     if (!response.ok) {
@@ -80,12 +106,9 @@ async function fetchModels(ctx: AppContext, provider: Provider): Promise<Model[]
       if (error instanceof ResponseTooLarge) throw new HttpError(502, "provider_error", "The provider's model list is too large.");
       throw error;
     }
-    const parsed = catalog.safeParse(raw);
-    if (!parsed.success) throw new HttpError(502, "provider_error", "The provider returned an invalid model list.");
-    return parsed.data.data.map(model => {
-      const { id } = model;
-      const name = model.name ?? model.display_name;
-      const contextLength = model.context_length ?? model.max_input_tokens;
+    const parsed = parseModels(provider.kind, raw);
+    if (!parsed) throw new HttpError(502, "provider_error", "The provider returned an invalid model list.");
+    return parsed.map(({ id, name, contextLength }) => {
       if (key && (id.includes(key) || name?.includes(key))) {
         throw new HttpError(502, "provider_error", "The provider returned an invalid model list.");
       }

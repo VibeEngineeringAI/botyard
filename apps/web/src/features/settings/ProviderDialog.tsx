@@ -22,8 +22,10 @@ import {
 
 const kinds: { value: ProviderKind; label: string; hint: string }[] = [
   { value: "openrouter", label: "OpenRouter", hint: "One key, hundreds of models from many vendors." },
-  { value: "openai", label: "OpenAI", hint: "OpenAI's own API, with an OpenAI key." },
+  { value: "openai", label: "OpenAI", hint: "OpenAI models and Realtime voice, with an OpenAI key." },
   { value: "anthropic", label: "Anthropic", hint: "Claude models, with an Anthropic key." },
+  { value: "google", label: "Google Gemini", hint: "Gemini models and Gemini Live voice, with a Google AI key." },
+  { value: "xai", label: "xAI Grok", hint: "Grok models and Grok Voice, with an xAI key." },
   { value: "openai-compatible", label: "OpenAI-compatible", hint: "vLLM, Ollama, LiteLLM or another gateway." },
 ];
 
@@ -197,8 +199,15 @@ const keySource: Partial<Record<ProviderKind, string>> = {
   openrouter: "From openrouter.ai/keys.",
   openai: "From platform.openai.com/api-keys.",
   anthropic: "From platform.claude.com/settings/keys.",
+  google: "From aistudio.google.com/apikey.",
+  xai: "From console.x.ai.",
 };
-const keyPlaceholder: Partial<Record<ProviderKind, string>> = { openrouter: "sk-or-v1-…", anthropic: "sk-ant-…" };
+const keyPlaceholder: Partial<Record<ProviderKind, string>> = {
+  openrouter: "sk-or-v1-…",
+  anthropic: "sk-ant-…",
+  google: "AIza…",
+  xai: "xai-…",
+};
 
 function ApiKeyField({ provider, draft, set }: { provider?: PublicProvider; draft: ProviderDraft; set: (p: Partial<ProviderDraft>) => void }) {
   const id = useId();

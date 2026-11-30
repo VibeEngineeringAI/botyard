@@ -491,6 +491,7 @@ export const ADMIN_ROUTES: readonly { methods: "*" | readonly string[]; pattern:
   { methods: "*", pattern: /^\/api\/models(\/|$)/ },
   { methods: "*", pattern: /^\/api\/routing(\/|$)/ },
   { methods: "*", pattern: /^\/api\/usage(\/|$)/ },
+  { methods: ["GET"], pattern: /^\/api\/voice\/usage$/ },
   { methods: "*", pattern: /^\/api\/users(\/|$)/ },
   { methods: "*", pattern: /^\/api\/settings(\/|$)/ },
   { methods: ["PUT"], pattern: /^\/api\/coordinator\/policy$/ },

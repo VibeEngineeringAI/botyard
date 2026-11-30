@@ -193,6 +193,24 @@ export async function resolveModel(
       });
       return { ref, kind: provider.kind, model: compatible.chatModel(ref.model) as LanguageModelV4 };
     }
+    // xAI and Google both serve OpenAI chat completions, so text turns need no vendor SDK of their own.
+    case "xai":
+    case "google": {
+      const key = apiKey(ctx, provider);
+      if (!key) throw new ModelUnavailableError(`The provider "${provider.name}" has no API key. Add one in Settings.`, { category: "auth" });
+      const baseURL = provider.kind === "xai"
+        ? (provider.baseUrl ?? "https://api.x.ai/v1")
+        : `${(provider.baseUrl ?? "https://generativelanguage.googleapis.com").replace(/\/+$/, "")}/v1beta/openai`;
+      const compatible = createOpenAICompatible({
+        name: provider.id,
+        baseURL,
+        apiKey: key,
+        headers: provider.headers,
+        includeUsage: true,
+        ...fetchOption,
+      });
+      return { ref, kind: provider.kind, model: compatible.chatModel(ref.model) as LanguageModelV4 };
+    }
   }
 }
 

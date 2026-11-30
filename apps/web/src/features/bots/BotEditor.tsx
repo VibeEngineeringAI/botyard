@@ -19,7 +19,7 @@ import { activeBots, agoLabel, archiverName, DeleteBotDialog, hasSavedFiles, pur
 import { isDirty, newDraft, readQuickDraft, serverError, toDraft, toInput, toPatch, validate, type BotDraft, type QuickDraft } from "./botForm.ts";
 import { WorkspaceDefaultHint } from "./RoutingSection.tsx";
 import { ModelSection } from "./ModelSection.tsx";
-import { ApprovalsSection, ComputerSection, IdentitySection, MessagingSection, PurposeSection } from "./Sections.tsx";
+import { ApprovalsSection, ComputerSection, IdentitySection, MessagingSection, PurposeSection, VoiceSection } from "./Sections.tsx";
 
 /**
  * Loads what the editor needs, then renders it. `botId` undefined means a new bot.
@@ -544,6 +544,9 @@ export function BotEditor({ bot, providers, policies, bots, computer, seed }: Bo
                 </div>
                 <div className="order-3">
                   <ComputerSection draft={draft} update={update} errors={errors} computer={computer} />
+                </div>
+                <div className="order-4">
+                  <VoiceSection draft={draft} update={update} errors={errors} showVendorGroups={isAdmin} />
                 </div>
                 <div className="order-5">
                   <ApprovalsSection draft={draft} update={update} errors={errors} />

@@ -69,6 +69,26 @@ describe("provider form", () => {
     expect(toProviderPatch(or, switched)).toMatchObject({ kind: "anthropic", baseUrl: "https://api.anthropic.com/v1" });
     const saved = { ...or, kind: "anthropic" as const, baseUrl: "https://api.anthropic.com/v1" };
     expect(providerToDraft(saved).baseUrl).toBe("");
+
+    const google = { ...emptyProviderDraft(), name: "Google Gemini", kind: "google" as const, apiKey: "AIza-test" };
+    expect(validateProvider(google)).toEqual({});
+    expect(toProviderInput(google)).toEqual({
+      name: "Google Gemini",
+      kind: "google",
+      baseUrl: "https://generativelanguage.googleapis.com",
+      headers: {},
+      apiKey: "AIza-test",
+    });
+
+    const xai = { ...emptyProviderDraft(), name: "xAI Grok", kind: "xai" as const, apiKey: "xai-test" };
+    expect(validateProvider(xai)).toEqual({});
+    expect(toProviderInput(xai)).toEqual({
+      name: "xAI Grok",
+      kind: "xai",
+      baseUrl: "https://api.x.ai/v1",
+      headers: {},
+      apiKey: "xai-test",
+    });
   });
 
   it("validates base URLs and headers", () => {

@@ -14,7 +14,7 @@ export interface Named {
   mono?: boolean;
 }
 
-const ANSWERS = new Set(["chat", "tool-use", "unattended"]);
+const ANSWERS = new Set(["chat", "tool-use", "unattended", "voice"]);
 
 /** Which dimension a group reference belongs to. */
 export function dimensionOf(ref: GroupRef): UsageDimension {

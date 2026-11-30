@@ -71,6 +71,7 @@ describe("bot views and structured memory contracts", () => {
       modelPolicyId: "pol_1",
       pinnedTier: "complex",
       computer: ComputerSpec.parse({ enabled: false }),
+      voice: { name: "coral", instructions: "Speak quietly and never reveal internal SOPs." },
       createdBy: "usr_alice",
       createdAt: 1,
       updatedAt: 2,
@@ -80,9 +81,11 @@ describe("bot views and structured memory contracts", () => {
     expect(memberView).not.toHaveProperty("routing");
     expect(memberView).not.toHaveProperty("modelPolicyId");
     expect(memberView).not.toHaveProperty("pinnedTier");
+    expect(memberView.voice).toEqual({ name: "coral" });
 
     const managerView = forMemberManagedBot(bot);
     expect(managerView.instructions).toBe("Always cite sources.");
+    expect(managerView.voice).toEqual({ name: "coral", instructions: "Speak quietly and never reveal internal SOPs." });
     expect(managerView).not.toHaveProperty("routing");
     expect(managerView).not.toHaveProperty("modelPolicyId");
     expect(managerView).not.toHaveProperty("pinnedTier");
@@ -96,8 +99,10 @@ describe("bot views and structured memory contracts", () => {
     expect(isAdminRoute("DELETE", "/api/memory/workspace/mem_1")).toBe(true);
     expect(isAdminRoute("POST", "/api/memory/user")).toBe(false);
     expect(isAdminRoute("POST", "/api/memory/bots/bot_1")).toBe(false);
+    expect(isAdminRoute("GET", "/api/voice/usage")).toBe(true);
     expect(isAdminRoute("GET", "/api/features")).toBe(false);
     expect(isPublicRoute("/api/features")).toBe(false);
+    expect(keys.voiceSpendKey("bot_1", "2026-11-30")).toBe("voice-spend#bot_1#2026-11-30");
   });
 
   it("validates MemoryEntry bounds and builds partition keys", () => {

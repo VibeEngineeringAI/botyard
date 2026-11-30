@@ -39,6 +39,8 @@ export interface MessageViewProps {
   awaitingApproval?: Conversation["awaitingApproval"];
   /** Group chats: the name of the other person who wrote this user message (absent for your own). */
   personName?: string;
+  /** Group chats: name of the participant whose live voice call submitted this bot transcript. */
+  voiceReportedByName?: string;
   /** Stored messages only: pins or unpins the message in the bot's memory. */
   onTogglePin?: (update: { messageId: string; pinned: boolean }) => void;
 }
@@ -129,7 +131,12 @@ function UserMessage({ message, mentionNames = [], onTogglePin, personName }: Me
     <div className="group flex items-start justify-end gap-1.5">
       <MessageMenu message={message} onTogglePin={onTogglePin} label="your message" />
       <div className="flex max-w-[min(560px,85%)] flex-col items-end gap-2">
-        {message.metadata?.pinned && <PinMarker />}
+        {(message.metadata?.pinned || message.metadata?.voice) && (
+          <div className="flex items-center gap-2">
+            {message.metadata?.voice && <VoiceMarker />}
+            {message.metadata?.pinned && <PinMarker />}
+          </div>
+        )}
         {message.parts.map((p, i) =>
           p.type === "text" ? (
             <div key={i} className="whitespace-pre-wrap break-words rounded-panel border border-line bg-surface px-3.5 py-2.5">
@@ -156,6 +163,7 @@ function OtherPersonMessage({ message, mentionNames = [], onTogglePin, personNam
         <div className="flex items-center gap-x-2 shell:flex-wrap shell:items-baseline">
           <strong className="font-semibold max-shell:truncate">{personName}</strong>
           {at && <span className="font-mono text-[12px] text-subtle">{clockTime(at)}</span>}
+          {message.metadata?.voice && <VoiceMarker />}
           {message.metadata?.pinned && <PinMarker />}
           <MessageMenu message={message} onTogglePin={onTogglePin} label={`${personName}'s message`} />
         </div>
@@ -228,7 +236,7 @@ export function SystemNote({ text, at }: { text: string; at?: number }) {
   );
 }
 
-function BotMessage({ message, bot, bots, conversationId, computerName, streaming, showThinking = true, turnLabel, showRole, onApproval, approvalsBlocked, awaitingApproval, onTogglePin }: MessageViewProps & { bot: Bot | undefined }) {
+function BotMessage({ message, bot, bots, conversationId, computerName, streaming, showThinking = true, turnLabel, showRole, onApproval, approvalsBlocked, awaitingApproval, voiceReportedByName, onTogglePin }: MessageViewProps & { bot: Bot | undefined }) {
   const name = bot?.name ?? "Bot";
   const roomy = useMediaQuery(BREAKPOINTS.shell);
   const model = answerModel(message.metadata, bot);
@@ -263,6 +271,7 @@ function BotMessage({ message, bot, bots, conversationId, computerName, streamin
           {roomy && role && <span className="text-[12px] text-subtle">{role}</span>}
           {at && <span className="shrink-0 font-mono text-[12px] text-subtle">{clockTime(at)}</span>}
           {roomy && modelDetail}
+          {message.metadata?.voice && <VoiceMarker reportedBy={voiceReportedByName} />}
           {message.metadata?.pinned && <PinMarker />}
           <span className="ml-auto flex items-center gap-1.5 max-shell:shrink-0">
             {roomy && turnLabel && <span className="font-mono text-[12px] text-subtle">{turnLabel}</span>}
@@ -304,6 +313,18 @@ function PinMarker() {
     <span className="inline-flex items-center gap-1 text-[12px] text-accent" title="Always kept in the bot's memory">
       <Icon.Pin size={12} />
       Pinned
+    </span>
+  );
+}
+
+function VoiceMarker({ reportedBy }: { reportedBy?: string }) {
+  return (
+    <span
+      className="inline-flex items-center gap-1 text-[12px] text-subtle"
+      title={reportedBy ? `Transcribed from ${reportedBy}'s live voice call` : "Transcribed from a live voice call"}
+    >
+      <Icon.Mic size={12} />
+      {reportedBy ? `Voice · via ${reportedBy}` : "Voice"}
     </span>
   );
 }

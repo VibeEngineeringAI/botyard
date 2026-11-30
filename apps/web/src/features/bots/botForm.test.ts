@@ -176,6 +176,25 @@ describe("bot form model", () => {
     ]);
   });
 
+  it("round-trips, clears with null, and validates bot voice preferences for both admins and members", () => {
+    const withVoice: Bot = { ...atlas, voice: { name: "coral", instructions: "Keep spoken replies brief." } };
+    const d = toDraft(withVoice);
+    expect(d.voice).toEqual({ name: "coral", instructions: "Keep spoken replies brief." });
+    expect(toInput(d, providers).voice).toEqual({ name: "coral", instructions: "Keep spoken replies brief." });
+
+    // Clearing voice sends `voice: null` even for member creators (models: false).
+    d.voice = { name: "", instructions: "   " };
+    expect(toPatch(withVoice, d, providers)).toEqual({ voice: null });
+    const { routing: _r, ...memberWithVoice } = withVoice;
+    expect(toPatch(memberWithVoice, d, [], { models: false })).toEqual({ voice: null });
+
+    // Validation bounds
+    d.voice = { name: "x".repeat(61), instructions: "y".repeat(1001) };
+    const errs = validate(d, providers);
+    expect(errs["voice.name"]).toMatch(/60/);
+    expect(errs["voice.instructions"]).toMatch(/1,000/);
+  });
+
   it("filters models by every typed word and moves items", () => {
     const models = [{ id: "anthropic/claude-sonnet-5.5", name: "Claude Sonnet" }, { id: "openai/gpt-6-mini" }];
     expect(filterModels(models, "claude son").map((m) => m.id)).toEqual(["anthropic/claude-sonnet-5.5"]);

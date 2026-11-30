@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import type { FileUIPart } from "ai";
 import { matchChoice, type ChoiceOption } from "./choices.tsx";
@@ -60,6 +60,8 @@ export interface ComposerProps {
   choices?: readonly ChoiceOption[] | undefined;
   /** Tells the thread which option the text would pick, so it can light it up. */
   onChoiceMatch?: ((index: number | null) => void) | undefined;
+  /** Optional 1-tap voice call control placed in the composer action bar for thumb reach. */
+  voiceControl?: ReactNode;
 }
 
 /**
@@ -110,7 +112,7 @@ function ConversationComposer(props: ComposerProps & { conversationId: string })
   return <ComposerForm key={draftKey} {...props} draftKey={draftKey} />;
 }
 
-function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = false, bot, mayManageBot, computerName, busy, answering, onSend, onStop, disabled, choices, onChoiceMatch }: ComposerProps & { draftKey?: string }) {
+function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = false, bot, mayManageBot, computerName, busy, answering, onSend, onStop, disabled, choices, onChoiceMatch, voiceControl }: ComposerProps & { draftKey?: string }) {
   const [text, setText] = useState(() => {
     try {
       return (draftKey && sessionStorage.getItem(draftKey)) || "";
@@ -494,6 +496,7 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
             {roomy && switches}
             {group && mentionable.length > 0 && <span className="truncate text-[12px] text-subtle max-shell:hidden">Replies from: {mentionable.map((b) => b.name).join(", ")}</span>}
           </div>
+          {voiceControl}
           {busy && (
             <button type="button" aria-label="Stop" title="Stop" onClick={onStop} className={cn(roundButton, "border-line bg-surface text-ink hover:bg-sunken")}>
               <Icon.Stop size={16} />

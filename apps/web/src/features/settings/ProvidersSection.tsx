@@ -62,6 +62,8 @@ const kindHint: Record<PublicProvider["kind"], string> = {
   openrouter: "Hosted router · many vendors",
   openai: "OpenAI's own API",
   anthropic: "Anthropic's own API",
+  google: "Google Gemini API",
+  xai: "xAI Grok API",
   "openai-compatible": "Self-hosted server or gateway",
   mock: "Canned replies · no key needed",
 };

@@ -169,7 +169,8 @@ export function catalog(ctx: AppContext) {
     // Keep the demo profile available for deliberate selection. Empty tasks
     // use the directory fallback until a real provider is configured.
     const ids = models.filter(p => p.provider !== "prv_demo").slice(0, 8).map(p => p.id);
-    const tasks = Object.fromEntries((ids.length ? TaskKind.options : []).map(task => [task, TIERED_TASKS.includes(task)
+    // Voice needs a live audio model, which none of these chat profiles is; voice finds its own (see the voice module).
+    const tasks = Object.fromEntries((ids.length ? TaskKind.options.filter(task => task !== "voice") : []).map(task => [task, TIERED_TASKS.includes(task)
       ? { simple: ids, standard: ids, complex: ids } : { standard: ids.slice(0, 1) }]));
     const policy = ModelPolicy.parse({
       ...stamps, id: newId("mpl", now), name: "Standard", tasks, compaction: {}, complexity: {}, isDefault: !defaultId,

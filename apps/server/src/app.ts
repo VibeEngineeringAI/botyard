@@ -35,9 +35,10 @@ import webhooks from "./modules/webhooks/index.ts";
 import library, { LIBRARY_UPLOAD_PATH } from "./modules/library/index.ts";
 import memory from "./modules/memory/index.ts";
 import notifications from "./modules/notifications/index.ts";
+import voice from "./modules/voice/index.ts";
 
 /** Setup order. Modules must not rely on it: services are read lazily with `need()`. */
-export const MODULES: ServerModule[] = [settings, queue, auth, models, bots, coordinator, marketplace, chat, compaction, routines, webhooks, library, memory, notifications];
+export const MODULES: ServerModule[] = [settings, queue, auth, models, bots, coordinator, marketplace, chat, compaction, routines, webhooks, library, memory, notifications, voice];
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
   const port = Number(env.BOTYARD_PORT ?? 8787);

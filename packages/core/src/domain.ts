@@ -21,10 +21,10 @@ export const WORKSPACE_ID = "default";
 // --- Models and providers ---------------------------------------------------
 
 /**
- * `openai` and `anthropic` talk to those vendors' own APIs (OpenAI Responses, Anthropic Messages).
+ * `openai`, `anthropic`, `google` and `xai` talk to those vendors' own APIs.
  * `openai-compatible` is for any other server that speaks OpenAI chat completions.
  */
-export const ProviderKind = z.enum(["openrouter", "openai", "anthropic", "openai-compatible", "mock"]);
+export const ProviderKind = z.enum(["openrouter", "openai", "anthropic", "google", "xai", "openai-compatible", "mock"]);
 export type ProviderKind = z.infer<typeof ProviderKind>;
 
 export const Provider = z.object({
@@ -225,6 +225,14 @@ export const BotSetup = z.object({
 });
 export type BotSetup = z.infer<typeof BotSetup>;
 
+export const BotVoice = z.object({
+  /** Preferred voice preset for live audio conversations (e.g. "alloy", "coral", "Puck", "eve"). */
+  name: z.string().trim().min(1).max(60).optional(),
+  /** Optional speaking-style guidance appended to the bot's instructions during live audio calls. */
+  instructions: z.string().max(1000).optional(),
+});
+export type BotVoice = z.infer<typeof BotVoice>;
+
 export const Bot = z.object({
   id: z.string(),
   name: z.string().min(1).max(40),
@@ -250,6 +258,8 @@ export const Bot = z.object({
   /** Admin override: always treat this bot's turns as this complexity tier. */
   pinnedTier: ComplexityTier.optional(),
   computer: ComputerSpec,
+  /** Optional live audio voice preferences (speaking voice and style). */
+  voice: BotVoice.optional(),
   /**
    * Which bots with the same creator this bot may message: all of them, or a list of bot ids.
    * Bots of other people are not covered by it (see `connectedBots`).
@@ -447,6 +457,10 @@ export const Message = z.object({
       routingId: z.string().optional(),
       /** True when the answer stopped early (stopped by the user, an error, or a dropped connection). */
       incomplete: z.boolean().optional(),
+      /** True when this message was transcribed from a live voice conversation. */
+      voice: z.boolean().optional(),
+      /** User id of the participant whose live voice session relayed this assistant transcript (for group provenance). */
+      voiceReportedBy: z.string().optional(),
     })
     .default({}),
   createdAt: z.number(),
