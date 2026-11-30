@@ -40,7 +40,7 @@ export interface PolicyDecision {
   reason?: string;
 }
 
-/** Tool-name-level set gated under the default webhook `"guarded"` profile. */
+/** Tool-name-level set gated under the `"guarded"` profile. */
 const GUARDED_TOOLS = new Set(["computer_exec", "computer_write_file", "message_bot", "memory_write", "memory_delete"]);
 
 /** Memory mutation tools gated in all unattended/webhook runs unless explicitly allowed. */

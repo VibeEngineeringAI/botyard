@@ -527,7 +527,7 @@ describe("durable background approvals — routines, concurrency, recovery & sec
 
     const alice = await h.addUser("usr_alice", "admin");
     const otherAdmin = await h.addUser("usr_admin2", "admin");
-    // Bot has NO requireApprovalFor — webhook's default "guarded" profile must still gate computer_exec!
+    // Bot has NO requireApprovalFor — an explicit "guarded" webhook profile must still gate computer_exec!
     const bot = await h.addBot("Atlas", { computer: ComputerSpec.parse({ enabled: true }), requireApprovalFor: [], createdBy: alice.userId });
 
     const endpoint = await h.call(
