@@ -447,9 +447,9 @@ interface BotListItemProps {
  */
 const BotListItem = memo(function BotListItem({ botsKnown, bot, conversation, requests, computer, active, manage, lifecycleBusy, onDetails, onArchive, onDelete }: BotListItemProps) {
   const row = <BotRow botsKnown={botsKnown} bot={bot} conversation={conversation} requests={requests} computer={computer} active={active} />;
-  if (!bot) return <div>{row}</div>;
+  if (!bot) return <div className={botDivider}>{row}</div>;
   return (
-    <div className="flex items-center">
+    <div className={cn("flex items-center", botDivider)}>
       <SwipeRow
         id={bot.id}
         className="min-w-0 flex-1"
@@ -502,11 +502,20 @@ function SectionTitle({ children, first }: { children: React.ReactNode; first?: 
   return <p className={cn("m-0 px-2.5 pb-1 label-caps max-shell:px-4", first ? "pt-2" : "pt-4")}>{children}</p>;
 }
 
-/** A row's layout; `rowFrame` adds its hover and phone divider, which a row with a side link gets from its wrapper. */
+/** A row's layout; `rowFrame` adds its hover and phone divider. */
 const rowLayout =
   "flex w-full items-center gap-2.5 rounded-control px-2.5 py-2 text-left text-ink hover:no-underline " +
   "max-shell:min-h-[68px] max-shell:gap-3 max-shell:rounded-none max-shell:px-4";
-const rowFrame = "hover:bg-sunken max-shell:border-b max-shell:border-line";
+const rowHover = "hover:bg-sunken";
+const rowFrame = `${rowHover} max-shell:border-b max-shell:border-line`;
+/**
+ * A bot's row sits beside its "⋯" menu, so its list item draws the phone divider
+ * across both, as a line that takes no space. The row keeps a transparent border
+ * in its place, so its height and tap area match every other row's.
+ */
+const botRowSpacer = "max-shell:border-b max-shell:border-transparent";
+const botDivider =
+  "max-shell:relative max-shell:after:pointer-events-none max-shell:after:absolute max-shell:after:inset-x-0 max-shell:after:bottom-0 max-shell:after:h-px max-shell:after:bg-line";
 const rowClass = `${rowLayout} ${rowFrame}`;
 
 function Badges({ chat }: { chat?: RowConversation }) {
@@ -547,7 +556,7 @@ function BotRow({ botsKnown, bot, conversation, requests, computer, active }: Bo
     </>
   );
   const framed = !!bot && !!requests;
-  const className = framed ? rowLayout : cn(rowClass, active && "bg-sunken");
+  const className = framed ? rowLayout : cn(rowLayout, rowHover, botRowSpacer, active && "bg-sunken");
   const row = conversation ? (
     <Link
       to="/chats/$conversationId"
@@ -563,9 +572,9 @@ function BotRow({ botsKnown, bot, conversation, requests, computer, active }: Bo
   if (!framed) return row;
   // A sibling of the row, not inside it: choosing the row opens (or starts) the chat,
   // while the requests go straight to where they are answered, without starting one.
-  // The wrapper carries the row's divider and highlight so both read as one row.
+  // The wrapper carries the row's hover and highlight so both read as one row.
   return (
-    <div className={cn("flex min-w-0 items-center rounded-control max-shell:rounded-none", rowFrame, active && "bg-sunken")}>
+    <div className={cn("flex min-w-0 items-center rounded-control max-shell:rounded-none", rowHover, botRowSpacer, active && "bg-sunken")}>
       <div className="min-w-0 flex-1">{row}</div>
       <RequestsLink bot={bot} count={requests} />
     </div>
