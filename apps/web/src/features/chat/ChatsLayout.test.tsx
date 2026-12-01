@@ -94,7 +94,7 @@ describe("chat list", () => {
     expect(within(nav).getByRole("link", { name: /Launch room/ })).toBeTruthy();
     // Someone else's bot is not a chat of yours, but its request to talk shows on your bot.
     expect(within(nav).queryByText("Mo's bot")).toBeNull();
-    expect(within(nav).getByRole("link", { name: "1 request to talk with Fresh. Answer in its details." }).getAttribute("href")).toBe("/chats/bots/b_fresh#connections");
+    expect(within(nav).getByRole("link", { name: "1 request to talk with Fresh. Answer in its advanced settings." }).getAttribute("href")).toBe("/chats/bots/b_fresh/advanced#connections");
     // The count is its own control, never part of the row that starts the chat.
     expect(within(nav).getByRole("button", { name: /^Fresh/ }).textContent).not.toContain("request");
     // Bots messaging each other: their chats are listed too, read-only.
@@ -127,7 +127,7 @@ describe("chat list", () => {
     const requests = await within(nav).findByRole("link", { name: /^1 request to talk with Fresh/ });
     requests.focus();
     await userEvent.keyboard("{Enter}");
-    await waitFor(() => expect(router.state.location.pathname).toBe("/chats/bots/b_fresh"));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/chats/bots/b_fresh/advanced"));
     expect(router.state.location.hash).toBe("connections");
     expect(api.writes()).toEqual([]);
     // The row stays highlighted as the bot's page while its details are open.

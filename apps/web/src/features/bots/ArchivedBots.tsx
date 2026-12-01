@@ -56,7 +56,7 @@ function ArchivedList({ bots }: { bots: Bot[] }) {
   const pathname = useRouterState({ select: (st) => st.location.pathname });
   // Deleting the bot whose details are open beside the list: its address would lead nowhere.
   const leaveIfOpen = (b: Bot) => {
-    if (pathname === `/chats/bots/${b.id}`) void navigate({ to: "/chats/archived" });
+    if (pathname === `/chats/bots/${b.id}/advanced`) void navigate({ to: "/chats/archived" });
   };
   const [deleting, setDeleting] = useState<Bot | null>(null);
   const now = useNow(60_000);
@@ -127,7 +127,7 @@ function ArchivedRow({ bot, now, manage, hasMenu }: { bot: Bot; now: number; man
   const soon = purgeSoon(bot, now);
   return (
     <Link
-      to="/chats/bots/$botId"
+      to="/chats/bots/$botId/advanced"
       params={{ botId: bot.id }}
       className={cn(
         "flex items-start gap-2.5 rounded-control px-2.5 py-2 text-ink hover:bg-sunken hover:no-underline",

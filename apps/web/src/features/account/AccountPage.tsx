@@ -8,6 +8,7 @@ import { clearDrafts } from "../auth/session.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { useAuthConfig } from "../auth/SignInPage.tsx";
 import { Button, Card, Field, Icon, Input, PageHeader, Pill, SectionLabel, useToast } from "../../ui/index.ts";
+import { endDevicePush } from "./devicePush.ts";
 import { PersonAvatar } from "./PersonAvatar.tsx";
 import { NotificationChannelsCard } from "./NotificationChannelsCard.tsx";
 import { PICTURE_ACCEPT, preparePicture } from "./picture.ts";
@@ -314,6 +315,11 @@ function SignOutCard({ user }: { user: PublicUser }) {
       const session = captureSession();
       const done = beginSignOut();
       try {
+        // While still signed in: this browser stops receiving this person's approvals. Signing out goes ahead
+        // whether or not that worked; the next person to sign in here drops the subscription too (AuthGate).
+        await endDevicePush({ server: session.server, userId: user.id }, () => isCurrentSession(session)).catch(() => undefined);
+        // That took a moment: if someone else signed in meanwhile, the sign-out below would be theirs.
+        assertCurrentSession(session);
         try {
           await (everywhere ? api.auth.logoutAll() : api.auth.logout());
         } catch (err) {

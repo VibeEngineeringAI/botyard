@@ -14,14 +14,18 @@ export function useBots() {
   return { ...query, byId };
 }
 
-export function useConversations(section: "personal" | "bot-dm" | "shared" = "personal") {
-  const query = useInfiniteQuery({
+/** One inbox section's query, for the chat list and for anything that reads the same cache another way. */
+export const inboxOptions = (section: "personal" | "bot-dm" | "shared") =>
+  infiniteQueryOptions({
     queryKey: qk.conversations.inbox(section),
     queryFn: ({ pageParam, signal, client }) => fetchInboxPage(client, section, pageParam, signal),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.cursor || undefined,
     structuralSharing: keepRowsById,
   });
+
+export function useConversations(section: "personal" | "bot-dm" | "shared" = "personal") {
+  const query = useInfiniteQuery(inboxOptions(section));
   const data = useMemo(() => {
     if (!query.data) return undefined;
     const seen = new Set<string>();

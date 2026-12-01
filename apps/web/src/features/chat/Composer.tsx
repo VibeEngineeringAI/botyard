@@ -488,7 +488,7 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
           {!mobileOptions && attachmentInput}
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
             {roomy && model && bot && (mayManageBot ? (
-              <Link to="/chats/bots/$botId" params={{ botId: bot.id }} title={`${bot.name}’s details`}
+              <Link to="/chats/bots/$botId/advanced" params={{ botId: bot.id }} title={`${bot.name}’s model, in its advanced settings`}
                 className="inline-flex h-[30px] min-w-0 max-w-[260px] items-center rounded-full border border-line px-2.5 font-mono text-[12px] font-medium text-subtle hover:bg-sunken">
                 <span className="truncate">{model}</span>
               </Link>

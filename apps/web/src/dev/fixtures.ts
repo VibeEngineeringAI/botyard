@@ -31,6 +31,10 @@ interface FixtureOptions {
   empty?: boolean;
   /** `archive=b_atlas,b_wren`: those bots are archived, and two more archived bots (Quill, Moss) exist. */
   archive?: string[];
+  /** Override Atlas's computer state for screenshots (`booting`, `stopped`, `failed`, `none`). */
+  computer?: "booting" | "stopped" | "failed" | "none";
+  /** Comma-separated sections that answer 500 (`computers`, `routines`, `webhooks`, `notifications`, `capabilities`). */
+  fail?: string[];
 }
 function options(): FixtureOptions {
   try {
@@ -376,7 +380,7 @@ export const fixtureMessages: Record<string, Message[]> = {
 };
 
 const routines: Routine[] = [
-  { id: "r1", name: "Morning brief", botId: "b_atlas", prompt: "Summarise overnight activity.", trigger: { type: "schedule", cron: "0 8 * * 1-5", timezone: "UTC" }, enabled: true, createdAt: 0, updatedAt: 0, createdBy: "u_ada", lastRunAt: at(-160), lastRunStatus: "succeeded" },
+  { id: "r1", name: "Morning brief", botId: "b_atlas", prompt: "Summarise overnight activity.", trigger: { type: "schedule", cron: "0 8 * * 1-5", timezone: "UTC" }, enabled: true, nextRunAt: at(1300), createdAt: 0, updatedAt: 0, createdBy: "u_ada", lastRunAt: at(-160), lastRunStatus: "succeeded" },
   { id: "r2", name: "Competitor watch", botId: "b_atlas", prompt: "Read {{payload}}", trigger: { type: "webhook", endpointId: "rss-watch" }, enabled: true, createdAt: 0, updatedAt: 0, createdBy: "u_ada" },
   { id: "r3", name: "Mo's standup notes", botId: "b_juno", prompt: "Collect what I did yesterday.", trigger: { type: "schedule", cron: "30 8 * * 1-5", timezone: "UTC" }, enabled: true, createdAt: 0, updatedAt: 0, createdBy: "u_mo", lastRunAt: at(-130), lastRunStatus: "succeeded" },
   { id: "r4", name: "Sam's weekly report", botId: "b_wren", prompt: "", trigger: { type: "manual" }, enabled: false, createdAt: 0, updatedAt: 0, createdBy: "u_sam", lastRunAt: at(-3000), lastRunStatus: "failed" },
@@ -432,6 +436,102 @@ function chatStream(): Response {
   return new Response(body, { headers: { "Content-Type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" } });
 }
 
+/** A single rendered browser frame in the binary `application/vnd.botyard.frames` format, kept open for screenshots. */
+async function fixtureBrowserStream(): Promise<Response> {
+  const w = 960;
+  const h = 540;
+  let jpeg = new Uint8Array(0);
+  if (typeof document !== "undefined") {
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      ctx.fillStyle = "#f8fafc";
+      ctx.fillRect(0, 0, w, h);
+      // Top bar
+      ctx.fillStyle = "#0f172a";
+      ctx.fillRect(0, 0, w, 52);
+      ctx.fillStyle = "#e2e8f0";
+      ctx.font = "600 16px system-ui, sans-serif";
+      ctx.fillText("harborlabs / harbor-api", 28, 32);
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "13px ui-monospace, monospace";
+      ctx.fillText("fix/webhook-retry", 240, 32);
+      // PR card
+      ctx.fillStyle = "#ffffff";
+      ctx.strokeStyle = "#e2e8f0";
+      ctx.lineWidth = 1;
+      ctx.fillRect(28, 76, w - 56, 148);
+      ctx.strokeRect(28, 76, w - 56, 148);
+      ctx.fillStyle = "#0f172a";
+      ctx.font = "600 22px system-ui, sans-serif";
+      ctx.fillText("Fix webhook retry backoff and idempotency keys #418", 52, 118);
+      ctx.fillStyle = "#0b7a5f";
+      ctx.fillRect(52, 136, 98, 26);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "600 13px system-ui, sans-serif";
+      ctx.fillText("All 77 passed", 62, 154);
+      ctx.fillStyle = "#475569";
+      ctx.font = "14px system-ui, sans-serif";
+      ctx.fillText("3 repeated runs verified on staging · exponential backoff capped at 30s", 166, 154);
+      ctx.fillStyle = "#64748b";
+      ctx.font = "13px ui-monospace, monospace";
+      ctx.fillText("src/webhooks/retry.ts   +48  -19", 52, 196);
+      // Checks panel
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(28, 244, w - 56, 264);
+      ctx.strokeRect(28, 244, w - 56, 264);
+      ctx.fillStyle = "#0f172a";
+      ctx.font = "600 15px system-ui, sans-serif";
+      ctx.fillText("Test suite output", 52, 278);
+      ctx.fillStyle = "#0f172a";
+      ctx.fillRect(52, 294, w - 104, 190);
+      ctx.fillStyle = "#34d399";
+      ctx.font = "13px ui-monospace, monospace";
+      const lines = [
+        "$ pnpm test webhooks --repeat 3",
+        "✓ webhooks/signature.test.ts (12 tests) 142ms",
+        "✓ webhooks/idempotency.test.ts (9 tests) 98ms",
+        "✓ webhooks/retry.test.ts (14 tests)  run 1 of 3",
+        "✓ webhooks/retry.test.ts (14 tests)  run 2 of 3",
+        "✓ webhooks/retry.test.ts (14 tests)  run 3 of 3",
+        "Test Files  5 passed (5) · Tests  77 passed (77)",
+      ];
+      lines.forEach((line, idx) => {
+        ctx.fillStyle = idx === 0 ? "#cbd5e1" : "#34d399";
+        ctx.fillText(line, 68, 326 + idx * 23);
+      });
+      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.9));
+      if (blob) jpeg = new Uint8Array(await blob.arrayBuffer());
+    }
+  }
+  const headerBytes = new TextEncoder().encode(
+    JSON.stringify({
+      seq: 1,
+      w,
+      h,
+      ts: Date.now(),
+      mode: "watch",
+      url: "https://github.com/harborlabs/harbor-api/pull/418",
+      origin: "https://github.com",
+      title: "Fix webhook retry backoff · Pull Request #418",
+    }),
+  );
+  const frame = new Uint8Array(8 + headerBytes.byteLength + jpeg.byteLength);
+  const view = new DataView(frame.buffer);
+  view.setUint32(0, headerBytes.byteLength, false);
+  frame.set(headerBytes, 4);
+  view.setUint32(4 + headerBytes.byteLength, jpeg.byteLength, false);
+  frame.set(jpeg, 8 + headerBytes.byteLength);
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(frame);
+    },
+  });
+  return new Response(body, { headers: { "Content-Type": "application/vnd.botyard.frames" } });
+}
+
 const isMember = () => options().as === "member";
 const streamMeta = (meta: Record<string, unknown>) => (isMember() ? forMemberStreamMetadata(meta) : meta);
 /** Archive state in this tab, seeded from `archive=`; archive/restore change it until reload. */
@@ -463,9 +563,12 @@ const withArchive = (b: Bot): Bot => {
   return a ? { ...rest, archived: a } : rest;
 };
 const createdBots: Bot[] = [];
+const botOverrides = new Map<string, Partial<Bot>>();
 const createdChats: Conversation[] = [];
 const chatsFor = () => options().empty ? createdChats : [...fixtureConversations, ...createdChats];
 const botsFor = () => (options().empty ? createdBots : [...fixtureBots, ...archivedExtras(), ...createdBots])
+  .map((b) => (b.id === "b_atlas" && options().computer === "none" ? { ...b, computer: { ...b.computer, enabled: false } } : b))
+  .map((b) => ({ ...b, ...botOverrides.get(b.id) }))
   .map(withArchive).map((b) => (isMember() ? (forMemberBot(b) as Bot) : b));
 /** A message sent while a bot was answering (PROTOCOL.md §15), as the messages route lists it. */
 const waitingFor = (id: string, textOf = "Use the staging numbers, not production."): Message => ({
@@ -479,7 +582,20 @@ const checkpointsFor = (id: string) =>
 const forbidden = () => json({ error: { code: "forbidden", message: "Only an admin can do this." } }, 403);
 
 const computerOverrides = new Map<string, Partial<Computer>>();
-const computersFor = (): Computer[] => fixtureComputers().map((c) => ({ ...c, ...computerOverrides.get(c.id) }));
+const routineOverrides = new Map<string, Partial<Routine>>();
+const routinesFor = (): Routine[] => routines.map((r) => ({ ...r, ...routineOverrides.get(r.id) }));
+const computersFor = (): Computer[] => {
+  const mode = options().computer;
+  return fixtureComputers().map((c) => {
+    const modePatch: Partial<Computer> =
+      c.botId === "b_atlas" && mode && mode !== "none"
+        ? mode === "failed"
+          ? { state: "failed", leases: [], error: "The computer ran out of disk space while booting." }
+          : { state: mode, leases: [] }
+        : {};
+    return { ...c, ...modePatch, ...computerOverrides.get(c.id) };
+  });
+};
 const readChats = new Set<string>();
 const unreadCounts: Record<string, number> = { c_atlas: 2, c_juno: 1, g_launch: 3 };
 
@@ -523,7 +639,9 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
   }
   if (p === "/api/users") return isMember() ? forbidden() : json({ items: fixtureUsers });
   if (p === "/api/approvals") return json({ items: [] });
-  if (p === "/api/notifications/channels") return json({ items: [] });
+  const fail = (section: string) => opts.fail?.includes(section) ?? false;
+  const failError = (section: string) => json({ error: { code: "internal", message: `The server could not load ${section}.` } }, 500);
+  if (p === "/api/notifications/channels") return fail("notifications") ? failError("notification settings") : json({ items: [] });
   if (p === "/api/events") return new Response(new ReadableStream({ start() {} }), { headers: { "Content-Type": "text/event-stream" } });
   if (p === "/api/chat" && method === "POST") {
     const sent = JSON.parse(String(init?.body ?? "{}")) as { id?: string; detached?: boolean; message?: { parts?: { text?: string }[] } };
@@ -564,11 +682,34 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     const b = botsFor().find((x) => x.id === id);
     return b ? json(b) : json({ error: { code: "not_found", message: "That bot doesn't exist." } }, 404);
   }
+  if ((m = p.match(/^\/api\/bots\/([^/]+)\/computer\/start$/)) && method === "POST") {
+    const botId = m[1]!;
+    const existing = computersFor().find((c) => c.botId === botId);
+    const id = existing?.id ?? `k_${botId}`;
+    const patch: Partial<Computer> = { state: "ready", startedAt: Date.now(), updatedAt: Date.now() };
+    computerOverrides.set(id, { ...computerOverrides.get(id), ...patch });
+    const started = existing ? { ...existing, ...patch } : comp(id, botId, `${botId}-01`, "ready", { startedAt: Date.now() });
+    return json(isMember() ? forMemberComputer(started) : started);
+  }
+  if ((m = p.match(/^\/api\/bots\/([^/]+)$/)) && method === "PATCH") {
+    const id = m[1]!;
+    const current = botsFor().find((x) => x.id === id);
+    if (!current) return json({ error: { code: "not_found", message: "That bot doesn't exist." } }, 404);
+    const patch = JSON.parse(String(init?.body ?? "{}")) as Partial<Bot>;
+    if (typeof patch.name === "string") {
+      const taken = botsFor().find((x) => x.id !== id && x.name.toLowerCase() === patch.name!.trim().toLowerCase());
+      if (taken) return json({ error: { code: "conflict", message: `A bot named ${taken.name} already exists.` } }, 409);
+    }
+    const nextPatch: Partial<Bot> = { ...botOverrides.get(id), ...patch, updatedAt: Date.now() };
+    botOverrides.set(id, nextPatch);
+    const saved = botsFor().find((x) => x.id === id)!;
+    return json(saved);
+  }
   if ((m = p.match(/^\/api\/bots\/([^/]+)$/))) {
     const b = botsFor().find((x) => x.id === m![1]);
     return b ? json(b) : json({ error: { code: "not_found", message: "That bot doesn't exist." } }, 404);
   }
-  if (p === "/api/computers") return json({ items: opts.empty ? [] : isMember() ? computersFor().map(forMemberComputer) : computersFor() });
+  if (p === "/api/computers") return fail("computers") ? failError("computers") : json({ items: opts.empty ? [] : isMember() ? computersFor().map(forMemberComputer) : computersFor() });
   if (p === "/api/computers/events") return json({ items: [] });
   if ((m = p.match(/^\/api\/computers\/([^/]+)\/backups$/))) {
     const image = "alpine-chromium:4289d0616f29e794dde9821c03bb18d039b84683a8bbefa856ebbd542e30f794";
@@ -692,23 +833,45 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
   if (/^\/api\/conversations\/[^/]+\/voice\/status$/.test(p)) {
     return json({ available: true, transport: "mock", voice: "demo", voices: ["demo"] });
   }
+  if ((m = p.match(/^\/api\/conversations\/([^/]+)\/browser$/)) && method === "GET") {
+    return json({
+      conversationId: m[1],
+      mode: "watch",
+      epoch: 1,
+      url: "https://github.com/harborlabs/harbor-api/pull/418",
+      origin: "https://github.com",
+      title: "Fix webhook retry backoff · Pull Request #418",
+      updatedAt: Date.now(),
+    });
+  }
+  if (/^\/api\/conversations\/[^/]+\/browser\/stream$/.test(p) && method === "GET") {
+    return fixtureBrowserStream();
+  }
   if ((m = p.match(/^\/api\/bots\/([^/]+)\/setup\/restart$/))) {
     const b = fixtureBots.find((x) => x.id === m![1]);
     if (!b) return json({ error: { code: "not_found", message: "That bot doesn't exist." } }, 404);
     Object.assign(b, { instructions: "", setup: { state: "pending", purpose: "", revision: b.setup?.revision ?? 0 }, updatedAt: Date.now() });
     return json(b);
   }
-  if (p === "/api/routines") return json({ items: opts.empty ? [] : ownedFor(routines) });
+  if (p === "/api/routines") return fail("routines") ? failError("routines") : json({ items: opts.empty ? [] : ownedFor(routinesFor()) });
   if (p === "/api/routines/describe-cron") return json({ valid: true, description: "Every weekday at 08:00", next: [at(1440), at(2880)] });
   if ((m = p.match(/^\/api\/routines\/([^/]+)\/runs$/))) {
-    const r = ownedFor(routines).find((x) => x.id === m![1]);
+    const r = ownedFor(routinesFor()).find((x) => x.id === m![1]);
     return r ? json({ items: runsFor(r) }) : json({ error: { code: "not_found", message: "That routine doesn't exist." } }, 404);
   }
+  if ((m = p.match(/^\/api\/routines\/([^/]+)$/)) && method === "PATCH") {
+    const id = m[1]!;
+    const current = ownedFor(routinesFor()).find((x) => x.id === id);
+    if (!current) return json({ error: { code: "not_found", message: "That routine doesn't exist." } }, 404);
+    const patch = JSON.parse(String(init?.body ?? "{}")) as Partial<Routine>;
+    routineOverrides.set(id, { ...routineOverrides.get(id), ...patch, updatedAt: Date.now() });
+    return json(ownedFor(routinesFor()).find((x) => x.id === id)!);
+  }
   if ((m = p.match(/^\/api\/routines\/([^/]+)$/))) {
-    const r = ownedFor(routines).find((x) => x.id === m![1]);
+    const r = ownedFor(routinesFor()).find((x) => x.id === m![1]);
     return r ? json(r) : json({ error: { code: "not_found", message: "That routine doesn't exist." } }, 404);
   }
-  if (p === "/api/webhooks") return json({ items: opts.empty ? [] : ownedFor(endpoints) });
+  if (p === "/api/webhooks") return fail("webhooks") ? failError("webhooks") : json({ items: opts.empty ? [] : ownedFor(endpoints) });
   if ((m = p.match(/^\/api\/webhooks\/([^/]+)\/deliveries$/))) return json({ items: [] });
   if ((m = p.match(/^\/api\/webhooks\/([^/]+)$/))) {
     const e = ownedFor(endpoints).find((x) => x.id === m![1]);
@@ -735,6 +898,7 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
   }
   if ((m = p.match(/^\/api\/conversations\/([^/]+)\/approvals$/))) return json({ ok: true });
   if ((m = p.match(/^\/api\/bots\/([^/]+)\/capabilities$/))) {
+    if (fail("capabilities")) return failError("capabilities");
     return json(
       m[1] === "b_atlas"
         ? {
@@ -758,10 +922,14 @@ export function maybeInstallFixtures(): void {
   const params = new URLSearchParams(location.search);
   if (location.pathname.startsWith("/dev/fixtures")) {
     createdBots.length = 0;
+    botOverrides.clear();
+    computerOverrides.clear();
+    routineOverrides.clear();
     createdChats.length = 0;
     readChats.clear();
     sessionStorage.setItem(FLAG, "1");
     const auth = params.get("auth");
+    const compMode = params.get("computer");
     sessionStorage.setItem(
       OPTIONS,
       JSON.stringify({
@@ -771,6 +939,8 @@ export function maybeInstallFixtures(): void {
         empty: params.get("empty") === "1",
         waiting: params.get("waiting") === "1",
         ...(params.get("archive") !== null ? { archive: params.get("archive")!.split(",").filter(Boolean) } : {}),
+        ...(compMode === "booting" || compMode === "stopped" || compMode === "failed" || compMode === "none" ? { computer: compMode } : {}),
+        ...(params.get("fail") !== null ? { fail: params.get("fail")!.split(",").filter(Boolean) } : {}),
       } satisfies FixtureOptions),
     );
   }

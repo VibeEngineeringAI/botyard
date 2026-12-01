@@ -411,7 +411,7 @@ function Identity({ c, bot }: { c: Computer; bot?: Bot }) {
         <span className="truncate font-mono text-[13px]">{c.name}</span>
         <span className="truncate text-[12px] text-subtle" title={c.image}>
           {bot ? (
-            <Link to="/chats/bots/$botId" params={{ botId: c.botId }} title={`Open ${bot.name}'s settings, including its computer`}>
+            <Link to="/chats/bots/$botId/advanced" params={{ botId: c.botId }} title={`Open ${bot.name}'s settings, including its computer`}>
               {bot.name}
             </Link>
           ) : (

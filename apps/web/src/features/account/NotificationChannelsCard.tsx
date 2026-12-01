@@ -14,6 +14,7 @@ import {
   setDevicePushChannelId,
   useDevicePushChannelId,
 } from "./webPush.ts";
+import { ensurePushSubscription } from "./devicePush.ts";
 
 type NewKind = "webhook" | "email" | "web-push";
 
@@ -51,15 +52,6 @@ function parseGraceDelay(raw: string): { value?: number; error?: string } {
     return { error: "Enter a whole number from 0 to 300 seconds." };
   }
   return { value };
-}
-
-function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
-  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
-  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
-  const rawData = atob(base64);
-  const output = new Uint8Array(new ArrayBuffer(rawData.length));
-  for (let i = 0; i < rawData.length; i++) output[i] = rawData.charCodeAt(i);
-  return output;
 }
 
 /** /account notification destinations for pending approvals and human takeovers. */
@@ -137,43 +129,12 @@ export function NotificationChannelsCard({ email }: { email: string }) {
             : "Notification permission was not granted.",
         );
       }
-      const { publicKey } = await api.notifications.vapidKey();
-      const expectedKey = urlBase64ToUint8Array(publicKey);
-      const existingReg = await navigator.serviceWorker.getRegistration("/");
-      if (!existingReg) {
-        await navigator.serviceWorker.register("/sw.js", { scope: "/" });
-      }
-      const reg = await navigator.serviceWorker.ready;
-      let sub = await reg.pushManager.getSubscription();
-      if (sub) {
-        const currentKeyBuf = sub.options?.applicationServerKey;
-        const currentKey = currentKeyBuf ? new Uint8Array(currentKeyBuf) : null;
-        const sameKey =
-          currentKey !== null &&
-          currentKey.length === expectedKey.length &&
-          currentKey.every((byte, i) => byte === expectedKey[i]);
-        if (!sameKey) {
-          await sub.unsubscribe();
-          sub = null;
-        }
-      }
-      if (!sub) {
-        sub = await reg.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: expectedKey,
-        });
-      }
-      const json = sub.toJSON();
-      if (!json.endpoint || !json.keys?.p256dh || !json.keys?.auth) {
-        throw new Error("Could not read the browser push subscription keys.");
-      }
+      // Shared with the switch on a bot's page: also replaces a subscription left by another person on this browser.
+      const pushSubscription = await ensurePushSubscription(deviceScope);
       return api.notifications.createChannel({
         name: channelName,
         kind: "web-push",
-        pushSubscription: {
-          endpoint: json.endpoint,
-          keys: { p256dh: json.keys.p256dh, auth: json.keys.auth },
-        },
+        pushSubscription,
         graceDelaySeconds,
         enabled: true,
       });
