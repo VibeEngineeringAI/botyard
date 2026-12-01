@@ -40,7 +40,7 @@ function useEditorData(botId: string | undefined, isAdmin: boolean) {
 }
 
 export function BotPage() {
-  const { botId } = useParams({ from: "/chats/bots/$botId" });
+  const { botId } = useParams({ from: "/chats/bots/$botId/advanced" });
   return <EditorLoader key={botId} botId={botId} />;
 }
 
@@ -98,9 +98,20 @@ function EditorLoader({ botId, seed }: { botId?: string; seed?: Partial<QuickDra
   );
 }
 
+const backLink = "-ml-2 flex size-11 shrink-0 items-center justify-center rounded-control text-ink hover:bg-sunken";
+
 function BackToList({ archived = false }: { archived?: boolean }) {
   return (
-    <Link to={archived ? "/chats/archived" : "/chats"} aria-label={archived ? "Archived bots" : "Back to chats"} className="-ml-2 flex size-11 items-center justify-center rounded-control text-ink hover:bg-sunken shell:hidden">
+    <Link to={archived ? "/chats/archived" : "/chats"} aria-label={archived ? "Archived bots" : "Back to chats"} className={cn(backLink, "shell:hidden")}>
+      <Icon.Back size={18} />
+    </Link>
+  );
+}
+
+/** These settings are one step in from a bot's short page, so the way back shows at every width. */
+function BackToDetails({ bot }: { bot: Bot }) {
+  return (
+    <Link to="/chats/bots/$botId" params={{ botId: bot.id }} aria-label={`Back to ${bot.name}`} className={backLink}>
       <Icon.Back size={18} />
     </Link>
   );
@@ -338,12 +349,12 @@ export function BotEditor({ bot, providers, policies, bots, computer, seed }: Bo
       <PageHeader
         leading={
           <>
-            <BackToList archived={!!archived} />
+            {baseline && !archived ? <BackToDetails bot={baseline} /> : <BackToList archived={!!archived} />}
             <BotAvatar color={draft.color} glyph={draft.glyph} className={cn(archived && "opacity-50")} />
           </>
         }
         title={baseline ? (readOnly ? name : `Edit ${name}`) : "New chat"}
-        subtitle={baseline ? undefined : "Not saved yet"}
+        subtitle={baseline ? (archived ? undefined : "Advanced settings") : "Not saved yet"}
         actions={
           <>
             {dirty && <span className="hidden text-[12px] text-subtle wide:inline">Unsaved changes</span>}

@@ -41,7 +41,7 @@ describe("Composer", () => {
 
   it("links the desktop model to the manageable bot", async () => {
     renderWithProviders(<Composer targetName="Atlas" mentionable={[]} bot={atlas} mayManageBot busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
-    expect((await screen.findByRole("link", { name: atlas.routing!.primary.model })).getAttribute("href")).toBe("/chats/bots/b_atlas");
+    expect((await screen.findByRole("link", { name: atlas.routing!.primary.model })).getAttribute("href")).toBe("/chats/bots/b_atlas/advanced");
   });
 
   it("puts the computer, queue switch and attachments in the phone options sheet", async () => {

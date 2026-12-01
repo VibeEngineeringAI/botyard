@@ -189,7 +189,7 @@ describe("the archived list (/chats/archived)", () => {
     const list = await screen.findByRole("navigation", { name: "Archived bot list" });
     const rows = await within(list).findAllByRole("link");
     expect(rows.map((r) => r.querySelector("strong")?.textContent)).toEqual(["Quill", "Moss"]);
-    expect(rows[0]!.getAttribute("href")).toBe("/chats/bots/b_quill");
+    expect(rows[0]!.getAttribute("href")).toBe("/chats/bots/b_quill/advanced");
     expect(rows[0]!.textContent).toContain("27 days left");
     expect(rows[0]!.textContent).toContain("Deleted in 27 days");
     expect(rows[0]!.textContent).toContain("Archived by you · 3 days ago");

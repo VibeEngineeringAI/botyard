@@ -3,7 +3,7 @@ import { BotSubtitleLine } from "./BotSubtitle.tsx";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Bot, Computer, Conversation, Routine } from "@botyard/core";
+import type { Bot, Computer, Conversation } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { useDiscardableMutation } from "../../lib/discardable.ts";
 import { bytes, countdown, duration } from "../../lib/format.ts";
@@ -22,6 +22,7 @@ import { useConversationRefs } from "../computers/hooks.ts";
 import { oneShot } from "../computers/oneShot.ts";
 import { StopDialog } from "../computers/StopDialog.tsx";
 import { useNow } from "../computers/time.ts";
+import { describeTrigger } from "../routines/trigger.tsx";
 
 export type SidePanelTab = "details" | "browser";
 
@@ -137,8 +138,8 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
         <span className="label-caps">Computer</span>
         <p className="m-0 text-[13px] text-subtle">
           {bot.name} has no computer. Turn one on in{" "}
-          <Link to="/chats/bots/$botId" params={{ botId: bot.id }}>
-            its details
+          <Link to="/chats/bots/$botId/advanced" params={{ botId: bot.id }}>
+            its advanced settings
           </Link>
           .
         </p>
@@ -317,18 +318,6 @@ function Capabilities({ botId }: { botId: string }) {
       )}
     </PanelSection>
   );
-}
-
-export function describeTrigger(r: Routine): React.ReactNode {
-  if (r.trigger.type === "schedule")
-    return (
-      <>
-        Schedule · <span className="font-mono">{r.trigger.cron}</span>
-        {r.trigger.timezone && r.trigger.timezone !== "UTC" ? ` ${r.trigger.timezone}` : ""}
-      </>
-    );
-  if (r.trigger.type === "webhook") return <>Webhook · <span className="font-mono">/hooks/{r.trigger.endpointId}</span></>;
-  return "Run by hand";
 }
 
 function BotRoutines({ botId }: { botId: string }) {

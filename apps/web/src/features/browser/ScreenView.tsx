@@ -481,8 +481,9 @@ export function ScreenView({
                 <img src={fallbackUrl} alt="Live browser view" draggable={false} className="block w-full select-none" />
               )}
             </div>
+            {/* Over whatever the last frame was, light or dark: this veil and ink keep the line readable (9:1 at worst). */}
             {(streamState === "connecting" || streamState === "reconnecting") && (
-              <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-ground/60 text-[12.5px] text-subtle">
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-ground/80 text-[12.5px] text-ink">
                 <Spinner size={14} className="mr-2" />
                 {streamState === "reconnecting" ? "Reconnecting…" : "Connecting to browser…"}
               </div>

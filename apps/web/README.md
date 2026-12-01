@@ -114,7 +114,8 @@ src/
     account/            /account: the signed-in person's page (picture, role and what it allows, name, password, sign out); PersonAvatar
     auth/               AuthGate (root: public screens bare, the rest behind sign-in), sign-in, setup, SSO return
     chat/               chat list, thread, composer, tool blocks, approvals, side panels; choices.tsx (a bot's question with answers to pick)
-    bots/               a bot's details (/chats/bots/:botId), the full new-chat form (/chats/new), NewBotDialog
+    bots/               a bot's short page (/chats/bots/:botId: rename, desktop, routines, webhooks, notifications), its
+                        full settings (/chats/bots/:botId/advanced), the full new-chat form (/chats/new), NewBotDialog
     computers/ routines/ webhooks/ marketplace/ settings/ more/
   dev/                  DEV-ONLY fixtures (never in production builds)
   test/                 setup, renderWithProviders() (signed in as testAdmin; pass { viewer: testMember }), renderApp()

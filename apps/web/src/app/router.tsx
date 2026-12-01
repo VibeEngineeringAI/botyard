@@ -21,6 +21,7 @@ import { RouteError } from "./RouteError.tsx";
 const ChatsLayout = lazyPage(() => import("../features/chat/ChatsLayout.tsx"), "ChatsLayout");
 const ChatsIndex = lazyPage(() => import("../features/chat/ChatsLayout.tsx"), "ChatsIndex");
 const ThreadPage = lazyPage(() => import("../features/chat/ThreadPage.tsx"), "ThreadPage");
+const BotDetailsPage = lazyPage(() => import("../features/bots/BotDetails.tsx"), "BotDetailsPage");
 const BotPage = lazyPage(() => import("../features/bots/BotEditor.tsx"), "BotPage");
 const NewBotPage = lazyPage(() => import("../features/bots/BotEditor.tsx"), "NewBotPage");
 const ArchivedIndex = lazyPage(() => import("../features/bots/ArchivedBots.tsx"), "ArchivedIndex");
@@ -85,8 +86,10 @@ const chatsIndexRoute = createRoute({ getParentRoute: () => chatsRoute, path: "/
 export const threadRoute = createRoute({ getParentRoute: () => chatsRoute, path: "$conversationId", component: ThreadPage });
 // A bot and your chat with it are one thing, so a bot's details and the full new-bot form live under /chats too.
 const chatNewRoute = createRoute({ getParentRoute: () => chatsRoute, path: "new", component: NewBotPage });
-export const botDetailsRoute = createRoute({ getParentRoute: () => chatsRoute, path: "bots/$botId", component: BotPage });
-// Archived bots: the list replaces the chat list's column; an archived bot's details stay at /chats/bots/$botId.
+// The short page about a bot (rename, desktop, routines, webhooks, notifications); everything else is one step further.
+export const botDetailsRoute = createRoute({ getParentRoute: () => chatsRoute, path: "bots/$botId", component: BotDetailsPage });
+export const botAdvancedRoute = createRoute({ getParentRoute: () => chatsRoute, path: "bots/$botId/advanced", component: BotPage });
+// Archived bots: the list replaces the chat list's column; an archived bot has only the full page, at …/advanced.
 const chatsArchivedRoute = createRoute({ getParentRoute: () => chatsRoute, path: "archived", component: ArchivedIndex });
 
 // The old Bots section's addresses, for links and bookmarks made before it joined Chats.
@@ -115,7 +118,7 @@ const oldArchivedBotRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/bots/archived/$botId",
   beforeLoad: ({ params }) => {
-    throw redirect({ to: "/chats/bots/$botId", params: { botId: params.botId } });
+    throw redirect({ to: "/chats/bots/$botId/advanced", params: { botId: params.botId } });
   },
 });
 const oldBotRoute = createRoute({
@@ -164,7 +167,7 @@ const children = [
   signInRoute,
   setupRoute,
   authCallbackRoute,
-  chatsRoute.addChildren([chatsIndexRoute, chatNewRoute, chatsArchivedRoute, botDetailsRoute, threadRoute]),
+  chatsRoute.addChildren([chatsIndexRoute, chatNewRoute, chatsArchivedRoute, botDetailsRoute, botAdvancedRoute, threadRoute]),
   botsRoute,
   oldBotNewRoute,
   oldArchivedRoute,

@@ -39,8 +39,8 @@ const NewChatContext = createContext<() => void>(() => {});
 export const useNewChat = () => useContext(NewChatContext);
 
 /**
- * /chats: the 280px chat list column + the selected thread, a bot's settings
- * (/chats/bots/:botId) or the new-chat form (/chats/new). On phones the list
+ * /chats: the 280px chat list column + the selected thread, a bot's page
+ * (/chats/bots/:botId, its settings at …/advanced) or the new-chat form (/chats/new). On phones the list
  * and the detail are separate screens.
  *
  * A bot and your chat with it are one thing: the list has a row per bot, and a
@@ -375,7 +375,7 @@ function Sections({
           conversation={r.conversation}
           requests={r.requests}
           computer={r.bot ? computers.get(r.bot.id) : undefined}
-          active={(!!r.conversation && pathname === `/chats/${r.conversation.id}`) || (!!r.bot && pathname === `/chats/bots/${r.bot.id}`)}
+          active={(!!r.conversation && pathname === `/chats/${r.conversation.id}`) || (!!r.bot && (pathname === `/chats/bots/${r.bot.id}` || pathname === `/chats/bots/${r.bot.id}/advanced`))}
           manage={!!r.bot && mayManage(r.bot.createdBy)}
           lifecycleBusy={!!r.bot && pendingLifecycles.has(r.bot.id)}
           onDetails={openDetails}
@@ -576,11 +576,11 @@ function RequestsLink({ bot, count }: { bot: Bot; count: number }) {
   const label = count === 1 ? "1 request" : `${count} requests`;
   return (
     <Link
-      to="/chats/bots/$botId"
+      to="/chats/bots/$botId/advanced"
       params={{ botId: bot.id }}
       hash="connections"
-      aria-label={`${label} to talk with ${bot.name}. Answer in its details.`}
-      title="Other people's bots want to talk with it. Answer in its details."
+      aria-label={`${label} to talk with ${bot.name}. Answer in its advanced settings.`}
+      title="Other people's bots want to talk with it. Answer in its advanced settings."
       className="flex min-h-11 shrink-0 items-center rounded-control px-2 text-[12px] font-medium text-accent hover:bg-sunken hover:underline"
     >
       {label}

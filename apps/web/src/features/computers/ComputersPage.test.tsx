@@ -383,7 +383,7 @@ describe("ComputersPage", () => {
       expect(within(atlas).getByText("180 of 256 MiB")).toBeTruthy();
       expect(within(atlas).getByText("512 MiB of 2.0 GiB disk")).toBeTruthy();
       expect(within(atlas).getByText("Local newer than snapshot")).toBeTruthy();
-      expect(within(atlas).getByRole("link", { name: "Atlas" }).getAttribute("href")).toBe("/chats/bots/b_atlas");
+      expect(within(atlas).getByRole("link", { name: "Atlas" }).getAttribute("href")).toBe("/chats/bots/b_atlas/advanced");
       // A busy computer's error is shown too, not only a failed one's.
       expect(within(table).getByText(/The last snapshot failed/)).toBeTruthy();
       // The lease carries its label, so no conversation is fetched.
