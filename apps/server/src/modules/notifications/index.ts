@@ -3,16 +3,21 @@
  * queued delivery with grace-delay re-check against authoritative `approval#state`,
  * per-user rate limiting, SSRF-guarded HTTPS delivery, and zero-secret deep links.
  */
+import { createHash } from "node:crypto";
 import {
   ConditionFailedError,
   KEY_PATTERN,
+  MAX_TRANSACT_OPS,
   NotificationChannel,
   NotificationChannelInput,
   NotificationChannelPatch,
   keys,
   newId,
+  type Doc,
+  type Job,
   type PendingActionNotification,
   type PublicNotificationChannel,
+  type PushSubscriptionInput,
   type User,
 } from "@botyard/core";
 import { HttpError, need, notFound, type AppContext, type ServerModule } from "../../context.ts";
@@ -23,15 +28,18 @@ import { getApprovalState } from "../chat/approvals.ts";
 import {
   buildNotificationMessage,
   notificationUrlProblem,
+  PushSubscriptionGoneError,
   sendSmtpEmail,
   sendWebPushChannel,
   sendWebhookChannel,
+  TransientDeliveryError,
   type SendDeps,
 } from "./transports.ts";
 import { getOrCreateVapidKeys } from "./vapid.ts";
 
 const MAX_CHANNELS_PER_USER = 20;
 const RATE_WINDOW_MS = 10 * 60_000;
+const PUSH_EXPIRED_MESSAGE = "This device's push subscription has expired. Enable push notifications again on that device.";
 
 interface NotificationJob {
   userId: string;
@@ -56,6 +64,19 @@ function publicChannel(ch: NotificationChannel): PublicNotificationChannel {
   };
 }
 
+function tooManyChannels(): HttpError {
+  return new HttpError(409, "too_many_channels", `You can configure at most ${MAX_CHANNELS_PER_USER} notification channels.`);
+}
+
+/**
+ * The id of the channel for a push endpoint, the same in every server process, so that enabling
+ * push twice for one endpoint meets on one key. A channel keeps its endpoint for life (PATCH
+ * refuses another one), so this key never holds a different endpoint's channel.
+ */
+function pushChannelId(endpoint: string): string {
+  return `nch_push_${createHash("sha256").update(endpoint).digest("hex").slice(0, 32)}`;
+}
+
 export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
   return {
     name: "notifications",
@@ -75,8 +96,103 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
         }
       }
 
-      async function processJob(job: NotificationJob): Promise<void> {
-        const { userId, channelId, event } = job;
+      /** The endpoint a stored push channel sends to; null for other kinds and for a subscription that cannot be read. */
+      function pushEndpoint(channel: NotificationChannel): string | null {
+        if (channel.kind !== "web-push" || !channel.pushSubscriptionEnc) return null;
+        try {
+          const sub = JSON.parse(ctx.secrets.decrypt(channel.pushSubscriptionEnc)) as { endpoint?: unknown };
+          return typeof sub.endpoint === "string" ? sub.endpoint : null;
+        } catch {
+          // Stored under a secret key this server no longer has: it cannot be matched to a device.
+          return null;
+        }
+      }
+
+      /**
+       * Creates the person's channel for a push subscription, or updates the one they already have for
+       * its endpoint (fields the input leaves out keep their stored values). Channels made before ids
+       * were derived from the endpoint are found by reading their subscriptions; when several hold the
+       * endpoint, the oldest is kept and the rest are deleted in the same transaction. The channel at
+       * the endpoint's own id counts as holding it even when its stored subscription cannot be read.
+       */
+      async function savePushChannel(
+        userId: string,
+        input: NotificationChannelInput,
+        subscription: PushSubscriptionInput,
+      ): Promise<{ channel: NotificationChannel; created: boolean }> {
+        const pk = keys.notifications(userId);
+        const pushSubscriptionEnc = ctx.secrets.encrypt(JSON.stringify(subscription));
+        const urlHost = new URL(subscription.endpoint).host.slice(0, 255);
+        const id = pushChannelId(subscription.endpoint);
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const docs = await queryAll<NotificationChannel>(ctx.docs, pk, { prefix: keys.notificationChannel("") });
+          const [kept, ...duplicates] = docs
+            .filter((doc) => doc.data.id === id || pushEndpoint(doc.data) === subscription.endpoint)
+            .sort((a, b) => a.data.createdAt - b.data.createdAt || (a.sk < b.sk ? -1 : 1));
+          const now = ctx.now();
+          try {
+            if (kept) {
+              const channel: NotificationChannel = {
+                ...kept.data,
+                name: input.name,
+                enabled: input.enabled ?? kept.data.enabled,
+                graceDelaySeconds: input.graceDelaySeconds ?? kept.data.graceDelaySeconds,
+                pushSubscriptionEnc,
+                urlHost,
+                updatedAt: now,
+              };
+              await ctx.docs.transact(pk, [
+                { type: "put", sk: kept.sk, data: channel, condition: { version: kept.version } },
+                ...duplicates.slice(0, MAX_TRANSACT_OPS - 1).map((doc) => ({
+                  type: "delete" as const,
+                  sk: doc.sk,
+                  condition: { version: doc.version },
+                })),
+              ]);
+              return { channel, created: false };
+            }
+            if (docs.length >= MAX_CHANNELS_PER_USER) throw tooManyChannels();
+            const channel = NotificationChannel.parse({
+              id,
+              userId,
+              name: input.name,
+              kind: "web-push",
+              enabled: input.enabled ?? true,
+              graceDelaySeconds: input.graceDelaySeconds ?? 15,
+              pushSubscriptionEnc,
+              urlHost,
+              createdAt: now,
+              updatedAt: now,
+            });
+            await ctx.docs.put(pk, keys.notificationChannel(channel.id), channel, { condition: "absent" });
+            return { channel, created: true };
+          } catch (error) {
+            // Another request saved or removed a channel in between: look again.
+            if (!(error instanceof ConditionFailedError)) throw error;
+          }
+        }
+        throw new HttpError(409, "conflict", "The notification channel changed concurrently. Try again.");
+      }
+
+      /**
+       * Deletes a channel whose push subscription is gone, so it is no longer listed as working.
+       * Only at the version that was sent to: a channel saved since may hold a fresh subscription.
+       */
+      async function removeGoneChannel(doc: Doc<NotificationChannel>): Promise<void> {
+        try {
+          await ctx.docs.delete(doc.pk, doc.sk, { condition: { version: doc.version } });
+        } catch (error) {
+          if (!(error instanceof ConditionFailedError)) throw error;
+          return;
+        }
+        ctx.log("notifications", "Removed a push channel whose subscription has expired.", {
+          userId: doc.data.userId,
+          channelId: doc.data.id,
+        });
+      }
+
+      async function processJob(job: Job<NotificationJob>): Promise<void> {
+        const { userId, channelId, event } = job.payload;
         // Re-check authoritative approval#state after any grace delay: if the user already
         // answered in-app or is no longer an authorized reader, skip sending.
         const stateDoc = await getApprovalState(ctx, event.conversationId);
@@ -106,30 +222,43 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
         );
         if (!chDoc || !chDoc.data.enabled) return;
 
-        // Per-user outbound alert budget to prevent alert storms.
-        try {
-          await limitRate(
-            ctx,
-            keys.notifications(userId),
-            [{ key: "rate#notify", max: rateLimitPerWindow(ctx.config.env) }],
-            RATE_WINDOW_MS,
-            (s) => tooMany("notify_rate_limited", "Notification rate limit reached.", s),
-          );
-        } catch (error) {
-          if (error instanceof HttpError && error.status === 429) return;
-          throw error;
+        // Per-user outbound alert budget to prevent alert storms. A retry is the same alert, counted
+        // on its first attempt, so a push-service outage does not use the person's budget twice.
+        if (job.attempts <= 1) {
+          try {
+            await limitRate(
+              ctx,
+              keys.notifications(userId),
+              [{ key: "rate#notify", max: rateLimitPerWindow(ctx.config.env) }],
+              RATE_WINDOW_MS,
+              (s) => tooMany("notify_rate_limited", "Notification rate limit reached.", s),
+            );
+          } catch (error) {
+            if (error instanceof HttpError && error.status === 429) return;
+            throw error;
+          }
         }
 
         try {
           await deliverToChannel(chDoc.data, userDoc.data.email, event);
         } catch (error) {
-          // Never fail a bot run or block other channels when one destination fails.
+          if (error instanceof PushSubscriptionGoneError) {
+            await removeGoneChannel(chDoc);
+            return;
+          }
+          // Only push is retried: a webhook that timed out may have been received, and its
+          // destination would show the alert twice. A repeated push replaces itself on the device.
+          const retry = error instanceof TransientDeliveryError && chDoc.data.kind === "web-push";
           ctx.log("notifications", "Failed to deliver pending-action notification.", {
             userId,
             channelId: chDoc.data.id,
             kind: chDoc.data.kind,
             error: error instanceof Error ? error.message : String(error),
+            willRetry: retry && job.attempts < job.maxAttempts,
           });
+          // Failing the job makes the queue run it again after its backoff. A permanent failure
+          // would fail the same way again, so it ends here.
+          if (retry) throw error;
         }
       }
 
@@ -137,9 +266,7 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
         if (worker || !ctx.services.queue) return;
         worker = need(ctx, "queue").process<NotificationJob>(
           "notifications",
-          async (job) => {
-            await processJob(job.payload);
-          },
+          processJob,
           { concurrency: 2, pollMs: 1000 },
         );
       }
@@ -204,22 +331,31 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
         const docs = await queryAll<NotificationChannel>(ctx.docs, keys.notifications(userId), {
           prefix: keys.notificationChannel(""),
         });
-        return c.json({ items: docs.map((d) => publicChannel(d.data)) });
+        // Oldest first. Key order no longer says so: a push channel's id comes from its endpoint.
+        const channels = docs.map((d) => d.data).sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
+        return c.json({ items: channels.map(publicChannel) });
       });
 
       app.post("/api/notifications/channels", async (c) => {
         const userId = viewerOf(c).userId;
         const input = await readJson(c, NotificationChannelInput);
+        if (input.kind === "web-push") {
+          if (!input.pushSubscription) {
+            throw new HttpError(400, "invalid_request", "A web-push channel requires a pushSubscription object.");
+          }
+          const problem = await notificationUrlProblem(ctx, input.pushSubscription.endpoint, deps.guard);
+          if (problem) throw new HttpError(400, "invalid_url", problem);
+          // Enabling push again on a device answers with the channel it already has (200), not a second one.
+          const saved = await savePushChannel(userId, input, input.pushSubscription);
+          return c.json(publicChannel(saved.channel), saved.created ? 201 : 200);
+        }
         const existing = await queryAll<NotificationChannel>(ctx.docs, keys.notifications(userId), {
           prefix: keys.notificationChannel(""),
         });
-        if (existing.length >= MAX_CHANNELS_PER_USER) {
-          throw new HttpError(409, "too_many_channels", `You can configure at most ${MAX_CHANNELS_PER_USER} notification channels.`);
-        }
+        if (existing.length >= MAX_CHANNELS_PER_USER) throw tooManyChannels();
         let urlEnc: string | undefined;
         let urlHost: string | undefined;
         let secretEnc: string | undefined;
-        let pushSubscriptionEnc: string | undefined;
 
         if (input.kind === "webhook") {
           if (!input.url) throw new HttpError(400, "invalid_request", "A webhook notification channel requires an https URL.");
@@ -228,14 +364,6 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
           urlEnc = ctx.secrets.encrypt(input.url);
           urlHost = new URL(input.url).host.slice(0, 255);
           if (input.secret) secretEnc = ctx.secrets.encrypt(input.secret);
-        } else if (input.kind === "web-push") {
-          if (!input.pushSubscription) {
-            throw new HttpError(400, "invalid_request", "A web-push channel requires a pushSubscription object.");
-          }
-          const problem = await notificationUrlProblem(ctx, input.pushSubscription.endpoint, deps.guard);
-          if (problem) throw new HttpError(400, "invalid_url", problem);
-          pushSubscriptionEnc = ctx.secrets.encrypt(JSON.stringify(input.pushSubscription));
-          urlHost = new URL(input.pushSubscription.endpoint).host.slice(0, 255);
         } else if (input.kind === "email") {
           // Email always targets the authenticated user's own account email (never arbitrary addresses).
         }
@@ -252,7 +380,6 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
           ...(urlEnc ? { urlEnc } : {}),
           ...(urlHost ? { urlHost } : {}),
           ...(secretEnc ? { secretEnc } : {}),
-          ...(pushSubscriptionEnc ? { pushSubscriptionEnc } : {}),
           createdAt: now,
           updatedAt: now,
         });
@@ -286,6 +413,15 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
             if (patch.secret === null) delete next.secretEnc;
             else if (patch.secret !== undefined) next.secretEnc = ctx.secrets.encrypt(patch.secret);
           } else if (next.kind === "web-push" && patch.pushSubscription !== undefined) {
+            // A push channel is one endpoint for life: its keys may be renewed here, but a new
+            // endpoint is a new subscription, which enabling push on the device saves as its own channel.
+            if (pushEndpoint(doc.data) !== patch.pushSubscription.endpoint) {
+              throw new HttpError(
+                409,
+                "push_endpoint_changed",
+                "This channel belongs to another push subscription. Enable push notifications again on that device instead.",
+              );
+            }
             const problem = await notificationUrlProblem(ctx, patch.pushSubscription.endpoint, deps.guard);
             if (problem) throw new HttpError(400, "invalid_url", problem);
             next.pushSubscriptionEnc = ctx.secrets.encrypt(JSON.stringify(patch.pushSubscription));
@@ -339,6 +475,10 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
           });
           return c.json({ ok: true, message: "Test notification sent." });
         } catch (error) {
+          if (error instanceof PushSubscriptionGoneError) {
+            await removeGoneChannel(doc);
+            return c.json({ ok: false, message: PUSH_EXPIRED_MESSAGE });
+          }
           ctx.log("notifications", "Test notification delivery failed.", {
             userId: viewer.userId,
             channelId: doc.data.id,

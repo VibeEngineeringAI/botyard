@@ -1,4 +1,8 @@
 /* Botyard minimal Web Push Service Worker for pending approval & human takeover alerts. */
+self.addEventListener("activate", (event) => {
+  event.waitUntil(self.clients.claim());
+});
+
 self.addEventListener("push", (event) => {
   let payload = { title: "Botyard notification", body: "Action required in Botyard.", url: "/approvals" };
   try {
@@ -11,6 +15,7 @@ self.addEventListener("push", (event) => {
       body: payload.body || "",
       data: { url: payload.url || "/approvals" },
       tag: payload.url || "botyard-approval",
+      renotify: true,
     }),
   );
 });
@@ -42,24 +47,19 @@ self.addEventListener("notificationclick", (event) => {
         }
       });
 
+      // A window already on the page is focused; another one is sent there first. If either step
+      // fails (a window this worker does not control yet, or one that closed), open the page instead.
       const exact = sameOriginClients.find((client) => client.url === target.href);
-      if (exact && "focus" in exact) {
-        return exact.focus();
-      }
-
-      const reusable = sameOriginClients[0];
+      const reusable = exact || sameOriginClients[0];
       if (reusable) {
-        let targetClient = reusable;
-        if ("navigate" in reusable) {
-          try {
-            const navigated = await reusable.navigate(target.href);
-            if (navigated) targetClient = navigated;
-          } catch {
-            // Fall through to focus existing client if navigate fails.
+        try {
+          const shown = exact || ("navigate" in reusable ? await reusable.navigate(target.href) : null);
+          if (shown && "focus" in shown) {
+            await shown.focus();
+            return undefined;
           }
-        }
-        if ("focus" in targetClient) {
-          return targetClient.focus();
+        } catch {
+          // Fall through and open the page in a new window.
         }
       }
 

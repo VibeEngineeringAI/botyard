@@ -48,6 +48,13 @@ data:
       root /usr/share/nginx/html;
       index index.html;
 
+      # nginx's stock mime.types has no entry for the web app manifest, so it was served as
+      # application/octet-stream. A types block here replaces the inherited map, hence the include.
+      include /etc/nginx/mime.types;
+      types {
+        application/manifest+json webmanifest;
+      }
+
       # Response headers are set per location, not here: the API sets its own, and repeating
       # them on proxied answers would send each one twice.
 
