@@ -395,11 +395,47 @@ describe("bot activity", () => {
     expect(article.textContent).not.toMatch(/pnpm test/);
   });
 
-  it("says the bot is working while a hidden call runs", async () => {
-    show(botMessage([{ type: "text", text: "Let me check." }, { type: "tool-computer_exec", toolCallId: "t1", state: "input-available", input: { command: "sleep 5" } }]), { streaming: true });
-    const article = await screen.findByRole("article", { name: "Atlas said" });
-    expect(within(article).getByRole("status").textContent).toBe("Working…");
-    expect(within(article).queryByRole("region")).toBeNull();
+  it("says the bot is working while a hidden call runs, where its next message will be", async () => {
+    const said = { type: "text", text: "Let me check." };
+    const first = show(botMessage([said, { type: "tool-computer_exec", toolCallId: "t1", state: "input-available", input: { command: "sleep 5" } }]), { streaming: true });
+    const [spoke, working] = await screen.findAllByRole("article", { name: "Atlas said" });
+    expect(await within(spoke!).findByText("Let me check.")).toBeTruthy();
+    expect(within(spoke!).queryByRole("status")).toBeNull();
+    expect(working!.textContent).toBe("AtlasWorking…");
+    expect(screen.queryByRole("region")).toBeNull();
+    first.unmount();
+    // Before it has said anything there is one message, and the status is in it.
+    show(botMessage([{ type: "tool-computer_exec", toolCallId: "t1", state: "input-available", input: { command: "sleep 5" } }]), { streaming: true });
+    expect((await screen.findByRole("article", { name: "Atlas said" })).textContent).toMatch(/Working…$/);
+  });
+
+  it("shows an answer as separate messages where the bot worked between speaking", async () => {
+    const message = botMessage([
+      { type: "step-start" },
+      reasoning,
+      { type: "text", text: "On it." },
+      ran,
+      { type: "step-start" },
+      mcp,
+      { type: "step-start" },
+      { type: "text", text: "All tests pass." },
+      { type: "text", text: "Anything else?" },
+      ran,
+    ]);
+    show(message);
+    const articles = await screen.findAllByRole("article", { name: "Atlas said" });
+    expect(articles).toHaveLength(2);
+    await within(articles[1]!).findByText("Anything else?");
+    // The first message has the answer's time, model and menu; the next only says who is speaking.
+    expect(articles[0]!.textContent).toMatch(/^Atlas\d\d:42anthropic\/claude-sonnet-5\.5.*On it\.$/);
+    expect(within(articles[0]!).getByRole("button", { name: "Actions for Atlas's message" })).toBeTruthy();
+    expect(articles[1]!.textContent).toBe("AtlasAll tests pass.Anything else?");
+    expect(within(articles[1]!).queryByRole("button")).toBeNull();
+
+    // With the work shown it is one message again, the calls where they happened.
+    act(() => setHideBotActivity(false));
+    const whole = screen.getByRole("article", { name: "Atlas said" });
+    expect(within(whole).getAllByRole("region", { name: "Tool call: run command on atlas-01" })).toHaveLength(2);
   });
 
   it("says the bot is thinking while hidden reasoning streams", async () => {

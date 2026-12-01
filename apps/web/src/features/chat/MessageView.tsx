@@ -254,7 +254,12 @@ function BotMessage({ message, bot, bots, conversationId, computerName, streamin
   // With the bot's working left out, an answer that is nothing else would be a name over an empty space.
   const onlyActivity = hideActivity && !streaming && !message.metadata?.incomplete
     && message.parts.some(isActivityPart) && message.parts.every((part) => isActivityPart(part) || showsNothing(part));
+  const status = showThinking && streaming && (!lastPart || showsNothing(lastPart) || leftOut(lastPart))
+    ? <Thinking label={lastPart && isToolPart(lastPart) ? "Working" : "Thinking"} />
+    : null;
+  const stretches = stretchesOf(message.parts, leftOut, !!status);
   let reasoningIndex = 0;
+  const partIds = message.parts.map((p, i) => (p.type === "reasoning" ? `reasoning-${reasoningIndex++}` : partKey(p, i)));
   const role = showRole ? bot?.role : undefined;
   const modelDetail = model && (
     <span
@@ -270,54 +275,85 @@ function BotMessage({ message, bot, bots, conversationId, computerName, streamin
       {modelDetail}
     </>
   ) : undefined;
-  return (
-    <article aria-label={`${name} said`} className="group flex gap-3">
-      {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} /> : <span className="size-8 shrink-0 rounded-control bg-sunken" aria-hidden="true" />}
-      <div className="flex min-w-0 flex-1 flex-col gap-2.5">
-        <div className="flex items-center gap-x-2 gap-y-0.5 shell:flex-wrap shell:items-baseline">
-          <strong className="font-semibold max-shell:truncate">{name}</strong>
-          {roomy && role && <span className="text-[12px] text-subtle">{role}</span>}
-          {at && <span className="shrink-0 font-mono text-[12px] text-subtle">{clockTime(at)}</span>}
-          {roomy && modelDetail}
-          {message.metadata?.voice && <VoiceMarker reportedBy={voiceReportedByName} />}
-          {message.metadata?.pinned && <PinMarker />}
-          <span className="ml-auto flex items-center gap-1.5 max-shell:shrink-0">
-            {roomy && turnLabel && <span className="font-mono text-[12px] text-subtle">{turnLabel}</span>}
-            {(!streaming || mobileDetails) && (
-              <MessageMenu
-                message={message}
-                onTogglePin={onTogglePin}
-                label={`${name}'s message`}
-                detailsOnly={streaming}
-                details={mobileDetails}
-              />
-            )}
-          </span>
-        </div>
-        {message.parts.map((p, i) => {
-          const partId = p.type === "reasoning" ? `reasoning-${reasoningIndex++}` : partKey(p, i);
-          const key = `botyard.chat.detail.${JSON.stringify([detailRow, partId])}`;
-          if (leftOut(p)) return null;
-          return (
-            <DetailKey key={key} value={key}>
-              {unavailableReason(p) ? (
-                <UnavailableContent messageId={message.id} reason={unavailableReason(p)!} />
-              ) : (
-                <PartView part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} awaitingApproval={awaitingApproval} />
-              )}
-            </DetailKey>
-          );
-        })}
-        {showThinking && streaming && (!lastPart || showsNothing(lastPart) || leftOut(lastPart)) && (
-          <Thinking label={lastPart && isToolPart(lastPart) ? "Working" : "Thinking"} />
+  const header = (
+    <div className="flex items-center gap-x-2 gap-y-0.5 shell:flex-wrap shell:items-baseline">
+      <strong className="font-semibold max-shell:truncate">{name}</strong>
+      {roomy && role && <span className="text-[12px] text-subtle">{role}</span>}
+      {at && <span className="shrink-0 font-mono text-[12px] text-subtle">{clockTime(at)}</span>}
+      {roomy && modelDetail}
+      {message.metadata?.voice && <VoiceMarker reportedBy={voiceReportedByName} />}
+      {message.metadata?.pinned && <PinMarker />}
+      <span className="ml-auto flex items-center gap-1.5 max-shell:shrink-0">
+        {roomy && turnLabel && <span className="font-mono text-[12px] text-subtle">{turnLabel}</span>}
+        {(!streaming || mobileDetails) && (
+          <MessageMenu
+            message={message}
+            onTogglePin={onTogglePin}
+            label={`${name}'s message`}
+            detailsOnly={streaming}
+            details={mobileDetails}
+          />
         )}
-        {onlyActivity && <p className="m-0 text-[13px] text-subtle">Worked without writing a reply.</p>}
-        {message.metadata?.incomplete && !streaming && !message.parts.some((p) => p.type === "data-botyard-status") && (
-          <IncompleteMarker reason="error" />
-        )}
-      </div>
-    </article>
+      </span>
+    </div>
   );
+  // One message per stretch: the first carries the answer's details and menu, the rest only say who is speaking.
+  return stretches.map((stretch, n) => {
+    const last = n === stretches.length - 1;
+    return (
+      <article key={n} aria-label={`${name} said`} className="group flex gap-3">
+        {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} /> : <span className="size-8 shrink-0 rounded-control bg-sunken" aria-hidden="true" />}
+        <div className="flex min-w-0 flex-1 flex-col gap-2.5">
+          {n === 0 ? header : <strong className="font-semibold max-shell:truncate">{name}</strong>}
+          {stretch.map((i) => {
+            const p = message.parts[i]!;
+            const key = `botyard.chat.detail.${JSON.stringify([detailRow, partIds[i]])}`;
+            return (
+              <DetailKey key={key} value={key}>
+                {unavailableReason(p) ? (
+                  <UnavailableContent messageId={message.id} reason={unavailableReason(p)!} />
+                ) : (
+                  <PartView part={p} ctx={ctx} botName={name} streaming={!!streaming && i === lastIndex} onApproval={onApproval} awaitingApproval={awaitingApproval} />
+                )}
+              </DetailKey>
+            );
+          })}
+          {last && status}
+          {last && onlyActivity && <p className="m-0 text-[13px] text-subtle">Worked without writing a reply.</p>}
+          {last && message.metadata?.incomplete && !streaming && !message.parts.some((p) => p.type === "data-botyard-status") && (
+            <IncompleteMarker reason="error" />
+          )}
+        </div>
+      </article>
+    );
+  });
+}
+
+/**
+ * The parts of an answer that go on screen, by index, as the messages it is shown as. With the bot's working left
+ * out, an answer that speaks, goes off to work and speaks again would run together as one long message, so it
+ * breaks where the work was: each stretch reads as a message of its own. `waiting` adds a stretch for the status
+ * of work that is still going on after something was said, which the next thing said then fills.
+ */
+function stretchesOf(parts: ChatPart[], leftOut: (part: ChatPart) => boolean, waiting: boolean): number[][] {
+  const stretches: number[][] = [[]];
+  // Whether the current stretch shows anything yet, and whether work was left out since it last did.
+  let shown = false;
+  let worked = false;
+  parts.forEach((part, i) => {
+    if (leftOut(part)) {
+      if (shown) worked = true;
+      return;
+    }
+    if (!showsNothing(part)) {
+      if (worked) stretches.push([]);
+      worked = false;
+      shown = true;
+    }
+    stretches[stretches.length - 1]!.push(i);
+  });
+  if (waiting && worked) stretches.push([]);
+  return stretches;
 }
 
 function PinMarker() {

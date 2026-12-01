@@ -163,11 +163,12 @@ describe("a direct chat", () => {
     renderThread("c_atlas", testAdmin);
     const marker = await screen.findByRole("note", { name: "Summary checkpoint" });
     expect(marker.textContent).toContain("Earlier messages are summarised for the bot. Nothing was removed.");
-    // Every message stays in the transcript; the marker sits after m2 (the second message).
+    // Every message stays in the transcript; the marker sits after m2 (the second message), which shows as two
+    // messages because Atlas worked between speaking.
     const articles = screen.getAllByRole("article");
-    expect(articles).toHaveLength(2);
-    expect(articles[0]!.compareDocumentPosition(marker) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(marker.compareDocumentPosition(articles[1]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(articles).toHaveLength(3);
+    expect(articles[1]!.compareDocumentPosition(marker) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(marker.compareDocumentPosition(articles[2]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
     await userEvent.click(within(marker).getByRole("button", { name: "View summary" }));
     const drawer = await screen.findByRole("dialog", { name: "What the bot remembers" });
@@ -273,7 +274,7 @@ describe("a direct chat", () => {
     renderThread("c_atlas", testAdmin, { staleTime: 15_000 });
     const marker = await screen.findByRole("note", { name: "Summary checkpoint" });
     const articles = screen.getAllByRole("article");
-    expect(articles[1]!.compareDocumentPosition(marker) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    expect(articles.at(-1)!.compareDocumentPosition(marker) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
     expect(reads).toEqual(["limit=1"]);
 
     await userEvent.click(within(marker).getByRole("button", { name: "View summary" }));
@@ -385,8 +386,8 @@ describe("a direct chat", () => {
       const marker = screen.getByRole("note", { name: "Summary checkpoint" });
       // After m2, between Atlas's two answers.
       const articles = screen.getAllByRole("article");
-      expect(articles[0]!.compareDocumentPosition(marker) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-      expect(marker.compareDocumentPosition(articles[1]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(articles.at(-2)!.compareDocumentPosition(marker) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(marker.compareDocumentPosition(articles.at(-1)!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     });
   });
 });
