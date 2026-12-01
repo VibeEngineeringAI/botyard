@@ -610,7 +610,7 @@ describe("BotDetails", () => {
     const notificationsRegion = (await screen.findByRole("heading", { name: "Notifications" })).closest("section")!;
     const toggle = within(notificationsRegion).getByRole("switch", { name: "Push notifications in this browser" }) as HTMLButtonElement;
     expect(toggle.disabled).toBe(true);
-    expect(within(notificationsRegion).getByText(/Push notifications need a secure|doesn't support push notifications/)).toBeTruthy();
+    expect(within(notificationsRegion).getByText(/require a secure \(HTTPS\) connection|does not support Web Push/)).toBeTruthy();
     expect(within(notificationsRegion).getByText(/any of your bots needs approval or needs you to take over/)).toBeTruthy();
     expect((await within(notificationsRegion).findByRole("link", { name: "Other channels (1 on)" })).getAttribute("href")).toBe("/account");
   });

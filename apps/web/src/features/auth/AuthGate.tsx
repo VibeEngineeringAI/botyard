@@ -3,6 +3,7 @@ import { Navigate, Outlet, useRouter, useRouterState } from "@tanstack/react-rou
 import { useEffect, type ReactNode } from "react";
 import type { PublicUser } from "@botyard/core";
 import { api, ApiError, errorMessage } from "../../lib/api.ts";
+import { getApiBaseUrl } from "../../lib/connection.ts";
 import { onDeepLink, parseAuthDeepLink } from "../../lib/native.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { onSignedOut } from "../../lib/session.ts";
@@ -89,7 +90,7 @@ function AuthGate({ children }: { children: ReactNode }) {
   useEffect(() => {
     // A session can end without a sign-out (expired, signed out elsewhere), leaving the last person's push
     // subscription in this browser. Nothing to report if it can't be dropped: turning push on replaces it anyway.
-    if (userId) void releaseForeignPush(userId).catch(() => undefined);
+    if (userId) void releaseForeignPush({ server: getApiBaseUrl(), userId }).catch(() => undefined);
   }, [userId]);
   const href = useRouterState({ select: (s) => s.location.href });
   if (me.data) return <ViewerProvider user={me.data}>{children}</ViewerProvider>;

@@ -317,7 +317,7 @@ function SignOutCard({ user }: { user: PublicUser }) {
       try {
         // While still signed in: this browser stops receiving this person's approvals. Signing out goes ahead
         // whether or not that worked; the next person to sign in here drops the subscription too (AuthGate).
-        await endDevicePush(user.id, () => isCurrentSession(session)).catch(() => undefined);
+        await endDevicePush({ server: session.server, userId: user.id }, () => isCurrentSession(session)).catch(() => undefined);
         // That took a moment: if someone else signed in meanwhile, the sign-out below would be theirs.
         assertCurrentSession(session);
         try {
