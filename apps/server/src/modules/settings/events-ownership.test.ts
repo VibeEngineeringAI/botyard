@@ -16,6 +16,7 @@ describe("live events about owned things", async () => {
     const events = [
       { type: "routine.changed" as const, routineId: "rtn_a" },
       { type: "routine.run" as const, routineId: "rtn_a", runId: "run_1", status: "succeeded" as const },
+      { type: "webhook.changed" as const, endpointId: "hook_a" },
       { type: "webhook.delivery" as const, endpointId: "hook_a", deliveryId: "dlv_1", status: "processed" as const },
     ];
     for (const event of events) {

@@ -105,6 +105,7 @@ async function createResource<T extends object>(
       if (error instanceof ConditionFailedError) continue;
       throw error;
     }
+    if (kind === "webhook") ctx.events.publish({ type: "webhook.changed", endpointId: id });
     if (kind === "routine") ctx.events.publish({ type: "routine.changed", routineId: id });
     if (kind === "skill" || kind === "mcp") ctx.events.publish({ type: "install.changed", itemId: id });
     return { id, name: wanted.name, created: true };

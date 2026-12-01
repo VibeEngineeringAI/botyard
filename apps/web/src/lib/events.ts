@@ -245,6 +245,10 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
       queueInvalidation(client, qk.routines.list);
       queueInvalidation(client, qk.routines.detail(e.routineId));
       return;
+    case "webhook.changed":
+      queueInvalidation(client, qk.webhooks.list);
+      queueInvalidation(client, qk.webhooks.detail(e.endpointId));
+      return;
     case "webhook.delivery":
       queueInvalidation(client, qk.webhooks.deliveries(e.endpointId));
       return;

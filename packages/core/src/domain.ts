@@ -1152,6 +1152,7 @@ export type WorkspaceEvent =
   | { type: "library.changed"; ownerId: string; fileId: string }
   /** A structured memory entry was added, changed or deleted (`entryId: "*"`: the whole scope was purged). User-scoped events go strictly to `ownerId`. */
   | { type: "memory.changed"; scope: MemoryScope; ownerId?: string; botId?: string; entryId: string }
+  | { type: "webhook.changed"; endpointId: string }
   | { type: "webhook.delivery"; endpointId: string; deliveryId: string; status: WebhookDelivery["status"] | "duplicate" }
   | { type: "install.changed"; itemId: string }
   | { type: "checkpoint.created"; conversationId: string; checkpointId: string }
