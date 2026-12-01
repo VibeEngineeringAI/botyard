@@ -2,6 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import type { PublicProvider, SettingsView, StorageDriverView } from "@botyard/core";
+import { getHideBotActivity } from "../../lib/botActivity.ts";
 import { renderWithProviders } from "../../test/render.tsx";
 import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
 import { emptyProviderDraft, providerToDraft, toProviderInput, toProviderPatch, validateProvider } from "./providerForm.ts";
@@ -232,5 +233,18 @@ describe("storage", () => {
     expect(result.textContent).toContain("40 ms");
     // DeviceSettings stays on the page.
     expect(screen.getByRole("radiogroup", { name: "Theme" })).toBeTruthy();
+  });
+
+  it("hides bot activity in chats until this device turns that off", async () => {
+    mockApi({ "GET /api/providers": () => ({ items: [] }), "GET /api/settings": () => settings });
+    renderWithProviders(<SettingsPage />);
+    const toggle = await screen.findByRole("switch", { name: "Hide bot activity in chats" });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(getHideBotActivity()).toBe(true);
+    await userEvent.click(toggle);
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(getHideBotActivity()).toBe(false);
+    await userEvent.click(toggle);
+    expect(getHideBotActivity()).toBe(true);
   });
 });

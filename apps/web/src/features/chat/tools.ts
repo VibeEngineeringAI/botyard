@@ -101,6 +101,30 @@ export function toolStatus(v: ToolView): ToolStatus {
   }
 }
 
+/**
+ * Whether a call is the bot's working (a command, a file read, an MCP call) rather than something it shows or asks
+ * the person. Working is left out of the thread unless this device asked to see it (lib/botActivity.ts). A call
+ * that needed approval is never working: the person was asked about it, so they see how it ended.
+ */
+export function isActivity(v: ToolView): boolean {
+  if (v.approval) return false;
+  switch (v.kind) {
+    case "choices":
+    case "setup":
+    case "takeover":
+    case "html":
+    case "integration":
+      return false;
+    // Shown for what they produce: the image, the file, a link to what was made.
+    case "image":
+    case "shared-file":
+    case "creation":
+      return toolStatus(v) !== "done";
+    default:
+      return true;
+  }
+}
+
 /** The approvals route's answer when another tab or person decided first. */
 export function isAlreadyAnswered(error: unknown): boolean {
   return error instanceof ApiError && error.code === "already_answered";

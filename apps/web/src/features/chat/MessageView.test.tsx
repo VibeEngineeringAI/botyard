@@ -1,8 +1,9 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { Bot } from "@botyard/core";
 import { fixtureBots } from "../../dev/fixtures.ts";
+import { setHideBotActivity } from "../../lib/botActivity.ts";
 import { renderWithProviders } from "../../test/render.tsx";
 import { MessageView } from "./MessageView.tsx";
 import { splitSteered } from "./steer.ts";
@@ -131,12 +132,14 @@ describe("MessageView", () => {
   });
 
   it("keeps reasoning collapsed", async () => {
+    setHideBotActivity(false);
     show(botMessage([{ type: "reasoning", text: "Thinking about retries", state: "done" }]));
     const details = (await screen.findByText("Reasoning")).closest("details")!;
     expect(details.open).toBe(false);
   });
 
   it("restores manual disclosure choices after remounting the same message", async () => {
+    setHideBotActivity(false);
     const message = { ...botMessage([
       { type: "reasoning", text: "Checking assumptions", state: "done" },
       { type: "tool-computer_exec", toolCallId: "exec", state: "output-available", input: { command: "pwd" }, output: { stdout: "/tmp" } },
@@ -165,6 +168,7 @@ describe("MessageView", () => {
   });
 
   it("keeps the disclosures from a streamed stretch when history gives it a new id", async () => {
+    setHideBotActivity(false);
     const stream = botMessage([
       { type: "text", text: "Starting." },
       { type: "steering-message", id: "wait", parts: [{ type: "text", text: "Check this too" }] },
@@ -227,6 +231,7 @@ describe("MessageView", () => {
   });
 
   it("opens streamed reasoning onto its text", async () => {
+    setHideBotActivity(false);
     show(botMessage([{ type: "reasoning", text: "Checking the retry code first.", state: "streaming" }]), { streaming: true });
     const details = (await screen.findByText("Thinking…")).closest("details")!;
     expect(details.open).toBe(false);
@@ -235,6 +240,7 @@ describe("MessageView", () => {
   });
 
   it("shows successful command output without an exit code", async () => {
+    setHideBotActivity(false);
     show(
       botMessage([
         { type: "tool-computer_exec", toolCallId: "t1", state: "output-available", input: { command: "pnpm test" }, output: { stdout: "77 passed", stderr: "", exitCode: 0, timedOut: false, truncated: false } },
@@ -249,6 +255,7 @@ describe("MessageView", () => {
   });
 
   it("shows a running command and a failed one", async () => {
+    setHideBotActivity(false);
     show(
       botMessage([
         { type: "tool-computer_exec", toolCallId: "t1", state: "input-available", input: { command: "sleep 5" } },
@@ -263,6 +270,7 @@ describe("MessageView", () => {
   });
 
   it("renders message_bot as a hand-off link to the bots' conversation", async () => {
+    setHideBotActivity(false);
     show(
       botMessage([
         { type: "tool-message_bot", toolCallId: "t3", state: "output-available", input: { bot: "Juno", message: "Check staging" }, output: { botId: "b_juno", botName: "Juno", conversationId: "dm_1", reply: "ok" } },
@@ -274,6 +282,7 @@ describe("MessageView", () => {
   });
 
   it("renders skill loads, file reads and MCP tools", async () => {
+    setHideBotActivity(false);
     show(
       botMessage([
         { type: "tool-load_skill", toolCallId: "a", state: "output-available", input: { name: "Gmail" }, output: {} },
@@ -343,6 +352,112 @@ describe("MessageView", () => {
 });
 
 const PIXEL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+describe("bot activity", () => {
+  const ran = { type: "tool-computer_exec", toolCallId: "t1", state: "output-available", input: { command: "pnpm test" }, output: { stdout: "77 passed", stderr: "", exitCode: 0, timedOut: false, truncated: false } };
+  const mcp = { type: "dynamic-tool", toolName: "mcp_github__create_issue", toolCallId: "t2", state: "output-error", input: { title: "x" }, errorText: "No access." };
+  const reasoning = { type: "reasoning", text: "Checking the retry code first.", state: "done" };
+
+  it("leaves commands, tool calls and reasoning out of an answer unless this device asked to see them", async () => {
+    show(botMessage([reasoning, ran, mcp, { type: "text", text: "All tests pass." }]));
+    const article = await screen.findByRole("article", { name: "Atlas said" });
+    expect(await within(article).findByText("All tests pass.")).toBeTruthy();
+    expect(within(article).queryByRole("region")).toBeNull();
+    expect(article.querySelector("details")).toBeNull();
+    expect(article.textContent).not.toMatch(/pnpm test|create_issue|retry code|without writing/);
+
+    // The setting applies to an answer already on screen.
+    act(() => setHideBotActivity(false));
+    expect(within(article).getByRole("region", { name: "Tool call: run command on atlas-01" })).toBeTruthy();
+    expect(within(article).getByRole("region", { name: "Tool call: create_issue" })).toBeTruthy();
+    expect(within(article).getByText("Reasoning")).toBeTruthy();
+    act(() => setHideBotActivity(true));
+    expect(within(article).queryByRole("region")).toBeNull();
+  });
+
+  it("still shows what a bot asks, shares and makes", async () => {
+    show(
+      botMessage([
+        ran,
+        { type: "tool-computer_exec", toolCallId: "t9", state: "approval-requested", input: { command: "rm -rf build" }, approval: { id: "ap1" } },
+        { type: "tool-computer_exec", toolCallId: "t8", state: "output-denied", input: { command: "rm -rf dist" }, approval: { id: "ap0", approved: false } },
+        { type: "tool-offer_choices", toolCallId: "t3", state: "output-available", input: { question: "Which one?", options: [{ label: "Staging" }, { label: "Production" }] }, output: {} },
+        { type: "tool-create_routine", toolCallId: "t4", state: "output-available", input: { name: "Daily digest" }, output: { id: "rt_1", name: "Daily digest", created: true } },
+      ]),
+    );
+    const article = await screen.findByRole("article", { name: "Atlas said" });
+    expect(within(article).getByRole("region", { name: "Approval request" }).textContent).toMatch(/\$ rm -rf build/);
+    // A call the person was asked about stays, however it ended.
+    expect(within(article).getAllByRole("group", { name: "Approval for computer_exec" })).toHaveLength(2);
+    expect(article.textContent).toMatch(/Didn't run command/);
+    expect(within(article).getByText("Which one?")).toBeTruthy();
+    expect(within(article).getByRole("link", { name: "Daily digest" }).getAttribute("href")).toBe("/routines/rt_1");
+    expect(article.textContent).not.toMatch(/pnpm test/);
+  });
+
+  it("says the bot is working while a hidden call runs, where its next message will be", async () => {
+    const said = { type: "text", text: "Let me check." };
+    const first = show(botMessage([said, { type: "tool-computer_exec", toolCallId: "t1", state: "input-available", input: { command: "sleep 5" } }]), { streaming: true });
+    const [spoke, working] = await screen.findAllByRole("article", { name: "Atlas said" });
+    expect(await within(spoke!).findByText("Let me check.")).toBeTruthy();
+    expect(within(spoke!).queryByRole("status")).toBeNull();
+    expect(working!.textContent).toBe("AtlasWorking…");
+    expect(screen.queryByRole("region")).toBeNull();
+    first.unmount();
+    // Before it has said anything there is one message, and the status is in it.
+    show(botMessage([{ type: "tool-computer_exec", toolCallId: "t1", state: "input-available", input: { command: "sleep 5" } }]), { streaming: true });
+    expect((await screen.findByRole("article", { name: "Atlas said" })).textContent).toMatch(/Working…$/);
+  });
+
+  it("shows an answer as separate messages where the bot worked between speaking", async () => {
+    const message = botMessage([
+      { type: "step-start" },
+      reasoning,
+      { type: "text", text: "On it." },
+      ran,
+      { type: "step-start" },
+      mcp,
+      { type: "step-start" },
+      { type: "text", text: "All tests pass." },
+      { type: "text", text: "Anything else?" },
+      ran,
+    ]);
+    show(message);
+    const articles = await screen.findAllByRole("article", { name: "Atlas said" });
+    expect(articles).toHaveLength(2);
+    await within(articles[1]!).findByText("Anything else?");
+    // The first message has the answer's time, model and menu; the next only says who is speaking.
+    expect(articles[0]!.textContent).toMatch(/^Atlas\d\d:42anthropic\/claude-sonnet-5\.5.*On it\.$/);
+    expect(within(articles[0]!).getByRole("button", { name: "Actions for Atlas's message" })).toBeTruthy();
+    expect(articles[1]!.textContent).toBe("AtlasAll tests pass.Anything else?");
+    expect(within(articles[1]!).queryByRole("button")).toBeNull();
+
+    // With the work shown it is one message again, the calls where they happened.
+    act(() => setHideBotActivity(false));
+    const whole = screen.getByRole("article", { name: "Atlas said" });
+    expect(within(whole).getAllByRole("region", { name: "Tool call: run command on atlas-01" })).toHaveLength(2);
+  });
+
+  it("says the bot is thinking while hidden reasoning streams", async () => {
+    show(botMessage([{ ...reasoning, state: "streaming" }]), { streaming: true });
+    const article = await screen.findByRole("article", { name: "Atlas said" });
+    expect(within(article).getByRole("status").textContent).toBe("Thinking…");
+    expect(article.textContent).not.toMatch(/retry code/);
+  });
+
+  it("says so when an answer was only work", async () => {
+    show(botMessage([{ type: "step-start" }, reasoning, ran]));
+    const article = await screen.findByRole("article", { name: "Atlas said" });
+    expect(within(article).getByText("Worked without writing a reply.")).toBeTruthy();
+  });
+
+  it("leaves an unfinished answer that was only work to its marker", async () => {
+    show(botMessage([ran], { incomplete: true }));
+    const article = await screen.findByRole("article", { name: "Atlas said" });
+    expect(within(article).getByText("Didn't finish")).toBeTruthy();
+    expect(within(article).queryByText("Worked without writing a reply.")).toBeNull();
+  });
+});
 
 describe("images in messages", () => {
   it("shows remote markdown and attachment images as links naming the host, without loading them", async () => {
