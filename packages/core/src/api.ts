@@ -158,6 +158,9 @@
  *   POST   /api/conversations/:id/voice/sessions     VoiceSessionCreateInput -> VoiceSessionResponse  (201; mints live session / SDP answer)
  *   POST   /api/conversations/:id/voice/sessions/:sessionId/transcript VoiceTranscriptInput -> { message: Message, duplicate: boolean }
  *   POST   /api/conversations/:id/voice/sessions/:sessionId/tools VoiceToolCallInput -> VoiceToolCallResult
+ *   POST   /api/conversations/:id/voice/sessions/:sessionId/answer VoiceAnswerInput -> { started: boolean }
+ *                                                                                         (hanging up before the bot answered a spoken turn: the bot answers it in the text chat,
+ *                                                                                          as a turn nobody streams. `started: false` when the turn was answered or a bot is busy.)
  *   DELETE /api/conversations/:id/voice/sessions/:sessionId -> { ok: true }
  *   GET    /api/voice/usage                          -> VoiceUsageSummary                 [admin] (?day=YYYY-MM-DD UTC; separate voice spend tracker)
  *

@@ -3,7 +3,9 @@
  * mints the browser's connection to the vendor (adapters.ts), and from then on
  * the audio flows between the browser and the vendor directly. The browser
  * reports finished turns back (`/transcript`), which become ordinary messages
- * in the conversation, and relays the model's tool calls (`/tools`).
+ * in the conversation, and relays the model's tool calls (`/tools`). A person
+ * who hangs up before the bot answered what they said is answered in the text
+ * chat instead (`/answer`).
  *
  * A session is bound to one person, one conversation and one bot, and lives in
  * the conversation's partition until it expires.
@@ -16,6 +18,7 @@ import {
   KEY_PATTERN,
   mayManage,
   newId,
+  VoiceAnswerInput,
   VoiceSessionCreateInput,
   VoiceToolCallInput,
   VoiceTranscriptInput,
@@ -30,7 +33,7 @@ import {
   type VoiceUsageSummary,
   type Viewer,
 } from "@botyard/core";
-import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
+import { HttpError, need, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { requireAdmin, viewerOf } from "../../lib/auth.ts";
 import { queryAll, readJson, update } from "../../lib/http.ts";
 import { memberMessage } from "../chat/member.ts";
@@ -380,6 +383,25 @@ export function createVoiceModule(options: VoiceOptions = {}): ServerModule {
           if (raced) return raced;
           throw error;
         }
+      });
+
+      /**
+       * The person hung up before the bot answered what they said last. The live model is gone with
+       * the call, so the bot answers that turn in the text chat, with everything a typed message gets.
+       */
+      app.post("/api/conversations/:id/voice/sessions/:sessionId/answer", async (c) => {
+        const { session, conversation, bot, viewer } = await ownSession(c);
+        const input = await readJson(c, VoiceAnswerInput);
+        const refused = await refusal(ctx, conversation, bot);
+        if (refused) throw refused;
+        const markerKey = keys.voiceTranscript(session.sessionId, input.turnId);
+        if (!KEY_PATTERN.test(markerKey)) throw new HttpError(400, "invalid_request", "turnId contains characters that cannot be used.");
+        const marker = (await ctx.docs.get<{ messageId: string }>(keys.messages(conversation.id), markerKey))?.data;
+        const spoken = marker ? await getMessage(ctx, conversation.id, marker.messageId) : null;
+        // Only what the person said is answered; a turn that was never reported has nothing to answer.
+        if (!spoken || spoken.message.role !== "user") return c.json({ started: false });
+        const started = await need(ctx, "turns").answerStored({ conversationId: conversation.id, messageId: spoken.message.id, botId: bot.id, viewer });
+        return c.json({ started });
       });
 
       app.post("/api/conversations/:id/voice/sessions/:sessionId/tools", async (c) => {

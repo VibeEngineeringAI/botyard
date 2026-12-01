@@ -43,7 +43,7 @@ import { inboxIdle, listInbox, markRead, watchMigrationList } from "./inbox.ts";
 import { startChatMaintenance } from "./maintenance.ts";
 import { adminRoutes } from "./admin.ts";
 import { serveSharedFile } from "./computer-file.ts";
-import { ChatEngine, EXPIRED_DENIAL, type ChatOptions, type TurnOutcome } from "./engine.ts";
+import { ChatEngine, EXPIRED_DENIAL, type ChatOptions, type Turn, type TurnOutcome } from "./engine.ts";
 import { startReviewer } from "./review.ts";
 import { inSetup, setupNotice } from "./setup.ts";
 import { chooseResponders, mentionedBots } from "./group.ts";
@@ -450,6 +450,16 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         }
       }
 
+      /** Says in the conversation that a turn nobody streams could not start, since no response carries the error. */
+      async function couldNotStart(conversationId: string, bot: Bot, error: unknown, lock: TurnLock): Promise<void> {
+        ctx.log("chat", "could not start answering a stored message", { conversationId, error: error instanceof Error ? error.message : String(error) });
+        const notice = error instanceof HttpError && error.status === 429 ? error.message : `${bot.name} could not start answering. Send another message to try again.`;
+        await recordMessage(ctx, {
+          id: newId("msg", ctx.now()), conversationId, author: { type: "system" }, role: "system",
+          parts: [{ type: "text", text: notice }], meta: {}, createdAt: ctx.now(),
+        }, { lock });
+      }
+
       /**
        * Runs the bots on messages that waited and have just been stored, as if they had just been sent.
        */
@@ -475,12 +485,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           });
           outcome = await turn.done;
         } catch (error) {
-          ctx.log("chat", "could not answer a waiting message", { conversationId: conversation.id, error: error instanceof Error ? error.message : String(error) });
-          const notice = error instanceof HttpError && error.status === 429 ? error.message : `${first.name} could not start answering. Send another message to try again.`;
-          await recordMessage(ctx, {
-            id: newId("msg", ctx.now()), conversationId: conversation.id, author: { type: "system" }, role: "system",
-            parts: [{ type: "text", text: notice }], meta: {}, createdAt: ctx.now(),
-          }, { lock });
+          await couldNotStart(conversation.id, first, error, lock);
           return;
         }
         if (group && !outcome.aborted) await followUps(conversation.id, queue, 1, newest.useComputer, lock, { bot: first, outcome }, viewer);
@@ -536,6 +541,58 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           }
         }
       }
+
+      // A message another module stored (a spoken turn of a voice call that ended before the bot
+      // answered) is answered like one that waited: by a turn nobody streams.
+      ctx.services.turns = {
+        async answerStored({ conversationId, messageId, botId, viewer }) {
+          const conversation = await readableConversation(ctx, viewer, conversationId);
+          if (conversation.kind !== "direct" && conversation.kind !== "group") return false;
+          const bot = (await membersOf(ctx, conversation)).find((member) => member.id === botId);
+          if (!bot) return false;
+          const lock = await engine.lockWhenFree(conversation.id, "chat", engine.options.busyGraceMs);
+          // A bot is answering right now: no second turn is started beside it.
+          if (!lock) return false;
+          let turn: Turn | undefined;
+          let text = "";
+          try {
+            // Read under the lock, so two requests for one message start one turn: the second finds the answer after it.
+            const recent = await recentMessages(ctx, conversation.id, 50);
+            const at = recent.findIndex((message) => message.id === messageId);
+            if (at < 0 || recent.slice(at).some((message) => message.role !== "user")) return false;
+            text = messageText(recent[at]!);
+            // Like a typed message, it walks past a tool call that was waiting for approval.
+            await expirePendingApprovals(ctx, await awaitingApproval(ctx, conversation.id), lock);
+            try {
+              // Everyone in the conversation reads the notice, so it is the sentence without the amount.
+              await engine.checkBudget(bot);
+              turn = await engine.startTurn({
+                conversation, bot, mode: "interactive", attached: false, useComputer: true, lock,
+                ...(conversation.kind === "group" ? { group: { queue: [], used: 1 } } : {}), chain: [bot.id], viewer,
+              });
+            } catch (error) {
+              await couldNotStart(conversation.id, bot, error, lock);
+            }
+            return Boolean(turn);
+          } finally {
+            const started = turn;
+            // Messages sent while this held the conversation wait for it: `settle` answers them before letting go.
+            engine.track(async () => {
+              let stopped = false;
+              try {
+                if (started) {
+                  const outcome = await started.done;
+                  stopped = outcome.aborted;
+                  if (conversation.kind === "group" && !outcome.aborted) await followUps(conversation.id, [], 1, true, lock, { bot, outcome }, viewer);
+                }
+              } finally {
+                await settle(conversation.id, lock, stopped);
+              }
+              if (started && !conversation.title) await engine.titleIfNeeded(conversation.id, bot, text, viewer.userId);
+            });
+          }
+        },
+      };
 
       // --- Conversations ------------------------------------------------------------
 

@@ -18,6 +18,7 @@ import type {
   Secrets,
   StoragePlugin,
   TextModel,
+  TextTurns,
   Viewer,
   WebhookApprovals,
 } from "@botyard/core";
@@ -45,6 +46,8 @@ export interface Config {
 export interface Services {
   coordinator?: ComputerCoordinator;
   runner?: BotRunner;
+  /** Starts a text turn on a message another module stored (published by the chat module; voice calls use it). */
+  turns?: TextTurns;
   capabilities?: BotCapabilities;
   marketplace?: WorkspaceMarketplace;
   library?: Library;

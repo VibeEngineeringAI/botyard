@@ -80,6 +80,14 @@ export function float32ToPcm16Base64(samples: Float32Array, fromRate?: number, t
   return bytesToBase64(float32ToPcm16Bytes(resampled));
 }
 
+/**
+ * Base64 PCM16LE silence. A vendor that listens for the end of speech needs to hear quiet after
+ * the microphone stops, or the person's last words stay an unfinished turn.
+ */
+export function silentPcm16Base64(sampleRate: number, ms: number): string {
+  return float32ToPcm16Base64(new Float32Array(Math.round((sampleRate * ms) / 1000)));
+}
+
 /** Decodes base64 PCM16LE into normalized Float32 samples (-1..1). */
 export function base64Pcm16ToFloat32(base64: string): Float32Array {
   return pcm16ToFloat32(base64ToBytes(base64));

@@ -80,6 +80,7 @@ import type {
   UsageDimension,
   UsageReport,
   UsageSubjectMonth,
+  VoiceAnswerInput,
   VoiceSessionCreateInput,
   VoiceSessionResponse,
   VoiceStatus,
@@ -527,6 +528,9 @@ export const api = {
         `/api/conversations/${enc(conversationId)}/voice/sessions/${enc(sessionId)}/tools`,
         input,
       ),
+    /** Hanging up before the bot answered a spoken turn: the bot answers it in the text chat. */
+    answer: (conversationId: string, sessionId: string, input: VoiceAnswerInput) =>
+      post<{ started: boolean }>(`/api/conversations/${enc(conversationId)}/voice/sessions/${enc(sessionId)}/answer`, input),
     endSession: (conversationId: string, sessionId: string) =>
       del(`/api/conversations/${enc(conversationId)}/voice/sessions/${enc(sessionId)}`),
     /** Admin only: daily voice spend and duration tracked separately from text chat budgets. */

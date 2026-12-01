@@ -37,5 +37,12 @@ export interface LiveVoiceTransport {
   interrupt(): void;
   sendToolResult(callId: string, output: string): void;
   sendText?(text: string): void;
+  /**
+   * The person hangs up: the microphone and the bot's voice stop at once, and nothing the bot
+   * does from here on is reported. Waits up to `timeoutMs` for what the person had already said
+   * to be reported through `onUserTranscript`, then resolves to the turn id of their last words
+   * when the bot never finished answering them. The caller disconnects afterwards.
+   */
+  finish(timeoutMs: number): Promise<string | undefined>;
   disconnect(): void;
 }
