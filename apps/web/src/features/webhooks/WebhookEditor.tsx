@@ -25,6 +25,7 @@ import { NO_SECRET_STATE, beginRotation, endRotation, markSecretRejected, secret
 import { useViewer } from "../../lib/viewer.tsx";
 import { OthersItemNote, useOwnership } from "../routines/ownership.tsx";
 import { activeBots } from "../bots/archive.tsx";
+import { formatDate } from "../../lib/time.ts";
 
 /** /webhooks/$endpointId */
 export function WebhookDetailPage() {
@@ -259,7 +260,7 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
     <main className="flex min-w-0 flex-1 flex-col overflow-y-auto bg-ground">
       <PageHeader
         title={endpoint ? endpoint.name : "New webhook endpoint"}
-        subtitle={endpoint ? <span className="font-mono">{endpoint.id} · created {new Date(endpoint.createdAt).toLocaleDateString(undefined, { day: "numeric", month: "short" })}</span> : "Other services post to its URL"}
+        subtitle={endpoint ? <span className="font-mono">{endpoint.id} · created {formatDate(endpoint.createdAt, { style: "short" })}</span> : "Other services post to its URL"}
         leading={<BackToList to="/webhooks" label="All endpoints" />}
         actions={
           <>

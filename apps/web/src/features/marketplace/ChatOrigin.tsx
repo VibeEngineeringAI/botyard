@@ -12,8 +12,9 @@ import { Button, Dialog, Icon, useToast } from "../../ui/index.ts";
 import { useBotList, useRemoveCustomItem } from "./hooks.ts";
 import { routeVisit } from "./InstallPanel.tsx";
 import type { CustomOrigin, ItemDetail } from "./logic.ts";
+import { formatDate } from "../../lib/time.ts";
 
-const day = (ts: number) => new Date(ts).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+const day = (ts: number) => formatDate(ts, { style: "medium" });
 
 export function ChatOrigin({ item, custom }: { item: ItemDetail; custom: CustomOrigin }) {
   const { user } = useViewer();

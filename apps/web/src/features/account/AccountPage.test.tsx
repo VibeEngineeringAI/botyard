@@ -54,6 +54,55 @@ describe("Account page", () => {
     expect(screen.getByText("Last signed in").nextElementSibling!.textContent).toBe("Never");
   });
 
+  it("shows times in 12-hour form by default, and saves and applies a 24-hour preference", async () => {
+    const mo: PublicUser = { ...testMember, lastLoginAt: Date.UTC(2026, 10, 20, 9, 30) };
+    let sent: unknown;
+    const api = mockApi({
+      "GET /api/auth/config": passwordOnly,
+      "GET /api/notifications/channels": () => ({ items: [] }),
+      "PATCH /api/auth/me": (body) => {
+        sent = body;
+        return { ...mo, preferences: { timeFormat: "24h" } };
+      },
+    });
+    const { client } = renderWithProviders(<AccountPage />, undefined, { viewer: mo });
+    const select = (await screen.findByLabelText("Time format")) as HTMLSelectElement;
+    expect(select.value).toBe("12h");
+    const lastSignIn = () => screen.getByText("Last signed in").nextElementSibling!.textContent;
+    expect(lastSignIn()).toMatch(/2026, \d{1,2}:30 [AP]M$/);
+
+    await userEvent.selectOptions(select, "24h");
+    await screen.findByText("Time format saved.");
+    expect(sent).toEqual({ preferences: { timeFormat: "24h" } });
+    expect(api.writes().map((c) => `${c.method} ${c.path}`)).toEqual(["PATCH /api/auth/me"]);
+    expect(client.getQueryData(["auth", "me"])).toMatchObject({ preferences: { timeFormat: "24h" } });
+    // Applied at once, everywhere times are shown.
+    expect(lastSignIn()).toMatch(/2026, \d\d:30$/);
+  });
+
+  it("puts the time format back when saving it fails", async () => {
+    const mo: PublicUser = { ...testMember, lastLoginAt: Date.UTC(2026, 10, 20, 9, 30) };
+    mockApi({
+      "GET /api/auth/config": passwordOnly,
+      "GET /api/notifications/channels": () => ({ items: [] }),
+      "PATCH /api/auth/me": () => apiError(500, "internal", "The server is having trouble."),
+    });
+    renderWithProviders(<AccountPage />, undefined, { viewer: mo });
+    const select = (await screen.findByLabelText("Time format")) as HTMLSelectElement;
+    await userEvent.selectOptions(select, "24h");
+    await screen.findByText("The server is having trouble.");
+    expect(select.value).toBe("12h");
+    expect(screen.getByText("Last signed in").nextElementSibling!.textContent).toMatch(/[AP]M$/);
+  });
+
+  it("shows a saved 24-hour preference", async () => {
+    const mo: PublicUser = { ...testMember, lastLoginAt: Date.UTC(2026, 10, 20, 9, 30), preferences: { timeFormat: "24h" } };
+    mockApi({ "GET /api/auth/config": passwordOnly, "GET /api/notifications/channels": () => ({ items: [] }) });
+    renderWithProviders(<AccountPage />, undefined, { viewer: mo });
+    expect(((await screen.findByLabelText("Time format")) as HTMLSelectElement).value).toBe("24h");
+    expect(screen.getByText("Last signed in").nextElementSibling!.textContent).toMatch(/2026, \d\d:30$/);
+  });
+
   it("uploads a prepared picture, shows it, and removes it", async () => {
     let sent: unknown;
     const api = mockApi({

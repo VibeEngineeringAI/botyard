@@ -3,6 +3,7 @@ import { errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { Field, Input, Select, Spinner } from "../../ui/index.ts";
 import { CRON_PRESETS, formatRunTime, timeZones, useCronPreview } from "./model.ts";
+import { differsFromLocal, localTimeZone, useTimeFormat } from "../../lib/time.ts";
 
 /** "valid" once the server has accepted the expression, "invalid" when it rejected it, "pending" while asking. */
 export type CronValidity = "valid" | "invalid" | "pending";
@@ -35,6 +36,7 @@ export function CronField({
   onValidity?: (v: CronValidity) => void;
   showErrors?: boolean;
 }) {
+  useTimeFormat(); // run times follow the time-format preference
   // Expression and zone settle together, so flicking through zones asks once and the times shown are never
   // formatted in a zone they were not computed for.
   const current = `${timezone}\n${cron.trim()}`;
@@ -111,12 +113,17 @@ export function CronField({
           <>
             <span className="font-medium">{d.description}</span>
             <span className="label-caps mt-1">Next runs</span>
+            {differsFromLocal(timezone) && (
+              <span className="text-[12px] text-subtle">
+                In the schedule's time zone, {timezone}. Yours is {localTimeZone()}.
+              </span>
+            )}
             <ol className="m-0 flex list-none flex-col gap-0.5 p-0">
               {upcoming.slice(0, 5).map((t, i) => (
                 <li key={t} className="flex justify-between gap-3">
                   <span className="text-subtle">{i === 0 ? "Next" : "Then"}</span>
                   <time className="font-mono" dateTime={new Date(t).toISOString()}>
-                    {formatRunTime(t, timezone)}
+                    {formatRunTime(t, timezone, { zone: false })}
                   </time>
                 </li>
               ))}

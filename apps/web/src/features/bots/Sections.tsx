@@ -10,6 +10,7 @@ import { BotAvatar, Button, Checkbox, Field, Icon, Input, Mono, Pill, Select, St
 import { describeSeconds } from "../../ui/DurationInput.tsx";
 import { BOT_COLORS, BOT_GLYPHS, DISK_CHOICES, KNOWN_TOOLS, MAX_APPROVAL_RULES, MEMORY_CHOICES } from "./botForm.ts";
 import { ChipsInput, FormCard, Pair, ToggleRow, type SectionProps } from "./parts.tsx";
+import { formatDate } from "../../lib/time.ts";
 
 function sourceLabel(source: NonNullable<Bot["setup"]>["source"]): string | undefined {
   switch (source) {
@@ -155,7 +156,7 @@ export function PurposeSection({
   const src = setup?.source ? sourceLabel(setup.source) : undefined;
   if (src && !pending) metaBits.push(src);
   if (setup?.updatedAt && !pending) {
-    metaBits.push(`Last updated ${new Date(setup.updatedAt).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })}`);
+    metaBits.push(`Last updated ${formatDate(setup.updatedAt, { style: "medium" })}`);
   }
 
   const rewriteCopy = (() => {

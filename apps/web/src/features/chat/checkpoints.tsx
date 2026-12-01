@@ -17,6 +17,7 @@ import { api, ApiError, errorMessage, request, type List } from "../../lib/api.t
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { Button, Drawer, Icon, useToast } from "../../ui/index.ts";
+import { LocalTime } from "../../lib/LocalTime.tsx";
 
 // Both live under `qk.conversations.checkpoints(id)`, so invalidating it (a new checkpoint) refreshes both.
 const latestKey = (id: string) => [...qk.conversations.checkpoints(id), "latest"] as const;
@@ -212,9 +213,7 @@ function CheckpointRow({ checkpoint: cp, current }: { checkpoint: ViewCheckpoint
     <li className="flex flex-col gap-1 rounded-panel border border-line px-3.5 py-2.5 text-[13px]">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <strong className="font-semibold">{current ? "In use" : "Earlier"}</strong>
-        <time dateTime={new Date(cp.createdAt).toISOString()} className="text-[12px] text-subtle">
-          {new Date(cp.createdAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
-        </time>
+        <LocalTime at={cp.createdAt} show="dateTime" className="text-[12px] text-subtle" />
       </div>
       <span>
         Covers {cp.messagesCovered} {cp.messagesCovered === 1 ? "message" : "messages"} · {reasonText[cp.reason] ?? cp.reason}

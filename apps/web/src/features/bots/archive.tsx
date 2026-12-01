@@ -10,7 +10,8 @@ import { useCallback, useRef, useSyncExternalStore } from "react";
 import type { Bot, Computer } from "@botyard/core";
 import { BOT_ARCHIVE_RETENTION_MS, isArchived } from "@botyard/core/rules";
 import { api, ApiError, errorMessage, type List } from "../../lib/api.ts";
-import { bytes, clockTime, shortWhen } from "../../lib/format.ts";
+import { bytes } from "../../lib/format.ts";
+import { formatDate, formatShortWhen, formatTime, isSameDay } from "../../lib/time.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { BotAvatar, Button, Dialog, useToast } from "../../ui/index.ts";
@@ -69,18 +70,17 @@ export function archivedByLine(bot: Bot, viewerId: string, now: number): string 
   return bot.archived ? `Archived by ${archiverName(bot, viewerId)} · ${agoLabel(bot.archived.at, now)}` : "";
 }
 
-/** "26 Dec" (or "26 December" with `long`), in the viewer's locale. */
+/** "Dec 26" (or "December 26, 2026" with `long`), in the viewer's locale and zone. */
 export function purgeDate(bot: Pick<Bot, "archived">, long = false): string {
-  return bot.archived ? new Date(bot.archived.purgeAt).toLocaleDateString(undefined, { day: "numeric", month: long ? "long" : "short" }) : "";
+  return bot.archived ? formatDate(bot.archived.purgeAt, { style: long ? "long" : "short" }) : "";
 }
 
-/** "You archived Quill · Mon 17:30". */
+/** "You archived Quill · Mon 5:30 PM" (or "today 5:30 PM"), in the viewer's time format. */
 export function archivedDivider(bot: Bot, viewerId: string, now: number): string {
   if (!bot.archived) return "";
   const who = bot.archived.by === viewerId ? "You" : bot.archived.byName || "Someone";
-  const when = shortWhen(bot.archived.at, now);
-  const time = clockTime(bot.archived.at);
-  return `${who} archived ${bot.name} · ${when === time ? `today ${time}` : `${when} ${time}`}`;
+  const time = formatTime(bot.archived.at);
+  return `${who} archived ${bot.name} · ${isSameDay(bot.archived.at, now) ? `today ${time}` : `${formatShortWhen(bot.archived.at, now)} ${time}`}`;
 }
 
 /**

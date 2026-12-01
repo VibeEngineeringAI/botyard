@@ -12,7 +12,8 @@
 import type { PublicUser } from "@botyard/core";
 import { mayManage } from "@botyard/core/rules";
 import { Navigate } from "@tanstack/react-router";
-import { createContext, useContext, type ReactNode } from "react";
+import { createContext, useContext, useLayoutEffect, type ReactNode } from "react";
+import { setTimeFormat } from "./time.ts";
 
 export interface ViewerState {
   user: PublicUser;
@@ -29,6 +30,10 @@ export interface ViewerState {
 const ViewerContext = createContext<ViewerState | null>(null);
 
 export function ViewerProvider({ user, children }: { user: PublicUser; children: ReactNode }) {
+  const timeFormat = user.preferences?.timeFormat;
+  // Before paint, so a 24-hour preference never flashes 12-hour times. Signing out leaves the last
+  // person's choice until the next sign-in, which only the sign-in screens (no times) would see.
+  useLayoutEffect(() => setTimeFormat(timeFormat), [timeFormat]);
   const value: ViewerState = {
     user,
     isAdmin: user.role === "admin",

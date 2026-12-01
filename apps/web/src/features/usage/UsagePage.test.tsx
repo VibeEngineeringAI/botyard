@@ -455,7 +455,7 @@ describe("UsagePage when the report cannot be fetched yet", () => {
     const before = hourly(api).length;
     await userEvent.click(screen.getByRole("radio", { name: "24 hours" }));
     // The cached hourly report is complete and this view's own: shown, and said to be possibly out of date.
-    expect(await screen.findByText(/You are offline\. These figures were loaded at \d\d:\d\d UTC and may be out of date\./)).toBeTruthy();
+    expect(await screen.findByText(/You are offline\. These figures were loaded at \d{1,2}:\d\d [AP]M and may be out of date\./)).toBeTruthy();
     expect(requests()).toBe("37");
     expect(hourly(api)).toHaveLength(before);
 
@@ -524,7 +524,7 @@ describe("UsagePage when the report cannot be fetched yet", () => {
     api.fail(1);
     await act(() => client.refetchQueries({ queryKey: ["usage", "report"] }));
     const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toMatch(/Could not refresh: .*The usage service is down.* These figures were loaded at \d\d:\d\d UTC\./);
+    expect(alert.textContent).toMatch(/Could not refresh: .*The usage service is down.* These figures were loaded at \d{1,2}:\d\d [AP]M\./);
     expect(charts().getByText("≈ $3.25")).toBeTruthy();
     await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());

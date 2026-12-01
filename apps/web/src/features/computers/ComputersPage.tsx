@@ -4,7 +4,8 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Bot, Computer, ComputerState, CoordinatorPolicy } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
-import { bytes, duration, shortWhen } from "../../lib/format.ts";
+import { bytes, duration } from "../../lib/format.ts";
+import { formatDateTime, formatShortWhen, formatTime } from "../../lib/time.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
@@ -522,7 +523,7 @@ function Leases({ c, conversations }: Pick<RowProps, "c" | "conversations">) {
 function LeaseExpiry({ acquiredAt, expiresAt }: { acquiredAt: number; expiresAt: number }) {
   const left = expiresAt - useNow(true);
   return (
-    <span className={cn("font-mono text-[12px]", left <= 0 ? "text-danger" : "text-subtle")} title={`Held since ${new Date(acquiredAt).toLocaleTimeString()}`}>
+    <span className={cn("font-mono text-[12px]", left <= 0 ? "text-danger" : "text-subtle")} title={`Held since ${formatTime(acquiredAt)}`}>
       {left <= 0 ? "expired, not renewed" : `expires in ${humanSpan(left)}`}
     </span>
   );
@@ -599,8 +600,8 @@ function Snapshot({ c }: { c: Computer }) {
   return (
     <span className="flex flex-col items-start gap-1">
       {s ? (
-        <span className="flex flex-col font-mono leading-tight" title={[new Date(s.at).toLocaleString(), s.sha256 && `sha256 ${s.sha256}`].filter(Boolean).join("\n")}>
-          <span>{shortWhen(s.at)}</span>
+        <span className="flex flex-col font-mono leading-tight" title={[formatDateTime(s.at, { weekday: true, year: true, zone: true }), s.sha256 && `sha256 ${s.sha256}`].filter(Boolean).join("\n")}>
+          <span>{formatShortWhen(s.at)}</span>
           <span className="text-[12px] text-subtle">{bytes(s.storedBytes ?? s.bytes)}</span>
         </span>
       ) : (

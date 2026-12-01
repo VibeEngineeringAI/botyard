@@ -35,6 +35,7 @@
  *   POST   /api/auth/logout-all                      -> { ok: true }                      (ends every session of the caller)
  *   GET    /api/auth/me                              -> PublicUser
  *   PATCH  /api/auth/me              AccountPatch    -> PublicUser
+ *                                                                                          (name, password, and `preferences` such as timeFormat, merged)
  *   GET    /api/auth/me/picture                      -> the caller's profile picture       (404 when there is none)
  *   PUT    /api/auth/me/picture      image bytes     -> PublicUser                        (PNG, JPEG or WebP; at most MAX_PICTURE_BYTES and
  *                                                                                          MAX_PICTURE_PIXELS a side; the type is read from the bytes)

@@ -272,6 +272,7 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
             ...user,
             ...(patch.name !== undefined ? { name: patch.name } : {}),
             ...(passwordHash ? { passwordHash } : {}),
+            ...(patch.preferences ? { preferences: { ...user.preferences, ...patch.preferences } } : {}),
             updatedAt: ctx.now(),
           };
         });

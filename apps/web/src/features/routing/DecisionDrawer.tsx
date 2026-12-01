@@ -10,6 +10,7 @@ import { nameLists } from "../usage/names.ts";
 import { botLabel, useCallCost } from "./cost.ts";
 import { choiceLabel } from "../models/PreviewPanel.tsx";
 import { ScoreTrack } from "../models/ScoreTrack.tsx";
+import { formatDateTime } from "../../lib/time.ts";
 
 const DEFAULT_THRESHOLDS = { standard: 0.35, complex: 0.7 };
 
@@ -34,7 +35,7 @@ export function DecisionDrawer({ decision: d, bot, profiles, onClose }: { decisi
 
         <DefinitionList
           items={[
-            ["When", new Date(d.at).toLocaleString()],
+            ["When", formatDateTime(d.at, { weekday: true, year: true, seconds: true, zone: true })],
             ["Bot", botName],
             ["Task", TASK_INFO[d.task]?.label ?? d.task],
             [

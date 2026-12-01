@@ -40,16 +40,16 @@ describe("CronField next runs over time", () => {
     const api = fakeApi({ "POST /api/routines/describe-cron": hourly });
     renderWithProviders(<Harness />);
     await screen.findByText("At minute 0 of every hour (UTC)");
-    expect(shown()).toEqual(["Mon 30 Nov · 11:00", "Mon 30 Nov · 12:00", "Mon 30 Nov · 13:00", "Mon 30 Nov · 14:00", "Mon 30 Nov · 15:00"]);
+    expect(shown()).toEqual(["Mon, Nov 30, 11:00 AM", "Mon, Nov 30, 12:00 PM", "Mon, Nov 30, 1:00 PM", "Mon, Nov 30, 2:00 PM", "Mon, Nov 30, 3:00 PM"]);
 
     await hidden(true);
     await advance(2 * HOUR);
     expect(describeCalls(api.calls)).toBe(1);
     // The two runs that went by are gone even before the server is asked again.
-    expect(shown()).toEqual(["Mon 30 Nov · 13:00", "Mon 30 Nov · 14:00", "Mon 30 Nov · 15:00"]);
+    expect(shown()).toEqual(["Mon, Nov 30, 1:00 PM", "Mon, Nov 30, 2:00 PM", "Mon, Nov 30, 3:00 PM"]);
 
     await hidden(false);
-    await waitFor(() => expect(shown()).toEqual(["Mon 30 Nov · 13:00", "Mon 30 Nov · 14:00", "Mon 30 Nov · 15:00", "Mon 30 Nov · 16:00", "Mon 30 Nov · 17:00"]));
+    await waitFor(() => expect(shown()).toEqual(["Mon, Nov 30, 1:00 PM", "Mon, Nov 30, 2:00 PM", "Mon, Nov 30, 3:00 PM", "Mon, Nov 30, 4:00 PM", "Mon, Nov 30, 5:00 PM"]));
     expect(describeCalls(api.calls)).toBe(2);
   });
 
@@ -60,12 +60,12 @@ describe("CronField next runs over time", () => {
     await advance(39 * 60_000);
     expect(describeCalls(api.calls)).toBe(1);
     await advance(2 * 60_000); // past 11:00
-    await waitFor(() => expect(shown()[0]).toBe("Mon 30 Nov · 12:00"));
+    await waitFor(() => expect(shown()[0]).toBe("Mon, Nov 30, 12:00 PM"));
     expect(shown()).toHaveLength(5);
     expect(describeCalls(api.calls)).toBe(2);
-    for (const [calls, first] of [[3, "13:00"], [4, "14:00"], [5, "15:00"]] as const) {
+    for (const [calls, first] of [[3, "1:00 PM"], [4, "2:00 PM"], [5, "3:00 PM"]] as const) {
       await advance(HOUR);
-      await waitFor(() => expect(shown()[0]).toBe(`Mon 30 Nov · ${first}`));
+      await waitFor(() => expect(shown()[0]).toBe(`Mon, Nov 30, ${first}`));
       expect(describeCalls(api.calls)).toBe(calls);
     }
   });
@@ -79,7 +79,7 @@ describe("CronField next runs over time", () => {
     down = true;
     await advance(41 * 60_000); // 11:01: 11:00 passed, refresh fails
     await screen.findByText("Couldn't refresh the run times. Trying again shortly.");
-    expect(shown()).toEqual(["Mon 30 Nov · 12:00", "Mon 30 Nov · 13:00", "Mon 30 Nov · 14:00", "Mon 30 Nov · 15:00"]);
+    expect(shown()).toEqual(["Mon, Nov 30, 12:00 PM", "Mon, Nov 30, 1:00 PM", "Mon, Nov 30, 2:00 PM", "Mon, Nov 30, 3:00 PM"]);
     expect(screen.getByLabelText("Cron").getAttribute("aria-invalid")).toBeNull();
     expect(validity).toHaveBeenLastCalledWith("valid");
     expect(describeCalls(api.calls)).toBe(2);
@@ -94,7 +94,7 @@ describe("CronField next runs over time", () => {
 
     down = false;
     await advance(3_000);
-    await waitFor(() => expect(shown()).toEqual(["Mon 30 Nov · 12:00", "Mon 30 Nov · 13:00", "Mon 30 Nov · 14:00", "Mon 30 Nov · 15:00", "Mon 30 Nov · 16:00"]));
+    await waitFor(() => expect(shown()).toEqual(["Mon, Nov 30, 12:00 PM", "Mon, Nov 30, 1:00 PM", "Mon, Nov 30, 2:00 PM", "Mon, Nov 30, 3:00 PM", "Mon, Nov 30, 4:00 PM"]));
     expect(screen.queryByText("Couldn't refresh the run times. Trying again shortly.")).toBeNull();
     expect(describeCalls(api.calls)).toBe(4);
     // Nothing after the first answer made the expression "pending" (which would block saving).
@@ -115,9 +115,9 @@ describe("CronField next runs over time", () => {
     await advance(300);
     await screen.findByText("Hourly (Asia/Tokyo)");
     expect(api.calls.map((c) => (c.body as { timezone: string }).timezone)).toEqual(["UTC", "Asia/Tokyo"]);
-    expect(shown()[0]).toBe("Mon 30 Nov · 20:00"); // 11:00 UTC in Tokyo
+    expect(shown()[0]).toBe("Mon, Nov 30, 8:00 PM"); // 11:00 UTC in Tokyo, shown in the schedule's zone
     await advance(HOUR);
-    await waitFor(() => expect(shown()[0]).toBe("Mon 30 Nov · 21:00"));
+    await waitFor(() => expect(shown()[0]).toBe("Mon, Nov 30, 9:00 PM"));
     // Only the zone on screen is refreshed; the UTC answer left behind is not polled.
     expect(api.calls.map((c) => (c.body as { timezone: string }).timezone)).toEqual(["UTC", "Asia/Tokyo", "Asia/Tokyo"]);
   });
@@ -127,15 +127,15 @@ describe("CronField next runs over time", () => {
     renderWithProviders(<Harness />);
     await screen.findByText("At minute 0 of every hour (UTC)");
     await act(() => onlineManager.setOnline(false));
-    for (const first of ["12:00", "13:00", "14:00"]) {
+    for (const first of ["12:00 PM", "1:00 PM", "2:00 PM"]) {
       await advance(HOUR);
-      await waitFor(() => expect(shown()[0]).toBe(`Mon 30 Nov · ${first}`));
+      await waitFor(() => expect(shown()[0]).toBe(`Mon, Nov 30, ${first}`));
     }
     expect(shown()).toHaveLength(2);
     expect(describeCalls(api.calls)).toBe(1);
     await act(() => onlineManager.setOnline(true));
     await waitFor(() => expect(shown()).toHaveLength(5));
-    expect(shown()[0]).toBe("Mon 30 Nov · 14:00");
+    expect(shown()[0]).toBe("Mon, Nov 30, 2:00 PM");
     expect(describeCalls(api.calls)).toBe(2);
   });
 
@@ -154,11 +154,11 @@ describe("CronField next runs over time", () => {
     api.fetch.mockImplementationOnce(() => new Promise<Response>((done) => (slow = () => done(Response.json(hourly())))));
     await user.click(screen.getByRole("button", { name: "Every hour" }));
     await screen.findByText("At minute 0 of every hour (UTC)");
-    expect(shown()).toEqual(["Mon 30 Nov · 12:00", "Mon 30 Nov · 13:00", "Mon 30 Nov · 14:00", "Mon 30 Nov · 15:00"]);
+    expect(shown()).toEqual(["Mon, Nov 30, 12:00 PM", "Mon, Nov 30, 1:00 PM", "Mon, Nov 30, 2:00 PM", "Mon, Nov 30, 3:00 PM"]);
     await waitFor(() => expect(slow).toBeDefined());
     await act(async () => slow!());
     await waitFor(() => expect(shown()).toHaveLength(5));
-    expect(shown()[4]).toBe("Mon 30 Nov · 16:00");
+    expect(shown()[4]).toBe("Mon, Nov 30, 4:00 PM");
   });
 
   it("does not refetch a far-off yearly schedule straight away", async () => {
@@ -224,7 +224,7 @@ describe("CronField next runs over time", () => {
     expect(screen.queryByText(/Couldn't refresh the run times/)).toBeNull();
     down = false;
     await advance(21 * 60_000); // past 11:00: asked again, once
-    await waitFor(() => expect(shown()[0]).toBe("Mon 30 Nov · 12:00"));
+    await waitFor(() => expect(shown()[0]).toBe("Mon, Nov 30, 12:00 PM"));
     expect(describeCalls(api.calls)).toBe(3);
   });
 });

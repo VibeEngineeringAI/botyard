@@ -1,7 +1,7 @@
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { setFetch } from "../../lib/api.ts";
 import { renderWithProviders } from "../../test/render.tsx";
 import { fakeApi } from "../computers/testApi.ts";
@@ -24,12 +24,18 @@ function Harness({ onValidity }: { onValidity: (v: CronValidity) => void }) {
 
 describe("CronField", () => {
   it("describes the schedule and lists the next five runs from the server", async () => {
+    // Before the first run: the list leaves out runs that have passed.
+    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["Date"] });
+    vi.setSystemTime(MON_9 - 3_600_000);
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
     const api = fakeApi({ "POST /api/routines/describe-cron": describeCron });
     const validity = vi.fn();
     renderWithProviders(<Harness onValidity={validity} />);
     expect(await screen.findByText("Every weekday at 09:00 (UTC)")).toBeTruthy();
     const times = screen.getAllByRole("listitem").map((li) => li.querySelector("time")!.textContent);
-    expect(times).toEqual(["Mon 30 Nov · 09:00", "Tue 1 Dec · 09:00", "Wed 2 Dec · 09:00", "Thu 3 Dec · 09:00", "Fri 4 Dec · 09:00"]);
+    expect(times).toEqual(["Mon, Nov 30, 9:00 AM", "Tue, Dec 1, 9:00 AM", "Wed, Dec 2, 9:00 AM", "Thu, Dec 3, 9:00 AM", "Fri, Dec 4, 9:00 AM"]);
     expect(validity).toHaveBeenLastCalledWith("valid");
     expect(api.calls[0]!.body).toEqual({ cron: "0 9 * * 1-5", timezone: "UTC" });
   });

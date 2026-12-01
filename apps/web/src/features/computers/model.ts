@@ -1,6 +1,7 @@
 /** Pure helpers for the fleet view (tested in model.test.ts). */
 import type { Computer, ComputerEventType, ComputerState } from "@botyard/core";
 import { countdown } from "../../lib/format.ts";
+import { formatStamp, formatTimeSeconds } from "../../lib/time.ts";
 import type { Tone } from "../../ui/index.ts";
 
 /** States that hold a slot on the host. */
@@ -120,11 +121,9 @@ export function unlabelledChatIds(computers: Pick<Computer, "leases">[]): string
   return [...new Set(ids)];
 }
 
-/** "14:02:11" today, "25 Nov 14:02:11" on any other day. */
+/** "2:02:11 PM" today, "Nov 25, 2:02:11 PM" on any other day, in the viewer's time format. */
 export function eventStamp(at: number, now: number): string {
-  const d = new Date(at);
-  if (d.toDateString() === new Date(now).toDateString()) return clockSeconds(at);
-  return `${d.toLocaleDateString(undefined, { day: "numeric", month: "short" })} ${clockSeconds(at)}`;
+  return formatStamp(at, now);
 }
 
 /** "restoring" → "Restoring". Phases are free-form words from the coordinator. */
@@ -143,10 +142,9 @@ export function imageLabel(image: string): string {
   return version ? `${name} ${version}` : name;
 }
 
-/** HH:MM:SS in local time. */
+/** "2:02:11 PM" (or "14:02:11"), in local time and the viewer's time format. */
 export function clockSeconds(ts: number): string {
-  const d = new Date(ts);
-  return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":");
+  return formatTimeSeconds(ts);
 }
 
 /** The note shown wherever a bot's computer is: it is one machine for everyone who uses that bot. */

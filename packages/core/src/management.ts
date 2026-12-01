@@ -40,6 +40,20 @@ export const UserPicture = z.object({
 });
 export type UserPicture = z.infer<typeof UserPicture>;
 
+/**
+ * How the web app shows clock times. Absent means "12h": 12-hour with AM/PM. "auto" follows the browser's locale.
+ * Times are always shown in the viewer's own time zone; stored and sent times stay UTC milliseconds.
+ */
+export const TimeFormat = z.enum(["12h", "24h", "auto"]);
+export type TimeFormat = z.infer<typeof TimeFormat>;
+export const DEFAULT_TIME_FORMAT: TimeFormat = "12h";
+
+/** A person's own display settings. Every field is optional; an absent one means its default. */
+export const UserPreferences = z.object({
+  timeFormat: TimeFormat.optional(),
+});
+export type UserPreferences = z.infer<typeof UserPreferences>;
+
 export const User = z.object({
   id: z.string(),
   /** Lowercased. Unique in the workspace. */
@@ -52,6 +66,7 @@ export const User = z.object({
   oidc: z.object({ issuer: z.string(), subject: z.string() }).optional(),
   disabled: z.boolean().default(false),
   picture: UserPicture.optional(),
+  preferences: UserPreferences.optional(),
   lastLoginAt: z.number().optional(),
   createdAt: z.number(),
   updatedAt: z.number(),
@@ -144,6 +159,8 @@ export const AccountPatch = z.object({
   name: z.string().min(1).max(80).optional(),
   currentPassword: z.string().optional(),
   newPassword: z.string().min(10).max(1024).optional(),
+  /** Merged into the stored preferences: fields left out keep their value. */
+  preferences: UserPreferences.optional(),
 });
 export type AccountPatch = z.infer<typeof AccountPatch>;
 

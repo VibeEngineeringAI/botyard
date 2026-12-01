@@ -1,13 +1,14 @@
 import { useMutation, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { useRef, useState, type FormEvent } from "react";
-import type { AuthConfig, PublicUser } from "@botyard/core";
+import { DEFAULT_TIME_FORMAT, type AuthConfig, type PublicUser, type TimeFormat } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { assertCurrentSession, beginSignOut, captureSession, endSession, isCurrentSession, isSessionChanged, SessionChangedError, withinSession } from "../../lib/session.ts";
 import { clearDrafts } from "../auth/session.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { useAuthConfig } from "../auth/SignInPage.tsx";
-import { Button, Card, Field, Icon, Input, PageHeader, Pill, SectionLabel, useToast } from "../../ui/index.ts";
+import { Button, Card, Field, Icon, Input, PageHeader, Pill, SectionLabel, Select, useToast } from "../../ui/index.ts";
+import { formatDate, formatDateTime, formatTime, localTimeZone, setTimeFormat, useTime } from "../../lib/time.ts";
 import { endDevicePush } from "./devicePush.ts";
 import { PersonAvatar } from "./PersonAvatar.tsx";
 import { NotificationChannelsCard } from "./NotificationChannelsCard.tsx";
@@ -40,8 +41,8 @@ const ROLES: Record<PublicUser["role"], { label: string; summary: string; can: s
   },
 };
 
-const longDate = (ts: number) => new Date(ts).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
-const dateAndTime = (ts: number) => new Date(ts).toLocaleString(undefined, { year: "numeric", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const longDate = (ts: number) => formatDate(ts, { style: "long" });
+const dateAndTime = (ts: number) => formatDateTime(ts, { year: true });
 
 /** /account. The signed-in person's own page: who they are, what their role allows, their name, password and sessions. */
 export function AccountPage() {
@@ -57,6 +58,7 @@ export function AccountPage() {
           <ProfileCard user={user} />
           <AccessCard user={user} signIn={signIn} checking={config.isPending} />
           <NotificationChannelsCard email={user.email} />
+          <PreferencesCard user={user} />
           <div className="grid gap-4 wide:grid-cols-2">
             <NameCard user={user} />
             <PasswordCard user={user} config={config} signIn={signIn} />
@@ -144,6 +146,7 @@ function waysToSignIn(user: PublicUser, signIn: SignIn | null, checking: boolean
 }
 
 function AccessCard({ user, signIn, checking }: { user: PublicUser; signIn: SignIn | null; checking: boolean }) {
+  useTime(); // the dates below follow the time-format preference
   const role = ROLES[user.role];
   const facts: [string, string][] = [
     ["Signs in with", waysToSignIn(user, signIn, checking)],
@@ -186,6 +189,51 @@ function AccessCard({ user, signIn, checking }: { user: PublicUser; signIn: Sign
 function useSetMe() {
   const client = useQueryClient();
   return (user: PublicUser) => client.setQueryData<PublicUser>(qk.auth.me, (current) => (current && current.id !== user.id ? current : user));
+}
+
+/** 3:45 PM on an arbitrary day, to show what each choice looks like. */
+const SAMPLE = new Date(2026, 11, 1, 15, 45).getTime();
+const TIME_FORMAT_CHOICES: { value: TimeFormat; label: string }[] = [
+  { value: "12h", label: `12-hour (default), ${formatTime(SAMPLE, { format: "12h" })}` },
+  { value: "24h", label: `24-hour, ${formatTime(SAMPLE, { format: "24h" })}` },
+  { value: "auto", label: `Follow this browser's language, ${formatTime(SAMPLE, { format: "auto" })}` },
+];
+
+/** Display preferences stored with the account, so they follow the person to every device. */
+function PreferencesCard({ user }: { user: PublicUser }) {
+  const toast = useToast();
+  const setMe = useSetMe();
+  const saved = user.preferences?.timeFormat ?? DEFAULT_TIME_FORMAT;
+  const save = useMutation({
+    mutationFn: (timeFormat: TimeFormat) => withinSession(() => api.auth.updateMe({ preferences: { timeFormat } })),
+    // Shown at once; put back if the server refuses it.
+    onMutate: (timeFormat) => setTimeFormat(timeFormat),
+    onSuccess: (u) => {
+      setMe(u);
+      toast.success("Time format saved.");
+    },
+    onError: (err) => {
+      setTimeFormat(saved);
+      if (!isSessionChanged(err)) toast.error(errorMessage(err));
+    },
+  });
+  const shown = save.isPending && save.variables ? save.variables : saved;
+  return (
+    <Card className="flex flex-col gap-4 p-4">
+      <SectionLabel as="h3">Preferences</SectionLabel>
+      <Field label="Time format" hint={`Times are shown in your time zone, ${localTimeZone()}. This is saved with your account, so it applies on every device.`}>
+        {({ id, describedBy }) => (
+          <Select id={id} aria-describedby={describedBy} value={shown} disabled={save.isPending} onChange={(e) => save.mutate(e.target.value as TimeFormat)}>
+            {TIME_FORMAT_CHOICES.map((c) => (
+              <option key={c.value} value={c.value}>
+                {c.label}
+              </option>
+            ))}
+          </Select>
+        )}
+      </Field>
+    </Card>
+  );
 }
 
 function NameCard({ user }: { user: PublicUser }) {
