@@ -1,10 +1,19 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import type { NotificationChannelInput, NotificationWebhookFormat, PublicNotificationChannel } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
+import { getApiBaseUrl } from "../../lib/connection.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { useViewer } from "../../lib/viewer.tsx";
 import { Button, Card, Field, Input, Pill, SectionLabel, Select, Switch, useToast } from "../../ui/index.ts";
+import {
+  classifyWebPushSupport,
+  getDevicePushChannelId,
+  readWebPushEnvironment,
+  setDevicePushChannelId,
+  useDevicePushChannelId,
+} from "./webPush.ts";
 
 type NewKind = "webhook" | "email" | "web-push";
 
@@ -57,6 +66,11 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
 export function NotificationChannelsCard({ email }: { email: string }) {
   const client = useQueryClient();
   const toast = useToast();
+  const { user } = useViewer();
+  const server = getApiBaseUrl();
+  const deviceScope = useMemo(() => ({ server, userId: user.id }), [server, user.id]);
+  const thisDeviceChannelId = useDevicePushChannelId(deviceScope);
+
   const channels = useQuery({
     queryKey: qk.notifications.channels,
     queryFn: api.notifications.channels,
@@ -72,6 +86,7 @@ export function NotificationChannelsCard({ email }: { email: string }) {
   const [urlError, setUrlError] = useState<string | null>(null);
   const [graceError, setGraceError] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; message: string }>>({});
+  const [, setSupportVersion] = useState(0);
 
   const resetForm = (nextKind: NewKind = kind) => {
     setName("");
@@ -104,16 +119,23 @@ export function NotificationChannelsCard({ email }: { email: string }) {
   });
 
   const subscribePush = useMutation({
-    mutationFn: async (graceDelaySeconds: number) => {
-      if (typeof window === "undefined" || !window.isSecureContext) {
-        throw new Error("Browser push notifications require a secure (HTTPS) connection.");
-      }
-      if (!("Notification" in window) || !("serviceWorker" in navigator) || !("PushManager" in window)) {
-        throw new Error("This browser does not support Web Push notifications.");
-      }
-      const permission = await window.Notification.requestPermission();
+    mutationFn: async ({
+      graceDelaySeconds,
+      name: channelName,
+      permissionPromise,
+    }: {
+      graceDelaySeconds: number;
+      name: string;
+      permissionPromise: Promise<NotificationPermission>;
+    }) => {
+      const permission = await permissionPromise;
+      setSupportVersion((n) => n + 1);
       if (permission !== "granted") {
-        throw new Error("Notification permission was not granted.");
+        throw new Error(
+          permission === "denied"
+            ? "Notifications are blocked for this site. Allow them in your browser's site settings, then try again."
+            : "Notification permission was not granted.",
+        );
       }
       const { publicKey } = await api.notifications.vapidKey();
       const expectedKey = urlBase64ToUint8Array(publicKey);
@@ -146,7 +168,7 @@ export function NotificationChannelsCard({ email }: { email: string }) {
         throw new Error("Could not read the browser push subscription keys.");
       }
       return api.notifications.createChannel({
-        name: name.trim() || "This browser",
+        name: channelName,
         kind: "web-push",
         pushSubscription: {
           endpoint: json.endpoint,
@@ -156,7 +178,19 @@ export function NotificationChannelsCard({ email }: { email: string }) {
         enabled: true,
       });
     },
-    onSuccess: () => {
+    onSuccess: (channel) => {
+      // Remembered under the account the server saved it for: after a sign-in in another tab
+      // that is not the account this page was opened with.
+      setDevicePushChannelId({ server, userId: channel.userId }, channel.id);
+      if (channel.userId === user.id) {
+        client.setQueryData<{ items: PublicNotificationChannel[] }>(qk.notifications.channels, (prev) => {
+          if (!prev) return { items: [channel] };
+          const exists = prev.items.some((item) => item.id === channel.id);
+          return {
+            items: exists ? prev.items.map((item) => (item.id === channel.id ? channel : item)) : [...prev.items, channel],
+          };
+        });
+      }
       toast.success("Browser push notifications enabled.");
       setAdding(false);
       resetForm();
@@ -176,18 +210,28 @@ export function NotificationChannelsCard({ email }: { email: string }) {
     onSuccess: (res, id) => {
       const message = res.ok ? res.message || "Test notification delivered." : res.message || "Test notification failed.";
       setTestResults((prev) => ({ ...prev, [id]: { ok: res.ok, message } }));
-      if (res.ok) toast.success(message);
-      else toast.error(message);
+      if (res.ok) {
+        toast.success(message);
+      } else {
+        toast.error(message);
+        void client.invalidateQueries({ queryKey: qk.notifications.channels });
+      }
     },
     onError: (e, id) => {
       const message = errorMessage(e);
       setTestResults((prev) => ({ ...prev, [id]: { ok: false, message } }));
       toast.error(message);
+      void client.invalidateQueries({ queryKey: qk.notifications.channels });
     },
   });
 
   const remove = useMutation({
-    mutationFn: (id: string) => api.notifications.removeChannel(id),
+    mutationFn: async (id: string) => {
+      await api.notifications.removeChannel(id);
+      // The browser stays subscribed: another account signed in on this browser shares the same
+      // subscription, and without a channel nothing is sent to it.
+      if (id === getDevicePushChannelId(deviceScope)) setDevicePushChannelId(deviceScope, null);
+    },
     onSuccess: (_res, id) => {
       setTestResults((prev) => {
         if (!(id in prev)) return prev;
@@ -202,6 +246,7 @@ export function NotificationChannelsCard({ email }: { email: string }) {
   });
 
   const supportsSecret = webhookFormat === "generic" || webhookFormat === "ntfy";
+  const pushSupport = kind === "web-push" ? classifyWebPushSupport(readWebPushEnvironment()) : null;
 
   const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -212,7 +257,26 @@ export function NotificationChannelsCard({ email }: { email: string }) {
     if (parsedGrace.error || nextUrlError || parsedGrace.value === undefined) return;
 
     if (kind === "web-push") {
-      subscribePush.mutate(parsedGrace.value);
+      const support = classifyWebPushSupport(readWebPushEnvironment());
+      if (!support.supported) {
+        setSupportVersion((n) => n + 1);
+        toast.error(support.message);
+        return;
+      }
+      // Request permission synchronously inside the tap/submit gesture for iOS Safari.
+      let permissionPromise: Promise<NotificationPermission>;
+      try {
+        permissionPromise = Promise.resolve(window.Notification.requestPermission());
+        void permissionPromise.catch(() => {});
+      } catch (err) {
+        toast.error(errorMessage(err));
+        return;
+      }
+      subscribePush.mutate({
+        graceDelaySeconds: parsedGrace.value,
+        name: name.trim() || "This browser",
+        permissionPromise,
+      });
       return;
     }
     if (kind === "email") {
@@ -374,17 +438,34 @@ export function NotificationChannelsCard({ email }: { email: string }) {
             </p>
           )}
 
-          {kind === "web-push" && (
-            <p className="m-0 text-[12.5px] text-subtle">
-              Subscribes this browser with your permission using VAPID Web Push.
-            </p>
-          )}
+          {kind === "web-push" &&
+            pushSupport &&
+            (pushSupport.supported ? (
+              <p className="m-0 text-[12.5px] text-subtle">{pushSupport.message}</p>
+            ) : (
+              <p
+                role={
+                  pushSupport.status === "insecure-context" || pushSupport.status === "permission-denied"
+                    ? "alert"
+                    : "status"
+                }
+                className={cn(
+                  "m-0 rounded-control border px-3 py-2 text-[12.5px]",
+                  pushSupport.status === "insecure-context" || pushSupport.status === "permission-denied"
+                    ? "border-danger/40 bg-danger/10 text-danger"
+                    : "border-line bg-surface text-ink",
+                )}
+              >
+                {pushSupport.message}
+              </p>
+            ))}
 
           <div className="flex flex-wrap gap-2">
             <Button
               type="submit"
               size="sm"
               variant="primary"
+              disabled={kind === "web-push" && !pushSupport?.supported}
               loading={create.isPending || subscribePush.isPending}
             >
               {kind === "web-push" ? "Enable push on this device" : "Save channel"}
@@ -425,6 +506,7 @@ export function NotificationChannelsCard({ email }: { email: string }) {
             <ChannelRow
               key={ch.id}
               channel={ch}
+              isThisDevice={ch.kind === "web-push" && ch.id === thisDeviceChannelId}
               onToggle={(enabled) => toggle.mutate({ id: ch.id, enabled })}
               onTest={() => test.mutate(ch.id)}
               onRemove={() => remove.mutate(ch.id)}
@@ -442,6 +524,7 @@ export function NotificationChannelsCard({ email }: { email: string }) {
 
 function ChannelRow({
   channel,
+  isThisDevice,
   onToggle,
   onTest,
   onRemove,
@@ -451,6 +534,7 @@ function ChannelRow({
   testResult,
 }: {
   channel: PublicNotificationChannel;
+  isThisDevice: boolean;
   onToggle: (enabled: boolean) => void;
   onTest: () => void;
   onRemove: () => void;
@@ -469,15 +553,21 @@ function ChannelRow({
   return (
     <li className="flex flex-col gap-1.5 py-3 first:pt-0 last:pb-0">
       <div className="flex flex-wrap items-center gap-3">
-        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <div className="flex min-w-[200px] max-w-full flex-1 flex-col gap-0.5">
           <div className="flex flex-wrap items-center gap-2">
             <strong className="truncate text-[14px] font-medium">{channel.name}</strong>
             <Pill tone="neutral">{kindLabel}</Pill>
+            {isThisDevice && <Pill tone="accent">This device</Pill>}
           </div>
-          <span className="truncate text-[12px] text-subtle">
-            {channel.urlHost && <span className="font-mono">{channel.urlHost} · </span>}
-            <span className="font-mono">{delayLabel}</span>
-          </span>
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[12px] text-subtle">
+            <span className="shrink-0 font-mono">{delayLabel}</span>
+            {channel.urlHost && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="min-w-0 break-all font-mono">{channel.urlHost}</span>
+              </>
+            )}
+          </div>
         </div>
         <div className="flex items-center gap-2">
           <Switch aria-label={`Enable ${channel.name}`} checked={channel.enabled} disabled={toggling} onChange={onToggle} />

@@ -309,6 +309,28 @@ Limits are counted in expiring documents, so they hold across processes; past on
 
 Creating an endpoint (`POST /api/webhooks`) takes an optional idempotency key (the `Idempotency-Key` header or an `idempotencyKey` body field), scoped to the person and remembered for 24 hours. A retry with the same key, after an answer was lost, gets the endpoint the first request made instead of a second one. That answer has `secretShown: false` and no secret: the generated secret is shown only in the first answer and is not kept anywhere it could be shown again, so rotate the secret to get one you can use. The web editor sends one key per new-endpoint form and keeps it until the server definitely refuses a create.
 
+### Notifications
+
+Each person adds their own channels on the Account page under "Approval notifications": browser push, a webhook (Slack, Discord, ntfy or generic JSON), or email to their account address. A channel is told when a bot pauses for that person's approval or asks them to take over; ordinary chat messages do not notify. A channel waits its grace delay (0 to 300 seconds; the form suggests 15, and 60 for email) and sends nothing if the request was answered in the app meanwhile.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BOTYARD_VAPID_PUBLIC_KEY`, `BOTYARD_VAPID_PRIVATE_KEY` | generated | The key pair that signs browser push messages (base64url uncompressed P-256 public key, PKCS#8 PEM private key). Unset, the server generates a pair on first use and stores the private key encrypted with `BOTYARD_SECRET_KEY`. After the pair changes, push must be enabled again on every device. |
+| `BOTYARD_VAPID_SUBJECT` | `BOTYARD_PUBLIC_URL` | Contact address (`https:` or `mailto:`) sent to the push service with each message. |
+| `BOTYARD_NOTIFY_RATE_PER_10M` | `10` | Alerts one person is sent in ten minutes, counted over all their channels; more are dropped. |
+| `BOTYARD_NOTIFY_ALLOW` | | Hosts, addresses or CIDR ranges (as in `BOTYARD_MCP_ALLOW`) that a webhook channel may use although they are private or not on port 443. Without it a destination must be https on port 443 at a public address that is not this server. |
+| `BOTYARD_SMTP_HOST` | | Mail server for email channels; without it they cannot send. `BOTYARD_SMTP_PORT` (default `587`; `465` or `BOTYARD_SMTP_SECURE=1` connects with TLS), `BOTYARD_SMTP_USER`, `BOTYARD_SMTP_PASS` and `BOTYARD_SMTP_FROM` (default `botyard@<host>`) go with it. |
+
+**Browser push on a phone.** Nothing needs configuring on the server, but three things must be true: people open Botyard over https (a Tailscale `ts.net` name with its certificate counts); `BOTYARD_PUBLIC_URL` is that address, because the link in a notification is built from it; and the server can reach the browser makers' push services on port 443 (`fcm.googleapis.com` for Chrome, `updates.push.services.mozilla.com` for Firefox, `*.push.apple.com` for Safari). The phone has to reach Botyard only to enable push and to open a notification's link; the alert itself arrives through the push service.
+
+1. **Android:** open Botyard in Chrome or Firefox and sign in. **iPhone or iPad (iOS 16.4 or later):** open Botyard in Safari, tap Share, then Add to Home Screen, open Botyard from the new icon and sign in there. Push does not work in a Safari tab.
+2. Account → Approval notifications → Add channel → Browser push (this device) → Enable push on this device, and allow notifications when asked.
+3. Press Test on the new row. A notification should arrive within a few seconds.
+
+A channel belongs to one browser's push subscription: each browser on each device has its own, and enabling push again in the same browser updates its channel instead of adding another. When a push service reports that a subscription no longer exists, the channel is removed; enable push again on that device. Removing a channel leaves the browser subscribed, since another account signed in there may share the subscription; nothing is sent to it. An alert whose push fails because the push service is unreachable or overloaded is tried once more a few seconds later; the Test button, webhooks and email are not retried.
+
+This was verified with Chromium on a Linux desktop, and the signing and encryption against Google's and Mozilla's push services. On 2026-12-01 the steps above also worked on a phone against a running install; which phone it was is not recorded, so Apple's push service counts as unverified.
+
 ### Storage
 
 Pick a driver with `BOTYARD_DOCUMENTS` and `BOTYARD_OBJECTS` (independently). Each package's README lists every variable and the IAM/role setup. The examples below `export` the variables, so run them in the shell that then starts the server (`pnpm dev` or `pnpm --filter @botyard/server start`), or put the assignments in front of that command on the same line. Bare `NAME=value` lines on their own only set shell variables the server never sees, and it starts on SQLite and local files without saying so; the startup line `Botyard listening on … {"documents":…,"objects":…}` shows which drivers it picked.

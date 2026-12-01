@@ -17,7 +17,7 @@ import { connect as netConnect, type Socket } from "node:net";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import type { NotificationChannel, NotificationWebhookFormat, PendingActionNotification } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
-import { ToolServerGuard, toolServerFetch } from "../marketplace/toolservers.ts";
+import { ToolServerGuard, ToolServerRefused, toolServerFetch } from "../marketplace/toolservers.ts";
 import { encryptWebPushPayload, getOrCreateVapidKeys, vapidAuthHeader } from "./vapid.ts";
 
 const OUTBOUND_TIMEOUT_MS = 10_000;
@@ -36,6 +36,12 @@ export interface SendDeps {
   guard?: ToolServerGuard;
   smtpSend?: (to: string, subject: string, text: string) => Promise<void>;
 }
+
+/** The push service says the subscription no longer exists (HTTP 404 or 410): it will never deliver again. */
+export class PushSubscriptionGoneError extends Error {}
+
+/** A failed delivery that may succeed if tried again: the request did not complete, or the answer was HTTP 429 or 5xx. */
+export class TransientDeliveryError extends Error {}
 
 /** Validates an outbound notification URL (webhook or Web Push endpoint) against SSRF rules. */
 export async function notificationUrlProblem(
@@ -116,6 +122,41 @@ async function readBoundedResponse(res: Response): Promise<string> {
   return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
+/**
+ * POSTs to a notification destination and discards the answer's body. Throws
+ * TransientDeliveryError for a failure worth another attempt; the caller judges every other status.
+ * Once the destination has answered, the status alone decides: a body that then fails to arrive
+ * must not turn an accepted alert into one that is sent again.
+ */
+async function post(
+  fetcher: typeof fetch,
+  url: string,
+  headers: Record<string, string>,
+  body: BodyInit,
+  destination: string,
+): Promise<Response> {
+  let res: Response;
+  try {
+    res = await fetcher(url, {
+      method: "POST",
+      headers,
+      body,
+      redirect: "error",
+      signal: AbortSignal.timeout(OUTBOUND_TIMEOUT_MS),
+    });
+  } catch (error) {
+    // The guard refusing a destination is a decision, not an outage.
+    if (error instanceof ToolServerRefused) throw error;
+    throw new TransientDeliveryError(error instanceof Error ? error.message : String(error), { cause: error });
+  }
+  // The body is not used; reading it only frees the connection, so a failure here changes nothing.
+  await readBoundedResponse(res).catch(() => undefined);
+  if (res.status === 429 || res.status >= 500) {
+    throw new TransientDeliveryError(`The ${destination} answered with HTTP ${res.status}.`);
+  }
+  return res;
+}
+
 function formatWebhookPayload(
   format: NotificationWebhookFormat,
   msg: NotificationMessage,
@@ -191,18 +232,14 @@ export async function sendWebhookChannel(
       headers["X-Botyard-Signature-256"] = `sha256=${createHmac("sha256", secret).update(formatted.body).digest("hex")}`;
     }
   }
-  const res = await fetcher(url, {
-    method: "POST",
-    headers,
-    body: formatted.body,
-    redirect: "error",
-    signal: AbortSignal.timeout(OUTBOUND_TIMEOUT_MS),
-  });
-  await readBoundedResponse(res);
+  const res = await post(fetcher, url, headers, formatted.body, "notification endpoint");
   if (!res.ok) throw new Error(`The notification endpoint answered with HTTP ${res.status}.`);
 }
 
-/** Sends an RFC 8291/8292 encrypted Web Push notification over DNS-pinned HTTPS. */
+/**
+ * Sends an RFC 8291/8292 encrypted Web Push notification over DNS-pinned HTTPS.
+ * Throws PushSubscriptionGoneError when the push service no longer knows the subscription.
+ */
 export async function sendWebPushChannel(
   ctx: AppContext,
   channel: NotificationChannel,
@@ -229,19 +266,23 @@ export async function sendWebPushChannel(
   const encrypted = encryptWebPushPayload(payload, sub.keys);
   const auth = vapidAuthHeader(sub.endpoint, subject, vapid, ctx.now());
   const fetcher = deps.fetch ?? toolServerFetch({ allow: ctx.config.env.BOTYARD_NOTIFY_ALLOW, ...(deps.guard ? { guard: deps.guard } : {}) });
-  const res = await fetcher(sub.endpoint, {
-    method: "POST",
-    headers: {
+  const res = await post(
+    fetcher,
+    sub.endpoint,
+    {
       Authorization: auth,
       "Content-Encoding": "aes128gcm",
       "Content-Type": "application/octet-stream",
       TTL: "3600",
+      // These alerts are approvals that expire: without this a dozing phone may hold the message (RFC 8030 section 5.3).
+      Urgency: "high",
     },
-    body: new Uint8Array(encrypted),
-    redirect: "error",
-    signal: AbortSignal.timeout(OUTBOUND_TIMEOUT_MS),
-  });
-  await readBoundedResponse(res);
+    new Uint8Array(encrypted),
+    "push service",
+  );
+  if (res.status === 404 || res.status === 410) {
+    throw new PushSubscriptionGoneError(`The push service answered with HTTP ${res.status}: the subscription is gone.`);
+  }
   if (!res.ok) throw new Error(`The push service answered with HTTP ${res.status}.`);
 }
 
