@@ -1,7 +1,7 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Navigate, useLocation, useNavigate, useParams } from "@tanstack/react-router";
 import { Suspense, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
-import type { Bot, Computer, PublicWebhookEndpoint, Routine } from "@botyard/core";
+import type { Bot, Computer, Routine } from "@botyard/core";
 import { api, ApiError, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { useDiscardableMutation } from "../../lib/discardable.ts";
@@ -9,6 +9,7 @@ import { qk } from "../../lib/queryKeys.ts";
 import { useTakeBack } from "../../lib/takeBack.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { BotAvatar, Button, ErrorState, Icon, Input, ListSkeleton, PageHeader, Pill, Skeleton, StatusPill, Switch, useToast } from "../../ui/index.ts";
+import { BotWebhooks } from "./BotWebhooks.tsx";
 import { useDevicePush } from "../account/devicePush.ts";
 import { lazyPage } from "../../app/routeLoading.ts";
 import { useScreenSession } from "../browser/useScreenSession.ts";
@@ -144,7 +145,9 @@ function BotDetailsContent({ bot }: { bot: Bot }) {
           )}
           <DesktopSection bot={bot} openingChat={openChat.isPending} onOpenChat={handleOpenChat} />
           <RoutinesSection bot={bot} routines={routines} />
-          <WebhooksSection bot={bot} routines={routines} />
+          <SectionCard title="Webhooks" aside={<Link to="/webhooks/new" className={asideLinkClass}>New webhook</Link>}>
+            <BotWebhooks bot={bot} />
+          </SectionCard>
           <NotificationsSection />
           <MoreSection bot={bot} />
         </div>
@@ -663,119 +666,6 @@ function RoutineRow({ routine }: { routine: Routine }) {
         </div>
         <Icon.ChevronRight size={16} className="pointer-events-none shrink-0 text-subtle" />
       </div>
-    </li>
-  );
-}
-
-function WebhooksSection({
-  bot,
-  routines,
-}: {
-  bot: Bot;
-  routines: ReturnType<typeof useRoutines>;
-}) {
-  const { isAdmin } = useViewer();
-  const webhooks = useQuery({ queryKey: qk.webhooks.list, queryFn: api.webhooks.list });
-
-  const botRoutinesById = useMemo(() => {
-    const map = new Map<string, Routine>();
-    for (const r of routines.data?.items ?? []) {
-      if (r.botId === bot.id) map.set(r.id, r);
-    }
-    return map;
-  }, [routines.data, bot.id]);
-
-  const hasRoutineTargets = useMemo(
-    () => (webhooks.data?.items ?? []).some((w) => w.target.type === "routine"),
-    [webhooks.data],
-  );
-
-  const items = useMemo(
-    () =>
-      (webhooks.data?.items ?? []).filter((w) =>
-        w.target.type === "bot" ? w.target.botId === bot.id : botRoutinesById.has(w.target.routineId),
-      ),
-    [webhooks.data, bot.id, botRoutinesById],
-  );
-
-  const waitingForRoutines = routines.isPending && hasRoutineTargets;
-  const routineMatchUnavailable = routines.isError && !routines.data && hasRoutineTargets;
-
-  return (
-    <SectionCard
-      title="Webhooks"
-      aside={
-        <Link to="/webhooks/new" className={asideLinkClass}>
-          New webhook
-        </Link>
-      }
-    >
-      {webhooks.isPending || waitingForRoutines ? (
-        <div className="flex flex-col gap-2.5">
-          <Skeleton className="h-4 w-40" />
-          <Skeleton className="h-3.5 w-56" />
-        </div>
-      ) : webhooks.isError && !webhooks.data ? (
-        <InlineErrorRow
-          message={`Couldn't load webhooks. ${errorMessage(webhooks.error)}`}
-          onRetry={() => void webhooks.refetch()}
-        />
-      ) : items.length === 0 && !routineMatchUnavailable ? (
-        <p className="m-0 text-[13px] text-subtle">
-          {isAdmin ? `No webhooks send to ${bot.name}.` : `You have no webhooks for ${bot.name}.`}
-        </p>
-      ) : (
-        <div className="flex flex-col gap-3">
-          {items.length > 0 && (
-            <ul className="m-0 flex list-none flex-col divide-y divide-line p-0">
-              {items.map((endpoint) => (
-                <WebhookRow
-                  key={endpoint.id}
-                  endpoint={endpoint}
-                  botName={bot.name}
-                  routine={endpoint.target.type === "routine" ? botRoutinesById.get(endpoint.target.routineId) : undefined}
-                />
-              ))}
-            </ul>
-          )}
-          {routineMatchUnavailable && (
-            <InlineErrorRow
-              message="Webhooks that run routines couldn't be matched because routines failed to load."
-              onRetry={() => void routines.refetch()}
-            />
-          )}
-        </div>
-      )}
-    </SectionCard>
-  );
-}
-
-function WebhookRow({
-  endpoint,
-  botName,
-  routine,
-}: {
-  endpoint: PublicWebhookEndpoint;
-  botName: string;
-  routine?: Routine;
-}) {
-  const targetLine =
-    endpoint.target.type === "bot"
-      ? `Messages ${botName} directly`
-      : `Runs routine: ${routine?.name ?? endpoint.target.routineId}`;
-
-  return (
-    <li className="py-1 first:pt-0 last:pb-0">
-      <Link to="/webhooks/$endpointId" params={{ endpointId: endpoint.id }} className={cardRowClass}>
-        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="truncate text-[14px] font-medium text-ink">{endpoint.name}</span>
-            {!endpoint.enabled && <Pill tone="idle">paused</Pill>}
-          </div>
-          <span className="truncate text-[12.5px] text-subtle">{targetLine}</span>
-        </div>
-        <Icon.ChevronRight size={16} className="shrink-0 text-subtle" />
-      </Link>
     </li>
   );
 }

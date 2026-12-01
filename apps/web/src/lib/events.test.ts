@@ -45,6 +45,12 @@ describe("applyEventToCache", () => {
     return { client, keys };
   };
 
+  it("webhook.changed refreshes the endpoint and every bot's webhook list", () => {
+    const { client, keys } = setup();
+    applyEventToCache(client, { type: "webhook.changed", endpointId: "hook_bot_1" });
+    expect(keys()).toEqual([qk.webhooks.list, qk.webhooks.detail("hook_bot_1")]);
+  });
+
   it("message.created refetches that conversation's messages", () => {
     const { client, keys } = setup();
     applyEventToCache(client, { type: "message.created", conversationId: "c1", messageId: "m1" });

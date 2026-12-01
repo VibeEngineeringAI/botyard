@@ -5,6 +5,8 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import { fireEvent } from "@testing-library/react";
 import type { Bot, Computer, ConversationListItem, PublicNotificationChannel, PublicUser, PublicWebhookEndpoint, Routine } from "@botyard/core";
+import { applyEventToCache } from "../../lib/events.ts";
+import { DirectPanel } from "../chat/SidePanel.tsx";
 import { ViewerProvider } from "../../lib/viewer.tsx";
 import { qk } from "../../lib/queryKeys.ts";
 import { apiError, mockApi, resetFetch, type Handler } from "../../test/mockApi.ts";
@@ -89,6 +91,7 @@ function baseRoutes(overrides: Record<string, Handler> = {}): Record<string, Han
     "GET /api/conversations": () => ({ items: [atlasChat] }),
     "GET /api/routines": () => ({ items: [] }),
     "GET /api/webhooks": () => ({ items: [] }),
+    "GET /api/memory/bots/bot_atlas": () => ({ items: [], usage: { entries: 0 } }),
     "GET /api/notifications/channels": () => ({ items: [] }),
     "GET /api/bots/bot_atlas/capabilities": () => ({
       skills: [{ itemId: "s1", name: "Web research", description: "" }],
@@ -291,6 +294,37 @@ describe("BotDetails", () => {
     // Member-specific empty wording for routines and webhooks.
     expect(await screen.findByText("You have no routines for Atlas.")).toBeTruthy();
     expect(await screen.findByText("You have no webhooks for Atlas.")).toBeTruthy();
+  });
+
+  it.each([true, false])("shows a newly bot-created webhook after its change event (postToChat=%s)", async postToChat => {
+    const items: PublicWebhookEndpoint[] = [];
+    mockApi(baseRoutes({ "GET /api/webhooks": () => ({ items: [...items] }) }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    renderWithProviders(<BotDetails botId="bot_atlas" />, client, { viewer: testMember });
+    expect(await screen.findByText("You have no webhooks for Atlas.")).toBeTruthy();
+    items.push(webhook({
+      id: "hook_bot_created", name: "Bot-created deploys", createdBy: testMember.id,
+      target: { type: "bot", botId: atlas.id, promptTemplate: "{{payload}}" },
+      postToChat, createdAt: Date.UTC(2026, 10, 30, 12),
+    }));
+    applyEventToCache(client, { type: "webhook.changed", endpointId: "hook_bot_created" });
+    const link = await screen.findByRole("link", { name: /Bot-created deploys/ });
+    expect(link.getAttribute("href")).toBe("/webhooks/hook_bot_created");
+    expect(within(link).getByText("Enabled")).toBeTruthy();
+    expect(within(link).getByText(postToChat ? "Results post to chat" : "Results do not post to chat")).toBeTruthy();
+    expect(within(link).getByText(/^Created /)).toBeTruthy();
+    expect(link.textContent).not.toContain("{{payload}}");
+  });
+
+  it("renders legacy bot-targeted webhooks in the shared panel list without a migration", async () => {
+    mockApi(baseRoutes({ "GET /api/webhooks": () => ({ items: [webhook({
+      id: "hook_bot_legacy", name: "Existing hook",
+      target: { type: "bot", botId: atlas.id, promptTemplate: "private prompt" },
+    })] }) }));
+    renderWithProviders(<DirectPanel bot={{ ...atlas, computer: { ...atlas.computer, enabled: false } }} computerLoading={false} conversationId="c_atlas" />);
+    const link = await screen.findByRole("link", { name: /Existing hook/ });
+    expect(within(link).getByText("Results post to chat")).toBeTruthy();
+    expect(link.textContent).not.toContain("private prompt");
   });
 
   it("lists only this bot's routines and webhooks, including webhooks targeting its routines", async () => {

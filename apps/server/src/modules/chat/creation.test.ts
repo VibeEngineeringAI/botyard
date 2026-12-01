@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { keys, type Viewer } from "@botyard/core";
 import queue from "../queue/index.ts";
 import marketplace from "../marketplace/index.ts";
@@ -52,6 +52,7 @@ it("creates visible owner-scoped automations and keeps webhook secrets out of ch
   const { alice, bot, direct } = await setup();
   const bob = await h.addUser("bob");
   const id = await direct(alice);
+  const publish = vi.spyOn(h.ctx.events, "publish");
   for (const kind of ["routine", "webhook"]) {
     const message = `create a ${kind} "Status": Report status.`;
     const result = (await readChunks(await h.send(id, message, {}, alice))).find(c => c.type === "tool-output-available").output;
@@ -60,15 +61,26 @@ it("creates visible owner-scoped automations and keeps webhook secrets out of ch
     expect(retry).toEqual({ ...result, created: false });
     const { items } = await h.call("GET", kind + "s", undefined, 200, alice);
     expect(items).toHaveLength(1);
+    expect(publish).toHaveBeenCalledWith(kind === "webhook"
+      ? { type: "webhook.changed", endpointId: result.id }
+      : { type: "routine.changed", routineId: result.id });
+    const integrations = await creationTools(h.ctx, bot, alice).list_integrations!.execute!(
+      {}, { toolCallId: "list", messages: [], context: {} },
+    ) as { routines: { id: string }[]; webhooks: { id: string }[] };
+    expect(integrations[kind === "webhook" ? "webhooks" : "routines"]).toContainEqual(expect.objectContaining({ id: result.id }));
     expect(items[0]).toMatchObject({ id: result.id, createdBy: alice.userId, enabled: true });
     expect((await h.call("GET", kind + "s", undefined, 200, bob)).items).toEqual([]);
     if (kind === "routine") {
+      expect(items[0].botId).toBe(bot.id);
       const run = await h.call("POST", `routines/${result.id}/run`, undefined, 202, alice);
       await h.ctx.services.queue!.drain("routines");
       expect((await h.ctx.services.routines!.waitFor(result.id, run.id)).status).toBe("succeeded");
     } else {
       expect(items[0]).toMatchObject({ signature: { scheme: "hmac-sha256" }, target: { type: "bot", botId: bot.id }, hasSecret: true });
       const raw = await h.ctx.docs.get<{ secretEnc: string }>(keys.workspace, keys.hook(result.id));
+      expect(raw!.data).toMatchObject({ createdBy: alice.userId, target: { type: "bot", botId: bot.id } });
+      expect(JSON.stringify(integrations)).not.toContain(raw!.data.secretEnc);
+      expect(JSON.stringify(items)).not.toContain(raw!.data.secretEnc);
       const history = JSON.stringify(await h.messages(id, alice));
       expect(history).not.toContain(raw!.data.secretEnc);
       expect(history).not.toContain(h.ctx.secrets.decrypt(raw!.data.secretEnc));

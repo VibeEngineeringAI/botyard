@@ -1,4 +1,5 @@
-/** Right panel: the bot's computer, capabilities and routines (direct), or members (group). */
+/** Right panel: the bot's computer, capabilities, routines and webhooks (direct), or members (group). */
+import { BotWebhooks } from "../bots/BotWebhooks.tsx";
 import { BotSubtitleLine } from "./BotSubtitle.tsx";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useRef, useState } from "react";
@@ -57,6 +58,9 @@ export function DirectPanel({
       <BotMemoryPanel bot={bot} />
       <Capabilities botId={bot.id} />
       <BotRoutines botId={bot.id} />
+      <PanelSection title="Webhooks" action={<Link to="/webhooks" className="text-[13px]">Manage</Link>}>
+        <BotWebhooks bot={bot} />
+      </PanelSection>
     </div>
   );
 

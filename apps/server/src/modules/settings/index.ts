@@ -103,6 +103,7 @@ export function accessCacheFor(ctx: AppContext): AccessCache {
   accessCaches.set(ctx, created);
   const unsubscribe = ctx.events.subscribe((event) => {
     if (event.type === "conversation.changed" && !event.messageOnly) created.invalidate(`conv:${event.conversationId}`);
+    else if (event.type === "webhook.changed") created.invalidate(`doc:${keys.hook(event.endpointId)}`);
     else if (event.type === "routine.changed") created.invalidate(`doc:${keys.routine(event.routineId)}`);
   });
   ctx.onShutdown(() => void unsubscribe(), "signal");
@@ -135,7 +136,7 @@ export function eventFilter(ctx: AppContext, viewer: Viewer): (event: WorkspaceE
   return async (event) => {
     if (viewer.role !== "admin" && ADMIN_EVENT_TYPES.includes(event.type)) return false;
     if (event.type === "routine.changed" || event.type === "routine.run") return safely(() => ownedBy(keys.routine(event.routineId)));
-    if (event.type === "webhook.delivery") return safely(() => ownedBy(keys.hook(event.endpointId)));
+    if (event.type === "webhook.changed" || event.type === "webhook.delivery") return safely(() => ownedBy(keys.hook(event.endpointId)));
     if (event.type === "inbox.read") return event.userId === viewer.userId;
     // Pending approval updates are strictly scoped to the authorized userIds AND live conversation visibility.
     if (event.type === "approval.changed") {
