@@ -45,6 +45,12 @@ carried in the content (`data:`/`blob:`) or come from the app's own origin (`src
 `<SafeImage>`); anything else is a link that names its host. The build adds a CSP meta tag (`csp.ts`; see
 `docs/security/client-headers.md` for what it allows and the headers a deployment must add).
 
+**Bot activity.** A chat leaves out how a bot got to its answer (commands, file reads, MCP and other tool calls,
+reasoning) unless the device turns off Settings → This device → "Hide bot activity in chats" (`src/lib/botActivity.ts`,
+localStorage). `isActivity` in `features/chat/tools.ts` decides what counts: never a call that needed approval, a
+question with choices, a page, image or file the bot shows, or a link to something it made. While a hidden call runs
+the answer says "Working…"; an answer that was only work says so.
+
 **Roles.** `useViewer()` (`src/lib/viewer.tsx`) gives `{ user, isAdmin, mayManage(createdBy) }`. Nav entries with `adminOnly: true`
 (`src/app/nav.ts`) are hidden from members in the rail, tab bar and More; wrap admin pages in `<RequireAdmin>`,
 which sends members to Chats. Members get reduced data from the server (no models, providers, tokens or routing);

@@ -8,13 +8,14 @@ import { clickableUrl } from "../../lib/remoteMedia.ts";
 import { BotAvatar, Button, Drawer, Icon, IconButton, Menu, SafeImage, Spinner, useToast, UserAvatar } from "../../ui/index.ts";
 import { ImageActions } from "../../ui/ImageActions.tsx";
 import { inlineImageSrc } from "../../lib/remoteMedia.ts";
+import { useHideBotActivity } from "../../lib/botActivity.ts";
 import { ChatImageActions, ImageInsideLink } from "../../ui/SafeImage.tsx";
 import { DetailKey, useDetailOpen } from "./detailState.ts";
 import { ApprovalAnchor } from "./ApprovalAnchor.tsx";
 import { ApprovalCard } from "./ApprovalCard.tsx";
 import { answerModel } from "./modelInfo.ts";
 import { ToolCall, type ToolContext } from "./ToolCall.tsx";
-import { botyardDataPart, isToolPart, toToolView, type ToolView } from "./tools.ts";
+import { botyardDataPart, isActivity, isToolPart, toToolView, type ToolView } from "./tools.ts";
 import { UnavailableContent, unavailableReason } from "./unavailable.tsx";
 import { messageText, type ChatMessage, type ChatPart, type ResolvedAuthor } from "./types.ts";
 
@@ -248,6 +249,11 @@ function BotMessage({ message, bot, bots, conversationId, computerName, streamin
   const ctx: ToolContext = { bot, computerName, bots, conversationId, ...(approvalsBlocked ? { approvalsBlocked } : {}) };
   const lastIndex = message.parts.length - 1;
   const lastPart = message.parts[lastIndex];
+  const hideActivity = useHideBotActivity();
+  const leftOut = (part: ChatPart) => hideActivity && isActivityPart(part);
+  // With the bot's working left out, an answer that is nothing else would be a name over an empty space.
+  const onlyActivity = hideActivity && !streaming && !message.metadata?.incomplete
+    && message.parts.some(isActivityPart) && message.parts.every((part) => isActivityPart(part) || showsNothing(part));
   let reasoningIndex = 0;
   const role = showRole ? bot?.role : undefined;
   const modelDetail = model && (
@@ -291,6 +297,7 @@ function BotMessage({ message, bot, bots, conversationId, computerName, streamin
         {message.parts.map((p, i) => {
           const partId = p.type === "reasoning" ? `reasoning-${reasoningIndex++}` : partKey(p, i);
           const key = `botyard.chat.detail.${JSON.stringify([detailRow, partId])}`;
+          if (leftOut(p)) return null;
           return (
             <DetailKey key={key} value={key}>
               {unavailableReason(p) ? (
@@ -301,7 +308,10 @@ function BotMessage({ message, bot, bots, conversationId, computerName, streamin
             </DetailKey>
           );
         })}
-        {showThinking && streaming && (!lastPart || showsNothing(lastPart)) && <Thinking />}
+        {showThinking && streaming && (!lastPart || showsNothing(lastPart) || leftOut(lastPart)) && (
+          <Thinking label={lastPart && isToolPart(lastPart) ? "Working" : "Thinking"} />
+        )}
+        {onlyActivity && <p className="m-0 text-[13px] text-subtle">Worked without writing a reply.</p>}
         {message.metadata?.incomplete && !streaming && !message.parts.some((p) => p.type === "data-botyard-status") && (
           <IncompleteMarker reason="error" />
         )}
@@ -399,6 +409,13 @@ function showsNothing(part: ChatPart): boolean {
   if (part.type === "data-webhook-run") return !webhookRunId(part);
   if (part.type === "file" || part.type === "source-url" || part.type === "data-botyard-status" || part.type === "data-botyard-note" || unavailableReason(part)) return false;
   return !isToolPart(part);
+}
+
+/** The bot's working: reasoning, and tool calls that are neither shown for their result nor asked about. */
+function isActivityPart(part: ChatPart): boolean {
+  if (part.type === "reasoning") return !!part.text.trim();
+  const view = toToolView(part);
+  return !!view && isActivity(view);
 }
 
 /** The run behind a webhook report (see the server's webhooks/chat-result.ts). */
