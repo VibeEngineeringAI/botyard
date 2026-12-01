@@ -142,9 +142,11 @@ function UserMessage({ message, mentionNames = [], onTogglePin, personName }: Me
         )}
         {message.parts.map((p, i) =>
           p.type === "text" ? (
-            <div key={i} className="whitespace-pre-wrap break-words rounded-panel border border-line bg-surface px-3.5 py-2.5">
-              <Mentions text={p.text} names={mentionNames} />
-            </div>
+            p.text.trim() ? (
+              <div key={i} className="whitespace-pre-wrap break-words rounded-panel border border-line bg-surface px-3.5 py-2.5">
+                <Mentions text={p.text} names={mentionNames} />
+              </div>
+            ) : null
           ) : p.type === "file" ? (
             <FileCard key={i} part={p} />
           ) : unavailableReason(p) ? (
@@ -172,9 +174,11 @@ function OtherPersonMessage({ message, mentionNames = [], onTogglePin, personNam
         </div>
         {message.parts.map((p, i) =>
           p.type === "text" ? (
-            <div key={i} className="self-start whitespace-pre-wrap break-words rounded-panel border border-line bg-surface px-3.5 py-2.5">
-              <Mentions text={p.text} names={mentionNames} />
-            </div>
+            p.text.trim() ? (
+              <div key={i} className="self-start whitespace-pre-wrap break-words rounded-panel border border-line bg-surface px-3.5 py-2.5">
+                <Mentions text={p.text} names={mentionNames} />
+              </div>
+            ) : null
           ) : p.type === "file" ? (
             <FileCard key={i} part={p} />
           ) : unavailableReason(p) ? (

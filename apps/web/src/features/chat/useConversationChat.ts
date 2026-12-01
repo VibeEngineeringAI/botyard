@@ -273,8 +273,9 @@ export function useConversationChat(conversationId: string) {
       const body: Record<string, unknown> = {};
       if (mentions.length) body.mentions = mentions;
       if (useComputer !== undefined) body.useComputer = useComputer;
-      // Attachments first, then the text: the order `sendMessage({ text, files })` uses.
-      const message: ChatMessage = { id: generateId(), role: "user", parts: [...(files ?? []), { type: "text", text }], metadata: { author: { type: "user" }, createdAt: Date.now() } };
+      // Attachments first, then the text (when present): the order `sendMessage({ text, files })` uses.
+      const parts: ChatMessage["parts"] = [...(files ?? []), ...(text ? [{ type: "text" as const, text }] : [])];
+      const message: ChatMessage = { id: generateId(), role: "user", parts, metadata: { author: { type: "user" }, createdAt: Date.now() } };
       lastSend.current = { message, body };
       void chatRef.current.sendMessage(message, { body });
     },

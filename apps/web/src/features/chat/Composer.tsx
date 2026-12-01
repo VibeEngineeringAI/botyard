@@ -231,8 +231,8 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
   const hasComputer = !!bot?.computer.enabled;
   const steering = (answering?.length ?? 0) > 0;
   // A bot that is answering takes the message into its turn, so sending is never held back for it.
-  // The server needs words with every message, attachments or not.
-  const canSend = text.trim().length > 0 && reading === 0 && !disabled && (steering || !busy);
+  // Either words or at least one attachment is enough to send.
+  const canSend = (text.trim().length > 0 || attachments.length > 0) && reading === 0 && !disabled && (steering || !busy);
   const mentionsNow = useMemo(() => (steering && group ? findMentions(text, mentionable) : []), [steering, group, text, mentionable]);
   // Direct chats: picked bots whose @Name is still in the text. Matched against every bot, so a pick
   // edited into a longer name ("@Ops" to "@Ops Lead") no longer counts.
@@ -360,7 +360,7 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
     </>
   );
   const placeholder = attachments.length
-    ? "Add a message to send with it"
+    ? "Add a message, or send as is"
     : mentionable.length && roomy
       ? group
         ? `Message ${targetName} — type @ to mention a bot`

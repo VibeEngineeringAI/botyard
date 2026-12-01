@@ -365,10 +365,7 @@ describe("Composer attachments", () => {
     expect(screen.getByRole("button", { name: "Attach files" })).toBeTruthy();
     await userEvent.upload(input, textFile("notes.md", "# Plan", ""));
     expect(await screen.findByText("notes.md")).toBeTruthy();
-    expect((screen.getByLabelText("Message Atlas") as HTMLTextAreaElement).placeholder).toBe("Add a message to send with it");
-    // Words are required: the server refuses a message with only a file.
-    await userEvent.type(screen.getByLabelText("Message Atlas"), "{Enter}");
-    expect(onSend).not.toHaveBeenCalled();
+    expect((screen.getByLabelText("Message Atlas") as HTMLTextAreaElement).placeholder).toBe("Add a message, or send as is");
     await userEvent.type(screen.getByLabelText("Message Atlas"), "read this{Enter}");
     expect(onSend).toHaveBeenCalledWith({
       text: "read this",
@@ -377,6 +374,37 @@ describe("Composer attachments", () => {
       files: [{ type: "file", mediaType: "text/plain", filename: "notes.md", url: `data:text/plain;base64,${btoa("# Plan")}` }],
     });
     expect(screen.queryByText("notes.md")).toBeNull();
+  });
+
+  it("sends an image without text via the Send button or Enter", async () => {
+    const onSend = vi.fn();
+    render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={onSend} onStop={vi.fn()} />);
+    const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const sendButton = () => screen.getByRole<HTMLButtonElement>("button", { name: "Send" });
+    expect(sendButton().disabled).toBe(true);
+
+    const png = new File([new Uint8Array([137, 80, 78, 71])], "shot.png", { type: "image/png" });
+    await userEvent.upload(input, png);
+    expect(await screen.findByText("shot.png")).toBeTruthy();
+    expect(sendButton().disabled).toBe(false);
+
+    await userEvent.click(sendButton());
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend).toHaveBeenLastCalledWith({
+      text: "",
+      mentions: [],
+      useComputer: true,
+      files: [{ type: "file", mediaType: "image/png", filename: "shot.png", url: expect.stringMatching(/^data:image\/png;base64,/) }],
+    });
+    expect(screen.queryByText("shot.png")).toBeNull();
+    expect(sendButton().disabled).toBe(true);
+
+    // Pressing Enter in an empty textarea with an image attached also sends.
+    await userEvent.upload(input, png);
+    expect(await screen.findByText("shot.png")).toBeTruthy();
+    await userEvent.type(screen.getByLabelText("Message Atlas"), "{Enter}");
+    expect(onSend).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText("shot.png")).toBeNull();
   });
 
   it("removes an attachment before sending", async () => {

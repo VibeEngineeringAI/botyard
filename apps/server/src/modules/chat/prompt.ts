@@ -447,7 +447,10 @@ export function transcriptFor(bot: Bot, messages: Message[], names: Map<string, 
       if (text) out.push({ id: message.id, role: "user", parts: [{ type: "text", text: `${names.get(author.botId) ?? "Another bot"}: ${text}` }] });
       continue;
     }
-    const parts = message.parts.filter((part) => part.type === "text" || part.type === "file").map(linkedFileAsNote).map(textFileAsText);
+    const parts = message.parts
+      .filter((part) => (part.type === "text" && typeof part.text === "string" && part.text.trim().length > 0) || part.type === "file")
+      .map(linkedFileAsNote)
+      .map(textFileAsText);
     if (parts.length) out.push({ id: message.id, role: "user", parts: [{ type: "text", text: stamp }, ...parts] as UIMessage["parts"] });
   }
   return out;

@@ -72,9 +72,9 @@ does every bot that works on the message for it — a bot picked with @ in a dir
 `data-botyard-handoff`, so it holds whichever turn passes the message on; picks stored before have none and follow
 that turn), a bot the chat's bot asks with `message_bot`, and bots those ask in turn. Routines and webhooks are not
 affected: they run with the bot's computer as before.
-User message `parts` may contain `{ type: "text", text }` (required: at least one non-empty text part)
-and `{ type: "file", mediaType, url, filename? }` parts (whole message ≤ ~150 KB for now, else `413 too_large`;
-other part types are dropped). A file part's `url` must be a `data:` URL (the file itself, inside the message); any
+User message `parts` may contain `{ type: "text", text }` and `{ type: "file", mediaType, url, filename? }` parts
+(required: at least one non-empty text part or attachment; whole message ≤ ~150 KB for now, else `413 too_large`;
+other part types and blank text parts are dropped). A file part's `url` must be a `data:` URL (the file itself, inside the message); any
 link (`https:` too) answers `400 invalid_attachment`, and so do more than 10 files in one message. The server never
 fetches a link for a model: a link stored by an earlier version reaches the model as a note naming it. Clients should
 still not load remote attachments automatically: show a link or ask first. **The server stores the user message under its own time-ordered id**. Each stored user message includes a server-generated

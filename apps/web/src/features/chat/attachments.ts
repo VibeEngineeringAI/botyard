@@ -16,7 +16,7 @@ export const MAX_ATTACHMENTS = 10;
  * plus room for the message id. Text in other scripts takes several bytes a character.
  */
 export function messageBytes(text: string, files: readonly FileUIPart[]): number {
-  return new TextEncoder().encode(JSON.stringify([{ type: "text", text }, ...files])).length + 64;
+  return new TextEncoder().encode(JSON.stringify([...(text ? [{ type: "text", text }] : []), ...files])).length + 64;
 }
 
 /** Longest side of an image after it is made smaller to fit. Enough for a model to read a screenshot. */

@@ -546,6 +546,24 @@ it("offers image actions for attachments and linked markdown images", async () =
   expect(screen.getAllByRole("button", { name: "Download" })).toHaveLength(2);
 });
 
+it("renders an image-only user message without an empty text bubble", async () => {
+  const imageOnly: ChatMessage = {
+    id: "m_img",
+    role: "user",
+    parts: [{ type: "text", text: "" }, { type: "file", mediaType: "image/png", filename: "photo.png", url: PIXEL }],
+    metadata: { author: { type: "user" }, createdAt: Date.UTC(2026, 10, 25, 10, 42) },
+  };
+  const mine = show(imageOnly, { author: { type: "user" } });
+  expect(await screen.findByRole("img", { name: "photo.png" })).toBeTruthy();
+  expect(mine.container.querySelector(".whitespace-pre-wrap")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Actions for your message" })).toBeNull();
+  mine.unmount();
+
+  const theirs = show(imageOnly, { author: { type: "user" }, personName: "Sam" });
+  expect(await screen.findByRole("img", { name: "photo.png" })).toBeTruthy();
+  expect(theirs.container.querySelector(".whitespace-pre-wrap")).toBeNull();
+});
+
 it("confirms external markdown links in bot replies and handoff notes before opening them", async () => {
   const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
   try {

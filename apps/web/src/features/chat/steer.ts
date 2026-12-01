@@ -177,9 +177,9 @@ export function pruneOutbox(outbox: Outgoing[], history: ChatMessage[]): Outgoin
  * answer 202 even if the turn has just ended (it then starts one itself), so
  * this never has a stream to read.
  */
-/** The parts of a message as the composer sends it: the text, then any attachments. */
+/** The parts of a message as the composer sends it: the text (when present), then any attachments. */
 export function outgoingParts(entry: Pick<Outgoing, "text" | "files">): ChatMessage["parts"] {
-  return [{ type: "text", text: entry.text }, ...(entry.files ?? [])];
+  return [...(entry.text ? [{ type: "text" as const, text: entry.text }] : []), ...(entry.files ?? [])];
 }
 
 export async function sendWhileBusy(conversationId: string, entry: Pick<Outgoing, "clientId" | "text" | "files" | "mentions" | "useComputer" | "whenBusy">): Promise<Message> {
