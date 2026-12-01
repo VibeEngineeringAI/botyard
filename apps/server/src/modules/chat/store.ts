@@ -318,7 +318,7 @@ async function commitChange(ctx: AppContext, id: string, change: ConversationCha
             increment = { id: saved.id, authorId: saved.author.type === "user" ? saved.userId : undefined, readers: marker.data.readers };
             ops.push({ type: "put", sk: receipt, data: {}, condition: "absent" });
             if (marker.data.touch !== false && saved.createdAt >= (current.lastMessageAt ?? 0)) {
-              const summary = preview(messageText(saved));
+              const summary = messagePreview(saved);
               current = { ...current, lastMessageAt: saved.createdAt, ...(summary && { lastMessagePreview: summary }) };
             }
             // The stored copy is current: an answered request no longer asks.
@@ -580,6 +580,22 @@ export function preview(text: string): string {
   return flat.length > 200 ? `${flat.slice(0, 199)}…` : flat;
 }
 
+/** One-line preview for a message: its text, or a short label when it carries only attachments. */
+export function messagePreview(message: Pick<Message, "parts">): string {
+  const text = preview(messageText(message));
+  if (text) return text;
+  const files = message.parts.filter((part) => part.type === "file");
+  if (!files.length) return "";
+  if (files.every((part) => typeof part.mediaType === "string" && part.mediaType.startsWith("image/"))) {
+    return files.length === 1 ? "Image" : `${files.length} images`;
+  }
+  if (files.length === 1) {
+    const name = typeof files[0]!.filename === "string" ? preview(files[0]!.filename) : "";
+    return name || "Attachment";
+  }
+  return `${files.length} attachments`;
+}
+
 /** Keeps appends ordered even if the previous writer's clock was ahead. */
 export async function nextMessageId(ctx: AppContext, lock: TurnLock | string, proposed = newId("msg", ctx.now())): Promise<string> {
   const conversationId = typeof lock === "string" ? lock : lock.conversationId;
@@ -657,7 +673,7 @@ export async function recordMessage(ctx: AppContext, message: Message, options: 
   const resolving = replacedApproval && !pending;
   const approval = resolving ? await newestApproval(ctx, message.conversationId) : pending;
   const touch = options.touch !== false;
-  const text = messageText(message);
+  const summary = messagePreview(message);
   await changeConversation(ctx, message.conversationId, current => {
     const next = { ...current };
     if (approval) {
@@ -667,7 +683,7 @@ export async function recordMessage(ctx: AppContext, message: Message, options: 
     }
     if (touch) {
       next.lastMessageAt = Math.max(current.lastMessageAt ?? 0, message.createdAt);
-      if (text && message.createdAt >= (current.lastMessageAt ?? 0)) next.lastMessagePreview = preview(text);
+      if (summary && message.createdAt >= (current.lastMessageAt ?? 0)) next.lastMessagePreview = summary;
       if (!options.updated) next.review = { ...current.review, pending: (current.review?.pending ?? 0) + 1 };
       next.updatedAt = ctx.now();
     }

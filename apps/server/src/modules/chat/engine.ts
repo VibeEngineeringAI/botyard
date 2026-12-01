@@ -2001,6 +2001,7 @@ export class ChatEngine {
 
   /** Gives an untitled direct or group conversation a short title after its first exchange. */
   async titleIfNeeded(conversationId: string, bot: Bot, userText: string, userId?: string): Promise<void> {
+    if (!userText.trim()) return;
     const conversation = await getConversation(this.ctx, conversationId);
     if (!conversation || conversation.title || (conversation.kind !== "direct" && conversation.kind !== "group")) return;
     let title = heuristicTitle(userText);

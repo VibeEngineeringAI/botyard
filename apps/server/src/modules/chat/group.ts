@@ -73,7 +73,7 @@ export async function chooseResponders(
   const named = mentionedBots(text, members);
   if (named.length) return named;
   const first = members[0]!;
-  if (members.length === 1) return [first];
+  if (members.length === 1 || !text.trim()) return [first];
   if (await engine.lightIsDemo(first, "route")) return [keywordPick(text, members)];
   const roster = members.map((bot) => `- ${bot.name}${bot.role ? `: ${bot.role}` : ""}`).join("\n");
   const answer = await engine.lightText(

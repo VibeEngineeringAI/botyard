@@ -1144,10 +1144,13 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         if (conversation.kind !== "direct" && conversation.kind !== "group") {
           throw new HttpError(400, "read_only", "This conversation is between bots or from a run; it cannot be replied to.");
         }
-        const sent = body.message.parts.filter((part) => part.type === "text" || part.type === "file");
+        const sent = body.message.parts.filter(
+          (part) => (part.type === "text" && typeof part.text === "string" && part.text.trim().length > 0) || part.type === "file",
+        );
         checkAttachments(sent);
         const text = messageText({ parts: sent });
-        if (!text) throw new HttpError(400, "invalid_request", "The message has no text.");
+        const hasFiles = sent.some((part) => part.type === "file");
+        if (!text && !hasFiles) throw new HttpError(400, "invalid_request", "The message has no text or attachments.");
         if (Buffer.byteLength(JSON.stringify(sent)) + Buffer.byteLength(JSON.stringify(body.message.id)) > MAX_USER_MESSAGE_CHARS) throw new HttpError(413, "too_large", "The message is too large. Attachments over about 150 KB are not supported yet.");
         const members = await membersOf(ctx, conversation);
         if (members.length === 0) throw await noOneAnswers(ctx, conversation);
@@ -1321,15 +1324,17 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           handedOff = true;
           engine.track(async () => {
             let stopped = false;
+            let replyText = "";
             try {
               const outcome = await turn.done;
               stopped = outcome.aborted;
+              replyText = outcome.text;
               if (conversation.kind === "group" && !outcome.aborted) await followUps(conversation.id, queue, 1, useComputer, lock, { bot: first, outcome }, viewer);
             } finally {
               await settle(conversation.id, lock, stopped);
             }
             // Titling is a model call and needs no lock; holding it here would refuse the user's next message.
-            if (!conversation.title) await engine.titleIfNeeded(conversation.id, first, text, viewer.userId);
+            if (!conversation.title) await engine.titleIfNeeded(conversation.id, first, text || replyText, viewer.userId);
           });
           // Comment lines keep an idle connection open while a tool runs; the client's stream parser skips them.
           return createUIMessageStreamResponse({ stream: turn.stream, keepAliveMs: engine.options.keepAliveMs });

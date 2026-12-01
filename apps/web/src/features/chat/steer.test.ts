@@ -132,6 +132,20 @@ describe("sending while a bot is answering", () => {
     expect(sent).toEqual({ id: "conv_1", message: { id: "c1", role: "user", parts: [{ type: "text", text: "I meant Texas" }] }, mentions: ["b_atlas"], useComputer: false, whenBusy: "queue", detached: true });
   });
 
+  it("omits an empty text part when sending an attachment-only message while busy", async () => {
+    const image = { type: "file" as const, mediaType: "image/png", filename: "shot.png", url: "data:image/png;base64,iVBORw0KGgo=" };
+    let sent: any;
+    setFetch((async (_url: RequestInfo | URL, init?: RequestInit) => {
+      sent = JSON.parse(String(init?.body));
+      return new Response(
+        JSON.stringify({ waiting: { ...waitingMessage("wait_img", "c_img", ""), parts: [image, { type: "data-botyard-client-id", data: "c_img" }, { type: "data-botyard-waiting", data: { mode: "steer", addressed: [] } }] } }),
+        { status: 202, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch);
+    await sendWhileBusy("conv_1", { clientId: "c_img", text: "", files: [image], mentions: [], whenBusy: "steer" });
+    expect(sent.message.parts).toEqual([image]);
+  });
+
   it("turns a refusal into its sentence", async () => {
     setFetch((async () => new Response(JSON.stringify({ error: { code: "budget_exceeded", message: "Atlas cannot answer more today." } }), { status: 429 })) as typeof fetch);
     await expect(sendWhileBusy("conv_1", { clientId: "c1", text: "x", mentions: [], whenBusy: "steer" })).rejects.toThrow("Atlas cannot answer more today.");

@@ -4,6 +4,7 @@ import type { ModelRef } from "@botyard/core";
 import { promptJson } from "./attachmentCost.ts";
 import { fitHistory, textFileAsText } from "./prompt.ts";
 import { estimateTokens, type LanguageModelV4 } from "./router.ts";
+import { messagePreview } from "./store.ts";
 import { readChunks, scripted, startHarness, streamedText, type Harness } from "./test-helpers.ts";
 
 const base64 = (text: string) => Buffer.from(text, "utf8").toString("base64");
@@ -70,6 +71,52 @@ describe("a chat with attachments", () => {
     const second = eye.doStreamCalls[1]!.prompt;
     expect(second.some((m) => Array.isArray(m.content) && m.content.some((p) => p.type === "file"))).toBe(true);
     expect(JSON.stringify(second)).not.toContain("left out to fit");
+  });
+
+  it("accepts an image-only message without text, strips blank text parts, and routes group chats cleanly", async () => {
+    const eye = scripted([{ text: "That's a snowy egret." }, { text: "Looks like dusk." }, { text: "Group reply." }]);
+    h = await startHarness({ resolveModel: (_p: unknown, ref: ModelRef) => (ref.model === "eye" ? eye : undefined) as LanguageModelV4 | undefined });
+    const atlas = await h.addBot("Atlas", { routing: { primary: { provider: "prv_demo", model: "eye" }, fallbacks: [] } });
+    const juno = await h.addBot("Juno", { routing: { primary: { provider: "prv_demo", model: "eye" }, fallbacks: [] } });
+    const { id } = await h.call("POST", "conversations", { kind: "direct", botIds: [atlas.id] }, 201);
+    const photo = { type: "file", mediaType: "image/png", filename: "egret.png", url: "data:image/png;base64,iVBORw0KGgo=" };
+
+    // Image only (no text part at all).
+    const first = await h.send(id, "", { message: { id: "m_img_only", role: "user", parts: [photo] } });
+    expect(first.status, await first.clone().text()).toBe(200);
+    expect(streamedText(await readChunks(first))).toBe("That's a snowy egret.");
+    const firstPromptParts = eye.doStreamCalls[0]!.prompt.at(-1)!.content as { type: string; text?: string; mediaType?: string }[];
+    expect(firstPromptParts.map((p) => p.type)).toEqual(["text", "file"]);
+
+    // Image with whitespace-only text part: blank text part is dropped before storing and sending to the model.
+    const second = await h.send(id, "", { message: { id: "m_img_blank", role: "user", parts: [{ type: "text", text: "   " }, photo] } });
+    expect(second.status, await second.clone().text()).toBe(200);
+    expect(streamedText(await readChunks(second))).toBe("Looks like dusk.");
+    const secondPromptParts = eye.doStreamCalls[1]!.prompt.at(-1)!.content as { type: string; text?: string; mediaType?: string }[];
+    expect(secondPromptParts.map((p) => p.type)).toEqual(["text", "file"]);
+
+    const stored = (await h.messages(id)).filter((m) => m.role === "user");
+    expect(stored).toHaveLength(2);
+    for (const msg of stored) {
+      expect(msg.parts.some((p) => p.type === "text")).toBe(false);
+      expect(msg.parts.some((p) => p.type === "file")).toBe(true);
+    }
+
+    // Group chat with multiple bots: image-only message picks the first bot without calling a router model.
+    const group = await h.call("POST", "conversations", { kind: "group", title: "Birds", botIds: [atlas.id, juno.id] }, 201);
+    const groupRes = await h.send(group.id, "", { message: { id: "m_group_img", role: "user", parts: [photo] } });
+    expect(groupRes.status, await groupRes.clone().text()).toBe(200);
+    expect(streamedText(await readChunks(groupRes))).toBe("Group reply.");
+  });
+
+  it("summarizes attachment-only messages for conversation previews", () => {
+    const img = { type: "file", mediaType: "image/png", filename: "shot.png", url: "data:image/png;base64,iVBORw0KGgo=" };
+    const pdf = { type: "file", mediaType: "application/pdf", filename: "report.pdf", url: "data:application/pdf;base64,JVBERi0=" };
+    expect(messagePreview({ parts: [img] })).toBe("Image");
+    expect(messagePreview({ parts: [img, img] })).toBe("2 images");
+    expect(messagePreview({ parts: [pdf] })).toBe("report.pdf");
+    expect(messagePreview({ parts: [img, pdf] })).toBe("2 attachments");
+    expect(messagePreview({ parts: [{ type: "text", text: "Look at this" }, img] })).toBe("Look at this");
   });
 });
 
