@@ -150,6 +150,10 @@ describe("VoiceCallPanel & useVoiceCall", () => {
     );
 
     await waitFor(() => expect(screen.getByText(/Heard you say "Summarize my tasks"/)).toBeTruthy());
+    // The reply is spoken to its end (its whole transcript is saved) before the person hangs up.
+    await waitFor(() =>
+      expect(server.writes().some((w) => /^Heard you say .+ conversation\.$/.test((w.body as { text?: string } | undefined)?.text ?? ""))).toBe(true),
+    );
 
     // Hang up ends the session and closes the panel
     await userEvent.click(screen.getByRole("button", { name: "End call" }));
@@ -161,6 +165,80 @@ describe("VoiceCallPanel & useVoiceCall", () => {
       ).toBe(true),
     );
     expect(onClose).toHaveBeenCalledTimes(1);
+    // The bot had answered by voice: nothing is handed to the text chat.
+    expect(server.writes().some((w) => w.path.endsWith("/answer"))).toBe(false);
+  });
+
+  describe("hanging up before the bot answered", () => {
+    const status: VoiceStatus = { available: true, transport: "mock", voice: "demo", voices: ["demo"] };
+    const session: VoiceSessionResponse = {
+      sessionId: "vs_demo_2",
+      conversationId: "c_atlas",
+      botId: "b_atlas",
+      botName: "Atlas",
+      voice: "demo",
+      expiresAt: Date.now() + 60_000,
+      tools: [],
+      connection: { protocol: "mock", greeting: "Hello from Atlas voice!", botName: "Atlas" },
+    };
+    const sessionPath = "/api/conversations/c_atlas/voice/sessions/vs_demo_2";
+    const serve = () =>
+      mockApi({
+        "GET /api/conversations/:id/voice/status": () => status,
+        "POST /api/conversations/:id/voice/sessions": () => session,
+        "POST /api/conversations/:id/voice/sessions/:sid/transcript": (body) => {
+          const b = body as { role: "user" | "assistant"; text: string; turnId: string };
+          return {
+            duplicate: false,
+            message: {
+              id: `m_${b.turnId}`, conversationId: "c_atlas", role: b.role, author: b.role === "user" ? { type: "user" } : { type: "bot", botId: "b_atlas" },
+              parts: [{ type: "text", text: b.text }], meta: { voice: true }, createdAt: Date.now(),
+            } satisfies Message,
+          };
+        },
+        "POST /api/conversations/:id/voice/sessions/:sid/answer": () => ({ started: true }),
+        "DELETE /api/conversations/:id/voice/sessions/:sid": () => ({ ok: true }),
+        "GET /api/conversations/:id/messages": () => ({ items: [] }),
+      });
+    /** Starts the demo call and says something, without waiting for the bot's reply. */
+    const speak = async (text: string) => {
+      await userEvent.click(await screen.findByRole("button", { name: "Start call" }));
+      await waitFor(() => expect(screen.getByText("Listening")).toBeTruthy());
+      await userEvent.type(screen.getByRole("textbox", { name: "Simulate speaking" }), text);
+      await userEvent.click(screen.getByRole("button", { name: "Speak" }));
+    };
+    const voiceWrites = (server: ReturnType<typeof serve>) =>
+      server.writes().filter((w) => w.path.startsWith(sessionPath)).map((w) => {
+        const body = w.body as { role?: string; text?: string; turnId?: string } | undefined;
+        return `${w.method} ${w.path.slice(sessionPath.length) || "/"}${body?.role ? ` ${body.role}` : ""}`;
+      });
+
+    it("saves what the person said, has the bot answer it in the chat, then ends the call", async () => {
+      const server = serve();
+      const onClose = vi.fn();
+      renderWithProviders(<Harness onClose={onClose} />);
+      await speak("Book the flight to Lisbon");
+      await userEvent.click(screen.getByRole("button", { name: "End call" }));
+
+      // The call is off the screen at once.
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText("Thinking…")).toBeNull();
+      await waitFor(() => expect(voiceWrites(server).at(-1)).toBe("DELETE /"));
+      // Greeting, the person's turn, the hand-over, the end: the demo's spoken reply never came.
+      expect(voiceWrites(server)).toEqual(["POST /transcript assistant", "POST /transcript user", "POST /answer", "DELETE /"]);
+      const said = server.writes().find((w) => (w.body as { role?: string } | undefined)?.role === "user")!.body as { turnId: string; text: string };
+      expect(said.text).toBe("Book the flight to Lisbon");
+      expect(server.writes().find((w) => w.path.endsWith("/answer"))!.body).toEqual({ turnId: said.turnId });
+    });
+
+    it("does the same when the person leaves the conversation instead of pressing End call", async () => {
+      const server = serve();
+      const view = renderWithProviders(<Harness />);
+      await speak("Remind me at nine");
+      view.unmount();
+      await waitFor(() => expect(voiceWrites(server).at(-1)).toBe("DELETE /"));
+      expect(voiceWrites(server)).toEqual(["POST /transcript assistant", "POST /transcript user", "POST /answer", "DELETE /"]);
+    });
   });
 
   it("shows a plain-sentence notice when voice is unavailable, hides Start call, and offers Configure providers for admins", async () => {

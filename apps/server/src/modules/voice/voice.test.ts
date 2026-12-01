@@ -432,6 +432,135 @@ describe("transcripts", () => {
   });
 });
 
+describe("hanging up before the bot answered", () => {
+  const texts = (messages: Message[]) => messages.map((m) => [m.role, m.meta.voice ?? false, String(m.parts.find((part) => part.type === "text")?.text ?? "")]);
+
+  it("has the bot answer the spoken turn in the text chat, once", async () => {
+    const { h } = await harness();
+    const alice = await h.addUser("alice");
+    const atlas = await h.addBot("Atlas");
+    const id = await directChat(h, atlas, alice);
+    const session = await h.call("POST", `${base(id)}/sessions`, {}, 201, alice);
+    const path = `${base(id)}/sessions/${session.sessionId}`;
+    await h.call("POST", `${path}/transcript`, { turnId: "u1", role: "user", text: "Plan a trip to Lisbon." }, 200, alice);
+    h.events.length = 0;
+
+    expect(await h.call("POST", `${path}/answer`, { turnId: "u1" }, 200, alice)).toEqual({ started: true });
+    await h.idle();
+    const history = texts(await h.messages(id, alice));
+    expect(history).toHaveLength(2);
+    expect(history[0]).toEqual(["user", true, "Plan a trip to Lisbon."]);
+    // An ordinary answer of the text chat: not a voice message, and about what was said.
+    expect(history[1]!.slice(0, 2)).toEqual(["assistant", false]);
+    expect(history[1]![2]).toContain("Plan a trip to Lisbon.");
+    expect(h.events.filter((e) => e.type === "bot.working").map((e) => (e as { active: boolean }).active)).toEqual([true, false]);
+
+    // Asked again (a retry after a lost response): it has its answer.
+    expect(await h.call("POST", `${path}/answer`, { turnId: "u1" }, 200, alice)).toEqual({ started: false });
+    await h.idle();
+    expect(await h.messages(id, alice)).toHaveLength(2);
+    // The call can still be ended afterwards.
+    expect(await h.call("DELETE", path, undefined, 200, alice)).toEqual({ ok: true });
+  });
+
+  it("starts one turn when asked twice at the same time", async () => {
+    const { h } = await harness();
+    const atlas = await h.addBot("Atlas");
+    const id = await directChat(h, atlas);
+    const session = await h.call("POST", `${base(id)}/sessions`, {}, 201);
+    const path = `${base(id)}/sessions/${session.sessionId}`;
+    await h.call("POST", `${path}/transcript`, { turnId: "u1", role: "user", text: "Are you there?" });
+    const results = await Promise.all([1, 2, 3].map(() => h!.call("POST", `${path}/answer`, { turnId: "u1" })));
+    await h.idle();
+    expect(results.filter((r) => r.started)).toHaveLength(1);
+    expect(texts(await h.messages(id)).map(([role]) => role)).toEqual(["user", "assistant"]);
+  });
+
+  it("answers everything the person said since the bot last spoke", async () => {
+    const { h } = await harness();
+    const atlas = await h.addBot("Atlas");
+    const id = await directChat(h, atlas);
+    const session = await h.call("POST", `${base(id)}/sessions`, {}, 201);
+    const path = `${base(id)}/sessions/${session.sessionId}`;
+    await h.call("POST", `${path}/transcript`, { turnId: "u1", role: "user", text: "Find flights to Lisbon." });
+    await h.call("POST", `${path}/transcript`, { turnId: "u2", role: "user", text: "In May." });
+    // The earlier of the two is unanswered as well: only the person spoke after it.
+    expect(await h.call("POST", `${path}/answer`, { turnId: "u1" })).toEqual({ started: true });
+    await h.idle();
+    expect(texts(await h.messages(id)).map(([role]) => role)).toEqual(["user", "user", "assistant"]);
+  });
+
+  it("starts nothing for a turn the bot answered in the call, a bot's own turn, or one that was never reported", async () => {
+    const { h } = await harness();
+    const atlas = await h.addBot("Atlas");
+    const id = await directChat(h, atlas);
+    const session = await h.call("POST", `${base(id)}/sessions`, {}, 201);
+    const path = `${base(id)}/sessions/${session.sessionId}`;
+    await h.call("POST", `${path}/transcript`, { turnId: "u1", role: "user", text: "What's the weather?" });
+    await h.call("POST", `${path}/transcript`, { turnId: "a1", role: "assistant", text: "Sunny all day." });
+    for (const turnId of ["u1", "a1", "never-reported"]) {
+      expect(await h.call("POST", `${path}/answer`, { turnId })).toEqual({ started: false });
+    }
+    await h.call("POST", `${path}/answer`, { turnId: "bad id" }, 400);
+    await h.idle();
+    expect(await h.messages(id)).toHaveLength(2);
+  });
+
+  it("is only for the person whose call it is, while the call lasts", async () => {
+    const { h } = await harness();
+    const alice = await h.addUser("alice");
+    const bob = await h.addUser("bob");
+    const atlas = await h.addBot("Atlas");
+    const id = await directChat(h, atlas, alice);
+    const session = await h.call("POST", `${base(id)}/sessions`, {}, 201, alice);
+    const path = `${base(id)}/sessions/${session.sessionId}`;
+    await h.call("POST", `${path}/transcript`, { turnId: "u1", role: "user", text: "Hello?" }, 200, alice);
+    await h.call("POST", `${path}/answer`, { turnId: "u1" }, 404, bob);
+    await h.call("DELETE", path, undefined, 200, alice);
+    await h.call("POST", `${path}/answer`, { turnId: "u1" }, 404, alice);
+    await h.idle();
+    expect(await h.messages(id, alice)).toHaveLength(1);
+  });
+
+  it("is answered by the bot the call was with in a group chat", async () => {
+    const { h } = await harness();
+    const atlas = await h.addBot("Atlas");
+    const juno = await h.addBot("Juno");
+    const group = (await h.call("POST", "conversations", { kind: "group", botIds: [atlas.id, juno.id] }, 201)).id as string;
+    const session = await h.call("POST", `${base(group)}/sessions`, { botId: juno.id }, 201);
+    const path = `${base(group)}/sessions/${session.sessionId}`;
+    await h.call("POST", `${path}/transcript`, { turnId: "u1", role: "user", text: "Who is on call tonight?" });
+    expect(await h.call("POST", `${path}/answer`, { turnId: "u1" })).toEqual({ started: true });
+    await h.idle();
+    const history = await h.messages(group);
+    expect(history.map((m) => m.author)).toEqual([{ type: "user" }, { type: "bot", botId: juno.id }]);
+  });
+
+  it("says so in the chat when the bot cannot start, and leaves the conversation free", async () => {
+    const { h } = await harness();
+    const atlas = await h.addBot("Atlas");
+    const id = await directChat(h, atlas);
+    const session = await h.call("POST", `${base(id)}/sessions`, {}, 201);
+    const path = `${base(id)}/sessions/${session.sessionId}`;
+    await h.call("POST", `${path}/transcript`, { turnId: "u1", role: "user", text: "Hello?" });
+    const engine = h.chat.engine!;
+    const startTurn = engine.startTurn.bind(engine);
+    engine.startTurn = async () => {
+      throw new Error("no model");
+    };
+    expect(await h.call("POST", `${path}/answer`, { turnId: "u1" })).toEqual({ started: false });
+    await h.idle();
+    engine.startTurn = startTurn;
+    expect(texts(await h.messages(id)).at(-1)).toEqual(["system", false, "Atlas could not start answering. Send another message to try again."]);
+    // The conversation was let go: a typed message is answered as usual.
+    const res = await h.send(id, "Still there?");
+    expect(res.status).toBe(200);
+    await res.text();
+    await h.idle();
+    expect(texts(await h.messages(id)).at(-1)![0]).toBe("assistant");
+  });
+});
+
 describe("installed HTTP MCP tools during a call", () => {
   const listNamespaces = "mcp_kubernetes_read_only__namespaces_list";
   const deletePods = "mcp_kubernetes_read_only__pods_delete";

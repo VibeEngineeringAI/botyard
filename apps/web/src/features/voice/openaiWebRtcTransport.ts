@@ -8,6 +8,7 @@
  */
 import type { VoiceSessionResponse } from "@botyard/core";
 import { createVolumeMeter, requestMicrophoneStream, type VolumeMeterHandle } from "./audio.ts";
+import { createTurnTracker } from "./turnTracker.ts";
 import type { LiveVoiceCallbacks, LiveVoiceTransport } from "./types.ts";
 
 export interface OpenAiWebRtcOptions {
@@ -60,6 +61,9 @@ export function createOpenAiWebRtcTransport(options: OpenAiWebRtcOptions): LiveV
   let closeNotified = false;
   let pendingToolCalls = 0;
   let turnSeq = 0;
+  /** The person hung up (`finish`): only what they said is still reported. */
+  let finishing = false;
+  const turns = createTurnTracker();
 
   const userBuffers = new Map<string, string>();
   const assistantBuffers = new Map<string, string>();
@@ -153,8 +157,16 @@ export function createOpenAiWebRtcTransport(options: OpenAiWebRtcOptions): LiveV
     const type = asString(event.type);
     if (!type) return;
 
+    if (finishing) {
+      // The quiet after the microphone stopped ends the person's turn, and the vendor starts a reply nobody will hear.
+      if (type === "response.created") sendEvent({ type: "response.cancel" });
+      if (type !== "input_audio_buffer.speech_started" && !type.startsWith("conversation.item.input_audio_transcription.")) return;
+    }
+
     switch (type) {
       case "input_audio_buffer.speech_started": {
+        turns.userSpoke(asString(event.item_id));
+        if (finishing) break;
         audioPlaying = false;
         callbacks.onStateChange("listening");
         break;
@@ -170,7 +182,9 @@ export function createOpenAiWebRtcTransport(options: OpenAiWebRtcOptions): LiveV
         const key = itemId ?? "user_current";
         const text = (userBuffers.get(key) ?? "") + delta;
         userBuffers.set(key, text);
-        callbacks.onUserTranscript({ turnId: itemId ? `u_${itemId}` : nextTurnId("u"), text, final: false, itemId });
+        const turnId = itemId ? `u_${itemId}` : nextTurnId("u");
+        turns.userHeard(itemId, turnId, false);
+        callbacks.onUserTranscript({ turnId, text, final: false, itemId });
         break;
       }
       case "conversation.item.input_audio_transcription.completed": {
@@ -180,8 +194,17 @@ export function createOpenAiWebRtcTransport(options: OpenAiWebRtcOptions): LiveV
         userBuffers.delete(key);
         const transcript = (typeof event.transcript === "string" ? event.transcript : buffered).trim();
         if (transcript) {
-          callbacks.onUserTranscript({ turnId: itemId ? `u_${itemId}` : nextTurnId("u"), text: transcript, final: true, itemId });
+          const turnId = itemId ? `u_${itemId}` : nextTurnId("u");
+          turns.userHeard(itemId, turnId, true);
+          callbacks.onUserTranscript({ turnId, text: transcript, final: true, itemId });
+        } else {
+          turns.userDropped(itemId);
         }
+        break;
+      }
+      case "conversation.item.input_audio_transcription.failed": {
+        userBuffers.delete(asString(event.item_id) ?? "user_current");
+        turns.userDropped(asString(event.item_id));
         break;
       }
       case "response.output_audio_transcript.delta":
@@ -205,12 +228,14 @@ export function createOpenAiWebRtcTransport(options: OpenAiWebRtcOptions): LiveV
         assistantBuffers.delete(key);
         const transcript = (typeof event.transcript === "string" ? event.transcript : buffered).trim();
         if (transcript) {
+          turns.replyDone(responseId);
           callbacks.onAssistantTranscript({ turnId: `a_${key}`, text: transcript, final: true, itemId });
         }
         break;
       }
       case "response.created": {
         responseActive = true;
+        turns.replyBegan(asString((event.response as { id?: unknown } | undefined)?.id) ?? asString(event.response_id));
         break;
       }
       case "output_audio_buffer.started": {
@@ -444,6 +469,21 @@ export function createOpenAiWebRtcTransport(options: OpenAiWebRtcOptions): LiveV
         },
       });
       requestResponseCreate();
+    },
+
+    async finish(timeoutMs) {
+      if (closed || finishing) return undefined;
+      finishing = true;
+      // A disabled track sends silence, which is what ends the person's turn at the vendor.
+      if (localStream) {
+        for (const track of localStream.getAudioTracks()) track.enabled = false;
+      }
+      meter?.setMuted(true);
+      if (remoteAudio) remoteAudio.muted = true;
+      sendEvent({ type: "response.cancel" });
+      sendEvent({ type: "output_audio_buffer.clear" });
+      await turns.heard(timeoutMs);
+      return turns.unanswered();
     },
 
     disconnect() {
