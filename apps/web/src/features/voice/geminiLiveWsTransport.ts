@@ -6,10 +6,15 @@
  * instant barge-in flush, emits input/output transcriptions, and bridges tool calls.
  */
 import type { VoiceSessionConnection } from "@botyard/core";
-import { MicPcmCapture, PcmPlaybackQueue, readWsText } from "./audio.ts";
+import { MicPcmCapture, PcmPlaybackQueue, readWsText, silentPcm16Base64 } from "./audio.ts";
+import { createTurnTracker } from "./turnTracker.ts";
 import type { LiveVoiceCallbacks, LiveVoiceTransport } from "./types.ts";
 
 export type GeminiLiveConnection = Extract<VoiceSessionConnection, { protocol: "gemini-live-ws" }>;
+
+/** Microphone level that counts as the person speaking, and how recent it must be at a hang-up to wait for its words. */
+const SPEECH_LEVEL = 0.08;
+const RECENT_SPEECH_MS = 2_000;
 
 export function createGeminiLiveWsTransport(connection: GeminiLiveConnection, callbacks: LiveVoiceCallbacks): LiveVoiceTransport {
   const inputRate = connection.inputSampleRate ?? 16_000;
@@ -24,6 +29,10 @@ export function createGeminiLiveWsTransport(connection: GeminiLiveConnection, ca
   let setupComplete = false;
   let dropAudioAfterInterrupt = false;
   let pendingToolCalls = 0;
+  /** The person hung up (`finish`): only what they said is still reported. */
+  let finishing = false;
+  let lastSpeechAt = 0;
+  const turns = createTurnTracker();
 
   let turnSeq = 0;
   let userTurnId: string | null = null;
@@ -42,7 +51,10 @@ export function createGeminiLiveWsTransport(connection: GeminiLiveConnection, ca
   const finalizeUserTranscript = () => {
     const text = userBuffer.trim();
     if (text && userTurnId) {
+      turns.userHeard(userTurnId, userTurnId, true);
       callbacks.onUserTranscript({ turnId: userTurnId, text, final: true });
+    } else {
+      turns.userDropped(userTurnId ?? undefined);
     }
     userTurnId = null;
     userBuffer = "";
@@ -51,10 +63,36 @@ export function createGeminiLiveWsTransport(connection: GeminiLiveConnection, ca
   const finalizeAssistantTranscript = () => {
     const text = assistantBuffer.trim();
     if (text && assistantTurnId) {
+      turns.replyDone(assistantTurnId);
       callbacks.onAssistantTranscript({ turnId: assistantTurnId, text, final: true });
     }
     assistantTurnId = null;
     assistantBuffer = "";
+  };
+
+  const beginAssistantTurn = () => {
+    assistantTurnId = nextId("ga");
+    turns.replyBegan(assistantTurnId);
+    return assistantTurnId;
+  };
+
+  /** The person's words, which arrive in pieces as they are transcribed. */
+  const hearUser = (serverContent: Record<string, unknown>) => {
+    const inputTranscription = serverContent.inputTranscription as { text?: unknown; finished?: unknown } | undefined;
+    if (!inputTranscription || typeof inputTranscription.text !== "string" || inputTranscription.text.length === 0) return;
+    if (!userTurnId) userTurnId = nextId("gu");
+    userBuffer += inputTranscription.text;
+    const isFinal = inputTranscription.finished === true;
+    turns.userHeard(userTurnId, userTurnId, isFinal);
+    callbacks.onUserTranscript({
+      turnId: userTurnId,
+      text: isFinal ? userBuffer.trim() : userBuffer,
+      final: isFinal,
+    });
+    if (isFinal) {
+      userTurnId = null;
+      userBuffer = "";
+    }
   };
 
   const cleanup = (notifyClose: boolean) => {
@@ -93,6 +131,7 @@ export function createGeminiLiveWsTransport(connection: GeminiLiveConnection, ca
     mic = new MicPcmCapture({
       targetSampleRate: inputRate,
       onAudioLevel: (level) => {
+        if (level >= SPEECH_LEVEL) lastSpeechAt = Date.now();
         if (!playback?.isPlaying) callbacks.onAudioLevel(level);
       },
       onPcmBase64: (data) => {
@@ -129,6 +168,12 @@ export function createGeminiLiveWsTransport(connection: GeminiLiveConnection, ca
     }
 
     const serverContent = msg.serverContent as Record<string, unknown> | undefined;
+    if (finishing) {
+      if (serverContent) hearUser(serverContent);
+      // The model answering means it heard the person out: their words are complete.
+      if (msg.toolCall || serverContent?.modelTurn || serverContent?.outputTranscription || serverContent?.turnComplete === true) finalizeUserTranscript();
+      return;
+    }
     if (serverContent) {
       if (serverContent.interrupted === true) {
         dropAudioAfterInterrupt = false;
@@ -137,30 +182,17 @@ export function createGeminiLiveWsTransport(connection: GeminiLiveConnection, ca
         callbacks.onStateChange("listening");
       }
 
-      const inputTranscription = serverContent.inputTranscription as { text?: unknown; finished?: unknown } | undefined;
-      if (inputTranscription && typeof inputTranscription.text === "string" && inputTranscription.text.length > 0) {
-        if (!userTurnId) userTurnId = nextId("gu");
-        userBuffer += inputTranscription.text;
-        const isFinal = inputTranscription.finished === true;
-        callbacks.onUserTranscript({
-          turnId: userTurnId,
-          text: isFinal ? userBuffer.trim() : userBuffer,
-          final: isFinal,
-        });
-        if (isFinal) {
-          userTurnId = null;
-          userBuffer = "";
-        }
-      }
+      hearUser(serverContent);
 
       const outputTranscription = serverContent.outputTranscription as { text?: unknown; finished?: unknown } | undefined;
       if (!dropAudioAfterInterrupt && outputTranscription && typeof outputTranscription.text === "string" && outputTranscription.text.length > 0) {
         if (userBuffer.trim()) finalizeUserTranscript();
-        if (!assistantTurnId) assistantTurnId = nextId("ga");
+        const turnId = assistantTurnId ?? beginAssistantTurn();
         assistantBuffer += outputTranscription.text;
         const isFinal = outputTranscription.finished === true;
+        if (isFinal) turns.replyDone(turnId);
         callbacks.onAssistantTranscript({
-          turnId: assistantTurnId,
+          turnId,
           text: isFinal ? assistantBuffer.trim() : assistantBuffer,
           final: isFinal,
         });
@@ -179,9 +211,9 @@ export function createGeminiLiveWsTransport(connection: GeminiLiveConnection, ca
             callbacks.onStateChange("speaking");
             playback?.enqueueBase64(inlineData.data, outputRate);
           } else if (typeof part.text === "string" && part.text.length > 0 && !outputTranscription) {
-            if (!assistantTurnId) assistantTurnId = nextId("ga");
+            const turnId = assistantTurnId ?? beginAssistantTurn();
             assistantBuffer += part.text;
-            callbacks.onAssistantTranscript({ turnId: assistantTurnId, text: assistantBuffer, final: false });
+            callbacks.onAssistantTranscript({ turnId, text: assistantBuffer, final: false });
           }
         }
       }
@@ -332,6 +364,25 @@ export function createGeminiLiveWsTransport(connection: GeminiLiveConnection, ca
           turnComplete: true,
         },
       });
+    },
+
+    async finish(timeoutMs) {
+      if (closed || finishing) return undefined;
+      finishing = true;
+      // No event says the person began to speak: their words arrive as they are transcribed, and
+      // those said just before hanging up may not have begun to. Wait for them as for a turn in progress.
+      if (!userTurnId && Date.now() - lastSpeechAt < RECENT_SPEECH_MS) turns.userSpoke();
+      if (mic) {
+        mic.stop();
+        mic = null;
+      }
+      playback?.flush();
+      // The stopped microphone sends nothing, and the vendor ends a turn only when it hears quiet.
+      sendJson({ realtimeInput: { audio: { mimeType: `audio/pcm;rate=${inputRate}`, data: silentPcm16Base64(inputRate, 1_000) } } });
+      await turns.heard(timeoutMs);
+      // Words that arrived but were never marked complete are the turn as far as it was heard.
+      if (!closed) finalizeUserTranscript();
+      return turns.unanswered();
     },
 
     disconnect() {

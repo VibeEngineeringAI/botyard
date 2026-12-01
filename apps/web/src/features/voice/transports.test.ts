@@ -400,6 +400,93 @@ describe("openaiWebRtcTransport", () => {
   });
 });
 
+describe("openaiWebRtcTransport hang-up", () => {
+  async function connected() {
+    const { stream, track } = makeFakeStream();
+    Object.defineProperty(navigator, "mediaDevices", { value: { getUserMedia: vi.fn(async () => stream) }, configurable: true });
+    const callbacks = makeCallbacks();
+    const createSession = vi.fn(async (sdpOffer: string): Promise<VoiceSessionResponse> => ({
+      sessionId: "vs_1", conversationId: "c_1", botId: "b_1", botName: "Atlas", voice: "alloy", expiresAt: Date.now() + 60_000, tools: [],
+      connection: { protocol: "openai-webrtc", sdpAnswer: `answer-for:${sdpOffer}`, dataChannelLabel: "oai-events" },
+    }));
+    const transport = createOpenAiWebRtcTransport({ createSession, callbacks, iceGatheringTimeoutMs: 10 });
+    await transport.connect();
+    const channel = FakeRTCPeerConnection.instances[0]!.channel!;
+    channel.simulateOpen();
+    return { transport, callbacks, channel, track };
+  }
+  const sent = (channel: FakeDataChannel) => channel.sent.map((s) => JSON.parse(s) as { type: string });
+
+  it("keeps listening for the person's last words, drops what the bot does meanwhile, and names the unanswered turn", async () => {
+    const { transport, callbacks, channel, track } = await connected();
+    // An exchange that finished, then the person starts a new turn and hangs up while still talking.
+    channel.simulateMessage({ type: "input_audio_buffer.speech_started", item_id: "i1" });
+    channel.simulateMessage({ type: "conversation.item.input_audio_transcription.completed", item_id: "i1", transcript: "Hello Atlas" });
+    channel.simulateMessage({ type: "response.created", response: { id: "r1" } });
+    channel.simulateMessage({ type: "response.output_audio_transcript.done", response_id: "r1", item_id: "a1", transcript: "Hi there!" });
+    channel.simulateMessage({ type: "response.done", response: { id: "r1" } });
+    channel.simulateMessage({ type: "input_audio_buffer.speech_started", item_id: "i2" });
+    channel.sent.length = 0;
+    callbacks.onStateChange.mockClear();
+
+    let result: string | undefined | null = null;
+    const finished = transport.finish(5_000).then((turnId) => {
+      result = turnId;
+    });
+    // The microphone goes quiet (a disabled track sends silence, which ends the turn) and the bot's voice stops.
+    expect(track.enabled).toBe(false);
+    expect(sent(channel)).toEqual([{ type: "response.cancel" }, { type: "output_audio_buffer.clear" }]);
+    await Promise.resolve();
+    expect(result).toBeNull();
+
+    // The vendor hears the silence, closes the turn and starts a reply nobody will hear.
+    channel.simulateMessage({ type: "input_audio_buffer.speech_stopped", item_id: "i2" });
+    channel.simulateMessage({ type: "response.created", response: { id: "r2" } });
+    expect(sent(channel).at(-1)).toEqual({ type: "response.cancel" });
+    channel.simulateMessage({ type: "response.output_audio_transcript.done", response_id: "r2", item_id: "a2", transcript: "Sure, on it." });
+    channel.simulateMessage({ type: "response.function_call_arguments.done", call_id: "c1", name: "computer_exec", arguments: "{}" });
+    channel.simulateMessage({ type: "error", error: { code: "x", message: "Late error." } });
+    expect(callbacks.onAssistantTranscript).toHaveBeenCalledTimes(1);
+    expect(callbacks.onToolCall).not.toHaveBeenCalled();
+    expect(callbacks.onError).not.toHaveBeenCalled();
+    expect(callbacks.onStateChange).not.toHaveBeenCalled();
+
+    channel.simulateMessage({ type: "conversation.item.input_audio_transcription.completed", item_id: "i2", transcript: "Book the flight" });
+    await finished;
+    expect(callbacks.onUserTranscript).toHaveBeenLastCalledWith({ turnId: "u_i2", text: "Book the flight", final: true, itemId: "i2" });
+    expect(result).toBe("u_i2");
+    transport.disconnect();
+  });
+
+  it("has nothing to hand over when the bot answered, even if the person's words arrived after the reply", async () => {
+    const { transport, channel } = await connected();
+    channel.simulateMessage({ type: "input_audio_buffer.speech_started", item_id: "i1" });
+    channel.simulateMessage({ type: "response.created", response: { id: "r1" } });
+    channel.simulateMessage({ type: "response.output_audio_transcript.done", response_id: "r1", item_id: "a1", transcript: "Sunny all day." });
+    channel.simulateMessage({ type: "conversation.item.input_audio_transcription.completed", item_id: "i1", transcript: "Weather?" });
+    expect(await transport.finish(5_000)).toBeUndefined();
+    transport.disconnect();
+  });
+
+  it("names the turn the bot was still working on, without waiting", async () => {
+    const { transport, callbacks, channel } = await connected();
+    channel.simulateMessage({ type: "input_audio_buffer.speech_started", item_id: "i1" });
+    channel.simulateMessage({ type: "conversation.item.input_audio_transcription.completed", item_id: "i1", transcript: "Check the server" });
+    channel.simulateMessage({ type: "response.created", response: { id: "r1" } });
+    channel.simulateMessage({ type: "response.function_call_arguments.done", call_id: "c1", name: "computer_exec", arguments: "{}" });
+    expect(callbacks.onToolCall).toHaveBeenCalledTimes(1);
+    expect(await transport.finish(5_000)).toBe("u_i1");
+    transport.disconnect();
+  });
+
+  it("stops waiting for words that never come", async () => {
+    const { transport, channel } = await connected();
+    channel.simulateMessage({ type: "input_audio_buffer.speech_started", item_id: "i1" });
+    expect(await transport.finish(20)).toBeUndefined();
+    transport.disconnect();
+  });
+});
+
 describe("geminiLiveWsTransport", () => {
   it("sends setupMessage, streams 16kHz PCM, plays audio, flushes on interrupted, and bridges toolCall", async () => {
     const { stream, track } = makeFakeStream();
@@ -566,6 +653,164 @@ describe("xaiRealtimeWsTransport", () => {
     transport.disconnect();
     expect(track.stop).toHaveBeenCalled();
     expect(callbacks.onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("hang-up over a WebSocket", () => {
+  const micContext = async () => {
+    await vi.waitFor(() => expect(FakeAudioContext.instances.find((c) => c.processorCallback !== null)).toBeTruthy());
+    return FakeAudioContext.instances.find((c) => c.processorCallback !== null)!;
+  };
+  const useMicrophone = () => {
+    const { stream, track } = makeFakeStream();
+    Object.defineProperty(navigator, "mediaDevices", { value: { getUserMedia: vi.fn(async () => stream) }, configurable: true });
+    return track;
+  };
+
+  it("Gemini: sends quiet so the turn ends, saves the words heard so far and names them as unanswered", async () => {
+    const track = useMicrophone();
+    const callbacks = makeCallbacks();
+    const transport = createGeminiLiveWsTransport(
+      { protocol: "gemini-live-ws", wsUrl: "wss://example.test/live", setupMessage: { setup: {} }, inputSampleRate: 16_000, outputSampleRate: 24_000 },
+      callbacks,
+    );
+    const connecting = transport.connect();
+    const ws = FakeWebSocket.instances[0]!;
+    ws.simulateOpen();
+    ws.simulateMessage({ setupComplete: {} });
+    await connecting;
+    await micContext();
+
+    ws.simulateMessage({ serverContent: { inputTranscription: { text: "Book the " } } });
+    await vi.waitFor(() => expect(callbacks.onUserTranscript).toHaveBeenCalledWith({ turnId: "gu_1", text: "Book the ", final: false }));
+    ws.sent.length = 0;
+    callbacks.onStateChange.mockClear();
+
+    const finished = transport.finish(5_000);
+    expect(track.stop).toHaveBeenCalled();
+    const quiet = JSON.parse(ws.sent[0]!).realtimeInput.audio;
+    expect(quiet.mimeType).toBe("audio/pcm;rate=16000");
+    expect(base64Pcm16ToFloat32(quiet.data)).toEqual(new Float32Array(16_000));
+
+    // More words, then the model starts answering: the person's turn is complete, the answer is not wanted.
+    const audioChunk = float32ToPcm16Base64(new Float32Array(240).fill(0.25));
+    ws.simulateMessage({ serverContent: { inputTranscription: { text: "flight" } } });
+    ws.simulateMessage({ serverContent: { outputTranscription: { text: "On it." }, modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: audioChunk } }] } } });
+    ws.simulateMessage({ toolCall: { functionCalls: [{ id: "c1", name: "search", args: {} }] } });
+    expect(await finished).toBe("gu_1");
+    expect(callbacks.onUserTranscript).toHaveBeenLastCalledWith({ turnId: "gu_1", text: "Book the flight", final: true });
+    expect(callbacks.onAssistantTranscript).not.toHaveBeenCalled();
+    expect(callbacks.onToolCall).not.toHaveBeenCalled();
+    expect(callbacks.onStateChange).not.toHaveBeenCalled();
+    transport.disconnect();
+  });
+
+  it("Gemini: waits for words spoken just before the hang-up that had not begun to arrive", async () => {
+    useMicrophone();
+    const callbacks = makeCallbacks();
+    const transport = createGeminiLiveWsTransport(
+      { protocol: "gemini-live-ws", wsUrl: "wss://example.test/live", setupMessage: { setup: {} }, inputSampleRate: 16_000, outputSampleRate: 24_000 },
+      callbacks,
+    );
+    const connecting = transport.connect();
+    const ws = FakeWebSocket.instances[0]!;
+    ws.simulateOpen();
+    ws.simulateMessage({ setupComplete: {} });
+    await connecting;
+    const mic = await micContext();
+    mic.processorCallback!({ inputBuffer: { getChannelData: () => new Float32Array(160).fill(0.4) } });
+
+    let result: string | undefined | null = null;
+    const finished = transport.finish(5_000).then((turnId) => {
+      result = turnId;
+    });
+    await Promise.resolve();
+    expect(result).toBeNull();
+    ws.simulateMessage({ serverContent: { inputTranscription: { text: "Remind me at nine" } } });
+    ws.simulateMessage({ serverContent: { turnComplete: true } });
+    await finished;
+    expect(result).toBe("gu_1");
+    expect(callbacks.onUserTranscript).toHaveBeenLastCalledWith({ turnId: "gu_1", text: "Remind me at nine", final: true });
+    transport.disconnect();
+  });
+
+  it("Gemini: ends at once when the bot had answered and nobody was speaking", async () => {
+    useMicrophone();
+    const callbacks = makeCallbacks();
+    const transport = createGeminiLiveWsTransport(
+      { protocol: "gemini-live-ws", wsUrl: "wss://example.test/live", setupMessage: { setup: {} }, inputSampleRate: 16_000, outputSampleRate: 24_000 },
+      callbacks,
+    );
+    const connecting = transport.connect();
+    const ws = FakeWebSocket.instances[0]!;
+    ws.simulateOpen();
+    ws.simulateMessage({ setupComplete: {} });
+    await connecting;
+    await micContext();
+    ws.simulateMessage({ serverContent: { inputTranscription: { text: "Check status", finished: true }, outputTranscription: { text: "All green.", finished: true }, turnComplete: true } });
+    await vi.waitFor(() => expect(callbacks.onAssistantTranscript).toHaveBeenCalled());
+    expect(await transport.finish(5_000)).toBeUndefined();
+    transport.disconnect();
+  });
+
+  it("xAI: stops the microphone, sends quiet, cancels the reply and waits for the last words", async () => {
+    const track = useMicrophone();
+    const callbacks = makeCallbacks();
+    const transport = createXaiRealtimeWsTransport(
+      { protocol: "xai-realtime-ws", wsUrl: "wss://api.x.ai/v1/realtime", clientSecret: "secret", sessionUpdate: { type: "session.update", session: {} }, inputSampleRate: 24_000, outputSampleRate: 24_000 },
+      callbacks,
+    );
+    const connecting = transport.connect();
+    const ws = FakeWebSocket.instances[0]!;
+    ws.simulateOpen();
+    ws.simulateMessage({ type: "session.updated" });
+    await connecting;
+    await micContext();
+
+    ws.simulateMessage({ type: "input_audio_buffer.speech_started", item_id: "u1" });
+    ws.sent.length = 0;
+    const finished = transport.finish(5_000);
+    expect(track.stop).toHaveBeenCalled();
+    const [quiet, cancel] = ws.sent.map((s) => JSON.parse(s));
+    expect(quiet.type).toBe("input_audio_buffer.append");
+    expect(base64Pcm16ToFloat32(quiet.audio)).toEqual(new Float32Array(24_000));
+    expect(cancel).toEqual({ type: "response.cancel" });
+
+    ws.simulateMessage({ type: "response.created", response: { id: "r1" } });
+    expect(JSON.parse(ws.sent.at(-1)!)).toEqual({ type: "response.cancel" });
+    ws.simulateMessage({ type: "response.output_audio_transcript.done", response_id: "r1", item_id: "a1", transcript: "Okay." });
+    ws.simulateMessage({ type: "conversation.item.input_audio_transcription.completed", item_id: "u1", transcript: "Play some jazz" });
+    expect(await finished).toBe("xu_u1");
+    expect(callbacks.onUserTranscript).toHaveBeenLastCalledWith({ turnId: "xu_u1", text: "Play some jazz", final: true, itemId: "u1" });
+    expect(callbacks.onAssistantTranscript).not.toHaveBeenCalled();
+    transport.disconnect();
+  });
+
+  it("demo: names the turn whose simulated reply had not been spoken", async () => {
+    const callbacks = makeCallbacks();
+    const transport = createMockVoiceTransport({ protocol: "mock", greeting: "Hello!", botName: "Atlas" }, callbacks, { stepDelayMs: 5 });
+    await transport.connect();
+    await vi.waitFor(() => expect(callbacks.onStateChange).toHaveBeenLastCalledWith("listening"));
+    expect(await createMockVoiceTransport({ protocol: "mock", greeting: "Hello!", botName: "Atlas" }, makeCallbacks()).finish(0)).toBeUndefined();
+
+    transport.sendText!("What is the weather?");
+    const said = callbacks.onUserTranscript.mock.calls.at(-1)![0] as { turnId: string };
+    const replies = callbacks.onAssistantTranscript.mock.calls.length;
+    expect(await transport.finish(0)).toBe(said.turnId);
+    // The reply that was coming is dropped.
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(callbacks.onAssistantTranscript.mock.calls.length).toBe(replies);
+    transport.disconnect();
+  });
+
+  it("demo: has nothing to hand over once the reply was spoken", async () => {
+    const callbacks = makeCallbacks();
+    const transport = createMockVoiceTransport({ protocol: "mock", greeting: "Hello!", botName: "Atlas" }, callbacks, { stepDelayMs: 5 });
+    await transport.connect();
+    transport.sendText!("What is the weather?");
+    await vi.waitFor(() => expect(callbacks.onAssistantTranscript).toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringContaining("What is the weather?"), final: true })));
+    expect(await transport.finish(0)).toBeUndefined();
+    transport.disconnect();
   });
 });
 

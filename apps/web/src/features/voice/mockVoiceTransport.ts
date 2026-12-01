@@ -25,6 +25,8 @@ export function createMockVoiceTransport(
   let closeNotified = false;
   let muted = false;
   let turnSeq = 0;
+  /** The person's last turn while the reply to it has not been spoken in full. */
+  let unanswered: string | undefined;
   const timers = new Set<ReturnType<typeof setTimeout>>();
 
   const schedule = (fn: () => void, ms: number) => {
@@ -42,6 +44,7 @@ export function createMockVoiceTransport(
 
   const speakText = (text: string) => {
     if (closed) return;
+    const answers = unanswered;
     const turnId = `mock_a_${++turnSeq}`;
     const trimmed = text.trim();
     const midpoint = Math.max(1, Math.floor(trimmed.length / 2));
@@ -52,6 +55,7 @@ export function createMockVoiceTransport(
 
     schedule(() => {
       callbacks.onAudioLevel(0.75);
+      if (unanswered === answers) unanswered = undefined;
       callbacks.onAssistantTranscript({ turnId, text: trimmed, final: true });
       schedule(() => {
         callbacks.onAudioLevel(0);
@@ -98,6 +102,7 @@ export function createMockVoiceTransport(
       if (!trimmed) return;
       clearTimers();
       const userTurnId = `mock_u_${++turnSeq}`;
+      unanswered = userTurnId;
       callbacks.onUserTranscript({ turnId: userTurnId, text: trimmed, final: true });
       callbacks.onStateChange("thinking");
       callbacks.onAudioLevel(0);
@@ -106,6 +111,12 @@ export function createMockVoiceTransport(
         const reply = `Heard you say "${trimmed}". In demo voice mode, ${connection.botName} echoes your spoken turns into the conversation.`;
         speakText(reply);
       }, stepDelay);
+    },
+
+    finish() {
+      // The reply being simulated is dropped; what the person said was reported as they said it.
+      clearTimers();
+      return Promise.resolve(closed ? undefined : unanswered);
     },
 
     disconnect() {

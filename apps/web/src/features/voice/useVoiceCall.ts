@@ -7,6 +7,8 @@
  *   refreshes chat history so spoken turns appear live in the thread
  * - Bridges live tool calls through `POST .../tools` and sends results back
  * - Tears down media streams and ends the server session on hang-up or unmount
+ * - On hang-up, saves what the person said last and, when the bot had not answered
+ *   it yet, has the bot answer in the text chat (`POST .../answer`)
  */
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -19,6 +21,9 @@ import { createMockVoiceTransport } from "./mockVoiceTransport.ts";
 import { createOpenAiWebRtcTransport } from "./openaiWebRtcTransport.ts";
 import type { LiveVoiceCallbacks, LiveVoiceTransport, VoiceCallState } from "./types.ts";
 import { createXaiRealtimeWsTransport } from "./xaiRealtimeWsTransport.ts";
+
+/** How long a hang-up waits for the person's last words to be transcribed before it drops the call. */
+const HANG_UP_WAIT_MS = 4_000;
 
 export interface LiveCaption {
   role: "user" | "assistant";
@@ -90,6 +95,8 @@ export function useVoiceCall({ conversationId, botId, enabled = true }: UseVoice
   const endedSessionsRef = useRef(new Set<string>());
   const recordedTurnsRef = useRef(new Set<string>());
   const pendingTranscriptsRef = useRef(new Set<Promise<void>>());
+  /** Hangs up the call in progress (set by `startCall`). */
+  const hangUpRef = useRef<(() => Promise<void>) | null>(null);
   const runIdRef = useRef(0);
   const mountedRef = useRef(true);
   const conversationIdRef = useRef(conversationId);
@@ -138,6 +145,22 @@ export function useVoiceCall({ conversationId, botId, enabled = true }: UseVoice
     [drainPendingTranscripts],
   );
 
+  /** Takes the call off the screen. */
+  const showNoCall = useCallback(() => {
+    activeToolsRef.current.clear();
+    captionTurnIdRef.current = null;
+    setLevel(0);
+    if (!mountedRef.current) return;
+    mutedRef.current = false;
+    setCallState("idle");
+    setMuted(false);
+    setActiveTool(null);
+    setLiveCaption(null);
+    setTranscriptWarning(null);
+    setSession(null);
+  }, [setLevel]);
+
+  /** Drops the call at once. What the person was still saying is lost: a hang-up goes through `hangUpRef`. */
   const teardown = useCallback(
     (resetState: boolean) => {
       runIdRef.current += 1;
@@ -145,6 +168,7 @@ export function useVoiceCall({ conversationId, botId, enabled = true }: UseVoice
       const activeSession = sessionRef.current;
       transportRef.current = null;
       sessionRef.current = null;
+      hangUpRef.current = null;
 
       if (activeTransport) {
         try {
@@ -153,32 +177,27 @@ export function useVoiceCall({ conversationId, botId, enabled = true }: UseVoice
           // Best-effort cleanup.
         }
       }
-      activeToolsRef.current.clear();
-      captionTurnIdRef.current = null;
-      setLevel(0);
-      if (resetState && mountedRef.current) {
-        mutedRef.current = false;
-        setCallState("idle");
-        setMuted(false);
-        setActiveTool(null);
-        setLiveCaption(null);
-        setTranscriptWarning(null);
-        setSession(null);
+      if (resetState) {
+        showNoCall();
+      } else {
+        activeToolsRef.current.clear();
+        captionTurnIdRef.current = null;
+        setLevel(0);
       }
       if (activeSession) {
         return endServerSession(activeSession.conversationId, activeSession.sessionId);
       }
       return Promise.resolve();
     },
-    [endServerSession, setLevel],
+    [endServerSession, setLevel, showNoCall],
   );
 
-  // Clean up on unmount or conversation change.
+  // Leaving the conversation hangs up, like the End call button.
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      teardown(false);
+      void (hangUpRef.current ?? (() => teardown(false)))();
     };
   }, [conversationId, teardown]);
 
@@ -207,6 +226,10 @@ export function useVoiceCall({ conversationId, botId, enabled = true }: UseVoice
       setCallState("connecting");
 
       const isCurrent = () => mountedRef.current && runIdRef.current === runId;
+      /** This call's session. `sessionRef` may already hold the next call's. */
+      let callSession: VoiceSessionResponse | null = null;
+      /** The person hung up: what they said last is still saved, nothing else of the call counts. */
+      let hangingUp = false;
 
       const failExpiredSession = (message: string) => {
         if (!isCurrent()) return;
@@ -231,7 +254,7 @@ export function useVoiceCall({ conversationId, botId, enabled = true }: UseVoice
       };
 
       const persistTranscript = (role: "user" | "assistant", turnId: string, text: string, itemId?: string) => {
-        const currentSession = sessionRef.current;
+        const currentSession = callSession;
         if (!currentSession) return Promise.resolve();
         const trimmed = text.trim();
         if (!trimmed) return Promise.resolve();
@@ -279,6 +302,10 @@ export function useVoiceCall({ conversationId, botId, enabled = true }: UseVoice
           }
         },
         onUserTranscript: (event) => {
+          if (hangingUp) {
+            if (event.final) void persistTranscript("user", event.turnId, event.text, event.itemId);
+            return;
+          }
           if (!isCurrent()) return;
           if (event.text.trim()) {
             captionTurnIdRef.current = event.turnId;
@@ -340,9 +367,11 @@ export function useVoiceCall({ conversationId, botId, enabled = true }: UseVoice
           setError(message);
         },
         onClose: () => {
-          const activeSession = sessionRef.current;
+          // A hang-up ends the session itself, after the last words are saved.
+          if (hangingUp) return;
+          const activeSession = callSession;
           if (activeSession) {
-            sessionRef.current = null;
+            if (sessionRef.current === activeSession) sessionRef.current = null;
             void endServerSession(activeSession.conversationId, activeSession.sessionId);
           }
           if (!isCurrent()) return;
@@ -354,6 +383,45 @@ export function useVoiceCall({ conversationId, botId, enabled = true }: UseVoice
           setCallState((prev) => (prev === "error" ? "error" : "idle"));
         },
       };
+
+      /**
+       * The call is over for the person at once. Behind the scenes the transport stays up just long
+       * enough to hear what they said last; if the bot had not answered that, it answers in the chat.
+       */
+      const hangUp = async () => {
+        const transport = transportRef.current;
+        const session = callSession;
+        if (runIdRef.current !== runId || hangingUp || !transport || !session) {
+          await teardown(true);
+          return;
+        }
+        hangingUp = true;
+        // From here this call belongs to this function alone: a call started meanwhile is not touched.
+        runIdRef.current += 1;
+        transportRef.current = null;
+        sessionRef.current = null;
+        hangUpRef.current = null;
+        showNoCall();
+
+        let unanswered: string | undefined;
+        try {
+          unanswered = await transport.finish(HANG_UP_WAIT_MS);
+        } catch {
+          // The call ends either way.
+        }
+        try {
+          transport.disconnect();
+        } catch {
+          // Best-effort cleanup.
+        }
+        await drainPendingTranscripts();
+        // Only a turn that reached the chat can be answered there.
+        if (unanswered && recordedTurnsRef.current.has(`${session.sessionId}:user:${unanswered}`) && !endedSessionsRef.current.has(session.sessionId)) {
+          await api.voice.answer(session.conversationId, session.sessionId, { turnId: unanswered }).catch(() => undefined);
+        }
+        await endServerSession(session.conversationId, session.sessionId);
+      };
+      hangUpRef.current = hangUp;
 
       try {
         // Reuse cached status only when it matches the target bot and is already available;
@@ -382,6 +450,7 @@ export function useVoiceCall({ conversationId, botId, enabled = true }: UseVoice
                 sdpOffer,
               });
               if (isCurrent()) {
+                callSession = created;
                 sessionRef.current = created;
                 setSession(created);
               } else {
@@ -405,6 +474,7 @@ export function useVoiceCall({ conversationId, botId, enabled = true }: UseVoice
           void endServerSession(created.conversationId, created.sessionId);
           return;
         }
+        callSession = created;
         sessionRef.current = created;
         setSession(created);
 
@@ -427,7 +497,7 @@ export function useVoiceCall({ conversationId, botId, enabled = true }: UseVoice
         await transport.connect();
       } catch (err) {
         if (!isCurrent()) return;
-        const activeSession = sessionRef.current;
+        const activeSession = callSession;
         if (activeSession) {
           sessionRef.current = null;
           void endServerSession(activeSession.conversationId, activeSession.sessionId);
@@ -441,13 +511,13 @@ export function useVoiceCall({ conversationId, botId, enabled = true }: UseVoice
         setError(errorMessage(err));
       }
     },
-    [botId, endServerSession, queryClient, selectedVoice, setLevel, statusQuery.data, syncActiveTool, teardown],
+    [botId, drainPendingTranscripts, endServerSession, queryClient, selectedVoice, setLevel, showNoCall, statusQuery.data, syncActiveTool, teardown],
   );
 
   const endCall = useCallback(async () => {
     setError(null);
     setTranscriptWarning(null);
-    await teardown(true);
+    await (hangUpRef.current ?? (() => teardown(true)))();
   }, [teardown]);
 
   const toggleMute = useCallback(() => {

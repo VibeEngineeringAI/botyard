@@ -109,6 +109,13 @@ export const VoiceTranscriptInput = z.object({
 });
 export type VoiceTranscriptInput = z.input<typeof VoiceTranscriptInput>;
 
+/** The call is ending and the bot never finished answering this spoken turn: it answers in the text chat instead. */
+export const VoiceAnswerInput = z.object({
+  /** The `turnId` the person's turn was reported under (`VoiceTranscriptInput.turnId`). */
+  turnId: z.string().min(1).max(120),
+});
+export type VoiceAnswerInput = z.input<typeof VoiceAnswerInput>;
+
 export const VoiceToolCallInput = z.object({
   callId: z.string().min(1).max(200),
   name: z.string().min(1).max(120),

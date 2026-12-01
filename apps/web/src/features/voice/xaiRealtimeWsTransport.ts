@@ -6,7 +6,8 @@
  * deltas with instant barge-in flush, emits transcripts, and bridges tool calls.
  */
 import type { VoiceSessionConnection } from "@botyard/core";
-import { MicPcmCapture, PcmPlaybackQueue, readWsText } from "./audio.ts";
+import { MicPcmCapture, PcmPlaybackQueue, readWsText, silentPcm16Base64 } from "./audio.ts";
+import { createTurnTracker } from "./turnTracker.ts";
 import type { LiveVoiceCallbacks, LiveVoiceTransport } from "./types.ts";
 
 export type XaiRealtimeConnection = Extract<VoiceSessionConnection, { protocol: "xai-realtime-ws" }>;
@@ -35,6 +36,9 @@ export function createXaiRealtimeWsTransport(connection: XaiRealtimeConnection, 
   let dropAudioAfterInterrupt = false;
   const cancelledResponses = new Set<string>();
   let turnSeq = 0;
+  /** The person hung up (`finish`): only what they said is still reported. */
+  let finishing = false;
+  const turns = createTurnTracker();
 
   const userBuffers = new Map<string, string>();
   const assistantBuffers = new Map<string, string>();
@@ -132,6 +136,12 @@ export function createXaiRealtimeWsTransport(connection: XaiRealtimeConnection, 
     const type = asString(event.type);
     if (!type) return;
 
+    if (finishing) {
+      // The quiet after the microphone stopped ends the person's turn, and the vendor starts a reply nobody will hear.
+      if (type === "response.created") sendJson({ type: "response.cancel" });
+      if (type !== "input_audio_buffer.speech_started" && !type.startsWith("conversation.item.input_audio_transcription.")) return;
+    }
+
     switch (type) {
       case "session.updated": {
         if (!sessionReady) {
@@ -146,6 +156,8 @@ export function createXaiRealtimeWsTransport(connection: XaiRealtimeConnection, 
         break;
       }
       case "input_audio_buffer.speech_started": {
+        turns.userSpoke(asString(event.item_id));
+        if (finishing) break;
         playback?.flush();
         callbacks.onStateChange("listening");
         break;
@@ -161,7 +173,9 @@ export function createXaiRealtimeWsTransport(connection: XaiRealtimeConnection, 
         const key = itemId ?? "xai_user";
         const text = (userBuffers.get(key) ?? "") + delta;
         userBuffers.set(key, text);
-        callbacks.onUserTranscript({ turnId: itemId ? `xu_${itemId}` : nextId("xu"), text, final: false, itemId });
+        const turnId = itemId ? `xu_${itemId}` : nextId("xu");
+        turns.userHeard(itemId, turnId, false);
+        callbacks.onUserTranscript({ turnId, text, final: false, itemId });
         break;
       }
       case "conversation.item.input_audio_transcription.updated": {
@@ -170,7 +184,9 @@ export function createXaiRealtimeWsTransport(connection: XaiRealtimeConnection, 
         const itemId = asString(event.item_id);
         const key = itemId ?? "xai_user";
         userBuffers.set(key, transcript);
-        callbacks.onUserTranscript({ turnId: itemId ? `xu_${itemId}` : nextId("xu"), text: transcript, final: false, itemId });
+        const turnId = itemId ? `xu_${itemId}` : nextId("xu");
+        turns.userHeard(itemId, turnId, false);
+        callbacks.onUserTranscript({ turnId, text: transcript, final: false, itemId });
         break;
       }
       case "conversation.item.input_audio_transcription.completed": {
@@ -180,13 +196,23 @@ export function createXaiRealtimeWsTransport(connection: XaiRealtimeConnection, 
         userBuffers.delete(key);
         const transcript = (typeof event.transcript === "string" ? event.transcript : buffered).trim();
         if (transcript) {
-          callbacks.onUserTranscript({ turnId: itemId ? `xu_${itemId}` : nextId("xu"), text: transcript, final: true, itemId });
+          const turnId = itemId ? `xu_${itemId}` : nextId("xu");
+          turns.userHeard(itemId, turnId, true);
+          callbacks.onUserTranscript({ turnId, text: transcript, final: true, itemId });
+        } else {
+          turns.userDropped(itemId);
         }
+        break;
+      }
+      case "conversation.item.input_audio_transcription.failed": {
+        userBuffers.delete(asString(event.item_id) ?? "xai_user");
+        turns.userDropped(asString(event.item_id));
         break;
       }
       case "response.created": {
         const resp = event.response as { id?: unknown } | undefined;
         const id = asString(resp?.id) ?? asString(event.response_id);
+        turns.replyBegan(id);
         if (id) activeResponseId = id;
         responseActive = true;
         dropAudioAfterInterrupt = false;
@@ -241,6 +267,7 @@ export function createXaiRealtimeWsTransport(connection: XaiRealtimeConnection, 
         assistantBuffers.delete(key);
         const transcript = (typeof event.transcript === "string" ? event.transcript : buffered).trim();
         if (transcript) {
+          turns.replyDone(responseId);
           callbacks.onAssistantTranscript({ turnId: `xa_${key}`, text: transcript, final: true, itemId });
         }
         break;
@@ -426,6 +453,21 @@ export function createXaiRealtimeWsTransport(connection: XaiRealtimeConnection, 
         },
       });
       requestResponseCreate();
+    },
+
+    async finish(timeoutMs) {
+      if (closed || finishing) return undefined;
+      finishing = true;
+      if (mic) {
+        mic.stop();
+        mic = null;
+      }
+      playback?.flush();
+      // The stopped microphone sends nothing, and the vendor ends a turn only when it hears quiet.
+      sendJson({ type: "input_audio_buffer.append", audio: silentPcm16Base64(inputRate, 1_000) });
+      sendJson({ type: "response.cancel" });
+      await turns.heard(timeoutMs);
+      return turns.unanswered();
     },
 
     disconnect() {

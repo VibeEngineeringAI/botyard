@@ -158,6 +158,9 @@
  *   POST   /api/conversations/:id/voice/sessions     VoiceSessionCreateInput -> VoiceSessionResponse  (201; mints live session / SDP answer)
  *   POST   /api/conversations/:id/voice/sessions/:sessionId/transcript VoiceTranscriptInput -> { message: Message, duplicate: boolean }
  *   POST   /api/conversations/:id/voice/sessions/:sessionId/tools VoiceToolCallInput -> VoiceToolCallResult
+ *   POST   /api/conversations/:id/voice/sessions/:sessionId/answer VoiceAnswerInput -> { started: boolean }
+ *                                                                                         (hanging up before the bot answered a spoken turn: the bot answers it in the text chat,
+ *                                                                                          as a turn nobody streams. `started: false` when the turn was answered or a bot is busy.)
  *   DELETE /api/conversations/:id/voice/sessions/:sessionId -> { ok: true }
  *   GET    /api/voice/usage                          -> VoiceUsageSummary                 [admin] (?day=YYYY-MM-DD UTC; separate voice spend tracker)
  *
@@ -249,10 +252,10 @@
  *
  * [notifications]   (every route acts on the signed-in person's own notification channels)
  *   GET    /api/notifications/channels               -> { items: PublicNotificationChannel[] }
- *   POST   /api/notifications/channels NotificationChannelInput -> PublicNotificationChannel
- *   PATCH  /api/notifications/channels/:id NotificationChannelPatch -> PublicNotificationChannel
+ *   POST   /api/notifications/channels NotificationChannelInput -> PublicNotificationChannel   (web-push is one channel per push endpoint: 201 when new, 200 with the existing channel, updated, when the endpoint is already saved)
+ *   PATCH  /api/notifications/channels/:id NotificationChannelPatch -> PublicNotificationChannel   (pushSubscription may renew a web-push channel's keys; another endpoint answers 409 push_endpoint_changed)
  *   DELETE /api/notifications/channels/:id           -> { ok: true }
- *   POST   /api/notifications/channels/:id/test      -> { ok: boolean, message: string }
+ *   POST   /api/notifications/channels/:id/test      -> { ok: boolean, message: string }   (a web-push channel whose subscription the push service reports gone is deleted; ok is false)
  *   GET    /api/notifications/vapid-key              -> { publicKey: string }
  *
  * [memory]   (layered structured memory: user is private to caller, bot is readable by all & editable by bot manager, workspace is readable by all & editable by admins)

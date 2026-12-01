@@ -453,6 +453,18 @@ export interface BotRunner {
   run(request: BotRunRequest): Promise<BotRunResult>;
 }
 
+// --- Text turns for other modules (implemented by the chat module) -----------
+
+export interface TextTurns {
+  /**
+   * Has a bot answer a person's message that is already stored in a direct or group chat, as an
+   * ordinary text turn nobody streams (clients follow it through `bot.working` and the messages).
+   * A turn starts only while nothing but messages from people came after that message and no bot
+   * is answering in the conversation. Resolves to whether one started.
+   */
+  answerStored(request: { conversationId: string; messageId: string; botId: string; viewer: Viewer }): Promise<boolean>;
+}
+
 // --- Routine runs (implemented by the routines module) -----------------------
 
 export interface RoutineTriggerRequest {
