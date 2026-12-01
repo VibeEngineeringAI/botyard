@@ -88,6 +88,13 @@ function closeEvent(policy: NetPolicy, host: string, port: number, lookup?: (nam
 }
 
 describe("filtered backend", () => {
+  it("exposes neither the UDP nor the ping forwarding hook", () => {
+    const backend = filteredBackend(createNetPolicy(none));
+    // unkernel 0.3 only forwards guest UDP through udp(), so omitting it keeps outbound UDP blocked.
+    expect(backend).not.toHaveProperty("udp");
+    expect(backend).not.toHaveProperty("ping");
+  });
+
   it("refuses a loopback listener and the guest's view of a name that points inside", async () => {
     const server = createServer((socket) => socket.end("hello"));
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));

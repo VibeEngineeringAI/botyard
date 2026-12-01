@@ -43,9 +43,17 @@ describe.skipIf(!runVm)("BrowserDriver real-VM verification (unkernel + Chromium
 
       const html = `<!doctype html><html><head><title>Botyard VM Test</title></head><body><h1>Ready</h1><button id="btn" onclick="document.getElementById('out').textContent='CLICKED_OK'">Click Me</button><div id="out">WAITING</div></body></html>`;
       // Serve the test fixture over loopback HTTP inside the guest (data: URLs are intentionally blocked by validateBrowserUrl).
-      await guest.writeFile("/tmp/vm-www/index.html", html);
-      const startHttp = await guest.exec("busybox httpd -p 127.0.0.1:18080 -h /tmp/vm-www && echo OK", { timeoutMs: 10_000 });
-      expect(startHttp.exitCode).toBe(0);
+      // The Alpine guest's BusyBox has no httpd. The script reads the request headers first: Chromium
+      // resets a connection whose response arrives before it finished sending its request.
+      await guest.writeFile("/tmp/serve-fixture", `#!/bin/sh
+while IFS= read -r line && [ "$line" != "$(printf '\\r')" ]; do :; done
+printf 'HTTP/1.0 200 OK\\r\\nContent-Length: ${Buffer.byteLength(html) + 1}\\r\\nContent-Type: text/html\\r\\nConnection: close\\r\\n\\r\\n'
+cat <<'HTML'
+${html}
+HTML
+`);
+      expect((await guest.exec("chmod +x /tmp/serve-fixture", {})).exitCode).toBe(0);
+      await guest.spawn!("busybox", ["nc", "-lk", "-s", "127.0.0.1", "-p", "18080", "-e", "/tmp/serve-fixture"]);
       const testUrl = "http://127.0.0.1:18080/index.html";
 
       const tOpen = performance.now();

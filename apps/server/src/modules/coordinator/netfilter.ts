@@ -342,6 +342,7 @@ type PendingOp =
 /**
  * A network backend for the guest that enforces `policy` on every connection.
  * Host sockets carry the traffic, as unkernel's `directBackend()` does.
+ * unkernel 0.3 forwards guest UDP only through `udp()`. Omitting it keeps outbound UDP blocked.
  */
 export function filteredBackend(
   policy: NetPolicy,
