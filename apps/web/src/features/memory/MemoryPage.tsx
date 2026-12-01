@@ -27,6 +27,7 @@ import {
 } from "../../ui/index.ts";
 import { formatProvenance, parseMemorySearch } from "./logic.ts";
 import { MemoryEditorDialog, type MemoryFormValues } from "./MemoryEditorDialog.tsx";
+import { formatDate } from "../../lib/time.ts";
 
 interface EditorSession {
   scope: MemoryScope;
@@ -51,11 +52,7 @@ function useDebounced(value: string, ms: number): string {
 }
 
 function formatTimestamp(ms: number): string {
-  return new Date(ms).toLocaleDateString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  });
+  return formatDate(ms, { style: "medium" });
 }
 
 /** `/memory`: layered, inspectable and editable memory browser across User, Bot, and Workspace scopes. */

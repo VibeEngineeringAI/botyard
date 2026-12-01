@@ -1,20 +1,16 @@
-/** Time and size formatting. Machine facts are shown in mono by the caller. */
+/** Time and size formatting. Machine facts are shown in mono by the caller. Dates and clock times live in `time.ts`. */
+import { formatShortWhen, formatTime } from "./time.ts";
 
 const pad = (n: number) => String(n).padStart(2, "0");
 
+/** "3:45 PM" (or "15:45" with the 24-hour preference), in the viewer's time zone. See `lib/time.ts`. */
 export function clockTime(ts: number): string {
-  const d = new Date(ts);
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return formatTime(ts);
 }
 
-/** "10:42" today, "Tue" this week, "12 Nov" otherwise. */
+/** "3:45 PM" today, "Tue" this week, "Dec 1" otherwise. See `lib/time.ts`. */
 export function shortWhen(ts: number, now = Date.now()): string {
-  const d = new Date(ts);
-  const n = new Date(now);
-  if (d.toDateString() === n.toDateString()) return clockTime(ts);
-  const days = (now - ts) / 86_400_000;
-  if (days >= 0 && days < 6) return d.toLocaleDateString(undefined, { weekday: "short" });
-  return d.toLocaleDateString(undefined, { day: "numeric", month: "short" });
+  return formatShortWhen(ts, now);
 }
 
 /** 00:42:17 */

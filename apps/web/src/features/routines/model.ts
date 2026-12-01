@@ -4,6 +4,7 @@ import type { Routine, RoutinePatch, RoutineRun } from "@botyard/core";
 import { ApiError, api, request, type CronDescription } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import type { Tone } from "../../ui/index.ts";
+import { differsFromLocal, formatDateTime, localTimeZone, type TimeFormat } from "../../lib/time.ts";
 
 export const CRON_PRESETS = [
   { label: "Weekdays at 9:00", cron: "0 9 * * 1-5" },
@@ -14,11 +15,7 @@ export const CRON_PRESETS = [
 ] as const;
 
 export function browserTimeZone(): string {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-  } catch {
-    return "UTC";
-  }
+  return localTimeZone();
 }
 
 /** Every IANA zone the browser knows, with UTC and `include` guaranteed present. */
@@ -34,16 +31,13 @@ export function timeZones(include?: string): string[] {
   return [...set];
 }
 
-/** "Thu 26 Nov · 08:00" in the given zone. */
-export function formatRunTime(ts: number, timeZone?: string): string {
-  try {
-    const d = new Date(ts);
-    const day = d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", timeZone });
-    const time = d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone });
-    return `${day.replace(",", "")} · ${time}`;
-  } catch {
-    return new Date(ts).toLocaleString();
-  }
+/**
+ * "Thu, Nov 26, 8:00 AM" in the given zone (the viewer's by default), in the viewer's time format. A schedule
+ * zone whose clock differs from the viewer's is named, "Thu, Nov 26, 8:00 AM GMT+9", unless `zone: false`
+ * (the caller names it once for a list).
+ */
+export function formatRunTime(ts: number, timeZone?: string, opts: { format?: TimeFormat; zone?: boolean } = {}): string {
+  return formatDateTime(ts, { weekday: true, timeZone, format: opts.format, zone: opts.zone ?? differsFromLocal(timeZone, ts) });
 }
 
 /** A cron description is fixed for its input; only its `next` run times age (see `useCronPreview`). */

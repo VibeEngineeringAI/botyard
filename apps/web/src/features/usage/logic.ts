@@ -6,6 +6,7 @@
 import type { TaskKind, UsageBucket, UsageCounters, UsageDimension, UsageReport, UsageRow } from "@botyard/core";
 import { TASK_KINDS, USAGE_DIMENSIONS } from "@botyard/core/rules";
 import { tokens } from "../models/logic.ts";
+import { formatTime } from "../../lib/time.ts";
 
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
@@ -87,10 +88,13 @@ export function spanOf(range: RangeId, now: number): Span {
   return { bucket: "day", from: periods[0]!, to: day(now), periods, since: today - (days - 1) * DAY, until: today + DAY };
 }
 
-/** `2026-11-25T13` -> "13:00", `2026-11-25` -> "25 Nov", `2026-11` -> "Nov 2026". UTC, like the figures. */
+/**
+ * `2026-11-25T13` -> "1:00 PM" (or "13:00" with the 24-hour preference), `2026-11-25` -> "25 Nov", `2026-11` -> "Nov 2026".
+ * UTC, like the figures: the server counts whole UTC hours and days.
+ */
 export function periodLabel(period: string, long = false): string {
   if (period.length === 13) {
-    const hour = `${period.slice(11)}:00`;
+    const hour = formatTime(Date.parse(`${period}:00:00Z`), { timeZone: "UTC" });
     return long ? `${periodLabel(period.slice(0, 10))}, ${hour} UTC` : hour;
   }
   const date = new Date(period.length === 7 ? `${period}-01T00:00:00Z` : `${period}T00:00:00Z`);

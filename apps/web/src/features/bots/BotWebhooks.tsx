@@ -7,7 +7,7 @@ import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { Button, Icon, Pill, Skeleton } from "../../ui/index.ts";
 import { useRoutines } from "../chat/hooks.ts";
-import { formatRunTime } from "../routines/model.ts";
+import { formatDateTime } from "../../lib/time.ts";
 
 /** Both bot views use the permission-filtered endpoint list and the same target matching. */
 export function BotWebhooks({ bot }: { bot: Bot }) {
@@ -107,7 +107,7 @@ function WebhookRow({
           <span className="text-[12.5px] text-subtle">
             {endpoint.target.type === "bot" && endpoint.postToChat !== false ? "Results post to chat" : "Results do not post to chat"}
           </span>
-          <span className="text-[12.5px] text-subtle">Created {formatRunTime(endpoint.createdAt)}</span>
+          <span className="text-[12.5px] text-subtle">Created {formatDateTime(endpoint.createdAt, { weekday: true })}</span>
         </div>
         <Icon.ChevronRight size={16} className="shrink-0 text-subtle" />
       </Link>

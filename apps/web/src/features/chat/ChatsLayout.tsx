@@ -5,7 +5,7 @@ import type { Bot, Computer, Conversation, ConversationListItem } from "@botyard
 import { mayManage as mayManageRule } from "@botyard/core/rules";
 import { api, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
-import { shortWhen } from "../../lib/format.ts";
+import { LocalTime } from "../../lib/LocalTime.tsx";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { useWorkingBots } from "../../lib/events.ts";
@@ -541,7 +541,7 @@ function BotRow({ botsKnown, bot, conversation, requests, computer, active }: Bo
         <span className="flex items-baseline justify-between gap-2">
           <span className="truncate text-[13px] text-subtle max-shell:text-[14px]">{conversation?.lastMessagePreview ?? bot?.role}</span>
           {view && <span role="img" title={`Computer: ${view.label}`} aria-label={`Computer: ${view.label}`} className={toneText[view.tone]}><Icon.Computers size={13} /></span>}
-          {conversation?.lastMessageAt && <time className="shrink-0 font-mono text-[12px] text-subtle">{shortWhen(conversation.lastMessageAt)}</time>}
+          {conversation?.lastMessageAt && <LocalTime at={conversation.lastMessageAt} show="shortWhen" className="shrink-0 font-mono text-[12px] text-subtle" />}
         </span>
       </span>
     </>
@@ -624,7 +624,7 @@ const GroupRow = memo(function GroupRow({ c, names }: { c: Conversation; names: 
         <span className="flex items-baseline justify-between gap-2">
           <strong className="mr-auto truncate font-semibold">{c.title || names || "Group"}</strong>
           <Badges chat={c} />
-          {c.lastMessageAt && <time className="shrink-0 font-mono text-[12px] text-subtle">{shortWhen(c.lastMessageAt)}</time>}
+          {c.lastMessageAt && <LocalTime at={c.lastMessageAt} show="shortWhen" className="shrink-0 font-mono text-[12px] text-subtle" />}
         </span>
         <span className="truncate text-[13px] text-subtle max-shell:text-[14px]">{c.lastMessagePreview ?? names}</span>
       </span>

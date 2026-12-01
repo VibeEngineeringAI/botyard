@@ -14,6 +14,7 @@ import { nameLists, useNames, useProfileMap, type Named } from "./names.ts";
 import { UsageChart, seriesColor, type ChartSeries } from "./UsageChart.tsx";
 import { UsageDrawer } from "./UsageDrawer.tsx";
 import "./usage.css";
+import { formatTime } from "../../lib/time.ts";
 
 /** Re-renders when the UTC hour changes, so "the last 24 hours" does not stand still on an open page. */
 function useHour(): number {
@@ -96,7 +97,7 @@ export function UsagePage({ search, onSearch }: { search: UsageSearch; onSearch:
 
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-ground">
-      <PageHeader title="Usage" subtitle="Approximate cost of every model call. Times are UTC." />
+      <PageHeader title="Usage" subtitle="Approximate cost of every model call. Days and hours are counted in UTC; call times are in your time zone." />
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex w-full max-w-[1240px] flex-col gap-5 p-4 shell:p-6">
           <section aria-label="Range and filters" className="flex flex-col gap-3">
@@ -151,7 +152,7 @@ export function UsagePage({ search, onSearch }: { search: UsageSearch; onSearch:
   );
 }
 
-const loadedAt = (ms: number) => `${new Date(ms).toISOString().slice(11, 16)} UTC`;
+const loadedAt = (ms: number) => formatTime(ms);
 
 function Notice({ tone = "info", children, action }: { tone?: "info" | "alert"; children: ReactNode; action?: ReactNode }) {
   return (

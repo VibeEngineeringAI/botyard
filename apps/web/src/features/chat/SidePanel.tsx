@@ -24,6 +24,7 @@ import { oneShot } from "../computers/oneShot.ts";
 import { StopDialog } from "../computers/StopDialog.tsx";
 import { useNow } from "../computers/time.ts";
 import { describeTrigger } from "../routines/trigger.tsx";
+import { formatDateTime, formatTime, isSameDay } from "../../lib/time.ts";
 
 export type SidePanelTab = "details" | "browser";
 
@@ -242,10 +243,9 @@ function cap(s: string) {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
+/** "today 3:45 PM" or "Dec 1, 3:45 PM", in the viewer's zone and time format. */
 function snapshotWhen(at: number, now: number) {
-  const d = new Date(at);
-  const t = d.toTimeString().slice(0, 5);
-  return new Date(now).toDateString() === d.toDateString() ? `today ${t}` : `${d.toLocaleDateString(undefined, { day: "numeric", month: "short" })} ${t}`;
+  return isSameDay(at, now) ? `today ${formatTime(at)}` : formatDateTime(at);
 }
 
 function BotMemoryPanel({ bot }: { bot: Bot }) {

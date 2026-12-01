@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import type { Computer, ExecResult } from "@botyard/core";
 import { cn } from "../../lib/cn.ts";
-import { clockTime, duration } from "../../lib/format.ts";
+import { duration } from "../../lib/format.ts";
+import { LocalTime } from "../../lib/LocalTime.tsx";
 import { Button, CodeBlock, Drawer, Field, Pill, Select, Spinner, Textarea, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { cancelCommand, clearHistory, getDraft, runCommand, setDraft, useExecHistory, useSessionScope, type ExecEntry } from "./execSessions.ts";
@@ -143,7 +144,7 @@ function SessionExecForm({ computer }: { computer: Computer }) {
                   )}
                   onClick={() => setSelectedId(e.id)}
                 >
-                  <span className="w-[64px] shrink-0 text-subtle">{clockTime(e.startedAt)}</span>
+                  <LocalTime at={e.startedAt} className="w-[72px] shrink-0 text-subtle" />
                   <span className="min-w-0 flex-1 truncate">$ {e.command.split("\n")[0]}</span>
                   <span className={cn("shrink-0", entryTone(e) === "danger" ? "text-danger" : "text-subtle")}>{entryStatus(e)}</span>
                 </button>

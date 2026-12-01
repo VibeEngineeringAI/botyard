@@ -2,7 +2,7 @@ import { Link } from "@tanstack/react-router";
 import { Children, isValidElement, memo, useState, type ReactNode } from "react";
 import { Streamdown, defaultComponents, type Components, type LinkSafetyConfig } from "streamdown";
 import type { Bot, Conversation } from "@botyard/core";
-import { clockTime } from "../../lib/format.ts";
+import { LocalTime } from "../../lib/LocalTime.tsx";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { clickableUrl } from "../../lib/remoteMedia.ts";
 import { BotAvatar, Button, Drawer, Icon, IconButton, Menu, SafeImage, Spinner, useToast, UserAvatar } from "../../ui/index.ts";
@@ -104,7 +104,7 @@ function HandoffNote({ result, text, bots, at }: { result: HandoffResult; text: 
         <span className="min-w-0 flex-1 truncate">
           <strong className="font-semibold text-ink">{name}</strong> {result.ok ? "replied to your message" : "could not answer"}
         </span>
-        {at && <span className="font-mono text-[12px]">{clockTime(at)}</span>}
+        {at && <LocalTime at={at} className="font-mono text-[12px]" />}
       </header>
       {result.ok ? (
         <div className="md text-[14px]">
@@ -165,7 +165,7 @@ function OtherPersonMessage({ message, mentionNames = [], onTogglePin, personNam
       <div className="flex min-w-0 max-w-[min(560px,85%)] flex-col gap-2">
         <div className="flex items-center gap-x-2 shell:flex-wrap shell:items-baseline">
           <strong className="font-semibold max-shell:truncate">{personName}</strong>
-          {at && <span className="font-mono text-[12px] text-subtle">{clockTime(at)}</span>}
+          {at && <LocalTime at={at} className="font-mono text-[12px] text-subtle" />}
           {message.metadata?.voice && <VoiceMarker />}
           {message.metadata?.pinned && <PinMarker />}
           <MessageMenu message={message} onTogglePin={onTogglePin} label={`${personName}'s message`} />
@@ -223,7 +223,7 @@ function SystemNotice({ text, at }: { text: string; at?: number }) {
       <span className="flex-1">
         <strong className="font-semibold">Bot turn limit reached</strong> — waiting for you. Bots won't reply to each other again until you post.
       </span>
-      {at && <span className="font-mono text-[12px] text-subtle">{clockTime(at)}</span>}
+      {at && <LocalTime at={at} className="font-mono text-[12px] text-subtle" />}
     </div>
   );
 }
@@ -233,7 +233,7 @@ export function SystemNote({ text, at }: { text: string; at?: number }) {
     <div role="note" className="flex items-center gap-2.5 text-[13px] text-subtle">
       <span className="h-px flex-1 bg-line" />
       <span className="text-center">{text}</span>
-      {at && <span className="font-mono text-[12px]">{clockTime(at)}</span>}
+      {at && <LocalTime at={at} className="font-mono text-[12px]" />}
       <span className="h-px flex-1 bg-line" />
     </div>
   );
@@ -279,7 +279,7 @@ function BotMessage({ message, bot, bots, conversationId, computerName, streamin
     <div className="flex items-center gap-x-2 gap-y-0.5 shell:flex-wrap shell:items-baseline">
       <strong className="font-semibold max-shell:truncate">{name}</strong>
       {roomy && role && <span className="text-[12px] text-subtle">{role}</span>}
-      {at && <span className="shrink-0 font-mono text-[12px] text-subtle">{clockTime(at)}</span>}
+      {at && <LocalTime at={at} className="shrink-0 font-mono text-[12px] text-subtle" />}
       {roomy && modelDetail}
       {message.metadata?.voice && <VoiceMarker reportedBy={voiceReportedByName} />}
       {message.metadata?.pinned && <PinMarker />}

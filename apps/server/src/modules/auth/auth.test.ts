@@ -500,3 +500,26 @@ describe("sign-in hardening", () => {
     expect(dev.status).toBe(403);
   });
 });
+
+describe("account preferences", () => {
+  it("has no time format until one is chosen, then keeps it across reads and other changes", async () => {
+    const h = await start();
+    const browser = await h.login(ADMIN.email, ADMIN.password);
+    const patch = (body: unknown) => browser.request("PATCH", "/api/auth/me", body, { origin: PUBLIC_URL });
+    // Absent means the default (12-hour); existing accounts need no migration.
+    expect((await browser.request("GET", "/api/auth/me")).json.preferences).toBeUndefined();
+
+    const saved = await patch({ preferences: { timeFormat: "24h" } });
+    expect(saved.status).toBe(200);
+    expect(saved.json.preferences).toEqual({ timeFormat: "24h" });
+    expect((await browser.request("GET", "/api/auth/me")).json.preferences).toEqual({ timeFormat: "24h" });
+
+    // A patch without preferences leaves them alone.
+    expect((await patch({ name: "Renamed" })).json.preferences).toEqual({ timeFormat: "24h" });
+    expect((await patch({ preferences: { timeFormat: "12h" } })).json.preferences).toEqual({ timeFormat: "12h" });
+
+    const bad = await patch({ preferences: { timeFormat: "military" } });
+    expect(bad.status).toBe(400);
+    expect((await browser.request("GET", "/api/auth/me")).json.preferences).toEqual({ timeFormat: "12h" });
+  });
+});

@@ -13,6 +13,7 @@ import { useNow } from "../computers/time.ts";
 import { RunConversationLink } from "../routines/RunHistory.tsx";
 import { BODY_PREVIEW_CHARS, bodyPreviewView, deliveryStatusView, prettyBody } from "./model.ts";
 import { failureTag, replayLostRetry, retryDelivery } from "./retry.ts";
+import { formatDateTime } from "../../lib/time.ts";
 
 export const DELIVERY_PAGE_SIZE = 25;
 
@@ -102,9 +103,9 @@ export function Deliveries({ endpointId, othersItem = false }: { endpointId: str
   );
 }
 
+/** "Dec 1, 3:45:07 PM" in the viewer's zone and time format. */
 function when(ts: number): string {
-  const d = new Date(ts);
-  return `${d.toLocaleDateString("en-GB", { day: "numeric", month: "short" })} ${d.toLocaleTimeString("en-GB", { hourCycle: "h23" })}`;
+  return formatDateTime(ts, { seconds: true });
 }
 
 export function DeliveryStatus({ d }: { d: WebhookDelivery }) {

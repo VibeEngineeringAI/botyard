@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Computer } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
-import { bytes, shortWhen } from "../../lib/format.ts";
+import { bytes } from "../../lib/format.ts";
+import { LocalTime } from "../../lib/LocalTime.tsx";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, Dialog, QueryState, useToast } from "../../ui/index.ts";
 import { imageLabel } from "./model.ts";
@@ -60,7 +61,7 @@ export function BackupsDialog({ computer, mayRestore, open, onClose }: { compute
                 {items.map((b) => (
                   <li key={b.id} className="flex items-center justify-between gap-3 text-[13px]">
                     <span className="flex min-w-0 flex-col">
-                      <span title={new Date(b.at).toLocaleString()}>{shortWhen(b.at)}</span>
+                      <LocalTime at={b.at} show="shortWhen" />
                       <span className="truncate text-[12px] text-subtle" title={b.image}>
                         {b.image ? imageLabel(b.image) : "Unknown image"} · {bytes(b.storedBytes)}
                       </span>

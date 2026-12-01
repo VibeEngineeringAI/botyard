@@ -427,7 +427,7 @@ describe("bot activity", () => {
     expect(articles).toHaveLength(2);
     await within(articles[1]!).findByText("Anything else?");
     // The first message has the answer's time, model and menu; the next only says who is speaking.
-    expect(articles[0]!.textContent).toMatch(/^Atlas\d\d:42anthropic\/claude-sonnet-5\.5.*On it\.$/);
+    expect(articles[0]!.textContent).toMatch(/^Atlas\d{1,2}:42 [AP]Manthropic\/claude-sonnet-5\.5.*On it\.$/);
     expect(within(articles[0]!).getByRole("button", { name: "Actions for Atlas's message" })).toBeTruthy();
     expect(articles[1]!.textContent).toBe("AtlasAll tests pass.Anything else?");
     expect(within(articles[1]!).queryByRole("button")).toBeNull();

@@ -10,6 +10,7 @@ import { Button, DefinitionList, Drawer, Icon, QueryState, SectionLabel } from "
 import { tokens } from "../models/logic.ts";
 import { DIMENSIONS, count, filterOf, fold, money, periodLabel, sortValue, spend, type Group, type Span, type UsageFilters } from "./logic.ts";
 import type { Named } from "./names.ts";
+import { formatDateTime } from "../../lib/time.ts";
 
 const CALLS_PAGE = 20;
 const CALLS = { one: "call", many: "calls" };
@@ -148,7 +149,7 @@ export function UsageDrawer({ group, dimension, span, rangeLabel, filters, named
                             {named({ task: d.task }).label} · {named({ botId: d.botId }).label}
                           </span>
                           <span className="truncate font-mono text-[12px] text-subtle">
-                            {new Date(d.at).toLocaleString("en-GB", { timeZone: "UTC", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })} · {d.chosen.model}
+                            {formatDateTime(d.at)} · {d.chosen.model}
                           </span>
                         </span>
                         <span className="flex shrink-0 flex-col items-end font-mono text-[12px]">

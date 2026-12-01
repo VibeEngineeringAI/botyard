@@ -30,8 +30,9 @@ describe("spanOf", () => {
 
 describe("periodLabel", () => {
   it("names hours, days and months in UTC", () => {
-    expect(periodLabel("2026-11-25T03")).toBe("03:00");
-    expect(periodLabel("2026-11-25T03", true)).toBe("25 Nov, 03:00 UTC");
+    // UTC hours, in the default 12-hour format (see lib/time.test.ts for 24-hour).
+    expect(periodLabel("2026-11-25T03")).toBe("3:00 AM");
+    expect(periodLabel("2026-11-25T15", true)).toBe("25 Nov, 3:00 PM UTC");
     expect(periodLabel("2026-11-01")).toBe("1 Nov");
     expect(periodLabel("2026-11")).toBe("Nov 2026");
   });

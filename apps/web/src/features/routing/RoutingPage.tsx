@@ -5,7 +5,7 @@ import type { Bot, ComplexityTier, ModelProfile, RoutingDecision, TaskKind } fro
 import { COMPLEXITY_ORDER } from "@botyard/core/rules";
 import { api, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
-import { shortWhen } from "../../lib/format.ts";
+import { formatDateTime, formatShortWhen, timeZoneName, useTimeFormat } from "../../lib/time.ts";
 import { useDecisionPages } from "./useDecisionPages.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { BotAvatar, Button, Card, EmptyState, Mono, PageHeader, Pill, QueryState, Select, Table } from "../../ui/index.ts";
@@ -32,6 +32,7 @@ export interface DecisionFilters {
 
 /** /routing (admin only): how turns were routed. Metadata only; message text never reaches this page. */
 export function RoutingPage() {
+  useTimeFormat(); // the window and decision times follow the time-format preference
   const [days, setDays] = useState<(typeof DAY_CHOICES)[number]>(7);
   const [filters, setFilters] = useState<DecisionFilters>({});
   const [open, setOpen] = useState<RoutingDecision | null>(null);
@@ -97,11 +98,10 @@ function Stat({ label, value, hint }: { label: string; value: string; hint?: str
 const tierBar: Record<ComplexityTier, string> = { simple: "bg-idle/40", standard: "bg-accent/55", complex: "bg-accent" };
 const share = (n: number, total: number) => (total ? Math.round((n / total) * 100) : 0);
 
-/** "Nov 27, 00:05 – Nov 28, 00:05 UTC": the rolling window the figures cover, in the reader's time zone. */
+/** "Nov 27, 12:05 AM – Nov 28, 12:05 AM EST": the rolling window the figures cover, in the reader's time zone and format. */
 function windowText(from: number, to: number): string {
-  const f = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-  const zone = new Intl.DateTimeFormat(undefined, { timeZoneName: "short" }).formatToParts(to).find((p) => p.type === "timeZoneName")?.value;
-  return `${f.format(from)} – ${f.format(to)}${zone ? ` ${zone}` : ""}`;
+  const zone = timeZoneName(to);
+  return `${formatDateTime(from)} – ${formatDateTime(to)}${zone ? ` ${zone}` : ""}`;
 }
 
 export function SummaryView({ summary, profiles }: { summary: RoutingTotals; profiles: ReadonlyMap<string, ModelProfile> }) {
@@ -339,8 +339,8 @@ function DecisionsTable({
                   )}
                   <tr className="cursor-pointer hover:bg-sunken" onClick={() => onOpen(d)}>
                     <td className="whitespace-nowrap">
-                      <button type="button" className="font-mono text-[12.5px] text-ink hover:underline" aria-label={`Open the decision from ${new Date(d.at).toLocaleString()}`} onClick={(e) => (e.stopPropagation(), onOpen(d))}>
-                        {shortWhen(d.at)}
+                      <button type="button" className="font-mono text-[12.5px] text-ink hover:underline" aria-label={`Open the decision from ${formatDateTime(d.at, { year: true, seconds: true })}`} onClick={(e) => (e.stopPropagation(), onOpen(d))}>
+                        {formatShortWhen(d.at)}
                       </button>
                     </td>
                     <td>
@@ -388,7 +388,7 @@ function DecisionsTable({
                   <span className="flex items-center gap-2">
                     {bot && <BotAvatar color={bot.color} glyph={bot.glyph} size="sm" />}
                     <span className="min-w-0 flex-1 truncate font-medium">{botLabel(d.botId, botList)}</span>
-                    <span className="font-mono text-[12px] text-subtle">{shortWhen(d.at)}</span>
+                    <span className="font-mono text-[12px] text-subtle">{formatShortWhen(d.at)}</span>
                   </span>
                   <span className="flex flex-wrap items-center gap-2 text-[12.5px]">
                     <span className="text-subtle">{TASK_INFO[d.task]?.label ?? d.task}</span>
