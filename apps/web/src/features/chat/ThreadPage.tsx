@@ -944,99 +944,115 @@ function ThreadHeader({
   const compact = useCompactNow(conversation.id);
   const navigate = useNavigate();
   const people = peopleLabel(conversationPeople(conversation, user.id, directory, names));
+  const showComputer = Boolean(bot?.computer.enabled && !bot.archived);
+  const showMembers = Boolean(isGroup && canOpenPanel);
+  const hasStatusStrip = Boolean(bot?.archived || liveScreen || showComputer || showMembers);
   return (
-    <header className="flex min-h-14 shrink-0 items-center gap-3 border-b border-line bg-surface py-2 pl-1 pr-3 shell:h-14 shell:px-6">
-      <BackLink />
-      {bot ? (
-        // A bot and this chat are one thing: its name opens its details.
-        <Link to="/chats/bots/$botId" params={{ botId: bot.id }} tabIndex={-1} aria-hidden="true" className="shrink-0">
-          <BotAvatar color={bot.color} glyph={bot.glyph} />
-        </Link>
-      ) : isGroup ? (
-        <GroupAvatar />
-      ) : null}
-      <div className="flex min-w-0 flex-1 flex-col">
-        <h1 className="m-0 truncate font-display text-[17px] font-semibold leading-tight shell:text-[18px]">
-          {bot ? (
-            <Link to="/chats/bots/$botId" params={{ botId: bot.id }} title={`${bot.name}'s details`} className="text-ink hover:underline">
-              {title}
-            </Link>
-          ) : (
-            title
-          )}
-        </h1>
-        <span className="truncate text-[12px] leading-4 text-subtle">
-          {isGroup ? (
-            <>
-              {people}
-              {members.length > 0 && `, ${members.map((b) => (b.archived ? `${b.name} (archived)` : b.name)).join(", ")}`} · max {conversation.maxBotTurns} bot turns per message
-            </>
-          ) : bot ? (
-            <BotHeaderSubtitle bot={bot} />
-          ) : (
-            conversation.kind === "bot-dm" && "Between bots"
-          )}
-        </span>
+    <header className="flex min-h-14 shrink-0 flex-wrap items-center gap-x-2 border-b border-line bg-surface pl-1 pr-1.5 shell:h-14 shell:flex-nowrap shell:gap-3 shell:px-6">
+      <div className="flex min-h-14 min-w-0 flex-1 items-center gap-2 py-1.5 shell:min-h-0 shell:gap-3 shell:py-0">
+        <BackLink />
+        {bot ? (
+          // A bot and this chat are one thing: its name opens its details.
+          <Link to="/chats/bots/$botId" params={{ botId: bot.id }} tabIndex={-1} aria-hidden="true" className="shrink-0">
+            <BotAvatar color={bot.color} glyph={bot.glyph} />
+          </Link>
+        ) : isGroup ? (
+          <GroupAvatar />
+        ) : null}
+        <div className="flex min-w-0 flex-1 flex-col">
+          <h1 className="m-0 truncate font-display text-[17px] font-semibold leading-tight shell:text-[18px]">
+            {bot ? (
+              <Link to="/chats/bots/$botId" params={{ botId: bot.id }} title={`${bot.name}'s details`} className="text-ink hover:underline">
+                {title}
+              </Link>
+            ) : (
+              title
+            )}
+          </h1>
+          <span className="truncate text-[12px] leading-4 text-subtle">
+            {isGroup ? (
+              <>
+                {people}
+                {members.length > 0 && `, ${members.map((b) => (b.archived ? `${b.name} (archived)` : b.name)).join(", ")}`} · max {conversation.maxBotTurns} bot turns per message
+              </>
+            ) : bot ? (
+              <BotHeaderSubtitle bot={bot} />
+            ) : (
+              conversation.kind === "bot-dm" && "Between bots"
+            )}
+          </span>
+        </div>
       </div>
-      {bot?.archived && (
-        <Pill className="h-8 text-subtle shell:h-[22px]">
-          <Icon.Archive size={13} strokeWidth={2} />
-          Archived
-        </Pill>
+      {hasStatusStrip && (
+        <div className="order-3 flex basis-full min-w-0 flex-wrap items-center gap-2 pb-2 pl-3 pr-2.5 shell:order-2 shell:basis-auto shell:flex-nowrap shell:p-0">
+          {bot?.archived && (
+            <Pill className="text-subtle max-shell:h-7 max-shell:px-2.5">
+              <Icon.Archive size={13} strokeWidth={2} />
+              Archived
+            </Pill>
+          )}
+          {liveScreen && (
+            <button
+              type="button"
+              onClick={liveScreen.onOpen}
+              className="inline-flex shrink-0 cursor-pointer rounded-full"
+              aria-label={liveScreen.controlling ? "Open private browser control" : "Open live browser screen"}
+            >
+              <Pill tone={liveScreen.controlling ? "accent" : "ready"} dot className="max-shell:h-7 max-shell:px-2.5">
+                {liveScreen.controlling ? "Control" : "Screen"}
+              </Pill>
+            </button>
+          )}
+          {showComputer &&
+            (canOpenPanel ? (
+              <button
+                type="button"
+                onClick={onOpenPanel}
+                className="inline-flex min-w-0 max-w-full cursor-pointer rounded-full shell:max-w-[180px] wide:max-w-none"
+                aria-label={`Computer ${computer?.name ?? ""}: ${state}. Show details`}
+              >
+                <ComputerPill state={state} computer={computer} />
+              </button>
+            ) : (
+              <ComputerPill state={state} computer={computer} className="shell:max-w-[180px] wide:max-w-none" />
+            ))}
+          {showMembers && <Button size="sm" onClick={onOpenPanel} className="shell:h-9 shell:px-3.5">Members</Button>}
+        </div>
       )}
-      {liveScreen && (
-        <button
-          type="button"
-          onClick={liveScreen.onOpen}
-          className="rounded-full"
-          aria-label={liveScreen.controlling ? "Open private browser control" : "Open live browser screen"}
-        >
-          <Pill tone={liveScreen.controlling ? "accent" : "ready"} dot className="h-8 shell:h-[22px]">
-            {liveScreen.controlling ? "Control" : "Screen"}
-          </Pill>
-        </button>
-      )}
-      {bot?.computer.enabled && !bot.archived &&
-        (canOpenPanel ? (
-          <button type="button" onClick={onOpenPanel} className="rounded-full" aria-label={`Computer ${computer?.name ?? ""}: ${state}. Show details`}>
-            <ComputerPill state={state} computer={computer} />
-          </button>
-        ) : (
-          <ComputerPill state={state} computer={computer} />
-        ))}
-      {isGroup && canOpenPanel && <Button onClick={onOpenPanel}>Members</Button>}
-      {voiceControl}
-      {!isGroup && canOpenPanel && (
-        <IconButton label="Show details" className="max-shell:hidden" onClick={onOpenPanel}>
-          <Icon.Panel size={18} />
-        </IconButton>
-      )}
-      <Menu
-        trigger={
-          <IconButton label="Chat options" disabled={compact.isPending}>
-            <Icon.More size={18} />
+      <div className="order-2 flex shrink-0 items-center gap-1 shell:order-3 shell:gap-3">
+        {voiceControl}
+        {!isGroup && canOpenPanel && (
+          <IconButton label="Show details" className="max-shell:hidden" onClick={onOpenPanel}>
+            <Icon.Panel size={18} />
           </IconButton>
-        }
-        items={[
-          ...(bot ? [{ label: "Bot details", onSelect: () => void navigate({ to: "/chats/bots/$botId", params: { botId: bot.id } }) }] : []),
-          {
-            label: "Open memory",
-            onSelect: () => void navigate({ to: "/memory", search: bot ? { scope: "bot", botId: bot.id } : { scope: "user" } }),
-          },
-          { label: "Summarise older messages now", onSelect: () => compact.mutate() },
-        ]}
-      />
+        )}
+        <Menu
+          trigger={
+            <IconButton label="Chat options" disabled={compact.isPending}>
+              <Icon.More size={18} />
+            </IconButton>
+          }
+          items={[
+            ...(bot ? [{ label: "Bot details", onSelect: () => void navigate({ to: "/chats/bots/$botId", params: { botId: bot.id } }) }] : []),
+            {
+              label: "Open memory",
+              onSelect: () => void navigate({ to: "/memory", search: bot ? { scope: "bot", botId: bot.id } : { scope: "user" } }),
+            },
+            { label: "Summarise older messages now", onSelect: () => compact.mutate() },
+          ]}
+        />
+      </div>
     </header>
   );
 }
 
-function ComputerPill({ state, computer }: { state: Computer["state"]; computer?: Computer }) {
+function ComputerPill({ state, computer, className }: { state: Computer["state"]; computer?: Computer; className?: string }) {
   return (
-    <StatusPill state={state} className="h-8 shell:h-[22px]">
+    <StatusPill state={state} className={cn("min-w-0 max-w-full max-shell:h-7 max-shell:px-2.5", className)}>
       {computer ? (
         <>
-          <span className="font-mono">{computer.name}</span>
-          <span>· {statusWord(state)}</span>
+          <span className="min-w-0 truncate font-mono">{computer.name}</span>
+          <span className="shrink-0">· {statusWord(state)}</span>
         </>
       ) : undefined}
     </StatusPill>
