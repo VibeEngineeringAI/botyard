@@ -5,9 +5,25 @@ import { expect, it, vi } from "vitest";
 import { createTestApp } from "../../app.ts";
 import { coordinatorModule } from "./index.ts";
 import { MockProvider } from "./mock.ts";
+import { DEFAULT_ALPINE_VCPUS, parseAlpineVcpus } from "./unkernel.ts";
+
+it("parses BOTYARD_ALPINE_VCPUS across 1..16 with default 4 and rejects out-of-range values", () => {
+  expect(DEFAULT_ALPINE_VCPUS).toBe(4);
+  expect(parseAlpineVcpus(undefined)).toBe(4);
+  expect(parseAlpineVcpus("")).toBe(4);
+  expect(parseAlpineVcpus("1")).toBe(1);
+  expect(parseAlpineVcpus("4")).toBe(4);
+  expect(parseAlpineVcpus("6")).toBe(6);
+  expect(parseAlpineVcpus("16")).toBe(16);
+  for (const bad of ["0", "17", "-1", "1.5", "abc"]) {
+    expect(() => parseAlpineVcpus(bad)).toThrow(/1 to 16/);
+  }
+});
 
 it.each([
   ["unkernel", "", false],
+  ["unkernel", "4", false],
+  ["unkernel", "6", false],
   ["mock", "invalid", false],
   ["unkernel", "invalid", true],
 ] as const)("starts %s with CPU setting %j and injected provider %s", async (kind, cpus, injected) => {

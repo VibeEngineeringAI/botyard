@@ -109,11 +109,16 @@ export class InputBatcher {
   private readonly intervalMs: number;
   private readonly maxBatchSize: number;
   private readonly onFlush: (events: BrowserInputEvent[]) => void;
+  private readonly canFlush: () => boolean;
 
-  constructor(onFlush: (events: BrowserInputEvent[]) => void, options: { intervalMs?: number; maxBatchSize?: number } = {}) {
+  constructor(
+    onFlush: (events: BrowserInputEvent[]) => void,
+    options: { intervalMs?: number; maxBatchSize?: number; canFlush?: () => boolean } = {},
+  ) {
     this.onFlush = onFlush;
     this.intervalMs = options.intervalMs ?? 40;
     this.maxBatchSize = options.maxBatchSize ?? 200;
+    this.canFlush = options.canFlush ?? (() => true);
   }
 
   enqueue(event: BrowserInputEvent): void {
@@ -133,11 +138,11 @@ export class InputBatcher {
     } else {
       this.queue.push(event);
     }
-    if (this.queue.length >= this.maxBatchSize) {
+    if (this.queue.length >= this.maxBatchSize && this.canFlush()) {
       this.flush();
       return;
     }
-    if (!this.timer) {
+    if (!this.timer && this.canFlush()) {
       this.timer = setTimeout(() => this.flush(), this.intervalMs);
     }
   }
@@ -147,10 +152,10 @@ export class InputBatcher {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
-    if (this.queue.length === 0) return;
+    if (this.queue.length === 0 || !this.canFlush()) return;
     const batch = this.queue.splice(0, this.maxBatchSize);
     this.onFlush(batch);
-    if (this.queue.length > 0 && !this.timer) {
+    if (this.queue.length > 0 && !this.timer && this.canFlush()) {
       this.timer = setTimeout(() => this.flush(), this.intervalMs);
     }
   }

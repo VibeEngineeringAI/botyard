@@ -348,7 +348,26 @@ export function filteredBackend(
   policy: NetPolicy,
   options: { lookup?: Lookup; maxSockets?: number; maxPendingWriteBytes?: number; maxPendingOps?: number } = {},
 ): NetBackend {
-  const resolve = options.lookup ?? systemLookup;
+  const rawResolve = options.lookup ?? systemLookup;
+  const inflightDns = new Map<string, Promise<string[]>>();
+  // Coalesce simultaneous identical DNS queries without caching stale results (preserves DNS-rebinding safety).
+  const resolve: Lookup = (name) => {
+    const key = name.toLowerCase().replace(/\.$/, "");
+    let work = inflightDns.get(key);
+    if (!work) {
+      let inner: Promise<string[]>;
+      try {
+        inner = rawResolve(name);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      work = inner.finally(() => {
+        if (inflightDns.get(key) === work) inflightDns.delete(key);
+      });
+      inflightDns.set(key, work);
+    }
+    return work;
+  };
   const maxSockets = options.maxSockets ?? DEFAULT_MAX_SOCKETS;
   const maxPendingWriteBytes = options.maxPendingWriteBytes ?? DEFAULT_MAX_PENDING_WRITE_BYTES;
   const maxPendingOps = options.maxPendingOps ?? DEFAULT_MAX_PENDING_OPS;

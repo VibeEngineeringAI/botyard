@@ -55,6 +55,40 @@ const MAX_AX_MASK_NODES = 64;
 const REDACT_PAD_PX = 3;
 const DISPOSE_TIMEOUT_MS = 2_000;
 const FIRST_FRAME_FALLBACK_MS = 300;
+/** Screencast capture resolution (viewport CSS remains 1280x800; scaled JPEG cuts guest encode work ~2x). */
+const SCREENCAST_MAX_WIDTH = 960;
+const SCREENCAST_MAX_HEIGHT = 600;
+const SCREENCAST_QUALITY = 50;
+/** Minimum interval between screencast frame ACKs while the main frame is loading (~10 fps). */
+const SCREENCAST_LOADING_ACK_MS = 100;
+/** Maximum extra wait for DOMContentLoaded after bot `open` so observations rarely see a blank page. */
+const BOT_OPEN_DCL_WAIT_MS = 2_500;
+/** Curated ad/analytics/tracker URL patterns blocked via CDP Network.setBlockedURLs (zero proxy overhead). */
+const BLOCKED_TRACKER_URLS = [
+  "*googletagmanager.com*",
+  "*google-analytics.com*",
+  "*doubleclick.net*",
+  "*googlesyndication.com*",
+  "*googleadservices.com*",
+  "*connect.facebook.net*",
+  "*cdn.segment.com*",
+  "*hotjar.com*",
+  "*intercom.io*",
+  "*sentry.io*",
+  "*datadoghq.com*",
+  "*clarity.ms*",
+  "*amplitude.com*",
+  "*mixpanel.com*",
+  "*fullstory.com*",
+  "*newrelic.com*",
+  "*nr-data.net*",
+  "*scorecardresearch.com*",
+  "*quantserve.com*",
+  "*adnxs.com*",
+  "*criteo.com*",
+  "*outbrain.com*",
+  "*taboola.com*",
+];
 
 /** Explicit hook point where Shirudo shell/browser isolation plugs in (out of scope for Phase 1). */
 export interface BrowserIsolationHook {
@@ -105,6 +139,7 @@ interface TargetTabState {
   url: string;
   origin: string;
   title: string;
+  loading?: boolean;
 }
 
 interface PendingNavigationWaiter {
@@ -167,6 +202,9 @@ interface ConversationBrowserState {
   screencastRunning: boolean;
   screencastSeq: number;
   unackedFrames: number;
+  lastScreencastAckAt: number;
+  /** Optional waiter resolved when the main frame fires DOMContentLoaded or load (bot `open`). */
+  pendingDcl?: { tabSessionId: string; resolve: () => void };
   /** Bot screenshots keep sensitive fields masked for a short while after a person hands control back. */
   postHandbackMask?: { until: number; targetId: string; origin: string; shotsLeft: number };
 }
@@ -749,7 +787,8 @@ export class BrowserDriver implements GuestBrowser {
   private opening?: { profile: BrowserProfileScope; promise: Promise<CdpPipe> };
   private unsubData?: () => void;
   private unsubClose?: () => void;
-  private rxBuffer: Buffer = Buffer.alloc(0);
+  private rxChunks: Buffer[] = [];
+  private rxBytes = 0;
   private nextId = 1;
   private readonly pending = new Map<number, {
     resolve: (value: Record<string, unknown>) => void;
@@ -838,7 +877,8 @@ export class BrowserDriver implements GuestBrowser {
         }
         this.pipe = pipe;
         this.pipeProfile = profile;
-        this.rxBuffer = Buffer.alloc(0);
+        this.rxChunks = [];
+        this.rxBytes = 0;
         this.unsubData = pipe.onData((chunk) => this.handleChunk(chunk));
         this.unsubClose = pipe.onClose((reason) => this.handlePipeClosed(reason));
         return pipe;
@@ -892,6 +932,12 @@ export class BrowserDriver implements GuestBrowser {
       conv.refsEpoch++;
       conv.screencastRunning = false;
       conv.unackedFrames = 0;
+      conv.lastScreencastAckAt = 0;
+      if (conv.pendingDcl) {
+        const dcl = conv.pendingDcl;
+        conv.pendingDcl = undefined;
+        dcl.resolve();
+      }
       conv.heldButtons.clear();
       conv.heldKeys.clear();
       for (const sub of [...conv.screencastListeners]) sub.close();
@@ -920,19 +966,39 @@ export class BrowserDriver implements GuestBrowser {
 
   private handleChunk(chunk: Uint8Array): void {
     const incoming = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-    if (this.rxBuffer.byteLength + incoming.byteLength > MAX_CDP_BUFFER_BYTES) {
-      this.rxBuffer = Buffer.alloc(0);
+    if (this.rxBytes + incoming.byteLength > MAX_CDP_BUFFER_BYTES) {
+      this.rxChunks = [];
+      this.rxBytes = 0;
       void this.pipe?.close();
       return;
     }
-    this.rxBuffer = this.rxBuffer.byteLength === 0 ? incoming : Buffer.concat([this.rxBuffer, incoming]);
-    let offset = 0;
+    let start = 0;
     for (;;) {
-      const nul = this.rxBuffer.indexOf(0, offset);
-      if (nul === -1) break;
-      const frame = this.rxBuffer.subarray(offset, nul).toString("utf8");
-      offset = nul + 1;
-      if (!frame) continue;
+      const nul = incoming.indexOf(0, start);
+      if (nul === -1) {
+        if (start < incoming.byteLength) {
+          const tail = start === 0 ? incoming : incoming.subarray(start);
+          this.rxChunks.push(tail);
+          this.rxBytes += tail.byteLength;
+        }
+        break;
+      }
+      let frameBuf: Buffer;
+      if (this.rxChunks.length === 0) {
+        frameBuf = incoming.subarray(start, nul);
+      } else {
+        if (nul > start) {
+          const piece = incoming.subarray(start, nul);
+          this.rxChunks.push(piece);
+          this.rxBytes += piece.byteLength;
+        }
+        frameBuf = Buffer.concat(this.rxChunks, this.rxBytes);
+        this.rxChunks = [];
+        this.rxBytes = 0;
+      }
+      start = nul + 1;
+      if (frameBuf.byteLength === 0) continue;
+      const frame = frameBuf.toString("utf8");
       let msg: CdpResponse;
       try {
         msg = JSON.parse(frame) as CdpResponse;
@@ -940,9 +1006,6 @@ export class BrowserDriver implements GuestBrowser {
         continue;
       }
       this.handleCdpMessage(msg);
-    }
-    if (offset > 0) {
-      this.rxBuffer = offset >= this.rxBuffer.byteLength ? Buffer.alloc(0) : Buffer.from(this.rxBuffer.subarray(offset));
     }
   }
 
@@ -1026,23 +1089,35 @@ export class BrowserDriver implements GuestBrowser {
 
     if (msg.method === "Page.frameStartedLoading" && tab) {
       const frameId = typeof msg.params?.frameId === "string" ? msg.params.frameId : undefined;
-      if ((!tab.mainFrameId || !frameId || frameId === tab.mainFrameId) && conv.pendingNav?.tabSessionId === tab.sessionId) {
-        conv.pendingNav.started = true;
+      if (!tab.mainFrameId || !frameId || frameId === tab.mainFrameId) {
+        tab.loading = true;
+        if (conv.pendingNav?.tabSessionId === tab.sessionId) {
+          conv.pendingNav.started = true;
+        }
+      }
+      return;
+    }
+
+    if ((msg.method === "Page.domContentEventFired" || msg.method === "Page.loadEventFired") && tab) {
+      if (msg.method === "Page.loadEventFired") tab.loading = false;
+      if (conv.pendingDcl?.tabSessionId === tab.sessionId) {
+        const dcl = conv.pendingDcl;
+        conv.pendingDcl = undefined;
+        dcl.resolve();
       }
       return;
     }
 
     if (msg.method === "Page.frameStoppedLoading" && tab) {
       const frameId = typeof msg.params?.frameId === "string" ? msg.params.frameId : undefined;
-      if (
-        (!tab.mainFrameId || !frameId || frameId === tab.mainFrameId)
-        && conv.pendingNav?.tabSessionId === tab.sessionId
-        && conv.pendingNav.started
-      ) {
-        const nav = conv.pendingNav;
-        conv.pendingNav = undefined;
-        nav.cleanup();
-        nav.resolve();
+      if (!tab.mainFrameId || !frameId || frameId === tab.mainFrameId) {
+        tab.loading = false;
+        if (conv.pendingNav?.tabSessionId === tab.sessionId && conv.pendingNav.started) {
+          const nav = conv.pendingNav;
+          conv.pendingNav = undefined;
+          nav.cleanup();
+          nav.resolve();
+        }
       }
       return;
     }
@@ -1107,10 +1182,23 @@ export class BrowserDriver implements GuestBrowser {
           // Individual viewer failure does not block others.
         }
       }
-      // Ack only after the hub/listeners accepted the frame.
-      void ack().finally(() => {
-        conv.unackedFrames = Math.max(0, conv.unackedFrames - 1);
-      });
+      // Ack after listeners accepted the frame, paced to ~10 fps while the main frame is loading
+      // so guest Chromium spends CPU loading the page instead of encoding intermediate frames.
+      const finishAck = () => {
+        conv.lastScreencastAckAt = this.now();
+        void ack().finally(() => {
+          conv.unackedFrames = Math.max(0, conv.unackedFrames - 1);
+        });
+      };
+      const delayMs = tab.loading
+        ? Math.max(0, SCREENCAST_LOADING_ACK_MS - (this.now() - conv.lastScreencastAckAt))
+        : 0;
+      if (delayMs > 0) {
+        const timer = setTimeout(finishAck, delayMs);
+        timer.unref?.();
+      } else {
+        finishAck();
+      }
     }
   }
 
@@ -1214,6 +1302,7 @@ export class BrowserDriver implements GuestBrowser {
       screencastRunning: false,
       screencastSeq: 0,
       unackedFrames: 0,
+      lastScreencastAckAt: 0,
     };
     this.conversations.set(conversationId, state);
     return state;
@@ -1295,14 +1384,22 @@ export class BrowserDriver implements GuestBrowser {
     const sessionId = String(attachRes.sessionId ?? "");
     await Promise.all([
       this.cdpSend("Page.enable", {}, sessionId, signal),
-      this.cdpSend("DOM.enable", {}, sessionId, signal),
-      this.cdpSend("Accessibility.enable", {}, sessionId, signal),
       this.cdpSend(
         "Emulation.setDeviceMetricsOverride",
         { width: BROWSER_VIEWPORT.width, height: BROWSER_VIEWPORT.height, deviceScaleFactor: 1, mobile: false },
         sessionId,
         signal,
       ),
+      // Reduce CSS animations and block common ad/analytics scripts on guest tabs (best-effort for mocks).
+      this.cdpSend(
+        "Emulation.setEmulatedMedia",
+        { features: [{ name: "prefers-reduced-motion", value: "reduce" }] },
+        sessionId,
+        signal,
+      ).catch(() => {}),
+      this.cdpSend("Network.enable", { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }, sessionId, signal)
+        .then(() => this.cdpSend("Network.setBlockedURLs", { urls: BLOCKED_TRACKER_URLS }, sessionId, signal))
+        .catch(() => {}),
     ]);
     const tab: TargetTabState = {
       targetId,
@@ -1333,7 +1430,7 @@ export class BrowserDriver implements GuestBrowser {
     }
   }
 
-  private assertHumanFence(state: ConversationBrowserState, fence: BrowserFence): void {
+  private assertHumanFence(state: ConversationBrowserState, fence: BrowserFence, options: { allowVerifiedCrossOriginPointer?: boolean } = {}): void {
     if (this.disconnected) {
       throw new BrowserDriverError("lifecycle_fenced", "The browser is disconnecting.");
     }
@@ -1359,6 +1456,10 @@ export class BrowserDriver implements GuestBrowser {
     if (state.consentPendingOrigin !== undefined || (state.consentOrigin !== undefined && active && active.origin !== state.consentOrigin)) {
       const nextOrigin = state.consentPendingOrigin ?? active?.origin ?? "unknown";
       state.consentPendingOrigin = nextOrigin;
+      const unverified = nextOrigin === "unverified-origin" || nextOrigin === "pending-navigation" || nextOrigin === "unknown";
+      // Allow pointer/wheel browsing on a verified cross-origin destination (e.g. clicking an HN link);
+      // typing/keys and any failed/unverified navigation still fail closed with consent_invalidated.
+      if (options.allowVerifiedCrossOriginPointer && !unverified) return;
       if (active) void this.releaseHeldInputs(state, active);
       throw new BrowserDriverError(
         "consent_invalidated",
@@ -1656,9 +1757,34 @@ export class BrowserDriver implements GuestBrowser {
           if (action.newTab) {
             tab = await this.openTab(state, url, signal);
           } else {
-            await this.cdpSend("Page.navigate", { url }, tab.sessionId, signal);
-            tab.url = url;
-            tab.origin = authoritativeOriginOf(url);
+            let dclResolve!: () => void;
+            const dclReady = new Promise<void>((resolve) => { dclResolve = resolve; });
+            state.pendingDcl = { tabSessionId: tab.sessionId, resolve: dclResolve };
+            try {
+              const navRes = await this.cdpSend("Page.navigate", { url }, tab.sessionId, signal);
+              tab.url = url;
+              tab.origin = authoritativeOriginOf(url);
+              // Wait briefly for DOMContentLoaded on real navigations so the immediate observation isn't empty.
+              if (typeof navRes.loaderId === "string" && navRes.loaderId.length > 0 && state.pendingDcl) {
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                const onAbort = () => dclResolve();
+                signal?.addEventListener("abort", onAbort, { once: true });
+                try {
+                  await Promise.race([
+                    dclReady,
+                    new Promise<void>((resolve) => {
+                      timer = setTimeout(resolve, BOT_OPEN_DCL_WAIT_MS);
+                      timer.unref?.();
+                    }),
+                  ]);
+                } finally {
+                  clearTimeout(timer);
+                  signal?.removeEventListener("abort", onAbort);
+                }
+              }
+            } finally {
+              if (state.pendingDcl?.resolve === dclResolve) state.pendingDcl = undefined;
+            }
           }
           break;
         }
@@ -1964,8 +2090,10 @@ export class BrowserDriver implements GuestBrowser {
           });
         }
 
-        // 3. Ensure active tab & read authoritative browser-reported origin/target (fail-closed).
+        // 3. Ensure active tab, drop any cached AX trees so human browsing pays zero accessibility overhead,
+        // and read authoritative browser-reported origin/target (fail-closed).
         const tab = await this.ensureActiveTab(state, options.signal);
+        await Promise.all(state.tabs.map((t) => this.cdpSend("Accessibility.disable", {}, t.sessionId, options.signal).catch(() => {})));
         await this.refreshTabMetadata(tab, options.signal, true);
 
         // 4. Verify consent binding against authoritative browser-reported origin/target.
@@ -2119,17 +2247,19 @@ export class BrowserDriver implements GuestBrowser {
   }): Promise<{ ok: true; epoch: number }> {
     const state = this.conversations.get(conversationId);
     if (!state) throw new BrowserDriverError("stale_fence", "No active browser session for this conversation.");
-    this.assertHumanFence(state, options.fence);
-    const mapBtn = (b: 0 | 1 | 2) => (b === 1 ? "middle" : b === 2 ? "right" : "left");
     // Keystrokes are what a cross-origin redirect would steal: re-read the committed origin from the browser
     // before and after every batch that types, instead of relying only on navigation events having arrived.
     const types = options.events.some((ev) => ev.t === "key" || ev.t === "text");
+    const pointerOnly = !types && options.events.every((ev) => ev.t === "move" || ev.t === "down" || ev.t === "up" || ev.t === "wheel");
+    const fenceOpts = pointerOnly ? { allowVerifiedCrossOriginPointer: true } : undefined;
+    this.assertHumanFence(state, options.fence, fenceOpts);
+    const mapBtn = (b: 0 | 1 | 2) => (b === 1 ? "middle" : b === 2 ? "right" : "left");
 
     const run = state.humanInputChain.catch(() => {}).then(async () => {
       if (options.signal?.aborted) {
         throw options.signal.reason ?? new Error("Aborted");
       }
-      this.assertHumanFence(state, options.fence);
+      this.assertHumanFence(state, options.fence, fenceOpts);
       const tab = state.tabs[state.activeTabIndex];
       if (!tab) throw new BrowserDriverError("not_running", "No active browser tab.");
       const verifyOrigin = async () => {
@@ -2137,15 +2267,23 @@ export class BrowserDriver implements GuestBrowser {
         this.assertHumanFence(state, options.fence);
       };
       if (types) await verifyOrigin();
+      // Pipeline contiguous pointer/wheel events on the single FIFO CDP pipe instead of awaiting each round-trip.
+      const pendingPointer: Promise<unknown>[] = [];
+      const flushPointer = async () => {
+        if (pendingPointer.length === 0) return;
+        const batch = pendingPointer.splice(0);
+        await Promise.all(batch);
+      };
       for (const ev of options.events) {
-        this.assertHumanFence(state, options.fence);
+        const isPointerEv = ev.t === "move" || ev.t === "down" || ev.t === "up" || ev.t === "wheel";
+        this.assertHumanFence(state, options.fence, isPointerEv ? { allowVerifiedCrossOriginPointer: true } : undefined);
         if (ev.t === "move") {
-          await this.cdpSend("Input.dispatchMouseEvent", {
+          pendingPointer.push(this.cdpSend("Input.dispatchMouseEvent", {
             type: "mouseMoved",
             x: Math.round(ev.x * BROWSER_VIEWPORT.width),
             y: Math.round(ev.y * BROWSER_VIEWPORT.height),
             buttons: buttonsBitmask(state.heldButtons),
-          }, tab.sessionId, options.signal);
+          }, tab.sessionId, options.signal));
         } else if (ev.t === "down" || ev.t === "up") {
           const x = Math.round(ev.x * BROWSER_VIEWPORT.width);
           const y = Math.round(ev.y * BROWSER_VIEWPORT.height);
@@ -2162,29 +2300,32 @@ export class BrowserDriver implements GuestBrowser {
             clickCount = state.lastClick?.b === ev.b ? state.lastClick.count : 1;
             state.heldButtons.delete(ev.b);
           }
-          await this.cdpSend("Input.dispatchMouseEvent", {
+          pendingPointer.push(this.cdpSend("Input.dispatchMouseEvent", {
             type: ev.t === "down" ? "mousePressed" : "mouseReleased",
             x,
             y,
             button: mapBtn(ev.b),
             buttons: buttonsBitmask(state.heldButtons),
             clickCount,
-          }, tab.sessionId, options.signal);
+          }, tab.sessionId, options.signal));
         } else if (ev.t === "wheel") {
-          await this.cdpSend("Input.dispatchMouseEvent", {
+          pendingPointer.push(this.cdpSend("Input.dispatchMouseEvent", {
             type: "mouseWheel",
             x: Math.round(ev.x * BROWSER_VIEWPORT.width),
             y: Math.round(ev.y * BROWSER_VIEWPORT.height),
             deltaX: clampWheelDelta(ev.dx),
             deltaY: clampWheelDelta(ev.dy),
-          }, tab.sessionId, options.signal);
+          }, tab.sessionId, options.signal));
         } else if (ev.t === "key") {
+          await flushPointer();
           if (ev.down) state.heldKeys.add(ev.code);
           else state.heldKeys.delete(ev.code);
           await this.cdpSend("Input.dispatchKeyEvent", resolveHumanKeyEvent(ev), tab.sessionId, options.signal);
         } else if (ev.t === "text") {
+          await flushPointer();
           await this.cdpSend("Input.insertText", { text: ev.s }, tab.sessionId, options.signal);
         } else if (ev.t === "nav") {
+          await flushPointer();
           const runNav = async (
             sendNav: () => Promise<Record<string, unknown>>,
             prePendingOrigin?: string,
@@ -2300,6 +2441,7 @@ export class BrowserDriver implements GuestBrowser {
           }
         }
       }
+      await flushPointer();
       if (types) await verifyOrigin();
       return { ok: true as const, epoch: state.epoch };
     });
@@ -2396,9 +2538,9 @@ export class BrowserDriver implements GuestBrowser {
           try {
             await this.cdpSend("Page.startScreencast", {
               format: "jpeg",
-              quality: 55,
-              maxWidth: BROWSER_VIEWPORT.width,
-              maxHeight: BROWSER_VIEWPORT.height,
+              quality: SCREENCAST_QUALITY,
+              maxWidth: SCREENCAST_MAX_WIDTH,
+              maxHeight: SCREENCAST_MAX_HEIGHT,
               everyNthFrame: 1,
             }, tab.sessionId, options.signal);
           } catch (error) {

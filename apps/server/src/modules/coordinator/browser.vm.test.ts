@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { BrowserDriver } from "./browser.ts";
-import { UnkernelProvider } from "./unkernel.ts";
+import { parseAlpineVcpus, UnkernelProvider } from "./unkernel.ts";
 
 const runVm = process.env.BOTYARD_VM_TESTS === "1";
 
@@ -15,7 +15,7 @@ describe.skipIf(!runVm)("BrowserDriver real-VM verification (unkernel + Chromium
   it("boots alpine-chromium, opens a data: page, clicks a button by AX ref, captures screenshot & screencast", async () => {
     const work = await mkdtemp(join(tmpdir(), "botyard-vm-browser-"));
     const disk = join(work, "data.img");
-    const cpus = process.env.BOTYARD_ALPINE_VCPUS === "1" ? 1 : 2;
+    const cpus = parseAlpineVcpus(process.env.BOTYARD_ALPINE_VCPUS);
     const memoryMiB = Number(process.env.BOTYARD_VM_TEST_MEMORY_MIB ?? 1024);
 
     const provider = new UnkernelProvider(

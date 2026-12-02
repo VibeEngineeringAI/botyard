@@ -32,7 +32,7 @@ import {
   MAX_GUEST_STDIO_SESSIONS, STDIO_FRAME_CLOSED, STDIO_FRAME_HEARTBEAT, STDIO_FRAME_STDERR, STDIO_FRAME_STDOUT,
   STDIO_MAX_BUFFER_BYTES, encodeStdioChunks, encodeStdioFrame,
 } from "./stdio-pipe.ts";
-import { UnkernelProvider, workerLauncher } from "./unkernel.ts";
+import { parseAlpineVcpus, UnkernelProvider, workerLauncher } from "./unkernel.ts";
 
 const COMPUTER_ID_RE = /^[A-Za-z0-9_.-]{1,128}$/;
 /** Enough room for a 5 MiB binary file base64-encoded (~6.67 MiB) plus JSON framing, and over-limit checks. */
@@ -2036,16 +2036,13 @@ export async function startRunner(
     if (kind === "mock") {
       provider = new MockProvider();
     } else {
-      const alpineCpusRaw = env.BOTYARD_ALPINE_VCPUS || "1";
-      if (alpineCpusRaw !== "1" && alpineCpusRaw !== "2") {
-        throw new Error("BOTYARD_ALPINE_VCPUS must be 1 or 2.");
-      }
+      const alpineCpus = parseAlpineVcpus(env.BOTYARD_ALPINE_VCPUS);
       const requireBrowser = env.BOTYARD_REQUIRE_CHROMIUM === "1";
       if (requireBrowser) await requireChromiumImage();
       provider = new UnkernelProvider(
         runnerNetworkPolicy(env, log),
         launcher,
-        alpineCpusRaw === "2" ? 2 : 1,
+        alpineCpus,
         requireBrowser,
         { log: (message, extra) => log("unkernel", message, extra), env },
       );

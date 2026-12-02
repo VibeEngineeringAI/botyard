@@ -13,7 +13,7 @@ export type ExecWireOptions = Omit<ExecOptions, "signal">;
 export type SpawnWireOptions = Omit<SpawnProcessOptions, "signal">;
 
 export type Request =
-  | { op: "boot"; alpineImage?: string; spec: ComputerSpec; disk: string; net: NetPolicySpec; cpus: 1 | 2; keepFreeBytes?: number; sentAt?: number }
+  | { op: "boot"; alpineImage?: string; spec: ComputerSpec; disk: string; net: NetPolicySpec; cpus: number; keepFreeBytes?: number; sentAt?: number }
   | { op: "exec"; command: string; options: ExecWireOptions }
   | { op: "read"; path: string }
   | { op: "export"; path: string; target: string; maxBytes: number; timeoutMs: number }
@@ -99,8 +99,9 @@ async function closeCdp(reason = "closed"): Promise<void> {
 }
 
 /**
- * Cuts Chromium's background work (component updates, sync, metrics pings, extension loading, timer
- * throttling of tabs it deems hidden) that otherwise competes with its cold start on a 1-vCPU guest.
+ * Cuts Chromium's background work, cross-origin renderer spawning, UDP/QUIC retries, and V8
+ * double-JIT overhead under aarch64-in-WASM emulation while preserving guest WebAssembly and
+ * per-conversation BrowserContext isolation.
  */
 const CHROMIUM_LEAN_FLAGS = [
   "--disable-background-networking",
@@ -112,7 +113,22 @@ const CHROMIUM_LEAN_FLAGS = [
   "--no-pings",
   "--disable-background-timer-throttling",
   "--disable-renderer-backgrounding",
+  "--disable-site-isolation-trials",
+  "--disable-features=SitePerProcess,IsolateOrigins,StrictOriginIsolation,PaintHolding,Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion,AudioServiceOutOfProcess",
+  "--enable-features=NetworkServiceInProcess2",
+  "--renderer-process-limit=1",
+  "--disable-quic",
+  "--disable-v8-idle-tasks",
+  "--disable-smooth-scrolling",
+  "--disk-cache-dir=/tmp/chromium-cache",
+  '--js-flags="--no-sparkplug --no-maglev --no-turbofan"',
 ].join(" ");
+
+/** Coalesce up to this many bytes of an incomplete CDP message before flushing to parent IPC. */
+const cdpCoalesceMaxBytes = 256 * 1024;
+/** Yield the stdout pump to service watchdog/IPC messages at most once per 16 chunks or 4 ms. */
+const pumpYieldEveryChunks = 16;
+const pumpYieldEveryMs = 4;
 
 async function openCdp(userDataDir = "/tmp/botyard-chromium", cancelSignal?: AbortSignal): Promise<{ ok: true }> {
   if (cancelSignal?.aborted) throw abortError(cancelSignal);
@@ -120,9 +136,10 @@ async function openCdp(userDataDir = "/tmp/botyard-chromium", cancelSignal?: Abo
     throw new Error("Invalid browser profile directory.");
   }
   await closeCdp("reopened");
+  const commonFlags = `--remote-debugging-pipe --no-first-run --no-default-browser-check --disable-gpu --disable-dev-shm-usage --no-sandbox ${CHROMIUM_LEAN_FLAGS} --user-data-dir="$1"`;
   const script = [
-    'mkdir -p -- "$1"',
-    `exec chromium --headless=new --remote-debugging-pipe --no-first-run --no-default-browser-check --disable-gpu --disable-dev-shm-usage --renderer-process-limit=2 --no-sandbox ${CHROMIUM_LEAN_FLAGS} --user-data-dir="$1" 3<&0 4>&1 2>/dev/null`,
+    'mkdir -p -- "$1" /tmp/chromium-cache',
+    `if command -v chromium-headless-shell >/dev/null 2>&1; then exec chromium-headless-shell ${commonFlags} 3<&0 4>&1 2>/dev/null; else exec chromium --headless=new ${commonFlags} 3<&0 4>&1 2>/dev/null; fi`,
   ].join(" && ");
   const child = await vm.spawn("sh", ["-c", script, "sh", userDataDir], { pty: false, signal: cancelSignal });
   // Cancel unused stderr so kwtty never buffers it.
@@ -138,6 +155,8 @@ async function openCdp(userDataDir = "/tmp/botyard-chromium", cancelSignal?: Abo
   cdpSession = state;
 
   // Pump raw stdout bytes straight to the parent (no JSON parsing or base64 decoding on this VM thread).
+  // Coalesce multi-chunk frames up to NUL (or 256 KiB) and yield periodically instead of every chunk:
+  // on a busy inline guest each setImmediate waits for a full guest CPU time slice (~20 ms).
   void (async () => {
     const reader = child.stdout.getReader();
     let pendingSends = 0;
@@ -148,25 +167,52 @@ async function openCdp(userDataDir = "/tmp/botyard-chromium", cancelSignal?: Abo
       };
     });
     const yieldTick = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const emit = async (payload: Uint8Array) => {
+      while (pendingSends >= cdpMaxPendingIpcSends && !state.closed) {
+        await waitPumpReady();
+      }
+      if (state.closed) return;
+      pendingSends++;
+      void sendChildEvent({ event: "cdp", data: payload })
+        .catch(() => {})
+        .finally(() => {
+          pendingSends = Math.max(0, pendingSends - 1);
+          if (pendingSends < cdpMaxPendingIpcSends) state.wakePump?.();
+        });
+    };
+    const buffered: Uint8Array[] = [];
+    let bufferedBytes = 0;
+    const flushBuffered = async () => {
+      if (bufferedBytes === 0) return;
+      const payload = buffered.length === 1 ? buffered[0]! : Buffer.concat(buffered, bufferedBytes);
+      buffered.length = 0;
+      bufferedBytes = 0;
+      await emit(payload);
+    };
+    let chunksSinceYield = 0;
+    let lastYieldAt = performance.now();
     try {
       for (;;) {
         const { done, value } = await reader.read();
-        if (done) break;
-        if (state.closed) break;
-        if (!value || value.byteLength === 0) continue;
-        while (pendingSends >= cdpMaxPendingIpcSends && !state.closed) {
-          await waitPumpReady();
+        if (done) {
+          await flushBuffered();
+          break;
         }
         if (state.closed) break;
-        pendingSends++;
-        void sendChildEvent({ event: "cdp", data: value })
-          .catch(() => {})
-          .finally(() => {
-            pendingSends = Math.max(0, pendingSends - 1);
-            if (pendingSends < cdpMaxPendingIpcSends) state.wakePump?.();
-          });
-        // Yield periodically so watchdog IPC messages are never starved behind screencast bursts.
-        await yieldTick();
+        if (!value || value.byteLength === 0) continue;
+        buffered.push(value);
+        bufferedBytes += value.byteLength;
+        // Flush immediately whenever a CDP message boundary (NUL) arrives or the coalesce buffer fills.
+        if (value.includes(0) || bufferedBytes >= cdpCoalesceMaxBytes) {
+          await flushBuffered();
+        }
+        chunksSinceYield++;
+        const now = performance.now();
+        if (chunksSinceYield >= pumpYieldEveryChunks || now - lastYieldAt >= pumpYieldEveryMs) {
+          chunksSinceYield = 0;
+          lastYieldAt = now;
+          await yieldTick();
+        }
       }
     } catch {
       // Pipe closed or process died; ended handler emits cdp.closed.
@@ -359,6 +405,8 @@ async function openStdio(
     ) => {
       const reader = stream.getReader();
       let forwardedBytes = 0;
+      let chunksSinceYield = 0;
+      let lastYieldAt = performance.now();
       try {
         for (;;) {
           const { done, value } = await reader.read();
@@ -388,7 +436,13 @@ async function openStdio(
                 if (pendingSends < cdpMaxPendingIpcSends) notifyPumpReady();
               });
           }
-          await yieldTick();
+          chunksSinceYield++;
+          const now = performance.now();
+          if (chunksSinceYield >= pumpYieldEveryChunks || now - lastYieldAt >= pumpYieldEveryMs) {
+            chunksSinceYield = 0;
+            lastYieldAt = now;
+            await yieldTick();
+          }
         }
       } catch {
         // Pipe closed or process died; ended handler emits stdio.closed.

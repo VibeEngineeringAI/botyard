@@ -192,7 +192,7 @@ export function newDraft(providers: PublicProvider[], existing: (Bot | MemberBot
     cheap: { ...primary, model: "" },
     maxDailyUsd: "",
     openrouter: emptyOpenRouter(),
-    computer: { enabled: true, autoStart: false, idleMinutes: "", memoryMiB: 512, diskMiB: DEFAULT_COMPUTER_DISK_MIB, distro: "alpine", network: true },
+    computer: { enabled: true, autoStart: false, idleMinutes: "", memoryMiB: 1024, diskMiB: DEFAULT_COMPUTER_DISK_MIB, distro: "alpine", network: true },
     voice: { name: "", instructions: "" },
     canMessageAll: true,
     canMessage: [],

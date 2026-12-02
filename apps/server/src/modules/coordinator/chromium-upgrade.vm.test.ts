@@ -63,8 +63,10 @@ it.skipIf(process.env.BOTYARD_TEST_CHROMIUM !== "1")("upgrades a customized stoc
       expect(result.exitCode, result.stderr).toBe(0);
     } finally { old.write("poweroff\n"); await old.exited; }
 
+    // The host free-space floor has its own tests. Here it would only make the staged
+    // copies depend on how full the machine running the test is.
     const server = await createTestApp({ modules: [coordinator], config: {
-      dataDir, env: { BOTYARD_COMPUTERS: "unkernel" },
+      dataDir, env: { BOTYARD_COMPUTERS: "unkernel", BOTYARD_COMPUTER_MIN_FREE_MIB: "0" },
     } });
     try {
       const service = server.ctx.services.coordinator!;
@@ -72,6 +74,13 @@ it.skipIf(process.env.BOTYARD_TEST_CHROMIUM !== "1")("upgrades a customized stoc
         computer: ComputerSpec.parse({ distro: "alpine", memoryMiB: 512, diskMiB, network: false }),
       });
       await setDisk(64);
+      // A skipped or failed upgrade still boots; its reason is only in the boot event.
+      const acquire = async () => {
+        const next = await service.acquire("old", { holder: "test" });
+        const booted = (await service.events({ computerId: id })).find(event => event.type === "booted");
+        expect(booted?.detail ?? "", "boot event").not.toContain("Chromium setup");
+        return next;
+      };
       // A failed staged install must leave a working guest so the bot can repair its world.
       const recovery = await service.acquire("old", { holder: "test" });
       expect((await service.events({ computerId: id })).some(event =>
@@ -102,7 +111,7 @@ it.skipIf(process.env.BOTYARD_TEST_CHROMIUM !== "1")("upgrades a customized stoc
       await conflict.release();
       await service.stop(id, { snapshot: false });
       const started = performance.now();
-      let lease = await service.acquire("old", { holder: "test" });
+      let lease = await acquire();
       console.info(`Offline upgrade of the customized Alpine disk and guest boot: ${Math.round(performance.now() - started)} ms`);
       if (process.platform === "linux") expect(await openWorkerDisks(disk)).toEqual([disk]);
       const check = await lease.exec(`set -e
@@ -120,7 +129,7 @@ it.skipIf(process.env.BOTYARD_TEST_CHROMIUM !== "1")("upgrades a customized stoc
       const reboot = async () => {
         await lease.release();
         await service.stop(id, { snapshot: false });
-        lease = await service.acquire("old", { holder: "test" });
+        lease = await acquire();
       };
       const marker = "/data/distros/alpine/.botyard-chromium-v1";
       const root = async (command: string) => {
