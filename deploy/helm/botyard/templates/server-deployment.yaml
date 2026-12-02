@@ -13,6 +13,11 @@
 {{- $_ := unset $resources.limits "ephemeral-storage" }}
 {{- end }}
 {{- $preStop := int (.Values.server.preStopSleepSeconds | default 0) }}
+{{- $obs := .Values.observability | default dict }}
+{{- $metrics := $obs.metrics | default dict }}
+{{- $metricsPort := int ($metrics.port | default 9090) }}
+{{- $otel := $obs.otel | default dict }}
+{{- $userPodAnnotations := .Values.server.podAnnotations | default dict }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -57,6 +62,17 @@ spec:
         # the API pod even when auth.existingSecret leaves checksum/secret out.
         checksum/runner-secret: {{ .Values.runner.token | default "" | sha256sum }}
         {{- end }}
+        {{- if and $metrics.enabled (ne (toString $metrics.podAnnotations) "false") }}
+        {{- if not (hasKey $userPodAnnotations "prometheus.io/scrape") }}
+        prometheus.io/scrape: "true"
+        {{- end }}
+        {{- if not (hasKey $userPodAnnotations "prometheus.io/port") }}
+        prometheus.io/port: {{ $metricsPort | quote }}
+        {{- end }}
+        {{- if not (hasKey $userPodAnnotations "prometheus.io/path") }}
+        prometheus.io/path: {{ $metrics.path | default "/metrics" | quote }}
+        {{- end }}
+        {{- end }}
         {{- with .Values.server.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -94,6 +110,10 @@ spec:
           ports:
             - name: http
               containerPort: 8787
+            {{- if $metrics.enabled }}
+            - name: metrics
+              containerPort: {{ $metricsPort }}
+            {{- end }}
           envFrom:
             - configMapRef:
                 name: {{ $fullname }}-env
@@ -119,6 +139,19 @@ spec:
                 secretKeyRef:
                   name: {{ $secret }}
                   key: secret-key
+                  optional: true
+            - name: BOTYARD_SECRET_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret }}
+                  key: secret-keys
+                  optional: true
+            - name: BOTYARD_SECRET_KEY_PREVIOUS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret }}
+                  key: secret-key-previous
+                  optional: true
             - name: BOTYARD_ADMIN_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -190,6 +223,14 @@ spec:
                 secretKeyRef:
                   name: {{ $secret }}
                   key: azure-storage-connection-string
+                  optional: true
+            {{- end }}
+            {{- if $otel.enabled }}
+            - name: OTEL_EXPORTER_OTLP_HEADERS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $otel.existingSecret | default $secret }}
+                  key: otel-otlp-headers
                   optional: true
             {{- end }}
             {{- with .Values.server.extraEnv }}

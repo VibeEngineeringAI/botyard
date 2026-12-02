@@ -10,6 +10,7 @@
  */
 import { KEY_PATTERN, keys, mayManage, type Bot, type BotCapabilities, type InstalledMcpServer, type InstalledSkill, type MarketplaceItem } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
+import { secretAad } from "../../lib/secret-rotation.ts";
 import { readSkill, readSnapshot } from "./installed.ts";
 import { contentId, effectiveBots, type BotList, type BundleIndex, type InstallService, type Installs } from "./installs.ts";
 import { AuthoredAssignments, isAuthored, readAuthored } from "./authored.ts";
@@ -241,7 +242,7 @@ export class CapabilityCache implements BotCapabilities {
       let readable = true;
       for (const [name, encrypted] of Object.entries(install.secretsEnc)) {
         try {
-          secrets[name] = this.ctx.secrets.decrypt(encrypted);
+          secrets[name] = this.ctx.secrets.decrypt(encrypted, { aad: secretAad.install(itemId, name), allowUnbound: true });
         } catch {
           // Most likely BOTYARD_SECRET_KEY changed since the secret was saved.
           this.ctx.log("marketplace", "an install secret could not be decrypted; skipping the MCP server until it is saved again", { itemId, secret: name });

@@ -24,4 +24,9 @@ data:
   BOTYARD_RUNNER_DETACH_GRACE_MS: {{ include "botyard.detachGraceMs" . | quote }}
   {{- include "botyard.computersEnv" . | nindent 2 }}
   {{- include "botyard.landlockEnv" . | nindent 2 }}
+  {{- include "botyard.loggingEnv" . | nindent 2 }}
+  {{- $otel := dig "otel" (dict) (.Values.observability | default dict) }}
+  {{- if and $otel.enabled (ne (toString $otel.runnerEnabled) "false") }}
+  {{- include "botyard.otelEnv" (dict "ctx" . "serviceName" ($otel.runnerServiceName | default "botyard-runner")) | nindent 2 }}
+  {{- end }}
 {{- end }}

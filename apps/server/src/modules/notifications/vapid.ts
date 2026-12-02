@@ -14,6 +14,7 @@ import {
 } from "node:crypto";
 import { ConditionFailedError, keys } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
+import { secretAad } from "../../lib/secret-rotation.ts";
 
 export interface VapidKeyPair {
   /** Base64url-encoded 65-byte uncompressed P-256 public key (applicationServerKey). */
@@ -62,13 +63,13 @@ export async function getOrCreateVapidKeys(ctx: AppContext): Promise<VapidKeyPai
   if (existing) {
     return {
       publicKey: existing.data.publicKey,
-      privateKeyPem: ctx.secrets.decrypt(existing.data.privateKeyEnc),
+      privateKeyPem: ctx.secrets.decrypt(existing.data.privateKeyEnc, { aad: secretAad.vapid(), allowUnbound: true }),
     };
   }
   const generated = generateVapidKeys();
   const record: StoredVapid = {
     publicKey: generated.publicKey,
-    privateKeyEnc: ctx.secrets.encrypt(generated.privateKeyPem),
+    privateKeyEnc: ctx.secrets.encrypt(generated.privateKeyPem, { aad: secretAad.vapid() }),
     createdAt: ctx.now(),
   };
   try {
@@ -80,7 +81,7 @@ export async function getOrCreateVapidKeys(ctx: AppContext): Promise<VapidKeyPai
       if (winner) {
         return {
           publicKey: winner.data.publicKey,
-          privateKeyPem: ctx.secrets.decrypt(winner.data.privateKeyEnc),
+          privateKeyPem: ctx.secrets.decrypt(winner.data.privateKeyEnc, { aad: secretAad.vapid(), allowUnbound: true }),
         };
       }
     }

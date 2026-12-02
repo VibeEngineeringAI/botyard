@@ -8,6 +8,7 @@
 import { MemoryDocumentStore, keys, type PublicWebhookEndpoint, type WebhookEndpoint } from "@botyard/core";
 import { afterEach, expect, it } from "vitest";
 import { createTestApp, type BotyardApp } from "../../app.ts";
+import { secretAad } from "../../lib/secret-rotation.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import { queryAll } from "../../lib/http.ts";
 import webhooks from "./index.ts";
@@ -136,7 +137,7 @@ it("shows the one-time secret in the first answer only, keeps no copy for replay
   expect(next).toMatch(/^[0-9a-f]{64}$/);
   expect(next).not.toBe(plain);
   const [stored] = await f.endpoints();
-  expect(f.app.ctx.secrets.decrypt(stored!.secretEnc!)).toBe(next);
+  expect(f.app.ctx.secrets.decrypt(stored!.secretEnc!, { aad: secretAad.webhook(first.id) })).toBe(next);
   // A replay after the rotation still shows no secret, old or new.
   const late = await (await f.create(input, { key: "once" })).text();
   expect(JSON.parse(late)).toMatchObject({ id: first.id, secretShown: false });

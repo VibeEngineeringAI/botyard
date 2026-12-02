@@ -17,6 +17,7 @@ import {
 import type { Context } from "hono";
 import type { z } from "zod";
 import { HttpError, need, notFound, type ServerModule } from "../../context.ts";
+import { secretAad } from "../../lib/secret-rotation.ts";
 import { viewerOf } from "../../lib/auth.ts";
 import { queryAll } from "../../lib/http.ts";
 import { isLocked, onTurnLockReleased } from "../chat/store.ts";
@@ -498,7 +499,9 @@ export default {
         const created = await ctx.docs.get<Endpoint>(keys.workspace, keys.hook(earlier.data.endpointId));
         if (!created) throw new HttpError(409, "idempotency_key_used", "The webhook endpoint this request created has since been deleted.");
         if (supplied !== undefined) {
-          const current = created.data.secretEnc ? ctx.secrets.decrypt(created.data.secretEnc) : "";
+          const current = created.data.secretEnc
+            ? ctx.secrets.decrypt(created.data.secretEnc, { aad: secretAad.webhook(created.data.id), allowUnbound: true })
+            : "";
           if (!timingSafeEqual(digest(current), digest(supplied))) throw conflict();
         }
         c.header("Idempotent-Replayed", "true");
@@ -513,13 +516,14 @@ export default {
       await validateTarget(viewer, input.target);
       const plain = supplied ?? secret();
       const time = ctx.now();
+      const id = newId("hook", time);
       const data = WebhookEndpoint.parse({
         ...input,
-        id: newId("hook", time),
+        id,
         createdBy: viewer.userId,
         createdAt: time,
         updatedAt: time,
-        secretEnc: ctx.secrets.encrypt(plain),
+        secretEnc: ctx.secrets.encrypt(plain, { aad: secretAad.webhook(id) }),
         signature: input.signature ?? { scheme: "none" },
         idempotency: {
           ...input.idempotency,
@@ -581,7 +585,7 @@ export default {
               ...config,
               source: defaultKeySource ? (scheme === "stripe" ? "json-path" : "header") : config.source,
             },
-            ...(plain && { secretEnc: ctx.secrets.encrypt(plain) }),
+            ...(plain && { secretEnc: ctx.secrets.encrypt(plain, { aad: secretAad.webhook(d.id) }) }),
           };
         }),
       ));
@@ -602,7 +606,7 @@ export default {
     });
     app.post(`${route}/rotate-secret`, async (c) => {
       const plain = secret();
-      await modify(c, c.req.param("id"), (d) => ({ ...d, updatedAt: ctx.now(), secretEnc: ctx.secrets.encrypt(plain) }));
+      await modify(c, c.req.param("id"), (d) => ({ ...d, updatedAt: ctx.now(), secretEnc: ctx.secrets.encrypt(plain, { aad: secretAad.webhook(d.id) }) }));
       return c.json({ secret: plain });
     });
     app.get(deliveries, async (c) => {

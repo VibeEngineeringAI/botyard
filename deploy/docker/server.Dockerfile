@@ -101,7 +101,7 @@ COPY packages/storage-local/src /src/packages/storage-local/src
 COPY packages/storage-aws/src /src/packages/storage-aws/src
 COPY packages/storage-gcp/src /src/packages/storage-gcp/src
 COPY packages/storage-azure/src /src/packages/storage-azure/src
-COPY scripts/migrate-objects-to-s3.ts scripts/backup-restore-drill.sh /src/scripts/
+COPY scripts/migrate-objects-to-s3.ts scripts/backup-restore-drill.sh scripts/rotate-secrets.ts /src/scripts/
 RUN set -eu; \
   if [ "$INCLUDE_STORAGE_AWS" != "1" ]; then rm -rf /src/packages/storage-aws; fi; \
   if [ "$INCLUDE_STORAGE_GCP" != "1" ]; then rm -rf /src/packages/storage-gcp; fi; \

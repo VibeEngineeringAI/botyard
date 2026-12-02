@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryDocumentStore, MemoryObjectStore, keys, type Install, type WorkspaceEvent } from "@botyard/core";
+import { secretAad } from "../../lib/secret-rotation.ts";
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import { DEFAULT_CATALOG_DIR, loadBuiltinCatalog } from "./catalog.ts";
 import { createMarketplaceModule, type MarketplaceOptions } from "./index.ts";
@@ -373,7 +374,7 @@ describe("MCP installs and secrets", () => {
 
     const stored = await h.docs.get<Install>(keys.workspace, keys.install("github-mcp"));
     expect(JSON.stringify(stored)).not.toContain(token);
-    expect(h.app.ctx.secrets.decrypt(stored!.data.secretsEnc.GITHUB_PERSONAL_ACCESS_TOKEN!)).toBe(token);
+    expect(h.app.ctx.secrets.decrypt(stored!.data.secretsEnc.GITHUB_PERSONAL_ACCESS_TOKEN!, { aad: secretAad.install("github-mcp", "GITHUB_PERSONAL_ACCESS_TOKEN") })).toBe(token);
     for (const path of ["/api/installs", "/api/marketplace/items/github-mcp", "/api/bots/bot_a/capabilities", "/api/marketplace/items"]) {
       expect(JSON.stringify((await h.api("GET", path)).body)).not.toContain(token);
     }

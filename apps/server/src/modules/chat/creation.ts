@@ -4,6 +4,7 @@ import { tool, type ToolApprovalStatus, type ToolSet } from "ai";
 import { z } from "zod";
 import { ConditionFailedError, keys, mayManage, MarketplaceItemType, newId, Routine, WebhookEndpoint, type Bot, type InstallOnBotResult, type MarketplaceItem, type TransactOp, type Viewer, type WorkspaceMarketplace } from "@botyard/core";
 import { HttpError, type AppContext } from "../../context.ts";
+import { secretAad } from "../../lib/secret-rotation.ts";
 import { queryAll } from "../../lib/http.ts";
 import { authoredInstall, authoredPublishOps, readAuthored, type AuthoredInstall } from "../marketplace/authored.ts";
 import { authHeaderProblem, customPublishOps, customToolServer, readCustom, type CustomItemRecord } from "../marketplace/custom.ts";
@@ -157,7 +158,7 @@ export function creationTools(ctx: AppContext, bot: Bot, viewer: Viewer): ToolSe
       execute: input => createResource<WebhookEndpoint>(ctx, bot, viewer, "webhook", (id, now) => {
         const endpoint = WebhookEndpoint.parse({
           id, name: input.name, createdBy: viewer.userId, createdAt: now, updatedAt: now,
-          postToChat: input.postToChat, signature: { scheme: "hmac-sha256" }, secretEnc: ctx.secrets.encrypt(randomBytes(32).toString("hex")),
+          postToChat: input.postToChat, signature: { scheme: "hmac-sha256" }, secretEnc: ctx.secrets.encrypt(randomBytes(32).toString("hex"), { aad: secretAad.webhook(id) }),
           idempotency: {}, target: { type: "bot", botId: bot.id, promptTemplate: input.prompt },
         });
         return { ...endpoint, defaultKeySource: true };

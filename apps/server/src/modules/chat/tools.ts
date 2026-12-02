@@ -1,4 +1,5 @@
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import type { SecretKeyring } from "../../lib/secrets.ts";
 import { asSchema, tool, type ToolSet } from "ai";
 import { createMCPClient, type MCPClient, type MCPClientConfig } from "@ai-sdk/mcp";
 import { Experimental_StdioMCPTransport } from "@ai-sdk/mcp/mcp-stdio";
@@ -493,6 +494,7 @@ async function openSharedClient(transport: MCPClientConfig["transport"]): Promis
 export interface McpConnection {
   tools: ToolSet;
   bindings: Map<string, string>;
+  verifyBinding?: (toolName: string, storedBinding: string) => boolean;
   notes: string[];
   close(): Promise<void>;
 }
@@ -559,8 +561,9 @@ function computerMcpFailureNote(
   return `The ${safeName} tools are not available right now: the server could not be reached.`;
 }
 
-async function toolBindingHash(
-  secretKey: string,
+const MCP_BINDING_PURPOSE = "mcp-tool-binding";
+
+async function toolBindingPayload(
   server: InstalledMcpServer,
   name: string,
   definition: ToolSet[string],
@@ -573,9 +576,21 @@ async function toolBindingHash(
   const target = spec.transport === "http"
     ? [spec.url, Object.entries(spec.headers).sort()]
     : [spec.runsOn, spec.command, spec.args, Object.entries(spec.env).sort()];
-  return createHmac("sha256", secretKey)
-    .update(JSON.stringify([server.itemId, name, target, schemaSha256, definition.description ?? ""]))
-    .digest("hex");
+  return JSON.stringify([server.itemId, name, target, schemaSha256, definition.description ?? ""]);
+}
+
+function signToolBinding(secrets: SecretKeyring, payload: string): string {
+  return secrets.sign(MCP_BINDING_PURPOSE, payload);
+}
+
+function verifyToolBinding(secrets: SecretKeyring, payload: string, storedBinding: string): boolean {
+  return secrets.verify(MCP_BINDING_PURPOSE, payload, storedBinding, {
+    legacyVerify: (rawKey) => {
+      const expected = Buffer.from(createHmac("sha256", rawKey).update(payload).digest("hex"), "utf8");
+      const given = Buffer.from(storedBinding, "utf8");
+      return given.length === expected.length && timingSafeEqual(given, expected);
+    },
+  });
 }
 
 /**
@@ -607,6 +622,7 @@ export async function connectMcp(
   // `null` opts out of caching; left out, the chat module's cache for `ctx` is used when there is one.
   const cache = options.cache === null ? undefined : (options.cache ?? mcpCaches.get(ctx));
   const bindings = new Map<string, string>();
+  const bindingPayloads = new Map<string, string>();
   const collisions = new Set<string>();
   const allowHost = ctx.config.env.BOTYARD_ALLOW_HOST_MCP === "1";
   const connectTimeoutMs = options.connectTimeoutMs ?? MCP_CONNECT_TIMEOUT_MS;
@@ -702,11 +718,10 @@ export async function connectMcp(
         const containsCredential = credentialCheck(server);
         const prefix = `mcp_${slug(server.name)}__`;
         const resolved = await Promise.all(
-          Object.entries(serverTools).map(async ([name, definition]) => [
-            name,
-            definition,
-            await toolBindingHash(ctx.config.secretKey, server, name, definition),
-          ] as const),
+          Object.entries(serverTools).map(async ([name, definition]) => {
+            const payload = await toolBindingPayload(server, name, definition);
+            return [name, definition, payload, signToolBinding(ctx.secrets, payload)] as const;
+          }),
         );
 
         // Mutable per-server live session state so `computer_update` mid-turn can reconnect transparently.
@@ -731,7 +746,7 @@ export async function connectMcp(
               // Re-verify every bound tool's schema & description digest so reconnect cannot introduce drift.
               for (const [origName, expected] of expectedBindings) {
                 const nextDef = reopened.serverTools[origName];
-                if (!nextDef || (await toolBindingHash(ctx.config.secretKey, server, origName, nextDef)) !== expected) {
+                if (!nextDef || !verifyToolBinding(ctx.secrets, await toolBindingPayload(server, origName, nextDef), expected)) {
                   await reopened.client.close().catch(() => {});
                   throw new ToolError("The installed MCP tool changed after the computer restarted.");
                 }
@@ -749,18 +764,20 @@ export async function connectMcp(
           await live.reconnecting;
         };
 
-        for (const [name, definition, bindingHash] of resolved) {
+        for (const [name, definition, payload, bindingHash] of resolved) {
           if (containsCredential([name, definition])) continue;
           const toolName = `${prefix}${name.replace(/[^A-Za-z0-9_-]/g, "_")}`.slice(0, 64);
           if (collisions.has(toolName)) continue;
           if (bindings.has(toolName)) {
             collisions.add(toolName);
             bindings.delete(toolName);
+            bindingPayloads.delete(toolName);
             delete tools[toolName];
             notes.push(`The tool ${toolName} is unavailable because multiple installed tools use that name.`);
             continue;
           }
           bindings.set(toolName, bindingHash);
+          bindingPayloads.set(toolName, payload);
           expectedBindings.set(name, bindingHash);
           tools[toolName] = {
             ...definition,
@@ -828,24 +845,25 @@ export async function connectMcp(
         // Resolve every tool's schema BEFORE touching the shared `bindings`/`collisions` maps
         // so concurrent servers in Promise.all cannot race across an `await` on colliding names.
         const resolved = await Promise.all(
-          Object.entries(serverTools).map(async ([name, definition]) => [
-            name,
-            definition,
-            await toolBindingHash(ctx.config.secretKey, server, name, definition),
-          ] as const),
+          Object.entries(serverTools).map(async ([name, definition]) => {
+            const payload = await toolBindingPayload(server, name, definition);
+            return [name, definition, payload, signToolBinding(ctx.secrets, payload)] as const;
+          }),
         );
-        for (const [name, definition, bindingHash] of resolved) {
+        for (const [name, definition, payload, bindingHash] of resolved) {
           if (containsCredential([name, definition])) continue;
           const toolName = `${prefix}${name.replace(/[^A-Za-z0-9_-]/g, "_")}`.slice(0, 64);
           if (collisions.has(toolName)) continue;
           if (bindings.has(toolName)) {
             collisions.add(toolName);
             bindings.delete(toolName);
+            bindingPayloads.delete(toolName);
             delete tools[toolName];
             notes.push(`The tool ${toolName} is unavailable because multiple installed tools use that name.`);
             continue;
           }
           bindings.set(toolName, bindingHash);
+          bindingPayloads.set(toolName, payload);
           const execute = definition.execute!;
           tools[toolName] = {
             ...definition,
@@ -880,6 +898,10 @@ export async function connectMcp(
   return {
     tools,
     bindings,
+    verifyBinding(toolName, storedBinding) {
+      const payload = bindingPayloads.get(toolName);
+      return payload !== undefined && verifyToolBinding(ctx.secrets, payload, storedBinding);
+    },
     notes,
     async close() {
       await Promise.all([

@@ -3,6 +3,7 @@ import { Provider, ProviderInput, ProviderPatch, keys, newId, type PublicProvide
 import type { Hono } from "hono";
 import { z } from "zod";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
+import { secretAad } from "../../lib/secret-rotation.ts";
 import { readCapped, ResponseTooLarge } from "../../lib/fetch.ts";
 import { readJson, update } from "../../lib/http.ts";
 import { providersFor } from "./provider-store.ts";
@@ -43,7 +44,7 @@ function configure(ctx: AppContext, current: Provider, patch: ProviderPatch) {
     }
   }
   if (apiKey === null) delete provider.apiKeyEnc;
-  else if (apiKey !== undefined) provider.apiKeyEnc = ctx.secrets.encrypt(apiKey);
+  else if (apiKey !== undefined) provider.apiKeyEnc = ctx.secrets.encrypt(apiKey, { aad: secretAad.provider(provider.id) });
   return provider;
 }
 
@@ -84,7 +85,7 @@ async function fetchModels(ctx: AppContext, provider: Provider): Promise<Model[]
     const url = new URL(provider.baseUrl ?? defaultBaseUrl[provider.kind] ?? openRouterUrl);
     url.pathname = url.pathname.replace(/\/+$/, "") + (provider.kind === "google" ? "/v1beta/models" : "/models");
     const headers = new Headers(provider.headers);
-    const key = provider.apiKeyEnc && ctx.secrets.decrypt(provider.apiKeyEnc);
+    const key = provider.apiKeyEnc && ctx.secrets.decrypt(provider.apiKeyEnc, { aad: secretAad.provider(provider.id), allowUnbound: true });
     if (provider.kind === "anthropic") {
       // One page holds every model Anthropic lists today; the default page size does not.
       url.searchParams.set("limit", "1000");

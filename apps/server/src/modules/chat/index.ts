@@ -1570,7 +1570,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             if (
               toolName &&
               !verifyApprovalPin(
-                ctx.config.secretKey,
+                ctx.secrets,
                 {
                   source: bg?.run.source ?? null,
                   generation,

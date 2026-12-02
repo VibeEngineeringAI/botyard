@@ -1,4 +1,5 @@
 import { streamSSE } from "hono/streaming";
+import { z } from "zod";
 import {
   ADMIN_EVENT_TYPES,
   keys,
@@ -14,9 +15,16 @@ import {
   type WorkspaceFeatures,
 } from "@botyard/core";
 import { HttpError, type AppContext, type ServerModule } from "../../context.ts";
-import { isParticipant, optionalViewer, sessionIdOf, viewerOf } from "../../lib/auth.ts";
+import { isParticipant, optionalViewer, requireAdmin, sessionIdOf, viewerOf } from "../../lib/auth.ts";
+import { readJson } from "../../lib/http.ts";
+import { inspectEncryptedSecrets, rotateEncryptedSecrets } from "../../lib/secret-rotation.ts";
 import { DRIVERS, loadDriverEnv, type DriverInfo } from "../../storage.ts";
 import { forMemberComputerEvent } from "../coordinator/records.ts";
+
+const RotateSecretsInput = z.object({
+  dryRun: z.boolean().optional(),
+  bindAad: z.boolean().optional(),
+});
 
 const VERSION = "0.0.1";
 
@@ -347,6 +355,66 @@ export function createSettingsModule(options: SettingsOptions = {}): ServerModul
       return c.json(result);
     });
 
+    app.get("/api/settings/secrets/status", async (c) => {
+      requireAdmin(c);
+      const status = await inspectEncryptedSecrets(ctx.docs, ctx.secrets);
+      return c.json(status);
+    });
+
+    app.post("/api/settings/secrets/rotate", async (c) => {
+      requireAdmin(c);
+      const input = await readJson(c, RotateSecretsInput);
+      const dryRun = input.dryRun ?? false;
+      const bindAad = input.bindAad ?? false;
+      const report = await rotateEncryptedSecrets(ctx.docs, ctx.secrets, { dryRun, bindAad });
+      await ctx.audit.record({
+        action: "secrets.rotate",
+        outcome: report.failedRecords.length ? "failed" : "ok",
+        target: { type: "secrets" },
+        detail: {
+          dryRun,
+          bindAad,
+          rotatedRecords: report.rotatedRecords,
+          rotatedFields: report.rotatedFields,
+          failedRecords: report.failedRecords.length,
+        },
+      });
+      return c.json(report);
+    });
+
+    app.get("/api/metrics", (c) => {
+      requireAdmin(c);
+      return c.text(ctx.telemetry.renderPrometheusMetrics(), 200, {
+        "Content-Type": "text/plain; version=0.0.4; charset=utf-8",
+      });
+    });
+
+    app.get("/api/audit", async (c) => {
+      requireAdmin(c);
+      const parseIntParam = (name: string): number | undefined => {
+        const raw = c.req.query(name);
+        if (raw === undefined || raw === "") return undefined;
+        const parsed = Number(raw);
+        if (!Number.isSafeInteger(parsed) || parsed < 0) {
+          throw new HttpError(400, "invalid_request", `${name} must be a non-negative integer.`);
+        }
+        return parsed;
+      };
+      const from = parseIntParam("from");
+      const to = parseIntParam("to");
+      const limit = parseIntParam("limit");
+      const action = c.req.query("action") || undefined;
+      const actorId = c.req.query("actorId") || undefined;
+      const items = await ctx.audit.query({
+        ...(from !== undefined ? { from } : {}),
+        ...(to !== undefined ? { to } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+        ...(action ? { action } : {}),
+        ...(actorId ? { actorId } : {}),
+      });
+      return c.json({ items });
+    });
+
     app.get("/api/events", (c) => {
       if (ctx.isClosing()) throw new HttpError(503, "shutting_down", "The server is shutting down. Reconnect to continue.");
       const viewer = viewerOf(c);
@@ -373,6 +441,7 @@ export function createSettingsModule(options: SettingsOptions = {}): ServerModul
         // Registered before the first await, so the limit check above sees this stream at once.
         const entry = { drop, done: new Promise<void>((resolve) => (finished = resolve)) };
         live.add(entry);
+        ctx.telemetry.metrics.sseStreamsActive.set(live.size);
         // The API token has no session; each signed-in session gets a few streams (a tab each).
         let mine: Set<() => void> | undefined;
         if (sessionId) {
@@ -463,6 +532,7 @@ export function createSettingsModule(options: SettingsOptions = {}): ServerModul
           // Tells the client to sign in again instead of reconnecting in a loop.
           if (signedOut) await stream.writeSSE({ event: "signed-out", data: "{}" }).catch(() => undefined);
           live.delete(entry);
+          ctx.telemetry.metrics.sseStreamsActive.set(live.size);
           finished();
         }
       });

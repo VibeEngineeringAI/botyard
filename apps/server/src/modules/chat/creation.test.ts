@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { secretAad } from "../../lib/secret-rotation.ts";
 import { afterEach, expect, it, vi } from "vitest";
 import { keys, type Viewer } from "@botyard/core";
 import queue from "../queue/index.ts";
@@ -83,7 +84,7 @@ it("creates visible owner-scoped automations and keeps webhook secrets out of ch
       expect(JSON.stringify(items)).not.toContain(raw!.data.secretEnc);
       const history = JSON.stringify(await h.messages(id, alice));
       expect(history).not.toContain(raw!.data.secretEnc);
-      expect(history).not.toContain(h.ctx.secrets.decrypt(raw!.data.secretEnc));
+      expect(history).not.toContain(h.ctx.secrets.decrypt(raw!.data.secretEnc, { aad: secretAad.webhook(result.id) }));
       expect((await h.app.request("/hooks/" + result.id, { method: "POST", body: "{}" })).status).toBe(401);
       const { secret } = await h.call("POST", `webhooks/${result.id}/rotate-secret`, undefined, 200, alice);
       const signature = createHmac("sha256", secret).update("{}").digest("hex");

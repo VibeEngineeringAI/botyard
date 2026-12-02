@@ -23,6 +23,7 @@ import {
 import { HttpError, need, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { viewerOf } from "../../lib/auth.ts";
 import { queryAll, readJson } from "../../lib/http.ts";
+import { secretAad } from "../../lib/secret-rotation.ts";
 import { limitRate, tooMany } from "../../lib/ratelimit.ts";
 import { getApprovalState } from "../chat/approvals.ts";
 import {
@@ -100,7 +101,9 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
       function pushEndpoint(channel: NotificationChannel): string | null {
         if (channel.kind !== "web-push" || !channel.pushSubscriptionEnc) return null;
         try {
-          const sub = JSON.parse(ctx.secrets.decrypt(channel.pushSubscriptionEnc)) as { endpoint?: unknown };
+          const sub = JSON.parse(
+            ctx.secrets.decrypt(channel.pushSubscriptionEnc, { aad: secretAad.notificationPush(channel.userId, channel.id), allowUnbound: true }),
+          ) as { endpoint?: unknown };
           return typeof sub.endpoint === "string" ? sub.endpoint : null;
         } catch {
           // Stored under a secret key this server no longer has: it cannot be matched to a device.
@@ -121,7 +124,7 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
         subscription: PushSubscriptionInput,
       ): Promise<{ channel: NotificationChannel; created: boolean }> {
         const pk = keys.notifications(userId);
-        const pushSubscriptionEnc = ctx.secrets.encrypt(JSON.stringify(subscription));
+        const subJson = JSON.stringify(subscription);
         const urlHost = new URL(subscription.endpoint).host.slice(0, 255);
         const id = pushChannelId(subscription.endpoint);
         for (let attempt = 0; attempt < 5; attempt++) {
@@ -132,6 +135,7 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
           const now = ctx.now();
           try {
             if (kept) {
+              const pushSubscriptionEnc = ctx.secrets.encrypt(subJson, { aad: secretAad.notificationPush(userId, kept.data.id) });
               const channel: NotificationChannel = {
                 ...kept.data,
                 name: input.name,
@@ -152,6 +156,7 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
               return { channel, created: false };
             }
             if (docs.length >= MAX_CHANNELS_PER_USER) throw tooManyChannels();
+            const pushSubscriptionEnc = ctx.secrets.encrypt(subJson, { aad: secretAad.notificationPush(userId, id) });
             const channel = NotificationChannel.parse({
               id,
               userId,
@@ -356,21 +361,22 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
         let urlEnc: string | undefined;
         let urlHost: string | undefined;
         let secretEnc: string | undefined;
+        const now = ctx.now();
+        const id = newId("nch", now);
 
         if (input.kind === "webhook") {
           if (!input.url) throw new HttpError(400, "invalid_request", "A webhook notification channel requires an https URL.");
           const problem = await notificationUrlProblem(ctx, input.url, deps.guard);
           if (problem) throw new HttpError(400, "invalid_url", problem);
-          urlEnc = ctx.secrets.encrypt(input.url);
+          urlEnc = ctx.secrets.encrypt(input.url, { aad: secretAad.notificationUrl(userId, id) });
           urlHost = new URL(input.url).host.slice(0, 255);
-          if (input.secret) secretEnc = ctx.secrets.encrypt(input.secret);
+          if (input.secret) secretEnc = ctx.secrets.encrypt(input.secret, { aad: secretAad.notificationSecret(userId, id) });
         } else if (input.kind === "email") {
           // Email always targets the authenticated user's own account email (never arbitrary addresses).
         }
 
-        const now = ctx.now();
         const channel = NotificationChannel.parse({
-          id: newId("nch", now),
+          id,
           userId,
           name: input.name,
           kind: input.kind,
@@ -407,11 +413,11 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
             if (patch.url !== undefined) {
               const problem = await notificationUrlProblem(ctx, patch.url, deps.guard);
               if (problem) throw new HttpError(400, "invalid_url", problem);
-              next.urlEnc = ctx.secrets.encrypt(patch.url);
+              next.urlEnc = ctx.secrets.encrypt(patch.url, { aad: secretAad.notificationUrl(userId, id) });
               next.urlHost = new URL(patch.url).host.slice(0, 255);
             }
             if (patch.secret === null) delete next.secretEnc;
-            else if (patch.secret !== undefined) next.secretEnc = ctx.secrets.encrypt(patch.secret);
+            else if (patch.secret !== undefined) next.secretEnc = ctx.secrets.encrypt(patch.secret, { aad: secretAad.notificationSecret(userId, id) });
           } else if (next.kind === "web-push" && patch.pushSubscription !== undefined) {
             // A push channel is one endpoint for life: its keys may be renewed here, but a new
             // endpoint is a new subscription, which enabling push on the device saves as its own channel.
@@ -424,7 +430,7 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
             }
             const problem = await notificationUrlProblem(ctx, patch.pushSubscription.endpoint, deps.guard);
             if (problem) throw new HttpError(400, "invalid_url", problem);
-            next.pushSubscriptionEnc = ctx.secrets.encrypt(JSON.stringify(patch.pushSubscription));
+            next.pushSubscriptionEnc = ctx.secrets.encrypt(JSON.stringify(patch.pushSubscription), { aad: secretAad.notificationPush(userId, id) });
             next.urlHost = new URL(patch.pushSubscription.endpoint).host.slice(0, 255);
           }
           try {

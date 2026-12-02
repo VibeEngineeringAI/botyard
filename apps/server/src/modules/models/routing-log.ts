@@ -79,6 +79,22 @@ export function routingLog(ctx: AppContext, usage: UsageStore = usageStore(ctx, 
       }
       await ctx.docs.put(partition(dayOf(idTime(decision.id))), keys.routingDecision(decision.id), decision,
         { condition: "absent", expiresAt: decision.at + retention * DAY });
+      const fellBack = decision.attempts.length > 1;
+      for (const attempt of decision.attempts) {
+        ctx.telemetry.metrics.llmCalls.inc({
+          task: decision.task,
+          provider: attempt.provider,
+          outcome: attempt.ok ? "ok" : (attempt.error ?? "error"),
+          fallback: String(fellBack),
+        });
+      }
+      if (decision.inputTokens) ctx.telemetry.metrics.llmTokens.inc({ kind: "input" }, decision.inputTokens);
+      if (decision.outputTokens) ctx.telemetry.metrics.llmTokens.inc({ kind: "output" }, decision.outputTokens);
+      if (decision.cacheReadTokens) ctx.telemetry.metrics.llmTokens.inc({ kind: "cache_read" }, decision.cacheReadTokens);
+      if (decision.cacheWriteTokens) ctx.telemetry.metrics.llmTokens.inc({ kind: "cache_write" }, decision.cacheWriteTokens);
+      if (typeof decision.costUsd === "number" && decision.costUsd > 0) {
+        ctx.telemetry.metrics.llmCostUsd.inc({ task: decision.task }, decision.costUsd);
+      }
       try {
         await usage.count(decision, decision.at + retention * DAY);
       } catch {

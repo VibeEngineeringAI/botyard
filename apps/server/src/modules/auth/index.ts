@@ -195,6 +195,13 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
           };
         });
         ctx.log("auth", "The first admin account was created through setup.", { userId: user.id });
+        ctx.telemetry.metrics.authAttempts.inc({ method: "setup", outcome: "ok" });
+        await ctx.audit.record({
+          action: "auth.setup",
+          outcome: "ok",
+          actor: { userId: user.id, role: user.role },
+          target: { type: "user", id: user.id },
+        });
         return c.json(await signIn(c, user, "password"));
       });
 
@@ -207,10 +214,36 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         const doc = await findByEmail(ctx, email);
         let user = doc?.data;
         const ok = await verifyPassword(input.password, user?.passwordHash ?? dummyHash);
-        if (!user || !user.passwordHash || !ok) throw generic();
-        if (user.disabled) throw new HttpError(403, "account_disabled", "This account is disabled. Ask an admin to enable it.");
+        if (!user || !user.passwordHash || !ok) {
+          ctx.telemetry.metrics.authAttempts.inc({ method: "password", outcome: "failed" });
+          await ctx.audit.record({
+            action: "auth.login",
+            outcome: "failed",
+            ...(user ? { target: { type: "user", id: user.id } } : {}),
+            detail: { method: "password", reason: "invalid_credentials" },
+          });
+          throw generic();
+        }
+        if (user.disabled) {
+          ctx.telemetry.metrics.authAttempts.inc({ method: "password", outcome: "disabled" });
+          await ctx.audit.record({
+            action: "auth.login",
+            outcome: "denied",
+            target: { type: "user", id: user.id },
+            detail: { method: "password", reason: "disabled" },
+          });
+          throw new HttpError(403, "account_disabled", "This account is disabled. Ask an admin to enable it.");
+        }
         await resetPasswordAttempts(ctx, email, address);
         if (needsRehash(user.passwordHash, cost)) user = await rehash(user, input.password);
+        ctx.telemetry.metrics.authAttempts.inc({ method: "password", outcome: "ok" });
+        await ctx.audit.record({
+          action: "auth.login",
+          outcome: "ok",
+          actor: { userId: user.id, role: user.role },
+          target: { type: "user", id: user.id },
+          detail: { method: "password" },
+        });
         return c.json(await signIn(c, user, "password"));
       });
 
@@ -577,6 +610,12 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
           }
           return { ops: createUserOps(user), result: true };
         });
+        await ctx.audit.record({
+          action: "user.create",
+          outcome: "ok",
+          target: { type: "user", id: user.id },
+          detail: { role: user.role },
+        });
         return c.json(publicUser(user), 201);
       });
 
@@ -604,6 +643,16 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         if (passwordHash || before.role !== after.role || (!before.disabled && after.disabled)) await sessions.endAllFor(id);
         // A disabled person's routines and webhooks stop like a deleted person's. Enabling the account again does not restart them.
         if (!before.disabled && after.disabled) await stopOwnedBy(id, "disabling");
+        await ctx.audit.record({
+          action: "user.update",
+          outcome: "ok",
+          target: { type: "user", id },
+          detail: {
+            ...(before.role !== after.role ? { previousRole: before.role, newRole: after.role } : {}),
+            ...(before.disabled !== after.disabled ? { disabled: after.disabled } : {}),
+            ...(passwordHash ? { passwordReset: true } : {}),
+          },
+        });
         return c.json(publicUser(after));
       });
 
@@ -636,6 +685,12 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         await sessions.endAllFor(id);
         await dropPicture(id, removed.picture);
         await stopOwnedBy(id, "deleting");
+        await ctx.audit.record({
+          action: "user.delete",
+          outcome: "ok",
+          target: { type: "user", id },
+          detail: { role: removed.role },
+        });
         return c.json({ ok: true });
       });
 

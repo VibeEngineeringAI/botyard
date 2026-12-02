@@ -5,6 +5,7 @@ import { open, rm } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { CoordinatorError, type BrowserAction, type BrowserFence, type BrowserInputEvent, type BrowserObservation, type BrowserProfileScope, type ComputerSpec, type ExecOptions, type ExecResult, type GuestProcess, type ScreenFrame, type SpawnProcessOptions } from "@botyard/core";
 import { BrowserDriverError } from "./browser.ts";
+import { injectTraceHeaders } from "../../lib/telemetry.ts";
 import type { PreparedDisk } from "./disk.ts";
 import { snapshotEncoding } from "./snapshot.ts";
 import {
@@ -208,14 +209,16 @@ export class RemoteComputerProvider implements ComputerProvider {
       : undefined;
     timer?.unref?.();
     const combined = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+    const reqHeaders = new Headers({
+      authorization: `Bearer ${this.token}`,
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
+      ...(stream || rawBody ? { "content-type": "application/octet-stream" } : {}),
+      ...headers,
+    });
+    injectTraceHeaders(reqHeaders);
     const init: RequestInit & { duplex?: "half" } = {
       method,
-      headers: {
-        authorization: `Bearer ${this.token}`,
-        ...(body === undefined ? {} : { "content-type": "application/json" }),
-        ...(stream || rawBody ? { "content-type": "application/octet-stream" } : {}),
-        ...headers,
-      },
+      headers: reqHeaders,
       signal: combined,
     };
     if (stream) {

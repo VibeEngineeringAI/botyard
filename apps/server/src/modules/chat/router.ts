@@ -13,6 +13,7 @@ import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { keys, listPrice, tokenCharge, type Bot, type ComplexityTier, type ModelChoice, type ModelProfile, type ModelRef, type Provider, type TaskKind } from "@botyard/core";
 import { providersFor } from "../bots/provider-store.ts";
 import type { AppContext } from "../../context.ts";
+import { secretAad } from "../../lib/secret-rotation.ts";
 import { DemoModel, type DemoContext } from "./demo.ts";
 import { promptJson } from "./attachmentCost.ts";
 
@@ -93,7 +94,7 @@ async function loadProvider(ctx: AppContext, id: string): Promise<Provider> {
 }
 
 function apiKey(ctx: AppContext, provider: Provider): string | undefined {
-  return provider.apiKeyEnc ? ctx.secrets.decrypt(provider.apiKeyEnc) : undefined;
+  return provider.apiKeyEnc ? ctx.secrets.decrypt(provider.apiKeyEnc, { aad: secretAad.provider(provider.id), allowUnbound: true }) : undefined;
 }
 
 /** Maps Botyard's camelCase OpenRouter preferences onto OpenRouter's request field names. */
