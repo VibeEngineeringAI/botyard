@@ -4,10 +4,93 @@ export interface ZoomTransform {
   ty: number;
 }
 
+export interface Point2D {
+  x: number;
+  y: number;
+}
+
+export type TwoFingerClassification = "undecided" | "scroll" | "pinch";
+
 export const MIN_ZOOM = 1;
 export const MAX_ZOOM = 4;
 export const ZOOM_STEPS = [1, 1.5, 2, 3, 4] as const;
 export const IDENTITY_TRANSFORM: ZoomTransform = { scale: 1, tx: 0, ty: 0 };
+/** Slight scroll boost so scrolling a 1280x800 page on a ~390px phone feels responsive. */
+export const DIRECT_SCROLL_BOOST = 1.4;
+/** Relative pointer acceleration for Trackpad cursor mode on phones. */
+export const TRACKPAD_ACCEL = 1.35;
+
+/** Moves a normalized [0, 1] cursor by a relative CSS pixel delta across a stage of `(stageW, stageH)`. */
+export function moveCursorRelative(
+  current: { x: number; y: number },
+  dxCss: number,
+  dyCss: number,
+  stageW: number,
+  stageH: number,
+  accel = TRACKPAD_ACCEL,
+): { x: number; y: number } {
+  if (stageW <= 0 || stageH <= 0) return current;
+  return {
+    x: Math.max(0, Math.min(1, current.x + (dxCss * accel) / stageW)),
+    y: Math.max(0, Math.min(1, current.y + (dyCss * accel) / stageH)),
+  };
+}
+
+/**
+ * Classifies an undecided two-finger gesture using both fingers' individual displacements from landing.
+ * Comparing both fingers prevents staggered pointermove events (finger A reported before finger B)
+ * during horizontal or vertical parallel swipes from falsely locking into pinch zoom.
+ */
+export function classifyTwoFingerGesture(params: {
+  startA: Point2D;
+  startB: Point2D;
+  curA: Point2D;
+  curB: Point2D;
+  allowScroll: boolean;
+  tapSlopPx?: number;
+  pinchRatioThreshold?: number;
+}): TwoFingerClassification {
+  const tapSlopPx = params.tapSlopPx ?? 12;
+  const pinchRatioThreshold = params.pinchRatioThreshold ?? 0.16;
+
+  const daX = params.curA.x - params.startA.x;
+  const daY = params.curA.y - params.startA.y;
+  const dbX = params.curB.x - params.startB.x;
+  const dbY = params.curB.y - params.startB.y;
+  const lenA = Math.hypot(daX, daY);
+  const lenB = Math.hypot(dbX, dbY);
+
+  const startDist = Math.max(1, Math.hypot(params.startB.x - params.startA.x, params.startB.y - params.startA.y));
+  const curDist = Math.max(1, Math.hypot(params.curB.x - params.curA.x, params.curB.y - params.curA.y));
+  const distChange = Math.abs(curDist - startDist);
+  const distRatio = distChange / startDist;
+
+  const startMidX = (params.startA.x + params.startB.x) / 2;
+  const startMidY = (params.startA.y + params.startB.y) / 2;
+  const curMidX = (params.curA.x + params.curB.x) / 2;
+  const curMidY = (params.curA.y + params.curB.y) / 2;
+  const midMoved = Math.hypot(curMidX - startMidX, curMidY - startMidY);
+
+  if (lenA >= 4 && lenB >= 4) {
+    const cos = (daX * dbX + daY * dbY) / (lenA * lenB);
+    if (params.allowScroll && cos >= 0.45 && midMoved >= tapSlopPx) {
+      return "scroll";
+    }
+    if (cos <= 0.35 && distChange >= 16 && distRatio >= pinchRatioThreshold) {
+      return "pinch";
+    }
+    if (!params.allowScroll && (midMoved >= tapSlopPx || distChange >= tapSlopPx)) {
+      return "pinch";
+    }
+    return "undecided";
+  }
+
+  // Only one finger has moved so far: wait for the second finger unless the spread/pinch is unambiguous.
+  if (distChange >= 32 && distRatio >= 0.25) {
+    return "pinch";
+  }
+  return "undecided";
+}
 
 /** Clamps scale to [1, 4] and keeps the zoomed surface covering the viewport without exposing empty margins. */
 export function clampTransform(t: ZoomTransform, viewportW: number, viewportH: number): ZoomTransform {

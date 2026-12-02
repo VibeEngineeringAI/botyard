@@ -14,8 +14,11 @@ import { SoftKeyboardBridge, type SoftKeyboardBridgeHandle } from "./SoftKeyboar
 import {
   chunkText,
   clampTransform,
+  classifyTwoFingerGesture,
+  DIRECT_SCROLL_BOOST,
   fitScreenSize,
   IDENTITY_TRANSFORM,
+  moveCursorRelative,
   normalizedSurfacePos,
   panTransform,
   stepZoom,
@@ -41,12 +44,17 @@ export interface ScreenViewProps {
 }
 
 type StreamState = "idle" | "connecting" | "live" | "off" | "private" | "reconnecting" | "error";
+type TouchControlMode = "direct" | "trackpad";
 
 const TOOLBAR_CHORDS: Array<{ label: string; ariaLabel?: string; code: string; key: string; mods: number }> = [
   { label: "Enter", code: "Enter", key: "Enter", mods: 0 },
   { label: "⌫", ariaLabel: "Backspace", code: "Backspace", key: "Backspace", mods: 0 },
   { label: "Tab", code: "Tab", key: "Tab", mods: 0 },
   { label: "Esc", ariaLabel: "Escape", code: "Escape", key: "Escape", mods: 0 },
+  { label: "←", ariaLabel: "Arrow Left", code: "ArrowLeft", key: "ArrowLeft", mods: 0 },
+  { label: "↑", ariaLabel: "Arrow Up", code: "ArrowUp", key: "ArrowUp", mods: 0 },
+  { label: "↓", ariaLabel: "Arrow Down", code: "ArrowDown", key: "ArrowDown", mods: 0 },
+  { label: "→", ariaLabel: "Arrow Right", code: "ArrowRight", key: "ArrowRight", mods: 0 },
   { label: "Ctrl+A", code: "KeyA", key: "a", mods: 2 },
 ];
 
@@ -54,6 +62,11 @@ const TOOLBAR_CHORDS: Array<{ label: string; ariaLabel?: string; code: string; k
 const STREAM_STALL_MS = 35_000;
 const TOUCH_MOVE_SLOP_PX = 8;
 const LONG_PRESS_MS = 450;
+const TWO_FINGER_TAP_MS = 280;
+const TWO_FINGER_TAP_SLOP_PX = 12;
+const PINCH_ZOOM_RATIO_THRESHOLD = 0.16;
+const DOUBLE_TAP_MS = 320;
+const DOUBLE_TAP_SLOP_PX = 28;
 const COMPAT_MOUSE_SUPPRESS_MS = 800;
 
 function keyModifiers(e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }): number {
@@ -62,30 +75,49 @@ function keyModifiers(e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; 
 
 interface TouchGestureState {
   pointers: Map<number, { x: number; y: number }>;
-  phase: "idle" | "pending" | "pan" | "drag" | "pinch" | "longpressed";
+  twoFingerStarts: Map<number, { x: number; y: number }>;
+  phase: "idle" | "pending" | "pan" | "drag" | "cursor" | "two-finger" | "two-finger-scroll" | "pinch" | "longpressed" | "consumed";
+  startedInputActive: boolean;
+  startedInputGen: number;
   startX: number;
   startY: number;
   lastX: number;
   lastY: number;
+  twoFingerStartTime: number;
+  twoFingerStartMidX: number;
+  twoFingerStartMidY: number;
+  twoFingerMoved: boolean;
   pinchStartDist: number;
   pinchStartScale: number;
+  pinchStartTransform: ZoomTransform;
+  pinchProvisional: boolean;
   pinchLastMidX: number;
   pinchLastMidY: number;
   longPressTimer?: ReturnType<typeof setTimeout>;
   remoteButtonDown: boolean;
   lastRemotePos: { x: number; y: number };
+  lastWatchTap?: { x: number; y: number; at: number };
 }
 
 function createTouchState(): TouchGestureState {
   return {
     pointers: new Map(),
+    twoFingerStarts: new Map(),
     phase: "idle",
+    startedInputActive: false,
+    startedInputGen: 0,
     startX: 0,
     startY: 0,
     lastX: 0,
     lastY: 0,
+    twoFingerStartTime: 0,
+    twoFingerStartMidX: 0,
+    twoFingerStartMidY: 0,
+    twoFingerMoved: false,
     pinchStartDist: 1,
     pinchStartScale: 1,
+    pinchStartTransform: IDENTITY_TRANSFORM,
+    pinchProvisional: false,
     pinchLastMidX: 0,
     pinchLastMidY: 0,
     remoteButtonDown: false,
@@ -152,6 +184,8 @@ export function ScreenView({
   const zoomRef = useRef<ZoomTransform>(IDENTITY_TRANSFORM);
   zoomRef.current = zoom;
   const [tapRipple, setTapRipple] = useState<{ x: number; y: number; right?: boolean; id: number } | null>(null);
+  const [touchMode, setTouchMode] = useState<TouchControlMode>("direct");
+  const [cursorPos, setCursorPos] = useState<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
   const [dragMode, setDragMode] = useState(false);
   const [rightClickNext, setRightClickNext] = useState(false);
   const [typeBarOpen, setTypeBarOpen] = useState(false);
@@ -159,6 +193,9 @@ export function ScreenView({
   const [typeMasked, setTypeMasked] = useState(false);
   const [typeOtp, setTypeOtp] = useState(false);
   const [wakeRevalidating, setWakeRevalidating] = useState(false);
+  const [navPending, setNavPending] = useState(false);
+  const navPendingRef = useRef(false);
+  navPendingRef.current = navPending;
 
   const isController = Boolean(session?.mode === "human-control" && session.controller?.userId === user.id);
   const otherController = session?.mode === "human-control" && session.controller && session.controller.userId !== user.id
@@ -168,6 +205,10 @@ export function ScreenView({
   epochRef.current = session?.epoch ?? 0;
   const isControllerRef = useRef(isController);
   isControllerRef.current = isController;
+  const touchModeRef = useRef<TouchControlMode>(touchMode);
+  touchModeRef.current = touchMode;
+  const cursorPosRef = useRef<{ x: number; y: number }>(cursorPos);
+  cursorPosRef.current = cursorPos;
   const dragModeRef = useRef(dragMode);
   dragModeRef.current = dragMode;
   const rightClickNextRef = useRef(rightClickNext);
@@ -271,6 +312,8 @@ export function ScreenView({
       setRightClickNext(false);
       setTypeBarOpen(false);
       setTypeText("");
+      navPendingRef.current = false;
+      setNavPending(false);
     } else if (isController) {
       setControlLostNotice(null);
     }
@@ -561,7 +604,7 @@ export function ScreenView({
     batcherRef.current?.clear();
   }, [session?.epoch]);
 
-  const inputActive = isController && !originConfirmNeeded && !handbackOpen && !wakeRevalidating;
+  const inputActive = isController && !originConfirmNeeded && !handbackOpen && !wakeRevalidating && !navPending;
   const inputActiveRef = useRef(inputActive);
   inputActiveRef.current = inputActive;
 
@@ -570,7 +613,51 @@ export function ScreenView({
     batcherRef.current?.enqueue(ev);
   }, []);
 
-  // Cancel any in-flight touch gesture or held button when input is gated off or window loses focus.
+  /**
+   * Sends Back / Forward / Reload in its own unbatched request and pauses subsequent input until
+   * the browser commits the navigation and verifies the destination origin.
+   */
+  const sendNavigation = useCallback((action: "back" | "forward" | "reload") => {
+    if (!inputActiveRef.current || navPendingRef.current) return;
+    batcherRef.current?.flush();
+    navPendingRef.current = true;
+    setNavPending(true);
+    const navEpoch = epochRef.current;
+    const navGen = inputGenRef.current;
+    inputChainRef.current = inputChainRef.current
+      .catch(() => {})
+      .then(async () => {
+        try {
+          if (!mountedRef.current || epochRef.current !== navEpoch || inputGenRef.current !== navGen) return;
+          await browserApi.sendInput(conversationId, {
+            epoch: navEpoch,
+            events: [{ t: "nav", action }],
+            ...(botId ? { botId } : {}),
+          });
+        } catch (err) {
+          if (!mountedRef.current) return;
+          const msg = errorMessage(err);
+          const lower = msg.toLowerCase();
+          const isConsentInvalidated =
+            (err instanceof ApiError && err.code === "consent_invalidated")
+            || lower.includes("origin")
+            || lower.includes("navigated")
+            || lower.includes("tab changed");
+          if (isConsentInvalidated) {
+            inputGenRef.current++;
+            batcherRef.current?.clear();
+            setOriginConfirmNeeded(true);
+          }
+          toast.error(msg);
+          refreshSession();
+        } finally {
+          navPendingRef.current = false;
+          if (mountedRef.current) setNavPending(false);
+        }
+      });
+  }, [botId, conversationId, refreshSession, toast]);
+
+  // Cancel any in-flight touch gesture or held button on control transitions, mode switches, or window blur.
   const releaseStuckInputs = useCallback(() => {
     const g = touchGestureRef.current;
     clearTimeout(g.longPressTimer);
@@ -580,7 +667,10 @@ export function ScreenView({
       batcherRef.current?.enqueue({ t: "up", b: 0, x: g.lastRemotePos.x, y: g.lastRemotePos.y });
     }
     g.pointers.clear();
+    g.twoFingerStarts.clear();
     g.phase = "idle";
+    g.startedInputActive = false;
+    g.lastWatchTap = undefined;
     if (heldMouseButtonsRef.current.size > 0) {
       const pos = lastMousePosRef.current;
       for (const b of heldMouseButtonsRef.current) {
@@ -590,10 +680,9 @@ export function ScreenView({
     }
   }, []);
 
+  // Cancel in-flight gestures whenever inputActive transitions in either direction (prevents viewer gestures becoming remote clicks).
   useEffect(() => {
-    if (!inputActive) {
-      releaseStuckInputs();
-    }
+    releaseStuckInputs();
   }, [inputActive, releaseStuckInputs]);
 
   useEffect(() => {
@@ -689,6 +778,8 @@ export function ScreenView({
       setHandbackNote("");
       setTypeBarOpen(false);
       setTypeText("");
+      navPendingRef.current = false;
+      setNavPending(false);
       if (res.disclosure) setLastDisclosure(res.disclosure);
     } catch (err) {
       intentionalReturnRef.current = false;
@@ -791,6 +882,77 @@ export function ScreenView({
     },
     onMouseDown: (e: React.MouseEvent) => e.preventDefault(),
   };
+  const canEmitTouchInput = (g: TouchGestureState) =>
+    g.startedInputActive && g.startedInputGen === inputGenRef.current && inputActiveRef.current;
+  const switchTouchMode = (next: TouchControlMode) => {
+    releaseStuckInputs();
+    setTouchMode(next);
+    if (next === "trackpad") setRightClickNext(false);
+  };
+
+  const navControls = (
+    <div className="flex shrink-0 items-center gap-1" role="group" aria-label="Browser navigation">
+      <Button
+        size="sm"
+        variant="secondary"
+        className="shrink-0 touch-target"
+        aria-label="Browser back"
+        disabled={!inputActive}
+        {...keepKeyboardFocus}
+        onClick={() => sendNavigation("back")}
+      >
+        <Icon.Back size={14} />
+        Back
+      </Button>
+      <Button
+        size="sm"
+        variant="ghost"
+        className="shrink-0 touch-target"
+        aria-label="Browser forward"
+        disabled={!inputActive}
+        {...keepKeyboardFocus}
+        onClick={() => sendNavigation("forward")}
+      >
+        <Icon.ChevronRight size={14} />
+      </Button>
+      <Button
+        size="sm"
+        variant="ghost"
+        className="shrink-0 touch-target"
+        aria-label="Reload page"
+        disabled={!inputActive}
+        {...keepKeyboardFocus}
+        onClick={() => sendNavigation("reload")}
+      >
+        <Icon.Retry size={14} />
+      </Button>
+    </div>
+  );
+
+  const touchModeControls = (
+    <div className="flex shrink-0 items-center gap-1 rounded-control border border-line bg-surface p-0.5" role="group" aria-label="Touch control mode">
+      <Button
+        size="sm"
+        variant={touchMode === "direct" ? "secondary" : "ghost"}
+        aria-pressed={touchMode === "direct"}
+        className="shrink-0 touch-target"
+        {...keepKeyboardFocus}
+        onClick={() => switchTouchMode("direct")}
+      >
+        Touch
+      </Button>
+      <Button
+        size="sm"
+        variant={touchMode === "trackpad" ? "secondary" : "ghost"}
+        aria-pressed={touchMode === "trackpad"}
+        className="shrink-0 touch-target"
+        {...keepKeyboardFocus}
+        onClick={() => switchTouchMode("trackpad")}
+      >
+        Trackpad
+      </Button>
+    </div>
+  );
 
   return (
     <dialog
@@ -862,6 +1024,14 @@ export function ScreenView({
           </div>
         </div>
 
+        {/* Browser navigation + Touch/Trackpad switcher: separate row inline; folded into the scrollable bottom toolbar in Expanded to preserve vertical stage room on short/landscape viewports. */}
+        {isController && !expanded && (
+          <div className="flex flex-wrap items-center justify-between gap-1.5 text-[12px]">
+            {navControls}
+            {touchModeControls}
+          </div>
+        )}
+
         {/* Zoom controls: separate row inline or when watching; folded into toolbar while controlling in Expanded to save vertical room in landscape/keyboard-open. */}
         {canInspectScreen && !(expanded && isController) && (
           <div className="flex flex-wrap items-center justify-between gap-1.5 text-[12px]">
@@ -896,7 +1066,11 @@ export function ScreenView({
               )}
             </div>
             {isController && !expanded && (
-              <span className="text-[11.5px] text-subtle">Pinch to zoom · long-press for right-click</span>
+              <span className="text-[11.5px] text-subtle">
+                {touchMode === "trackpad"
+                  ? "Glide to move cursor · tap to click · 2-finger scroll"
+                  : "Pinch to zoom · 2-finger tap or hold for right-click"}
+              </span>
             )}
           </div>
         )}
@@ -999,6 +1173,8 @@ export function ScreenView({
                   const p = surfacePos(e.clientX, e.clientY, heldMouseButtonsRef.current.size > 0);
                   if (!p) return;
                   lastMousePosRef.current = p;
+                  cursorPosRef.current = p;
+                  setCursorPos(p);
                   sendInput({ t: "move", x: p.x, y: p.y });
                 }}
                 onMouseDown={(e) => {
@@ -1007,6 +1183,8 @@ export function ScreenView({
                   const p = surfacePos(e.clientX, e.clientY);
                   if (!p) return;
                   lastMousePosRef.current = p;
+                  cursorPosRef.current = p;
+                  setCursorPos(p);
                   const b: 0 | 1 | 2 = e.button === 1 ? 1 : e.button === 2 ? 2 : 0;
                   heldMouseButtonsRef.current.add(b);
                   sendInput({ t: "down", b, x: p.x, y: p.y });
@@ -1018,6 +1196,8 @@ export function ScreenView({
                   const p = surfacePos(e.clientX, e.clientY, wasHeld);
                   if (!p) return;
                   lastMousePosRef.current = p;
+                  cursorPosRef.current = p;
+                  setCursorPos(p);
                   sendInput({ t: "up", b, x: p.x, y: p.y });
                 }}
                 onKeyDown={(e) => {
@@ -1060,19 +1240,24 @@ export function ScreenView({
 
                   if (g.pointers.size === 1) {
                     g.phase = "pending";
+                    g.startedInputActive = inputActiveRef.current;
+                    g.startedInputGen = inputGenRef.current;
+                    g.twoFingerStarts.clear();
                     g.startX = e.clientX;
                     g.startY = e.clientY;
                     g.lastX = e.clientX;
                     g.lastY = e.clientY;
                     clearTimeout(g.longPressTimer);
-                    if (inputActiveRef.current && !dragModeRef.current) {
+                    if (g.startedInputActive && !dragModeRef.current) {
                       const sx = e.clientX;
                       const sy = e.clientY;
                       g.longPressTimer = setTimeout(() => {
-                        if (!inputActiveRef.current || g.phase !== "pending" || g.pointers.size !== 1) return;
-                        const pos = surfacePos(sx, sy);
+                        if (!canEmitTouchInput(g) || g.phase !== "pending" || g.pointers.size !== 1) return;
+                        const pos = touchModeRef.current === "trackpad" ? cursorPosRef.current : surfacePos(sx, sy);
                         if (!pos) return;
                         g.phase = "longpressed";
+                        cursorPosRef.current = pos;
+                        setCursorPos(pos);
                         sendInput({ t: "move", x: pos.x, y: pos.y });
                         sendInput({ t: "down", b: 2, x: pos.x, y: pos.y });
                         sendInput({ t: "up", b: 2, x: pos.x, y: pos.y });
@@ -1089,15 +1274,28 @@ export function ScreenView({
                     g.longPressTimer = undefined;
                     if (g.remoteButtonDown) {
                       g.remoteButtonDown = false;
-                      sendInput({ t: "up", b: 0, x: g.lastRemotePos.x, y: g.lastRemotePos.y });
+                      if (canEmitTouchInput(g)) {
+                        sendInput({ t: "up", b: 0, x: g.lastRemotePos.x, y: g.lastRemotePos.y });
+                      }
                     }
-                    const [a, b] = [...g.pointers.values()];
+                    const entries = [...g.pointers.entries()];
+                    const a = entries[0]?.[1];
+                    const b = entries[1]?.[1];
                     if (a && b) {
-                      g.phase = "pinch";
+                      g.phase = "two-finger";
+                      g.twoFingerStarts = new Map(entries.map(([id, pt]) => [id, { x: pt.x, y: pt.y }]));
+                      g.twoFingerStartTime = Date.now();
+                      g.twoFingerMoved = false;
                       g.pinchStartDist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
                       g.pinchStartScale = zoomRef.current.scale;
-                      g.pinchLastMidX = (a.x + b.x) / 2;
-                      g.pinchLastMidY = (a.y + b.y) / 2;
+                      g.pinchStartTransform = zoomRef.current;
+                      g.pinchProvisional = false;
+                      const midX = (a.x + b.x) / 2;
+                      const midY = (a.y + b.y) / 2;
+                      g.twoFingerStartMidX = midX;
+                      g.twoFingerStartMidY = midY;
+                      g.pinchLastMidX = midX;
+                      g.pinchLastMidY = midY;
                     }
                   }
                 }}
@@ -1108,48 +1306,154 @@ export function ScreenView({
                   if (!g.pointers.has(e.pointerId)) return;
                   g.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-                  if (g.pointers.size === 2 && g.phase === "pinch") {
-                    const [a, b] = [...g.pointers.values()];
-                    if (a && b) {
+                  if (g.pointers.size === 2 && (g.phase === "two-finger" || g.phase === "two-finger-scroll" || g.phase === "pinch")) {
+                    const entries = [...g.pointers.entries()];
+                    const first = entries[0];
+                    const second = entries[1];
+                    if (first && second) {
+                      const [idA, a] = first;
+                      const [idB, b] = second;
                       const midX = (a.x + b.x) / 2;
                       const midY = (a.y + b.y) / 2;
                       const dist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
                       const base = stageBaseMetrics();
-                      const dx = midX - g.pinchLastMidX;
-                      const dy = midY - g.pinchLastMidY;
+                      let dx = midX - g.pinchLastMidX;
+                      let dy = midY - g.pinchLastMidY;
                       g.pinchLastMidX = midX;
                       g.pinchLastMidY = midY;
-                      const targetScale = g.pinchStartScale * (dist / g.pinchStartDist);
-                      const panned = panTransform(zoomRef.current, dx, dy, base.w, base.h).next;
-                      const next = zoomAroundPoint(
-                        panned,
-                        targetScale,
-                        midX - base.originLeft,
-                        midY - base.originTop,
-                        base.w,
-                        base.h,
-                      );
-                      zoomRef.current = next;
-                      setZoom(next);
+                      const startA = g.twoFingerStarts.get(idA) ?? a;
+                      const startB = g.twoFingerStarts.get(idB) ?? b;
+                      const lenA = Math.hypot(a.x - startA.x, a.y - startA.y);
+                      const lenB = Math.hypot(b.x - startB.x, b.y - startB.y);
+                      // Any finger moving past tap slop disqualifies two-finger tap right-click even while classification is undecided.
+                      if (lenA >= TWO_FINGER_TAP_SLOP_PX || lenB >= TWO_FINGER_TAP_SLOP_PX) {
+                        g.twoFingerMoved = true;
+                      }
+                      if (g.phase === "two-finger") {
+                        const decision = classifyTwoFingerGesture({
+                          startA,
+                          startB,
+                          curA: a,
+                          curB: b,
+                          allowScroll: canEmitTouchInput(g),
+                          tapSlopPx: TWO_FINGER_TAP_SLOP_PX,
+                          pinchRatioThreshold: PINCH_ZOOM_RATIO_THRESHOLD,
+                        });
+                        if (decision === "pinch") {
+                          g.twoFingerMoved = true;
+                          g.phase = "pinch";
+                          g.pinchProvisional = !(lenA >= 4 && lenB >= 4);
+                        } else if (decision === "scroll") {
+                          g.twoFingerMoved = true;
+                          g.phase = "two-finger-scroll";
+                          g.pinchProvisional = false;
+                          // Apply full midpoint delta accumulated while waiting for both pointers to report.
+                          dx = midX - g.twoFingerStartMidX;
+                          dy = midY - g.twoFingerStartMidY;
+                        }
+                      } else if (g.phase === "pinch" && g.pinchProvisional && lenA >= 4 && lenB >= 4) {
+                        // A fast parallel swipe can provisionally trigger pinch on finger 1 before finger 2 reports:
+                        // re-classify once both fingers report and unwind the provisional zoom back to start.
+                        const decision = classifyTwoFingerGesture({
+                          startA,
+                          startB,
+                          curA: a,
+                          curB: b,
+                          allowScroll: canEmitTouchInput(g),
+                          tapSlopPx: TWO_FINGER_TAP_SLOP_PX,
+                          pinchRatioThreshold: PINCH_ZOOM_RATIO_THRESHOLD,
+                        });
+                        if (decision === "scroll") {
+                          zoomRef.current = g.pinchStartTransform;
+                          setZoom(g.pinchStartTransform);
+                          g.phase = "two-finger-scroll";
+                          g.pinchProvisional = false;
+                          dx = midX - g.twoFingerStartMidX;
+                          dy = midY - g.twoFingerStartMidY;
+                        } else if (decision === "pinch") {
+                          g.pinchProvisional = false;
+                        }
+                      }
+                      if (g.phase === "pinch") {
+                        const targetScale = g.pinchStartScale * (dist / g.pinchStartDist);
+                        const panned = panTransform(zoomRef.current, dx, dy, base.w, base.h).next;
+                        const next = zoomAroundPoint(
+                          panned,
+                          targetScale,
+                          midX - base.originLeft,
+                          midY - base.originTop,
+                          base.w,
+                          base.h,
+                        );
+                        zoomRef.current = next;
+                        setZoom(next);
+                      } else if (g.phase === "two-finger-scroll" && canEmitTouchInput(g)) {
+                        // Two-finger parallel drag -> smooth remote scroll (panning local zoom first).
+                        const { next, spillX, spillY } = panTransform(zoomRef.current, dx, dy, base.w, base.h);
+                        if (next.tx !== zoomRef.current.tx || next.ty !== zoomRef.current.ty || next.scale !== zoomRef.current.scale) {
+                          zoomRef.current = next;
+                          setZoom(next);
+                        }
+                        if (Math.abs(spillX) > 0.5 || Math.abs(spillY) > 0.5) {
+                          const surface = canvasRef.current && !fallbackUrlRef.current ? canvasRef.current : stageRef.current;
+                          const sRect = surface?.getBoundingClientRect();
+                          const scaleFactor = (sRect && sRect.width > 0 ? liveMetaRef.current.w / sRect.width : 1) * DIRECT_SCROLL_BOOST;
+                          const pos = touchModeRef.current === "trackpad"
+                            ? cursorPosRef.current
+                            : (sRect ? normalizedSurfacePos(midX, midY, sRect, true) : cursorPosRef.current);
+                          if (pos) {
+                            sendInput({
+                              t: "wheel",
+                              dx: -spillX * scaleFactor,
+                              dy: -spillY * scaleFactor,
+                              x: pos.x,
+                              y: pos.y,
+                            });
+                          }
+                        }
+                      }
                     }
                     return;
                   }
 
                   if (g.pointers.size !== 1) return;
+                  if (g.phase === "consumed") return;
                   const dx = e.clientX - g.lastX;
                   const dy = e.clientY - g.lastY;
                   g.lastX = e.clientX;
                   g.lastY = e.clientY;
 
+                  if (g.phase === "two-finger") {
+                    // Measure cumulative movement from the remaining finger's original two-touch landing position.
+                    if (Math.hypot(e.clientX - g.startX, e.clientY - g.startY) >= TWO_FINGER_TAP_SLOP_PX) {
+                      g.twoFingerMoved = true;
+                      g.phase = "consumed";
+                    }
+                    return;
+                  }
+
                   if (g.phase === "pending" && Math.hypot(e.clientX - g.startX, e.clientY - g.startY) >= TOUCH_MOVE_SLOP_PX) {
                     clearTimeout(g.longPressTimer);
                     g.longPressTimer = undefined;
-                    if (inputActiveRef.current && dragModeRef.current) {
+                    if (canEmitTouchInput(g) && touchModeRef.current === "trackpad") {
+                      if (dragModeRef.current) {
+                        const pos = cursorPosRef.current;
+                        g.phase = "drag";
+                        g.remoteButtonDown = true;
+                        g.lastRemotePos = pos;
+                        sendInput({ t: "move", x: pos.x, y: pos.y });
+                        sendInput({ t: "down", b: 0, x: pos.x, y: pos.y });
+                      } else {
+                        g.phase = "cursor";
+                      }
+                    } else if (canEmitTouchInput(g) && dragModeRef.current) {
                       const startPos = surfacePos(g.startX, g.startY);
                       if (startPos) {
                         g.phase = "drag";
                         g.remoteButtonDown = true;
                         g.lastRemotePos = startPos;
+                        cursorPosRef.current = startPos;
+                        setCursorPos(startPos);
                         sendInput({ t: "move", x: startPos.x, y: startPos.y });
                         sendInput({ t: "down", b: 0, x: startPos.x, y: startPos.y });
                       } else {
@@ -1160,11 +1464,34 @@ export function ScreenView({
                     }
                   }
 
-                  if (g.phase === "drag" && inputActiveRef.current) {
-                    const pos = surfacePos(e.clientX, e.clientY, true);
-                    if (pos) {
-                      g.lastRemotePos = pos;
-                      sendInput({ t: "move", x: pos.x, y: pos.y });
+                  if (g.phase === "cursor" && canEmitTouchInput(g)) {
+                    const base = stageBaseMetrics();
+                    const scale = zoomRef.current.scale || 1;
+                    const nextPos = moveCursorRelative(cursorPosRef.current, dx, dy, base.w * scale, base.h * scale);
+                    cursorPosRef.current = nextPos;
+                    setCursorPos(nextPos);
+                    g.lastRemotePos = nextPos;
+                    sendInput({ t: "move", x: nextPos.x, y: nextPos.y });
+                    return;
+                  }
+
+                  if (g.phase === "drag" && canEmitTouchInput(g)) {
+                    if (touchModeRef.current === "trackpad") {
+                      const base = stageBaseMetrics();
+                      const scale = zoomRef.current.scale || 1;
+                      const nextPos = moveCursorRelative(cursorPosRef.current, dx, dy, base.w * scale, base.h * scale);
+                      cursorPosRef.current = nextPos;
+                      setCursorPos(nextPos);
+                      g.lastRemotePos = nextPos;
+                      sendInput({ t: "move", x: nextPos.x, y: nextPos.y });
+                    } else {
+                      const pos = surfacePos(e.clientX, e.clientY, true);
+                      if (pos) {
+                        cursorPosRef.current = pos;
+                        setCursorPos(pos);
+                        g.lastRemotePos = pos;
+                        sendInput({ t: "move", x: pos.x, y: pos.y });
+                      }
                     }
                     return;
                   }
@@ -1182,10 +1509,10 @@ export function ScreenView({
                       zoomRef.current = next;
                       setZoom(next);
                     }
-                    if (inputActiveRef.current && (Math.abs(spillX) > 0.5 || Math.abs(spillY) > 0.5)) {
+                    if (canEmitTouchInput(g) && (Math.abs(spillX) > 0.5 || Math.abs(spillY) > 0.5)) {
                       const surface = stageRef.current ?? canvasRef.current;
                       const sRect = surface?.getBoundingClientRect();
-                      const scaleFactor = sRect && sRect.width > 0 ? liveMetaRef.current.w / sRect.width : 1;
+                      const scaleFactor = (sRect && sRect.width > 0 ? liveMetaRef.current.w / sRect.width : 1) * DIRECT_SCROLL_BOOST;
                       const pos = sRect ? normalizedSurfacePos(e.clientX, e.clientY, sRect, true) : null;
                       if (pos) {
                         sendInput({
@@ -1207,30 +1534,91 @@ export function ScreenView({
                   g.longPressTimer = undefined;
                   g.pointers.delete(e.pointerId);
 
-                  if (g.phase === "pending" && g.pointers.size === 0 && inputActiveRef.current) {
-                    const pos = surfacePos(g.startX, g.startY);
+                  if (g.phase === "pending" && g.pointers.size === 0) {
+                    if (canEmitTouchInput(g)) {
+                      const pos = touchModeRef.current === "trackpad" ? cursorPosRef.current : surfacePos(g.startX, g.startY);
+                      if (pos) {
+                        const btn: 0 | 2 = rightClickNextRef.current ? 2 : 0;
+                        cursorPosRef.current = pos;
+                        setCursorPos(pos);
+                        sendInput({ t: "move", x: pos.x, y: pos.y });
+                        sendInput({ t: "down", b: btn, x: pos.x, y: pos.y });
+                        sendInput({ t: "up", b: btn, x: pos.x, y: pos.y });
+                        showRipple(pos.x, pos.y, btn === 2);
+                        if (rightClickNextRef.current) setRightClickNext(false);
+                      }
+                    } else if (!g.startedInputActive && !isControllerRef.current) {
+                      // Passive viewer double-tap toggles 1x <-> 2x zoom anchored at the tapped point.
+                      const now = Date.now();
+                      const prev = g.lastWatchTap;
+                      if (prev && now - prev.at <= DOUBLE_TAP_MS && Math.hypot(g.startX - prev.x, g.startY - prev.y) <= DOUBLE_TAP_SLOP_PX) {
+                        g.lastWatchTap = undefined;
+                        const base = stageBaseMetrics();
+                        const nextScale = zoomRef.current.scale > 1.05 ? 1 : 2;
+                        const next = zoomAroundPoint(
+                          zoomRef.current,
+                          nextScale,
+                          g.startX - base.originLeft,
+                          g.startY - base.originTop,
+                          base.w,
+                          base.h,
+                        );
+                        zoomRef.current = next;
+                        setZoom(next);
+                      } else {
+                        g.lastWatchTap = { x: g.startX, y: g.startY, at: now };
+                      }
+                    }
+                  } else if (
+                    g.phase === "two-finger"
+                    && g.pointers.size === 0
+                    && !g.twoFingerMoved
+                    && Math.hypot(e.clientX - g.startX, e.clientY - g.startY) < TWO_FINGER_TAP_SLOP_PX
+                    && Date.now() - g.twoFingerStartTime <= TWO_FINGER_TAP_MS
+                    && canEmitTouchInput(g)
+                  ) {
+                    // Quick 2-finger tap emits a right-click without waiting for a long-press.
+                    const pos = touchModeRef.current === "trackpad"
+                      ? cursorPosRef.current
+                      : surfacePos(g.twoFingerStartMidX, g.twoFingerStartMidY);
                     if (pos) {
-                      const btn: 0 | 2 = rightClickNextRef.current ? 2 : 0;
+                      cursorPosRef.current = pos;
+                      setCursorPos(pos);
                       sendInput({ t: "move", x: pos.x, y: pos.y });
-                      sendInput({ t: "down", b: btn, x: pos.x, y: pos.y });
-                      sendInput({ t: "up", b: btn, x: pos.x, y: pos.y });
-                      showRipple(pos.x, pos.y, btn === 2);
-                      if (rightClickNextRef.current) setRightClickNext(false);
+                      sendInput({ t: "down", b: 2, x: pos.x, y: pos.y });
+                      sendInput({ t: "up", b: 2, x: pos.x, y: pos.y });
+                      showRipple(pos.x, pos.y, true);
+                      try {
+                        navigator.vibrate?.(10);
+                      } catch {
+                        // Ignore
+                      }
                     }
                   } else if (g.phase === "drag" && g.remoteButtonDown) {
-                    const pos = surfacePos(e.clientX, e.clientY, true) ?? g.lastRemotePos;
+                    const pos = touchModeRef.current === "trackpad"
+                      ? cursorPosRef.current
+                      : (surfacePos(e.clientX, e.clientY, true) ?? g.lastRemotePos);
                     g.remoteButtonDown = false;
-                    if (inputActiveRef.current) {
+                    if (canEmitTouchInput(g)) {
                       sendInput({ t: "up", b: 0, x: pos.x, y: pos.y });
                     }
                   }
 
                   if (g.pointers.size === 0) {
                     g.phase = "idle";
+                    g.twoFingerStarts.clear();
+                    g.startedInputActive = false;
                   } else if (g.pointers.size === 1) {
-                    // Transition remaining finger to pan so releasing after a pinch never triggers a phantom click.
-                    const remaining = [...g.pointers.values()][0]!;
-                    g.phase = "pan";
+                    const [remainingId, remaining] = [...g.pointers.entries()][0]!;
+                    // Keep two-finger tap alive until the second finger lifts; anchor to its original two-touch landing point
+                    // so cumulative movement across the first lift cannot bypass tap slop.
+                    if (g.phase === "two-finger" && !g.twoFingerMoved && Date.now() - g.twoFingerStartTime <= TWO_FINGER_TAP_MS) {
+                      const anchor = g.twoFingerStarts.get(remainingId) ?? remaining;
+                      g.startX = anchor.x;
+                      g.startY = anchor.y;
+                    } else {
+                      g.phase = "consumed";
+                    }
                     g.lastX = remaining.x;
                     g.lastY = remaining.y;
                   }
@@ -1260,6 +1648,25 @@ export function ScreenView({
                       fittedBox ? "size-full" : "w-full",
                     )}
                   />
+                )}
+                {/* Visible high-contrast remote mouse pointer in Trackpad mode */}
+                {inputActive && touchMode === "trackpad" && (
+                  <span
+                    aria-hidden="true"
+                    data-testid="trackpad-cursor"
+                    style={{ left: `${cursorPos.x * 100}%`, top: `${cursorPos.y * 100}%` }}
+                    className="pointer-events-none absolute z-10 -translate-x-[2px] -translate-y-[2px]"
+                  >
+                    <svg width="22" height="22" viewBox="0 0 24 24" className="drop-shadow-[0_1px_2px_rgba(0,0,0,0.65)]">
+                      <path
+                        d="M4 3l7.2 17.5 2.4-6.3 6.4-2.4L4 3z"
+                        fill={dragMode ? "var(--accent)" : "#14161a"}
+                        stroke="#ffffff"
+                        strokeWidth="2"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </span>
                 )}
                 {/* Brief visual feedback showing where a touch tap landed on the remote desktop */}
                 {tapRipple && (
@@ -1368,6 +1775,12 @@ export function ScreenView({
             role="toolbar"
             aria-label="Browser shortcuts"
           >
+            {expanded && (
+              <>
+                {navControls}
+                {touchModeControls}
+              </>
+            )}
             <Button size="sm" variant="secondary" className="shrink-0 touch-target" onClick={() => softInputRef.current?.focus()}>
               Keyboard
             </Button>
@@ -1406,6 +1819,24 @@ export function ScreenView({
                 {c.label}
               </Button>
             ))}
+            {touchMode === "trackpad" && (
+              <Button
+                size="sm"
+                variant="secondary"
+                aria-label="Click at cursor"
+                className="shrink-0 touch-target"
+                {...keepKeyboardFocus}
+                onClick={() => {
+                  const pos = cursorPosRef.current;
+                  sendInput({ t: "move", x: pos.x, y: pos.y });
+                  sendInput({ t: "down", b: 0, x: pos.x, y: pos.y });
+                  sendInput({ t: "up", b: 0, x: pos.x, y: pos.y });
+                  showRipple(pos.x, pos.y, false);
+                }}
+              >
+                Click
+              </Button>
+            )}
             <Button
               size="sm"
               variant={dragMode ? "secondary" : "ghost"}
@@ -1421,13 +1852,22 @@ export function ScreenView({
             </Button>
             <Button
               size="sm"
-              variant={rightClickNext ? "secondary" : "ghost"}
-              aria-pressed={rightClickNext}
+              variant={touchMode === "direct" && rightClickNext ? "secondary" : "ghost"}
+              aria-pressed={touchMode === "direct" ? rightClickNext : undefined}
+              aria-label={touchMode === "trackpad" ? "Right-click at cursor" : undefined}
               className="shrink-0 touch-target"
               {...keepKeyboardFocus}
               onClick={() => {
-                setRightClickNext((v) => !v);
-                setDragMode(false);
+                if (touchMode === "trackpad") {
+                  const pos = cursorPosRef.current;
+                  sendInput({ t: "move", x: pos.x, y: pos.y });
+                  sendInput({ t: "down", b: 2, x: pos.x, y: pos.y });
+                  sendInput({ t: "up", b: 2, x: pos.x, y: pos.y });
+                  showRipple(pos.x, pos.y, true);
+                } else {
+                  setRightClickNext((v) => !v);
+                  setDragMode(false);
+                }
               }}
             >
               Right-click

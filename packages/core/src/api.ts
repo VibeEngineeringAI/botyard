@@ -469,6 +469,7 @@ export const BrowserInputEventSchema = z.discriminatedUnion("t", [
   z.object({ t: z.literal("wheel"), dx: z.number().finite(), dy: z.number().finite(), x: z.number().min(0).max(1), y: z.number().min(0).max(1) }),
   z.object({ t: z.literal("key"), code: z.string().min(1).max(64), key: z.string().max(64), down: z.boolean(), mods: z.number().int().min(0).max(15).optional() }),
   z.object({ t: z.literal("text"), s: z.string().min(1).max(2000) }),
+  z.object({ t: z.literal("nav"), action: z.enum(["back", "forward", "reload"]) }),
 ]);
 
 export const BrowserInputRequest = z.object({
