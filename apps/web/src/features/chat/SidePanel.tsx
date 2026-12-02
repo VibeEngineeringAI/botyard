@@ -92,6 +92,7 @@ export function DirectPanel({
                   conversationId={conversationId}
                   botId={bot.id}
                   botName={bot.name}
+                  computerState={computer?.state ?? (computerLoading ? undefined : "stopped")}
                   canTakeControl={canTakeControl && !bot.archived}
                   pendingConsent={pendingConsent}
                   onClearConsent={onClearConsent}
@@ -517,6 +518,7 @@ export function GroupPanel({
                   conversationId={conversation.id}
                   botId={activeBrowserBot.id}
                   botName={activeBrowserBot.name}
+                  computerState={computersByBot.get(activeBrowserBot.id)?.state}
                   canTakeControl={canTakeControl && !activeBrowserBot.archived}
                   pendingConsent={pendingConsent}
                   onClearConsent={onClearConsent}

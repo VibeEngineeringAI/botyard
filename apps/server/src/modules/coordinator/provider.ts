@@ -73,6 +73,12 @@ export interface GuestBrowser {
     fence?: BrowserFence;
     signal: AbortSignal;
   }): Promise<ReadableStream<ScreenFrame>>;
+  /**
+   * Starts Chromium ahead of first use so its cold start overlaps with the person opening the screen.
+   * Never restarts a browser that is already running or opening. Resolves once Chromium answers over CDP;
+   * rejects when it cannot start (callers treat that as best-effort and ignore it).
+   */
+  prewarm?(options?: { profile?: BrowserProfileScope; signal?: AbortSignal }): Promise<void>;
   /** Fences and drains browser activity before snapshot/stop/disconnect. For "snapshot", returns a disposer to release the fence after sync. */
   fenceLifecycle?(reason: "snapshot" | "restore" | "disconnect"): Promise<(() => void) | void>;
   close?(): Promise<void>;

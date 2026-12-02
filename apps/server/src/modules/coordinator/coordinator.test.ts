@@ -2508,3 +2508,86 @@ it("writes every byte of a chunk when the file takes part of it at a time", asyn
   await writeAll(handle, Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]));
   expect(written).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
 });
+
+it("prewarms the browser in the background once a computer is ready, in the bot's profile, and aborts it when the computer stops", async () => {
+  const f = cluster();
+  await f.bot("conv");
+  await f.bot("keeper", { browser: { profile: "bot" } });
+  await f.bot("deb", { distro: "debian" });
+  const dataDir = await mkdtemp(join(tmpdir(), "botyard-coordinator-"));
+  dirs.push(dataDir);
+  const mock = new MockProvider();
+  const prewarms: { profile?: string; signal?: AbortSignal; ready: boolean }[] = [];
+  let server: BotyardApp | undefined;
+  const provider: ComputerProvider = {
+    name: "mock",
+    async boot(spec, disk, signal, options) {
+      const guest = await mock.boot(spec, disk, signal);
+      const browser = guest.browser!;
+      browser.prewarm = (opts) => {
+        const computerId = options?.computerId ?? "";
+        const record = { profile: opts?.profile, ...(opts?.signal ? { signal: opts.signal } : {}), ready: false };
+        prewarms.push(record);
+        // Only once the boot is recorded: the computer is already usable.
+        void server!.ctx.services.coordinator!.get(computerId).then((c) => { record.ready = c?.state === "ready" || c?.state === "idle"; });
+        // Chromium never finishes starting: boot must not wait on it.
+        return new Promise<void>((_resolve, reject) => {
+          opts?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      };
+      return guest;
+    },
+  };
+  server = await createTestApp({
+    modules: [coordinatorModule(provider)],
+    docs: f.docs,
+    objects: f.objects,
+    now: f.now,
+    config: { dataDir, hostId: "one", env: { BOTYARD_COMPUTERS: "mock" } },
+  });
+  apps.push(server);
+  const service = server.ctx.services.coordinator!;
+
+  // start() returns although Chromium never finishes starting.
+  expect((await service.start("conv")).state).toBe("idle");
+  expect((await service.start("keeper")).state).toBe("idle");
+  expect((await service.start("deb")).state).toBe("idle");
+  await vi.waitFor(() => expect(prewarms.every((p) => p.ready)).toBe(true));
+  // Debian has no Chromium: no prewarm.
+  expect(prewarms.map((p) => p.profile)).toEqual(["conversation", "bot"]);
+  expect(prewarms.every((p) => p.signal && !p.signal.aborted)).toBe(true);
+
+  await service.stop(computerIdForBot("conv"), { force: true });
+  expect(prewarms[0]!.signal!.aborted).toBe(true);
+  expect(prewarms[1]!.signal!.aborted).toBe(false);
+});
+
+it("keeps a computer ready when its browser prewarm fails", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const dataDir = await mkdtemp(join(tmpdir(), "botyard-coordinator-"));
+  dirs.push(dataDir);
+  const mock = new MockProvider();
+  let attempts = 0;
+  const provider: ComputerProvider = {
+    name: "mock",
+    async boot(spec, disk, signal) {
+      const guest = await mock.boot(spec, disk, signal);
+      guest.browser!.prewarm = async () => {
+        attempts++;
+        throw new Error("Chromium failed to start.");
+      };
+      return guest;
+    },
+  };
+  const server = await createTestApp({
+    modules: [coordinatorModule(provider)], docs: f.docs, objects: f.objects, now: f.now,
+    config: { dataDir, hostId: "one", env: { BOTYARD_COMPUTERS: "mock" } },
+  });
+  apps.push(server);
+  const lease = await server.ctx.services.coordinator!.acquire("a", holder);
+  await vi.waitFor(() => expect(attempts).toBe(1));
+  expect((await lease.exec("true")).exitCode).toBe(0);
+  expect((await server.ctx.services.coordinator!.get(lease.computerId))?.state).toBe("busy");
+  await lease.release();
+});

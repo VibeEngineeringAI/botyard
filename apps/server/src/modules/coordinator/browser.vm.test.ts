@@ -78,16 +78,44 @@ HTML
       const shotMs = Math.round(performance.now() - tShot);
       expect(shotObs.screenshot?.byteLength).toBeGreaterThan(1000);
 
-      // Measure screencast frame delivery.
+      // Measure screencast frame delivery: a real JPEG must arrive (from the screencast, or the driver's
+      // first-frame capture when the page does not repaint).
       const streamAbort = new AbortController();
+      const tFrame = performance.now();
       const frameStream = await driver.frames("conv-vm", { signal: streamAbort.signal });
       const reader = frameStream.getReader();
+      let frameTimer: ReturnType<typeof setTimeout> | undefined;
       const firstFrame = await Promise.race([
         reader.read(),
-        new Promise<{ done: true; value: undefined }>((r) => setTimeout(() => r({ done: true, value: undefined }), 10_000)),
-      ]);
+        new Promise<never>((_, reject) => {
+          frameTimer = setTimeout(() => reject(new Error("No screencast frame arrived within 10 s.")), 10_000);
+        }),
+      ]).finally(() => clearTimeout(frameTimer));
+      const firstFrameMs = Math.round(performance.now() - tFrame);
       streamAbort.abort();
       await reader.cancel().catch(() => {});
+      expect(firstFrame.done).toBe(false);
+      const frameJpeg = firstFrame.value?.jpeg ?? new Uint8Array();
+      expect(frameJpeg.byteLength).toBeGreaterThan(1000);
+      // JPEG SOI marker.
+      expect([frameJpeg[0], frameJpeg[1]]).toEqual([0xff, 0xd8]);
+
+      // A fresh conversation on a static about:blank tab still gets a first frame.
+      const blankAbort = new AbortController();
+      const tBlank = performance.now();
+      const blankReader = (await driver.frames("conv-vm-blank", { signal: blankAbort.signal })).getReader();
+      let blankTimer: ReturnType<typeof setTimeout> | undefined;
+      const blankFrame = await Promise.race([
+        blankReader.read(),
+        new Promise<never>((_, reject) => {
+          blankTimer = setTimeout(() => reject(new Error("No first frame arrived for about:blank within 10 s.")), 10_000);
+        }),
+      ]).finally(() => clearTimeout(blankTimer));
+      const blankFirstFrameMs = Math.round(performance.now() - tBlank);
+      blankAbort.abort();
+      await blankReader.cancel().catch(() => {});
+      expect(blankFrame.done).toBe(false);
+      expect(blankFrame.value?.jpeg?.byteLength ?? 0).toBeGreaterThan(0);
 
       const stats = await guest.stats?.();
       console.log("[browser.vm.test metrics]", JSON.stringify({
@@ -99,7 +127,9 @@ HTML
         clickMs,
         screenshotMs: shotMs,
         screenshotBytes: shotObs.screenshot?.byteLength ?? 0,
-        screencastReceived: !firstFrame.done && Boolean(firstFrame.value?.jpeg?.byteLength),
+        firstFrameMs,
+        firstFrameBytes: frameJpeg.byteLength,
+        blankFirstFrameMs,
         rssMiB: stats?.rssMiB,
       }));
 

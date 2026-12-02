@@ -429,6 +429,8 @@ export class Coordinator implements ComputerCoordinator {
   private readonly guests = new Map<string, Guest>();
   /** Browser drivers attached to running guests (either local BrowserDriver over CDP pipe or guest.browser). */
   private readonly browsers = new Map<string, GuestBrowser>();
+  /** Chromium prewarms started when a computer came up, aborted when it goes away. */
+  private readonly prewarms = new Map<string, AbortController>();
   readonly screens: ScreenHub;
   /** Memory each running guest was booted with, for the total-memory cap. */
   private readonly guestMemory = new Map<string, number>();
@@ -605,6 +607,7 @@ export class Coordinator implements ComputerCoordinator {
     this.fenceReason = reason;
     this.closing = true;
     this.cancelBoots.abort();
+    this.abortPrewarms();
     clearInterval(this.timer);
     clearInterval(this.renewals);
     clearTimeout(this.watchdog);
@@ -1746,6 +1749,8 @@ export class Coordinator implements ComputerCoordinator {
     })).catch(() => this.ctx.log("coordinator", "Could not record a computer exit."));
   }
   private forget(id: string) {
+    this.prewarms.get(id)?.abort();
+    this.prewarms.delete(id);
     const browser = this.browsers.get(id);
     this.browsers.delete(id);
     if (browser) void browser.fenceLifecycle?.("disconnect").catch(() => {});
@@ -1820,12 +1825,40 @@ export class Coordinator implements ComputerCoordinator {
     // A fresh disk differs from the snapshot, as does a grown or upgraded one, lease or not.
     const replaced = cold || guest.disk?.change === "grown" || guest.disk?.upgraded;
     const { notes = [], runner, ...patch } = extra;
-    return this.save(doc, { ...patch, state: "ready", diskMiB: booted, image: guest.image, lastActivityAt: this.ctx.now(), bootKind: kind,
+    const saved = await this.save(doc, { ...patch, state: "ready", diskMiB: booted, image: guest.image, lastActivityAt: this.ctx.now(), bootKind: kind,
       phase: undefined, phaseStartedAt: undefined,
       ...(discardDirty ? { dirtyLocal: false, dirtyHostId: undefined, dirtyRunnerId: undefined, snapshotCurrent: !replaced } : {}),
       ...(replaced ? { snapshotCurrent: false } : {}),
       ...(runner ? { runnerId: runner.id, runnerSnapshotKey: replaced ? undefined : runner.snapshotKey, priorDirtyGeneration: undefined } : {}) },
     "booted", [...notes, note, guest.disk?.warning].filter(Boolean).join(" ") || undefined, durationMs);
+    this.prewarmBrowser(id, bot, guest);
+    return saved;
+  }
+  /**
+   * Starts Chromium in the background as soon as a computer is ready, so its cold start (many seconds on
+   * an interpreted 1-vCPU guest) overlaps with the person opening the screen rather than following it.
+   * Best effort: the first real browser use starts it anyway when this fails.
+   */
+  private prewarmBrowser(id: string, bot: Bot, guest: Guest) {
+    // Only the Alpine image ships Chromium.
+    if (bot.computer.distro !== "alpine" || this.closing || this.guests.get(id) !== guest) return;
+    const browser = this.browserFor(id);
+    if (!browser?.prewarm) return;
+    this.prewarms.get(id)?.abort();
+    const abort = new AbortController();
+    this.prewarms.set(id, abort);
+    // Launched with the bot's saved profile when it uses one, so opening that profile needs no restart.
+    const profile = bot.computer.browser?.profile === "bot" ? "bot" as const : "conversation" as const;
+    const began = performance.now();
+    void browser.prewarm({ profile, signal: abort.signal }).then(
+      () => this.ctx.log("coordinator", "browser prewarmed", { computerId: id, durationMs: Math.round(performance.now() - began) }),
+      (error: unknown) => {
+        if (abort.signal.aborted) return;
+        this.ctx.log("coordinator", "could not prewarm the browser; it starts on first use instead", { computerId: id, error: String(error) });
+      },
+    ).finally(() => {
+      if (this.prewarms.get(id) === abort) this.prewarms.delete(id);
+    });
   }
   private async idleFields(doc: ComputerDoc, policy: CoordinatorPolicy, since: number, botOf?: BotLookup) {
     const bot = botOf ? await botOf(doc.data.botId) : (await this.ctx.docs.get<Bot>(ws, keys.bot(doc.data.botId)))?.data;
@@ -3210,9 +3243,14 @@ export class Coordinator implements ComputerCoordinator {
       }
     }
   }
+  private abortPrewarms() {
+    for (const abort of this.prewarms.values()) abort.abort();
+    this.prewarms.clear();
+  }
   shutdown(budgetMs?: number) {
     this.closing = true;
     this.cancelBoots.abort();
+    this.abortPrewarms();
     this.shutdownWork ??= (async () => {
       const boundedBudget = budgetMs !== undefined && Number.isFinite(budgetMs) ? Math.max(0, budgetMs) : undefined;
       const deadlineAt = boundedBudget !== undefined ? Date.now() + boundedBudget : undefined;

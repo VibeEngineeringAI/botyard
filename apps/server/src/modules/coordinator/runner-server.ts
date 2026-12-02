@@ -1430,6 +1430,20 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
     }
   });
 
+  app.post("/v1/guests/:computerId/browser/prewarm", async (c) => {
+    const entry = requireRunning(c.req.param("computerId"));
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession);
+    const profile = c.req.query("profile") === "bot" ? "bot" : "conversation";
+    const browser = browserOf(entry);
+    if (!browser.prewarm) return c.json({ ok: true });
+    try {
+      await browser.prewarm({ profile, signal: c.req.raw.signal });
+      return c.json({ ok: true });
+    } catch (error) {
+      mapBrowserError(error);
+    }
+  });
+
   app.post("/v1/guests/:computerId/browser/observe", async (c) => {
     const entry = requireRunning(c.req.param("computerId"));
     const body = await readJsonBody(c, browserObserveBodySchema);

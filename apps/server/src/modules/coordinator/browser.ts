@@ -38,7 +38,8 @@ const MAX_UNACKED_SCREENCAST = 2;
 const CDP_CALL_TIMEOUT_MS = 30_000;
 const DRAIN_TIMEOUT_MS = 10_000;
 const MAX_WAIT_MS = 10_000;
-const MIN_BROWSER_MEMORY_MIB = 768;
+/** Matches the 512 MiB default bot: the least a headless Chromium loads pages with (see ComputerSpec.memoryMiB). */
+export const MIN_BROWSER_MEMORY_MIB = 512;
 const MAX_TABS_PER_CONVERSATION = 16;
 /** Conversations kept with live browser state; the least recently used idle one is disposed beyond this. */
 const MAX_CONVERSATIONS = 32;
@@ -53,6 +54,7 @@ const MAX_REDACT_RECTS = 512;
 const MAX_AX_MASK_NODES = 64;
 const REDACT_PAD_PX = 3;
 const DISPOSE_TIMEOUT_MS = 2_000;
+const FIRST_FRAME_FALLBACK_MS = 300;
 
 /** Explicit hook point where Shirudo shell/browser isolation plugs in (out of scope for Phase 1). */
 export interface BrowserIsolationHook {
@@ -724,6 +726,11 @@ export interface BrowserDriverOptions {
   now?: () => number;
   /** Maximum wait for a human-triggered back/forward/reload main-frame commit before failing closed. */
   navCommitTimeoutMs?: number;
+  /**
+   * How long a new screencast subscriber waits for Chromium's first screencast frame before the driver
+   * captures one itself. Chromium sends no screencast frames for a page that never repaints (about:blank).
+   */
+  firstFrameFallbackMs?: number;
 }
 
 export class BrowserDriver implements GuestBrowser {
@@ -734,6 +741,7 @@ export class BrowserDriver implements GuestBrowser {
   private readonly isolationHook: BrowserIsolationHook | undefined;
   private readonly now: () => number;
   private readonly navCommitTimeoutMs: number;
+  private readonly firstFrameFallbackMs: number;
 
   private pipe?: CdpPipe;
   /** Profile scope the running Chromium was launched for (its user data dir). */
@@ -752,6 +760,7 @@ export class BrowserDriver implements GuestBrowser {
   private readonly sessionToConv = new Map<string, ConversationBrowserState>();
   private readonly evictedEpochs = new Map<string, number>();
   private snapshotFenceCount = 0;
+  private prewarming?: Promise<void>;
   private disconnected = false;
   private closed = false;
 
@@ -763,6 +772,33 @@ export class BrowserDriver implements GuestBrowser {
     this.isolationHook = options.isolationHook;
     this.now = options.now ?? (() => Date.now());
     this.navCommitTimeoutMs = options.navCommitTimeoutMs ?? DEFAULT_NAV_COMMIT_TIMEOUT_MS;
+    this.firstFrameFallbackMs = options.firstFrameFallbackMs ?? FIRST_FRAME_FALLBACK_MS;
+  }
+
+  async prewarm(options: { profile?: BrowserProfileScope; signal?: AbortSignal } = {}): Promise<void> {
+    if (this.closed || this.disconnected || this.snapshotFenceCount > 0) return;
+    // Nothing to warm: the first real use reports the refusal to the person.
+    if (this.memoryMiB !== undefined && this.memoryMiB < MIN_BROWSER_MEMORY_MIB) return;
+    if (this.prewarming) {
+      await this.prewarming;
+      return;
+    }
+    // Never restart (or race) a browser someone already started, whatever profile it runs.
+    if (this.opening) {
+      await this.opening.promise;
+      return;
+    }
+    if (this.pipe && !this.pipe.closed) return;
+    const run = (async () => {
+      await this.ensurePipe(options.profile ?? "conversation", options.signal);
+      // A round trip proves Chromium finished starting and is serving CDP.
+      await this.cdpSend("Browser.getVersion", {}, undefined, options.signal);
+    })();
+    const tracked = run.finally(() => {
+      if (this.prewarming === tracked) this.prewarming = undefined;
+    });
+    this.prewarming = tracked;
+    await tracked;
   }
 
   private async ensurePipe(profile: BrowserProfileScope, signal?: AbortSignal, requester?: ConversationBrowserState): Promise<CdpPipe> {
@@ -795,6 +831,11 @@ export class BrowserDriver implements GuestBrowser {
           ? await this.isolationHook.prepareLaunch({ computerId: this.computerId, profile, userDataDir: baseDir })
           : { userDataDir: baseDir };
         const pipe = await this.openPipe(prepared.userDataDir, signal);
+        if (this.closed) {
+          // Closed while Chromium started (the computer is stopping): never adopt a browser nothing will close.
+          await pipe.close().catch(() => {});
+          throw new BrowserDriverError("not_running", "The browser has been closed.");
+        }
         this.pipe = pipe;
         this.pipeProfile = profile;
         this.rxBuffer = Buffer.alloc(0);
@@ -2308,6 +2349,8 @@ export class BrowserDriver implements GuestBrowser {
     let pending: ScreenFrame | undefined;
     let wake: (() => void) | undefined;
     let closed = false;
+    let received = false;
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
     const stopIfEmpty = async () => {
       if (state.screencastListeners.size === 0 && state.screencastRunning && !this.closed && this.pipe && !this.pipe.closed) {
         state.screencastRunning = false;
@@ -2317,6 +2360,7 @@ export class BrowserDriver implements GuestBrowser {
     const closeSub = () => {
       if (closed) return;
       closed = true;
+      clearTimeout(fallbackTimer);
       // Immediately drop any queued frame so a revoked subscriber never reads stale takeover pixels.
       pending = undefined;
       if (sub) state.screencastListeners.delete(sub);
@@ -2332,6 +2376,7 @@ export class BrowserDriver implements GuestBrowser {
         sub = {
           send: (frame) => {
             if (closed) return;
+            received = true;
             pending = frame;
             wake?.();
             wake = undefined;
@@ -2356,10 +2401,21 @@ export class BrowserDriver implements GuestBrowser {
               maxHeight: BROWSER_VIEWPORT.height,
               everyNthFrame: 1,
             }, tab.sessionId, options.signal);
-          } catch {
+          } catch (error) {
             state.screencastRunning = false;
+            // A stream that silently never delivers leaves viewers on a blank screen: fail it so the caller knows.
+            closeSub();
+            throw error;
           }
         }
+        if (closed) return;
+        const subscriber = sub;
+        fallbackTimer = setTimeout(() => {
+          fallbackTimer = undefined;
+          if (closed || received) return;
+          void this.captureFirstFrame(state, tab, subscriber, () => closed || received);
+        }, this.firstFrameFallbackMs);
+        fallbackTimer.unref?.();
       },
       async pull(controller) {
         for (;;) {
@@ -2385,6 +2441,60 @@ export class BrowserDriver implements GuestBrowser {
     return stream;
   }
 
+  /**
+   * Gives a new screencast subscriber a first frame when Chromium sent none: it only sends screencast frames
+   * when the page repaints, so a static page (a fresh about:blank tab) would leave the viewer blank.
+   * Applies the same privacy rules as screencast frames and drops the capture if control changed meanwhile.
+   */
+  private async captureFirstFrame(
+    state: ConversationBrowserState,
+    tab: TargetTabState,
+    sub: ScreencastSubscriber,
+    superseded: () => boolean,
+  ): Promise<void> {
+    const deliverable = () => !superseded()
+      && !this.closed
+      && !this.disconnected
+      && state.mode !== "returning-to-bot"
+      && state.tabs[state.activeTabIndex] === tab
+      && state.screencastListeners.has(sub)
+      && !this.privateFrom(state, sub);
+    if (!deliverable()) return;
+    const before = { epoch: state.epoch, mode: state.mode, claiming: state.claiming };
+    let shot: Record<string, unknown>;
+    try {
+      shot = await this.cdpSend("Page.captureScreenshot", { format: "jpeg", quality: 55 }, tab.sessionId);
+    } catch {
+      // Best effort: the screencast still delivers once the page paints.
+      return;
+    }
+    if (state.epoch !== before.epoch || state.mode !== before.mode || state.claiming !== before.claiming || !deliverable()) return;
+    if (typeof shot.data !== "string" || !shot.data) return;
+    const jpeg = Buffer.from(shot.data, "base64");
+    sub.send({
+      seq: ++state.screencastSeq,
+      w: BROWSER_VIEWPORT.width,
+      h: BROWSER_VIEWPORT.height,
+      ts: this.now(),
+      mode: state.mode,
+      url: tab.url,
+      origin: tab.origin,
+      title: tab.title,
+      targetId: tab.targetId,
+      jpeg: new Uint8Array(jpeg.buffer, jpeg.byteOffset, jpeg.byteLength),
+    });
+  }
+
+  /** True when the conversation's frames are private to a controller this subscriber is not. */
+  private privateFrom(state: ConversationBrowserState, sub: ScreencastSubscriber): boolean {
+    const privateTo = state.claiming
+      ? { session: state.claiming.controllerSession, userId: state.claiming.userId }
+      : state.mode === "human-control"
+        ? { session: state.controllerSession, userId: state.controllerUserId }
+        : undefined;
+    return privateTo !== undefined && !subscriberMatches(sub, privateTo.session, privateTo.userId);
+  }
+
   async fenceLifecycle(reason: "snapshot" | "restore" | "disconnect"): Promise<(() => void) | void> {
     if (reason === "snapshot") {
       // Live snapshots hold the bot fence across sync() without bumping human takeover epoch or dropping human keystrokes.
@@ -2396,6 +2506,12 @@ export class BrowserDriver implements GuestBrowser {
         this.snapshotFenceCount = Math.max(0, this.snapshotFenceCount - 1);
       };
       try {
+        const pendingStartup: Promise<unknown>[] = [];
+        if (this.prewarming) pendingStartup.push(this.prewarming);
+        if (this.opening) pendingStartup.push(this.opening.promise);
+        if (pendingStartup.length > 0) {
+          await Promise.allSettled(pendingStartup);
+        }
         for (const state of this.conversations.values()) {
           if (state.inflightBotOps.size > 0) {
             await Promise.allSettled([...state.inflightBotOps]);

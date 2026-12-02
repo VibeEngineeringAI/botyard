@@ -112,6 +112,8 @@ function scriptedBrowser(
   hooks: {
     onCommand?: (cmd: FakeCdpCommand, emit: (msg: Record<string, unknown>) => void) => void | Record<string, unknown> | Promise<Record<string, unknown>>;
     navCommitTimeoutMs?: number;
+    firstFrameFallbackMs?: number;
+    memoryMiB?: number;
   } = {},
 ) {
   const page: FakePage = {
@@ -167,8 +169,9 @@ function scriptedBrowser(
   });
   const driver = new BrowserDriver({
     openPipe: async () => fake.pipe,
-    memoryMiB: 1024,
+    memoryMiB: hooks.memoryMiB ?? 1024,
     ...(hooks.navCommitTimeoutMs !== undefined ? { navCommitTimeoutMs: hooks.navCommitTimeoutMs } : {}),
+    ...(hooks.firstFrameFallbackMs !== undefined ? { firstFrameFallbackMs: hooks.firstFrameFallbackMs } : {}),
   });
   return { driver, page, fake };
 }
@@ -952,5 +955,194 @@ describe("BrowserDriver", () => {
     const disconnectPromise = driver.fenceLifecycle("disconnect");
     await expect(pendingNavCall).rejects.toMatchObject({ code: "lifecycle_fenced" });
     await disconnectPromise;
+  });
+
+  it("accepts the 512 MiB default bot and refuses less with a plain sentence", async () => {
+    const ok = scriptedBrowser({}, { memoryMiB: 512 });
+    await expect(ok.driver.observe("c", { screenshot: false, fence: BOT })).resolves.toMatchObject({ targetId: "tgt-1" });
+    const small = scriptedBrowser({}, { memoryMiB: 511 });
+    await expect(small.driver.observe("c", { screenshot: false, fence: BOT })).rejects.toMatchObject({
+      code: "insufficient_memory",
+      message: "This computer has 511 MiB of memory. Browser automation needs at least 512 MiB (1024 MiB recommended).",
+    });
+    expect(small.fake.commands).toHaveLength(0);
+  });
+
+  it("prewarms Chromium once with a CDP round trip, in the requested profile, without ever restarting a running browser", async () => {
+    const dirs: string[] = [];
+    const pipes: ReturnType<typeof scriptedBrowser>["fake"][] = [];
+    const driver = new BrowserDriver({
+      memoryMiB: 512,
+      profileDir: "/tmp/conv-profile",
+      openPipe: async (dir) => {
+        dirs.push(dir);
+        const fake = scriptedBrowser().fake;
+        pipes.push(fake);
+        return fake.pipe;
+      },
+    });
+    // Concurrent prewarms share one launch.
+    await Promise.all([driver.prewarm({ profile: "bot" }), driver.prewarm({ profile: "bot" })]);
+    expect(dirs).toEqual(["/data/browser/profile"]);
+    expect(pipes[0]!.commands.map((c) => c.method)).toEqual(["Browser.getVersion"]);
+    // The bot-profile launch also serves conversation sessions: no restart.
+    await driver.observe("c", { screenshot: false, fence: BOT });
+    expect(dirs).toEqual(["/data/browser/profile"]);
+
+    // A conversation browser already running is left alone even when prewarm asks for the bot profile.
+    const convDirs: string[] = [];
+    const conv = new BrowserDriver({
+      memoryMiB: 1024,
+      profileDir: "/tmp/conv-profile",
+      openPipe: async (dir) => { convDirs.push(dir); return scriptedBrowser().fake.pipe; },
+    });
+    await conv.observe("c", { screenshot: false, fence: BOT });
+    await conv.prewarm({ profile: "bot" });
+    expect(convDirs).toEqual(["/tmp/conv-profile"]);
+  });
+
+  it("skips prewarm when memory is too small or the driver is closed, and drops a browser that finishes starting after close", async () => {
+    let opened = 0;
+    const small = new BrowserDriver({ memoryMiB: 256, openPipe: async () => { opened++; return scriptedBrowser().fake.pipe; } });
+    await small.prewarm();
+    const closedDriver = new BrowserDriver({ memoryMiB: 1024, openPipe: async () => { opened++; return scriptedBrowser().fake.pipe; } });
+    await closedDriver.close();
+    await closedDriver.prewarm();
+    expect(opened).toBe(0);
+
+    // Chromium is still starting when the computer stops: the late pipe is closed, never adopted.
+    let finishOpen!: () => void;
+    const late = scriptedBrowser().fake;
+    const racing = new BrowserDriver({
+      memoryMiB: 1024,
+      openPipe: () => new Promise<CdpPipe>((resolve) => { finishOpen = () => resolve(late.pipe); }),
+    });
+    const warming = racing.prewarm();
+    await new Promise((r) => setTimeout(r, 5));
+    await racing.close();
+    finishOpen();
+    await expect(warming).rejects.toMatchObject({ code: "not_running" });
+    expect(late.pipe.closed).toBe(true);
+    expect(late.commands).toHaveLength(0);
+
+    // Aborting a prewarm whose launch is in flight rejects with the abort and leaves no half-open state.
+    const aborting = new BrowserDriver({
+      memoryMiB: 1024,
+      openPipe: (_dir, signal) => new Promise<CdpPipe>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      }),
+    });
+    const ac = new AbortController();
+    const pending = aborting.prewarm({ signal: ac.signal });
+    ac.abort(new Error("stopped"));
+    await expect(pending).rejects.toThrow("stopped");
+  });
+
+  it("fails the frame stream when Page.startScreencast fails, and retries it for the next subscriber", async () => {
+    let failStart = true;
+    const { driver, fake } = scriptedBrowser({}, {
+      firstFrameFallbackMs: 60_000,
+      onCommand: (cmd) => {
+        if (cmd.method === "Page.startScreencast" && failStart) throw new Error("Screencast is not supported.");
+        return undefined;
+      },
+    });
+    const ac = new AbortController();
+    const stream = await driver.frames("conv-f", { signal: ac.signal });
+    await expect(stream.getReader().read()).rejects.toThrow("Screencast is not supported.");
+
+    failStart = false;
+    const again = await driver.frames("conv-f", { signal: ac.signal });
+    const reader = again.getReader();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(fake.commands.filter((c) => c.method === "Page.startScreencast")).toHaveLength(2);
+    fake.emit({ method: "Page.screencastFrame", sessionId: "sess-tgt-1", params: { data: WHITE_JPEG.toString("base64"), sessionId: 1 } });
+    const frame = await reader.read();
+    expect(frame.value?.jpeg?.byteLength).toBeGreaterThan(0);
+    ac.abort();
+  });
+
+  it("captures a first frame when Chromium sends no screencast frame for a static page, and not when it does", async () => {
+    const { driver, fake } = scriptedBrowser({}, { firstFrameFallbackMs: 5 });
+    const ac = new AbortController();
+    const reader = (await driver.frames("conv-blank", { signal: ac.signal })).getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    expect(Buffer.from(first.value!.jpeg!).equals(WHITE_JPEG)).toBe(true);
+    expect(first.value).toMatchObject({ mode: "idle", targetId: "tgt-1", w: 1280, h: 800 });
+    const shots = fake.commands.filter((c) => c.method === "Page.captureScreenshot");
+    expect(shots).toHaveLength(1);
+    expect(shots[0]!.params).toEqual({ format: "jpeg", quality: 55 });
+    ac.abort();
+
+    // A screencast frame that arrives first makes the capture unnecessary.
+    const painted = scriptedBrowser({}, {
+      firstFrameFallbackMs: 30,
+      onCommand: (cmd, emit) => {
+        if (cmd.method === "Page.startScreencast") {
+          setTimeout(() => emit({ method: "Page.screencastFrame", sessionId: cmd.sessionId, params: { data: WHITE_JPEG.toString("base64"), sessionId: 7 } }), 1);
+        }
+        return undefined;
+      },
+    });
+    const ac2 = new AbortController();
+    const reader2 = (await painted.driver.frames("conv-live", { signal: ac2.signal })).getReader();
+    expect((await reader2.read()).value?.seq).toBe(1);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(painted.fake.commands.some((c) => c.method === "Page.captureScreenshot")).toBe(false);
+    ac2.abort();
+  });
+
+  it("never sends the first-frame capture to a bystander once a takeover claim has started", async () => {
+    const { driver, fake } = scriptedBrowser({}, { firstFrameFallbackMs: 20 });
+    await driver.observe("conv-p", { screenshot: false, fence: BOT });
+    const ac = new AbortController();
+    const reader = (await driver.frames("conv-p", { signal: ac.signal })).getReader();
+    await driver.control("conv-p", { action: "take", epoch: 1, controllerSession: "ctl", userId: "u1" });
+    await new Promise((r) => setTimeout(r, 40));
+    const shotsBefore = fake.commands.filter((c) => c.method === "Page.captureScreenshot").length;
+    const outcome = await Promise.race([reader.read(), new Promise<"none">((r) => setTimeout(() => r("none"), 20))]);
+    expect(outcome === "none" || outcome.done === true).toBe(true);
+    expect(shotsBefore).toBe(0);
+    ac.abort();
+  });
+
+  it("fenceLifecycle('snapshot') awaits an in-flight prewarm before releasing for sync and blocks new prewarms while fenced", async () => {
+    let resolveVersion: ((value: Record<string, unknown>) => void) | undefined;
+    let markVersionCalled: (() => void) | undefined;
+    const versionCalled = new Promise<void>((resolve) => { markVersionCalled = resolve; });
+    const { driver, fake } = scriptedBrowser({}, {
+      onCommand: (cmd) => {
+        if (cmd.method === "Browser.getVersion") {
+          markVersionCalled?.();
+          return new Promise<Record<string, unknown>>((resolve) => {
+            resolveVersion = resolve;
+          });
+        }
+        return undefined;
+      },
+    });
+
+    const prewarmDone = driver.prewarm({ profile: "bot" });
+    await versionCalled;
+
+    let fenced = false;
+    const fencePromise = driver.fenceLifecycle("snapshot").then((release) => {
+      fenced = true;
+      return release;
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fenced).toBe(false);
+
+    resolveVersion?.({ product: "HeadlessChrome/145.0" });
+    await prewarmDone;
+    const release = await fencePromise;
+    expect(fenced).toBe(true);
+
+    // While snapshot fence is held, another prewarm is a no-op.
+    const countBefore = fake.commands.length;
+    await driver.prewarm({ profile: "bot" });
+    expect(fake.commands.length).toBe(countBefore);
+    if (typeof release === "function") release();
   });
 });

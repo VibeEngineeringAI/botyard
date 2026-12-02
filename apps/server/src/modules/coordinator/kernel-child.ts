@@ -98,6 +98,22 @@ async function closeCdp(reason = "closed"): Promise<void> {
   }
 }
 
+/**
+ * Cuts Chromium's background work (component updates, sync, metrics pings, extension loading, timer
+ * throttling of tabs it deems hidden) that otherwise competes with its cold start on a 1-vCPU guest.
+ */
+const CHROMIUM_LEAN_FLAGS = [
+  "--disable-background-networking",
+  "--disable-component-update",
+  "--disable-sync",
+  "--disable-default-apps",
+  "--disable-extensions",
+  "--metrics-recording-only",
+  "--no-pings",
+  "--disable-background-timer-throttling",
+  "--disable-renderer-backgrounding",
+].join(" ");
+
 async function openCdp(userDataDir = "/tmp/botyard-chromium", cancelSignal?: AbortSignal): Promise<{ ok: true }> {
   if (cancelSignal?.aborted) throw abortError(cancelSignal);
   if (!userDataDir || userDataDir.includes("\0") || !userDataDir.startsWith("/")) {
@@ -106,7 +122,7 @@ async function openCdp(userDataDir = "/tmp/botyard-chromium", cancelSignal?: Abo
   await closeCdp("reopened");
   const script = [
     'mkdir -p -- "$1"',
-    'exec chromium --headless=new --remote-debugging-pipe --no-first-run --no-default-browser-check --disable-gpu --disable-dev-shm-usage --renderer-process-limit=2 --no-sandbox --user-data-dir="$1" 3<&0 4>&1 2>/dev/null',
+    `exec chromium --headless=new --remote-debugging-pipe --no-first-run --no-default-browser-check --disable-gpu --disable-dev-shm-usage --renderer-process-limit=2 --no-sandbox ${CHROMIUM_LEAN_FLAGS} --user-data-dir="$1" 3<&0 4>&1 2>/dev/null`,
   ].join(" && ");
   const child = await vm.spawn("sh", ["-c", script, "sh", userDataDir], { pty: false, signal: cancelSignal });
   // Cancel unused stderr so kwtty never buffers it.
