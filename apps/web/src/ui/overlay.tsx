@@ -134,7 +134,15 @@ function DialogBody({ onSubmit, children }: { onSubmit?: () => void; children: R
 }
 
 /** A sheet sliding from the right (or bottom on phones). */
-export function Drawer({ open, onClose, title, children, className, side = "right" }: Omit<ModalProps, "footer" | "description"> & { side?: "right" | "bottom" }) {
+export function Drawer({
+  open,
+  onClose,
+  title,
+  children,
+  className,
+  side = "right",
+  wide = false,
+}: Omit<ModalProps, "footer" | "description"> & { side?: "right" | "bottom"; wide?: boolean }) {
   const ref = useNativeDialog(open);
   const titleId = useId();
   return (
@@ -151,8 +159,11 @@ export function Drawer({ open, onClose, title, children, className, side = "righ
       className={cn(
         "m-0 max-h-none max-w-none border-line bg-surface p-0 text-ink backdrop:bg-scrim",
         side === "right"
-          ? "ml-auto h-dvh w-[min(360px,100vw)] border-l pr-[env(safe-area-inset-right)] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]"
-          : "mt-auto h-auto max-h-[85dvh] w-screen rounded-t-panel border-t px-[env(safe-area-inset-left)] pb-[env(safe-area-inset-bottom)]",
+          ? cn(
+              "ml-auto h-[var(--app-height,100dvh)] border-l pr-[env(safe-area-inset-right)] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]",
+              wide ? "w-[min(560px,100vw)]" : "w-[min(360px,100vw)]",
+            )
+          : "mt-auto h-auto max-h-[min(85dvh,calc(var(--app-height,100dvh)-24px))] w-screen rounded-t-panel border-t px-[env(safe-area-inset-left)] pb-[env(safe-area-inset-bottom)]",
         className,
       )}
     >

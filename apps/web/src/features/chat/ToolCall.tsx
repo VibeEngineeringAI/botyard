@@ -1,9 +1,10 @@
 /** Tool call blocks: computer command, shared file, bot hand-off, skill load, MCP and generic tools. */
+import { useContext } from "react";
 import { Link } from "@tanstack/react-router";
 import type { Bot } from "@botyard/core";
 import { bytes, shortDuration } from "../../lib/format.ts";
 import { cn } from "../../lib/cn.ts";
-import { BotAvatar, Icon, Spinner } from "../../ui/index.ts";
+import { BotAvatar, Button, Icon, Spinner } from "../../ui/index.ts";
 import { ChoiceCard, SetupLine } from "./choices.tsx";
 import { ComputerImage } from "./ComputerImage.tsx";
 import { HtmlFrame } from "./htmlFrame/HtmlFrame.tsx";
@@ -11,7 +12,7 @@ import { redactForDisplay } from "./redact.ts";
 import { IntegrationResult, LookupBlock, WebhookAddress } from "./integrations.tsx";
 import { LibraryToolBlock } from "./libraryTools.tsx";
 import { parseSharedFile, SharedFile } from "./SharedFile.tsx";
-import { TakeoverCard } from "./TakeoverCard.tsx";
+import { TakeoverActionContext, TakeoverCard } from "./TakeoverCard.tsx";
 import { stripBidiOptional } from "../browser/originDisplay.ts";
 import { StatusBadge, ToolBlock, verb } from "./toolBlock.tsx";
 import { num, splitMcpName, str, toolStatus, type ToolView } from "./tools.ts";
@@ -67,7 +68,7 @@ export function ToolCall({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
     case "html":
       return <HtmlFrame view={view} />;
     case "takeover":
-      return <TakeoverCard view={view} botName={ctx.bot?.name} />;
+      return <TakeoverCard view={view} botName={ctx.bot?.name} botId={ctx.bot?.id} />;
     case "browser":
       return <BrowserToolBlock view={view} ctx={ctx} />;
     default:
@@ -139,6 +140,7 @@ function MemoryToolBlock({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
 }
 
 function BrowserToolBlock({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
+  const { openBrowserScreen } = useContext(TakeoverActionContext);
   const status = toolStatus(view);
   const out = (view.output && typeof view.output === "object" ? view.output : {}) as Record<string, unknown>;
   const shot = out.shot && typeof out.shot === "object" ? (out.shot as { id?: unknown; w?: unknown; h?: unknown }) : undefined;
@@ -181,6 +183,13 @@ function BrowserToolBlock({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
           <pre className={cn("m-0 max-h-[240px] overflow-auto whitespace-pre-wrap break-words font-mono text-[12px] leading-[1.5]", status === "error" ? "text-danger" : "text-ink")}>
             {view.errorText ?? text}
           </pre>
+        )}
+        {openBrowserScreen && ctx.bot?.computer.enabled && !ctx.bot.archived && (
+          <div>
+            <Button size="sm" variant="secondary" onClick={() => openBrowserScreen(ctx.bot?.id)}>
+              View live screen
+            </Button>
+          </div>
         )}
       </div>
     </ToolBlock>

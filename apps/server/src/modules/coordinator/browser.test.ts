@@ -633,4 +633,96 @@ describe("BrowserDriver", () => {
     expect(scrubbed).toContain("state-of-the-art");
     expect(sanitizePageUrl("https://idp.example/cb?code=abc#t")).toBe("https://idp.example/cb");
   });
+
+  it("dispatches human key events with virtual keycodes and Enter text/keyDown, mouse drag buttons mask, double-click count, and clamped wheel", async () => {
+    const { driver, fake } = scriptedBrowser();
+    const { commands } = fake;
+    await driver.observe("conv-h", { screenshot: false, fence: BOT });
+    const take = await driver.control("conv-h", {
+      action: "take",
+      epoch: 1,
+      controllerSession: "sess-1",
+      userId: "u1",
+    });
+    const fence = { actor: "human" as const, epoch: take.epoch, controllerSession: "sess-1", userId: "u1", targetId: take.targetId };
+    commands.length = 0;
+
+    await driver.input("conv-h", {
+      fence,
+      events: [
+        { t: "key", code: "Enter", key: "Enter", down: true, mods: 0 },
+        { t: "key", code: "Enter", key: "Enter", down: false, mods: 0 },
+        { t: "key", code: "Backspace", key: "Backspace", down: true, mods: 0 },
+        { t: "key", code: "Tab", key: "Tab", down: true, mods: 0 },
+        { t: "key", code: "Escape", key: "Escape", down: true, mods: 0 },
+        { t: "key", code: "ArrowLeft", key: "ArrowLeft", down: true, mods: 0 },
+        { t: "key", code: "KeyA", key: "a", down: true, mods: 2 },
+        { t: "down", b: 0, x: 0.5, y: 0.5 },
+        { t: "move", x: 0.6, y: 0.5 },
+        { t: "up", b: 0, x: 0.6, y: 0.5 },
+        { t: "down", b: 0, x: 0.5, y: 0.5 },
+        { t: "up", b: 0, x: 0.5, y: 0.5 },
+        { t: "wheel", dx: 99_999, dy: -99_999, x: 0.5, y: 0.5 },
+      ],
+    });
+
+    const keyEvents = commands.filter((c) => c.method === "Input.dispatchKeyEvent").map((c) => c.params);
+    expect(keyEvents[0]).toMatchObject({ type: "keyDown", code: "Enter", key: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: "\r", unmodifiedText: "\r" });
+    expect(keyEvents[1]).toMatchObject({ type: "keyUp", code: "Enter", key: "Enter", windowsVirtualKeyCode: 13 });
+    expect(keyEvents[2]).toMatchObject({ type: "rawKeyDown", code: "Backspace", windowsVirtualKeyCode: 8 });
+    expect(keyEvents[3]).toMatchObject({ type: "rawKeyDown", code: "Tab", windowsVirtualKeyCode: 9 });
+    expect(keyEvents[4]).toMatchObject({ type: "rawKeyDown", code: "Escape", windowsVirtualKeyCode: 27 });
+    expect(keyEvents[5]).toMatchObject({ type: "rawKeyDown", code: "ArrowLeft", windowsVirtualKeyCode: 37 });
+    expect(keyEvents[6]).toMatchObject({ type: "rawKeyDown", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65 });
+    expect(keyEvents[6]).not.toHaveProperty("text");
+
+    const mouseEvents = commands.filter((c) => c.method === "Input.dispatchMouseEvent").map((c) => c.params);
+    // Dragging: pressed (buttons=1, clickCount=1) -> moved (buttons=1) -> released (buttons=0)
+    expect(mouseEvents[0]).toMatchObject({ type: "mousePressed", button: "left", buttons: 1, clickCount: 1 });
+    expect(mouseEvents[1]).toMatchObject({ type: "mouseMoved", buttons: 1 });
+    expect(mouseEvents[2]).toMatchObject({ type: "mouseReleased", button: "left", buttons: 0, clickCount: 1 });
+    // Second rapid click at same location -> clickCount=2
+    expect(mouseEvents[3]).toMatchObject({ type: "mousePressed", button: "left", buttons: 1, clickCount: 2 });
+    // Wheel deltas clamped to ±2400
+    const wheel = mouseEvents.find((m) => m?.type === "mouseWheel");
+    expect(wheel).toMatchObject({ deltaX: 2400, deltaY: -2400 });
+  });
+
+  it("serializes concurrent human input batches strictly in FIFO order", async () => {
+    const order: string[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+    let blockedOnce = false;
+
+    const { driver } = scriptedBrowser({}, {
+      onCommand(cmd) {
+        if (cmd.method === "Input.insertText") {
+          const text = String(cmd.params?.text ?? "");
+          order.push(`start:${text}`);
+          if (text === "first" && !blockedOnce) {
+            blockedOnce = true;
+            return firstGate.then(() => {
+              order.push(`end:${text}`);
+              return {};
+            }) as unknown as Record<string, unknown>;
+          }
+          order.push(`end:${text}`);
+          return {};
+        }
+        return undefined;
+      },
+    });
+
+    await driver.observe("conv-seq", { screenshot: false, fence: BOT });
+    const take = await driver.control("conv-seq", { action: "take", epoch: 1, controllerSession: "sess-1", userId: "u1" });
+    const fence = { actor: "human" as const, epoch: take.epoch, controllerSession: "sess-1", userId: "u1", targetId: take.targetId };
+
+    const p1 = driver.input("conv-seq", { fence, events: [{ t: "text", s: "first" }] });
+    const p2 = driver.input("conv-seq", { fence, events: [{ t: "text", s: "second" }] });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).toEqual(["start:first"]);
+    releaseFirst();
+    await Promise.all([p1, p2]);
+    expect(order).toEqual(["start:first", "end:first", "start:second", "end:second"]);
+  });
 });

@@ -404,7 +404,26 @@ export class ScreenHub implements ScreenService {
       if (browser && (entry.infoAt === undefined || now - entry.infoAt >= INFO_CACHE_MS)) {
         entry.infoAt = now;
         const info = await browser.info(conversationId, { profile: entry.session.profile }).catch(() => undefined);
-        if (info) this.setPageMeta(entry, info);
+        if (info) {
+          // Only the hub process that locally owns an active takeover (matching mode, controllerSession, and epoch)
+          // may cache private takeover metadata. Any other hub (idle or bot-active) strips private fields and never
+          // caches the stale local state across subsequent GETs.
+          const driverIsPrivate = info.mode === "human-control" || info.mode === "returning-to-bot";
+          const localOwnsTakeover =
+            entry.session.mode === "human-control"
+            && entry.controllerSession !== undefined
+            && (info.epoch === undefined || info.epoch === entry.session.epoch);
+          if (driverIsPrivate && !localOwnsTakeover) {
+            entry.session = withoutPrivatePage(entry.session);
+            entry.infoAt = undefined;
+            const stored = await this.readMirror(computerId, conversationId).catch(() => null);
+            if (stored && (stored.mode === "human-control" || stored.mode === "returning-to-bot")) {
+              return this.shapeForViewer(withoutOwner(stored), viewer);
+            }
+            return withoutPrivatePage(entry.session);
+          }
+          this.setPageMeta(entry, info);
+        }
       }
       return this.shapeForViewer(entry.session, viewer, entry.controllerSession);
     }

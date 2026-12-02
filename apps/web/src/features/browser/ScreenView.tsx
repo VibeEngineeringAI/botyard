@@ -1,12 +1,27 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { BrowserInputEvent, ScreenSession } from "@botyard/core";
-import { errorMessage } from "../../lib/api.ts";
+import { ApiError, errorMessage } from "../../lib/api.ts";
+import { cn } from "../../lib/cn.ts";
+import { closeModalDialog, showModalDialog } from "../../lib/modals.ts";
+import { onAppWake } from "../../lib/native.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { Button, Checkbox, Icon, Input, Pill, Spinner, useToast } from "../../ui/index.ts";
 import { browserApi, type HandbackDisclosureView } from "./api.ts";
 import { FrameStreamParser, InputBatcher, type DecodedScreenFrame } from "./frameParser.ts";
 import { extractOriginHost, stripBidi, stripBidiOptional } from "./originDisplay.ts";
+import { SoftKeyboardBridge, type SoftKeyboardBridgeHandle } from "./SoftKeyboardBridge.tsx";
+import {
+  chunkText,
+  clampTransform,
+  fitScreenSize,
+  IDENTITY_TRANSFORM,
+  normalizedSurfacePos,
+  panTransform,
+  stepZoom,
+  zoomAroundPoint,
+  type ZoomTransform,
+} from "./touchGestures.ts";
 import { screenQueryKey, useScreenSession } from "./useScreenSession.ts";
 
 export interface ScreenViewProps {
@@ -17,20 +32,65 @@ export interface ScreenViewProps {
   /** Optional consent binding from a TakeoverCard click. */
   pendingConsent?: { expectedOrigin?: string; expectedTargetId?: string; autoTake?: boolean };
   onClearConsent?: () => void;
+  /** Opens directly in fullscreen modal mode when mounted. */
+  defaultExpanded?: boolean;
+  /** Called once `defaultExpanded` has been applied so remounting after switching tabs does not re-expand. */
+  onExpandedConsumed?: () => void;
+  /** Incrementing this counter requests fullscreen expansion (e.g. mobile TakeoverCard or header chip tap). */
+  expandRequestId?: number;
 }
 
 type StreamState = "idle" | "connecting" | "live" | "off" | "private" | "reconnecting" | "error";
 
-const TOOLBAR_CHORDS: Array<{ label: string; code: string; key: string; mods: number }> = [
-  { label: "Ctrl+L", code: "KeyL", key: "l", mods: 2 },
-  { label: "Ctrl+T", code: "KeyT", key: "t", mods: 2 },
-  { label: "Ctrl+A", code: "KeyA", key: "a", mods: 2 },
+const TOOLBAR_CHORDS: Array<{ label: string; ariaLabel?: string; code: string; key: string; mods: number }> = [
+  { label: "Enter", code: "Enter", key: "Enter", mods: 0 },
+  { label: "⌫", ariaLabel: "Backspace", code: "Backspace", key: "Backspace", mods: 0 },
   { label: "Tab", code: "Tab", key: "Tab", mods: 0 },
-  { label: "Esc", code: "Escape", key: "Escape", mods: 0 },
+  { label: "Esc", ariaLabel: "Escape", code: "Escape", key: "Escape", mods: 0 },
+  { label: "Ctrl+A", code: "KeyA", key: "a", mods: 2 },
 ];
+
+/** Server sends keepalive frames every 15s (`SCREEN_HEARTBEAT_MS`); 35s silence indicates a stalled socket. */
+const STREAM_STALL_MS = 35_000;
+const TOUCH_MOVE_SLOP_PX = 8;
+const LONG_PRESS_MS = 450;
+const COMPAT_MOUSE_SUPPRESS_MS = 800;
 
 function keyModifiers(e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }): number {
   return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+}
+
+interface TouchGestureState {
+  pointers: Map<number, { x: number; y: number }>;
+  phase: "idle" | "pending" | "pan" | "drag" | "pinch" | "longpressed";
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastY: number;
+  pinchStartDist: number;
+  pinchStartScale: number;
+  pinchLastMidX: number;
+  pinchLastMidY: number;
+  longPressTimer?: ReturnType<typeof setTimeout>;
+  remoteButtonDown: boolean;
+  lastRemotePos: { x: number; y: number };
+}
+
+function createTouchState(): TouchGestureState {
+  return {
+    pointers: new Map(),
+    phase: "idle",
+    startX: 0,
+    startY: 0,
+    lastX: 0,
+    lastY: 0,
+    pinchStartDist: 1,
+    pinchStartScale: 1,
+    pinchLastMidX: 0,
+    pinchLastMidY: 0,
+    remoteButtonDown: false,
+    lastRemotePos: { x: 0.5, y: 0.5 },
+  };
 }
 
 export function ScreenView({
@@ -40,29 +100,65 @@ export function ScreenView({
   canTakeControl,
   pendingConsent,
   onClearConsent,
+  defaultExpanded = false,
+  onExpandedConsumed,
+  expandRequestId,
 }: ScreenViewProps) {
   const { user } = useViewer();
   const toast = useToast();
   const client = useQueryClient();
+  const titleId = useId();
   const sessionQuery = useScreenSession(conversationId, { botId });
   const session = sessionQuery.data ?? null;
 
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const softInputRef = useRef<HTMLTextAreaElement>(null);
+  const softInputRef = useRef<SoftKeyboardBridgeHandle>(null);
+  const typeInputRef = useRef<HTMLInputElement>(null);
   const fallbackUrlRef = useRef<string | null>(null);
   const decodingRef = useRef(false);
   const mountedRef = useRef(true);
+  const inputChainRef = useRef<Promise<void>>(Promise.resolve());
+  /** Monotonic generation bumped on consent invalidation, wake, or epoch change to discard already-flushed batches. */
+  const inputGenRef = useRef(0);
+  const batcherRef = useRef<InputBatcher | null>(null);
+  const lastTouchAtRef = useRef(0);
+  const touchGestureRef = useRef<TouchGestureState>(createTouchState());
+  const heldMouseButtonsRef = useRef<Set<0 | 1 | 2>>(new Set());
+  const lastMousePosRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
+  const rippleTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const intentionalReturnRef = useRef(false);
+  const prevIsControllerRef = useRef(false);
+  const lastExpandReqRef = useRef<number | undefined>(expandRequestId);
+
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [vpSize, setVpSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [fallbackUrl, setFallbackUrl] = useState<string | null>(null);
   const [streamState, setStreamState] = useState<StreamState>("connecting");
   const [streamMessage, setStreamMessage] = useState<string>("");
-  const [liveMeta, setLiveMeta] = useState<{ url?: string; origin?: string; title?: string; w: number; h: number }>({ w: 1280, h: 800 });
+  const [streamNonce, setStreamNonce] = useState(0);
+  const [pageVisible, setPageVisible] = useState(() => (typeof document === "undefined" ? true : document.visibilityState !== "hidden"));
+  const [liveMeta, setLiveMeta] = useState<{ url?: string; origin?: string; title?: string; targetId?: string; w: number; h: number }>({ w: 1280, h: 800 });
   const [busy, setBusy] = useState(false);
   const [originConfirmNeeded, setOriginConfirmNeeded] = useState(false);
   const [handbackOpen, setHandbackOpen] = useState(false);
   const [handbackNote, setHandbackNote] = useState("");
   const [continueBot, setContinueBot] = useState(true);
   const [lastDisclosure, setLastDisclosure] = useState<HandbackDisclosureView | null>(null);
+  const [controlLostNotice, setControlLostNotice] = useState<string | null>(null);
+  const [zoom, setZoom] = useState<ZoomTransform>(IDENTITY_TRANSFORM);
+  const zoomRef = useRef<ZoomTransform>(IDENTITY_TRANSFORM);
+  zoomRef.current = zoom;
+  const [tapRipple, setTapRipple] = useState<{ x: number; y: number; right?: boolean; id: number } | null>(null);
+  const [dragMode, setDragMode] = useState(false);
+  const [rightClickNext, setRightClickNext] = useState(false);
+  const [typeBarOpen, setTypeBarOpen] = useState(false);
+  const [typeText, setTypeText] = useState("");
+  const [typeMasked, setTypeMasked] = useState(false);
+  const [typeOtp, setTypeOtp] = useState(false);
+  const [wakeRevalidating, setWakeRevalidating] = useState(false);
 
   const isController = Boolean(session?.mode === "human-control" && session.controller?.userId === user.id);
   const otherController = session?.mode === "human-control" && session.controller && session.controller.userId !== user.id
@@ -70,6 +166,116 @@ export function ScreenView({
     : null;
   const epochRef = useRef<number>(session?.epoch ?? 0);
   epochRef.current = session?.epoch ?? 0;
+  const isControllerRef = useRef(isController);
+  isControllerRef.current = isController;
+  const dragModeRef = useRef(dragMode);
+  dragModeRef.current = dragMode;
+  const rightClickNextRef = useRef(rightClickNext);
+  rightClickNextRef.current = rightClickNext;
+  const liveMetaRef = useRef(liveMeta);
+  liveMetaRef.current = liveMeta;
+
+  // Notify parent once `defaultExpanded` has been consumed so tab switching won't unexpectedly re-expand.
+  const consumedDefaultExpandRef = useRef(false);
+  useEffect(() => {
+    if (defaultExpanded && !consumedDefaultExpandRef.current) {
+      consumedDefaultExpandRef.current = true;
+      onExpandedConsumed?.();
+    }
+  }, [defaultExpanded, onExpandedConsumed]);
+
+  // Respond to external expand requests (e.g. tapping TakeoverCard or header live chip on mobile).
+  useEffect(() => {
+    if (expandRequestId !== undefined && expandRequestId !== lastExpandReqRef.current) {
+      lastExpandReqRef.current = expandRequestId;
+      setExpanded(true);
+    }
+  }, [expandRequestId]);
+
+  // Single-<dialog> promotion (MediaViewer pattern): toggling Expanded never remounts canvas or stream.
+  // When mounted inside a parent <dialog> (Drawer) that opens in the same commit's passive useEffect,
+  // defer child promotion by a microtask so the Drawer enters the top layer first and Expanded lands on top.
+  useEffect(() => {
+    const el = dialogRef.current;
+    if (!el) return;
+    let cancelled = false;
+    if (!expanded) {
+      if (el.open) closeModalDialog(el);
+      el.setAttribute("open", "");
+      return;
+    }
+    const promote = () => {
+      if (cancelled || !el.isConnected) return;
+      if (el.open) closeModalDialog(el);
+      showModalDialog(el);
+    };
+    const parentDialog = el.parentElement?.closest("dialog");
+    if (parentDialog && !parentDialog.open) {
+      queueMicrotask(promote);
+    } else {
+      promote();
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [expanded]);
+
+  useLayoutEffect(() => {
+    const el = dialogRef.current;
+    return () => {
+      if (el?.open) closeModalDialog(el);
+    };
+  }, []);
+
+  // Observe viewport size so Expanded mode sizes the stage to the exact aspect-fitted box and re-clamps zoom on rotation/keyboard resize.
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const measure = () => {
+      const w = vp.clientWidth;
+      const h = vp.clientHeight;
+      setVpSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    measure();
+    if (typeof ResizeObserver !== "function") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(vp);
+    return () => ro.disconnect();
+  }, [expanded]);
+
+  // Reset zoom when toggling between inline and expanded layouts so viewport clamping stays accurate.
+  useEffect(() => {
+    setZoom(IDENTITY_TRANSFORM);
+  }, [expanded]);
+
+  // Re-clamp zoom transform whenever the viewport or remote aspect ratio changes (e.g. rotation or iOS keyboard).
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || zoomRef.current.scale <= 1.001) return;
+    const rect = stage.getBoundingClientRect();
+    const baseW = rect.width / zoomRef.current.scale;
+    const baseH = rect.height / zoomRef.current.scale;
+    if (baseW > 0 && baseH > 0) {
+      setZoom((cur) => clampTransform(cur, baseW, baseH));
+    }
+  }, [vpSize.w, vpSize.h, liveMeta.w, liveMeta.h]);
+
+  // Notify when control drops unexpectedly (e.g. 60s inactivity auto-return while away in a 2FA app).
+  useEffect(() => {
+    if (prevIsControllerRef.current && !isController) {
+      if (!intentionalReturnRef.current) {
+        setControlLostNotice(`Control was returned to ${botName}. Tap Take control to resume.`);
+      }
+      intentionalReturnRef.current = false;
+      setDragMode(false);
+      setRightClickNext(false);
+      setTypeBarOpen(false);
+      setTypeText("");
+    } else if (isController) {
+      setControlLostNotice(null);
+    }
+    prevIsControllerRef.current = isController;
+  }, [botName, isController]);
 
   const refreshSession = useCallback(
     (next?: ScreenSession | null) => {
@@ -87,14 +293,25 @@ export function ScreenView({
   }, []);
 
   const renderFrame = useCallback((frame: DecodedScreenFrame) => {
-    if (frame.url !== undefined || frame.title !== undefined || frame.origin !== undefined) {
-      setLiveMeta((prev) => ({
-        w: frame.w || prev.w,
-        h: frame.h || prev.h,
-        url: frame.url ?? prev.url,
-        origin: frame.origin ?? prev.origin,
-        title: frame.title ?? prev.title,
-      }));
+    if (
+      frame.url !== undefined
+      || frame.title !== undefined
+      || frame.origin !== undefined
+      || frame.targetId !== undefined
+      || (frame.w > 0 && frame.h > 0)
+    ) {
+      setLiveMeta((prev) => {
+        const originChanged = frame.origin !== undefined && frame.origin !== prev.origin;
+        return {
+          w: frame.w || prev.w,
+          h: frame.h || prev.h,
+          url: frame.url ?? prev.url,
+          origin: frame.origin ?? prev.origin,
+          title: frame.title ?? prev.title,
+          // Keep targetId paired with its origin: if origin changed without a new targetId, clear stale targetId.
+          targetId: frame.targetId !== undefined ? frame.targetId : (originChanged ? undefined : prev.targetId),
+        };
+      });
     }
     if (!frame.jpeg || frame.jpeg.byteLength === 0) return;
     const canvas = canvasRef.current;
@@ -137,6 +354,8 @@ export function ScreenView({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      clearTimeout(rippleTimerRef.current);
+      clearTimeout(touchGestureRef.current.longPressTimer);
       if (fallbackUrlRef.current) {
         URL.revokeObjectURL(fallbackUrlRef.current);
         fallbackUrlRef.current = null;
@@ -144,7 +363,56 @@ export function ScreenView({
     };
   }, []);
 
-  // Connect to the binary frame stream with automatic reconnect backoff.
+  // Track visibility (pause passive streams when hidden, send keepalive heartbeat when controlling) and app wake.
+  useEffect(() => {
+    const onVisibility = () => {
+      const visible = document.visibilityState !== "hidden";
+      setPageVisible(visible);
+      if (!visible && isControllerRef.current) {
+        // Best-effort heartbeat right before iOS/Android suspends JS so the 60s inactivity window starts fresh.
+        void browserApi
+          .control(conversationId, { action: "heartbeat", ...(botId ? { botId } : {}) }, { keepalive: true })
+          .catch(() => {});
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    const offWake = onAppWake(() => {
+      if (!mountedRef.current) return;
+      if (isControllerRef.current) {
+        setWakeRevalidating(true);
+        inputGenRef.current++;
+        batcherRef.current?.clear();
+        void browserApi
+          .control(conversationId, { action: "heartbeat", ...(botId ? { botId } : {}) })
+          .then((next) => {
+            if (!mountedRef.current) return;
+            refreshSession(next);
+          })
+          .catch(() => {
+            if (!mountedRef.current) return;
+            refreshSession();
+          })
+          .finally(() => {
+            if (mountedRef.current) setWakeRevalidating(false);
+          });
+        setStreamNonce((n) => n + 1);
+      } else if (document.visibilityState !== "hidden") {
+        refreshSession();
+        setStreamNonce((n) => n + 1);
+      }
+    });
+
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      offWake();
+    };
+  }, [botId, conversationId, refreshSession]);
+
+  // Pause passive streams while hidden to save mobile battery & data; controllers stay connected.
+  const streamPausedWhileHidden = !pageVisible && !isController;
+
+  // Connect to the binary frame stream with automatic reconnect backoff and stall watchdog.
   useEffect(() => {
     if (otherController) {
       setStreamState("private");
@@ -152,16 +420,30 @@ export function ScreenView({
       setLiveMeta((prev) => ({ w: prev.w, h: prev.h }));
       return;
     }
+    if (streamPausedWhileHidden) {
+      return;
+    }
     let disposed = false;
     let attempt = 0;
     let controller = new AbortController();
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let stallTimer: ReturnType<typeof setTimeout> | undefined;
 
     const connect = async () => {
       if (disposed) return;
       controller = new AbortController();
+      let stalled = false;
+      const armStallWatchdog = () => {
+        clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => {
+          stalled = true;
+          controller.abort();
+        }, STREAM_STALL_MS);
+      };
       setStreamState(attempt === 0 ? "connecting" : "reconnecting");
       const parser = new FrameStreamParser();
+      // Arm watchdog BEFORE openStream so a hung HTTP handshake also recovers cleanly.
+      armStallWatchdog();
       try {
         const res = await browserApi.openStream(conversationId, controller.signal, botId);
         if (!res.ok) {
@@ -190,18 +472,22 @@ export function ScreenView({
         attempt = 0;
         setStreamState("live");
         setStreamMessage("");
+        armStallWatchdog();
         const reader = res.body.getReader();
         for (;;) {
           const { done, value } = await reader.read();
           if (done || disposed) break;
+          armStallWatchdog();
           if (value && value.byteLength > 0) {
             for (const frame of parser.push(value)) renderFrame(frame);
           }
         }
       } catch (err) {
-        if (disposed || controller.signal.aborted) return;
+        if (disposed || (controller.signal.aborted && !stalled)) return;
         setStreamState("reconnecting");
-        setStreamMessage(errorMessage(err));
+        setStreamMessage(stalled ? "Connection stalled — reconnecting…" : errorMessage(err));
+      } finally {
+        clearTimeout(stallTimer);
       }
       if (!disposed) {
         attempt++;
@@ -214,12 +500,12 @@ export function ScreenView({
     return () => {
       disposed = true;
       clearTimeout(reconnectTimer);
+      clearTimeout(stallTimer);
       controller.abort();
     };
-  }, [botId, conversationId, isController, otherController, renderFrame, session?.mode]);
+  }, [botId, conversationId, isController, otherController, renderFrame, session?.mode, streamNonce, streamPausedWhileHidden]);
 
-  // Input batcher for human takeover (40 ms cadence, move coalescing).
-  const batcherRef = useRef<InputBatcher | null>(null);
+  // Input batcher for human takeover (40 ms cadence, move/wheel coalescing, serialized POST queue).
   useEffect(() => {
     if (!isController) {
       batcherRef.current?.dispose();
@@ -228,14 +514,35 @@ export function ScreenView({
       return;
     }
     const batcher = new InputBatcher((events) => {
-      void browserApi.sendInput(conversationId, { epoch: epochRef.current, events, ...(botId ? { botId } : {}) }).catch((err) => {
-        const msg = errorMessage(err);
-        if (msg.toLowerCase().includes("origin") || msg.toLowerCase().includes("navigated")) {
-          setOriginConfirmNeeded(true);
-          toast.error(msg);
-        }
-        refreshSession();
-      });
+      const batchEpoch = epochRef.current;
+      const batchGen = inputGenRef.current;
+      const batchEvents = events;
+      inputChainRef.current = inputChainRef.current
+        .catch(() => {})
+        .then(async () => {
+          if (!mountedRef.current || epochRef.current !== batchEpoch || inputGenRef.current !== batchGen) return;
+          try {
+            await browserApi.sendInput(conversationId, { epoch: batchEpoch, events: batchEvents, ...(botId ? { botId } : {}) });
+          } catch (err) {
+            if (!mountedRef.current) return;
+            const msg = errorMessage(err);
+            const lower = msg.toLowerCase();
+            const isConsentInvalidated =
+              (err instanceof ApiError && err.code === "consent_invalidated")
+              || lower.includes("origin")
+              || lower.includes("navigated")
+              || lower.includes("tab changed");
+            if (isConsentInvalidated) {
+              // Invalidate both queued batcher events AND already-flushed batches on inputChainRef
+              // so pre-redirect keystrokes can never reach a newly confirmed origin.
+              inputGenRef.current++;
+              batcherRef.current?.clear();
+              setOriginConfirmNeeded(true);
+              toast.error(msg);
+            }
+            refreshSession();
+          }
+        });
     }, { intervalMs: 40 });
     batcherRef.current = batcher;
     const hb = setInterval(() => {
@@ -248,10 +555,90 @@ export function ScreenView({
     };
   }, [botId, conversationId, isController, refreshSession, toast]);
 
+  // Drop unsent queued and flushed-pending events if the control epoch advances.
+  useEffect(() => {
+    inputGenRef.current++;
+    batcherRef.current?.clear();
+  }, [session?.epoch]);
+
+  const inputActive = isController && !originConfirmNeeded && !handbackOpen && !wakeRevalidating;
+  const inputActiveRef = useRef(inputActive);
+  inputActiveRef.current = inputActive;
+
   const sendInput = useCallback((ev: BrowserInputEvent) => {
-    if (!isController || originConfirmNeeded || handbackOpen) return;
+    if (!inputActiveRef.current) return;
     batcherRef.current?.enqueue(ev);
-  }, [handbackOpen, isController, originConfirmNeeded]);
+  }, []);
+
+  // Cancel any in-flight touch gesture or held button when input is gated off or window loses focus.
+  const releaseStuckInputs = useCallback(() => {
+    const g = touchGestureRef.current;
+    clearTimeout(g.longPressTimer);
+    g.longPressTimer = undefined;
+    if (g.remoteButtonDown) {
+      g.remoteButtonDown = false;
+      batcherRef.current?.enqueue({ t: "up", b: 0, x: g.lastRemotePos.x, y: g.lastRemotePos.y });
+    }
+    g.pointers.clear();
+    g.phase = "idle";
+    if (heldMouseButtonsRef.current.size > 0) {
+      const pos = lastMousePosRef.current;
+      for (const b of heldMouseButtonsRef.current) {
+        batcherRef.current?.enqueue({ t: "up", b, x: pos.x, y: pos.y });
+      }
+      heldMouseButtonsRef.current.clear();
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!inputActive) {
+      releaseStuckInputs();
+    }
+  }, [inputActive, releaseStuckInputs]);
+
+  useEffect(() => {
+    const onWindowBlur = () => releaseStuckInputs();
+    const onWindowMouseUp = (e: MouseEvent) => {
+      if (heldMouseButtonsRef.current.size === 0) return;
+      const b: 0 | 1 | 2 = e.button === 1 ? 1 : e.button === 2 ? 2 : 0;
+      if (!heldMouseButtonsRef.current.has(b)) return;
+      heldMouseButtonsRef.current.delete(b);
+      const el = stageRef.current ?? canvasRef.current;
+      const pos = el ? normalizedSurfacePos(e.clientX, e.clientY, el.getBoundingClientRect(), true) : lastMousePosRef.current;
+      if (pos && inputActiveRef.current) {
+        sendInput({ t: "up", b, x: pos.x, y: pos.y });
+      }
+    };
+    window.addEventListener("blur", onWindowBlur);
+    window.addEventListener("mouseup", onWindowMouseUp);
+    return () => {
+      window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("mouseup", onWindowMouseUp);
+    };
+  }, [releaseStuckInputs, sendInput]);
+
+  // Native non-passive wheel listener so scrolling the remote browser never scrolls the outer drawer/page.
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!inputActiveRef.current) return;
+      const surface = stageRef.current ?? canvasRef.current;
+      if (!surface) return;
+      const pos = normalizedSurfacePos(e.clientX, e.clientY, surface.getBoundingClientRect());
+      if (!pos) return;
+      e.preventDefault();
+      sendInput({ t: "wheel", dx: e.deltaX, dy: e.deltaY, x: pos.x, y: pos.y });
+    };
+    vp.addEventListener("wheel", onWheel, { passive: false });
+    return () => vp.removeEventListener("wheel", onWheel);
+  }, [sendInput]);
+
+  const showRipple = useCallback((x: number, y: number, right = false) => {
+    clearTimeout(rippleTimerRef.current);
+    setTapRipple({ x, y, right, id: Date.now() });
+    rippleTimerRef.current = setTimeout(() => setTapRipple(null), 320);
+  }, []);
 
   const handleTakeControl = useCallback(async (consent?: { expectedOrigin?: string; expectedTargetId?: string }) => {
     setBusy(true);
@@ -266,6 +653,7 @@ export function ScreenView({
       refreshSession(next);
       setOriginConfirmNeeded(false);
       setLastDisclosure(null);
+      setControlLostNotice(null);
       stageRef.current?.focus();
     } catch (err) {
       toast.error(errorMessage(err));
@@ -286,8 +674,10 @@ export function ScreenView({
 
   const handleReturnControl = async () => {
     setBusy(true);
+    intentionalReturnRef.current = true;
     try {
       batcherRef.current?.flush();
+      await inputChainRef.current.catch(() => {});
       const res = await browserApi.control(conversationId, {
         action: "return",
         note: handbackNote.trim() || undefined,
@@ -297,297 +687,809 @@ export function ScreenView({
       refreshSession(res);
       setHandbackOpen(false);
       setHandbackNote("");
+      setTypeBarOpen(false);
+      setTypeText("");
       if (res.disclosure) setLastDisclosure(res.disclosure);
     } catch (err) {
+      intentionalReturnRef.current = false;
       toast.error(errorMessage(err));
     } finally {
       setBusy(false);
     }
   };
 
-  const normalizedPos = (clientX: number, clientY: number): { x: number; y: number } => {
-    const el = stageRef.current ?? canvasRef.current;
-    if (!el) return { x: 0, y: 0 };
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return { x: 0, y: 0 };
+  const surfacePos = (clientX: number, clientY: number, allowOutside = false): { x: number; y: number } | null => {
+    const el = canvasRef.current && !fallbackUrlRef.current ? canvasRef.current : stageRef.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    // Fall back to stageRef when canvas has 0x0 layout in test environments.
+    const effective = rect.width > 0 && rect.height > 0 ? rect : (stageRef.current?.getBoundingClientRect() ?? rect);
+    return normalizedSurfacePos(clientX, clientY, effective, allowOutside);
+  };
+
+  /** Returns the stage's unscaled layout dimensions and top-left origin so zoom/pan anchors stay exact even when centered. */
+  const stageBaseMetrics = (): { w: number; h: number; originLeft: number; originTop: number } => {
+    const stage = stageRef.current;
+    const vp = viewportRef.current;
+    const cur = zoomRef.current;
+    if (stage) {
+      const r = stage.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        return {
+          w: r.width / (cur.scale || 1),
+          h: r.height / (cur.scale || 1),
+          originLeft: r.left - cur.tx,
+          originTop: r.top - cur.ty,
+        };
+      }
+    }
+    const vpRect = vp?.getBoundingClientRect();
     return {
-      x: Math.max(0, Math.min(1, (clientX - r.left) / r.width)),
-      y: Math.max(0, Math.min(1, (clientY - r.top) / r.height)),
+      w: vpRect?.width || 320,
+      h: vpRect?.height || 200,
+      originLeft: vpRect?.left ?? 0,
+      originTop: vpRect?.top ?? 0,
     };
   };
 
-  // Touch handling for mobile / Capacitor: tap = click, two-finger vertical drag = wheel.
-  const touchRef = useRef<{ y: number; twoFinger: boolean } | null>(null);
+  const applyZoomStep = (direction: 1 | -1) => {
+    const { w, h } = stageBaseMetrics();
+    const nextScale = stepZoom(zoomRef.current.scale, direction);
+    setZoom((cur) => zoomAroundPoint(cur, nextScale, w / 2, h / 2, w, h));
+  };
+
+  const handlePasteButton = async () => {
+    if (!inputActive) return;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+        const text = await navigator.clipboard.readText();
+        if (text) {
+          for (const chunk of chunkText(text, 2000)) {
+            sendInput({ t: "text", s: chunk });
+          }
+          toast.success("Pasted into browser.");
+          return;
+        }
+      }
+    } catch {
+      // Clipboard API denied or unavailable in WebView — fall back to the visible Type & Paste bar.
+    }
+    setTypeBarOpen(true);
+    requestAnimationFrame(() => typeInputRef.current?.focus());
+  };
+
+  const handleSendTypedText = (withEnter: boolean) => {
+    if (!inputActive) return;
+    const val = typeText;
+    if (val) {
+      for (const chunk of chunkText(val, 2000)) {
+        sendInput({ t: "text", s: chunk });
+      }
+      setTypeText("");
+    }
+    if (withEnter) {
+      sendInput({ t: "key", code: "Enter", key: "Enter", down: true, mods: 0 });
+      sendInput({ t: "key", code: "Enter", key: "Enter", down: false, mods: 0 });
+    }
+  };
+
   const hidePrivateMeta = Boolean(otherController) || streamState === "private";
   const currentUrl = hidePrivateMeta ? undefined : (liveMeta.url ?? session?.url);
   const currentTitle = hidePrivateMeta ? undefined : (liveMeta.title ?? session?.title);
   const currentOrigin = hidePrivateMeta ? undefined : (liveMeta.origin ?? session?.origin);
+  const currentTargetId = hidePrivateMeta ? undefined : (liveMeta.targetId ?? session?.targetId);
   const safeUrl = stripBidiOptional(currentUrl);
   const safeTitle = stripBidiOptional(currentTitle);
   const safeOrigin = stripBidiOptional(currentOrigin);
   const displayHost = extractOriginHost(safeOrigin, safeUrl);
-  const inputActive = isController && !originConfirmNeeded && !handbackOpen;
+  const zoomed = zoom.scale > 1.01;
+  const canInspectScreen = streamState !== "off" && streamState !== "private" && !otherController;
+  const fittedBox = expanded ? fitScreenSize(liveMeta.w, liveMeta.h, vpSize.w, vpSize.h) : null;
+  const keepKeyboardFocus = {
+    onPointerDown: (e: React.PointerEvent) => {
+      if (e.pointerType === "touch") e.preventDefault();
+    },
+    onMouseDown: (e: React.MouseEvent) => e.preventDefault(),
+  };
 
   return (
-    <section aria-label="Live browser screen" className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="flex min-w-0 flex-1 items-start gap-1.5">
-          <Icon.Monitor size={15} className="mt-0.5 shrink-0 text-subtle" />
-          <div className="min-w-0 flex-1 font-mono text-[12px] text-ink" title={safeUrl ?? safeOrigin}>
-            {displayHost ? (
-              <>
-                <div dir="ltr" className="break-all font-semibold text-ink">
-                  <bdi dir="ltr">{displayHost}</bdi>
-                </div>
-                {safeOrigin && (
-                  <div dir="ltr" className="break-all text-[11px] text-subtle">
-                    <bdi dir="ltr">{safeOrigin}</bdi>
-                  </div>
-                )}
-              </>
-            ) : (
-              <bdi dir="ltr" className="break-all">
-                {safeOrigin ?? safeUrl ?? "No page open"}
-              </bdi>
-            )}
-          </div>
-        </div>
-        <Pill tone={isController ? "accent" : streamState === "live" ? "ready" : "neutral"} className="shrink-0 text-[11px]">
-          {isController ? "Private control" : streamState === "live" ? "Live" : streamState === "off" ? "Off" : streamState === "private" ? "Private" : "Connecting"}
-        </Pill>
-      </div>
-
-      {isController && (
-        <div className="flex flex-wrap items-center gap-1" role="toolbar" aria-label="Browser shortcuts">
-          {TOOLBAR_CHORDS.map((c) => (
-            <Button
-              key={c.label}
-              size="sm"
-              variant="ghost"
-              onClick={() => {
-                sendInput({ t: "key", code: c.code, key: c.key, down: true, mods: c.mods });
-                sendInput({ t: "key", code: c.code, key: c.key, down: false, mods: c.mods });
-              }}
-            >
-              {c.label}
-            </Button>
-          ))}
-          <Button size="sm" variant="ghost" onClick={() => softInputRef.current?.focus()}>
-            Keyboard
-          </Button>
-        </div>
+    <dialog
+      ref={dialogRef}
+      role={expanded ? "dialog" : "group"}
+      aria-labelledby={expanded ? titleId : undefined}
+      onCancel={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (expanded) setExpanded(false);
+      }}
+      className={cn(
+        expanded
+          ? "fixed inset-0 m-0 flex h-[var(--app-height,100dvh)] max-h-none w-screen max-w-none flex-col border-0 bg-ground p-0 text-ink backdrop:bg-scrim"
+          : "static m-0 w-full max-w-none border-0 bg-transparent p-0 text-inherit",
       )}
-
-      <div className="relative overflow-hidden rounded-panel border border-line bg-sunken">
-        {streamState === "private" || otherController ? (
-          <div role="status" className="flex min-h-[200px] flex-col items-center justify-center gap-2 p-5 text-center text-[13px] text-subtle">
-            <Icon.Shield size={20} />
-            <p className="m-0 font-medium text-ink">{streamMessage || `${otherController?.name ?? "Someone"} is using the browser privately.`}</p>
-            <p className="m-0 text-[12px]">Live frames are hidden from other viewers during human takeover.</p>
-          </div>
-        ) : streamState === "off" ? (
-          <div role="status" className="flex min-h-[200px] flex-col items-center justify-center gap-2 p-5 text-center text-[13px] text-subtle">
-            <Icon.Power size={20} />
-            <p className="m-0">{streamMessage || "The computer is off."}</p>
-          </div>
-        ) : (
-          <>
-            <div
-              ref={stageRef}
-              tabIndex={isController ? 0 : -1}
-              aria-label={isController ? "Interactive browser canvas (press Shift+Escape to release focus)" : "Live browser canvas"}
-              className="relative w-full cursor-crosshair select-none outline-none focus:ring-2 focus:ring-accent"
-              onContextMenu={(e) => {
-                if (inputActive) e.preventDefault();
-              }}
-              onMouseMove={(e) => {
-                if (!inputActive) return;
-                const p = normalizedPos(e.clientX, e.clientY);
-                sendInput({ t: "move", x: p.x, y: p.y });
-              }}
-              onMouseDown={(e) => {
-                if (!inputActive) return;
-                stageRef.current?.focus();
-                const p = normalizedPos(e.clientX, e.clientY);
-                const b = e.button === 1 ? 1 : e.button === 2 ? 2 : 0;
-                sendInput({ t: "down", b, x: p.x, y: p.y });
-              }}
-              onMouseUp={(e) => {
-                if (!inputActive) return;
-                const p = normalizedPos(e.clientX, e.clientY);
-                const b = e.button === 1 ? 1 : e.button === 2 ? 2 : 0;
-                sendInput({ t: "up", b, x: p.x, y: p.y });
-              }}
-              onWheel={(e) => {
-                if (!inputActive) return;
-                e.preventDefault();
-                const p = normalizedPos(e.clientX, e.clientY);
-                sendInput({ t: "wheel", dx: e.deltaX, dy: e.deltaY, x: p.x, y: p.y });
-              }}
-              onKeyDown={(e) => {
-                if (!inputActive) return;
-                // Release chord Shift+Escape lets keyboard focus leave the canvas cleanly.
-                if (e.key === "Escape" && e.shiftKey) {
-                  stageRef.current?.blur();
-                  return;
-                }
-                e.preventDefault();
-                sendInput({ t: "key", code: e.code, key: e.key, down: true, mods: keyModifiers(e) });
-              }}
-              onKeyUp={(e) => {
-                if (!inputActive) return;
-                e.preventDefault();
-                sendInput({ t: "key", code: e.code, key: e.key, down: false, mods: keyModifiers(e) });
-              }}
-              onPaste={(e) => {
-                if (!inputActive) return;
-                const text = e.clipboardData.getData("text");
-                if (text) {
-                  e.preventDefault();
-                  sendInput({ t: "text", s: text.slice(0, 2000) });
-                }
-              }}
-              onTouchStart={(e) => {
-                if (!inputActive) return;
-                if (e.touches.length === 2) {
-                  touchRef.current = { y: (e.touches[0]!.clientY + e.touches[1]!.clientY) / 2, twoFinger: true };
-                } else if (e.touches.length === 1) {
-                  const t = e.touches[0]!;
-                  const p = normalizedPos(t.clientX, t.clientY);
-                  touchRef.current = { y: t.clientY, twoFinger: false };
-                  sendInput({ t: "down", b: 0, x: p.x, y: p.y });
-                  sendInput({ t: "up", b: 0, x: p.x, y: p.y });
-                }
-              }}
-              onTouchMove={(e) => {
-                if (!inputActive || !touchRef.current?.twoFinger || e.touches.length !== 2) return;
-                const midY = (e.touches[0]!.clientY + e.touches[1]!.clientY) / 2;
-                const dy = (touchRef.current.y - midY) * 2;
-                touchRef.current.y = midY;
-                const p = normalizedPos(e.touches[0]!.clientX, midY);
-                sendInput({ t: "wheel", dx: 0, dy, x: p.x, y: p.y });
-              }}
-              onTouchEnd={() => {
-                touchRef.current = null;
-              }}
-            >
-              <canvas
-                ref={canvasRef}
-                width={liveMeta.w}
-                height={liveMeta.h}
-                className={fallbackUrl ? "hidden" : "block w-full select-none"}
-              />
-              {fallbackUrl && (
-                <img src={fallbackUrl} alt="Live browser view" draggable={false} className="block w-full select-none" />
+    >
+      <section
+        aria-label="Live browser screen"
+        className={cn(
+          "flex flex-col gap-2",
+          expanded
+            && "min-h-0 flex-1 px-[max(12px,env(safe-area-inset-left))] pr-[max(12px,env(safe-area-inset-right))] pt-[max(10px,env(safe-area-inset-top))] pb-[max(10px,env(safe-area-inset-bottom))]",
+        )}
+      >
+        {/* Authoritative origin & host header — never truncated or hidden, including in Expanded and landscape. */}
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-start gap-1.5">
+            <Icon.Monitor size={15} className="mt-0.5 shrink-0 text-subtle" />
+            <div id={titleId} className="min-w-0 flex-1 font-mono text-[12px] text-ink" title={safeUrl ?? safeOrigin}>
+              {displayHost ? (
+                <>
+                  <div dir="ltr" className="break-all font-semibold text-ink">
+                    <bdi dir="ltr">{displayHost}</bdi>
+                  </div>
+                  {safeOrigin && (
+                    <div dir="ltr" className="break-all text-[11px] text-subtle">
+                      <bdi dir="ltr">{safeOrigin}</bdi>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <bdi dir="ltr" className="break-all">
+                  {safeOrigin ?? safeUrl ?? "No page open"}
+                </bdi>
               )}
             </div>
-            {/* Over whatever the last frame was, light or dark: this veil and ink keep the line readable (9:1 at worst). */}
-            {(streamState === "connecting" || streamState === "reconnecting") && (
-              <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-ground/80 text-[12.5px] text-ink">
-                <Spinner size={14} className="mr-2" />
-                {streamState === "reconnecting" ? "Reconnecting…" : "Connecting to browser…"}
-              </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Pill tone={isController ? "accent" : streamState === "live" ? "ready" : "neutral"} className="shrink-0 text-[11px]">
+              {isController ? "Private control" : streamState === "live" ? "Live" : streamState === "off" ? "Off" : streamState === "private" ? "Private" : "Connecting"}
+            </Pill>
+            {expanded && isController && !handbackOpen && (
+              <Button size="sm" variant="primary" className="touch-target" loading={busy} onClick={() => setHandbackOpen(true)}>
+                Give back
+              </Button>
             )}
-          </>
+            {(expanded || canInspectScreen) && (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="touch-target"
+                aria-label={expanded ? "Collapse screen" : "Expand screen"}
+                onClick={() => setExpanded((v) => !v)}
+              >
+                {expanded ? "Done" : "Expand"}
+              </Button>
+            )}
+          </div>
+        </div>
+
+        {/* Zoom controls: separate row inline or when watching; folded into toolbar while controlling in Expanded to save vertical room in landscape/keyboard-open. */}
+        {canInspectScreen && !(expanded && isController) && (
+          <div className="flex flex-wrap items-center justify-between gap-1.5 text-[12px]">
+            <div className="flex items-center gap-1" role="group" aria-label="Screen zoom">
+              <Button
+                size="sm"
+                variant="ghost"
+                className="touch-target"
+                aria-label="Zoom out"
+                disabled={!zoomed}
+                onClick={() => applyZoomStep(-1)}
+              >
+                −
+              </Button>
+              <output aria-label="Screen zoom level" className="min-w-10 text-center font-mono text-[11.5px] text-subtle">
+                {Math.round(zoom.scale * 100)}%
+              </output>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="touch-target"
+                aria-label="Zoom in"
+                disabled={zoom.scale >= 3.99}
+                onClick={() => applyZoomStep(1)}
+              >
+                +
+              </Button>
+              {zoomed && (
+                <Button size="sm" variant="ghost" className="touch-target" onClick={() => setZoom(IDENTITY_TRANSFORM)}>
+                  Fit
+                </Button>
+              )}
+            </div>
+            {isController && !expanded && (
+              <span className="text-[11.5px] text-subtle">Pinch to zoom · long-press for right-click</span>
+            )}
+          </div>
         )}
-      </div>
 
-      {/* Hidden soft-keyboard bridge for touch/mobile devices */}
-      <textarea
-        ref={softInputRef}
-        aria-label="Mobile keyboard input"
-        className="sr-only"
-        onChange={(e) => {
-          const val = e.target.value;
-          if (val) {
-            sendInput({ t: "text", s: val.slice(0, 2000) });
-            e.target.value = "";
-          }
-        }}
-      />
+        {/* Origin-change confirmation gate (rendered above stage in both inline and Expanded modes). */}
+        {isController && originConfirmNeeded && (
+          <div role="alert" className="flex flex-col gap-2 rounded-panel border border-line bg-surface p-3 text-[12.5px]">
+            <strong className="font-semibold text-ink">Page navigated to a new origin</strong>
+            <p className="m-0 text-subtle">
+              Input is paused because the page navigated to <bdi dir="ltr" className="break-all font-mono text-ink">{safeOrigin ?? "another origin"}</bdi>. Verify the address before continuing.
+            </p>
+            <Button
+              size="sm"
+              variant="primary"
+              loading={busy}
+              onClick={() => void handleTakeControl({
+                ...(currentOrigin ? { expectedOrigin: currentOrigin } : {}),
+                ...(currentTargetId ? { expectedTargetId: currentTargetId } : {}),
+              })}
+            >
+              Confirm &amp; continue typing
+            </Button>
+          </div>
+        )}
 
-      {canTakeControl && !isController && !otherController && (
-        <Button
-          variant="primary"
-          loading={busy}
-          onClick={() => void handleTakeControl({
-            ...(currentOrigin ? { expectedOrigin: currentOrigin } : {}),
-            ...(session?.targetId ? { expectedTargetId: session.targetId } : {}),
-          })}
+        {/* Handback disclosure confirmation (rendered above stage so it is reachable even in Expanded mode). */}
+        {isController && handbackOpen && (
+          <div role="region" aria-label="Hand back browser control" className="flex flex-col gap-2.5 rounded-panel border border-line bg-surface p-3 text-[12.5px]">
+            <strong className="font-semibold text-ink">Confirm handback disclosure</strong>
+            <p className="m-0 text-subtle">
+              Returning control will share the current page (
+              {safeTitle && (
+                <>
+                  <bdi className="break-words font-mono">{safeTitle}</bdi>
+                  {" — "}
+                </>
+              )}
+              <bdi dir="ltr" className="break-all font-mono">{safeUrl ?? "current tab"}</bdi>
+              ) and a redacted screenshot (password, OTP and card inputs masked) with {botName} and its model provider.
+            </p>
+            <Input
+              placeholder="Optional note for the bot (e.g. Signed in)"
+              value={handbackNote}
+              maxLength={500}
+              onChange={(e) => setHandbackNote(e.target.value)}
+            />
+            <Checkbox checked={continueBot} onChange={(e) => setContinueBot(e.target.checked)} label={`Let ${botName} continue automatically`} />
+            <div className="flex gap-2">
+              <Button size="sm" variant="primary" className="touch-target" loading={busy} onClick={() => void handleReturnControl()}>
+                Confirm &amp; give back
+              </Button>
+              <Button size="sm" variant="ghost" className="touch-target" disabled={busy} onClick={() => setHandbackOpen(false)}>
+                Keep control
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {/* Stage viewport */}
+        <div
+          ref={viewportRef}
+          className={cn(
+            "relative overflow-hidden overscroll-contain rounded-panel border border-line bg-sunken",
+            expanded && "flex min-h-0 flex-1 items-center justify-center",
+            (inputActive || zoomed) ? "touch-none" : "touch-pan-y",
+          )}
         >
-          Take control
-        </Button>
-      )}
+          {streamState === "private" || otherController ? (
+            <div role="status" className="flex min-h-[200px] flex-col items-center justify-center gap-2 p-5 text-center text-[13px] text-subtle">
+              <Icon.Shield size={20} />
+              <p className="m-0 font-medium text-ink">{streamMessage || `${otherController?.name ?? "Someone"} is using the browser privately.`}</p>
+              <p className="m-0 text-[12px]">Live frames are hidden from other viewers during human takeover.</p>
+            </div>
+          ) : streamState === "off" ? (
+            <div role="status" className="flex min-h-[200px] flex-col items-center justify-center gap-2 p-5 text-center text-[13px] text-subtle">
+              <Icon.Power size={20} />
+              <p className="m-0">{streamMessage || "The computer is off."}</p>
+            </div>
+          ) : (
+            <>
+              <div
+                ref={stageRef}
+                tabIndex={isController ? 0 : -1}
+                aria-label={isController ? "Interactive browser canvas (press Shift+Escape to release focus)" : "Live browser canvas"}
+                style={{
+                  ...(fittedBox ? { width: `${fittedBox.width}px`, height: `${fittedBox.height}px` } : undefined),
+                  transform: zoomed ? `translate(${zoom.tx}px, ${zoom.ty}px) scale(${zoom.scale})` : undefined,
+                  transformOrigin: "0 0",
+                }}
+                className={cn(
+                  "relative shrink-0 select-none [-webkit-touch-callout:none] outline-none focus:ring-2 focus:ring-accent",
+                  !fittedBox && "w-full",
+                  isController && "cursor-crosshair",
+                )}
+                onContextMenu={(e) => {
+                  if (inputActive) e.preventDefault();
+                }}
+                onMouseMove={(e) => {
+                  if (!inputActive || Date.now() - lastTouchAtRef.current < COMPAT_MOUSE_SUPPRESS_MS) return;
+                  const p = surfacePos(e.clientX, e.clientY, heldMouseButtonsRef.current.size > 0);
+                  if (!p) return;
+                  lastMousePosRef.current = p;
+                  sendInput({ t: "move", x: p.x, y: p.y });
+                }}
+                onMouseDown={(e) => {
+                  if (!inputActive || Date.now() - lastTouchAtRef.current < COMPAT_MOUSE_SUPPRESS_MS) return;
+                  stageRef.current?.focus();
+                  const p = surfacePos(e.clientX, e.clientY);
+                  if (!p) return;
+                  lastMousePosRef.current = p;
+                  const b: 0 | 1 | 2 = e.button === 1 ? 1 : e.button === 2 ? 2 : 0;
+                  heldMouseButtonsRef.current.add(b);
+                  sendInput({ t: "down", b, x: p.x, y: p.y });
+                }}
+                onMouseUp={(e) => {
+                  if (!inputActive || Date.now() - lastTouchAtRef.current < COMPAT_MOUSE_SUPPRESS_MS) return;
+                  const b: 0 | 1 | 2 = e.button === 1 ? 1 : e.button === 2 ? 2 : 0;
+                  const wasHeld = heldMouseButtonsRef.current.delete(b);
+                  const p = surfacePos(e.clientX, e.clientY, wasHeld);
+                  if (!p) return;
+                  lastMousePosRef.current = p;
+                  sendInput({ t: "up", b, x: p.x, y: p.y });
+                }}
+                onKeyDown={(e) => {
+                  if (!inputActive) return;
+                  // Release chord Shift+Escape lets keyboard focus leave the canvas cleanly.
+                  if (e.key === "Escape" && e.shiftKey) {
+                    stageRef.current?.blur();
+                    return;
+                  }
+                  e.preventDefault();
+                  sendInput({ t: "key", code: e.code, key: e.key, down: true, mods: keyModifiers(e) });
+                }}
+                onKeyUp={(e) => {
+                  if (!inputActive) return;
+                  e.preventDefault();
+                  sendInput({ t: "key", code: e.code, key: e.key, down: false, mods: keyModifiers(e) });
+                }}
+                onPaste={(e) => {
+                  if (!inputActive) return;
+                  const text = e.clipboardData.getData("text");
+                  if (text) {
+                    e.preventDefault();
+                    for (const chunk of chunkText(text, 2000)) {
+                      sendInput({ t: "text", s: chunk });
+                    }
+                  }
+                }}
+                onPointerDown={(e) => {
+                  if (e.pointerType !== "touch") return;
+                  // Prevent default so tapping the canvas doesn't blur SoftKeyboardBridge and close the mobile keyboard.
+                  if (inputActiveRef.current) e.preventDefault();
+                  lastTouchAtRef.current = Date.now();
+                  const g = touchGestureRef.current;
+                  try {
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                  } catch {
+                    // Ignore in synthetic test environments.
+                  }
+                  g.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-      {isController && originConfirmNeeded && (
-        <div role="alert" className="flex flex-col gap-2 rounded-panel border border-line bg-surface p-3 text-[12.5px]">
-          <strong className="font-semibold text-ink">Page navigated to a new origin</strong>
-          <p className="m-0 text-subtle">
-            Input is paused because the page navigated to <bdi dir="ltr" className="break-all font-mono text-ink">{safeOrigin ?? "another origin"}</bdi>. Verify the address before continuing.
-          </p>
+                  if (g.pointers.size === 1) {
+                    g.phase = "pending";
+                    g.startX = e.clientX;
+                    g.startY = e.clientY;
+                    g.lastX = e.clientX;
+                    g.lastY = e.clientY;
+                    clearTimeout(g.longPressTimer);
+                    if (inputActiveRef.current && !dragModeRef.current) {
+                      const sx = e.clientX;
+                      const sy = e.clientY;
+                      g.longPressTimer = setTimeout(() => {
+                        if (!inputActiveRef.current || g.phase !== "pending" || g.pointers.size !== 1) return;
+                        const pos = surfacePos(sx, sy);
+                        if (!pos) return;
+                        g.phase = "longpressed";
+                        sendInput({ t: "move", x: pos.x, y: pos.y });
+                        sendInput({ t: "down", b: 2, x: pos.x, y: pos.y });
+                        sendInput({ t: "up", b: 2, x: pos.x, y: pos.y });
+                        showRipple(pos.x, pos.y, true);
+                        try {
+                          navigator.vibrate?.(10);
+                        } catch {
+                          // Ignore
+                        }
+                      }, LONG_PRESS_MS);
+                    }
+                  } else if (g.pointers.size === 2) {
+                    clearTimeout(g.longPressTimer);
+                    g.longPressTimer = undefined;
+                    if (g.remoteButtonDown) {
+                      g.remoteButtonDown = false;
+                      sendInput({ t: "up", b: 0, x: g.lastRemotePos.x, y: g.lastRemotePos.y });
+                    }
+                    const [a, b] = [...g.pointers.values()];
+                    if (a && b) {
+                      g.phase = "pinch";
+                      g.pinchStartDist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
+                      g.pinchStartScale = zoomRef.current.scale;
+                      g.pinchLastMidX = (a.x + b.x) / 2;
+                      g.pinchLastMidY = (a.y + b.y) / 2;
+                    }
+                  }
+                }}
+                onPointerMove={(e) => {
+                  if (e.pointerType !== "touch") return;
+                  lastTouchAtRef.current = Date.now();
+                  const g = touchGestureRef.current;
+                  if (!g.pointers.has(e.pointerId)) return;
+                  g.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+                  if (g.pointers.size === 2 && g.phase === "pinch") {
+                    const [a, b] = [...g.pointers.values()];
+                    if (a && b) {
+                      const midX = (a.x + b.x) / 2;
+                      const midY = (a.y + b.y) / 2;
+                      const dist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
+                      const base = stageBaseMetrics();
+                      const dx = midX - g.pinchLastMidX;
+                      const dy = midY - g.pinchLastMidY;
+                      g.pinchLastMidX = midX;
+                      g.pinchLastMidY = midY;
+                      const targetScale = g.pinchStartScale * (dist / g.pinchStartDist);
+                      const panned = panTransform(zoomRef.current, dx, dy, base.w, base.h).next;
+                      const next = zoomAroundPoint(
+                        panned,
+                        targetScale,
+                        midX - base.originLeft,
+                        midY - base.originTop,
+                        base.w,
+                        base.h,
+                      );
+                      zoomRef.current = next;
+                      setZoom(next);
+                    }
+                    return;
+                  }
+
+                  if (g.pointers.size !== 1) return;
+                  const dx = e.clientX - g.lastX;
+                  const dy = e.clientY - g.lastY;
+                  g.lastX = e.clientX;
+                  g.lastY = e.clientY;
+
+                  if (g.phase === "pending" && Math.hypot(e.clientX - g.startX, e.clientY - g.startY) >= TOUCH_MOVE_SLOP_PX) {
+                    clearTimeout(g.longPressTimer);
+                    g.longPressTimer = undefined;
+                    if (inputActiveRef.current && dragModeRef.current) {
+                      const startPos = surfacePos(g.startX, g.startY);
+                      if (startPos) {
+                        g.phase = "drag";
+                        g.remoteButtonDown = true;
+                        g.lastRemotePos = startPos;
+                        sendInput({ t: "move", x: startPos.x, y: startPos.y });
+                        sendInput({ t: "down", b: 0, x: startPos.x, y: startPos.y });
+                      } else {
+                        g.phase = "pan";
+                      }
+                    } else {
+                      g.phase = "pan";
+                    }
+                  }
+
+                  if (g.phase === "drag" && inputActiveRef.current) {
+                    const pos = surfacePos(e.clientX, e.clientY, true);
+                    if (pos) {
+                      g.lastRemotePos = pos;
+                      sendInput({ t: "move", x: pos.x, y: pos.y });
+                    }
+                    return;
+                  }
+
+                  if (g.phase === "pan") {
+                    const base = stageBaseMetrics();
+                    const { next, spillX, spillY } = panTransform(
+                      zoomRef.current,
+                      dx,
+                      dy,
+                      base.w,
+                      base.h,
+                    );
+                    if (next.tx !== zoomRef.current.tx || next.ty !== zoomRef.current.ty || next.scale !== zoomRef.current.scale) {
+                      zoomRef.current = next;
+                      setZoom(next);
+                    }
+                    if (inputActiveRef.current && (Math.abs(spillX) > 0.5 || Math.abs(spillY) > 0.5)) {
+                      const surface = stageRef.current ?? canvasRef.current;
+                      const sRect = surface?.getBoundingClientRect();
+                      const scaleFactor = sRect && sRect.width > 0 ? liveMetaRef.current.w / sRect.width : 1;
+                      const pos = sRect ? normalizedSurfacePos(e.clientX, e.clientY, sRect, true) : null;
+                      if (pos) {
+                        sendInput({
+                          t: "wheel",
+                          dx: -spillX * scaleFactor,
+                          dy: -spillY * scaleFactor,
+                          x: pos.x,
+                          y: pos.y,
+                        });
+                      }
+                    }
+                  }
+                }}
+                onPointerUp={(e) => {
+                  if (e.pointerType !== "touch") return;
+                  lastTouchAtRef.current = Date.now();
+                  const g = touchGestureRef.current;
+                  clearTimeout(g.longPressTimer);
+                  g.longPressTimer = undefined;
+                  g.pointers.delete(e.pointerId);
+
+                  if (g.phase === "pending" && g.pointers.size === 0 && inputActiveRef.current) {
+                    const pos = surfacePos(g.startX, g.startY);
+                    if (pos) {
+                      const btn: 0 | 2 = rightClickNextRef.current ? 2 : 0;
+                      sendInput({ t: "move", x: pos.x, y: pos.y });
+                      sendInput({ t: "down", b: btn, x: pos.x, y: pos.y });
+                      sendInput({ t: "up", b: btn, x: pos.x, y: pos.y });
+                      showRipple(pos.x, pos.y, btn === 2);
+                      if (rightClickNextRef.current) setRightClickNext(false);
+                    }
+                  } else if (g.phase === "drag" && g.remoteButtonDown) {
+                    const pos = surfacePos(e.clientX, e.clientY, true) ?? g.lastRemotePos;
+                    g.remoteButtonDown = false;
+                    if (inputActiveRef.current) {
+                      sendInput({ t: "up", b: 0, x: pos.x, y: pos.y });
+                    }
+                  }
+
+                  if (g.pointers.size === 0) {
+                    g.phase = "idle";
+                  } else if (g.pointers.size === 1) {
+                    // Transition remaining finger to pan so releasing after a pinch never triggers a phantom click.
+                    const remaining = [...g.pointers.values()][0]!;
+                    g.phase = "pan";
+                    g.lastX = remaining.x;
+                    g.lastY = remaining.y;
+                  }
+                }}
+                onPointerCancel={(e) => {
+                  if (e.pointerType !== "touch") return;
+                  lastTouchAtRef.current = Date.now();
+                  releaseStuckInputs();
+                }}
+              >
+                <canvas
+                  ref={canvasRef}
+                  width={liveMeta.w}
+                  height={liveMeta.h}
+                  className={cn(
+                    fallbackUrl ? "hidden" : "block select-none",
+                    fittedBox ? "size-full" : "w-full",
+                  )}
+                />
+                {fallbackUrl && (
+                  <img
+                    src={fallbackUrl}
+                    alt="Live browser view"
+                    draggable={false}
+                    className={cn(
+                      "block select-none",
+                      fittedBox ? "size-full" : "w-full",
+                    )}
+                  />
+                )}
+                {/* Brief visual feedback showing where a touch tap landed on the remote desktop */}
+                {tapRipple && (
+                  <span
+                    key={tapRipple.id}
+                    aria-hidden="true"
+                    style={{ left: `${tapRipple.x * 100}%`, top: `${tapRipple.y * 100}%` }}
+                    className={cn(
+                      "pointer-events-none absolute size-7 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 opacity-90",
+                      tapRipple.right ? "border-busy bg-busy/20" : "border-accent bg-accent/20",
+                    )}
+                  />
+                )}
+              </div>
+              {isController && (
+                <SoftKeyboardBridge ref={softInputRef} active={inputActive} onSendInput={sendInput} />
+              )}
+              {/* Over whatever the last frame was, light or dark: this veil and ink keep the line readable (9:1 at worst). */}
+              {(streamState === "connecting" || streamState === "reconnecting") && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-ground/80 text-[12.5px] text-ink">
+                  <Spinner size={14} className="mr-2" />
+                  {streamState === "reconnecting" ? "Reconnecting…" : "Connecting to browser…"}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        {/* Inline Type / Paste / OTP bar — intentionally NOT a <form> and NEVER type="password" so OS password managers never offer or save credentials under Botyard's origin. */}
+        {isController && typeBarOpen && (
+          <div
+            role="region"
+            aria-label="Send text to browser"
+            className="flex flex-col gap-2 rounded-panel border border-line bg-surface p-2.5 text-[12.5px]"
+          >
+            <div className="flex items-center gap-1.5">
+              {/* Never use type="password" or autocomplete="current-password"/"new-password": OS password managers would offer Botyard's own password or prompt to save third-party credentials under Botyard's origin. */}
+              <input
+                ref={typeInputRef}
+                type="text"
+                inputMode={typeOtp ? "numeric" : "text"}
+                autoComplete={typeOtp ? "one-time-code" : "off"}
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                placeholder={typeOtp ? "Verification code" : typeMasked ? "Hidden text to send" : "Type or paste text to send…"}
+                value={typeText}
+                style={typeMasked ? ({ WebkitTextSecurity: "disc" } as CSSProperties) : undefined}
+                onChange={(e) => setTypeText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleSendTypedText(true);
+                  }
+                }}
+                className={cn(
+                  "min-h-10 min-w-0 flex-1 rounded-control border border-line bg-ground px-2.5 text-[16px] text-ink outline-none focus:border-accent",
+                  typeMasked && "[-webkit-text-security:disc]",
+                )}
+              />
+              <Button size="sm" variant="primary" type="button" className="touch-target" disabled={!typeText || !inputActive} onClick={() => handleSendTypedText(false)}>
+                Send
+              </Button>
+              <Button size="sm" variant="secondary" type="button" className="touch-target" disabled={!inputActive} aria-label="Send and press Enter" onClick={() => handleSendTypedText(true)}>
+                ↵
+              </Button>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                size="sm"
+                variant={typeMasked ? "secondary" : "ghost"}
+                className="touch-target"
+                aria-pressed={typeMasked}
+                onClick={() => setTypeMasked((v) => !v)}
+              >
+                Hide
+              </Button>
+              <Button
+                size="sm"
+                variant={typeOtp ? "secondary" : "ghost"}
+                className="touch-target"
+                aria-pressed={typeOtp}
+                onClick={() => setTypeOtp((v) => !v)}
+              >
+                OTP code
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="ml-auto touch-target"
+                onClick={() => {
+                  setTypeBarOpen(false);
+                  setTypeText("");
+                }}
+              >
+                Close
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {/* Touch-friendly control toolbar */}
+        {isController && (
+          <div
+            className="flex items-center gap-1 overflow-x-auto pb-0.5"
+            role="toolbar"
+            aria-label="Browser shortcuts"
+          >
+            <Button size="sm" variant="secondary" className="shrink-0 touch-target" onClick={() => softInputRef.current?.focus()}>
+              Keyboard
+            </Button>
+            <Button
+              size="sm"
+              variant={typeBarOpen ? "secondary" : "ghost"}
+              aria-pressed={typeBarOpen}
+              className="shrink-0 touch-target"
+              onClick={() => {
+                setTypeBarOpen((open) => {
+                  const next = !open;
+                  if (next) requestAnimationFrame(() => typeInputRef.current?.focus());
+                  else setTypeText("");
+                  return next;
+                });
+              }}
+            >
+              Type…
+            </Button>
+            <Button size="sm" variant="ghost" className="shrink-0 touch-target" onClick={() => void handlePasteButton()}>
+              Paste
+            </Button>
+            {TOOLBAR_CHORDS.map((c) => (
+              <Button
+                key={c.label}
+                size="sm"
+                variant="ghost"
+                aria-label={c.ariaLabel}
+                className="shrink-0 touch-target"
+                {...keepKeyboardFocus}
+                onClick={() => {
+                  sendInput({ t: "key", code: c.code, key: c.key, down: true, mods: c.mods });
+                  sendInput({ t: "key", code: c.code, key: c.key, down: false, mods: c.mods });
+                }}
+              >
+                {c.label}
+              </Button>
+            ))}
+            <Button
+              size="sm"
+              variant={dragMode ? "secondary" : "ghost"}
+              aria-pressed={dragMode}
+              className="shrink-0 touch-target"
+              {...keepKeyboardFocus}
+              onClick={() => {
+                setDragMode((v) => !v);
+                setRightClickNext(false);
+              }}
+            >
+              Drag
+            </Button>
+            <Button
+              size="sm"
+              variant={rightClickNext ? "secondary" : "ghost"}
+              aria-pressed={rightClickNext}
+              className="shrink-0 touch-target"
+              {...keepKeyboardFocus}
+              onClick={() => {
+                setRightClickNext((v) => !v);
+                setDragMode(false);
+              }}
+            >
+              Right-click
+            </Button>
+            {expanded && canInspectScreen && (
+              <>
+                <Button size="sm" variant="ghost" className="shrink-0 touch-target" aria-label="Zoom out" disabled={!zoomed} {...keepKeyboardFocus} onClick={() => applyZoomStep(-1)}>
+                  −
+                </Button>
+                <output aria-label="Screen zoom level" className="shrink-0 px-1 font-mono text-[11.5px] text-subtle">
+                  {Math.round(zoom.scale * 100)}%
+                </output>
+                <Button size="sm" variant="ghost" className="shrink-0 touch-target" aria-label="Zoom in" disabled={zoom.scale >= 3.99} {...keepKeyboardFocus} onClick={() => applyZoomStep(1)}>
+                  +
+                </Button>
+                {zoomed && (
+                  <Button size="sm" variant="ghost" className="shrink-0 touch-target" {...keepKeyboardFocus} onClick={() => setZoom(IDENTITY_TRANSFORM)}>
+                    Fit
+                  </Button>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {controlLostNotice && !isController && (
+          <div role="status" className="rounded-panel border border-line bg-surface p-2.5 text-[12px] text-ink">
+            {controlLostNotice}
+          </div>
+        )}
+
+        {canTakeControl && !isController && !otherController && (
           <Button
-            size="sm"
             variant="primary"
             loading={busy}
             onClick={() => void handleTakeControl({
               ...(currentOrigin ? { expectedOrigin: currentOrigin } : {}),
-              ...(session?.targetId ? { expectedTargetId: session.targetId } : {}),
+              ...(currentTargetId ? { expectedTargetId: currentTargetId } : {}),
             })}
           >
-            Confirm &amp; continue typing
+            Take control
           </Button>
-        </div>
-      )}
+        )}
 
-      {isController && !handbackOpen && (
-        <div className="flex flex-col gap-2">
-          <p className="m-0 text-[12px] text-subtle">
-            Your view is private — other viewers cannot see this stream while you have control.
-          </p>
-          <Button variant="primary" loading={busy} onClick={() => setHandbackOpen(true)}>
-            Give control back
-          </Button>
-        </div>
-      )}
-
-      {isController && handbackOpen && (
-        <div role="region" aria-label="Hand back browser control" className="flex flex-col gap-2.5 rounded-panel border border-line bg-surface p-3 text-[12.5px]">
-          <strong className="font-semibold text-ink">Confirm handback disclosure</strong>
-          <p className="m-0 text-subtle">
-            Returning control will share the current page (
-            {safeTitle && (
-              <>
-                <bdi className="break-words font-mono">{safeTitle}</bdi>
-                {" — "}
-              </>
-            )}
-            <bdi dir="ltr" className="break-all font-mono">{safeUrl ?? "current tab"}</bdi>
-            ) and a redacted screenshot (password, OTP and card inputs masked) with {botName} and its model provider.
-          </p>
-          <Input
-            placeholder="Optional note for the bot (e.g. Signed in)"
-            value={handbackNote}
-            maxLength={500}
-            onChange={(e) => setHandbackNote(e.target.value)}
-          />
-          <Checkbox checked={continueBot} onChange={(e) => setContinueBot(e.target.checked)} label={`Let ${botName} continue automatically`} />
-          <div className="flex gap-2">
-            <Button size="sm" variant="primary" loading={busy} onClick={() => void handleReturnControl()}>
-              Confirm &amp; give back
-            </Button>
-            <Button size="sm" variant="ghost" disabled={busy} onClick={() => setHandbackOpen(false)}>
-              Keep control
+        {isController && !handbackOpen && !expanded && (
+          <div className="flex flex-col gap-2">
+            <p className="m-0 text-[12px] text-subtle">
+              Your view is private — other viewers cannot see this stream while you have control.
+            </p>
+            <Button variant="primary" loading={busy} onClick={() => setHandbackOpen(true)}>
+              Give control back
             </Button>
           </div>
-        </div>
-      )}
+        )}
 
-      {lastDisclosure && (
-        <div role="status" className="rounded-panel border border-line bg-sunken p-2.5 text-[12px] text-subtle">
-          Handed back on <bdi dir="ltr" className="break-all font-mono text-ink">{stripBidi(lastDisclosure.url ?? lastDisclosure.origin ?? "page")}</bdi>
-          {lastDisclosure.redacted ? " (sensitive fields redacted)" : ""}.
-        </div>
-      )}
-    </section>
+        {lastDisclosure && (
+          <div role="status" className="rounded-panel border border-line bg-sunken p-2.5 text-[12px] text-subtle">
+            Handed back on <bdi dir="ltr" className="break-all font-mono text-ink">{stripBidi(lastDisclosure.url ?? lastDisclosure.origin ?? "page")}</bdi>
+            {lastDisclosure.redacted ? " (sensitive fields redacted)" : ""}.
+          </div>
+        )}
+      </section>
+    </dialog>
   );
 }

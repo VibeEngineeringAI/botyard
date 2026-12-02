@@ -1,11 +1,12 @@
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useMutation, usePrefetchInfiniteQuery, usePrefetchQuery, useQueryClient } from "@tanstack/react-query";
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Bot, Computer, Conversation } from "@botyard/core";
 import { mayMessage } from "@botyard/core/rules";
 import { api, errorMessage, ApiError } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
-import { humanSpan } from "../computers/model.ts";
+import { subscribeEvents } from "../../lib/events.ts";
+import { humanSpan, isRunning } from "../computers/model.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useNow } from "../computers/time.ts";
@@ -22,9 +23,12 @@ import {
   Menu,
   Pill,
   Skeleton,
+  StatusDot,
   StatusPill,
   useToast,
 } from "../../ui/index.ts";
+import { useControlLease } from "../browser/useControlLease.ts";
+import { useScreenSession } from "../browser/useScreenSession.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { archivedDivider, hasSavedFiles } from "../bots/archive.tsx";
 import { ArchivedBar, ArchivedGroupBar, DeletedGroupBar, groupClosedByDeletion } from "./ArchivedBar.tsx";
@@ -147,9 +151,13 @@ function Thread({
   botsLookup: BotsLookup;
 }) {
   const wide = useMediaQuery(BREAKPOINTS.wide);
+  const shell = useMediaQuery(BREAKPOINTS.shell);
   const navigate = useNavigate();
   const [panelOpen, setPanelOpen] = useState(false);
   const [panelTab, setPanelTab] = useState<SidePanelTab>("details");
+  const [selectedBrowserBotId, setSelectedBrowserBotId] = useState<string | undefined>(undefined);
+  const [autoExpandScreen, setAutoExpandScreen] = useState(false);
+  const [screenExpandRequestId, setScreenExpandRequestId] = useState(0);
   const [pendingConsent, setPendingConsent] = useState<{ expectedOrigin?: string; expectedTargetId?: string; autoTake?: boolean } | undefined>(undefined);
   const computers = useComputersByBot();
   const { chat, historyQuery, messages, pending, working, answering, assumed, busy, liveFinished, error, send, retry, stop, retrySend, discardSend, respondToApproval } = useConversationChat(conversation.id);
@@ -272,9 +280,60 @@ function Thread({
   }, [activeSessionBotEligible, toast, voice.active, voice.endCall, voiceEligible]);
   // `||`: a direct chat nobody named is stored with an empty title.
   const title = isGroup ? conversation.title || "Group chat" : directBot?.name || conversation.title || "Chat";
-  const groupBrowserBots = isGroup
-    ? members.filter((b) => !b.archived && b.computer.enabled && (b.computer.browser?.profile !== "bot" || mayManage(b.createdBy)))
-    : [];
+  const groupBrowserBots = useMemo(
+    () => (isGroup
+      ? members.filter((b) => !b.archived && b.computer.enabled && (b.computer.browser?.profile !== "bot" || mayManage(b.createdBy)))
+      : []),
+    [isGroup, mayManage, members],
+  );
+  const activeScreenBot = directBot && !directBot.archived && directBot.computer.enabled
+    ? directBot
+    : groupBrowserBots.find((b) => b.id === selectedBrowserBotId) ?? groupBrowserBots[0];
+  const activeScreenComputer = activeScreenBot ? computers.byBot.get(activeScreenBot.id) : undefined;
+  const screenQuery = useScreenSession(conversation.id, {
+    botId: activeScreenBot?.id,
+    enabled: Boolean(activeScreenBot && activeScreenComputer && isRunning(activeScreenComputer)),
+  });
+  const screenSession = screenQuery.data ?? null;
+  const isControllingScreen = Boolean(screenSession?.mode === "human-control" && screenSession.controller?.userId === me.id);
+  const screenViewMounted = Boolean(activeScreenBot && panelTab === "browser" && (wide || panelOpen));
+  // Subscribe to group screen.changed events to highlight whichever bot opened a browser,
+  // but NEVER switch away while the viewer is controlling a browser or already viewing the Browser tab.
+  useEffect(() => {
+    if (!isGroup || groupBrowserBots.length === 0) return;
+    return subscribeEvents((event) => {
+      if (event.type !== "screen.changed" || event.conversationId !== conversation.id) return;
+      if (event.mode === "idle" || isControllingScreen || screenViewMounted) return;
+      const match = groupBrowserBots.find((b) => computers.byBot.get(b.id)?.id === event.computerId);
+      if (match) setSelectedBrowserBotId(match.id);
+    });
+  }, [computers.byBot, conversation.id, groupBrowserBots, isControllingScreen, isGroup, screenViewMounted]);
+  const hasActiveScreen = Boolean(
+    activeScreenBot
+      && activeScreenComputer
+      && isRunning(activeScreenComputer)
+      && (screenSession?.mode === "bot-active" || screenSession?.mode === "human-control" || Boolean(screenSession?.url)),
+  );
+  // Keep heartbeats running at the thread level whenever a controlled ScreenView is not currently mounted
+  // (mobile drawer closed, or Details tab selected on mobile or desktop).
+  useControlLease(conversation.id, {
+    botId: activeScreenBot?.id,
+    active: isControllingScreen && !screenViewMounted,
+  });
+  const openBrowserScreen = useCallback(
+    (botId?: string, expandOnPhone = true) => {
+      if (botId) setSelectedBrowserBotId(botId);
+      setPanelTab("browser");
+      setPanelOpen(true);
+      if (expandOnPhone && !shell) {
+        setAutoExpandScreen(true);
+        setScreenExpandRequestId((n) => n + 1);
+      } else {
+        setAutoExpandScreen(false);
+      }
+    },
+    [shell],
+  );
   const canTakeControl = !readOnly && !archivedBot && !closedGroup && !groupArchived && (
     directBot
       ? (!directBot.computer.browser || directBot.computer.browser.profile !== "bot" || mayManage(directBot.createdBy))
@@ -283,14 +342,24 @@ function Thread({
   const takeoverAction = useMemo(
     () => ({
       canTakeControl,
-      openBrowserTakeover: (binding: { expectedOrigin?: string; expectedTargetId?: string }) => {
-        setPendingConsent({ ...binding, autoTake: true });
-        setPanelTab("browser");
-        setPanelOpen(true);
+      openBrowserTakeover: (binding: { expectedOrigin?: string; expectedTargetId?: string; botId?: string }) => {
+        // In a group chat, never bind another bot's consent if the requested bot isn't controllable by this viewer.
+        if (isGroup && binding.botId && !groupBrowserBots.some((b) => b.id === binding.botId)) {
+          toast.error("You don't have permission to control that bot's browser.");
+          return;
+        }
+        setPendingConsent({
+          expectedOrigin: binding.expectedOrigin,
+          expectedTargetId: binding.expectedTargetId,
+          autoTake: true,
+        });
+        openBrowserScreen(binding.botId, true);
       },
+      openBrowserScreen: (botId?: string) => openBrowserScreen(botId, true),
     }),
-    [canTakeControl],
+    [canTakeControl, groupBrowserBots, isGroup, openBrowserScreen, toast],
   );
+  const clearAutoExpand = useCallback(() => setAutoExpandScreen(false), []);
   const panel = directBot ? (
     <DirectPanel
       bot={directBot}
@@ -302,6 +371,9 @@ function Thread({
       canTakeControl={canTakeControl}
       pendingConsent={pendingConsent}
       onClearConsent={() => setPendingConsent(undefined)}
+      defaultScreenExpanded={autoExpandScreen}
+      onScreenExpandedConsumed={clearAutoExpand}
+      screenExpandRequestId={screenExpandRequestId}
     />
   ) : isGroup ? (
     <GroupPanel
@@ -311,9 +383,14 @@ function Thread({
       computersByBot={computers.byBot}
       activeTab={panelTab}
       onTabChange={setPanelTab}
+      selectedBotId={activeScreenBot?.id}
+      onSelectBotId={setSelectedBrowserBotId}
       canTakeControl={canTakeControl}
       pendingConsent={pendingConsent}
       onClearConsent={() => setPendingConsent(undefined)}
+      defaultScreenExpanded={autoExpandScreen}
+      onScreenExpandedConsumed={clearAutoExpand}
+      screenExpandRequestId={screenExpandRequestId}
     />
   ) : null;
 
@@ -404,7 +481,18 @@ function Thread({
           bot={directBot}
           computer={directComputer}
           canOpenPanel={!!panel && !wide}
-          onOpenPanel={() => setPanelOpen(true)}
+          onOpenPanel={() => {
+            setAutoExpandScreen(false);
+            setPanelOpen(true);
+          }}
+          liveScreen={
+            hasActiveScreen && !wide
+              ? {
+                controlling: isControllingScreen,
+                onOpen: () => openBrowserScreen(activeScreenBot?.id, true),
+              }
+              : undefined
+          }
           voiceControl={
             voiceEligible ? (
               <VoiceCallButton
@@ -539,6 +627,20 @@ function Thread({
           </FocusHandoffContext.Provider>
         )}
         <div className="mx-auto w-full max-w-[840px] shell:px-6 shell:pb-6">
+          {isControllingScreen && !screenViewMounted && (
+            <div
+              role="status"
+              className="flex items-center justify-between gap-2 border-t border-line bg-surface px-4 py-2 text-[12.5px] shell:mb-2 shell:rounded-panel shell:border"
+            >
+              <span className="flex min-w-0 items-center gap-2 font-medium text-ink">
+                <StatusDot className="text-accent" />
+                <span className="truncate">Controlling {activeScreenBot?.name ?? "bot"}&rsquo;s browser</span>
+              </span>
+              <Button size="sm" variant="primary" onClick={() => openBrowserScreen(activeScreenBot?.id, true)}>
+                Open screen
+              </Button>
+            </div>
+          )}
           {archivedBot ? (
             <ArchivedBar bot={archivedBot} hasFiles={hasSavedFiles(directComputer)} />
           ) : closedGroup ? (
@@ -638,7 +740,15 @@ function Thread({
         </aside>
       )}
       {panel && !wide && (
-        <Drawer open={panelOpen} onClose={() => setPanelOpen(false)} title={isGroup ? "Members" : `${title} details`}>
+        <Drawer
+          open={panelOpen}
+          onClose={() => {
+            setPanelOpen(false);
+            setAutoExpandScreen(false);
+          }}
+          title={isGroup ? "Members" : `${title} details`}
+          wide={panelTab === "browser"}
+        >
           {panel}
         </Drawer>
       )}
@@ -811,6 +921,7 @@ function ThreadHeader({
   computer,
   canOpenPanel,
   onOpenPanel,
+  liveScreen,
   voiceControl,
 }: {
   conversation: Conversation;
@@ -821,6 +932,8 @@ function ThreadHeader({
   /** True when the details panel is not shown inline and opens as a drawer. */
   canOpenPanel: boolean;
   onOpenPanel: () => void;
+  /** Shown on narrow viewports when a bot's computer has an active browser/screen. */
+  liveScreen?: { controlling: boolean; onOpen: () => void };
   voiceControl?: ReactNode;
 }) {
   const isGroup = conversation.kind === "group";
@@ -870,6 +983,18 @@ function ThreadHeader({
           <Icon.Archive size={13} strokeWidth={2} />
           Archived
         </Pill>
+      )}
+      {liveScreen && (
+        <button
+          type="button"
+          onClick={liveScreen.onOpen}
+          className="rounded-full"
+          aria-label={liveScreen.controlling ? "Open private browser control" : "Open live browser screen"}
+        >
+          <Pill tone={liveScreen.controlling ? "accent" : "ready"} dot className="h-8 shell:h-[22px]">
+            {liveScreen.controlling ? "Control" : "Screen"}
+          </Pill>
+        </button>
       )}
       {bot?.computer.enabled && !bot.archived &&
         (canOpenPanel ? (

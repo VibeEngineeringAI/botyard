@@ -5,7 +5,8 @@ import { str, type ToolView } from "./tools.ts";
 
 export interface TakeoverActionContextValue {
   canTakeControl: boolean;
-  openBrowserTakeover: (binding: { expectedOrigin?: string; expectedTargetId?: string }) => void;
+  openBrowserTakeover: (binding: { expectedOrigin?: string; expectedTargetId?: string; botId?: string }) => void;
+  openBrowserScreen?: (botId?: string) => void;
 }
 
 export const TakeoverActionContext = createContext<TakeoverActionContextValue>({
@@ -28,7 +29,7 @@ const REASON_LABELS: Record<string, string> = {
  * warns never to enter passwords in chat, discloses that handback screenshots go to the model
  * provider, and opens/focuses the docked ScreenView with origin/target consent binding.
  */
-export function TakeoverCard({ view, botName }: { view: ToolView; botName?: string }) {
+export function TakeoverCard({ view, botName, botId }: { view: ToolView; botName?: string; botId?: string }) {
   const { canTakeControl, openBrowserTakeover } = useContext(TakeoverActionContext);
   const out = (view.output && typeof view.output === "object" ? view.output : {}) as Record<string, unknown>;
   const reason = str(out.reason) ?? str(view.input.reason) ?? "other";
@@ -93,7 +94,7 @@ export function TakeoverCard({ view, botName }: { view: ToolView; botName?: stri
           <Button
             size="sm"
             variant="primary"
-            onClick={() => openBrowserTakeover({ expectedOrigin: rawOrigin, expectedTargetId: targetId })}
+            onClick={() => openBrowserTakeover({ expectedOrigin: rawOrigin, expectedTargetId: targetId, ...(botId ? { botId } : {}) })}
           >
             Take control
           </Button>

@@ -38,6 +38,9 @@ export function DirectPanel({
   canTakeControl = true,
   pendingConsent,
   onClearConsent,
+  defaultScreenExpanded = false,
+  onScreenExpandedConsumed,
+  screenExpandRequestId,
 }: {
   bot: Bot;
   computer?: Computer;
@@ -48,6 +51,9 @@ export function DirectPanel({
   canTakeControl?: boolean;
   pendingConsent?: { expectedOrigin?: string; expectedTargetId?: string; autoTake?: boolean };
   onClearConsent?: () => void;
+  defaultScreenExpanded?: boolean;
+  onScreenExpandedConsumed?: () => void;
+  screenExpandRequestId?: number;
 }) {
   const [localTab, setLocalTab] = useState<SidePanelTab>("details");
   const tab = activeTab ?? localTab;
@@ -89,6 +95,9 @@ export function DirectPanel({
                   canTakeControl={canTakeControl && !bot.archived}
                   pendingConsent={pendingConsent}
                   onClearConsent={onClearConsent}
+                  defaultExpanded={defaultScreenExpanded}
+                  onExpandedConsumed={onScreenExpandedConsumed}
+                  expandRequestId={screenExpandRequestId}
                 />
               </div>
             ),
@@ -359,9 +368,14 @@ export function GroupPanel({
   computersByBot,
   activeTab,
   onTabChange,
+  selectedBotId: controlledBotId,
+  onSelectBotId,
   canTakeControl = false,
   pendingConsent,
   onClearConsent,
+  defaultScreenExpanded = false,
+  onScreenExpandedConsumed,
+  screenExpandRequestId,
 }: {
   conversation: Conversation;
   bots: ReadonlyMap<string, Bot>;
@@ -370,9 +384,14 @@ export function GroupPanel({
   computersByBot: ReadonlyMap<string, Computer>;
   activeTab?: SidePanelTab;
   onTabChange?: (tab: SidePanelTab) => void;
+  selectedBotId?: string;
+  onSelectBotId?: (botId: string) => void;
   canTakeControl?: boolean;
   pendingConsent?: { expectedOrigin?: string; expectedTargetId?: string; autoTake?: boolean };
   onClearConsent?: () => void;
+  defaultScreenExpanded?: boolean;
+  onScreenExpandedConsumed?: () => void;
+  screenExpandRequestId?: number;
 }) {
   const { user, mayManage } = useViewer();
   const directory = useDirectory();
@@ -381,7 +400,12 @@ export function GroupPanel({
   const browserBots = members
     .map((m) => m.bot)
     .filter((b): b is Bot => Boolean(b?.computer.enabled) && (b!.computer.browser?.profile !== "bot" || mayManage(b!.createdBy)));
-  const [selectedBotId, setSelectedBotId] = useState<string | undefined>(browserBots[0]?.id);
+  const [internalBotId, setInternalBotId] = useState<string | undefined>(browserBots[0]?.id);
+  const selectedBotId = controlledBotId ?? internalBotId;
+  const setSelectedBotId = (id: string) => {
+    setInternalBotId(id);
+    onSelectBotId?.(id);
+  };
   const activeBrowserBot = browserBots.find((b) => b.id === selectedBotId) ?? browserBots[0];
   const [internalTab, setInternalTab] = useState<SidePanelTab>("details");
   const tab = activeTab ?? internalTab;
@@ -489,12 +513,16 @@ export function GroupPanel({
                   </label>
                 )}
                 <ScreenView
+                  key={activeBrowserBot.id}
                   conversationId={conversation.id}
                   botId={activeBrowserBot.id}
                   botName={activeBrowserBot.name}
                   canTakeControl={canTakeControl && !activeBrowserBot.archived}
                   pendingConsent={pendingConsent}
                   onClearConsent={onClearConsent}
+                  defaultExpanded={defaultScreenExpanded}
+                  onExpandedConsumed={onScreenExpandedConsumed}
+                  expandRequestId={screenExpandRequestId}
                 />
               </div>
             ),
