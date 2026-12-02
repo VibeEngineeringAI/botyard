@@ -1,7 +1,7 @@
 export const alpineBaseSha256 = "b7f5c84d35dbcb999a8b59e57928fc3411e5f153d7cbf8422dd8efee60da15af";
 export const chromiumPackagesURL = new URL("./alpine-chromium.packages", import.meta.url);
 export const chromiumInstalledSha256 = "c51b2c664a880f31cea0257b9ed21f2f14085b2e8419d605b60629ace929e8dc";
-export const chromiumArchiveSha256 = "ccf6e3c8fd0aed6e04a37f68e466658e6c8dcf8b221c0881a1e0fb79115ea4af";
+export const chromiumArchiveSha256 = "2056be4518507075ed43fd78e38fd7a4c9e4c03752b0165ed96ace8fc7769127";
 /**
  * The packages the builder installs into the read-only Alpine image, and the ones the boot
  * reconciler adds to a bot's own package database the first time its image offers them.
