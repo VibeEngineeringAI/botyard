@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotGlyph, ComputerSpec, INBOX_WORKSPACE, MemoryDocumentStore, keys, type Bot, Conversation, type Provider } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
+import { secretAad } from "../../lib/secret-rotation.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import { providersFor } from "./provider-store.ts";
 import botsModule from "./index.ts";
@@ -46,12 +47,12 @@ describe("providers", () => {
     const path = "providers/" + provider.id;
     async function stored() { return (await ctx.docs.get<Provider>(keys.workspace, keys.provider(provider.id)))!.data; }
     expect(JSON.stringify(await stored())).not.toContain(secret);
-    expect(ctx.secrets.decrypt((await stored()).apiKeyEnc!)).toBe(secret);
+    expect(ctx.secrets.decrypt((await stored()).apiKeyEnc!, { aad: secretAad.provider(provider.id) })).toBe(secret);
     expect(await call("GET", "providers")).toEqual({ items: [provider] });
     expect(await call("PATCH", path, { name: "Renamed" })).toEqual({ ...provider, name: "Renamed" });
-    expect(ctx.secrets.decrypt((await stored()).apiKeyEnc!)).toBe(secret);
+    expect(ctx.secrets.decrypt((await stored()).apiKeyEnc!, { aad: secretAad.provider(provider.id) })).toBe(secret);
     await call("PATCH", path, { apiKey: "replacement" });
-    expect(ctx.secrets.decrypt((await stored()).apiKeyEnc!)).toBe("replacement");
+    expect(ctx.secrets.decrypt((await stored()).apiKeyEnc!, { aad: secretAad.provider(provider.id) })).toBe("replacement");
     expect(await call("PATCH", path, { apiKey: null })).toMatchObject({ hasApiKey: false });
     expect(await stored()).not.toHaveProperty("apiKeyEnc");
     expect(await call("DELETE", path)).toEqual({ ok: true });
@@ -64,9 +65,9 @@ describe("providers", () => {
     const reader = await start(undefined, docs);
     const { id } = await writer.call("POST", "providers", { name: "Router", kind: "openrouter", apiKey: "first" }, 201);
     const cachedKey = async () => (await providersFor(reader.ctx)).get(id)?.apiKeyEnc;
-    expect(reader.ctx.secrets.decrypt((await cachedKey())!)).toBe("first");
+    expect(reader.ctx.secrets.decrypt((await cachedKey())!, { aad: secretAad.provider(id) })).toBe("first");
     await writer.call("PATCH", "providers/" + id, { apiKey: "second" });
-    await vi.waitFor(async () => expect(reader.ctx.secrets.decrypt((await cachedKey())!)).toBe("second"), { timeout: 3000 });
+    await vi.waitFor(async () => expect(reader.ctx.secrets.decrypt((await cachedKey())!, { aad: secretAad.provider(id) })).toBe("second"), { timeout: 3000 });
     await writer.call("DELETE", "providers/" + id);
     await vi.waitFor(async () => expect(await cachedKey()).toBeUndefined(), { timeout: 3000 });
   });
@@ -327,7 +328,7 @@ describe("first run", () => {
     expect((await a.call("GET", "providers")).items).toHaveLength(keyed ? 2 : 1);
     if (keyed) {
       const doc = await docs.get<Provider>(keys.workspace, keys.provider("prv_openrouter"));
-      expect(a.ctx.secrets.decrypt(doc!.data.apiKeyEnc!)).toBe(secret);
+      expect(a.ctx.secrets.decrypt(doc!.data.apiKeyEnc!, { aad: secretAad.provider("prv_openrouter") })).toBe(secret);
       expect(JSON.stringify(before)).not.toContain(secret);
     }
     const convs = (await docs.query<Conversation>(keys.workspace, { prefix: keys.conversation("") })).items.map(d => d.data);

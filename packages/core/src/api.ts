@@ -24,6 +24,10 @@
  *   GET    /api/features                             -> WorkspaceFeatures
  *   GET    /api/settings                             -> SettingsView                      [admin]
  *   POST   /api/settings/storage/test                -> StorageTestResult                 [admin]
+ *   GET    /api/settings/secrets/status              -> SecretInventory                   [admin]
+ *   POST   /api/settings/secrets/rotate              -> SecretRotationReport              [admin]
+ *   GET    /api/metrics                              -> text/plain Prometheus exposition  [admin]
+ *   GET    /api/audit                                -> { items: AuditEvent[] }           [admin]
  *   GET    /api/events                               -> text/event-stream of WorkspaceEvent (`data: <json>`); named events `ready`, `ping`,
  *                                                       and `signed-out` (the session ended: sign in again, do not reconnect)
  *

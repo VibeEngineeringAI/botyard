@@ -4,6 +4,8 @@
 {{- $runnerSecret := include "botyard.runnerSecretName" . }}
 {{- $updateType := dig "updateStrategy" "type" "OnDelete" $r }}
 {{- $preStop := int ($r.preStopSleepSeconds | default 0) }}
+{{- $otel := dig "otel" (dict) (.Values.observability | default dict) }}
+{{- $otelRunnerOn := and $otel.enabled (ne (toString $otel.runnerEnabled) "false") }}
 {{- /* The runner serves /healthz/live and /healthz/ready, not the API's /api/health/* routes.
      The defaults are repeated so an upgrade with --reuse-values still renders the right paths. */}}
 {{- $probes := $r.probes | default dict }}
@@ -51,10 +53,14 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       annotations:
-        # Only the runner's own ConfigMap and token: API-only changes never roll the runners.
+        # Only the runner's own ConfigMap and Secret: API-only changes never roll the runners.
         checksum/env: {{ include (print $.Template.BasePath "/runner-configmap.yaml") . | sha256sum }}
         {{- if not $r.existingSecret }}
+        {{- if and $otelRunnerOn $otel.headers (not $otel.existingSecret) }}
+        checksum/secret: {{ printf "%s\n%s" ($r.token | default "") $otel.headers | sha256sum }}
+        {{- else }}
         checksum/secret: {{ $r.token | default "" | sha256sum }}
+        {{- end }}
         {{- end }}
         {{- with $r.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -106,6 +112,14 @@ spec:
                 secretKeyRef:
                   name: {{ $runnerSecret }}
                   key: runner-token
+            {{- if $otelRunnerOn }}
+            - name: OTEL_EXPORTER_OTLP_HEADERS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $otel.existingSecret | default $runnerSecret }}
+                  key: otel-otlp-headers
+                  optional: true
+            {{- end }}
             {{- with $r.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

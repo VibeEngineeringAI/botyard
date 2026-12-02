@@ -817,6 +817,6 @@ export interface EventBus {
 }
 
 export interface Secrets {
-  encrypt(plain: string): string;
-  decrypt(encrypted: string): string;
+  encrypt(plain: string, options?: { aad?: string }): string;
+  decrypt(encrypted: string, options?: { aad?: string; allowUnbound?: boolean }): string;
 }

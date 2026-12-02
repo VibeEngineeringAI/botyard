@@ -2,6 +2,7 @@ import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { keys, newId, type NotificationChannel, type PublicNotificationChannel, type Viewer } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
+import { secretAad } from "../../lib/secret-rotation.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import { ToolServerGuard } from "../marketplace/toolservers.ts";
 import queueModule from "../queue/index.ts";
@@ -398,7 +399,7 @@ describe("web push on phones: expired subscriptions, repeat enables, urgency and
     expect(listed).toHaveLength(20);
     expect(listed.filter((ch) => ch.kind === "web-push").map((ch) => ch.id)).toEqual([created.id]);
     const stored = await ctx.docs.get<NotificationChannel>(keys.notifications(alice.userId), keys.notificationChannel(created.id));
-    expect(JSON.parse(ctx.secrets.decrypt(stored!.data.pushSubscriptionEnc!))).toEqual(renewed);
+    expect(JSON.parse(ctx.secrets.decrypt(stored!.data.pushSubscriptionEnc!, { aad: secretAad.notificationPush(alice.userId, created.id) }))).toEqual(renewed);
 
     // A different device is a new channel, which the cap still refuses.
     const other = await enable(subscription("https://push.example.test/send/other-device"));
@@ -461,14 +462,14 @@ describe("web push on phones: expired subscriptions, repeat enables, urgency and
     const renewed = subscription(endpoint);
     expect((await call(alice, "PATCH", `/channels/${created.id}`, { pushSubscription: renewed })).status).toBe(200);
     const stored = await ctx.docs.get<NotificationChannel>(keys.notifications(alice.userId), keys.notificationChannel(created.id));
-    expect(JSON.parse(ctx.secrets.decrypt(stored!.data.pushSubscriptionEnc!))).toEqual(renewed);
+    expect(JSON.parse(ctx.secrets.decrypt(stored!.data.pushSubscriptionEnc!, { aad: secretAad.notificationPush(alice.userId, created.id) }))).toEqual(renewed);
 
     const moved = await call(alice, "PATCH", `/channels/${created.id}`, {
       pushSubscription: subscription("https://push.example.test/send/elsewhere"),
     });
     expect(moved.status).toBe(409);
     expect(((await moved.json()) as { error: { code: string } }).error.code).toBe("push_endpoint_changed");
-    expect(JSON.parse(ctx.secrets.decrypt((await ctx.docs.get<NotificationChannel>(stored!.pk, stored!.sk))!.data.pushSubscriptionEnc!))).toEqual(renewed);
+    expect(JSON.parse(ctx.secrets.decrypt((await ctx.docs.get<NotificationChannel>(stored!.pk, stored!.sk))!.data.pushSubscriptionEnc!, { aad: secretAad.notificationPush(alice.userId, created.id) }))).toEqual(renewed);
     expect(await channels()).toHaveLength(1);
   });
 
@@ -496,7 +497,7 @@ describe("web push on phones: expired subscriptions, repeat enables, urgency and
     const again = await enable(sub);
     expect(again.status).toBe(200);
     expect(((await again.json()) as PublicNotificationChannel).id).toBe(created.id);
-    expect(JSON.parse(ctx.secrets.decrypt((await ctx.docs.get<NotificationChannel>(pk, sk))!.data.pushSubscriptionEnc!))).toEqual(sub);
+    expect(JSON.parse(ctx.secrets.decrypt((await ctx.docs.get<NotificationChannel>(pk, sk))!.data.pushSubscriptionEnc!, { aad: secretAad.notificationPush(alice.userId, created.id) }))).toEqual(sub);
     expect(await channels()).toHaveLength(1);
   });
 

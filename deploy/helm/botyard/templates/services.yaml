@@ -1,4 +1,5 @@
 {{- $fullname := include "botyard.fullname" . }}
+{{- $metrics := dig "metrics" (dict) (.Values.observability | default dict) }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -15,6 +16,12 @@ spec:
     - name: http
       port: 8787
       targetPort: http
+    {{- if $metrics.enabled }}
+    # Dedicated internal Prometheus scrape port (never exposed via the web Service or Ingress).
+    - name: metrics
+      port: {{ $metrics.port | default 9090 }}
+      targetPort: metrics
+    {{- end }}
 ---
 # The one address to expose: the web client, with /api and /hooks proxied to the server.
 apiVersion: v1

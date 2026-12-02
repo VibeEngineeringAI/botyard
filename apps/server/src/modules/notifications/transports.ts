@@ -17,6 +17,7 @@ import { connect as netConnect, type Socket } from "node:net";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import type { NotificationChannel, NotificationWebhookFormat, PendingActionNotification } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
+import { secretAad } from "../../lib/secret-rotation.ts";
 import { ToolServerGuard, ToolServerRefused, toolServerFetch } from "../marketplace/toolservers.ts";
 import { encryptWebPushPayload, getOrCreateVapidKeys, vapidAuthHeader } from "./vapid.ts";
 
@@ -211,7 +212,7 @@ export async function sendWebhookChannel(
   deps: SendDeps = {},
 ): Promise<void> {
   if (!channel.urlEnc) throw new Error("This notification channel has no destination URL configured.");
-  const url = ctx.secrets.decrypt(channel.urlEnc);
+  const url = ctx.secrets.decrypt(channel.urlEnc, { aad: secretAad.notificationUrl(channel.userId, channel.id), allowUnbound: true });
   if (!deps.fetch) {
     const problem = await notificationUrlProblem(ctx, url, deps.guard);
     if (problem) throw new Error(problem);
@@ -225,7 +226,7 @@ export async function sendWebhookChannel(
     ...formatted.extraHeaders,
   };
   if (channel.secretEnc) {
-    const secret = ctx.secrets.decrypt(channel.secretEnc);
+    const secret = ctx.secrets.decrypt(channel.secretEnc, { aad: secretAad.notificationSecret(channel.userId, channel.id), allowUnbound: true });
     if (format === "ntfy") {
       headers.Authorization = `Bearer ${secret}`;
     } else if (format === "generic") {
@@ -247,7 +248,9 @@ export async function sendWebPushChannel(
   deps: SendDeps = {},
 ): Promise<void> {
   if (!channel.pushSubscriptionEnc) throw new Error("This push channel has no subscription configured.");
-  const sub = JSON.parse(ctx.secrets.decrypt(channel.pushSubscriptionEnc)) as {
+  const sub = JSON.parse(
+    ctx.secrets.decrypt(channel.pushSubscriptionEnc, { aad: secretAad.notificationPush(channel.userId, channel.id), allowUnbound: true }),
+  ) as {
     endpoint: string;
     keys: { p256dh: string; auth: string };
   };

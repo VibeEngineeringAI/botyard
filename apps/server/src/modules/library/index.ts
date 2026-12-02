@@ -150,7 +150,7 @@ export function createLibraryModule(options: LibraryOptions = {}): ServerModule 
 
       // Public (app.ts): the token is the only authority, and it never appears in a log line.
       app.get("/api/library/download/:token", async (c) => {
-        const link = readLinkToken(ctx.config.secretKey, c.req.param("token"), ctx.now());
+        const link = readLinkToken(ctx.secrets, c.req.param("token"), ctx.now());
         if (!link) throw new HttpError(404, "not_found", "This download link is not valid or has expired. Get a new one from the Library.");
         const file = await store.get(link.ownerId, link.fileId);
         if (!file) throw new HttpError(404, "not_found", "This file is no longer in the Library.");
@@ -160,7 +160,7 @@ export function createLibraryModule(options: LibraryOptions = {}): ServerModule 
       app.post("/api/library/:id/link", async (c) => {
         const file = await store.required(viewerOf(c).userId, c.req.param("id"));
         const expiresAt = ctx.now() + LINK_MS;
-        const token = linkToken(ctx.config.secretKey, file.ownerId, file.id, expiresAt);
+        const token = linkToken(ctx.secrets, file.ownerId, file.id, expiresAt);
         return c.json({ url: `${ctx.config.publicUrl}/api/library/download/${token}`, expiresAt } satisfies LibraryLink);
       });
 

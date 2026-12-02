@@ -173,6 +173,52 @@ so keys added to this chart since the release was installed get their defaults.
 {{- if ne $docs "sqlite" -}}{{- fail "backup.enabled backs up the SQLite file; with another documents driver use that service's own backups" -}}{{- end -}}
 {{- if not .Values.backup.s3.bucket -}}{{- fail "backup.s3.bucket is required when backup.enabled is true" -}}{{- end -}}
 {{- end -}}
+{{- $obs := .Values.observability | default dict -}}
+{{- $log := $obs.logging | default dict -}}
+{{- $logFormat := toString ($log.format | default "json") -}}
+{{- if not (has $logFormat (list "json" "pretty")) -}}
+{{- fail (printf "observability.logging.format %q is not one of json, pretty" $logFormat) -}}
+{{- end -}}
+{{- $logLevel := toString ($log.level | default "info") -}}
+{{- if not (has $logLevel (list "debug" "info" "warn" "error")) -}}
+{{- fail (printf "observability.logging.level %q is not one of debug, info, warn, error" $logLevel) -}}
+{{- end -}}
+{{- $audit := $obs.audit | default dict -}}
+{{- $retention := $audit.retentionDays -}}
+{{- if not (kindIs "invalid" $retention) -}}
+{{- if not (regexMatch "^-?[0-9]+$" (toString $retention)) -}}
+{{- fail (printf "observability.audit.retentionDays must be a whole number of days from 1 to 3650 (got %v)" $retention) -}}
+{{- end -}}
+{{- if or (lt (int64 $retention) 1) (gt (int64 $retention) 3650) -}}
+{{- fail (printf "observability.audit.retentionDays must be from 1 to 3650 (got %v)" $retention) -}}
+{{- end -}}
+{{- end -}}
+{{- $metrics := $obs.metrics | default dict -}}
+{{- $sm := $metrics.serviceMonitor | default dict -}}
+{{- if and $sm.enabled (not $metrics.enabled) -}}
+{{- fail "observability.metrics.serviceMonitor.enabled requires observability.metrics.enabled to be true" -}}
+{{- end -}}
+{{- if $metrics.enabled -}}
+{{- $mport := $metrics.port | default 9090 -}}
+{{- if not (regexMatch "^[0-9]+$" (toString $mport)) -}}
+{{- fail (printf "observability.metrics.port must be a TCP port from 1 to 65535 (got %v)" $mport) -}}
+{{- end -}}
+{{- if or (lt (int64 $mport) 1) (gt (int64 $mport) 65535) (eq (int64 $mport) 8787) -}}
+{{- fail (printf "observability.metrics.port must be from 1 to 65535 and different from 8787 (got %v)" $mport) -}}
+{{- end -}}
+{{- end -}}
+{{- $otel := $obs.otel | default dict -}}
+{{- if $otel.enabled -}}
+{{- if not (or $otel.endpoint $otel.tracesEndpoint $otel.metricsEndpoint) -}}
+{{- fail "observability.otel.enabled requires at least one of observability.otel.endpoint, tracesEndpoint or metricsEndpoint" -}}
+{{- end -}}
+{{- end -}}
+{{- if not (or (kindIs "invalid" $otel.tracesSamplerArg) (eq (toString $otel.tracesSamplerArg) "")) -}}
+{{- $sampler := toString $otel.tracesSamplerArg -}}
+{{- if not (regexMatch "^(0(\\.[0-9]+)?|1(\\.0+)?)$" $sampler) -}}
+{{- fail (printf "observability.otel.tracesSamplerArg must be a number from 0.0 to 1.0 (got %v)" $otel.tracesSamplerArg) -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -235,7 +281,8 @@ value would restart the pod on every render.
 */}}
 {{- define "botyard.secretInputsChecksum" -}}
 {{- $s3 := .Values.storage.objects.s3 -}}
-{{- dict "secretKey" .Values.auth.secretKey "adminPassword" .Values.auth.adminPassword "apiToken" .Values.auth.apiToken "oidc" .Values.auth.oidc.clientSecret "s3id" $s3.accessKeyId "s3key" $s3.secretAccessKey "cosmos" .Values.storage.documents.cosmos.key "azure" .Values.storage.objects.azureBlob.connectionString "runner" .Values.runner.token | toJson | sha256sum -}}
+{{- $otel := dig "otel" (dict) (.Values.observability | default dict) -}}
+{{- dict "secretKey" .Values.auth.secretKey "secretKeys" (.Values.auth.secretKeys | default "") "secretKeyPrevious" (.Values.auth.secretKeyPrevious | default "") "adminPassword" .Values.auth.adminPassword "apiToken" .Values.auth.apiToken "oidc" .Values.auth.oidc.clientSecret "otelHeaders" ($otel.headers | default "") "s3id" $s3.accessKeyId "s3key" $s3.secretAccessKey "cosmos" .Values.storage.documents.cosmos.key "azure" .Values.storage.objects.azureBlob.connectionString "runner" .Values.runner.token | toJson | sha256sum -}}
 {{- end -}}
 
 {{/*
@@ -348,6 +395,38 @@ BOTYARD_LANDLOCK_MODE: {{ $mode | quote }}
 {{- end -}}
 {{- end -}}
 
+{{/* Structured logging settings shared by the server and runner ConfigMaps. */}}
+{{- define "botyard.loggingEnv" -}}
+{{- $log := dig "logging" (dict) (.Values.observability | default dict) -}}
+BOTYARD_LOG_FORMAT: {{ $log.format | default "json" | quote }}
+BOTYARD_LOG_LEVEL: {{ $log.level | default "info" | quote }}
+{{- end -}}
+
+{{/*
+Non-secret OpenTelemetry OTLP settings for server and runner ConfigMaps.
+OTEL_EXPORTER_OTLP_HEADERS is sensitive and is NEVER placed in a ConfigMap; it is wired via Secret.
+Takes (dict "ctx" . "serviceName" "...").
+*/}}
+{{- define "botyard.otelEnv" -}}
+{{- $otel := dig "otel" (dict) (.ctx.Values.observability | default dict) -}}
+OTEL_SERVICE_NAME: {{ .serviceName | quote }}
+{{- with $otel.endpoint }}
+OTEL_EXPORTER_OTLP_ENDPOINT: {{ . | quote }}
+{{- end }}
+{{- with $otel.tracesEndpoint }}
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: {{ . | quote }}
+{{- end }}
+{{- with $otel.metricsEndpoint }}
+OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: {{ . | quote }}
+{{- end }}
+{{- with $otel.resourceAttributes }}
+OTEL_RESOURCE_ATTRIBUTES: {{ . | quote }}
+{{- end }}
+{{- if not (or (kindIs "invalid" $otel.tracesSamplerArg) (eq (toString $otel.tracesSamplerArg) "")) }}
+OTEL_TRACES_SAMPLER_ARG: {{ $otel.tracesSamplerArg | toString | quote }}
+{{- end }}
+{{- end -}}
+
 {{/* Computer limits shared by the server and runner ConfigMaps. */}}
 {{- define "botyard.computersEnv" -}}
 BOTYARD_COMPUTERS: {{ .Values.computers.provider | quote }}
@@ -389,6 +468,12 @@ Deployment's checksum see the same key even when a new one is generated.
 {{/* The stringData of the chart's Secret. */}}
 {{- define "botyard.secretData" -}}
 secret-key: {{ include "botyard.secretKey" . | quote }}
+{{- with .Values.auth.secretKeys }}
+secret-keys: {{ . | quote }}
+{{- end }}
+{{- with .Values.auth.secretKeyPrevious }}
+secret-key-previous: {{ . | quote }}
+{{- end }}
 {{- with .Values.auth.adminPassword }}
 admin-password: {{ . | quote }}
 {{- end }}
@@ -397,6 +482,10 @@ api-token: {{ . | quote }}
 {{- end }}
 {{- with .Values.auth.oidc.clientSecret }}
 oidc-client-secret: {{ . | quote }}
+{{- end }}
+{{- $otel := dig "otel" (dict) (.Values.observability | default dict) }}
+{{- if and $otel.headers (not $otel.existingSecret) }}
+otel-otlp-headers: {{ $otel.headers | quote }}
 {{- end }}
 {{- with .Values.storage.objects.s3.accessKeyId }}
 aws-access-key-id: {{ . | quote }}

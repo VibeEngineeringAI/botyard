@@ -3,6 +3,7 @@ import type { Server } from "node:http";
 import { createApp } from "./app.ts";
 import { LIBRARY_UPLOAD_PATH } from "./modules/library/index.ts";
 import { HEADERS_TIMEOUT_MS, requestDeadline } from "./lib/request-deadline.ts";
+import { startMetricsServer } from "./lib/telemetry.ts";
 import { startRunner } from "./modules/coordinator/runner-server.ts";
 
 /**
@@ -28,6 +29,12 @@ async function main(): Promise<void> {
 
   const timeoutMs = shutdownTimeoutMs(process.env);
   const { app, ctx, shutdown } = await createApp();
+  const metricsServer = await startMetricsServer({
+    telemetry: ctx.telemetry,
+    log: ctx.log,
+    ...(process.env.BOTYARD_METRICS_HOST ? { host: process.env.BOTYARD_METRICS_HOST } : {}),
+  });
+  if (metricsServer) ctx.onShutdown(() => metricsServer.close(), "drain");
 
   // Every process role shares the shutdown path below.
   // requestTimeout 0 would also turn off Node's deadline for request headers; keep that one.

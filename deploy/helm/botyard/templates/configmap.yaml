@@ -134,3 +134,16 @@ data:
   {{- end }}
   {{- end }}
   {{- include "botyard.objectsEnv" . | nindent 2 }}
+  {{- include "botyard.loggingEnv" . | nindent 2 }}
+  {{- $obs := .Values.observability | default dict }}
+  {{- $audit := $obs.audit | default dict }}
+  BOTYARD_AUDIT_RETENTION_DAYS: {{ $audit.retentionDays | default 90 | quote }}
+  {{- $metrics := $obs.metrics | default dict }}
+  {{- if $metrics.enabled }}
+  BOTYARD_METRICS_PORT: {{ $metrics.port | default 9090 | quote }}
+  BOTYARD_METRICS_HOST: {{ $metrics.host | default "0.0.0.0" | quote }}
+  {{- end }}
+  {{- $otel := $obs.otel | default dict }}
+  {{- if $otel.enabled }}
+  {{- include "botyard.otelEnv" (dict "ctx" . "serviceName" ($otel.serviceName | default "botyard-server")) | nindent 2 }}
+  {{- end }}

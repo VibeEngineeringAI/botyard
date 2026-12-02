@@ -1,6 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { WebhookEndpoint } from "@botyard/core";
 import { type AppContext, HttpError } from "../../context.ts";
+import { secretAad } from "../../lib/secret-rotation.ts";
 
 const limit = 1024 * 1024;
 export const hash = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex");
@@ -35,7 +36,7 @@ export function verify(ctx: AppContext, endpoint: WebhookEndpoint, headers: Head
   if (scheme === "none") return;
   const invalid = () => new HttpError(401, "invalid_signature", "The webhook signature is missing or invalid.");
   if (!endpoint.secretEnc) throw invalid();
-  const mac = createHmac("sha256", ctx.secrets.decrypt(endpoint.secretEnc));
+  const mac = createHmac("sha256", ctx.secrets.decrypt(endpoint.secretEnc, { aad: secretAad.webhook(endpoint.id), allowUnbound: true }));
   let candidates: string[];
   if (scheme === "stripe") {
     const fields = (headers.get("stripe-signature") ?? "").split(",").map((field) => field.trim());

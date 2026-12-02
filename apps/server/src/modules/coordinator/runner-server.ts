@@ -13,7 +13,9 @@ import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { BrowserInputEventSchema, BrowserProfileScope, ComputerSpec, CoordinatorError, type BrowserAction, type BrowserFence, type BrowserObservation, type GuestProcess } from "@botyard/core";
 import { HttpError } from "../../context.ts";
+import { createLogger } from "../../lib/logger.ts";
 import { HEADERS_TIMEOUT_MS, requestDeadline } from "../../lib/request-deadline.ts";
+import { createTelemetry, observabilityMiddleware } from "../../lib/telemetry.ts";
 import { requireChromiumImage } from "./alpine-image.ts";
 import { BrowserDriver, BrowserDriverError } from "./browser.ts";
 import { MiB } from "./disk.ts";
@@ -1990,11 +1992,22 @@ export async function startRunner(
   env: Record<string, string | undefined> = process.env,
   options: StartRunnerOptions = {},
 ): Promise<StartedRunner> {
-  const log = options.log ?? defaultLog;
+  const hostId = env.BOTYARD_HOST_ID?.trim() || `runner_${randomBytes(4).toString("hex")}`;
   const token = env.BOTYARD_RUNNER_TOKEN?.trim();
   if (!token) {
     throw new Error("BOTYARD_RUNNER_TOKEN is required when BOTYARD_ROLE=runner.");
   }
+  const runnerLogger = createLogger({
+    env,
+    hostId,
+    service: env.OTEL_SERVICE_NAME || "botyard-runner",
+    getActiveSecrets: () => [token],
+  });
+  const log = options.log ?? runnerLogger;
+  const telemetry = createTelemetry({
+    env: { ...env, OTEL_SERVICE_NAME: env.OTEL_SERVICE_NAME || "botyard-runner" },
+    log: runnerLogger,
+  });
 
   const rawPort = env.BOTYARD_PORT;
   const port = rawPort === undefined || rawPort === "" ? DEFAULT_RUNNER_PORT : Number(rawPort);
@@ -2002,7 +2015,6 @@ export async function startRunner(
     throw new Error(`BOTYARD_PORT must be an integer between 0 and 65535, not "${rawPort}".`);
   }
 
-  const hostId = env.BOTYARD_HOST_ID?.trim() || `runner_${randomBytes(4).toString("hex")}`;
   const dataDir = env.BOTYARD_DATA_DIR?.trim() || ".data";
   const maxConcurrent = parsePositiveInt(env.BOTYARD_COMPUTER_MAX_CONCURRENT, "BOTYARD_COMPUTER_MAX_CONCURRENT");
   const shutdownTimeoutMs = parsePositiveInt(env.BOTYARD_SHUTDOWN_TIMEOUT_MS, "BOTYARD_SHUTDOWN_TIMEOUT_MS") ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
@@ -2049,12 +2061,15 @@ export async function startRunner(
     detachGraceMs,
     log,
   });
+  const instrumentedApp = new Hono();
+  instrumentedApp.use("*", observabilityMiddleware({ logger: runnerLogger, telemetry, logRequests: true }));
+  instrumentedApp.route("/", runner.app);
 
   let actualPort = port;
   const server: ServerType = await new Promise<ServerType>((resolveServer, rejectServer) => {
     // Disk and file transfers to and from the API server may run for longer than Node's 5-minute request
     // deadline; it is put back on every other route by requestDeadline below.
-    const instance = serve({ fetch: runner.app.fetch, port, serverOptions: { requestTimeout: 0, headersTimeout: HEADERS_TIMEOUT_MS } }, (info) => {
+    const instance = serve({ fetch: instrumentedApp.fetch, port, serverOptions: { requestTimeout: 0, headersTimeout: HEADERS_TIMEOUT_MS } }, (info) => {
       actualPort = info.port;
       log("runner", `Botyard runner listening on http://localhost:${info.port}`, {
         hostId,
@@ -2084,6 +2099,7 @@ export async function startRunner(
   async function close(): Promise<void> {
     const listenerClosed = stopListening();
     await runner.shutdown();
+    await telemetry.shutdown();
     if ("closeAllConnections" in server) server.closeAllConnections();
     await listenerClosed;
   }

@@ -132,8 +132,7 @@ export class MemoryStore implements MemoryService {
   }
 
   private serverSecrets(): string[] {
-    const out: string[] = [];
-    if (this.ctx.config.secretKey) out.push(this.ctx.config.secretKey);
+    const out = [...this.ctx.secrets.allRawKeys()];
     if (this.ctx.config.apiToken) out.push(this.ctx.config.apiToken);
     return out;
   }

@@ -20,6 +20,7 @@ import { z } from "zod";
 import { ConditionFailedError, InstallInput, MAX_TRANSACT_OPS, keys, mayManage, newId, type Bot, type Doc, type Install, type MarketplaceItem, type PublicInstall, type TransactOp, type Viewer } from "@botyard/core";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
+import { secretAad } from "../../lib/secret-rotation.ts";
 import { AuthoredAssignments, assignerOf, BOT_SKILL_SOURCE, isAuthored, REVISION_KEY, type AuthoredInstall } from "./authored.ts";
 import type { Catalog } from "./catalog.ts";
 import { materialize, readSnapshot, removeMaterialized } from "./installed.ts";
@@ -534,14 +535,19 @@ export class InstallService {
       if (!declared.has(name)) continue;
       // An empty value clears a stored secret.
       if (value === "") delete secretsEnc[name];
-      else secretsEnc[name] = this.ctx.secrets.encrypt(value);
+      else secretsEnc[name] = this.ctx.secrets.encrypt(value, { aad: secretAad.install(item.id, name) });
     }
     const missing = item.secrets.filter((secret) => secret.required && !secretsEnc[secret.name]);
     if (missing.length) {
       throw new HttpError(400, "secret_required", `${item.name} needs ${missing.map((secret) => `${secret.label} (${secret.name})`).join(", ")}.`);
     }
     if (item.mcp?.transport === "http") {
-      const values = Object.fromEntries(Object.entries(secretsEnc).map(([key, encrypted]) => [key, this.ctx.secrets.decrypt(encrypted)]));
+      const values = Object.fromEntries(
+        Object.entries(secretsEnc).map(([key, encrypted]) => [
+          key,
+          this.ctx.secrets.decrypt(encrypted, { aad: secretAad.install(item.id, key), allowUnbound: true }),
+        ]),
+      );
       const expanded = expandSpec(item.mcp, values);
       if (expanded.transport === "http") {
         try {

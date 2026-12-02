@@ -1010,14 +1010,19 @@ export class ChatEngine {
           if (part.state !== "approval-responded" || !approval?.approved) return part;
           const name = mcpName(part);
           if (name) {
-            if (!part.botyardMcpBinding || part.botyardMcpBinding !== connectedMcp.bindings.get(name)) {
+            const bindingOk =
+              typeof part.botyardMcpBinding === "string" &&
+              (connectedMcp.verifyBinding
+                ? connectedMcp.verifyBinding(name, part.botyardMcpBinding)
+                : part.botyardMcpBinding === connectedMcp.bindings.get(name));
+            if (!bindingOk) {
               return { ...part, approval: { ...approval, approved: false, reason: "The installed MCP tool changed after approval was requested." } };
             }
           }
           const toolName = extractToolName(part);
           if (toolName && typeof part.toolCallId === "string" && part.botyardApprovalPin !== undefined) {
             const validPin = verifyApprovalPin(
-              ctx.config.secretKey,
+              ctx.secrets,
               {
                 source: contSource,
                 generation: contGeneration,
@@ -1370,7 +1375,7 @@ export class ChatEngine {
             if (!toolName || typeof part.toolCallId !== "string") return part;
             const approval = part.approval as { id?: string } | undefined;
             const approvalId = typeof approval?.id === "string" ? approval.id : part.toolCallId;
-            const pin = computeApprovalPin(ctx.config.secretKey, {
+            const pin = computeApprovalPin(ctx.secrets, {
               source,
               generation: nextGeneration,
               expiresAt: expiresAt ?? null,
@@ -1534,7 +1539,7 @@ export class ChatEngine {
                 if (!toolName || typeof part.toolCallId !== "string") continue;
                 const approval = part.approval as { id?: string } | undefined;
                 const approvalId = typeof approval?.id === "string" ? approval.id : part.toolCallId;
-                const pin = computeApprovalPin(ctx.config.secretKey, {
+                const pin = computeApprovalPin(ctx.secrets, {
                   source: src,
                   generation: gen,
                   expiresAt: exp,

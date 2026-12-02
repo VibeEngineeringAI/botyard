@@ -13,12 +13,15 @@ import {
   type Viewer,
 } from "@botyard/core";
 import { HttpError, type AppContext, type AuthenticatedSession, type Config, type ServerModule, type ShutdownPhase } from "./context.ts";
+import { createAuditLog } from "./lib/audit.ts";
 import { createEventBus, createSharedEventBus } from "./lib/events.ts";
 import { SERVICE_VIEWER, setSessionId, setViewer, TEST_VIEWER_HEADER } from "./lib/auth.ts";
 import { clearCookie, cookieValue, sessionCookie } from "./lib/cookies.ts";
 import { errorResponse } from "./lib/http.ts";
+import { createLogger, updateLogContext } from "./lib/logger.ts";
 import { corsMiddleware, isUnsafeMethod, knownOriginOrNone, loadAuthSettings, sameOriginRequest, secretEquals, securityHeaders } from "./lib/security.ts";
-import { createSecrets } from "./lib/secrets.ts";
+import { createSecretsFromEnv, parseSecretKeyring, type SecretKeyring } from "./lib/secrets.ts";
+import { createTelemetry, instrumentDocumentStore, instrumentObjectStore, observabilityMiddleware } from "./lib/telemetry.ts";
 import { openStorage } from "./storage.ts";
 
 import settings from "./modules/settings/index.ts";
@@ -99,6 +102,20 @@ const DEVELOPMENT_KEY = "botyard-development-secret-key-do-not-use-in-production
  * the built-in key is public.
  */
 export function checkSecretKey(config: Config, log: AppContext["log"]): void {
+  const secretEnv: Record<string, string | undefined> = { ...config.env, ...(config.secretKey ? { BOTYARD_SECRET_KEY: config.secretKey } : {}) };
+  const hasKeyList = Boolean(secretEnv.BOTYARD_SECRET_KEYS?.trim());
+  if (hasKeyList) {
+    const parsed = parseSecretKeyring(secretEnv);
+    if (parsed[0]!.secret === DEVELOPMENT_KEY && config.documents !== "memory") {
+      throw new Error(
+        "BOTYARD_SECRET_KEY is not set. The built-in development key cannot be the active key on persistent storage. " +
+        "Generate one with `openssl rand -hex 32` (or `node -e \"console.log(require('crypto').randomBytes(32).toString('hex'))\"`), " +
+        "store it with your other secrets and keep it stable.",
+      );
+    }
+    if (!config.secretKey) config.secretKey = parsed[0]!.secret;
+    return;
+  }
   if (config.secretKey && config.secretKey !== DEVELOPMENT_KEY) return;
   if (config.documents !== "memory") {
     throw new Error(
@@ -181,28 +198,49 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
   const onShutdown = (fn: ShutdownStep, phase: ShutdownPhase = "drain") => void shutdown[phase].push(fn);
   const shutdownController = new AbortController();
   let closing = false;
-  const log: AppContext["log"] = (scope, message, extra) => {
-    if (options.silent) return;
-    console.log(`[${scope}] ${message}${extra ? ` ${JSON.stringify(extra)}` : ""}`);
-  };
+  const now = options.now ?? Date.now;
+  let secretsRef: SecretKeyring | undefined;
+  const log = createLogger({
+    env: config.env,
+    hostId: config.hostId,
+    silent: options.silent,
+    now,
+    getActiveSecrets: () => [
+      ...(secretsRef ? secretsRef.allRawKeys() : config.secretKey ? [config.secretKey] : []),
+      ...(config.apiToken ? [config.apiToken] : []),
+    ],
+  });
 
   checkSecretKey(config, log);
+  const telemetry = createTelemetry({ env: config.env, log });
+  const secretEnv = { ...config.env, ...(config.secretKey ? { BOTYARD_SECRET_KEY: config.secretKey } : {}) };
+  const secrets = createSecretsFromEnv(secretEnv, config.secretKey || undefined, {
+    onDecrypt: (info) => {
+      telemetry.metrics.secretsDecrypt.inc({
+        key_id: info.keyId,
+        format: info.format,
+        needs_rotation: String(info.needsRotation),
+      });
+    },
+  });
+  secretsRef = secrets;
 
-  let docs = options.docs;
-  let objects = options.objects;
+  let rawDocs = options.docs;
+  let rawObjects = options.objects;
   let storagePlugins: Record<string, StoragePlugin> = {};
-  if (!docs || !objects) {
+  if (!rawDocs || !rawObjects) {
     const opened = await openStorage(config);
-    docs ??= opened.docs;
-    objects ??= opened.objects;
+    rawDocs ??= opened.docs;
+    rawObjects ??= opened.objects;
     storagePlugins = opened.plugins;
   }
-  // Steps run in reverse order within a phase: the event bus stops before the stores close, so pending event writes land.
+  const docs = instrumentDocumentStore(rawDocs, telemetry);
+  const objects = instrumentObjectStore(rawObjects, telemetry);
+  // Steps run in reverse order within a phase: telemetry flushes and the event bus stops before stores close.
   onShutdown(async () => {
-    await docs.close();
-    await objects.close();
+    await rawDocs!.close();
+    await rawObjects!.close();
   }, "store");
-  const now = options.now ?? Date.now;
   let events: AppContext["events"];
   if (options.sharedEvents ?? usesSharedEvents(config)) {
     const shared = createSharedEventBus({ docs, hostId: config.hostId, now, log });
@@ -212,6 +250,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
   } else {
     events = createEventBus();
   }
+  onShutdown(() => telemetry.shutdown(), "store");
+  const audit = createAuditLog({ docs, now, logger: log });
 
   const ctx: AppContext = {
     config,
@@ -220,18 +260,22 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
     storagePlugins,
     now,
     events,
-    secrets: createSecrets(config.secretKey),
+    secrets,
+    telemetry,
+    audit,
     services: {},
     userDeletedHooks: [],
     modules: [],
     shutdownSignal: shutdownController.signal,
     isClosing: () => closing,
     onShutdown,
+    logger: log,
     log,
   };
 
   const app = new Hono();
   const auth = loadAuthSettings(config);
+  app.use("*", observabilityMiddleware({ logger: log, telemetry, pathSanitizer: loggedPath, logRequests: !options.silent }));
   app.use("*", securityHeaders());
   app.use("/api/*", corsMiddleware(auth));
   // Before sign-in, so nobody can make the server read a large body. Webhook ingest (/hooks) has its own limit.
@@ -248,7 +292,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
     const path = c.req.path;
     const unsafe = isUnsafeMethod(c.req.method);
     const resolved = await resolveCaller(c);
-    if (resolved.viewer) setViewer(c, resolved.viewer);
+    if (resolved.viewer) {
+      setViewer(c, resolved.viewer);
+      updateLogContext({ userId: resolved.viewer.userId, role: resolved.viewer.role, via: resolved.via });
+    }
     if (resolved.session) setSessionId(c, resolved.session.sessionId);
     if (resolved.staleCookie) c.header("Set-Cookie", clearCookie(auth.cookieName, auth), { append: true });
 
@@ -262,6 +309,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
       throw new HttpError(401, "unauthorized", resolved.rejected ? "Your session has ended. Sign in again." : "Sign in to continue.");
     }
     if (isAdminRoute(c.req.method, path) && resolved.viewer.role !== "admin") {
+      await audit.record({
+        action: "auth.admin_denied",
+        outcome: "denied",
+        target: { type: "route" },
+        detail: { reason: "forbidden", method: c.req.method },
+      });
       throw new HttpError(403, "forbidden", "Only an admin can do this.");
     }
     // The cookie is sent by the browser on its own, so a state-changing request must prove it came from our pages.

@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { keys, type FileDestination, type Install } from "@botyard/core";
 import { HttpError, type AppContext } from "../../context.ts";
+import { secretAad } from "../../lib/secret-rotation.ts";
 import { ToolServerRefused, type ToolServerGuard } from "../marketplace/toolservers.ts";
 import { expandSpec, templateNames } from "../marketplace/validate.ts";
 import { fitsFileSystem } from "./names.ts";
@@ -194,7 +195,7 @@ async function installSecrets(ctx: AppContext, destination: FileDestination, ite
   const secrets: Record<string, string> = {};
   for (const [secret, encrypted] of Object.entries(install.data.secretsEnc)) {
     try {
-      secrets[secret] = ctx.secrets.decrypt(encrypted);
+      secrets[secret] = ctx.secrets.decrypt(encrypted, { aad: secretAad.install(itemId, secret), allowUnbound: true });
     } catch {
       throw new HttpError(503, "destination_unavailable", `The saved secrets of the ${itemId} connection cannot be read. Save them again on its Marketplace page.`);
     }

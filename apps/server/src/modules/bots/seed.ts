@@ -1,5 +1,6 @@
 import { Bot, BotGlyph, Conversation, INBOX_WORKSPACE, keys, type Provider, type TransactOp } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
+import { secretAad } from "../../lib/secret-rotation.ts";
 import { flushInbox, inboxWork, indexExisting, readers } from "../chat/inbox.ts";
 import { getConversation } from "../chat/store.ts";
 import { openRouterUrl } from "./providers.ts";
@@ -61,7 +62,7 @@ async function seedTeam(ctx: AppContext) {
     const key = ctx.config.env.OPENROUTER_API_KEY;
     if (key) put(keys.provider("prv_openrouter"), {
       ...timestamps, id: "prv_openrouter", name: "OpenRouter", kind: "openrouter", baseUrl: openRouterUrl,
-      headers: {}, apiKeyEnc: ctx.secrets.encrypt(key),
+      headers: {}, apiKeyEnc: ctx.secrets.encrypt(key, { aad: secretAad.provider("prv_openrouter") }),
     } satisfies Provider);
     // Providers are ready for the first user-created bot. The sample team is opt-in.
     if (ctx.config.env.BOTYARD_SEED !== "on") return { ops, result };

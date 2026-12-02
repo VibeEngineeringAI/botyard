@@ -15,13 +15,16 @@ import type {
   ObjectStore,
   PendingActionService,
   RoutineRunner,
-  Secrets,
   StoragePlugin,
   TextModel,
   TextTurns,
   Viewer,
   WebhookApprovals,
 } from "@botyard/core";
+import type { AuditLog } from "./lib/audit.ts";
+import type { Logger } from "./lib/logger.ts";
+import type { SecretKeyring } from "./lib/secrets.ts";
+import type { Telemetry } from "./lib/telemetry.ts";
 
 export interface Config {
   port: number;
@@ -93,7 +96,9 @@ export interface AppContext {
   /** Current time in epoch milliseconds. Tests replace it. */
   now: () => number;
   events: EventBus;
-  secrets: Secrets;
+  secrets: SecretKeyring;
+  telemetry: Telemetry;
+  audit: AuditLog;
   services: Services;
   /** Names of the modules that finished setup. */
   modules: string[];
@@ -109,6 +114,7 @@ export interface AppContext {
    * `reason` is `"deleting"`: only then is the person gone for good and what they owned may be destroyed.
    */
   userDeletedHooks: ((userId: string, reason?: "disabling" | "deleting") => Promise<void>)[];
+  logger: Logger;
   log(scope: string, message: string, extra?: Record<string, unknown>): void;
 }
 

@@ -72,6 +72,7 @@
  * conv#<conversationId>      memsnap#<botId>#<boundary>  pinned-memory snapshot of the current boundary (conversation start or checkpoint); replaced when pinned text is revoked
  * queue#<name>               job#<jobId>                 Job
  * queue#<name>               due#<availableAt>#<jobId>   index of jobs waiting to run
+ * audit#<YYYY-MM-DD>         aud#<auditId>               AuditEvent (append-only security/admin audit trail, expires)
  *
  * Object store prefixes
  * computers/<computerId>/disk.img                  computer snapshot

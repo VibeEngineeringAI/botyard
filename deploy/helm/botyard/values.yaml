@@ -40,6 +40,18 @@ auth:
   # have one generated on first install and kept across upgrades. LOSING IT makes those
   # stored secrets unreadable, so back it up.
   secretKey: ""
+  # Optional versioned keyring for zero-downtime key rotation (`BOTYARD_SECRET_KEYS`,
+  # Secret key `secret-keys`). Comma-separated `<kid>:<secret>` entries with the primary
+  # (active encrypting) key FIRST and decrypt/verify-only keys after it, e.g.
+  # `k2:<new-key>,k1:<old-key>`. Key ids match `[a-zA-Z0-9_-]{1,32}`. When set, new writes
+  # use the primary key (v2 per-ciphertext HKDF + AAD envelope) while existing v1/v2 records
+  # remain readable by any configured key. See docs/OBSERVABILITY_AND_ENCRYPTION.md.
+  secretKeys: ""
+  # Optional retired key(s) for zero-downtime single-key rotation (`BOTYARD_SECRET_KEY_PREVIOUS`,
+  # Secret key `secret-key-previous`). Comma-separated raw key(s) or `<kid>:<secret>` entries
+  # kept decrypt/verify-only while `auth.secretKey` encrypts new writes. Clear once
+  # `scripts/rotate-secrets.ts --verify-retired <kid>` reports zero records left on the old key.
+  secretKeyPrevious: ""
   # Optional bearer token that acts as an admin, for scripts.
   apiToken: ""
   # ---------------------------------------------------------------------------------------
@@ -50,10 +62,12 @@ auth:
   # nothing outside `helm install/upgrade`. Without existingSecret, every GitOps render would
   # generate a NEW secret-key and make every stored secret unreadable.
   #
-  # Keys read from it: secret-key (required), admin-password, api-token, oidc-client-secret,
-  # plus the storage and backup keys named below (aws-access-key-id, aws-secret-access-key,
-  # backup-s3-access-key-id, backup-s3-secret-access-key, cosmos-key,
-  # azure-storage-connection-string).
+  # Keys read from it: secret-key (required unless secret-keys is set), secret-keys (optional,
+  # for keyring rotation), secret-key-previous (optional, for single-key rotation),
+  # admin-password, api-token, oidc-client-secret, otel-otlp-headers (optional, for OTLP auth
+  # headers unless observability.otel.existingSecret is set), plus the storage and backup keys
+  # named below (aws-access-key-id, aws-secret-access-key, backup-s3-access-key-id,
+  # backup-s3-secret-access-key, cosmos-key, azure-storage-connection-string).
   # The chart does not watch it: restart the server after changing it (see deploy/README.md).
   # The Secret the chart writes otherwise restarts the server when its values change.
   # Create it once, e.g.:
@@ -310,10 +324,11 @@ runner:
   # Shared token the API presents to runners (BOTYARD_RUNNER_TOKEN). Empty: generated once and
   # kept via `lookup` — so with GitOps set this or runner.existingSecret.
   token: ""
-  # A Secret you manage for the runner, with the single key runner-token. The runner holds no
-  # object-store credentials: it never talks to S3, GCS or Azure, and every snapshot streams
-  # over HTTP to and from the API pod, which alone holds those keys. The runner never sees
-  # auth.existingSecret or the API's secret-key either.
+  # A Secret you manage for the runner, with the key `runner-token` (and optionally
+  # `otel-otlp-headers` if observability.otel.enabled is true and observability.otel.existingSecret
+  # is unset). The runner holds no object-store credentials: it never talks to S3, GCS or Azure,
+  # and every snapshot streams over HTTP to and from the API pod, which alone holds those keys.
+  # The runner never sees auth.existingSecret or the API's secret-key/secret-keys either.
   existingSecret: ""
   # ServiceAccount for runner pods. Empty uses the namespace's `default` one, NOT the chart's
   # (serviceAccount.*), whose cloud workload identity is for the API's object store only. The
@@ -556,3 +571,75 @@ networkPolicy:
     # Allow cloud metadata. Turned on automatically with GKE workload identity, which is
     # served from the metadata address; set true for EC2 instance profiles.
     allowMetadata: false
+
+# Structured logging, audit log retention, Prometheus metrics and OpenTelemetry (OTLP/HTTP).
+# See docs/OBSERVABILITY_AND_ENCRYPTION.md.
+observability:
+  logging:
+    # Log format on server and runner pods: json (recommended for log shippers) | pretty
+    format: json
+    # Minimum log level: debug | info | warn | error
+    level: info
+  audit:
+    # Retention window in days for security/admin audit events (1..3650).
+    # Query via GET /api/audit (admin-only). Server pod only (does not affect runners).
+    retentionDays: 90
+  metrics:
+    # Expose Prometheus metrics on a dedicated internal port on the server pod and the internal
+    # <fullname>-server Service (NEVER exposed through the web nginx Service or Ingress).
+    # Admin-only GET /api/metrics is also available on the main API port.
+    enabled: false
+    # Dedicated internal listener on the server pod (BOTYARD_METRICS_PORT / BOTYARD_METRICS_HOST).
+    port: 9090
+    host: "0.0.0.0"
+    path: /metrics
+    # Add prometheus.io/{scrape,port,path} annotations to the server pod when metrics.enabled is true.
+    podAnnotations: true
+    # Optional Prometheus Operator ServiceMonitor (monitoring.coreos.com/v1).
+    # Requires observability.metrics.enabled: true and Prometheus Operator CRDs in the cluster.
+    # When networkPolicy.enabled is true, allow Prometheus to scrape this port via
+    # networkPolicy.server.extraIngress.
+    serviceMonitor:
+      enabled: false
+      # Optional namespace override for the ServiceMonitor (empty uses the release namespace).
+      namespace: ""
+      interval: 30s
+      scrapeTimeout: 10s
+      # Extra labels to match your Prometheus serviceMonitorSelector (e.g. release: kube-prometheus-stack).
+      additionalLabels: {}
+      annotations: {}
+      honorLabels: false
+      relabelings: []
+      metricRelabelings: []
+  otel:
+    # Export traces and/or metrics over OTLP/HTTP (OTEL_EXPORTER_OTLP_*).
+    # Applies to the server pod and (when runner.enabled and runnerEnabled are true) runner pods.
+    # When networkPolicy.enabled or runner.networkPolicy.enabled is true and your OTel collector
+    # is in-cluster (private CIDR), allow egress to it via networkPolicy.server.extraEgress /
+    # runner.networkPolicy.extraEgress.
+    enabled: false
+    # Also wire OTel env vars into runner pods when runner.enabled is true.
+    # Set false to enable OTel on the API server without touching runner pod templates.
+    runnerEnabled: true
+    # OTEL_SERVICE_NAME on the server pod and runner pods.
+    serviceName: botyard-server
+    runnerServiceName: botyard-runner
+    # Base OTLP/HTTP endpoint (OTEL_EXPORTER_OTLP_ENDPOINT), e.g. http://otel-collector.monitoring.svc:4318
+    endpoint: ""
+    # Optional per-signal OTLP/HTTP overrides (OTEL_EXPORTER_OTLP_TRACES_ENDPOINT / _METRICS_ENDPOINT).
+    tracesEndpoint: ""
+    metricsEndpoint: ""
+    # Optional OTLP auth headers (OTEL_EXPORTER_OTLP_HEADERS), e.g. "Authorization=Bearer <token>".
+    # Stored in Secret key `otel-otlp-headers`, NEVER in a plain ConfigMap.
+    # With GitOps, leave empty and put `otel-otlp-headers` in auth.existingSecret (and
+    # runner.existingSecret if runnerEnabled is true), or in observability.otel.existingSecret below.
+    headers: ""
+    # Optional dedicated Secret containing key `otel-otlp-headers`. Keeps OTLP credentials out of
+    # values and avoids duplicating them across auth.existingSecret and runner.existingSecret while
+    # keeping runners completely isolated from API secrets.
+    existingSecret: ""
+    # Extra OTEL_RESOURCE_ATTRIBUTES (comma-separated key=value pairs),
+    # e.g. "deployment.environment=production,service.namespace=botyard".
+    resourceAttributes: ""
+    # Parent-based trace sampling ratio (OTEL_TRACES_SAMPLER_ARG), 0.0..1.0 (empty uses server default).
+    tracesSamplerArg: ""

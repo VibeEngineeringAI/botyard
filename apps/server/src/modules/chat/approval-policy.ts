@@ -8,6 +8,7 @@
  * shell isolation is handled out-of-band.
  */
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { createSecrets, parseSignature, type SecretKeyring } from "../../lib/secrets.ts";
 import { posix } from "node:path";
 import {
   canonicalJson,
@@ -395,9 +396,11 @@ export interface ApprovalPinParams {
   libraryBinding: unknown;
 }
 
-/** Computes a server-keyed HMAC-SHA256 pin binding every security-relevant field of an approval request. */
-export function computeApprovalPin(secretKey: string, params: ApprovalPinParams): string {
-  const payload = canonicalJson({
+const APPROVAL_PIN_PURPOSE = "approval-pin";
+const LEGACY_HEX_PIN = /^[0-9a-f]{64}$/;
+
+function approvalPinPayload(params: ApprovalPinParams): string {
+  return canonicalJson({
     v: 1,
     source: params.source,
     generation: params.generation,
@@ -413,12 +416,20 @@ export function computeApprovalPin(secretKey: string, params: ApprovalPinParams)
     mcpBinding: params.mcpBinding,
     libraryBinding: params.libraryBinding ?? null,
   });
-  return createHmac("sha256", secretKey).update(payload).digest("hex");
 }
 
-/** Short 16-hex-char pin prefix safe to expose to the owner's client and verify on submit. */
+const keyringOf = (secret: string | SecretKeyring): SecretKeyring =>
+  typeof secret === "string" ? createSecrets(secret) : secret;
+
+/** Computes a server-keyed domain-separated HMAC pin binding every security-relevant field of an approval request. */
+export function computeApprovalPin(secret: string | SecretKeyring, params: ApprovalPinParams): string {
+  return keyringOf(secret).sign(APPROVAL_PIN_PURPOSE, approvalPinPayload(params));
+}
+
+/** Short 16-char pin prefix safe to expose to the owner's client and verify on submit. */
 export function approvalHashOf(pin: string): string {
-  return pin.slice(0, 16);
+  const parsed = parseSignature(pin);
+  return (parsed ? parsed.mac : pin).slice(0, 16);
 }
 
 function safeHexEqual(a: string, b: string): boolean {
@@ -427,16 +438,22 @@ function safeHexEqual(a: string, b: string): boolean {
   return ab.length === bb.length && timingSafeEqual(ab, bb);
 }
 
-/** Verifies a full `botyardApprovalPin` in constant time. */
-export function verifyApprovalPin(secretKey: string, params: ApprovalPinParams, storedPin: unknown): boolean {
-  if (typeof storedPin !== "string" || storedPin.length !== 64) return false;
-  const expected = computeApprovalPin(secretKey, params);
-  return safeHexEqual(expected, storedPin);
+function isValidStoredPinFormat(storedPin: unknown): storedPin is string {
+  return typeof storedPin === "string" && (parseSignature(storedPin) !== null || LEGACY_HEX_PIN.test(storedPin));
+}
+
+/** Verifies a full `botyardApprovalPin` in constant time (supports both rotated `k1.` and legacy hex pins). */
+export function verifyApprovalPin(secret: string | SecretKeyring, params: ApprovalPinParams, storedPin: unknown): boolean {
+  if (!isValidStoredPinFormat(storedPin)) return false;
+  const payload = approvalPinPayload(params);
+  return keyringOf(secret).verify(APPROVAL_PIN_PURPOSE, payload, storedPin, {
+    legacyVerify: (rawKey) => safeHexEqual(createHmac("sha256", rawKey).update(payload).digest("hex"), storedPin),
+  });
 }
 
 /** Verifies a client-submitted `approvalHash` against the full stored `botyardApprovalPin` in constant time. */
 export function verifyApprovalHash(storedPin: unknown, candidateHash: string): boolean {
-  if (typeof storedPin !== "string" || storedPin.length !== 64) return false;
+  if (!isValidStoredPinFormat(storedPin)) return false;
   return safeHexEqual(approvalHashOf(storedPin), candidateHash);
 }
 

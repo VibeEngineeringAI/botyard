@@ -36,6 +36,7 @@ import {
 import { HttpError, need, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { requireAdmin, viewerOf } from "../../lib/auth.ts";
 import { queryAll, readJson, update } from "../../lib/http.ts";
+import { secretAad } from "../../lib/secret-rotation.ts";
 import { memberMessage } from "../chat/member.ts";
 import { getBot, getMessage, listBots, messageText, readableConversation, recentMessages, recordMessage } from "../chat/store.ts";
 import { ADAPTERS, type LiveVoiceAdapter } from "./adapters.ts";
@@ -289,7 +290,9 @@ export function createVoiceModule(options: VoiceOptions = {}): ServerModule {
         const { tools, mcpBindings } = candidate.kind === "mock"
           ? { tools: [], mcpBindings: {} }
           : await voiceToolDeclarations(scope, AbortSignal.any([c.req.raw.signal, ctx.shutdownSignal]), options.mcpFetch);
-        const apiKey = candidate.provider.apiKeyEnc ? ctx.secrets.decrypt(candidate.provider.apiKeyEnc) : undefined;
+        const apiKey = candidate.provider.apiKeyEnc
+          ? ctx.secrets.decrypt(candidate.provider.apiKeyEnc, { aad: secretAad.provider(candidate.provider.id), allowUnbound: true })
+          : undefined;
         const prompts = await instructionsFor(ctx, bot, conversation, viewer, { canPostToChat: tools.some((tool) => tool.name === "post_to_chat") });
         const connection = await adapters[candidate.defaults.protocol].connect({
           model: candidate.model,
