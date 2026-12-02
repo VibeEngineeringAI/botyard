@@ -8,6 +8,8 @@ import { MockProvider } from "./mock.ts";
 import { assertRunnerUrlsSecure, RemoteComputerProvider } from "./remote-provider.ts";
 import { createRunnerApp } from "./runner-server.ts";
 import { ScreenHub } from "./screen-hub.ts";
+import { BrowserDriverError } from "./browser.ts";
+import type { GuestBrowser } from "./provider.ts";
 
 function fakeLease(computerId: string, onRelease: () => void): ComputerHandle {
   return {
@@ -483,5 +485,196 @@ describe("ScreenHub", () => {
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
+  });
+
+  /** A browser whose screencast the test drives: each frames() call returns `nextUpstream()`'s stream or error. */
+  function scriptedFrames(nextUpstream: () => ReadableStream<ScreenFrame> | Error) {
+    let calls = 0;
+    const browser = {
+      frames: async () => {
+        calls++;
+        const next = nextUpstream();
+        if (next instanceof Error) throw next;
+        return next;
+      },
+      info: async () => ({ mode: "idle" as const, epoch: 0 }),
+    } as unknown as GuestBrowser;
+    return { browser, calls: () => calls };
+  }
+  const frameOf = (seq: number): ScreenFrame => ({ seq, w: 1280, h: 800, ts: 0, mode: "idle", jpeg: new Uint8Array([0xff, 0xd8, 0xff]) });
+  async function readUntilDone(reader: ReadableStreamDefaultReader<ScreenFrame>, limitMs = 1_000) {
+    const frames: ScreenFrame[] = [];
+    const deadline = Date.now() + limitMs;
+    for (;;) {
+      const next = await Promise.race([reader.read(), new Promise<"timeout">((r) => setTimeout(() => r("timeout"), Math.max(1, deadline - Date.now())))]);
+      if (next === "timeout") return { frames, done: false };
+      if (next.done) return { frames, done: true };
+      frames.push(next.value);
+    }
+  }
+
+  it("ends viewers' streams when the upstream screencast fails or ends, instead of heartbeating a blank screen", async () => {
+    const { ctx } = await createTestApp({ modules: [] });
+    let mode: "fail" | "end-after-frame" = "fail";
+    const { browser, calls } = scriptedFrames(() => {
+      if (mode === "fail") return new BrowserDriverError("protocol", "Screencast is not supported.");
+      return new ReadableStream<ScreenFrame>({
+        start(controller) {
+          controller.enqueue(frameOf(1));
+          // Chromium dies after the first frame.
+          setTimeout(() => controller.close(), 5);
+        },
+      });
+    });
+    const hub = new ScreenHub(ctx, {
+      getBrowser: () => browser,
+      acquireLease: async () => { throw new Error("watching never leases"); },
+      getTakeoverMaxMs: async () => 30 * 60_000,
+      heartbeatMs: 2,
+    });
+
+    const failed = await hub.frames("cmp_x", "conv-1", { userId: "u", sessionId: "s" }, new AbortController().signal);
+    const first = await readUntilDone(failed.getReader());
+    expect(first.done).toBe(true);
+    expect(first.frames.every((f) => f.heartbeat)).toBe(true);
+
+    mode = "end-after-frame";
+    const a = await hub.frames("cmp_x", "conv-1", { userId: "u", sessionId: "s" }, new AbortController().signal);
+    const b = await hub.frames("cmp_x", "conv-1", { userId: "v", sessionId: "t" }, new AbortController().signal);
+    const [ra, rb] = await Promise.all([readUntilDone(a.getReader()), readUntilDone(b.getReader())]);
+    expect(ra.done && rb.done).toBe(true);
+    expect(ra.frames.some((f) => f.seq === 1 && !f.heartbeat)).toBe(true);
+    // One shared upstream per conversation, restarted once for the reconnect.
+    expect(calls()).toBe(2);
+    // The dead upstream's frame is not handed to the next viewer as current.
+    const c = await hub.frames("cmp_x", "conv-1", { userId: "u", sessionId: "s" }, new AbortController().signal);
+    const rc = await readUntilDone(c.getReader());
+    expect(rc.done).toBe(true);
+    expect(calls()).toBe(3);
+  });
+
+  it("surfaces a browser that cannot start for lack of memory as a refusal until the computer stops", async () => {
+    const { ctx } = await createTestApp({ modules: [] });
+    const { browser, calls } = scriptedFrames(() => new BrowserDriverError(
+      "insufficient_memory",
+      "This computer has 256 MiB of memory. Browser automation needs at least 512 MiB (1024 MiB recommended).",
+    ));
+    const hub = new ScreenHub(ctx, {
+      getBrowser: () => browser,
+      acquireLease: async () => { throw new Error("watching never leases"); },
+      getTakeoverMaxMs: async () => 30 * 60_000,
+      heartbeatMs: 60_000,
+    });
+    const viewer = await hub.frames("cmp_small", "conv-1", { userId: "u", sessionId: "s" }, new AbortController().signal);
+    expect((await readUntilDone(viewer.getReader())).done).toBe(true);
+    await expect(hub.frames("cmp_small", "conv-1", { userId: "u", sessionId: "s" }, new AbortController().signal))
+      .rejects.toMatchObject({ status: 422, code: "insufficient_memory", message: expect.stringContaining("at least 512 MiB") });
+    expect(calls()).toBe(1);
+    await hub.onComputerStopped("cmp_small");
+    const retry = await hub.frames("cmp_small", "conv-1", { userId: "u", sessionId: "s" }, new AbortController().signal);
+    await retry.cancel();
+    expect(calls()).toBe(2);
+  });
+
+  it("keeps viewers attached when the hub itself restarts the upstream (the last viewer leaving stops it quietly)", async () => {
+    const { ctx } = await createTestApp({ modules: [] });
+    const { browser } = scriptedFrames(() => new ReadableStream<ScreenFrame>({ start(controller) { controller.enqueue(frameOf(1)); } }));
+    const hub = new ScreenHub(ctx, {
+      getBrowser: () => browser,
+      acquireLease: async () => { throw new Error("watching never leases"); },
+      getTakeoverMaxMs: async () => 30 * 60_000,
+      heartbeatMs: 5,
+    });
+    const ac = new AbortController();
+    const reader = (await hub.frames("cmp_y", "conv-1", { userId: "u", sessionId: "s" }, ac.signal)).getReader();
+    const live = await readUntilDone(reader, 50);
+    // Upstream alive: the viewer keeps getting frames and heartbeats.
+    expect(live.done).toBe(false);
+    expect(live.frames.length).toBeGreaterThan(1);
+    ac.abort();
+    expect((await readUntilDone(reader)).done).toBe(true);
+  });
+
+  it("forwards the resolved browser profile on frames() before any control claim", async () => {
+    const { ctx } = await createTestApp({ modules: [] });
+    const seenProfiles: Array<string | undefined> = [];
+    const browser = {
+      frames: async (_convId: string, options: { profile?: string }) => {
+        seenProfiles.push(options.profile);
+        return new ReadableStream<ScreenFrame>({ start(controller) { controller.enqueue(frameOf(1)); } });
+      },
+      info: async () => ({ mode: "idle" as const, epoch: 0 }),
+    } as unknown as GuestBrowser;
+    const hub = new ScreenHub(ctx, {
+      getBrowser: () => browser,
+      acquireLease: async () => { throw new Error("watching never leases"); },
+      getTakeoverMaxMs: async () => 30 * 60_000,
+      heartbeatMs: 60_000,
+    });
+    const ac = new AbortController();
+    const reader = (await hub.frames("cmp_bot_prof", "conv-prof", { userId: "u", sessionId: "s" }, ac.signal, { profile: "bot" })).getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    expect(seenProfiles).toEqual(["bot"]);
+    ac.abort();
+  });
+
+  it("closes a controller viewer when the upstream stream ends mid-takeover even if browser.info() still reports human-control", async () => {
+    const { ctx } = await createTestApp({ modules: [] });
+    let endUpstream: (() => void) | undefined;
+    const browser = {
+      frames: async () => new ReadableStream<ScreenFrame>({
+        start(controller) {
+          controller.enqueue({ ...frameOf(1), mode: "human-control" });
+          endUpstream = () => controller.close();
+        },
+      }),
+      control: async () => ({
+        mode: "human-control" as const,
+        epoch: 1,
+        url: "https://example.com/",
+        origin: "https://example.com",
+        title: "Example",
+        targetId: "t1",
+      }),
+      info: async () => ({
+        mode: "human-control" as const,
+        epoch: 1,
+        url: "https://example.com/",
+        origin: "https://example.com",
+        title: "Example",
+        targetId: "t1",
+      }),
+    } as unknown as GuestBrowser;
+    const hub = new ScreenHub(ctx, {
+      getBrowser: () => browser,
+      acquireLease: async () => fakeLease("cmp_ctl", () => {}),
+      getTakeoverMaxMs: async () => 30 * 60_000,
+      heartbeatMs: 5,
+    });
+
+    await hub.claim("cmp_ctl", "bot-1", "conv-ctl", {
+      userId: "alice",
+      name: "Alice",
+      controllerSession: "sess-alice",
+      profile: "conversation",
+      private: true,
+    });
+    const ac = new AbortController();
+    const stream = await hub.frames("cmp_ctl", "conv-ctl", { userId: "alice", sessionId: "sess-alice" }, ac.signal);
+    const reader = stream.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    expect(first.value?.seq).toBe(1);
+
+    // Upstream unexpectedly closes while browser.info() still reports human-control.
+    endUpstream?.();
+    const drained = await readUntilDone(reader, 500);
+    expect(drained.done).toBe(true);
+    // Session remains in human-control so the controller can reconnect cleanly without losing control.
+    const session = await hub.get("cmp_ctl", "conv-ctl", { userId: "alice", sessionId: "sess-alice" });
+    expect(session?.mode).toBe("human-control");
+    ac.abort();
+    await hub.onComputerStopped("cmp_ctl");
   });
 });

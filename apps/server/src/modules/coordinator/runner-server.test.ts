@@ -2545,3 +2545,41 @@ describe("file imports through a runner", () => {
     expect((await readdir(dir)).sort()).toEqual(["data.img", "data.img.import-0123456789abcdef", "data.img.stamp"]);
   });
 });
+
+describe("runner-server browser prewarm", () => {
+  it("prewarms the guest's browser through the runner, and an older runner without the route never ends the guest", async () => {
+    const dataDir = await makeTempDir();
+    const mock = new MockProvider();
+    const calls: { profile?: string }[] = [];
+    const provider: ComputerProvider = {
+      name: "mock",
+      async boot(spec, disk, signal) {
+        const guest = await mock.boot(spec, disk, signal);
+        guest.browser!.prewarm = async (opts) => { calls.push({ ...(opts?.profile ? { profile: opts.profile } : {}) }); };
+        return guest;
+      },
+    };
+    const runner = makeRunner({ dataDir, provider });
+    let routeMissing = false;
+    const fetchStub = async (input: string | URL | Request, init?: RequestInit) => {
+      const req = new Request(input, init);
+      if (routeMissing && new URL(req.url).pathname.endsWith("/browser/prewarm")) {
+        return Response.json({ error: { code: "not_found", message: "No route" } }, { status: 404 });
+      }
+      return runner.app.fetch(req);
+    };
+    const remote = new RemoteComputerProvider({ allowInsecureHttp: true, urls: ["http://runner.local"], token: TEST_TOKEN, name: "mock", fetch: fetchStub, exitPollMs: 60_000 });
+    const guest = await remote.boot(TEST_SPEC, "/ignored/data.img", new AbortController().signal, { computerId: "cmp_warm", ownerSession: "sess-1" });
+
+    await guest.browser!.prewarm!({ profile: "bot" });
+    await guest.browser!.prewarm!();
+    expect(calls).toEqual([{ profile: "bot" }, { profile: "conversation" }]);
+
+    routeMissing = true;
+    await expect(guest.browser!.prewarm!()).rejects.toBeDefined();
+    // The guest is still this coordinator's and still answers.
+    await guest.writeFile("/still-here.txt", "yes");
+    expect(new TextDecoder().decode(await guest.readFile("/still-here.txt"))).toBe("yes");
+    await guest.kill();
+  });
+});

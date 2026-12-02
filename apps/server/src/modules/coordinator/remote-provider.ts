@@ -1058,6 +1058,17 @@ export class RemoteGuest implements Guest {
       });
       return this.decodeObservationResponse(response);
     },
+    prewarm: async (options) => {
+      this.check();
+      const q = new URLSearchParams(options?.profile ? { profile: options.profile } : {});
+      // Straight to the runner, not browserCall: a runner too old to know this route answers 404,
+      // which browserCall would read as the guest having gone.
+      await this.provider.request(this.base, "POST", `${this.path}/browser/prewarm?${q.toString()}`, {
+        headers: this.fence,
+        timeoutMs: 120_000,
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+    },
     info: async (conversationId, options) => {
       const q = new URLSearchParams({ session: conversationId, ...(options?.profile ? { profile: options.profile } : {}) });
       const response = await this.browserCall("GET", `info?${q.toString()}`, {

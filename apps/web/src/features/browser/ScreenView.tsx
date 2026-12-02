@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { BrowserInputEvent, ScreenSession } from "@botyard/core";
+import type { BrowserInputEvent, Computer, ComputerState, ScreenSession } from "@botyard/core";
 import { ApiError, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
+import { subscribeEvents } from "../../lib/events.ts";
 import { closeModalDialog, showModalDialog } from "../../lib/modals.ts";
 import { onAppWake } from "../../lib/native.ts";
+import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { Button, Checkbox, Icon, Input, Pill, Spinner, useToast } from "../../ui/index.ts";
 import { browserApi, type HandbackDisclosureView } from "./api.ts";
@@ -31,6 +33,8 @@ export interface ScreenViewProps {
   conversationId: string;
   botId?: string;
   botName?: string;
+  /** Live computer lifecycle state when known by the parent (avoids premature stream attempts while booting/stopped). */
+  computerState?: ComputerState;
   canTakeControl: boolean;
   /** Optional consent binding from a TakeoverCard click. */
   pendingConsent?: { expectedOrigin?: string; expectedTargetId?: string; autoTake?: boolean };
@@ -44,7 +48,24 @@ export interface ScreenViewProps {
 }
 
 type StreamState = "idle" | "connecting" | "live" | "off" | "private" | "reconnecting" | "error";
+type StreamGate = "connect" | "booting" | "off";
 type TouchControlMode = "direct" | "trackpad";
+
+function isComputerRunningState(state: ComputerState | undefined): boolean {
+  return state === "ready" || state === "idle" || state === "busy";
+}
+
+function computerStreamGate(state: ComputerState | undefined): StreamGate {
+  if (state === undefined || isComputerRunningState(state)) return "connect";
+  if (state === "booting") return "booting";
+  return "off";
+}
+
+function computerOffMessage(state: ComputerState | undefined): string {
+  if (state === "stopping") return "The computer is stopping.";
+  if (state === "failed") return "The computer failed to start.";
+  return "The computer is off.";
+}
 
 const TOOLBAR_CHORDS: Array<{ label: string; ariaLabel?: string; code: string; key: string; mods: number }> = [
   { label: "Enter", code: "Enter", key: "Enter", mods: 0 },
@@ -129,6 +150,7 @@ export function ScreenView({
   conversationId,
   botId,
   botName = "the bot",
+  computerState,
   canTakeControl,
   pendingConsent,
   onClearConsent,
@@ -142,6 +164,33 @@ export function ScreenView({
   const titleId = useId();
   const sessionQuery = useScreenSession(conversationId, { botId });
   const session = sessionQuery.data ?? null;
+
+  // Fallback when `computerState` prop is omitted: observe the existing `qk.computers.list` cache read-only.
+  const [cachedComputerState, setCachedComputerState] = useState<ComputerState | undefined>(() =>
+    computerState === undefined && botId
+      ? client.getQueryData<{ items: Computer[] }>(qk.computers.list)?.items.find((c) => c.botId === botId)?.state
+      : undefined,
+  );
+  useEffect(() => {
+    if (computerState !== undefined || !botId) {
+      setCachedComputerState(undefined);
+      return;
+    }
+    const read = () => {
+      const next = client.getQueryData<{ items: Computer[] }>(qk.computers.list)?.items.find((c) => c.botId === botId)?.state;
+      setCachedComputerState((prev) => (prev === next ? prev : next));
+    };
+    read();
+    return client.getQueryCache().subscribe((event) => {
+      if (event.query.queryKey[0] === qk.computers.list[0] && event.query.queryKey[1] === qk.computers.list[1]) {
+        read();
+      }
+    });
+  }, [botId, client, computerState]);
+
+  const effectiveComputerState = computerState ?? cachedComputerState;
+  const streamGate = computerStreamGate(effectiveComputerState);
+  const computerRunning = isComputerRunningState(effectiveComputerState);
 
   const dialogRef = useRef<HTMLDialogElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -164,12 +213,26 @@ export function ScreenView({
   const intentionalReturnRef = useRef(false);
   const prevIsControllerRef = useRef(false);
   const lastExpandReqRef = useRef<number | undefined>(expandRequestId);
+  const waitingForComputerBootRef = useRef(false);
+  const prevStreamGateRef = useRef<StreamGate>(streamGate);
+  const streamGateRef = useRef<StreamGate>(streamGate);
+  streamGateRef.current = streamGate;
+  const effectiveComputerStateRef = useRef<ComputerState | undefined>(effectiveComputerState);
+  effectiveComputerStateRef.current = effectiveComputerState;
+  const sessionRef = useRef<ScreenSession | null>(session);
+  sessionRef.current = session;
 
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [vpSize, setVpSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [fallbackUrl, setFallbackUrl] = useState<string | null>(null);
-  const [streamState, setStreamState] = useState<StreamState>("connecting");
-  const [streamMessage, setStreamMessage] = useState<string>("");
+  const [streamState, setStreamState] = useState<StreamState>(() => (streamGate === "off" ? "off" : "connecting"));
+  const streamStateRef = useRef<StreamState>(streamState);
+  streamStateRef.current = streamState;
+  const setStreamStateSync = useCallback((next: StreamState) => {
+    streamStateRef.current = next;
+    setStreamState(next);
+  }, []);
+  const [streamMessage, setStreamMessage] = useState<string>(() => (streamGate === "booting" ? "Starting computer…" : ""));
   const [streamNonce, setStreamNonce] = useState(0);
   const [pageVisible, setPageVisible] = useState(() => (typeof document === "undefined" ? true : document.visibilityState !== "hidden"));
   const [liveMeta, setLiveMeta] = useState<{ url?: string; origin?: string; title?: string; targetId?: string; w: number; h: number }>({ w: 1280, h: 800 });
@@ -454,18 +517,96 @@ export function ScreenView({
 
   // Pause passive streams while hidden to save mobile battery & data; controllers stay connected.
   const streamPausedWhileHidden = !pageVisible && !isController;
+  const otherControllerId = otherController?.userId ?? null;
+  const otherControllerName = otherController?.name ?? null;
+  // Only re-open the stream on meaningful control-mode transitions, not when `session.mode`
+  // simply resolves from `undefined` to a passive watching state (`idle` / `bot-active`).
+  const streamControlMode = isController
+    ? "controller"
+    : otherControllerId
+      ? "other"
+      : session?.mode === "returning-to-bot"
+        ? "returning-to-bot"
+        : "watching";
+
+  // Refresh session metadata when a computer finishes booting, and wake from an earlier `off`
+  // state if computer state resolves to running after `openStream` had already returned 404/409.
+  useEffect(() => {
+    const prevGate = prevStreamGateRef.current;
+    prevStreamGateRef.current = streamGate;
+    if (streamGate === "connect" && (prevGate === "off" || prevGate === "booting")) {
+      refreshSession();
+      return;
+    }
+    if (computerRunning && prevGate === "connect" && (streamStateRef.current === "off" || streamStateRef.current === "error")) {
+      refreshSession();
+      setStreamNonce((n) => n + 1);
+    }
+  }, [computerRunning, refreshSession, streamGate]);
+
+  // Fallback recovery when `computerState` is unknown (no prop and not yet in `qk.computers.list`):
+  // wake out of `off`/`error` when `computer.changed` or `screen.changed` SSE events arrive.
+  useEffect(() => {
+    return subscribeEvents((event) => {
+      if (!mountedRef.current || streamGateRef.current !== "connect") return;
+      if (event.type === "computer.changed") {
+        const knownComputerId = sessionRef.current?.computerId;
+        if (knownComputerId && event.computerId !== knownComputerId) return;
+        if (!knownComputerId && botId) {
+          const cached = client.getQueryData<{ items: Computer[] }>(qk.computers.list)?.items.find((c) => c.id === event.computerId);
+          if (cached && cached.botId !== botId) return;
+        }
+        if (event.state === "booting") {
+          if (streamStateRef.current === "off" || streamStateRef.current === "error") {
+            waitingForComputerBootRef.current = true;
+            setStreamStateSync("connecting");
+            setStreamMessage("Starting computer…");
+          }
+        } else if (isComputerRunningState(event.state)) {
+          if (streamStateRef.current === "off" || streamStateRef.current === "error" || waitingForComputerBootRef.current) {
+            waitingForComputerBootRef.current = false;
+            refreshSession();
+            setStreamNonce((n) => n + 1);
+          }
+        } else if (waitingForComputerBootRef.current) {
+          waitingForComputerBootRef.current = false;
+          setStreamStateSync("off");
+          setStreamMessage(computerOffMessage(event.state));
+        }
+      } else if (event.type === "screen.changed" && event.conversationId === conversationId) {
+        if (streamStateRef.current === "off" || streamStateRef.current === "error" || waitingForComputerBootRef.current) {
+          waitingForComputerBootRef.current = false;
+          setStreamNonce((n) => n + 1);
+        }
+      }
+    });
+  }, [botId, client, conversationId, refreshSession, setStreamStateSync]);
 
   // Connect to the binary frame stream with automatic reconnect backoff and stall watchdog.
   useEffect(() => {
-    if (otherController) {
-      setStreamState("private");
-      setStreamMessage(`${otherController.name} is using the browser privately.`);
+    if (otherControllerId) {
+      waitingForComputerBootRef.current = false;
+      setStreamStateSync("private");
+      setStreamMessage(`${otherControllerName ?? "Someone"} is using the browser privately.`);
       setLiveMeta((prev) => ({ w: prev.w, h: prev.h }));
+      return;
+    }
+    if (streamGate === "booting") {
+      waitingForComputerBootRef.current = false;
+      setStreamStateSync("connecting");
+      setStreamMessage("Starting computer…");
+      return;
+    }
+    if (streamGate === "off") {
+      waitingForComputerBootRef.current = false;
+      setStreamStateSync("off");
+      setStreamMessage(computerOffMessage(effectiveComputerStateRef.current));
       return;
     }
     if (streamPausedWhileHidden) {
       return;
     }
+    waitingForComputerBootRef.current = false;
     let disposed = false;
     let attempt = 0;
     let controller = new AbortController();
@@ -483,12 +624,23 @@ export function ScreenView({
           controller.abort();
         }, STREAM_STALL_MS);
       };
-      setStreamState(attempt === 0 ? "connecting" : "reconnecting");
+      const isRetry = attempt > 0;
+      setStreamStateSync(isRetry ? "reconnecting" : "connecting");
+      if (!isRetry) setStreamMessage("");
       const parser = new FrameStreamParser();
       // Arm watchdog BEFORE openStream so a hung HTTP handshake also recovers cleanly.
       armStallWatchdog();
       try {
         const res = await browserApi.openStream(conversationId, controller.signal, botId);
+        if (disposed) {
+          void res.body?.cancel().catch(() => {});
+          return;
+        }
+        if (controller.signal.aborted) {
+          void res.body?.cancel().catch(() => {});
+          if (stalled) throw new Error("Connection stalled — reconnecting…");
+          return;
+        }
         if (!res.ok) {
           let code = "";
           let message = "";
@@ -500,34 +652,67 @@ export function ScreenView({
             // ignore
           }
           if (res.status === 403 || code === "private_takeover") {
-            setStreamState("private");
+            setStreamStateSync("private");
             setStreamMessage(message || "Another participant is using the browser privately.");
             return;
           }
           if (res.status === 404 || res.status === 409 || code === "not_running" || code === "computer_disabled") {
-            setStreamState("off");
+            setStreamStateSync("off");
             setStreamMessage(message || "The computer is off.");
+            return;
+          }
+          if (res.status === 422 || code === "insufficient_memory") {
+            setStreamStateSync("error");
+            setStreamMessage(message || "This computer does not have enough memory to run the browser.");
             return;
           }
           throw new Error(message || `Stream error (${res.status})`);
         }
         if (!res.body) throw new Error("Empty frame stream.");
-        attempt = 0;
-        setStreamState("live");
-        setStreamMessage("");
+        // Headers arrived before Chromium may have produced a frame: stay in connecting/reconnecting
+        // until the first real pixel frame arrives, and do not let pixel-free heartbeats extend the
+        // first-frame startup deadline indefinitely.
+        setStreamStateSync(isRetry ? "reconnecting" : "connecting");
+        setStreamMessage(isRetry ? "Reconnecting…" : "Starting browser…");
         armStallWatchdog();
+        let hasReceivedFrame = false;
         const reader = res.body.getReader();
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done || disposed) break;
-          armStallWatchdog();
-          if (value && value.byteLength > 0) {
-            for (const frame of parser.push(value)) renderFrame(frame);
+        const onAbort = () => {
+          void reader.cancel().catch(() => {});
+        };
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done || disposed) break;
+            if (value && value.byteLength > 0) {
+              for (const frame of parser.push(value)) {
+                if (frame.jpeg && frame.jpeg.byteLength > 0 && !hasReceivedFrame) {
+                  hasReceivedFrame = true;
+                  attempt = 0;
+                  setStreamStateSync("live");
+                  setStreamMessage("");
+                }
+                renderFrame(frame);
+              }
+              if (hasReceivedFrame) {
+                armStallWatchdog();
+              }
+            }
           }
+        } finally {
+          controller.signal.removeEventListener("abort", onAbort);
+        }
+        if (!disposed && stalled) {
+          throw new Error("Connection stalled — reconnecting…");
+        }
+        if (!disposed) {
+          setStreamStateSync("reconnecting");
+          setStreamMessage("Reconnecting…");
         }
       } catch (err) {
         if (disposed || (controller.signal.aborted && !stalled)) return;
-        setStreamState("reconnecting");
+        setStreamStateSync("reconnecting");
         setStreamMessage(stalled ? "Connection stalled — reconnecting…" : errorMessage(err));
       } finally {
         clearTimeout(stallTimer);
@@ -546,7 +731,18 @@ export function ScreenView({
       clearTimeout(stallTimer);
       controller.abort();
     };
-  }, [botId, conversationId, isController, otherController, renderFrame, session?.mode, streamNonce, streamPausedWhileHidden]);
+  }, [
+    botId,
+    conversationId,
+    otherControllerId,
+    otherControllerName,
+    renderFrame,
+    setStreamStateSync,
+    streamControlMode,
+    streamGate,
+    streamNonce,
+    streamPausedWhileHidden,
+  ]);
 
   // Input batcher for human takeover (40 ms cadence, move/wheel coalescing, serialized POST queue).
   useEffect(() => {
@@ -1003,7 +1199,7 @@ export function ScreenView({
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             <Pill tone={isController ? "accent" : streamState === "live" ? "ready" : "neutral"} className="shrink-0 text-[11px]">
-              {isController ? "Private control" : streamState === "live" ? "Live" : streamState === "off" ? "Off" : streamState === "private" ? "Private" : "Connecting"}
+              {isController ? "Private control" : streamState === "live" ? "Live" : streamState === "off" ? "Off" : streamState === "private" ? "Private" : streamState === "error" ? "Unavailable" : "Connecting"}
             </Pill>
             {expanded && isController && !handbackOpen && (
               <Button size="sm" variant="primary" className="touch-target" loading={busy} onClick={() => setHandbackOpen(true)}>
@@ -1147,7 +1343,15 @@ export function ScreenView({
           ) : streamState === "off" ? (
             <div role="status" className="flex min-h-[200px] flex-col items-center justify-center gap-2 p-5 text-center text-[13px] text-subtle">
               <Icon.Power size={20} />
-              <p className="m-0">{streamMessage || "The computer is off."}</p>
+              <p className="m-0">{streamGate === "off" ? computerOffMessage(effectiveComputerState) : (streamMessage || "The computer is off.")}</p>
+            </div>
+          ) : streamState === "error" ? (
+            <div role="alert" className="flex min-h-[200px] flex-col items-center justify-center gap-2.5 p-5 text-center text-[13px] text-subtle">
+              <Icon.Monitor size={20} />
+              <p className="m-0 max-w-sm text-ink">{streamMessage || "The browser could not start."}</p>
+              <Button size="sm" variant="secondary" onClick={() => setStreamNonce((n) => n + 1)}>
+                Try again
+              </Button>
             </div>
           ) : (
             <>
@@ -1688,7 +1892,7 @@ export function ScreenView({
               {(streamState === "connecting" || streamState === "reconnecting") && (
                 <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-ground/80 text-[12.5px] text-ink">
                   <Spinner size={14} className="mr-2" />
-                  {streamState === "reconnecting" ? "Reconnecting…" : "Connecting to browser…"}
+                  {streamMessage || (streamState === "reconnecting" ? "Reconnecting…" : "Connecting to browser…")}
                 </div>
               )}
             </>

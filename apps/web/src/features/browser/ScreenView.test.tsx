@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { Computer, ComputerState, ScreenSession } from "@botyard/core";
 import { ApiError } from "../../lib/api.ts";
+import { dispatchWorkspaceEvent } from "../../lib/events.ts";
 import { handleBack } from "../../lib/native.ts";
+import { qk } from "../../lib/queryKeys.ts";
 import { FrameStreamParser, InputBatcher } from "./frameParser.ts";
 import { extractOriginHost, stripBidi } from "./originDisplay.ts";
 import { ScreenView } from "./ScreenView.tsx";
@@ -992,6 +995,491 @@ describe("Mobile touch gestures, keyboard bridge, fullscreen, and consent/orderi
       touchPointer("pointerup", stage, { pointerId: 1, clientX: 300, clientY: 175 });
       await vi.advanceTimersByTimeAsync(60);
       expect(sendInputSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+function createControlledStream() {
+  let streamController!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      streamController = controller;
+    },
+  });
+  return {
+    stream,
+    push: (chunk: Uint8Array) => streamController.enqueue(chunk),
+    close: () => streamController.close(),
+    error: (err: unknown) => {
+      try {
+        streamController.error(err);
+      } catch {
+        // already closed/errored
+      }
+    },
+  };
+}
+
+const TEST_USER = {
+  id: "usr_1",
+  name: "Alice",
+  email: "alice@example.com",
+  role: "member" as const,
+  disabled: false,
+  hasPassword: true,
+  createdAt: 1,
+  updatedAt: 1,
+};
+
+function makeComputer(overrides: Partial<Computer> = {}): Computer {
+  return {
+    id: "cmp_1",
+    botId: "bot_1",
+    name: "atlas-01",
+    state: "ready",
+    provider: "mock",
+    memoryMiB: 512,
+    distro: "alpine",
+    leases: [],
+    createdAt: 1,
+    updatedAt: 1,
+    ...overrides,
+  };
+}
+
+describe("Browser startup UX, first-frame watchdog, computer readiness, and session mode stability", () => {
+  it("stays Connecting until the first real JPEG frame arrives (headers and pixel-free frames do not trigger Live)", async () => {
+    const controlled = createControlledStream();
+    vi.spyOn(browserApi, "getSession").mockResolvedValue({
+      computerId: "cmp_1",
+      conversationId: "conv_first_frame",
+      profile: "conversation",
+      mode: "idle",
+      epoch: 1,
+      width: 1280,
+      height: 800,
+      updatedAt: 100,
+    });
+    vi.spyOn(browserApi, "openStream").mockResolvedValue(new Response(controlled.stream, { status: 200 }));
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:first-frame");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ToastProvider>
+          <ViewerProvider user={TEST_USER}>
+            <ScreenView conversationId="conv_first_frame" botId="bot_1" botName="Atlas" computerState="ready" canTakeControl={false} />
+          </ViewerProvider>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    // Headers arrived, but no JPEG frame yet -> MUST NOT show "Live".
+    expect(await screen.findByText("Starting browser…")).toBeTruthy();
+    expect(screen.getByText("Connecting")).toBeTruthy();
+    expect(screen.queryByText("Live")).toBeNull();
+
+    // Pixel-free heartbeat frame -> still NOT "Live".
+    act(() => {
+      controlled.push(
+        encodeFrame({ seq: 1, w: 1280, h: 800, ts: 1000, mode: "idle", heartbeat: true }, new Uint8Array(0)),
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("Live")).toBeNull();
+    expect(screen.getByText("Starting browser…")).toBeTruthy();
+
+    // First real JPEG frame arrives -> transitions to "Live" and clears startup overlay.
+    act(() => {
+      controlled.push(
+        encodeFrame(
+          { seq: 2, w: 1280, h: 800, ts: 2000, mode: "idle", origin: "https://ready.example", url: "https://ready.example/" },
+          new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+        ),
+      );
+    });
+    expect(await screen.findByText("Live")).toBeTruthy();
+    expect(screen.queryByText("Starting browser…")).toBeNull();
+    expect(screen.getByText("ready.example")).toBeTruthy();
+  });
+
+  it("does not let pre-first-frame heartbeats defeat the stall watchdog, while post-first-frame heartbeats keep a live stream open", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(browserApi, "getSession").mockResolvedValue({
+        computerId: "cmp_1",
+        conversationId: "conv_hb_1",
+        profile: "conversation",
+        mode: "idle",
+        epoch: 1,
+        width: 1280,
+        height: 800,
+        updatedAt: 100,
+      });
+      vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:hb-frame");
+      vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+      const streams: Array<ReturnType<typeof createControlledStream>> = [];
+      const openStreamSpy = vi.spyOn(browserApi, "openStream").mockImplementation((_id, signal) => {
+        const s = createControlledStream();
+        streams.push(s);
+        signal.addEventListener("abort", () => s.error(new DOMException("Aborted", "AbortError")));
+        return Promise.resolve(new Response(s.stream, { status: 200 }));
+      });
+
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        <QueryClientProvider client={qc}>
+          <ToastProvider>
+            <ViewerProvider user={TEST_USER}>
+              <ScreenView conversationId="conv_hb_1" botId="bot_1" botName="Atlas" computerState="ready" canTakeControl={false} />
+            </ViewerProvider>
+          </ToastProvider>
+        </QueryClientProvider>,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(openStreamSpy).toHaveBeenCalledTimes(1);
+
+      // Send pixel-free heartbeats at 15s and 30s before any JPEG frame has arrived.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+        streams[0]!.push(encodeFrame({ seq: 1, w: 1280, h: 800, ts: 15_000, mode: "idle", heartbeat: true }, new Uint8Array(0)));
+        await vi.advanceTimersByTimeAsync(15_000);
+        streams[0]!.push(encodeFrame({ seq: 2, w: 1280, h: 800, ts: 30_000, mode: "idle", heartbeat: true }, new Uint8Array(0)));
+      });
+      expect(screen.queryByText("Live")).toBeNull();
+      expect(openStreamSpy).toHaveBeenCalledTimes(1);
+
+      // Past the 35s first-frame deadline + 1s reconnect backoff, stream 1 MUST have stalled and reconnected.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6_500);
+      });
+      expect(openStreamSpy).toHaveBeenCalledTimes(2);
+
+      // On the reconnected stream, deliver a real JPEG frame -> transitions to "Live".
+      await act(async () => {
+        streams[1]!.push(
+          encodeFrame({ seq: 1, w: 1280, h: 800, ts: 37_000, mode: "idle" }, new Uint8Array([0xff, 0xd8, 0xff, 0xd9])),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByText("Live")).toBeTruthy();
+
+      // Now send pixel-free heartbeats every 15s for 60s -> live stream MUST stay open without reconnecting!
+      for (let i = 0; i < 4; i++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(15_000);
+          streams[1]!.push(
+            encodeFrame({ seq: i + 2, w: 1280, h: 800, ts: 52_000 + i * 15_000, mode: "idle", heartbeat: true }, new Uint8Array(0)),
+          );
+          await Promise.resolve();
+        });
+      }
+      expect(openStreamSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("Live")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows Starting computer while booting and auto-connects when ready without reopening on ready/busy/idle", async () => {
+    const controlled = createControlledStream();
+    const openStreamSpy = vi.spyOn(browserApi, "openStream").mockResolvedValue(new Response(controlled.stream, { status: 200 }));
+    const getSessionSpy = vi.spyOn(browserApi, "getSession")
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue({
+        computerId: "cmp_1",
+        conversationId: "conv_boot_1",
+        profile: "conversation",
+        mode: "idle",
+        epoch: 1,
+        width: 1280,
+        height: 800,
+        updatedAt: 100,
+      });
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:boot-frame");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const renderWithState = (state?: ComputerState) => (
+      <QueryClientProvider client={qc}>
+        <ToastProvider>
+          <ViewerProvider user={TEST_USER}>
+            <ScreenView conversationId="conv_boot_1" botId="bot_1" botName="Atlas" computerState={state} canTakeControl={false} />
+          </ViewerProvider>
+        </ToastProvider>
+      </QueryClientProvider>
+    );
+
+    // Mounted while stopped -> shows Off without calling openStream; initial session query settles to null.
+    const { rerender } = render(renderWithState("stopped"));
+    expect(screen.getByText("Off")).toBeTruthy();
+    expect(screen.getByText("The computer is off.")).toBeTruthy();
+    expect(openStreamSpy).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(qc.getQueryState(screenQueryKey("conv_boot_1", "bot_1"))?.fetchStatus).toBe("idle"));
+
+    // Transitions to booting -> shows Starting computer… without calling openStream prematurely.
+    rerender(renderWithState("booting"));
+    expect(screen.getByText("Starting computer…")).toBeTruthy();
+    expect(screen.getByText("Connecting")).toBeTruthy();
+    expect(openStreamSpy).not.toHaveBeenCalled();
+
+    const sessionCallsBeforeReady = getSessionSpy.mock.calls.length;
+
+    // Transitions to ready -> immediately connects and refetches session (bypassing 10s staleTime).
+    rerender(renderWithState("ready"));
+    await vi.waitFor(() => expect(openStreamSpy).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(getSessionSpy.mock.calls.length).toBeGreaterThan(sessionCallsBeforeReady));
+
+    act(() => {
+      controlled.push(encodeFrame({ seq: 1, w: 1280, h: 800, ts: 1000, mode: "idle" }, new Uint8Array([0xff, 0xd8, 0xff, 0xd9])));
+    });
+    expect(await screen.findByText("Live")).toBeTruthy();
+
+    // Running-state transitions (ready -> busy -> idle) must NOT abort or reopen the live stream.
+    rerender(renderWithState("busy"));
+    rerender(renderWithState("idle"));
+    expect(openStreamSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Live")).toBeTruthy();
+  });
+
+  it("recovers from off via computer.changed SSE events when computerState prop is omitted", async () => {
+    const fallbackStream = createControlledStream();
+    vi.spyOn(browserApi, "getSession").mockResolvedValue(null);
+    const openStreamSpy = vi.spyOn(browserApi, "openStream")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { code: "not_running", message: "The computer is not running." } }), {
+          status: 409,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(new Response(fallbackStream.stream, { status: 200 }));
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ToastProvider>
+          <ViewerProvider user={TEST_USER}>
+            <ScreenView conversationId="conv_boot_2" botId="bot_2" botName="Juno" canTakeControl={false} />
+          </ViewerProvider>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Off")).toBeTruthy();
+    expect(openStreamSpy).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      dispatchWorkspaceEvent({ type: "computer.changed", computerId: "cmp_2", state: "booting" });
+    });
+    expect(screen.getByText("Starting computer…")).toBeTruthy();
+    expect(openStreamSpy).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      dispatchWorkspaceEvent({ type: "computer.changed", computerId: "cmp_2", state: "ready" });
+    });
+    await vi.waitFor(() => expect(openStreamSpy).toHaveBeenCalledTimes(2));
+  });
+
+  it("recovers from off via qk.computers.list cache updates when computerState prop is omitted", async () => {
+    const cacheStream = createControlledStream();
+    vi.spyOn(browserApi, "getSession").mockResolvedValue(null);
+    const openStreamSpy = vi.spyOn(browserApi, "openStream")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { code: "not_running", message: "The computer is off." } }), {
+          status: 409,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(new Response(cacheStream.stream, { status: 200 }));
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ToastProvider>
+          <ViewerProvider user={TEST_USER}>
+            <ScreenView conversationId="conv_boot_3" botId="bot_3" botName="Kestrel" canTakeControl={false} />
+          </ViewerProvider>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Off")).toBeTruthy();
+    expect(openStreamSpy).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      qc.setQueryData(qk.computers.list, { items: [makeComputer({ id: "cmp_3", botId: "bot_3", state: "idle" })] });
+    });
+    await vi.waitFor(() => expect(openStreamSpy).toHaveBeenCalledTimes(2));
+  });
+
+  it("does not abort or reopen the stream when session.mode resolves from undefined to passive watching, but does reopen on human-control", async () => {
+    let resolveSession!: (s: ScreenSession) => void;
+    vi.spyOn(browserApi, "getSession").mockImplementation(
+      () => new Promise<ScreenSession>((resolve) => { resolveSession = resolve; }),
+    );
+    const signals: AbortSignal[] = [];
+    const openStreamSpy = vi.spyOn(browserApi, "openStream").mockImplementation((_id, signal) => {
+      signals.push(signal);
+      return Promise.resolve(new Response(createControlledStream().stream, { status: 200 }));
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ToastProvider>
+          <ViewerProvider user={TEST_USER}>
+            <ScreenView conversationId="conv_mode_1" botId="bot_1" botName="Atlas" computerState="ready" canTakeControl={true} />
+          </ViewerProvider>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    await vi.waitFor(() => expect(openStreamSpy).toHaveBeenCalledTimes(1));
+    expect(signals[0]?.aborted).toBe(false);
+
+    // Session resolves from undefined -> passive "idle" (watching): MUST NOT abort/reopen stream!
+    await act(async () => {
+      resolveSession({
+        computerId: "cmp_1",
+        conversationId: "conv_mode_1",
+        profile: "conversation",
+        mode: "idle",
+        epoch: 1,
+        width: 1280,
+        height: 800,
+        updatedAt: 100,
+      });
+      await Promise.resolve();
+    });
+    expect(openStreamSpy).toHaveBeenCalledTimes(1);
+    expect(signals[0]?.aborted).toBe(false);
+
+    // Transitioning passive idle -> bot-active MUST NOT abort/reopen stream either.
+    act(() => {
+      qc.setQueryData(screenQueryKey("conv_mode_1", "bot_1"), {
+        computerId: "cmp_1",
+        conversationId: "conv_mode_1",
+        profile: "conversation",
+        mode: "bot-active",
+        epoch: 1,
+        width: 1280,
+        height: 800,
+        updatedAt: 101,
+      });
+    });
+    expect(openStreamSpy).toHaveBeenCalledTimes(1);
+    expect(signals[0]?.aborted).toBe(false);
+
+    // Entering human-control IS a meaningful transition -> aborts passive stream and opens controller stream.
+    act(() => {
+      qc.setQueryData(screenQueryKey("conv_mode_1", "bot_1"), {
+        computerId: "cmp_1",
+        conversationId: "conv_mode_1",
+        profile: "conversation",
+        mode: "human-control",
+        epoch: 2,
+        controller: { userId: "usr_1", name: "Alice", since: 102, private: true },
+        width: 1280,
+        height: 800,
+        updatedAt: 102,
+      });
+    });
+    await vi.waitFor(() => expect(openStreamSpy).toHaveBeenCalledTimes(2));
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[1]?.aborted).toBe(false);
+  });
+
+  it("shows 422 insufficient_memory as a terminal error without retry loop and allows manual retry or recovery on computer restart", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(browserApi, "getSession").mockResolvedValue({
+        computerId: "cmp_low",
+        conversationId: "conv_low_mem",
+        profile: "conversation",
+        mode: "idle",
+        epoch: 1,
+        width: 1280,
+        height: 800,
+        updatedAt: 100,
+      });
+      const controlled = createControlledStream();
+      let call = 0;
+      const openStreamSpy = vi.spyOn(browserApi, "openStream").mockImplementation(async () => {
+        call++;
+        if (call === 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "insufficient_memory",
+                message: "This computer has 256 MiB of memory. Browser automation needs at least 512 MiB (1024 MiB recommended).",
+              },
+            }),
+            { status: 422, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(controlled.stream, { status: 200 });
+      });
+      vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:recovered-mem");
+      vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        <QueryClientProvider client={qc}>
+          <ToastProvider>
+            <ViewerProvider user={TEST_USER}>
+              <ScreenView conversationId="conv_low_mem" botId="bot_1" botName="Atlas" computerState="ready" canTakeControl={false} />
+            </ViewerProvider>
+          </ToastProvider>
+        </QueryClientProvider>,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText("Unavailable")).toBeTruthy();
+      expect(screen.getByText(/at least 512 MiB/)).toBeTruthy();
+      expect(openStreamSpy).toHaveBeenCalledTimes(1);
+
+      // Must NOT retry in an infinite backoff loop.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+      expect(openStreamSpy).toHaveBeenCalledTimes(1);
+
+      // Clicking "Try again" retries immediately and renders live stream once a JPEG arrives.
+      fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(openStreamSpy).toHaveBeenCalledTimes(2);
+      act(() => {
+        controlled.push(
+          encodeFrame(
+            { seq: 1, w: 1280, h: 800, ts: 2000, mode: "idle", origin: "https://ok.example", url: "https://ok.example/" },
+            new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+          ),
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByText("Live")).toBeTruthy();
     } finally {
       vi.useRealTimers();
     }

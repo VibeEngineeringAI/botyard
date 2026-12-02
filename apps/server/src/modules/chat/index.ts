@@ -750,7 +750,13 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           throw new HttpError(403, "not_owner", "Only the bot's creator or an admin can watch a shared persistent browser profile.");
         }
         const sessionId = sessionIdOf(c) ?? viewer.userId;
-        const frameStream = await coordinator.screens.frames(computerId, id, { userId: viewer.userId, sessionId }, c.req.raw.signal);
+        const frameStream = await coordinator.screens.frames(
+          computerId,
+          id,
+          { userId: viewer.userId, sessionId },
+          c.req.raw.signal,
+          { profile },
+        );
 
         c.header("Content-Type", "application/vnd.botyard.frames");
         c.header("Cache-Control", "private, no-store");

@@ -253,7 +253,7 @@ export interface ScreenService {
   frames(computerId: string, conversationId: string, viewer: {
     userId: string;
     sessionId: string;
-  }, signal: AbortSignal): Promise<ReadableStream<ScreenFrame>>;
+  }, signal: AbortSignal, options?: { profile?: BrowserProfileScope }): Promise<ReadableStream<ScreenFrame>>;
   /** Sends batched normalized human input events to the controlled session. */
   input(computerId: string, conversationId: string, options: {
     userId: string;

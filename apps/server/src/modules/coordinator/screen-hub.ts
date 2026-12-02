@@ -220,6 +220,8 @@ export class ScreenHub implements ScreenService {
   private readonly ctx: AppContext;
   private readonly deps: ScreenHubDeps;
   private readonly sessions = new Map<string, SessionEntry>();
+  /** Computers whose browser refused to start for good (too little memory), with the reason, until they stop. */
+  private readonly refusals = new Map<string, string>();
   private readonly inactivityMs: number;
   private readonly maxViewersPerComputer: number;
   private readonly maxStreamsPerSession: number;
@@ -931,6 +933,7 @@ export class ScreenHub implements ScreenService {
       };
     void (async () => {
       let reader: ReadableStreamDefaultReader<ScreenFrame> | undefined;
+      let failure: unknown;
       try {
         const upstream = await browser.frames(entry.conversationId, {
           profile: entry.session.profile,
@@ -975,20 +978,45 @@ export class ScreenHub implements ScreenService {
             viewer.wake?.();
           }
         }
-      } catch {
-        // Upstream ended, was fenced (private_takeover), or computer stopped.
+      } catch (error) {
+        // Upstream failed to start, was fenced (private_takeover), Chromium died, or the computer stopped.
+        failure = error;
       } finally {
         if (reader) {
           await reader.cancel().catch(() => {});
           try { reader.releaseLock(); } catch { /* ignore */ }
         }
-        if (entry.upstreamAbort === ac) entry.upstreamAbort = undefined;
+        const current = entry.upstreamAbort === ac;
+        if (current) entry.upstreamAbort = undefined;
         // If Chromium crashed mid-takeover while the VM stayed running, reconcile and release lease cleanly!
         if (!ac.signal.aborted && entry.session.mode === "human-control") {
           const info = await browser.info(entry.conversationId, { profile: entry.session.profile }).catch(() => undefined);
           if (!info || info.mode !== "human-control") {
             await this.endTakeoverOnInvalidation(entry);
           }
+        }
+        if (failure instanceof BrowserDriverError && failure.code === "insufficient_memory") {
+          this.refusals.set(entry.computerId, failure.message);
+        }
+        // Nothing feeds the attached viewers any more: end their streams so they reconnect (or see the refusal)
+        // instead of heartbeats keeping them open on a blank or frozen screen. Not while control changes hands:
+        // claim or handback aborts and restarts the upstream itself, with the new fence.
+        if (
+          current
+          && !ac.signal.aborted
+          && !entry.upstreamAbort
+          && !entry.claiming
+          && entry.session.mode !== "returning-to-bot"
+        ) {
+          if (failure !== undefined) {
+            this.ctx.log("coordinator", "browser screen stream failed", {
+              computerId: entry.computerId,
+              conversationId: entry.conversationId,
+              error: failure instanceof Error ? failure.message : String(failure),
+            });
+          }
+          for (const viewer of [...entry.viewers]) viewer.close();
+          entry.latestFrame = undefined;
         }
       }
     })();
@@ -1006,12 +1034,15 @@ export class ScreenHub implements ScreenService {
     conversationId: string,
     viewer: { userId: string; sessionId: string },
     signal: AbortSignal,
+    options?: { profile?: BrowserProfileScope },
   ): Promise<ReadableStream<ScreenFrame>> {
     // Watching alone holds NO lease and NEVER boots a stopped computer.
     const browser = this.deps.getBrowser(computerId);
     if (!browser) {
       throw new CoordinatorError("not_running", "The computer is off.");
     }
+    const refusal = this.refusals.get(computerId);
+    if (refusal !== undefined) throw new HttpError(422, "insufficient_memory", refusal);
     const existingEntry = this.sessions.get(this.key(computerId, conversationId));
     // Multi-process safety: if this process does not hold an active takeover, check the mirrored doc
     // so a bystander landing on a second API process cannot attach to a private takeover stream.
@@ -1026,7 +1057,17 @@ export class ScreenHub implements ScreenService {
       }
     }
 
-    const entry = this.getOrCreateEntry(computerId, conversationId);
+    const entry = this.getOrCreateEntry(computerId, conversationId, options?.profile);
+    if (
+      options?.profile
+      && entry.session.profile !== options.profile
+      && entry.session.mode === "idle"
+      && entry.viewers.size === 0
+      && !entry.upstreamAbort
+      && !entry.claiming
+    ) {
+      entry.session.profile = options.profile;
+    }
 
     // Human takeover streams are strictly controller-only (re-checked synchronously right before adding viewer).
     if (entry.claiming || entry.session.mode === "returning-to-bot") {
@@ -1232,6 +1273,8 @@ export class ScreenHub implements ScreenService {
 
   /** Called when a computer stops, restarts, or disconnects: closes streams, releases leases, fences sessions. */
   async onComputerStopped(computerId: string): Promise<void> {
+    // Its next boot may have more memory.
+    this.refusals.delete(computerId);
     for (const [k, entry] of [...this.sessions.entries()]) {
       if (entry.computerId !== computerId) continue;
       entry.upstreamAbort?.abort();
