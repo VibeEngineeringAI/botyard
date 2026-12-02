@@ -183,9 +183,10 @@ export const ComputerSpec = z.object({
   idleShutdownSeconds: z.number().int().min(10).max(86_400).optional(),
   /**
    * Memory of the VM. On the host a running computer takes up to this plus about 190 MiB.
-   * 512 is the least a headless Chromium loads pages with; a shell and scripts need far less.
+   * 1024 MiB keeps headless Chromium's executable pages resident without reclaim thrashing;
+   * 512 MiB is the minimum Chromium loads pages with.
    */
-  memoryMiB: z.number().int().min(64).max(4096).default(512),
+  memoryMiB: z.number().int().min(64).max(4096).default(1024),
   /**
    * Size of the data disk, which holds everything the computer changes (installed packages
    * included). A disk grows to this on the next boot; it is never made smaller. The server's

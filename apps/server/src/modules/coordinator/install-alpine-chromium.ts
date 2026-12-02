@@ -18,6 +18,7 @@ try {
     printf '%s\\n' "$r/main" "$r/community" > /mnt/tmp/chromium-repositories
     chroot /mnt apk --no-network --repositories-file /tmp/chromium-repositories add ${basePackages.join(" ")}
     chroot /mnt /etc/kw-apk-enable
+    chroot /mnt fc-cache -f
     rm /mnt/tmp/chromium-repositories
     db=/mnt/lib/apk/db/installed
     # The base can already satisfy some dependencies. Pin the final APK identities too.

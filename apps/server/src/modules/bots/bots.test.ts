@@ -323,7 +323,7 @@ describe("first run", () => {
     expect(new Set(bots.map(b => b.glyph)).size).toBe(4);
     for (const bot of bots) {
       expect(bot.routing).toEqual(keyed ? { primary: { provider: "prv_openrouter", model: "openrouter/auto" }, fallbacks: [ref("prv_demo")] } : { primary: ref("prv_demo"), fallbacks: [] });
-      expect(bot.computer).toMatchObject({ enabled: true, memoryMiB: 512, distro: "alpine" });
+      expect(bot.computer).toMatchObject({ enabled: true, memoryMiB: 1024, distro: "alpine" });
     }
     expect((await a.call("GET", "providers")).items).toHaveLength(keyed ? 2 : 1);
     if (keyed) {

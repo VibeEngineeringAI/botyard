@@ -204,6 +204,23 @@ function toAbortError(signal: AbortSignal): Error {
 
 export type UnkernelLogger = (message: string, extra?: Record<string, unknown>) => void;
 
+export const DEFAULT_ALPINE_VCPUS = 4;
+export const MAX_ALPINE_VCPUS = 16;
+
+/** Parses BOTYARD_ALPINE_VCPUS (1..16, default 4). */
+export function parseAlpineVcpus(raw: string | undefined, fallback = DEFAULT_ALPINE_VCPUS): number {
+  const trimmed = raw?.trim();
+  if (!trimmed) return fallback;
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`BOTYARD_ALPINE_VCPUS must be a whole number from 1 to ${MAX_ALPINE_VCPUS}.`);
+  }
+  const value = Number(trimmed);
+  if (value < 1 || value > MAX_ALPINE_VCPUS) {
+    throw new Error(`BOTYARD_ALPINE_VCPUS must be a whole number from 1 to ${MAX_ALPINE_VCPUS}.`);
+  }
+  return value;
+}
+
 export class UnkernelProvider implements ComputerProvider {
   readonly name = "unkernel";
   readonly usesLocalDisk = true;
@@ -212,7 +229,7 @@ export class UnkernelProvider implements ComputerProvider {
   private readonly hostLeaseExpiresAt = new Map<string | undefined, number>();
   private readonly network: () => Promise<NetPolicySpec>;
   private readonly launcher?: string;
-  private readonly alpineCpus: 1 | 2;
+  private readonly alpineCpus: number;
   private readonly requireChromium: boolean;
   private readonly networkCacheTtlMs: number;
   private readonly log?: UnkernelLogger;
@@ -225,7 +242,7 @@ export class UnkernelProvider implements ComputerProvider {
   constructor(
     network: () => Promise<NetPolicySpec>,
     launcher?: string,
-    alpineCpus: 1 | 2 = 1,
+    alpineCpus: number = DEFAULT_ALPINE_VCPUS,
     requireChromium = false,
     /** `env` is where the launcher and the child's forwarded settings are read from. Default `process.env`. */
     /** `cdpOpenTimeoutMs`: how long Chromium may take to start before the open is cancelled. Default 30 s. */

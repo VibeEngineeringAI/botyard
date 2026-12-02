@@ -24,6 +24,8 @@ bf5aea6691febe245f8d7bc8fc5642f5ef44933b0af0798d410d07398e02e9fc  main/aarch64/c
 04cada987c9717d4e0b772e235e3ca2748beb449fa3c29cc0f3ac2508457b387  community/aarch64/chromium-158.0.8127.36-r0.apk
 b17987945b80bc00fb69de6a202b8f0b01828371c67b97df641b23d194be1227  community/aarch64/chromium-angle-158.0.8127.36-r0.apk
 7b0806bbc006c6f27c587781269842c1a13d0e862a2cd70cbe8baaa424cd52fc  community/aarch64/chromium-common-158.0.8127.36-r0.apk
+18a71519186d16bc90695ca6b4666ef885f810f670d9eb9c01a67fbdb08c288a  community/aarch64/chromium-headless-shell-158.0.8127.36-r0.apk
+d19765ede8107ebbccbe3aeb7b2c2dc8be24d2d89bc215fd95707815e346146f  community/aarch64/chromium-swiftshader-158.0.8127.36-r0.apk
 eb789967d0a757e4b0dc64965651d4c31628a98549cff1ae68be4cc01e266ca1  main/aarch64/cjson-1.7.19-r1.apk
 dc30e3428ef496808459c8de77049b358296b5ce1d1cf169cd0b267803dd58e7  community/aarch64/crc32c-1.1.2-r3.apk
 1dcf57dc8efda23fc610dbfb3a8fe5292f8d3515a243099e919b79868304b777  main/aarch64/cups-libs-2.4.19-r1.apk

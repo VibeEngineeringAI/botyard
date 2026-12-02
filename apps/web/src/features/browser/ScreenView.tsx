@@ -200,6 +200,8 @@ export function ScreenView({
   const typeInputRef = useRef<HTMLInputElement>(null);
   const fallbackUrlRef = useRef<string | null>(null);
   const decodingRef = useRef(false);
+  const pendingJpegRef = useRef<Uint8Array | null>(null);
+  const inputInFlightRef = useRef(false);
   const mountedRef = useRef(true);
   const inputChainRef = useRef<Promise<void>>(Promise.resolve());
   /** Monotonic generation bumped on consent invalidation, wake, or epoch change to discard already-flushed batches. */
@@ -422,32 +424,45 @@ export function ScreenView({
     if (!frame.jpeg || frame.jpeg.byteLength === 0) return;
     const canvas = canvasRef.current;
     if (canvas && typeof createImageBitmap === "function") {
-      if (decodingRef.current) return;
-      decodingRef.current = true;
-      const blobBytes = new Uint8Array(frame.jpeg.byteLength);
-      blobBytes.set(frame.jpeg);
-      const blob = new Blob([blobBytes], { type: "image/jpeg" });
-      void createImageBitmap(blob).then((bitmap) => {
-        if (!mountedRef.current) {
-          bitmap.close();
-          return;
-        }
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
+      if (decodingRef.current) {
+        // Keep the newest frame instead of discarding it so the final rendered destination frame is never lost.
+        pendingJpegRef.current = frame.jpeg;
+        return;
+      }
+      const decodeAndDraw = (jpegBytes: Uint8Array) => {
+        decodingRef.current = true;
+        const blobBytes = new Uint8Array(jpegBytes.byteLength);
+        blobBytes.set(jpegBytes);
+        const blob = new Blob([blobBytes], { type: "image/jpeg" });
+        void createImageBitmap(blob).then((bitmap) => {
+          if (!mountedRef.current) {
+            bitmap.close();
+            return;
           }
-          ctx.drawImage(bitmap, 0, 0);
-        }
-        bitmap.close();
-        if (fallbackUrlRef.current) updateFallbackUrl(null);
-      }).catch(() => {
-        if (!mountedRef.current) return;
-        updateFallbackUrl(URL.createObjectURL(blob));
-      }).finally(() => {
-        decodingRef.current = false;
-      });
+          const ctx = canvas.getContext("2d");
+          if (ctx) {
+            if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+              canvas.width = bitmap.width;
+              canvas.height = bitmap.height;
+            }
+            ctx.drawImage(bitmap, 0, 0);
+          }
+          bitmap.close();
+          if (fallbackUrlRef.current) updateFallbackUrl(null);
+        }).catch(() => {
+          if (!mountedRef.current) return;
+          updateFallbackUrl(URL.createObjectURL(blob));
+        }).finally(() => {
+          const nextJpeg = pendingJpegRef.current;
+          pendingJpegRef.current = null;
+          if (nextJpeg && mountedRef.current) {
+            decodeAndDraw(nextJpeg);
+          } else {
+            decodingRef.current = false;
+          }
+        });
+      };
+      decodeAndDraw(frame.jpeg);
     } else {
       const blobBytes = new Uint8Array(frame.jpeg.byteLength);
       blobBytes.set(frame.jpeg);
@@ -744,11 +759,12 @@ export function ScreenView({
     streamPausedWhileHidden,
   ]);
 
-  // Input batcher for human takeover (40 ms cadence, move/wheel coalescing, serialized POST queue).
+  // Input batcher for human takeover (40 ms cadence, move/wheel coalescing, max 1 in-flight POST).
   useEffect(() => {
     if (!isController) {
       batcherRef.current?.dispose();
       batcherRef.current = null;
+      inputInFlightRef.current = false;
       setOriginConfirmNeeded(false);
       return;
     }
@@ -756,6 +772,7 @@ export function ScreenView({
       const batchEpoch = epochRef.current;
       const batchGen = inputGenRef.current;
       const batchEvents = events;
+      inputInFlightRef.current = true;
       inputChainRef.current = inputChainRef.current
         .catch(() => {})
         .then(async () => {
@@ -781,14 +798,21 @@ export function ScreenView({
             }
             refreshSession();
           }
+        })
+        .finally(() => {
+          inputInFlightRef.current = false;
+          if (mountedRef.current && batcherRef.current === batcher && batcher.hasPending()) {
+            batcher.flush();
+          }
         });
-    }, { intervalMs: 40 });
+    }, { intervalMs: 40, canFlush: () => !inputInFlightRef.current });
     batcherRef.current = batcher;
     const hb = setInterval(() => {
       void browserApi.control(conversationId, { action: "heartbeat", ...(botId ? { botId } : {}) }).catch(() => {});
     }, 20_000);
     return () => {
       clearInterval(hb);
+      inputInFlightRef.current = false;
       batcher.dispose();
       batcherRef.current = null;
     };

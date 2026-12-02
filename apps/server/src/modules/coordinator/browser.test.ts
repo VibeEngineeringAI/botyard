@@ -1145,4 +1145,59 @@ describe("BrowserDriver", () => {
     expect(fake.commands.length).toBe(countBefore);
     if (typeof release === "function") release();
   });
+
+  it("defers DOM/Accessibility enable off tab open, sets reduced motion + tracker blocking, and disables Accessibility on human takeover", async () => {
+    const { driver, fake } = scriptedBrowser({ url: "https://news.ycombinator.com/", title: "Hacker News" });
+    const ac = new AbortController();
+    const stream = await driver.frames("conv-perf", { signal: ac.signal });
+    const reader = stream.getReader();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const methods = fake.commands.map((c) => c.method);
+    expect(methods).not.toContain("DOM.enable");
+    expect(methods).not.toContain("Accessibility.enable");
+    expect(fake.commands.some((c) => c.method === "Emulation.setEmulatedMedia" && JSON.stringify(c.params).includes("prefers-reduced-motion"))).toBe(true);
+    expect(fake.commands.some((c) => c.method === "Network.setBlockedURLs" && Array.isArray(c.params?.urls) && c.params.urls.length > 0)).toBe(true);
+    const screencast = fake.commands.find((c) => c.method === "Page.startScreencast");
+    expect(screencast?.params).toMatchObject({ format: "jpeg", quality: 50, maxWidth: 960, maxHeight: 600, everyNthFrame: 1 });
+
+    // Bot observe reads AX tree lazily without requiring Accessibility.enable; human takeover disables Accessibility.
+    await driver.observe("conv-perf", { screenshot: false, fence: BOT });
+    expect(fake.commands.some((c) => c.method === "Accessibility.getFullAXTree")).toBe(true);
+    await driver.control("conv-perf", { action: "take", epoch: 1, controllerSession: "ctl", userId: "u1" });
+    expect(fake.commands.some((c) => c.method === "Accessibility.disable")).toBe(true);
+
+    ac.abort();
+    await reader.cancel();
+  });
+
+  it("allows pointer and wheel events after a verified cross-origin navigation while keeping typing blocked", async () => {
+    const { driver, fake, page } = scriptedBrowser({ url: "https://news.ycombinator.com/", title: "HN" });
+    await driver.observe("conv-xorigin", { screenshot: false, fence: BOT });
+    const taken = await driver.control("conv-xorigin", { action: "take", epoch: 1, controllerSession: "ctl", userId: "u1" });
+    const fence = { actor: "human" as const, epoch: taken.epoch, controllerSession: "ctl", userId: "u1", targetId: "tgt-1" };
+
+    // Simulate clicking a link from HN to an external site (verified cross-origin navigation).
+    page.url = "https://adventofcode.com/";
+    fake.emit({ method: "Page.frameNavigated", sessionId: "sess-tgt-1", params: { frame: { id: "root", url: "https://adventofcode.com/" } } });
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Pointer and wheel events succeed on the verified destination so browsing feels seamless.
+    await expect(driver.input("conv-xorigin", {
+      fence,
+      events: [
+        { t: "move", x: 0.4, y: 0.3 },
+        { t: "down", b: 0, x: 0.4, y: 0.3 },
+        { t: "up", b: 0, x: 0.4, y: 0.3 },
+        { t: "wheel", x: 0.4, y: 0.3, dx: 0, dy: 120 },
+      ],
+    })).resolves.toEqual({ ok: true, epoch: taken.epoch });
+
+    // Typing / keyboard input remains blocked until the user explicitly confirms the new origin.
+    await expect(driver.input("conv-xorigin", {
+      fence,
+      events: [{ t: "text", s: "secret" }],
+    })).rejects.toMatchObject({ code: "consent_invalidated" });
+    expect(fake.commands.some((c) => c.method === "Input.insertText")).toBe(false);
+  });
 });

@@ -142,9 +142,16 @@ so keys added to this chart since the release was installed get their defaults.
 {{- if not (has (toString .Values.computers.provider) (list "unkernel" "mock")) -}}
 {{- fail (printf "computers.provider %q is not one of unkernel, mock" (toString .Values.computers.provider)) -}}
 {{- end -}}
-{{- $vcpus := .Values.computers.alpineVcpus | default 1 -}}
-{{- if not (has (toString $vcpus) (list "1" "2")) -}}
-{{- fail (printf "computers.alpineVcpus must be 1 or 2 (got %v)" $vcpus) -}}
+{{- $rawVcpus := .Values.computers.alpineVcpus -}}
+{{- $vcpus := 4 -}}
+{{- if not (kindIs "invalid" $rawVcpus) -}}
+{{- if not (regexMatch "^-?[0-9]+$" (toString $rawVcpus)) -}}
+{{- fail (printf "computers.alpineVcpus must be a whole number from 1 to 16 (got %v)" $rawVcpus) -}}
+{{- end -}}
+{{- $vcpus = int $rawVcpus -}}
+{{- end -}}
+{{- if or (lt $vcpus 1) (gt $vcpus 16) -}}
+{{- fail (printf "computers.alpineVcpus must be a whole number from 1 to 16 (got %v)" $rawVcpus) -}}
 {{- end -}}
 {{- $sep := .Values.computers.separateVolume | default dict -}}
 {{- if $sep.enabled -}}
@@ -430,7 +437,7 @@ OTEL_TRACES_SAMPLER_ARG: {{ $otel.tracesSamplerArg | toString | quote }}
 {{/* Computer limits shared by the server and runner ConfigMaps. */}}
 {{- define "botyard.computersEnv" -}}
 BOTYARD_COMPUTERS: {{ .Values.computers.provider | quote }}
-BOTYARD_ALPINE_VCPUS: {{ .Values.computers.alpineVcpus | default 1 | quote }}
+BOTYARD_ALPINE_VCPUS: {{ .Values.computers.alpineVcpus | default 4 | quote }}
 BOTYARD_COMPUTER_MAX_MEMORY_MIB: {{ .Values.computers.maxMemoryMiB | quote }}
 # The default is repeated here so an upgrade with --reuse-values, which has no value for a key
 # added after the release was installed, still renders a number.

@@ -78,6 +78,37 @@ describe("FrameStreamParser & InputBatcher", () => {
       vi.useRealTimers();
     }
   });
+
+  it("defers flushes while canFlush() is false and delivers coalesced events once unblocked", () => {
+    vi.useFakeTimers();
+    try {
+      let allowed = false;
+      const batches: unknown[][] = [];
+      const batcher = new InputBatcher((events) => batches.push(events), {
+        intervalMs: 40,
+        canFlush: () => allowed,
+      });
+      batcher.enqueue({ t: "move", x: 0.1, y: 0.1 });
+      batcher.enqueue({ t: "move", x: 0.2, y: 0.2 });
+      vi.advanceTimersByTime(100);
+      expect(batches).toHaveLength(0);
+
+      batcher.enqueue({ t: "down", b: 0, x: 0.2, y: 0.2 });
+      batcher.flush();
+      expect(batches).toHaveLength(0);
+
+      allowed = true;
+      batcher.flush();
+      expect(batches).toHaveLength(1);
+      expect(batches[0]).toEqual([
+        { t: "move", x: 0.2, y: 0.2 },
+        { t: "down", b: 0, x: 0.2, y: 0.2 },
+      ]);
+      batcher.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("TakeoverCard", () => {

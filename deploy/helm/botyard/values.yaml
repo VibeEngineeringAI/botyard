@@ -158,10 +158,10 @@ persistence:
 # processes; with runner.enabled they run in separate runner pods instead.
 computers:
   provider: unkernel    # unkernel | mock (no VMs; for demos)
-  # One or two vCPUs per Alpine VM. For two, size server.resources for the number of
-  # browsers you expect to run simultaneously on this pod.
-  alpineVcpus: 1
-  maxMemoryMiB: 1024    # most memory one bot's computer may ask for (>= 1024 MiB & BOTYARD_ALPINE_VCPUS=2 recommended for browser bots; ~1.26 GiB RSS per browser VM)
+  # 1 to 16 vCPUs per Alpine VM (4 recommended for browser responsiveness; 6 for faster single-browser loads).
+  # Size server.resources for the number of browsers you expect to run simultaneously on this pod.
+  alpineVcpus: 4
+  maxMemoryMiB: 1024    # most memory one bot's computer may ask for (>= 1024 MiB recommended to avoid browser page refaults; ~960 MiB RSS per 4-vCPU headless-shell VM)
   # Browser live view tuning via server env: BOTYARD_BROWSER_MAX_VIEWERS (default 8), BOTYARD_TAKEOVER_MAX_MS (default 1800000 / 30 min).
   # Largest data disk one bot's computer may ask for (a new bot asks for 2048). A disk takes
   # only what is written to it, on the data volume; with objects.driver fs its compressed

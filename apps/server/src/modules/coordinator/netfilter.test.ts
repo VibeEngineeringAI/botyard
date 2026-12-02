@@ -554,4 +554,34 @@ describe("filtered backend", () => {
       server.close();
     }
   });
+
+  it("coalesces simultaneous identical DNS lookups without caching settled results", async () => {
+    const policy = createNetPolicy(none);
+    const calls: string[] = [];
+    const deferreds: Array<(addrs: string[]) => void> = [];
+    const backend = filteredBackend(policy, {
+      lookup: (name) => {
+        calls.push(name);
+        return new Promise<string[]>((resolve) => { deferreds.push(resolve); });
+      },
+    });
+    try {
+      const a = backend.lookup!("News.YCombinator.com.");
+      const b = backend.lookup!("news.ycombinator.com");
+      const c = backend.lookup!("other.example");
+      expect(calls).toEqual(["News.YCombinator.com.", "other.example"]);
+
+      deferreds[0]!(["93.184.215.14"]);
+      deferreds[1]!(["1.1.1.1"]);
+      await expect(Promise.all([a, b, c])).resolves.toEqual([["93.184.215.14"], ["93.184.215.14"], ["1.1.1.1"]]);
+
+      // After settlement, a fresh lookup invokes the resolver again so DNS-rebinding protection holds.
+      const d = backend.lookup!("news.ycombinator.com");
+      expect(calls).toHaveLength(3);
+      deferreds[2]!(["8.8.8.8"]);
+      await expect(d).resolves.toEqual(["8.8.8.8"]);
+    } finally {
+      backend.close?.();
+    }
+  });
 });

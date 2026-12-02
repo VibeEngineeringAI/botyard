@@ -194,7 +194,7 @@ The totals are written as each call is recorded and are kept for good; hourly fi
 |---|---|---|
 | `BOTYARD_COMPUTERS` | `unkernel` | `unkernel` for real VMs, `mock` for an in-process fake (tests, demos). Each keeps its own local disk file, so switching on one data dir is safe. |
 | `BOTYARD_REQUIRE_CHROMIUM` | Docker `1`, native unset | Verify the required Chromium image at server startup and at guest boot. Set this to `1` on native servers that must always provide Chromium. |
-| `BOTYARD_ALPINE_VCPUS` | `1` | Number of CPUs per Alpine VM, either `1` or `2`. A change takes effect on the next guest boot. In Helm, set `computers.alpineVcpus`. |
+| `BOTYARD_ALPINE_VCPUS` | `4` | Number of CPUs per Alpine VM, from `1` to `16` (4 recommended for balanced speed/density; 6 for single-browser speed). A change takes effect on the next guest boot. In Helm, set `computers.alpineVcpus`. |
 | `BOTYARD_COMPUTER_NET_ALLOW` | unset | Hosts, addresses or CIDR ranges (comma-separated) a computer may reach although they are private, e.g. a self-hosted model server: `192.168.1.50,10.20.0.0/16,models.lan`. A host name opens whatever addresses it resolves to when a guest looks it up, for as long as that computer runs, so only list names whose DNS you control; prefer an address or a narrow range. Ranges broader than /8 (IPv4) or /32 (IPv6) are refused at startup. |
 | `BOTYARD_COMPUTER_MAX_MEMORY_MIB` | `1024` | Most memory a bot's computer may boot with. A bot asking for more fails to start with a message saying so. |
 | `BOTYARD_COMPUTER_MAX_DISK_MIB` | `5120` | Largest data disk a bot's computer may boot with, and the largest disk image a restore accepts. A bot asking for more fails to start with a message saying so. |
@@ -236,9 +236,9 @@ If a bot installed packages on an older Alpine image, its first Chromium boot re
 
 The read-only Chromium root has a logical size of 2 GiB and is packaged once per server image. Each bot writes to its own separate data disk.
 
-**Archived build inputs.** The pinned tar contains all 255 ARM64 APKs and both signed package indexes. Its SHA-256 is recorded in `alpine-build-inputs.ts`. CI looks for `alpine-chromium-apks.tar` in the repository release `alpine-chromium-inputs-5e7700911585` and verifies its checksum. Building from the local archive works after Alpine's live mirror retires a pinned revision. Until the archive is provisioned, the builder can also fetch the locked packages from the live mirror.
+**Archived build inputs.** The pinned tar contains all 257 ARM64 APKs and both signed package indexes. Its SHA-256 is recorded in `alpine-build-inputs.ts`. CI looks for `alpine-chromium-apks.tar` in the repository release `alpine-chromium-inputs-ccf6e3c8fd0a` and verifies its checksum. Building from the local archive works after Alpine's live mirror retires a pinned revision. Until the archive is provisioned, the builder can also fetch the locked packages from the live mirror.
 
-Place the tar in a directory such as `.tmp/apk-context`. When the private release is available, a user with repository read access can download it with `gh release download alpine-chromium-inputs-5e7700911585 --pattern alpine-chromium-apks.tar --dir .tmp/apk-context`. For native or Docker builds, use the corresponding command below.
+Place the tar in a directory such as `.tmp/apk-context`. When the private release is available, a user with repository read access can download it with `gh release download alpine-chromium-inputs-ccf6e3c8fd0a --pattern alpine-chromium-apks.tar --dir .tmp/apk-context`. For native or Docker builds, use the corresponding command below.
 
 ```sh
 BOTYARD_ALPINE_ARCHIVE="$PWD/.tmp/apk-context/alpine-chromium-apks.tar" \

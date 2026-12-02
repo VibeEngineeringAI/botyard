@@ -13,7 +13,7 @@ import { localAddresses, parseNetAllow, type NetPolicySpec } from "./netfilter.t
 import { resolveDetachGraceMs, type ComputerProvider } from "./provider.ts";
 import { forMemberComputerEvent } from "./records.ts";
 import { parseRunnerUrls, RemoteComputerProvider } from "./remote-provider.ts";
-import { UnkernelProvider, workerLauncher } from "./unkernel.ts";
+import { parseAlpineVcpus, UnkernelProvider, workerLauncher } from "./unkernel.ts";
 
 export { maxExecRequestMs };
 
@@ -57,8 +57,7 @@ export function coordinatorModule(provider?: ComputerProvider, backups?: UpdateB
       const local = !provider && kind === "unkernel" && !runnerUrls.length;
       const launcher = !provider && !runnerUrls.length ? workerLauncher(ctx.config.env) : undefined;
       if (launcher && kind === "mock") throw new Error("The worker disk guard launcher requires the unkernel provider.");
-      const alpineCpus = local ? ctx.config.env.BOTYARD_ALPINE_VCPUS || "1" : "1";
-      if (alpineCpus !== "1" && alpineCpus !== "2") throw new Error("BOTYARD_ALPINE_VCPUS must be 1 or 2.");
+      const alpineCpus = local ? parseAlpineVcpus(ctx.config.env.BOTYARD_ALPINE_VCPUS) : 1;
       const requireBrowser = ctx.config.env.BOTYARD_REQUIRE_CHROMIUM === "1";
       if (local && requireBrowser) await requireChromiumImage();
       const bucket = backups ?? await updateBackupsFromEnv(ctx.config.env);
@@ -66,7 +65,7 @@ export function coordinatorModule(provider?: ComputerProvider, backups?: UpdateB
       if (bucket && !backups) ctx.onShutdown(() => bucket.store.close());
       const service = new Coordinator(ctx, provider ?? (kind === "mock" ? new MockProvider()
         : runnerUrls.length ? new RemoteComputerProvider({ urls: runnerUrls, token: runnerToken!, detachGraceMs, allowInsecureHttp: ctx.config.env.BOTYARD_RUNNER_ALLOW_INSECURE_HTTP === "1", log: (message, extra) => ctx.log("coordinator", message, extra) })
-        : new UnkernelProvider(networkPolicy(ctx), launcher, alpineCpus === "2" ? 2 : 1, requireBrowser, {
+        : new UnkernelProvider(networkPolicy(ctx), launcher, alpineCpus, requireBrowser, {
           env: ctx.config.env,
           log: (message, extra) => ctx.log("coordinator", message, extra),
         })), undefined, { backups: bucket });
