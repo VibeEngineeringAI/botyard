@@ -49,11 +49,13 @@ export const browserApi = {
       expectedTargetId?: string;
       botId?: string;
     },
+    options?: { keepalive?: boolean },
   ): Promise<BrowserControlResponse> {
     const res = await authedFetch(apiUrl(`/api/conversations/${encodeURIComponent(conversationId)}/browser/control`), {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
+      ...(options?.keepalive ? { keepalive: true } : {}),
     });
     return readApiJson<BrowserControlResponse>(res);
   },

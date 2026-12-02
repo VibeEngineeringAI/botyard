@@ -141,6 +141,10 @@ interface ConversationBrowserState {
   waitAbort?: AbortController;
   /** Serialises mutations on this conversation's page. */
   opChain: Promise<void>;
+  /** Serialises concurrent human input batches so out-of-order HTTP arrivals cannot scramble clicks or typing. */
+  humanInputChain: Promise<void>;
+  /** Tracks rapid multi-clicks (double/triple click) during human control. */
+  lastClick?: { b: 0 | 1 | 2; x: number; y: number; at: number; count: number };
   /** Currently pressed mouse buttons / keyboard codes during human control (released on handback). */
   heldButtons: Set<0 | 1 | 2>;
   heldKeys: Set<string>;
@@ -564,6 +568,51 @@ const KEY_DEFS: Record<string, { key: string; code: string; keyCode: number; tex
   PageDown: { key: "PageDown", code: "PageDown", keyCode: 34 },
   Space: { key: " ", code: "Space", keyCode: 32, text: " " },
 };
+
+const MAX_WHEEL_DELTA = 2400;
+const MULTI_CLICK_MS = 400;
+const MULTI_CLICK_PX = 12;
+
+function buttonsBitmask(heldButtons: ReadonlySet<0 | 1 | 2>): number {
+  return (heldButtons.has(0) ? 1 : 0) | (heldButtons.has(2) ? 2 : 0) | (heldButtons.has(1) ? 4 : 0);
+}
+
+function clampWheelDelta(delta: number): number {
+  if (!Number.isFinite(delta)) return 0;
+  return Math.max(-MAX_WHEEL_DELTA, Math.min(MAX_WHEEL_DELTA, delta));
+}
+
+function resolveHumanKeyEvent(ev: Extract<BrowserInputEvent, { t: "key" }>): {
+  type: "keyDown" | "rawKeyDown" | "keyUp";
+  code: string;
+  key: string;
+  modifiers: number;
+  windowsVirtualKeyCode?: number;
+  nativeVirtualKeyCode?: number;
+  text?: string;
+  unmodifiedText?: string;
+} {
+  const mods = ev.mods ?? 0;
+  const known = KEY_DEFS[ev.key] ?? KEY_DEFS[ev.code];
+  let keyCode = known?.keyCode ?? 0;
+  if (keyCode === 0) {
+    if (/^Key[A-Z]$/.test(ev.code)) keyCode = ev.code.charCodeAt(3);
+    else if (/^Digit[0-9]$/.test(ev.code)) keyCode = ev.code.charCodeAt(5);
+    else if (ev.key.length === 1) keyCode = ev.key.toUpperCase().charCodeAt(0);
+  }
+  const noCmdMods = (mods & (1 | 2 | 4)) === 0;
+  const text = ev.down && noCmdMods
+    ? (known?.text ?? (ev.key.length === 1 ? ev.key : undefined))
+    : undefined;
+  return {
+    type: ev.down ? (text !== undefined ? "keyDown" : "rawKeyDown") : "keyUp",
+    code: ev.code,
+    key: known?.key ?? ev.key,
+    modifiers: mods,
+    ...(keyCode > 0 ? { windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode } : {}),
+    ...(text !== undefined ? { text, unmodifiedText: text } : {}),
+  };
+}
 
 function parseKeyChord(chord: string): { key: string; code: string; keyCode: number; text?: string; modifiers: number } {
   const parts = chord.split("+").map((p) => p.trim()).filter(Boolean);
@@ -1020,6 +1069,7 @@ export class BrowserDriver implements GuestBrowser {
       inflightBotOps: new Set(),
       inflightHumanInputs: new Set(),
       opChain: Promise.resolve(),
+      humanInputChain: Promise.resolve(),
       heldButtons: new Set(),
       heldKeys: new Set(),
       screencastListeners: new Set(),
@@ -1895,18 +1945,25 @@ export class BrowserDriver implements GuestBrowser {
   }
 
   private async releaseHeldInputs(state: ConversationBrowserState, tab: TargetTabState): Promise<void> {
+    state.lastClick = undefined;
     const buttons = [...state.heldButtons];
     state.heldButtons.clear();
     const mapBtn = (b: 0 | 1 | 2) => (b === 1 ? "middle" : b === 2 ? "right" : "left");
     for (const b of buttons) {
       await this.cdpSend("Input.dispatchMouseEvent", {
-        type: "mouseReleased", x: 0, y: 0, button: mapBtn(b), clickCount: 1,
+        type: "mouseReleased", x: 0, y: 0, button: mapBtn(b), buttons: 0, clickCount: 1,
       }, tab.sessionId).catch(() => {});
     }
     const keys = [...state.heldKeys];
     state.heldKeys.clear();
     for (const code of keys) {
-      await this.cdpSend("Input.dispatchKeyEvent", { type: "keyUp", code, key: code }, tab.sessionId).catch(() => {});
+      const known = KEY_DEFS[code];
+      await this.cdpSend("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        code,
+        key: known?.key ?? code,
+        ...(known ? { windowsVirtualKeyCode: known.keyCode, nativeVirtualKeyCode: known.keyCode } : {}),
+      }, tab.sessionId).catch(() => {});
     }
   }
 
@@ -1918,18 +1975,22 @@ export class BrowserDriver implements GuestBrowser {
     const state = this.conversations.get(conversationId);
     if (!state) throw new BrowserDriverError("stale_fence", "No active browser session for this conversation.");
     this.assertHumanFence(state, options.fence);
-    const tab = state.tabs[state.activeTabIndex];
-    if (!tab) throw new BrowserDriverError("not_running", "No active browser tab.");
     const mapBtn = (b: 0 | 1 | 2) => (b === 1 ? "middle" : b === 2 ? "right" : "left");
     // Keystrokes are what a cross-origin redirect would steal: re-read the committed origin from the browser
     // before and after every batch that types, instead of relying only on navigation events having arrived.
     const types = options.events.some((ev) => ev.t === "key" || ev.t === "text");
-    const verifyOrigin = async () => {
-      await this.refreshTabMetadata(tab, options.signal, true);
-      this.assertHumanFence(state, options.fence);
-    };
 
-    const run = (async () => {
+    const run = state.humanInputChain.catch(() => {}).then(async () => {
+      if (options.signal?.aborted) {
+        throw options.signal.reason ?? new Error("Aborted");
+      }
+      this.assertHumanFence(state, options.fence);
+      const tab = state.tabs[state.activeTabIndex];
+      if (!tab) throw new BrowserDriverError("not_running", "No active browser tab.");
+      const verifyOrigin = async () => {
+        await this.refreshTabMetadata(tab, options.signal, true);
+        this.assertHumanFence(state, options.fence);
+      };
       if (types) await verifyOrigin();
       for (const ev of options.events) {
         this.assertHumanFence(state, options.fence);
@@ -1938,43 +1999,52 @@ export class BrowserDriver implements GuestBrowser {
             type: "mouseMoved",
             x: Math.round(ev.x * BROWSER_VIEWPORT.width),
             y: Math.round(ev.y * BROWSER_VIEWPORT.height),
+            buttons: buttonsBitmask(state.heldButtons),
           }, tab.sessionId, options.signal);
         } else if (ev.t === "down" || ev.t === "up") {
-          if (ev.t === "down") state.heldButtons.add(ev.b);
-          else state.heldButtons.delete(ev.b);
+          const x = Math.round(ev.x * BROWSER_VIEWPORT.width);
+          const y = Math.round(ev.y * BROWSER_VIEWPORT.height);
+          let clickCount = 1;
+          if (ev.t === "down") {
+            const now = this.now();
+            const prev = state.lastClick;
+            if (prev && prev.b === ev.b && now - prev.at <= MULTI_CLICK_MS && Math.hypot(x - prev.x, y - prev.y) <= MULTI_CLICK_PX) {
+              clickCount = Math.min(3, prev.count + 1);
+            }
+            state.lastClick = { b: ev.b, x, y, at: now, count: clickCount };
+            state.heldButtons.add(ev.b);
+          } else {
+            clickCount = state.lastClick?.b === ev.b ? state.lastClick.count : 1;
+            state.heldButtons.delete(ev.b);
+          }
           await this.cdpSend("Input.dispatchMouseEvent", {
             type: ev.t === "down" ? "mousePressed" : "mouseReleased",
-            x: Math.round(ev.x * BROWSER_VIEWPORT.width),
-            y: Math.round(ev.y * BROWSER_VIEWPORT.height),
+            x,
+            y,
             button: mapBtn(ev.b),
-            clickCount: 1,
+            buttons: buttonsBitmask(state.heldButtons),
+            clickCount,
           }, tab.sessionId, options.signal);
         } else if (ev.t === "wheel") {
           await this.cdpSend("Input.dispatchMouseEvent", {
             type: "mouseWheel",
             x: Math.round(ev.x * BROWSER_VIEWPORT.width),
             y: Math.round(ev.y * BROWSER_VIEWPORT.height),
-            deltaX: ev.dx,
-            deltaY: ev.dy,
+            deltaX: clampWheelDelta(ev.dx),
+            deltaY: clampWheelDelta(ev.dy),
           }, tab.sessionId, options.signal);
         } else if (ev.t === "key") {
           if (ev.down) state.heldKeys.add(ev.code);
           else state.heldKeys.delete(ev.code);
-          const printable = ev.down && ev.key.length === 1 && ((ev.mods ?? 0) & (1 | 2 | 4)) === 0;
-          await this.cdpSend("Input.dispatchKeyEvent", {
-            type: ev.down ? (printable ? "keyDown" : "rawKeyDown") : "keyUp",
-            code: ev.code,
-            key: ev.key,
-            modifiers: ev.mods ?? 0,
-            ...(printable ? { text: ev.key, unmodifiedText: ev.key } : {}),
-          }, tab.sessionId, options.signal);
+          await this.cdpSend("Input.dispatchKeyEvent", resolveHumanKeyEvent(ev), tab.sessionId, options.signal);
         } else if (ev.t === "text") {
           await this.cdpSend("Input.insertText", { text: ev.s }, tab.sessionId, options.signal);
         }
       }
       if (types) await verifyOrigin();
       return { ok: true as const, epoch: state.epoch };
-    })();
+    });
+    state.humanInputChain = run.then(() => {}, () => {});
     state.inflightHumanInputs.add(run);
     try {
       return await run;

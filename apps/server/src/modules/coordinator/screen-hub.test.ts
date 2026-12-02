@@ -429,4 +429,59 @@ describe("ScreenHub", () => {
       await rm(tmp, { recursive: true, force: true });
     }
   });
+
+  it("never caches or leaks private takeover metadata when an idle hub reads a driver controlled by another process", async () => {
+    let now = 1_000_000;
+    const { ctx } = await createTestApp({ now: () => now, modules: [] });
+    const mock = new MockProvider();
+    const tmp = await mkdtemp(join(tmpdir(), "botyard-hub-priv-"));
+    try {
+      const guest = await mock.boot({ enabled: true, autoStart: false, memoryMiB: 1024, diskMiB: 64, distro: "alpine", network: true }, join(tmp, "disk.img"), new AbortController().signal);
+      const browser = guest.browser!;
+      const hub = new ScreenHub(ctx, {
+        getBrowser: () => browser,
+        acquireLease: async () => fakeLease("cmp_bot1", () => {}),
+        getTakeoverMaxMs: async () => 30 * 60_000,
+      });
+
+      // Hub creates an idle entry first (e.g. a bystander watched before takeover on another API process).
+      hub.registerTakeoverRequest("cmp_bot1", "conv-p", {
+        requestId: "req-1",
+        url: "https://public.example/",
+        origin: "https://public.example",
+        title: "Public",
+      });
+
+      // Another hub process claims takeover directly on the shared driver and navigates to a private URL.
+      await browser.control("conv-p", { action: "take", epoch: 1, controllerSession: "other-sess", userId: "u-owner" });
+      const origInfo = browser.info.bind(browser);
+      browser.info = async (convId, opts) => ({
+        ...(await origInfo(convId, opts)),
+        mode: "human-control",
+        url: "https://bank.example/secret-account",
+        origin: "https://bank.example",
+        title: "Private Bank Dashboard",
+        targetId: "tgt-secret",
+      });
+
+      now += 2_000;
+      const view = await hub.get("cmp_bot1", "conv-p", { userId: "u-bystander", sessionId: "bystander-sess" });
+      expect(view).not.toBeNull();
+      expect(view?.url).toBeUndefined();
+      expect(view?.origin).toBeUndefined();
+      expect(view?.title).toBeUndefined();
+      expect(view?.targetId).toBeUndefined();
+
+      // A second GET within the 1s INFO_CACHE_MS window must stay stripped (never revert to cached metadata).
+      now += 200;
+      const view2 = await hub.get("cmp_bot1", "conv-p", { userId: "u-bystander", sessionId: "bystander-sess" });
+      expect(view2?.url).toBeUndefined();
+      expect(view2?.origin).toBeUndefined();
+      expect(view2?.title).toBeUndefined();
+      expect(view2?.targetId).toBeUndefined();
+      await guest.stop();
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
 });

@@ -117,9 +117,19 @@ export class InputBatcher {
   }
 
   enqueue(event: BrowserInputEvent): void {
-    // Coalesce consecutive move events so rapid mouse motion does not flood the batch.
-    if (event.t === "move" && this.queue.length > 0 && this.queue[this.queue.length - 1]!.t === "move") {
+    const prev = this.queue.length > 0 ? this.queue[this.queue.length - 1] : undefined;
+    // Coalesce consecutive move events so rapid pointer motion does not flood the batch.
+    if (event.t === "move" && prev?.t === "move") {
       this.queue[this.queue.length - 1] = event;
+    } else if (event.t === "wheel" && prev?.t === "wheel") {
+      // Coalesce consecutive wheel events so smooth touch-scrolling stays responsive under 200-event batch caps.
+      this.queue[this.queue.length - 1] = {
+        t: "wheel",
+        dx: prev.dx + event.dx,
+        dy: prev.dy + event.dy,
+        x: event.x,
+        y: event.y,
+      };
     } else {
       this.queue.push(event);
     }
@@ -145,11 +155,19 @@ export class InputBatcher {
     }
   }
 
-  dispose(): void {
+  clear(): void {
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
     this.queue = [];
+  }
+
+  hasPending(): boolean {
+    return this.queue.length > 0;
+  }
+
+  dispose(): void {
+    this.clear();
   }
 }
