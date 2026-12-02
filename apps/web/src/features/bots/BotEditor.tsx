@@ -201,10 +201,13 @@ export function BotEditor({ bot, providers, policies, bots, computer, seed }: Bo
       }
       return { kind: "update" as const, bot: await api.bots.update(vars.id, vars.patch) };
     },
-    onSuccess: (result) => {
+    onSuccess: (result, vars) => {
       const saved = result.bot;
       client.setQueryData(qk.bots.detail(saved.id), saved);
       void client.invalidateQueries({ queryKey: qk.bots.list });
+      if (vars.kind === "create" ? saved.computer.enabled : vars.patch.computer !== undefined) {
+        void client.invalidateQueries({ queryKey: qk.computers.all });
+      }
       if (result.kind === "create") {
         if (result.chat) void client.invalidateQueries({ queryKey: qk.conversations.list });
         toast.success(`${saved.name} created.`);

@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Bot, Computer, PublicProvider } from "@botyard/core";
 import type { ModelPolicy } from "@botyard/core";
+import { qk } from "../../lib/queryKeys.ts";
 import { renderWithProviders, testMember } from "../../test/render.tsx";
 import { testAdmin } from "../../test/viewers.ts";
 import { BotEditor } from "./BotEditor.tsx";
@@ -206,6 +207,25 @@ describe("BotEditor", () => {
     expect(alert.textContent).toContain("Couldn't save. A bot named Juno already exists.");
     expect(name.getAttribute("aria-invalid")).toBe("true");
     expect(document.getElementById(name.getAttribute("aria-describedby")!)!.textContent).toBe("A bot named Juno already exists.");
+  });
+
+  it("toggles the bot's computer setting and invalidates computers cache on save", async () => {
+    const server = mockApi({ "PATCH /api/bots/bot_atlas": (body) => ({ ...atlas, ...(body as object), updatedAt: 3 }) });
+    const { client } = renderEditor();
+    client.setQueryData(qk.computers.list, { items: [] });
+
+    const toggle = await screen.findByRole("switch", { name: "Give this bot a computer" });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    await userEvent.click(toggle);
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(server.writes()).toEqual([
+        { method: "PATCH", path: "/api/bots/bot_atlas", body: { computer: { ...atlas.computer, enabled: false } } },
+      ]),
+    );
+    expect(client.getQueryState(qk.computers.list)?.isInvalidated).toBe(true);
   });
 
   it("offers disk sizes from the one the computer has upwards, and shows the server's refusal at the field", async () => {

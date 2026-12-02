@@ -4,13 +4,13 @@ import type { FileUIPart } from "ai";
 import { matchChoice, type ChoiceOption } from "./choices.tsx";
 import { botModel } from "./modelInfo.ts";
 import { steersInGroup, type WhenBusy } from "./steer.ts";
-import { ATTACHMENT_ACCEPT, ATTACHMENT_BUDGET, AttachmentError, budgetUsed, MAX_ATTACHMENTS, MESSAGE_LIMIT_BYTES, messageBytes, readAttachment, sizeLabel, type Attachment } from "./attachments.ts";
+import { ATTACHMENT_BUDGET, AttachmentError, budgetUsed, IMAGE_ACCEPT, MAX_ATTACHMENTS, MESSAGE_LIMIT_BYTES, messageBytes, readAttachment, sizeLabel, type Attachment } from "./attachments.ts";
 import type { Bot } from "@botyard/core";
 import { getApiBaseUrl } from "../../lib/connection.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { cn } from "../../lib/cn.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
-import { BotAvatar, Button, Drawer, Icon, Spinner, Switch } from "../../ui/index.ts";
+import { BotAvatar, Icon, Spinner, Switch } from "../../ui/index.ts";
 
 export interface ComposerSend {
   text: string;
@@ -39,9 +39,10 @@ export interface ComposerProps {
    * before the chat's bot answers. A typed @Name is left to the bot to judge (it may only be a quote).
    */
   group?: boolean;
-  /** The answering bot in a direct chat: shows its model and computer toggle. */
+  /** The answering bot in a direct chat: shows its model. Whether it uses its computer is set in the bot's settings. */
   bot?: Bot;
   mayManageBot?: boolean;
+  /** Not shown by the composer any more (the computer is switched on in the bot's settings); kept so callers need not change. */
   computerName?: string;
   /**
    * A bot is answering in this conversation, whether or not this tab reads its stream
@@ -112,7 +113,7 @@ function ConversationComposer(props: ComposerProps & { conversationId: string })
   return <ComposerForm key={draftKey} {...props} draftKey={draftKey} />;
 }
 
-function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = false, bot, mayManageBot, computerName, busy, answering, onSend, onStop, disabled, choices, onChoiceMatch, voiceControl }: ComposerProps & { draftKey?: string }) {
+function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = false, bot, mayManageBot, busy, answering, onSend, onStop, disabled, choices, onChoiceMatch, voiceControl }: ComposerProps & { draftKey?: string }) {
   const [text, setText] = useState(() => {
     try {
       return (draftKey && sessionStorage.getItem(draftKey)) || "";
@@ -129,7 +130,6 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
       // Storage may be blocked or full. Keep the draft in the mounted composer.
     }
   }, [draftKey, text]);
-  const [useComputer, setUseComputer] = useState(true);
   const [afterAnswer, setAfterAnswer] = useState(false);
   const [caret, setCaret] = useState(0);
   const [active, setActive] = useState(0);
@@ -257,7 +257,8 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
     onSend({
       text: outgoing,
       mentions: group ? findMentions(text, mentionable) : pickedNow,
-      useComputer: hasComputer ? useComputer : undefined,
+      // The bot's own settings decide whether it uses its computer; every message from here allows it.
+      useComputer: hasComputer ? true : undefined,
       ...(steering && (afterAnswer || pickedNow.length) ? { whenBusy: "queue" as const } : {}),
       ...(attachments.length ? { files: attachments.map((a) => a.part) } : {}),
     });
@@ -323,42 +324,8 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
   const model = botModel(bot);
   // The @ hint does not fit on one line on a phone.
   const roomy = useMediaQuery(BREAKPOINTS.shell);
-  const [optionsOpen, setOptionsOpen] = useState(false);
-  const mobileOptions = !roomy && (hasComputer || (steering && !!bot));
   const steeringBot = group ? answering?.find((b) => b.id === mentionsNow[0]) : answering?.[0];
   const showHint = steeringBot && !afterAnswer && !pickedNow.length && (!group || steersInGroup(mentionsNow, answering ?? []));
-  const attachmentInput = (
-    <input
-      ref={fileInput}
-      type="file"
-      multiple
-      accept={ATTACHMENT_ACCEPT}
-      tabIndex={-1}
-      aria-hidden="true"
-      className="hidden"
-      onChange={(e) => {
-        const files = [...(e.target.files ?? [])];
-        // Picking the same file again after removing it should still fire a change.
-        e.target.value = "";
-        addFiles(files);
-        setOptionsOpen(false);
-      }}
-    />
-  );
-  const switches = (
-    <>
-      {hasComputer && (
-        <Switch
-          pill={roomy}
-          className="min-w-0 max-w-full"
-          checked={useComputer}
-          onChange={setUseComputer}
-          label={<span className="truncate">Use computer{computerName && <span className="font-mono"> {computerName}</span>}</span>}
-        />
-      )}
-      {steering && bot && <Switch pill={roomy} checked={afterAnswer} onChange={setAfterAnswer} label="After this answer" />}
-    </>
-  );
   const placeholder = attachments.length
     ? "Add a message, or send as is"
     : mentionable.length && roomy
@@ -474,18 +441,32 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
           className="block max-h-[200px] min-h-[52px] w-full resize-none border-0 bg-transparent px-4 pb-1 pt-3.5 leading-[1.45] outline-none placeholder:text-subtle max-shell:min-h-11 max-shell:pt-3 max-shell:text-[16px]"
         />
         <div className="flex min-w-0 items-center gap-1.5 px-2 pb-2 pt-1">
+          {/* The + button picks images on every screen size. PDFs and text files still come in by paste or drop. */}
           <button
             type="button"
-            aria-label={mobileOptions ? "Message options" : "Attach files"}
-            aria-haspopup={mobileOptions ? "dialog" : undefined}
-            title={mobileOptions ? "Message options" : "Attach images, PDFs or text files"}
+            aria-label="Upload images"
+            title="Upload images"
             disabled={disabled}
-            onClick={() => mobileOptions ? setOptionsOpen(true) : fileInput.current?.click()}
+            onClick={() => fileInput.current?.click()}
             className={cn(roundButton, "border-transparent bg-transparent text-subtle hover:bg-sunken hover:text-ink")}
           >
             <Icon.Plus size={18} />
           </button>
-          {!mobileOptions && attachmentInput}
+          <input
+            ref={fileInput}
+            type="file"
+            multiple
+            accept={IMAGE_ACCEPT}
+            tabIndex={-1}
+            aria-hidden="true"
+            className="hidden"
+            onChange={(e) => {
+              const files = [...(e.target.files ?? [])];
+              // Picking the same file again after removing it should still fire a change.
+              e.target.value = "";
+              addFiles(files);
+            }}
+          />
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
             {roomy && model && bot && (mayManageBot ? (
               <Link to="/chats/bots/$botId/advanced" params={{ botId: bot.id }} title={`${bot.name}’s model, in its advanced settings`}
@@ -493,7 +474,7 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
                 <span className="truncate">{model}</span>
               </Link>
             ) : <span className="truncate font-mono text-[12px] text-subtle">{model}</span>)}
-            {roomy && switches}
+            {steering && bot && <Switch pill checked={afterAnswer} onChange={setAfterAnswer} label="After this answer" />}
             {group && mentionable.length > 0 && <span className="truncate text-[12px] text-subtle max-shell:hidden">Replies from: {mentionable.map((b) => b.name).join(", ")}</span>}
           </div>
           {voiceControl}
@@ -509,15 +490,6 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
           )}
         </div>
       </div>
-      {mobileOptions && (
-        <Drawer side="bottom" title="Message options" open={optionsOpen} onClose={() => setOptionsOpen(false)}>
-          <div className="flex flex-col items-start gap-2 p-4">
-            {attachmentInput}
-            <Button icon={<Icon.Plus size={16} />} onClick={() => fileInput.current?.click()}>Attach files</Button>
-            {switches}
-          </div>
-        </Drawer>
-      )}
       {attachError && (
         <p id={errorId} role="alert" className="m-0 flex items-start gap-1.5 px-3 text-[12px] leading-4 text-danger">
           <Icon.Alert size={12} className="mt-0.5 shrink-0" />
