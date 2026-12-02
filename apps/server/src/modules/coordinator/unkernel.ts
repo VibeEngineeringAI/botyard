@@ -325,7 +325,10 @@ export class UnkernelProvider implements ComputerProvider {
     signal.throwIfAborted();
     const effectiveLauncher = this.launcher ?? workerLauncher(this.env);
     const guardMessage = effectiveLauncher?.includes("landlock") ? landlockFailure : guardFailure;
-    const env = childEnvironment(this.env);
+    // Fall back to non-secret host lookup paths (CHILD_ENV) when provider env omits them
+    // (e.g. tests with minimal config.env), so Debian workers still find /usr/sbin/mkfs.ext4 and UNKERNEL_CACHE_DIR.
+    const hostPaths = Object.fromEntries(CHILD_ENV.flatMap(name => process.env[name] ? [[name, process.env[name]]] : []));
+    const env = childEnvironment({ ...hostPaths, ...this.env });
     const cdpOpenTimeoutMs = this.cdpOpenTimeoutMs;
     // The child's first watchdog follows its owner session's host lease as last renewed, on the shared monotonic clock.
     const leaseExpiresAt = this.hostLeaseExpiresAt.get(options.ownerSession?.trim() || undefined);

@@ -243,7 +243,6 @@ describe("unkernel provider hardening", () => {
       {
         log: () => {},
         env: {
-          PATH: process.env.PATH,
           BOTYARD_WORKER_LAUNCHER: launcherPath,
           BOTYARD_LANDLOCK_MODE: "best-effort",
           BOTYARD_LANDLOCK_EXTRA_RO: "/opt/tools",
@@ -254,6 +253,7 @@ describe("unkernel provider hardening", () => {
     const guest = await provider.boot(ComputerSpec.parse({ distro: "none", diskMiB: 64 }), join(folder, "data.img"), new AbortController().signal);
     try {
       const childEnv = JSON.parse(await readFile(join(folder, "env.json"), "utf8")) as Record<string, string>;
+      expect(childEnv.PATH).toBe(process.env.PATH);
       expect(childEnv.BOTYARD_LANDLOCK_MODE).toBe("best-effort");
       expect(childEnv.BOTYARD_LANDLOCK_EXTRA_RO).toBe("/opt/tools");
       expect(childEnv.BOTYARD_WORKER_DIRECTORY).toBe(folder);
