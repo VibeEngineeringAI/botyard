@@ -99,9 +99,19 @@ interface CdpResponse {
 interface TargetTabState {
   targetId: string;
   sessionId: string;
+  mainFrameId?: string;
   url: string;
   origin: string;
   title: string;
+}
+
+interface PendingNavigationWaiter {
+  tabSessionId: string;
+  /** Set once CDP reports `Page.frameStartedLoading` for the main frame so stale `frameStoppedLoading` from a prior load cannot unlock early. */
+  started: boolean;
+  resolve: () => void;
+  reject: (err: Error) => void;
+  cleanup: () => void;
 }
 
 interface FrameTreeNode {
@@ -143,6 +153,8 @@ interface ConversationBrowserState {
   opChain: Promise<void>;
   /** Serialises concurrent human input batches so out-of-order HTTP arrivals cannot scramble clicks or typing. */
   humanInputChain: Promise<void>;
+  /** Set while a human-triggered navigation (`nav`) is awaiting its main-frame commit/stop event. */
+  pendingNav?: PendingNavigationWaiter;
   /** Tracks rapid multi-clicks (double/triple click) during human control. */
   lastClick?: { b: 0 | 1 | 2; x: number; y: number; at: number; count: number };
   /** Currently pressed mouse buttons / keyboard codes during human control (released on handback). */
@@ -572,6 +584,7 @@ const KEY_DEFS: Record<string, { key: string; code: string; keyCode: number; tex
 const MAX_WHEEL_DELTA = 2400;
 const MULTI_CLICK_MS = 400;
 const MULTI_CLICK_PX = 12;
+const DEFAULT_NAV_COMMIT_TIMEOUT_MS = 5_000;
 
 function buttonsBitmask(heldButtons: ReadonlySet<0 | 1 | 2>): number {
   return (heldButtons.has(0) ? 1 : 0) | (heldButtons.has(2) ? 2 : 0) | (heldButtons.has(1) ? 4 : 0);
@@ -709,6 +722,8 @@ export interface BrowserDriverOptions {
   profileDir?: string;
   isolationHook?: BrowserIsolationHook;
   now?: () => number;
+  /** Maximum wait for a human-triggered back/forward/reload main-frame commit before failing closed. */
+  navCommitTimeoutMs?: number;
 }
 
 export class BrowserDriver implements GuestBrowser {
@@ -718,6 +733,7 @@ export class BrowserDriver implements GuestBrowser {
   private readonly profileDir: string;
   private readonly isolationHook: BrowserIsolationHook | undefined;
   private readonly now: () => number;
+  private readonly navCommitTimeoutMs: number;
 
   private pipe?: CdpPipe;
   /** Profile scope the running Chromium was launched for (its user data dir). */
@@ -746,6 +762,7 @@ export class BrowserDriver implements GuestBrowser {
     this.profileDir = options.profileDir ?? "/tmp/botyard-chromium";
     this.isolationHook = options.isolationHook;
     this.now = options.now ?? (() => Date.now());
+    this.navCommitTimeoutMs = options.navCommitTimeoutMs ?? DEFAULT_NAV_COMMIT_TIMEOUT_MS;
   }
 
   private async ensurePipe(profile: BrowserProfileScope, signal?: AbortSignal, requester?: ConversationBrowserState): Promise<CdpPipe> {
@@ -841,6 +858,12 @@ export class BrowserDriver implements GuestBrowser {
       conv.claiming = undefined;
       conv.waitAbort?.abort();
       conv.waitAbort = undefined;
+      if (conv.pendingNav) {
+        const nav = conv.pendingNav;
+        conv.pendingNav = undefined;
+        nav.cleanup();
+        nav.reject(error);
+      }
       if (conv.mode === "human-control" || conv.mode === "returning-to-bot") {
         conv.mode = "idle";
         conv.controllerSession = undefined;
@@ -909,8 +932,9 @@ export class BrowserDriver implements GuestBrowser {
     const tab = conv.tabs.find((t) => t.sessionId === msg.sessionId);
 
     if (msg.method === "Page.frameNavigated") {
-      const frame = msg.params?.frame as { parentId?: string; url?: string; urlFragment?: string } | undefined;
+      const frame = msg.params?.frame as { id?: string; parentId?: string; url?: string; urlFragment?: string } | undefined;
       if (frame && !frame.parentId && typeof frame.url === "string" && tab) {
+        if (typeof frame.id === "string") tab.mainFrameId = frame.id;
         const nextOrigin = authoritativeOriginOf(frame.url);
         tab.url = frame.url + (frame.urlFragment ?? "");
         tab.origin = nextOrigin;
@@ -922,6 +946,71 @@ export class BrowserDriver implements GuestBrowser {
         if (mask && mask.targetId === tab.targetId && mask.origin !== nextOrigin) conv.postHandbackMask = undefined;
         // Cross-origin top-level navigation during human takeover pauses input until the controller
         // explicitly confirms the new origin (keeps the IdP/payment page private to the controller!).
+        if (conv.mode === "human-control" && conv.consentOrigin !== undefined && nextOrigin !== conv.consentOrigin) {
+          conv.consentPendingOrigin = nextOrigin;
+          void this.releaseHeldInputs(conv, tab);
+        }
+        if (conv.pendingNav?.tabSessionId === tab.sessionId) {
+          const nav = conv.pendingNav;
+          conv.pendingNav = undefined;
+          nav.cleanup();
+          nav.resolve();
+        }
+      }
+      return;
+    }
+
+    if (msg.method === "Page.navigatedWithinDocument" && tab) {
+      const frameId = typeof msg.params?.frameId === "string" ? msg.params.frameId : undefined;
+      const url = typeof msg.params?.url === "string" ? msg.params.url : undefined;
+      if (!tab.mainFrameId || !frameId || frameId === tab.mainFrameId) {
+        if (url !== undefined) {
+          const nextOrigin = authoritativeOriginOf(url);
+          tab.url = url;
+          tab.origin = nextOrigin;
+          if (conv.mode === "human-control" && conv.consentOrigin !== undefined && nextOrigin !== conv.consentOrigin) {
+            conv.consentPendingOrigin = nextOrigin;
+            void this.releaseHeldInputs(conv, tab);
+          }
+        }
+        if (conv.pendingNav?.tabSessionId === tab.sessionId) {
+          const nav = conv.pendingNav;
+          conv.pendingNav = undefined;
+          nav.cleanup();
+          nav.resolve();
+        }
+      }
+      return;
+    }
+
+    if (msg.method === "Page.frameStartedLoading" && tab) {
+      const frameId = typeof msg.params?.frameId === "string" ? msg.params.frameId : undefined;
+      if ((!tab.mainFrameId || !frameId || frameId === tab.mainFrameId) && conv.pendingNav?.tabSessionId === tab.sessionId) {
+        conv.pendingNav.started = true;
+      }
+      return;
+    }
+
+    if (msg.method === "Page.frameStoppedLoading" && tab) {
+      const frameId = typeof msg.params?.frameId === "string" ? msg.params.frameId : undefined;
+      if (
+        (!tab.mainFrameId || !frameId || frameId === tab.mainFrameId)
+        && conv.pendingNav?.tabSessionId === tab.sessionId
+        && conv.pendingNav.started
+      ) {
+        const nav = conv.pendingNav;
+        conv.pendingNav = undefined;
+        nav.cleanup();
+        nav.resolve();
+      }
+      return;
+    }
+
+    if ((msg.method === "Page.frameRequestedNavigation" || msg.method === "Page.frameStartedNavigating") && tab) {
+      const frameId = typeof msg.params?.frameId === "string" ? msg.params.frameId : undefined;
+      const url = typeof msg.params?.url === "string" ? msg.params.url : undefined;
+      if ((!tab.mainFrameId || !frameId || frameId === tab.mainFrameId) && url !== undefined) {
+        const nextOrigin = authoritativeOriginOf(url);
         if (conv.mode === "human-control" && conv.consentOrigin !== undefined && nextOrigin !== conv.consentOrigin) {
           conv.consentPendingOrigin = nextOrigin;
           void this.releaseHeldInputs(conv, tab);
@@ -990,7 +1079,15 @@ export class BrowserDriver implements GuestBrowser {
       const index = conv.tabs.findIndex((t) => (sessionId !== undefined && t.sessionId === sessionId) || (targetId !== undefined && t.targetId === targetId));
       if (index === -1) continue;
       const [removed] = conv.tabs.splice(index, 1);
-      if (removed) this.sessionToConv.delete(removed.sessionId);
+      if (removed) {
+        this.sessionToConv.delete(removed.sessionId);
+        if (conv.pendingNav?.tabSessionId === removed.sessionId) {
+          const nav = conv.pendingNav;
+          conv.pendingNav = undefined;
+          nav.cleanup();
+          nav.reject(new BrowserDriverError("consent_invalidated", "The active browser tab closed during navigation."));
+        }
+      }
       if (index < conv.activeTabIndex) conv.activeTabIndex--;
       conv.activeTabIndex = Math.max(0, Math.min(conv.activeTabIndex, conv.tabs.length - 1));
       conv.refs.clear();
@@ -1254,6 +1351,7 @@ export class BrowserDriver implements GuestBrowser {
         { cause: error },
       );
     }
+    tab.mainFrameId = tree.frame.id;
     tab.url = tree.frame.url + (tree.frame.urlFragment ?? "");
     tab.origin = authoritativeOriginOf(tab.url);
     // The title is display text the page controls either way; a failed read keeps the previous one.
@@ -1896,6 +1994,12 @@ export class BrowserDriver implements GuestBrowser {
 
     // Immediately fence out further human input before any await, then drain in-flight human input batches!
     state.mode = "returning-to-bot";
+    if (state.pendingNav) {
+      const nav = state.pendingNav;
+      state.pendingNav = undefined;
+      nav.cleanup();
+      nav.reject(new BrowserDriverError("stale_fence", "Control is being returned to the bot."));
+    }
     for (const sub of [...state.screencastListeners]) {
       if (!subscriberMatches(sub, state.controllerSession, state.controllerUserId)) sub.close();
     }
@@ -2039,6 +2143,120 @@ export class BrowserDriver implements GuestBrowser {
           await this.cdpSend("Input.dispatchKeyEvent", resolveHumanKeyEvent(ev), tab.sessionId, options.signal);
         } else if (ev.t === "text") {
           await this.cdpSend("Input.insertText", { text: ev.s }, tab.sessionId, options.signal);
+        } else if (ev.t === "nav") {
+          const runNav = async (
+            sendNav: () => Promise<Record<string, unknown>>,
+            prePendingOrigin?: string,
+          ) => {
+            await this.releaseHeldInputs(state, tab);
+            // Re-check takeover fence right before dispatching CDP navigation (catches races during history read or input release).
+            this.assertHumanFence(state, options.fence);
+            const prevPendingOrigin = state.consentPendingOrigin;
+            if (prePendingOrigin !== undefined) {
+              state.consentPendingOrigin = prePendingOrigin;
+            }
+            let navResolve!: () => void;
+            let navReject!: (err: Error) => void;
+            const navPromise = new Promise<void>((resolve, reject) => {
+              navResolve = resolve;
+              navReject = reject;
+            });
+            // Attach a no-op handler immediately so an early abort/disconnect/timeout before `await navPromise` cannot become an unhandledRejection.
+            navPromise.catch(() => {});
+            const onAbort = () => {
+              if (state.pendingNav?.tabSessionId === tab.sessionId) {
+                const nav = state.pendingNav;
+                state.pendingNav = undefined;
+                nav.cleanup();
+                nav.reject(options.signal?.reason instanceof Error ? options.signal.reason : new DOMException("Aborted", "AbortError"));
+              }
+            };
+            const timer = setTimeout(() => {
+              if (state.pendingNav?.tabSessionId === tab.sessionId) {
+                const nav = state.pendingNav;
+                state.pendingNav = undefined;
+                nav.cleanup();
+                if (state.consentOrigin !== undefined && state.consentPendingOrigin === undefined) {
+                  state.consentPendingOrigin = "pending-navigation";
+                }
+                nav.reject(
+                  new BrowserDriverError(
+                    "consent_invalidated",
+                    "The page navigation did not finish in time. Confirm the current page before continuing.",
+                  ),
+                );
+              }
+            }, this.navCommitTimeoutMs);
+            timer.unref?.();
+            const cleanup = () => {
+              clearTimeout(timer);
+              options.signal?.removeEventListener("abort", onAbort);
+            };
+            const waiter: PendingNavigationWaiter = {
+              tabSessionId: tab.sessionId,
+              started: false,
+              resolve: navResolve,
+              reject: navReject,
+              cleanup,
+            };
+            state.pendingNav = waiter;
+            options.signal?.addEventListener("abort", onAbort, { once: true });
+            let navSent = false;
+            try {
+              await sendNav();
+              navSent = true;
+              await navPromise;
+            } catch (err) {
+              if (state.pendingNav === waiter) {
+                state.pendingNav = undefined;
+                waiter.cleanup();
+              }
+              if (!navSent && prePendingOrigin !== undefined && prevPendingOrigin === undefined) {
+                state.consentPendingOrigin = undefined;
+              }
+              throw err;
+            }
+            try {
+              await this.refreshTabMetadata(tab, options.signal, true);
+            } catch (err) {
+              // Fail closed: keep subsequent pointer/keyboard batches blocked until the controller re-confirms the destination origin.
+              if (state.consentOrigin !== undefined && state.consentPendingOrigin === undefined) {
+                state.consentPendingOrigin = "unverified-origin";
+              }
+              throw err;
+            }
+            if (state.consentOrigin !== undefined && tab.origin !== state.consentOrigin) {
+              state.consentPendingOrigin = tab.origin;
+            }
+            this.assertHumanFence(state, options.fence);
+          };
+
+          if (ev.action === "reload") {
+            await runNav(() => this.cdpSend("Page.reload", {}, tab.sessionId, options.signal));
+          } else {
+            const hist = await this.cdpSend("Page.getNavigationHistory", {}, tab.sessionId, options.signal);
+            const currentIndex = hist.currentIndex;
+            const entries = hist.entries;
+            if (typeof currentIndex !== "number" || !Number.isInteger(currentIndex) || !Array.isArray(entries)) {
+              throw new BrowserDriverError("protocol", "The browser returned an invalid navigation history.");
+            }
+            const targetIdx = ev.action === "back" ? currentIndex - 1 : currentIndex + 1;
+            if (targetIdx >= 0 && targetIdx < entries.length) {
+              const targetEntry = entries[targetIdx] as { id?: unknown; url?: unknown } | undefined;
+              if (!targetEntry || typeof targetEntry.id !== "number" || !Number.isInteger(targetEntry.id) || typeof targetEntry.url !== "string") {
+                throw new BrowserDriverError("protocol", "The selected history entry is invalid.");
+              }
+              const validUrl = validateBrowserUrl(targetEntry.url);
+              const targetOrigin = authoritativeOriginOf(validUrl);
+              const prePending = state.consentOrigin !== undefined && targetOrigin !== state.consentOrigin
+                ? targetOrigin
+                : undefined;
+              await runNav(
+                () => this.cdpSend("Page.navigateToHistoryEntry", { entryId: targetEntry.id }, tab.sessionId, options.signal),
+                prePending,
+              );
+            }
+          }
         }
       }
       if (types) await verifyOrigin();
@@ -2195,6 +2413,12 @@ export class BrowserDriver implements GuestBrowser {
       state.claiming = undefined;
       state.waitAbort?.abort();
       state.waitAbort = undefined;
+      if (state.pendingNav) {
+        const nav = state.pendingNav;
+        state.pendingNav = undefined;
+        nav.cleanup();
+        nav.reject(new BrowserDriverError("lifecycle_fenced", "The browser is disconnecting."));
+      }
       state.epoch++;
       if (state.inflightBotOps.size > 0) {
         await Promise.allSettled([...state.inflightBotOps]);

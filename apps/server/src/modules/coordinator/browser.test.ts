@@ -107,7 +107,13 @@ interface FakePage {
  * A scripted Chromium: page state lives in `page`; tests mutate it between calls. Anything evaluated in the
  * main world (no `contextId`) answers with attacker-controlled data, so a test fails if the driver trusts it.
  */
-function scriptedBrowser(overrides: Partial<FakePage> = {}, hooks: { onCommand?: (cmd: FakeCdpCommand) => void | Record<string, unknown> } = {}) {
+function scriptedBrowser(
+  overrides: Partial<FakePage> = {},
+  hooks: {
+    onCommand?: (cmd: FakeCdpCommand, emit: (msg: Record<string, unknown>) => void) => void | Record<string, unknown> | Promise<Record<string, unknown>>;
+    navCommitTimeoutMs?: number;
+  } = {},
+) {
   const page: FakePage = {
     url: "https://bank.example/login",
     title: "Login",
@@ -121,8 +127,8 @@ function scriptedBrowser(overrides: Partial<FakePage> = {}, hooks: { onCommand?:
   let ctxSeq = 1;
   let targetSeq = 1;
   let worldSeq = 100;
-  const fake = createFakeCdpPipe((cmd) => {
-    const hooked = hooks.onCommand?.(cmd);
+  const fake = createFakeCdpPipe((cmd, emit) => {
+    const hooked = hooks.onCommand?.(cmd, emit);
     if (hooked) return hooked;
     switch (cmd.method) {
       case "Target.createBrowserContext": return { browserContextId: `ctx-${ctxSeq++}` };
@@ -159,7 +165,11 @@ function scriptedBrowser(overrides: Partial<FakePage> = {}, hooks: { onCommand?:
       default: return {};
     }
   });
-  const driver = new BrowserDriver({ openPipe: async () => fake.pipe, memoryMiB: 1024 });
+  const driver = new BrowserDriver({
+    openPipe: async () => fake.pipe,
+    memoryMiB: 1024,
+    ...(hooks.navCommitTimeoutMs !== undefined ? { navCommitTimeoutMs: hooks.navCommitTimeoutMs } : {}),
+  });
   return { driver, page, fake };
 }
 
@@ -724,5 +734,223 @@ describe("BrowserDriver", () => {
     releaseFirst();
     await Promise.all([p1, p2]);
     expect(order).toEqual(["start:first", "end:first", "start:second", "end:second"]);
+  });
+
+  it("handles human nav events (back, same-document forward, reload), releases held inputs, and awaits commit", async () => {
+    const { driver, page, fake } = scriptedBrowser({}, {
+      onCommand(cmd, emit) {
+        if (cmd.method === "Page.getNavigationHistory") {
+          return {
+            currentIndex: 1,
+            entries: [
+              { id: 10, url: "https://bank.example/home" },
+              { id: 11, url: "https://bank.example/login" },
+              { id: 12, url: "https://bank.example/login#mfa" },
+            ],
+          };
+        }
+        if (cmd.method === "Page.navigateToHistoryEntry") {
+          const entryId = Number(cmd.params?.entryId);
+          setTimeout(() => {
+            if (entryId === 10) {
+              page.url = "https://bank.example/home";
+              emit({ method: "Page.frameNavigated", sessionId: cmd.sessionId, params: { frame: { id: "main", url: page.url } } });
+            } else if (entryId === 12) {
+              page.url = "https://bank.example/login#mfa";
+              emit({ method: "Page.navigatedWithinDocument", sessionId: cmd.sessionId, params: { frameId: "main", url: page.url } });
+            }
+          }, 10);
+          return {};
+        }
+        if (cmd.method === "Page.reload") {
+          setTimeout(() => {
+            // A stale frameStoppedLoading from a prior load (before frameStartedLoading) must NOT unlock reload early.
+            emit({ method: "Page.frameStoppedLoading", sessionId: cmd.sessionId, params: { frameId: "main" } });
+          }, 5);
+          setTimeout(() => {
+            emit({ method: "Page.frameStartedLoading", sessionId: cmd.sessionId, params: { frameId: "main" } });
+            emit({ method: "Page.frameStoppedLoading", sessionId: cmd.sessionId, params: { frameId: "main" } });
+          }, 15);
+          return {};
+        }
+        return undefined;
+      },
+    });
+    await driver.observe("conv-nav", { screenshot: false, fence: BOT });
+    const take = await driver.control("conv-nav", { action: "take", epoch: 1, controllerSession: "sess-1", userId: "u1" });
+    const fence = { actor: "human" as const, epoch: take.epoch, controllerSession: "sess-1", userId: "u1", targetId: take.targetId };
+
+    // Hold a mouse button and key before navigating to confirm releaseHeldInputs runs first.
+    await driver.input("conv-nav", {
+      fence,
+      events: [
+        { t: "down", b: 0, x: 0.5, y: 0.5 },
+        { t: "key", code: "ShiftLeft", key: "Shift", down: true, mods: 8 },
+      ],
+    });
+    fake.commands.length = 0;
+
+    await driver.input("conv-nav", { fence, events: [{ t: "nav", action: "back" }] });
+    const releaseIdx = fake.commands.findIndex((c) => c.method === "Input.dispatchMouseEvent" && c.params?.type === "mouseReleased");
+    const keyUpIdx = fake.commands.findIndex((c) => c.method === "Input.dispatchKeyEvent" && c.params?.type === "keyUp");
+    const navIdx = fake.commands.findIndex((c) => c.method === "Page.navigateToHistoryEntry" && c.params?.entryId === 10);
+    expect(releaseIdx).toBeGreaterThanOrEqual(0);
+    expect(keyUpIdx).toBeGreaterThanOrEqual(0);
+    expect(navIdx).toBeGreaterThan(releaseIdx);
+    expect(navIdx).toBeGreaterThan(keyUpIdx);
+
+    await driver.input("conv-nav", { fence, events: [{ t: "nav", action: "forward" }] });
+    await driver.input("conv-nav", { fence, events: [{ t: "nav", action: "reload" }] });
+
+    const navEntries = fake.commands
+      .filter((c) => c.method === "Page.navigateToHistoryEntry")
+      .map((c) => c.params?.entryId);
+    expect(navEntries).toEqual([10, 12]);
+    expect(fake.commands.some((c) => c.method === "Page.reload")).toBe(true);
+  });
+
+  it("blocks typing after cross-origin nav (same batch and queued next request), validates history schemes, and enforces fence mid-history read", async () => {
+    let historyMode: "cross-origin" | "disallowed" | "delay-handback" | "fail-verify" | "timeout" = "cross-origin";
+    let releaseHistory!: () => void;
+    let failNextFrameTree = false;
+
+    const { driver, page, fake } = scriptedBrowser({ url: "https://bank.example/login" }, {
+      navCommitTimeoutMs: 40,
+      onCommand(cmd, emit) {
+        if (cmd.method === "Page.getFrameTree" && failNextFrameTree) {
+          failNextFrameTree = false;
+          throw new Error("Frame tree unavailable");
+        }
+        if (cmd.method === "Page.getNavigationHistory") {
+          if (historyMode === "disallowed") {
+            return {
+              currentIndex: 1,
+              entries: [
+                { id: 1, url: "file:///etc/passwd" },
+                { id: 2, url: "https://bank.example/login" },
+              ],
+            };
+          }
+          if (historyMode === "delay-handback") {
+            return new Promise<Record<string, unknown>>((resolve) => {
+              releaseHistory = () => resolve({
+                currentIndex: 1,
+                entries: [
+                  { id: 1, url: "https://bank.example/home" },
+                  { id: 2, url: "https://bank.example/login" },
+                ],
+              });
+            });
+          }
+          if (historyMode === "fail-verify" || historyMode === "timeout") {
+            return {
+              currentIndex: 1,
+              entries: [
+                { id: 1, url: "https://bank.example/home" },
+                { id: 2, url: "https://bank.example/login" },
+              ],
+            };
+          }
+          return {
+            currentIndex: 1,
+            entries: [
+              { id: 1, url: "https://other.example/start" },
+              { id: 2, url: "https://bank.example/login" },
+            ],
+          };
+        }
+        if (cmd.method === "Page.navigateToHistoryEntry") {
+          if (historyMode === "timeout") {
+            // Never emit commit event to verify fail-closed timeout.
+            return {};
+          }
+          if (historyMode === "fail-verify") {
+            failNextFrameTree = true;
+            setTimeout(() => {
+              page.url = "https://bank.example/home";
+              emit({ method: "Page.frameNavigated", sessionId: cmd.sessionId, params: { frame: { id: "main", url: page.url } } });
+            }, 5);
+            return {};
+          }
+          setTimeout(() => {
+            page.url = "https://other.example/start";
+            emit({ method: "Page.frameNavigated", sessionId: cmd.sessionId, params: { frame: { id: "main", url: page.url } } });
+          }, 20);
+          return {};
+        }
+        return undefined;
+      },
+    });
+
+    await driver.observe("conv-nav-sec", { screenshot: false, fence: BOT });
+    const take = await driver.control("conv-nav-sec", { action: "take", epoch: 1, controllerSession: "sess-1", userId: "u1" });
+    let fence = { actor: "human" as const, epoch: take.epoch, controllerSession: "sess-1", userId: "u1", targetId: take.targetId };
+
+    // 1. Disallowed scheme (file://) rejected before CDP navigation.
+    historyMode = "disallowed";
+    await expect(driver.input("conv-nav-sec", { fence, events: [{ t: "nav", action: "back" }] }))
+      .rejects.toMatchObject({ code: "invalid_url" });
+    expect(fake.commands.some((c) => c.method === "Page.navigateToHistoryEntry")).toBe(false);
+
+    // 2. Cross-origin back blocks trailing text in same batch AND concurrent next request with consent_invalidated.
+    historyMode = "cross-origin";
+    const navAndType = driver.input("conv-nav-sec", {
+      fence,
+      events: [{ t: "nav", action: "back" }, { t: "text", s: "secret-pw" }],
+    });
+    const nextType = driver.input("conv-nav-sec", {
+      fence,
+      events: [{ t: "text", s: "second-pw" }],
+    });
+    await expect(navAndType).rejects.toMatchObject({ code: "consent_invalidated" });
+    await expect(nextType).rejects.toMatchObject({ code: "consent_invalidated" });
+    expect(fake.commands.some((c) => c.method === "Input.insertText")).toBe(false);
+
+    // Re-confirm on bank.example to test verification failure & timeout & handback race.
+    page.url = "https://bank.example/login";
+    const reTake = await driver.control("conv-nav-sec", { action: "take", epoch: fence.epoch, controllerSession: "sess-1", userId: "u1" });
+    fence = { ...fence, epoch: reTake.epoch };
+
+    // 3. Failed post-nav Page.getFrameTree verification propagates consent_invalidated AND keeps subsequent pointer batches blocked.
+    historyMode = "fail-verify";
+    await expect(driver.input("conv-nav-sec", { fence, events: [{ t: "nav", action: "back" }] }))
+      .rejects.toMatchObject({ code: "consent_invalidated" });
+    await expect(driver.input("conv-nav-sec", { fence, events: [{ t: "down", b: 0, x: 0.5, y: 0.5 }] }))
+      .rejects.toMatchObject({ code: "consent_invalidated" });
+
+    // Re-confirm on bank.example to test timeout & handback race.
+    const reTakeTimeout = await driver.control("conv-nav-sec", { action: "take", epoch: fence.epoch, controllerSession: "sess-1", userId: "u1" });
+    fence = { ...fence, epoch: reTakeTimeout.epoch };
+
+    // 4. Timed-out navigation fails closed with consent_invalidated and blocks subsequent typing.
+    historyMode = "timeout";
+    await expect(driver.input("conv-nav-sec", { fence, events: [{ t: "nav", action: "back" }] }))
+      .rejects.toMatchObject({ code: "consent_invalidated" });
+    await expect(driver.input("conv-nav-sec", { fence, events: [{ t: "text", s: "after-timeout" }] }))
+      .rejects.toMatchObject({ code: "consent_invalidated" });
+    expect(fake.commands.some((c) => c.method === "Input.insertText")).toBe(false);
+
+    // Re-confirm, then hand back while Page.getNavigationHistory is pending -> stale_fence, no CDP navigate.
+    const reTake2 = await driver.control("conv-nav-sec", { action: "take", epoch: fence.epoch, controllerSession: "sess-1", userId: "u1" });
+    fence = { ...fence, epoch: reTake2.epoch };
+    fake.commands.length = 0;
+    historyMode = "delay-handback";
+    const navWhileReturning = driver.input("conv-nav-sec", { fence, events: [{ t: "nav", action: "back" }] });
+    await new Promise((r) => setTimeout(r, 15));
+    const retPromise = driver.control("conv-nav-sec", { action: "return", epoch: fence.epoch, controllerSession: "sess-1", userId: "u1" });
+    releaseHistory();
+    await expect(navWhileReturning).rejects.toMatchObject({ code: "stale_fence" });
+    await retPromise;
+    expect(fake.commands.some((c) => c.method === "Page.navigateToHistoryEntry")).toBe(false);
+
+    // 5. Graceful disconnect unblocks a pending navigation immediately without waiting for timeout.
+    const reTake3 = await driver.control("conv-nav-sec", { action: "take", epoch: fence.epoch + 1, controllerSession: "sess-1", userId: "u1" });
+    fence = { ...fence, epoch: reTake3.epoch };
+    historyMode = "timeout";
+    const pendingNavCall = driver.input("conv-nav-sec", { fence, events: [{ t: "nav", action: "back" }] });
+    await new Promise((r) => setTimeout(r, 5));
+    const disconnectPromise = driver.fenceLifecycle("disconnect");
+    await expect(pendingNavCall).rejects.toMatchObject({ code: "lifecycle_fenced" });
+    await disconnectPromise;
   });
 });

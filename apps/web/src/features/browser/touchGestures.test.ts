@@ -3,8 +3,10 @@ import { InputBatcher } from "./frameParser.ts";
 import {
   chunkText,
   clampTransform,
+  classifyTwoFingerGesture,
   fitScreenSize,
   IDENTITY_TRANSFORM,
+  moveCursorRelative,
   normalizedSurfacePos,
   panTransform,
   stepZoom,
@@ -70,6 +72,46 @@ describe("touchGestures & viewport math", () => {
     // Landscape phone (800x260) -> height-limited (416x260)
     expect(fitScreenSize(1280, 800, 800, 260)).toEqual({ width: 416, height: 260 });
     expect(fitScreenSize(1280, 800, 0, 260)).toBeNull();
+  });
+
+  it("moves trackpad cursor relatively with acceleration and clamps to [0, 1]", () => {
+    const moved = moveCursorRelative({ x: 0.5, y: 0.5 }, 40, -25, 400, 250, 1.5);
+    expect(moved.x).toBeCloseTo(0.65);
+    expect(moved.y).toBeCloseTo(0.35);
+    expect(moveCursorRelative({ x: 0.9, y: 0.1 }, 500, -500, 400, 250)).toEqual({ x: 1, y: 0 });
+    expect(moveCursorRelative({ x: 0.5, y: 0.5 }, 10, 10, 0, 0)).toEqual({ x: 0.5, y: 0.5 });
+  });
+
+  it("distinguishes horizontal & vertical parallel scroll from symmetric & anchored pinch regardless of pointer order", () => {
+    const startA = { x: 200, y: 160 };
+    const startB = { x: 260, y: 160 };
+
+    // Horizontal parallel swipe left by 20px: pointer A moves first -> stays undecided until B reports, then locks to scroll.
+    expect(classifyTwoFingerGesture({ startA, startB, curA: { x: 180, y: 160 }, curB: startB, allowScroll: true })).toBe("undecided");
+    expect(classifyTwoFingerGesture({ startA, startB, curA: { x: 180, y: 160 }, curB: { x: 240, y: 160 }, allowScroll: true })).toBe("scroll");
+
+    // Reverse order (pointer B moves left first) -> still undecided until A reports, then scroll.
+    expect(classifyTwoFingerGesture({ startA, startB, curA: startA, curB: { x: 240, y: 160 }, allowScroll: true })).toBe("undecided");
+    expect(classifyTwoFingerGesture({ startA, startB, curA: { x: 180, y: 160 }, curB: { x: 240, y: 160 }, allowScroll: true })).toBe("scroll");
+
+    // Vertical parallel swipe up by 30px in either order -> undecided after 1st finger, scroll after 2nd.
+    expect(classifyTwoFingerGesture({ startA, startB, curA: { x: 200, y: 130 }, curB: startB, allowScroll: true })).toBe("undecided");
+    expect(classifyTwoFingerGesture({ startA, startB, curA: { x: 200, y: 130 }, curB: { x: 260, y: 130 }, allowScroll: true })).toBe("scroll");
+
+    // Symmetric pinch spread (both fingers move apart) -> pinch.
+    expect(classifyTwoFingerGesture({ startA, startB, curA: { x: 180, y: 160 }, curB: { x: 280, y: 160 }, allowScroll: true })).toBe("pinch");
+
+    // Anchored 1-finger spread (A stationary, B moves +50px from 100px apart) -> pinch.
+    expect(classifyTwoFingerGesture({
+      startA: { x: 250, y: 150 },
+      startB: { x: 350, y: 150 },
+      curA: { x: 250, y: 150 },
+      curB: { x: 400, y: 150 },
+      allowScroll: true,
+    })).toBe("pinch");
+
+    // Small 2-finger tap jitter -> stays undecided.
+    expect(classifyTwoFingerGesture({ startA, startB, curA: { x: 202, y: 161 }, curB: { x: 259, y: 162 }, allowScroll: true })).toBe("undecided");
   });
 
   it("steps zoom cleanly up and down", () => {

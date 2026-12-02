@@ -150,7 +150,8 @@ export type BrowserInputEvent =
   | { t: "down" | "up"; b: 0 | 1 | 2; x: number; y: number }
   | { t: "wheel"; dx: number; dy: number; x: number; y: number }
   | { t: "key"; code: string; key: string; down: boolean; mods?: number }
-  | { t: "text"; s: string };
+  | { t: "text"; s: string }
+  | { t: "nav"; action: "back" | "forward" | "reload" };
 
 export interface ScreenFrame {
   seq: number;

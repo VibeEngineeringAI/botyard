@@ -728,4 +728,272 @@ describe("Mobile touch gestures, keyboard bridge, fullscreen, and consent/orderi
     await new Promise((r) => setTimeout(r, 30));
     expect(sendInputSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("sends browser Back/Forward/Reload unbatched, pauses typing until verified, handles consent_invalidated, and folds nav into Expanded toolbar", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(browserApi, "openStream").mockImplementation(() => new Promise<Response>(() => {}));
+      vi.spyOn(browserApi, "getSession").mockResolvedValue({
+        computerId: "cmp_1",
+        conversationId: "conv_nav_1",
+        profile: "conversation",
+        mode: "human-control",
+        epoch: 5,
+        controller: { userId: "usr_1", name: "Alice", since: 1, private: true },
+        origin: "https://other.example",
+        url: "https://other.example/start",
+        width: 1280,
+        height: 800,
+        updatedAt: 100,
+      });
+      let resolveNav!: (v: { ok: true; epoch: number }) => void;
+      const sendInputSpy = vi.spyOn(browserApi, "sendInput")
+        .mockImplementationOnce(() => new Promise((r) => { resolveNav = r; }))
+        .mockResolvedValueOnce({ ok: true, epoch: 5 })
+        .mockRejectedValueOnce(new ApiError(409, "consent_invalidated", "Origin changed on back."));
+      const { stage } = renderControlledScreen("conv_nav_1");
+
+      // Back sends immediately in its own unbatched request and pauses subsequent typing while in flight.
+      fireEvent.click(screen.getByRole("button", { name: "Browser back" }));
+      fireEvent.keyDown(stage, { key: "a", code: "KeyA" });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(sendInputSpy).toHaveBeenCalledTimes(1);
+      expect(sendInputSpy.mock.calls[0]?.[1].events).toEqual([{ t: "nav", action: "back" }]);
+      expect((screen.getByRole("button", { name: "Browser forward" }) as HTMLButtonElement).disabled).toBe(true);
+
+      await act(async () => {
+        resolveNav({ ok: true, epoch: 5 });
+        await Promise.resolve();
+      });
+
+      // After nav resolves, Forward works and Expanded folds Back/Forward/Reload into the bottom toolbar.
+      fireEvent.click(screen.getByRole("button", { name: "Expand screen" }));
+      const toolbar = screen.getByRole("toolbar", { name: "Browser shortcuts" });
+      expect(toolbar.querySelector('[aria-label="Browser back"]')).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Browser forward" }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(sendInputSpy).toHaveBeenCalledTimes(2);
+      expect(sendInputSpy.mock.calls[1]?.[1].events).toEqual([{ t: "nav", action: "forward" }]);
+
+      // Cross-origin reload/back triggers origin confirmation gate.
+      fireEvent.click(screen.getByRole("button", { name: "Reload page" }));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(screen.getByText("Page navigated to a new origin")).toBeTruthy();
+      expect((screen.getByRole("button", { name: "Browser back" }) as HTMLButtonElement).disabled).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("supports Trackpad cursor mode (glide, tap-at-cursor, horizontal & vertical 2-finger scroll, 2-finger tap right-click, mode switch mid-drag) and arrow keys", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(browserApi, "openStream").mockImplementation(() => new Promise<Response>(() => {}));
+      const sendInputSpy = vi.spyOn(browserApi, "sendInput").mockResolvedValue({ ok: true, epoch: 5 });
+      const { stage } = renderControlledScreen("conv_trackpad_1");
+
+      // Switch to Trackpad mode -> cursor overlay appears.
+      fireEvent.click(screen.getByRole("button", { name: "Trackpad" }));
+      expect(screen.getByTestId("trackpad-cursor")).toBeTruthy();
+
+      // 1-finger glide moves cursor relatively and emits move (no clicks).
+      touchPointer("pointerdown", stage, { pointerId: 1, clientX: 200, clientY: 150 });
+      touchPointer("pointermove", stage, { pointerId: 1, clientX: 240, clientY: 175 });
+      touchPointer("pointerup", stage, { pointerId: 1, clientX: 240, clientY: 175 });
+      await vi.advanceTimersByTimeAsync(60);
+
+      expect(sendInputSpy).toHaveBeenCalledTimes(1);
+      const moveEvents = sendInputSpy.mock.calls[0]?.[1].events ?? [];
+      expect(moveEvents.every((ev) => ev.t === "move")).toBe(true);
+      const movedPos = moveEvents[moveEvents.length - 1];
+      expect(movedPos?.t).toBe("move");
+      if (movedPos?.t === "move") {
+        expect(movedPos.x).toBeGreaterThan(0.55);
+        expect(movedPos.y).toBeGreaterThan(0.55);
+      }
+
+      // Tap anywhere else on screen clicks AT the moved cursor, not at the finger's touch point.
+      sendInputSpy.mockClear();
+      touchPointer("pointerdown", stage, { pointerId: 2, clientX: 120, clientY: 60 });
+      touchPointer("pointerup", stage, { pointerId: 2, clientX: 120, clientY: 60 });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(sendInputSpy).toHaveBeenCalledTimes(1);
+      const tapEvents = sendInputSpy.mock.calls[0]?.[1].events ?? [];
+      expect(tapEvents.map((e) => e.t)).toEqual(["move", "down", "up"]);
+      if (tapEvents[1]?.t === "down" && movedPos?.t === "move") {
+        expect(tapEvents[1].x).toBeCloseTo(movedPos.x, 3);
+        expect(tapEvents[1].y).toBeCloseTo(movedPos.y, 3);
+      }
+
+      // 2-finger horizontal parallel swipe (fingers 60px apart, 20px left) scrolls horizontally instead of locking into pinch.
+      sendInputSpy.mockClear();
+      touchPointer("pointerdown", stage, { pointerId: 3, clientX: 200, clientY: 160 });
+      touchPointer("pointerdown", stage, { pointerId: 4, clientX: 260, clientY: 160 });
+      touchPointer("pointermove", stage, { pointerId: 3, clientX: 180, clientY: 160 });
+      touchPointer("pointermove", stage, { pointerId: 4, clientX: 240, clientY: 160 });
+      // Lifting 1 finger and moving the remaining finger must be consumed (no stray Direct pan wheel).
+      touchPointer("pointerup", stage, { pointerId: 4, clientX: 240, clientY: 160 });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(sendInputSpy).toHaveBeenCalledTimes(1);
+      expect(sendInputSpy.mock.calls[0]?.[1].events[0]).toMatchObject({ t: "wheel" });
+
+      sendInputSpy.mockClear();
+      touchPointer("pointermove", stage, { pointerId: 3, clientX: 180, clientY: 100 });
+      touchPointer("pointerup", stage, { pointerId: 3, clientX: 180, clientY: 100 });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(sendInputSpy).not.toHaveBeenCalled();
+
+      // Fast 40px horizontal parallel swipe (fingers 60px apart, 1st finger jumps 40px before 2nd reports)
+      // must unwind provisional pinch back to 100% and scroll horizontally.
+      sendInputSpy.mockClear();
+      touchPointer("pointerdown", stage, { pointerId: 30, clientX: 200, clientY: 160 });
+      touchPointer("pointerdown", stage, { pointerId: 31, clientX: 260, clientY: 160 });
+      touchPointer("pointermove", stage, { pointerId: 30, clientX: 160, clientY: 160 });
+      touchPointer("pointermove", stage, { pointerId: 31, clientX: 220, clientY: 160 });
+      touchPointer("pointerup", stage, { pointerId: 31, clientX: 220, clientY: 160 });
+      touchPointer("pointerup", stage, { pointerId: 30, clientX: 160, clientY: 160 });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(sendInputSpy).toHaveBeenCalledTimes(1);
+      expect(sendInputSpy.mock.calls[0]?.[1].events[0]).toMatchObject({ t: "wheel" });
+      expect(screen.getByLabelText("Screen zoom level").textContent).toBe("100%");
+
+      // Moving one finger 20px while both are down and lifting within 280ms must NOT fire a 2-finger right-click.
+      sendInputSpy.mockClear();
+      touchPointer("pointerdown", stage, { pointerId: 32, clientX: 200, clientY: 160 });
+      touchPointer("pointerdown", stage, { pointerId: 33, clientX: 260, clientY: 160 });
+      touchPointer("pointermove", stage, { pointerId: 32, clientX: 220, clientY: 160 });
+      touchPointer("pointerup", stage, { pointerId: 32, clientX: 220, clientY: 160 });
+      touchPointer("pointerup", stage, { pointerId: 33, clientX: 260, clientY: 160 });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(sendInputSpy).not.toHaveBeenCalled();
+
+      // Cumulative movement across the first lift (11px before lift + 2px after lift = 13px >= 12px) must NOT right-click.
+      sendInputSpy.mockClear();
+      touchPointer("pointerdown", stage, { pointerId: 34, clientX: 200, clientY: 160 });
+      touchPointer("pointerdown", stage, { pointerId: 35, clientX: 260, clientY: 160 });
+      touchPointer("pointermove", stage, { pointerId: 34, clientX: 211, clientY: 160 });
+      touchPointer("pointerup", stage, { pointerId: 35, clientX: 260, clientY: 160 });
+      touchPointer("pointermove", stage, { pointerId: 34, clientX: 213, clientY: 160 });
+      touchPointer("pointerup", stage, { pointerId: 34, clientX: 213, clientY: 160 });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(sendInputSpy).not.toHaveBeenCalled();
+
+      // Quick 2-finger tap emits right-click (b: 2) at cursor.
+      sendInputSpy.mockClear();
+      touchPointer("pointerdown", stage, { pointerId: 5, clientX: 200, clientY: 160 });
+      touchPointer("pointerdown", stage, { pointerId: 6, clientX: 260, clientY: 160 });
+      touchPointer("pointerup", stage, { pointerId: 6, clientX: 260, clientY: 160 });
+      touchPointer("pointerup", stage, { pointerId: 5, clientX: 200, clientY: 160 });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(sendInputSpy).toHaveBeenCalledTimes(1);
+      const rcEvents = sendInputSpy.mock.calls[0]?.[1].events ?? [];
+      expect(rcEvents[1]).toMatchObject({ t: "down", b: 2 });
+      expect(rcEvents[2]).toMatchObject({ t: "up", b: 2 });
+
+      // Small cumulative moves (4px + 4px + 4px) on remaining finger during 2-finger tap cancel right-click.
+      sendInputSpy.mockClear();
+      touchPointer("pointerdown", stage, { pointerId: 7, clientX: 200, clientY: 160 });
+      touchPointer("pointerdown", stage, { pointerId: 8, clientX: 260, clientY: 160 });
+      touchPointer("pointerup", stage, { pointerId: 8, clientX: 260, clientY: 160 });
+      touchPointer("pointermove", stage, { pointerId: 7, clientX: 204, clientY: 160 });
+      touchPointer("pointermove", stage, { pointerId: 7, clientX: 208, clientY: 160 });
+      touchPointer("pointermove", stage, { pointerId: 7, clientX: 212, clientY: 160 });
+      touchPointer("pointerup", stage, { pointerId: 7, clientX: 212, clientY: 160 });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(sendInputSpy).not.toHaveBeenCalled();
+
+      // Switching Trackpad -> Touch mid-drag releases the held button cleanly.
+      sendInputSpy.mockClear();
+      fireEvent.click(screen.getByRole("button", { name: "Drag" }));
+      touchPointer("pointerdown", stage, { pointerId: 9, clientX: 200, clientY: 150 });
+      touchPointer("pointermove", stage, { pointerId: 9, clientX: 220, clientY: 150 });
+      fireEvent.click(screen.getByRole("button", { name: "Touch" }));
+      await vi.advanceTimersByTimeAsync(60);
+      const dragEvents = sendInputSpy.mock.calls.flatMap((c) => c[1].events);
+      expect(dragEvents.some((e) => e.t === "down" && e.b === 0)).toBe(true);
+      expect(dragEvents[dragEvents.length - 1]).toMatchObject({ t: "up", b: 0 });
+
+      // Arrow keys in toolbar dispatch ArrowLeft/ArrowUp/ArrowDown/ArrowRight.
+      sendInputSpy.mockClear();
+      fireEvent.click(screen.getByRole("button", { name: "Arrow Down" }));
+      await vi.advanceTimersByTimeAsync(60);
+      expect(sendInputSpy.mock.calls[0]?.[1].events).toEqual([
+        { t: "key", code: "ArrowDown", key: "ArrowDown", down: true, mods: 0 },
+        { t: "key", code: "ArrowDown", key: "ArrowDown", down: false, mods: 0 },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels a viewer touch gesture when control activates mid-touch so release never sends a remote click", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(browserApi, "openStream").mockImplementation(() => new Promise<Response>(() => {}));
+      const sendInputSpy = vi.spyOn(browserApi, "sendInput").mockResolvedValue({ ok: true, epoch: 5 });
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      client.setQueryData(screenQueryKey("conv_perm_1"), {
+        computerId: "cmp_1",
+        conversationId: "conv_perm_1",
+        profile: "conversation",
+        mode: "bot-active",
+        epoch: 4,
+        origin: "https://example.com",
+        url: "https://example.com/",
+        width: 1280,
+        height: 800,
+        updatedAt: 100,
+      });
+      render(
+        <QueryClientProvider client={client}>
+          <ToastProvider>
+            <ViewerProvider user={{ id: "usr_1", name: "Alice", email: "alice@example.com", role: "member", disabled: false, hasPassword: true, createdAt: 1, updatedAt: 1 }}>
+              <ScreenView conversationId="conv_perm_1" canTakeControl />
+            </ViewerProvider>
+          </ToastProvider>
+        </QueryClientProvider>,
+      );
+      const stage = screen.getByLabelText("Live browser canvas");
+      vi.spyOn(stage, "getBoundingClientRect").mockReturnValue({
+        left: 100,
+        top: 50,
+        width: 400,
+        height: 250,
+        right: 500,
+        bottom: 300,
+        x: 100,
+        y: 50,
+        toJSON: () => ({}),
+      });
+
+      // Touch begins while passive viewer.
+      touchPointer("pointerdown", stage, { pointerId: 1, clientX: 300, clientY: 175 });
+
+      // Control activates before pointerup.
+      act(() => {
+        client.setQueryData(screenQueryKey("conv_perm_1"), {
+          computerId: "cmp_1",
+          conversationId: "conv_perm_1",
+          profile: "conversation",
+          mode: "human-control",
+          epoch: 5,
+          controller: { userId: "usr_1", name: "Alice", since: 1, private: true },
+          origin: "https://example.com",
+          url: "https://example.com/",
+          width: 1280,
+          height: 800,
+          updatedAt: 101,
+        });
+      });
+
+      // Releasing that pre-control touch must NOT emit any click.
+      touchPointer("pointerup", stage, { pointerId: 1, clientX: 300, clientY: 175 });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(sendInputSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
