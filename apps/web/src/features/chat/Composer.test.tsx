@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ViewerProvider } from "../../lib/viewer.tsx";
@@ -7,6 +7,7 @@ import { testAdmin, testMember } from "../../test/viewers.ts";
 import { fixtureBots } from "../../dev/fixtures.ts";
 import { renderWithProviders } from "../../test/render.tsx";
 import { Composer, findMentions } from "./Composer.tsx";
+import { IMAGE_ACCEPT } from "./attachments.ts";
 
 const [atlas, juno, , wren] = fixtureBots as [(typeof fixtureBots)[0], (typeof fixtureBots)[0], (typeof fixtureBots)[0], (typeof fixtureBots)[0]];
 
@@ -29,14 +30,28 @@ describe("Composer", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  it("shows the model as plain text without management access and lets the user turn the computer off for a turn", async () => {
+  it("shows the model as plain text without management access and leaves the computer to the bot's settings", async () => {
     const onSend = vi.fn();
     render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} computerName="atlas-01" busy={false} onSend={onSend} onStop={vi.fn()} />);
     expect(screen.getByText("anthropic/claude-sonnet-5.5")).toBeTruthy();
     expect(screen.queryByRole("link")).toBeNull();
-    await userEvent.click(screen.getByRole("switch"));
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect(screen.queryByText(/Use computer/)).toBeNull();
     await userEvent.type(screen.getByLabelText("Message Atlas"), "hi{Enter}");
-    expect(onSend).toHaveBeenCalledWith({ text: "hi", mentions: [], useComputer: false });
+    expect(onSend).toHaveBeenCalledWith({ text: "hi", mentions: [], useComputer: true });
+  });
+
+  it("opens the image picker straight from the + button on a desktop", async () => {
+    render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} computerName="atlas-01" busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
+    const plus = screen.getByRole("button", { name: "Upload images" });
+    expect(plus.getAttribute("title")).toBe("Upload images");
+    expect(plus.getAttribute("aria-haspopup")).toBeNull();
+    const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+    expect(input.accept).toBe(IMAGE_ACCEPT);
+    const pick = vi.spyOn(input, "click");
+    await userEvent.click(plus);
+    expect(pick).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("links the desktop model to the manageable bot", async () => {
@@ -44,25 +59,33 @@ describe("Composer", () => {
     expect((await screen.findByRole("link", { name: atlas.routing!.primary.model })).getAttribute("href")).toBe("/chats/bots/b_atlas/advanced");
   });
 
-  it("puts the computer, queue switch and attachments in the phone options sheet", async () => {
+  it("on a phone, opens the image picker from + and keeps the queue switch inline, with no computer switch", async () => {
     const match = window.matchMedia.bind(window);
     const media = vi.spyOn(window, "matchMedia").mockImplementation((q) => Object.defineProperty(match(q), "matches", { value: false }));
     try {
       const onSend = vi.fn();
-      render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} mayManageBot busy answering={[atlas]} onSend={onSend} onStop={vi.fn()} />);
-      expect(screen.queryByRole("switch")).toBeNull();
+      render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} computerName="atlas-01" mayManageBot busy answering={[atlas]} onSend={onSend} onStop={vi.fn()} />);
       expect(screen.queryByText(atlas.routing!.primary.model)).toBeNull();
-      await userEvent.click(screen.getByRole("button", { name: "Message options" }));
-      const sheet = within(screen.getByRole("dialog", { name: "Message options" }));
-      const input = document.querySelector<HTMLInputElement>('dialog input[type="file"]')!;
+      expect(screen.queryByRole("switch", { name: /Use computer/ })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Message options" })).toBeNull();
+      const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+      expect(input.accept).toBe(IMAGE_ACCEPT);
       const pick = vi.spyOn(input, "click");
-      await userEvent.click(sheet.getByRole("button", { name: "Attach files" }));
+      await userEvent.click(screen.getByRole("button", { name: "Upload images" }));
       expect(pick).toHaveBeenCalledOnce();
-      await userEvent.click(sheet.getByRole("switch", { name: "Use computer" }));
-      await userEvent.click(sheet.getByRole("switch", { name: "After this answer" }));
-      await userEvent.click(sheet.getByRole("button", { name: "Close" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      const png = new File([new Uint8Array([137, 80, 78, 71])], "phone.png", { type: "image/png" });
+      await userEvent.upload(input, png);
+      expect(await screen.findByText("phone.png")).toBeTruthy();
+      await userEvent.click(screen.getByRole("switch", { name: "After this answer" }));
       await userEvent.type(screen.getByLabelText("Message Atlas"), "later{Enter}");
-      expect(onSend).toHaveBeenCalledWith({ text: "later", mentions: [], useComputer: false, whenBusy: "queue" });
+      expect(onSend).toHaveBeenCalledWith({
+        text: "later",
+        mentions: [],
+        useComputer: true,
+        whenBusy: "queue",
+        files: [{ type: "file", mediaType: "image/png", filename: "phone.png", url: expect.stringMatching(/^data:image\/png;base64,/) }],
+      });
     } finally {
       media.mockRestore();
     }
@@ -358,12 +381,12 @@ describe("findMentions", () => {
 describe("Composer attachments", () => {
   const textFile = (name: string, body: string, type = "text/plain") => new File([body], name, { type });
 
-  it("attaches a file from the + button and sends it with the text", async () => {
+  it("attaches a text file and sends it with the text", async () => {
     const onSend = vi.fn();
     render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={onSend} onStop={vi.fn()} />);
     const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
-    expect(screen.getByRole("button", { name: "Attach files" })).toBeTruthy();
-    await userEvent.upload(input, textFile("notes.md", "# Plan", ""));
+    // The picker offers images; a text file still reads when it arrives (as a drop or paste does).
+    await userEvent.upload(input, textFile("notes.md", "# Plan", ""), { applyAccept: false });
     expect(await screen.findByText("notes.md")).toBeTruthy();
     expect((screen.getByLabelText("Message Atlas") as HTMLTextAreaElement).placeholder).toBe("Add a message, or send as is");
     await userEvent.type(screen.getByLabelText("Message Atlas"), "read this{Enter}");
@@ -374,6 +397,12 @@ describe("Composer attachments", () => {
       files: [{ type: "file", mediaType: "text/plain", filename: "notes.md", url: `data:text/plain;base64,${btoa("# Plan")}` }],
     });
     expect(screen.queryByText("notes.md")).toBeNull();
+  });
+
+  it("keeps the picker to images: a text file picked through it is not attached", async () => {
+    render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
+    await userEvent.upload(document.querySelector<HTMLInputElement>('input[type="file"]')!, textFile("notes.txt", "hi"));
+    expect(screen.queryByText("notes.txt")).toBeNull();
   });
 
   it("sends an image without text via the Send button or Enter", async () => {
@@ -410,7 +439,7 @@ describe("Composer attachments", () => {
   it("removes an attachment before sending", async () => {
     const onSend = vi.fn();
     render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={onSend} onStop={vi.fn()} />);
-    await userEvent.upload(document.querySelector<HTMLInputElement>('input[type="file"]')!, textFile("a.txt", "hello"));
+    await userEvent.upload(document.querySelector<HTMLInputElement>('input[type="file"]')!, textFile("a.txt", "hello"), { applyAccept: false });
     await userEvent.click(await screen.findByRole("button", { name: "Remove a.txt" }));
     expect(screen.queryByText("a.txt")).toBeNull();
     await userEvent.type(screen.getByLabelText("Message Atlas"), "hi{Enter}");
@@ -422,14 +451,14 @@ describe("Composer attachments", () => {
     const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
     await userEvent.upload(input, new File(["x"], "song.mp3", { type: "audio/mpeg" }), { applyAccept: false });
     expect((await screen.findByRole("alert")).textContent).toBe("song.mp3 can't be attached. Images, PDFs and text files can.");
-    await userEvent.upload(input, new File(["%PDF-" + "x".repeat(200_000)], "big.pdf", { type: "application/pdf" }));
+    await userEvent.upload(input, new File(["%PDF-" + "x".repeat(200_000)], "big.pdf", { type: "application/pdf" }), { applyAccept: false });
     expect((await screen.findByRole("alert")).textContent).toMatch(/^big\.pdf is too big to attach \(\d+ KB\)\. Messages can carry about \d+ KB more\.$/);
   });
 
   it("attaches at most the files the server takes in one message", async () => {
     render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
     const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
-    await userEvent.upload(input, Array.from({ length: 11 }, (_, i) => textFile(`f${i}.txt`, "x")));
+    await userEvent.upload(input, Array.from({ length: 11 }, (_, i) => textFile(`f${i}.txt`, "x")), { applyAccept: false });
     expect((await screen.findByRole("alert")).textContent).toBe("f10.txt wasn't attached. A message can carry at most 10 files.");
     expect(screen.getByText("f9.txt")).toBeTruthy();
     expect(screen.queryByText("f10.txt")).toBeNull();
@@ -439,7 +468,10 @@ describe("Composer attachments", () => {
     render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
     const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
     // Two picks before either file is read: 90 KB each fits alone, not together.
-    await Promise.all([userEvent.upload(input, textFile("a.txt", "a".repeat(90_000))), userEvent.upload(input, textFile("b.txt", "b".repeat(90_000)))]);
+    await Promise.all([
+      userEvent.upload(input, textFile("a.txt", "a".repeat(90_000)), { applyAccept: false }),
+      userEvent.upload(input, textFile("b.txt", "b".repeat(90_000)), { applyAccept: false }),
+    ]);
     expect((await screen.findByRole("alert")).textContent).toMatch(/^b\.txt is too big to attach/);
     expect(screen.getByText("a.txt")).toBeTruthy();
     expect(screen.queryByText("b.txt")).toBeNull();
@@ -448,7 +480,7 @@ describe("Composer attachments", () => {
   it("keeps a message the server would refuse as too large, and says why", async () => {
     const onSend = vi.fn();
     render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={onSend} onStop={vi.fn()} />);
-    await userEvent.upload(document.querySelector<HTMLInputElement>('input[type="file"]')!, textFile("a.txt", "a".repeat(110_000)));
+    await userEvent.upload(document.querySelector<HTMLInputElement>('input[type="file"]')!, textFile("a.txt", "a".repeat(110_000)), { applyAccept: false });
     await screen.findByText("a.txt");
     const box = screen.getByLabelText("Message Atlas") as HTMLTextAreaElement;
     // 20,000 characters of three bytes each: under the attachment budget, over the server's byte limit.
@@ -497,7 +529,7 @@ describe("conversation drafts and input devices", () => {
     let chat = open("first");
     await userEvent.type(box(), "first draft");
     const attachment = new File(["private file contents"], "draft.txt", { type: "text/plain" });
-    await userEvent.upload(chat.container.querySelector<HTMLInputElement>('input[type="file"]')!, attachment);
+    await userEvent.upload(chat.container.querySelector<HTMLInputElement>('input[type="file"]')!, attachment, { applyAccept: false });
     await screen.findByText("draft.txt");
     chat.unmount();
     chat = open("second");

@@ -14,7 +14,7 @@ import { useDevicePush } from "../account/devicePush.ts";
 import { lazyPage } from "../../app/routeLoading.ts";
 import { useScreenSession } from "../browser/useScreenSession.ts";
 import { BotSubtitleLine } from "../chat/BotSubtitle.tsx";
-import { inboxOptions, useBotCapabilities, useComputersByBot, useRoutines } from "../chat/hooks.ts";
+import { inboxOptions, useBotCapabilities, useRoutines } from "../chat/hooks.ts";
 import { canOperate } from "../computers/model.ts";
 import { oneShot } from "../computers/oneShot.ts";
 import { EnabledSwitch } from "../routines/EnabledSwitch.tsx";
@@ -429,38 +429,31 @@ function DesktopSection({
   openingChat: boolean;
   onOpenChat: () => void;
 }) {
-  if (!bot.computer.enabled) {
-    return (
-      <SectionCard title="Desktop">
-        <p className="m-0 text-[13px] text-subtle">
-          {bot.name} has no computer. Turn one on in{" "}
-          <Link to="/chats/bots/$botId/advanced" params={{ botId: bot.id }}>
-            advanced settings
-          </Link>
-          .
-        </p>
-      </SectionCard>
-    );
-  }
-
-  return <EnabledDesktopSection bot={bot} openingChat={openingChat} onOpenChat={onOpenChat} />;
-}
-
-function EnabledDesktopSection({
-  bot,
-  openingChat,
-  onOpenChat,
-}: {
-  bot: Bot;
-  openingChat: boolean;
-  onOpenChat: () => void;
-}) {
   const client = useQueryClient();
   const toast = useToast();
-  const computers = useComputersByBot();
-  const computer = computers.byBot.get(bot.id);
+  const { mayManage } = useViewer();
+  const canManage = mayManage(bot.createdBy);
+
+  const toggleComputer = useDiscardableMutation({
+    mutationFn: (enabled: boolean) => api.bots.update(bot.id, { computer: { ...bot.computer, enabled } }),
+    onSuccess: (saved) => {
+      client.setQueryData(qk.bots.detail(bot.id), saved);
+      void client.invalidateQueries({ queryKey: qk.bots.list });
+      void client.invalidateQueries({ queryKey: qk.computers.all });
+    },
+    onError: (err) => toast.error(errorMessage(err)),
+  });
+  // Leaving the page takes back a computer toggle still waiting for the connection.
+  const page = useTakeBack(true, [toggleComputer], () => {});
+
+  const computers = useQuery({
+    queryKey: qk.computers.list,
+    queryFn: api.computers.list,
+    enabled: bot.computer.enabled,
+  });
+  const computer = bot.computer.enabled ? computers.data?.items.find((c) => c.botId === bot.id) : undefined;
   const state = computer?.state ?? "stopped";
-  const live = canOperate({ state });
+  const live = bot.computer.enabled && canOperate({ state });
 
   const start = useMutation({
     ...oneShot,
@@ -474,37 +467,79 @@ function EnabledDesktopSection({
 
   // When operable, `ScreenView` shows its own Live/Private control pill; avoid doubling it with a computer pill.
   return (
-    <SectionCard title="Desktop" aside={computers.data && !live ? <StatusPill state={state} /> : undefined}>
-      {computers.isPending ? (
-        <div className="flex flex-col gap-3">
-          <Skeleton className="h-4 w-40" />
-          <Skeleton className="h-24 w-full" />
-        </div>
-      ) : computers.isError && !computers.data ? (
-        <InlineErrorRow
-          message={`Couldn't load desktop status. ${errorMessage(computers.error)}`}
-          onRetry={() => void computers.refetch()}
-        />
-      ) : live ? (
-        // Mounted once the computer can show a screen, so a page opened while it boots connects when it is ready.
-        <LiveDesktop bot={bot} openingChat={openingChat} onOpenChat={onOpenChat} />
-      ) : state === "booting" || state === "stopping" ? (
-        <p role="status" className="m-0 text-[13px] text-subtle">
-          {state === "booting"
-            ? `${bot.name}'s computer is starting. Its desktop will show here when it is ready.`
-            : `${bot.name}'s computer is stopping.`}
+    <SectionCard
+      title="Desktop"
+      aside={bot.computer.enabled && computers.data && !live ? <StatusPill state={state} /> : undefined}
+    >
+      {canManage && (
+        <>
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <span className="text-[14px] font-medium text-ink">Give this bot a computer</span>
+              <span className="text-[12.5px] text-subtle">
+                A small Linux VM where it can run commands and keep files.
+              </span>
+            </div>
+            <Switch
+              aria-label="Give this bot a computer"
+              checked={bot.computer.enabled}
+              disabled={toggleComputer.isPending}
+              onChange={(enabled) => page.once(() => toggleComputer.mutate(enabled))}
+            />
+          </div>
+          {toggleComputer.isPaused && (
+            <OfflineNotice onCancel={() => toggleComputer.discard()}>
+              You're offline. {bot.name}'s computer will be turned {toggleComputer.variables ? "on" : "off"} when you're back online.
+            </OfflineNotice>
+          )}
+        </>
+      )}
+
+      {bot.computer.enabled ? (
+        <>
+          {canManage && <div role="separator" className="h-px bg-line" />}
+          {computers.isPending ? (
+            <div className="flex flex-col gap-3">
+              <Skeleton className="h-4 w-40" />
+              <Skeleton className="h-24 w-full" />
+            </div>
+          ) : computers.isError && !computers.data ? (
+            <InlineErrorRow
+              message={`Couldn't load desktop status. ${errorMessage(computers.error)}`}
+              onRetry={() => void computers.refetch()}
+            />
+          ) : live ? (
+            // Mounted once the computer can show a screen, so a page opened while it boots connects when it is ready.
+            <LiveDesktop bot={bot} openingChat={openingChat} onOpenChat={onOpenChat} />
+          ) : state === "booting" || state === "stopping" ? (
+            <p role="status" className="m-0 text-[13px] text-subtle">
+              {state === "booting"
+                ? `${bot.name}'s computer is starting. Its desktop will show here when it is ready.`
+                : `${bot.name}'s computer is stopping.`}
+            </p>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className={cn("m-0 min-w-0 flex-1 text-[13px]", state === "failed" && computer?.error ? "text-danger" : "text-subtle")}>
+                {state === "failed" && computer?.error
+                  ? computer.error
+                  : `${bot.name}'s computer is off. Start it to watch the desktop or take control.`}
+              </p>
+              <Button size="sm" icon={<Icon.Play size={14} />} loading={start.isPending} onClick={() => start.mutate()}>
+                Start
+              </Button>
+            </div>
+          )}
+        </>
+      ) : canManage ? (
+        <p className="m-0 text-[13px] text-subtle">
+          More options like memory, disk and network live in{" "}
+          <Link to="/chats/bots/$botId/advanced" params={{ botId: bot.id }}>
+            advanced settings
+          </Link>
+          .
         </p>
       ) : (
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className={cn("m-0 min-w-0 flex-1 text-[13px]", state === "failed" && computer?.error ? "text-danger" : "text-subtle")}>
-            {state === "failed" && computer?.error
-              ? computer.error
-              : `${bot.name}'s computer is off. Start it to watch the desktop or take control.`}
-          </p>
-          <Button size="sm" icon={<Icon.Play size={14} />} loading={start.isPending} onClick={() => start.mutate()}>
-            Start
-          </Button>
-        </div>
+        <p className="m-0 text-[13px] text-subtle">{bot.name} has no computer.</p>
       )}
     </SectionCard>
   );

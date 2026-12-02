@@ -22,11 +22,14 @@ export function messageBytes(text: string, files: readonly FileUIPart[]): number
 /** Longest side of an image after it is made smaller to fit. Enough for a model to read a screenshot. */
 const IMAGE_MAX_SIDE = 1600;
 
-/** What the + button's picker offers: images, PDFs and plain-text files (code, notes, CSV, JSON). */
+/** What the composer's + button picks: images only. */
+export const IMAGE_ACCEPT = "image/png,image/jpeg,image/webp,image/gif";
+
+/** Every file the composer takes, by paste or drop: images, PDFs and plain-text files (code, notes, CSV, JSON). */
 export const ATTACHMENT_ACCEPT =
   "image/png,image/jpeg,image/webp,image/gif,application/pdf,text/*,.txt,.md,.markdown,.csv,.tsv,.json,.yaml,.yml,.toml,.xml,.log,.ts,.tsx,.js,.jsx,.mjs,.py,.rb,.go,.rs,.java,.kt,.swift,.c,.h,.cpp,.cs,.php,.sh,.sql,.ini";
 
-const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const IMAGE_TYPES = new Set(IMAGE_ACCEPT.split(","));
 const TEXT_EXTENSIONS = new Set(ATTACHMENT_ACCEPT.split(",").filter((t) => t.startsWith(".")).map((t) => t.slice(1)));
 
 export type AttachmentKind = "image" | "pdf" | "text";

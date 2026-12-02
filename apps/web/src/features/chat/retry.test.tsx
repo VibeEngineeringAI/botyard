@@ -64,10 +64,10 @@ function renderThread() {
   );
 }
 
-/** Turns the computer off and picks Juno from the @ list, then sends. */
+/** Picks Juno from the @ list, then sends. The composer has no computer switch: Atlas's computer is always allowed. */
 async function sendWithChoices() {
   const box = await screen.findByLabelText("Message Atlas");
-  await userEvent.click(await screen.findByRole("switch", { name: /Use computer/ }));
+  expect(screen.queryByRole("switch", { name: /Use computer/ })).toBeNull();
   await userEvent.type(box, "@j");
   await userEvent.keyboard("{Enter}");
   await userEvent.type(box, "check the deploy{Escape}{Enter}");
@@ -92,8 +92,8 @@ describe("Retry after a failed send", () => {
 
     await waitFor(() => expect(state.bodies).toHaveLength(2));
     const [first, again] = state.bodies;
-    expect(first).toMatchObject({ useComputer: false, mentions: ["b_juno"] });
-    expect(again).toMatchObject({ useComputer: false, mentions: ["b_juno"] });
+    expect(first).toMatchObject({ useComputer: true, mentions: ["b_juno"] });
+    expect(again).toMatchObject({ useComputer: true, mentions: ["b_juno"] });
     expect(again!.message.id).toBe(first!.message.id);
     expect(again!.message.parts).toEqual(first!.message.parts);
   });
@@ -123,6 +123,6 @@ describe("Retry after a failed send", () => {
 
     await waitFor(() => expect(state.bodies).toHaveLength(2));
     const [first, again] = state.bodies;
-    expect(again).toMatchObject({ useComputer: false, mentions: ["b_juno"], message: { id: first!.message.id } });
+    expect(again).toMatchObject({ useComputer: true, mentions: ["b_juno"], message: { id: first!.message.id } });
   });
 });

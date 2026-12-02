@@ -580,19 +580,140 @@ describe("BotDetails", () => {
     expect(server.writes()).toEqual([]);
   });
 
-  it("shows a quiet line with a link to advanced settings when the bot has no computer", async () => {
-    mockApi(
+  it("turns a bot's computer on from simple settings and reveals desktop controls", async () => {
+    const disabledAtlas: Bot = { ...atlas, computer: { ...atlas.computer, enabled: false } };
+    const server = mockApi(
       baseRoutes({
-        "GET /api/bots/bot_atlas": () => ({ ...atlas, computer: { ...atlas.computer, enabled: false } }),
+        "GET /api/bots/bot_atlas": () => disabledAtlas,
+        "PATCH /api/bots/bot_atlas": (body) => ({
+          ...disabledAtlas,
+          ...(body as Partial<Bot>),
+          updatedAt: 3,
+        }),
       }),
     );
     renderWithProviders(<BotDetails botId="bot_atlas" />);
 
     const desktopRegion = (await screen.findByRole("heading", { name: "Desktop" })).closest("section")!;
-    expect(within(desktopRegion).getByText(/Atlas has no computer\./)).toBeTruthy();
+    const toggle = within(desktopRegion).getByRole("switch", { name: "Give this bot a computer" });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
     expect(within(desktopRegion).getByRole("link", { name: "advanced settings" }).getAttribute("href")).toBe(
       "/chats/bots/bot_atlas/advanced",
     );
+    expect(within(desktopRegion).queryByRole("button", { name: "Start" })).toBeNull();
+
+    await userEvent.click(toggle);
+    await waitFor(() =>
+      expect(server.writes()).toEqual([
+        { method: "PATCH", path: "/api/bots/bot_atlas", body: { computer: { ...atlas.computer, enabled: true } } },
+      ]),
+    );
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+    expect(within(desktopRegion).getByRole("separator")).toBeTruthy();
+    expect(await within(desktopRegion).findByText("Stopped")).toBeTruthy();
+    expect(within(desktopRegion).getByRole("button", { name: "Start" })).toBeTruthy();
+  });
+
+  it("turns a bot's computer off from simple settings and hides desktop controls", async () => {
+    const server = mockApi(
+      baseRoutes({
+        "PATCH /api/bots/bot_atlas": (body) => ({
+          ...atlas,
+          ...(body as Partial<Bot>),
+          updatedAt: 3,
+        }),
+      }),
+    );
+    renderWithProviders(<BotDetails botId="bot_atlas" />);
+
+    const desktopRegion = (await screen.findByRole("heading", { name: "Desktop" })).closest("section")!;
+    const toggle = within(desktopRegion).getByRole("switch", { name: "Give this bot a computer" });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(within(desktopRegion).getByRole("separator")).toBeTruthy();
+    expect(await within(desktopRegion).findByRole("button", { name: "Start" })).toBeTruthy();
+
+    await userEvent.click(toggle);
+    await waitFor(() =>
+      expect(server.writes()).toEqual([
+        { method: "PATCH", path: "/api/bots/bot_atlas", body: { computer: { ...atlas.computer, enabled: false } } },
+      ]),
+    );
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"));
+    expect(within(desktopRegion).queryByRole("button", { name: "Start" })).toBeNull();
+    expect(within(desktopRegion).queryByRole("separator")).toBeNull();
+    expect(within(desktopRegion).getByRole("link", { name: "advanced settings" }).getAttribute("href")).toBe(
+      "/chats/bots/bot_atlas/advanced",
+    );
+  });
+
+  it("shows an error toast and keeps the previous switch state when toggling the computer fails", async () => {
+    mockApi(
+      baseRoutes({
+        "PATCH /api/bots/bot_atlas": () => apiError(500, "internal", "Couldn't update computer right now."),
+      }),
+    );
+    renderWithProviders(<BotDetails botId="bot_atlas" />);
+
+    const desktopRegion = (await screen.findByRole("heading", { name: "Desktop" })).closest("section")!;
+    const toggle = within(desktopRegion).getByRole("switch", { name: "Give this bot a computer" });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+
+    await userEvent.click(toggle);
+    expect(await screen.findByText("Couldn't update computer right now.")).toBeTruthy();
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("discards a computer toggle started offline when cancelled or when leaving the page", async () => {
+    const disabledAtlas: Bot = { ...atlas, computer: { ...atlas.computer, enabled: false } };
+    const server = mockApi(
+      baseRoutes({
+        "GET /api/bots/bot_atlas": () => disabledAtlas,
+        "PATCH /api/bots/bot_atlas": (body) => ({ ...disabledAtlas, ...(body as Partial<Bot>), updatedAt: 3 }),
+      }),
+    );
+    const { client, router } = renderWithPages(<BotDetails botId="bot_atlas" />);
+    const desktopRegion = (await screen.findByRole("heading", { name: "Desktop" })).closest("section")!;
+    const toggle = within(desktopRegion).getByRole("switch", { name: "Give this bot a computer" }) as HTMLButtonElement;
+
+    await goOffline();
+    await userEvent.click(toggle);
+    expect(
+      await within(desktopRegion).findByText("You're offline. Atlas's computer will be turned on when you're back online."),
+    ).toBeTruthy();
+    expect(toggle.disabled).toBe(true);
+
+    // Cancel discards the waiting toggle.
+    await userEvent.click(within(desktopRegion).getByRole("button", { name: "Cancel" }));
+    expect(within(desktopRegion).queryByText(/will be turned on when you're back online/)).toBeNull();
+    expect(toggle.disabled).toBe(false);
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+
+    // Toggle again offline, then navigate away: still never sent once back online.
+    await userEvent.click(toggle);
+    await within(desktopRegion).findByText("You're offline. Atlas's computer will be turned on when you're back online.");
+    await leave(router);
+    await goOnline(client);
+    expect(server.writes()).toEqual([]);
+  });
+
+  it("hides the computer switch from a non-manager member whether the computer is on or off", async () => {
+    mockApi(
+      baseRoutes({
+        "GET /api/bots/bot_atlas": () => ({ ...atlas, computer: { ...atlas.computer, enabled: false } }),
+      }),
+    );
+    const disabledView = renderWithProviders(<BotDetails botId="bot_atlas" />, undefined, { viewer: testMember });
+    const disabledRegion = (await screen.findByRole("heading", { name: "Desktop" })).closest("section")!;
+    expect(within(disabledRegion).getByText("Atlas has no computer.")).toBeTruthy();
+    expect(within(disabledRegion).queryByRole("switch", { name: "Give this bot a computer" })).toBeNull();
+    disabledView.unmount();
+
+    mockApi(baseRoutes());
+    renderWithProviders(<BotDetails botId="bot_atlas" />, undefined, { viewer: testMember });
+    const enabledRegion = (await screen.findByRole("heading", { name: "Desktop" })).closest("section")!;
+    expect(await within(enabledRegion).findByRole("button", { name: "Start" })).toBeTruthy();
+    expect(within(enabledRegion).queryByRole("switch", { name: "Give this bot a computer" })).toBeNull();
+    expect(within(enabledRegion).queryByRole("separator")).toBeNull();
   });
 
   it("redirects an archived bot to /chats/bots/<id>/advanced", async () => {
