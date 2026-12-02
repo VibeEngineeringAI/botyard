@@ -98,6 +98,10 @@ async function shutdown(vm: KernelHandle) {
 const packageWarning = "The computer booted with its original data disk. Chromium setup is pending. Check free space in the guest and its Alpine package constraints, then restart.";
 const spaceWarning = "The computer booted with its original data disk. Chromium setup needs more free space on the host for a staged disk copy.";
 
+// What reconciling can write into a staged disk copy: installing every base package on a
+// stock disk grows it by about 1.1 GiB (chromium plus chromium-headless-shell), with margin.
+const packageWriteBytes = 1280 * MiB;
+
 type BootKernel = (path: string, staged?: boolean) => Promise<KernelHandle>;
 
 async function checkOriginal(disk: string, boot: BootKernel, onUpgrade: () => void, keepFreeBytes: number) {
@@ -109,7 +113,7 @@ async function checkOriginal(disk: string, boot: BootKernel, onUpgrade: () => vo
   const [file, volume] = await Promise.all([stat(disk), statfs(disk)]);
   // A sparse copy needs its allocated blocks plus room for the guest package writes, on top of
   // what the server keeps free and has promised to other disk copies.
-  const needed = Math.min(file.size, file.blocks * 512 + 900 * MiB) + keepFreeBytes;
+  const needed = Math.min(file.size, file.blocks * 512 + packageWriteBytes) + keepFreeBytes;
   if (volume.bavail * volume.bsize < needed) return { kernel, warning: spaceWarning };
   onUpgrade();
   await shutdown(kernel);

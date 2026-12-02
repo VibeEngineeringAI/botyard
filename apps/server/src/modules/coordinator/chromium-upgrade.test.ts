@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm, statfs, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, statfs, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { KernelHandle } from "unkernel/node";
@@ -56,6 +56,18 @@ it("keeps the original disk when the staged copy would eat into the room the ser
   expect(started).toBe(false);
   expect(booted).toHaveLength(1);
   expect(await readFile(disk, "utf8")).toBe("before");
+});
+
+it("leaves room in the staged copy for installing every base package, more than 1 GiB", async () => {
+  // An empty sparse disk larger than the headroom: the copy itself costs nothing.
+  const disk = join(dir, "data.img");
+  await writeFile(disk, "");
+  await truncate(disk, 4096 * 1024 * 1024);
+  const { boot, booted } = fakeBoot(42, "after");
+  const volume = await statfs(dir);
+  const result = await upgradeAlpineDisk(disk, boot, () => {}, volume.bavail * volume.bsize - 1024 * 1024 * 1024);
+  expect(result).toMatchObject({ warning: expect.stringContaining("more free space on the host") });
+  expect(booted).toHaveLength(1);
 });
 
 it("includes both the installed package digest and basePackages in the reconcile revision", async () => {

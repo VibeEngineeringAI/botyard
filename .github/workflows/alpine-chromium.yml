@@ -59,6 +59,10 @@ jobs:
             echo '2056be4518507075ed43fd78e38fd7a4c9e4c03752b0165ed96ace8fc7769127  .tmp/apk-context/alpine-chromium-apks.tar' | sha256sum --check
           fi
           docker build --target test --build-context alpine-apks=.tmp/apk-context -f deploy/docker/server.Dockerfile -t botyard-chromium-ci .
+      - name: Free the build cache for the guests' disk copies
+        run: |
+          docker builder prune --all --force
+          df -h /
       - name: Test the packaged image without network access
         run: |
           docker run --rm --network none --name botyard-chromium-ci \
