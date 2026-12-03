@@ -29,14 +29,17 @@ import type {
   PendingApprovalCall,
   PendingApprovalItem,
   PublicDestination,
+  PublicWebhookEndpoint,
   RoutineRun,
   ScreenMode,
   ScreenSession,
   SecretSpec,
+  WebhookIdempotency,
+  WebhookSignature,
   WorkspaceEvent,
 } from "./domain.ts";
 import type { Checkpoint, CompactionSettings, ModelChoice, TaskKind, Viewer } from "./management.ts";
-import type { ObjectInfo } from "./storage.ts";
+import type { ObjectInfo, TransactOp } from "./storage.ts";
 
 // --- Computers (implemented by the coordinator module) -----------------------
 
@@ -507,6 +510,23 @@ export interface RoutineRunner {
 
 // --- Webhook approval callbacks (implemented by the webhooks module) ---------
 
+export interface RoutineWebhookProvisionInput {
+  routineId: string;
+  name: string;
+  enabled: boolean;
+  viewer: Viewer;
+  /** Owner to record on the provisioned endpoint (defaults to `viewer.userId`, or the routine's creator when an admin edits another person's routine). */
+  ownerId?: string;
+  signature?: Partial<WebhookSignature>;
+  idempotency?: Partial<WebhookIdempotency>;
+  maxAttempts?: number;
+  secret?: string;
+  approvalMode?: ApprovalMode;
+  approvalTtlSeconds?: number;
+  approvalTimeoutAction?: ApprovalTimeoutAction;
+  approvalProfile?: ApprovalProfile;
+}
+
 export interface WebhookApprovals {
   /** Idempotently queues a resume job for a paused direct-bot delivery at `generation`. */
   resumeDelivery(endpointId: string, deliveryId: string, resume: { generation: number; conversationId: string; messageId: string }): Promise<ResumeDispatchOutcome>;
@@ -514,6 +534,20 @@ export interface WebhookApprovals {
   failPausedDelivery(endpointId: string, deliveryId: string, failure: { generation: number; error: string }): Promise<boolean>;
   /** Idempotently repairs the `awaiting_approval` projection on a direct-bot delivery. */
   syncPausedDelivery(endpointId: string, deliveryId: string, pending: { generation: number; conversationId: string; messageId: string; requestedAt: number; expiresAt: number; pendingCount: number }): Promise<boolean>;
+  /** Provisions and binds a webhook endpoint for a routine in one step (returns the endpoint plus its one-time signing secret). */
+  provisionForRoutine?(input: RoutineWebhookProvisionInput): Promise<PublicWebhookEndpoint & { secret?: string; secretShown: boolean }>;
+  /** Prepares a workspace transaction op to atomically provision a routine-managed webhook endpoint alongside the routine write. */
+  prepareProvisionForRoutine?(input: RoutineWebhookProvisionInput): { op: TransactOp; endpoint: PublicWebhookEndpoint & { secret?: string; secretShown: boolean } };
+  /** Validates that `endpointId` exists and is manageable by `viewer`, returning an optional workspace transaction op to retarget it to `routineId`. */
+  prepareAttachForRoutine?(endpointId: string, routineId: string, viewer: Viewer): Promise<{ op?: TransactOp }>;
+  /** Prepares a conditional delete op for an endpoint iff it is lifecycle-managed by `routineId` and still targets it. */
+  prepareRevokeForRoutine?(endpointId: string, routineId: string): Promise<{ op?: TransactOp }>;
+  /** Completes post-delete cleanup (partition tombstone, approval cancellation, event) after an atomic managed-endpoint removal commits. */
+  finalizeRemovedForRoutine?(endpointId: string): Promise<void>;
+  /** Ensures an existing endpoint targets `routineId` (when owned by the caller) and syncs enabled state if owned by the routine. */
+  syncForRoutine?(endpointId: string, routineId: string, patch: { name?: string; enabled?: boolean; ensureTarget?: boolean; viewer: Viewer }): Promise<void>;
+  /** Deletes a webhook endpoint managed by `routineId` when the routine is deleted (leaves independently created endpoints intact). */
+  removeForRoutine?(endpointId: string, routineId: string): Promise<void>;
 }
 
 // --- Unified pending-action & approval protocol (implemented by chat) --------

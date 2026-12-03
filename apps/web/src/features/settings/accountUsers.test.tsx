@@ -20,29 +20,26 @@ const samLinked: PublicUser = { ...sam, oidc: { issuer: "https://id.example.com"
 
 
 describe("Settings by role", () => {
-  it("shows a member only their account and this device, and requests nothing admin-only", async () => {
+  it("redirects a member away from admin workspace settings without requesting admin-only data", async () => {
     const api = mockApi({});
     renderWithProviders(<SettingsPage />, undefined, { viewer: testMember });
-    expect(await screen.findByRole("heading", { name: "Account" })).toBeTruthy();
-    const nav = screen.getByRole("complementary", { name: "Settings sections" });
-    expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Account", "This device"]);
-    expect(screen.queryByRole("link", { name: "Models → Providers" })).toBeNull();
+    expect(screen.queryByRole("complementary", { name: "Settings sections" })).toBeNull();
     expect(screen.queryByText("Users")).toBeNull();
     await new Promise((r) => setTimeout(r, 20));
     expect(api.calls.map((c) => c.path)).toEqual([]);
   });
 
-  it("shows an admin storage, server, users, account and this device", async () => {
+  it("shows an admin storage, server and users on Workspace Settings", async () => {
     mockApi({ "GET /api/providers": () => ({ items: [] }), "GET /api/users": () => ({ items: [testAdmin] }) });
     renderWithProviders(<SettingsPage />);
     const nav = await screen.findByRole("complementary", { name: "Settings sections" });
-    expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Storage", "Server", "Users", "Account", "This device"]);
+    expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Storage", "Server", "Users"]);
     expect(await screen.findByRole("list", { name: "People" })).toBeTruthy();
   });
 
-  it("no longer offers an API token field on this device", async () => {
-    mockApi({});
-    renderWithProviders(<SettingsPage />, undefined, { viewer: testMember });
+  it("no longer offers an API token field on this device (now under Account)", async () => {
+    mockApi({ "GET /api/auth/config": passwordOnly, "GET /api/notifications/channels": () => ({ items: [] }) });
+    renderWithProviders(<AccountPage />, undefined, { viewer: testMember });
     await screen.findByLabelText("Server address");
     expect(screen.queryByLabelText(/token/i)).toBeNull();
   });

@@ -8,7 +8,10 @@ import {
   type PublicWebhookEndpoint,
   type ResumeDispatchOutcome,
   type Routine,
+  type RoutineWebhookProvisionInput,
+  type TransactOp,
   type Viewer,
+  type WebhookSignatureScheme,
   WebhookDelivery,
   WebhookEndpoint,
   WebhookInput,
@@ -19,7 +22,7 @@ import type { z } from "zod";
 import { HttpError, need, notFound, type ServerModule } from "../../context.ts";
 import { secretAad } from "../../lib/secret-rotation.ts";
 import { viewerOf } from "../../lib/auth.ts";
-import { queryAll } from "../../lib/http.ts";
+import { queryAll, update } from "../../lib/http.ts";
 import { isLocked, onTurnLockReleased } from "../chat/store.ts";
 import { fingerprint, IDEMPOTENCY_TTL_MS, IdempotencyKey, idempotencyKeyOf, idempotencySk } from "../routines/idempotency.ts";
 import {
@@ -46,6 +49,7 @@ import {
   wasRetried,
 } from "./deliveries.ts";
 import { createIngest } from "./ingest.ts";
+import { standardKey } from "./requests.ts";
 import { deliveryView, mayTarget } from "./owners.ts";
 import { decide, parseIfMatch, recordRetry } from "./retry.ts";
 import { backoff, processDelivery } from "./worker.ts";
@@ -67,7 +71,9 @@ async function readJsonWithRaw<S extends z.ZodType>(c: Context, schema: S): Prom
 }
 
 type Endpoint = WebhookEndpoint & { defaultKeySource?: boolean };
-const secret = () => randomBytes(32).toString("hex");
+/** A new signing secret in the format the scheme's senders expect: `whsec_<base64>` for Standard Webhooks, hex otherwise. */
+const secret = (scheme?: WebhookSignatureScheme) =>
+  scheme === "standard-webhooks" ? "whsec_" + randomBytes(32).toString("base64") : randomBytes(32).toString("hex");
 /**
  * Remembers which endpoint a create with an idempotency key made, written in
  * the same transaction as the endpoint. Not under `hook#`, so endpoint
@@ -260,6 +266,54 @@ export default {
       }
     });
 
+    function buildManagedEndpoint(input: RoutineWebhookProvisionInput) {
+      const { viewer } = input;
+      const signature = { scheme: "standard-webhooks" as const, toleranceSeconds: 300, ...input.signature };
+      requireSigned(viewer, signature.scheme);
+      validateHeader(signature.header);
+      validateHeader(input.idempotency?.header);
+      checkSecret(signature.scheme, input.secret);
+      // Without a chosen key source each scheme keys on what its sender sends: the signed
+      // `webhook-id`, GitHub's delivery id, Stripe's event id.
+      const defaultKeySource = input.idempotency?.source === undefined;
+      const idempotency = defaultKeySource
+        ? {
+          ...input.idempotency,
+          source: signature.scheme === "stripe" ? "json-path" as const : "header" as const,
+          ...(signature.scheme === "standard-webhooks" && { header: input.idempotency?.header ?? "webhook-id" }),
+        }
+        : input.idempotency;
+      const plain = input.secret ?? secret(signature.scheme);
+      const time = ctx.now();
+      const id = newId("hook", time);
+      const data = WebhookEndpoint.parse({
+        id,
+        name: input.name.slice(0, 80),
+        signature,
+        idempotency: { ttlSeconds: 86_400, ...idempotency },
+        target: { type: "routine", routineId: input.routineId },
+        enabled: input.enabled,
+        maxAttempts: input.maxAttempts,
+        approvalMode: input.approvalMode,
+        approvalTtlSeconds: input.approvalTtlSeconds,
+        approvalTimeoutAction: input.approvalTimeoutAction,
+        approvalProfile: input.approvalProfile,
+        managedByRoutineId: input.routineId,
+        // Record the routine's owner (not an admin editing someone else's routine) so the owner can manage/rotate it.
+        createdBy: input.ownerId ?? viewer.userId,
+        createdAt: time,
+        updatedAt: time,
+        secretEnc: ctx.secrets.encrypt(plain, { aad: secretAad.webhook(id) }),
+      });
+      const op: TransactOp = {
+        type: "put",
+        sk: keys.hook(id),
+        data: { ...data, defaultKeySource } satisfies Endpoint,
+        condition: "absent",
+      };
+      return { op, endpoint: { ...view(data), secret: plain, secretShown: true } };
+    }
+
     ctx.services.webhooks = {
       async resumeDelivery(endpointId, deliveryId, resume) {
         const jobId = resumeJobId(deliveryId, resume);
@@ -349,6 +403,93 @@ export default {
           if (!bound) return !wasRetried(d);
           return bound === pending.conversationId && (d.status === "processing" || d.status === "awaiting_approval");
         });
+      },
+      prepareProvisionForRoutine(input) {
+        return buildManagedEndpoint(input);
+      },
+      async provisionForRoutine(input) {
+        const { op, endpoint } = buildManagedEndpoint(input);
+        await ctx.docs.transact(keys.workspace, [op]);
+        return endpoint;
+      },
+      async prepareAttachForRoutine(endpointId, routineId, viewer) {
+        if (!KEY_PATTERN.test(keys.hook(endpointId))) {
+          throw new HttpError(400, "invalid_endpoint", "The selected webhook endpoint does not exist.");
+        }
+        const doc = await ctx.docs.get<Endpoint>(keys.workspace, keys.hook(endpointId));
+        if (!doc || !mayManage(viewer, doc.data.createdBy)) {
+          throw new HttpError(400, "invalid_endpoint", "The selected webhook endpoint does not exist.");
+        }
+        if (doc.data.target.type === "routine" && doc.data.target.routineId === routineId) {
+          return { op: { type: "check", sk: doc.sk, condition: { version: doc.version } } };
+        }
+        const { managedByRoutineId: _detached, ...rest } = doc.data;
+        const next: Endpoint = {
+          ...rest,
+          target: { type: "routine", routineId },
+          updatedAt: ctx.now(),
+        };
+        return { op: { type: "put", sk: doc.sk, data: next, condition: { version: doc.version } } };
+      },
+      async prepareRevokeForRoutine(endpointId, routineId) {
+        if (!KEY_PATTERN.test(keys.hook(endpointId))) return {};
+        const doc = await ctx.docs.get<Endpoint>(keys.workspace, keys.hook(endpointId));
+        if (
+          !doc ||
+          doc.data.managedByRoutineId !== routineId ||
+          doc.data.target.type !== "routine" ||
+          doc.data.target.routineId !== routineId
+        ) {
+          return {};
+        }
+        return { op: { type: "delete", sk: doc.sk, condition: { version: doc.version } } };
+      },
+      async finalizeRemovedForRoutine(endpointId) {
+        try {
+          await ctx.docs.put(keys.hookPartition(endpointId), "deleted", {}, { condition: "absent" });
+        } catch (error) {
+          if (!(error instanceof ConditionFailedError)) throw error;
+        }
+        await ctx.services.approvals?.cancelForResource("webhook", endpointId, "The webhook endpoint was deleted.");
+        await sweepBodies(ctx, endpointId);
+      },
+      async syncForRoutine(endpointId, routineId, patch) {
+        if (!KEY_PATTERN.test(keys.hook(endpointId))) return;
+        await update<Endpoint>(ctx.docs, keys.workspace, keys.hook(endpointId), (current) => {
+          if (!current || !mayManage(patch.viewer, current.createdBy)) return null;
+          const retarget = patch.ensureTarget && !(current.target.type === "routine" && current.target.routineId === routineId);
+          const next: Endpoint = retarget ? { ...current, target: { type: "routine", routineId } } : { ...current };
+          // Name and on/off follow the routine only on an endpoint managed by this routine.
+          if (next.target.type !== "routine" || next.target.routineId !== routineId) return null;
+          let changed = retarget;
+          if (next.managedByRoutineId === routineId) {
+            if (patch.enabled !== undefined && patch.enabled !== next.enabled) {
+              next.enabled = patch.enabled;
+              changed = true;
+            }
+            if (patch.name !== undefined && patch.name.slice(0, 80) !== next.name) {
+              next.name = patch.name.slice(0, 80);
+              changed = true;
+            }
+          }
+          return changed ? { ...next, updatedAt: ctx.now() } : null;
+        });
+      },
+      async removeForRoutine(endpointId, routineId) {
+        if (!KEY_PATTERN.test(keys.hook(endpointId))) return;
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const doc = await ctx.docs.get<Endpoint>(keys.workspace, keys.hook(endpointId));
+          // Only cascade-delete endpoints auto-provisioned for this routine and still targeting it.
+          if (
+            !doc ||
+            doc.data.managedByRoutineId !== routineId ||
+            doc.data.target.type !== "routine" ||
+            doc.data.target.routineId !== routineId
+          ) {
+            return;
+          }
+          if (await removeEndpoint(doc.data.id, doc.version)) return;
+        }
       },
     };
     function start() {
@@ -465,6 +606,46 @@ export default {
         throw new HttpError(400, "invalid_request", "The header name is invalid.");
       }
     }
+    /** A Standard Webhooks secret supplied by the caller must decode to a key, or no request could ever verify. */
+    function checkSecret(scheme: WebhookSignatureScheme, supplied: string | undefined) {
+      if (supplied !== undefined && scheme === "standard-webhooks" && !standardKey(supplied)) {
+        throw new HttpError(400, "invalid_secret", "A Standard Webhooks secret must be base64, optionally starting with whsec_.");
+      }
+    }
+    /**
+     * Deletes an endpoint. With `version`, only while it is still that version
+     * (returns false otherwise, and leaves the endpoint working).
+     */
+    async function removeEndpoint(id: string, version?: number): Promise<boolean> {
+      // Fence in-flight ingests in their own partition before removing the directory entry.
+      let fenced = false;
+      try {
+        await ctx.docs.put(keys.hookPartition(id), "deleted", {}, { condition: "absent" });
+        fenced = true;
+      } catch (error) {
+        if (!(error instanceof ConditionFailedError)) throw error;
+      }
+      try {
+        await settleEndpointResumes(ctx, id);
+      } catch {
+        throw new HttpError(503, "webhook_settlement_pending", "The webhook is disabled. Retry deletion after its approvals finish settling.");
+      }
+      try {
+        await ctx.docs.delete(keys.workspace, keys.hook(id), { condition: version === undefined ? "exists" : { version } });
+      } catch (error) {
+        if (!(error instanceof ConditionFailedError) || version === undefined) throw error;
+        // Changed since it was read: lift the fence this call put up, if the endpoint is still there.
+        if (fenced && (await ctx.docs.get(keys.workspace, keys.hook(id)))) {
+          await ctx.docs.delete(keys.hookPartition(id), "deleted");
+          return false;
+        }
+        if (await ctx.docs.get(keys.workspace, keys.hook(id))) return false;
+      }
+      await ctx.services.approvals?.cancelForResource("webhook", id, "The webhook endpoint was deleted.");
+      // Bodies written by ingests that committed before the fence are caught by the periodic sweep.
+      await sweepBodies(ctx, id);
+      return true;
+    }
     app.get(
       base,
       async (c) => {
@@ -521,8 +702,9 @@ export default {
       validateHeader(input.signature?.header);
       validateHeader(input.idempotency?.header);
       requireSigned(viewer, input.signature?.scheme ?? "none");
+      checkSecret(input.signature?.scheme ?? "none", supplied);
       await validateTarget(viewer, input.target);
-      const plain = supplied ?? secret();
+      const plain = supplied ?? secret(input.signature?.scheme);
       const time = ctx.now();
       const id = newId("hook", time);
       const data = WebhookEndpoint.parse({
@@ -572,6 +754,7 @@ export default {
       validateHeader(patch.idempotency?.header);
       const current = (await owned(c, c.req.param("id"))).data;
       if (patch.signature && current.signature.scheme !== "none") requireSigned(viewer, patch.signature.scheme);
+      checkSecret(patch.signature?.scheme ?? current.signature.scheme, plain);
       await validateTarget(viewer, patch.target);
       const rawIdempotency = raw.idempotency && typeof raw.idempotency === "object"
         ? (raw.idempotency as Record<string, unknown>)
@@ -600,26 +783,15 @@ export default {
     });
     app.delete(route, async (c) => {
       const doc = await owned(c, c.req.param("id"));
-      // Fence in-flight ingests in their own partition before removing the directory entry.
-      try {
-        await ctx.docs.put(keys.hookPartition(doc.data.id), "deleted", {}, { condition: "absent" });
-      } catch (error) {
-        if (!(error instanceof ConditionFailedError)) throw error;
-      }
-      try {
-        await settleEndpointResumes(ctx, doc.data.id);
-      } catch {
-        throw new HttpError(503, "webhook_settlement_pending", "The webhook is disabled. Retry deletion after its approvals finish settling.");
-      }
-      await ctx.docs.delete(doc.pk, doc.sk, { condition: "exists" });
-      await ctx.services.approvals?.cancelForResource("webhook", doc.data.id, "The webhook endpoint was deleted.");
-      // Bodies written by ingests that committed before the fence are caught by the periodic sweep.
-      await sweepBodies(ctx, doc.data.id);
+      await removeEndpoint(doc.data.id);
       return c.json({ ok: true });
     });
     app.post(`${route}/rotate-secret`, async (c) => {
-      const plain = secret();
-      await modify(c, c.req.param("id"), (d) => ({ ...d, updatedAt: ctx.now(), secretEnc: ctx.secrets.encrypt(plain, { aad: secretAad.webhook(d.id) }) }));
+      let plain = "";
+      await modify(c, c.req.param("id"), (d) => {
+        plain = secret(d.signature.scheme);
+        return { ...d, updatedAt: ctx.now(), secretEnc: ctx.secrets.encrypt(plain, { aad: secretAad.webhook(d.id) }) };
+      });
       return c.json({ secret: plain });
     });
     app.get(deliveries, async (c) => {

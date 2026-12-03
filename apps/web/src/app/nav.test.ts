@@ -10,15 +10,24 @@ describe("active navigation section", () => {
     ["/chats/bots/b_1", "/chats", "/chats"],
     ["/bots", "/chats", "/chats"],
     ["/bots/b_1", "/chats", "/chats"],
+    // Pending approvals are surfaced under Chats on desktop and in More on phones.
+    ["/approvals", "/chats", "/more"],
     ["/computers", "/computers", "/computers"],
+    // Knowledge hub: Library and Memory share one rail section.
     ["/library", "/library", "/more"],
-    ["/memory", "/memory", "/more"],
+    ["/memory", "/library", "/more"],
+    // Automations: Routines and Webhooks share one rail section and tab.
+    ["/routines", "/routines", "/routines"],
     ["/routines/r_1", "/routines", "/routines"],
     ["/webhooks", "/routines", "/routines"],
     ["/webhooks/wh_1", "/routines", "/routines"],
     ["/marketplace/skill-x", "/marketplace", "/more"],
-    ["/usage", "/usage", "/more"],
-    ["/settings", "/settings", "/more"],
+    // Admin hub: Models, Routing, Usage and Workspace Settings share one rail section.
+    ["/models", "/models", "/more"],
+    ["/models/providers", "/models", "/more"],
+    ["/routing", "/models", "/more"],
+    ["/usage", "/models", "/more"],
+    ["/settings", "/models", "/more"],
     ["/account", "/account", "/more"],
     ["/more", null, "/more"],
     ["/nowhere", null, null],

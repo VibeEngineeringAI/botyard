@@ -1,4 +1,4 @@
-import type { Routine, RoutineInput } from "@botyard/core";
+import type { RoutineInput, RoutineWithWebhook } from "@botyard/core";
 import { ApiError, request } from "../../lib/api.ts";
 
 /**
@@ -13,8 +13,8 @@ import { ApiError, request } from "../../lib/api.ts";
  * desktop and mobile apps call the API cross-origin and its CORS preflight
  * allows only the authorization and content-type headers.
  */
-export function createRoutine(input: RoutineInput, idempotencyKey: string): Promise<Routine> {
-  return request<Routine>("POST", "/api/routines", { body: { ...input, idempotencyKey } });
+export function createRoutine(input: RoutineInput, idempotencyKey: string): Promise<RoutineWithWebhook> {
+  return request<RoutineWithWebhook>("POST", "/api/routines", { body: { ...input, idempotencyKey } });
 }
 
 /** 128 random bits. `crypto.getRandomValues` also works on plain-http pages, where `randomUUID` is missing. */

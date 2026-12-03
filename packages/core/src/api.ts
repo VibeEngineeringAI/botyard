@@ -72,6 +72,7 @@
  *   DELETE /api/models/policies/:id                  -> { ok: true }                      (409 for the default, or while a bot uses it)
  *   POST   /api/models/policies/:id/default          -> ModelPolicy                       (makes it the workspace default)
  *   POST   /api/models/policies/:id/preview PolicyPreviewInput -> PolicyPreview
+ *   POST   /api/models/quick-setup   QuickSetupInput -> QuickSetupResult                  (idempotent preset profiles + default policy setup)
  *   GET    /api/routing/decisions                    -> { items: RoutingDecision[], cursor? }   (newest first; ?botId, ?tier, ?profileId, ?task, ?conversationId,
  *                                                       ?userId (the person a call is counted for; `none` for nobody), ?provider, ?model, ?since and ?until in epoch ms)
  *   GET    /api/routing/decisions/:id                -> RoutingDecision
@@ -295,8 +296,12 @@ import {
   Provider,
   Routine,
   WebhookEndpoint,
+  WebhookIdempotency,
+  WebhookSignature,
   type PublicInstall,
+  type PublicWebhookEndpoint,
 } from "./domain.ts";
+import type { ModelPolicy, ModelProfile } from "./management.ts";
 import type { MemoryUsage } from "./services.ts";
 
 export interface ApiError {
@@ -488,21 +493,69 @@ export const ApprovalCancelInput = z.object({
 });
 export type ApprovalCancelInput = z.infer<typeof ApprovalCancelInput>;
 
+/**
+ * Inline webhook config accepted when creating/updating a routine with a webhook trigger
+ * without naming an existing endpointId (Grok-Bot-style one-step webhook trigger).
+ */
+export const RoutineWebhookConfig = z.object({
+  signature: WebhookSignature.partial().optional(),
+  idempotency: WebhookIdempotency.partial().optional(),
+  maxAttempts: z.number().int().min(1).max(10).optional(),
+  secret: z.string().min(8).optional(),
+});
+export type RoutineWebhookConfig = z.input<typeof RoutineWebhookConfig>;
+
+export const RoutineTriggerInput = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("schedule"), cron: z.string().min(1), timezone: z.string().default("UTC") }),
+  z.object({
+    type: z.literal("webhook"),
+    /** Omit to auto-provision and bind a dedicated webhook endpoint in one step. */
+    endpointId: z.string().min(1).optional(),
+    /** Optional signing/idempotency config used when auto-provisioning a new endpoint. */
+    webhook: RoutineWebhookConfig.optional(),
+  }),
+  z.object({ type: z.literal("manual") }),
+]);
+export type RoutineTriggerInput = z.input<typeof RoutineTriggerInput>;
+
 export const RoutineInput = Routine.pick({
   name: true,
   botId: true,
   prompt: true,
-  trigger: true,
   enabled: true,
   approvalMode: true,
   approvalTtlSeconds: true,
   approvalTimeoutAction: true,
   approvalProfile: true,
   overlapPolicy: true,
-}).partial({ enabled: true });
+})
+  .partial({ enabled: true })
+  .extend({ trigger: RoutineTriggerInput });
 export type RoutineInput = z.input<typeof RoutineInput>;
 export const RoutinePatch = RoutineInput.partial();
 export type RoutinePatch = z.input<typeof RoutinePatch>;
+
+/** Returned by POST /api/routines and PATCH /api/routines/:id when a webhook endpoint was provisioned inline. */
+export type RoutineWithWebhook = Routine & {
+  webhook?: PublicWebhookEndpoint & { secret?: string; secretShown?: boolean };
+};
+
+/** One-click model onboarding: creates missing profiles for a provider and populates a policy. */
+export const QuickSetupInput = z.object({
+  providerId: z.string().min(1),
+  /** Optional custom model ids; omitted slots use the provider kind's recommended preset. */
+  fastModel: z.string().min(1).optional(),
+  standardModel: z.string().min(1).optional(),
+  complexModel: z.string().min(1).optional(),
+  /** Target policy to update; omit to update the workspace default (or create "Standard"). */
+  policyId: z.string().min(1).optional(),
+});
+export type QuickSetupInput = z.input<typeof QuickSetupInput>;
+
+export interface QuickSetupResult {
+  profiles: ModelProfile[];
+  policy: ModelPolicy;
+}
 
 export const WebhookInput = WebhookEndpoint.pick({
   name: true,

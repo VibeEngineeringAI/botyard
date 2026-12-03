@@ -145,7 +145,7 @@ function BotDetailsContent({ bot }: { bot: Bot }) {
           )}
           <DesktopSection bot={bot} openingChat={openChat.isPending} onOpenChat={handleOpenChat} />
           <RoutinesSection bot={bot} routines={routines} />
-          <SectionCard title="Webhooks" aside={<Link to="/webhooks/new" className={asideLinkClass}>New webhook</Link>}>
+          <SectionCard title="Webhooks" aside={<Link to="/webhooks/new" search={{ botId: bot.id }} className={asideLinkClass}>New webhook</Link>}>
             <BotWebhooks bot={bot} />
           </SectionCard>
           <NotificationsSection />
@@ -637,7 +637,7 @@ function RoutinesSection({
     <SectionCard
       title="Routines"
       aside={
-        <Link to="/routines/new" className={asideLinkClass}>
+        <Link to="/routines/new" search={{ botId: bot.id }} className={asideLinkClass}>
           New routine
         </Link>
       }

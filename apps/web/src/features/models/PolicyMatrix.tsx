@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import type { ComplexityTier, ModelPolicy, ModelProfile, TaskKind } from "@botyard/core";
 import { cn } from "../../lib/cn.ts";
@@ -116,9 +116,55 @@ interface CellProps {
 
 function CellEditor({ task, tier, tasks, profiles, byId, onChange, announce }: CellProps) {
   const ids = tasks[task]?.[tier] ?? [];
-  const name = cellName(task, tier);
   const resolved = resolveCell(tasks, task, tier, byId);
   const spread = contextSpread(ids, byId);
+  return (
+    <ProfileListEditor
+      name={cellName(task, tier)}
+      heading={isTiered(task) ? COMPLEXITY_LABEL[tier] : undefined}
+      ids={ids}
+      profiles={profiles}
+      byId={byId}
+      onChange={onChange}
+      announce={announce}
+      needsTools={task === "tool-use"}
+    >
+      <EffectiveNote task={task} tier={tier} hasOwn={ids.length > 0} resolved={resolved} />
+      {spread && (
+        <p className="m-0 flex items-start gap-1.5 px-1 text-[12px]">
+          <Icon.Alert size={14} className="mt-px shrink-0 text-danger" />
+          <span>
+            Context windows differ a lot ({tokens(spread.smallest.contextTokens)} to {tokens(spread.largest.contextTokens)}). Compaction is planned against the smallest.
+          </span>
+        </p>
+      )}
+    </ProfileListEditor>
+  );
+}
+
+export interface ProfileListEditorProps {
+  /** Names the list in labels and announcements, e.g. "Chat · Simple". */
+  name: string;
+  /** Shown above the list. */
+  heading?: ReactNode;
+  ids: readonly string[];
+  profiles: ModelProfile[];
+  byId: ReadonlyMap<string, ModelProfile>;
+  onChange: (ids: string[]) => void;
+  announce: (s: string) => void;
+  /** Flags profiles without tool support. */
+  needsTools?: boolean;
+  /** Read only: the list shows, the controls do not. */
+  disabled?: boolean;
+  /** Notes shown between the list and the picker. */
+  children?: ReactNode;
+}
+
+/**
+ * An ordered list of profiles, the first tried first and the rest its fallback chain, with controls to
+ * reorder (arrows or Alt+↑/↓), remove and add. Used by each policy matrix cell and each simple tier.
+ */
+export function ProfileListEditor({ name, heading, ids, profiles, byId, onChange, announce, needsTools, disabled, children }: ProfileListEditorProps) {
   const sectionRef = useRef<HTMLElement>(null);
   /**
    * Where focus goes after a change re-renders the cell: a row's control, or
@@ -149,7 +195,7 @@ function CellEditor({ task, tier, tasks, profiles, byId, onChange, announce }: C
   const move = (i: number, to: number, control: "up" | "down") => {
     if (to < 0 || to >= ids.length) return;
     pendingFocus.current = { id: ids[i]!, control };
-    onChange(moveItem(ids, i, to));
+    onChange(moveItem([...ids], i, to));
     announce(`${label(ids[i]!)} moved to position ${to + 1} of ${ids.length} in ${name}.`);
   };
   const remove = (i: number) => {
@@ -165,17 +211,16 @@ function CellEditor({ task, tier, tasks, profiles, byId, onChange, announce }: C
     announce(`Added ${label(id)} to ${name}.`);
   };
   const onRowKey = (i: number) => (e: KeyboardEvent<HTMLLIElement>) => {
-    if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+    if (disabled || !e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
     e.preventDefault();
     move(i, e.key === "ArrowUp" ? i - 1 : i + 1, e.key === "ArrowUp" ? "up" : "down");
   };
 
   const available = profiles.filter((p) => !ids.includes(p.id));
-  const toolTask = task === "tool-use";
 
   return (
     <section ref={sectionRef} tabIndex={-1} aria-label={name} className="flex min-w-0 flex-col gap-1.5 rounded-control border border-line bg-ground p-2">
-      {isTiered(task) && <h4 className="m-0 px-1 label-caps">{COMPLEXITY_LABEL[tier]}</h4>}
+      {heading && <h4 className="m-0 px-1 label-caps">{heading}</h4>}
       {ids.length > 0 && (
         <ol aria-label={`${name} models`} className="m-0 flex list-none flex-col gap-1 p-0">
           {ids.map((id, i) => {
@@ -204,39 +249,33 @@ function CellEditor({ task, tier, tasks, profiles, byId, onChange, announce }: C
                     )}
                   </span>
                   <span className="sr-only">{i === 0 ? "Tried first." : `Fallback ${i}.`}</span>
-                  {(p && !p.enabled) || (toolTask && p && !p.supports.tools) ? (
+                  {(p && !p.enabled) || (needsTools && p && !p.supports.tools) ? (
                     <span className="mt-0.5 flex flex-wrap gap-1">
                       {!p.enabled && <Pill tone="idle">Off: skipped</Pill>}
-                      {toolTask && !p.supports.tools && <Pill tone="danger">No tools</Pill>}
+                      {needsTools && !p.supports.tools && <Pill tone="danger">No tools</Pill>}
                     </span>
                   ) : null}
                 </span>
-                <span className="flex shrink-0 items-center">
-                  <IconButton data-control="up" size="sm" label={`Move ${label(id)} up in ${name}`} disabled={i === 0} onClick={() => move(i, i - 1, "up")}>
-                    <Icon.ChevronDown size={14} className="rotate-180" />
-                  </IconButton>
-                  <IconButton data-control="down" size="sm" label={`Move ${label(id)} down in ${name}`} disabled={i === ids.length - 1} onClick={() => move(i, i + 1, "down")}>
-                    <Icon.ChevronDown size={14} />
-                  </IconButton>
-                  <IconButton data-control="remove" size="sm" label={`Remove ${label(id)} from ${name}`} onClick={() => remove(i)}>
-                    <Icon.Close size={14} />
-                  </IconButton>
-                </span>
+                {!disabled && (
+                  <span className="flex shrink-0 items-center">
+                    <IconButton data-control="up" size="sm" label={`Move ${label(id)} up in ${name}`} disabled={i === 0} onClick={() => move(i, i - 1, "up")}>
+                      <Icon.ChevronDown size={14} className="rotate-180" />
+                    </IconButton>
+                    <IconButton data-control="down" size="sm" label={`Move ${label(id)} down in ${name}`} disabled={i === ids.length - 1} onClick={() => move(i, i + 1, "down")}>
+                      <Icon.ChevronDown size={14} />
+                    </IconButton>
+                    <IconButton data-control="remove" size="sm" label={`Remove ${label(id)} from ${name}`} onClick={() => remove(i)}>
+                      <Icon.Close size={14} />
+                    </IconButton>
+                  </span>
+                )}
               </li>
             );
           })}
         </ol>
       )}
-      <EffectiveNote task={task} tier={tier} hasOwn={ids.length > 0} resolved={resolved} />
-      {spread && (
-        <p className="m-0 flex items-start gap-1.5 px-1 text-[12px]">
-          <Icon.Alert size={14} className="mt-px shrink-0 text-danger" />
-          <span>
-            Context windows differ a lot ({tokens(spread.smallest.contextTokens)} to {tokens(spread.largest.contextTokens)}). Compaction is planned against the smallest.
-          </span>
-        </p>
-      )}
-      {ids.length < MAX_PER_CELL && available.length > 0 && (
+      {children}
+      {!disabled && ids.length < MAX_PER_CELL && available.length > 0 && (
         <div data-control="add">
           <Select aria-label={`Add a model to ${name}`} value="" onChange={(e) => add(e.target.value)} className="[&_select]:h-8 [&_select]:bg-surface [&_select]:text-[13px]">
             <option value="">+ Add a model…</option>

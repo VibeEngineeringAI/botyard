@@ -1,0 +1,40 @@
+services:
+  botyard:
+    build:
+      context: .
+      dockerfile: deploy/docker/server.Dockerfile
+      target: all-in-one
+    ports:
+      - "${BOTYARD_PORT:-8787}:8787"
+    environment:
+      BOTYARD_PORT: "8787"
+      BOTYARD_PUBLIC_URL: "${BOTYARD_PUBLIC_URL:-http://localhost:${BOTYARD_PORT:-8787}}"
+      BOTYARD_DATA_DIR: "/data"
+      # Optional: if empty, a 32-byte key is generated once and persisted at /data/secret-key.
+      BOTYARD_SECRET_KEY: "${BOTYARD_SECRET_KEY:-}"
+      # Optional: skip the one-time setup code by provisioning the first admin on startup.
+      BOTYARD_ADMIN_EMAIL: "${BOTYARD_ADMIN_EMAIL:-}"
+      BOTYARD_ADMIN_PASSWORD: "${BOTYARD_ADMIN_PASSWORD:-}"
+      BOTYARD_ADMIN_NAME: "${BOTYARD_ADMIN_NAME:-}"
+      # Optional: set to "on" to seed four sample bots on first start.
+      BOTYARD_SEED: "${BOTYARD_SEED:-}"
+      # Optional: any keys set here are auto-seeded as encrypted providers on first start.
+      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      GOOGLE_API_KEY: "${GOOGLE_API_KEY:-}"
+      XAI_API_KEY: "${XAI_API_KEY:-}"
+    volumes:
+      - botyard-data:/data
+    restart: unless-stopped
+    stop_grace_period: 120s
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/api/health/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+volumes:
+  botyard-data:

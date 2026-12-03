@@ -41,6 +41,7 @@ export function BotWebhooks({ bot }: { bot: Bot }) {
 
   return (
     <>
+      <AddWebhookLinks botId={bot.id} />
       {webhooks.isPending || waitingForRoutines ? (
         <div className="flex flex-col gap-2.5">
           <Skeleton className="h-4 w-40" />
@@ -112,6 +113,21 @@ function WebhookRow({
         <Icon.ChevronRight size={16} className="shrink-0 text-subtle" />
       </Link>
     </li>
+  );
+}
+
+/**
+ * A webhook is a routine's trigger: this opens a new routine for the bot with
+ * the webhook trigger picked, and saving it makes the URL and signing secret.
+ * (Endpoints that message the bot directly are under "New webhook".)
+ */
+function AddWebhookLinks({ botId }: { botId: string }) {
+  return (
+    <div className="mb-3 text-[13px]">
+      <Link to="/routines/new" search={{ botId, trigger: "webhook" }}>
+        Add a webhook trigger
+      </Link>
+    </div>
   );
 }
 

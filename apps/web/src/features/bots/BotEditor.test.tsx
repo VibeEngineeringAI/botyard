@@ -334,7 +334,7 @@ describe("BotEditor", () => {
     expect(body).toMatchObject({
       name: "Pike",
       glyph: "hex",
-      routing: { primary: { provider: "prv_or", model: "openai/gpt-6-mini" }, fallbacks: [] },
+      routing: { primary: { provider: "prv_or", model: "openai/gpt-6-mini" }, fallbacks: [], overridePolicy: true },
       canMessage: ["bot_juno"],
       requireApprovalFor: ["computer_exec"],
       computer: { enabled: true, memoryMiB: 1024 },
@@ -366,14 +366,38 @@ describe("BotEditor", () => {
     renderEditor();
     const pinned = await screen.findByRole("radio", { name: /Pin a specific model/ });
     expect((pinned as HTMLInputElement).checked).toBe(true);
-    // A pinned bot still runs on the workspace default policy first; the pin is the fallback.
-    expect(screen.queryByText(/Always this model/)).toBeNull();
-    expect(screen.getByText(/The workspace default policy's models come first\./)).toBeTruthy();
+    expect(screen.getByText("Always tries this model and its fallbacks first, before the workspace policy.")).toBeTruthy();
     expect(screen.getByRole("combobox", { name: "Primary model" })).toBeTruthy();
     await userEvent.click(screen.getByRole("radio", { name: /Use a model policy/ }));
     expect(screen.getByText(/Saving removes the pinned model/)).toBeTruthy();
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(server.writes()).toEqual([{ method: "PATCH", path: "/api/bots/bot_atlas", body: { routing: null } }]));
+  });
+
+  it("tells an admin a bot pinned before pins came first still tries the policy first, and saving can change that", async () => {
+    const server = mockApi({ "PATCH /api/bots/bot_atlas": (body) => ({ ...atlas, ...(body as object), updatedAt: 3 }) });
+    renderEditor();
+    const note = await screen.findByRole("note");
+    expect(note.textContent).toContain("workspace default policy's models are still tried before anthropic/claude-sonnet-5.5");
+    await userEvent.click(within(note).getByRole("button", { name: "Try the pinned model first" }));
+    expect(screen.queryByRole("note")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(server.writes()).toEqual([{ method: "PATCH", path: "/api/bots/bot_atlas", body: { routing: { ...atlas.routing, overridePolicy: true } } }]));
+  });
+
+  it("keeps a bot whose pin already comes first as it is, and leaves a legacy pin alone unless asked", async () => {
+    const server = mockApi({ "PATCH /api/bots/bot_atlas": (body) => ({ ...atlas, ...(body as object), updatedAt: 3 }) });
+    const pinnedFirst: Bot = { ...atlas, routing: { ...atlas.routing!, overridePolicy: true } };
+    const { unmount } = renderEditor(pinnedFirst, [pinnedFirst, juno]);
+    expect(await screen.findByRole("combobox", { name: "Primary model" })).toBeTruthy();
+    expect(screen.queryByRole("note")).toBeNull();
+    unmount();
+    // Renaming a legacy pinned bot does not quietly change how it routes.
+    renderEditor();
+    const name = await screen.findByRole("textbox", { name: "Name" });
+    await userEvent.type(name, "!");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(server.writes()).toEqual([{ method: "PATCH", path: "/api/bots/bot_atlas", body: { name: "Atlas!" } }]));
   });
 
   it("shows members no model section and sends no model fields", async () => {

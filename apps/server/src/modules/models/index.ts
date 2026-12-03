@@ -1,4 +1,4 @@
-import { keys, ModelProfileInput, ModelProfilePatch, ModelPolicyInput, ModelPolicyPatch } from "@botyard/core";
+import { keys, ModelProfileInput, ModelProfilePatch, ModelPolicyInput, ModelPolicyPatch, QuickSetupInput } from "@botyard/core";
 import { HttpError, type ServerModule } from "../../context.ts";
 import { requireAdmin } from "../../lib/auth.ts";
 import { readJson } from "../../lib/http.ts";
@@ -32,20 +32,19 @@ const models: ServerModule = {
 
     let seeded = ctx.config.env.BOTYARD_SEED === "off";
     let seedPromise: Promise<void> | undefined;
-    ctx.onShutdown(ctx.events.subscribe(event => {
-      if (event.type === "models.changed") seeded = true;
-    }));
+    const hasProfiles = async () => (await ctx.docs.query(keys.workspace, { prefix: keys.modelProfile(""), limit: 1 })).items.length > 0;
     if (!seeded) {
       await store.seed();
-      if (!seeded) {
-        seeded = (await ctx.docs.query(keys.workspace, { prefix: keys.modelProfile(""), limit: 1 })).items.length > 0;
-      }
+      seeded = await hasProfiles();
     }
     const ensureSeeded = () => {
       if (seeded) return Promise.resolve();
       if (!seedPromise) {
         seedPromise = store.seed().then(
-          () => { seeded = true; },
+          async () => {
+            seeded = await hasProfiles();
+            seedPromise = undefined;
+          },
           (error) => {
             seedPromise = undefined;
             throw error;
@@ -82,6 +81,7 @@ const models: ServerModule = {
       c.json(await store.savePolicy(await readPatch(c, ModelPolicyPatch), c.req.param("id"), ifUpdatedAt(c.req.query("ifUpdatedAt")))));
     app.delete("/api/models/policies/:id", async c => c.json(await store.deletePolicy(c.req.param("id"))));
     app.post("/api/models/policies/:id/default", async c => c.json(await store.setDefault(c.req.param("id"))));
+    app.post("/api/models/quick-setup", async c => c.json(await store.quickSetup(await readJson(c, QuickSetupInput))));
     app.get("/api/routing/decisions", async c => c.json(await log.list(c.req.query())));
     app.get("/api/routing/decisions/:id", async c => c.json(await log.get(c.req.param("id"))));
     app.get("/api/routing/summary", async c => {

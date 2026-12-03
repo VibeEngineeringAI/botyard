@@ -1,0 +1,67 @@
+# Botyard
+
+Botyard is a self-hosted, open-source workspace for running a team of always-on AI bots.
+
+- **Direct & group chats:** Chat with named bots individually or in shared rooms where bots can collaborate and message each other.
+- **Per-bot Linux computers:** Every bot can lease its own [unkernel](https://github.com/pithings/unkernel) Linux VM (WebAssembly-isolated, no KVM or root required) that boots on demand, snapshots its disk, and powers off when idle.
+- **Routines & webhooks:** Run bots on cron schedules or from idempotent incoming webhooks.
+- **Marketplace:** Install skills and MCP servers onto bots.
+- **Flexible models & storage:** Route per bot across OpenRouter, OpenAI, Anthropic, Google Gemini, xAI Grok, or any OpenAI-compatible endpoint. Store state on local disk (SQLite + filesystem) or on AWS, Google Cloud, or Azure.
+
+## Quickstart
+
+### Option 1: Docker Compose (single container, ~30 seconds)
+
+Starts a single all-in-one container serving both the web app and API on port `8787`, with persistent storage in the `botyard-data` volume (and an auto-generated encryption key saved at `/data/secret-key`).
+
+```bash
+# Optional: pass one or more model provider keys (or add them later in Settings)
+export OPENAI_API_KEY="sk-..."          # or OPENROUTER_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY / XAI_API_KEY
+
+docker compose up --build
+```
+
+Open [http://localhost:8787](http://localhost:8787) and create your first admin account using the one-time setup code printed in the container logs (or set `BOTYARD_ADMIN_EMAIL` and `BOTYARD_ADMIN_PASSWORD` before starting).
+
+### Option 2: Local development (Node 26 + pnpm)
+
+```bash
+pnpm install
+pnpm dev
+```
+
+`pnpm dev` starts the API server on `http://localhost:8787` and the Vite web client on `http://localhost:5181`, creates `.tmp/`, configures `BOTYARD_TRUSTED_ORIGINS=http://localhost:5181`, and auto-generates a persistent secret key at `apps/server/.data/secret-key` on first run.
+
+Open [http://localhost:5181](http://localhost:5181) and enter the one-time setup code printed by the server.
+
+### Option 3: Single-process production build (no Docker)
+
+Build the web client once and let `@botyard/server` serve it directly:
+
+```bash
+pnpm install
+pnpm --filter @botyard/web build
+BOTYARD_WEB_DIR="$PWD/apps/web/dist" pnpm --filter @botyard/server start
+```
+
+Open [http://localhost:8787](http://localhost:8787).
+
+## Model providers & sample team
+
+Without any API keys, Botyard starts with a key-less built-in demo model so you can explore the workspace right away. Any of these environment variables set before first start are encrypted and registered automatically:
+
+- `OPENROUTER_API_KEY` — OpenRouter
+- `OPENAI_API_KEY` — OpenAI
+- `ANTHROPIC_API_KEY` — Anthropic
+- `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) — Google Gemini
+- `XAI_API_KEY` — xAI Grok
+
+Set `BOTYARD_SEED=on` before first start to create four sample bots (Atlas, Juno, Pike, Wren) and a starter group chat.
+
+> **Back up your secret key:** On local SQLite installs without `BOTYARD_SECRET_KEY`, Botyard generates a key at `<BOTYARD_DATA_DIR>/secret-key` (`0600`). Back up that file — losing it makes stored provider keys and webhook secrets unreadable.
+
+## Documentation
+
+- [Running Botyard (`docs/RUNNING.md`)](docs/RUNNING.md) — configuration, accounts & OIDC SSO, computers, cloud storage, backups, and testing.
+- [Kubernetes & Production Deploy (`deploy/README.md`)](deploy/README.md) — Helm chart, separate API/web/runner deployments, Landlock/Shirudo worker isolation, and S3 migration.
+- [Web Client (`apps/web/README.md`)](apps/web/README.md) — frontend architecture and development notes.

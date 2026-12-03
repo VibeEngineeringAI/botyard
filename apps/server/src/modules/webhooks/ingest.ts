@@ -24,11 +24,14 @@ type IdempotencyRecord = { deliveryId: string; bodySha256?: string };
  * request could replay it with a fresh key and run the bot again. So for
  * these schemes a body accepted once is a duplicate for as long as deliveries
  * are kept, whatever key it comes with. Stripe signs a timestamp and keeps
- * its tolerance instead.
+ * its tolerance instead; Standard Webhooks signs both the timestamp and the
+ * `webhook-id` it is deduplicated by, so a replay cannot pick a fresh key.
  */
 const replayable = (endpoint: WebhookEndpoint) => endpoint.signature.scheme === "hmac-sha256" || endpoint.signature.scheme === "github";
 /** Endpoint partition: marker of a body accepted by a `replayable` endpoint -> its delivery. */
 const bodySeenKey = (digest: string) => `seen#${digest}`;
+/** Endpoint partition: signed `webhook-id` uniqueness marker for Standard Webhooks, independent of custom idempotency headers. */
+const standardMsgKey = (webhookId: string) => `sw#${hash(webhookId)}`;
 
 export interface IngestLimits {
   /** Requests per minute to one endpoint, from everyone together. */
@@ -111,6 +114,10 @@ export function createIngest(ctx: AppContext, start: () => void) {
     let duplicate = false;
     const guardBody = replayable(e);
     const seenKey = bodySeenKey(digest);
+    const signedWebhookId = e.signature.scheme === "standard-webhooks" ? (req.headers.get("webhook-id") ?? undefined) : undefined;
+    const swKey = signedWebhookId ? standardMsgKey(signedWebhookId) : undefined;
+    // Standard Webhooks accepts timestamps within ±toleranceSeconds; keep the signed message id at least past that window.
+    const swTtlMs = Math.max((e.signature.toleranceSeconds * 2 + 60) * 1000, e.idempotency.ttlSeconds * 1000);
     /** Counts a repeat of a delivery. Null when that delivery has expired. */
     const repeat = async (deliveryId: string) => {
       try {
@@ -129,7 +136,28 @@ export function createIngest(ctx: AppContext, start: () => void) {
     for (let attempt = 0; !current; attempt++) {
       if (attempt >= 20) throw new HttpError(503, "busy", "The webhook is busy. Try again.");
       const marker = await ctx.docs.get<IdempotencyRecord>(pk, idem);
-      const seen = !marker && guardBody ? await ctx.docs.get<{ deliveryId: string }>(pk, seenKey) : null;
+      const swSeen = !marker && swKey ? await ctx.docs.get<IdempotencyRecord>(pk, swKey) : null;
+      const seen = !marker && !swSeen && guardBody ? await ctx.docs.get<{ deliveryId: string }>(pk, seenKey) : null;
+      if (swSeen) {
+        const original = swSeen.data.bodySha256
+          ?? (await ctx.docs.get<Delivery>(pk, keys.delivery(swSeen.data.deliveryId)))?.data.request.bodySha256;
+        if (original !== digest) {
+          return c.json({
+            error: { code: "idempotency_key_conflict", message: "This webhook-id was already used with a different request body." },
+            deliveryId: swSeen.data.deliveryId,
+          }, 409);
+        }
+        const earlier = await repeat(swSeen.data.deliveryId);
+        if (!earlier) {
+          await free(swKey!, swSeen.version);
+          continue;
+        }
+        current = earlier;
+        duplicate = true;
+        publish(ctx, current, "duplicate");
+        c.header("Idempotent-Replayed", "true");
+        break;
+      }
       if (seen) {
         const earlier = await repeat(seen.data.deliveryId);
         if (!earlier) {
@@ -180,6 +208,15 @@ export function createIngest(ctx: AppContext, start: () => void) {
             data: { deliveryId: id, bodySha256: digest } satisfies IdempotencyRecord,
           },
           { type: "put", sk: keys.delivery(id), condition: "absent", expiresAt, data },
+          ...(swKey
+            ? [{
+              type: "put" as const,
+              sk: swKey,
+              condition: "absent" as const,
+              expiresAt: time + swTtlMs,
+              data: { deliveryId: id, bodySha256: digest } satisfies IdempotencyRecord,
+            }]
+            : []),
           // The body is remembered for the endpoint's duplicate window, like keys: a sender that posts the same signed
           // body for separate events (a fixed "deploy" payload) chooses how soon a repeat counts as new.
           ...(guardBody

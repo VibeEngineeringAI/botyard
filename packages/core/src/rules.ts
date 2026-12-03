@@ -7,6 +7,7 @@ import type { Bot, Computer, Conversation, Message, ProviderKind } from "./domai
 import type { Checkpoint, ComplexityTier, Viewer } from "./management.ts";
 
 export * from "./pricing.ts";
+export * from "./presets.ts";
 export * from "./usage.ts";
 
 /** Data disk size of a bot that has none set: bots saved before the setting existed, and new ones. */

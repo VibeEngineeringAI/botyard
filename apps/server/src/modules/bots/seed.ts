@@ -3,8 +3,16 @@ import type { AppContext } from "../../context.ts";
 import { secretAad } from "../../lib/secret-rotation.ts";
 import { flushInbox, inboxWork, indexExisting, readers } from "../chat/inbox.ts";
 import { getConversation } from "../chat/store.ts";
-import { openRouterUrl } from "./providers.ts";
+import { defaultBaseUrl } from "./providers.ts";
 import { changeWorkspace, palette } from "./workspace.ts";
+
+const envProviders = [
+  { id: "prv_openrouter", name: "OpenRouter", kind: "openrouter", envKeys: ["OPENROUTER_API_KEY"], defaultModel: "openrouter/auto" },
+  { id: "prv_openai", name: "OpenAI", kind: "openai", envKeys: ["OPENAI_API_KEY"], defaultModel: "gpt-5.4-mini" },
+  { id: "prv_anthropic", name: "Anthropic", kind: "anthropic", envKeys: ["ANTHROPIC_API_KEY"], defaultModel: "claude-sonnet-5-5" },
+  { id: "prv_google", name: "Google Gemini", kind: "google", envKeys: ["GEMINI_API_KEY", "GOOGLE_API_KEY"], defaultModel: "gemini-3-pro" },
+  { id: "prv_xai", name: "xAI Grok", kind: "xai", envKeys: ["XAI_API_KEY"], defaultModel: "grok-5" },
+] as const;
 
 const team = [
   ["Atlas", "Research", "Investigate the team's questions and cite the sources behind your conclusions. Call out uncertainty and suggest a way to resolve it."],
@@ -59,14 +67,25 @@ async function seedTeam(ctx: AppContext) {
     put(keys.provider(demo.provider), {
       ...timestamps, id: demo.provider, name: "Built-in demo model", kind: "mock", headers: {},
     } satisfies Provider);
-    const key = ctx.config.env.OPENROUTER_API_KEY;
-    if (key) put(keys.provider("prv_openrouter"), {
-      ...timestamps, id: "prv_openrouter", name: "OpenRouter", kind: "openrouter", baseUrl: openRouterUrl,
-      headers: {}, apiKeyEnc: ctx.secrets.encrypt(key, { aad: secretAad.provider("prv_openrouter") }),
-    } satisfies Provider);
+    let primary: { provider: string; model: string } | undefined;
+    for (const entry of envProviders) {
+      const apiKey = entry.envKeys.map((name) => ctx.config.env[name]?.trim()).find(Boolean);
+      if (!apiKey) continue;
+      const baseUrl = defaultBaseUrl[entry.kind];
+      put(keys.provider(entry.id), {
+        ...timestamps,
+        id: entry.id,
+        name: entry.name,
+        kind: entry.kind,
+        ...(baseUrl ? { baseUrl } : {}),
+        headers: {},
+        apiKeyEnc: ctx.secrets.encrypt(apiKey, { aad: secretAad.provider(entry.id) }),
+      } satisfies Provider);
+      primary ??= { provider: entry.id, model: entry.defaultModel };
+    }
     // Providers are ready for the first user-created bot. The sample team is opt-in.
     if (ctx.config.env.BOTYARD_SEED !== "on") return { ops, result };
-    const routing = key ? { primary: { provider: "prv_openrouter", model: "openrouter/auto" }, fallbacks: [demo] } : { primary: demo };
+    const routing = primary ? { primary, fallbacks: [demo] } : { primary: demo };
     async function conversation(id: string, kind: "group" | "direct", title: string, botIds: string[]) {
       const sk = keys.conversation(id);
       if (await ctx.docs.get(keys.workspace, sk)) return;

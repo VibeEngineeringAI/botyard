@@ -8,13 +8,14 @@ import { useDiscardableMutation } from "../../lib/discardable.ts";
 import { useTakeBack } from "../../lib/takeBack.ts";
 import { Button, Card, Dialog, EmptyState, Icon, ListSkeleton, Mono, PageHeader, Pill, QueryState, useToast } from "../../ui/index.ts";
 import { ProviderDialog } from "./ProviderDialog.tsx";
-import { DEFAULT_URL, kindLabel } from "./providerForm.ts";
+import { DEFAULT_URL, kindLabel, presetSummary } from "./providerForm.ts";
 import { BackToModels } from "../models/ModelsLayout.tsx";
 
 export function ProvidersSection() {
   const providers = useQuery({ queryKey: qk.providers.all, queryFn: api.providers.list });
   const [editing, setEditing] = useState<PublicProvider | "new" | null>(null);
   const [deleting, setDeleting] = useState<PublicProvider | null>(null);
+  const [settingUp, setSettingUp] = useState<PublicProvider | null>(null);
 
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-ground">
@@ -45,7 +46,7 @@ export function ProvidersSection() {
             <ul className="m-0 flex list-none flex-col gap-3 p-0">
               {data.items.map((p) => (
                 <li key={p.id}>
-                  <ProviderCard provider={p} onEdit={() => setEditing(p)} onDelete={() => setDeleting(p)} />
+                  <ProviderCard provider={p} onEdit={() => setEditing(p)} onDelete={() => setDeleting(p)} onQuickSetup={() => setSettingUp(p)} />
                 </li>
               ))}
             </ul>
@@ -54,6 +55,7 @@ export function ProvidersSection() {
       </div>
       {editing && <ProviderDialog provider={editing === "new" ? undefined : editing} onClose={() => setEditing(null)} />}
       {deleting && <DeleteProviderDialog provider={deleting} onClose={() => setDeleting(null)} />}
+      {settingUp && <QuickSetupDialog provider={settingUp} onClose={() => setSettingUp(null)} />}
     </main>
   );
 }
@@ -68,7 +70,7 @@ const kindHint: Record<PublicProvider["kind"], string> = {
   mock: "Canned replies · no key needed",
 };
 
-function ProviderCard({ provider: p, onEdit, onDelete }: { provider: PublicProvider; onEdit: () => void; onDelete: () => void }) {
+function ProviderCard({ provider: p, onEdit, onDelete, onQuickSetup }: { provider: PublicProvider; onEdit: () => void; onDelete: () => void; onQuickSetup: () => void }) {
   const test = useMutation({ mutationFn: () => api.providers.test(p.id) });
   const headerCount = Object.keys(p.headers).length;
   const hint = kindHint[p.kind];
@@ -106,6 +108,11 @@ function ProviderCard({ provider: p, onEdit, onDelete }: { provider: PublicProvi
         <Button size="sm" onClick={onEdit}>
           Edit
         </Button>
+        {presetSummary(p.kind) && (
+          <Button size="sm" icon={<Icon.Brain size={14} />} onClick={onQuickSetup}>
+            Quick setup models
+          </Button>
+        )}
         <Button size="sm" variant="danger" onClick={onDelete}>
           Delete
         </Button>
@@ -185,6 +192,59 @@ function DeleteProviderDialog({ provider, onClose }: { provider: PublicProvider;
           You're offline. {provider.name} will be deleted when you're back online. Cancel to keep it.
         </p>
       )}
+    </Dialog>
+  );
+}
+
+/**
+ * Applies a provider's recommended models to the workspace default policy. It replaces that policy's
+ * per-task choices, so it asks first.
+ */
+function QuickSetupDialog({ provider, onClose }: { provider: PublicProvider; onClose: () => void }) {
+  const client = useQueryClient();
+  const toast = useToast();
+  const setup = useMutation({
+    mutationFn: () => api.models.quickSetup({ providerId: provider.id }),
+    onSuccess: ({ policy }) => {
+      void client.invalidateQueries({ queryKey: qk.models.all });
+      toast.success(`${policy.name} now uses ${provider.name}'s recommended models.`);
+      onClose();
+    },
+  });
+  return (
+    <Dialog
+      open
+      onClose={() => {
+        if (!setup.isPending) onClose();
+      }}
+      title={`Set up ${provider.name}'s recommended models?`}
+      footer={
+        <>
+          <Button disabled={setup.isPending} onClick={onClose}>
+            Cancel
+          </Button>
+          <Button variant="primary" loading={setup.isPending} onClick={() => setup.mutate()}>
+            Set up models
+          </Button>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-2 text-[14px]">
+        <p className="m-0">{presetSummary(provider.kind)}.</p>
+        <p className="m-0 text-subtle">
+          Adds a model profile for each one that is missing, and points the workspace default policy's Fast, Everyday and Heavy tiers at them. Any per-task choices in
+          that policy are replaced; its voice model, complexity and compaction settings stay.
+        </p>
+        {setup.error && (
+          <p role="alert" className="m-0 flex items-start gap-2 text-[13px]">
+            <Icon.Alert size={16} className="mt-0.5 shrink-0 text-danger" />
+            <span>
+              <strong className="font-semibold">Couldn't set up the models. </strong>
+              {errorMessage(setup.error)}
+            </span>
+          </p>
+        )}
+      </div>
     </Dialog>
   );
 }

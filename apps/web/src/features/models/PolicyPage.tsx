@@ -1,8 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ModelPolicy, ModelPolicyPatch } from "@botyard/core";
+import type { ModelPolicy, ModelPolicyPatch, ModelProfile } from "@botyard/core";
 import { api, ApiError, errorMessage, request } from "../../lib/api.ts";
+import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useDiscardableMutation } from "../../lib/discardable.ts";
 import { useTakeBack } from "../../lib/takeBack.ts";
@@ -16,6 +17,7 @@ import { BackToModels } from "./ModelsLayout.tsx";
 import { PolicyMatrix } from "./PolicyMatrix.tsx";
 import { PreviewPanel } from "./PreviewPanel.tsx";
 import { CompactionForm, ComplexityForm, FieldResets, ReviewForm } from "./SettingsForms.tsx";
+import { hasPerTaskChoices, SimplePolicyForm } from "./SimplePolicyForm.tsx";
 
 export function PolicyRoute() {
   const { policyId } = useParams({ from: "/models/policies/$policyId" });
@@ -62,7 +64,7 @@ type SaveOutcome = { kind: "saved"; saved: ModelPolicy; submitted: Draft } | { k
 
 const sameDraft = (a: Draft, b: Draft) => JSON.stringify(a) === JSON.stringify(b);
 
-export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelPolicy; initialTab?: TabKey }) {
+export function PolicyEditor({ policy, initialTab = "models", initialEditor }: { policy: ModelPolicy; initialTab?: TabKey; initialEditor?: EditorMode }) {
   const client = useQueryClient();
   const toast = useToast();
   const navigate = useNavigate();
@@ -91,6 +93,8 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
   }, []);
 
   const [tab, setTab] = useState<TabKey>(initialTab);
+  // Simple shows three tiers; a policy that already has per-task choices opens in Advanced so none are hidden.
+  const [editorMode, setEditorMode] = useState<EditorMode>(() => initialEditor ?? (hasPerTaskChoices(policy.tasks) ? "advanced" : "simple"));
   /** Places both this admin and someone else changed; saving keeps this admin's value. */
   const [conflicts, setConflicts] = useState<Conflict[]>([]);
   /** Someone else's save was merged under unsaved edits. */
@@ -392,7 +396,15 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
                 {
                   key: "models",
                   label: "Models per task",
-                  panel: <PolicyMatrix tasks={draft.tasks} onChange={(tasks) => edit((d) => ({ ...d, tasks }))} profiles={profiles.data?.items ?? []} />,
+                  panel: (
+                    <ModelsPanel
+                      mode={editorMode}
+                      onMode={setEditorMode}
+                      tasks={draft.tasks}
+                      onChange={(tasks) => edit((d) => ({ ...d, tasks }))}
+                      profiles={profiles.data?.items ?? []}
+                    />
+                  ),
                 },
                 {
                   key: "complexity",
@@ -438,6 +450,88 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
       )}
       {dialog}
     </main>
+  );
+}
+
+export type EditorMode = "simple" | "advanced";
+
+const EDITOR_MODES: { mode: EditorMode; label: string; hint: string }[] = [
+  { mode: "simple", label: "Simple (3 tiers)", hint: "Fast, Everyday and Heavy models" },
+  { mode: "advanced", label: "Advanced (all 10 tasks)", hint: "Models per task and complexity tier" },
+];
+
+/**
+ * The models tab: the three-tier form or the full matrix, over the same draft. A policy with per-task
+ * choices shows its tiers read only in Simple mode until the admin agrees to replace those choices.
+ */
+function ModelsPanel({
+  mode,
+  onMode,
+  tasks,
+  onChange,
+  profiles,
+}: {
+  mode: EditorMode;
+  onMode: (mode: EditorMode) => void;
+  tasks: ModelPolicy["tasks"];
+  onChange: (tasks: ModelPolicy["tasks"]) => void;
+  profiles: ModelProfile[];
+}) {
+  const [replacing, setReplacing] = useState(false);
+  const perTask = hasPerTaskChoices(tasks);
+  // Once a tier edit has replaced the per-task choices, a later Discard that brings them back asks again.
+  if (replacing && !perTask) setReplacing(false);
+  const locked = perTask && !replacing;
+  return (
+    <div className="flex flex-col gap-3">
+      <div role="radiogroup" aria-label="Editor" className="grid grid-cols-1 gap-2 sm:grid-cols-2 sm:self-start">
+        {EDITOR_MODES.map((m) => (
+          <button
+            key={m.mode}
+            type="button"
+            role="radio"
+            aria-checked={mode === m.mode}
+            onClick={() => {
+              if (m.mode === "advanced") setReplacing(false);
+              onMode(m.mode);
+            }}
+            className={cn(
+              "flex cursor-pointer flex-col items-start gap-0.5 rounded-control border bg-surface px-3 py-2 text-left touch-target",
+              mode === m.mode ? "border-accent outline outline-1 outline-accent" : "border-line hover:bg-sunken",
+            )}
+          >
+            <span className="text-[14px] font-semibold">{m.label}</span>
+            <span className="text-[12px] text-subtle">{m.hint}</span>
+          </button>
+        ))}
+      </div>
+      {mode === "advanced" ? (
+        <PolicyMatrix tasks={tasks} onChange={onChange} profiles={profiles} />
+      ) : (
+        <>
+          {locked && (
+            <div role="note" className="flex flex-col items-start gap-2 rounded-panel border border-line bg-surface px-4 py-3 text-[13px]">
+              <span className="flex items-start gap-2">
+                <Icon.Info size={16} className="mt-0.5 shrink-0 text-accent" />
+                <span>
+                  This policy has per-task choices the three tiers can't show, so the tiers below are read only. Editing them replaces every task's models with
+                  the tiers' (voice stays). Nothing changes until you edit a tier and save.
+                </span>
+              </span>
+              <span className="flex flex-wrap gap-2">
+                <Button size="sm" onClick={() => setReplacing(true)}>
+                  Edit tiers anyway
+                </Button>
+                <Button size="sm" onClick={() => onMode("advanced")}>
+                  Keep per-task choices
+                </Button>
+              </span>
+            </div>
+          )}
+          <SimplePolicyForm tasks={tasks} onChange={onChange} profiles={profiles} disabled={locked} />
+        </>
+      )}
+    </div>
   );
 }
 

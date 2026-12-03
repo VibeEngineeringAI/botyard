@@ -17,6 +17,10 @@ export default defineConfig({
   server: {
     port,
     strictPort: true,
+    fs: {
+      // Never expose server data directories (SQLite DB, secret-key, snapshots) through the Vite dev server.
+      deny: [".env", ".env.*", "*.{crt,pem}", "**/.git/**", "**/.data/**", "**/secret-key"],
+    },
     proxy: {
       "/api": { target: apiTarget, changeOrigin: true },
       "/hooks": { target: apiTarget, changeOrigin: true },

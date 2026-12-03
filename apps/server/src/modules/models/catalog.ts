@@ -1,7 +1,8 @@
 import {
-  CompactionSettings, ComplexitySettings, ReviewSettings, COMPLEXITY_ORDER, keys, ModelPolicy, ModelProfile,
-  newId, TIERED_TASKS, TaskKind, type Bot, type Doc, type ModelPolicyInput,
-  type ModelPolicyPatch, type ModelProfileInput, type ModelProfilePatch, type Provider, type TransactOp,
+  buildTasksFromSimpleSlots, CompactionSettings, ComplexitySettings, ReviewSettings, COMPLEXITY_ORDER, keys, ModelPolicy, ModelProfile,
+  newId, providerPresetFor, TIERED_TASKS, TaskKind, uniquePresetSpecs, type Bot, type Doc, type ModelPolicyInput,
+  type ModelPolicyPatch, type ModelProfileInput, type ModelProfilePatch, type ModelTier, type PresetModelSpec, type Provider,
+  type QuickSetupInput, type QuickSetupResult, type TransactOp,
 } from "@botyard/core";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
@@ -28,6 +29,25 @@ const nextVersion = (now: number, old?: { updatedAt: number }) => Math.max(now, 
 
 function invalid(message: string): never {
   throw new HttpError(400, "invalid_request", message);
+}
+
+/** Profiles one seed transaction may create: 25 ops less the revision, pointer and policy puts. */
+const SEED_PROFILES_PER_BATCH = 20;
+type Slot = "fast" | "standard" | "complex";
+const SLOTS: readonly Slot[] = ["fast", "standard", "complex"];
+const SLOT_TIER: Record<Slot, ModelTier> = { fast: "small", standard: "medium", complex: "large" };
+
+/** "Claude Haiku 5.5 (Anthropic)", within the profile label limit. */
+function presetLabel(spec: PresetModelSpec, provider: Provider) {
+  return `${spec.label} (${provider.name})`.slice(0, 80);
+}
+
+/** A profile for a preset spec on a provider; `roles` are the simple-policy slots it fills. */
+function presetProfile(spec: PresetModelSpec, provider: Provider, now: number) {
+  return ModelProfile.parse({
+    createdAt: now, updatedAt: now, id: newId("mpf", now), provider: provider.id, label: presetLabel(spec, provider),
+    model: spec.model, tier: spec.tier, contextTokens: spec.contextTokens, supports: spec.supports,
+  });
 }
 
 export function catalog(ctx: AppContext) {
@@ -146,37 +166,131 @@ export function catalog(ctx: AppContext) {
     });
   }
 
+  /**
+   * The profiles a provider gets when the catalog is first seeded: the demo model, one `openrouter/auto`
+   * per OpenRouter provider, and the recommended preset for a first-party provider. Each entry carries
+   * the simple-policy slots it fills; OpenRouter's are absent because it keeps its original routing.
+   */
+  function seedProfiles(provider: Provider, now: number): { profile: ModelProfile; slots?: Slot[] }[] {
+    if (provider.id === "prv_demo") {
+      return [{ profile: ModelProfile.parse({ createdAt: now, updatedAt: now, id: newId("mpf", now), provider: provider.id, label: "Built-in demo model", model: "demo", tier: "small" }) }];
+    }
+    if (provider.kind === "openrouter") {
+      return [{ profile: ModelProfile.parse({ createdAt: now, updatedAt: now, id: newId("mpf", now), provider: provider.id, label: provider.name, model: "openrouter/auto", tier: "medium" }) }];
+    }
+    const preset = providerPresetFor(provider.kind);
+    if (!preset) return [];
+    return uniquePresetSpecs(preset).map(spec => ({
+      profile: presetProfile(spec, provider, now),
+      slots: SLOTS.filter(slot => preset[slot].model === spec.model),
+    }));
+  }
+
   async function seedBatch(defaultId?: string, seedAfter?: string): Promise<Mutation<boolean>> {
     if (!seedAfter && (await ctx.docs.query(ws, { prefix: keys.modelProfile(""), limit: 1 })).items.length) return { ops: [], result: false };
     const providers = await queryAll<Provider>(ctx.docs, ws, { prefix: keys.provider("") });
     const now = ctx.now();
-    const stamps = { createdAt: now, updatedAt: now };
-    const eligible = providers.filter(p => p.data.id === "prv_demo" ? !seedAfter :
-      p.data.kind === "openrouter" && (!seedAfter || p.sk > seedAfter));
-    eligible.sort((a, b) => Number(b.data.id === "prv_demo") - Number(a.data.id === "prv_demo"));
-    const batch = eligible.slice(0, 20);
-    const models = batch.map(({ data }) => {
-      const demo = data.id === "prv_demo";
-      return ModelProfile.parse({
-        ...stamps, id: newId("mpf", now), provider: data.id, label: demo ? "Built-in demo model" : data.name,
-        model: demo ? "demo" : "openrouter/auto", tier: demo ? "small" : "medium",
-      });
-    });
+    const eligible = providers.filter(p => p.data.id === "prv_demo" ? !seedAfter : (!seedAfter || p.sk > seedAfter))
+      .map(doc => ({ doc, seeds: seedProfiles(doc.data, now) }))
+      .filter(entry => entry.seeds.length > 0);
+    eligible.sort((a, b) => Number(b.doc.data.id === "prv_demo") - Number(a.doc.data.id === "prv_demo"));
+    // Whole providers only, so a resumed batch never repeats or splits one provider's preset.
+    const batch: typeof eligible = [];
+    let count = 0;
+    for (const entry of eligible) {
+      if (count + entry.seeds.length > SEED_PROFILES_PER_BATCH) break;
+      batch.push(entry);
+      count += entry.seeds.length;
+    }
+    const seeds = batch.flatMap(entry => entry.seeds);
+    const models = seeds.map(seed => seed.profile);
     const ops = models.map(p => put(keys.modelProfile(p.id), p));
-    const after = eligible.length > batch.length ? batch.at(-1)!.sk : null;
+    const after = eligible.length > batch.length ? batch.at(-1)!.doc.sk : null;
     if (seedAfter) return { ops, seedAfter: after, result: Boolean(after) };
     if (!models.length) return { ops: [], result: false };
-    // Keep the demo profile available for deliberate selection. Empty tasks
-    // use the directory fallback until a real provider is configured.
-    const ids = models.filter(p => p.provider !== "prv_demo").slice(0, 8).map(p => p.id);
-    // Voice needs a live audio model, which none of these chat profiles is; voice finds its own (see the voice module).
-    const tasks = Object.fromEntries((ids.length ? TaskKind.options.filter(task => task !== "voice") : []).map(task => [task, TIERED_TASKS.includes(task)
-      ? { simple: ids, standard: ids, complex: ids } : { standard: ids.slice(0, 1) }]));
+    const stamps = { createdAt: now, updatedAt: now };
+    const real = seeds.filter(seed => seed.profile.provider !== "prv_demo");
+    let tasks: ModelPolicy["tasks"];
+    if (real.some(seed => seed.slots)) {
+      // A first-party preset fills Fast / Everyday / Heavy; any OpenRouter profile serves every slot after it.
+      const slot = (name: Slot) => real.filter(seed => !seed.slots || seed.slots.includes(name)).map(seed => seed.profile.id);
+      tasks = buildTasksFromSimpleSlots({ fast: slot("fast"), standard: slot("standard"), complex: slot("complex") });
+    } else {
+      // Keep the demo profile available for deliberate selection. Empty tasks
+      // use the directory fallback until a real provider is configured.
+      const ids = real.slice(0, 8).map(seed => seed.profile.id);
+      // Voice needs a live audio model, which none of these chat profiles is; voice finds its own (see the voice module).
+      tasks = Object.fromEntries((ids.length ? TaskKind.options.filter(task => task !== "voice") : []).map(task => [task, TIERED_TASKS.includes(task)
+        ? { simple: ids, standard: ids, complex: ids } : { standard: ids.slice(0, 1) }]));
+    }
     const policy = ModelPolicy.parse({
       ...stamps, id: newId("mpl", now), name: "Standard", tasks, compaction: {}, complexity: {}, isDefault: !defaultId,
     });
     ops.push(put(keys.modelPolicy(policy.id), policy));
     return { ops, defaultId: defaultId ?? policy.id, seedAfter: after, result: Boolean(after) };
+  }
+
+  /**
+   * One-click onboarding: makes sure the provider has a profile for each of the Fast / Everyday / Heavy
+   * models (the provider kind's recommended preset unless named), and points the policy's simple slots at them.
+   */
+  async function quickSetup(input: QuickSetupInput): Promise<QuickSetupResult> {
+    return mutate(async defaultId => {
+      const providerDoc = await ctx.docs.get<Provider>(ws, keys.provider(input.providerId));
+      if (!providerDoc) invalid(`Provider ${input.providerId} does not exist.`);
+      const provider = providerDoc.data;
+      const preset = providerPresetFor(provider.kind);
+      const named: Record<Slot, string | undefined> = { fast: input.fastModel?.trim(), standard: input.standardModel?.trim(), complex: input.complexModel?.trim() };
+      if (!preset && !SLOTS.some(slot => named[slot])) {
+        invalid(provider.kind === "mock"
+          ? "The built-in demo provider has no recommended models. Name the models to use."
+          : `${provider.name} has no recommended models. Name the models to use for Fast, Everyday and Heavy.`);
+      }
+      const presetSpecs = preset ? uniquePresetSpecs(preset) : [];
+      const specFor = (slot: Slot): PresetModelSpec | undefined => {
+        const model = named[slot];
+        if (!model) return preset?.[slot];
+        // A named model the preset knows keeps its label and capabilities.
+        return presetSpecs.find(spec => spec.model === model) ?? {
+          model, label: model, tier: SLOT_TIER[slot], contextTokens: 128_000, supports: { tools: true, images: false, reasoning: false },
+        };
+      };
+
+      const now = ctx.now();
+      const existing = (await profiles()).map(doc => doc.data);
+      const created: ModelProfile[] = [];
+      const chosen: Record<Slot, ModelProfile | undefined> = { fast: undefined, standard: undefined, complex: undefined };
+      for (const slot of SLOTS) {
+        const spec = specFor(slot);
+        if (!spec) continue;
+        const match = (p: ModelProfile) => p.provider === provider.id && p.model === spec.model;
+        chosen[slot] = existing.find(p => p.enabled && match(p)) ?? created.find(match);
+        if (!chosen[slot]) {
+          const profile = presetProfile(spec, provider, now);
+          created.push(profile);
+          chosen[slot] = profile;
+        }
+      }
+
+      const targetId = input.policyId ?? defaultId;
+      const old = targetId ? await get<ModelPolicy>(keys.modelPolicy(targetId), "Model policy") : undefined;
+      const ids = (slot: Slot) => chosen[slot] ? [chosen[slot].id] : [];
+      // Voice needs a live audio model; whatever the policy already uses for it stays.
+      const voice = old?.data.tasks.voice?.standard ?? [];
+      const tasks = buildTasksFromSimpleSlots({ fast: ids("fast"), standard: ids("standard"), complex: ids("complex"), voice });
+      const policyId = old?.data.id ?? newId("mpl", now);
+      const policy = ModelPolicy.parse({
+        createdAt: now, name: "Standard", complexity: ComplexitySettings.parse({}), compaction: CompactionSettings.parse({}), review: ReviewSettings.parse({}),
+        ...old?.data, id: policyId, tasks, updatedAt: nextVersion(now, old?.data), isDefault: !defaultId || defaultId === policyId,
+      });
+      const ops: TransactOp[] = [
+        ...created.map(p => put(keys.modelProfile(p.id), p)),
+        { type: "check", sk: providerDoc.sk, condition: { version: providerDoc.version } },
+        put(keys.modelPolicy(policy.id), policy, old),
+      ];
+      const used = [...new Map(SLOTS.flatMap(slot => chosen[slot] ? [[chosen[slot].id, chosen[slot]] as const] : [])).values()];
+      return { ops, defaultId: defaultId ?? policy.id, result: { profiles: used, policy } };
+    });
   }
 
   async function seed() {
@@ -187,7 +301,7 @@ export function catalog(ctx: AppContext) {
   }
 
   return { pointer, profiles, policies, getPolicy: (id: string) => get<ModelPolicy>(keys.modelPolicy(id), "Model policy"),
-    saveProfile, savePolicy, setDefault, deleteProfile, deletePolicy, seed };
+    saveProfile, savePolicy, setDefault, deleteProfile, deletePolicy, quickSetup, seed };
 }
 
 export type Catalog = ReturnType<typeof catalog>;

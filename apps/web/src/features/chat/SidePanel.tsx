@@ -65,7 +65,15 @@ export function DirectPanel({
       <BotMemoryPanel bot={bot} />
       <Capabilities botId={bot.id} />
       <BotRoutines botId={bot.id} />
-      <PanelSection title="Webhooks" action={<Link to="/webhooks" className="text-[13px]">Manage</Link>}>
+      <PanelSection
+        title="Webhooks"
+        action={
+          <div className="flex items-center gap-2.5 text-[13px]">
+            <Link to="/webhooks/new" search={{ botId: bot.id }}>New</Link>
+            <Link to="/webhooks">Manage</Link>
+          </div>
+        }
+      >
         <BotWebhooks bot={bot} />
       </PanelSection>
     </div>
@@ -338,7 +346,15 @@ function BotRoutines({ botId }: { botId: string }) {
   const q = useRoutines();
   const items = (q.data?.items ?? []).filter((r) => r.botId === botId);
   return (
-    <PanelSection title="Routines" action={<Link to="/routines" className="text-[13px]">Manage</Link>}>
+    <PanelSection
+      title="Routines"
+      action={
+        <div className="flex items-center gap-2.5 text-[13px]">
+          <Link to="/routines/new" search={{ botId }}>New</Link>
+          <Link to="/routines">Manage</Link>
+        </div>
+      }
+    >
       {q.isPending ? (
         <Skeleton className="h-10 w-full" />
       ) : q.error ? (

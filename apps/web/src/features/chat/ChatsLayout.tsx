@@ -19,6 +19,7 @@ import {
   Input,
   ListSkeleton,
   Menu,
+  Pill,
   Spinner,
   SwipeList,
   SwipeRow,
@@ -26,6 +27,7 @@ import {
   toneText,
   useToast,
 } from "../../ui/index.ts";
+import { usePendingApprovals } from "../approvals/hooks.ts";
 import { useBots, useBotToBotChats, useComputersByBot, useConversations } from "./hooks.ts";
 import { FirstChat } from "./FirstChat.tsx";
 import { InboxUnreadContext } from "./useMarkRead.ts";
@@ -245,6 +247,7 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
           </div>
         }
       />
+      <PendingApprovalsBanner />
       <div className="px-4 pb-1 pt-3 max-shell:border-b max-shell:border-line max-shell:pb-3 max-shell:pt-1">
         <label htmlFor="chat-search" className="sr-only">
           Search chats
@@ -286,6 +289,28 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
       </nav>
       <NewGroupDialog open={groupOpen} onClose={() => setGroupOpen(false)} />
     </aside>
+  );
+}
+
+function PendingApprovalsBanner() {
+  const approvals = usePendingApprovals();
+  const count = approvals.data?.items.length ?? 0;
+  if (count === 0) return null;
+  return (
+    <div className="px-3 pt-2.5 max-shell:px-4">
+      <Link
+        to="/approvals"
+        aria-label={`Pending approvals, ${count} pending`}
+        className="flex items-center gap-2 rounded-control border border-accent/30 bg-accent/10 px-3 py-2 text-[13px] font-medium text-ink transition-colors hover:bg-accent/15 hover:no-underline"
+      >
+        <Icon.Shield size={16} className="shrink-0 text-accent" />
+        <span className="min-w-0 flex-1 truncate">Pending approvals</span>
+        <Pill tone="accent" mono aria-hidden="true">
+          {count}
+        </Pill>
+        <Icon.ChevronRight size={14} className="shrink-0 text-subtle" />
+      </Link>
+    </div>
   );
 }
 

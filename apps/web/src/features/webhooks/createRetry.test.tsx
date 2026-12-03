@@ -209,7 +209,7 @@ it("after a lost answer, a pasted secret is still the one in use: no rotation is
   const user = userEvent.setup();
   const router = renderApp("/webhooks/new");
   await fill(user);
-  await user.type(screen.getByLabelText("Signing secret (optional)"), "whsec_from_sender");
+  await user.type(screen.getByLabelText("Signing secret (optional)"), "whsec_ZnJvbS1zZW5kZXI=");
   net.next = "lose";
   await create(user);
   await screen.findByRole("alert");
@@ -217,7 +217,7 @@ it("after a lost answer, a pasted secret is still the one in use: no rotation is
   await waitFor(() => expect(router.state.location.pathname).toBe("/webhooks/hook_new1"));
   expect(net.endpoints).toHaveLength(1);
   const once = await screen.findByRole("region", { name: "New signing secret" });
-  expect((within(once).getByLabelText("Signing secret") as HTMLInputElement).value).toBe("whsec_from_sender");
+  expect((within(once).getByLabelText("Signing secret") as HTMLInputElement).value).toBe("whsec_ZnJvbS1zZW5kZXI=");
   expect(screen.queryByRole("region", { name: "Signing secret not shown" })).toBeNull();
 });
 

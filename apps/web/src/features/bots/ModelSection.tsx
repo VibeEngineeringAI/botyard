@@ -3,7 +3,7 @@ import { useId } from "react";
 import type { ComplexityTier, ModelPolicy, PublicProvider } from "@botyard/core";
 import { COMPLEXITY_ORDER } from "@botyard/core/rules";
 import { cn } from "../../lib/cn.ts";
-import { Field, Select } from "../../ui/index.ts";
+import { Button, Field, Select } from "../../ui/index.ts";
 import { defaultModel, defaultProvider, type ModelMode } from "./botForm.ts";
 import { FormCard, type SectionProps } from "./parts.tsx";
 import { RoutingFields } from "./RoutingSection.tsx";
@@ -31,10 +31,14 @@ export function ModelSection({
 
   const setMode = (modelMode: ModelMode) =>
     update((d) => {
-      // Entering pinned mode for a bot that never had a pinned model: start from the usual provider.
-      if (modelMode === "pinned" && !d.primary.provider) {
-        const p = defaultProvider(providers);
-        return { ...d, modelMode, primary: { provider: p?.id ?? "", model: defaultModel(p) } };
+      // Choosing to pin means the pin goes first, ahead of the policy.
+      if (modelMode === "pinned") {
+        // Entering pinned mode for a bot that never had a pinned model: start from the usual provider.
+        if (!d.primary.provider) {
+          const p = defaultProvider(providers);
+          return { ...d, modelMode, overridePolicy: true, primary: { provider: p?.id ?? "", model: defaultModel(p) } };
+        }
+        return { ...d, modelMode, overridePolicy: true };
       }
       return { ...d, modelMode };
     });
@@ -52,8 +56,8 @@ export function ModelSection({
         {(
           [
             ["policy", "Use a model policy", "The policy picks a model for each turn from how complex it looks."],
-            // The server still routes a pinned bot through the workspace default policy first (see routeCandidates).
-            ["pinned", "Pin a specific model", "The workspace default policy's models come first. This model, then its fallbacks in order, are used when the policy offers none or they fail."],
+            // Pins carry overridePolicy, so the server tries them before the policy's models (see routeCandidates).
+            ["pinned", "Pin a specific model", "Always tries this model and its fallbacks first, before the workspace policy."],
           ] as const
         ).map(([mode, label, hint]) => (
           <label
@@ -96,7 +100,20 @@ export function ModelSection({
           )}
         </div>
       ) : (
-        <RoutingFields draft={draft} update={update} errors={errors} providers={providers} />
+        <>
+          {!draft.overridePolicy && (
+            <div role="note" className="flex flex-col items-start gap-2 rounded-control bg-sunken px-3 py-2.5 text-[13px]">
+              <span>
+                This bot was pinned before pins came first: the workspace default policy's models are still tried before{" "}
+                <span className="font-mono">{draft.primary.model || "the pinned model"}</span>, which is only used when the policy offers none or they fail.
+              </span>
+              <Button size="sm" onClick={() => update((d) => ({ ...d, overridePolicy: true }))}>
+                Try the pinned model first
+              </Button>
+            </div>
+          )}
+          <RoutingFields draft={draft} update={update} errors={errors} providers={providers} />
+        </>
       )}
 
       <Field label="Complexity tier" hint="Fix every turn of this bot at one tier instead of scoring each turn." className="max-w-[320px]">

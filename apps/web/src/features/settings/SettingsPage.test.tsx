@@ -2,8 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import type { PublicProvider, SettingsView, StorageDriverView } from "@botyard/core";
-import { getHideBotActivity } from "../../lib/botActivity.ts";
-import { renderWithProviders } from "../../test/render.tsx";
+import { renderWithProviders, testMember } from "../../test/render.tsx";
 import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
 import { emptyProviderDraft, providerToDraft, toProviderInput, toProviderPatch, validateProvider } from "./providerForm.ts";
 import { ProvidersSection } from "./ProvidersSection.tsx";
@@ -206,45 +205,43 @@ describe("storage", () => {
     expect(groupByCloud(settings.storage.drivers).map((g) => g.title)).toEqual(["Local", "AWS", "Google Cloud", "Azure"]);
   });
 
-  it("renders the settings page: active backend, variables set or not, storage test, server facts", async () => {
+  it("renders workspace settings: storage, server facts, users, without stale banner or device/account sections", async () => {
     mockApi({
-      "GET /api/providers": () => ({ items: [] }),
       "GET /api/settings": () => settings,
+      "GET /api/users": () => ({ items: [] }),
       "POST /api/settings/storage/test": () => ({
         documents: { ok: true, message: "Reachable and writable", latencyMs: 12 },
         objects: { ok: false, message: "Access denied", latencyMs: 40 },
       }),
     });
     renderWithProviders(<SettingsPage />);
-    expect(await screen.findByRole("button", { name: "Save server address", description: "No changes" })).toHaveProperty("disabled", true);
+    const nav = await screen.findByRole("complementary", { name: "Settings sections" });
+    expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Storage", "Server", "Users"]);
+
     const aws = await screen.findByLabelText("AWS environment variables");
     expect(within(aws).getByText("BOTYARD_DYNAMODB_TABLE").parentElement!.textContent).toContain("not set");
     expect(within(aws).getByText("BOTYARD_S3_BUCKET").parentElement!.textContent).not.toContain("not set");
     expect(screen.getByText(/not from this screen/)).toBeTruthy();
     expect(screen.getByText("Set")).toBeTruthy();
     expect(screen.getByText("https://botyard.example.com")).toBeTruthy();
-    expect(screen.getByRole("link", { name: "Models → Providers" }).getAttribute("href")).toBe("/models/providers");
+
+    // Stale migration banner, Account and This device no longer live on SettingsPage.
+    expect(screen.queryByRole("link", { name: "Models → Providers" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Add provider" })).toBeNull();
+    expect(screen.queryByRole("radiogroup", { name: "Theme" })).toBeNull();
+    expect(screen.queryByRole("switch", { name: "Hide bot activity in chats" })).toBeNull();
 
     await userEvent.click(within(screen.getByRole("region", { name: "Storage backend" })).getByRole("button", { name: "Test connection" }));
     const result = await screen.findByRole("status");
     expect(result.textContent).toContain("Connection failed");
     expect(result.textContent).toContain("Access denied");
     expect(result.textContent).toContain("40 ms");
-    // DeviceSettings stays on the page.
-    expect(screen.getByRole("radiogroup", { name: "Theme" })).toBeTruthy();
   });
 
-  it("hides bot activity in chats until this device turns that off", async () => {
-    mockApi({ "GET /api/providers": () => ({ items: [] }), "GET /api/settings": () => settings });
-    renderWithProviders(<SettingsPage />);
-    const toggle = await screen.findByRole("switch", { name: "Hide bot activity in chats" });
-    expect(toggle.getAttribute("aria-checked")).toBe("true");
-    expect(getHideBotActivity()).toBe(true);
-    await userEvent.click(toggle);
-    expect(toggle.getAttribute("aria-checked")).toBe("false");
-    expect(getHideBotActivity()).toBe(false);
-    await userEvent.click(toggle);
-    expect(getHideBotActivity()).toBe(true);
+  it("redirects members visiting /settings to /account without requesting admin data", async () => {
+    const api = mockApi({});
+    const { router } = renderWithProviders(<SettingsPage />, undefined, { viewer: testMember, path: "/settings" });
+    await waitFor(() => expect(router.state.location.pathname).toBe("/account"));
+    expect(api.calls).toEqual([]);
   });
 });

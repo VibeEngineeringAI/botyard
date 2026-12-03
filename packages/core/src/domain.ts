@@ -67,6 +67,8 @@ export const ModelRouting = z.object({
   fallbacks: z.array(ModelRef).max(8).default([]),
   /** Used for light work: titles, routing decisions, summaries. Falls back to primary. */
   cheap: ModelRef.optional(),
+  /** When true, try this bot's pinned models before the workspace/assigned policy (policy stays as fallback). */
+  overridePolicy: z.boolean().optional(),
   maxDailyUsd: z.number().nonnegative().optional(),
   openrouter: OpenRouterRouting.optional(),
 });
@@ -129,6 +131,9 @@ export type ApprovalRule = z.infer<typeof ApprovalRule>;
 export const PendingActionKind = z.enum(["tool_approval", "human_takeover"]);
 export type PendingActionKind = z.infer<typeof PendingActionKind>;
 
+export const WebhookSignatureScheme = z.enum(["none", "hmac-sha256", "github", "stripe", "standard-webhooks"]);
+export type WebhookSignatureScheme = z.infer<typeof WebhookSignatureScheme>;
+
 export const ApprovalSource = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("routine"),
@@ -142,7 +147,7 @@ export const ApprovalSource = z.discriminatedUnion("kind", [
     endpointId: z.string(),
     deliveryId: z.string(),
     name: z.string().max(120),
-    signatureScheme: z.enum(["none", "hmac-sha256", "github", "stripe"]),
+    signatureScheme: WebhookSignatureScheme,
     senderSummary: z.string().max(200).optional(),
   }),
 ]);
@@ -782,10 +787,17 @@ export type RoutineRun = z.infer<typeof RoutineRun>;
 // --- Webhooks ---------------------------------------------------------------
 
 export const WebhookSignature = z.object({
-  scheme: z.enum(["none", "hmac-sha256", "github", "stripe"]),
+  /**
+   * - `standard-webhooks`: Standard Webhooks v1 (`whsec_` base64 secret, `webhook-id`, `webhook-timestamp`, `webhook-signature: v1,<base64>`).
+   * - `hmac-sha256`: hex HMAC-SHA256 over the raw body in `header` (default `x-signature`).
+   * - `github`: `x-hub-signature-256: sha256=<hex>`.
+   * - `stripe`: `stripe-signature: t=...,v1=...` with timestamp tolerance.
+   * - `none`: unsigned (admin-only).
+   */
+  scheme: WebhookSignatureScheme,
   /** Header carrying the signature for `hmac-sha256` (hex of HMAC-SHA256 over the raw body). Default `x-signature`. */
   header: z.string().optional(),
-  /** Reject signed timestamps older than this (stripe scheme). */
+  /** Reject signed timestamps older than this (`stripe` and `standard-webhooks` schemes). */
   toleranceSeconds: z.number().int().min(0).default(300),
 });
 export type WebhookSignature = z.infer<typeof WebhookSignature>;
@@ -831,6 +843,8 @@ export const WebhookEndpoint = z.object({
   approvalTimeoutAction: ApprovalTimeoutAction.optional(),
   /** Approval policy profile for this webhook (`guarded` by default). */
   approvalProfile: ApprovalProfile.optional(),
+  /** Set when this endpoint was auto-provisioned and is lifecycle-managed by a specific routine. */
+  managedByRoutineId: z.string().optional(),
   /** The person who created it. Only they and admins can see or change it or read its deliveries. Absent on older data: admins only. */
   createdBy: z.string().optional(),
   createdAt: z.number(),

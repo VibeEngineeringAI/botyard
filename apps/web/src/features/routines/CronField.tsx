@@ -48,6 +48,7 @@ export function CronField({
   const validity: CronValidity = !cron.trim() ? "invalid" : !settled || (!described.data && described.isFetching) ? "pending" : d?.valid ? "valid" : "invalid";
   useEffect(() => onValidity?.(validity), [validity, onValidity]);
 
+  const custom = !!cron.trim() && !CRON_PRESETS.some((p) => p.cron === cron.trim());
   const error = !cron.trim()
     ? showErrors
       ? "Enter a cron expression, or pick a preset."
@@ -60,21 +61,35 @@ export function CronField({
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap gap-1.5" role="group" aria-label="Presets">
-        {CRON_PRESETS.map((p) => (
-          <button
-            key={p.cron}
-            type="button"
-            aria-pressed={cron.trim() === p.cron}
-            onClick={() => onChange({ cron: p.cron, timezone })}
-            className={cn(
-              "h-[30px] rounded-full border px-2.5 text-[12px] font-medium touch-target",
-              cron.trim() === p.cron ? "border-accent bg-sunken text-ink" : "border-line bg-surface text-subtle hover:text-ink",
-            )}
-          >
-            {p.label}
-          </button>
-        ))}
+      <div role="group" aria-label="Presets" className="grid grid-cols-2 gap-2 min-[560px]:grid-cols-3">
+        {CRON_PRESETS.map((p) => {
+          const on = cron.trim() === p.cron;
+          return (
+            <button
+              key={p.cron}
+              type="button"
+              aria-pressed={on}
+              aria-label={p.label}
+              onClick={() => onChange({ cron: p.cron, timezone })}
+              className={cn(
+                "flex min-h-11 flex-col items-start justify-center rounded-control border px-3 py-2 text-left touch-target",
+                on ? "border-accent bg-sunken text-ink" : "border-line bg-surface text-ink hover:bg-sunken",
+              )}
+            >
+              <span className="text-[13px] font-medium">{p.label}</span>
+              <span className="text-[11.5px] text-subtle">{p.hint}</span>
+            </button>
+          );
+        })}
+        <span
+          className={cn(
+            "flex min-h-11 flex-col items-start justify-center rounded-control border border-dashed px-3 py-2",
+            !custom ? "border-line text-subtle" : "border-accent bg-sunken text-ink",
+          )}
+        >
+          <span className="text-[13px] font-medium">Custom</span>
+          <span className="text-[11.5px] text-subtle">{custom ? "Your cron below" : "Edit the cron below"}</span>
+        </span>
       </div>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Field label="Cron" error={error} hint={!error ? "minute hour day month weekday" : undefined}>

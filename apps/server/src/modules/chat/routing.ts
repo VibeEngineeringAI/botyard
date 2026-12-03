@@ -51,14 +51,33 @@ function dedupe(candidates: Candidate[]): Candidate[] {
   return out;
 }
 
-/** Orders per-tier lists: each tier's policy models in turn, then the last-resort entries. */
-export function stepUpOrder(lists: { tier: ComplexityTier; candidates: Candidate[] }[]): Candidate[] {
+/**
+ * Orders per-tier lists: each tier's policy models in turn, then the last-resort entries.
+ * When `pinsFirst` is true (`bot.routing.overridePolicy`), leading non-demo pinned candidates
+ * stay ahead of policy models while any trailing last-resort entries (such as demo) remain last.
+ */
+export function stepUpOrder(lists: { tier: ComplexityTier; candidates: Candidate[] }[], options: { pinsFirst?: boolean } = {}): Candidate[] {
+  const pinned: Candidate[] = [];
   const preferred: Candidate[] = [];
   const lastResort: Candidate[] = [];
   for (const { tier, candidates } of lists) {
-    for (const candidate of candidates) (candidate.profileId ? preferred : lastResort).push({ ...candidate, tier });
+    let sawProfile = false;
+    for (const candidate of candidates) {
+      if (candidate.profileId) {
+        sawProfile = true;
+        preferred.push({ ...candidate, tier });
+      } else if (
+        options.pinsFirst &&
+        !sawProfile &&
+        !(candidate.provider === DEMO_CANDIDATE.provider && candidate.model === DEMO_CANDIDATE.model)
+      ) {
+        pinned.push({ ...candidate, tier });
+      } else {
+        lastResort.push({ ...candidate, tier });
+      }
+    }
   }
-  return dedupe([...preferred, ...lastResort]);
+  return dedupe([...pinned, ...preferred, ...lastResort]);
 }
 
 function noCandidates() {
@@ -76,7 +95,10 @@ export async function planWith(bot: Pick<Bot, "routing"> | null, task: TaskKind,
   const tiers = isTiered(task) ? COMPLEXITY_ORDER.slice(tierIndex(tier)) : (["standard"] as ComplexityTier[]);
   const resolved = await Promise.all(tiers.map(async (t) => ({ tier: t, result: await resolve(task, t) })));
   const policy = resolved[0]?.result.policy;
-  let candidates = stepUpOrder(resolved.map(({ tier: t, result }) => ({ tier: t, candidates: result.candidates })));
+  let candidates = stepUpOrder(
+    resolved.map(({ tier: t, result }) => ({ tier: t, candidates: result.candidates })),
+    { pinsFirst: Boolean(bot?.routing?.overridePolicy) },
+  );
   // Light work on a bot without a policy keeps using its cheap model first.
   const cheap = bot?.routing?.cheap;
   if (!policy && !isTiered(task) && cheap) {

@@ -184,4 +184,49 @@ describe("chat list", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: "Create" }));
     expect(await within(dialog).findByText("A bot named Fresh already exists.")).toBeTruthy();
   });
+
+  it("shows a compact Pending approvals banner when approvals are waiting and hides it when empty", async () => {
+    list({
+      "GET /api/approvals": () => ({
+        items: [
+          {
+            conversationId: "conv_1",
+            conversationKind: "run",
+            conversationTitle: "Nightly",
+            messageId: "m1",
+            botId: "b_talked",
+            botName: "b_talked",
+            kind: "tool_approval",
+            generation: 1,
+            requestedAt: 1000,
+            calls: [],
+          },
+          {
+            conversationId: "conv_2",
+            conversationKind: "direct",
+            conversationTitle: "Chat",
+            messageId: "m2",
+            botId: "b_fresh",
+            botName: "Fresh",
+            kind: "tool_approval",
+            generation: 1,
+            requestedAt: 2000,
+            calls: [],
+          },
+        ],
+      }),
+    });
+    renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
+    const banner = await screen.findByRole("link", { name: "Pending approvals, 2 pending" });
+    expect(banner.getAttribute("href")).toBe("/approvals");
+    expect(within(banner).getByText("Pending approvals")).toBeTruthy();
+    expect(within(banner).getByText("2")).toBeTruthy();
+  });
+
+  it("hides the Pending approvals banner when no approvals are pending", async () => {
+    list({ "GET /api/approvals": () => ({ items: [] }) });
+    renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
+    await screen.findByText("Fresh");
+    expect(screen.queryByRole("link", { name: /Pending approvals/ })).toBeNull();
+  });
 });

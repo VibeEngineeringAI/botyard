@@ -3,8 +3,11 @@
  * src/features/<section>/, add a `createRoute` below, and add it to
  * `routeTree`. Links are type-checked against this tree.
  */
+import type { ComponentType, ReactNode } from "react";
 import { createRootRoute, createRoute, createRouter, createHashHistory, createBrowserHistory, redirect } from "@tanstack/react-router";
 import { Shell } from "./Shell.tsx";
+import { AdminLayout } from "../features/admin/AdminLayout.tsx";
+import { KnowledgeLayout } from "../features/knowledge/KnowledgeLayout.tsx";
 import { parseBrowseSearch, parseItemSearch } from "../features/marketplace/logic.ts";
 import { parseMemorySearch } from "../features/memory/logic.ts";
 import { parseUsageSearch } from "../features/usage/logic.ts";
@@ -13,8 +16,39 @@ import { SignInPage, parseSignInSearch } from "../features/auth/SignInPage.tsx";
 import { ListSkeleton } from "../ui/index.ts";
 import { NotFound } from "./NotFound.tsx";
 import { followDesktopLinks } from "./desktopLinks.ts";
-import { lazyPage } from "./routeLoading.ts";
+import { lazyPage, type LazyPage } from "./routeLoading.ts";
 import { RouteError } from "./RouteError.tsx";
+
+function withLayout<P extends object>(
+  Layout: ComponentType<{ children: ReactNode }>,
+  Page: LazyPage<P>,
+): LazyPage<P> {
+  const Wrapped = ((props: P) => (
+    <Layout>
+      <Page {...props} />
+    </Layout>
+  )) as LazyPage<P>;
+  Wrapped.preload = Page.preload;
+  return Wrapped;
+}
+
+function AdminSettingsLayout({ children }: { children: ReactNode }) {
+  return <AdminLayout fallbackTo="/account">{children}</AdminLayout>;
+}
+
+const ROUTINE_TRIGGERS = new Set(["schedule", "webhook", "manual"]);
+
+const parseNewRoutineSearch = (
+  search: Record<string, unknown>,
+): { botId?: string; trigger?: "schedule" | "webhook" | "manual" } => ({
+  ...(typeof search.botId === "string" && search.botId.trim() ? { botId: search.botId } : {}),
+  ...(typeof search.trigger === "string" && ROUTINE_TRIGGERS.has(search.trigger)
+    ? { trigger: search.trigger as "schedule" | "webhook" | "manual" }
+    : {}),
+});
+
+const parseNewWebhookSearch = (search: Record<string, unknown>): { botId?: string } =>
+  typeof search.botId === "string" && search.botId.trim() ? { botId: search.botId } : {};
 
 // Pages load their code on first visit; see routeLoading.ts for what happens when that fails.
 
@@ -27,8 +61,8 @@ const NewBotPage = lazyPage(() => import("../features/bots/BotEditor.tsx"), "New
 const ArchivedIndex = lazyPage(() => import("../features/bots/ArchivedBots.tsx"), "ArchivedIndex");
 const ComputersPage = lazyPage(() => import("../features/computers/ComputersPage.tsx"), "ComputersPage");
 const ApprovalsPage = lazyPage(() => import("../features/approvals/ApprovalsPage.tsx"), "ApprovalsPage");
-const LibraryPage = lazyPage(() => import("../features/library/LibraryPage.tsx"), "LibraryPage");
-const MemoryPage = lazyPage(() => import("../features/memory/MemoryPage.tsx"), "MemoryPage");
+const LibraryPage = withLayout(KnowledgeLayout, lazyPage(() => import("../features/library/LibraryPage.tsx"), "LibraryPage"));
+const MemoryPage = withLayout(KnowledgeLayout, lazyPage(() => import("../features/memory/MemoryPage.tsx"), "MemoryPage"));
 const RoutinesPage = lazyPage(() => import("../features/routines/RoutinesPage.tsx"), "RoutinesPage");
 const RoutinesIndex = lazyPage(() => import("../features/routines/RoutinesPage.tsx"), "RoutinesIndex");
 const NewRoutinePage = lazyPage(() => import("../features/routines/RoutineEditor.tsx"), "NewRoutinePage");
@@ -40,16 +74,16 @@ const WebhookDetailPage = lazyPage(() => import("../features/webhooks/WebhookEdi
 const MarketplacePage = lazyPage(() => import("../features/marketplace/MarketplacePage.tsx"), "MarketplacePage");
 const MarketplaceBrowseRoute = lazyPage(() => import("../features/marketplace/BrowseRoute.tsx"), "MarketplaceBrowseRoute");
 const MarketplaceItemRoute = lazyPage(() => import("../features/marketplace/ItemRoute.tsx"), "MarketplaceItemRoute");
-const SettingsPage = lazyPage(() => import("../features/settings/SettingsPage.tsx"), "SettingsPage");
+const SettingsPage = withLayout(AdminSettingsLayout, lazyPage(() => import("../features/settings/SettingsPage.tsx"), "SettingsPage"));
 const AccountPage = lazyPage(() => import("../features/account/AccountPage.tsx"), "AccountPage");
 const MorePage = lazyPage(() => import("../features/more/MorePage.tsx"), "MorePage");
 const ProvidersPage = lazyPage(() => import("../features/settings/ProvidersSection.tsx"), "ProvidersSection");
-const ModelsRoute = lazyPage(() => import("../features/models/routes.tsx"), "ModelsRoute");
+const ModelsRoute = withLayout(AdminLayout, lazyPage(() => import("../features/models/routes.tsx"), "ModelsRoute"));
 const PoliciesIndex = lazyPage(() => import("../features/models/routes.tsx"), "PoliciesIndex");
 const PolicyRoute = lazyPage(() => import("../features/models/routes.tsx"), "PolicyRoute");
 const ProfilesPage = lazyPage(() => import("../features/models/routes.tsx"), "ProfilesPage");
-const RoutingRoute = lazyPage(() => import("../features/models/routes.tsx"), "RoutingRoute");
-const UsageRoute = lazyPage(() => import("../features/usage/routes.tsx"), "UsageRoute");
+const RoutingRoute = withLayout(AdminLayout, lazyPage(() => import("../features/models/routes.tsx"), "RoutingRoute"));
+const UsageRoute = withLayout(AdminLayout, lazyPage(() => import("../features/usage/routes.tsx"), "UsageRoute"));
 const AuthCallbackPage = lazyPage(() => import("../features/auth/AuthCallbackPage.tsx"), "AuthCallbackPage");
 const SetupPage = lazyPage(() => import("../features/auth/SetupPage.tsx"), "SetupPage");
 
@@ -134,11 +168,21 @@ const libraryRoute = createRoute({ getParentRoute: () => rootRoute, path: "/libr
 const memoryRoute = createRoute({ getParentRoute: () => rootRoute, path: "/memory", component: MemoryPage, validateSearch: parseMemorySearch });
 const routinesRoute = createRoute({ getParentRoute: () => rootRoute, path: "/routines", component: RoutinesPage });
 const routinesIndexRoute = createRoute({ getParentRoute: () => routinesRoute, path: "/", component: RoutinesIndex });
-const routineNewRoute = createRoute({ getParentRoute: () => routinesRoute, path: "new", component: NewRoutinePage });
+const routineNewRoute = createRoute({
+  getParentRoute: () => routinesRoute,
+  path: "new",
+  component: NewRoutinePage,
+  validateSearch: parseNewRoutineSearch,
+});
 const routineRoute = createRoute({ getParentRoute: () => routinesRoute, path: "$routineId", component: RoutineDetailPage });
 const webhooksRoute = createRoute({ getParentRoute: () => rootRoute, path: "/webhooks", component: WebhooksPage });
 const webhooksIndexRoute = createRoute({ getParentRoute: () => webhooksRoute, path: "/", component: WebhooksIndex });
-const webhookNewRoute = createRoute({ getParentRoute: () => webhooksRoute, path: "new", component: NewWebhookPage });
+const webhookNewRoute = createRoute({
+  getParentRoute: () => webhooksRoute,
+  path: "new",
+  component: NewWebhookPage,
+  validateSearch: parseNewWebhookSearch,
+});
 const webhookRoute = createRoute({ getParentRoute: () => webhooksRoute, path: "$endpointId", component: WebhookDetailPage });
 const marketplaceRoute = createRoute({ getParentRoute: () => rootRoute, path: "/marketplace", component: MarketplacePage });
 const marketplaceIndexRoute = createRoute({ getParentRoute: () => marketplaceRoute, path: "/", component: MarketplaceBrowseRoute, validateSearch: parseBrowseSearch });
