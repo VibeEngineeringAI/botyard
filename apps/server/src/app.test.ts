@@ -222,14 +222,15 @@ describe("health probes", () => {
     for (const app of apps) await app.close();
   });
   async function start(health?: ReturnType<NonNullable<ComputerCoordinator["health"]>>, docs = new MemoryDocumentStore(), readyTimeoutMs = 50) {
-    const app = await createTestApp({ docs, modules: [createSettingsModule({ readyTimeoutMs })], config: { apiToken: "s3cret" } });
+    let time = Date.now();
+    const app = await createTestApp({ docs, now: () => time, modules: [createSettingsModule({ readyTimeoutMs })], config: { apiToken: "s3cret" } });
     apps.push(app);
     if (health) app.ctx.services.coordinator = { health: () => health } as unknown as ComputerCoordinator;
     const get = async (path: string, admin = false) => {
       const response = await app.app.request(path, admin ? { headers: { authorization: "Bearer s3cret" } } : {});
       return { status: response.status, body: await response.json() };
     };
-    return { app, get };
+    return { app, get, advance: (ms: number) => { time += ms; } };
   }
 
   it("are all healthy on a healthy server", async () => {
@@ -258,12 +259,15 @@ describe("health probes", () => {
 
   it("are not ready when the document store fails or does not answer, without saying why in public", async () => {
     const docs = new MemoryDocumentStore();
-    const { app, get } = await start(undefined, docs);
+    const { app, get, advance } = await start(undefined, docs);
     const log = vi.spyOn(app.ctx, "log");
     const ping = vi.spyOn(docs, "ping").mockRejectedValueOnce(new Error("connection refused at 10.0.0.7"));
     const down = { status: 503, body: { ok: false, ready: false, version: expect.any(String), reason: "The document store is not reachable." } };
     expect(await get("/api/health/ready")).toEqual(down);
     expect(log).toHaveBeenCalledWith("server", expect.stringContaining("did not answer"), { error: "connection refused at 10.0.0.7" });
+    expect(await get("/api/health/ready")).toEqual(down);
+    expect(ping).toHaveBeenCalledTimes(1);
+    advance(1_000);
     let answer!: () => void;
     ping.mockImplementationOnce(() => new Promise<void>((resolve) => (answer = resolve)));
     expect(await get("/api/health/ready")).toEqual(down);
@@ -271,23 +275,43 @@ describe("health probes", () => {
     expect((await get("/api/health/live")).status).toBe(200);
     // Once the stalled ping finally answers, the next probe pings afresh.
     answer();
+    advance(1_000);
     await vi.waitFor(async () => expect((await get("/api/health/ready")).status).toBe(200));
   });
 
   it("never start a second store ping while one is still out, even after probes time out on it", async () => {
     const docs = new MemoryDocumentStore();
-    const { get } = await start(undefined, docs, 50);
+    const { get, advance } = await start(undefined, docs, 50);
     let release!: () => void;
     const hung = new Promise<void>((resolve) => (release = resolve));
     const stalled = setTimeout(release, 10_000);
     const ping = vi.spyOn(docs, "ping").mockImplementation(() => hung);
     const down = { status: 503, body: { ok: false, ready: false, version: expect.any(String), reason: "The document store is not reachable." } };
     expect(await get("/api/health/ready")).toEqual(down);
+    advance(1_000);
     expect(await get("/api/health/ready")).toEqual(down);
     expect(ping).toHaveBeenCalledTimes(1);
     clearTimeout(stalled);
     release();
+    advance(1_000);
     await new Promise((resolve) => setImmediate(resolve));
+    expect((await get("/api/health/ready")).status).toBe(200);
+    expect(ping).toHaveBeenCalledTimes(2);
+  });
+
+  it("bounds sequential readiness writes and rechecks coordinator health during the cache window", async () => {
+    const health = { ok: true };
+    const docs = new MemoryDocumentStore();
+    const ping = vi.spyOn(docs, "ping");
+    const { get, advance } = await start(health, docs);
+    expect((await get("/api/health/ready")).status).toBe(200);
+    advance(999);
+    expect((await get("/api/health/ready")).status).toBe(200);
+    health.ok = false;
+    expect((await get("/api/health/ready")).status).toBe(503);
+    expect(ping).toHaveBeenCalledTimes(1);
+    health.ok = true;
+    advance(1);
     expect((await get("/api/health/ready")).status).toBe(200);
     expect(ping).toHaveBeenCalledTimes(2);
   });
