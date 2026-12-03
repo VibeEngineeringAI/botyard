@@ -20,7 +20,6 @@ import { HttpError, need, notFound, type ServerModule } from "../../context.ts";
 import { secretAad } from "../../lib/secret-rotation.ts";
 import { viewerOf } from "../../lib/auth.ts";
 import { queryAll } from "../../lib/http.ts";
-import { settleResumingApproval } from "../chat/approvals.ts";
 import { isLocked, onTurnLockReleased } from "../chat/store.ts";
 import { fingerprint, IDEMPOTENCY_TTL_MS, IdempotencyKey, idempotencyKeyOf, idempotencySk } from "../routines/idempotency.ts";
 import {
@@ -38,6 +37,10 @@ import {
   parkDelivery,
   pendingMarker,
   reconcileRoutineDelivery,
+  recoverBotPause,
+  recoverRoutineHandoff,
+  settleEndpointResumes,
+  settleResume,
   sweepBodies,
   sweepPending,
   wasRetried,
@@ -271,7 +274,8 @@ export default {
               return null;
             }
             // An approval answered in a conversation this delivery has since left (a manual retry started a new one).
-            if (d.botRun && d.botRun.conversationId !== resume.conversationId) {
+            const conversationId = d.botRun?.conversationId ?? d.botConversationId;
+            if (conversationId && conversationId !== resume.conversationId) {
               state.outcome = "terminal";
               return null;
             }
@@ -339,12 +343,12 @@ export default {
         return changed;
       },
       async syncPausedDelivery(endpointId, deliveryId, pending) {
-        // After a manual retry, the projection only follows the conversation the owning worker bound
-        // (see the worker's own `parkDelivery`): a late pause from an earlier attempt's conversation,
-        // or one seen before the worker bound the run, must not take the delivery over.
-        return parkDelivery(ctx, { endpointId, deliveryId }, pending, (d) =>
-          !wasRetried(d) ||
-          ((d.status === "processing" || d.status === "awaiting_approval") && d.botRun?.conversationId === pending.conversationId));
+        // A manual retry starts a new conversation. Follow only its bound execution identity.
+        return parkDelivery(ctx, { endpointId, deliveryId }, pending, d => {
+          const bound = d.botRun?.conversationId ?? d.botConversationId;
+          if (!bound) return !wasRetried(d);
+          return bound === pending.conversationId && (d.status === "processing" || d.status === "awaiting_approval");
+        });
       },
     };
     function start() {
@@ -356,9 +360,21 @@ export default {
           backoffMs: backoff,
           async onFailed(job) {
             const ref = job.payload as Reference;
+            const pk = keys.hookPartition(ref.endpointId);
+            if (await ctx.docs.get(pk, "deleted")) {
+              if (ref.resume) await settleResume(ctx, ref.endpointId, ref.resume);
+              return;
+            }
+            const observed = (await ctx.docs.get<Delivery>(pk, keys.delivery(ref.deliveryId)))?.data;
+            if (observed?.jobId === job.id && await recoverBotPause(ctx, observed)) return;
+            if (observed?.jobId === job.id && observed.target.type === "routine" && !observed.routineRun &&
+                (observed.status === "processing" || observed.status === "retrying")) {
+              const endpoint = await ctx.docs.get<WebhookEndpoint>(keys.workspace, keys.hook(ref.endpointId));
+              if (endpoint && await recoverRoutineHandoff(ctx, observed, endpoint.data)) return;
+            }
             // A delivery that is gone has nothing left to mark; throwing here would leave the job unsettled.
             const updated = await changeIfPresent(ctx, ref, (d) =>
-              d.jobId === job.id && d.status !== "processed" && d.status !== "failed" && d.status !== "awaiting_approval"
+              d.jobId === job.id && !d.routineRun && d.status !== "processed" && d.status !== "failed" && d.status !== "awaiting_approval"
                 ? {
                   ...d,
                   status: "failed",
@@ -371,8 +387,8 @@ export default {
                   jobAttempt: job.attempts,
                 }
                 : null);
-            if (ref.resume && updated?.jobId === job.id && updated.status === "failed") {
-              await settleResumingApproval(ctx, ref.resume.conversationId, ref.resume.generation);
+            if (ref.resume && (!updated || updated.jobId !== job.id || updated.status === "failed")) {
+              await settleResume(ctx, ref.endpointId, ref.resume);
             }
           },
         },
@@ -590,6 +606,7 @@ export default {
       } catch (error) {
         if (!(error instanceof ConditionFailedError)) throw error;
       }
+      await settleEndpointResumes(ctx, doc.data.id);
       await ctx.docs.delete(doc.pk, doc.sk, { condition: "exists" });
       await ctx.services.approvals?.cancelForResource("webhook", doc.data.id, "The webhook endpoint was deleted.");
       // Bodies written by ingests that committed before the fence are caught by the periodic sweep.
@@ -652,6 +669,7 @@ export default {
           // A person asking to run it again accepts that an earlier run may have acted: the retry starts a fresh
           // run in a new conversation, so the execution fences and the paused run of the old one no longer apply.
           botStarted: undefined,
+          botConversationId: undefined,
           botResumeStartedGen: undefined,
           botResumeClaimedGen: undefined,
           botRun: undefined,

@@ -1,12 +1,12 @@
 import {
-  keys, type BotRunRequest, type BotRunResult, type RoutineRun, type WebhookAck, type WebhookDelivery, type WebhookInput,
+  ConditionFailedError, keys, type BotRunRequest, type BotRunResult, type RoutineRun, type WebhookAck, type WebhookDelivery, type WebhookInput,
 } from "@botyard/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTestApp } from "../../app.ts";
 import { HttpError } from "../../context.ts";
 import { CANCEL_DENIAL, EXPIRY_DENIAL, type StoredApprovalState } from "../chat/approvals.ts";
 import queueModule from "../queue/index.ts";
-import { backlogKey, parkedKey, pendingMarker, sweepPending, type Backlog, type Delivery } from "./deliveries.ts";
+import { backlogKey, enqueueDelivery, parkedKey, pendingMarker, sweepBodies, sweepPending, type Backlog, type Delivery } from "./deliveries.ts";
 import webhooksModule from "./index.ts";
 
 const initial = 1_700_000_000_000;
@@ -67,6 +67,7 @@ async function setup(target: WebhookInput["target"] = { type: "bot", botId: "bot
       const doc = (await ctx.docs.get<Delivery>(pk, keys.delivery(ack.deliveryId)))!;
       await ctx.docs.put(pk, doc.sk, edit(doc.data), { condition: { version: doc.version } });
     },
+    deleteEndpoint: () => api("/" + endpoint.id, "DELETE"),
     retry: () => api(`/${endpoint.id}/deliveries/${ack.deliveryId}/retry`, "POST"),
     counters: async () => ({
       backlog: (await ctx.docs.get<Backlog>(pk, backlogKey))?.data.count ?? 0,
@@ -238,6 +239,73 @@ describe("a manually retried delivery follows only its own conversation", () => 
     expect(await s.counters()).toEqual({ backlog: 0, parked: 0 });
   });
 
+  it.each([1, 2])("recovers the retry's committed pause when its first %i park writes fail", async failures => {
+    const s = await setup();
+    await failAndRetry(s);
+    let conversationId = "";
+    s.run.mockImplementationOnce(async request => {
+      conversationId = request.conversationId!;
+      expect((await s.stored()).botConversationId).toBe(conversationId);
+      await s.approval(conversationId, 1, "pending", { expiresAt: initial + 3_600_000 });
+      return paused(1, conversationId);
+    });
+    const transact = s.ctx.docs.transact.bind(s.ctx.docs);
+    let rejected = 0;
+    vi.spyOn(s.ctx.docs, "transact").mockImplementation((pk, ops) => {
+      if (rejected < failures && ops.some(op => op.type === "put" && (op.data as Delivery).status === "awaiting_approval")) {
+        rejected++;
+        throw new Error("Could not commit the parked delivery.");
+      }
+      return transact(pk, ops);
+    });
+    await s.drain();
+    expect(rejected).toBe(failures);
+    if (failures === 2) {
+      expect((await s.stored()).status).toBe("processing");
+      expect(await s.webhooks().syncPausedDelivery(s.ref.endpointId, s.ref.deliveryId, pending(2, "conversation-a"))).toBe(false);
+      s.advance(600_000);
+      expect(await s.drain()).toBe(1);
+    }
+    expect(await s.stored()).toMatchObject({ status: "awaiting_approval", botRun: { conversationId, generation: 1 } });
+    expect(await s.counters()).toEqual({ backlog: 0, parked: 1 });
+    expect(s.run).toHaveBeenCalledTimes(2);
+  });
+
+  it("recovers an answered pause from the bound conversation before the lost worker returns", async () => {
+    const s = await setup();
+    await failAndRetry(s);
+    const committed = deferred<string>();
+    const finish = deferred<BotRunResult>();
+    s.run.mockImplementationOnce(async ({ conversationId }) => {
+      const id = conversationId!;
+      const resume = { generation: 1, conversationId: id, messageId: "message" };
+      await s.approval(id, 1, "resuming", { expiresAt: initial + 3_600_000, resumeOutbox: resume });
+      committed.resolve(id);
+      return finish.promise;
+    });
+    const draining = s.drain();
+    const id = await committed.promise;
+    try {
+      const { jobId } = await s.stored();
+      await s.ctx.docs.delete(keys.queue("webhooks"), keys.job(jobId));
+      await sweepPending(s.ctx, { graceMs: 0 });
+      const next = await s.stored();
+      expect(next.jobId).toBe(s.ref.deliveryId + ".resume." + id + ".1");
+      expect(await s.ctx.services.queue!.get("webhooks", next.jobId)).toMatchObject({
+        payload: { resume: { generation: 1, conversationId: id } },
+      });
+      expect(s.run).toHaveBeenCalledTimes(2);
+    } finally {
+      finish.resolve(paused(1, id));
+      await draining;
+    }
+    await s.drain();
+    expect(s.run).toHaveBeenCalledTimes(3);
+    expect(s.run).toHaveBeenLastCalledWith(expect.objectContaining({ expectedGeneration: 1, conversationId: id }));
+    expect((await s.stored()).status).toBe("processed");
+    expect(await s.counters()).toEqual({ backlog: 0, parked: 0 });
+  });
+
   it("fails the delivery when its pause ended before the worker parked it", async () => {
     const s = await setup();
     await failAndRetry(s);
@@ -330,6 +398,71 @@ describe("settling a resumed run that failed for good", () => {
     expect(s.run).toHaveBeenCalledTimes(2);
   });
 
+  it("settles the old generation after a manual retry has started another conversation", async () => {
+    const s = await failedResume(1);
+    expect((await s.retry()).status).toBe(200);
+    s.run.mockResolvedValueOnce(paused(1, "conversation-b"));
+    await s.drain();
+    await s.approval("conversation-b", 1, "resuming");
+    s.advance(600_000);
+    await s.drain();
+    expect(await s.approvalStatus("conversation-a")).toBe("resolved");
+    expect(await s.approvalStatus("conversation-b")).toBe("resuming");
+    expect(await s.stored()).toMatchObject({ status: "awaiting_approval", botRun: { conversationId: "conversation-b" } });
+    expect(s.run).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(["delivery", "endpoint"])("settles from the old job payload after deletion of the %s", async removed => {
+    const s = await failedResume(1);
+    const pk = keys.hookPartition(s.ref.endpointId);
+    if (removed === "endpoint") await s.ctx.docs.put(pk, "deleted", {});
+    await s.ctx.docs.delete(pk, keys.delivery(s.ref.deliveryId));
+    s.advance(600_000);
+    await s.drain();
+    expect(await s.approvalStatus("conversation-a")).toBe("resolved");
+    expect(s.run).toHaveBeenCalledTimes(2);
+  });
+
+  it("drains the settlement before endpoint deletion removes sweep discovery", async () => {
+    const s = await failedResume(1);
+    await s.ctx.docs.delete(keys.queue("webhooks"), keys.job((await s.stored()).jobId));
+    expect((await s.deleteEndpoint()).status).toBe(200);
+    expect(await s.approvalStatus("conversation-a")).toBe("resolved");
+  });
+
+  it("leaves a newer generation in the old conversation alone", async () => {
+    const s = await failedResume(1);
+    await s.approval("conversation-a", 2, "resuming");
+    s.advance(600_000);
+    await s.drain();
+    await sweepPending(s.ctx, { graceMs: 0 });
+    expect(await s.approvalStatus("conversation-a")).toBe("resuming");
+    expect(s.run).toHaveBeenCalledTimes(2);
+  });
+
+  it("retains the settlement through contention even when both the failed job and delivery disappear", async () => {
+    const s = await failedResume(1);
+    const pk = keys.hookPartition(s.ref.endpointId);
+    await s.ctx.docs.delete(keys.queue("webhooks"), keys.job((await s.stored()).jobId));
+    await s.ctx.docs.delete(pk, keys.delivery(s.ref.deliveryId));
+    vi.mocked(s.ctx.docs.put).mockRestore();
+    const put = s.ctx.docs.put.bind(s.ctx.docs);
+    let conflicts = 5;
+    vi.spyOn(s.ctx.docs, "put").mockImplementation((pk, sk, data, options) => {
+      if (sk === keys.approvalState && conflicts > 0) {
+        conflicts--;
+        throw new ConditionFailedError();
+      }
+      return put(pk, sk, data, options);
+    });
+    await expect(sweepPending(s.ctx, { graceMs: 0 })).rejects.toThrow("settlement");
+    expect(await s.approvalStatus("conversation-a")).toBe("resuming");
+    await sweepPending(s.ctx, { graceMs: 0 });
+    expect(await s.approvalStatus("conversation-a")).toBe("resolved");
+    expect((await s.ctx.docs.query(pk, { prefix: keys.deliveryPending("") })).items).toEqual([]);
+    expect(s.run).toHaveBeenCalledTimes(2);
+  });
+
   it("finishes the settlement in the queue's failure handler once the job has no attempts left", async () => {
     const s = await failedResume(2);
     s.advance(600_000);
@@ -337,5 +470,48 @@ describe("settling a resumed run that failed for good", () => {
     expect(await s.approvalStatus("conversation-a")).toBe("resolved");
     expect(s.run).toHaveBeenCalledTimes(2);
     expect(await s.delivery()).toMatchObject({ status: "failed" });
+  });
+});
+
+describe("a processing delivery whose queue job disappeared", () => {
+  it.each(["claimed", "legacy", "resumed"])("finds the %s execution and releases backlog without replay", async format => {
+    const s = await setup();
+    if (format === "resumed") {
+      s.run.mockResolvedValueOnce(paused());
+      await s.drain();
+      await s.approval("conversation-a", 1, "resuming");
+      await s.resume(1, "conversation-a");
+    }
+    const received = await s.stored();
+    const entered = deferred<void>();
+    const finish = deferred<BotRunResult>();
+    s.run.mockImplementationOnce(() => {
+      entered.resolve();
+      return finish.promise;
+    });
+    const draining = s.drain();
+    await entered.promise;
+    try {
+      // A delayed enqueue cleanup sees a running job. The processing marker must survive it.
+      await enqueueDelivery(s.ctx, received);
+      await sweepPending(s.ctx, { graceMs: 0 });
+      expect(await s.counters()).toEqual({ backlog: 1, parked: 0 });
+      const pk = keys.hookPartition(s.ref.endpointId);
+      if (format === "legacy") {
+        await s.ctx.docs.delete(pk, keys.deliveryPending(received.id));
+        await sweepBodies(s.ctx);
+      }
+      await s.ctx.docs.delete(keys.queue("webhooks"), keys.job(received.jobId));
+      await sweepPending(s.ctx, { graceMs: 0 });
+      expect(await s.stored()).toMatchObject({ status: "failed", result: { ok: false } });
+      expect(await s.counters()).toEqual({ backlog: 0, parked: 0 });
+      expect(await s.ctx.services.queue!.get("webhooks", received.jobId)).toBeNull();
+    } finally {
+      finish.resolve({ conversationId: "ended", messageId: "message", text: "late" });
+      await draining;
+    }
+    expect((await s.stored()).status).toBe("failed");
+    if (format === "resumed") expect(await s.approvalStatus("conversation-a")).toBe("resolved");
+    expect(s.run).toHaveBeenCalledTimes(format === "resumed" ? 2 : 1);
   });
 });

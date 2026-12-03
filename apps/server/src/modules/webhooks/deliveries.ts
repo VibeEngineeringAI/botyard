@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import {
   ConditionFailedError, KEY_PATTERN, RoutineRun, StorageError, keys,
-  type Doc, type TransactOp, type WebhookDelivery, type WebhookTarget,
+  type Doc, type Routine, type TransactOp, type WebhookDelivery, type WebhookEndpoint, type WebhookTarget,
 } from "@botyard/core";
 import { type AppContext, need, notFound } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
 
-import { CANCEL_DENIAL, EXPIRY_DENIAL, getApprovalState, settleResumingApproval } from "../chat/approvals.ts";
+import { CANCEL_DENIAL, EXPIRY_DENIAL, flushPendingResume, getApprovalState, settleResumingApproval } from "../chat/approvals.ts";
 import { postChatResult, type ChatResult, type PostChatResult } from "./chat-result.ts";
 
 export type PendingRoutineRun = {
@@ -21,6 +21,8 @@ export type Delivery = WebhookDelivery & {
   jobId: string;
   jobAttempt: number;
   botStarted?: boolean;
+  /** Written with the execution fence before a pausable runner starts. */
+  botConversationId?: string;
   /** Generation of the latest resumed bot execution attempt, guarding against unknown-outcome replay. */
   botResumeStartedGen?: number;
   /**
@@ -29,11 +31,7 @@ export type Delivery = WebhookDelivery & {
    * job trusts that fence only when this shows the previous attempt was made by this version.
    */
   botResumeClaimedGen?: number;
-  /**
-   * The paused bot run this delivery follows. After a manual retry only the worker that owns the
-   * current job binds it to a conversation (see `parkDelivery`), so a late pause, answer or failure
-   * from the conversation of an earlier attempt cannot take the delivery over.
-   */
+  /** The pause the current job follows. A manual retry clears this and binds a fresh conversation. */
   botRun?: { conversationId: string; messageId: string; generation: number };
   routineRun?: PendingRoutineRun;
   /** Failure tags (see retry.ts) a manual retry started from, newest last. */
@@ -144,6 +142,11 @@ export async function changeIfPresent(
     try {
       const write: TransactOp = { type: "put", sk: doc.sk, data: next, condition: { version: doc.version }, ...(doc.expiresAt ? { expiresAt: doc.expiresAt } : {}) };
       const also = alongside?.(next) ?? [];
+      const run = doc.data.botRun;
+      if (next.status === "failed" && doc.data.status !== "failed" && run && isResumeJob(next.id, next.jobId, run)) {
+        // This work belongs to the old conversation even after a manual retry replaces the delivery's job.
+        also.push({ type: "put", sk: settlementKey(run), data: { deliveryId: next.id, at: ctx.now(), settle: run } });
+      }
       if (delta) also.push(backlogOp(await ctx.docs.get<Backlog>(pk, backlogKey), delta));
       if (parkedDelta) also.push(parkedOp(await ctx.docs.get<Backlog>(pk, parkedKey), parkedDelta));
       if (also.length) await ctx.docs.transact(pk, [write, ...also]);
@@ -203,7 +206,33 @@ export function pendingMarker(d: Pick<Delivery, "id" | "receivedAt">, at: number
     expiresAt: d.receivedAt + retention,
   };
 }
-type PendingMarker = { deliveryId: string; at: number; jobId?: string; chatResult?: ChatResult };
+type PendingMarker = { deliveryId: string; at: number; jobId?: string; watching?: boolean; chatResult?: ChatResult; settle?: PausedRun };
+
+export function watchJob(d: Delivery, at: number) {
+  const marker = pendingMarker(d, at, d.jobId);
+  return { ...marker, data: { ...marker.data, watching: true } };
+}
+
+const settlementPrefix = keys.deliveryPending("settle#");
+const settlementKey = (run: PausedRun) => settlementPrefix + run.conversationId + "#" + run.generation;
+
+/** A queue retry carries the identity even if the delivery or its endpoint disappeared. */
+export async function settleResume(ctx: AppContext, endpointId: string, run: PausedRun) {
+  await settleResumingApproval(ctx, run.conversationId, run.generation);
+  const state = (await getApprovalState(ctx, run.conversationId))?.data;
+  if (state?.generation === run.generation && state.status === "resuming") {
+    // The chat helper returns after five conditional conflicts. Keep the outbox and retry it.
+    throw new Error("The approval changed while its settlement was being recorded. Try again.");
+  }
+  // This key names an immutable generation. Once settled it can never become resuming again.
+  await ctx.docs.delete(keys.hookPartition(endpointId), settlementKey(run));
+}
+
+/** After deletion the sweeper can no longer discover this partition through the endpoint directory. */
+export async function settleEndpointResumes(ctx: AppContext, endpointId: string) {
+  const markers = await queryAll<{ settle: PausedRun }>(ctx.docs, keys.hookPartition(endpointId), { prefix: settlementPrefix });
+  for (const marker of markers) await settleResume(ctx, endpointId, marker.data.settle);
+}
 
 const SAFE_ERROR_TOKEN = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -267,14 +296,13 @@ export async function flushPendingChatResult(ctx: AppContext, ref: Reference): P
 }
 
 /**
- * Removes the marker once `d.jobId` is queued. A marker written for a newer
- * retry's job is left for that retry (or the sweep): a slow repeat of an older
- * retry must not erase it.
+ * Enqueue cleanup may remove only enqueue work. A worker claim replaces it with a watch marker
+ * for the same job, which stays until completion. A newer job's marker belongs to that retry.
  */
-export async function clearPending(ctx: AppContext, d: Pick<Delivery, "endpointId" | "id"> & { jobId?: string }) {
+export async function clearPending(ctx: AppContext, d: Pick<Delivery, "endpointId" | "id" | "jobId" | "status">) {
   const pk = keys.hookPartition(d.endpointId);
   const marker = await ctx.docs.get<PendingMarker>(pk, keys.deliveryPending(d.id));
-  if (!marker || marker.data.chatResult || (marker.data.jobId !== undefined && marker.data.jobId !== d.jobId)) return;
+  if (!marker || (marker.data.watching && isWaiting(d.status)) || marker.data.chatResult || (marker.data.jobId !== undefined && marker.data.jobId !== d.jobId)) return;
   await ctx.docs.delete(pk, marker.sk, { condition: { version: marker.version } }).catch((error) => {
     if (!(error instanceof ConditionFailedError)) throw error;
   });
@@ -288,16 +316,33 @@ export async function readRoutineRun(ctx: AppContext, routineId: string, runId: 
 }
 
 /**
- * The routine run an earlier attempt of a legacy `.r<N>` job already started, found by the dedupe
- * marker the routines module writes for its key (`dlv:<jobId>`), without starting one.
+ * The routine run this job already started, found by the dedupe marker the routines module
+ * commits with the run. Looking it up never starts another run.
  */
-export async function legacyRoutineRun(ctx: AppContext, routineId: string, jobId: string): Promise<RoutineRun | null> {
+export async function routineRunForJob(ctx: AppContext, routineId: string, jobId: string): Promise<RoutineRun | null> {
   const dedupeKey = "dlv:" + jobId;
   // The routines module keeps a key that is not storable as is under its digest.
   const raw = keys.routineDedupe(dedupeKey);
   const sk = KEY_PATTERN.test(raw) ? raw : keys.routineDedupe(`sha256:${createHash("sha256").update(dedupeKey).digest("hex")}`);
   const marker = await ctx.docs.get<{ runId: string }>(keys.routineRuns(routineId), sk);
   return marker ? readRoutineRun(ctx, routineId, marker.data.runId) : null;
+}
+
+/** A routine may have accepted the handoff just before the webhook worker disappeared. */
+export async function recoverRoutineHandoff(ctx: AppContext, observed: Delivery, endpoint: WebhookEndpoint) {
+  if (observed.target.type !== "routine" || observed.jobAttempt === 0) return false;
+  const { routineId } = observed.target;
+  const run = await routineRunForJob(ctx, routineId, observed.jobId);
+  if (!run) return false;
+  const routine = await ctx.docs.get<Routine>(keys.workspace, keys.routine(routineId));
+  const sameOwner = routine !== null && routine.data.createdBy === endpoint.createdBy;
+  const ref = { endpointId: observed.endpointId, deliveryId: observed.id };
+  await changeIfPresent(ctx, ref, d =>
+    d.jobId === observed.jobId && d.jobAttempt === observed.jobAttempt && d.status === observed.status && !d.routineRun
+      ? { ...d, status: "processing", routineRun: { routineId, runId: run.id, sameOwner } }
+      : null, next => [watchJob(next, ctx.now())]);
+  await reconcileRoutineDelivery(ctx, ref);
+  return true;
 }
 
 export type PausedBotRun = {
@@ -331,8 +376,35 @@ export async function parkDelivery(ctx: AppContext, ref: Reference, pending: Pau
         generation: pending.generation,
       },
     };
-  }, (next) => [pendingMarker(next, ctx.now())]);
+  }, (next) => [watchJob(next, ctx.now())]);
   return changed;
+}
+
+/** Finish the accounting for a runner that paused, including an answer or cancellation racing the park. */
+export async function recordBotPause(ctx: AppContext, d: Delivery, pending: PausedBotRun) {
+  const ref = { endpointId: d.endpointId, deliveryId: d.id };
+  await parkDelivery(ctx, ref, pending, current =>
+    current.jobId === d.jobId && current.jobAttempt === d.jobAttempt &&
+    (current.status === "processing" || current.status === "awaiting_approval") &&
+    (!current.botRun || current.botRun.conversationId === pending.conversationId));
+  await failEndedPause(ctx, ref);
+  await flushPendingResume(ctx, pending.conversationId);
+}
+
+/** Reconstruct a committed pause after losing the worker, including an answer received before parking. */
+export async function recoverBotPause(ctx: AppContext, d: Delivery) {
+  const conversationId = d.botRun?.conversationId ?? d.botConversationId;
+  if (!conversationId || d.status !== "processing") return false;
+  const state = (await getApprovalState(ctx, conversationId))?.data;
+  if (!state || state.status === "resolved" || state.expiresAt === undefined ||
+      state.backgroundRun?.kind !== "webhook" || state.backgroundRun.resourceId !== d.endpointId ||
+      state.backgroundRun.executionId !== d.id || state.generation <= (d.botResumeStartedGen ?? 0) ||
+      (d.botRun && isResumeJob(d.id, d.jobId, d.botRun) && state.generation <= d.botRun.generation)) return false;
+  await recordBotPause(ctx, d, {
+    conversationId, generation: state.generation, messageId: state.messageId,
+    requestedAt: state.requestedAt, expiresAt: state.expiresAt, pendingCount: state.kind === "human_takeover" ? 1 : state.calls.length,
+  });
+  return true;
 }
 
 /**
@@ -531,7 +603,7 @@ export async function sweepPending(
 ) {
   const graceMs = options.graceMs ?? 60_000;
   const limit = options.limit ?? 25;
-  const endpoints = await queryAll<{ id: string }>(ctx.docs, keys.workspace, { prefix: keys.hook("") });
+  const endpoints = await queryAll<WebhookEndpoint>(ctx.docs, keys.workspace, { prefix: keys.hook("") });
   let cursors = sweepCursors.get(ctx);
   if (!cursors) sweepCursors.set(ctx, cursors = new Map());
   const live = new Set(endpoints.map(({ data }) => data.id));
@@ -541,6 +613,10 @@ export async function sweepPending(
     const pk = keys.hookPartition(endpoint.id);
     const items = await pendingPage(ctx, endpoint.id, limit, cursors);
     for (const marker of items) {
+      if (marker.data.settle) {
+        await settleResume(ctx, endpoint.id, marker.data.settle);
+        continue;
+      }
       // Chat-result posts are idempotent via their per-delivery receipt, so do not hold them behind ingest's grace window.
       if (!marker.data.chatResult && marker.data.at > ctx.now() - graceMs) continue;
       const doc = await ctx.docs.get<Delivery>(pk, keys.delivery(marker.data.deliveryId));
@@ -592,32 +668,25 @@ export async function sweepPending(
         await ctx.services.approvals?.reconcileConversation(doc.data.botRun.conversationId);
         continue;
       }
-      if (doc.data.status === "retrying") {
+      if (doc.data.status === "processing" || doc.data.status === "retrying") {
         const queue = need(ctx, "queue");
         if (!await queue.get("webhooks", doc.data.jobId)) {
-          // An earlier version's replacement for a failed routine run: never queue it again (see `isLegacyRoutineRetryJob`).
-          // Not attempted yet (an attempted one is handled below), so it started no routine run.
-          if (doc.data.jobAttempt === 0 && isLegacyRoutineRetryJob(doc.data.id, doc.data.jobId)) {
-            const failed = await change(ctx, { endpointId: endpoint.id, deliveryId: doc.data.id }, (d) =>
-              d.jobId === doc.data.jobId && d.status === "retrying" && d.jobAttempt === 0
-                ? { ...d, status: "failed", error: legacyRoutineRetryError(d.error), result: { ok: false },
-                    processedAt: ctx.now(), nextAttemptAt: undefined }
-                : null);
-            if (failed.status === "failed") await clearPending(ctx, failed);
-            continue;
-          }
-          // An attempted job is durable during normal retries. If it disappeared,
-          // its attempt numbers and execution history cannot safely be reconstructed.
-          if (doc.data.jobAttempt > 0) {
-            const failed = await change(ctx, { endpointId: endpoint.id, deliveryId: doc.data.id }, (d) =>
-              d.jobId === doc.data.jobId && d.status === "retrying" && d.jobAttempt === doc.data.jobAttempt
-                ? { ...d, status: "failed", error: "The retry job is missing. Check the previous run before retrying.",
+          const observed = doc.data;
+          const ref = { endpointId: endpoint.id, deliveryId: observed.id };
+          if (await recoverBotPause(ctx, observed) || await recoverRoutineHandoff(ctx, observed, endpoint)) continue;
+          const legacy = isLegacyRoutineRetryJob(observed.id, observed.jobId) && observed.jobAttempt === 0;
+          if (observed.status === "processing" || observed.jobAttempt > 0 || legacy) {
+            // A missing attempted job cannot reproduce the old attempt numbers or prove the bot did not act.
+            const failed = await changeIfPresent(ctx, ref, d =>
+              d.jobId === observed.jobId && d.status === observed.status && d.jobAttempt === observed.jobAttempt && !d.routineRun
+                ? { ...d, status: "failed", error: legacy ? legacyRoutineRetryError(d.error) :
+                    "The webhook job is missing. Check the previous run before retrying.",
                     result: { ok: false }, processedAt: ctx.now(), nextAttemptAt: undefined }
                 : null);
-            if (failed.status === "failed" && failed.botRun) {
-              await settleResumingApproval(ctx, failed.botRun.conversationId, failed.botRun.generation);
+            if (failed?.jobId === observed.jobId && failed.status === "failed") {
+              if (failed.botRun && isResumeJob(failed.id, failed.jobId, failed.botRun)) await settleResume(ctx, endpoint.id, failed.botRun);
+              await clearPending(ctx, failed);
             }
-            await clearPending(ctx, doc.data);
             continue;
           }
           await queue.enqueue<Reference>("webhooks", { endpointId: endpoint.id, deliveryId: doc.data.id }, {
@@ -627,7 +696,7 @@ export async function sweepPending(
           });
           enqueued++;
         }
-        await clearPending(ctx, doc.data);
+        // Keep watching attempted jobs until completion, including after a routine handoff.
         continue;
       }
       if (doc.data.status !== "received") {
@@ -672,6 +741,17 @@ export async function sweepBodies(ctx: AppContext, endpointId?: string) {
       const doc = endpointId ? null : await ctx.docs.get<Delivery>(pk, sk);
       const gone = !doc || doc.data.status === "processed" || await ctx.docs.get(pk, "deleted");
       if (gone && await ctx.objects.delete(key)) removed++;
+      // Older workers removed the enqueue marker before claiming the job. Re-index those active
+      // deliveries during the existing body walk, without scanning the delivery history.
+      if (!gone && doc && (doc.data.status === "processing" || doc.data.status === "retrying")) {
+        const marker = watchJob(doc.data, ctx.now());
+        if (!await ctx.docs.get(pk, marker.sk)) {
+          await ctx.docs.transact(pk, [
+            { type: "check", sk: doc.sk, condition: { version: doc.version } },
+            { ...marker, condition: "absent" },
+          ]).catch(error => { if (!(error instanceof ConditionFailedError)) throw error; });
+        }
+      }
     }
     cursor = page.cursor;
   } while (cursor);

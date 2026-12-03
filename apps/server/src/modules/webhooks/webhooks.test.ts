@@ -105,3 +105,35 @@ it("starts again from the front when the markers after its saved cursor are gone
   expect(await sweepPending(ctx, { graceMs: 60_000 })).toBe(1);
   expect(await status(first)).toBe("processed");
 });
+
+it.each([["recorded", "missing"], ["accepted", "missing"], ["accepted", "exhausted"]])("follows a %s routine handoff when the webhook queue job is %s", async (source, jobState) => {
+  const { ctx, deliveries, finishSilently, status, pending } = await routineBacklog(1);
+  const d = deliveries[0]!;
+  if (source === "accepted") {
+    // The routine committed its dedupe marker and run. The webhook worker died before storing their link.
+    const { routineId, runId } = d.routineRun!;
+    await ctx.docs.put(keys.routineRuns(routineId), keys.routineDedupe("dlv:" + d.jobId), { runId });
+    await ctx.docs.put(keys.hookPartition(d.endpointId), keys.delivery(d.id), { ...d, routineRun: undefined });
+  }
+  const queuePk = keys.queue("webhooks");
+  if (jobState === "exhausted") {
+    const job = (await ctx.services.queue!.get("webhooks", d.jobId))!;
+    await ctx.docs.transact(queuePk, [
+      { type: "put", sk: keys.job(job.id), data: { ...job, status: "running", availableAt: ctx.now() } },
+      { type: "put", sk: keys.jobDue(ctx.now(), job.id), data: { id: job.id } },
+    ]);
+    await ctx.services.queue!.drain("webhooks");
+    expect((await ctx.services.queue!.get("webhooks", job.id))?.status).toBe("failed");
+  } else {
+    await ctx.docs.delete(queuePk, keys.job(d.jobId));
+  }
+  await sweepPending(ctx, { graceMs: 0 });
+  expect(await status(d)).toBe("processing");
+  expect(await pending()).toBe(1);
+
+  finishSilently(d);
+  await sweepPending(ctx, { graceMs: 0 });
+  expect(await status(d)).toBe("processed");
+  expect(await pending()).toBe(0);
+  expect(ctx.services.routines!.trigger).toHaveBeenCalledTimes(1);
+});
