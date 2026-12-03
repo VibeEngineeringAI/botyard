@@ -33,6 +33,21 @@ interface Options {
   now?: () => number;
 }
 
+function isInvalidPageToken(error: unknown): boolean {
+  if (status(error) !== 400 || !error || typeof error !== "object") return false;
+  const err = error as { message?: unknown; errors?: unknown };
+  if (typeof err.message === "string" && /page[-_ ]?token/i.test(err.message)) return true;
+  if (Array.isArray(err.errors)) {
+    for (const inner of err.errors) {
+      if (!inner || typeof inner !== "object") continue;
+      const item = inner as { location?: unknown; message?: unknown };
+      if (typeof item.location === "string" && /^page[-_]?token$/i.test(item.location)) return true;
+      if (typeof item.message === "string" && /page[-_ ]?token/i.test(item.message)) return true;
+    }
+  }
+  return false;
+}
+
 function downloadBody(stream: Readable) {
   async function* chunks(): AsyncGenerator<Uint8Array> {
     try {
@@ -232,6 +247,9 @@ export class GcsObjectStore implements ObjectStore {
       const next = nextPage?.pageToken;
       return next ? { items, cursor: encodeCursor(next) } : { items };
     } catch (error) {
+      if (pageToken && isInvalidPageToken(error)) {
+        throw new StorageError("invalid_cursor", "The Cloud Storage listing cursor is invalid or expired.", { cause: error });
+      }
       storageFailure("Cloud Storage listing", error);
     }
   }

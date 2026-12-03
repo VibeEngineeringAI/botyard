@@ -1,5 +1,6 @@
 import { Readable } from "node:stream";
-import { AnonymousCredential, BlobClient, BlockBlobClient } from "@azure/storage-blob";
+import { AnonymousCredential, BlobClient, BlockBlobClient, ContainerClient } from "@azure/storage-blob";
+import { encodeCursor } from "@botyard/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AzureBlobObjectStore } from "./blob.ts";
 
@@ -83,5 +84,60 @@ describe("ranged reads", () => {
     await expect(store.get("k", { range: { start: 10 } })).rejects.toMatchObject({ code: "azure_error" });
     expect(download).toHaveBeenCalledTimes(3);
     expect(getProperties).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("listing cursor error mapping", () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+  const store = new AzureBlobObjectStore({
+    accountUrl: "https://account.blob.core.windows.net", container: "test", credential: new AnonymousCredential(),
+  });
+  const cursor = encodeCursor("expired-marker");
+
+  function mockNextError(err: unknown) {
+    return vi.spyOn(ContainerClient.prototype, "listBlobsFlat").mockReturnValue({
+      byPage: () => ({
+        next: () => Promise.reject(err),
+      }),
+    } as unknown as ReturnType<ContainerClient["listBlobsFlat"]>);
+  }
+
+  it("maps Azure invalid marker errors to invalid_cursor", async () => {
+    for (const err of [
+      Object.assign(new Error("InvalidMarker"), { statusCode: 400, details: { errorCode: "InvalidMarker" } }),
+      Object.assign(new Error("The continuation token is out of range."), { statusCode: 400, details: { errorCode: "OutOfRangeInput" } }),
+      Object.assign(new Error("Value for one of the query parameters specified in the request URI is invalid."), {
+        statusCode: 400,
+        details: { errorCode: "InvalidQueryParameterValue", QueryParameterName: "marker" },
+      }),
+      Object.assign(new Error("Invalid marker value"), { statusCode: 400, code: "InvalidQueryParameterValue" }),
+    ]) {
+      mockNextError(err);
+      await expect(store.list("routines/", { cursor })).rejects.toMatchObject({ code: "invalid_cursor" });
+    }
+  });
+
+  it("keeps transient, throttled, auth, and unrelated 400 errors distinct from invalid_cursor", async () => {
+    mockNextError(Object.assign(new Error("ServerBusy"), { statusCode: 503, details: { errorCode: "ServerBusy" } }));
+    await expect(store.list("routines/", { cursor })).rejects.toMatchObject({ code: "azure_error" });
+
+    mockNextError(Object.assign(new Error("TooManyRequests"), { statusCode: 429 }));
+    await expect(store.list("routines/", { cursor })).rejects.toMatchObject({ code: "throttled" });
+
+    mockNextError(Object.assign(new Error("AuthorizationFailure"), { statusCode: 403 }));
+    await expect(store.list("routines/", { cursor })).rejects.toMatchObject({ code: "azure_error" });
+
+    mockNextError(Object.assign(new Error("Invalid prefix"), {
+      statusCode: 400,
+      details: { errorCode: "InvalidQueryParameterValue", QueryParameterName: "prefix" },
+    }));
+    await expect(store.list("routines/", { cursor })).rejects.toMatchObject({ code: "azure_error" });
+
+    // A generic 400 can describe another input, even when a cursor was sent.
+    mockNextError(Object.assign(new Error("Out of range"), { statusCode: 400, details: { errorCode: "OutOfRangeInput" } }));
+    await expect(store.list("routines/", { cursor })).rejects.toMatchObject({ code: "azure_error" });
+
+    mockNextError(Object.assign(new Error("Out of range"), { statusCode: 400, details: { errorCode: "OutOfRangeInput" } }));
+    await expect(store.list("routines/")).rejects.toMatchObject({ code: "azure_error" });
   });
 });

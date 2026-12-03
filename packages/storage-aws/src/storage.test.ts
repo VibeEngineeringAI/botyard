@@ -61,6 +61,59 @@ it("round-trips opaque S3 continuation tokens and rejects malformed cursors loca
   client.destroy();
 });
 
+it("maps S3 invalid continuation token errors to invalid_cursor without misclassifying transient or auth errors", async () => {
+  const client = new S3Client({});
+  const send = vi.fn();
+  vi.spyOn(client, "send").mockImplementation(send);
+  const store = new S3ObjectStore({ bucket: "objects", client });
+  const cursor = encodeCursor("expired-token");
+
+  // Positive provider invalid continuation-token signals map to invalid_cursor.
+  send.mockRejectedValueOnce({
+    name: "InvalidArgument",
+    ArgumentName: "continuation-token",
+    message: "The continuation token provided is incorrect",
+    $metadata: { httpStatusCode: 400 },
+  });
+  await expect(store.list("routines/", { cursor })).rejects.toMatchObject({ code: "invalid_cursor" });
+
+  send.mockRejectedValueOnce({
+    name: "InvalidArgument",
+    message: "The continuation token provided is incorrect",
+    $metadata: { httpStatusCode: 400 },
+  });
+  await expect(store.list("routines/", { cursor })).rejects.toMatchObject({ code: "invalid_cursor" });
+
+  send.mockRejectedValueOnce({
+    name: "InvalidContinuationToken",
+    message: "Expired token",
+    $metadata: { httpStatusCode: 400 },
+  });
+  await expect(store.list("routines/", { cursor })).rejects.toMatchObject({ code: "invalid_cursor" });
+
+  // Transient outages, auth/STS token errors, and unrelated 400s stay aws_error.
+  for (const err of [
+    { name: "ServiceUnavailable", message: "Slow down", $metadata: { httpStatusCode: 503 } },
+    { name: "AccessDenied", message: "Forbidden", $metadata: { httpStatusCode: 403 } },
+    { name: "InvalidToken", message: "The provided token is malformed or otherwise invalid", $metadata: { httpStatusCode: 400 } },
+    { name: "ExpiredToken", message: "The provided token has expired", $metadata: { httpStatusCode: 400 } },
+    { name: "InvalidArgument", ArgumentName: "encoding-type", message: "Invalid encoding type", $metadata: { httpStatusCode: 400 } },
+  ]) {
+    send.mockRejectedValueOnce(err);
+    await expect(store.list("routines/", { cursor })).rejects.toMatchObject({ code: "aws_error" });
+  }
+
+  // Without a cursor, even an InvalidContinuationToken-like error is not mapped to invalid_cursor.
+  send.mockRejectedValueOnce({
+    name: "InvalidArgument",
+    ArgumentName: "continuation-token",
+    message: "The continuation token provided is incorrect",
+    $metadata: { httpStatusCode: 400 },
+  });
+  await expect(store.list("routines/")).rejects.toMatchObject({ code: "aws_error" });
+  client.destroy();
+});
+
 it("maps HTTP preconditions and discards sensitive SDK messages", async () => {
   await expect(aws("write", () => Promise.reject({ $metadata: { httpStatusCode: 412 } }))).rejects.toBeInstanceOf(ConditionFailedError);
   await expect(aws("connect", () => Promise.reject(new Error("credential value")))).rejects.toMatchObject({

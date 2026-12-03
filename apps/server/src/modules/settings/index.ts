@@ -40,6 +40,7 @@ async function timed(run: () => Promise<void>): Promise<{ ok: boolean; message: 
 
 /** Events about one conversation: delivered only to people who take part in it. */
 const CONVERSATION_EVENTS = new Set<WorkspaceEvent["type"]>(["message.created", "message.updated", "conversation.changed", "bot.working", "checkpoint.created", "screen.changed"]);
+const READY_PROBE_CACHE_MS = 1_000;
 const ACCESS_CACHE_MS = 5_000;
 const ACCESS_CACHE_SCOPES = 5_000;
 
@@ -245,8 +246,15 @@ export function createSettingsModule(options: SettingsOptions = {}): ServerModul
     // readyTimeoutMs leaves it running rather than starting another against a store that is already stalled.
     // Only the ping itself settling clears it.
     let inflightPing: Promise<void> | undefined;
+    const unavailable = "The document store is not reachable.";
     let storeDown = false;
+    let checkedAt: number | undefined;
     const storeProblem = async (): Promise<string | undefined> => {
+      // Public probes share completed failures as well as successes, including under writer contention.
+      const now = ctx.now();
+      if (checkedAt !== undefined && now >= checkedAt && now - checkedAt < READY_PROBE_CACHE_MS) {
+        return storeDown ? unavailable : undefined;
+      }
       const ping = (inflightPing ??= Promise.resolve()
         .then(() => ctx.docs.ping())
         .finally(() => {
@@ -268,8 +276,9 @@ export function createSettingsModule(options: SettingsOptions = {}): ServerModul
         // The probe is public: the details go to the log, not the answer.
         if (!storeDown) ctx.log("server", "The document store did not answer the readiness check.", { error: error instanceof Error ? error.message : String(error) });
         storeDown = true;
-        return "The document store is not reachable.";
+        return unavailable;
       } finally {
+        checkedAt = ctx.now();
         clearTimeout(timer);
       }
     };

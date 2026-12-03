@@ -9,6 +9,7 @@ import {
 const live = "(expires_at IS NULL OR expires_at > ?)";
 const SWEEP_INTERVAL_MS = 60_000;
 const SWEEP_BATCH_LIMIT = 500;
+const WRITE_TIMEOUT_MS = 5000;
 
 function enableWal(db: DatabaseSync): void {
   // Competing lock upgrades during first open can bypass SQLite's busy handler.
@@ -46,7 +47,7 @@ export class SqliteDocumentStore implements DocumentStore {
     this.readOnly = options.readOnly === true;
     this.db = this.readOnly ? new DatabaseSync(options.path, { readOnly: true }) : new DatabaseSync(options.path);
     try {
-      this.db.exec("PRAGMA busy_timeout = 5000");
+      this.db.exec(`PRAGMA busy_timeout = ${WRITE_TIMEOUT_MS}`);
       if (this.readOnly) {
         this.db.exec(`
           PRAGMA temp_store = MEMORY;
@@ -65,6 +66,7 @@ export class SqliteDocumentStore implements DocumentStore {
             PRIMARY KEY (pk, sk)
           ) WITHOUT ROWID;
           CREATE INDEX IF NOT EXISTS documents_expiry ON documents(expires_at) WHERE expires_at IS NOT NULL;
+          CREATE TABLE IF NOT EXISTS write_probe (id INTEGER PRIMARY KEY CHECK (id = 1), bit INTEGER NOT NULL);
         `);
       }
     } catch (error) {
@@ -250,7 +252,18 @@ export class SqliteDocumentStore implements DocumentStore {
   }
 
   async ping(): Promise<void> {
-    this.prepare("SELECT 1").get();
+    if (this.readOnly) {
+      this.prepare("SELECT 1 FROM documents LIMIT 1").get();
+      return;
+    }
+    // Readiness runs on the HTTP event loop. Don't wait out the normal writer
+    // timeout if another process holds the lock. No call can interleave here.
+    this.db.exec("PRAGMA busy_timeout = 25");
+    try {
+      this.prepare("INSERT INTO write_probe VALUES (1, 0) ON CONFLICT(id) DO UPDATE SET bit = 1 - bit").run();
+    } finally {
+      this.db.exec(`PRAGMA busy_timeout = ${WRITE_TIMEOUT_MS}`);
+    }
   }
 
   async close(): Promise<void> {

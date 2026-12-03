@@ -1,5 +1,6 @@
 import { PassThrough, Readable } from "node:stream";
 import { File, Storage } from "@google-cloud/storage";
+import { encodeCursor } from "@botyard/core";
 import { expect, it, vi } from "vitest";
 import { GcsObjectStore } from "./gcs.ts";
 
@@ -114,4 +115,37 @@ it("reads a range the XML GET refuses against the object's metadata", async () =
     getMetadata.mockRejectedValueOnce(Object.assign(new Error("Not Found"), { code: 404 }));
     expect(await store.get("k", { range: { start: 10 } })).toBeNull();
   } finally { getMetadata.mockRestore(); }
+});
+
+it("maps GCS invalid pageToken errors to invalid_cursor without misclassifying transient or unrelated errors", async () => {
+  const storage = new Storage({ projectId: "test" });
+  const bucket = storage.bucket("test-bucket");
+  const getFiles = vi.fn();
+  Object.assign(bucket, { getFiles });
+  vi.spyOn(storage, "bucket").mockReturnValue(bucket);
+  const store = new GcsObjectStore({ storage, bucket: "test-bucket" });
+  const cursor = encodeCursor("expired-page-token");
+
+  getFiles.mockRejectedValueOnce(Object.assign(new Error("Invalid Value"), {
+    code: 400,
+    errors: [{ reason: "invalid", location: "pageToken", message: "Invalid Value" }],
+  }));
+  await expect(store.list("routines/", { cursor })).rejects.toMatchObject({ code: "invalid_cursor" });
+
+  getFiles.mockRejectedValueOnce(Object.assign(new Error("Invalid page token"), { code: 400 }));
+  await expect(store.list("routines/", { cursor })).rejects.toMatchObject({ code: "invalid_cursor" });
+
+  for (const err of [
+    Object.assign(new Error("Backend Error"), { code: 503 }),
+    Object.assign(new Error("Rate Limit Exceeded"), { code: 429 }),
+    Object.assign(new Error("Forbidden"), { code: 403 }),
+    Object.assign(new Error("Invalid bucket parameter"), { code: 400, errors: [{ reason: "invalid", location: "bucket" }] }),
+  ]) {
+    getFiles.mockRejectedValueOnce(err);
+    await expect(store.list("routines/", { cursor })).rejects.toMatchObject({ code: "storage_error" });
+  }
+
+  // Without a cursor, a 400 error is never mapped to invalid_cursor.
+  getFiles.mockRejectedValueOnce(Object.assign(new Error("Invalid page token"), { code: 400 }));
+  await expect(store.list("routines/")).rejects.toMatchObject({ code: "storage_error" });
 });

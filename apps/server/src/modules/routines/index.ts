@@ -7,6 +7,7 @@ import { queryAll, readJson, update } from "../../lib/http.ts";
 import { disableWebhooksOwnedBy } from "../webhooks/owners.ts";
 import { checkFrequency, describeCron, MIN_INTERVAL_MS, nextTime, schedule } from "./cron.ts";
 import { fingerprint, IDEMPOTENCY_TTL_MS, IdempotencyKey, idempotencyKeyOf, idempotencySk } from "./idempotency.ts";
+import { startPayloadSweeper } from "./retention.ts";
 import { createRuns, getRoutine, listActiveRuns, type StoredRun } from "./runs.ts";
 
 /**
@@ -361,8 +362,10 @@ const routines: ServerModule = {
     // When a person's account is deleted or disabled, their routines and webhooks stop running (admins can still see them).
     ctx.userDeletedHooks.push(async (userId) => void (await disableOwnedBy(ctx, userId)));
     const scheduler = createScheduler(ctx, runs);
+    const payloadSweeper = startPayloadSweeper(ctx);
     ctx.onShutdown(async () => {
       await scheduler.stop();
+      await payloadSweeper.stop();
       await runs.stop();
     }, "drain");
 

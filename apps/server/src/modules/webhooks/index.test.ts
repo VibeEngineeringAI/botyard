@@ -10,6 +10,7 @@ import {
 import { afterEach, expect, it, vi } from "vitest";
 import { MemoryDocumentStore, type DocumentStore } from "@botyard/core";
 import { createTestApp } from "../../app.ts";
+import { HttpError } from "../../context.ts";
 import queueModule from "../queue/index.ts";
 import { SERVICE_VIEWER } from "../../lib/auth.ts";
 import { findDirect, findOrCreateDirect, recentMessages, tryLock } from "../chat/store.ts";
@@ -275,7 +276,10 @@ it.each(["object", "enqueue"])("repairs a crash during %s using the first reques
 it("records retries, terminal failure and manual redelivery with a fresh job", async () => {
   const { create, send, delivery, drain, api, run, advance, ctx } = await setup();
   const e = await create({ maxAttempts: 2 });
-  run.mockRejectedValueOnce(Error("Try later")).mockRejectedValueOnce(Error("Still unavailable"));
+  // Refusals before the bot's turn starts: only these are retried automatically (see execution-fence.test.ts).
+  run
+    .mockRejectedValueOnce(new HttpError(429, "budget_exceeded", "Try later"))
+    .mockRejectedValueOnce(new HttpError(429, "budget_exceeded", "Still unavailable"));
   const { deliveryId: id } = await (await send(e.id)).json() as WebhookAck;
   await drain();
   const retrying = await delivery(e.id, id);
@@ -813,24 +817,15 @@ it("frees the webhook worker slot immediately for routine targets and reconciles
     });
   });
 
-  // Also test sweepPending reconciliation when an event was missed and the routine failed -> retries & succeeds.
+  // Missing a completion event must not start a fresh routine after a failure.
   const missedAck = await (await send(routineHook.id, '{"id":"missed"}')).json() as WebhookAck;
   expect(await drain()).toBe(1);
   const secondRun = [...runs.values()].at(-1)!;
   runs.set(secondRun.dedupeKey, { ...secondRun, status: "failed", error: "transient", finishedAt: ctx.now() });
   advance(61_000);
   expect(await sweepPending(ctx, { graceMs: 60_000 })).toBe(1);
-  expect(await delivery(routineHook.id, missedAck.deliveryId)).toMatchObject({ status: "retrying", attempts: 1 });
+  expect(await delivery(routineHook.id, missedAck.deliveryId)).toMatchObject({ status: "failed", attempts: 1 });
   advance(5000);
-  expect(await drain()).toBe(1);
-  const retryRun = [...runs.values()].at(-1)!;
-  runs.set(retryRun.dedupeKey, { ...retryRun, status: "succeeded", finishedAt: ctx.now() });
-  ctx.events.publish({ type: "routine.run", routineId: "r_async", runId: retryRun.id, status: "succeeded" });
-  await vi.waitFor(async () => {
-    expect(await delivery(routineHook.id, missedAck.deliveryId)).toMatchObject({
-      status: "processed",
-      attempts: 2,
-      result: { ok: true, runId: retryRun.id },
-    });
-  });
+  expect(await drain()).toBe(0);
+  expect(runs.size).toBe(2);
 });

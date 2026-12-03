@@ -1,11 +1,14 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { MemoryDocumentStore, keys, type BotRunRequest, type Job, type JobQueue, type ProcessOptions, type Routine, type RoutineRun, type WorkspaceEvent } from "@botyard/core";
+import { ConditionFailedError, MemoryDocumentStore, keys, type BotRunRequest, type Job, type JobQueue, type ProcessOptions, type Routine, type RoutineRun, type WorkspaceEvent } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
+import { HttpError } from "../../context.ts";
+import { TurnInProgressError } from "../chat/store.ts";
 import routines from "./index.ts";
+import { ADMIT_MAX_ATTEMPTS } from "./runs.ts";
 import { shelveBot, unshelveBot } from "../bots/retire.ts";
 
 function fakeQueue(jobs = new Map<string, Job>()) {
-  let handler: (job: Job) => Promise<void>;
+  let handler: (job: Job, context?: { signal: AbortSignal }) => Promise<void>;
   let options: ProcessOptions | undefined;
   const queue: JobQueue = {
     async enqueue(queue, payload, opts) {
@@ -39,7 +42,9 @@ function fakeQueue(jobs = new Map<string, Job>()) {
       return count;
     },
   };
-  return { jobs, queue, replay: (id: string) => handler(jobs.get(id)!) };
+  return { jobs, queue,
+    fail: (id: string) => options?.onFailed?.(jobs.get(id)!, new Error("Lease exhausted")),
+    replay: (id: string, signal?: AbortSignal) => handler(jobs.get(id)!, signal ? { signal } : undefined) };
 }
 
 let now = 0;
@@ -154,6 +159,82 @@ it("deduplicates concurrent requests, expands the first payload, publishes trans
   }
 });
 
+it("admits simultaneous distinct webhook deliveries for the same routine", async () => {
+  const f = await fixture();
+  const { id } = await f.create();
+  const requests = ["first", "second", "third"].map(dedupeKey => ({ trigger: "webhook" as const, dedupeKey }));
+  const results = await Promise.all(requests.map(request => f.service.trigger(id, request)));
+  expect(results.every(result => result.created)).toBe(true);
+  expect(f.jobs.size).toBe(requests.length);
+  await f.queue.drain("routines");
+  expect(f.runner).toHaveBeenCalledTimes(requests.length);
+});
+
+it("keeps an approved webhook routine eligible for resume after contention", async () => {
+  const f = await fixture();
+  const { id } = await f.create();
+  const { run } = await f.service.trigger(id, { trigger: "webhook", dedupeKey: "resume-contention" });
+  const resume = { generation: 1, conversationId: "conv", messageId: "msg" };
+  const pk = keys.routineRuns(id);
+  const sk = keys.routineRun(run.id);
+  const stored = (await f.docs.get<Record<string, unknown>>(pk, sk))!;
+  await f.docs.put(pk, sk, { ...stored.data, status: "awaiting_approval", approval: resume });
+  const conflict = vi.spyOn(f.docs, "put").mockRejectedValue(new ConditionFailedError());
+  expect(await f.service.resumeRun!(id, run.id, resume)).toBe("retry");
+  conflict.mockRestore();
+  expect(await f.service.resumeRun!(id, run.id, resume)).toBe("dispatched");
+  expect(f.jobs.has(run.id + ".resume.1")).toBe(true);
+});
+
+it("an exhausted older job cannot fail a parked run or its queued replacement", async () => {
+  const f = await fixture();
+  const { id } = await f.create();
+  const { run } = await f.service.trigger(id, { trigger: "webhook", dedupeKey: "stale-job" });
+  const pk = keys.routineRuns(id);
+  const sk = keys.routineRun(run.id);
+  const stored = (await f.docs.get<Record<string, unknown>>(pk, sk))!;
+  for (const next of [
+    { status: "awaiting_approval", currentJobId: run.id },
+    { status: "queued", currentJobId: run.id + ".resume.1" },
+  ]) {
+    await f.docs.put(pk, sk, { ...stored.data, ...next });
+    await f.fail(run.id);
+    expect((await f.docs.get(pk, sk))?.data).toMatchObject(next);
+  }
+});
+
+it("reclaims a saved webhook resume answer without running the bot again", async () => {
+  const f = await fixture();
+  const { id } = await f.create();
+  const { run } = await f.service.trigger(id, { trigger: "webhook", dedupeKey: "saved-resume" });
+  const pk = keys.routineRuns(id);
+  const sk = keys.routineRun(run.id);
+  const stored = (await f.docs.get<Record<string, unknown>>(pk, sk))!;
+  const job = f.jobs.get(run.id)!;
+  const jobId = run.id + ".resume.1";
+  const resume = { generation: 1, conversationId: "conv", messageId: "msg" };
+  f.jobs.set(jobId, { ...job, id: jobId, payload: { ...(job.payload as object), resume } });
+  await f.docs.put(pk, sk, { ...stored.data, status: "running", resumeStartedGen: 1, lastGeneration: 1, currentJobId: jobId });
+  const key = `routines/${id}/${run.id}/answer.json`;
+  await f.ctx.objects.put(key, Buffer.from(JSON.stringify({ conversationId: "conv", resultPreview: "Sent", finishedAt: now })));
+  await f.replay(jobId);
+  expect(f.runner).not.toHaveBeenCalled();
+  expect(await f.service.getRun!(id, run.id)).toMatchObject({ status: "succeeded", resultPreview: "Sent" });
+  expect(await f.ctx.objects.head(key)).toBeNull();
+});
+
+it("never repeats a webhook routine after its bot may have acted", async () => {
+  const f = await fixture();
+  const { id } = await f.create();
+  const { run } = await f.service.trigger(id, { trigger: "webhook", dedupeKey: "side-effect" });
+  let effects = 0;
+  f.runner.mockImplementation(async () => { effects++; throw new Error("Lost the answer after the action"); });
+  await f.queue.drain("routines");
+  await f.replay(run.id);
+  expect(effects).toBe(1);
+  expect(await f.service.waitFor(id, run.id)).toMatchObject({ status: "failed" });
+});
+
 it("keeps large webhook payloads in object storage and executes them on retry", async () => {
   const f = await fixture();
   const { id } = await f.create();
@@ -162,7 +243,7 @@ it("keeps large webhook payloads in object storage and executes them on retry", 
   const object = await f.ctx.objects.get(`routines/${id}/${run.id}/payload.json`);
   expect(JSON.parse(new TextDecoder().decode(await object!.bytes()))).toEqual(payload);
   expect(JSON.stringify(f.jobs.get(run.id)!.payload)).not.toContain("AAAA");
-  f.runner.mockRejectedValueOnce(new Error("Busy"));
+  f.runner.mockRejectedValueOnce(new TurnInProgressError());
   await f.queue.drain("routines");
   expect(f.jobs.get(run.id)?.status).toBe("queued");
   await f.queue.drain("routines");
@@ -389,4 +470,176 @@ it("drops the archive's pause when a paused routine moves to another bot, so res
   await f.docs.put(keys.workspace, keys.bot("bot"), { id: "bot", name: "Atlas" });
   await unshelveBot(f.ctx, "bot");
   expect(await (await f.req("GET", "/" + kept.id)).json()).toMatchObject({ enabled: true, nextRunAt: 180_000 });
+});
+
+it("bounds admission contention with backoff without false 404s or losing reservations", async () => {
+  const f = await fixture();
+  const { id } = await f.create();
+  const pk = keys.routineRuns(id);
+  const origTransact = f.docs.transact.bind(f.docs);
+  let admitAttempts = 0;
+  const transactSpy = vi.spyOn(f.docs, "transact").mockImplementation(async (txPk, ops) => {
+    // Allow reservation creation, then fail every admission transaction with contention.
+    if (txPk === pk && ops.some((op) => op.type === "put" && op.sk === keys.routineActive)) {
+      admitAttempts++;
+      throw new ConditionFailedError("active list contended");
+    }
+    return origTransact(txPk, ops);
+  });
+
+  await expect(f.service.trigger(id, { trigger: "webhook", dedupeKey: "contended-admit" })).rejects.toBeInstanceOf(ConditionFailedError);
+  expect(admitAttempts).toBe(ADMIT_MAX_ATTEMPTS);
+
+  // The pending reservation and its queue job remain durable (not lost or turned into a 404).
+  const pending = (await f.docs.query(pk, { prefix: "pending#" })).items;
+  expect(pending).toHaveLength(1);
+  const runId = (pending[0]!.data as { id: string }).id;
+  expect(f.jobs.has(runId)).toBe(true);
+
+  // onFailed must rethrow contention (not swallow a false 404) so the queue keeps retrying it.
+  admitAttempts = 0;
+  await expect(f.fail(runId)).rejects.toBeInstanceOf(ConditionFailedError);
+  expect(admitAttempts).toBe(ADMIT_MAX_ATTEMPTS);
+  expect((await f.docs.query(pk, { prefix: "pending#" })).items).toHaveLength(1);
+
+  // Once contention clears, a retry or onFailed commits the reservation cleanly without losing it.
+  transactSpy.mockRestore();
+  const admitted = await f.service.trigger(id, { trigger: "webhook", dedupeKey: "contended-admit" });
+  expect(admitted.run.id).toBe(runId);
+  expect(admitted.created).toBe(false);
+  expect((await f.docs.query(pk, { prefix: "pending#" })).items).toHaveLength(0);
+  await f.queue.drain("routines");
+  expect((await f.service.waitFor(id, runId)).status).toBe("succeeded");
+});
+
+it("recovers cleanly when another worker admits a reservation on the final contention attempt", async () => {
+  const f = await fixture();
+  const { id } = await f.create();
+  const pk = keys.routineRuns(id);
+  const origTransact = f.docs.transact.bind(f.docs);
+  let admitAttempts = 0;
+  vi.spyOn(f.docs, "transact").mockImplementation(async (txPk, ops) => {
+    if (txPk === pk && ops.some((op) => op.type === "put" && op.sk === keys.routineActive)) {
+      admitAttempts++;
+      if (admitAttempts === ADMIT_MAX_ATTEMPTS) {
+        // Simulate another worker committing the reservation right before our final attempt fails.
+        await origTransact(txPk, ops);
+      }
+      throw new ConditionFailedError("contended");
+    }
+    return origTransact(txPk, ops);
+  });
+
+  const result = await f.service.trigger(id, { trigger: "webhook", dedupeKey: "final-attempt-win" });
+  expect(admitAttempts).toBe(ADMIT_MAX_ATTEMPTS);
+  expect(result.created).toBe(true);
+  expect(await f.service.getRun!(id, result.run.id)).toMatchObject({ id: result.run.id, status: "queued" });
+});
+
+it("aborts contended admission promptly on worker signal or shutdown without losing the reservation", async () => {
+  const f = await fixture();
+  const { id } = await f.create();
+  const pk = keys.routineRuns(id);
+  const origTransact = f.docs.transact.bind(f.docs);
+  let reservationJobId = "";
+  let firstConflict: (() => void) | undefined;
+  const hitConflict = new Promise<void>((resolve) => { firstConflict = resolve; });
+
+  // Reserve the run first while failing admission once via fake enqueue interception.
+  let failAdmit = true;
+  const transactSpy = vi.spyOn(f.docs, "transact").mockImplementation(async (txPk, ops) => {
+    if (failAdmit && txPk === pk && ops.some((op) => op.type === "put" && op.sk === keys.routineActive)) {
+      firstConflict?.();
+      firstConflict = undefined;
+      throw new ConditionFailedError("contended");
+    }
+    return origTransact(txPk, ops);
+  });
+
+  // Trigger in background with a job abort test: first seed the reservation and job directly via submit failing on shutdown.
+  const pendingSubmit = f.service.trigger(id, { trigger: "webhook", dedupeKey: "shutdown-admit" });
+  await hitConflict;
+  const pendingDocs = (await f.docs.query(pk, { prefix: "pending#" })).items;
+  expect(pendingDocs).toHaveLength(1);
+  reservationJobId = (pendingDocs[0]!.data as { id: string }).id;
+
+  // Aborting a worker's signal during contended admission aborts promptly without returning 404 or deleting pending#.
+  const jobAbort = new AbortController();
+  const workerRun = f.replay(reservationJobId, jobAbort.signal);
+  jobAbort.abort(new Error("Worker stopping."));
+  await expect(workerRun).rejects.toThrow("Worker stopping.");
+  expect((await f.docs.query(pk, { prefix: "pending#" })).items).toHaveLength(1);
+
+  // Closing the server aborts ctx.shutdownSignal so submit's contended admit stops with 503 shutting_down, not 404.
+  const closePromise = f.close();
+  await expect(pendingSubmit).rejects.toMatchObject({ status: 503, code: "shutting_down" });
+  await closePromise;
+  transactSpy.mockRestore();
+  expect((await f.docs.query(pk, { prefix: "pending#" })).items).toHaveLength(1);
+});
+
+it.each(["schedule", "manual"] as const)("retries a %s approval resume after a proven pre-turn refusal instead of failing unknown", async (trigger) => {
+  const f = await fixture();
+  const { id } = await f.create(
+    trigger === "schedule"
+      ? { trigger: { type: "schedule", cron: "0 9 * * *" } }
+      : { trigger: { type: "manual" } },
+  );
+  const { run } = await f.service.trigger(id, { trigger, dedupeKey: `resume-preturn-${trigger}` });
+  const pk = keys.routineRuns(id);
+  const sk = keys.routineRun(run.id);
+  const stored = (await f.docs.get<Record<string, unknown>>(pk, sk))!;
+  const resume = { generation: 1, conversationId: "conv-1", messageId: "msg-1" };
+  await f.docs.put(pk, sk, {
+    ...stored.data,
+    status: "awaiting_approval",
+    conversationId: resume.conversationId,
+    approval: { ...resume, requestedAt: now, expiresAt: now + 60_000, pendingCount: 1 },
+  });
+
+  expect(await f.service.resumeRun!(id, run.id, resume)).toBe("dispatched");
+  f.runner
+    .mockRejectedValueOnce(trigger === "schedule" ? new TurnInProgressError() : new HttpError(429, "budget_exceeded", "Budget reached"))
+    .mockResolvedValueOnce({ conversationId: "conv-1", messageId: "msg-2", text: "Resumed cleanly" });
+
+  // Attempt 1 hits a proven pre-turn refusal: run returns to queued with resumeStartedGen cleared.
+  await f.queue.drain("routines");
+  const afterRefusal = (await f.docs.get<Record<string, unknown>>(pk, sk))!.data;
+  expect(afterRefusal).toMatchObject({ status: "queued" });
+  expect(afterRefusal.resumeStartedGen).toBeUndefined();
+
+  // Attempt 2 executes the resume cleanly and succeeds.
+  await f.queue.drain("routines");
+  expect(f.runner).toHaveBeenCalledTimes(2);
+  expect(await f.service.waitFor(id, run.id)).toMatchObject({ status: "succeeded", resultPreview: "Resumed cleanly" });
+});
+
+it("still fails a scheduled approval resume closed on retry after a mid-turn error", async () => {
+  const f = await fixture();
+  const { id } = await f.create({ trigger: { type: "schedule", cron: "0 9 * * *" } });
+  const { run } = await f.service.trigger(id, { trigger: "schedule", dedupeKey: "resume-midturn" });
+  const pk = keys.routineRuns(id);
+  const sk = keys.routineRun(run.id);
+  const stored = (await f.docs.get<Record<string, unknown>>(pk, sk))!;
+  const resume = { generation: 1, conversationId: "conv-2", messageId: "msg-2" };
+  await f.docs.put(pk, sk, {
+    ...stored.data,
+    status: "awaiting_approval",
+    conversationId: resume.conversationId,
+    approval: { ...resume, requestedAt: now, expiresAt: now + 60_000, pendingCount: 1 },
+  });
+
+  expect(await f.service.resumeRun!(id, run.id, resume)).toBe("dispatched");
+  f.runner.mockRejectedValueOnce(new Error("Upstream model disconnected mid-turn"));
+
+  // Attempt 1 fails mid-turn: resumeStartedGen stays set so attempt 2 refuses to replay the approved turn.
+  await f.queue.drain("routines");
+  expect((await f.docs.get<Record<string, unknown>>(pk, sk))?.data).toMatchObject({ status: "queued", resumeStartedGen: 1 });
+
+  await f.queue.drain("routines");
+  expect(f.runner).toHaveBeenCalledTimes(1);
+  expect(await f.service.waitFor(id, run.id)).toMatchObject({
+    status: "failed",
+    error: "The previous resumed routine run has an unknown outcome.",
+  });
 });
