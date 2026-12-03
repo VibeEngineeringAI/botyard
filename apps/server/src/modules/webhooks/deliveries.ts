@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   ConditionFailedError, KEY_PATTERN, RoutineRun, StorageError, keys,
   type Doc, type TransactOp, type WebhookDelivery, type WebhookTarget,
@@ -5,6 +6,7 @@ import {
 import { type AppContext, need, notFound } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
 
+import { CANCEL_DENIAL, EXPIRY_DENIAL, getApprovalState, settleResumingApproval } from "../chat/approvals.ts";
 import { postChatResult, type ChatResult, type PostChatResult } from "./chat-result.ts";
 
 export type PendingRoutineRun = {
@@ -21,6 +23,17 @@ export type Delivery = WebhookDelivery & {
   botStarted?: boolean;
   /** Generation of the latest resumed bot execution attempt, guarding against unknown-outcome replay. */
   botResumeStartedGen?: number;
+  /**
+   * The resumed generation a current worker last claimed. Earlier versions lowered
+   * `botResumeStartedGen` after errors that could come from inside the turn, so a retried resume
+   * job trusts that fence only when this shows the previous attempt was made by this version.
+   */
+  botResumeClaimedGen?: number;
+  /**
+   * The paused bot run this delivery follows. After a manual retry only the worker that owns the
+   * current job binds it to a conversation (see `parkDelivery`), so a late pause, answer or failure
+   * from the conversation of an earlier attempt cannot take the delivery over.
+   */
   botRun?: { conversationId: string; messageId: string; generation: number };
   routineRun?: PendingRoutineRun;
   /** Failure tags (see retry.ts) a manual retry started from, newest last. */
@@ -32,6 +45,34 @@ export type Reference = {
   resume?: { generation: number; conversationId: string; messageId: string };
 };
 export const retention = 30 * 86_400_000;
+
+type PausedRun = { conversationId: string; generation: number };
+
+/**
+ * The queue job that resumes a paused bot run. Generations count per conversation, and a manual
+ * retry starts a new conversation whose generations begin again at 1, so the id names both: an
+ * id with the generation alone would match the earlier conversation's finished job, which the
+ * queue keeps, and the resume would never be queued.
+ */
+export const resumeJobId = (deliveryId: string, run: PausedRun) => `${deliveryId}.resume.${run.conversationId}.${run.generation}`;
+
+/** Whether `jobId` resumes `run`, counting the generation-only id that jobs queued before the change still carry. */
+export const isResumeJob = (deliveryId: string, jobId: string, run: PausedRun) =>
+  jobId === resumeJobId(deliveryId, run) || jobId === `${deliveryId}.resume.${run.generation}`;
+
+/**
+ * Earlier versions answered a routine run's failure by queueing `<deliveryId>.r<attempts>`, a job
+ * that triggered a fresh routine run. A failed routine may already have acted, so such a job now
+ * only picks up a run an earlier attempt of it started, and never starts one.
+ */
+export const isLegacyRoutineRetryJob = (deliveryId: string, jobId: string) =>
+  jobId.startsWith(deliveryId + ".r") && /^\d+$/.test(jobId.slice(deliveryId.length + 2));
+export const legacyRoutineRetryError = (routineError = "The routine did not finish successfully.") =>
+  `${routineError} It was not retried automatically because the routine may already have acted.`.slice(0, 2000);
+
+/** Whether a person retried this delivery by hand: its runs may then span several conversations. */
+export const wasRetried = (d: Pick<Delivery, "retriedFrom">) => (d.retriedFrom?.length ?? 0) > 0;
+
 const MAX_CHANGE_ATTEMPTS = 25;
 
 export const backoff = (attempt: number) =>
@@ -239,6 +280,91 @@ export async function clearPending(ctx: AppContext, d: Pick<Delivery, "endpointI
   });
 }
 
+export async function readRoutineRun(ctx: AppContext, routineId: string, runId: string): Promise<RoutineRun | null> {
+  const routines = ctx.services.routines;
+  if (routines?.getRun) return routines.getRun(routineId, runId);
+  const runDoc = await ctx.docs.get<RoutineRun>(keys.routineRuns(routineId), keys.routineRun(runId));
+  return runDoc ? RoutineRun.parse(runDoc.data) : null;
+}
+
+/**
+ * The routine run an earlier attempt of a legacy `.r<N>` job already started, found by the dedupe
+ * marker the routines module writes for its key (`dlv:<jobId>`), without starting one.
+ */
+export async function legacyRoutineRun(ctx: AppContext, routineId: string, jobId: string): Promise<RoutineRun | null> {
+  const dedupeKey = "dlv:" + jobId;
+  // The routines module keeps a key that is not storable as is under its digest.
+  const raw = keys.routineDedupe(dedupeKey);
+  const sk = KEY_PATTERN.test(raw) ? raw : keys.routineDedupe(`sha256:${createHash("sha256").update(dedupeKey).digest("hex")}`);
+  const marker = await ctx.docs.get<{ runId: string }>(keys.routineRuns(routineId), sk);
+  return marker ? readRoutineRun(ctx, routineId, marker.data.runId) : null;
+}
+
+export type PausedBotRun = {
+  generation: number; conversationId: string; messageId: string; requestedAt: number; expiresAt: number; pendingCount: number;
+};
+
+/**
+ * Parks the delivery at `pending`. `accept` decides who may: the approvals projection, or the worker
+ * that owns the job whose run paused. Never reparks a generation the delivery already accepted or
+ * started resuming. Returns whether the delivery changed.
+ */
+export async function parkDelivery(ctx: AppContext, ref: Reference, pending: PausedBotRun, accept: (d: Delivery) => boolean) {
+  let changed = false;
+  await changeIfPresent(ctx, ref, (d) => {
+    changed = false;
+    if (d.status === "processed" || d.status === "failed" || !accept(d)) return null;
+    const gen = d.botRun?.generation ?? d.approval?.generation ?? 0;
+    if (gen > pending.generation) return null;
+    if (isResumeJob(d.id, d.jobId, pending) || (d.botResumeStartedGen ?? 0) >= pending.generation) return null;
+    changed = true;
+    return {
+      ...d,
+      status: "awaiting_approval",
+      botRun: { conversationId: pending.conversationId, messageId: pending.messageId, generation: pending.generation },
+      approval: {
+        conversationId: pending.conversationId,
+        messageId: pending.messageId,
+        requestedAt: pending.requestedAt,
+        expiresAt: pending.expiresAt,
+        pendingCount: pending.pendingCount,
+        generation: pending.generation,
+      },
+    };
+  }, (next) => [pendingMarker(next, ctx.now())]);
+  return changed;
+}
+
+/**
+ * Fails a parked delivery whose bound conversation's authoritative approval state says that very
+ * pause expired or was cancelled. It covers a failure that arrived before the delivery parked
+ * (the failure callback found nothing to fail), and stands in for the failure callback's own
+ * generation, which names no conversation. Returns whether the delivery failed.
+ */
+export async function failEndedPause(ctx: AppContext, ref: Reference): Promise<boolean> {
+  const doc = await ctx.docs.get<Delivery>(keys.hookPartition(ref.endpointId), keys.delivery(ref.deliveryId));
+  const bound = doc?.data.status === "awaiting_approval" ? doc.data.botRun : undefined;
+  if (!bound) return false;
+  const state = (await getApprovalState(ctx, bound.conversationId))?.data;
+  if (!state || state.generation !== bound.generation || (state.status !== "expired" && state.status !== "cancelled")) return false;
+  const error = state.failOutbox?.generation === bound.generation
+    ? state.failOutbox.error
+    : state.status === "expired" ? EXPIRY_DENIAL : CANCEL_DENIAL;
+  let failed = false;
+  const updated = await changeIfPresent(ctx, ref, (d) => {
+    failed = false;
+    if (d.status !== "awaiting_approval" || d.botRun?.conversationId !== bound.conversationId || d.botRun.generation !== bound.generation) {
+      return null;
+    }
+    failed = true;
+    return {
+      ...d, status: "failed", error: error.slice(0, 2000), processedAt: ctx.now(), result: { ok: false }, approval: undefined, botRun: undefined,
+    };
+  });
+  if (updated && failed) await clearPending(ctx, updated);
+  return failed;
+}
+
 /**
  * Reconciles a routine-targeted delivery that handed off execution to the
  * routines queue. Returns true if the delivery transitioned out of processing.
@@ -253,14 +379,7 @@ export async function reconcileRoutineDelivery(ctx: AppContext, ref: Reference):
     return false;
   }
   const { routineId, runId, sameOwner } = current.routineRun;
-  let run: RoutineRun | null = null;
-  const routines = ctx.services.routines;
-  if (routines?.getRun) {
-    run = await routines.getRun(routineId, runId);
-  } else {
-    const runDoc = await ctx.docs.get<RoutineRun>(keys.routineRuns(routineId), keys.routineRun(runId));
-    run = runDoc ? RoutineRun.parse(runDoc.data) : null;
-  }
+  const run = await readRoutineRun(ctx, routineId, runId);
   if (run && run.status === "awaiting_approval" && run.approval) {
     const nextApproval = {
       ...(sameOwner && run.conversationId ? { conversationId: run.conversationId } : {}),
@@ -311,61 +430,26 @@ export async function reconcileRoutineDelivery(ctx: AppContext, ref: Reference):
   const message = !run
     ? "The routine run could not be found."
     : ((sameOwner && run.error) || "The routine did not finish successfully.").slice(0, 2000);
-  let scheduledRetry: { jobId: string; delayMs: number; remainingAttempts: number } | undefined;
-  const updated = await change(ctx, ref, (d) => {
-    if ((d.status !== "processing" && d.status !== "awaiting_approval") || d.routineRun?.runId !== runId) return null;
-    const failed = d.status === "awaiting_approval" || d.attempts >= d.maxAttempts;
-    if (failed) {
-      scheduledRetry = undefined;
-      return {
-        ...d,
-        status: "failed",
-        error: message,
-        nextAttemptAt: undefined,
-        processedAt: ctx.now(),
-        result: { ok: false },
-        approval: undefined,
-        routineRun: undefined,
-      };
-    }
-    const delayMs = backoff(d.attempts);
-    const nextJobId = `${d.id}.r${d.attempts}`;
-    scheduledRetry = {
-      jobId: nextJobId,
-      delayMs,
-      remainingAttempts: Math.max(1, d.maxAttempts - d.attempts),
-    };
-    return {
-      ...d,
-      status: "retrying",
-      error: message,
-      nextAttemptAt: ctx.now() + delayMs,
-      jobId: nextJobId,
-      jobAttempt: 0,
-      approval: undefined,
-      routineRun: undefined,
-    };
-  });
-  if (updated.status === "failed") {
-    await clearPending(ctx, updated);
-    return true;
-  }
-  if (scheduledRetry) {
-    const retry = scheduledRetry;
-    await need(ctx, "queue").enqueue<Reference>("webhooks", ref, {
-      id: retry.jobId,
-      delayMs: retry.delayMs,
-      maxAttempts: retry.remainingAttempts,
-    });
-    await clearPending(ctx, updated);
-    return true;
-  }
-  return false;
+  // The routine may have acted before its final failure. A new routine run needs an explicit retry.
+  const updated = await change(ctx, ref, (d) =>
+    (d.status === "processing" || d.status === "awaiting_approval") && d.routineRun?.runId === runId
+      ? { ...d, status: "failed", error: message, nextAttemptAt: undefined, processedAt: ctx.now(),
+          result: { ok: false }, approval: undefined, routineRun: undefined }
+      : null);
+  if (updated.status !== "failed") return false;
+  await clearPending(ctx, updated);
+  return true;
 }
 
 export async function enqueueDelivery(ctx: AppContext, d: Delivery, replay?: { body: Buffer; digest: string }) {
   const queue = need(ctx, "queue");
   if (await queue.get("webhooks", d.jobId)) {
+    await clearPending(ctx, d);
+    return;
+  }
+  if (d.botRun && isResumeJob(d.id, d.jobId, d.botRun)) {
+    await queue.enqueue<Reference>("webhooks", { endpointId: d.endpointId, deliveryId: d.id, resume: d.botRun },
+      { id: d.jobId, maxAttempts: 2 });
     await clearPending(ctx, d);
     return;
   }
@@ -483,11 +567,12 @@ export async function sweepPending(
         continue;
       }
       if (doc.data.status === "awaiting_approval" && doc.data.botRun) {
-        const approvalState = await ctx.docs.get(keys.messages(doc.data.botRun.conversationId), keys.approvalState);
+        const bound = doc.data.botRun;
+        const approvalState = await ctx.docs.get(keys.messages(bound.conversationId), keys.approvalState);
         if (!approvalState) {
           // Conversation/approval state was deleted; fail the delivery so `hookParked` decrements cleanly.
           const failed = await changeIfPresent(ctx, { endpointId: endpoint.id, deliveryId: doc.data.id }, (d) =>
-            d.status === "awaiting_approval"
+            d.status === "awaiting_approval" && d.botRun?.conversationId === bound.conversationId && d.botRun.generation === bound.generation
               ? {
                   ...d,
                   status: "failed",
@@ -499,28 +584,42 @@ export async function sweepPending(
                 }
               : null,
           );
-          if (failed) await clearPending(ctx, failed);
+          if (failed?.status === "failed") await clearPending(ctx, failed);
           continue;
         }
+        // A pause that ended before the delivery parked found nothing to fail at the time.
+        if (await failEndedPause(ctx, { endpointId: endpoint.id, deliveryId: doc.data.id })) continue;
         await ctx.services.approvals?.reconcileConversation(doc.data.botRun.conversationId);
-        continue;
-      }
-      if (doc.data.status === "received" && doc.data.botRun && doc.data.jobId === `${doc.data.id}.resume.${doc.data.botRun.generation}`) {
-        const queue = need(ctx, "queue");
-        if (!await queue.get("webhooks", doc.data.jobId)) {
-          await queue.enqueue<Reference>("webhooks", {
-            endpointId: endpoint.id,
-            deliveryId: doc.data.id,
-            resume: doc.data.botRun,
-          }, { id: doc.data.jobId, maxAttempts: 2 });
-          enqueued++;
-        }
-        await clearPending(ctx, doc.data);
         continue;
       }
       if (doc.data.status === "retrying") {
         const queue = need(ctx, "queue");
         if (!await queue.get("webhooks", doc.data.jobId)) {
+          // An earlier version's replacement for a failed routine run: never queue it again (see `isLegacyRoutineRetryJob`).
+          // Not attempted yet (an attempted one is handled below), so it started no routine run.
+          if (doc.data.jobAttempt === 0 && isLegacyRoutineRetryJob(doc.data.id, doc.data.jobId)) {
+            const failed = await change(ctx, { endpointId: endpoint.id, deliveryId: doc.data.id }, (d) =>
+              d.jobId === doc.data.jobId && d.status === "retrying" && d.jobAttempt === 0
+                ? { ...d, status: "failed", error: legacyRoutineRetryError(d.error), result: { ok: false },
+                    processedAt: ctx.now(), nextAttemptAt: undefined }
+                : null);
+            if (failed.status === "failed") await clearPending(ctx, failed);
+            continue;
+          }
+          // An attempted job is durable during normal retries. If it disappeared,
+          // its attempt numbers and execution history cannot safely be reconstructed.
+          if (doc.data.jobAttempt > 0) {
+            const failed = await change(ctx, { endpointId: endpoint.id, deliveryId: doc.data.id }, (d) =>
+              d.jobId === doc.data.jobId && d.status === "retrying" && d.jobAttempt === doc.data.jobAttempt
+                ? { ...d, status: "failed", error: "The retry job is missing. Check the previous run before retrying.",
+                    result: { ok: false }, processedAt: ctx.now(), nextAttemptAt: undefined }
+                : null);
+            if (failed.status === "failed" && failed.botRun) {
+              await settleResumingApproval(ctx, failed.botRun.conversationId, failed.botRun.generation);
+            }
+            await clearPending(ctx, doc.data);
+            continue;
+          }
           await queue.enqueue<Reference>("webhooks", { endpointId: endpoint.id, deliveryId: doc.data.id }, {
             id: doc.data.jobId,
             delayMs: Math.max(0, (doc.data.nextAttemptAt ?? ctx.now()) - ctx.now()),

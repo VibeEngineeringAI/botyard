@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { MemoryDocumentStore, keys, type BotRunRequest, type Job, type JobQueue, type ProcessOptions, type Routine, type RoutineRun, type WorkspaceEvent } from "@botyard/core";
+import { ConditionFailedError, MemoryDocumentStore, keys, type BotRunRequest, type Job, type JobQueue, type ProcessOptions, type Routine, type RoutineRun, type WorkspaceEvent } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
+import { TurnInProgressError } from "../chat/store.ts";
 import routines from "./index.ts";
 import { shelveBot, unshelveBot } from "../bots/retire.ts";
 
@@ -39,7 +40,9 @@ function fakeQueue(jobs = new Map<string, Job>()) {
       return count;
     },
   };
-  return { jobs, queue, replay: (id: string) => handler(jobs.get(id)!) };
+  return { jobs, queue,
+    fail: (id: string) => options?.onFailed?.(jobs.get(id)!, new Error("Lease exhausted")),
+    replay: (id: string) => handler(jobs.get(id)!) };
 }
 
 let now = 0;
@@ -154,6 +157,82 @@ it("deduplicates concurrent requests, expands the first payload, publishes trans
   }
 });
 
+it("admits simultaneous distinct webhook deliveries for the same routine", async () => {
+  const f = await fixture();
+  const { id } = await f.create();
+  const requests = ["first", "second", "third"].map(dedupeKey => ({ trigger: "webhook" as const, dedupeKey }));
+  const results = await Promise.all(requests.map(request => f.service.trigger(id, request)));
+  expect(results.every(result => result.created)).toBe(true);
+  expect(f.jobs.size).toBe(requests.length);
+  await f.queue.drain("routines");
+  expect(f.runner).toHaveBeenCalledTimes(requests.length);
+});
+
+it("keeps an approved webhook routine eligible for resume after contention", async () => {
+  const f = await fixture();
+  const { id } = await f.create();
+  const { run } = await f.service.trigger(id, { trigger: "webhook", dedupeKey: "resume-contention" });
+  const resume = { generation: 1, conversationId: "conv", messageId: "msg" };
+  const pk = keys.routineRuns(id);
+  const sk = keys.routineRun(run.id);
+  const stored = (await f.docs.get<Record<string, unknown>>(pk, sk))!;
+  await f.docs.put(pk, sk, { ...stored.data, status: "awaiting_approval", approval: resume });
+  const conflict = vi.spyOn(f.docs, "put").mockRejectedValue(new ConditionFailedError());
+  expect(await f.service.resumeRun!(id, run.id, resume)).toBe("retry");
+  conflict.mockRestore();
+  expect(await f.service.resumeRun!(id, run.id, resume)).toBe("dispatched");
+  expect(f.jobs.has(run.id + ".resume.1")).toBe(true);
+});
+
+it("an exhausted older job cannot fail a parked run or its queued replacement", async () => {
+  const f = await fixture();
+  const { id } = await f.create();
+  const { run } = await f.service.trigger(id, { trigger: "webhook", dedupeKey: "stale-job" });
+  const pk = keys.routineRuns(id);
+  const sk = keys.routineRun(run.id);
+  const stored = (await f.docs.get<Record<string, unknown>>(pk, sk))!;
+  for (const next of [
+    { status: "awaiting_approval", currentJobId: run.id },
+    { status: "queued", currentJobId: run.id + ".resume.1" },
+  ]) {
+    await f.docs.put(pk, sk, { ...stored.data, ...next });
+    await f.fail(run.id);
+    expect((await f.docs.get(pk, sk))?.data).toMatchObject(next);
+  }
+});
+
+it("reclaims a saved webhook resume answer without running the bot again", async () => {
+  const f = await fixture();
+  const { id } = await f.create();
+  const { run } = await f.service.trigger(id, { trigger: "webhook", dedupeKey: "saved-resume" });
+  const pk = keys.routineRuns(id);
+  const sk = keys.routineRun(run.id);
+  const stored = (await f.docs.get<Record<string, unknown>>(pk, sk))!;
+  const job = f.jobs.get(run.id)!;
+  const jobId = run.id + ".resume.1";
+  const resume = { generation: 1, conversationId: "conv", messageId: "msg" };
+  f.jobs.set(jobId, { ...job, id: jobId, payload: { ...(job.payload as object), resume } });
+  await f.docs.put(pk, sk, { ...stored.data, status: "running", resumeStartedGen: 1, lastGeneration: 1, currentJobId: jobId });
+  const key = `routines/${id}/${run.id}/answer.json`;
+  await f.ctx.objects.put(key, Buffer.from(JSON.stringify({ conversationId: "conv", resultPreview: "Sent", finishedAt: now })));
+  await f.replay(jobId);
+  expect(f.runner).not.toHaveBeenCalled();
+  expect(await f.service.getRun!(id, run.id)).toMatchObject({ status: "succeeded", resultPreview: "Sent" });
+  expect(await f.ctx.objects.head(key)).toBeNull();
+});
+
+it("never repeats a webhook routine after its bot may have acted", async () => {
+  const f = await fixture();
+  const { id } = await f.create();
+  const { run } = await f.service.trigger(id, { trigger: "webhook", dedupeKey: "side-effect" });
+  let effects = 0;
+  f.runner.mockImplementation(async () => { effects++; throw new Error("Lost the answer after the action"); });
+  await f.queue.drain("routines");
+  await f.replay(run.id);
+  expect(effects).toBe(1);
+  expect(await f.service.waitFor(id, run.id)).toMatchObject({ status: "failed" });
+});
+
 it("keeps large webhook payloads in object storage and executes them on retry", async () => {
   const f = await fixture();
   const { id } = await f.create();
@@ -162,7 +241,7 @@ it("keeps large webhook payloads in object storage and executes them on retry", 
   const object = await f.ctx.objects.get(`routines/${id}/${run.id}/payload.json`);
   expect(JSON.parse(new TextDecoder().decode(await object!.bytes()))).toEqual(payload);
   expect(JSON.stringify(f.jobs.get(run.id)!.payload)).not.toContain("AAAA");
-  f.runner.mockRejectedValueOnce(new Error("Busy"));
+  f.runner.mockRejectedValueOnce(new TurnInProgressError());
   await f.queue.drain("routines");
   expect(f.jobs.get(run.id)?.status).toBe("queued");
   await f.queue.drain("routines");

@@ -126,7 +126,7 @@ it("sweeps expired rows from other partitions during a later write", async () =>
   }
 });
 
-it("pings with a lightweight read query without blocking on a write lock", async () => {
+it("reports a blocked writer promptly and recovers when the lock is released", async () => {
   const path = join(root, "ping-lock.db");
   const store = new SqliteDocumentStore({ path });
   const locker = new DatabaseSync(path);
@@ -134,8 +134,12 @@ it("pings with a lightweight read query without blocking on a write lock", async
     await store.put("p", "a", { ok: true });
     locker.exec("BEGIN IMMEDIATE");
     const started = performance.now();
-    await store.ping();
+    await expect(store.ping()).rejects.toThrow(/locked/i);
     expect(performance.now() - started).toBeLessThan(1000);
+    locker.exec("ROLLBACK");
+    await store.ping();
+    await store.ping();
+    expect((await store.get("p", "a"))?.data).toEqual({ ok: true });
   } finally {
     try { locker.exec("ROLLBACK"); } catch { /* ignore */ }
     locker.close();
