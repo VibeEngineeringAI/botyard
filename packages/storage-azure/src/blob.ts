@@ -45,6 +45,28 @@ export function metadataKey(name: string) {
   return name.slice(1).replaceAll("_", "-");
 }
 
+function isInvalidContinuationToken(error: unknown): boolean {
+  if (status(error) !== 400 || !error || typeof error !== "object") return false;
+  const err = error as { code?: unknown; message?: unknown; details?: unknown };
+  const details = err.details && typeof err.details === "object"
+    ? err.details as { errorCode?: unknown; QueryParameterName?: unknown; queryParameterName?: unknown; message?: unknown }
+    : undefined;
+  const errorCode = typeof details?.errorCode === "string"
+    ? details.errorCode
+    : typeof err.code === "string"
+      ? err.code
+      : "";
+  if (errorCode === "InvalidMarker") return true;
+  const paramName = typeof details?.QueryParameterName === "string"
+    ? details.QueryParameterName
+    : typeof details?.queryParameterName === "string"
+      ? details.queryParameterName
+      : "";
+  if (/^marker$/i.test(paramName)) return true;
+  const message = [err.message, details?.message].filter((v): v is string => typeof v === "string").join(" ");
+  return (errorCode === "InvalidQueryParameterValue" || errorCode === "OutOfRangeInput") && /\bmarker\b|continuation[-_ ]?token/i.test(message);
+}
+
 type Properties = { etag?: string; lastModified?: Date; contentType?: string; contentLength?: number };
 function info(key: string, props: Properties, metadata: Record<string, string> = {}): ObjectInfo {
   if (!props.etag || !props.lastModified || props.contentLength === undefined)
@@ -230,7 +252,15 @@ export class AzureBlobObjectStore implements ObjectStore {
       const pages = this.container
         .listBlobsFlat({ prefix: this.prefix + prefix, includeMetadata: true })
         .byPage({ maxPageSize, continuationToken });
-      const page = await pages.next();
+      let page;
+      try {
+        page = await pages.next();
+      } catch (error) {
+        if (continuationToken && isInvalidContinuationToken(error)) {
+          throw new StorageError("invalid_cursor", "The Azure Blob listing cursor is invalid or expired.");
+        }
+        throw error;
+      }
       if (page.done) return { items: [] };
       const value = page.value;
       const items = value.segment.blobItems.map((blob) =>

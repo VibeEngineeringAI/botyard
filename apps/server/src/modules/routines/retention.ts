@@ -42,9 +42,11 @@ export type PayloadOwnerDoc =
   | { state: "uploading"; key: string }
   | { state: "reserved"; key: string; reservationId: string };
 
+/** Maximum tolerated inter-server clock skew before treating a future lease/cooldown as a clock step-back. */
+export const PAYLOAD_SWEEP_CLOCK_SKEW_MS = 5 * 60_000;
+
 const PAYLOAD_PREFIX = "routines/";
 const PAYLOAD_OWNER_PREFIX = "payload#";
-const MAX_FUTURE_SKEW_MS = 5 * 60_000;
 const RUN_ID_PATTERN = /^run_[0-9a-hjkmnp-tv-z]{26}$/;
 
 interface PayloadSweepState {
@@ -135,7 +137,7 @@ function isPastLegacyRetention(item: ObjectListItem, runId: string, now: number)
     if (now - runTime >= RUN_RETENTION_MS) return true;
     // When runTime is consistent with `now` (not latched far ahead by a clock step-back),
     // keep untracked legacy objects for the full 90-day window even if object store clocks lag.
-    if (runTime <= now + MAX_FUTURE_SKEW_MS) return false;
+    if (runTime <= now + PAYLOAD_SWEEP_CLOCK_SKEW_MS) return false;
   }
   if (!validUpdatedAt) return false;
   return now - item.updatedAt >= RUN_RETENTION_MS;
@@ -157,13 +159,9 @@ async function listPayloadPage(ctx: AppContext, limit: number, cursor?: string) 
     return { page: await ctx.objects.list(PAYLOAD_PREFIX, { limit, cursor }), resetCursor: false };
   } catch (error) {
     // Saved cursors can become invalid after a backend switch or cloud continuation-token expiry.
-    // Retry once from the front; if that also fails, surface the underlying storage outage.
-    if (error instanceof StorageError && error.code !== "throttled") {
-      try {
-        return { page: await ctx.objects.list(PAYLOAD_PREFIX, { limit }), resetCursor: true };
-      } catch {
-        throw error;
-      }
+    // Only reset on a positive invalid_cursor error; retain the cursor on transient list errors.
+    if (error instanceof StorageError && error.code === "invalid_cursor") {
+      return { page: await ctx.objects.list(PAYLOAD_PREFIX, { limit }), resetCursor: true };
     }
     throw error;
   }
@@ -195,7 +193,7 @@ export async function sweepPayloads(ctx: AppContext, options: PayloadSweepOption
   const now = ctx.now();
   const state = await ctx.docs.get<PayloadSweepState>(keys.workspace, PAYLOAD_SWEEP_KEY);
   const savedCursor = typeof state?.data?.cursor === "string" && state.data.cursor.length > 0 ? state.data.cursor : undefined;
-  const maxFutureUntil = now + Math.max(intervalMs, leaseMs);
+  const maxFutureUntil = now + Math.max(intervalMs, leaseMs) + PAYLOAD_SWEEP_CLOCK_SKEW_MS;
   if (state && state.data.until > now && state.data.until <= maxFutureUntil) {
     return {
       scanned: 0,
@@ -250,7 +248,7 @@ export async function sweepPayloads(ctx: AppContext, options: PayloadSweepOption
         claim = await ctx.docs.put<PayloadSweepState>(
           keys.workspace,
           PAYLOAD_SWEEP_KEY,
-          { ...claim.data, until: ctx.now() + leaseMs },
+          { ...(activeCursor ? { cursor: activeCursor } : {}), until: ctx.now() + leaseMs },
           { condition: { version: claim.version } },
         );
       }

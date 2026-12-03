@@ -63,6 +63,25 @@ function emptyBody(): Pick<ObjectBody, "body" | "bytes"> {
   return { body: new ReadableStream({ start: controller => controller.close() }), bytes: async () => new Uint8Array() };
 }
 
+function isInvalidContinuationToken(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as {
+    name?: unknown;
+    Code?: unknown;
+    ArgumentName?: unknown;
+    message?: unknown;
+    $metadata?: { httpStatusCode?: unknown };
+  };
+  const httpStatus = err.$metadata?.httpStatusCode;
+  if (httpStatus !== undefined && httpStatus !== 400) return false;
+  const code = typeof err.Code === "string" ? err.Code : typeof err.name === "string" ? err.name : "";
+  if (code === "InvalidContinuationToken") return true;
+  const argName = typeof err.ArgumentName === "string" ? err.ArgumentName : "";
+  if (/^continuation[-_]?token$/i.test(argName)) return true;
+  const message = typeof err.message === "string" ? err.message : "";
+  return (code === "InvalidArgument" || code === "InvalidToken") && /continuation[-_ ]?token/i.test(message);
+}
+
 async function nullable<T>(request: Promise<T>): Promise<T | null> {
   try {
     return await request;
@@ -281,9 +300,18 @@ export class S3ObjectStore implements ObjectStore {
     const limit = clampLimit(options.limit);
     const token = options.cursor === undefined ? undefined : decodeCursor(options.cursor);
     await this.ready();
-    const page = await aws("list S3 objects", () => this.client.send(new ListObjectsV2Command({
-      Bucket: this.bucket, Prefix: this.prefix + prefix, MaxKeys: limit, ContinuationToken: token,
-    })));
+    const page = await aws("list S3 objects", async () => {
+      try {
+        return await this.client.send(new ListObjectsV2Command({
+          Bucket: this.bucket, Prefix: this.prefix + prefix, MaxKeys: limit, ContinuationToken: token,
+        }));
+      } catch (error) {
+        if (token !== undefined && isInvalidContinuationToken(error)) {
+          throw new StorageError("invalid_cursor", "The S3 listing cursor is invalid or expired.");
+        }
+        throw error;
+      }
+    });
     const items = (page.Contents ?? []).map(row => ({
       key: row.Key!.slice(this.prefix.length), size: row.Size!, etag: row.ETag!, updatedAt: row.LastModified!.getTime(),
     }));

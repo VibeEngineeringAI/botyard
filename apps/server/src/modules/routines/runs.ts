@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import {
   ConditionFailedError, KEY_PATTERN, RoutineRun, expandTemplate, keys, newId,
@@ -131,13 +132,28 @@ async function releaseUploadClaim(ctx: AppContext, pk: string, claim: Doc<Payloa
   }
 }
 
+export const ADMIT_MAX_ATTEMPTS = 12;
+const ADMIT_BASE_BACKOFF_MS = 5;
+const ADMIT_MAX_BACKOFF_MS = 100;
+
+function throwIfAdmitAborted(ctx: AppContext, signal?: AbortSignal): void {
+  if (ctx.shutdownSignal.aborted) {
+    throw new HttpError(503, "shutting_down", "The server is shutting down.");
+  }
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  }
+}
+
 // Both the caller and a worker can finish admission. A visible run therefore
 // always has a durable queue job, even if the caller dies between stores.
-async function admit(ctx: AppContext, job: RunJob) {
+async function admit(ctx: AppContext, job: RunJob, signal?: AbortSignal) {
   const pk = keys.routineRuns(job.routineId);
-  for (;;) {
+  let lastConflict: ConditionFailedError | undefined;
+  for (let attempt = 0; attempt < ADMIT_MAX_ATTEMPTS; attempt++) {
+    throwIfAdmitAborted(ctx, signal);
     const reservation = await ctx.docs.get<StoredRun>(pk, job.reservationId);
-    if (reservation?.data.id !== job.runId) break;
+    if (reservation?.data.id !== job.runId) return getRun(ctx, job.routineId, job.runId);
     const run = reservation.data;
     const digest = job.reservationId.slice("pending#".length);
     const expiresAt = run.queuedAt + retention;
@@ -156,13 +172,32 @@ async function admit(ctx: AppContext, job: RunJob) {
       ];
       await ctx.docs.transact(pk, ops);
       publish(ctx, run);
-      break;
+      return getRun(ctx, job.routineId, job.runId);
     } catch (error) {
       if (!(error instanceof ConditionFailedError)) throw error;
+      lastConflict = error;
+      // If another caller or worker already admitted this run, return it immediately without backing off.
+      const existing = await ctx.docs.get<StoredRun>(pk, keys.routineRun(job.runId));
+      if (existing) return existing;
       // Another admission can change the active list while this reservation still needs its own run.
+      if (attempt + 1 < ADMIT_MAX_ATTEMPTS) {
+        const cap = Math.min(ADMIT_MAX_BACKOFF_MS, ADMIT_BASE_BACKOFF_MS * 2 ** attempt);
+        const delayMs = Math.max(1, Math.round(cap * (0.5 + Math.random() / 2)));
+        const abort = signal ? AbortSignal.any([ctx.shutdownSignal, signal]) : ctx.shutdownSignal;
+        try {
+          await delay(delayMs, undefined, { signal: abort, ref: false });
+        } catch (error) {
+          throwIfAdmitAborted(ctx, signal);
+          throw error;
+        }
+      }
     }
   }
-  return getRun(ctx, job.routineId, job.runId);
+  throwIfAdmitAborted(ctx, signal);
+  // Contention exhausted the retry budget. Never fall through to a false 404 while the reservation is still pending.
+  const remaining = await ctx.docs.get<StoredRun>(pk, job.reservationId);
+  if (remaining?.data.id !== job.runId) return getRun(ctx, job.routineId, job.runId);
+  throw lastConflict ?? new ConditionFailedError("Routine run admission contended.");
 }
 
 export function createRuns(ctx: AppContext) {
@@ -735,7 +770,7 @@ async function failResumed(ctx: AppContext, doc: Doc<StoredRun>, resume: RunJob[
 }
 
 async function execute(ctx: AppContext, job: Job<RunJob>, signal?: AbortSignal) {
-  let doc = await admit(ctx, job.payload);
+  let doc = await admit(ctx, job.payload, signal);
   const resume = job.payload.resume;
   if (terminal(doc.data)) {
     await summarize(ctx, doc);
@@ -776,7 +811,6 @@ async function execute(ctx: AppContext, job: Job<RunJob>, signal?: AbortSignal) 
     startedAt: resume ? (doc.data.startedAt ?? ctx.now()) : ctx.now(),
     currentJobId: job.id,
     ...(webhook && !resume ? { webhookStarted: false } : {}),
-    ...(resume && !webhook ? { resumeStartedGen: resume.generation } : {}),
     approval: undefined,
   }, { condition: { version: doc.version }, expiresAt: doc.expiresAt });
   const run = active.data;
@@ -835,7 +869,7 @@ async function execute(ctx: AppContext, job: Job<RunJob>, signal?: AbortSignal) 
         : {}),
       ...(signal ? { signal } : {}),
     };
-    if (webhook) {
+    if (webhook || resume) {
       active = await ctx.docs.put(active.pk, active.sk, {
         ...active.data, ...(resume ? { resumeStartedGen: resume.generation } : { webhookStarted: true }),
       }, { condition: { version: active.version }, expiresAt: active.expiresAt });
@@ -843,12 +877,22 @@ async function execute(ctx: AppContext, job: Job<RunJob>, signal?: AbortSignal) 
     called = true;
     result = await runner.run(request);
   } catch (error) {
-    if (webhook && called && !rejectedBeforeExecution(error)) {
+    const preTurnRefusal = rejectedBeforeExecution(error);
+    if (webhook && called && !preTurnRefusal) {
       return failResumed(ctx, active, resume, "The webhook routine stopped after the bot may already have acted.");
     }
     if (job.attempts < job.maxAttempts) {
-      const retry = webhook && called ? { ...active, data: { ...active.data,
-        ...(resume ? { resumeStartedGen: doc.data.resumeStartedGen } : { webhookStarted: false }) } } : active;
+      let retry: Doc<StoredRun> = active;
+      if ((webhook || resume) && called && preTurnRefusal) {
+        const data: StoredRun = { ...active.data };
+        if (resume) {
+          if (doc.data.resumeStartedGen === undefined) delete data.resumeStartedGen;
+          else data.resumeStartedGen = doc.data.resumeStartedGen;
+        } else {
+          data.webhookStarted = false;
+        }
+        retry = { ...active, data };
+      }
       await awaitRetry(ctx, retry, error);
     }
     throw error;

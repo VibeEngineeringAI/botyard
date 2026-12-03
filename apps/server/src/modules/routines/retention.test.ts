@@ -17,6 +17,7 @@ import queueModule from "../queue/index.ts";
 import routines from "./index.ts";
 import {
   PAYLOAD_OBJECT_METADATA,
+  PAYLOAD_SWEEP_CLOCK_SKEW_MS,
   PAYLOAD_SWEEP_INTERVAL_MS,
   PAYLOAD_SWEEP_KEY,
   PAYLOAD_SWEEP_LEASE_MS,
@@ -914,6 +915,127 @@ describe("bounded cleanup with forward progress, concurrency, and fault resilien
     now += PAYLOAD_SWEEP_INTERVAL_MS;
     vi.spyOn(objects, "list").mockRejectedValue(new StorageError("aws_error", "S3 unavailable"));
     await expect(sweepPayloads(first.ctx)).rejects.toThrow("S3 unavailable");
+  });
+
+  it("retains the pagination cursor on transient cloud list errors and resets only on invalid_cursor", async () => {
+    const docs = new MemoryDocumentStore({ now: () => now });
+    const objects = new MemoryObjectStore({ now: () => now });
+    const f = await fixture(docs, objects);
+
+    // 2 live objects at the head followed by 2 orphaned tracked objects at the tail.
+    for (let i = 1; i <= 2; i++) {
+      const runId = newId("run", now);
+      const key = payloadKey(`rtn_a${i}`, runId);
+      await objects.put(key, Buffer.from("{}"), { contentType: "application/json", metadata: PAYLOAD_OBJECT_METADATA });
+      await docs.put<StoredRun>(keys.routineRuns(`rtn_a${i}`), keys.routineRun(runId), {
+        id: runId, routineId: `rtn_a${i}`, botId: "bot", status: "queued", trigger: "webhook",
+        dedupeKey: `live:${i}`, queuedAt: now, name: "Live", prompt: "Go", payloadKey: key,
+      });
+    }
+    const orphanKeys: string[] = [];
+    for (let i = 1; i <= 2; i++) {
+      const runId = newId("run", now);
+      const key = payloadKey(`rtn_z${i}`, runId);
+      orphanKeys.push(key);
+      await objects.put(key, Buffer.from("{}"), { contentType: "application/json", metadata: PAYLOAD_OBJECT_METADATA });
+    }
+
+    // Pass 1 scans the 2 live head objects and saves a cursor pointing to the tail page.
+    expect(await sweepPayloads(f.ctx, { limit: 2 })).toEqual({ scanned: 2, deleted: 0, kept: 2, errors: 0, hasMore: true });
+    const savedBefore = (await docs.get<{ until: number; cursor?: string }>(keys.workspace, PAYLOAD_SWEEP_KEY))!.data.cursor;
+    expect(savedBefore).toBeTruthy();
+
+    // Transient cloud list errors must NOT retry without cursor or reset the saved pagination position.
+    const origList = objects.list.bind(objects);
+    for (const err of [
+      new StorageError("aws_error", "Could not list S3 objects (HTTP 503)."),
+      new StorageError("storage_error", "The Cloud Storage listing operation failed."),
+      new StorageError("azure_error", "Azure could not list the blobs (HTTP 503)."),
+      new StorageError("throttled", "Azure could not list the blobs (HTTP 429)."),
+    ]) {
+      const listSpy = vi.spyOn(objects, "list").mockRejectedValueOnce(err).mockImplementation(origList);
+      await expect(sweepPayloads(f.ctx, { limit: 2 })).rejects.toBe(err);
+      expect(listSpy).toHaveBeenCalledTimes(1);
+      expect(listSpy).toHaveBeenCalledWith("routines/", { limit: 2, cursor: savedBefore });
+      expect((await docs.get<{ cursor?: string }>(keys.workspace, PAYLOAD_SWEEP_KEY))?.data.cursor).toBe(savedBefore);
+      listSpy.mockRestore();
+      now += PAYLOAD_SWEEP_LEASE_MS;
+    }
+
+    // Once the transient outage ends, the next pass resumes from savedBefore and cleans the tail page.
+    expect(await sweepPayloads(f.ctx, { limit: 2 })).toEqual({ scanned: 2, deleted: 2, kept: 0, errors: 0, hasMore: false });
+    for (const key of orphanKeys) expect(await objects.head(key)).toBeNull();
+
+    // A positive invalid_cursor error from a cloud provider DOES reset to the front once and succeed.
+    now += PAYLOAD_SWEEP_INTERVAL_MS;
+    const orphanAfter = payloadKey("rtn_z3", newId("run", now));
+    await objects.put(orphanAfter, Buffer.from("{}"), { contentType: "application/json", metadata: PAYLOAD_OBJECT_METADATA });
+    const state = (await docs.get<{ until: number; cursor?: string }>(keys.workspace, PAYLOAD_SWEEP_KEY))!;
+    await docs.put(keys.workspace, PAYLOAD_SWEEP_KEY, { until: now, cursor: "ZXhwaXJlZA" }, { condition: { version: state.version } });
+
+    const invalidSpy = vi
+      .spyOn(objects, "list")
+      .mockRejectedValueOnce(new StorageError("invalid_cursor", "The S3 listing cursor is invalid or expired."))
+      .mockImplementation(origList);
+    expect(await sweepPayloads(f.ctx, { limit: 10 })).toEqual({ scanned: 3, deleted: 1, kept: 2, errors: 0, hasMore: false });
+    expect(invalidSpy).toHaveBeenCalledTimes(2);
+    expect(invalidSpy).toHaveBeenNthCalledWith(1, "routines/", { limit: 10, cursor: "ZXhwaXJlZA" });
+    expect(invalidSpy).toHaveBeenNthCalledWith(2, "routines/", { limit: 10 });
+    expect(await objects.head(orphanAfter)).toBeNull();
+  });
+
+  it("respects active leases and cooldowns across inter-server clock skew within margin while recovering from large step-backs", async () => {
+    const docs = new MemoryDocumentStore({ now: () => now });
+    const objects = new MemoryObjectStore({ now: () => now });
+    let clockA = now + 30_000; // Server A is 30 seconds ahead of Server B.
+    let clockB = now;
+
+    const appA = await createTestApp({ modules: [queueModule, routines], now: () => clockA, docs, objects });
+    const appB = await createTestApp({ modules: [queueModule, routines], now: () => clockB, docs, objects });
+    apps.push(appA, appB);
+
+    const k1 = payloadKey("rtn_skew_1", newId("run", now));
+    await objects.put(k1, Buffer.from("{}"), { contentType: "application/json", metadata: PAYLOAD_OBJECT_METADATA });
+
+    // Pause Server A mid-sweep (after claiming the lease with intervalMs=0 so until = clockA + leaseMs).
+    const enteredList = deferred<void>();
+    const releaseList = deferred<void>();
+    const origList = objects.list.bind(objects);
+    vi.spyOn(objects, "list").mockImplementationOnce(async (prefix, opts) => {
+      enteredList.resolve();
+      await releaseList.promise;
+      return origList(prefix, opts);
+    });
+
+    const sweepA = sweepPayloads(appA.ctx, { limit: 10, intervalMs: 0, leaseMs: PAYLOAD_SWEEP_LEASE_MS });
+    await enteredList.promise;
+
+    // Server B (clock 30s behind Server A) MUST respect Server A's active lease instead of stealing it.
+    expect(await sweepPayloads(appB.ctx, { limit: 10, intervalMs: 0, leaseMs: PAYLOAD_SWEEP_LEASE_MS })).toMatchObject({
+      skipped: true,
+      scanned: 0,
+    });
+
+    releaseList.resolve();
+    expect(await sweepA).toMatchObject({ scanned: 1, deleted: 1, kept: 0, errors: 0 });
+
+    // Server A completes a full scan with normal cooldown (until = clockA + intervalMs).
+    const k2 = payloadKey("rtn_skew_2", newId("run", now));
+    await objects.put(k2, Buffer.from("{}"), { contentType: "application/json", metadata: PAYLOAD_OBJECT_METADATA });
+    clockA += 1_000;
+    clockB += 1_000;
+    expect(await sweepPayloads(appA.ctx, { limit: 10 })).toMatchObject({ scanned: 1, deleted: 1, hasMore: false });
+
+    // Server B (30s behind, and even up to the full clock skew margin) MUST respect the cooldown.
+    expect(await sweepPayloads(appB.ctx, { limit: 10 })).toMatchObject({ skipped: true, scanned: 0 });
+    clockB = clockA - PAYLOAD_SWEEP_CLOCK_SKEW_MS;
+    expect(await sweepPayloads(appB.ctx, { limit: 10 })).toMatchObject({ skipped: true, scanned: 0 });
+
+    // A genuine clock step-back beyond the skew margin DOES allow recovery.
+    const k3 = payloadKey("rtn_skew_3", newId("run", now));
+    await objects.put(k3, Buffer.from("{}"), { contentType: "application/json", metadata: PAYLOAD_OBJECT_METADATA });
+    clockB = clockA - PAYLOAD_SWEEP_CLOCK_SKEW_MS - 1_000;
+    expect(await sweepPayloads(appB.ctx, { limit: 10 })).toMatchObject({ scanned: 1, deleted: 1, hasMore: false });
   });
 
   it("runs the background payload sweeper on its interval and stops cleanly on shutdown", async () => {
