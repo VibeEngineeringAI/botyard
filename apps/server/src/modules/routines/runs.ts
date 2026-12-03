@@ -200,6 +200,37 @@ async function admit(ctx: AppContext, job: RunJob, signal?: AbortSignal) {
   throw lastConflict ?? new ConditionFailedError("Routine run admission contended.");
 }
 
+/** Finish only a previously reserved submission. Recovery never allocates a new run id. */
+export async function recoverSubmittedRunId(ctx: AppContext, routineId: string, dedupeKey: string, allowEnqueue: boolean) {
+  const pk = keys.routineRuns(routineId);
+  const digest = createHash("sha256").update(dedupeKey).digest("hex");
+  const reservationId = "pending#" + digest;
+  // Admission consumes the reservation and writes the marker atomically. Read in handoff order.
+  const pending = await ctx.docs.get<StoredRun>(pk, reservationId);
+  if (pending) {
+    const run = pending.data;
+    const job = { routineId, runId: run.id, reservationId };
+    const queue = need(ctx, "queue");
+    if (allowEnqueue || await queue.get("routines", run.id)) {
+      if (allowEnqueue) await queue.enqueue("routines", job, { id: run.id, maxAttempts: 2 });
+      return (await admit(ctx, job)).data.id;
+    }
+    // An obsolete automatic replacement was reserved but never queued. Withdraw its reservation
+    // so a delayed submit cannot subsequently admit it after the delivery reports failure.
+    try {
+      const ops: TransactOp[] = [{ type: "delete", sk: pending.sk, condition: { version: pending.version } }];
+      if (run.payloadKey) ops.push({ type: "delete", sk: payloadOwnerKey(run.id) });
+      await ctx.docs.transact(pk, ops);
+      if (run.payloadKey) await deletePayload(ctx, run.payloadKey, routineId, run.id);
+      return null;
+    } catch (error) {
+      if (!(error instanceof ConditionFailedError)) throw error;
+    }
+  }
+  const admitted = await ctx.docs.get<{ runId: string }>(pk, marker(dedupeKey, digest));
+  return admitted?.data.runId ?? null;
+}
+
 export function createRuns(ctx: AppContext) {
   let worker: { stop(): Promise<void> } | undefined;
   function startWorker() {

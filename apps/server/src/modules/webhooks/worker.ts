@@ -1,7 +1,7 @@
-import { expandTemplate, type ApprovalSource, type Job, keys, type Routine, type RoutineRun, type WebhookDelivery, type WebhookEndpoint } from "@botyard/core";
+import { expandTemplate, type ApprovalSource, type Job, keys, newId, type Routine, type RoutineRun, type WebhookDelivery, type WebhookEndpoint } from "@botyard/core";
 import { type AppContext, need } from "../../context.ts";
 import { resolveApprovalTtlMs } from "../chat/approvals.ts";
-import { createConversation } from "../chat/store.ts";
+import { createConversation, getConversation } from "../chat/store.ts";
 import { rejectedBeforeExecution } from "./execution.ts";
 import {
   backoff, change, changeIfPresent, chatFlushErrorMeta, clearPending, flushChatResult, isLegacyRoutineRetryJob, legacyRoutineRetryError,
@@ -118,7 +118,7 @@ export async function processDelivery(
       if (isLegacyRoutineRetryJob(delivery.id, job.id)) {
         // Queued by an earlier version after a routine run failed. It starts no new run; it only
         // follows one an earlier attempt of this job already started.
-        run = await routineRunForJob(ctx, target.routineId, job.id);
+        run = await routineRunForJob(ctx, target.routineId, delivery.id, job.id);
         if (!run) throw new Refused(legacyRoutineRetryError(delivery.error));
       } else {
         const object = await ctx.objects.get(delivery.request.bodyKey!);
@@ -178,15 +178,7 @@ export async function processDelivery(
       // The execution fence, raised last before the runner is called: a job that finds it raised
       // (a worker stopped mid-run, or an earlier attempt's outcome is unknown) must not run the bot
       // again, for initial dispatch and for each resumed generation alike. Only a manual retry lowers it.
-      let conversationId = resume?.conversationId ?? delivery.botConversationId;
-      if (canPause && !conversationId && !delivery.botStarted) {
-        // The approval state lives in the conversation partition. Remember where to find it even if
-        // the worker dies after the runner commits the pause but before it returns the result.
-        const conversation = await createConversation(ctx, {
-          kind: "run", botIds: [target.botId], title: delivery.title.slice(0, 120), ownerId: creatorId,
-        });
-        conversationId = conversation.id;
-      }
+      const conversationId = resume?.conversationId ?? delivery.botConversationId ?? (canPause ? newId("conv", ctx.now()) : undefined);
       const marked = await change(ctx, ref, (d) => {
         if (!owns(d)) return null;
         if (resume) {
@@ -201,6 +193,11 @@ export async function processDelivery(
       });
       if (!owns(marked)) return;
       executing = marked;
+      if (!resume && conversationId && (!delivery.botConversationId || !await getConversation(ctx, conversationId))) {
+        await createConversation(ctx, {
+          id: conversationId, kind: "run", botIds: [target.botId], title: delivery.title.slice(0, 120), ownerId: creatorId,
+        });
+      }
 
       execution = "unknown";
       const run = await runner.run({
@@ -309,6 +306,7 @@ export async function processDelivery(
     try {
       await recordBotPause(ctx, delivery, pending);
     } catch {
+      ctx.log("webhooks", "Retrying the write that records a paused webhook run.", ref);
       // Retry the known result once while it is in hand. A restart recovers from the bound conversation.
       await recordBotPause(ctx, delivery, pending);
     }

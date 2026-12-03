@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { recoverSubmittedRunId } from "../routines/runs.ts";
 import {
   ConditionFailedError, KEY_PATTERN, RoutineRun, StorageError, keys,
   type Doc, type Routine, type TransactOp, type WebhookDelivery, type WebhookEndpoint, type WebhookTarget,
@@ -213,7 +213,8 @@ export function watchJob(d: Delivery, at: number) {
   return { ...marker, data: { ...marker.data, watching: true } };
 }
 
-const settlementPrefix = keys.deliveryPending("settle#");
+// Older servers sweep only pending# records and discard markers for terminal deliveries.
+const settlementPrefix = "pending-settlement#";
 const settlementKey = (run: PausedRun) => settlementPrefix + run.conversationId + "#" + run.generation;
 
 /** A queue retry carries the identity even if the delivery or its endpoint disappeared. */
@@ -315,24 +316,16 @@ export async function readRoutineRun(ctx: AppContext, routineId: string, runId: 
   return runDoc ? RoutineRun.parse(runDoc.data) : null;
 }
 
-/**
- * The routine run this job already started, found by the dedupe marker the routines module
- * commits with the run. Looking it up never starts another run.
- */
-export async function routineRunForJob(ctx: AppContext, routineId: string, jobId: string): Promise<RoutineRun | null> {
-  const dedupeKey = "dlv:" + jobId;
-  // The routines module keeps a key that is not storable as is under its digest.
-  const raw = keys.routineDedupe(dedupeKey);
-  const sk = KEY_PATTERN.test(raw) ? raw : keys.routineDedupe(`sha256:${createHash("sha256").update(dedupeKey).digest("hex")}`);
-  const marker = await ctx.docs.get<{ runId: string }>(keys.routineRuns(routineId), sk);
-  return marker ? readRoutineRun(ctx, routineId, marker.data.runId) : null;
+export async function routineRunForJob(ctx: AppContext, routineId: string, deliveryId: string, jobId: string): Promise<RoutineRun | null> {
+  const runId = await recoverSubmittedRunId(ctx, routineId, "dlv:" + jobId, !isLegacyRoutineRetryJob(deliveryId, jobId));
+  return runId ? readRoutineRun(ctx, routineId, runId) : null;
 }
 
 /** A routine may have accepted the handoff just before the webhook worker disappeared. */
 export async function recoverRoutineHandoff(ctx: AppContext, observed: Delivery, endpoint: WebhookEndpoint) {
   if (observed.target.type !== "routine" || observed.jobAttempt === 0) return false;
   const { routineId } = observed.target;
-  const run = await routineRunForJob(ctx, routineId, observed.jobId);
+  const run = await routineRunForJob(ctx, routineId, observed.id, observed.jobId);
   if (!run) return false;
   const routine = await ctx.docs.get<Routine>(keys.workspace, keys.routine(routineId));
   const sameOwner = routine !== null && routine.data.createdBy === endpoint.createdBy;
@@ -567,7 +560,7 @@ const sweepCursors = new WeakMap<AppContext, Map<string, string>>();
 /** One page of an endpoint's pending markers, starting where the last sweep stopped and wrapping at the end. */
 async function pendingPage(ctx: AppContext, endpointId: string, limit: number, cursors: Map<string, string>) {
   const pk = keys.hookPartition(endpointId);
-  const options = { prefix: keys.deliveryPending(""), limit };
+  const options = { prefix: "pending", limit };
   const cursor = cursors.get(endpointId);
   let page = cursor
     ? await ctx.docs.query<PendingMarker>(pk, { ...options, cursor }).catch((error) => {
@@ -614,7 +607,13 @@ export async function sweepPending(
     const items = await pendingPage(ctx, endpoint.id, limit, cursors);
     for (const marker of items) {
       if (marker.data.settle) {
-        await settleResume(ctx, endpoint.id, marker.data.settle);
+        try {
+          await settleResume(ctx, endpoint.id, marker.data.settle);
+        } catch {
+          ctx.log("webhooks", "Could not settle a webhook approval. The next sweep will retry.", {
+            endpointId: endpoint.id, deliveryId: marker.data.deliveryId,
+          });
+        }
         continue;
       }
       // Chat-result posts are idempotent via their per-delivery receipt, so do not hold them behind ingest's grace window.
@@ -670,16 +669,18 @@ export async function sweepPending(
       }
       if (doc.data.status === "processing" || doc.data.status === "retrying") {
         const queue = need(ctx, "queue");
-        if (!await queue.get("webhooks", doc.data.jobId)) {
+        const job = await queue.get("webhooks", doc.data.jobId);
+        if (!job || job.status === "failed" || job.status === "done") {
           const observed = doc.data;
           const ref = { endpointId: endpoint.id, deliveryId: observed.id };
           if (await recoverBotPause(ctx, observed) || await recoverRoutineHandoff(ctx, observed, endpoint)) continue;
           const legacy = isLegacyRoutineRetryJob(observed.id, observed.jobId) && observed.jobAttempt === 0;
-          if (observed.status === "processing" || observed.jobAttempt > 0 || legacy) {
+          if (job || observed.status === "processing" || observed.jobAttempt > 0 || legacy) {
             // A missing attempted job cannot reproduce the old attempt numbers or prove the bot did not act.
             const failed = await changeIfPresent(ctx, ref, d =>
               d.jobId === observed.jobId && d.status === observed.status && d.jobAttempt === observed.jobAttempt && !d.routineRun
-                ? { ...d, status: "failed", error: legacy ? legacyRoutineRetryError(d.error) :
+                ? { ...d, status: "failed", error: legacy ? legacyRoutineRetryError(d.error) : job ?
+                    "The webhook job ended without recording its outcome. Check the previous run before retrying." :
                     "The webhook job is missing. Check the previous run before retrying.",
                     result: { ok: false }, processedAt: ctx.now(), nextAttemptAt: undefined }
                 : null);

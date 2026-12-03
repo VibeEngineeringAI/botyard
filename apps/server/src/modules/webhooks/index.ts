@@ -606,7 +606,11 @@ export default {
       } catch (error) {
         if (!(error instanceof ConditionFailedError)) throw error;
       }
-      await settleEndpointResumes(ctx, doc.data.id);
+      try {
+        await settleEndpointResumes(ctx, doc.data.id);
+      } catch {
+        throw new HttpError(503, "webhook_settlement_pending", "The webhook is disabled. Retry deletion after its approvals finish settling.");
+      }
       await ctx.docs.delete(doc.pk, doc.sk, { condition: "exists" });
       await ctx.services.approvals?.cancelForResource("webhook", doc.data.id, "The webhook endpoint was deleted.");
       // Bodies written by ingests that committed before the fence are caught by the periodic sweep.

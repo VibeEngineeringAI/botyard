@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { keys, type PublicWebhookEndpoint, type RoutineRun, type WebhookInput } from "@botyard/core";
 import { afterEach, expect, it, vi } from "vitest";
 import { createTestApp } from "../../app.ts";
@@ -106,13 +107,21 @@ it("starts again from the front when the markers after its saved cursor are gone
   expect(await status(first)).toBe("processed");
 });
 
-it.each([["recorded", "missing"], ["accepted", "missing"], ["accepted", "exhausted"]])("follows a %s routine handoff when the webhook queue job is %s", async (source, jobState) => {
+it.each([["recorded", "missing"], ["accepted", "missing"], ["accepted", "exhausted"], ["reserved", "exhausted"]])("follows a %s routine handoff when the webhook queue job is %s", async (source, jobState) => {
   const { ctx, deliveries, finishSilently, status, pending } = await routineBacklog(1);
   const d = deliveries[0]!;
-  if (source === "accepted") {
+  if (source !== "recorded") {
     // The routine committed its dedupe marker and run. The webhook worker died before storing their link.
     const { routineId, runId } = d.routineRun!;
-    await ctx.docs.put(keys.routineRuns(routineId), keys.routineDedupe("dlv:" + d.jobId), { runId });
+    const dedupeKey = "dlv:" + d.jobId;
+    if (source === "reserved") {
+      const reservationId = "pending#" + createHash("sha256").update(dedupeKey).digest("hex");
+      await ctx.docs.put(keys.routineRuns(routineId), reservationId, {
+        id: runId, routineId, botId: "bot", trigger: "webhook", queuedAt: ctx.now(), status: "queued", dedupeKey,
+      });
+    } else {
+      await ctx.docs.put(keys.routineRuns(routineId), keys.routineDedupe(dedupeKey), { runId });
+    }
     await ctx.docs.put(keys.hookPartition(d.endpointId), keys.delivery(d.id), { ...d, routineRun: undefined });
   }
   const queuePk = keys.queue("webhooks");
