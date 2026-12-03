@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { ApprovalMode, ApprovalProfile, ApprovalTimeoutAction, PublicWebhookEndpoint } from "@botyard/core";
 import { api, errorMessage, type List } from "../../lib/api.ts";
@@ -38,9 +38,10 @@ export function WebhookDetailPage() {
   );
 }
 
-/** /webhooks/new */
+/** /webhooks/new, or /webhooks/new?botId=… to message that bot directly */
 export function NewWebhookPage() {
-  return <WebhookEditor />;
+  const search = useSearch({ strict: false }) as { botId?: unknown };
+  return <WebhookEditor defaultBotId={typeof search.botId === "string" ? search.botId : undefined} />;
 }
 
 const same = (a: EndpointDraft, b: EndpointDraft) => JSON.stringify(a) === JSON.stringify(b);
@@ -48,14 +49,14 @@ const same = (a: EndpointDraft, b: EndpointDraft) => JSON.stringify(a) === JSON.
 /** A plain secret this page was handed (after create or rotate), with the generation it is valid under. Never stored anywhere else. */
 type ShownSecret = { userId: string; endpointId: string; value: string; generation: number };
 
-export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }) {
+export function WebhookEditor({ endpoint, defaultBotId }: { endpoint?: PublicWebhookEndpoint; defaultBotId?: string }) {
   const client = useQueryClient();
   const toast = useToast();
   const navigate = useNavigate();
   const { bots } = useBotMap();
   const routines = useQuery({ queryKey: qk.routines.list, queryFn: api.routines.list });
-  const [draft, setDraft] = useState(() => draftFrom(endpoint));
-  const [base, setBase] = useState(() => draftFrom(endpoint));
+  const [draft, setDraft] = useState(() => draftFrom(endpoint, { botId: defaultBotId }));
+  const [base, setBase] = useState(() => draftFrom(endpoint, { botId: defaultBotId }));
   const [showErrors, setShowErrors] = useState(false);
   const { user, isAdmin } = useViewer();
   const userId = user.id;
@@ -204,7 +205,8 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
     mutationFn: async ({ secret }: { secret: string | undefined; signedAs?: { userId: string; endpointId: string; generation: number } }) => {
       const key = `test-${crypto.randomUUID()}`;
       const body = JSON.stringify({ id: key, event: "botyard.test", sentAt: new Date().toISOString() });
-      const headers = await signatureHeaders(endpoint!.signature, secret, body);
+      // Standard Webhooks signs its webhook-id, which is then also the key.
+      const headers = await signatureHeaders(endpoint!.signature, secret, body, undefined, key);
       const keyHeader = idempotencyHeader(endpoint!.signature, endpoint!.idempotency);
       if (keyHeader) headers[keyHeader] = key;
       return api.hooks.send(endpoint!.id, body, headers);
@@ -353,7 +355,7 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
                     )}
                   </Field>
                 )}
-                {draft.scheme === "stripe" && (
+                {(draft.scheme === "stripe" || draft.scheme === "standard-webhooks") && (
                   <Field label="Timestamp tolerance" error={err("toleranceSeconds")} hint="Reject signatures older than this, so a captured request can't be replayed later.">
                     {({ id, describedBy, invalid }) => (
                       <DurationInput id={id} describedBy={describedBy} invalid={invalid} units={["seconds", "minutes"]} value={draft.toleranceSeconds} onChange={(v) => set("toleranceSeconds", v)} />
@@ -488,7 +490,7 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
                       <Input
                         id={id}
                         className="font-mono"
-                        placeholder={draft.scheme === "github" ? "X-GitHub-Delivery" : "Idempotency-Key"}
+                        placeholder={draft.scheme === "github" ? "X-GitHub-Delivery" : draft.scheme === "standard-webhooks" ? "webhook-id" : "Idempotency-Key"}
                         aria-describedby={describedBy}
                         aria-invalid={invalid || undefined}
                         value={draft.keyHeader}

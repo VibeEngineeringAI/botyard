@@ -1,13 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import type { ApprovalMode, ApprovalTimeoutAction, Routine, RoutineInput, RoutineOverlapPolicy, RoutinePatch, RoutineTrigger } from "@botyard/core";
+import type { ApprovalMode, ApprovalTimeoutAction, PublicWebhookEndpoint, Routine, RoutineInput, RoutineOverlapPolicy, RoutinePatch, RoutineWithWebhook } from "@botyard/core";
 import { DEFAULT_APPROVAL_TTL_SECONDS, MAX_APPROVAL_TTL_SECONDS, MIN_APPROVAL_TTL_SECONDS } from "@botyard/core/rules";
 import { DurationInput } from "../../ui/DurationInput.tsx";
 import { ApiError, api, errorMessage, type List } from "../../lib/api.ts";
 import { clockTime } from "../../lib/format.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { captureSession, isCurrentSession, type SessionTicket } from "../../lib/session.ts";
 import { Button, Dialog, Field, Icon, Input, PageHeader, Pill, SectionLabel, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
@@ -21,8 +22,15 @@ import { browserTimeZone, newIdempotencyKey, outcomeUnknown, runRoutineNow, unco
 import { OthersItemNote, useOwnership } from "./ownership.tsx";
 import { RunHistory } from "./RunHistory.tsx";
 import { activeBots } from "../bots/archive.tsx";
+import { useViewer } from "../../lib/viewer.tsx";
+import { SCHEMES, forgetSecret, stashSecretNotShown, type Scheme } from "../webhooks/model.ts";
+import { receiveWebhook } from "./webhookTrigger.ts";
+import { WebhookTriggerCard } from "./WebhookTriggerCard.tsx";
 
-type TriggerType = RoutineTrigger["type"];
+type TriggerInput = RoutineInput["trigger"];
+type TriggerType = TriggerInput["type"];
+/** `auto`: the server makes the routine its own endpoint on save. `existing`: one picked from the list. */
+export type WebhookMode = "auto" | "existing";
 
 export interface RoutineDraft {
   name: string;
@@ -32,6 +40,9 @@ export interface RoutineDraft {
   cron: string;
   timezone: string;
   endpointId: string;
+  webhookMode: WebhookMode;
+  /** How an endpoint made automatically verifies its senders. */
+  webhookScheme: Scheme;
   enabled: boolean;
   approvalMode: ApprovalMode;
   approvalTtlSeconds: number;
@@ -39,16 +50,19 @@ export interface RoutineDraft {
   overlapPolicy: RoutineOverlapPolicy;
 }
 
-export function draftFrom(r: Routine | undefined, defaults: { botId?: string } = {}): RoutineDraft {
+export function draftFrom(r: Routine | undefined, defaults: { botId?: string; triggerType?: TriggerType } = {}): RoutineDraft {
   const t = r?.trigger;
   return {
     name: r?.name ?? "",
     botId: r?.botId ?? defaults.botId ?? "",
     prompt: r?.prompt ?? "",
-    triggerType: t?.type ?? "schedule",
+    triggerType: t?.type ?? defaults.triggerType ?? "schedule",
     cron: t?.type === "schedule" ? t.cron : "0 9 * * 1-5",
     timezone: t?.type === "schedule" ? t.timezone : browserTimeZone(),
     endpointId: t?.type === "webhook" ? t.endpointId : "",
+    // A routine without a webhook trigger yet gets its own endpoint when switched to one.
+    webhookMode: t?.type === "webhook" ? "existing" : "auto",
+    webhookScheme: "standard-webhooks",
     enabled: r?.enabled ?? true,
     approvalMode: r?.approvalMode ?? "pause",
     approvalTtlSeconds: r?.approvalTtlSeconds ?? DEFAULT_APPROVAL_TTL_SECONDS,
@@ -61,11 +75,13 @@ const validApprovalTtl = (n: number) =>
   Number.isInteger(n) && n >= MIN_APPROVAL_TTL_SECONDS && n <= MAX_APPROVAL_TTL_SECONDS;
 
 export function toInput(d: RoutineDraft): RoutineInput {
-  const trigger: RoutineTrigger =
+  const trigger: TriggerInput =
     d.triggerType === "schedule"
       ? { type: "schedule", cron: d.cron.trim(), timezone: d.timezone }
       : d.triggerType === "webhook"
-        ? { type: "webhook", endpointId: d.endpointId }
+        ? d.webhookMode === "existing"
+          ? { type: "webhook", endpointId: d.endpointId }
+          : { type: "webhook", ...(d.webhookScheme !== "standard-webhooks" && { webhook: { signature: { scheme: d.webhookScheme } } }) }
         : { type: "manual" };
   return {
     name: d.name.trim(),
@@ -103,7 +119,7 @@ export function patchFrom(base: RoutineDraft, draft: RoutineDraft): RoutinePatch
   return patch;
 }
 
-const TRIGGER_FIELDS = ["triggerType", "cron", "timezone", "endpointId"] as const;
+const TRIGGER_FIELDS = ["triggerType", "cron", "timezone", "endpointId", "webhookMode", "webhookScheme"] as const;
 const isTriggerField = (k: keyof RoutineDraft) => (TRIGGER_FIELDS as readonly string[]).includes(k);
 
 /** The fields this form changed. They are laid over whatever version of the routine the form shows. */
@@ -158,7 +174,7 @@ export function validateDraft(d: RoutineDraft, cron: CronValidity, promptHidden 
   } else if (!d.prompt.trim()) e.prompt = "Tell the bot what to do.";
   else if (d.prompt.length > 20_000) e.prompt = "Keep the prompt under 20,000 characters.";
   if (d.triggerType === "schedule" && cron !== "valid") e.cron = cron === "pending" ? "Still checking the schedule." : "Fix the schedule.";
-  if (d.triggerType === "webhook" && !d.endpointId) e.endpointId = "Pick a webhook endpoint.";
+  if (d.triggerType === "webhook" && d.webhookMode === "existing" && !d.endpointId) e.endpointId = "Pick a webhook endpoint.";
   if (d.approvalMode === "pause" && !validApprovalTtl(d.approvalTtlSeconds)) {
     e.approvalTtlSeconds = "Enter a time from 5 minutes to 7 days.";
   }
@@ -178,12 +194,14 @@ export function RoutineDetailPage() {
   );
 }
 
-/** /routines/new */
+/** /routines/new; `?botId=…` starts with that bot, `?trigger=webhook` (or schedule, manual) with that trigger. */
 export function NewRoutinePage() {
-  return <RoutineEditor />;
+  const search = useSearch({ strict: false }) as { botId?: unknown; trigger?: unknown };
+  const trigger = search.trigger === "webhook" || search.trigger === "schedule" || search.trigger === "manual" ? search.trigger : undefined;
+  return <RoutineEditor defaultBotId={typeof search.botId === "string" ? search.botId : undefined} defaultTrigger={trigger} />;
 }
 
-export function RoutineEditor({ routine }: { routine?: Routine }) {
+export function RoutineEditor({ routine, defaultBotId, defaultTrigger }: { routine?: Routine; defaultBotId?: string; defaultTrigger?: TriggerType }) {
   const client = useQueryClient();
   const toast = useToast();
   const navigate = useNavigate();
@@ -195,6 +213,8 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
   const [cronValidity, setCronValidity] = useState<CronValidity>("pending");
   const [showErrors, setShowErrors] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [customize, setCustomize] = useState(false);
+  const { isAdmin } = useViewer();
   const onValidity = useCallback((v: CronValidity) => setCronValidity(v), []);
   const owner = useOwnership(routine?.createdBy, !!routine);
   // An admin may get someone else's routine without its instructions; then they are left untouched.
@@ -202,10 +222,12 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
 
   // The form shows the newest routine the cache has (someone else's saves included) with this form's edits on top.
   // A new routine defaults to the first bot once bots have loaded.
+  // A new routine opened for a bot (`?botId=`) starts with that bot.
   const firstBot = activeBots(bots)[0]?.id;
+  const startBot = defaultBotId ?? firstBot;
   const base = useMemo(
-    () => (routine ? { ...draftFrom(routine), ...(justSaved?.over === routine ? justSaved.values : {}) } : draftFrom(undefined, { botId: firstBot })),
-    [routine, justSaved, firstBot],
+    () => (routine ? { ...draftFrom(routine), ...(justSaved?.over === routine ? justSaved.values : {}) } : draftFrom(undefined, { botId: startBot, triggerType: defaultTrigger })),
+    [routine, justSaved, startBot, defaultTrigger],
   );
   const draft: RoutineDraft = { ...base, ...edits };
 
@@ -229,7 +251,7 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
     // edits made since, or after the author discarded the draft and left.
     networkMode: "always",
     scope: saveScope("routine", routine?.id),
-    mutationFn: async ({ draft: sent, edits: mine, press }: { draft: RoutineDraft; edits: RoutineEdits; press: number }) => {
+    mutationFn: async ({ draft: sent, edits: mine, press }: { draft: RoutineDraft; edits: RoutineEdits; press: number; session: SessionTicket }) => {
       guard.check(press);
       if (!routine) {
         const input = toInput(sent);
@@ -242,9 +264,19 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
       const { prompt, ...rest } = patchFrom(now, { ...now, ...mine });
       return (await updateRoutine(client, routine.id, promptHidden || prompt === undefined ? rest : { ...rest, prompt })).saved;
     },
-    onSuccess: (saved, { draft: sent, edits: mine }) => {
+    onSuccess: (saved, { draft: sent, edits: mine, session }) => {
+      if (!isCurrentSession(session)) return;
       void client.invalidateQueries({ queryKey: qk.routines.list });
       setShowErrors(false);
+      if (!routine && saved.trigger.type === "webhook") {
+        const endpointId = saved.trigger.endpointId;
+        const created: RoutineWithWebhook = saved;
+        receiveWebhook(client, created, session);
+        // A retry answered with the routine an earlier attempt made: its endpoint's secret went only to that lost answer.
+        if (!created.webhook && sent.triggerType === "webhook" && sent.webhookMode === "auto") stashSecretNotShown(endpointId);
+        // After Discard the author chose not to see it; it is not kept for a later visit.
+        if (guard.closed.current) forgetSecret(endpointId);
+      }
       if (routine) {
         // Until the cache moves past the copy shown now (to this answer, or to a re-read when another
         // answer overlapped it), show the saved values for the fields this save carried.
@@ -341,9 +373,10 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
       if (press === undefined) return;
       // A save that answers after the author left neither toasts nor pulls them back to the routine.
       // (TanStack also drops per-call callbacks after unmount; `closed` does not depend on that.)
-      save.mutate({ draft, edits, press }, {
+      const session = captureSession();
+      save.mutate({ draft, edits, press, session }, {
         onSuccess: (saved) => {
-          if (guard.closed.current) return;
+          if (guard.closed.current || !isCurrentSession(session)) return;
           if (routine) {
             toast.success("Routine saved.");
             return;
@@ -358,6 +391,9 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
   const bot = byId.get(draft.botId);
   const endpoints = webhooks.data?.items ?? [];
   const endpoint = endpoints.find((w) => w.id === draft.endpointId);
+  // The saved routine's own endpoint, shown inline while the form still uses it.
+  const savedEndpointId = routine?.trigger.type === "webhook" ? routine.trigger.endpointId : undefined;
+  const showsOwnEndpoint = !!savedEndpointId && draft.webhookMode === "existing" && draft.endpointId === savedEndpointId;
 
   return (
     <main className="flex min-w-0 flex-1 flex-col overflow-y-auto bg-ground">
@@ -501,25 +537,87 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
           )}
           {draft.triggerType === "webhook" && (
             <div className="flex flex-col gap-3">
-              <Field label="Endpoint" error={err("endpointId")}>
-                {({ id, describedBy, invalid }) => (
-                  <Select id={id} aria-describedby={describedBy} aria-invalid={invalid || undefined} value={draft.endpointId} onChange={(e) => set("endpointId", e.target.value)}>
-                    <option value="">{endpoints.length ? "Pick an endpoint" : "No endpoints yet"}</option>
-                    {endpoints.map((w) => (
-                      <option key={w.id} value={w.id}>
-                        {w.name}
-                      </option>
-                    ))}
-                  </Select>
-                )}
-              </Field>
-              {endpoint && routine && (endpoint.target.type !== "routine" || endpoint.target.routineId !== routine.id) && (
-                <RetargetNote endpointId={endpoint.id} endpointName={endpoint.name} routineId={routine.id} />
+              {showsOwnEndpoint ? (
+                <>
+                  <WebhookTriggerCard key={savedEndpointId} endpointId={savedEndpointId!} routineId={routine!.id} othersItem={owner.othersItem} />
+                  <EndpointPicker
+                    label="Use a different endpoint"
+                    endpoints={endpoints}
+                    value={draft.endpointId}
+                    error={err("endpointId")}
+                    onChange={(v) => set("endpointId", v)}
+                  />
+                </>
+              ) : (
+                <>
+                  {!savedEndpointId && (
+                    <fieldset className="m-0 flex flex-col gap-2 border-0 p-0">
+                      <legend className="sr-only">Webhook endpoint</legend>
+                      {(
+                        [
+                          ["auto", "Create a webhook trigger automatically", "Saving gives this routine its own URL and signing secret."],
+                          ["existing", "Attach an existing endpoint", "Saving points the endpoint you pick at this routine."],
+                        ] as const
+                      ).map(([k, label, hint]) => (
+                        <label
+                          key={k}
+                          className={cn(
+                            "flex cursor-pointer items-start gap-2 rounded-control border px-3 py-2 text-[13px] touch-target",
+                            draft.webhookMode === k ? "border-accent bg-sunken" : "border-line",
+                          )}
+                        >
+                          <input type="radio" name="webhook-mode" className="mt-0.5 accent-(--accent)" checked={draft.webhookMode === k} onChange={() => set("webhookMode", k)} />
+                          <span className="flex flex-col">
+                            <span className="font-medium">{label}</span>
+                            <span className="text-[12px] text-subtle">{hint}</span>
+                          </span>
+                        </label>
+                      ))}
+                    </fieldset>
+                  )}
+                  {draft.webhookMode === "auto" && !savedEndpointId ? (
+                    <div className="flex flex-col gap-2">
+                      <p className="m-0 text-[13px] text-subtle">
+                        Signed with <strong className="font-medium text-ink">{SCHEMES.find((x) => x.key === draft.webhookScheme)?.label}</strong>
+                        {draft.webhookScheme === "standard-webhooks" && <> (a <code className="font-mono">whsec_</code> secret)</>}. The URL and secret appear here
+                        once you {routine ? "save" : "create the routine"}.
+                      </p>
+                      <button
+                        type="button"
+                        aria-expanded={customize}
+                        onClick={() => setCustomize((v) => !v)}
+                        className="self-start text-[13px] font-medium text-accent hover:underline"
+                      >
+                        {customize ? "Hide signing options" : "Customize signing"}
+                      </button>
+                      {customize && (
+                        <Field label="How senders sign requests" hint={SCHEMES.find((x) => x.key === draft.webhookScheme)?.help}>
+                          {({ id, describedBy }) => (
+                            <Select id={id} aria-describedby={describedBy} value={draft.webhookScheme} onChange={(e) => set("webhookScheme", e.target.value as Scheme)}>
+                              {SCHEMES.filter((x) => x.key !== "none" || isAdmin).map((x) => (
+                                <option key={x.key} value={x.key}>
+                                  {x.label}
+                                  {x.key === "standard-webhooks" ? " (recommended)" : x.key === "none" ? " (admin only)" : ""}
+                                </option>
+                              ))}
+                            </Select>
+                          )}
+                        </Field>
+                      )}
+                    </div>
+                  ) : (
+                    <>
+                      <EndpointPicker label="Endpoint" endpoints={endpoints} value={draft.endpointId} error={err("endpointId")} onChange={(v) => set("endpointId", v)} />
+                      {endpoint && (endpoint.target.type !== "routine" || endpoint.target.routineId !== routine?.id) && (
+                        <p className="m-0 text-[12px] text-subtle">Saving points “{endpoint.name}” at this routine, so its deliveries run it.</p>
+                      )}
+                      <Link to="/webhooks/new" className="self-start text-[13px]">
+                        New webhook endpoint
+                      </Link>
+                    </>
+                  )}
+                </>
               )}
-              {endpoint && !routine && <p className="m-0 text-[12px] text-subtle">After you create the routine, point the endpoint's target at it so deliveries run it.</p>}
-              <Link to="/webhooks/new" className="self-start text-[13px]">
-                New webhook endpoint
-              </Link>
             </div>
           )}
           {draft.triggerType === "manual" && <p className="m-0 text-[13px] text-subtle">It runs only when you press Run now (or something calls its run endpoint).</p>}
@@ -633,23 +731,31 @@ function Panel({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-function RetargetNote({ endpointId, endpointName, routineId }: { endpointId: string; endpointName: string; routineId: string }) {
-  const client = useQueryClient();
-  const toast = useToast();
-  const retarget = useMutation({
-    mutationFn: () => api.webhooks.update(endpointId, { target: { type: "routine", routineId } }),
-    onSuccess: () => {
-      void client.invalidateQueries({ queryKey: qk.webhooks.all });
-      toast.success(`“${endpointName}” now runs this routine.`);
-    },
-    onError: (e) => toast.error(errorMessage(e)),
-  });
+function EndpointPicker({
+  label,
+  endpoints,
+  value,
+  error,
+  onChange,
+}: {
+  label: string;
+  endpoints: PublicWebhookEndpoint[];
+  value: string;
+  error?: string;
+  onChange: (endpointId: string) => void;
+}) {
   return (
-    <div className="flex flex-col items-start gap-2 rounded-control border border-line bg-sunken px-3 py-2.5 text-[13px]">
-      <span>“{endpointName}” sends its deliveries somewhere else. Deliveries run this routine only when the endpoint's target is this routine.</span>
-      <Button size="sm" loading={retarget.isPending} onClick={() => retarget.mutate()}>
-        Point it at this routine
-      </Button>
-    </div>
+    <Field label={label} error={error}>
+      {({ id, describedBy, invalid }) => (
+        <Select id={id} aria-describedby={describedBy} aria-invalid={invalid || undefined} value={value} onChange={(e) => onChange(e.target.value)}>
+          <option value="">{endpoints.length ? "Pick an endpoint" : "No endpoints yet"}</option>
+          {endpoints.map((w) => (
+            <option key={w.id} value={w.id}>
+              {w.name}
+            </option>
+          ))}
+        </Select>
+      )}
+    </Field>
   );
 }

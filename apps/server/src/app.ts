@@ -20,7 +20,9 @@ import { clearCookie, cookieValue, sessionCookie } from "./lib/cookies.ts";
 import { errorResponse } from "./lib/http.ts";
 import { createLogger, updateLogContext } from "./lib/logger.ts";
 import { corsMiddleware, isUnsafeMethod, knownOriginOrNone, loadAuthSettings, sameOriginRequest, secretEquals, securityHeaders } from "./lib/security.ts";
+import { loadOrCreateSecretKey } from "./lib/secret-file.ts";
 import { createSecretsFromEnv, parseSecretKeyring, type SecretKeyring } from "./lib/secrets.ts";
+import { createStaticWebMiddleware, resolveStaticWebDir } from "./lib/static-web.ts";
 import { createTelemetry, instrumentDocumentStore, instrumentObjectStore, observabilityMiddleware } from "./lib/telemetry.ts";
 import { openStorage } from "./storage.ts";
 
@@ -97,9 +99,10 @@ const DEVELOPMENT_KEY = "botyard-development-secret-key-do-not-use-in-production
 
 /**
  * Stored secrets (provider keys, webhook secrets, install secrets) are
- * encrypted under BOTYARD_SECRET_KEY. Without one, only the in-memory store
- * may start, on a built-in key; anything that persists refuses to, because
- * the built-in key is public.
+ * encrypted under BOTYARD_SECRET_KEY. Without one:
+ * - `memory` starts on a built-in development key.
+ * - `sqlite` reads or atomically creates `<dataDir>/secret-key` (unless `BOTYARD_AUTO_SECRET_KEY=0`).
+ * - Cloud/external stores (`dynamodb`, `firestore`, `cosmos`) refuse to start.
  */
 export function checkSecretKey(config: Config, log: AppContext["log"]): void {
   const secretEnv: Record<string, string | undefined> = { ...config.env, ...(config.secretKey ? { BOTYARD_SECRET_KEY: config.secretKey } : {}) };
@@ -117,6 +120,17 @@ export function checkSecretKey(config: Config, log: AppContext["log"]): void {
     return;
   }
   if (config.secretKey && config.secretKey !== DEVELOPMENT_KEY) return;
+  if (config.documents === "sqlite" && !config.secretKey && config.env.BOTYARD_AUTO_SECRET_KEY !== "0") {
+    const loaded = loadOrCreateSecretKey(config.dataDir);
+    config.secretKey = loaded.key;
+    log(
+      "server",
+      loaded.created
+        ? `BOTYARD_SECRET_KEY is not set; generated and saved a secret key at ${loaded.path}. Back up this file: losing it makes stored secrets unreadable.`
+        : `BOTYARD_SECRET_KEY is not set; using the saved secret key at ${loaded.path}. Back up this file: losing it makes stored secrets unreadable.`,
+    );
+    return;
+  }
   if (config.documents !== "memory") {
     throw new Error(
       "BOTYARD_SECRET_KEY is not set. It encrypts provider keys and webhook secrets at rest, so the server will not start without it. " +
@@ -287,6 +301,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
     },
   });
   app.use("/api/*", (c, next) => (c.req.method === "POST" && c.req.path === LIBRARY_UPLOAD_PATH ? next() : apiBodyLimit(c, next)));
+  const staticWebDir = resolveStaticWebDir(config.env.BOTYARD_WEB_DIR, log);
+  if (staticWebDir) {
+    app.use("*", createStaticWebMiddleware(staticWebDir));
+    log("server", `Serving web client from ${staticWebDir}`);
+  }
   app.use("*", async (c, next) => {
     if (c.req.method === "OPTIONS") return next();
     const path = c.req.path;

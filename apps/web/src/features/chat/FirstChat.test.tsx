@@ -160,6 +160,38 @@ describe("FirstChat", () => {
     expect(api.writes()).toEqual([]);
   });
 
+  it("offers the provider's recommended models in one click, next to the manual picker", async () => {
+    const claude: PublicProvider = { id: "prv_claude", name: "Anthropic", kind: "anthropic", headers: {}, hasApiKey: true, createdAt: 0, updatedAt: 0 };
+    const state = { providers: [demoProvider, claude], profiles: [demoProfile], policies: [standard] };
+    const ids = { fast: "mpf_h", standard: "mpf_s", complex: "mpf_o" };
+    const api = mockApi({
+      "GET /api/providers": () => ({ items: state.providers }),
+      "GET /api/models/profiles": () => ({ items: state.profiles }),
+      "GET /api/models/policies": () => ({ items: state.policies }),
+      "GET /api/providers/prv_claude/models": () => ({ items: [{ id: "claude-haiku-5-5" }] }),
+      "POST /api/models/quick-setup": () => {
+        state.profiles = [demoProfile, ...Object.values(ids).map((id) => profile(id, id, { provider: "prv_claude" }))];
+        const chat = { simple: [ids.fast], standard: [ids.standard], complex: [ids.complex] };
+        state.policies = [{ ...standard, tasks: { chat, "tool-use": chat, unattended: chat } }];
+        return { profiles: state.profiles.slice(1), policy: state.policies[0] };
+      },
+    });
+    renderWithProviders(<FirstChat onCreate={() => {}} />);
+    expect(await screen.findByText(/From Anthropic: Claude Haiku 5\.5 for quick work, Claude Sonnet 5\.5 for everyday chat, Claude Opus 5\.5 for hard problems\./)).toBeTruthy();
+    expect(screen.getByRole("combobox", { name: "Chat model" })).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Use recommended models" }));
+    expect(await screen.findByText("Chat model chosen")).toBeTruthy();
+    await waitFor(() => expect(createButton().disabled).toBe(false));
+    expect(api.writes()).toEqual([{ method: "POST", path: "/api/models/quick-setup", body: { providerId: "prv_claude", policyId: "mpl_std" } }]);
+  });
+
+  it("does not offer recommended models for an OpenAI-compatible server", async () => {
+    server({ providers: [demoProvider, openai], profiles: [demoProfile], policies: [standard] });
+    renderWithProviders(<FirstChat onCreate={() => {}} />);
+    expect(await screen.findByRole("combobox", { name: "Chat model" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Use recommended models" })).toBeNull();
+  });
+
   it("asks a member for nothing admin-only", async () => {
     const api = server({ providers: [], profiles: [], policies: [] });
     renderWithProviders(<FirstChat onCreate={() => {}} />, undefined, { viewer: testMember });

@@ -8,6 +8,11 @@ export type Scheme = WebhookSignature["scheme"];
 export type KeySource = "header" | "json-path" | "body-hash";
 
 export const SCHEMES: { key: Scheme; label: string; help: string }[] = [
+  {
+    key: "standard-webhooks",
+    label: "Standard Webhooks",
+    help: "Recommended. Verifies webhook-signature (HMAC-SHA256 of “id.timestamp.body” with a whsec_ secret), rejects old timestamps, and deduplicates by webhook-id.",
+  },
   { key: "github", label: "GitHub", help: "Verifies X-Hub-Signature-256 (HMAC-SHA256 of the raw body)." },
   { key: "stripe", label: "Stripe", help: "Verifies Stripe-Signature (HMAC-SHA256 of “timestamp.body”) and rejects old timestamps." },
   { key: "hmac-sha256", label: "Generic HMAC", help: "Verifies the hex HMAC-SHA256 of the raw body, sent in a header you name." },
@@ -38,14 +43,16 @@ export interface EndpointDraft {
   secret: string;
 }
 
-export function draftFrom(e?: PublicWebhookEndpoint): EndpointDraft {
+/** `defaults`: a new endpoint opened for a bot (`/webhooks/new?botId=`) targets that bot. */
+export function draftFrom(e?: PublicWebhookEndpoint, defaults: { botId?: string } = {}): EndpointDraft {
+  const forBot = !e && !!defaults.botId;
   return {
     name: e?.name ?? "",
-    targetType: e?.target.type ?? "routine",
+    targetType: e?.target.type ?? (forBot ? "bot" : "routine"),
     routineId: e?.target.type === "routine" ? e.target.routineId : "",
-    botId: e?.target.type === "bot" ? e.target.botId : "",
+    botId: e?.target.type === "bot" ? e.target.botId : forBot ? defaults.botId! : "",
     promptTemplate: e?.target.type === "bot" ? e.target.promptTemplate : "A webhook arrived:\n\n{{payload}}",
-    scheme: e?.signature.scheme ?? "github",
+    scheme: e?.signature.scheme ?? "standard-webhooks",
     sigHeader: e?.signature.header ?? "",
     toleranceSeconds: e?.signature.toleranceSeconds ?? 300,
     keySource: e?.idempotency.source ?? "header",
@@ -110,7 +117,9 @@ export function validateEndpoint(d: EndpointDraft, creating: boolean): Partial<R
     if (!d.promptTemplate.trim()) e.promptTemplate = "Write what the bot is told when a delivery arrives.";
   }
   if (d.scheme === "hmac-sha256" && d.sigHeader.trim() && !HEADER.test(d.sigHeader.trim())) e.sigHeader = "Use letters, digits and dashes only.";
-  if (d.scheme === "stripe" && (!Number.isInteger(d.toleranceSeconds) || d.toleranceSeconds < 0)) e.toleranceSeconds = "Enter a whole number of seconds.";
+  if ((d.scheme === "stripe" || d.scheme === "standard-webhooks") && (!Number.isInteger(d.toleranceSeconds) || d.toleranceSeconds < 0)) {
+    e.toleranceSeconds = "Enter a whole number of seconds.";
+  }
   if (d.keySource === "header" && d.keyHeader.trim() && !HEADER.test(d.keyHeader.trim())) e.keyHeader = "Use letters, digits and dashes only.";
   if (!Number.isInteger(d.ttlSeconds) || d.ttlSeconds < 60 || d.ttlSeconds > 30 * 86_400) e.ttlSeconds = "Enter a time from 1 minute to 30 days.";
   if (!Number.isInteger(d.maxAttempts) || d.maxAttempts < 1 || d.maxAttempts > 10) e.maxAttempts = "Enter a whole number from 1 to 10.";
@@ -118,7 +127,16 @@ export function validateEndpoint(d: EndpointDraft, creating: boolean): Partial<R
     e.approvalTtlSeconds = "Enter a time from 5 minutes to 7 days.";
   }
   if (creating && d.secret && d.secret.length < 8) e.secret = "A secret needs at least 8 characters.";
+  else if (creating && d.secret && d.scheme === "standard-webhooks" && !isStandardSecret(d.secret)) {
+    e.secret = "A Standard Webhooks secret is base64, usually starting with whsec_.";
+  }
   return e;
+}
+
+/** Whether a pasted secret decodes as a Standard Webhooks key (base64, optional `whsec_`). */
+export function isStandardSecret(secret: string): boolean {
+  const encoded = secret.startsWith("whsec_") ? secret.slice(6) : secret;
+  return encoded.length > 0 && encoded.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(encoded);
 }
 
 export function schemeLabel(s: Scheme): string {

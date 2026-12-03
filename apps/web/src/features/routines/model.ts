@@ -3,15 +3,18 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Routine, RoutinePatch, RoutineRun } from "@botyard/core";
 import { ApiError, api, request, type CronDescription } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import { captureSession, isCurrentSession } from "../../lib/session.ts";
+import { receiveWebhook } from "./webhookTrigger.ts";
 import type { Tone } from "../../ui/index.ts";
 import { differsFromLocal, formatDateTime, localTimeZone, type TimeFormat } from "../../lib/time.ts";
 
+/** One-click schedules, most common first. `hint` is the plain-English cadence under the label. */
 export const CRON_PRESETS = [
-  { label: "Weekdays at 9:00", cron: "0 9 * * 1-5" },
-  { label: "Every day at 9:00", cron: "0 9 * * *" },
-  { label: "Every hour", cron: "0 * * * *" },
-  { label: "Every 15 minutes", cron: "*/15 * * * *" },
-  { label: "Mondays at 9:00", cron: "0 9 * * 1" },
+  { label: "Every hour", cron: "0 * * * *", hint: "On the hour" },
+  { label: "Every day at 9:00", cron: "0 9 * * *", hint: "Daily, 9 am" },
+  { label: "Weekdays at 9:00", cron: "0 9 * * 1-5", hint: "Mon–Fri, 9 am" },
+  { label: "Mondays at 9:00", cron: "0 9 * * 1", hint: "Weekly, Mon 9 am" },
+  { label: "Every 15 minutes", cron: "*/15 * * * *", hint: "Four times an hour" },
 ] as const;
 
 export function browserTimeZone(): string {
@@ -200,7 +203,10 @@ export function useRoutineDetail(id: string) {
  */
 export async function updateRoutine(client: QueryClient, id: string, patch: RoutinePatch): Promise<{ saved: Routine; applied: boolean }> {
   const start = generation(id);
-  const saved = await api.routines.update(id, patch);
+  const session = captureSession();
+  // Before the routine reaches the cache, so the trigger card it shows finds the new endpoint's secret.
+  const saved = receiveWebhook(client, await api.routines.update(id, patch), session);
+  if (!isCurrentSession(session)) return { saved, applied: false };
   const applied = generation(id) === start;
   if (applied) {
     advance(id);

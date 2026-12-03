@@ -4,15 +4,17 @@ import { restartEventStream, useEventStreamStatus, useWorkspaceEvents } from "..
 import { useConversations } from "../features/chat/hooks.ts";
 import { usePendingApprovals } from "../features/approvals/hooks.ts";
 import { cn } from "../lib/cn.ts";
+import { topModal } from "../lib/modals.ts";
 import { capacitorApp, onAppWake, trackVisualViewport, useHardwareBack } from "../lib/native.ts";
 import { Icon, SkipLink, StatusDot } from "../ui/index.ts";
 import { useViewer } from "../lib/viewer.tsx";
 import { PersonAvatar } from "../features/account/PersonAvatar.tsx";
-import { accountSection, railSectionFor, sections, settingsSection, tabSectionFor, visibleNav } from "./nav.ts";
+import { CommandPalette } from "./CommandPalette.tsx";
+import { accountSection, adminSection, railSectionFor, sections, tabSectionFor, visibleNav } from "./nav.ts";
 
 /**
- * Desktop (≥900px): 64px icon rail + the page. The page decides its own
- * columns (list 280px, main, right panel 320px).
+ * Desktop (≥900px): 76px icon-and-label rail + the page. The page decides its
+ * own columns (list 280px, main, right panel 320px).
  * Phone: the page fills the screen and a bottom tab bar replaces the rail. The
  * tab bar hides inside a chat thread so the composer gets the space.
  *
@@ -23,19 +25,44 @@ import { accountSection, railSectionFor, sections, settingsSection, tabSectionFo
 export function Shell() {
   useWorkspaceEvents();
   useNativeIntegration();
+  const [paletteOpen, setPaletteOpen] = useState(false);
+
+  useEffect(() => {
+    const isEditable = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
+        // Don't open over another modal dialog; pressing Cmd/Ctrl+K while open toggles closed.
+        if (!paletteOpen && topModal()) return;
+        // Preserve Ctrl+K editing shortcuts (e.g. kill-to-end-of-line) inside text inputs/editors.
+        if (!paletteOpen && e.ctrlKey && !e.metaKey && isEditable(e.target)) return;
+        e.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [paletteOpen]);
+
   const inbox = useConversations();
   const approvals = usePendingApprovals();
   const inboxRows = inbox.data?.firstPage.filter((row) => row.unread > 0 || row.awaitingApproval) ?? [];
   const chatAttention = inboxRows.length;
   const approvalItems = approvals.data?.items ?? [];
   const approvalCount = approvalItems.length;
-  // Deduplicate pending approvals against inbox rows so document.title doesn't double-count interactive approvals.
+  // Deduplicate pending approvals against inbox rows so document.title and the Chats badge don't double-count interactive approvals.
   const seen = new Set(inboxRows.map((r) => r.id));
   const extraBackgroundApprovals = approvalItems.filter((item) => !seen.has(item.conversationId)).length;
   const totalAttention = chatAttention + extraBackgroundApprovals;
   useEffect(() => {
     document.title = totalAttention ? `(${totalAttention}) Botyard` : "Botyard";
-    return () => { document.title = "Botyard"; };
+    return () => {
+      document.title = "Botyard";
+    };
   }, [totalAttention]);
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   // A bot's details and the new-chat form are pages with the tab bar; only a thread hides it.
@@ -43,7 +70,11 @@ export function Shell() {
   return (
     <div className="flex h-[var(--app-height,100dvh)] w-full overflow-hidden bg-ground pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] pt-[env(safe-area-inset-top)] text-ink">
       <SkipLink targetId="main" />
-      <Rail attention={chatAttention} approvals={approvalCount} active={railSectionFor(pathname)} />
+      <Rail
+        attention={totalAttention}
+        active={railSectionFor(pathname)}
+        onOpenPalette={() => setPaletteOpen(true)}
+      />
       <div className="flex min-w-0 flex-1 flex-col">
         <ConnectionBanner />
         <div id="main" tabIndex={-1} className="flex min-h-0 flex-1">
@@ -51,6 +82,7 @@ export function Shell() {
         </div>
         {!inThread && <TabBar attention={chatAttention} approvals={approvalCount} active={tabSectionFor(pathname)} />}
       </div>
+      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
     </div>
   );
 }
@@ -96,40 +128,78 @@ function useNativeIntegration() {
   useEffect(() => onAppWake(() => restartEventStream(Boolean(capacitorApp()))), []);
 }
 
-function Rail({ active, attention, approvals }: { active: string | null; attention: number; approvals: number }) {
+const isMacPlatform = () =>
+  typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+
+function Rail({
+  active,
+  attention,
+  onOpenPalette,
+}: {
+  active: string | null;
+  attention: number;
+  onOpenPalette: () => void;
+}) {
   const { isAdmin, user } = useViewer();
+  const shortcut = isMacPlatform() ? "⌘K" : "Ctrl+K";
   return (
-    <nav aria-label="Primary" className="hidden w-16 shrink-0 flex-col items-center gap-1 border-r border-line bg-surface px-2.5 py-3 shell:flex">
+    <nav
+      aria-label="Primary"
+      className="hidden w-[76px] shrink-0 flex-col items-center gap-1 border-r border-line bg-surface px-1.5 py-3 shell:flex"
+    >
       <div
         aria-label="Botyard"
         role="img"
-        className="mb-2 flex size-9 shrink-0 items-center justify-center rounded-control bg-ink font-display text-[15px] font-semibold text-surface"
+        className="mb-1.5 flex size-9 shrink-0 items-center justify-center rounded-control bg-ink font-display text-[15px] font-semibold text-surface"
       >
         B
       </div>
+      <button
+        type="button"
+        aria-label={`Search (${shortcut})`}
+        title={`Search (${shortcut})`}
+        onClick={onOpenPalette}
+        className="mb-1 flex w-full cursor-pointer flex-col items-center justify-center gap-0.5 rounded-control border border-line bg-ground px-1 py-1.5 text-subtle hover:bg-sunken hover:text-ink"
+      >
+        <Icon.Search size={16} />
+        <span aria-hidden="true" className="font-mono text-[10px] leading-tight">
+          {shortcut}
+        </span>
+      </button>
       {visibleNav(sections, isAdmin).map((s) => {
-        const badge = s.to === "/chats" ? attention : s.to === "/approvals" ? approvals : 0;
-        const aria =
-          s.to === "/chats" && attention
-            ? `Chats, ${attention} needing attention`
-            : s.to === "/approvals" && approvals
-              ? `Approvals, ${approvals} pending`
-              : s.label;
+        const badge = s.to === "/chats" ? attention : 0;
+        const aria = s.to === "/chats" && attention ? `Chats, ${attention} needing attention` : s.label;
         return (
           <RailLink
             key={s.to}
             to={s.to}
             label={aria}
-            icon={<span className="relative"><s.icon />{badge > 0 && <AttentionCount count={badge} />}</span>}
+            shortLabel={s.label}
+            icon={
+              <span className="relative">
+                <s.icon size={19} />
+                {badge > 0 && <AttentionCount count={badge} />}
+              </span>
+            }
             active={active === s.to}
           />
         );
       })}
       <div className="flex-1" />
-      <RailLink to={settingsSection.to} label={settingsSection.label} icon={<settingsSection.icon />} active={active === settingsSection.to} />
+      <div aria-hidden="true" className="my-1 w-9 border-t border-line" />
+      {isAdmin && (
+        <RailLink
+          to={adminSection.to}
+          label={adminSection.label}
+          shortLabel={adminSection.label}
+          icon={<adminSection.icon size={19} />}
+          active={active === adminSection.to}
+        />
+      )}
       <RailLink
         to={accountSection.to}
         label={`${accountSection.label}: ${user.name}`}
+        shortLabel={accountSection.label}
         icon={<PersonAvatar user={user} own size="sm" />}
         active={active === accountSection.to}
       />
@@ -137,7 +207,19 @@ function Rail({ active, attention, approvals }: { active: string | null; attenti
   );
 }
 
-function RailLink({ to, label, icon, active }: { to: string; label: string; icon: React.ReactNode; active: boolean }) {
+function RailLink({
+  to,
+  label,
+  shortLabel,
+  icon,
+  active,
+}: {
+  to: string;
+  label: string;
+  shortLabel: string;
+  icon: React.ReactNode;
+  active: boolean;
+}) {
   return (
     <Link
       to={to}
@@ -145,11 +227,14 @@ function RailLink({ to, label, icon, active }: { to: string; label: string; icon
       title={label}
       aria-current={active ? "page" : undefined}
       className={cn(
-        "flex size-11 items-center justify-center rounded-control text-subtle hover:bg-sunken hover:text-ink hover:no-underline",
+        "flex w-full flex-col items-center justify-center gap-0.5 rounded-control px-1 py-1.5 text-subtle hover:bg-sunken hover:text-ink hover:no-underline",
         active && "bg-sunken text-ink",
       )}
     >
       {icon}
+      <span aria-hidden="true" className="max-w-full truncate text-[10px] font-medium leading-tight">
+        {shortLabel}
+      </span>
     </Link>
   );
 }

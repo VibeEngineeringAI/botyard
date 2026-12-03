@@ -9,6 +9,7 @@ import { useViewer } from "../../lib/viewer.tsx";
 import { useAuthConfig } from "../auth/SignInPage.tsx";
 import { Button, Card, Field, Icon, Input, PageHeader, Pill, SectionLabel, Select, useToast } from "../../ui/index.ts";
 import { formatDate, formatDateTime, formatTime, localTimeZone, setTimeFormat, useTime } from "../../lib/time.ts";
+import { DeviceSettings } from "../settings/DeviceSettings.tsx";
 import { endDevicePush } from "./devicePush.ts";
 import { PersonAvatar } from "./PersonAvatar.tsx";
 import { NotificationChannelsCard } from "./NotificationChannelsCard.tsx";
@@ -59,6 +60,9 @@ export function AccountPage() {
           <AccessCard user={user} signIn={signIn} checking={config.isPending} />
           <NotificationChannelsCard email={user.email} />
           <PreferencesCard user={user} />
+          <section id="device" aria-label="This device" className="scroll-mt-4">
+            <DeviceSettings />
+          </section>
           <div className="grid gap-4 wide:grid-cols-2">
             <NameCard user={user} />
             <PasswordCard user={user} config={config} signIn={signIn} />
@@ -171,7 +175,7 @@ function AccessCard({ user, signIn, checking }: { user: PublicUser; signIn: Sign
           ))}
         </ul>
         {role.cannot && <p className="m-0 text-[13px] text-subtle">{role.cannot}</p>}
-        <p className="m-0 text-[12px] text-subtle">{user.role === "admin" ? "Roles are changed in Settings, under Users." : "An admin can change your role."}</p>
+        <p className="m-0 text-[12px] text-subtle">{user.role === "admin" ? "Roles are changed in Admin → Workspace, under Users." : "An admin can change your role."}</p>
       </section>
       <dl className="m-0 flex flex-col gap-3 border-t border-line pt-4 text-[13px] wide:border-l wide:border-t-0 wide:pl-5 wide:pt-0">
         {facts.map(([label, value]) => (

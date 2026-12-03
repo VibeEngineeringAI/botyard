@@ -5,6 +5,7 @@
 # Optional targets & build args:
 #   --target guest                    Build a standalone /opt/unkernel Alpine+Chromium guest data image.
 #   --target test                     Build an image with devDependencies + vitest for CI VM tests.
+#   --target all-in-one               Build a single container that also serves the built web client.
 #   --build-arg GUEST_IMAGE=<ref>     Reuse a prebuilt guest image instead of rebuilding Alpine+Chromium.
 #   --build-context alpine-apks=<dir> Supply a pre-fetched alpine-chromium-apks.tar archive.
 #   --build-arg INCLUDE_STORAGE_AWS=1|0   (default: 1; covers AWS S3/DynamoDB and SeaweedFS/MinIO S3)
@@ -138,6 +139,29 @@ USER node
 WORKDIR /app/apps/server
 ENTRYPOINT ["tini", "--"]
 CMD ["node_modules/.bin/vitest", "run"]
+
+# Web client production build used only when building `--target all-in-one`.
+FROM deps-base AS web-build
+COPY tsconfig.base.json ./
+RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store \
+  pnpm install --frozen-lockfile --filter "@botyard/web..."
+COPY packages/core ./packages/core
+COPY apps/web ./apps/web
+RUN pnpm --filter @botyard/web build
+
+# Single-container all-in-one target (`docker build --target all-in-one ...`) bundling the web client.
+FROM runtime-base AS all-in-one
+ENV BOTYARD_LANDLOCK_WORKER=best-effort \
+    BOTYARD_WEB_DIR=/app/web
+COPY --from=deps-prod /app /app
+COPY --from=server-src /src/ /app/
+COPY --from=web-build --chown=root:root /app/apps/web/dist /app/web
+USER node
+WORKDIR /app/apps/server
+EXPOSE 8787
+VOLUME ["/data"]
+ENTRYPOINT ["tini", "--"]
+CMD ["node", "src/index.ts"]
 
 # Final slim production runtime image (default target).
 FROM runtime-base AS runtime

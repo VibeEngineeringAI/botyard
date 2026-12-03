@@ -1,7 +1,23 @@
-import { ConditionFailedError, MAX_PENDING_APPROVALS_PER_ROUTINE, RoutineInput, RoutinePatch, RoutineRun, keys, mayManage, newId, type Bot, type Doc, type Routine, type TransactOp, type Viewer } from "@botyard/core";
+import {
+  ConditionFailedError,
+  MAX_PENDING_APPROVALS_PER_ROUTINE,
+  RoutineInput,
+  RoutinePatch,
+  RoutineRun,
+  keys,
+  mayManage,
+  newId,
+  type Bot,
+  type Doc,
+  type Routine,
+  type RoutineTrigger,
+  type RoutineWithWebhook,
+  type TransactOp,
+  type Viewer,
+} from "@botyard/core";
 import type { Context } from "hono";
 import { z } from "zod";
-import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
+import { HttpError, need, notFound, type AppContext, type ServerModule } from "../../context.ts";
 import { viewerOf } from "../../lib/auth.ts";
 import { queryAll, readJson, update } from "../../lib/http.ts";
 import { disableWebhooksOwnedBy } from "../webhooks/owners.ts";
@@ -346,6 +362,47 @@ const createRecordKey = (userId: string, key: string) => idempotencySk("routinec
 /** The create body: a routine, and optionally the idempotency key for browsers that cannot send the header. */
 const CreateBody = RoutineInput.extend({ idempotencyKey: IdempotencyKey.optional() });
 
+type TriggerInput = z.output<typeof RoutineInput>["trigger"];
+type Provisioned = NonNullable<RoutineWithWebhook["webhook"]>;
+
+/** The trigger as stored. A webhook trigger without an endpoint gets `endpointId` once one is provisioned. */
+function storedTrigger(input: TriggerInput, endpointId = ""): RoutineTrigger {
+  if (input.type !== "webhook") return input;
+  return { type: "webhook", endpointId: input.endpointId ?? endpointId };
+}
+
+/** What identifies a create request for idempotency. A supplied signing secret is never hashed into it. */
+function requestShape(input: z.output<typeof RoutineInput>) {
+  const trigger = input.trigger;
+  if (trigger.type !== "webhook" || trigger.webhook?.secret === undefined) return input;
+  const { secret: _secret, ...webhook } = trigger.webhook;
+  return { ...input, trigger: { ...trigger, webhook: { ...webhook, secretSupplied: true } } };
+}
+
+/** Prepares the routine's own managed webhook endpoint so it commits atomically with the routine. */
+function prepareProvisionEndpoint(ctx: AppContext, routine: Routine, viewer: Viewer, trigger: TriggerInput): { op: TransactOp; endpoint: Provisioned } {
+  const webhooks = need(ctx, "webhooks");
+  if (!webhooks.prepareProvisionForRoutine) {
+    throw new HttpError(503, "service_unavailable", "Webhook triggers cannot be set up on this server.");
+  }
+  const config = trigger.type === "webhook" ? trigger.webhook : undefined;
+  return webhooks.prepareProvisionForRoutine({
+    routineId: routine.id,
+    name: routine.name,
+    enabled: routine.enabled,
+    viewer,
+    ownerId: routine.createdBy ?? viewer.userId,
+    signature: config?.signature,
+    idempotency: config?.idempotency,
+    maxAttempts: config?.maxAttempts,
+    secret: config?.secret,
+    approvalMode: routine.approvalMode,
+    approvalTtlSeconds: routine.approvalTtlSeconds,
+    approvalTimeoutAction: routine.approvalTimeoutAction,
+    approvalProfile: routine.approvalProfile,
+  });
+}
+
 const routines: ServerModule = {
   name: "routines",
   setup(app, ctx) {
@@ -370,6 +427,17 @@ const routines: ServerModule = {
     }, "drain");
 
     const changed = (id: string) => ctx.events.publish({ type: "routine.changed", routineId: id });
+    /**
+     * Keeps a webhook endpoint in step with its routine. Best effort: the routine is saved
+     * already, and the endpoint stays editable on its own page if this fails.
+     */
+    async function syncEndpoint(endpointId: string, routineId: string, patch: { name?: string; enabled?: boolean; ensureTarget?: boolean; viewer: Viewer }) {
+      try {
+        await ctx.services.webhooks?.syncForRoutine?.(endpointId, routineId, patch);
+      } catch (error) {
+        ctx.log("routines", "Could not update the routine's webhook endpoint.", { endpointId, routineId, error: String(error) });
+      }
+    }
     app.get("/api/routines", async (c) => {
       const viewer = viewerOf(c);
       return c.json({ items: (await list(ctx)).map((doc) => doc.data).filter((routine) => mayManage(viewer, routine.createdBy)) });
@@ -380,12 +448,16 @@ const routines: ServerModule = {
     });
     app.post("/api/routines", async (c) => {
       const { idempotencyKey: bodyKey, ...input } = await readJson(c, CreateBody);
-      const userId = viewerOf(c).userId;
+      const viewer = viewerOf(c);
+      const userId = viewer.userId;
       const enabled = input.enabled ?? true;
+      const { trigger: triggerInput, ...fields } = input;
       // A retry after a lost response, sent with the same key, gets the routine the first request made.
       // Without a key every request is a new routine, so two identical routines can still be made on purpose.
       const key = idempotencyKeyOf(c, bodyKey);
-      const record = key === undefined ? undefined : { sk: createRecordKey(userId, key), requestSha256: fingerprint({ ...input, enabled }) };
+      const record = key === undefined
+        ? undefined
+        : { sk: createRecordKey(userId, key), requestSha256: fingerprint({ ...requestShape(input), enabled }) };
       /** The answer to a retry: the routine this key already made, or undefined if it made none. */
       const replay = async () => {
         if (!record) return undefined;
@@ -399,21 +471,44 @@ const routines: ServerModule = {
         c.header("Idempotent-Replayed", "true");
         return c.json(created.data, 201);
       };
+      const wantsEndpoint = triggerInput.type === "webhook" && triggerInput.endpointId === undefined;
+      // The id is chosen up front so a provisioned endpoint can point at the routine in the same transaction.
+      const id = newId("rtn", ctx.now());
       for (let attempt = 0; ; attempt++) {
         const replayed = await replay();
         if (replayed) return replayed;
         const now = ctx.now();
-        const { routine, botCheck } = await validate(ctx, { ...input, enabled, id: newId("rtn", now), createdBy: userId, createdAt: now, updatedAt: now });
+        const { routine, botCheck } = await validate(ctx, {
+          ...fields,
+          trigger: storedTrigger(triggerInput),
+          enabled,
+          id,
+          createdBy: userId,
+          createdAt: now,
+          updatedAt: now,
+        });
         const quota = await ctx.docs.get(keys.workspace, quotaKey(userId));
         const owned = (await list(ctx)).filter((doc) => doc.data.createdBy === userId).length;
         if (owned >= maxPerPerson) {
           throw new HttpError(409, "too_many_routines", `You already have ${owned} routines, the most one person can have. Delete one you no longer need first.`);
+        }
+        const extraOps: TransactOp[] = [];
+        let provisioned: Provisioned | undefined;
+        if (wantsEndpoint) {
+          const prepared = prepareProvisionEndpoint(ctx, routine, viewer, triggerInput);
+          provisioned = prepared.endpoint;
+          routine.trigger = { type: "webhook", endpointId: provisioned.id };
+          extraOps.push(prepared.op);
+        } else if (routine.trigger.type === "webhook" && ctx.services.webhooks?.prepareAttachForRoutine) {
+          const attached = await ctx.services.webhooks.prepareAttachForRoutine(routine.trigger.endpointId, routine.id, viewer);
+          if (attached.op) extraOps.push(attached.op);
         }
         try {
           await ctx.docs.transact(keys.workspace, [
             botCheck,
             { type: "put", sk: keys.routine(routine.id), data: routine, condition: "absent" },
             { type: "put", sk: quotaKey(userId), data: { at: now }, condition: quota ? { version: quota.version } : "absent", expiresAt: now + 3_600_000 },
+            ...extraOps,
             ...(record
               ? [{
                 type: "put" as const, sk: record.sk, condition: "absent" as const, expiresAt: now + IDEMPOTENCY_TTL_MS,
@@ -423,9 +518,8 @@ const routines: ServerModule = {
           ]);
         } catch (error) {
           // Another create by the same person (perhaps this very request, sent twice at once), or
-          // a change to the bot, got in first: look for the key's record and count again.
+          // a change to the bot or attached endpoint, got in first: look for the key's record and try again.
           if (error instanceof ConditionFailedError && attempt < 5) continue;
-          // Out of attempts, but the request that beat this one may have been this very one.
           if (error instanceof ConditionFailedError) {
             const replayed = await replay();
             if (replayed) return replayed;
@@ -433,43 +527,128 @@ const routines: ServerModule = {
           throw error;
         }
         changed(routine.id);
+        if (provisioned) {
+          const body: RoutineWithWebhook = { ...routine, webhook: provisioned };
+          return c.json(body, 201);
+        }
         return c.json(routine, 201);
       }
     });
     app.get("/api/routines/:id", async (c) => c.json((await ownedRoutine(ctx, c, c.req.param("id"))).data));
     app.patch("/api/routines/:id", async (c) => {
       // The create schema defaults enabled to true. PATCH must preserve an omitted value.
-      const patch = await readJson(c, RoutinePatch.extend({ enabled: z.boolean().optional() }));
+      const { trigger: triggerPatch, ...patch } = await readJson(c, RoutinePatch.extend({ enabled: z.boolean().optional() }));
+      const viewer = viewerOf(c);
+      const routineId = c.req.param("id");
       // Only the fields in the patch change. If the routine changed since it was read (another
       // editor saved, the scheduler started a run, its bot was archived), apply the patch again
       // to the newer version instead of overwriting that change with the old one.
       for (let attempt = 0; ; attempt++) {
-        const doc = await ownedRoutine(ctx, c, c.req.param("id"));
+        const doc = await ownedRoutine(ctx, c, routineId);
+        const before = doc.data;
+        const previousEndpoint = before.trigger.type === "webhook" ? before.trigger.endpointId : undefined;
+        // A webhook trigger without an endpoint keeps the one the routine has, or gets its own.
+        const needsEndpoint = triggerPatch?.type === "webhook" && triggerPatch.endpointId === undefined && !previousEndpoint;
+        const trigger = triggerPatch && storedTrigger(triggerPatch, previousEndpoint);
         // updatedAt is the version Run now checks, so every change moves it forward (also within one ms or behind a skewed clock).
-        const next: Routine = { ...doc.data, ...patch, updatedAt: Math.max(ctx.now(), doc.data.updatedAt + 1) };
+        const next: Routine = { ...before, ...patch, ...(trigger && { trigger }), updatedAt: Math.max(ctx.now(), before.updatedAt + 1) };
         // Someone switched it on or off themselves: restoring the bot no longer decides it.
         // (An unchanged value resent with a save is not a choice.)
-        if (patch.enabled !== undefined && patch.enabled !== doc.data.enabled) delete next.pausedByArchive;
+        if (patch.enabled !== undefined && patch.enabled !== before.enabled) delete next.pausedByArchive;
         // The pause belongs to the bot that was archived. Moved to another bot, the routine stays off,
         // and restoring that other bot (archived later or not) must not turn it on.
-        if (patch.botId !== undefined && patch.botId !== doc.data.botId) delete next.pausedByArchive;
-        const { routine, botCheck } = await validate(ctx, next, doc.data);
+        if (patch.botId !== undefined && patch.botId !== before.botId) delete next.pausedByArchive;
+        const { routine, botCheck } = await validate(ctx, next, before);
+        const extraOps: TransactOp[] = [];
+        let provisioned: Provisioned | undefined;
+        let revokedEndpoint: string | undefined;
+        if (needsEndpoint) {
+          const prepared = prepareProvisionEndpoint(ctx, routine, viewer, triggerPatch);
+          provisioned = prepared.endpoint;
+          routine.trigger = { type: "webhook", endpointId: provisioned.id };
+          extraOps.push(prepared.op);
+        } else if (
+          routine.trigger.type === "webhook" &&
+          routine.trigger.endpointId !== previousEndpoint &&
+          ctx.services.webhooks?.prepareAttachForRoutine
+        ) {
+          const attached = await ctx.services.webhooks.prepareAttachForRoutine(routine.trigger.endpointId, routine.id, viewer);
+          if (attached.op) extraOps.push(attached.op);
+        }
+        // Leaving a previously managed webhook trigger (switched to schedule/manual or to another endpoint) revokes it atomically.
+        const leavingPrevious =
+          previousEndpoint !== undefined &&
+          (routine.trigger.type !== "webhook" || routine.trigger.endpointId !== previousEndpoint);
+        if (leavingPrevious && ctx.services.webhooks?.prepareRevokeForRoutine) {
+          const revoked = await ctx.services.webhooks.prepareRevokeForRoutine(previousEndpoint, routine.id);
+          if (revoked.op) {
+            extraOps.push(revoked.op);
+            revokedEndpoint = previousEndpoint;
+          }
+        }
         try {
-          await ctx.docs.transact(keys.workspace, [botCheck, { type: "put", sk: doc.sk, data: routine, condition: { version: doc.version } }]);
+          await ctx.docs.transact(keys.workspace, [
+            botCheck,
+            { type: "put", sk: doc.sk, data: routine, condition: { version: doc.version } },
+            ...extraOps,
+          ]);
         } catch (error) {
           if (error instanceof ConditionFailedError && attempt < 5) continue;
           throw error;
         }
         changed(routine.id);
+        if (revokedEndpoint) {
+          try {
+            await ctx.services.webhooks?.finalizeRemovedForRoutine?.(revokedEndpoint);
+          } catch (error) {
+            ctx.log("routines", "Could not finish cleaning up a replaced webhook endpoint.", { endpointId: revokedEndpoint, error: String(error) });
+          }
+        }
+        if (provisioned) {
+          const body: RoutineWithWebhook = { ...routine, webhook: provisioned };
+          return c.json(body);
+        }
+        if (
+          routine.trigger.type === "webhook" &&
+          routine.trigger.endpointId === previousEndpoint &&
+          (routine.name !== before.name || routine.enabled !== before.enabled)
+        ) {
+          await syncEndpoint(routine.trigger.endpointId, routine.id, { name: routine.name, enabled: routine.enabled, viewer });
+        }
         return c.json(routine);
       }
     });
     app.delete("/api/routines/:id", async (c) => {
-      const doc = await ownedRoutine(ctx, c, c.req.param("id"));
-      await ctx.docs.delete(doc.pk, doc.sk, { condition: { version: doc.version } });
-      await ctx.services.approvals?.cancelForResource("routine", doc.data.id, "The routine was deleted.");
-      changed(doc.data.id);
-      return c.json({ ok: true });
+      const routineId = c.req.param("id");
+      for (let attempt = 0; ; attempt++) {
+        const doc = await ownedRoutine(ctx, c, routineId);
+        const managedEndpoint = doc.data.trigger.type === "webhook" ? doc.data.trigger.endpointId : undefined;
+        let revokedEndpoint: string | undefined;
+        const ops: TransactOp[] = [{ type: "delete", sk: doc.sk, condition: { version: doc.version } }];
+        if (managedEndpoint && ctx.services.webhooks?.prepareRevokeForRoutine) {
+          const revoked = await ctx.services.webhooks.prepareRevokeForRoutine(managedEndpoint, doc.data.id);
+          if (revoked.op) {
+            ops.push(revoked.op);
+            revokedEndpoint = managedEndpoint;
+          }
+        }
+        try {
+          await ctx.docs.transact(keys.workspace, ops);
+        } catch (error) {
+          if (error instanceof ConditionFailedError && attempt < 5) continue;
+          throw error;
+        }
+        await ctx.services.approvals?.cancelForResource("routine", doc.data.id, "The routine was deleted.");
+        changed(doc.data.id);
+        if (revokedEndpoint) {
+          try {
+            await ctx.services.webhooks?.finalizeRemovedForRoutine?.(revokedEndpoint);
+          } catch (error) {
+            ctx.log("routines", "Could not finish cleaning up the webhook endpoint of a deleted routine.", { endpointId: revokedEndpoint, error: String(error) });
+          }
+        }
+        return c.json({ ok: true });
+      }
     });
     app.post("/api/routines/:id/run", async (c) => {
       const { data } = await ownedRoutine(ctx, c, c.req.param("id"));

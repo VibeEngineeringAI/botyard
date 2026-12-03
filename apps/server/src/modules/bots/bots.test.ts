@@ -346,6 +346,61 @@ describe("first run", () => {
     await start({ BOTYARD_SEED: "on" }, docs);
     expect(await docs.query(keys.workspace)).toEqual(before);
   });
+
+  it("auto-seeds all configured first-party providers with encrypted keys and vendor base URLs", async () => {
+    const docs = new MemoryDocumentStore();
+    const { call, ctx } = await start({
+      OPENAI_API_KEY: "sk-openai-fixture",
+      ANTHROPIC_API_KEY: "sk-ant-fixture",
+      GEMINI_API_KEY: "gem-fixture",
+      GOOGLE_API_KEY: "google-fallback-ignored",
+      XAI_API_KEY: "xai-fixture",
+    }, docs);
+
+    const providers = (await call("GET", "providers")).items as (Provider & { hasApiKey: boolean })[];
+    const byId = Object.fromEntries(providers.map(p => [p.id, p]));
+    expect(Object.keys(byId).sort()).toEqual(["prv_anthropic", "prv_demo", "prv_google", "prv_openai", "prv_xai"]);
+    expect(byId.prv_openai).toMatchObject({ name: "OpenAI", kind: "openai", baseUrl: "https://api.openai.com/v1", hasApiKey: true });
+    expect(byId.prv_anthropic).toMatchObject({ name: "Anthropic", kind: "anthropic", baseUrl: "https://api.anthropic.com/v1", hasApiKey: true });
+    expect(byId.prv_google).toMatchObject({ name: "Google Gemini", kind: "google", baseUrl: "https://generativelanguage.googleapis.com", hasApiKey: true });
+    expect(byId.prv_xai).toMatchObject({ name: "xAI Grok", kind: "xai", baseUrl: "https://api.x.ai/v1", hasApiKey: true });
+
+    const expectedKeys = [
+      ["prv_openai", "sk-openai-fixture"],
+      ["prv_anthropic", "sk-ant-fixture"],
+      ["prv_google", "gem-fixture"],
+      ["prv_xai", "xai-fixture"],
+    ] as const;
+    const rawStore = JSON.stringify(await docs.query(keys.workspace));
+    for (const [id, plain] of expectedKeys) {
+      expect(rawStore).not.toContain(plain);
+      const stored = (await docs.get<Provider>(keys.workspace, keys.provider(id)))!.data;
+      expect(ctx.secrets.decrypt(stored.apiKeyEnc!, { aad: secretAad.provider(id) })).toBe(plain);
+    }
+  });
+
+  it("supports GOOGLE_API_KEY as an alias for Google Gemini and routes seeded bots by provider priority", async () => {
+    const cases: [Record<string, string>, { provider: string; model: string }][] = [
+      [{ BOTYARD_SEED: "on", OPENROUTER_API_KEY: "or-k", OPENAI_API_KEY: "oai-k" }, { provider: "prv_openrouter", model: "openrouter/auto" }],
+      [{ BOTYARD_SEED: "on", OPENAI_API_KEY: "oai-k", ANTHROPIC_API_KEY: "ant-k" }, { provider: "prv_openai", model: "gpt-5.4-mini" }],
+      [{ BOTYARD_SEED: "on", ANTHROPIC_API_KEY: "ant-k", GOOGLE_API_KEY: "g-k" }, { provider: "prv_anthropic", model: "claude-sonnet-5-5" }],
+      [{ BOTYARD_SEED: "on", GOOGLE_API_KEY: "g-k", XAI_API_KEY: "x-k" }, { provider: "prv_google", model: "gemini-3-pro" }],
+      [{ BOTYARD_SEED: "on", XAI_API_KEY: "x-k" }, { provider: "prv_xai", model: "grok-5" }],
+    ];
+    for (const [env, expectedPrimary] of cases) {
+      const docs = new MemoryDocumentStore();
+      const { call, ctx } = await start(env, docs);
+      const bots: Bot[] = (await call("GET", "bots")).items;
+      expect(bots).toHaveLength(4);
+      for (const bot of bots) {
+        expect(bot.routing).toEqual({ primary: expectedPrimary, fallbacks: [ref("prv_demo")] });
+      }
+      if (env.GOOGLE_API_KEY && !env.GEMINI_API_KEY) {
+        const google = (await docs.get<Provider>(keys.workspace, keys.provider("prv_google")))!.data;
+        expect(ctx.secrets.decrypt(google.apiKeyEnc!, { aad: secretAad.provider("prv_google") })).toBe("g-k");
+      }
+    }
+  });
 });
 
 describe("sample chats in the shared inbox", () => {

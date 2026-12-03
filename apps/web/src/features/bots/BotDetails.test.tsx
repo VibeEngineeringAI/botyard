@@ -325,6 +325,11 @@ describe("BotDetails", () => {
     const link = await screen.findByRole("link", { name: /Existing hook/ });
     expect(within(link).getByText("Results post to chat")).toBeTruthy();
     expect(link.textContent).not.toContain("private prompt");
+    // Side panel deep links preserve bot context.
+    const routinesSection = screen.getByRole("heading", { name: "Routines" }).closest("section")!;
+    expect(within(routinesSection).getByRole("link", { name: "New" }).getAttribute("href")).toBe("/routines/new?botId=bot_atlas");
+    const webhooksSection = screen.getByRole("heading", { name: "Webhooks" }).closest("section")!;
+    expect(within(webhooksSection).getByRole("link", { name: "New" }).getAttribute("href")).toBe("/webhooks/new?botId=bot_atlas");
   });
 
   it("lists only this bot's routines and webhooks, including webhooks targeting its routines", async () => {
@@ -393,7 +398,7 @@ describe("BotDetails", () => {
     expect(within(routinesRegion).getByText("Paused")).toBeTruthy();
     expect(within(routinesRegion).getByRole("switch", { name: "Competitor watch enabled" }).getAttribute("aria-checked")).toBe("false");
     expect(within(routinesRegion).queryByText("Juno deploy check")).toBeNull();
-    expect(within(routinesRegion).getByRole("link", { name: "New routine" }).getAttribute("href")).toBe("/routines/new");
+    expect(within(routinesRegion).getByRole("link", { name: "New routine" }).getAttribute("href")).toBe("/routines/new?botId=bot_atlas");
 
     const webhooksRegion = screen.getByRole("heading", { name: "Webhooks" }).closest("section")!;
     const directHook = await within(webhooksRegion).findByRole("link", { name: /GitHub PRs/ });
@@ -407,7 +412,7 @@ describe("BotDetails", () => {
 
     expect(within(webhooksRegion).queryByText("PagerDuty alerts")).toBeNull();
     expect(within(webhooksRegion).queryByText("Juno deploy hook")).toBeNull();
-    expect(within(webhooksRegion).getByRole("link", { name: "New webhook" }).getAttribute("href")).toBe("/webhooks/new");
+    expect(within(webhooksRegion).getByRole("link", { name: "New webhook" }).getAttribute("href")).toBe("/webhooks/new?botId=bot_atlas");
   });
 
   it("pauses a routine from its row via PATCH /api/routines/:id and keeps the switch outside the link", async () => {

@@ -2,6 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PublicUser } from "@botyard/core";
+import { getHideBotActivity } from "../../lib/botActivity.ts";
 import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
 import { renderWithProviders, testAdmin, testMember } from "../../test/render.tsx";
 import { initialsOf } from "../../ui/index.ts";
@@ -142,6 +143,24 @@ describe("Account page", () => {
     renderWithProviders(<AccountPage />, undefined, { viewer: testMember });
     await userEvent.upload(await screen.findByLabelText("Picture file"), new File(["x"], "notes.png", { type: "image/png" }));
     expect(await screen.findByText("Use a PNG, JPEG or WebP image.")).toBeTruthy();
+  });
+
+  it("includes This device settings (theme, bot activity toggle, server address) for every user", async () => {
+    mockApi({ "GET /api/auth/config": passwordOnly, "GET /api/notifications/channels": () => ({ items: [] }) });
+    renderWithProviders(<AccountPage />, undefined, { viewer: testMember });
+
+    const device = await screen.findByRole("region", { name: "This device" });
+    expect(within(device).getByRole("radiogroup", { name: "Theme" })).toBeTruthy();
+    expect(within(device).getByRole("button", { name: "Save server address", description: "No changes" })).toHaveProperty("disabled", true);
+
+    const toggle = within(device).getByRole("switch", { name: "Hide bot activity in chats" });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(getHideBotActivity()).toBe(true);
+    await userEvent.click(toggle);
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(getHideBotActivity()).toBe(false);
+    await userEvent.click(toggle);
+    expect(getHideBotActivity()).toBe(true);
   });
 });
 

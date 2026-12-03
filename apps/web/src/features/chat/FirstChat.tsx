@@ -2,6 +2,7 @@ import { Link } from "@tanstack/react-router";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { TaskKind, TIERED_TASKS, type ModelPolicy, type ModelProfile, type PublicProvider, type TaskRoute } from "@botyard/core";
+import { providerPresetFor } from "@botyard/core/rules";
 import { api, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
@@ -159,7 +160,14 @@ function ChooseChatModel({ providers, profiles, policy }: { providers: PublicPro
     },
     onSettled: () => client.invalidateQueries({ queryKey: qk.models.all }),
   });
-  const error = assign.error ? errorMessage(assign.error) : undefined;
+  // The first provider with recommended models gets the one-click path; the picker below stays for any other choice.
+  const recommended = providers.find((provider) => providerPresetFor(provider.kind));
+  const preset = recommended && providerPresetFor(recommended.kind);
+  const quickSetup = useMutation({
+    mutationFn: (providerId: string) => api.models.quickSetup({ providerId, ...(policy && { policyId: policy.id }) }),
+    onSettled: () => client.invalidateQueries({ queryKey: qk.models.all }),
+  });
+  const error = assign.error ? errorMessage(assign.error) : quickSetup.error ? errorMessage(quickSetup.error) : undefined;
 
   return (
     <>
@@ -167,6 +175,17 @@ function ChooseChatModel({ providers, profiles, policy }: { providers: PublicPro
       <p className="mt-1 text-sm text-subtle">
         {policy ? <>The <Link to="/models/policies/$policyId" params={{ policyId: policy.id }}>{policy.name}</Link> policy</> : "Your workspace"} has no model for chat yet.
       </p>
+      {recommended && preset && (
+        <div className="mt-2 flex flex-col gap-1">
+          <Button variant="primary" className="self-start" loading={quickSetup.isPending} disabled={assign.isPending} onClick={() => quickSetup.mutate(recommended.id)}>
+            Use recommended models
+          </Button>
+          <p className="m-0 text-sm font-normal text-subtle">
+            From {recommended.name}: {preset.fast.label} for quick work, {preset.standard.label} for everyday chat, {preset.complex.label} for hard problems.
+          </p>
+          <p className="m-0 mt-1 text-sm font-normal text-subtle">Or pick one model for everything:</p>
+        </div>
+      )}
       <form
         className="mt-2 flex gap-2"
         onSubmit={(e) => {
@@ -178,7 +197,7 @@ function ChooseChatModel({ providers, profiles, policy }: { providers: PublicPro
           {!options.length && <option value="">{loadingModels ? "Loading models…" : "No models found"}</option>}
           {options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
         </Select>
-        <Button type="submit" loading={assign.isPending} disabled={!selected}>Use for chat</Button>
+        <Button type="submit" loading={assign.isPending} disabled={!selected || quickSetup.isPending}>Use for chat</Button>
       </form>
       {failed.length > 0 && (
         <p className="mt-1 text-sm text-subtle">

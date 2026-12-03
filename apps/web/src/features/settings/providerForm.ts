@@ -1,5 +1,6 @@
 /** Form model for adding and editing a model provider. */
 import type { ProviderInput, ProviderKind, ProviderPatch, PublicProvider } from "@botyard/core";
+import { providerPresetFor } from "@botyard/core/rules";
 
 export const OPENROUTER_URL = "https://openrouter.ai/api/v1";
 /** Kinds with an address of their own; for these the base URL is optional. */
@@ -120,4 +121,16 @@ export function validateProvider(d: ProviderDraft): ProviderErrors {
     seen.add(n.toLowerCase());
   }
   return errors;
+}
+
+/**
+ * The recommended Fast / Everyday / Heavy models for a provider kind, as one line
+ * ("Fast: Claude Haiku 5.5 · Everyday: Claude Sonnet 5.5 · Heavy: Claude Opus 5.5"),
+ * or undefined for kinds with no recommendation (OpenAI-compatible servers, the demo).
+ */
+export function presetSummary(kind: ProviderKind): string | undefined {
+  const preset = providerPresetFor(kind);
+  if (!preset) return undefined;
+  if (preset.fast.model === preset.standard.model && preset.standard.model === preset.complex.model) return `${preset.standard.label} for every tier`;
+  return `Fast: ${preset.fast.label} · Everyday: ${preset.standard.label} · Heavy: ${preset.complex.label}`;
 }

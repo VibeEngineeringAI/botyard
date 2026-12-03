@@ -5,7 +5,7 @@
   "packageManager": "pnpm@12.18.0",
   "engines": { "node": ">=24" },
   "scripts": {
-    "dev": "pnpm --parallel --filter @botyard/server --filter @botyard/web dev",
+    "dev": "node scripts/dev.mjs",
     "dev:server": "pnpm --filter @botyard/server dev",
     "dev:web": "pnpm --filter @botyard/web dev",
     "test": "pnpm -r --workspace-concurrency=1 test",

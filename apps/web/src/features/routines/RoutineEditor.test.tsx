@@ -1,6 +1,7 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import userEvent from "@testing-library/user-event";
+import { useRouterState } from "@tanstack/react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Routine, RoutineRun } from "@botyard/core";
 import { api as client, setFetch } from "../../lib/api.ts";
@@ -28,10 +29,27 @@ const run = (i: number, over: Partial<RoutineRun> = {}): RoutineRun => ({
   queuedAt: recent, startedAt: recent, finishedAt: recent + 112_000, ...over,
 });
 
+/** The new-routine form at /routines/new, and a routine's editor at /routines/<id>, as the app routes them. */
+function Harness() {
+  const path = useRouterState({ select: (state) => state.location.pathname });
+  if (path === "/routines/new") return <RoutineEditor />;
+  return <SavedRoutine id={path.split("/")[2]!} />;
+}
+function SavedRoutine({ id }: { id: string }) {
+  const query = useRoutineDetail(id);
+  return query.data ? <RoutineEditor key={query.data.id} routine={query.data} /> : null;
+}
+
 describe("routine drafts", () => {
   it("round-trips each trigger type", () => {
     expect(toInput(draftFrom(routine)).trigger).toEqual(routine.trigger);
-    expect(toInput({ ...draftFrom(routine), triggerType: "webhook", endpointId: "hook_1" }).trigger).toEqual({ type: "webhook", endpointId: "hook_1" });
+    expect(toInput({ ...draftFrom(routine), triggerType: "webhook", webhookMode: "existing", endpointId: "hook_1" }).trigger).toEqual({ type: "webhook", endpointId: "hook_1" });
+    // Switched to a webhook, a routine gets its own Standard Webhooks endpoint unless another scheme is picked.
+    expect(toInput({ ...draftFrom(routine), triggerType: "webhook" }).trigger).toEqual({ type: "webhook" });
+    expect(toInput({ ...draftFrom(routine), triggerType: "webhook", webhookScheme: "github" }).trigger).toEqual({ type: "webhook", webhook: { signature: { scheme: "github" } } });
+    const hooked = draftFrom({ ...routine, trigger: { type: "webhook", endpointId: "hook_9" } });
+    expect(hooked).toMatchObject({ webhookMode: "existing", endpointId: "hook_9" });
+    expect(toInput(hooked).trigger).toEqual({ type: "webhook", endpointId: "hook_9" });
     expect(toInput({ ...draftFrom(routine), triggerType: "manual" }).trigger).toEqual({ type: "manual" });
   });
 
@@ -48,14 +66,18 @@ describe("routine drafts", () => {
   it("keeps the trigger as one edit and keeps edits made while a save was in flight", () => {
     const shown = draftFrom(routine);
     const edits = editField({ name: "Mine" }, shown, "cron", "0 8 * * *");
-    expect(edits).toEqual({ name: "Mine", triggerType: "schedule", cron: "0 8 * * *", timezone: "UTC", endpointId: "" });
+    expect(edits).toEqual({
+      name: "Mine", triggerType: "schedule", cron: "0 8 * * *", timezone: "UTC", endpointId: "", webhookMode: "auto", webhookScheme: "standard-webhooks",
+    });
     // Someone else made it Manual and moved its timezone: this form's schedule wins as a whole.
     const theirs = draftFrom({ ...routine, prompt: "Theirs.", trigger: { type: "manual" } });
     expect(patchFrom(theirs, { ...theirs, ...edits })).toEqual({ name: "Mine", trigger: { type: "schedule", cron: "0 8 * * *", timezone: "UTC" } });
     const sent = { ...shown, ...edits };
     expect(editsAfterSave(edits, sent)).toEqual({});
     expect(editsAfterSave({ ...edits, enabled: true }, { ...sent, enabled: false })).toEqual({ enabled: true });
-    expect(editsAfterSave({ ...edits, timezone: "Asia/Tokyo" }, sent)).toEqual({ triggerType: "schedule", cron: "0 8 * * *", timezone: "Asia/Tokyo", endpointId: "" });
+    expect(editsAfterSave({ ...edits, timezone: "Asia/Tokyo" }, sent)).toEqual({
+      triggerType: "schedule", cron: "0 8 * * *", timezone: "Asia/Tokyo", endpointId: "", webhookMode: "auto", webhookScheme: "standard-webhooks",
+    });
   });
 });
 
@@ -101,16 +123,115 @@ describe("RoutineEditor", () => {
     await waitFor(() => expect(router.state.location.pathname).toBe("/chats"));
   });
 
-  it("requires an endpoint for a webhook trigger", async () => {
+  it("requires an endpoint when attaching an existing one", async () => {
     const api = fakeApi({ "GET /api/bots": bots, "GET /api/webhooks": { items: [] }, "POST /api/routines/describe-cron": describe5 });
     const user = userEvent.setup();
     renderWithProviders(<RoutineEditor />);
     await user.type(await screen.findByLabelText("Name"), "Release notes");
     await user.type(screen.getByLabelText("What the bot should do"), "Draft {{payload.release.tag_name}}");
     await user.click(screen.getByRole("radio", { name: "Webhook" }));
+    await user.click(screen.getByRole("radio", { name: /Attach an existing endpoint/ }));
     await user.click(screen.getByRole("button", { name: "Create" }));
     expect(screen.getByText("Pick a webhook endpoint.")).toBeTruthy();
     expect(api.calls.some((c) => c.method === "POST" && c.path === "/api/routines")).toBe(false);
+  });
+
+  it("creates a webhook trigger in one step and shows its URL and one-time secret inline", async () => {
+    const endpoint = {
+      id: "hook_new", name: "Release notes", url: "http://localhost:8802/hooks/hook_new", hasSecret: true, enabled: true, maxAttempts: 5,
+      signature: { scheme: "standard-webhooks" as const, toleranceSeconds: 300 },
+      idempotency: { source: "header" as const, header: "webhook-id", ttlSeconds: 86_400 },
+      target: { type: "routine" as const, routineId: "rtn_new" }, createdBy: testAdmin.id, createdAt: 0, updatedAt: 0,
+    };
+    const created: Routine = { ...routine, id: "rtn_new", name: "Release notes", trigger: { type: "webhook", endpointId: "hook_new" } };
+    const secret = "whsec_" + btoa("k".repeat(32));
+    const api = fakeApi({
+      "GET /api/bots": bots,
+      "GET /api/webhooks": { items: [] },
+      "POST /api/routines/describe-cron": describe5,
+      "POST /api/routines": () => ({ ...created, webhook: { ...endpoint, secret, secretShown: true } }),
+      "GET /api/routines/rtn_new": created,
+      "GET /api/routines/rtn_new/runs": { items: [] },
+      "GET /api/webhooks/hook_new": endpoint,
+      "GET /api/webhooks/hook_new/deliveries": { items: [] },
+    });
+    const user = userEvent.setup();
+    const { router } = renderWithProviders(<Harness />, undefined, { path: "/routines/new" });
+    await user.type(await screen.findByLabelText("Name"), "Release notes");
+    await user.type(screen.getByLabelText("What the bot should do"), "Draft {{payload.release.tag_name}}");
+    await user.click(screen.getByRole("radio", { name: "Webhook" }));
+    // Made automatically, with Standard Webhooks, unless customized. No "point the endpoint at it later" step.
+    expect((screen.getByRole("radio", { name: /Create a webhook trigger automatically/ }) as HTMLInputElement).checked).toBe(true);
+    expect(screen.queryByText(/After you create the routine/)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    expect(await postedRoutine(api.calls)).toMatchObject({ trigger: { type: "webhook" } });
+    await waitFor(() => expect(router.state.location.pathname).toBe("/routines/rtn_new"));
+    const card = await screen.findByRole("region", { name: "Webhook trigger" });
+    expect((within(card).getByLabelText("Webhook URL") as HTMLInputElement).value).toBe(endpoint.url);
+    const once = within(card).getByRole("region", { name: "New signing secret" });
+    expect((within(once).getByLabelText("Signing secret") as HTMLInputElement).value).toBe(secret);
+    expect(within(card).getByRole("link", { name: /Endpoint settings/ }).getAttribute("href")).toBe("/webhooks/hook_new");
+    await user.click(within(card).getByRole("button", { name: /Send a test event/ }));
+    await user.click(within(card).getByRole("button", { name: "Python" }));
+    expect(within(card).getByLabelText("Example Python script").textContent).toContain(`secret = "${secret}"`);
+  });
+
+  it("gives an existing routine its own endpoint when switched to a webhook trigger, and keeps it on later saves", async () => {
+    const manual: Routine = { ...routine, trigger: { type: "manual" } };
+    const hooked: Routine = { ...manual, updatedAt: 1, trigger: { type: "webhook", endpointId: "hook_9" } };
+    const endpoint = {
+      id: "hook_9", name: "Morning brief", url: "http://localhost:8802/hooks/hook_9", hasSecret: true, enabled: true, maxAttempts: 5,
+      signature: { scheme: "standard-webhooks" as const, toleranceSeconds: 300 },
+      idempotency: { source: "header" as const, header: "webhook-id", ttlSeconds: 86_400 },
+      target: { type: "routine" as const, routineId: "rtn_1" }, createdBy: testAdmin.id, createdAt: 0, updatedAt: 0,
+    };
+    let current = manual;
+    const secret = "whsec_" + btoa("s".repeat(32));
+    const api = fakeApi({
+      "GET /api/bots": bots,
+      "GET /api/webhooks": { items: [] },
+      "GET /api/routines/rtn_1": () => current,
+      "GET /api/routines/rtn_1/runs": { items: [] },
+      "PATCH /api/routines/rtn_1": (r: { body: { trigger?: { type: string }; name?: string } }) => {
+        const first = current.trigger.type !== "webhook";
+        current = { ...hooked, name: r.body.name ?? current.name, updatedAt: current.updatedAt + 1 };
+        return first ? { ...current, webhook: { ...endpoint, secret, secretShown: true } } : current;
+      },
+      "GET /api/webhooks/hook_9": endpoint,
+      "GET /api/webhooks/hook_9/deliveries": { items: [] },
+    });
+    const user = userEvent.setup();
+    const { client: queries } = renderWithProviders(<Harness />, undefined, { path: "/routines/rtn_1" });
+    await user.click(await screen.findByRole("radio", { name: "Webhook" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    const card = await screen.findByRole("region", { name: "Webhook trigger" });
+    expect((within(card).getByLabelText("Signing secret") as HTMLInputElement).value).toBe(secret);
+    expect(api.calls.find((c) => c.method === "PATCH")!.body).toEqual({ trigger: { type: "webhook" } });
+    // The secret is not kept in the routine's cache.
+    expect(JSON.stringify(queries.getQueryData(qk.routines.detail("rtn_1")))).not.toContain(secret);
+    await user.clear(screen.getByLabelText("Name"));
+    await user.type(screen.getByLabelText("Name"), "Renamed");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.calls.filter((c) => c.method === "PATCH")).toHaveLength(2));
+    expect(api.calls.filter((c) => c.method === "PATCH")[1]!.body).toEqual({ name: "Renamed" });
+  });
+
+  it("customizes the signing scheme of an automatic webhook trigger and starts from ?botId", async () => {
+    const api = fakeApi({
+      "GET /api/bots": { items: [...bots.items, { ...bots.items[0], id: "b_juno", name: "Juno" }] },
+      "GET /api/webhooks": { items: [] },
+      "POST /api/routines/describe-cron": describe5,
+      "POST /api/routines": (r: { body: object }) => ({ ...routine, ...r.body, id: "rtn_gh", trigger: { type: "webhook", endpointId: "hook_gh" } }),
+    });
+    const user = userEvent.setup();
+    renderWithProviders(<RoutineEditor defaultBotId="b_juno" defaultTrigger="webhook" />);
+    expect(await screen.findByDisplayValue(/Juno/)).toBeTruthy();
+    await user.type(screen.getByLabelText("Name"), "On push");
+    await user.type(screen.getByLabelText("What the bot should do"), "Review.");
+    await user.click(screen.getByRole("button", { name: "Customize signing" }));
+    await user.selectOptions(screen.getByLabelText("How senders sign requests"), "github");
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    expect(await postedRoutine(api.calls)).toMatchObject({ botId: "b_juno", trigger: { type: "webhook", webhook: { signature: { scheme: "github" } } } });
   });
 
   it("runs now, lists runs with links and errors, and pages with the cursor", async () => {

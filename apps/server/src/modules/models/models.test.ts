@@ -403,3 +403,128 @@ it("gives every policy write a new version, even in the same millisecond", async
   const won = ModelPolicy.parse(await (x.status === 200 ? x : y).json());
   expect(won.updatedAt).toBeGreaterThan(base.updatedAt);
 });
+
+it("seeds a first-party provider's recommended preset into the Standard policy's simple slots", async () => {
+  const docs = new MemoryDocumentStore();
+  await provider(docs, "prv_demo");
+  await provider(docs, "claude", "anthropic");
+  await provider(docs, "gem", "google");
+  await provider(docs, "or", "openrouter");
+  await provider(docs, "gateway", "openai-compatible");
+  const a = await setup({ docs, config: { env: {} } });
+  const profiles = (await (await a.request("GET", "profiles")).json() as { items: ModelProfile[] }).items;
+  const id = (provider: string, model: string) => profiles.find(p => p.provider === provider && p.model === model)!.id;
+  expect(profiles.map(p => `${p.provider}/${p.model}`).sort()).toEqual([
+    "claude/claude-haiku-5-5", "claude/claude-opus-5-5", "claude/claude-sonnet-5-5",
+    // Gemini's Everyday and Heavy share a model: one profile.
+    "gem/gemini-2.5-flash", "gem/gemini-2.5-pro", "or/openrouter/auto", "prv_demo/demo",
+  ]);
+  expect(profiles.find(p => p.model === "claude-opus-5-5")).toMatchObject({ label: "Claude Opus 5.5 (claude)", tier: "large", contextTokens: 200_000, supports: { reasoning: true } });
+  const policy = (await a.service.policyForBot("b"))!;
+  const or = id("or", "openrouter/auto");
+  const fast = [id("claude", "claude-haiku-5-5"), id("gem", "gemini-2.5-flash"), or];
+  const standard = [id("claude", "claude-sonnet-5-5"), id("gem", "gemini-2.5-pro"), or];
+  const complex = [id("claude", "claude-opus-5-5"), id("gem", "gemini-2.5-pro"), or];
+  expect(policy).toMatchObject({ name: "Standard", isDefault: true });
+  expect(policy.tasks.chat).toEqual({ simple: fast, standard, complex });
+  expect(policy.tasks.title).toEqual({ simple: [], standard: fast, complex: [] });
+  expect(policy.tasks.instruct).toEqual({ simple: [], standard: complex, complex: [] });
+  expect(policy.tasks.voice).toBeUndefined();
+});
+
+it("quick setup creates missing profiles, reuses matching ones and points the default policy at them", async () => {
+  const a = await setup();
+  await provider(a.ctx.docs, "claude", "anthropic");
+  const sonnet = await a.profile("claude-sonnet-5-5", { provider: "claude", label: "My Sonnet" });
+  const voiceProfile = await a.profile("realtime", { provider: "claude" });
+  const base = await a.policy("Mine", { voice: { standard: [voiceProfile.id] }, title: { standard: [voiceProfile.id] } });
+  const changed = vi.fn();
+  a.ctx.events.subscribe(changed);
+  const res = await a.request("POST", "quick-setup", { providerId: "claude" });
+  expect(res.status).toBe(200);
+  const { profiles, policy } = await res.json() as { profiles: ModelProfile[]; policy: ModelPolicy };
+  expect(profiles.map(p => p.model)).toEqual(["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]);
+  expect(profiles[1]).toEqual(sonnet);
+  const [haiku, , opus] = profiles;
+  expect(policy).toMatchObject({ id: base.id, name: "Mine", isDefault: true });
+  expect(policy.updatedAt).toBeGreaterThan(base.updatedAt);
+  expect(policy.tasks.chat).toEqual({ simple: [haiku!.id], standard: [sonnet.id], complex: [opus!.id] });
+  // Simple slots replace per-task overrides, but the voice model stays.
+  expect(policy.tasks.title).toEqual({ simple: [], standard: [haiku!.id], complex: [] });
+  expect(policy.tasks.voice).toEqual({ simple: [], standard: [voiceProfile.id], complex: [] });
+  expect(changed.mock.calls.filter(([e]) => e.type === "models.changed")).toHaveLength(1);
+  // Running it again creates nothing new.
+  const again = await (await a.request("POST", "quick-setup", { providerId: "claude" })).json() as { profiles: ModelProfile[] };
+  expect(again.profiles.map(p => p.id)).toEqual(profiles.map(p => p.id));
+  expect((await (await a.request("GET", "profiles")).json() as { items: unknown[] }).items).toHaveLength(4);
+});
+
+it("quick setup takes named models, creates the Standard policy when none exists and refuses what it cannot set up", async () => {
+  const a = await setup();
+  await provider(a.ctx.docs, "gateway", "openai-compatible");
+  await provider(a.ctx.docs, "prv_demo");
+  await provider(a.ctx.docs, "ai", "openai");
+  for (const [body, status, text] of [
+    [{ providerId: "missing" }, 400, "does not exist"],
+    [{ providerId: "gateway" }, 400, "Name the models"],
+    [{ providerId: "prv_demo" }, 400, "Name the models"],
+    [{}, 400, "providerId"],
+    [{ providerId: "ai", policyId: "mpl_missing" }, 404, "Model policy"],
+  ] as const) {
+    const res = await a.request("POST", "quick-setup", body);
+    expect(res.status).toBe(status);
+    expect(await res.text()).toContain(text);
+  }
+  expect((await (await a.request("GET", "profiles")).json() as { items: unknown[] }).items).toHaveLength(0);
+  const res = await a.request("POST", "quick-setup", { providerId: "gateway", standardModel: "llama-5" });
+  expect(res.status).toBe(200);
+  const { profiles, policy } = await res.json() as { profiles: ModelProfile[]; policy: ModelPolicy };
+  expect(profiles).toEqual([expect.objectContaining({ model: "llama-5", tier: "medium", provider: "gateway" })]);
+  expect(policy).toMatchObject({ name: "Standard", isDefault: true });
+  const only = [profiles[0]!.id];
+  expect(policy.tasks.chat).toEqual({ simple: only, standard: only, complex: only });
+  // A named model the preset knows keeps its label; an unknown one is used as written.
+  const mixed = await (await a.request("POST", "quick-setup", { providerId: "ai", complexModel: "gpt-6-luna", fastModel: "gpt-house" })).json() as { profiles: ModelProfile[]; policy: ModelPolicy };
+  expect(mixed.profiles.map(p => [p.model, p.label, p.tier])).toEqual([
+    ["gpt-house", "gpt-house (ai)", "small"], ["gpt-6.2-sol", "GPT-6.2 Sol (ai)", "medium"], ["gpt-6-luna", "GPT-6 Luna (ai)", "small"],
+  ]);
+  expect(mixed.policy.id).toBe(policy.id);
+});
+
+it("tries a bot's pinned models before the policy's when its routing overrides the policy", async () => {
+  const { routeCandidates, providerAvailability } = await import("./directory.ts");
+  const a = await setup();
+  await provider(a.ctx.docs);
+  await provider(a.ctx.docs, "prv_demo");
+  const policyModel = await a.profile("policy-model");
+  const shared = await a.profile("shared", { contextTokens: 54321 });
+  const pol = await a.policy("P", { chat: { standard: [policyModel.id, shared.id] }, title: { standard: [policyModel.id] } });
+  const profiles = new Map([policyModel, shared].map(p => [p.id, p]));
+  const ref = (model: string) => ({ provider: "p", model });
+  const routing = { primary: ref("pinned"), fallbacks: [ref("shared"), { provider: "prv_demo", model: "demo" }], cheap: ref("cheap") };
+  const availability = await providerAvailability(a.ctx);
+  const models = (bot: Parameters<typeof routeCandidates>[2], policy: ModelPolicy | undefined, task: TaskKind) =>
+    routeCandidates(profiles, policy, bot, task, "standard", availability).map(c => c.model);
+  const override = { routing: { ...routing, overridePolicy: true } };
+  expect(models(override, pol, "chat")).toEqual(["pinned", "shared", "policy-model"]);
+  expect(models(override, pol, "title")).toEqual(["cheap", "pinned", "shared", "policy-model"]);
+  // The pin the policy also lists keeps that profile's details.
+  expect(routeCandidates(profiles, pol, override, "chat", "standard", availability)[1]).toMatchObject({ profileId: shared.id, contextTokens: 54321 });
+  // Without a policy model, the pins are used as written, demo included.
+  expect(models(override, undefined, "chat")).toEqual(["pinned", "shared", "demo"]);
+  // Legacy pins stay the policy's last resort.
+  expect(models({ routing }, pol, "chat")).toEqual(["policy-model", "shared", "pinned"]);
+  await a.ctx.docs.put(keys.workspace, keys.bot("b"), bot({ modelPolicyId: pol.id, routing: override.routing }));
+  expect((await a.service.resolve("b", "chat", "complex")).candidates.map(c => c.model)).toEqual(["pinned", "shared", "policy-model"]);
+});
+
+it("seeds profiles and the Standard policy once providers arrive after models.setup()", async () => {
+  const docs = new MemoryDocumentStore();
+  // Real startup mounts models before bots/seed creates providers.
+  const a = await setup({ docs, config: { env: {} } });
+  await provider(docs, "prv_anthropic", "anthropic");
+  const policies = (await (await a.request("GET", "policies")).json() as { items: ModelPolicy[] }).items;
+  const profiles = (await (await a.request("GET", "profiles")).json() as { items: ModelProfile[] }).items;
+  expect(policies.map(p => p.name)).toEqual(["Standard"]);
+  expect(profiles.map(p => p.model).sort()).toEqual(["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"]);
+});

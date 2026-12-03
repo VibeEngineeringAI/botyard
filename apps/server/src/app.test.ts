@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { keys, MemoryDocumentStore, MemoryObjectStore, type ComputerCoordinator } from "@botyard/core";
 import { API_BODY_LIMIT, createTestApp, usesSharedEvents, type BotyardApp } from "./app.ts";
@@ -71,17 +74,114 @@ describe("hardening", () => {
     }
   });
 
-  it("refuses to start with a persistent store and no secret key, and says how to make one", async () => {
+  it("refuses cloud stores and opted-out sqlite without a secret key, and auto-persists one for sqlite", async () => {
     const { createApp } = await import("./app.ts");
     const { MemoryDocumentStore, MemoryObjectStore } = await import("@botyard/core");
     const stores = () => ({ docs: new MemoryDocumentStore(), objects: new MemoryObjectStore(), silent: true, modules: [] });
-    for (const secretKey of ["", "botyard-development-secret-key-do-not-use-in-production"]) {
-      await expect(createApp({ ...stores(), config: { documents: "sqlite", secretKey, env: {} } }))
-        .rejects.toThrow(/BOTYARD_SECRET_KEY is not set[\s\S]*openssl rand -hex 32/);
+    for (const documents of ["dynamodb", "firestore", "cosmos"]) {
+      for (const secretKey of ["", "botyard-development-secret-key-do-not-use-in-production"]) {
+        await expect(createApp({ ...stores(), config: { documents, secretKey, env: {} } }))
+          .rejects.toThrow(/BOTYARD_SECRET_KEY is not set[\s\S]*openssl rand -hex 32/);
+      }
     }
+    await expect(createApp({ ...stores(), config: { documents: "sqlite", secretKey: "botyard-development-secret-key-do-not-use-in-production", env: {} } }))
+      .rejects.toThrow(/BOTYARD_SECRET_KEY is not set[\s\S]*openssl rand -hex 32/);
+    await expect(createApp({ ...stores(), config: { documents: "sqlite", secretKey: "", env: { BOTYARD_AUTO_SECRET_KEY: "0" } } }))
+      .rejects.toThrow(/BOTYARD_SECRET_KEY is not set[\s\S]*openssl rand -hex 32/);
+
+    const dataDir = mkdtempSync(join(tmpdir(), "botyard-app-secret-"));
+    const stderr = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    try {
+      const first = await createApp({ ...stores(), silent: false, config: { documents: "sqlite", dataDir, secretKey: "", env: {} } });
+      expect(first.ctx.config.secretKey).toMatch(/^[0-9a-f]{64}$/);
+      const persisted = readFileSync(join(dataDir, "secret-key"), "utf8").trim();
+      expect(persisted).toBe(first.ctx.config.secretKey);
+      const output = stderr.mock.calls.map(([chunk]) => String(chunk)).join("");
+      expect(output).toContain(join(dataDir, "secret-key"));
+      expect(output).not.toContain(persisted);
+      await first.close();
+
+      const second = await createApp({ ...stores(), config: { documents: "sqlite", dataDir, secretKey: "", env: {} } });
+      expect(second.ctx.config.secretKey).toBe(persisted);
+      await second.close();
+    } finally {
+      stderr.mockRestore();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+
     const memory = await createApp({ ...stores(), config: { documents: "memory", secretKey: "", env: {} } });
     expect(memory.ctx.config.secretKey).toBe("botyard-development-secret-key-do-not-use-in-production");
     await memory.close();
+  });
+});
+
+describe("static web serving", () => {
+  it("serves the web client publicly while keeping /api and /hooks protected and blocking traversal", async () => {
+    const parent = mkdtempSync(join(tmpdir(), "botyard-app-web-"));
+    const webDir = join(parent, "web");
+    mkdirSync(join(webDir, "assets"), { recursive: true });
+    writeFileSync(join(webDir, "index.html"), "<!doctype html><div id='root'>Botyard UI</div>");
+    writeFileSync(join(webDir, "assets", "main-hash.js"), "window.__ok = true;");
+    writeFileSync(join(parent, "secret.txt"), "do-not-leak");
+
+    const { app, close } = await createTestApp({
+      config: { apiToken: "s3cret", env: { BOTYARD_WEB_DIR: webDir } },
+      testDefaultViewer: null,
+    });
+    try {
+      const home = await app.request("/");
+      expect(home.status).toBe(200);
+      expect(await home.text()).toContain("Botyard UI");
+      expect(home.headers.get("content-security-policy")).toBe("frame-ancestors 'none'");
+      expect(home.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(home.headers.get("referrer-policy")).toBe("no-referrer");
+      expect(home.headers.get("cache-control")).toBe("no-store");
+
+      const spa = await app.request("/chats/conv_42");
+      expect(spa.status).toBe(200);
+      expect(await spa.text()).toContain("Botyard UI");
+      expect(spa.headers.get("cache-control")).toBe("no-store");
+
+      const asset = await app.request("/assets/main-hash.js");
+      expect(asset.status).toBe(200);
+      expect(await asset.text()).toBe("window.__ok = true;");
+      expect(asset.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+      expect(asset.headers.get("content-security-policy")).toBe("frame-ancestors 'none'");
+
+      const missingAsset = await app.request("/assets/nope.js");
+      expect(missingAsset.status).toBe(404);
+
+      const traversal = await app.request("/%2e%2e%2fsecret.txt");
+      expect(traversal.status).toBe(400);
+      expect(await traversal.text()).not.toContain("do-not-leak");
+
+      // API and webhook routes keep existing auth and JSON error behavior.
+      expect((await app.request("/api/settings")).status).toBe(401);
+      expect((await app.request("/api/nope")).status).toBe(401);
+      const authedMissing = await app.request("/api/nope", { headers: { authorization: "Bearer s3cret" } });
+      expect(authedMissing.status).toBe(404);
+      expect(await authedMissing.json()).toMatchObject({ error: { code: "not_found" } });
+      const missingHook = await app.request("/hooks/missing", { method: "POST" });
+      expect(missingHook.status).toBe(404);
+      expect(await missingHook.json()).toMatchObject({ error: { code: "not_found" } });
+    } finally {
+      await close();
+      rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves non-API routes protected when BOTYARD_WEB_DIR is missing or has no index.html", async () => {
+    const emptyDir = mkdtempSync(join(tmpdir(), "botyard-empty-web-"));
+    const { app, close } = await createTestApp({
+      config: { apiToken: "s3cret", env: { BOTYARD_WEB_DIR: emptyDir } },
+      testDefaultViewer: null,
+    });
+    try {
+      expect((await app.request("/")).status).toBe(401);
+    } finally {
+      await close();
+      rmSync(emptyDir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -12,22 +12,23 @@ Everything below was run on Linux (Node 26.8.1, pnpm 12) on 2026-11-25.
 
 ## First run: from an empty data dir to signing in
 
-The server answers only the API (`/api`, `/hooks`); `http://localhost:8787/` in a browser shows only a JSON error. The web app is a separate Vite build. For development the Vite dev server serves it on `http://localhost:5181` and proxies `/api` and `/hooks` to the server, and the server must trust that origin or it refuses the sign-in and setup requests the page sends. From the repository root:
+For local development, run the API server (`:8787`) and Vite web client (`:5181`) together with one command from the repository root:
 
 ```bash
 pnpm install
-mkdir -p .tmp
-
-# Once: a secret key that stays the same across restarts (losing it makes stored provider keys and webhook secrets unreadable).
-mkdir -p ~/.config/botyard
-[ -s ~/.config/botyard/secret-key ] || (umask 077 && openssl rand -hex 32 > ~/.config/botyard/secret-key)
-
-export BOTYARD_SECRET_KEY="$(cat ~/.config/botyard/secret-key)"
-export BOTYARD_TRUSTED_ORIGINS=http://localhost:5181   # the web app's origin; without it sign-in and setup answer 403
-pnpm dev                                               # server on :8787 and web app on :5181, in one terminal
+pnpm dev
 ```
 
-Open `http://localhost:5181`. On a workspace without accounts it goes to the setup screen, which asks for your name, email, a password (at least 10 characters) and the one-time setup code from the server's output:
+`pnpm dev` (via `scripts/dev.mjs`) ensures `.tmp/` exists, sets `BOTYARD_TRUSTED_ORIGINS` to include `http://localhost:5181` so sign-in and setup requests succeed through the Vite proxy, and starts `@botyard/server` and `@botyard/web` together. On a local SQLite install without `BOTYARD_SECRET_KEY`, the server generates a 32-byte key once, saves it with mode `0600` at `<BOTYARD_DATA_DIR>/secret-key`, and logs its path so you can back it up (losing it makes stored provider keys and webhook secrets unreadable).
+
+You can also run everything in a single container with Docker Compose (`docker compose up --build`, serving both the web app and API on `http://localhost:8787` with persistent `/data`), or serve a production web build directly from `@botyard/server`:
+
+```bash
+pnpm --filter @botyard/web build
+BOTYARD_WEB_DIR="$PWD/apps/web/dist" pnpm --filter @botyard/server start
+```
+
+Open `http://localhost:5181` (dev) or `http://localhost:8787` (Docker Compose / `BOTYARD_WEB_DIR`). On a workspace without accounts it goes to the setup screen, which asks for your name, email, a password (at least 10 characters) and the one-time setup code from the server's output:
 
 ```
 [auth] No accounts exist yet. Create the first admin in the app with this one-time setup code: ABCDE-FGHJK-MNPQR-STVWX
@@ -53,11 +54,11 @@ curl -sS -X POST http://localhost:8787/api/auth/setup -H 'content-type: applicat
 
 ### What the server does
 
-`pnpm dev` runs `pnpm dev:server` (the server, restarted on code changes) and `pnpm dev:web` together; either can be run alone, and `pnpm --filter @botyard/server start` runs the server without watching. The server refuses to start without `BOTYARD_SECRET_KEY` unless `BOTYARD_DOCUMENTS=memory`.
+`pnpm dev` runs `scripts/dev.mjs`, which starts `pnpm dev:server` (the server, restarted on code changes) and `pnpm dev:web` together and forwards `SIGINT`/`SIGTERM` cleanly to both; either can be run alone, and `pnpm --filter @botyard/server start` runs the server without watching. When `BOTYARD_DOCUMENTS=sqlite` and neither `BOTYARD_SECRET_KEY` nor `BOTYARD_SECRET_KEYS` is set, the server reads or atomically creates `<BOTYARD_DATA_DIR>/secret-key` (disable with `BOTYARD_AUTO_SECRET_KEY=0`). Cloud document stores (`dynamodb`, `firestore`, `cosmos`) still refuse to start without `BOTYARD_SECRET_KEY` or `BOTYARD_SECRET_KEYS`.
 
-It listens on `http://localhost:8787`, stores documents in SQLite and objects on disk under `apps/server/.data` (pnpm runs it in `apps/server`; set `BOTYARD_DATA_DIR` to an absolute path to put them elsewhere), creates the key-less demo model provider (no bots: the Chats page offers "Create your first bot", or start with `BOTYARD_SEED=on` for four sample bots) and runs real computers. `SIGTERM`/`SIGINT` stops it cleanly: running computers are snapshotted to the object store first. The server exits 30 seconds after the signal whatever is still going on; a computer whose snapshot was not finished by then keeps its disk in the data dir and boots from it next time.
+It listens on `http://localhost:8787`, stores documents in SQLite and objects on disk under `apps/server/.data` (pnpm runs it in `apps/server`; set `BOTYARD_DATA_DIR` to an absolute path to put them elsewhere), creates the key-less demo model provider plus any first-party providers whose API keys are in the environment (no bots by default: the Chats page offers "Create your first bot", or start with `BOTYARD_SEED=on` for four sample bots) and runs real computers. `SIGTERM`/`SIGINT` stops it cleanly: running computers are snapshotted to the object store first. The server exits 30 seconds after the signal whatever is still going on; a computer whose snapshot was not finished by then keeps its disk in the data dir and boots from it next time.
 
-To serve the web app without Vite's dev server, build it (`pnpm --filter @botyard/web build`) and serve `apps/web/dist` from the server's own origin behind a reverse proxy that sends `/api` and `/hooks` to the server, with `BOTYARD_PUBLIC_URL` set to the URL people open (see [Headers for the web build](#headers-for-the-web-build)). `pnpm --filter @botyard/web preview` serves the build on `:5181` with the same proxy and needs the same `BOTYARD_TRUSTED_ORIGINS`.
+To serve the web app without Vite's dev server, build it (`pnpm --filter @botyard/web build`) and either point the server at it with `BOTYARD_WEB_DIR=/path/to/apps/web/dist` (single-process self-hosting, used by the `all-in-one` Docker target and `docker-compose.yml`) or serve `apps/web/dist` behind a reverse proxy that sends `/api` and `/hooks` to the server, with `BOTYARD_PUBLIC_URL` set to the URL people open (see [Headers for the web build](#headers-for-the-web-build)). `pnpm --filter @botyard/web preview` serves the build on `:5181` with the same proxy and needs `BOTYARD_TRUSTED_ORIGINS=http://localhost:5181`.
 
 ## Environment
 
@@ -67,7 +68,9 @@ To serve the web app without Vite's dev server, build it (`pnpm --filter @botyar
 |---|---|---|
 | `BOTYARD_PORT` | `8787` | HTTP port. |
 | `BOTYARD_PUBLIC_URL` | `http://localhost:<port>` | Base URL shown for webhook endpoints. |
-| `BOTYARD_SECRET_KEY` | required (built-in dev key only with `BOTYARD_DOCUMENTS=memory`) | Encrypts provider keys, webhook secrets and install secrets at rest. The server refuses to start on any persistent store without it. Generate one with `openssl rand -hex 32`. Keep it stable: changing it makes stored secrets unreadable. |
+| `BOTYARD_SECRET_KEY` | auto-persisted on `sqlite`; required on cloud stores (`memory` uses a built-in dev key) | Encrypts provider keys, webhook secrets and install secrets at rest. On `sqlite`, if neither `BOTYARD_SECRET_KEY` nor `BOTYARD_SECRET_KEYS` is set, a 32-byte hex key is generated and saved at `<BOTYARD_DATA_DIR>/secret-key` (`0600`). Cloud stores refuse to start without it. Generate one with `openssl rand -hex 32`. Keep it stable: changing it makes stored secrets unreadable. |
+| `BOTYARD_AUTO_SECRET_KEY` | `1` (on) | Set to `0` to disable automatic `<BOTYARD_DATA_DIR>/secret-key` creation on `sqlite` and require `BOTYARD_SECRET_KEY` / `BOTYARD_SECRET_KEYS`. |
+| `BOTYARD_WEB_DIR` | unset | Path to a built web client directory (containing `index.html`, e.g. `apps/web/dist`). When set, the server serves static assets and SPA routes publicly while keeping `/api/*` and `/hooks/*` on the API middleware stack. |
 | `BOTYARD_API_TOKEN` | unset | A service token for scripts: `Authorization: Bearer <token>` acts as an admin. Tokens in the query string are never accepted. |
 | `BOTYARD_DATA_DIR` | `.data` (relative to the working directory) | SQLite file, local objects and computer disks. |
 | `BOTYARD_HOST_ID` | random per process | Identifies this process as a computer host and as the sender of live events. Must be unique per running process. |
@@ -113,7 +116,7 @@ Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-r
 
 #### Headers for the web build
 
-The server sends only the API. Wherever the web build (`apps/web/dist`) is served, a deployment should add:
+When `BOTYARD_WEB_DIR` is set, the server serves `apps/web/dist` directly with `Content-Security-Policy: frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, immutable caching for `/assets/*`, and `Cache-Control: no-store` for `index.html` and SPA routes. Add `Strict-Transport-Security` at your TLS reverse proxy. When serving `apps/web/dist` separately (for example behind nginx), a deployment should add:
 
 ```
 Content-Security-Policy: frame-ancestors 'none'
@@ -164,7 +167,15 @@ Several processes can share one document store and object store. Live events (`G
 
 ### Model providers
 
-The demo model (`prv_demo`, model `demo`) needs no key. With `OPENROUTER_API_KEY` set on first start, the seed also creates an OpenRouter provider and routes the sample bots (with `BOTYARD_SEED=on`) to `openrouter/auto` with the demo model as fallback. Other providers are created through `POST /api/providers` or the web client (Settings → Model providers): `openrouter`, `openai` (OpenAI's Responses API; requests are sent with `store: false`, so OpenAI keeps no copy to continue from), `anthropic` (Anthropic's Messages API) or any `openai-compatible` endpoint. The first three need only a key; a base URL is for a gateway in front of them. Each bot routes through `routing.primary`, then `routing.fallbacks` in order.
+The demo model (`prv_demo`, model `demo`) needs no key. On first start, any of these environment variables are encrypted and created automatically as providers:
+
+- `OPENROUTER_API_KEY` → `prv_openrouter` (OpenRouter)
+- `OPENAI_API_KEY` → `prv_openai` (OpenAI)
+- `ANTHROPIC_API_KEY` → `prv_anthropic` (Anthropic)
+- `GEMINI_API_KEY` or `GOOGLE_API_KEY` → `prv_google` (Google Gemini)
+- `XAI_API_KEY` → `prv_xai` (xAI Grok)
+
+With `BOTYARD_SEED=on`, the sample bots route to the first configured real provider (preferring OpenRouter, then OpenAI, Anthropic, Google Gemini, xAI Grok) with the demo model as fallback. Other providers are created through `POST /api/providers` or the web client (Settings → Model providers): `openrouter`, `openai` (OpenAI's Responses API; requests are sent with `store: false`, so OpenAI keeps no copy to continue from), `anthropic` (Anthropic's Messages API), `google`, `xai`, or any `openai-compatible` endpoint. The first-party providers need only a key; a base URL is for a gateway in front of them. Each bot routes through `routing.primary`, then `routing.fallbacks` in order.
 
 ### Bot setup, reviews and prompt caching
 

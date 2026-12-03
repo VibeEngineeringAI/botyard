@@ -6,13 +6,14 @@ import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useDiscardableMutation } from "../../lib/discardable.ts";
 import { useTakeBack } from "../../lib/takeBack.ts";
-import { Button, Dialog, Field, Icon, IconButton, Input, Pill, useToast } from "../../ui/index.ts";
+import { Button, Checkbox, Dialog, Field, Icon, IconButton, Input, Pill, useToast } from "../../ui/index.ts";
 import { useUnsavedChanges } from "./useUnsavedChanges.tsx";
 import {
   emptyProviderDraft,
   headerKey,
   kindLabel,
   DEFAULT_URL,
+  presetSummary,
   providerToDraft,
   toProviderInput,
   toProviderPatch,
@@ -47,12 +48,29 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
   const set = (patch: Partial<ProviderDraft>) => setDraft((d) => ({ ...d, ...patch }));
   const readOnly = provider?.kind === "mock";
   const defaultUrl = DEFAULT_URL[draft.kind];
+  // Only offered when adding: an existing provider has the Quick setup button on its card.
+  const [setUpModels, setSetUpModels] = useState(true);
+  const recommended = provider ? undefined : presetSummary(draft.kind);
+
+  // Runs after the provider exists, without holding the dialog open: the provider stays added if this fails.
+  const quickSetup = (saved: PublicProvider) =>
+    api.models.quickSetup({ providerId: saved.id }).then(
+      () => {
+        void client.invalidateQueries({ queryKey: qk.models.all });
+        toast.success(`Recommended models for ${saved.name} are set up.`);
+      },
+      (err: unknown) => {
+        toast.error(`${saved.name} was added, but its recommended models weren't set up. ${errorMessage(err)} Try Quick setup models on the Providers page.`);
+      },
+    );
 
   const save = useDiscardableMutation({
-    mutationFn: (d: ProviderDraft) => (provider ? api.providers.update(provider.id, toProviderPatch(provider, d)) : api.providers.create(toProviderInput(d))),
-    onSuccess: (saved: PublicProvider) => {
+    mutationFn: ({ draft: d }: { draft: ProviderDraft; setUpModels: boolean }) =>
+      provider ? api.providers.update(provider.id, toProviderPatch(provider, d)) : api.providers.create(toProviderInput(d)),
+    onSuccess: (saved: PublicProvider, sent) => {
       void client.invalidateQueries({ queryKey: qk.providers.all });
       toast.success(provider ? `${saved.name} saved.` : `${saved.name} added.`);
+      if (sent.setUpModels) void quickSetup(saved);
       if (guard.shown.current) onClose();
     },
     onError: (err) => {
@@ -81,7 +99,7 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
 
   const submit = () => {
     setSubmitted(true);
-    if (Object.keys(errors).length === 0) guard.once(() => save.mutate(draft));
+    if (Object.keys(errors).length === 0) guard.once(() => save.mutate({ draft, setUpModels: Boolean(recommended) && setUpModels }));
   };
 
   return (
@@ -184,6 +202,14 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
               </Field>
 
               <ApiKeyField provider={provider} draft={draft} set={set} />
+              {recommended && (
+                <Checkbox
+                  checked={setUpModels}
+                  onChange={(e) => setSetUpModels(e.target.checked)}
+                  label="Set up recommended models automatically"
+                  description={`${recommended}. The default policy's Fast, Everyday and Heavy tiers switch to them.`}
+                />
+              )}
               <HeadersEditor draft={draft} setDraft={setDraft} error={shown.headers} />
             </>
           )}

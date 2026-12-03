@@ -36,7 +36,9 @@ export function verify(ctx: AppContext, endpoint: WebhookEndpoint, headers: Head
   if (scheme === "none") return;
   const invalid = () => new HttpError(401, "invalid_signature", "The webhook signature is missing or invalid.");
   if (!endpoint.secretEnc) throw invalid();
-  const mac = createHmac("sha256", ctx.secrets.decrypt(endpoint.secretEnc, { aad: secretAad.webhook(endpoint.id), allowUnbound: true }));
+  const plain = ctx.secrets.decrypt(endpoint.secretEnc, { aad: secretAad.webhook(endpoint.id), allowUnbound: true });
+  if (scheme === "standard-webhooks") return verifyStandard(ctx, plain, toleranceSeconds, headers, body, invalid);
+  const mac = createHmac("sha256", plain);
   let candidates: string[];
   if (scheme === "stripe") {
     const fields = (headers.get("stripe-signature") ?? "").split(",").map((field) => field.trim());
@@ -60,12 +62,53 @@ export function verify(ctx: AppContext, endpoint: WebhookEndpoint, headers: Head
   }
 }
 
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+
+/** The HMAC key of a Standard Webhooks secret: base64 after an optional `whsec_` prefix. Null when it is not that. */
+export function standardKey(secret: string): Buffer | null {
+  const encoded = secret.startsWith("whsec_") ? secret.slice(6) : secret;
+  if (!encoded || encoded.length % 4 !== 0 || !BASE64.test(encoded)) return null;
+  const key = Buffer.from(encoded, "base64");
+  return key.length ? key : null;
+}
+
+/**
+ * Standard Webhooks v1: HMAC-SHA256 over `<webhook-id>.<webhook-timestamp>.<body>`,
+ * sent as space-separated `v1,<base64>` tokens (several during a secret rotation).
+ */
+function verifyStandard(
+  ctx: AppContext,
+  secret: string,
+  toleranceSeconds: number,
+  headers: Headers,
+  body: Buffer,
+  invalid: () => HttpError,
+) {
+  const id = headers.get("webhook-id") ?? "";
+  const ts = headers.get("webhook-timestamp") ?? "";
+  const signature = headers.get("webhook-signature") ?? "";
+  if (!id || !/^\d+$/.test(ts) || !signature) throw invalid();
+  if (Math.abs(Math.floor(ctx.now() / 1000) - Number(ts)) > toleranceSeconds) throw invalid();
+  const key = standardKey(secret);
+  if (!key) throw invalid();
+  const expected = createHmac("sha256", key).update(`${id}.${ts}.`).update(body).digest();
+  const matches = signature.split(/\s+/).some((token) => {
+    if (!token.startsWith("v1,")) return false;
+    const encoded = token.slice(3);
+    if (!BASE64.test(encoded)) return false;
+    const given = Buffer.from(encoded, "base64");
+    return given.length === expected.length && timingSafeEqual(given, expected);
+  });
+  if (!matches) throw invalid();
+}
+
 /** Names that suggest a credential: their values are never stored. */
 const CREDENTIAL = /authorization|cookie|key|token|secret|signature|password|passwd|credential|session|auth/;
 
 /** The only headers stored with a delivery (besides credential-like ones, stored as "[redacted]" so their presence shows). */
 const STORED = new Set([
-  "accept", "content-encoding", "content-length", "content-type", "user-agent",
+  "accept", "content-encoding",
+  "webhook-id", "webhook-timestamp", "content-length", "content-type", "user-agent",
   "x-github-delivery", "x-github-event", "x-github-hook-id", "x-github-hook-installation-target-id", "x-github-hook-installation-target-type",
   "x-gitlab-event", "x-gitlab-event-uuid", "x-event-type", "x-webhook-event", "x-request-id", "x-correlation-id",
 ]);
@@ -97,7 +140,8 @@ export function deliveryKey(endpoint: WebhookEndpoint, headers: Headers, body: B
   if (endpoint.signature.scheme === "none") {
     value = undefined;
   } else if (config.source === "header") {
-    const header = (config.header ?? (endpoint.signature.scheme === "github" ? "x-github-delivery" : "idempotency-key"))
+    const scheme = endpoint.signature.scheme;
+    const header = (config.header ?? (scheme === "github" ? "x-github-delivery" : scheme === "standard-webhooks" ? "webhook-id" : "idempotency-key"))
       .toLowerCase();
     value = headers.get(header);
     sensitive = header !== "idempotency-key" && isCredentialHeader(header, endpoint);

@@ -29,7 +29,8 @@ function start(initial = shared) {
 
 /** One admin's browser: its own query cache, looking at the policy as it was when they opened it. */
 function openEditor(at = shared) {
-  const view = renderWithProviders(<PolicyEditor policy={at} />);
+  // These exercise the per-task matrix; the Simple tiers share the same draft and save path.
+  const view = renderWithProviders(<PolicyEditor policy={at} initialEditor="advanced" />);
   const ui = within(view.container);
   return {
     ui,
@@ -169,6 +170,7 @@ describe("PolicyEditor keeps unsaved edits", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const view = renderWithProviders(<PolicyLoader id="pol_shared" />, client);
     const ui = within(view.container);
+    await userEvent.click(await ui.findByRole("radio", { name: /Advanced/ }));
     await userEvent.selectOptions(await ui.findByRole("combobox", { name: "Add a model to Chat · Simple" }), "pf_sonnet");
     server.failReads("/api/models/profiles");
     await act(async () => client.invalidateQueries({ queryKey: qk.models.profiles }));
@@ -193,6 +195,7 @@ describe("PolicyEditor keeps unsaved edits", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const view = renderWithProviders(<PolicyLoader id="pol_shared" />, client);
     const ui = within(view.container);
+    await userEvent.click(await ui.findByRole("radio", { name: /Advanced/ }));
     await userEvent.selectOptions(await ui.findByRole("combobox", { name: "Add a model to Chat · Simple" }), "pf_sonnet");
     server.saveElsewhere({ tasks: { chat: { simple: ["pf_haiku"], standard: ["pf_haiku"], complex: ["pf_tiny"] } } });
     await act(async () => client.invalidateQueries({ queryKey: qk.models.policy("pol_shared") }));
@@ -216,12 +219,14 @@ describe("PolicyEditor under slow responses", () => {
         await client.invalidateQueries({ queryKey: qk.models.policy("pol_shared") });
         await new Promise((r) => setTimeout(r, 20));
       });
-    return { ui, models, refetch, client, unmount: view.unmount, saveButton: () => ui.getByRole("button", { name: "Save" }) as HTMLButtonElement };
+    const advanced = async () => userEvent.click(await ui.findByRole("radio", { name: /Advanced/ }));
+    return { ui, models, refetch, client, advanced, unmount: view.unmount, saveButton: () => ui.getByRole("button", { name: "Save" }) as HTMLButtonElement };
   }
 
   it("keeps an edit undone while the save is in flight, even when the saved version is refetched first", async () => {
     const server = start();
     const e = openLoaded();
+    await e.advanced();
     await userEvent.selectOptions(await e.ui.findByRole("combobox", { name: "Add a model to Chat · Simple" }), "pf_sonnet");
     const release = server.hold("PATCH");
     await userEvent.click(e.saveButton());
@@ -242,6 +247,7 @@ describe("PolicyEditor under slow responses", () => {
   it("ignores a version older than the one just saved, if one reaches the editor late", async () => {
     const server = start();
     const e = openLoaded();
+    await e.advanced();
     await userEvent.selectOptions(await e.ui.findByRole("combobox", { name: "Add a model to Chat · Simple" }), "pf_sonnet");
     await userEvent.click(e.saveButton());
     expect(await e.ui.findByText("Policy saved.")).toBeTruthy();
@@ -259,6 +265,7 @@ describe("PolicyEditor under slow responses", () => {
   it("takes in another admin's save that arrived while its own save was in flight", async () => {
     const server = start();
     const e = openLoaded();
+    await e.advanced();
     await userEvent.selectOptions(await e.ui.findByRole("combobox", { name: "Add a model to Chat · Simple" }), "pf_sonnet");
     const release = server.hold("PATCH");
     await userEvent.click(e.saveButton());

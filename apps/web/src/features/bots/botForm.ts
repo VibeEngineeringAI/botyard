@@ -66,6 +66,11 @@ export interface BotDraft {
   /** "" means the turn's complexity decides. */
   pinnedTier: "" | ComplexityTier;
   primary: ModelDraft;
+  /**
+   * Pinned mode: the pinned models are tried before the policy's. Bots pinned before this existed have it
+   * off (the policy's models come first, the pins are its last resort) until an admin turns it on.
+   */
+  overridePolicy: boolean;
   fallbacks: FallbackDraft[];
   cheapEnabled: boolean;
   cheap: ModelDraft;
@@ -126,6 +131,7 @@ export function toDraft(bot: Bot | MemberBot): BotDraft {
     modelPolicyId: full.modelPolicyId ?? "",
     pinnedTier: full.pinnedTier ?? "",
     primary: r ? { ...r.primary } : { provider: "", model: "" },
+    overridePolicy: !r || r.overridePolicy === true,
     fallbacks: (r?.fallbacks ?? []).map((f) => ({ ...f, key: newKey() })),
     cheapEnabled: !!r?.cheap,
     cheap: r?.cheap ? { ...r.cheap } : { provider: r?.primary.provider ?? "", model: "" },
@@ -187,6 +193,7 @@ export function newDraft(providers: PublicProvider[], existing: (Bot | MemberBot
     modelPolicyId: "",
     pinnedTier: "",
     primary,
+    overridePolicy: true,
     fallbacks: [],
     cheapEnabled: false,
     cheap: { ...primary, model: "" },
@@ -261,6 +268,7 @@ function modelFields(draft: BotDraft, providers: PublicProvider[]): Pick<BotInpu
       routing: {
         primary: ref(draft.primary),
         fallbacks: draft.fallbacks.map(ref),
+        ...(draft.overridePolicy && { overridePolicy: true }),
         ...(draft.cheapEnabled && { cheap: ref(draft.cheap) }),
         ...(usd !== "" && { maxDailyUsd: Number(usd) }),
         ...(openrouter && { openrouter }),

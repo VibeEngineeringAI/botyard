@@ -42,7 +42,8 @@ export function taskRoute(policy: ModelPolicy | undefined, task: TaskKind) {
 
 /**
  * Models to try for (task, tier): the policy's, then the bot's pinned routing, then the demo model in
- * a demo-only workspace. The one rule both real turns and policy previews follow.
+ * a demo-only workspace. A bot whose routing has `overridePolicy` puts its pins first and keeps the
+ * policy's models as their fallback. The one rule both real turns and policy previews follow.
  */
 export function routeCandidates(profiles: ReadonlyMap<string, ModelProfile>, policy: ModelPolicy | undefined, bot: BotRouting | undefined, task: TaskKind, tier: ComplexityTier, availability: Availability) {
   const result: Candidate[] = [];
@@ -64,29 +65,36 @@ export function routeCandidates(profiles: ReadonlyMap<string, ModelProfile>, pol
   }
   const route = taskRoute(policy, task);
   const light = !TIERED_TASKS.includes(task);
+  const fromPolicy: ModelProfile[] = [];
   if (route) {
     for (const level of light ? ["standard"] as const : tiers[tier]) {
       for (const id of route[level] ?? []) {
         const profile = profiles.get(id);
-        if (profile?.enabled) append(profile, profile);
+        if (profile?.enabled) fromPolicy.push(profile);
       }
-      if (result.length) break;
+      if (fromPolicy.length) break;
     }
   }
-  if (bot?.routing) {
+  const routing = bot?.routing;
+  const pinsFirst = routing?.overridePolicy === true;
+  if (!pinsFirst) for (const profile of fromPolicy) append(profile, profile);
+  if (routing) {
     // With no model from a policy, the bot's pinned routing IS its configuration and is used as written,
     // a pinned demo model included (seeded bots keep answering after an admin adds a first provider).
-    // Behind a policy the pins are a last resort, and there a demo pin is dropped once the workspace has
-    // a real provider: failed real models must not be papered over with a canned demo reply.
-    const behindPolicy = result.length > 0;
+    // Alongside a policy's models a demo pin is dropped once the workspace has a real provider: failed
+    // real models must not be papered over with a canned demo reply. Without `overridePolicy` the pins
+    // are the policy's last resort; with it they go first and the policy's models follow.
+    const withPolicy = fromPolicy.length > 0;
     const pin = (ref: ModelRef) => {
-      if (behindPolicy && !availability.permitsPin(ref)) return;
-      append(ref);
+      if (withPolicy && !availability.permitsPin(ref)) return;
+      // A pin the policy also lists keeps that profile's context size, capabilities and price.
+      append(ref, fromPolicy.find(p => p.provider === ref.provider && p.model === ref.model));
     };
-    if (light && bot.routing.cheap) pin(bot.routing.cheap);
-    pin(bot.routing.primary);
-    for (const ref of bot.routing.fallbacks ?? []) pin(ref);
+    if (light && routing.cheap) pin(routing.cheap);
+    pin(routing.primary);
+    for (const ref of routing.fallbacks ?? []) pin(ref);
   }
+  if (pinsFirst) for (const profile of fromPolicy) append(profile, profile);
   if (availability.demoOnly) append(demo);
   return result;
 }
