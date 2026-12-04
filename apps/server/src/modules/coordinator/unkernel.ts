@@ -3,6 +3,7 @@ import { readFile, stat } from "node:fs/promises";
 import { setPriority } from "node:os";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { CoordinatorError, type ComputerSpec, type ExecResult, type GuestProcess, type SpawnProcessOptions } from "@botyard/core";
+import { MAX_CPUS } from "unkernel/node";
 import { chromiumImageId, preparedChromiumImage, requireChromiumImage, stockImageId } from "./alpine-image.ts";
 import type { ChildEvent, ControlMessage, Reply, Request } from "./kernel-child.ts";
 import type { NetPolicySpec } from "./netfilter.ts";
@@ -205,7 +206,7 @@ function toAbortError(signal: AbortSignal): Error {
 export type UnkernelLogger = (message: string, extra?: Record<string, unknown>) => void;
 
 export const DEFAULT_ALPINE_VCPUS = 4;
-export const MAX_ALPINE_VCPUS = 16;
+export const MAX_ALPINE_VCPUS = MAX_CPUS;
 
 /** Parses BOTYARD_ALPINE_VCPUS (1..16, default 4). */
 export function parseAlpineVcpus(raw: string | undefined, fallback = DEFAULT_ALPINE_VCPUS): number {

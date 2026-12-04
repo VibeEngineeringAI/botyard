@@ -1,5 +1,5 @@
 // One inline kernel per child. Its main thread services host block I/O for every guest CPU.
-import { createKernel, fetchDistro, type KernelHandle, type Subprocess } from "unkernel/node";
+import { createKernel, fetchDistro, PtyError, type KernelHandle, type Subprocess } from "unkernel/node";
 import type { ComputerSpec, ExecOptions, ExecResult, SpawnProcessOptions } from "@botyard/core";
 import { upgradeAlpineDisk } from "./chromium-upgrade.ts";
 import { copyImageSync, DiskError, killTools, prepareDisk } from "./disk.ts";
@@ -355,7 +355,8 @@ async function openStdio(
       });
     } catch (error) {
       if (cancelSignal?.aborted) throw abortError(cancelSignal);
-      const code = (error as { code?: string })?.code ?? "";
+      const guestCode = error instanceof PtyError ? error.guestCode : undefined;
+      const code = guestCode ?? (error as { code?: string })?.code ?? "";
       const msg = error instanceof Error ? error.message : String(error);
       if (code === "ENOENT" || /no such file or directory|not found|enoent/i.test(msg)) {
         throw new SpawnError("not_found");

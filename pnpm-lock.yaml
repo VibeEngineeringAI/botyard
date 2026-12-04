@@ -259,8 +259,8 @@ importers:
         specifier: 0.35.5
         version: 0.35.5(@types/node@26.6.6)
       unkernel:
-        specifier: 0.3.0-261130-3ef745b
-        version: 0.3.0-261130-3ef745b
+        specifier: 0.3.0-261202-b033dc7
+        version: 0.3.0-261202-b033dc7
       zod:
         specifier: ^4.6.0
         version: 4.6.7
@@ -3527,8 +3527,8 @@ packages:
     resolution: {integrity: sha512-gptHNQghINnc/vTGIk0SOFGFNXw7JVrlRUtConJRlvaw6DuX0wO5Jeko9sWrMBhh+PsYAZ7oXAiOnf/UKogyiw==}
     engines: {node: '>= 10.0.0'}
 
-  unkernel@0.3.0-261130-3ef745b:
-    resolution: {integrity: sha512-ukgZqrvkXCq6Z1vEx1c6lbxme8D87pvbTHEXZ9eAPqklg2GkoA6joi2IBydoV/2Z4MgYwPIJV8uOQY3FwDLIPA==}
+  unkernel@0.3.0-261202-b033dc7:
+    resolution: {integrity: sha512-j09cYr6iNkv9sNRKbfXKmZx1JFe2E8VY4rOPB8pMw1zOg/vAIl6Mm51CRRfqr+xyhFYkZ8x6CuEvJQmzO9kfaw==}
     engines: {node: '>=24'}
     hasBin: true
 
@@ -7379,7 +7379,7 @@ snapshots:
 
   universalify@2.0.1: {}
 
-  unkernel@0.3.0-261130-3ef745b: {}
+  unkernel@0.3.0-261202-b033dc7: {}
 
   untildify@4.0.0: {}
 
