@@ -101,6 +101,35 @@ describe("provider form", () => {
   });
 });
 
+describe("provider key validation", () => {
+  const named = (kind: PublicProvider["kind"]) => ({ ...emptyProviderDraft(), name: "P", kind });
+
+  it("requires a key when adding a vendor that refuses requests without one", () => {
+    for (const kind of ["openrouter", "openai", "anthropic", "google", "xai"] as const) {
+      expect(validateProvider(named(kind)).apiKey).toMatch(/API key/);
+      expect(validateProvider({ ...named(kind), apiKey: "   " }).apiKey).toMatch(/API key/);
+      expect(validateProvider({ ...named(kind), apiKey: "sk-real" })).toEqual({});
+    }
+    expect(validateProvider(named("anthropic")).apiKey).toBe("Enter your Anthropic API key. Anthropic refuses requests without one.");
+    // A self-hosted server may need no key.
+    expect(validateProvider({ ...named("openai-compatible"), baseUrl: "http://h/v1" })).toEqual({});
+  });
+
+  it("keeps a saved key on edit without asking for it again", () => {
+    expect(validateProvider(providerToDraft(or), or)).toEqual({});
+    // Replace pressed and left empty: the saved key stays, so nothing is missing.
+    expect(validateProvider({ ...providerToDraft(or), keyAction: "replace", apiKey: "" }, or)).toEqual({});
+    expect(validateProvider({ ...providerToDraft(or), keyAction: "remove" }, or)).toEqual({});
+  });
+
+  it("asks for a key when editing a vendor provider that has none, and sends what is typed", () => {
+    const keyless = { ...or, hasApiKey: false };
+    const draft = providerToDraft(keyless);
+    expect(validateProvider(draft, keyless).apiKey).toMatch(/API key/);
+    expect(toProviderPatch(keyless, { ...draft, apiKey: "sk-or-new" }).apiKey).toBe("sk-or-new");
+  });
+});
+
 describe("ProvidersSection", () => {
   it("keeps a dirty provider draft through cancel and route changes until discarded", async () => {
     mockApi({ "GET /api/providers": () => ({ items: [or] }) });
