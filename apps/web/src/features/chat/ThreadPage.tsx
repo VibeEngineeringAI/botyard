@@ -48,6 +48,7 @@ import { ThreadScroller } from "./Thread.tsx";
 import { resolveAuthor, type ChatMessage } from "./types.ts";
 import { useMarkRead } from "./useMarkRead.ts";
 import { useConversationChat } from "./useConversationChat.ts";
+import { KickoffFailed, lastFailedReply, notStartedYet, type KickoffFailure } from "./kickoff.tsx";
 import { RetryMessageContext } from "./unavailable.tsx";
 import { FocusHandoffContext, useFocusHandoff } from "./focusHandoff.ts";
 import { useVoiceCall } from "../voice/useVoiceCall.ts";
@@ -85,6 +86,9 @@ export function ThreadPage() {
   const botsLookup: BotsLookup = { known: bots.data !== undefined, failed: bots.isError, retry: () => void bots.refetch() };
   return <Thread key={conversationId} conversation={conversation.data} confirmed={!conversation.isPlaceholderData} bots={bots.byId} botsLookup={botsLookup} />;
 }
+
+/** The new bot's first message: `replies` counts the bot's replies when it was asked, so a new one ends `starting`. */
+type KickoffState = { state: "idle" } | { state: "starting"; replies: number } | { state: "failed"; error: unknown };
 
 /** Whether the bot list ever answered; only then is a bot missing from it deleted. */
 export interface BotsLookup {
@@ -452,24 +456,39 @@ function Thread({
   );
 
   // A bot that was just created speaks first: opening its empty chat starts it asking what it is for.
+  // If that fails, the chat says why and offers to try again (kickoff.tsx).
   const inSetup = directBot?.setup?.state === "pending" && !archivedBot && mayManage(directBot.createdBy);
   const kickedOff = useRef(false);
-  const [starting, setStarting] = useState(false);
-  const empty = !historyQuery.isPending && !historyQuery.error && messages.length === 0;
-  useEffect(() => {
-    if (!inSetup || !empty || kickedOff.current) return;
+  const [kickoff, setKickoff] = useState<KickoffState>({ state: "idle" });
+  const starting = kickoff.state === "starting";
+  const unstarted = inSetup && !historyQuery.isPending && !historyQuery.error && pending.length === 0 && notStartedYet(messages);
+  const failedReply = unstarted ? lastFailedReply(messages) : undefined;
+  const replies = messages.filter((m) => m.role === "assistant").length;
+  const repliesRef = useRef(replies);
+  repliesRef.current = replies;
+  const startKickoff = useCallback(() => {
     kickedOff.current = true;
-    setStarting(true);
+    setKickoff({ state: "starting", replies: repliesRef.current });
     api.conversations
       .kickoff(conversation.id)
       .then(({ started }) => {
-        if (!started) setStarting(false);
+        if (!started) setKickoff({ state: "idle" });
       })
-      .catch(() => setStarting(false));
-  }, [inSetup, empty, conversation.id]);
+      .catch((error: unknown) => setKickoff({ state: "failed", error }));
+  }, [conversation.id]);
+  // Once per visit, and not over a failed reply: that waits for the person to try again.
   useEffect(() => {
-    if (messages.length > 1) setStarting(false);
-  }, [messages.length]);
+    if (!unstarted || failedReply || answering || kickedOff.current) return;
+    startKickoff();
+  }, [unstarted, failedReply, answering, startKickoff]);
+  // Starting ends with the bot's reply, finished or failed, or with the person writing first.
+  useEffect(() => {
+    if (kickoff.state === "starting" && (replies > kickoff.replies || !unstarted)) setKickoff({ state: "idle" });
+  }, [kickoff, replies, unstarted]);
+  const kickoffFailure: KickoffFailure | undefined = !unstarted || answering || starting ? undefined
+    : kickoff.state === "failed" ? { kind: "request", error: kickoff.error }
+    : failedReply ? { kind: "reply", ...failedReply }
+    : undefined;
 
   return (
     <>
@@ -544,7 +563,9 @@ function Thread({
                   ? "There are no messages in this chat."
                   : directBot
                   ? inSetup
-                    ? `${directBot.name} is new. It will ask what you need in a moment; you can also just tell it.`
+                    ? kickoffFailure
+                      ? `${directBot.name} is new. Tell it what you need below.`
+                      : `${directBot.name} is new. It will ask what you need in a moment; you can also just tell it.`
                     : directBot.role || "Ask anything. It can use its computer, skills and other bots."
                   : isGroup
                   ? "Mention a bot with @ to have it answer first, or just write and the right bot picks it up."
@@ -608,6 +629,7 @@ function Thread({
             {(answering || starting) && (!streamingId || handoffs.size > 0) && (
               <WorkingRow bot={directBot ?? answeringBots[0]} label={workingLabel} />
             )}
+            {kickoffFailure && directBot && <KickoffFailed bot={directBot} failure={kickoffFailure} isAdmin={isAdmin} onRetry={startKickoff} />}
             {error && (
               <div role="alert" className="flex flex-wrap items-center gap-2.5 rounded-panel border border-line bg-surface px-3.5 py-2.5 text-[13px]">
                 <Icon.Alert size={16} className="text-danger" />

@@ -244,6 +244,10 @@ function fingerprintOf(parts: Message["parts"], body: { mentions?: string[] | un
 const reusedClientId = () =>
   new HttpError(409, "client_id_reused", "This message was already sent with different content or options, so it was not sent again. Send it as a new message.");
 
+/** A bot's reply that ended with an error (the engine marks it with a `data-botyard-status` part). */
+const failedWithError = (message: Message) =>
+  message.parts.some((part) => part.type === "data-botyard-status" && (part.data as { reason?: unknown } | undefined)?.reason === "error");
+
 /**
  * Whether a message that was already stored should be answered again when its sender
  * retries it: nothing came after it but answers that failed with an error (or nothing at
@@ -257,8 +261,15 @@ async function retriesAnswer(ctx: AppContext, conversationId: string, clientId: 
   // The note a bot picked with @ left (its reply, passed on before the answer) is part of that answer, not news.
   return recent.slice(at + 1).every((message) =>
     (message.role === "system" && message.parts.some((part) => part.type === HANDOFF_RESULT_PART))
-    || (message.role !== "user" && message.parts.some((part) => part.type === "data-botyard-status" && (part.data as { reason?: unknown } | undefined)?.reason === "error")));
+    || (message.role !== "user" && failedWithError(message)));
 }
+
+/** How many times kickoff may start a new bot again after its first reply failed. Past that, the person writes to it. */
+const MAX_KICKOFF_TRIES = 20;
+
+/** A setup chat nobody has written in and the bot has not answered: at most its notice and replies that failed. */
+const notStartedYet = (messages: Message[]) =>
+  messages.length < MAX_KICKOFF_TRIES && messages.every((message) => message.role === "system" || (message.role === "assistant" && failedWithError(message)));
 
 /** How many of the oldest waiting messages made the same choice about the computer. */
 function sameComputer(waiting: WaitingMessage[]): number {
@@ -1366,7 +1377,12 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         return c.json(await turnState(ctx, conversation.id));
       });
 
-      // A bot in setup speaks first: its manager opens an empty chat with it and it asks what it is for.
+      /**
+       * A bot in setup speaks first: its manager opens an empty chat with it and it asks what it is for.
+       * Until anyone writes or the bot answers, the chat holds at most the setup notice and replies
+       * that failed, and kickoff may start the bot again (the client's Retry). Failures answer with
+       * the turn's own codes: `not_configured` (no model the bot can use), `budget_exceeded`, `bot_archived`.
+       */
       app.post("/api/conversations/:id/kickoff", async (c) => {
         const viewer = viewerOf(c);
         const conversation = await readableConversation(ctx, viewer, c.req.param("id"));
@@ -1376,12 +1392,15 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         if (!lock) return c.json({ started: false });
         let handedOff = false;
         try {
-          if ((await recentMessages(ctx, conversation.id, 1)).length) return c.json({ started: false });
+          const recent = await recentMessages(ctx, conversation.id, MAX_KICKOFF_TRIES);
+          if (!notStartedYet(recent)) return c.json({ started: false });
           await engine.checkBudget(bot, viewer);
-          await recordMessage(ctx, {
-            id: newId("msg", ctx.now()), conversationId: conversation.id, author: { type: "system" }, role: "system",
-            parts: [{ type: "text", text: setupNotice(bot.name) }], meta: {}, createdAt: ctx.now(),
-          }, { lock });
+          if (!recent.length) {
+            await recordMessage(ctx, {
+              id: newId("msg", ctx.now()), conversationId: conversation.id, author: { type: "system" }, role: "system",
+              parts: [{ type: "text", text: setupNotice(bot.name) }], meta: {}, createdAt: ctx.now(),
+            }, { lock });
+          }
           const turn = await engine.startTurn({ conversation, bot, mode: "interactive", attached: false, useComputer: true, lock, chain: [bot.id], viewer });
           handedOff = true;
           engine.track(async () => {
