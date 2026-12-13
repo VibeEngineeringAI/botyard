@@ -253,3 +253,71 @@ describe("the first message", () => {
     expect(model.doStreamCalls).toHaveLength(1);
   });
 });
+
+describe("a first message that fails", () => {
+  it("can be started again while the chat holds only the notice and failed replies, and never once anyone has written", async () => {
+    const model = botModel([{ fail: "provider down" }, { text: "Hi! What should I do for you?" }], () => "A title");
+    h = await startHarness({ resolveModel: () => model as LanguageModelV4 });
+    const ada = await h.addUser("ada");
+    const { id } = await newBot(h, ada);
+
+    expect(await h.call("POST", `conversations/${id}/kickoff`, undefined, 200, ada)).toEqual({ started: true });
+    await h.idle();
+    let stored = await h.messages(id, ada);
+    expect(stored.map((m) => m.role)).toEqual(["system", "assistant"]);
+    // A member is told the category, not the provider's words.
+    expect(stored[1]!.parts.at(-1)).toMatchObject({ type: "data-botyard-status", data: { incomplete: true, reason: "error", error: "The bot could not answer right now. Try again in a moment." } });
+
+    // Retry: the notice is not written again, and the bot gets its cue once.
+    expect(await h.call("POST", `conversations/${id}/kickoff`, undefined, 200, ada)).toEqual({ started: true });
+    await h.idle();
+    stored = await h.messages(id, ada);
+    expect(stored.map((m) => m.role)).toEqual(["system", "assistant", "assistant"]);
+    expect(stored[2]!.parts.find((p) => p.type === "text")).toMatchObject({ text: "Hi! What should I do for you?" });
+    expect(JSON.stringify(model.doStreamCalls[1]!.prompt).match(/was just created/g)).toHaveLength(1);
+    // It answered: no third start.
+    expect(await h.call("POST", `conversations/${id}/kickoff`, undefined, 200, ada)).toEqual({ started: false });
+    expect(model.doStreamCalls).toHaveLength(2);
+  });
+
+  it("is not started again after the person wrote, even when every reply failed", async () => {
+    const model = botModel([{ fail: "provider down" }], () => "A title");
+    h = await startHarness({ resolveModel: () => model as LanguageModelV4 });
+    const ada = await h.addUser("ada");
+    const { id } = await newBot(h, ada);
+    await readChunks(await h.send(id, "hello?", {}, ada));
+    await h.idle();
+    expect((await h.messages(id, ada)).map((m) => m.role)).toEqual(["user", "assistant"]);
+    expect(await h.call("POST", `conversations/${id}/kickoff`, undefined, 200, ada)).toEqual({ started: false });
+  });
+
+  it("answers not_configured when the bot has no model it can use, and starts once one is set", async () => {
+    const model = botModel([{ text: "Hi! What should I do for you?" }], () => "A title");
+    h = await startHarness({ resolveModel: () => model as LanguageModelV4 });
+    const ada = await h.addUser("ada");
+    const { bot, id } = await newBot(h, ada);
+    // No routing of its own, and the demo model is not offered once a real provider exists.
+    await h.ctx.docs.put(keys.workspace, keys.bot(bot.id), { ...bot, routing: undefined });
+    const failed = await h.call("POST", `conversations/${id}/kickoff`, undefined, 503, ada);
+    expect(failed).toEqual({ error: { code: "not_configured", message: "The bot's model is not set up correctly. Ask an admin to check it." } });
+    expect((await h.messages(id, ada)).map((m) => m.role)).toEqual(["system"]);
+
+    await h.ctx.docs.put(keys.workspace, keys.bot(bot.id), bot);
+    expect(await h.call("POST", `conversations/${id}/kickoff`, undefined, 200, ada)).toEqual({ started: true });
+    await h.idle();
+    expect((await h.messages(id, ada)).map((m) => m.role)).toEqual(["system", "assistant"]);
+    expect(model.doStreamCalls).toHaveLength(1);
+  });
+
+  it("answers budget_exceeded when the bot has spent its daily budget", async () => {
+    const model = botModel([{ text: "unused" }], () => "A title");
+    h = await startHarness({ resolveModel: () => model as LanguageModelV4 });
+    const ada = await h.addUser("ada");
+    const { bot, id } = await newBot(h, ada);
+    await h.ctx.docs.put(keys.workspace, keys.bot(bot.id), { ...bot, routing: { ...bot.routing!, maxDailyUsd: 0 } });
+    const failed = await h.call("POST", `conversations/${id}/kickoff`, undefined, 429, ada);
+    expect(failed.error.code).toBe("budget_exceeded");
+    expect(await h.messages(id, ada)).toEqual([]);
+    expect(model.doStreamCalls).toHaveLength(0);
+  });
+});
