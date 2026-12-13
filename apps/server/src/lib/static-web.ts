@@ -73,6 +73,48 @@ async function serveFile(filePath: string, method: string, cacheControl: string,
   return new Response(body, { status: 200, headers });
 }
 
+/** Why `BOTYARD_WEB_DIR` was rejected. `configured` is the path as given, trimmed. */
+export type StaticWebDirProblem = { configured: string; reason: "missing" | "not_directory" | "no_index" };
+
+/** `dir` is the canonical web root, or null when static serving is off; `problem` is set when a configured path was rejected. */
+export type StaticWebDirCheck = { dir: string; problem?: undefined } | { dir: null; problem?: StaticWebDirProblem };
+
+/**
+ * Validates `BOTYARD_WEB_DIR` at startup. The directory must exist and contain an
+ * `index.html` inside it.
+ */
+export function checkStaticWebDir(webDir: string | undefined): StaticWebDirCheck {
+  const trimmed = webDir?.trim();
+  if (!trimmed) return { dir: null };
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(trimmed);
+  } catch {
+    return { dir: null, problem: { configured: trimmed, reason: "missing" } };
+  }
+  if (!statSync(realRoot).isDirectory()) return { dir: null, problem: { configured: trimmed, reason: "not_directory" } };
+  const indexPath = join(realRoot, "index.html");
+  try {
+    if (statSync(indexPath).isFile() && isInsideRoot(realRoot, realpathSync(indexPath))) return { dir: realRoot };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "EACCES") throw error;
+  }
+  return { dir: null, problem: { configured: trimmed, reason: "no_index" } };
+}
+
+/** A plain sentence saying why the configured web directory was rejected. */
+export function describeStaticWebDirProblem(problem: StaticWebDirProblem): string {
+  switch (problem.reason) {
+    case "missing":
+      return `BOTYARD_WEB_DIR (${problem.configured}) does not exist.`;
+    case "not_directory":
+      return `BOTYARD_WEB_DIR (${problem.configured}) is not a directory.`;
+    case "no_index":
+      return `BOTYARD_WEB_DIR (${problem.configured}) has no readable index.html.`;
+  }
+}
+
 /**
  * Validates `BOTYARD_WEB_DIR` at startup and returns its canonical real path when
  * it exists as a directory containing an `index.html` inside that directory.
@@ -81,25 +123,9 @@ export function resolveStaticWebDir(
   webDir: string | undefined,
   log?: (scope: string, message: string, fields?: Record<string, unknown>) => void,
 ): string | null {
-  const trimmed = webDir?.trim();
-  if (!trimmed) return null;
-  try {
-    const realRoot = realpathSync(trimmed);
-    if (!statSync(realRoot).isDirectory()) {
-      log?.("server", `BOTYARD_WEB_DIR (${trimmed}) is not a directory; static web serving is disabled.`);
-      return null;
-    }
-    const indexPath = join(realRoot, "index.html");
-    const indexStats = statSync(indexPath);
-    if (!indexStats.isFile() || !isInsideRoot(realRoot, realpathSync(indexPath))) {
-      log?.("server", `BOTYARD_WEB_DIR (${trimmed}) has no readable index.html; static web serving is disabled.`);
-      return null;
-    }
-    return realRoot;
-  } catch {
-    log?.("server", `BOTYARD_WEB_DIR (${trimmed}) does not exist or has no index.html; static web serving is disabled.`);
-    return null;
-  }
+  const check = checkStaticWebDir(webDir);
+  if (check.problem) log?.("server", `${describeStaticWebDirProblem(check.problem)} Static web serving is disabled.`);
+  return check.dir;
 }
 
 /**
