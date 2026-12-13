@@ -291,6 +291,14 @@ const put = <T>(path: string, body: unknown) => request<T>("PUT", path, { body }
 const patch = <T>(path: string, body: unknown) => request<T>("PATCH", path, { body });
 const del = (path: string) => request<Ok>("DELETE", path);
 
+/** What POST /api/providers/:id/test answers. `code` says which outcome it was. */
+export interface ProviderTestResult {
+  ok: boolean;
+  code?: "ok" | "key_not_checked" | "no_key" | "key_rejected" | "rate_limited" | "timeout" | "unreachable" | "bad_response" | "provider_error";
+  message: string;
+  latencyMs?: number;
+}
+
 export const api = {
   health: () => get<Health>("/api/health"),
 
@@ -337,7 +345,7 @@ export const api = {
     create: (input: ProviderInput) => post<PublicProvider>("/api/providers", input),
     update: (id: string, input: ProviderPatch) => patch<PublicProvider>(`/api/providers/${enc(id)}`, input),
     remove: (id: string) => del(`/api/providers/${enc(id)}`),
-    test: (id: string) => post<{ ok: boolean; message: string; latencyMs?: number }>(`/api/providers/${enc(id)}/test`),
+    test: (id: string) => post<ProviderTestResult>(`/api/providers/${enc(id)}/test`),
     models: (id: string) => get<List<ProviderModel>>(`/api/providers/${enc(id)}/models`),
   },
 

@@ -104,3 +104,71 @@ describe("recommended models", () => {
     expect((await d.findByRole("alert")).textContent).toContain("Provider prv_claude does not exist.");
   });
 });
+
+describe("testing a connection", () => {
+  it("names every supported vendor when there are no providers", async () => {
+    mockApi({ "GET /api/providers": () => ({ items: [] }) });
+    renderWithProviders(<ProvidersSection />);
+    expect(await screen.findByText(/Connect OpenRouter, OpenAI, Anthropic, Google Gemini, xAI Grok or your own OpenAI-compatible server/)).toBeTruthy();
+  });
+
+  it("won't add a vendor provider without its key", async () => {
+    const server = mockApi({ "GET /api/providers": () => ({ items: [] }) });
+    renderWithProviders(<ProvidersSection />);
+    await userEvent.click(await screen.findByRole("button", { name: "Add provider" }));
+    const d = within(await screen.findByRole("dialog", { name: "Add a model provider" }));
+    await userEvent.type(d.getByRole("textbox", { name: "Name" }), "Router");
+    await userEvent.click(d.getByRole("button", { name: "Add provider" }));
+    expect(d.getByText("Enter your OpenRouter API key. OpenRouter refuses requests without one.")).toBeTruthy();
+    expect(d.getByLabelText("API key").getAttribute("aria-invalid")).toBe("true");
+    expect(server.writes()).toEqual([]);
+  });
+
+  it("tests a provider as soon as it is added and shows the outcome on its card", async () => {
+    const items: PublicProvider[] = [];
+    const server = mockApi({
+      "GET /api/providers": () => ({ items }),
+      "POST /api/providers": (body) => {
+        const p = created(body) as PublicProvider;
+        items.push(p);
+        return p;
+      },
+      "POST /api/providers/:id/test": () => ({ ok: true, code: "ok", message: "Connected. The key works and 3 models are available.", latencyMs: 41 }),
+    });
+    const d = await addAnthropic();
+    await userEvent.click(d.getByRole("checkbox", { name: /Set up recommended models automatically/ }));
+    await userEvent.click(d.getByRole("button", { name: "Add provider" }));
+    expect(await screen.findByText("Connected. The key works and 3 models are available.")).toBeTruthy();
+    expect(screen.getByText("Connection works")).toBeTruthy();
+    expect(server.writes().map((w) => w.path)).toEqual(["/api/providers", "/api/providers/prv_new/test"]);
+  });
+
+  it.each([
+    ["key_rejected", "API key rejected", "The API key was rejected. Check that it's correct and active.", "Replace the key"],
+    ["no_key", "No API key", "No API key is saved for this provider.", "Add a key"],
+  ])("shows a %s result with a way to fix the key", async (code, headline, message, fix) => {
+    mockApi({
+      "GET /api/providers": () => ({ items: [provider("prv_or", "openrouter", "OpenRouter")] }),
+      "POST /api/providers/:id/test": () => ({ ok: false, code, message, latencyMs: 12 }),
+    });
+    renderWithProviders(<ProvidersSection />);
+    await userEvent.click(await screen.findByRole("button", { name: "Test connection" }));
+    expect(await screen.findByText(headline)).toBeTruthy();
+    expect(screen.getByText(message)).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: fix }));
+    expect(await screen.findByRole("dialog", { name: "Edit OpenRouter" })).toBeTruthy();
+  });
+
+  it("says when a server answered without checking the key", async () => {
+    mockApi({
+      "GET /api/providers": () => ({ items: [provider("prv_vllm", "openai-compatible", "vLLM")] }),
+      "POST /api/providers/:id/test": () => ({
+        ok: true, code: "key_not_checked", message: "Connected, and 2 models are available. This server also answers without a key, so the saved key wasn't checked.",
+      }),
+    });
+    renderWithProviders(<ProvidersSection />);
+    await userEvent.click(await screen.findByRole("button", { name: "Test connection" }));
+    expect(await screen.findByText("Connected, key not checked")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /key/ })).toBeNull();
+  });
+});

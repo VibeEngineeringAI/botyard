@@ -33,7 +33,7 @@ export interface ProviderDraft {
   kind: ProviderKind;
   baseUrl: string;
   headers: HeaderRow[];
-  /** What happens to the stored key on save. New providers use "replace" with an optional key. */
+  /** What happens to the stored key on save. New providers, and saved ones with no key, use "replace". */
   keyAction: "keep" | "replace" | "remove";
   apiKey: string;
 }
@@ -52,7 +52,8 @@ export function providerToDraft(p: PublicProvider): ProviderDraft {
     // The server fills in the kind's own address; show it as empty so "default" stays the default.
     baseUrl: p.baseUrl === DEFAULT_URL[p.kind] ? "" : (p.baseUrl ?? ""),
     headers: Object.entries(p.headers).map(([name, value]) => ({ key: headerKey(), name, value })),
-    keyAction: "keep",
+    // With no key saved the key field is shown straight away, and what is typed there must be sent.
+    keyAction: p.hasApiKey ? "keep" : "replace",
     apiKey: "",
   };
 }
@@ -92,11 +93,17 @@ export function toProviderPatch(p: PublicProvider, d: ProviderDraft): ProviderPa
   return patch;
 }
 
-export type ProviderErrors = Partial<Record<"name" | "baseUrl" | "headers", string>>;
+export type ProviderErrors = Partial<Record<"name" | "baseUrl" | "apiKey" | "headers", string>>;
+
+/** Vendors whose API refuses every call without a key. OpenAI-compatible servers often need none. */
+export function needsApiKey(kind: ProviderKind): boolean {
+  return kind !== "openai-compatible" && kind !== "mock";
+}
 
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 
-export function validateProvider(d: ProviderDraft): ProviderErrors {
+/** `saved` is the provider being edited, if any: a key it already has does not need entering again. */
+export function validateProvider(d: ProviderDraft, saved?: PublicProvider): ProviderErrors {
   const errors: ProviderErrors = {};
   const name = d.name.trim();
   if (!name) errors.name = "Give the provider a name.";
@@ -108,6 +115,10 @@ export function validateProvider(d: ProviderDraft): ProviderErrors {
     const parsed = URL.canParse(url) ? new URL(url) : null;
     if (!parsed || !["http:", "https:"].includes(parsed.protocol)) errors.baseUrl = "Use an http:// or https:// address.";
     else if (parsed.username || parsed.password) errors.baseUrl = "Don't put credentials in the URL; use the API key field.";
+  }
+  // Removing a saved key is a deliberate choice, so only a provider that never had one is held back.
+  if (needsApiKey(d.kind) && d.keyAction === "replace" && !d.apiKey.trim() && !saved?.hasApiKey) {
+    errors.apiKey = `Enter your ${kindLabel[d.kind]} API key. ${kindLabel[d.kind]} refuses requests without one.`;
   }
   const seen = new Set<string>();
   for (const h of d.headers) {

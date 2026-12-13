@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { PublicProvider } from "@botyard/core";
-import { api, ApiError, errorMessage } from "../../lib/api.ts";
+import { api, ApiError, errorMessage, type ProviderTestResult } from "../../lib/api.ts";
+import { cn } from "../../lib/cn.ts";
 import { clockTime } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useDiscardableMutation } from "../../lib/discardable.ts";
@@ -16,6 +17,8 @@ export function ProvidersSection() {
   const [editing, setEditing] = useState<PublicProvider | "new" | null>(null);
   const [deleting, setDeleting] = useState<PublicProvider | null>(null);
   const [settingUp, setSettingUp] = useState<PublicProvider | null>(null);
+  // The provider whose connection is tested once its card shows: just added, or given a new key. `n` makes each save count.
+  const [autoTest, setAutoTest] = useState<{ id: string; n: number } | null>(null);
 
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-ground">
@@ -37,7 +40,7 @@ export function ProvidersSection() {
           empty={
             <Card>
               <EmptyState icon={<Icon.Plug />} title="No providers yet" action={<Button variant="primary" onClick={() => setEditing("new")}>Add provider</Button>}>
-                Add OpenRouter or any OpenAI-compatible server so your bots have a model to talk to.
+                Connect OpenRouter, OpenAI, Anthropic, Google Gemini, xAI Grok or your own OpenAI-compatible server so your bots have a model to talk to.
               </EmptyState>
             </Card>
           }
@@ -46,14 +49,26 @@ export function ProvidersSection() {
             <ul className="m-0 flex list-none flex-col gap-3 p-0">
               {data.items.map((p) => (
                 <li key={p.id}>
-                  <ProviderCard provider={p} onEdit={() => setEditing(p)} onDelete={() => setDeleting(p)} onQuickSetup={() => setSettingUp(p)} />
+                  <ProviderCard
+                    provider={p}
+                    autoTest={autoTest?.id === p.id ? autoTest.n : undefined}
+                    onEdit={() => setEditing(p)}
+                    onDelete={() => setDeleting(p)}
+                    onQuickSetup={() => setSettingUp(p)}
+                  />
                 </li>
               ))}
             </ul>
           )}
         </QueryState>
       </div>
-      {editing && <ProviderDialog provider={editing === "new" ? undefined : editing} onClose={() => setEditing(null)} />}
+      {editing && (
+        <ProviderDialog
+          provider={editing === "new" ? undefined : editing}
+          onClose={() => setEditing(null)}
+          onSaved={(saved) => setAutoTest((t) => ({ id: saved.id, n: (t?.n ?? 0) + 1 }))}
+        />
+      )}
       {deleting && <DeleteProviderDialog provider={deleting} onClose={() => setDeleting(null)} />}
       {settingUp && <QuickSetupDialog provider={settingUp} onClose={() => setSettingUp(null)} />}
     </main>
@@ -70,8 +85,28 @@ const kindHint: Record<PublicProvider["kind"], string> = {
   mock: "Canned replies · no key needed",
 };
 
-function ProviderCard({ provider: p, onEdit, onDelete, onQuickSetup }: { provider: PublicProvider; onEdit: () => void; onDelete: () => void; onQuickSetup: () => void }) {
+function ProviderCard({
+  provider: p,
+  autoTest,
+  onEdit,
+  onDelete,
+  onQuickSetup,
+}: {
+  provider: PublicProvider;
+  /** Changes to a new number when the connection should be tested without a click. */
+  autoTest?: number;
+  onEdit: () => void;
+  onDelete: () => void;
+  onQuickSetup: () => void;
+}) {
   const test = useMutation({ mutationFn: () => api.providers.test(p.id) });
+  const tested = useRef<number | undefined>(undefined);
+  const { mutate } = test;
+  useEffect(() => {
+    if (autoTest === undefined || tested.current === autoTest) return;
+    tested.current = autoTest;
+    mutate();
+  }, [autoTest, mutate]);
   const headerCount = Object.keys(p.headers).length;
   const hint = kindHint[p.kind];
   return (
@@ -117,19 +152,46 @@ function ProviderCard({ provider: p, onEdit, onDelete, onQuickSetup }: { provide
           Delete
         </Button>
       </div>
-      {(test.data || test.error) && <TestResult result={test.error ? { ok: false, message: errorMessage(test.error) } : test.data!} at={test.submittedAt} />}
+      {test.isPending && !test.data && !test.error && (
+        <p role="status" className="m-0 text-[13px] text-subtle">
+          Testing the connection…
+        </p>
+      )}
+      {(test.data || test.error) && (
+        <TestResult result={test.error ? { ok: false, message: errorMessage(test.error) } : test.data!} at={test.submittedAt} onEdit={onEdit} />
+      )}
     </Card>
   );
 }
 
-function TestResult({ result, at }: { result: { ok: boolean; message: string; latencyMs?: number }; at: number }) {
+const testHeadline: Record<NonNullable<ProviderTestResult["code"]>, string> = {
+  ok: "Connection works",
+  key_not_checked: "Connected, key not checked",
+  no_key: "No API key",
+  key_rejected: "API key rejected",
+  rate_limited: "Rate limited",
+  timeout: "Timed out",
+  unreachable: "Can't reach the provider",
+  bad_response: "Unexpected answer",
+  provider_error: "Connection failed",
+};
+
+function TestResult({ result, at, onEdit }: { result: ProviderTestResult; at: number; onEdit: () => void }) {
+  const headline = result.code ? testHeadline[result.code] : result.ok ? "Connection works" : "Connection failed";
+  const unchecked = result.code === "key_not_checked";
+  const keyProblem = result.code === "no_key" || result.code === "key_rejected";
   return (
     <div role="status" className="flex flex-col gap-1 rounded-control bg-sunken px-3 py-2.5 text-[13px]">
-      <span className={result.ok ? "flex items-center gap-2 font-semibold text-ready" : "flex items-center gap-2 font-semibold text-danger"}>
-        {result.ok ? <Icon.Check size={16} /> : <Icon.Alert size={16} />}
-        {result.ok ? "Connection works" : "Connection failed"}
+      <span className={cn("flex items-center gap-2 font-semibold", !result.ok ? "text-danger" : unchecked ? "text-busy" : "text-ready")}>
+        {!result.ok ? <Icon.Alert size={16} /> : unchecked ? <Icon.Info size={16} /> : <Icon.Check size={16} />}
+        {headline}
       </span>
       <span>{result.message}</span>
+      {keyProblem && (
+        <Button size="sm" className="mt-1 self-start" onClick={onEdit}>
+          {result.code === "no_key" ? "Add a key" : "Replace the key"}
+        </Button>
+      )}
       <Mono className="text-[12px] text-subtle">
         checked {clockTime(at)}
         {result.latencyMs !== undefined && ` · ${result.latencyMs} ms`}
