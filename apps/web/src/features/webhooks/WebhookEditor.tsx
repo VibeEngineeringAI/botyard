@@ -10,6 +10,7 @@ import { useTakeBack } from "../../lib/takeBack.ts";
 import { Button, Dialog, Field, Icon, Input, PageHeader, Pill, SectionLabel, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
+import { PublicUrlWarning } from "../settings/PublicUrlWarning.tsx";
 import { CopyButton } from "../../ui/CopyButton.tsx";
 import { DurationInput } from "../../ui/DurationInput.tsx";
 import { useBotMap } from "../computers/hooks.ts";
@@ -318,14 +319,17 @@ export function WebhookEditor({ endpoint, defaultBotId }: { endpoint?: PublicWeb
                 )}
               </Field>
               {endpoint ? (
-                <Field label="Endpoint URL">
-                  {({ id }) => (
-                    <span className="flex gap-2">
-                      <Input id={id} readOnly className="font-mono text-[13px]" value={endpoint.url} onFocus={(e) => e.currentTarget.select()} />
-                      <CopyButton value={endpoint.url} label="endpoint URL" className="h-9" />
-                    </span>
-                  )}
-                </Field>
+                <div className="flex flex-col gap-2">
+                  <Field label="Endpoint URL">
+                    {({ id }) => (
+                      <span className="flex gap-2">
+                        <Input id={id} readOnly className="font-mono text-[13px]" value={endpoint.url} onFocus={(e) => e.currentTarget.select()} />
+                        <CopyButton value={endpoint.url} label="endpoint URL" className="h-9" />
+                      </span>
+                    )}
+                  </Field>
+                  <PublicUrlWarning url={endpoint.url} isAdmin={isAdmin} />
+                </div>
               ) : (
                 <Field label="Signing secret (optional)" error={err("secret")} hint="Paste the secret the sender shows you, or leave empty to have one generated.">
                   {({ id, describedBy, invalid }) => (

@@ -192,6 +192,36 @@ export function knownOriginOrNone(c: Context, settings: AuthSettings): boolean {
   return settings.trustedOrigins.has(requestOrigin) || settings.appOrigins.has(requestOrigin);
 }
 
+/** Every origin `knownOriginOrNone` accepts, for clients to check their own address against. */
+export function acceptedOrigins(settings: AuthSettings): string[] {
+  return [...new Set([...settings.trustedOrigins, ...settings.appOrigins])];
+}
+
+/** BOTYARD_TRUSTED_ORIGINS as configured, without the public URL's origin. */
+export function extraTrustedOrigins(settings: AuthSettings): string[] {
+  return [...settings.trustedOrigins].filter((value) => value !== settings.publicOrigin);
+}
+
+/**
+ * Why a public request was refused by `knownOriginOrNone`, and how to fix it:
+ * most often Botyard was opened at a LAN address, a tailnet name or through a
+ * proxy while BOTYARD_PUBLIC_URL still names localhost. The page's own origin is
+ * echoed only when it is a plain http(s) origin, so nothing odd from the header
+ * ends up in the message.
+ */
+export function forbiddenOrigin(c: Context, publicUrl: string): { message: string; details: { origin: string | null; publicUrl: string } } {
+  const header = c.req.header("origin");
+  const url = header && header.length <= 300 ? URL.parse(header) : null;
+  const pageOrigin = url && (url.protocol === "http:" || url.protocol === "https:") && url.origin === header ? header : null;
+  const message = pageOrigin
+    ? `Botyard does not accept requests from ${pageOrigin}: it expects to be opened at ${publicUrl}. ` +
+      `If people open Botyard at ${pageOrigin}, set BOTYARD_PUBLIC_URL=${pageOrigin} on the server ` +
+      `(or add ${pageOrigin} to BOTYARD_TRUSTED_ORIGINS) and restart it.`
+    : `Botyard does not accept requests from this page: it expects to be opened at ${publicUrl}. ` +
+      "Open it there, or set BOTYARD_PUBLIC_URL to the address you use and restart the server.";
+  return { message, details: { origin: pageOrigin, publicUrl } };
+}
+
 /** The caller's address, for throttling. */
 export function clientAddress(c: Context, settings: AuthSettings): string {
   if (settings.trustProxy) {

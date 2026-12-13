@@ -21,8 +21,10 @@ export async function readJson<S extends z.ZodType>(c: Context, schema: S): Prom
 }
 
 /** Turns thrown errors into the API's error shape. */
-export function errorResponse(error: unknown): { status: number; body: { error: { code: string; message: string } } } {
-  if (error instanceof HttpError) return { status: error.status, body: { error: { code: error.code, message: error.message } } };
+export function errorResponse(error: unknown): { status: number; body: { error: { code: string; message: string; details?: Record<string, unknown> } } } {
+  if (error instanceof HttpError) {
+    return { status: error.status, body: { error: { code: error.code, message: error.message, ...(error.details ? { details: error.details } : {}) } } };
+  }
   if (error instanceof ConditionFailedError) {
     return { status: 409, body: { error: { code: "conflict", message: "The record changed or already exists. Reload and try again." } } };
   }

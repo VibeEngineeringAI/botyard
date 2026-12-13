@@ -13,6 +13,7 @@ import { forgetSecret, isSignatureRejected, peekSecret, peekSecretNotShown, rota
 import { beginRotation, endRotation, markSecretRejected, secretState, subscribeSecretState } from "../webhooks/secretState.ts";
 import { idempotencyHeader, newMessageId, signatureHeaders } from "../webhooks/signing.ts";
 import { SecretOnce } from "../webhooks/WebhookEditor.tsx";
+import { PublicUrlWarning } from "../settings/PublicUrlWarning.tsx";
 
 type Shown = { value: string; generation: number };
 
@@ -24,7 +25,7 @@ type Shown = { value: string; generation: number };
 export function WebhookTriggerCard({ endpointId, routineId, othersItem }: { endpointId: string; routineId: string; othersItem: boolean }) {
   const client = useQueryClient();
   const toast = useToast();
-  const { user } = useViewer();
+  const { user, isAdmin } = useViewer();
   const userId = user.id;
   const query = useQuery({ queryKey: qk.webhooks.detail(endpointId), queryFn: () => api.webhooks.get(endpointId) });
   const endpoint = query.data;
@@ -135,6 +136,7 @@ export function WebhookTriggerCard({ endpointId, routineId, othersItem }: { endp
           <CopyButton value={endpoint.url} label="webhook URL" className="h-9" />
         </span>
       </div>
+      <PublicUrlWarning url={endpoint.url} isAdmin={isAdmin} />
       {!runsThis && (
         <p className="m-0 text-[13px]">
           This endpoint was pointed somewhere else, so its deliveries no longer run this routine. Save the routine with this endpoint to point it back.

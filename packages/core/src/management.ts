@@ -102,6 +102,19 @@ export interface AuthConfig {
   setupRequired: boolean;
   local: { enabled: boolean };
   oidc: { enabled: boolean; /** Button label, e.g. "Pocket ID". */ name: string };
+  /**
+   * The page addresses this server takes sign-in and setup from, so a client can
+   * tell before submitting that its own address would get 403 `forbidden_origin`.
+   * Missing from servers older than this field.
+   */
+  origins?: {
+    /** BOTYARD_PUBLIC_URL. */
+    publicUrl: string;
+    /** BOTYARD_TRUSTED_ORIGINS as configured (the public URL's origin is not repeated). */
+    trusted: string[];
+    /** Every accepted origin: the public URL's, the trusted ones and the desktop and mobile apps' (BOTYARD_APP_ORIGINS). */
+    accepted: string[];
+  };
 }
 
 export const LoginInput = z.object({ email: z.string().email(), password: z.string().min(1).max(1024) });
