@@ -76,3 +76,19 @@ describe("structured logging", () => {
     expect(result).toBe("[REDACTED] [REDACTED]");
   });
 });
+
+describe("console notices", () => {
+  it("go to their own stream, never into the JSON lines, and are skipped when silent", () => {
+    const lines: string[] = [];
+    const notices: string[] = [];
+    const log = createLogger({ format: "json", write: (s) => lines.push(s), writeNotice: (s) => notices.push(s) });
+    log.notice("Setup code: ABCDE");
+    log("auth", "logged");
+    expect(notices).toEqual(["Setup code: ABCDE\n"]);
+    expect(lines.map((line) => JSON.parse(line).msg)).toEqual(["logged"]);
+
+    const quiet: string[] = [];
+    createLogger({ silent: true, writeNotice: (s) => quiet.push(s) }).notice("hidden");
+    expect(quiet).toEqual([]);
+  });
+});

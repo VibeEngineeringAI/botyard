@@ -21,7 +21,13 @@ export OPENAI_API_KEY="sk-..."          # or OPENROUTER_API_KEY / ANTHROPIC_API_
 docker compose up --build
 ```
 
-Open [http://localhost:8787](http://localhost:8787) and create your first admin account using the one-time setup code printed in the container logs (or set `BOTYARD_ADMIN_EMAIL` and `BOTYARD_ADMIN_PASSWORD` before starting).
+To create your first admin account, find the one-time setup code in the logs and open the link printed next to it, which fills the code in:
+
+```bash
+docker compose logs botyard | grep -i "setup code"
+```
+
+Or open [http://localhost:8787](http://localhost:8787) and paste the code. Each start prints a new code; codes from the last five starts work. To skip the code, set `BOTYARD_ADMIN_EMAIL` and `BOTYARD_ADMIN_PASSWORD` before the first start.
 
 ### Option 2: Local development (Node 26 + pnpm)
 
@@ -32,7 +38,7 @@ pnpm dev
 
 `pnpm dev` starts the API server on `http://localhost:8787` and the Vite web client on `http://localhost:5181`, creates `.tmp/`, configures `BOTYARD_TRUSTED_ORIGINS=http://localhost:5181`, and auto-generates a persistent secret key at `apps/server/.data/secret-key` on first run.
 
-Open [http://localhost:5181](http://localhost:5181) and enter the one-time setup code printed by the server.
+The terminal shows a `Botyard setup code` banner. Open the `http://localhost:5181/setup#code=…` link in it, or open [http://localhost:5181](http://localhost:5181) and paste the code.
 
 ### Option 3: Single-process production build (no Docker)
 

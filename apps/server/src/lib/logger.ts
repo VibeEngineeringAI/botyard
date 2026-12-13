@@ -100,6 +100,12 @@ export interface Logger extends LogFn {
   error: LogFn;
   child(fields: Fields): Logger;
   redact(value: unknown): unknown;
+  /**
+   * Writes a plain-text block for a person watching the console, such as the setup code banner.
+   * It goes to stderr, so stdout stays one JSON record per line for log shippers. It is not a log
+   * record: log the same fact as well. Skipped when the logger is silent.
+   */
+  notice(text: string): void;
 }
 export interface LoggerOptions {
   env?: Record<string, string | undefined>;
@@ -112,6 +118,8 @@ export interface LoggerOptions {
   getActiveSecrets?: () => readonly string[];
   /** Receives one formatted line, including its terminating newline. */
   write?: (line: string) => void;
+  /** Receives a `notice` block, including its terminating newline. Default: stderr. */
+  writeNotice?: (text: string) => void;
 }
 
 export function createLogger(options: LoggerOptions = {}): Logger {
@@ -123,6 +131,10 @@ export function createLogger(options: LoggerOptions = {}): Logger {
   const service = options.service ?? env.OTEL_SERVICE_NAME ?? "botyard-server";
   const hostId = options.hostId ?? env.BOTYARD_HOST_ID ?? hostname();
   const write = options.write ?? ((line: string) => process.stdout.write(line));
+  const writeNotice = options.writeNotice ?? ((text: string) => process.stderr.write(text));
+  const notice = (text: string) => {
+    if (!options.silent) writeNotice(text.endsWith("\n") ? text : text + "\n");
+  };
   const redact = (value: unknown) => redactLogValue(value, options.getActiveSecrets?.());
   function bind(fields: Fields): Logger {
     function emit(severity: LogLevel, scope: string, msg: string, extra?: Fields): void {
@@ -148,7 +160,7 @@ export function createLogger(options: LoggerOptions = {}): Logger {
     return Object.assign(log, {
       debug: emit.bind(null, "debug"), info: emit.bind(null, "info"),
       warn: emit.bind(null, "warn"), error: emit.bind(null, "error"),
-      child: (patch: Fields) => bind({ ...fields, ...patch }), redact,
+      child: (patch: Fields) => bind({ ...fields, ...patch }), redact, notice,
     });
   }
   return bind({});
