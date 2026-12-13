@@ -28,13 +28,43 @@ pnpm --filter @botyard/web build
 BOTYARD_WEB_DIR="$PWD/apps/web/dist" pnpm --filter @botyard/server start
 ```
 
-Open `http://localhost:5181` (dev) or `http://localhost:8787` (Docker Compose / `BOTYARD_WEB_DIR`). On a workspace without accounts it goes to the setup screen, which asks for your name, email, a password (at least 10 characters) and the one-time setup code from the server's output:
+Open `http://localhost:5181` (dev) or `http://localhost:8787` (Docker Compose / `BOTYARD_WEB_DIR`). On a workspace without accounts it goes to the setup screen, which asks for your name, email, a password (at least 10 characters) and the one-time setup code from the server's output. While no account exists, the server prints the code twice at startup. On stderr it prints a plain-text banner, with a link that opens the setup screen with the code filled in:
 
 ```
-[auth] No accounts exist yet. Create the first admin in the app with this one-time setup code: ABCDE-FGHJK-MNPQR-STVWX
+========================================================================
+  Botyard setup code: ABCDE-FGHJK-MNPQR-STVWX
+
+  No accounts exist yet. Create the first admin in the app.
+  Open this link to use the setup code: http://localhost:5181/setup#code=ABCDE-FGHJK-MNPQR-STVWX
+  Or open this link to use the setup code: http://localhost:8787/setup#code=ABCDE-FGHJK-MNPQR-STVWX
+
+  A new setup code is printed each time the server starts.
+  Codes from the last 5 starts work until the first admin exists.
+========================================================================
 ```
 
-Setup signs you in as the first admin. From then on the same page shows the sign-in screen. Each process that starts before setup prints its own code; the five most recent codes work until the first admin exists, so use one from the latest start. Only a hash of the code is stored.
+It also logs the code as an ordinary log line on stdout. In a terminal that line reads:
+
+```
+2026-12-13T10:00:00.000Z INFO [auth] No accounts exist yet. Create the first admin in the app with this one-time setup code: ABCDE-FGHJK-MNPQR-STVWX service="botyard-server" hostId="..."
+```
+
+Without a terminal (Docker, Kubernetes, or `NODE_ENV=production`), stdout is JSON, one record per line, and the code is in the `msg` field:
+
+```
+{"service":"botyard-server","hostId":"...","scope":"auth","msg":"No accounts exist yet. Create the first admin in the app with this one-time setup code: ABCDE-FGHJK-MNPQR-STVWX","ts":"2026-12-13T10:00:00.000Z","level":"info"}
+```
+
+The banner goes to stderr so stdout stays valid JSON for log shippers. Every banner line you need contains "setup code", so one `grep` finds the code, the link and the log record:
+
+```bash
+docker compose logs botyard | grep -i "setup code"                          # Docker Compose
+kubectl -n <namespace> logs deploy/botyard-server | grep -i "setup code"   # Helm (deployment <release>-server)
+```
+
+Under `pnpm dev`, look in the terminal running it. The link carries the code in the URL fragment (`#code=…`), which browsers never send to a server or proxy, and the setup screen removes it from the address bar. The link uses `BOTYARD_PUBLIC_URL`. When the server does not serve the web client itself (no `BOTYARD_WEB_DIR`, as under `pnpm dev`), links for the other `BOTYARD_TRUSTED_ORIGINS` come first, since that is where the web client runs.
+
+Setup signs you in as the first admin. From then on the same page shows the sign-in screen. If someone finishes setup while your setup screen is open, submitting it says the workspace is already set up (API error `409 setup_done`) and offers a link to sign in. Each process that starts before setup prints its own code, and so does every restart; the five most recent codes work until the first admin exists, so use one from the latest start. Only a hash of the code is stored.
 
 **Skipping the code.** Set the first admin's credentials in the environment instead, before the first start (they are ignored once any account exists):
 

@@ -218,6 +218,56 @@ describe("setup", () => {
     await userEvent.click(screen.getByRole("button", { name: "Create admin account" }));
     expect((await screen.findByRole("alert")).textContent).toBe("That setup code isn't right.");
   });
+
+  it("fills in the code from the link's fragment and takes it out of the address bar", async () => {
+    const api = mockApi({ "GET /api/auth/config": () => config({ setupRequired: true }), "POST /api/auth/setup": () => login(testAdmin) });
+    const { router } = renderApp("/setup#code=ABCDE-FGHJK-MNPQR-STVWX");
+    const code = (await screen.findByLabelText("Setup code")) as HTMLInputElement;
+    expect(code.value).toBe("ABCDE-FGHJK-MNPQR-STVWX");
+    expect(screen.getByText("Filled in from the link in the server log.")).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByLabelText("Your name"));
+    await waitFor(() => expect(router.state.location.hash).toBe(""));
+    expect(router.state.location.href).toBe("/setup");
+
+    await userEvent.type(screen.getByLabelText("Your name"), "Ada Admin");
+    await userEvent.type(screen.getByLabelText("Email"), "admin@example.com");
+    await userEvent.type(screen.getByLabelText("Password"), "long enough password");
+    await userEvent.click(screen.getByRole("button", { name: "Create admin account" }));
+    await waitFor(() => expect(api.writes()[0]?.body).toMatchObject({ code: "ABCDE-FGHJK-MNPQR-STVWX" }));
+  });
+
+  it("ignores a fragment that is not a code and explains where codes come from", async () => {
+    mockApi({ "GET /api/auth/config": () => config({ setupRequired: true }) });
+    renderApp("/setup#code=%3Cscript%3E");
+    const code = (await screen.findByLabelText("Setup code")) as HTMLInputElement;
+    expect(code.value).toBe("");
+    expect(screen.getByText(/prints a new code in its log each time it starts\. Codes from its last few starts work\./)).toBeTruthy();
+    await userEvent.click(screen.getByText("Where do I find it?"));
+    expect(screen.getByText('docker compose logs botyard | grep -i "setup code"')).toBeTruthy();
+    expect(screen.getByText('kubectl -n <ns> logs deploy/botyard-server | grep -i "setup code"')).toBeTruthy();
+    expect(screen.getByText("pnpm dev")).toBeTruthy();
+  });
+
+  it("offers sign-in when the workspace was already set up", async () => {
+    let done = false;
+    mockApi({
+      "GET /api/auth/config": () => config({ setupRequired: !done }),
+      "GET /api/auth/me": () => signedOut(),
+      "POST /api/auth/setup": () => {
+        done = true;
+        return apiError(409, "setup_done", "This workspace is already set up. Sign in with your account.");
+      },
+    });
+    const { router } = renderApp("/setup");
+    await userEvent.type(await screen.findByLabelText("Setup code"), "ABCDE-FGHJK-MNPQR-STVWX");
+    await userEvent.type(screen.getByLabelText("Your name"), "Ada");
+    await userEvent.type(screen.getByLabelText("Email"), "admin@example.com");
+    await userEvent.type(screen.getByLabelText("Password"), "long enough password");
+    await userEvent.click(screen.getByRole("button", { name: "Create admin account" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("This workspace is already set up.");
+    await userEvent.click(screen.getByRole("link", { name: "Sign in" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/sign-in"));
+  });
 });
 
 describe("session end", () => {
