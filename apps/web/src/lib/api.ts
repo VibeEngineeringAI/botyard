@@ -303,7 +303,8 @@ export const api = {
   health: () => get<Health>("/api/health"),
 
   auth: {
-    config: () => request<AuthConfig>("GET", "/api/auth/config", { signIn: true }),
+    // The page's origin lets the server say whether sign-in from here would be refused (origins.pageAccepted).
+    config: () => request<AuthConfig>("GET", `/api/auth/config?origin=${enc(window.location.origin)}`, { signIn: true }),
     setup: (input: SetupInput) => publicPost<LoginResult>("/api/auth/setup", input),
     login: (input: LoginInput) => publicPost<LoginResult>("/api/auth/login", input),
     /** Trades the one-time code from a single sign-on deep link, with the verifier of the flow this device started. */

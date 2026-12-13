@@ -290,14 +290,21 @@ describe("CSRF and CORS", () => {
     expect(crossSite.json.error.details.origin).toBeNull();
   });
 
-  it("tells clients which page addresses may sign in", async () => {
+  it("tells a page whether its own address may sign in, without listing the trusted origins", async () => {
     const h = await start({ env: { BOTYARD_TRUSTED_ORIGINS: "http://localhost:5181" } });
-    const config = (await h.client().request("GET", "/api/auth/config")).json;
-    expect(config.origins.publicUrl).toBe(PUBLIC_URL);
-    expect(config.origins.trusted).toEqual(["http://localhost:5181"]);
-    expect(config.origins.accepted).toEqual(expect.arrayContaining([PUBLIC_URL, "http://localhost:5181", "capacitor://localhost"]));
-    // The check itself is unchanged: what the config lists is what is accepted.
+    const configFor = async (origin?: string) =>
+      (await h.client().request("GET", origin === undefined ? "/api/auth/config" : `/api/auth/config?origin=${encodeURIComponent(origin)}`)).json;
+    const bare = await configFor();
+    expect(bare.origins).toEqual({ publicUrl: PUBLIC_URL });
+    expect(JSON.stringify(bare)).not.toContain("5181");
+    expect((await configFor("http://localhost:5181")).origins).toEqual({ publicUrl: PUBLIC_URL, pageAccepted: true });
+    expect((await configFor(PUBLIC_URL)).origins.pageAccepted).toBe(true);
+    expect((await configFor("http://192.168.1.20:8787")).origins.pageAccepted).toBe(false);
+    // Not a plain web origin: no answer rather than a guess.
+    for (const odd of ["null", "http://a.example/path", "capacitor://localhost", ""]) expect((await configFor(odd)).origins.pageAccepted).toBeUndefined();
+    // The answer matches the check itself.
     expect((await h.client({ origin: "http://localhost:5181" }).request("POST", "/api/auth/login", ADMIN)).status).toBe(200);
+    expect((await h.client({ origin: "http://192.168.1.20:8787" }).request("POST", "/api/auth/login", ADMIN)).status).toBe(403);
   });
 
   it("allows credentials only for trusted origins and bearer CORS for app origins", async () => {

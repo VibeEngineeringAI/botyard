@@ -22,7 +22,7 @@ import { HttpError, notFound, type AppContext, type ServerModule } from "../../c
 import { requireAdmin, sessionIdOf, viewerOf } from "../../lib/auth.ts";
 import { readJson, update } from "../../lib/http.ts";
 import { clearCookie, cookieValue, sessionCookie } from "../../lib/cookies.ts";
-import { acceptedOrigins, clientBucket, extraTrustedOrigins, loadAuthSettings, type AuthSettings } from "../../lib/security.ts";
+import { clientBucket, loadAuthSettings, webOriginAccepted, type AuthSettings } from "../../lib/security.ts";
 import { createOidc, OidcError, type Identity, type Oidc } from "./oidc.ts";
 import { createHash } from "node:crypto";
 import { readPicture } from "./pictures.ts";
@@ -157,8 +157,9 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
           setupRequired: setup?.data.state === "pending" && !(await anyUserExists(ctx)),
           local: { enabled: settings.localLogin },
           oidc: { enabled: Boolean(settings.oidc), name: settings.oidc?.name ?? "" },
-          origins: { publicUrl: ctx.config.publicUrl, trusted: extraTrustedOrigins(settings), accepted: acceptedOrigins(settings) },
         };
+        const pageAccepted = webOriginAccepted(settings, c.req.query("origin"));
+        config.origins = { publicUrl: ctx.config.publicUrl, ...(pageAccepted !== undefined && { pageAccepted }) };
         return c.json(config);
       });
 

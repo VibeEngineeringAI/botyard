@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { MiddlewareHandler } from "hono";
-import { describeStaticWebDirProblem, isStaticWebPath, type StaticWebDirProblem } from "./static-web.ts";
+import { isStaticWebPath, type StaticWebDirProblem } from "./static-web.ts";
 
 /** The Vite dev server's default port (apps/web/vite.config.ts and scripts/dev.mjs). */
 export const WEB_DEV_URL = "http://localhost:5181";
@@ -32,14 +32,17 @@ const CSP = [
   "frame-ancestors 'none'",
 ].join("; ");
 
-function escapeHtml(text: string): string {
-  return text.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
-}
+/** The page is public, so it says what is wrong without the server's own path; the startup log names it. */
+const problemText: Record<StaticWebDirProblem["reason"], string> = {
+  missing: "BOTYARD_WEB_DIR is set, but that path does not exist.",
+  not_directory: "BOTYARD_WEB_DIR is set, but that path is not a directory.",
+  no_index: "BOTYARD_WEB_DIR is set, but that directory has no readable index.html.",
+};
 
 /** The page shown to a browser that opens the API server while it is not serving the web client. */
 export function webHelpPage(problem?: StaticWebDirProblem): string {
   const problemHtml = problem
-    ? `<p class="problem">${escapeHtml(describeStaticWebDirProblem(problem))} Fix the path or unset it, then restart the server.</p>`
+    ? `<p class="problem">${problemText[problem.reason]} The server's startup log names the path. Fix it or unset it, then restart the server.</p>`
     : "";
   return `<!doctype html>
 <html lang="en">

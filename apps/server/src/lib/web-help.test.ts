@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { createTestApp } from "../app.ts";
 import { createSettingsModule } from "../modules/settings/index.ts";
-import { checkStaticWebDir } from "./static-web.ts";
+import { checkStaticWebDir, describeStaticWebDirProblem } from "./static-web.ts";
 import { webHelpPage } from "./web-help.ts";
 
 const BROWSER_ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
@@ -88,14 +88,19 @@ describe("help page when BOTYARD_WEB_DIR is rejected", async () => {
     expect(response.status).toBe(200);
     const body = await response.text();
     expect(body).toContain('class="problem"');
-    expect(body).toContain(`BOTYARD_WEB_DIR (${empty}) has no readable index.html.`);
+    expect(body).toContain("BOTYARD_WEB_DIR is set, but that directory has no readable index.html.");
+    // The page is public: the server's own path stays in its log.
+    expect(body).not.toContain(empty);
   });
 
-  it("explains each kind of rejection and escapes the path", () => {
+  it("explains each kind of rejection without the path", () => {
     expect(checkStaticWebDir(file).problem).toEqual({ configured: file, reason: "not_directory" });
     expect(checkStaticWebDir(join(tempRoot, "missing")).problem).toEqual({ configured: join(tempRoot, "missing"), reason: "missing" });
-    expect(webHelpPage({ configured: file, reason: "not_directory" })).toContain(`BOTYARD_WEB_DIR (${file}) is not a directory.`);
-    expect(webHelpPage({ configured: "/x/<script>", reason: "missing" })).toContain("BOTYARD_WEB_DIR (/x/&#60;script&#62;) does not exist.");
+    expect(describeStaticWebDirProblem({ configured: file, reason: "not_directory" })).toBe(`BOTYARD_WEB_DIR (${file}) is not a directory.`);
+    expect(webHelpPage({ configured: file, reason: "not_directory" })).toContain("BOTYARD_WEB_DIR is set, but that path is not a directory.");
+    const missing = webHelpPage({ configured: "/x/<script>", reason: "missing" });
+    expect(missing).toContain("BOTYARD_WEB_DIR is set, but that path does not exist.");
+    expect(missing).not.toContain("/x/");
   });
 });
 

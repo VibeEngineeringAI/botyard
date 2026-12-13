@@ -25,10 +25,12 @@ export function serverAddress(): string {
   return getApiBaseUrl() || window.location.origin;
 }
 
-/** True when a page on `pageOrigin` would get 403 `forbidden_origin` on sign-in. Unknown (older server, odd page) counts as fine. */
-export function originRejected(origins: AuthConfig["origins"], pageOrigin: string): boolean {
-  if (!origins || !/^https?:\/\//.test(pageOrigin)) return false;
-  return !origins.accepted.includes(pageOrigin);
+/**
+ * True when this page would get 403 `forbidden_origin` on sign-in, as the server answered for the origin
+ * `api.auth.config` sent it. Unknown (older server, a page that is not plain http(s)) counts as fine.
+ */
+export function originRejected(origins: AuthConfig["origins"]): boolean {
+  return origins?.pageAccepted === false;
 }
 
 export function isForbiddenOrigin(err: unknown): boolean {
@@ -44,15 +46,13 @@ export interface EnvLine {
  * The env lines that would let `pageOrigin` sign in, most likely first. A
  * public URL left at localhost while the page is elsewhere wants the public
  * URL changed; a public URL that was set on purpose, or a page that is itself on
- * localhost (the Vite dev server), wants the page added to the trusted list,
- * keeping the origins already there.
+ * localhost (the Vite dev server), wants the page added to the trusted list.
+ * The server does not publish that list, so the line names only this page and
+ * the notice says to keep any origins already there.
  */
 export function originFixes(pageOrigin: string, origins: AuthConfig["origins"]): [EnvLine, EnvLine] {
   const publicLine: EnvLine = { name: "BOTYARD_PUBLIC_URL", line: `BOTYARD_PUBLIC_URL=${pageOrigin}` };
-  const trustedLine: EnvLine = {
-    name: "BOTYARD_TRUSTED_ORIGINS",
-    line: `BOTYARD_TRUSTED_ORIGINS=${[...(origins?.trusted ?? []).filter((o) => o !== pageOrigin), pageOrigin].join(",")}`,
-  };
+  const trustedLine: EnvLine = { name: "BOTYARD_TRUSTED_ORIGINS", line: `BOTYARD_TRUSTED_ORIGINS=${pageOrigin}` };
   const publicHost = origins ? hostnameOf(origins.publicUrl) : null;
   const pageHost = hostnameOf(pageOrigin);
   const keepPublic = (publicHost !== null && !isLoopbackHost(publicHost)) || (pageHost !== null && isLoopbackHost(pageHost));

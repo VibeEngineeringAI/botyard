@@ -12,7 +12,7 @@ import { CopyButton } from "../../ui/CopyButton.tsx";
  */
 export function OriginNotice({ config, error, pageOrigin = window.location.origin }: { config?: AuthConfig; error?: unknown; pageOrigin?: string }) {
   if (nativeShell()) return null;
-  if (!originRejected(config?.origins, pageOrigin) && !isForbiddenOrigin(error)) return null;
+  if (!originRejected(config?.origins) && !isForbiddenOrigin(error)) return null;
   const [primary, alternative] = originFixes(pageOrigin, config?.origins);
   const publicUrl = config?.origins?.publicUrl;
   return (
@@ -28,14 +28,17 @@ export function OriginNotice({ config, error, pageOrigin = window.location.origi
           ", which the server doesn't expect."
         )}
       </p>
-      <p className="m-0">Add this line to the server's environment, then restart Botyard:</p>
+      <p className="m-0">
+        Add this line to the server's environment, then restart Botyard
+        {primary.name === "BOTYARD_TRUSTED_ORIGINS" && " (if BOTYARD_TRUSTED_ORIGINS is already set, add this address to it after a comma)"}:
+      </p>
       <div className="flex items-center gap-2">
         <code className="min-w-0 flex-1 select-all rounded-control border border-line bg-surface px-2 py-1.5 font-mono text-[12px] [overflow-wrap:anywhere]">{primary.line}</code>
         <CopyButton value={primary.line} label={`the ${primary.name} line`} />
       </div>
       <p className="m-0 text-subtle">
         {alternative.name === "BOTYARD_TRUSTED_ORIGINS"
-          ? "To keep the current address as the main one, add this address to BOTYARD_TRUSTED_ORIGINS instead: "
+          ? "To keep the current address as the main one, add this address to BOTYARD_TRUSTED_ORIGINS instead (comma-separated, keeping any already there): "
           : "Or, if this is the address everyone uses, set the public address instead: "}
         <span className="select-all font-mono [overflow-wrap:anywhere]">{alternative.line}</span>
       </p>

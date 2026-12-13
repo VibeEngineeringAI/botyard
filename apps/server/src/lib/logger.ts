@@ -103,7 +103,8 @@ export interface Logger extends LogFn {
   /**
    * Writes a plain-text block for a person watching the console, such as the setup code banner.
    * It goes to stderr, so stdout stays one JSON record per line for log shippers. It is not a log
-   * record: log the same fact as well. Skipped when the logger is silent.
+   * record: log the same fact as well. Skipped when the logger is silent. It is not redacted, so pass
+   * only text meant for the operator's eyes.
    */
   notice(text: string): void;
 }

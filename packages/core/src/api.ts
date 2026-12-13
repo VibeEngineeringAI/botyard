@@ -32,7 +32,7 @@
  *                                                       and `signed-out` (the session ended: sign in again, do not reconnect)
  *
  * [auth]  (types in management.ts)
- *   GET    /api/auth/config                          -> AuthConfig                        (public)
+ *   GET    /api/auth/config                          -> AuthConfig                        (public; ?origin=<the page's origin> fills in origins.pageAccepted)
  *   POST   /api/auth/setup           SetupInput      -> LoginResult                       (public; only while no user exists)
  *   POST   /api/auth/login           LoginInput      -> LoginResult                       (public; throttled)
  *   POST   /api/auth/logout                          -> { ok: true }
@@ -88,7 +88,10 @@
  *   POST   /api/providers            ProviderInput   -> PublicProvider
  *   PATCH  /api/providers/:id        ProviderPatch   -> PublicProvider
  *   DELETE /api/providers/:id                        -> { ok: true }
- *   POST   /api/providers/:id/test                   -> { ok: boolean, message: string, latencyMs?: number }
+ *   POST   /api/providers/:id/test                   -> { ok: boolean, code: string, message: string, latencyMs?: number }
+ *                                                                                          (checks the address and the saved key without spending tokens. `code`: ok,
+ *                                                                                          key_not_checked (an OpenAI-compatible server that answers without a key),
+ *                                                                                          no_key, key_rejected, rate_limited, timeout, unreachable, bad_response, provider_error)
  *   GET    /api/providers/:id/models                 -> { items: { id: string, name?: string, contextLength?: number }[] }
  *   (Bots: admins get `Bot`; members get `MemberBot`. A member's POST or PATCH that carries `routing`,
  *    `modelPolicyId` or `pinnedTier` answers 403 `forbidden_field`; a bot they create uses the default policy.)
@@ -148,7 +151,9 @@
  *                                                                                          Closing the chat stream's connection does not stop a turn.)
  *   GET    /api/conversations/:id/turn               -> { active: boolean, botId?: string } (participants; whether a turn is running, and the bot answering now)
  *   POST   /api/conversations/:id/kickoff            -> { started: boolean }              (an empty direct chat with a bot in setup, opened by
- *                                                                                          someone who may manage it: the bot speaks first)
+ *                                                                                          someone who may manage it: the bot speaks first. Also starts it again
+ *                                                                                          while the chat holds only the setup notice and replies that failed, so a
+ *                                                                                          client can retry; fails with not_configured, budget_exceeded or bot_archived)
  *   GET    /api/conversations/:id/people             -> { items: PersonSummary[] }        (participants; the owner and members, by name)
  *   GET    /api/conversations/:id/checkpoints        -> { items: Checkpoint[] }           (participants; newest first; members get `MemberCheckpoint`, here and below.
  *                                                                                          ?limit=n: only the newest n, a whole number of at least 1 with no upper bound; without it,

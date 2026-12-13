@@ -12,8 +12,7 @@ afterEach(() => resetFetch());
 const here = window.location.origin;
 const origins = (over: Partial<NonNullable<AuthConfig["origins"]>> = {}): AuthConfig["origins"] => ({
   publicUrl: "http://localhost:8787",
-  trusted: [],
-  accepted: ["http://localhost:8787", "capacitor://localhost"],
+  pageAccepted: false,
   ...over,
 });
 const config = (over: Partial<AuthConfig> = {}): AuthConfig => ({
@@ -30,19 +29,17 @@ describe("address helpers", () => {
     for (const host of ["192.168.1.20", "botyard.tail1234.ts.net", "example.com", "localhost.example.com", "1270.0.0.1"]) expect(isLoopbackHost(host)).toBe(false);
   });
 
-  it("checks the page against the accepted list only when the server sends one", () => {
-    expect(originRejected(origins(), LAN)).toBe(true);
-    expect(originRejected(origins({ accepted: [LAN] }), LAN)).toBe(false);
-    expect(originRejected(undefined, LAN)).toBe(false);
-    expect(originRejected(origins(), "null")).toBe(false);
+  it("treats the page as refused only when the server said so", () => {
+    expect(originRejected(origins())).toBe(true);
+    expect(originRejected(origins({ pageAccepted: true }))).toBe(false);
+    expect(originRejected({ publicUrl: "http://localhost:8787" })).toBe(false);
+    expect(originRejected(undefined)).toBe(false);
   });
 
   it("suggests changing a public URL left at localhost, and trusting the page otherwise", () => {
     expect(originFixes(LAN, origins()).map((f) => f.line)).toEqual([`BOTYARD_PUBLIC_URL=${LAN}`, `BOTYARD_TRUSTED_ORIGINS=${LAN}`]);
-    // A public URL set on purpose stays; existing trusted origins are kept in the line.
-    expect(originFixes(LAN, origins({ publicUrl: "https://botyard.example", trusted: ["http://localhost:5181"] }))[0].line).toBe(
-      `BOTYARD_TRUSTED_ORIGINS=http://localhost:5181,${LAN}`,
-    );
+    // A public URL set on purpose stays, and the page is trusted instead.
+    expect(originFixes(LAN, origins({ publicUrl: "https://botyard.example" }))[0].line).toBe(`BOTYARD_TRUSTED_ORIGINS=${LAN}`);
     // The Vite dev server on localhost is trusted, not made the public URL.
     expect(originFixes("http://localhost:5181", origins())[0].line).toBe("BOTYARD_TRUSTED_ORIGINS=http://localhost:5181");
     // An older server lists nothing: the public URL is the likely fix.
@@ -59,13 +56,17 @@ describe("address helpers", () => {
 
 describe("address notice on the auth screens", () => {
   it("warns on sign-in before anyone types, with the line to set", async () => {
-    mockApi({ "GET /api/auth/config": () => config({ origins: origins() }) });
+    const api = mockApi({ "GET /api/auth/config": () => config({ origins: origins() }) });
     renderApp("/sign-in");
     const notice = await screen.findByRole("alert");
+    // The server is asked about this page's own address.
+    const asked = api.fetch.mock.calls.map(([input]) => new URL(String(input), "http://test")).find((u) => u.pathname === "/api/auth/config");
+    expect(asked?.searchParams.get("origin")).toBe(here);
     expect(notice.textContent).toContain("This server doesn't accept sign-in from this address.");
     expect(notice.textContent).toContain(here);
     expect(notice.textContent).toContain("http://localhost:8787");
     expect(notice.textContent).toContain("restart Botyard");
+    expect(notice.textContent).toContain("if BOTYARD_TRUSTED_ORIGINS is already set");
     // The test page is on localhost (like the Vite dev server), so trusting it comes first.
     const [primary, alternative] = originFixes(here, origins());
     expect(primary.line).toBe(`BOTYARD_TRUSTED_ORIGINS=${here}`);
@@ -76,7 +77,7 @@ describe("address notice on the auth screens", () => {
   });
 
   it("stays quiet when this address is accepted", async () => {
-    mockApi({ "GET /api/auth/config": () => config({ origins: origins({ accepted: [here] }) }) });
+    mockApi({ "GET /api/auth/config": () => config({ origins: origins({ pageAccepted: true }) }) });
     renderApp("/sign-in");
     expect(await screen.findByLabelText("Email")).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();

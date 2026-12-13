@@ -192,14 +192,23 @@ export function knownOriginOrNone(c: Context, settings: AuthSettings): boolean {
   return settings.trustedOrigins.has(requestOrigin) || settings.appOrigins.has(requestOrigin);
 }
 
-/** Every origin `knownOriginOrNone` accepts, for clients to check their own address against. */
-export function acceptedOrigins(settings: AuthSettings): string[] {
-  return [...new Set([...settings.trustedOrigins, ...settings.appOrigins])];
+/** `value` when it is exactly a plain http(s) origin of reasonable length, else null. */
+function plainWebOrigin(value: string | undefined): string | null {
+  const url = value && value.length <= 300 ? URL.parse(value) : null;
+  return url && (url.protocol === "http:" || url.protocol === "https:") && url.origin === value ? value : null;
 }
 
-/** BOTYARD_TRUSTED_ORIGINS as configured, without the public URL's origin. */
-export function extraTrustedOrigins(settings: AuthSettings): string[] {
-  return [...settings.trustedOrigins].filter((value) => value !== settings.publicOrigin);
+/**
+ * Whether a page on `origin` may sign in, as `knownOriginOrNone` would decide its
+ * unsafe requests; undefined when `origin` is not a plain http(s) origin. Answers
+ * for one origin at a time, so the public sign-in options never list the trusted
+ * origins: anyone can already learn the same yes or no by sending a sign-in with
+ * that Origin.
+ */
+export function webOriginAccepted(settings: AuthSettings, origin: string | undefined): boolean | undefined {
+  const page = plainWebOrigin(origin);
+  if (!page) return undefined;
+  return settings.trustedOrigins.has(page) || settings.appOrigins.has(page);
 }
 
 /**
@@ -210,9 +219,7 @@ export function extraTrustedOrigins(settings: AuthSettings): string[] {
  * ends up in the message.
  */
 export function forbiddenOrigin(c: Context, publicUrl: string): { message: string; details: { origin: string | null; publicUrl: string } } {
-  const header = c.req.header("origin");
-  const url = header && header.length <= 300 ? URL.parse(header) : null;
-  const pageOrigin = url && (url.protocol === "http:" || url.protocol === "https:") && url.origin === header ? header : null;
+  const pageOrigin = plainWebOrigin(c.req.header("origin"));
   const message = pageOrigin
     ? `Botyard does not accept requests from ${pageOrigin}: it expects to be opened at ${publicUrl}. ` +
       `If people open Botyard at ${pageOrigin}, set BOTYARD_PUBLIC_URL=${pageOrigin} on the server ` +
