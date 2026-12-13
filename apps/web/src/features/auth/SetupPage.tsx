@@ -5,6 +5,8 @@ import { api, errorMessage } from "../../lib/api.ts";
 import { Button, ErrorState, Field, Input, ListSkeleton } from "../../ui/index.ts";
 import { AuthLayout, FormNotice } from "./AuthLayout.tsx";
 import { ServerAddress } from "./ServerAddress.tsx";
+import { OriginNotice } from "./OriginNotice.tsx";
+import { isForbiddenOrigin } from "../../lib/publicAddress.ts";
 import { withinSession } from "../../lib/session.ts";
 import { completeSignIn, signInError } from "./session.ts";
 import { useAuthConfig } from "./SignInPage.tsx";
@@ -73,7 +75,8 @@ export function SetupPage() {
       subtitle="Create the first admin account. Admins manage models, people and the server."
       footer={<ServerAddress />}
     >
-      {error && <FormNotice tone="error">{error}</FormNotice>}
+      <OriginNotice config={config.data} error={setup.error} />
+      {error && !isForbiddenOrigin(setup.error) && <FormNotice tone="error">{error}</FormNotice>}
       <form className="flex flex-col gap-4" onSubmit={onSubmit} aria-label="Create the first admin">
         <Field label="Setup code" hint="The server printed a one-time code in its log when it first started.">
           {({ id, describedBy }) => (

@@ -11,6 +11,8 @@ import { authErrorMessage, beginSsoFlow, clearSsoFlow, parseAuthError } from "..
 import { Button, ErrorState, Field, Input, ListSkeleton } from "../../ui/index.ts";
 import { AuthLayout, FormNotice } from "./AuthLayout.tsx";
 import { ServerAddress } from "./ServerAddress.tsx";
+import { OriginNotice } from "./OriginNotice.tsx";
+import { isForbiddenOrigin } from "../../lib/publicAddress.ts";
 import { completeSignIn, signInError } from "./session.ts";
 
 export interface SignInSearch {
@@ -152,7 +154,8 @@ function SignInForms({ config, redirect, reason, authError }: { config: AuthConf
     >
       {reason === "expired" && <FormNotice tone="info">Your session ended. Sign in again to pick up where you left off.</FormNotice>}
       {reason === "signed-out" && <FormNotice tone="info">You're signed out.</FormNotice>}
-      {error && <FormNotice tone="error">{error}</FormNotice>}
+      <OriginNotice config={config} error={login.error} />
+      {error && !isForbiddenOrigin(login.error) && <FormNotice tone="error">{error}</FormNotice>}
       {nothingEnabled && <FormNotice tone="error">This server has no way to sign in turned on. Ask whoever runs it to enable passwords or single sign-on.</FormNotice>}
       {ssoElsewhere && (
         <FormNotice tone={config.local.enabled ? "info" : "error"}>

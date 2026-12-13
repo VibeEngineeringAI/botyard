@@ -19,7 +19,7 @@ import { SERVICE_VIEWER, setSessionId, setViewer, TEST_VIEWER_HEADER } from "./l
 import { clearCookie, cookieValue, sessionCookie } from "./lib/cookies.ts";
 import { errorResponse } from "./lib/http.ts";
 import { createLogger, updateLogContext } from "./lib/logger.ts";
-import { corsMiddleware, isUnsafeMethod, knownOriginOrNone, loadAuthSettings, sameOriginRequest, secretEquals, securityHeaders } from "./lib/security.ts";
+import { corsMiddleware, forbiddenOrigin, isUnsafeMethod, knownOriginOrNone, loadAuthSettings, sameOriginRequest, secretEquals, securityHeaders } from "./lib/security.ts";
 import { loadOrCreateSecretKey } from "./lib/secret-file.ts";
 import { createSecretsFromEnv, parseSecretKeyring, type SecretKeyring } from "./lib/secrets.ts";
 import { createStaticWebMiddleware, resolveStaticWebDir } from "./lib/static-web.ts";
@@ -320,7 +320,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
 
     if (isPublicRoute(path)) {
       if (path.startsWith("/api/") && unsafe && !knownOriginOrNone(c, auth)) {
-        throw new HttpError(403, "forbidden_origin", "Requests from this website are not accepted.");
+        const refused = forbiddenOrigin(c, config.publicUrl);
+        throw new HttpError(403, "forbidden_origin", refused.message, refused.details);
       }
       return next();
     }

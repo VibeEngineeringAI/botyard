@@ -4,7 +4,7 @@
  * Conventions
  * - JSON in, JSON out. Timestamps are epoch milliseconds.
  * - Lists return `{ items: T[], cursor?: string }`; pass `?cursor=` for the next page.
- * - Errors return a non-2xx status and `{ error: { code: string, message: string } }`.
+ * - Errors return a non-2xx status and `{ error: { code: string, message: string, details?: object } }`.
  * - Every /api route needs a signed-in user: a session cookie (browsers) or `Authorization: Bearer <session token>`
  *   (desktop and mobile apps). The server's BOTYARD_API_TOKEN, when set, is also accepted as a bearer and acts as an admin
  *   (for scripts). Public exceptions: /api/health, /api/auth/config, /api/auth/login, /api/auth/setup,
@@ -305,7 +305,19 @@ import type { ModelPolicy, ModelProfile } from "./management.ts";
 import type { MemoryUsage } from "./services.ts";
 
 export interface ApiError {
-  error: { code: string; message: string };
+  /** `details` carries facts a client can act on, for some codes (see `ForbiddenOriginDetails`). */
+  error: { code: string; message: string; details?: Record<string, unknown> };
+}
+
+/**
+ * `error.details` of a 403 `forbidden_origin`: a browser page on an address the
+ * server does not accept sent a sign-in, setup or code exchange request.
+ */
+export interface ForbiddenOriginDetails {
+  /** The page's address as the browser sent it, or null when it sent none (or not a usable one). */
+  origin: string | null;
+  /** BOTYARD_PUBLIC_URL, the address the server expects to be opened at. */
+  publicUrl: string;
 }
 
 export interface Health {
