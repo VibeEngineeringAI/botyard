@@ -283,6 +283,10 @@
  *   A PATCH that only pins or unpins keeps the entry's `source`; changing title, content or tags makes it `manual` by the caller.
  *   Bot and workspace entries come back without `source.userId` / `source.conversationId` unless the caller is an admin,
  *   the person the entry came from, or (bot memory) the bot's manager.
+ *
+ * [internal]   (between server processes that share one store; not for clients)
+ *   POST   /internal/events/wake     { from, keys, at } -> 204   (public: signed with the secret key in `x-botyard-signature`;
+ *          403 `invalid_signature` when unsigned or signed more than 60 s away; shared live events, see docs/RUNNING.md)
  */
 import { z } from "zod";
 import {

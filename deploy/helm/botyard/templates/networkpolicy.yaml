@@ -2,7 +2,8 @@
 {{- $np := .Values.networkPolicy }}
 {{- $runner := .Values.runner }}
 {{- if $np.enabled }}
-# The server takes requests only from the web pod. Its outbound traffic may go anywhere except
+# The server takes requests only from the web pod, and wake-ups from the other server pods (shared
+# live events, POST /internal/events/wake, signed with the secret key). Its outbound traffic may go anywhere except
 # cloud metadata and networkPolicy.egress.blockCidrs: it has to reach model providers, storage
 # and identity providers. Without a runner, bot computers share this pod's network and are
 # also confined inside the server (see computers.netAllow).
@@ -24,6 +25,10 @@ spec:
             matchLabels:
               {{- include "botyard.selectorLabels" . | nindent 14 }}
               app.kubernetes.io/component: web
+        - podSelector:
+            matchLabels:
+              {{- include "botyard.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: server
       ports:
         - port: 8787
     {{- with $np.server.extraIngress }}
@@ -31,6 +36,14 @@ spec:
     {{- end }}
   egress:
     {{- include "botyard.egressRules" (dict "ctx" .) | nindent 4 }}
+    # Wake-ups to the other server pods, even when blockCidrs covers the pod network.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "botyard.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: server
+      ports:
+        - port: 8787
     {{- if $runner.enabled }}
     - to:
         - podSelector:

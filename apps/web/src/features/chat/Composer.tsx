@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import type { FileUIPart } from "ai";
 import { matchChoice, type ChoiceOption } from "./choices.tsx";
@@ -102,16 +102,82 @@ const fold = (s: string) => s.normalize("NFC").toLowerCase();
 const roundButton =
   "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border p-0 transition-colors touch-target disabled:cursor-not-allowed disabled:opacity-40";
 
-export function Composer(props: ComposerProps) {
+/** Memoized: the thread re-renders on every streamed chunk, and the composer has nothing to redraw then. */
+export const Composer = memo(function Composer(props: ComposerProps) {
   if (!props.conversationId) return <ComposerForm {...props} />;
   return <ConversationComposer {...props} conversationId={props.conversationId} />;
-}
+});
 
 function ConversationComposer(props: ComposerProps & { conversationId: string }) {
   const { user } = useViewer();
   const draftKey = "botyard.chat.draft." + JSON.stringify([getApiBaseUrl(), user.id, props.conversationId]);
   return <ComposerForm key={draftKey} {...props} draftKey={draftKey} />;
 }
+
+/** How long typing must pause before the draft is saved. Leaving the chat, sending or the page going away save at once. */
+export const DRAFT_SAVE_DELAY_MS = 400;
+
+/** Writes this chat's draft to session storage, or forgets it when empty. */
+function writeDraft(draftKey: string, text: string) {
+  try {
+    if (text) sessionStorage.setItem(draftKey, text);
+    else sessionStorage.removeItem(draftKey);
+  } catch {
+    // Storage may be blocked or full. Keep the draft in the mounted composer.
+  }
+}
+
+/**
+ * Keeps the draft in session storage without writing on every keystroke: a pause in typing saves it,
+ * and so do unmounting (leaving the chat), sending and the page being hidden or closed. An emptied box
+ * forgets it at once. `forget` drops it now (the text was sent).
+ */
+function useDraftSaver(draftKey: string | undefined, text: string) {
+  const latest = useRef(text);
+  latest.current = text;
+  const saved = useRef(text);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const flush = useCallback(() => {
+    clearTimeout(timer.current);
+    timer.current = undefined;
+    if (!draftKey || latest.current === saved.current) return;
+    saved.current = latest.current;
+    writeDraft(draftKey, latest.current);
+  }, [draftKey]);
+  useEffect(() => {
+    if (!draftKey || text === saved.current) return;
+    if (!text) {
+      flush();
+      return;
+    }
+    clearTimeout(timer.current);
+    timer.current = setTimeout(flush, DRAFT_SAVE_DELAY_MS);
+  }, [draftKey, text, flush]);
+  const forget = useCallback(() => {
+    clearTimeout(timer.current);
+    timer.current = undefined;
+    latest.current = "";
+    saved.current = "";
+    if (draftKey) writeDraft(draftKey, "");
+  }, [draftKey]);
+  useEffect(() => {
+    if (!draftKey) return;
+    const onHidden = () => {
+      if (document.visibilityState === "hidden") flush();
+    };
+    window.addEventListener("pagehide", flush);
+    document.addEventListener("visibilitychange", onHidden);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      document.removeEventListener("visibilitychange", onHidden);
+      flush();
+    };
+  }, [draftKey, flush]);
+  return forget;
+}
+
+/** Browsers that size a textarea to its text in CSS (`field-sizing: content`) need no measuring on each keystroke. */
+const cssAutoGrow = typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content");
 
 function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = false, bot, mayManageBot, busy, answering, onSend, onStop, disabled, choices, onChoiceMatch, voiceControl }: ComposerProps & { draftKey?: string }) {
   const [text, setText] = useState(() => {
@@ -121,15 +187,7 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
       return "";
     }
   });
-  useEffect(() => {
-    if (!draftKey) return;
-    try {
-      if (text) sessionStorage.setItem(draftKey, text);
-      else sessionStorage.removeItem(draftKey);
-    } catch {
-      // Storage may be blocked or full. Keep the draft in the mounted composer.
-    }
-  }, [draftKey, text]);
+  const forgetDraft = useDraftSaver(draftKey, text);
   const [afterAnswer, setAfterAnswer] = useState(false);
   const [caret, setCaret] = useState(0);
   const [active, setActive] = useState(0);
@@ -155,10 +213,10 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
   const listId = useId();
   const errorId = useId();
 
-  // Grow with content up to ~8 lines.
+  // Grow with content up to ~8 lines (200px). CSS does it where `field-sizing` is supported.
   useLayoutEffect(() => {
     const el = ref.current;
-    if (!el) return;
+    if (!el || cssAutoGrow) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
   }, [text]);
@@ -263,6 +321,8 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
       ...(attachments.length ? { files: attachments.map((a) => a.part) } : {}),
     });
     setText("");
+    // The sent text is no longer a draft, even if the page closes before the next render.
+    forgetDraft();
     setPicked([]);
     setCaret(0);
     setAfterAnswer(false);
@@ -438,7 +498,7 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
           onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
           onKeyDown={onKeyDown}
           onPaste={onPaste}
-          className="block max-h-[200px] min-h-[52px] w-full resize-none border-0 bg-transparent px-4 pb-1 pt-3.5 leading-[1.45] outline-none placeholder:text-subtle max-shell:min-h-11 max-shell:pt-3 max-shell:text-[16px]"
+          className="block max-h-[200px] min-h-[52px] w-full resize-none border-0 [field-sizing:content] bg-transparent px-4 pb-1 pt-3.5 leading-[1.45] outline-none placeholder:text-subtle max-shell:min-h-11 max-shell:pt-3 max-shell:text-[16px]"
         />
         <div className="flex min-w-0 items-center gap-1.5 px-2 pb-2 pt-1">
           {/* The + button picks images on every screen size. PDFs and text files still come in by paste or drop. */}

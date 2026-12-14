@@ -1,15 +1,15 @@
 import { Link, Outlet, useRouter, useRouterState } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import { restartEventStream, useEventStreamStatus, useWorkspaceEvents } from "../lib/events.ts";
 import { useConversations } from "../features/chat/hooks.ts";
 import { usePendingApprovals } from "../features/approvals/hooks.ts";
 import { cn } from "../lib/cn.ts";
 import { topModal } from "../lib/modals.ts";
 import { capacitorApp, onAppWake, trackVisualViewport, useHardwareBack } from "../lib/native.ts";
-import { Icon, SkipLink, StatusDot } from "../ui/index.ts";
+import { Icon, SkipLink, StatusDot, useToast } from "../ui/index.ts";
 import { useViewer } from "../lib/viewer.tsx";
 import { PersonAvatar } from "../features/account/PersonAvatar.tsx";
-import { CommandPalette } from "./CommandPalette.tsx";
+import type { CommandPalette as CommandPaletteComponent } from "./CommandPalette.tsx";
 import { accountSection, adminSection, railSectionFor, sections, tabSectionFor, visibleNav } from "./nav.ts";
 
 /**
@@ -22,10 +22,32 @@ import { accountSection, adminSection, railSectionFor, sections, tabSectionFor, 
  * stays above the on-screen keyboard) and pads the safe-area insets of
  * edge-to-edge WebViews and installed web apps.
  */
+type Palette = typeof CommandPaletteComponent;
+let loadedPalette: Palette | undefined;
+let loadingPalette: Promise<Palette> | undefined;
+
+/**
+ * The command palette's code is fetched the first time it is wanted (or on hover or focus of the search
+ * button), not with the shell. A failed fetch is forgotten so the next attempt tries again.
+ */
+function loadCommandPalette(): Promise<Palette> {
+  loadingPalette ??= import("./CommandPalette.tsx").then(
+    (mod) => (loadedPalette = mod.CommandPalette),
+    (error: unknown) => {
+      loadingPalette = undefined;
+      throw error;
+    },
+  );
+  return loadingPalette;
+}
+
+const preloadPalette = () => void loadCommandPalette().catch(() => {});
+
 export function Shell() {
   useWorkspaceEvents();
   useNativeIntegration();
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const CommandPalette = useLazyPalette(paletteOpen, () => setPaletteOpen(false));
 
   useEffect(() => {
     const isEditable = (target: EventTarget | null) => {
@@ -74,6 +96,7 @@ export function Shell() {
         attention={totalAttention}
         active={railSectionFor(pathname)}
         onOpenPalette={() => setPaletteOpen(true)}
+        onPalettePreload={preloadPalette}
       />
       <div className="flex min-w-0 flex-1 flex-col">
         <ConnectionBanner />
@@ -82,9 +105,36 @@ export function Shell() {
         </div>
         {!inThread && <TabBar attention={chatAttention} approvals={approvalCount} active={tabSectionFor(pathname)} />}
       </div>
-      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
+      {/* Stays mounted once loaded, so closing it returns focus to where it was opened from. */}
+      {CommandPalette && <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />}
     </div>
   );
+}
+
+/** The palette component once its code is here; asked for when the palette first opens. */
+function useLazyPalette(open: boolean, close: () => void): Palette | undefined {
+  const [palette, setPalette] = useState<Palette | undefined>(() => loadedPalette);
+  const toast = useToast();
+  const failed = useEffectEvent(() => {
+    close();
+    toast.error("Search couldn't be loaded. Check your connection and try again.");
+  });
+  useEffect(() => {
+    if (!open || palette) return;
+    let current = true;
+    loadCommandPalette().then(
+      (component) => {
+        if (current) setPalette(() => component);
+      },
+      () => {
+        if (current) failed();
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [open, palette]);
+  return palette;
 }
 
 function ConnectionBanner() {
@@ -135,10 +185,12 @@ function Rail({
   active,
   attention,
   onOpenPalette,
+  onPalettePreload,
 }: {
   active: string | null;
   attention: number;
   onOpenPalette: () => void;
+  onPalettePreload: () => void;
 }) {
   const { isAdmin, user } = useViewer();
   const shortcut = isMacPlatform() ? "⌘K" : "Ctrl+K";
@@ -159,6 +211,8 @@ function Rail({
         aria-label={`Search (${shortcut})`}
         title={`Search (${shortcut})`}
         onClick={onOpenPalette}
+        onPointerEnter={onPalettePreload}
+        onFocus={onPalettePreload}
         className="mb-1 flex w-full cursor-pointer flex-col items-center justify-center gap-0.5 rounded-control border border-line bg-ground px-1 py-1.5 text-subtle hover:bg-sunken hover:text-ink"
       >
         <Icon.Search size={16} />

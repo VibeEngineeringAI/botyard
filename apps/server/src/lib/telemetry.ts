@@ -470,7 +470,9 @@ export function observabilityMiddleware(options: {
         telemetry.metrics.httpRequests.inc({ method, route, status_class: Math.floor(status / 100) + "xx" });
         telemetry.metrics.httpRequestDuration.observe({ method, route }, durationMs / 1000);
         if (options.logRequests !== false) {
-          const level = route === "/api/health" || route.startsWith("/api/health/") ? "debug" : status >= 500 ? "error" : "info";
+          // Health checks, and wake-ups between server processes (one per shared write), would drown out the rest.
+          const routine = route === "/api/health" || route.startsWith("/api/health/") || (route === "/internal/events/wake" && status === 204);
+          const level = routine ? "debug" : status >= 500 ? "error" : "info";
           logger[level]("http", method + " " + route, { method, route, status, durationMs });
         }
       }

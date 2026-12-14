@@ -285,3 +285,24 @@
     opacity: 0;
   }
 }
+
+/*
+ * Long lists: a row far off screen skips layout and paint until it comes near. Its size is
+ * remembered once drawn (`auto`), so scrolling back does not jump, and the thread's own scroll
+ * anchoring (Thread.tsx) corrects for rows drawn for the first time above the reader. The rows stay
+ * in the DOM, so find in page, screen readers, focus and copying still reach them.
+ */
+.thread-row {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 160px;
+  /* Containment clips painting to the row's box; this margin keeps focus rings at its edges visible
+     without moving anything. */
+  margin: -6px;
+  padding: 6px;
+}
+
+/* A row of a long sidebar list (chats, groups). */
+.list-row {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 52px;
+}

@@ -1,4 +1,4 @@
-export const alpineBaseSha256 = "2826402c876e22d1ac0fa07d9324eb66273234aaaf8e81b8b8521db517e3c395";
+export const alpineBaseSha256 = "562fe5903b78ff621cb06ba89c16a07a62eb951fbbad3a2873975a09541c28bc";
 export const chromiumPackagesURL = new URL("./alpine-chromium.packages", import.meta.url);
 export const chromiumInstalledSha256 = "c51b2c664a880f31cea0257b9ed21f2f14085b2e8419d605b60629ace929e8dc";
 export const chromiumArchiveSha256 = "2056be4518507075ed43fd78e38fd7a4c9e4c03752b0165ed96ace8fc7769127";

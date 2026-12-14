@@ -1,8 +1,8 @@
 import { Link } from "@tanstack/react-router";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { TaskKind, TIERED_TASKS, type ModelPolicy, type ModelProfile, type PublicProvider, type TaskRoute } from "@botyard/core";
-import { providerPresetFor } from "@botyard/core/rules";
+import type { ModelPolicy, ModelProfile, PublicProvider, TaskKind, TaskRoute } from "@botyard/core";
+import { providerPresetFor, TASK_KINDS, TIERED_TASKS } from "@botyard/core/rules";
 import { api, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
@@ -25,7 +25,7 @@ const realProviders = (items: readonly PublicProvider[] | undefined) => (items ?
 export function chatIsAssigned(policy: ModelPolicy | undefined, profiles: readonly ModelProfile[], providers: readonly PublicProvider[]) {
   if (!policy) return false;
   const usable = usableProfiles(profiles, providers);
-  return TaskKind.options.every((task) => routeWorks(policy.tasks[task] ?? policy.tasks.chat, task, usable));
+  return TASK_KINDS.every((task) => routeWorks(policy.tasks[task] ?? policy.tasks.chat, task, usable));
 }
 
 function usableProfiles(profiles: readonly ModelProfile[], providers: readonly PublicProvider[]) {
@@ -45,7 +45,7 @@ function withChatModel(policy: ModelPolicy | undefined, profileId: string, usabl
   const tier = (ids: readonly string[] = []) => [profileId, ...ids.filter((id) => id !== profileId)].slice(0, 8);
   const fill = (old?: TaskRoute): TaskRoute => ({ simple: tier(old?.simple), standard: tier(old?.standard), complex: tier(old?.complex) });
   const tasks: ModelPolicy["tasks"] = { ...policy?.tasks, chat: fill(policy?.tasks.chat) };
-  for (const task of TaskKind.options) {
+  for (const task of TASK_KINDS) {
     const route = tasks[task];
     if (route && !routeWorks(route, task, ready)) tasks[task] = fill(route);
   }

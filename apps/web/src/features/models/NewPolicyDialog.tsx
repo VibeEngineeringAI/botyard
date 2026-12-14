@@ -1,12 +1,13 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useRef, useState, type Dispatch, type SetStateAction } from "react";
-import { reviewSettings, type ModelPolicy, type ModelPolicyInput } from "@botyard/core";
+import type { ModelPolicy, ModelPolicyInput } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useDiscardableMutation } from "../../lib/discardable.ts";
 import { useTakeBack } from "../../lib/takeBack.ts";
 import { Button, Dialog, Field, Input, Select, Textarea, useToast } from "../../ui/index.ts";
 import { usePolicies } from "./hooks.ts";
+import { reviewSettings } from "./merge.ts";
 
 interface Props {
   open: boolean;
@@ -71,7 +72,7 @@ function NewPolicyDialogOpen({ onClose, onCreated, draft, setDraft }: Omit<Props
       description: description.trim(),
       tasks: source ? structuredClone(source.tasks) : {},
       // A copy takes every setting, including reviews (switched off, or on their own interval).
-      ...(source && { complexity: structuredClone(source.complexity), compaction: structuredClone(source.compaction), review: structuredClone(reviewSettings(source)) }),
+      ...(source && { complexity: structuredClone(source.complexity), compaction: structuredClone(source.compaction), review: reviewSettings(source) }),
     };
     guard.once(() => {
       sent.current = draft;

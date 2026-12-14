@@ -64,7 +64,15 @@ export interface Services {
   text?: TextModel;
   compactor?: Compactor;
   /** Who may see a conversation (published by the chat module; used to filter live events). */
-  conversationAccess?: { visibleTo(viewer: Viewer, conversationId: string): Promise<boolean> };
+  conversationAccess?: {
+    visibleTo(viewer: Viewer, conversationId: string): Promise<boolean>;
+    /**
+     * Reads one conversation's access once and answers `visibleTo` for any number of viewers from
+     * that read, so one event checked for many viewers costs one read. The caller decides how long
+     * a reader may be kept.
+     */
+    readerFor?(conversationId: string): Promise<(viewer: Viewer) => Promise<boolean>>;
+  };
   auth?: AuthService;
 }
 

@@ -1,19 +1,25 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { SecretKeyring } from "../../lib/secrets.ts";
 import { asSchema, tool, type ToolSet } from "ai";
-import { createMCPClient, type MCPClient, type MCPClientConfig } from "@ai-sdk/mcp";
+import { createMCPClient, MCPClientError, type MCPClient, type MCPClientConfig } from "@ai-sdk/mcp";
 import { Experimental_StdioMCPTransport } from "@ai-sdk/mcp/mcp-stdio";
 import { z } from "zod";
-import { canonicalJson, computerIdForBot, CoordinatorError, differentCreators, mayMessage, SpawnError, type Bot, type ComputerCoordinator, type ComputerHandle, type ComputerUpdate, type InstalledMcpServer, type InstalledSkill } from "@botyard/core";
+import { canonicalJson, computerIdForBot, CoordinatorError, differentCreators, keys, mayMessage, SpawnError, type Bot, type ComputerCoordinator, type ComputerHandle, type ComputerUpdate, type InstalledMcpServer, type InstalledSkill } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
-import { toolServerFetch, type CachedMcpClient, type McpClientCache, type McpClientLease } from "../marketplace/toolservers.ts";
+import { REVISION_KEY } from "../marketplace/authored.ts";
+import { McpServerBackingOff, toolServerFetch, type CachedMcpClient, type CachedToolList, type McpClientCache, type McpClientLease } from "../marketplace/toolservers.ts";
 import { GuestStdioMCPTransport } from "./guest-mcp-transport.ts";
 
 /** A bot asking a bot asking a bot is the deepest chain allowed. */
 export const MAX_CHAIN_DEPTH = 3;
 const OUTPUT_CHARS = 8_000;
 const FILE_CHARS = 20_000;
+/** The longest an MCP server may take to start (or connect) and list its tools. */
 const MCP_CONNECT_TIMEOUT_MS = 10_000;
+/** How long a turn waits for a remote MCP server before answering without its tools; the connection itself carries on, for later turns. */
+const MCP_TURN_CONNECT_MS = 5_000;
+/** How often a turn reads the marketplace revision, so MCP state an install change in another process made stale is dropped. */
+const MCP_REVISION_CHECK_MS = 2_000;
 
 /** A tool failure whose text (what the model and the user see) is just the sentence, without an "Error:" prefix. */
 export class ToolError extends Error {
@@ -437,36 +443,53 @@ export function skillTools(skills: InstalledSkill[]): ToolSet {
 
 const slug = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "server";
 
+const CREDENTIAL_FIELD = /authorization|cookie|password|secret|token|api[-_]?key/i;
+
 /**
- * Suppress diagnostics that echo install secrets (from `server.secretValues`, covering any secret
- * name such as `DATABASE_URL` or `DSN`) or conventional auth headers/environment variables.
+ * The regular expressions (as sources) that find a server's install secrets (from `server.secretValues`,
+ * covering any secret name such as `DATABASE_URL` or `DSN`) or conventional auth headers/environment
+ * variables in JSON text.
  */
-function credentialCheck(server: InstalledMcpServer): (value: unknown) => boolean {
+function credentialPatterns(server: InstalledMcpServer): string[] {
   const spec = server.spec;
   const fields = spec.transport === "http" ? spec.headers : spec.env;
   const conventional = Object.entries(fields)
-    .filter(([name]) => /authorization|cookie|password|secret|token|api[-_]?key/i.test(name))
+    .filter(([name]) => CREDENTIAL_FIELD.test(name))
     .map(([, value]) => value);
   const rawValues = new Set([...(server.secretValues ?? []), ...conventional].filter(Boolean));
-  const patterns = [...rawValues]
+  return [...rawValues]
     .flatMap((value) => [value, value.replace(/^(?:Basic|Bearer)\s+/i, "")])
     .filter(Boolean)
     .map((value) => {
       const literal = JSON.stringify(value).slice(1, -1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp(value.length < 4 ? `(?<![a-zA-Z0-9_])${literal}(?![a-zA-Z0-9_])` : literal);
+      return value.length < 4 ? `(?<![a-zA-Z0-9_])${literal}(?![a-zA-Z0-9_])` : literal;
     });
-  return value => {
-    if (!patterns.length) return false;
-    const json = JSON.stringify(value) ?? "";
-    return patterns.some(pattern => pattern.test(json));
+}
+
+/** What JSON.stringify escapes in a string: quotes, backslashes, control characters and lone surrogates. */
+const JSON_ESCAPED = /["\\\u0000-\u001f]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+
+/** One scan of the value's JSON text for any of the patterns. */
+function credentialMatcher(sources: readonly string[]): (value: unknown) => boolean {
+  const unique = [...new Set(sources)];
+  if (!unique.length) return () => false;
+  const pattern = new RegExp(unique.map((source) => `(?:${source})`).join("|"));
+  return (value) => {
+    // A string with nothing to escape has the JSON text `"<string>"`, and no pattern can match a quote
+    // without a backslash before it, so the string itself matches exactly where its JSON text would.
+    if (typeof value === "string" && !JSON_ESCAPED.test(value)) return pattern.test(value);
+    return pattern.test(JSON.stringify(value) ?? "");
   };
+}
+
+/** Suppress diagnostics that echo the server's install secrets or conventional auth headers/environment variables. */
+function credentialCheck(server: InstalledMcpServer): (value: unknown) => boolean {
+  return credentialMatcher(credentialPatterns(server));
 }
 
 /** Combined credential detector across all MCP servers installed on a bot (used for computer_* defense-in-depth). */
 export function credentialCheckForServers(servers: readonly InstalledMcpServer[]): (value: unknown) => boolean {
-  const checks = servers.map(credentialCheck);
-  if (checks.length === 0) return () => false;
-  return (value) => checks.some((check) => check(value));
+  return credentialMatcher(servers.flatMap(credentialPatterns));
 }
 
 /** The process's shared cache of remote MCP clients, registered by the chat module so every turn on `ctx` reuses it. */
@@ -476,19 +499,67 @@ export function registerMcpClientCache(ctx: AppContext, cache: McpClientCache): 
   mcpCaches.set(ctx, cache);
 }
 
-/** Opens a remote MCP client whose connection and tool listing must each finish within MCP_CONNECT_TIMEOUT_MS. */
-async function openSharedClient(transport: MCPClientConfig["transport"]): Promise<CachedMcpClient> {
-  const deadline = AbortSignal.timeout(MCP_CONNECT_TIMEOUT_MS);
-  const connecting = createMCPClient({ name: "botyard", transport });
-  let client: MCPClient;
+/** The marketplace revision as last read for `ctx`, read again at most every MCP_REVISION_CHECK_MS. */
+const revisions = new WeakMap<AppContext, { at: number; value: Promise<string> }>();
+
+function marketplaceRevision(ctx: AppContext): Promise<string> {
+  const now = ctx.now();
+  const cached = revisions.get(ctx);
+  if (cached && now >= cached.at && now - cached.at < MCP_REVISION_CHECK_MS) return cached.value;
+  const value = ctx.docs.get(keys.workspace, REVISION_KEY).then((doc) => (doc ? String(doc.version) : "none"));
+  const entry = { at: now, value };
+  revisions.set(ctx, entry);
+  value.catch(() => {
+    if (revisions.get(ctx) === entry) revisions.delete(ctx);
+  });
+  return value;
+}
+
+/** Lists every page of a server's tools; `signal` cancels the requests themselves. */
+async function listAllTools(client: MCPClient, signal: AbortSignal): Promise<ToolSet> {
+  let page = await client.listTools({ options: { signal } });
+  const tools = [...page.tools];
+  while (page.nextCursor != null) {
+    page = await client.listTools({ params: { cursor: page.nextCursor }, options: { signal } });
+    tools.push(...page.tools);
+  }
+  return client.toolsFromDefinitions({ ...page, tools }) as ToolSet;
+}
+
+/** Connects a client whose initialization `signal` cancels; one that connects after all is closed. */
+async function openClient(config: Pick<MCPClientConfig, "name" | "transport" | "protocolVersionDiscovery">, signal: AbortSignal): Promise<MCPClient> {
+  const connecting = createMCPClient({ ...config, initializationOptions: { signal } });
   try {
-    client = await untilAborted(connecting, deadline);
+    return await untilAborted(connecting, signal);
   } catch (error) {
     void connecting.then((late) => late.close()).catch(() => {});
     throw error;
   }
+}
+
+/** Opens a remote MCP client whose connection and tool listing must finish within `timeoutMs`; the deadline cancels the requests. */
+async function openSharedClient(transport: MCPClientConfig["transport"], timeoutMs: number): Promise<CachedMcpClient> {
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const client = await openClient({ name: "botyard", transport }, deadline);
   // The cache lists the tools once, right after connecting; it closes the client if that fails.
-  return { tools: () => untilAborted(client.tools(), deadline), close: () => client.close() };
+  return { tools: () => listAllTools(client, deadline), close: () => client.close() };
+}
+
+/**
+ * Whether a failed MCP request leaves its client unusable: anything but a JSON-RPC error the server answered
+ * over a working session (an expired session's HTTP 404, a network failure, a closed client).
+ */
+function brokenSession(error: unknown): boolean {
+  if (!MCPClientError.isInstance(error)) return true;
+  return error.code === undefined || (error.statusCode !== undefined && error.statusCode >= 400);
+}
+
+/** Where a stdio server's tool list is cached: per bot (`scope`), item, command and environment (which holds its secrets). */
+function stdioListKey(scope: string | undefined, server: InstalledMcpServer): string {
+  const spec = server.spec;
+  if (spec.transport !== "stdio") throw new Error("Only stdio servers have a listed-tools key.");
+  const env = Object.entries(spec.env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return createHash("sha256").update(JSON.stringify(["stdio", scope ?? "", server.itemId, spec.runsOn, spec.command, spec.args, env])).digest("hex");
 }
 
 export interface McpConnection {
@@ -593,14 +664,40 @@ function verifyToolBinding(secrets: SecretKeyring, payload: string, storedBindin
   });
 }
 
+/** A server's tools without their `execute` (bound to the client that listed them), with each tool's binding payload. */
+async function toolList(server: InstalledMcpServer, serverTools: ToolSet): Promise<CachedToolList> {
+  const entries = await Promise.all(
+    Object.entries(serverTools).map(async ([name, definition]) => {
+      const { execute: _execute, ...rest } = definition;
+      return [name, rest as ToolSet[string], await toolBindingPayload(server, name, definition)] as const;
+    }),
+  );
+  return {
+    tools: Object.freeze(Object.fromEntries(entries.map(([name, definition]) => [name, definition]))),
+    payloads: new Map(entries.map(([name, , payload]) => [name, payload])),
+  };
+}
+
+/** A started stdio server: its client and live tools, and for one inside the bot's computer, the lease it runs under. */
+interface StdioSession {
+  client: MCPClient;
+  tools: ToolSet;
+  computer?: { handle: ComputerHandle; generation: number; transport: GuestStdioMCPTransport };
+}
+
 /**
  * Connects the bot's MCP servers for one turn. A server that cannot be reached
  * is skipped with a note for the model; it never fails the turn.
  *
  * Remote (HTTP) servers go through the MCP client cache when there is one (`options.cache`, else the one the
  * chat module registered for `ctx`): turns with the same server, endpoint, headers and `scope` share one client
- * and its tool list, and a turn only gives its lease back when it ends. Stdio servers (host or inside the
- * bot's leased computer) are started per turn and closed when the turn ends.
+ * and its tool list, and a turn only gives its lease back when it ends. A server that failed to connect is left
+ * alone for a while (see `McpClientCache`), and a turn waits at most MCP_TURN_CONNECT_MS for one.
+ *
+ * Stdio servers (host, or inside the bot's leased computer) are started when one of their tools is called,
+ * and closed when the turn ends. Their tool lists are cached per `scope`, item, command and environment, so
+ * only the first turn (after an install change, or once the list expired) starts the server, or the bot's
+ * computer, just to list them; a server started later must list the same tools, or the call is refused.
  */
 export async function connectMcp(
   ctx: AppContext,
@@ -625,9 +722,46 @@ export async function connectMcp(
   const bindingPayloads = new Map<string, string>();
   const collisions = new Set<string>();
   const allowHost = ctx.config.env.BOTYARD_ALLOW_HOST_MCP === "1";
-  const connectTimeoutMs = options.connectTimeoutMs ?? MCP_CONNECT_TIMEOUT_MS;
+  const startTimeoutMs = options.connectTimeoutMs ?? MCP_CONNECT_TIMEOUT_MS;
+  const turnWaitMs = options.connectTimeoutMs ?? MCP_TURN_CONNECT_MS;
   // Remote tool servers are reached from the server's network: each request goes to the address that was checked.
   const remoteFetch = options.fetch ?? toolServerFetch({ allow: ctx.config.env.BOTYARD_MCP_ALLOW });
+
+  if (cache && servers.length) {
+    try {
+      cache.observeRevision(await marketplaceRevision(ctx));
+    } catch (error) {
+      ctx.log("chat", "could not read the marketplace revision", { error: String(error) });
+    }
+  }
+
+  /** Adds a server's tools under their namespaced names; `expected` collects the payload of each tool added. */
+  const register = (
+    server: InstalledMcpServer,
+    containsCredential: (value: unknown) => boolean,
+    listed: Iterable<readonly [string, ToolSet[string], string]>,
+    wrap: (name: string, toolName: string, definition: ToolSet[string]) => NonNullable<ToolSet[string]["execute"]>,
+    expected?: Map<string, string>,
+  ) => {
+    const prefix = `mcp_${slug(server.name)}__`;
+    for (const [name, definition, payload] of listed) {
+      if (containsCredential([name, definition])) continue;
+      const toolName = `${prefix}${name.replace(/[^A-Za-z0-9_-]/g, "_")}`.slice(0, 64);
+      if (collisions.has(toolName)) continue;
+      if (bindings.has(toolName)) {
+        collisions.add(toolName);
+        bindings.delete(toolName);
+        bindingPayloads.delete(toolName);
+        delete tools[toolName];
+        notes.push(`The tool ${toolName} is unavailable because multiple installed tools use that name.`);
+        continue;
+      }
+      bindings.set(toolName, signToolBinding(ctx.secrets, payload));
+      bindingPayloads.set(toolName, payload);
+      expected?.set(name, payload);
+      tools[toolName] = { ...definition, execute: wrap(name, toolName, definition) } as ToolSet[string];
+    }
+  };
 
   await Promise.all(
     servers.map(async (server) => {
@@ -646,251 +780,206 @@ export async function connectMcp(
       }
 
       if (options.signal?.aborted) return;
+      const containsCredential = credentialCheck(server);
 
-      if (spec.transport === "stdio" && spec.runsOn === "computer") {
-        const openComputerClient = async (openSignal?: AbortSignal) => {
-          const handle = await untilAborted(options.computer!.get(), openSignal);
-          if (!handle.spawn) {
-            throw new ToolError(`The ${safeName} tools are not available: this computer provider does not support stdio MCP servers.`);
-          }
-          const gen = options.computer!.leaseGeneration;
-          const t = AbortSignal.timeout(connectTimeoutMs);
-          const sig = openSignal ? AbortSignal.any([openSignal, t]) : t;
-          sig.throwIfAborted();
-          let onSigAbort!: () => void;
-          const sigAborted = new Promise<never>((_, reject) => {
-            onSigAbort = () => reject(sig.reason);
-            sig.addEventListener("abort", onSigAbort, { once: true });
-          });
-          sigAborted.catch(() => {});
-          const transport = new GuestStdioMCPTransport(
-            (spawnSignal) => handle.spawn!(spec.command, spec.args, { env: spec.env, ...(spawnSignal ? { signal: spawnSignal } : {}) }),
-            { signal: sig },
-          );
-          let pendingClient: Promise<MCPClient> | undefined;
-          let connectedClient: MCPClient | undefined;
-          try {
-            pendingClient = createMCPClient({ name: "botyard", transport });
-            connectedClient = await Promise.race([pendingClient, sigAborted]);
-            const serverTools = await Promise.race([connectedClient.tools(), sigAborted]);
-            return { handle, generation: gen, transport, client: connectedClient, serverTools, timedOut: false };
-          } catch (err) {
-            if (connectedClient) await connectedClient.close().catch(() => {});
-            else {
-              await transport.close().catch(() => {});
-              void pendingClient?.then((late) => late.close()).catch(() => {});
-            }
-            throw Object.assign(err instanceof Error ? err : new Error(String(err)), { _transport: transport, _timedOut: t.aborted });
-          } finally {
-            sig.removeEventListener("abort", onSigAbort);
-          }
-        };
-        let computerHandle: ComputerHandle;
-        let generation: number;
-        let guestTransport: GuestStdioMCPTransport;
-        let client: MCPClient;
-        let serverTools: ToolSet;
-        try {
-          const opened = await openComputerClient(options.signal);
-          computerHandle = opened.handle;
-          generation = opened.generation;
-          guestTransport = opened.transport;
-          client = opened.client;
-          serverTools = opened.serverTools;
-          clients.add(client);
-        } catch (error) {
-          if (options.signal?.aborted) return;
-          if (error instanceof ToolError) {
-            notes.push(error.message);
-            return;
-          }
+      if (spec.transport === "stdio") {
+        const lease = isComputerStdio ? options.computer! : undefined;
+        const unreachable = `The ${safeName} tools are not available right now: the server could not be reached.`;
+        const failureNote = (error: unknown): string => {
+          if (error instanceof ToolError) return error.message;
           const withMeta = error as { _transport?: GuestStdioMCPTransport; _timedOut?: boolean };
+          if (!lease) return unreachable;
           if (!withMeta._transport && error instanceof CoordinatorError) {
-            ctx.log("chat", "MCP server computer could not be started", { server: safeName });
-            notes.push(`The ${safeName} tools are not available right now: the bot's computer could not be started.`);
+            return `The ${safeName} tools are not available right now: the bot's computer could not be started.`;
+          }
+          return computerMcpFailureNote(server, error, withMeta._transport, Boolean(withMeta._timedOut));
+        };
+        const openSession = async (openSignal?: AbortSignal): Promise<StdioSession> => {
+          let computer: { handle: ComputerHandle; generation: number } | undefined;
+          if (lease) {
+            const handle = await untilAborted(lease.get(), openSignal);
+            if (!handle.spawn) {
+              throw new ToolError(`The ${safeName} tools are not available: this computer provider does not support stdio MCP servers.`);
+            }
+            computer = { handle, generation: lease.leaseGeneration };
+          }
+          const timeout = AbortSignal.timeout(startTimeoutMs);
+          const signal = openSignal ? AbortSignal.any([openSignal, timeout]) : timeout;
+          signal.throwIfAborted();
+          const guest = computer
+            ? new GuestStdioMCPTransport(
+                (spawnSignal) => computer.handle.spawn!(spec.command, spec.args, { env: spec.env, ...(spawnSignal ? { signal: spawnSignal } : {}) }),
+                { signal },
+              )
+            : undefined;
+          const transport = guest ?? new Experimental_StdioMCPTransport({ command: spec.command, args: spec.args, env: spec.env });
+          let client: MCPClient | undefined;
+          try {
+            // Stdio servers answer `initialize` first; probing with `server/discover` costs a legacy server a 1 s timeout.
+            client = await openClient({ name: "botyard", transport, protocolVersionDiscovery: false }, signal);
+            const serverTools = await listAllTools(client, signal);
+            return { client, tools: serverTools, ...(computer && guest ? { computer: { ...computer, transport: guest } } : {}) };
+          } catch (error) {
+            if (client) await client.close().catch(() => {});
+            else await transport.close().catch(() => {});
+            throw Object.assign(error instanceof Error ? error : new Error(String(error)), { _transport: guest, _timedOut: timeout.aborted });
+          }
+        };
+
+        const listKey = cache ? stdioListKey(options.scope, server) : undefined;
+        let live: StdioSession | undefined;
+        let listing = listKey ? cache!.listedTools(listKey) : undefined;
+        if (!listing) {
+          const backingOff = listKey ? cache!.backingOff(listKey) : null;
+          if (backingOff) {
+            notes.push(backingOff.note ?? unreachable);
             return;
           }
-          ctx.log("chat", "MCP server could not be connected", { server: safeName });
-          notes.push(computerMcpFailureNote(server, error, withMeta._transport, Boolean(withMeta._timedOut)));
-          return;
+          const epoch = cache?.epoch;
+          try {
+            live = await openSession(options.signal);
+            clients.add(live.client);
+          } catch (error) {
+            if (options.signal?.aborted) return;
+            const note = failureNote(error);
+            if (!(error instanceof ToolError)) ctx.log("chat", "MCP server could not be connected", { server: safeName });
+            // A server that hangs while starting is left alone for a while, so it does not stall every turn.
+            if (listKey && (error as { _timedOut?: boolean })._timedOut) cache!.recordFailure(listKey, server.itemId, note, epoch);
+            notes.push(note);
+            return;
+          }
+          listing = await toolList(server, live.tools);
+          if (listKey) {
+            cache!.recordSuccess(listKey);
+            cache!.rememberTools(listKey, server.itemId, listing, epoch);
+          }
         }
 
-        const containsCredential = credentialCheck(server);
-        const prefix = `mcp_${slug(server.name)}__`;
-        const resolved = await Promise.all(
-          Object.entries(serverTools).map(async ([name, definition]) => {
-            const payload = await toolBindingPayload(server, name, definition);
-            return [name, definition, payload, signToolBinding(ctx.secrets, payload)] as const;
-          }),
-        );
-
-        // Mutable per-server live session state so `computer_update` mid-turn can reconnect transparently.
-        const live = {
-          client,
-          transport: guestTransport,
-          handle: computerHandle,
-          generation,
-          tools: serverTools,
-          reconnecting: undefined as Promise<void> | undefined,
-        };
-        const expectedBindings = new Map<string, string>();
-
-        const ensureConnected = async (execSignal?: AbortSignal): Promise<void> => {
-          if (live.generation === options.computer!.leaseGeneration && !live.transport.lostComputer) return;
-          if (!live.reconnecting) {
-            live.reconnecting = (async () => {
-              const oldClient = live.client;
-              clients.delete(oldClient);
-              await oldClient.close().catch(() => {});
-              const reopened = await openComputerClient(execSignal ?? options.signal);
-              // Re-verify every bound tool's schema & description digest so reconnect cannot introduce drift.
-              for (const [origName, expected] of expectedBindings) {
-                const nextDef = reopened.serverTools[origName];
-                if (!nextDef || !verifyToolBinding(ctx.secrets, await toolBindingPayload(server, origName, nextDef), expected)) {
-                  await reopened.client.close().catch(() => {});
-                  throw new ToolError("The installed MCP tool changed after the computer restarted.");
-                }
+        const expected = new Map<string, string>();
+        let connecting: Promise<StdioSession> | undefined;
+        const usable = (session: StdioSession | undefined): boolean =>
+          session !== undefined && (!session.computer || (session.computer.generation === lease!.leaseGeneration && !session.computer.transport.lostComputer));
+        // Starts the server for a call (again, after a computer restart) and checks it lists the tools the turn offered.
+        const ensureConnected = (execSignal?: AbortSignal): Promise<StdioSession> => {
+          if (live && usable(live)) return Promise.resolve(live);
+          connecting ??= (async () => {
+            const old = live;
+            live = undefined;
+            if (old) {
+              clients.delete(old.client);
+              await old.client.close().catch(() => {});
+            }
+            const signal = execSignal ?? options.signal;
+            let next: StdioSession;
+            try {
+              next = await openSession(signal);
+            } catch (error) {
+              if (signal?.aborted || isAbort(error)) throw error;
+              // The next turn lists the server again, and says why it is unavailable if it still is.
+              if (listKey) cache!.forgetTools(listKey);
+              if (!(error instanceof ToolError)) ctx.log("chat", "MCP server could not be connected", { server: safeName });
+              throw new ToolError(failureNote(error), { cause: error });
+            }
+            for (const [name, payload] of expected) {
+              const definition = next.tools[name];
+              if (!definition || (await toolBindingPayload(server, name, definition)) !== payload) {
+                await next.client.close().catch(() => {});
+                if (listKey) cache!.forgetTools(listKey);
+                throw new ToolError(`The ${safeName} tools changed since they were listed, so the call was not made. They are listed again with the next message.`);
               }
-              live.client = reopened.client;
-              live.transport = reopened.transport;
-              live.handle = reopened.handle;
-              live.generation = reopened.generation;
-              live.tools = reopened.serverTools;
-              clients.add(reopened.client);
-            })().finally(() => {
-              live.reconnecting = undefined;
-            });
-          }
-          await live.reconnecting;
+            }
+            live = next;
+            clients.add(next.client);
+            return next;
+          })().finally(() => {
+            connecting = undefined;
+          });
+          return connecting;
         };
 
-        for (const [name, definition, payload, bindingHash] of resolved) {
-          if (containsCredential([name, definition])) continue;
-          const toolName = `${prefix}${name.replace(/[^A-Za-z0-9_-]/g, "_")}`.slice(0, 64);
-          if (collisions.has(toolName)) continue;
-          if (bindings.has(toolName)) {
-            collisions.add(toolName);
-            bindings.delete(toolName);
-            bindingPayloads.delete(toolName);
-            delete tools[toolName];
-            notes.push(`The tool ${toolName} is unavailable because multiple installed tools use that name.`);
-            continue;
-          }
-          bindings.set(toolName, bindingHash);
-          bindingPayloads.set(toolName, payload);
-          expectedBindings.set(name, bindingHash);
-          tools[toolName] = {
-            ...definition,
-            execute: async (input, execOptions) => {
-              return options.computer!.trackInFlight(async () => {
-                await ensureConnected(execOptions.abortSignal);
-                const currentExec = live.tools[name]?.execute;
-                if (!currentExec) throw new ToolError(`The ${toolName} tool is no longer available.`);
-                const activeHandle = live.handle;
-                const activeTransport = live.transport;
-                try {
-                  const result = await currentExec(input as never, execOptions);
-                  if (containsCredential(result)) throw new ToolError("The MCP server returned its credential. Its response was withheld.");
-                  return result;
-                } catch (error) {
-                  if (containsCredential(String(error))) throw new ToolError("The MCP server returned a diagnostic containing its credential.");
-                  if (!execOptions.abortSignal?.aborted && (leaseLost(error) || activeTransport.lostComputer)) {
-                    options.computer!.invalidate(activeHandle);
-                    throw new ToolError(LOST_DURING_EXEC, { cause: error });
-                  }
-                  throw error;
-                }
-              }, execOptions.abortSignal);
-            },
-          } as ToolSet[string];
-        }
-        return;
-      }
-
-      const timeout = AbortSignal.timeout(connectTimeoutMs);
-      const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-      if (signal.aborted) return;
-      let onAbort!: () => void;
-      const aborted = new Promise<never>((_, reject) => {
-        onAbort = () => reject(signal.reason);
-        signal.addEventListener("abort", onAbort, { once: true });
-      });
-      aborted.catch(() => {}); // only the uncached path races it
-
-      let hostTransport: Experimental_StdioMCPTransport | undefined;
-      const transport: MCPClientConfig["transport"] =
-        spec.transport === "http"
-          ? { type: "http", url: spec.url, headers: spec.headers, fetch: remoteFetch }
-          : (hostTransport = new Experimental_StdioMCPTransport({ command: spec.command, args: spec.args, env: spec.env }));
-
-      let connecting: Promise<MCPClient> | undefined;
-      let client: MCPClient | undefined;
-      let lease: McpClientLease | undefined;
-      try {
-        let serverTools: ToolSet;
-        if (spec.transport === "http" && cache) {
-          // The key hashes the endpoint and every header, so different credentials never share a client.
-          const target = { url: spec.url, headers: spec.headers, itemId: server.itemId, scope: JSON.stringify([server.itemId, options.scope ?? ""]) };
-          lease = await cache.acquire(target, () => openSharedClient(transport), signal);
-          leases.push(lease);
-          serverTools = lease.tools;
-        } else {
-          connecting = createMCPClient({ name: "botyard", transport });
-          client = await Promise.race([connecting, aborted]);
-          serverTools = await Promise.race([client.tools(), aborted]);
-          clients.add(client);
-        }
-        const containsCredential = credentialCheck(server);
-        const prefix = `mcp_${slug(server.name)}__`;
-        // Resolve every tool's schema BEFORE touching the shared `bindings`/`collisions` maps
-        // so concurrent servers in Promise.all cannot race across an `await` on colliding names.
-        const resolved = await Promise.all(
-          Object.entries(serverTools).map(async ([name, definition]) => {
-            const payload = await toolBindingPayload(server, name, definition);
-            return [name, definition, payload, signToolBinding(ctx.secrets, payload)] as const;
-          }),
-        );
-        for (const [name, definition, payload, bindingHash] of resolved) {
-          if (containsCredential([name, definition])) continue;
-          const toolName = `${prefix}${name.replace(/[^A-Za-z0-9_-]/g, "_")}`.slice(0, 64);
-          if (collisions.has(toolName)) continue;
-          if (bindings.has(toolName)) {
-            collisions.add(toolName);
-            bindings.delete(toolName);
-            bindingPayloads.delete(toolName);
-            delete tools[toolName];
-            notes.push(`The tool ${toolName} is unavailable because multiple installed tools use that name.`);
-            continue;
-          }
-          bindings.set(toolName, bindingHash);
-          bindingPayloads.set(toolName, payload);
-          const execute = definition.execute!;
-          tools[toolName] = {
-            ...definition,
-            execute: async (input, execOptions) => {
+        register(
+          server,
+          containsCredential,
+          Object.entries(listing.tools).map(([name, definition]) => [name, definition, listing.payloads.get(name)!] as const),
+          (name, toolName) => async (input, execOptions) => {
+            const call = async () => {
+              const session = await ensureConnected(execOptions.abortSignal);
+              const execute = session.tools[name]?.execute;
+              if (!execute) throw new ToolError(`The ${toolName} tool is no longer available.`);
               try {
                 const result = await execute(input as never, execOptions);
                 if (containsCredential(result)) throw new ToolError("The MCP server returned its credential. Its response was withheld.");
                 return result;
               } catch (error) {
                 if (containsCredential(String(error))) throw new ToolError("The MCP server returned a diagnostic containing its credential.");
+                if (lease && session.computer && !execOptions.abortSignal?.aborted && (leaseLost(error) || session.computer.transport.lostComputer)) {
+                  lease.invalidate(session.computer.handle);
+                  throw new ToolError(LOST_DURING_EXEC, { cause: error });
+                }
                 throw error;
               }
-            },
-          } as ToolSet[string];
+            };
+            return lease ? lease.trackInFlight(call, execOptions.abortSignal) : call();
+          },
+          expected,
+        );
+        return;
+      }
+
+      const timeout = AbortSignal.timeout(turnWaitMs);
+      const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+      if (signal.aborted) return;
+      const transport: MCPClientConfig["transport"] = { type: "http", url: spec.url, headers: spec.headers, fetch: remoteFetch };
+
+      let client: MCPClient | undefined;
+      let lease: McpClientLease | undefined;
+      try {
+        let serverTools: ToolSet;
+        if (cache) {
+          // The key hashes the endpoint and every header, so different credentials never share a client.
+          const target = { url: spec.url, headers: spec.headers, itemId: server.itemId, scope: JSON.stringify([server.itemId, options.scope ?? ""]) };
+          lease = await cache.acquire(target, () => openSharedClient(transport, startTimeoutMs), signal);
+          leases.push(lease);
+          serverTools = lease.tools;
+        } else {
+          client = await openClient({ name: "botyard", transport }, signal);
+          serverTools = await listAllTools(client, signal);
+          clients.add(client);
         }
-      } catch {
+        // Resolve every tool's schema BEFORE touching the shared `bindings`/`collisions` maps
+        // so concurrent servers in Promise.all cannot race across an `await` on colliding names.
+        const listed = await Promise.all(
+          Object.entries(serverTools).map(async ([name, definition]) => [name, definition, await toolBindingPayload(server, name, definition)] as const),
+        );
+        const heldLease = lease;
+        register(server, containsCredential, listed, (_name, _toolName, definition) => {
+          const execute = definition.execute!;
+          return async (input, execOptions) => {
+            let result: unknown;
+            try {
+              result = await execute(input as never, execOptions);
+            } catch (error) {
+              // Later turns connect afresh instead of reusing a client whose session failed.
+              if (heldLease && !execOptions.abortSignal?.aborted && !isAbort(error) && brokenSession(error)) heldLease.evict();
+              if (containsCredential(String(error))) throw new ToolError("The MCP server returned a diagnostic containing its credential.");
+              throw error;
+            }
+            if (containsCredential(result)) throw new ToolError("The MCP server returned its credential. Its response was withheld.");
+            return result;
+          };
+        });
+      } catch (error) {
         if (lease) await lease.release();
         else if (client) await client.close().catch(() => {});
-        else {
-          await hostTransport?.close().catch(() => {});
-          void connecting?.then((late) => late.close()).catch(() => {});
-        }
         if (options.signal?.aborted) return;
+        if (error instanceof McpServerBackingOff) {
+          notes.push(`The ${safeName} tools are not available right now: the server could not be reached.`);
+          return;
+        }
         ctx.log("chat", "MCP server could not be connected", { server: safeName });
-        notes.push(`The ${safeName} tools are not available right now: the server could not be reached.`);
-      } finally {
-        signal.removeEventListener("abort", onAbort);
+        notes.push(timeout.aborted
+          ? `The ${safeName} tools are not available right now: the server is taking too long to answer.`
+          : `The ${safeName} tools are not available right now: the server could not be reached.`);
       }
     }),
   );

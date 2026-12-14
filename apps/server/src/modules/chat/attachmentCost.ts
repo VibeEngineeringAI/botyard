@@ -37,43 +37,73 @@ function inlineChars(part: { url?: unknown; data?: unknown }): number | null {
 }
 
 /**
+ * A prompt's JSON with every inline file left empty, and how many characters
+ * of filler `promptJson` would have put in their place. The filler is plain
+ * lowercase letters, four characters a token, so callers add it as a number
+ * instead of building a string of it per attachment.
+ */
+export function measurePrompt(value: unknown): { json: string; fillerChars: number } {
+  let fillerChars = 0;
+  const json = JSON.stringify(value, (_key, v: unknown) => {
+    const cost = attachmentCost(v);
+    if (!cost) return v;
+    fillerChars += cost.chars;
+    return cost.replacement;
+  });
+  return { json, fillerChars };
+}
+
+/**
  * JSON of a prompt or messages for `estimateTokens`, with every inline file
  * (including tool-result image/media parts such as `image-data`, `file-data`, `media`,
  * and `file` with inline bytes) replaced by filler that estimates as what the file costs.
  */
 export function promptJson(value: unknown): string {
   return JSON.stringify(value, (_key, v: unknown) => {
-    if (v && typeof v === "object") {
-      const obj = v as Record<string, unknown>;
-      // Stored browser tool outputs hold a compact `{ id, mediaType }` shot descriptor whose JPEG
-      // is hydrated by `toModelOutput`; charge IMAGE_TOKENS so pre-conversion budget math sees it.
-      if (obj.kind === "browser-observation" && obj.shot && typeof obj.shot === "object") {
-        const shot = obj.shot as { mediaType?: unknown };
-        if (typeof shot.mediaType === "string" && shot.mediaType.startsWith("image/")) {
-          return {
-            ...obj,
-            shot: { mediaType: shot.mediaType, content: "x".repeat(IMAGE_TOKENS * 4) },
-          };
-        }
+    const cost = attachmentCost(v);
+    if (!cost) return v;
+    return { ...cost.replacement, ...(cost.shot ? { shot: { ...cost.shot, content: "x".repeat(cost.chars) } } : { content: "x".repeat(cost.chars) }) };
+  });
+}
+
+/** `promptJson(value).length`, without building the filler. */
+export function promptChars(value: unknown): number {
+  const { json, fillerChars } = measurePrompt(value);
+  return json.length + fillerChars;
+}
+
+/**
+ * What an inline file in a prompt is counted as: its replacement with empty
+ * content, and how many filler characters stand for it. Null for anything else.
+ */
+function attachmentCost(v: unknown): { replacement: Record<string, unknown>; chars: number; shot?: { mediaType: string } } | null {
+  if (v && typeof v === "object") {
+    const obj = v as Record<string, unknown>;
+    // Stored browser tool outputs hold a compact `{ id, mediaType }` shot descriptor whose JPEG
+    // is hydrated by `toModelOutput`; charge IMAGE_TOKENS so pre-conversion budget math sees it.
+    if (obj.kind === "browser-observation" && obj.shot && typeof obj.shot === "object") {
+      const shot = obj.shot as { mediaType?: unknown };
+      if (typeof shot.mediaType === "string" && shot.mediaType.startsWith("image/")) {
+        return { replacement: { ...obj, shot: { mediaType: shot.mediaType, content: "" } }, chars: IMAGE_TOKENS * 4, shot: { mediaType: shot.mediaType } };
       }
     }
-    const type = v && typeof v === "object" ? (v as { type?: unknown }).type : undefined;
-    // A model's own files and tool-result image/file content parts cost the same way.
-    if (
-      type !== "file"
-      && type !== "reasoning-file"
-      && type !== "image-data"
-      && type !== "file-data"
-      && type !== "media"
-    ) {
-      return v;
-    }
-    const part = v as { mediaType?: unknown; filename?: unknown; url?: unknown; data?: unknown };
-    const chars = inlineChars(part);
-    if (chars === null) return v;
-    const rawMedia = typeof part.mediaType === "string" ? part.mediaType : "";
-    const mediaType = rawMedia || (type === "image-data" ? "image/jpeg" : "");
-    // Plain lowercase letters estimate at four characters a token.
-    return { type, mediaType, filename: part.filename, content: "x".repeat(attachmentTokens(mediaType, chars) * 4) };
-  });
+  }
+  const type = v && typeof v === "object" ? (v as { type?: unknown }).type : undefined;
+  // A model's own files and tool-result image/file content parts cost the same way.
+  if (
+    type !== "file"
+    && type !== "reasoning-file"
+    && type !== "image-data"
+    && type !== "file-data"
+    && type !== "media"
+  ) {
+    return null;
+  }
+  const part = v as { mediaType?: unknown; filename?: unknown; url?: unknown; data?: unknown };
+  const chars = inlineChars(part);
+  if (chars === null) return null;
+  const rawMedia = typeof part.mediaType === "string" ? part.mediaType : "";
+  const mediaType = rawMedia || (type === "image-data" ? "image/jpeg" : "");
+  // Plain lowercase letters estimate at four characters a token.
+  return { replacement: { type, mediaType, filename: part.filename, content: "" }, chars: attachmentTokens(mediaType, chars) * 4 };
 }

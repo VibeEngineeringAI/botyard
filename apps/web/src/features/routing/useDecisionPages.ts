@@ -1,8 +1,12 @@
 import { useInfiniteQuery, useQuery, useQueryClient, type InfiniteData, type QueryKey } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { idTime, type RoutingDecision } from "@botyard/core";
+import type { RoutingDecision } from "@botyard/core";
 import { api, type List } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
+
+// From the zod-free entry: `@botyard/core` itself would build every schema into this page.
+export { idTime } from "@botyard/core/rules";
+import { idTime } from "@botyard/core/rules";
 
 type Filters = NonNullable<Parameters<typeof api.routing.decisions>[0]>;
 /** `fetchedAt` is when the request was made, by this device's clock. */

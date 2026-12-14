@@ -1,9 +1,11 @@
 import { convertToModelMessages, type UIMessage } from "ai";
 import { describe, expect, it, vi } from "vitest";
-import { computerIdForBot, keys, newId, type Bot, type Conversation, type Message, type User } from "@botyard/core";
+import { computerIdForBot, keys, newId, type Bot, type ComputerCoordinator, type ComputerHandle, type Conversation, type Message, type User } from "@botyard/core";
 import { createTestApp } from "../../app.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
+import { BrowserDriver } from "../coordinator/browser.ts";
 import { coordinatorModule } from "../coordinator/index.ts";
+import type { CdpPipe } from "../coordinator/provider.ts";
 import { MockProvider } from "../coordinator/mock.ts";
 import { createSettingsModule } from "../settings/index.ts";
 import { promptJson } from "./attachmentCost.ts";
@@ -701,5 +703,69 @@ describe("browser security hardening (URL/title scrubbing, credential guard, LRU
     } finally {
       await h2.close();
     }
+  });
+});
+
+/** A minimal Chromium over the CDP pipe protocol: one page whose AX tree never changes. Counts each method. */
+function staticPageCdp(): { pipe: CdpPipe; calls: Map<string, number> } {
+  const calls = new Map<string, number>();
+  const listeners = new Set<(chunk: Uint8Array) => void>();
+  const answer = (method: string, params: Record<string, unknown> | undefined): Record<string, unknown> => {
+    switch (method) {
+      case "Target.createBrowserContext": return { browserContextId: "ctx-1" };
+      case "Target.createTarget": return { targetId: "tgt-1" };
+      case "Target.attachToTarget": return { sessionId: "sess-1" };
+      case "Target.getTargetInfo": return { targetInfo: { targetId: params?.targetId, title: "Docs" } };
+      case "Page.getFrameTree": return { frameTree: { frame: { id: "main", url: "https://docs.example/start" } } };
+      case "Accessibility.getFullAXTree":
+        return { nodes: [{ role: { value: "button" }, name: { value: "A button with a label long enough to skip the empty-page shot" }, backendDOMNodeId: 1 }] };
+      case "Page.captureScreenshot": return { data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString("base64") };
+      default: return {};
+    }
+  };
+  const pipe: CdpPipe = {
+    closed: false,
+    async write(chunk) {
+      const cmd = JSON.parse(Buffer.from(chunk).subarray(0, -1).toString("utf8")) as { id: number; method: string; params?: Record<string, unknown> };
+      calls.set(cmd.method, (calls.get(cmd.method) ?? 0) + 1);
+      const reply = Buffer.from(`${JSON.stringify({ id: cmd.id, result: answer(cmd.method, cmd.params) })}\0`, "utf8");
+      queueMicrotask(() => { for (const l of listeners) l(reply); });
+    },
+    async close() {},
+    onData(l) { listeners.add(l); return () => listeners.delete(l); },
+    onClose() { return () => {}; },
+  };
+  return { pipe, calls };
+}
+
+describe("browser tools fallback screenshot", () => {
+  it("attaches a screenshot to an action that changed no page text without reading the AX tree a second time", async () => {
+    clearBrowserShotCache();
+    const { ctx } = await createTestApp({ modules: [] });
+    const { pipe, calls } = staticPageCdp();
+    const driver = new BrowserDriver({ openPipe: async () => pipe, memoryMiB: 1024 });
+    const lease = {
+      withComputer: <T>(fn: (computer: ComputerHandle) => Promise<T>) => fn({ browser: driver } as unknown as ComputerHandle),
+    } as unknown as LeaseManager;
+    const tools = browserTools({
+      ctx,
+      coordinator: {} as ComputerCoordinator,
+      lease,
+      bot: makeBot(),
+      conversationId: "conv_fb",
+      profile: "conversation",
+      unattended: false,
+      supportsVision: true,
+    });
+    const first = await runTool(tools.browser_click, { x: 10, y: 10 }, "c1");
+    expect(first.shot).toBeUndefined();
+    const axBefore = calls.get("Accessibility.getFullAXTree") ?? 0;
+    const shotsBefore = calls.get("Page.captureScreenshot") ?? 0;
+    const second = await runTool(tools.browser_click, { x: 10, y: 10 }, "c2");
+    expect(second.shot).toBeDefined();
+    expect(second.text).toBe(first.text);
+    expect((calls.get("Accessibility.getFullAXTree") ?? 0) - axBefore).toBe(1);
+    expect((calls.get("Page.captureScreenshot") ?? 0) - shotsBefore).toBe(1);
+    await driver.close();
   });
 });

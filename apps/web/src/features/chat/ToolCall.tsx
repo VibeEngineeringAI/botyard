@@ -4,10 +4,11 @@ import { Link } from "@tanstack/react-router";
 import type { Bot } from "@botyard/core";
 import { bytes, shortDuration } from "../../lib/format.ts";
 import { cn } from "../../lib/cn.ts";
-import { BotAvatar, Button, Icon, Spinner } from "../../ui/index.ts";
+import { BotAvatar, Button, Icon, Skeleton, Spinner } from "../../ui/index.ts";
+import { lazyPage } from "../../app/routeLoading.ts";
 import { ChoiceCard, SetupLine } from "./choices.tsx";
 import { ComputerImage } from "./ComputerImage.tsx";
-import { HtmlFrame } from "./htmlFrame/HtmlFrame.tsx";
+import { LazyPart } from "./LazyPart.tsx";
 import { redactForDisplay } from "./redact.ts";
 import { IntegrationResult, LookupBlock, WebhookAddress } from "./integrations.tsx";
 import { LibraryToolBlock } from "./libraryTools.tsx";
@@ -16,6 +17,9 @@ import { TakeoverActionContext, TakeoverCard } from "./TakeoverCard.tsx";
 import { stripBidiOptional } from "../browser/originDisplay.ts";
 import { StatusBadge, ToolBlock, verb } from "./toolBlock.tsx";
 import { num, splitMcpName, str, toolStatus, type ToolView } from "./tools.ts";
+
+// Pages a bot shows are rare, and their frame brings the sanitizer (DOMPurify) with it: loaded on first use.
+const HtmlFrame = lazyPage(() => import("./htmlFrame/HtmlFrame.tsx"), "HtmlFrame");
 
 export interface ToolContext {
   conversationId?: string;
@@ -66,7 +70,12 @@ export function ToolCall({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
       return <SharedFile key={`${ctx.conversationId}/${file.fileId}`} conversationId={ctx.conversationId!} file={file} />;
     }
     case "html":
-      return <HtmlFrame view={view} />;
+      return (
+        // The frame's own starting height, so the chat does not jump when it arrives.
+        <LazyPart what="This page" fallback={<Skeleton className="h-[120px] w-full" />}>
+          <HtmlFrame view={view} />
+        </LazyPart>
+      );
     case "takeover":
       return <TakeoverCard view={view} botName={ctx.bot?.name} botId={ctx.bot?.id} />;
     case "browser":

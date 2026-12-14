@@ -32,6 +32,21 @@ function encodeFrame(header: Record<string, unknown>, jpeg: Uint8Array): Uint8Ar
   return out;
 }
 
+/** A frame stream that sends one picture and stays open: input is accepted only while the view is live. */
+function mockLiveStream() {
+  vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:live-frame");
+  vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  return vi.spyOn(browserApi, "openStream").mockImplementation(async () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(encodeFrame({ seq: 1, w: 1280, h: 800, ts: 1, mode: "human-control" }, new Uint8Array([0xff, 0xd8, 0xff, 0xd9])));
+    },
+  }), { status: 200 }));
+}
+
+async function waitForInputReady() {
+  await vi.waitFor(() => expect(screen.getByText("You have control. Input is ready.")).toBeTruthy());
+}
+
 describe("FrameStreamParser & InputBatcher", () => {
   it("parses split and merged binary frame chunks incrementally", () => {
     const parser = new FrameStreamParser();
@@ -253,19 +268,20 @@ describe("FrameStreamParser growth & ScreenView handback pointer gate", () => {
     }
   });
 
-  it("drops incoming frames while createImageBitmap is in flight and revokes fallback ObjectURL on unmount", async () => {
+  it("keeps the newest frame while createImageBitmap is in flight, moves the address only with its picture, and revokes the fallback ObjectURL", async () => {
     const f1 = encodeFrame({ seq: 1, w: 640, h: 480, ts: 1000, mode: "idle", origin: "https://one.example", url: "https://one.example/" }, new Uint8Array([0xff, 0xd8, 0xff, 0xd9]));
     const f2 = encodeFrame({ seq: 2, w: 640, h: 480, ts: 1010, mode: "idle", origin: "https://two.example", url: "https://two.example/" }, new Uint8Array([0xff, 0xd8, 0x00, 0xd9]));
     const combined = new Uint8Array(f1.byteLength + f2.byteLength);
     combined.set(f1, 0);
     combined.set(f2, f1.byteLength);
 
-    let resolveBitmap!: (value: ImageBitmap) => void;
-    let rejectBitmap!: (err: Error) => void;
+    const resolvers: Array<(value: ImageBitmap) => void> = [];
+    const rejecters: Array<(err: Error) => void> = [];
     const createBitmapSpy = vi.fn(() => new Promise<ImageBitmap>((resolve, reject) => {
-      resolveBitmap = resolve;
-      rejectBitmap = reject;
+      resolvers.push(resolve);
+      rejecters.push(reject);
     }));
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     const origCreateBitmap = globalThis.createImageBitmap;
     (globalThis as { createImageBitmap?: unknown }).createImageBitmap = createBitmapSpy;
 
@@ -299,24 +315,31 @@ describe("FrameStreamParser growth & ScreenView handback pointer gate", () => {
         </QueryClientProvider>,
       );
 
-      // Both frames arrived in one chunk: second frame's JPEG decode must be dropped while first decode is in flight,
-      // while origin metadata still updates to the latest frame.
-      await screen.findByText("two.example");
-      expect(createBitmapSpy).toHaveBeenCalledTimes(1);
+      // Both frames arrived in one chunk. The second waits while the first decodes, and the header
+      // names neither page until a picture of it is on screen.
+      await vi.waitFor(() => expect(createBitmapSpy).toHaveBeenCalledTimes(1));
+      expect(screen.queryByText("one.example")).toBeNull();
+      expect(screen.queryByText("two.example")).toBeNull();
 
-      // Reject decode -> falls back to Blob ObjectURL, which MUST be revoked on unmount.
-      rejectBitmap(new Error("decode failed"));
-      await vi.waitFor(() => expect(createUrlSpy).toHaveBeenCalledTimes(1));
+      // Decode fails -> falls back to a Blob ObjectURL; the first page's address shows with it,
+      // and the newest frame is decoded next rather than dropped.
+      rejecters[0]!(new Error("decode failed"));
+      expect(await screen.findByText("one.example")).toBeTruthy();
+      expect(createUrlSpy).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(createBitmapSpy).toHaveBeenCalledTimes(2));
+      expect(screen.queryByText("two.example")).toBeNull();
+
+      resolvers[1]!({ width: 640, height: 480, close: () => {} } as unknown as ImageBitmap);
+      expect(await screen.findByText("two.example")).toBeTruthy();
       unmount();
       expect(revokeUrlSpy).toHaveBeenCalledWith("blob:screen-fallback-1");
-      void resolveBitmap;
     } finally {
       (globalThis as { createImageBitmap?: unknown }).createImageBitmap = origCreateBitmap;
     }
   });
 });
 
-function renderControlledScreen(convId: string, opts: { botId?: string; extraSession?: Record<string, unknown> } = {}) {
+function renderControlledScreen(convId: string, opts: { botId?: string; extraSession?: Record<string, unknown>; groupChat?: boolean } = {}) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   qc.setQueryData(screenQueryKey(convId, opts.botId), {
     conversationId: convId,
@@ -333,7 +356,7 @@ function renderControlledScreen(convId: string, opts: { botId?: string; extraSes
     <QueryClientProvider client={qc}>
       <ToastProvider>
         <ViewerProvider user={{ id: "usr_1", name: "Alice", email: "alice@example.com", role: "member", disabled: false, hasPassword: true, createdAt: 1, updatedAt: 1 }}>
-          <ScreenView conversationId={convId} botId={opts.botId} botName="Atlas" canTakeControl={true} />
+          <ScreenView conversationId={convId} botId={opts.botId} botName="Atlas" canTakeControl={true} groupChat={opts.groupChat} />
         </ViewerProvider>
       </ToastProvider>
     </QueryClientProvider>,
@@ -369,9 +392,10 @@ describe("Mobile touch gestures, keyboard bridge, fullscreen, and consent/orderi
   it("sends exactly one click on touch tap, suppresses compat mouse double-click, and ignores letterbox taps", async () => {
     vi.useFakeTimers();
     try {
-      vi.spyOn(browserApi, "openStream").mockImplementation(() => new Promise<Response>(() => {}));
+      mockLiveStream();
       const sendInputSpy = vi.spyOn(browserApi, "sendInput").mockResolvedValue({ ok: true, epoch: 5 });
       const { stage } = renderControlledScreen("conv_touch_1");
+      await waitForInputReady();
 
       // Tap inside stage at (300, 175) -> normalized (0.5, 0.5).
       touchPointer("pointerdown", stage, { pointerId: 1, clientX: 300, clientY: 175 });
@@ -406,9 +430,10 @@ describe("Mobile touch gestures, keyboard bridge, fullscreen, and consent/orderi
   it("emits zero clicks on two-finger pinch, wheel on 1-finger pan, right-click on long-press, and cancels long-press on handback", async () => {
     vi.useFakeTimers();
     try {
-      vi.spyOn(browserApi, "openStream").mockImplementation(() => new Promise<Response>(() => {}));
+      mockLiveStream();
       const sendInputSpy = vi.spyOn(browserApi, "sendInput").mockResolvedValue({ ok: true, epoch: 5 });
       const { stage } = renderControlledScreen("conv_touch_2");
+      await waitForInputReady();
 
       // Two-finger pinch: finger 1 lands, then finger 2 lands, spreads to zoom, both lift -> ZERO clicks.
       touchPointer("pointerdown", stage, { pointerId: 1, clientX: 250, clientY: 150 });
@@ -461,9 +486,10 @@ describe("Mobile touch gestures, keyboard bridge, fullscreen, and consent/orderi
   it("handles IME composition once, Backspace/Enter via beforeinput & sentinel deletion, multi-chunk paste, and safe Type bar", async () => {
     vi.useFakeTimers();
     try {
-      vi.spyOn(browserApi, "openStream").mockImplementation(() => new Promise<Response>(() => {}));
+      mockLiveStream();
       const sendInputSpy = vi.spyOn(browserApi, "sendInput").mockResolvedValue({ ok: true, epoch: 5 });
       renderControlledScreen("conv_kbd_1");
+      await waitForInputReady();
 
       const kbd = screen.getByLabelText("Mobile keyboard input") as HTMLTextAreaElement;
 
@@ -531,9 +557,11 @@ describe("Mobile touch gestures, keyboard bridge, fullscreen, and consent/orderi
       sendInputSpy.mockClear();
       fireEvent.change(typeInput, { target: { value: "847291" } });
       fireEvent.click(screen.getByRole("button", { name: "Send" }));
-      expect(typeInput.value).toBe("");
-      await vi.advanceTimersByTimeAsync(60);
+      // Sent at once, and the box empties only after the server accepts the text.
+      expect(typeInput.value).toBe("847291");
+      await vi.advanceTimersByTimeAsync(0);
       expect(sendInputSpy.mock.calls[0]?.[1].events).toEqual([{ t: "text", s: "847291" }]);
+      await vi.waitFor(() => expect(typeInput.value).toBe(""));
     } finally {
       vi.useRealTimers();
     }
@@ -566,7 +594,7 @@ describe("Mobile touch gestures, keyboard bridge, fullscreen, and consent/orderi
   });
 
   it("triggers origin-confirm on ApiError code='consent_invalidated' even without 'origin' in message, and awaits in-flight input on handback", async () => {
-    vi.spyOn(browserApi, "openStream").mockImplementation(() => new Promise<Response>(() => {}));
+    mockLiveStream();
     vi.spyOn(browserApi, "getSession").mockResolvedValue({
       computerId: "cmp_1",
       conversationId: "conv_ord_2",
@@ -601,6 +629,7 @@ describe("Mobile touch gestures, keyboard bridge, fullscreen, and consent/orderi
     });
 
     renderControlledScreen("conv_ord_1");
+    await waitForInputReady();
     // Send two toolbar keys in separate flushes -> second waits until first resolves.
     fireEvent.click(screen.getByRole("button", { name: "Enter" }));
     await vi.waitFor(() => expect(sendInputSpy).toHaveBeenCalledTimes(1));
@@ -618,6 +647,7 @@ describe("Mobile touch gestures, keyboard bridge, fullscreen, and consent/orderi
     cleanup();
     callNum = 1; // next call rejects with consent_invalidated
     renderControlledScreen("conv_ord_2");
+    await waitForInputReady();
     fireEvent.click(screen.getByRole("button", { name: "Enter" }));
     expect(await screen.findByText("Page navigated to a new origin")).toBeTruthy();
   });
@@ -728,7 +758,7 @@ describe("Mobile touch gestures, keyboard bridge, fullscreen, and consent/orderi
   });
 
   it("discards already-flushed batches queued on inputChainRef after consent_invalidated", async () => {
-    vi.spyOn(browserApi, "openStream").mockImplementation(() => new Promise<Response>(() => {}));
+    mockLiveStream();
     vi.spyOn(browserApi, "getSession").mockResolvedValue({
       computerId: "cmp_1",
       conversationId: "conv_gen_1",
@@ -748,6 +778,7 @@ describe("Mobile touch gestures, keyboard bridge, fullscreen, and consent/orderi
     ).mockResolvedValue({ ok: true, epoch: 5 });
 
     renderControlledScreen("conv_gen_1");
+    await waitForInputReady();
     // Flush batch 1 (blocks on rejectFirst).
     fireEvent.click(screen.getByRole("button", { name: "Enter" }));
     await vi.waitFor(() => expect(sendInputSpy).toHaveBeenCalledTimes(1));
@@ -766,7 +797,7 @@ describe("Mobile touch gestures, keyboard bridge, fullscreen, and consent/orderi
   it("sends browser Back/Forward/Reload unbatched, pauses typing until verified, handles consent_invalidated, and folds nav into Expanded toolbar", async () => {
     vi.useFakeTimers();
     try {
-      vi.spyOn(browserApi, "openStream").mockImplementation(() => new Promise<Response>(() => {}));
+      mockLiveStream();
       vi.spyOn(browserApi, "getSession").mockResolvedValue({
         computerId: "cmp_1",
         conversationId: "conv_nav_1",
@@ -786,6 +817,7 @@ describe("Mobile touch gestures, keyboard bridge, fullscreen, and consent/orderi
         .mockResolvedValueOnce({ ok: true, epoch: 5 })
         .mockRejectedValueOnce(new ApiError(409, "consent_invalidated", "Origin changed on back."));
       const { stage } = renderControlledScreen("conv_nav_1");
+      await waitForInputReady();
 
       // Back sends immediately in its own unbatched request and pauses subsequent typing while in flight.
       fireEvent.click(screen.getByRole("button", { name: "Browser back" }));
@@ -824,9 +856,10 @@ describe("Mobile touch gestures, keyboard bridge, fullscreen, and consent/orderi
   it("supports Trackpad cursor mode (glide, tap-at-cursor, horizontal & vertical 2-finger scroll, 2-finger tap right-click, mode switch mid-drag) and arrow keys", async () => {
     vi.useFakeTimers();
     try {
-      vi.spyOn(browserApi, "openStream").mockImplementation(() => new Promise<Response>(() => {}));
+      mockLiveStream();
       const sendInputSpy = vi.spyOn(browserApi, "sendInput").mockResolvedValue({ ok: true, epoch: 5 });
       const { stage } = renderControlledScreen("conv_trackpad_1");
+      await waitForInputReady();
 
       // Switch to Trackpad mode -> cursor overlay appears.
       fireEvent.click(screen.getByRole("button", { name: "Trackpad" }));
@@ -1514,5 +1547,232 @@ describe("Browser startup UX, first-frame watchdog, computer readiness, and sess
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("Control status line and acknowledged input", () => {
+  function withClipboard(readText: () => Promise<string>) {
+    const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText } });
+    return () => {
+      if (original) Object.defineProperty(navigator, "clipboard", original);
+      else delete (navigator as { clipboard?: unknown }).clipboard;
+    };
+  }
+
+  it("says Connecting until the first picture, then pauses input and drops queued input when the stream drops", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:live-frame");
+      vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+      let streamCtl!: ReadableStreamDefaultController<Uint8Array>;
+      vi.spyOn(browserApi, "openStream")
+        .mockImplementationOnce(async () => new Response(new ReadableStream<Uint8Array>({ start: (c) => void (streamCtl = c) }), { status: 200 }))
+        .mockImplementation(() => new Promise<Response>(() => {}));
+      const sendInputSpy = vi.spyOn(browserApi, "sendInput").mockResolvedValue({ ok: true, epoch: 5 });
+      const { stage } = renderControlledScreen("conv_status_1");
+
+      // Headers alone are not a picture: input stays off.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("Connecting. Input starts once the picture appears.")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Enter" }));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(sendInputSpy).not.toHaveBeenCalled();
+
+      await act(async () => {
+        streamCtl.enqueue(encodeFrame({ seq: 1, w: 1280, h: 800, ts: 1, mode: "human-control" }, new Uint8Array([0xff, 0xd8, 0xff, 0xd9])));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("You have control. Input is ready.")).toBeTruthy();
+
+      // A key queued against the last picture, then the stream drops before the batch is sent.
+      fireEvent.keyDown(stage, { key: "a", code: "KeyA" });
+      await act(async () => {
+        streamCtl.close();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText(/^Connection lost\. Input is paused until the picture is back\./)).toBeTruthy();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(sendInputSpy).not.toHaveBeenCalled();
+
+      // Nothing new gets through while it reconnects.
+      fireEvent.keyDown(stage, { key: "b", code: "KeyB" });
+      fireEvent.click(screen.getByRole("button", { name: "Enter" }));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(sendInputSpy).not.toHaveBeenCalled();
+      expect((screen.getByRole("button", { name: "Browser back" }) as HTMLButtonElement).disabled).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the phone keyboard open through a reconnect, and never sends what was typed while input was paused", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:live-frame");
+      vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+      const picture = () => encodeFrame({ seq: 1, w: 1280, h: 800, ts: 1, mode: "human-control" }, new Uint8Array([0xff, 0xd8, 0xff, 0xd9]));
+      let first!: ReadableStreamDefaultController<Uint8Array>;
+      let second!: ReadableStreamDefaultController<Uint8Array>;
+      vi.spyOn(browserApi, "openStream")
+        .mockImplementationOnce(async () => new Response(new ReadableStream<Uint8Array>({ start: (c) => { first = c; c.enqueue(picture()); } }), { status: 200 }))
+        .mockImplementationOnce(async () => new Response(new ReadableStream<Uint8Array>({ start: (c) => void (second = c) }), { status: 200 }))
+        .mockImplementation(() => new Promise<Response>(() => {}));
+      const sendInputSpy = vi.spyOn(browserApi, "sendInput").mockResolvedValue({ ok: true, epoch: 5 });
+      renderControlledScreen("conv_kbd_reconnect");
+      await waitForInputReady();
+
+      const kbd = screen.getByLabelText("Mobile keyboard input") as HTMLTextAreaElement;
+      kbd.focus();
+      await act(async () => {
+        first.close();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText(/^Connection lost\./)).toBeTruthy();
+      expect(document.activeElement).toBe(kbd);
+
+      // Typed while paused: dropped, and not held for later.
+      fireEvent.change(kbd, { target: { value: " abc" } });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(sendInputSpy).not.toHaveBeenCalled();
+
+      // Reconnect (1 s backoff) and a new picture: typing resumes with only what is typed now.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      await act(async () => {
+        second.enqueue(picture());
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("You have control. Input is ready.")).toBeTruthy();
+      fireEvent.change(kbd, { target: { value: kbd.value + "d" } });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(sendInputSpy).toHaveBeenCalledTimes(1);
+      expect(sendInputSpy.mock.calls[0]?.[1].events).toEqual([{ t: "text", s: "d" }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("lists what giving control back shares: page text, tabs and a covered screenshot in a direct chat; only site and title in a group", async () => {
+    mockLiveStream();
+    const session = { url: "https://shop.example/checkout?token=abc#step2", origin: "https://shop.example", title: "Checkout" };
+    renderControlledScreen("conv_disclose_1", { extraSession: session });
+    await waitForInputReady();
+    fireEvent.click(screen.getByRole("button", { name: "Give control back" }));
+    let card = screen.getByRole("region", { name: "Hand back browser control" });
+    expect(card.textContent).toContain("Atlas and its model provider will get:");
+    expect(card.textContent).toContain("https://shop.example/checkout (without anything after ? or #)");
+    expect(card.textContent).not.toContain("token=abc");
+    expect(card.textContent).toContain("The page's text and the list of open tabs.");
+    expect(card.textContent).toContain("If they can't all be covered, no screenshot is sent.");
+    expect(screen.getByText("Input is paused while you review what will be shared.")).toBeTruthy();
+
+    cleanup();
+    renderControlledScreen("conv_disclose_2", { extraSession: session, groupChat: true });
+    fireEvent.click(screen.getByRole("button", { name: "Give control back" }));
+    card = screen.getByRole("region", { name: "Hand back browser control" });
+    expect(card.textContent).toContain("Everyone in this group will see a message with the site and page title:");
+    expect(card.textContent).toContain("https://shop.example");
+    expect(card.textContent).not.toContain("/checkout");
+    expect(card.textContent).toContain("Not the page's text or a screenshot");
+  });
+
+  it("says when input is slow to reach the browser, and clears it once the server answers", async () => {
+    vi.useFakeTimers();
+    try {
+      mockLiveStream();
+      let resolveSend!: (v: { ok: true; epoch: number }) => void;
+      vi.spyOn(browserApi, "sendInput").mockImplementation(() => new Promise((r) => { resolveSend = r; }));
+      renderControlledScreen("conv_status_2");
+      await waitForInputReady();
+
+      fireEvent.click(screen.getByRole("button", { name: "Enter" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(400);
+      });
+      expect(screen.getByText("You have control. Input is ready.")).toBeTruthy();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      expect(screen.getByText("Slow connection: your last input has not reached the browser yet.")).toBeTruthy();
+
+      await act(async () => {
+        resolveSend({ ok: true, epoch: 5 });
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("You have control. Input is ready.")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports Paste only after the server accepts it, and says so when it does not", async () => {
+    mockLiveStream();
+    const restoreClipboard = withClipboard(() => Promise.resolve("hunter2"));
+    try {
+      let resolveSend!: (v: { ok: true; epoch: number }) => void;
+      const sendInputSpy = vi.spyOn(browserApi, "sendInput")
+        .mockImplementationOnce(() => new Promise((r) => { resolveSend = r; }))
+        .mockRejectedValueOnce(new ApiError(502, "browser_unavailable", "The browser did not answer."));
+      renderControlledScreen("conv_paste_1");
+      await waitForInputReady();
+
+      fireEvent.click(screen.getByRole("button", { name: "Paste" }));
+      await vi.waitFor(() => expect(sendInputSpy).toHaveBeenCalledTimes(1));
+      expect(sendInputSpy.mock.calls[0]?.[1].events).toEqual([{ t: "text", s: "hunter2" }]);
+      expect(screen.getByText("Sending text…")).toBeTruthy();
+      expect(screen.queryByText("Pasted into browser.")).toBeNull();
+      resolveSend({ ok: true, epoch: 5 });
+      expect(await screen.findByText("Pasted into browser.")).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("button", { name: "Paste" }));
+      expect(await screen.findByText("The browser did not answer.")).toBeTruthy();
+      expect(screen.getAllByText("Pasted into browser.")).toHaveLength(1);
+    } finally {
+      restoreClipboard();
+    }
+  });
+
+  it("keeps typed text in the box when the server does not accept it, so it can be sent again", async () => {
+    mockLiveStream();
+    // A failed send re-reads the session; control has not changed.
+    vi.spyOn(browserApi, "getSession").mockResolvedValue({
+      computerId: "cmp_1",
+      conversationId: "conv_type_1",
+      profile: "conversation",
+      mode: "human-control",
+      epoch: 5,
+      controller: { userId: "usr_1", name: "Alice", since: 1, private: true },
+      origin: "https://app.example",
+      url: "https://app.example/dashboard",
+      targetId: "tgt-9",
+      width: 1280,
+      height: 800,
+      updatedAt: 100,
+    });
+    const sendInputSpy = vi.spyOn(browserApi, "sendInput")
+      .mockRejectedValueOnce(new ApiError(502, "browser_unavailable", "The browser did not answer."))
+      .mockResolvedValueOnce({ ok: true, epoch: 5 });
+    renderControlledScreen("conv_type_1");
+    await waitForInputReady();
+
+    fireEvent.click(screen.getByRole("button", { name: "Type…" }));
+    const typeInput = screen.getByPlaceholderText(/Type or paste text/i) as HTMLInputElement;
+    fireEvent.change(typeInput, { target: { value: "order 1182" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send and press Enter" }));
+    expect(await screen.findByText("The browser did not answer.")).toBeTruthy();
+    expect(sendInputSpy.mock.calls[0]?.[1].events).toEqual([
+      { t: "text", s: "order 1182" },
+      { t: "key", code: "Enter", key: "Enter", down: true, mods: 0 },
+      { t: "key", code: "Enter", key: "Enter", down: false, mods: 0 },
+    ]);
+    expect(typeInput.value).toBe("order 1182");
+
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await vi.waitFor(() => expect(typeInput.value).toBe(""));
+    expect(sendInputSpy).toHaveBeenCalledTimes(2);
   });
 });

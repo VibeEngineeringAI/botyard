@@ -60,7 +60,9 @@ async function deliver(ctx: AppContext, work: Doc<Work>, person: string, remove:
   const sk = keys.inboxEntry(id);
   for (let attempt = 0; ; attempt++) {
     // Entry versions restart at one when a member leaves and rejoins. Fence
-    // those lifetimes with one persistent generation per inbox.
+    // those lifetimes with one persistent generation per inbox. Read it strictly
+    // before the entry: read the other way round, a leave and rejoin between the
+    // two reads would pass the check below with the old lifetime's entry.
     const generation = await ctx.docs.get(pk, keys.inboxMembership);
     const entry = await ctx.docs.get<Entry>(pk, sk);
     if ((entry?.data.revision ?? -1) >= revision) return;
@@ -100,54 +102,54 @@ function participantsChanged(previous: Participants | undefined, current: Partic
     || [...previous.memberIds].sort().join() !== [...current.memberIds].sort().join();
 }
 
-async function drainInbox(ctx: AppContext, id: string) {
-  let applied = false;
-  let membersChanged = false;
-  try {
-    for (;;) {
-      const [work] = (await ctx.docs.query<Work>(keys.workspace, { prefix: prefixFor(id), limit: 1 })).items;
-      if (!work) return;
-      const { current, previous } = work.data;
-      // Work written before `sameReaders` existed says nothing about it unless it carries both states.
-      if (!(work.data.sameReaders ?? !participantsChanged(previous, current))) membersChanged = true;
-      if (!current && previous?.kind === "run") {
-        await deleteTranscript(ctx, id);
-        await finishRunRetirement(ctx, id);
-      }
-      const load = (sourceId: string) => getConversation(ctx, sourceId);
-      const audience = current ? await readers(current, load) : [];
-      const old = previous ? await readers(previous, load) : [];
-      // A bot DM keeps its immutable source owner's id. Even if the source is
-      // already gone, remove the entry that owner (or the service) used to have.
-      const dm = previous?.kind === "bot-dm" ? previous : current?.kind === "bot-dm" ? current : undefined;
-      if (dm) old.push(dm.ownerId ?? SERVICE_VIEWER.userId);
-      const removed = [...new Set(old)].filter(person => !audience.includes(person));
-      const results = await Promise.allSettled([...audience.map(person => deliver(ctx, work, person, false)),
-        ...removed.map(person => deliver(ctx, work, person, true))]);
-      for (const result of results) if (result.status === "rejected") throw result.reason;
-      const messageId = work.data.messageId;
-      if (messageId) {
-        // An ID belongs to one transcript row for life. Clear its pending flag
-        // before releasing the workspace receipt so a replay cannot reclaim it.
-        const pk = keys.messages(id);
-        try {
-          await ctx.docs.delete(pk, keys.inboxPending(messageId), { condition: "exists" });
-        } catch (error) {
-          if (!(error instanceof ConditionFailedError)) throw error;
-        }
-      }
+/** What a run of `drainInbox` passes did, announced once when they are done (`flushInbox`). */
+interface Drained { applied: boolean; membersChanged: boolean }
+
+async function drainInbox(ctx: AppContext, id: string, drained: Drained) {
+  for (let more = true; more;) {
+    // Two at a time: the second says whether to look again, so the last pass does not end on an empty read.
+    // Work committed after this read schedules its own delivery (`flushInbox` runs the drain again).
+    const { items } = await ctx.docs.query<Work>(keys.workspace, { prefix: prefixFor(id), limit: 2 });
+    const work = items[0];
+    if (!work) return;
+    more = items.length > 1;
+    const { current, previous } = work.data;
+    // Work written before `sameReaders` existed says nothing about it unless it carries both states.
+    if (!(work.data.sameReaders ?? !participantsChanged(previous, current))) drained.membersChanged = true;
+    if (!current && previous?.kind === "run") {
+      await deleteTranscript(ctx, id);
+      await finishRunRetirement(ctx, id);
+    }
+    const load = (sourceId: string) => getConversation(ctx, sourceId);
+    const audience = current ? await readers(current, load) : [];
+    const old = previous ? await readers(previous, load) : [];
+    // A bot DM keeps its immutable source owner's id. Even if the source is
+    // already gone, remove the entry that owner (or the service) used to have.
+    const dm = previous?.kind === "bot-dm" ? previous : current?.kind === "bot-dm" ? current : undefined;
+    if (dm) old.push(dm.ownerId ?? SERVICE_VIEWER.userId);
+    const removed = [...new Set(old)].filter(person => !audience.includes(person));
+    const results = await Promise.allSettled([...audience.map(person => deliver(ctx, work, person, false)),
+      ...removed.map(person => deliver(ctx, work, person, true))]);
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+    const messageId = work.data.messageId;
+    if (messageId) {
+      // An ID belongs to one transcript row for life. Clear its pending flag
+      // before releasing the workspace receipt so a replay cannot reclaim it.
+      const pk = keys.messages(id);
       try {
-        const ops: TransactOp[] = [{ type: "delete", sk: work.sk, condition: { version: work.version } }];
-        if (messageId) ops.push({ type: "delete", sk: keys.inboxCounting(id, messageId), condition: "exists" });
-        await ctx.docs.transact(keys.workspace, ops);
-        applied = true;
+        await ctx.docs.delete(pk, keys.inboxPending(messageId), { condition: "exists" });
       } catch (error) {
         if (!(error instanceof ConditionFailedError)) throw error;
       }
     }
-  } finally {
-    // Only activity: live-event filters need not check who may see it again.
-    if (applied) ctx.events.publish({ type: "conversation.changed", conversationId: id, ...(membersChanged ? {} : { messageOnly: true as const }) });
+    try {
+      const ops: TransactOp[] = [{ type: "delete", sk: work.sk, condition: { version: work.version } }];
+      if (messageId) ops.push({ type: "delete", sk: keys.inboxCounting(id, messageId), condition: "exists" });
+      await ctx.docs.transact(keys.workspace, ops);
+      drained.applied = true;
+    } catch (error) {
+      if (!(error instanceof ConditionFailedError)) throw error;
+    }
   }
 }
 
@@ -165,17 +167,20 @@ export function flushInbox(ctx: AppContext, id: string): Promise<void> {
   const delivery = { again: false, done: Promise.resolve() };
   active.set(id, delivery);
   delivery.done = (async () => {
+    const drained: Drained = { applied: false, membersChanged: false };
     try {
       do {
         delivery.again = false;
         try {
-          await drainInbox(ctx, id);
+          await drainInbox(ctx, id, drained);
         } catch (error) {
           if (!delivery.again) throw error;
           ctx.log("chat", "Retrying inbox delivery.", { conversationId: id, error: String(error) });
         }
       } while (delivery.again);
     } finally {
+      // Once for every pass of this delivery. Only activity: live-event filters need not check who may see it again.
+      if (drained.applied) ctx.events.publish({ type: "conversation.changed", conversationId: id, ...(drained.membersChanged ? {} : { messageOnly: true as const }) });
       active.delete(id);
     }
   })();

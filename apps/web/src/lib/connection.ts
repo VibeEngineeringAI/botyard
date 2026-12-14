@@ -16,8 +16,17 @@ const SESSION_KEY = "botyard.sessionToken";
 /** The old per-device "API token" setting, replaced by sign-in. Removed when seen. */
 const LEGACY_TOKEN_KEY = "botyard.apiToken";
 
+// Read on every request and on renders that build a URL. Checking the stored address parses it, so the
+// answer is kept for as long as the stored value is unchanged (whoever changes it: this tab, another, a test).
+let cachedBaseUrl: { stored: string | null; url: string } | undefined;
+
 export function getApiBaseUrl(): string {
   const stored = readLocal(BASE_KEY);
+  if (cachedBaseUrl?.stored !== stored) cachedBaseUrl = { stored, url: resolveApiBaseUrl(stored) };
+  return cachedBaseUrl.url;
+}
+
+function resolveApiBaseUrl(stored: string | null): string {
   // A value saved before addresses were checked (or edited by hand) is ignored rather than trusted with the token.
   const override = stored && "url" in checkApiBaseUrl(stored) ? stored : null;
   const fromEnv = import.meta.env.VITE_API_URL as string | undefined;

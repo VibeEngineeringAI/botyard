@@ -1,9 +1,10 @@
 import type { UIMessage } from "ai";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ModelRef } from "@botyard/core";
-import { promptJson } from "./attachmentCost.ts";
+import { promptChars, promptJson } from "./attachmentCost.ts";
 import { fitHistory, textFileAsText } from "./prompt.ts";
-import { estimateTokens, type LanguageModelV4 } from "./router.ts";
+import { estimateTokens, promptTokens, type LanguageModelV4 } from "./router.ts";
+import { forEachSeed, pickInt, pickOne, simulationParams } from "../../lib/seeded.ts";
 import { messagePreview } from "./store.ts";
 import { readChunks, scripted, startHarness, streamedText, type Harness } from "./test-helpers.ts";
 
@@ -152,5 +153,31 @@ describe("attachments in compaction", () => {
   it("counts a model's own reasoning image like any other image", () => {
     const part = { type: "reasoning-file", mediaType: "image/png", data: { type: "data", data: "A".repeat(140_000) } };
     expect(estimateTokens(promptJson([part]))).toBeLessThan(1_600);
+  });
+});
+
+const COST = "BOTYARD_CHAT_PROMPT_COST";
+const costParams = simulationParams(COST, { runs: 40, steps: 6 });
+
+describe("counting attachments without building filler", () => {
+  it("gives the same length, and the same tokens to within rounding, as the JSON with filler, for random prompts", async () => {
+    await forEachSeed(COST, costParams, (_seed, random) => {
+      const b64 = (n: number) => "QUJD".repeat(n);
+      const part = (): unknown => pickOne(random, [
+        () => ({ type: "text", text: "hello  world\n".repeat(1 + pickInt(random, 4)) }),
+        () => ({ type: "file", mediaType: pickOne(random, ["image/png", "text/plain", "application/pdf", ""]), url: `data:x;base64,${b64(1 + pickInt(random, 3000))}` }),
+        () => ({ type: "file", mediaType: "image/jpeg", url: "https://example.test/a.jpg" }),
+        () => ({ type: "image-data", data: b64(1 + pickInt(random, 500)) }),
+        () => ({ type: "file-data", mediaType: "text/csv", data: new Uint8Array(1 + pickInt(random, 900)) }),
+        () => ({ type: "media", mediaType: "image/webp", data: { type: "data", data: b64(10) } }),
+        () => ({ kind: "browser-observation", shot: { id: "s1", mediaType: "image/jpeg" }, note: "seen" }),
+        () => ({ type: "tool-result", output: { type: "content", value: [{ type: "image-data", data: b64(40) }] } }),
+      ])();
+      const prompt = Array.from({ length: costParams.steps }, () => ({ role: pickOne(random, ["user", "assistant"]), content: Array.from({ length: 1 + pickInt(random, 4) }, part) }));
+      // Whitespace counts in fractions, and adding the attachments last instead of in place can move the
+      // floating-point sum across a whole number: at most one token either way.
+      expect(Math.abs(promptTokens(prompt) - estimateTokens(promptJson(prompt)))).toBeLessThanOrEqual(1);
+      expect(promptChars(prompt)).toBe(promptJson(prompt).length);
+    });
   });
 });

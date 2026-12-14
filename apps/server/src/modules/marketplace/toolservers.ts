@@ -7,7 +7,7 @@
  *
  * The URL is checked when a registry is read and when an item is installed; the
  * addresses its name resolves to are checked again each time it is handed to a
- * bot (results kept for a few seconds). Every request to a remote tool server
+ * bot (results kept for 30 seconds, as long as a lookup is). Every request to a remote tool server
  * goes through `toolServerFetch`, which resolves the name once, checks the
  * address and connects to exactly that address, so a name that changes its
  * answer between the check and the connection gets nowhere.
@@ -253,11 +253,27 @@ export interface McpClientTarget {
   scope?: string;
 }
 
+/** A server's tools as last listed, kept for servers that are only started when a tool is called (stdio). */
+export interface CachedToolList {
+  /** The tool definitions, without `execute`: a call goes to a client started for it. */
+  readonly tools: ToolSet;
+  /** Each tool's binding payload (see `toolBindingPayload` in the chat module), which a newly started server must match. */
+  readonly payloads: ReadonlyMap<string, string>;
+}
+
 export interface McpClientCacheOptions {
-  /** How long a cached client and tool catalog remain reusable. Default: 60_000 (60s). */
+  /** How long a cached client, tool list or failure stays after its last use. Default: 10 minutes. */
   ttlMs?: number;
-  /** Maximum cached clients before LRU eviction. Default: 64. */
+  /** How long one client is reused at most, however busy, so a server's changed tools are seen. Default: 1 hour. */
+  maxAgeMs?: number;
+  /** How long a server whose connection failed is left alone before the next try; doubles per failure. Default: 15 s. */
+  backoffMs?: number;
+  /** The longest wait between tries. Default: 5 minutes. */
+  maxBackoffMs?: number;
+  /** Maximum cached clients (and, separately, tool lists) before LRU eviction. Default: 64 clients, 256 tool lists. */
   maxEntries?: number;
+  /** How often idle entries are closed in the background; 0 turns it off. Default: 60 s. */
+  pruneIntervalMs?: number;
   /** Clock source. Default: Date.now. */
   now?: () => number;
   /** Optional event bus; invalidates entries on `install.changed`. */
@@ -273,22 +289,57 @@ export interface McpClientLease<TClient extends CachedMcpClient = CachedMcpClien
   readonly client: TClient;
   readonly tools: ToolSet;
   release(): Promise<void>;
+  /** Drops the client from the cache and gives this lease back. */
   invalidate(): Promise<void>;
+  /** Stops later turns from getting this client (its session failed); it closes once every holder gives it back. */
+  evict(): void;
+}
+
+/** Thrown by `acquire` while a server that failed to connect is left alone. */
+export class McpServerBackingOff extends Error {
+  readonly retryAt: number;
+  constructor(retryAt: number) {
+    super("The tool server failed to connect recently and is not tried again yet.");
+    this.retryAt = retryAt;
+  }
 }
 
 interface CacheEntry<TClient extends CachedMcpClient> {
   readonly key: string;
   readonly itemId: string | undefined;
   readonly createdAt: number;
+  lastUsed: number;
   ready: Promise<{ client: TClient; tools: ToolSet }>;
   client?: TClient;
   inUse: number;
   evicted: boolean;
+  /** Connected and listed its tools. */
+  connected: boolean;
+  /** Dropped by an install change: what its connection shows is not about the server as installed now. */
+  stale: boolean;
   closePromise?: Promise<void>;
 }
 
-const DEFAULT_MCP_CACHE_TTL_MS = 60_000;
+interface Failure {
+  readonly itemId: string | undefined;
+  readonly delayMs: number;
+  readonly retryAt: number;
+  readonly note: string | undefined;
+}
+
+interface ListEntry {
+  readonly itemId: string;
+  readonly list: CachedToolList;
+  lastUsed: number;
+}
+
+const DEFAULT_MCP_CACHE_TTL_MS = 10 * 60_000;
+const DEFAULT_MCP_CACHE_MAX_AGE_MS = 60 * 60_000;
+const DEFAULT_MCP_BACKOFF_MS = 15_000;
+const DEFAULT_MCP_MAX_BACKOFF_MS = 5 * 60_000;
 const DEFAULT_MCP_CACHE_MAX_ENTRIES = 64;
+const DEFAULT_MCP_MAX_TOOL_LISTS = 256;
+const DEFAULT_MCP_PRUNE_INTERVAL_MS = 60_000;
 
 /** Deterministic credential-scoped cache key; hashes URL and sorted headers so secrets never appear in keys. */
 export function mcpCacheKey(url: string, headers: Record<string, string>, scope = ""): string {
@@ -297,23 +348,41 @@ export function mcpCacheKey(url: string, headers: Record<string, string>, scope 
 }
 
 /**
- * Lightweight credential-scoped cache for remote HTTP MCP clients and their
- * discovered tools. Entries are keyed by a SHA-256 hash of `(scope, url, headers)`,
- * bounded by TTL and LRU capacity, invalidated on `install.changed`, and closed
- * cleanly when evicted (once idle) or on shutdown.
+ * The process's MCP connection state, shared by every turn:
+ *
+ * - remote (HTTP) clients and their tool lists, keyed by a SHA-256 hash of `(scope, url, headers)` so
+ *   different credentials or bots never share a client (or its mcp-session-id);
+ * - the tool lists of servers that are started only when a tool is called (stdio), by a key the caller builds;
+ * - failed connections, so an unreachable server is tried again only after a backoff (15 s doubling to 5 min)
+ *   instead of stalling every turn.
+ *
+ * Entries expire after `ttlMs` without use (and clients after `maxAgeMs` in any case), are bounded by LRU
+ * capacity, and are dropped for an item on `install.changed`, or all together when `observeRevision` sees
+ * the marketplace revision move (an install changed in another process). Clients are closed once idle.
  */
 export class McpClientCache<TClient extends CachedMcpClient = CachedMcpClient> {
   private readonly ttlMs: number;
+  private readonly maxAgeMs: number;
+  private readonly backoffMs: number;
+  private readonly maxBackoffMs: number;
   private readonly maxEntries: number;
   private readonly now: () => number;
   private readonly onCloseError: ((error: unknown) => void) | undefined;
   private readonly entries = new Map<string, CacheEntry<TClient>>();
   private readonly tracked = new Set<CacheEntry<TClient>>();
+  private readonly failures = new Map<string, Failure>();
+  private readonly lists = new Map<string, ListEntry>();
   private readonly unsubscribe: (() => void) | undefined;
+  private readonly pruneTimer: ReturnType<typeof setInterval> | undefined;
+  private revision: string | undefined;
+  private invalidations = 0;
   private closed = false;
 
   constructor(options: McpClientCacheOptions = {}) {
     this.ttlMs = options.ttlMs ?? DEFAULT_MCP_CACHE_TTL_MS;
+    this.maxAgeMs = options.maxAgeMs ?? DEFAULT_MCP_CACHE_MAX_AGE_MS;
+    this.backoffMs = options.backoffMs ?? DEFAULT_MCP_BACKOFF_MS;
+    this.maxBackoffMs = Math.max(this.backoffMs, options.maxBackoffMs ?? DEFAULT_MCP_MAX_BACKOFF_MS);
     this.maxEntries = options.maxEntries ?? DEFAULT_MCP_CACHE_MAX_ENTRIES;
     this.now = options.now ?? Date.now;
     this.onCloseError = options.onCloseError;
@@ -322,11 +391,35 @@ export class McpClientCache<TClient extends CachedMcpClient = CachedMcpClient> {
         if (event.type === "install.changed") void this.invalidate(event.itemId);
       });
     }
+    const pruneMs = options.pruneIntervalMs ?? DEFAULT_MCP_PRUNE_INTERVAL_MS;
+    if (pruneMs > 0) {
+      this.pruneTimer = setInterval(() => void this.prune(), pruneMs);
+      this.pruneTimer.unref?.();
+    }
     options.onShutdown?.(() => this.close());
   }
 
   get size(): number {
     return this.entries.size;
+  }
+
+  /**
+   * Changes whenever entries are invalidated. Read it before listing a server's tools and pass it to
+   * `rememberTools`/`recordFailure`, so a result an install change overtook is not kept.
+   */
+  get epoch(): number {
+    return this.invalidations;
+  }
+
+  /**
+   * Tells the cache the marketplace revision a turn read. When it differs from the last one seen, an install
+   * changed somewhere: every client, tool list and failure is dropped, so nothing listed before it is used.
+   */
+  observeRevision(revision: string): void {
+    if (this.closed) return;
+    const previous = this.revision;
+    this.revision = revision;
+    if (previous !== undefined && previous !== revision) void this.invalidate();
   }
 
   async acquire(
@@ -340,7 +433,7 @@ export class McpClientCache<TClient extends CachedMcpClient = CachedMcpClient> {
     const now = this.now();
     let entry = this.entries.get(key);
     if (entry) {
-      if (entry.evicted || now - entry.createdAt >= this.ttlMs) {
+      if (entry.evicted || this.expired(entry, now)) {
         void this.evictEntry(entry);
         entry = undefined;
       } else {
@@ -350,6 +443,8 @@ export class McpClientCache<TClient extends CachedMcpClient = CachedMcpClient> {
       }
     }
     if (!entry) {
+      const failure = this.currentFailure(key, now);
+      if (failure) throw new McpServerBackingOff(failure.retryAt);
       while (this.entries.size >= this.maxEntries) {
         const oldest = this.entries.values().next().value;
         if (!oldest) break;
@@ -361,6 +456,7 @@ export class McpClientCache<TClient extends CachedMcpClient = CachedMcpClient> {
     }
 
     entry.inUse++;
+    entry.lastUsed = now;
     let onAbort: (() => void) | undefined;
     try {
       const resolved = signal
@@ -382,6 +478,7 @@ export class McpClientCache<TClient extends CachedMcpClient = CachedMcpClient> {
         if (released) return;
         released = true;
         currentEntry.inUse--;
+        currentEntry.lastUsed = this.now();
         if (currentEntry.evicted && currentEntry.inUse <= 0) {
           await this.closeEntry(currentEntry);
         }
@@ -390,7 +487,8 @@ export class McpClientCache<TClient extends CachedMcpClient = CachedMcpClient> {
         await this.evictEntry(currentEntry);
         await release();
       };
-      return { key, client: resolved.client, tools: resolved.tools, release, invalidate };
+      const evict = () => void this.evictEntry(currentEntry);
+      return { key, client: resolved.client, tools: resolved.tools, release, invalidate, evict };
     } catch (error) {
       entry.inUse--;
       if (entry.evicted && entry.inUse <= 0) {
@@ -402,23 +500,78 @@ export class McpClientCache<TClient extends CachedMcpClient = CachedMcpClient> {
     }
   }
 
-  /** Invalidates cached entries for `itemId` (or all entries when omitted). */
+  /** The tool list remembered under `key`, if it has not expired. */
+  listedTools(key: string): CachedToolList | undefined {
+    const entry = this.lists.get(key);
+    if (!entry) return undefined;
+    const now = this.now();
+    if (now - entry.lastUsed >= this.ttlMs) {
+      this.lists.delete(key);
+      return undefined;
+    }
+    entry.lastUsed = now;
+    this.lists.delete(key);
+    this.lists.set(key, entry);
+    return entry.list;
+  }
+
+  rememberTools(key: string, itemId: string, list: CachedToolList, epoch?: number): void {
+    if (this.closed || (epoch !== undefined && epoch !== this.invalidations)) return;
+    this.lists.delete(key);
+    while (this.lists.size >= DEFAULT_MCP_MAX_TOOL_LISTS) this.lists.delete(this.lists.keys().next().value!);
+    this.lists.set(key, { itemId, list, lastUsed: this.now() });
+  }
+
+  forgetTools(key: string): void {
+    this.lists.delete(key);
+  }
+
+  /** While the server under `key` is backing off after a failure: when it may be tried again, and the note recorded with the failure. */
+  backingOff(key: string): { retryAt: number; note: string | undefined } | null {
+    const failure = this.currentFailure(key, this.now());
+    return failure ? { retryAt: failure.retryAt, note: failure.note } : null;
+  }
+
+  /** Records that the server under `key` could not be reached: it is left alone for a while, longer after each failure in a row. */
+  recordFailure(key: string, itemId: string | undefined, note?: string, epoch?: number): void {
+    if (this.closed || (epoch !== undefined && epoch !== this.invalidations)) return;
+    const now = this.now();
+    const previous = this.failures.get(key);
+    // A failure long after the previous one's wait ended starts the doubling over.
+    const continued = previous && now - previous.retryAt < this.maxBackoffMs;
+    const delayMs = continued ? Math.min(previous.delayMs * 2, this.maxBackoffMs) : this.backoffMs;
+    this.failures.delete(key);
+    this.failures.set(key, { itemId, delayMs, retryAt: now + delayMs, note });
+  }
+
+  recordSuccess(key: string): void {
+    this.failures.delete(key);
+  }
+
+  /** Invalidates cached clients, tool lists and failures for `itemId` (or all of them when omitted). */
   async invalidate(itemId?: string): Promise<void> {
+    this.invalidations++;
+    const matches = (entryItem: string | undefined) => itemId === undefined || entryItem === undefined || entryItem === itemId;
+    for (const [key, failure] of [...this.failures]) if (matches(failure.itemId)) this.failures.delete(key);
+    for (const [key, list] of [...this.lists]) if (matches(list.itemId)) this.lists.delete(key);
     const pending: Promise<void>[] = [];
     for (const entry of [...this.entries.values()]) {
-      if (itemId === undefined || entry.itemId === undefined || entry.itemId === itemId) {
+      if (matches(entry.itemId)) {
+        entry.stale = true;
         pending.push(this.evictEntry(entry));
       }
     }
     await Promise.all(pending);
   }
 
-  /** Evicts any entries past their TTL. */
+  /** Evicts idle or too old clients, and forgets expired tool lists and failures. */
   async prune(): Promise<void> {
     const now = this.now();
+    for (const [key, list] of [...this.lists]) if (now - list.lastUsed >= this.ttlMs) this.lists.delete(key);
+    for (const [key, failure] of [...this.failures]) if (now - failure.retryAt >= this.maxBackoffMs) this.failures.delete(key);
     const pending: Promise<void>[] = [];
     for (const entry of [...this.entries.values()]) {
-      if (now - entry.createdAt >= this.ttlMs) pending.push(this.evictEntry(entry));
+      if (this.expired(entry, now)) pending.push(this.evictEntry(entry));
     }
     await Promise.all(pending);
   }
@@ -427,10 +580,24 @@ export class McpClientCache<TClient extends CachedMcpClient = CachedMcpClient> {
   async close(): Promise<void> {
     this.closed = true;
     this.unsubscribe?.();
+    if (this.pruneTimer) clearInterval(this.pruneTimer);
     const all = [...this.tracked];
     this.entries.clear();
+    this.lists.clear();
+    this.failures.clear();
     for (const entry of all) entry.evicted = true;
     await Promise.all(all.map((entry) => this.closeEntry(entry, true)));
+  }
+
+  private expired(entry: CacheEntry<TClient>, now: number): boolean {
+    if (now - entry.createdAt >= this.maxAgeMs) return true;
+    // A connection under way is bounded by its own deadline, not by idleness.
+    return entry.connected && entry.inUse <= 0 && now - entry.lastUsed >= this.ttlMs;
+  }
+
+  private currentFailure(key: string, now: number): Failure | undefined {
+    const failure = this.failures.get(key);
+    return failure && now < failure.retryAt ? failure : undefined;
   }
 
   private createEntry(
@@ -443,8 +610,11 @@ export class McpClientCache<TClient extends CachedMcpClient = CachedMcpClient> {
       key,
       itemId,
       createdAt,
+      lastUsed: createdAt,
       inUse: 0,
       evicted: false,
+      connected: false,
+      stale: false,
       ready: undefined as unknown as Promise<{ client: TClient; tools: ToolSet }>,
     };
     entry.ready = (async () => {
@@ -453,8 +623,13 @@ export class McpClientCache<TClient extends CachedMcpClient = CachedMcpClient> {
         client = await connect();
         entry.client = client;
         const tools = await client.tools();
+        entry.connected = true;
+        entry.lastUsed = this.now();
+        if (!entry.stale) this.recordSuccess(key);
         return { client, tools };
       } catch (error) {
+        // A connection an install change overtook says nothing about the server as it is installed now.
+        if (!entry.stale) this.recordFailure(key, itemId);
         entry.evicted = true;
         if (this.entries.get(key) === entry) this.entries.delete(key);
         this.tracked.delete(entry);

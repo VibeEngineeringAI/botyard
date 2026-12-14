@@ -440,6 +440,8 @@ export function browserTools(options: BrowserToolsOptions): ToolSet {
       && screenshotsUsed < maxScreenshotsPerTurn
       && (obs.text.trim().length < 40 || (req.kind === "act" && prevText !== undefined && obs.text === prevText));
 
+    // The driver answers this observe from the action's own AX capture when the page has not changed since, so
+    // the fallback costs one screenshot, not a second accessibility-tree read.
     if (needsFallbackShot && !screens?.isHumanControlled(computerId, conversationId)) {
       const fallback = await lease.withComputer(async (computer) => {
         if (!computer.browser) return null;

@@ -14,19 +14,29 @@ export const ImageInsideLink = createContext(false);
  * own server (see lib/remoteMedia.ts); otherwise a link naming the host, which
  * the person must click to open. Nothing is fetched until then.
  */
-export function SafeImage({ src, alt, className }: { src: unknown; alt?: string; className?: string }) {
+export function SafeImage({ src, alt, className, width, height }: {
+  src: unknown;
+  alt?: string;
+  className?: string;
+  /** The picture's size in pixels, when known, so its space is kept before it loads. */
+  width?: number;
+  height?: number;
+}) {
   const actions = useContext(ChatImageActions);
   const insideLink = useContext(ImageInsideLink);
   const [open, setOpen] = useState(false);
   const label = alt?.trim() || "Image";
   const inline = inlineImageSrc(src);
-  if (inline && insideLink) return <img src={inline} alt={alt ?? "Image"} referrerPolicy="no-referrer" className={className} />;
+  const size = width && height && width > 0 && height > 0 ? { width, height } : undefined;
+  // Long chats carry many pictures: decode only those near the screen, off the main thread.
+  const shown = inline && <img src={inline} alt={alt ?? "Image"} referrerPolicy="no-referrer" loading="lazy" decoding="async" {...size} className={className} />;
+  if (inline && insideLink) return shown;
   if (inline) return (
     <span className="group/image inline-flex max-w-full flex-col items-start gap-1">
       <button type="button" aria-haspopup="dialog" aria-label={`Enlarge ${label}`}
         className="inline-block max-w-full cursor-zoom-in self-start rounded-panel align-middle"
         onClick={() => setOpen(true)}>
-        <img src={inline} alt={alt ?? "Image"} referrerPolicy="no-referrer" className={className} />
+        {shown}
       </button>
       {actions && <ImageActions src={inline} name={alt} />}
       {open && <MediaViewer title={label} onClose={() => setOpen(false)}>

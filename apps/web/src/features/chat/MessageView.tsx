@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { Children, isValidElement, memo, useState, type ReactNode } from "react";
+import { Children, isValidElement, memo, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { Streamdown, defaultComponents, type Components, type LinkSafetyConfig } from "streamdown";
 import type { Bot, Conversation } from "@botyard/core";
 import { LocalTime } from "../../lib/LocalTime.tsx";
@@ -250,7 +250,11 @@ function BotMessage({ message, bot, bots, conversationId, computerName, streamin
   const at = message.metadata?.createdAt;
   const origin = message.parts.find((part) => part.type === "data-botyard-stream-row");
   const detailRow = origin && "data" in origin && typeof origin.data === "string" ? origin.data : message.id;
-  const ctx: ToolContext = { bot, computerName, bots, conversationId, ...(approvalsBlocked ? { approvalsBlocked } : {}) };
+  // One object while these stay the same, so finished parts of a streaming answer skip their redraw.
+  const ctx = useMemo<ToolContext>(
+    () => ({ bot, computerName, bots, conversationId, ...(approvalsBlocked ? { approvalsBlocked } : {}) }),
+    [bot, computerName, bots, conversationId, approvalsBlocked],
+  );
   const lastIndex = message.parts.length - 1;
   const lastPart = message.parts[lastIndex];
   const hideActivity = useHideBotActivity();
@@ -490,31 +494,65 @@ const markdownComponents: Components = {
 /** Pinned explicitly so Streamdown's link safety confirmation cannot silently disable on a future upgrade. */
 const markdownLinkSafety: LinkSafetyConfig = { enabled: true };
 
-function PartView({
-  part,
-  ctx,
-  botName,
-  streaming,
-  onApproval,
-  awaitingApproval,
-}: {
+interface PartViewProps {
   part: ChatPart;
   ctx: ToolContext;
   botName: string;
   streaming: boolean;
   onApproval?: (view: ToolView, approved: boolean) => Promise<void>;
   awaitingApproval?: Conversation["awaitingApproval"];
-}) {
+}
+
+/** Same fields with the same values. */
+function sameFields(a: object, b: object): boolean {
+  if (a === b) return true;
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  return keys.every((k) => Object.hasOwn(b, k) && Object.is((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]));
+}
+
+/**
+ * One part of an answer. While an answer streams only the part that is growing redraws: a finished
+ * tool call is not formatted again for every chunk. The chat stream hands over a shallow copy of every
+ * part on each chunk, so parts are compared field by field, against a copy taken when this last drew:
+ * the stream also changes its newest part in place, which would make the previous props look current.
+ * Handing React the same element as last time is what skips the redraw.
+ */
+function PartView(props: PartViewProps) {
+  const last = useRef<{ part: ChatPart; props: PartViewProps; element: ReactElement } | null>(null);
+  const was = last.current;
+  if (
+    was && sameFields(was.part, props.part) && sameFields(was.props.ctx, props.ctx) && was.props.botName === props.botName
+    && was.props.streaming === props.streaming && was.props.onApproval === props.onApproval && was.props.awaitingApproval === props.awaitingApproval
+  ) return was.element;
+  const element = <PartContent {...props} />;
+  last.current = { part: { ...props.part }, props, element };
+  return element;
+}
+
+/**
+ * An answer's text. While it streams, Streamdown parses it block by block and redraws only the block
+ * that grows. A part that streamed here stays in that mode when it finishes: switching to `static`
+ * would parse the whole document again at once (a visible freeze on a long answer) to draw the same
+ * thing. Incomplete markdown is repaired only while streaming, as `static` does not repair it either.
+ */
+function MarkdownText({ text, streaming }: { text: string; streaming: boolean }) {
+  const streamed = useRef(streaming);
+  if (streaming) streamed.current = true;
+  return (
+    <div className="md">
+      <Streamdown components={markdownComponents} mode={streamed.current ? "streaming" : "static"} isAnimating={streaming} parseIncompleteMarkdown={streaming} controls={false} lineNumbers={false} linkSafety={markdownLinkSafety}>
+        {text}
+      </Streamdown>
+    </div>
+  );
+}
+
+function PartContent({ part, ctx, botName, streaming, onApproval, awaitingApproval }: PartViewProps) {
   switch (part.type) {
     case "text":
       if (!part.text) return null;
-      return (
-        <div className="md">
-          <Streamdown components={markdownComponents} mode={streaming ? "streaming" : "static"} isAnimating={streaming} controls={false} lineNumbers={false} linkSafety={markdownLinkSafety}>
-            {part.text}
-          </Streamdown>
-        </div>
-      );
+      return <MarkdownText text={part.text} streaming={streaming} />;
     case "reasoning":
       return <Reasoning text={part.text} streaming={streaming || part.state === "streaming"} />;
     case "file":

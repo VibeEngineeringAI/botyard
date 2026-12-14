@@ -3,7 +3,7 @@ import { rename, rm, stat, statfs } from "node:fs/promises";
 import type { KernelHandle } from "unkernel/node";
 import { basePackages, chromiumInstalledSha256 } from "./alpine-build-inputs.ts";
 import { copyImage, DiskError, MiB } from "./disk.ts";
-import { deadline } from "./provider.ts";
+import { deadline } from "./guest-values.ts";
 
 const marker = "/data/distros/alpine/.botyard-chromium-v1";
 const lower = "/run/kw-lower/kw/distro";

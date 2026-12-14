@@ -12,7 +12,7 @@
 import type { PublicUser } from "@botyard/core";
 import { mayManage } from "@botyard/core/rules";
 import { Navigate } from "@tanstack/react-router";
-import { createContext, useContext, useLayoutEffect, type ReactNode } from "react";
+import { createContext, useContext, useLayoutEffect, useMemo, type ReactNode } from "react";
 import { setTimeFormat } from "./time.ts";
 
 export interface ViewerState {
@@ -34,11 +34,15 @@ export function ViewerProvider({ user, children }: { user: PublicUser; children:
   // Before paint, so a 24-hour preference never flashes 12-hour times. Signing out leaves the last
   // person's choice until the next sign-in, which only the sign-in screens (no times) would see.
   useLayoutEffect(() => setTimeFormat(timeFormat), [timeFormat]);
-  const value: ViewerState = {
-    user,
-    isAdmin: user.role === "admin",
-    mayManage: (createdBy) => mayManage({ userId: user.id, role: user.role }, createdBy),
-  };
+  // One object per signed-in user, so a re-render of the gate does not redraw every useViewer() reader.
+  const value = useMemo<ViewerState>(
+    () => ({
+      user,
+      isAdmin: user.role === "admin",
+      mayManage: (createdBy) => mayManage({ userId: user.id, role: user.role }, createdBy),
+    }),
+    [user],
+  );
   return <ViewerContext.Provider value={value}>{children}</ViewerContext.Provider>;
 }
 

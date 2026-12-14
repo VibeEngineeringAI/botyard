@@ -7,10 +7,10 @@ import { CoordinatorError, type BrowserAction, type BrowserFence, type BrowserIn
 import { BrowserDriverError } from "./browser.ts";
 import { injectTraceHeaders } from "../../lib/telemetry.ts";
 import type { PreparedDisk } from "./disk.ts";
-import { snapshotEncoding } from "./snapshot.ts";
+import { isSnapshotEncoding, legacySnapshotEncoding } from "./snapshot.ts";
 import {
   DEFAULT_DETACH_GRACE_MS, MAX_DETACH_GRACE_MS, ExportError, ImportError, SpawnError,
-  guestFileLimit, type ComputerProvider, type DiscoveryResult, type Guest, type GuestBrowser, type GuestStats, type RunnerDiskInfo, type RunningGuestInfo,
+  guestFileLimit, type ComputerProvider, type DiscoveryResult, type Guest, type GuestBrowser, type GuestStats, type MemoryExport, type MemoryImport, type RestoreMemoryOptions, type RunnerDiskInfo, type RunningGuestInfo,
   type SnapshotExport, type SnapshotImport,
 } from "./provider.ts";
 import { decodeScreenFrames } from "./screen-hub.ts";
@@ -131,7 +131,7 @@ const replacedMessage = "The computer is now run by another server process.";
 const incarnationReplacedMessage = "Guest incarnation was replaced on runner.";
 const isGone = (error: unknown) => error instanceof RunnerError && error.status === 404;
 /** The runner runs another incarnation of the guest, or one another owner session claimed since. */
-const isReplaced = (error: unknown) => error instanceof RunnerError && error.status === 409;
+const isReplaced = (error: unknown) => error instanceof RunnerError && error.status === 409 && error.code !== "suspending";
 
 /** The runner's answer about a computer's disk, checked so a malformed answer is never read as a clean disk. */
 function diskInfo(value: unknown): RunnerDiskInfo {
@@ -390,8 +390,9 @@ export class RemoteComputerProvider implements ComputerProvider {
       if (stream && !stream.locked) await stream.cancel().catch(() => {});
     };
     if (!stream) throw new Error("The computer runner sent no snapshot.");
-    const encoding = response.headers.get("x-botyard-encoding");
-    if (encoding !== null && encoding !== snapshotEncoding) {
+    // Runners from before the header was sent always packed the legacy encoding.
+    const encoding = response.headers.get("x-botyard-encoding") ?? legacySnapshotEncoding;
+    if (encoding === "raw" || !isSnapshotEncoding(encoding)) {
       await close();
       throw new Error(`The computer runner sent a snapshot in an unknown encoding (${encoding}).`);
     }
@@ -404,7 +405,7 @@ export class RemoteComputerProvider implements ComputerProvider {
     }
     const storedBytes = length === null ? undefined : Number(length);
     return {
-      stream, bytes,
+      stream, bytes, encoding,
       ...(sha256 ? { sha256: sha256.toLowerCase() } : {}),
       ...(storedBytes !== undefined && Number.isSafeInteger(storedBytes) ? { storedBytes } : {}),
       close,
@@ -430,6 +431,8 @@ export class RemoteComputerProvider implements ComputerProvider {
         ...(snapshot.sha256 ? { "x-botyard-sha256": snapshot.sha256 } : {}),
         // Which bytes the checksum covers: the stored (compressed) object, or the image of snapshots from before that was recorded.
         ...(snapshot.checksumOf ? { "x-botyard-checksum-of": snapshot.checksumOf } : {}),
+        ...(snapshot.diskUid ? { "x-botyard-disk-uid": snapshot.diskUid } : {}),
+        ...(snapshot.diskGen !== undefined ? { "x-botyard-disk-gen": String(snapshot.diskGen) } : {}),
       },
       // Bounded by the caller's stall watch, however large the disk is.
       timeoutMs: Infinity,
@@ -440,8 +443,108 @@ export class RemoteComputerProvider implements ComputerProvider {
     return { hostId };
   }
 
+  /** Suspends a running guest on runner `runnerId`, sealing its disk and streaming its zstd-compressed memory save. Returns null if the runner does not support memory saves. */
+  async suspendMemory(
+    computerId: string,
+    runnerId: string,
+    options: { signal?: AbortSignal; incarnation?: string; ownerSession?: string } = {},
+  ): Promise<MemoryExport | null> {
+    const base = await this.requireBase(runnerId, options.signal);
+    const fence = {
+      ...(options.incarnation ? { incarnation: options.incarnation } : {}),
+      ...(options.ownerSession ? { ownerSession: options.ownerSession } : {}),
+    };
+    let response: Response;
+    try {
+      response = await this.request(base, "POST", `/v1/guests/${encodeURIComponent(computerId)}/memory/suspend`, {
+        body: fence,
+        headers: {
+          ...(fence.incarnation ? { "x-botyard-incarnation": fence.incarnation } : {}),
+          ...(fence.ownerSession ? { "x-botyard-owner-session": fence.ownerSession } : {}),
+        },
+        timeoutMs: exportStartMs,
+        headersOnly: true,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+    } catch (error) {
+      if (error instanceof RunnerError && (error.status === 501 || (error.status === 404 && error.code === "not_found"))) {
+        return null;
+      }
+      if (isGone(error)) {
+        this.live.get(base)?.get(computerId)?.markExited(goneMessage);
+        throw new CoordinatorError("not_running", "The computer has stopped.", { cause: error });
+      }
+      if (isReplaced(error)) {
+        this.live.get(base)?.get(computerId)?.markExited(replacedMessage);
+        throw new CoordinatorError("not_running", replacedMessage, { cause: error });
+      }
+      throw error;
+    }
+    // The runner has already parked and stopped the VM once headers arrive.
+    this.live.get(base)?.get(computerId)?.markExited(undefined);
+    const stream = response.body;
+    const close = async () => {
+      if (stream && !stream.locked) await stream.cancel().catch(() => {});
+    };
+    if (!stream) throw new Error("The computer runner sent no memory save.");
+    const encoding = response.headers.get("x-botyard-encoding") ?? "zstd";
+    const bytes = Number(response.headers.get("x-botyard-bytes"));
+    const cpus = Number(response.headers.get("x-botyard-cpus"));
+    const diskUid = response.headers.get("x-botyard-disk-uid")?.trim();
+    const diskGen = Number(response.headers.get("x-botyard-disk-gen"));
+    if (
+      encoding !== "zstd"
+      || !Number.isSafeInteger(bytes) || bytes <= 0
+      || !Number.isInteger(cpus) || cpus < 1
+      || !diskUid
+      || !Number.isSafeInteger(diskGen) || diskGen < 0
+    ) {
+      await close();
+      throw new Error("The computer runner sent a memory save without valid metadata.");
+    }
+    const cdpSessionId = response.headers.get("x-botyard-cdp-session-id")?.trim() || undefined;
+    const rawCdpDir = response.headers.get("x-botyard-cdp-user-data-dir")?.trim();
+    let cdpUserDataDir: string | undefined;
+    if (rawCdpDir) {
+      try { cdpUserDataDir = decodeURIComponent(rawCdpDir); } catch { /* ignore */ }
+    }
+    return {
+      stream,
+      bytes,
+      encoding,
+      cpus,
+      diskUid,
+      diskGen,
+      ...(cdpSessionId ? { cdpSessionId } : {}),
+      ...(cdpUserDataDir ? { cdpUserDataDir } : {}),
+      close,
+    };
+  }
+
+  /** Streams a zstd-compressed memory save onto runner `runnerId` before a resumed boot. */
+  async importMemory(
+    computerId: string,
+    runnerId: string,
+    memory: MemoryImport,
+    signal?: AbortSignal,
+  ): Promise<{ token: string }> {
+    const base = await this.requireBase(runnerId, signal);
+    const answer = await this.json<{ ok: boolean; token?: string }>(base, "POST", `/v1/guests/${encodeURIComponent(computerId)}/memory/import`, {
+      stream: memory.stream,
+      headers: {
+        "x-botyard-bytes": String(memory.bytes),
+        "x-botyard-encoding": memory.encoding,
+        "x-botyard-sha256": memory.sha256,
+      },
+      timeoutMs: Infinity,
+      ...(signal ? { signal } : {}),
+    });
+    if (!answer.token) throw new Error("The computer runner did not return a memory restore token.");
+    return { token: answer.token };
+  }
+
   async boot(spec: ComputerSpec, disk: string, signal: AbortSignal,
-    options: { keepFreeBytes?: number; computerId?: string; cold?: boolean; hostId?: string; ownerSession?: string; incarnation?: string } = {}): Promise<Guest> {
+    options: { keepFreeBytes?: number; computerId?: string; cold?: boolean; hostId?: string; ownerSession?: string; incarnation?: string; restore?: RestoreMemoryOptions } = {}): Promise<Guest> {
     signal.throwIfAborted();
     const { computerId } = options;
     if (!computerId) throw new Error("A remote boot needs the computer id.");
@@ -452,11 +555,19 @@ export class RemoteComputerProvider implements ComputerProvider {
     // included) names it, and none of them can reach a later attempt at the same computer.
     const incarnation = options.incarnation ?? randomUUID();
     const fence = { incarnation, ...(options.ownerSession ? { ownerSession: options.ownerSession } : {}) };
-    let answer: { hostId: string; incarnation?: string; disk?: PreparedDisk; detachGraceMs?: number };
+    const restoreMemory = options.restore?.token ? {
+      token: options.restore.token,
+      diskUid: options.restore.diskUid,
+      diskGen: options.restore.diskGen,
+      ...(options.restore.cdpSessionId ? { cdpSessionId: options.restore.cdpSessionId } : {}),
+      ...(options.restore.cdpUserDataDir ? { cdpUserDataDir: options.restore.cdpUserDataDir } : {}),
+    } : undefined;
+    let answer: { hostId: string; incarnation?: string; disk?: PreparedDisk; detachGraceMs?: number; resumed?: boolean; resumeFallbackReason?: string };
     try {
       answer = await this.json(base, "POST", path + "/boot", {
         body: {
           spec, disk, ...(options.keepFreeBytes === undefined ? {} : { keepFreeBytes: options.keepFreeBytes }), ...(options.cold ? { cold: true } : {}),
+          ...(restoreMemory ? { restoreMemory } : {}),
           ...fence,
         },
         signal, timeoutMs: bootTimeoutMs,
@@ -480,6 +591,8 @@ export class RemoteComputerProvider implements ComputerProvider {
       ...(answer.disk ? { disk: answer.disk } : {}),
       incarnation,
       ...(options.ownerSession ? { ownerSession: options.ownerSession } : {}),
+      ...(answer.resumed ? { resumed: true } : {}),
+      ...(answer.resumeFallbackReason ? { resumeFallbackReason: answer.resumeFallbackReason } : {}),
     }));
   }
 
@@ -622,6 +735,8 @@ export class RemoteGuest implements Guest {
   readonly incarnation?: string;
   /** The session this handle claimed the guest as. */
   readonly ownerSession?: string;
+  readonly resumed?: boolean;
+  readonly resumeFallbackReason?: string;
   private resolveExited!: (reason: string | void) => void;
   private ended = false;
   private readonly activeStdio = new Set<(reason: string) => void>();
@@ -632,7 +747,7 @@ export class RemoteGuest implements Guest {
   readonly computerId: string;
 
   constructor(provider: RemoteComputerProvider, base: string, hostId: string, computerId: string,
-    options: { disk?: PreparedDisk; incarnation?: string; ownerSession?: string } = {}) {
+    options: { disk?: PreparedDisk; incarnation?: string; ownerSession?: string; resumed?: boolean; resumeFallbackReason?: string } = {}) {
     this.provider = provider;
     this.base = base;
     this.hostId = hostId;
@@ -640,6 +755,8 @@ export class RemoteGuest implements Guest {
     if (options.disk) this.disk = options.disk;
     if (options.incarnation) this.incarnation = options.incarnation;
     if (options.ownerSession) this.ownerSession = options.ownerSession;
+    if (options.resumed) this.resumed = true;
+    if (options.resumeFallbackReason) this.resumeFallbackReason = options.resumeFallbackReason;
     this.path = `/v1/guests/${encodeURIComponent(computerId)}`;
     this.exited = new Promise(resolve => { this.resolveExited = resolve; });
   }

@@ -19,6 +19,7 @@ import {
   newId,
   type BackgroundRunContext,
   type Bot,
+  type ScreenFrame,
   type BrowserProfileScope,
   type Conversation,
   type Message,
@@ -107,6 +108,7 @@ import {
 export type { ChatOptions } from "./engine.ts";
 /** For the event stream (settings module): the same read rule as every conversation route. */
 import { conversationVisibleTo } from "./store.ts";
+import { conversationReader } from "./access.ts";
 export { conversationVisibleTo };
 
 const MAX_USER_MESSAGE_CHARS = 200_000;
@@ -266,6 +268,17 @@ function sameComputer(waiting: WaitingMessage[]): number {
   return end < 0 ? waiting.length : end;
 }
 
+/**
+ * The screen hub hands the same frame object to every viewer of a screen (`screen-hub.ts`), so each
+ * frame is encoded once and the same bytes go to all of them. Nothing writes to the bytes after.
+ */
+const encodedFrames = new WeakMap<ScreenFrame, Uint8Array>();
+export function encodedFrame(frame: ScreenFrame): Uint8Array {
+  let bytes = encodedFrames.get(frame);
+  if (!bytes) encodedFrames.set(frame, bytes = encodeScreenFrame(frame));
+  return bytes;
+}
+
 /** The latest messages with a tool call waiting for approval. */
 const awaitingApproval = async (ctx: AppContext, conversationId: string) =>
   (await recentMessages(ctx, conversationId, 5)).filter((message) => message.parts.some((part) => part.state === "approval-requested"));
@@ -373,7 +386,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
       });
       registerMcpClientCache(ctx, mcpClients);
       ctx.services.runner = engine.runner();
-      ctx.services.conversationAccess = { visibleTo: (viewer, conversationId) => conversationVisibleTo(ctx, viewer, conversationId) };
+      ctx.services.conversationAccess = { visibleTo: (viewer, conversationId) => conversationVisibleTo(ctx, viewer, conversationId), readerFor: (conversationId) => conversationReader(ctx, conversationId) };
       ctx.services.text = engine.text;
       const approvals = createApprovalsManager(ctx);
       ctx.services.approvals = approvals.service;
@@ -443,6 +456,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             return;
           }
           used++;
+          await engine.checkBudget(bot, viewer);
           const turn = await engine.startTurn({ conversation, bot, mode: "interactive", attached: false, useComputer, lock, group: { queue, used, from }, chain: [bot.id], ...(viewer ? { viewer } : {}) });
           const outcome = await turn.done;
           if (outcome.incomplete || outcome.pendingApproval) return;
@@ -770,7 +784,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             for (;;) {
               const { done, value } = await reader.read();
               if (done) break;
-              await stream.write(encodeScreenFrame(value));
+              await stream.write(encodedFrame(value));
             }
           } finally {
             reader.releaseLock();
@@ -1243,8 +1257,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           const first = responders[0]!;
           await engine.checkBudget(first, viewer);
           // Messages still waiting (the bot was stopped, its server went away, or they wait with an approval) come before this one.
-          const leftover = await listWaiting(ctx, conversation.id);
-          const pending = await awaitingApproval(ctx, conversation.id);
+          const [leftover, pending] = await Promise.all([listWaiting(ctx, conversation.id), awaitingApproval(ctx, conversation.id)]);
           const isThis = (waiting: WaitingMessage) => waiting.clientId === clientId && waiting.viewer.userId === viewer.userId;
           // A message sent before finds the conversation as it left it: its client id is checked before a pending approval
           // is denied or anything waiting is stored (§2). A first send pays that read only when there is something to lose.
@@ -1704,6 +1717,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             let continued = false;
             let stopped = false;
             try {
+              await engine.checkBudget(bot, viewer);
               const turn = await engine.startTurn({
                 conversation,
                 bot,

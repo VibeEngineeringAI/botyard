@@ -24,6 +24,7 @@ import {
   newId,
   type Bot,
   type Conversation,
+  type Doc,
   Message,
   type TransactOp,
   type Viewer,
@@ -279,16 +280,25 @@ export async function createConversation(ctx: AppContext, input: Pick<Conversati
 
 type ConversationChange = (current: Conversation) => Conversation | null;
 
-export async function changeConversation(ctx: AppContext, id: string, change: ConversationChange, message?: Message): Promise<Conversation> {
+/**
+ * `known`: the conversation document as the caller just read it. The first attempt writes on its
+ * version instead of reading it again; if it changed meanwhile, the write fails its condition and
+ * the change is retried on a fresh read, as with any other conflict.
+ */
+export async function changeConversation(ctx: AppContext, id: string, change: ConversationChange, message?: Message, known?: Doc<Conversation>): Promise<Conversation> {
   const prefix = keys.inboxPendingPrefix;
   // Oldest first and bounded: while a delivery keeps failing, markers pile up,
   // and every change would otherwise read them all. Later changes take the rest.
   const { items: pending } = await ctx.docs.query(keys.messages(id), { prefix, limit: 25 });
+  let first = known;
   for (const marker of pending) {
     const messageId = marker.sk.slice(prefix.length);
-    if (messageId !== message?.id) await commitChange(ctx, id, () => null, messageId);
+    if (messageId === message?.id) continue;
+    // Claiming another message writes the conversation, so the known version is spent.
+    first = undefined;
+    await commitChange(ctx, id, () => null, messageId);
   }
-  return commitChange(ctx, id, change, message?.id, message);
+  return commitChange(ctx, id, change, message?.id, message, first);
 }
 
 /** Tries at saving one conversation change before giving up with the conflict (a 409 over HTTP). */
@@ -296,20 +306,24 @@ const CHANGE_ATTEMPTS = 8;
 
 // One revision and receipt per claimed message keeps recovery within the
 // single-partition transaction limit, however many messages accumulated.
-async function commitChange(ctx: AppContext, id: string, change: ConversationChange, messageId?: string, message?: Message): Promise<Conversation> {
+async function commitChange(ctx: AppContext, id: string, change: ConversationChange, messageId?: string, message?: Message, known?: Doc<Conversation>): Promise<Conversation> {
   const sk = keys.conversation(id);
   for (let attempt = 1; ; attempt++) {
-    const doc = await ctx.docs.get<Conversation>(keys.workspace, sk);
+    const receipt = messageId ? keys.inboxCounting(id, messageId) : undefined;
+    // The conversation and the receipt are independent reads; only the marker must come after the receipt.
+    const [doc, receiptDoc] = await Promise.all([
+      attempt === 1 && known ? known : ctx.docs.get<Conversation>(keys.workspace, sk),
+      receipt ? ctx.docs.get(keys.workspace, receipt) : null,
+    ]);
     if (!doc) throw notFound("Conversation");
     let current = doc.data;
     const ops: TransactOp[] = [];
     let increment;
     let delivering = false;
-    if (messageId) {
+    if (messageId && receipt) {
       // Delivery removes the transcript marker before releasing the receipt.
       // Read the receipt first, then recheck the marker even on a stale scan.
-      const receipt = keys.inboxCounting(id, messageId);
-      delivering = !!await ctx.docs.get(keys.workspace, receipt);
+      delivering = !!receiptDoc;
       if (!delivering) {
         const marker = await ctx.docs.get<{ readers?: string[]; touch?: boolean }>(keys.messages(id), keys.inboxPending(messageId));
         if (marker) {
@@ -424,7 +438,11 @@ type StoredMessage = Message & { partsObject?: string };
  * `fresh`: the message's id was just made, so it is written as new without first reading it
  * (when it does exist after all, the write fails its condition and is retried the usual way).
  */
-export async function putMessage(ctx: AppContext, message: Message, options: { lock?: TurnLock; updated?: boolean; touch?: boolean; version?: number; with?: TransactOp[]; fresh?: boolean } = {}) {
+/**
+ * `conversation`: the conversation as the caller just read it (null: it does not exist), so a new
+ * message's inbox marker takes its readers from it instead of reading it again.
+ */
+export async function putMessage(ctx: AppContext, message: Message, options: { lock?: TurnLock; updated?: boolean; touch?: boolean; version?: number; with?: TransactOp[]; fresh?: boolean; conversation?: Conversation | null } = {}) {
   let stored: StoredMessage = message;
   if (Buffer.byteLength(JSON.stringify(message)) > MAX_DOC_BYTES) {
     const partsObject = keys.messageParts(message.conversationId, newId("parts", ctx.now()));
@@ -441,7 +459,7 @@ export async function putMessage(ctx: AppContext, message: Message, options: { l
     try {
       const ops: TransactOp[] = [write, ...(options.with ?? [])];
       if (!current && !options.updated) {
-        const conversation = await getConversation(ctx, message.conversationId);
+        const conversation = options.conversation !== undefined ? options.conversation : await getConversation(ctx, message.conversationId);
         const audience = conversation ? await readers(conversation, id => getConversation(ctx, id)) : [];
         ops.push({ type: "put", sk: keys.inboxPending(message.id), data: { readers: audience, touch: options.touch }, condition: "absent" });
       }
@@ -650,6 +668,10 @@ export async function newestApproval(ctx: AppContext, id: string) {
  * `message.created` for a new message, `message.updated` when `updated` says it replaces a stored one.
  */
 export async function recordMessage(ctx: AppContext, message: Message, options: { touch?: boolean; lock?: TurnLock; updated?: boolean; version?: number; with?: TransactOp[] } = {}): Promise<Message> {
+  // Read beside the id ordering below: the new message's inbox marker and the conversation change both use it.
+  const conversationDoc = ctx.docs.get<Conversation>(keys.workspace, keys.conversation(message.conversationId));
+  // Settled here too, so a failure below never leaves it rejected and unobserved.
+  conversationDoc.catch(() => undefined);
   // Assistant IDs are allocated before streaming so the client sees the same ID.
   if (options.lock && !options.updated && message.role !== "assistant") {
     const ordered = await nextMessageId(ctx, options.lock, message.id);
@@ -665,7 +687,8 @@ export async function recordMessage(ctx: AppContext, message: Message, options: 
       message = { ...message, id: alias?.data.id ?? ordered };
     }
   }
-  const { replacedApproval } = await putMessage(ctx, message, { ...options, fresh: !options.updated });
+  const known = await conversationDoc;
+  const { replacedApproval } = await putMessage(ctx, message, { ...options, fresh: !options.updated, conversation: known?.data ?? null });
   const pending = approvalOf(message);
   // Approval decisions and continuations hold the conversation turn lock.
   // On resolution an older message, including one from before inboxes existed,
@@ -688,7 +711,7 @@ export async function recordMessage(ctx: AppContext, message: Message, options: 
       next.updatedAt = ctx.now();
     }
     return next;
-  }, message).catch(error => {
+  }, message, known ?? undefined).catch(error => {
     if (!(error instanceof HttpError && error.status === 404)) throw error;
   });
   ctx.events.publish({ type: options.updated ? "message.updated" : "message.created", conversationId: message.conversationId, messageId: message.id });

@@ -47,7 +47,15 @@ async function setup() {
   };
   const skillsOf = async (botId: string) => (await local.ctx.services.capabilities!.forBot(botId)).skills.map((skill) => skill.itemId);
   const stored = async () => (await docs.get<AuthoredInstall>(keys.workspace, keys.install(SKILL)))!.data;
-  return { call, skillsOf, stored, docs };
+  // Writes an install record as another process would, bumping the marketplace revision with it as every writer does.
+  const putInstall = async (itemId: string, record: unknown) => {
+    const revision = await docs.get(keys.workspace, REVISION_KEY);
+    await docs.transact(keys.workspace, [
+      { type: "put", sk: REVISION_KEY, data: {}, condition: revision ? { version: revision.version } : "absent" },
+      { type: "put", sk: keys.install(itemId), data: record },
+    ]);
+  };
+  return { call, skillsOf, stored, docs, putInstall };
 }
 
 describe("bot-created skills", () => {
@@ -103,15 +111,15 @@ describe("bot-created skills", () => {
   });
 
   it("reach a bot only while the person who put them there manages it or is an admin", async () => {
-    const { call, skillsOf, stored, docs } = await setup();
+    const { call, skillsOf, stored, docs, putInstall } = await setup();
     // A record saved before these rules: Alice's assignment of Bob's bot, and no per-bot record.
     const { assignedBy: _assigned, ...older } = await stored();
-    await docs.put(keys.workspace, keys.install(SKILL), { ...older, botIds: ["bot_a", "bot_b"] });
+    await putInstall(SKILL, { ...older, botIds: ["bot_a", "bot_b"] });
     expect(await skillsOf("bot_a")).toEqual([SKILL]);
     expect(await skillsOf("bot_b")).toEqual([]);
 
     // A member's "all" reaches only their own bots.
-    await docs.put(keys.workspace, keys.install(SKILL), { ...older, botIds: "all" });
+    await putInstall(SKILL, { ...older, botIds: "all" });
     expect(await skillsOf("bot_a2")).toEqual([SKILL]);
     expect(await skillsOf("bot_b")).toEqual([]);
 
@@ -126,19 +134,19 @@ describe("bot-created skills", () => {
     expect(report.reach).toEqual(["bot_a", "bot_a2"]);
 
     // An admin's assignment stops counting once they are no longer an admin.
-    await docs.put(keys.workspace, keys.install(SKILL), { ...older, botIds: "all", allAssignedBy: "boss" });
+    await putInstall(SKILL, { ...older, botIds: "all", allAssignedBy: "boss" });
     expect(await skillsOf("bot_b")).toEqual([SKILL]);
     await docs.put(keys.workspace, keys.user("boss"), { id: "boss", role: "member" });
     expect(await skillsOf("bot_b")).toEqual([]);
   });
 
   it("isolate a malformed record from the catalog and from other skills", async () => {
-    const { call, skillsOf, stored, docs } = await setup();
+    const { call, skillsOf, stored, putInstall } = await setup();
     const good = await stored();
     const bad = "bot-skill-00000000000000000000000002";
-    await docs.put(keys.workspace, keys.install(bad), { ...good, id: bad, itemId: bad, authoredItem: { ...good.authoredItem!, id: bad, skill: { files: [{ path: "SKILL.md", content: "no front matter" }] } } });
+    await putInstall(bad, { ...good, id: bad, itemId: bad, authoredItem: { ...good.authoredItem!, id: bad, skill: { files: [{ path: "SKILL.md", content: "no front matter" }] } } });
     const wrong = "bot-skill-00000000000000000000000003";
-    await docs.put(keys.workspace, keys.install(wrong), { ...good, id: wrong, itemId: wrong, authoredItem: { name: 5 } });
+    await putInstall(wrong, { ...good, id: wrong, itemId: wrong, authoredItem: { name: 5 } });
     expect(await skillsOf("bot_a")).toEqual([SKILL]);
     const listed = await call("GET", "marketplace/items", undefined, bob);
     expect(listed.status).toBe(200);

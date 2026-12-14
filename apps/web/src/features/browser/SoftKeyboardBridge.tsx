@@ -10,6 +10,8 @@ export interface SoftKeyboardBridgeHandle {
 export interface SoftKeyboardBridgeProps {
   ref?: Ref<SoftKeyboardBridgeHandle>;
   active: boolean;
+  /** Keep the phone keyboard open while inactive (a short pause, such as a reconnect); typing is still dropped. */
+  keepOpen?: boolean;
   onSendInput: (ev: BrowserInputEvent) => void;
   onFocusChange?: (focused: boolean) => void;
 }
@@ -69,7 +71,7 @@ const SPECIAL_KEYS = new Set([
  * DOM mutation and prevents duplicate emission in `onChange`. Non-cancelable IME/Gboard
  * mutations fall through once to `onChange`.
  */
-export function SoftKeyboardBridge({ ref, active, onSendInput, onFocusChange }: SoftKeyboardBridgeProps) {
+export function SoftKeyboardBridge({ ref, active, keepOpen = false, onSendInput, onFocusChange }: SoftKeyboardBridgeProps) {
   const areaRef = useRef<HTMLTextAreaElement>(null);
   const composingRef = useRef(false);
   const lastCompositionRef = useRef<{ text: string; at: number } | null>(null);
@@ -107,10 +109,10 @@ export function SoftKeyboardBridge({ ref, active, onSendInput, onFocusChange }: 
   }), []);
 
   useEffect(() => {
-    if (!active && document.activeElement === areaRef.current) {
+    if (!active && !keepOpen && document.activeElement === areaRef.current) {
       areaRef.current?.blur();
     }
-  }, [active]);
+  }, [active, keepOpen]);
 
   // Attach native `beforeinput` listener; handle only cancelable events so preventDefault suppresses `input`/`onChange`.
   useEffect(() => {
@@ -243,7 +245,12 @@ export function SoftKeyboardBridge({ ref, active, onSendInput, onFocusChange }: 
         }
       }}
       onChange={(e) => {
-        if (composingRef.current || !activeRef.current) return;
+        if (composingRef.current) return;
+        if (!activeRef.current) {
+          // Dropped, not held: text typed while input is paused must not reach the page once it resumes.
+          resetSentinel();
+          return;
+        }
         const val = e.target.value;
         if (val === SENTINEL) return;
         if (val.length === 0) {

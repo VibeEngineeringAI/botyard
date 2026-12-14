@@ -61,7 +61,9 @@ it.each([false, true])("counts chat thread requests on paired focus and wake sig
     await waitFor(() => expect(client.isFetching()).toBe(0));
     const listed = () => requests.filter((url) => url.pathname === "/api/conversations").length;
     const paths = (start: number) => requests.slice(start).map((url) => url.pathname + url.search).sort();
-    const refresh = paths(0);
+    // A reconnect refreshes what the first load asked for, except the newest checkpoint: the
+    // conversation is known by then and names none, so it isn't asked for again.
+    const refresh = paths(0).filter((path) => !path.includes("/checkpoints"));
     const before = listed();
     act(() => {
       dispatchWorkspaceEvent({ type: "message.created", conversationId: "c_atlas", messageId: "m1" });

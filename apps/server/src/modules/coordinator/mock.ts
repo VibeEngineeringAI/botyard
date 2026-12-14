@@ -1,8 +1,10 @@
-import { copyFile, open, readFile, rename, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { copyFile, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { CoordinatorError, type BrowserAction, type BrowserFence, type BrowserInputEvent, type BrowserObservation, type BrowserProfileScope, type ComputerSpec, type ExecResult, type GuestProcess, type ScreenFrame, type SpawnProcessOptions } from "@botyard/core";
 import { authoritativeOriginOf, BROWSER_VIEWPORT, BrowserDriverError, sanitizePageUrl, validateBrowserUrl } from "./browser.ts";
-import { ExportError, ImportError, SpawnError, guestFileLimit, outputLimit, truncated, type ComputerProvider, type Guest, type GuestBrowser, type GuestStats } from "./provider.ts";
+import { fileStampOf, readKwsnapSidecar, writeKwsnapSidecar } from "./memory-save.ts";
+import { ExportError, ImportError, SpawnError, guestFileLimit, outputLimit, truncated, type ComputerProvider, type Guest, type GuestBrowser, type GuestStats, type MemorySaveResult, type RestoreMemoryOptions } from "./provider.ts";
 import { MAX_GUEST_STDIO_SESSIONS } from "./stdio-pipe.ts";
 
 /** Minimal 1x1 JPEG bytes for offline tests. */
@@ -300,21 +302,60 @@ export type MockSpawnHandler = (
   },
 ) => Promise<GuestProcess> | GuestProcess;
 
+export interface MockProviderOptions {
+  /** Enable simulated unkernel memory saves and resumes with `.kwsnap` generation enforcement. Default false. */
+  memorySaves?: boolean;
+  /** Simulated vCPU count reported for memory save compatibility checks. Default 1. */
+  cpus?: number;
+}
+
+interface MockMemorySnapshot {
+  version: 1;
+  uid: string;
+  gen: number;
+  stamp: string;
+  memoryMiB: number;
+  diskMiB: number;
+  distro: string;
+  network: boolean;
+  cpus: number;
+  image?: string;
+  memState: [string, string][];
+}
+
 export class MockProvider implements ComputerProvider {
   readonly name = "mock";
   boots = 0;
+  resumes = 0;
+  memorySaveCalls = 0;
   bootDelayMs = 0;
   failBoots = 0;
+  failSaveMemory = 0;
+  failResume = 0;
+  memorySaves: boolean;
+  cpus: number;
   /** When set, guests report this as their resource use. */
   stats?: GuestStats;
   /** Raise it to give later boots a new base image. */
   imageVersion = 1;
   /** Optional handler for `guest.spawn()` in offline tests (e.g. mock stdio MCP servers). */
   onSpawn?: MockSpawnHandler;
+  /** Optional test hook run inside `guest.saveMemory()` before writing `target`. */
+  onSaveMemory?: (target: string, options?: { signal?: AbortSignal }) => Promise<void> | void;
+  constructor(options: MockProviderOptions = {}) {
+    this.memorySaves = options.memorySaves ?? false;
+    this.cpus = options.cpus ?? 1;
+  }
+  cpusFor(_distro: string) { return this.cpus; }
   currentImage(distro: string) {
     return Promise.resolve(distro === "none" ? undefined : `mock-${distro}:${this.imageVersion}`);
   }
-  async boot(spec: ComputerSpec, disk: string, signal: AbortSignal): Promise<Guest> {
+  async boot(
+    spec: ComputerSpec,
+    disk: string,
+    signal: AbortSignal,
+    options: { keepFreeBytes?: number; computerId?: string; cold?: boolean; hostId?: string; ownerSession?: string; incarnation?: string; restore?: RestoreMemoryOptions } = {},
+  ): Promise<Guest> {
     signal.throwIfAborted();
     const image = await this.currentImage(spec.distro);
     this.boots++;
@@ -329,6 +370,64 @@ export class MockProvider implements ComputerProvider {
       await writeFile(disk, "[]", { mode: 0o600 });
     }
     const state = files;
+    let memState = new Map<string, string>();
+    let resumed = false;
+    let resumeFallbackReason: string | undefined;
+    let sidecar = this.memorySaves ? await readKwsnapSidecar(disk) : undefined;
+    let diskUid = sidecar?.uid;
+    let diskGen = sidecar?.gen ?? 0;
+    let sealed = true;
+
+    if (this.memorySaves && options.restore) {
+      if (this.failResume > 0) {
+        this.failResume--;
+        resumeFallbackReason = "Saved memory could not be resumed, so the computer booted fresh from its disk.";
+      } else if (!options.restore.path) {
+        resumeFallbackReason = "The saved memory file was not available, so the computer booted from its disk.";
+      } else {
+        try {
+          const snap = JSON.parse(await readFile(options.restore.path, "utf8")) as MockMemorySnapshot;
+          const liveStamp = await fileStampOf(disk);
+          const expectedStamp = options.restore.restoredDiskStamp ?? snap.stamp;
+          if (snap.version !== 1) {
+            resumeFallbackReason = "The saved memory was unreadable, so the computer booted from its disk.";
+          } else if (!sidecar || sidecar.uid !== snap.uid || sidecar.uid !== options.restore.diskUid) {
+            resumeFallbackReason = "The computer's disk changed after its memory was saved, so it booted fresh from its disk.";
+          } else if (sidecar.gen !== snap.gen || sidecar.gen !== options.restore.diskGen) {
+            resumeFallbackReason = "The computer's disk changed after its memory was saved, so it booted fresh from its disk.";
+          } else if (liveStamp !== expectedStamp) {
+            resumeFallbackReason = "The computer's disk changed after its memory was saved, so it booted fresh from its disk.";
+          } else if (snap.memoryMiB !== spec.memoryMiB) {
+            resumeFallbackReason = "The computer's memory size changed since it was saved, so it booted fresh from its disk.";
+          } else if (snap.diskMiB !== spec.diskMiB) {
+            resumeFallbackReason = "The computer's disk changed size, so it booted fresh from its disk.";
+          } else if (snap.cpus !== this.cpus) {
+            resumeFallbackReason = "The computer's CPU count changed since it was saved, so it booted fresh from its disk.";
+          } else if (snap.distro !== spec.distro || snap.image !== image) {
+            resumeFallbackReason = "The computer's base image changed since its memory was saved, so it booted fresh from its disk.";
+          } else if (snap.network !== spec.network) {
+            resumeFallbackReason = "The computer's device configuration changed since its memory was saved, so it booted fresh from its disk.";
+          } else {
+            memState = new Map(snap.memState);
+            resumed = true;
+            this.resumes++;
+          }
+        } catch {
+          resumeFallbackReason = "The saved memory was unreadable, so the computer booted from its disk.";
+        }
+      }
+    }
+
+    const markDiskWritten = async () => {
+      if (!this.memorySaves) return;
+      if (sealed) {
+        diskGen++;
+        sealed = false;
+        if (diskUid !== undefined) {
+          await writeKwsnapSidecar(disk, diskUid, diskGen);
+        }
+      }
+    };
     let resolve!: () => void;
     const exited = new Promise<void>(done => { resolve = done; });
     const lifetime = new AbortController();
@@ -352,9 +451,56 @@ export class MockProvider implements ComputerProvider {
     let pendingSpawns = 0;
     const onSpawn = this.onSpawn;
     const browser = createMockBrowser(check);
+    const providerRef = this;
     const guest: Guest = {
       image, exited, kill, browser,
+      ...(resumed ? { resumed: true } : {}),
+      ...(resumeFallbackReason ? { resumeFallbackReason } : {}),
       ...(this.stats ? { stats: async () => ({ ...this.stats }) } : {}),
+      ...(this.memorySaves ? {
+        async saveMemory(target: string, saveOptions?: { signal?: AbortSignal }): Promise<MemorySaveResult> {
+          check();
+          saveOptions?.signal?.throwIfAborted();
+          providerRef.memorySaveCalls++;
+          if (providerRef.onSaveMemory) {
+            await providerRef.onSaveMemory(target, saveOptions);
+          }
+          saveOptions?.signal?.throwIfAborted();
+          if (providerRef.failSaveMemory > 0) {
+            providerRef.failSaveMemory--;
+            throw new Error("Mock memory save failed.");
+          }
+          await flush();
+          diskUid ??= randomBytes(16).toString("hex");
+          await writeKwsnapSidecar(disk, diskUid, diskGen);
+          sealed = true;
+          const stamp = await fileStampOf(disk);
+          const payload: MockMemorySnapshot = {
+            version: 1,
+            uid: diskUid,
+            gen: diskGen,
+            stamp,
+            memoryMiB: spec.memoryMiB,
+            diskMiB: spec.diskMiB,
+            distro: spec.distro,
+            network: spec.network,
+            cpus: providerRef.cpus,
+            ...(image !== undefined ? { image } : {}),
+            memState: [...memState.entries()],
+          };
+          const bytes = Buffer.from(JSON.stringify(payload), "utf8");
+          const tmp = `${target}.${randomBytes(6).toString("hex")}.tmp`;
+          await writeFile(tmp, bytes, { mode: 0o600 });
+          try {
+            await rename(tmp, target);
+          } catch (error) {
+            await rm(tmp, { force: true }).catch(() => {});
+            throw error;
+          }
+          await kill();
+          return { bytes: bytes.byteLength, cpus: providerRef.cpus, diskUid, diskGen };
+        },
+      } : {}),
       async spawn(command: string, args: string[], spawnOptions: SpawnProcessOptions = {}): Promise<GuestProcess> {
         check();
         spawnOptions.signal?.throwIfAborted();
@@ -407,7 +553,7 @@ export class MockProvider implements ComputerProvider {
         if (Buffer.byteLength(value, "base64") > guestFileLimit) throw new Error("The guest file exceeds 5 MiB.");
         return Buffer.from(value, "base64");
       },
-      async writeFile(path, content) { check(); state.set(path, Buffer.from(content).toString("base64")); },
+      async writeFile(path, content) { check(); await markDiskWritten(); state.set(path, Buffer.from(content).toString("base64")); },
       async exportFile(path, target, { maxBytes }) {
         check();
         const value = state.get(path);
@@ -426,6 +572,7 @@ export class MockProvider implements ComputerProvider {
         check();
         if (state.has(path)) throw new ImportError("exists");
         state.set(path, bytes.toString("base64"));
+        await markDiskWritten();
         return { bytes: bytes.byteLength };
       },
       async exec(command, options) {
@@ -456,6 +603,13 @@ export class MockProvider implements ComputerProvider {
             remainingMs -= elapsed;
             check();
             if (remainingMs <= 0) { result.exitCode = null; result.timedOut = true; break; }
+          } else if (name === "mem-set") {
+            const eq = arg.indexOf("=");
+            if (eq > 0) memState.set(arg.slice(0, eq), arg.slice(eq + 1));
+          } else if (name === "mem-get") {
+            const val = memState.get(arg);
+            if (val === undefined) result.exitCode = 1;
+            else result.stdout += val + "\n";
           } else if (name === "poweroff") { await this.stop(); check(); }
           else if (name === "false") result.exitCode = 1;
           else if (name !== "true" && name) { result.exitCode = 127; result.stderr += "Command not found.\n"; }

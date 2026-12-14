@@ -13,7 +13,8 @@ import { qk } from "../../lib/queryKeys.ts";
 import { useTakeBack } from "../../lib/takeBack.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { BotAvatar, Button, DefinitionList, Field, Icon, Input, Pill, Skeleton, StatusPill, Tabs, UserAvatar, useToast } from "../../ui/index.ts";
-import { ScreenView } from "../browser/ScreenView.tsx";
+import { lazyPage } from "../../app/routeLoading.ts";
+import { LazyPart } from "./LazyPart.tsx";
 import { describeSeconds } from "../../ui/DurationInput.tsx";
 import { checkRecipients, conversationPeople, recipientProblem, useDirectory, usePeopleNames } from "./people.ts";
 import { AddressErrors } from "./NewGroupDialog.tsx";
@@ -27,6 +28,14 @@ import { describeTrigger } from "../routines/trigger.tsx";
 import { formatDateTime, formatTime, isSameDay } from "../../lib/time.ts";
 
 export type SidePanelTab = "details" | "browser";
+
+// The Browser tab is not the one shown first, so its code (the live screen) loads when it is opened,
+// or when a pointer or keyboard focus reaches the tab strip.
+const ScreenView = lazyPage(() => import("../browser/ScreenView.tsx"), "ScreenView");
+const preloadScreenView = (target: EventTarget) => {
+  if (target instanceof Element && target.closest('[role="tab"]')) void ScreenView.preload();
+};
+const screenFallback = <Skeleton className="h-48 w-full" />;
 
 export function DirectPanel({
   bot,
@@ -84,7 +93,7 @@ export function DirectPanel({
   }
 
   return (
-    <div className="flex flex-col gap-4 p-4">
+    <div className="flex flex-col gap-4 p-4" onPointerOver={(e) => preloadScreenView(e.target)} onFocus={(e) => preloadScreenView(e.target)}>
       <Tabs<SidePanelTab>
         label="Bot panel views"
         value={tab}
@@ -96,18 +105,20 @@ export function DirectPanel({
             label: "Browser",
             panel: (
               <div className="pt-4">
-                <ScreenView
-                  conversationId={conversationId}
-                  botId={bot.id}
-                  botName={bot.name}
-                  computerState={computer?.state ?? (computerLoading ? undefined : "stopped")}
-                  canTakeControl={canTakeControl && !bot.archived}
-                  pendingConsent={pendingConsent}
-                  onClearConsent={onClearConsent}
-                  defaultExpanded={defaultScreenExpanded}
-                  onExpandedConsumed={onScreenExpandedConsumed}
-                  expandRequestId={screenExpandRequestId}
-                />
+                <LazyPart what="The browser view" fallback={screenFallback}>
+                  <ScreenView
+                    conversationId={conversationId}
+                    botId={bot.id}
+                    botName={bot.name}
+                    computerState={computer?.state ?? (computerLoading ? undefined : "stopped")}
+                    canTakeControl={canTakeControl && !bot.archived}
+                    pendingConsent={pendingConsent}
+                    onClearConsent={onClearConsent}
+                    defaultExpanded={defaultScreenExpanded}
+                    onExpandedConsumed={onScreenExpandedConsumed}
+                    expandRequestId={screenExpandRequestId}
+                  />
+                </LazyPart>
               </div>
             ),
           },
@@ -502,7 +513,7 @@ export function GroupPanel({
   }
 
   return (
-    <div className="flex flex-col gap-4 p-4">
+    <div className="flex flex-col gap-4 p-4" onPointerOver={(e) => preloadScreenView(e.target)} onFocus={(e) => preloadScreenView(e.target)}>
       <Tabs<SidePanelTab>
         label="Group panel views"
         value={tab}
@@ -529,19 +540,22 @@ export function GroupPanel({
                     </select>
                   </label>
                 )}
-                <ScreenView
-                  key={activeBrowserBot.id}
-                  conversationId={conversation.id}
-                  botId={activeBrowserBot.id}
-                  botName={activeBrowserBot.name}
-                  computerState={computersByBot.get(activeBrowserBot.id)?.state}
-                  canTakeControl={canTakeControl && !activeBrowserBot.archived}
-                  pendingConsent={pendingConsent}
-                  onClearConsent={onClearConsent}
-                  defaultExpanded={defaultScreenExpanded}
-                  onExpandedConsumed={onScreenExpandedConsumed}
-                  expandRequestId={screenExpandRequestId}
-                />
+                <LazyPart what="The browser view" fallback={screenFallback}>
+                  <ScreenView
+                    key={activeBrowserBot.id}
+                    conversationId={conversation.id}
+                    groupChat
+                    botId={activeBrowserBot.id}
+                    botName={activeBrowserBot.name}
+                    computerState={computersByBot.get(activeBrowserBot.id)?.state}
+                    canTakeControl={canTakeControl && !activeBrowserBot.archived}
+                    pendingConsent={pendingConsent}
+                    onClearConsent={onClearConsent}
+                    defaultExpanded={defaultScreenExpanded}
+                    onExpandedConsumed={onScreenExpandedConsumed}
+                    expandRequestId={screenExpandRequestId}
+                  />
+                </LazyPart>
               </div>
             ),
           },

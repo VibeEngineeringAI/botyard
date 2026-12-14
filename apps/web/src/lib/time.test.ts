@@ -1,6 +1,8 @@
 import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { DEFAULT_TIME_FORMAT as CORE_DEFAULT_TIME_FORMAT } from "@botyard/core";
 import {
+  DEFAULT_TIME_FORMAT,
   differsFromLocal,
   formatDate,
   formatDateTime,
@@ -169,5 +171,11 @@ describe("hourOptions", () => {
     expect(hourOptions("12h").hourCycle).toBe("h12");
     expect(hourOptions("24h").hourCycle).toBe("h23");
     expect(hourOptions("auto").hourCycle).toBeUndefined();
+  });
+});
+
+describe("DEFAULT_TIME_FORMAT", () => {
+  it("is core's default (kept locally so the router chunk loads no zod)", () => {
+    expect(DEFAULT_TIME_FORMAT).toBe(CORE_DEFAULT_TIME_FORMAT);
   });
 });

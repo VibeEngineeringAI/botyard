@@ -190,7 +190,8 @@ describe("the archived list (/chats/archived)", () => {
     const rows = await within(list).findAllByRole("link");
     expect(rows.map((r) => r.querySelector("strong")?.textContent)).toEqual(["Quill", "Moss"]);
     expect(rows[0]!.getAttribute("href")).toBe("/chats/bots/b_quill/advanced");
-    expect(rows[0]!.textContent).toContain("27 days left");
+    // The list's code loads on first use; its first frame may still read the shared clock's previous tick.
+    await waitFor(() => expect(rows[0]!.textContent).toContain("27 days left"));
     expect(rows[0]!.textContent).toContain("Deleted in 27 days");
     expect(rows[0]!.textContent).toContain("Archived by you · 3 days ago");
     expect(rows[1]!.textContent).toContain("Archived by Sam · 26 days ago");

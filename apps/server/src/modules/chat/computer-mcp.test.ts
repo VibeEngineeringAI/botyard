@@ -375,12 +375,22 @@ describe("stdio MCP servers inside bot computers", () => {
     expect(factory.spawns[0]!.closed).toBe(true);
     await timedOut.close();
 
+    // 1b. Within its backoff the hung server is not started again: the turn gets the same note at once.
+    const again = await connectMcp(
+      h.ctx,
+      [{ itemId: "slow", name: "Slow", spec: { transport: "stdio", command: "slow-mcp", args: [], env: {}, runsOn: "computer" } }],
+      { computer: lease, connectTimeoutMs: 60 },
+    );
+    expect(again.notes).toEqual(timedOut.notes);
+    expect(factory.spawns).toHaveLength(1);
+    await again.close();
+
     // 2. Abort signal during connect cancels cleanly and kills the guest process.
     const ac = new AbortController();
     setTimeout(() => ac.abort(new DOMException("Stopped.", "AbortError")), 25);
     const aborted = await connectMcp(
       h.ctx,
-      [{ itemId: "slow", name: "Slow", spec: { transport: "stdio", command: "slow-mcp", args: [], env: {}, runsOn: "computer" } }],
+      [{ itemId: "slow-2", name: "Slow", spec: { transport: "stdio", command: "slow-mcp", args: [], env: {}, runsOn: "computer" } }],
       { computer: lease, signal: ac.signal, connectTimeoutMs: 5_000 },
     );
     expect(aborted.tools).toEqual({});
@@ -562,10 +572,13 @@ describe("stdio MCP servers inside bot computers", () => {
     await h.call("POST", `conversations/${id2}/approvals`, { toolCallId: part2.toolCallId, approved: true });
     await h.idle();
     const [, afterDrift] = await h.messages(id2);
+    // The tool list cached when the call was requested still matches the approval, but the server started
+    // for the call lists a different schema: the call is refused before it reaches the server.
     expect(afterDrift!.parts.find((p) => p.toolName === "mcp_notes__write_note")).toMatchObject({
-      state: "output-denied",
-      approval: { approved: false, reason: "The installed MCP tool changed after approval was requested." },
+      state: "output-error",
+      errorText: "The Notes tools changed since they were listed, so the call was not made. They are listed again with the next message.",
     });
+    expect(factory.methods.filter((method) => method === "tools/call")).toHaveLength(1);
     expect(factory.activeCount).toBe(0);
     expect(computer.leasesHeld).toBe(0);
   });

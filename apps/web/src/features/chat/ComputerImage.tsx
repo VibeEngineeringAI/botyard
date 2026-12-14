@@ -138,7 +138,7 @@ export function ComputerImage({ conversationId, imageId, alt, width, height }: {
   return (
     <div ref={frame} tabIndex={-1} className="flex max-w-full flex-col items-start outline-none">
       {view.status === "ready" ? (
-        <SafeImage src={view.url} alt={alt} className="max-h-[320px] max-w-full rounded-panel border border-line" />
+        <SafeImage src={view.url} alt={alt} {...shownSize(width, height)} className="max-h-[320px] max-w-full rounded-panel border border-line" />
       ) : view.status === "waiting" ? (
         <div className={box} style={size} aria-busy="true">
           <p className="m-0">{label}Loading image…</p>
@@ -163,6 +163,17 @@ export function ComputerImage({ conversationId, imageId, alt, width, height }: {
       )}
     </div>
   );
+}
+
+/**
+ * The size the picture is shown at (no taller than 320px), for the image's width and height
+ * attributes: the space is kept before it decodes, and a narrower chat still scales it down
+ * evenly. Its full size would let the height limit squash a tall picture.
+ */
+function shownSize(width: number | undefined, height: number | undefined): { width?: number; height?: number } {
+  if (!width || !height || width <= 0 || height <= 0) return {};
+  const scale = Math.min(1, MAX_HEIGHT / height);
+  return { width: width * scale, height: height * scale };
 }
 
 /** Whether any of the element shows in its scroller (or the window). True when there is no layout to tell. */

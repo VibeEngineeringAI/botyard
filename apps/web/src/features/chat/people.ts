@@ -6,7 +6,7 @@
  */
 import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
-import { ConversationInput, type Conversation, type PublicUser } from "@botyard/core";
+import type { Conversation, PublicUser } from "@botyard/core";
 import { api, ApiError } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
@@ -141,8 +141,13 @@ export function parseEmails(text: string): string[] {
   return [...new Set(text.split(/[\s,;]+/).map((s) => s.trim().toLowerCase()).filter((s) => /^[^@\s]+@[^@\s]+$/.test(s)))];
 }
 
-/** The server's own rule for one address, so the dialog never sends what the server would refuse. */
-const serverEmail = ConversationInput.shape.memberEmails.unwrap().element;
+/**
+ * The server's own rule for one address (`ConversationInput.memberEmails`, zod's email pattern), so the
+ * dialog never sends what the server would refuse. A copy, because reading it from core's schema would
+ * load zod and every schema with this page; people.test.ts checks it against the schema.
+ */
+const SERVER_EMAIL = /^(?:[A-Za-z0-9_'+\-]+\.)*[A-Za-z0-9_'+\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\-]*\.)+[A-Za-z]{2,}$/;
+export const isServerEmail = (email: string): boolean => SERVER_EMAIL.test(email);
 /** `ConversationInput.memberEmails` takes at most this many addresses. */
 export const MAX_PEOPLE_BY_EMAIL = 50;
 
@@ -172,7 +177,7 @@ export function checkRecipients(text: string): RecipientCheck {
   const duplicates: string[] = [];
   for (const token of tokens) {
     const email = token.toLowerCase();
-    if (!serverEmail.safeParse(email).success) {
+    if (!isServerEmail(email)) {
       if (!invalid.includes(token)) invalid.push(token);
     } else if (emails.includes(email)) {
       if (!duplicates.includes(email)) duplicates.push(email);

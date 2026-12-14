@@ -1,5 +1,5 @@
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { createContext, memo, useCallback, useContext, useMemo, useState } from "react";
 import type { Bot, Computer, Conversation, ConversationListItem } from "@botyard/core";
 import { mayManage as mayManageRule } from "@botyard/core/rules";
@@ -9,6 +9,8 @@ import { LocalTime } from "../../lib/LocalTime.tsx";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { useWorkingBots } from "../../lib/events.ts";
+import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
+import { lazyPage } from "../../app/routeLoading.ts";
 import {
   BotAvatar,
   ColumnHeader,
@@ -28,13 +30,19 @@ import {
   useToast,
 } from "../../ui/index.ts";
 import { usePendingApprovals } from "../approvals/hooks.ts";
-import { useBots, useBotToBotChats, useComputersByBot, useConversations } from "./hooks.ts";
-import { FirstChat } from "./FirstChat.tsx";
+import { inboxOptions, useBots, useComputersByBot, useConversations } from "./hooks.ts";
 import { InboxUnreadContext } from "./useMarkRead.ts";
-import { NewGroupDialog } from "./NewGroupDialog.tsx";
-import { NewBotDialog } from "../bots/NewBotDialog.tsx";
-import { ArchivedColumn } from "../bots/ArchivedBots.tsx";
+import { LazyPart } from "./LazyPart.tsx";
 import { DeleteBotDialog, useBotArchive, useBotLifecycles } from "../bots/archive.tsx";
+
+// Shown only on first run, on demand or at /chats/archived: their code loads when first needed.
+const FirstChat = lazyPage(() => import("./FirstChat.tsx"), "FirstChat");
+const NewGroupDialog = lazyPage(() => import("./NewGroupDialog.tsx"), "NewGroupDialog");
+const NewBotDialog = lazyPage(() => import("../bots/NewBotDialog.tsx"), "NewBotDialog");
+const ArchivedColumn = lazyPage(() => import("../bots/ArchivedBots.tsx"), "ArchivedColumn");
+const preloadNewBot = () => void NewBotDialog.preload();
+const preloadNewGroup = () => void NewGroupDialog.preload();
+const preloadArchived = () => void ArchivedColumn.preload();
 
 /** Opens the new-chat dialog from anywhere under /chats. */
 const NewChatContext = createContext<() => void>(() => {});
@@ -50,10 +58,15 @@ export const useNewChat = () => useContext(NewChatContext);
  */
 export function ChatsLayout() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const inDetail = /^\/chats\/[^/]+/.test(pathname) && pathname !== "/chats/archived";
+  // On a phone the detail replaces the list: its chats between bots and shared chats wait until it shows.
+  // Your own chats are still fetched (the shell's unread badge needs them anyway).
+  const wide = useMediaQuery(BREAKPOINTS.shell);
+  const listHidden = inDetail && !wide;
   const bots = useBots();
   const personal = useConversations();
-  const between = useBotToBotChats();
-  const shared = useConversations("shared");
+  const between = useInboxSection("bot-dm", !listHidden);
+  const shared = useInboxSection("shared", !listHidden);
   const lists = { personal, between, shared };
   const selected = useParams({ from: "/chats/$conversationId", shouldThrow: false, select: params => params.conversationId });
   const sections = Object.values(lists);
@@ -61,7 +74,9 @@ export function ChatsLayout() {
     personal.data?.items.find(row => row.id === selected)?.unread ??
     between.data?.items.find(row => row.id === selected)?.unread ??
     shared.data?.items.find(row => row.id === selected)?.unread;
-  const selectedUnread = unread ?? (sections.every(list => list.isSuccess) ? "unlisted" : undefined);
+  // A list not fetched while hidden cannot hold the chat back from being marked read.
+  const answered = (list: InboxQuery) => list.isSuccess || (listHidden && list !== personal);
+  const selectedUnread = unread ?? (sections.every(answered) ? "unlisted" : undefined);
   const { isAdmin } = useViewer();
   // Only lists that loaded can be empty: a failed one is unknown, and first run must not hide its retry.
   const empty = bots.isSuccess && bots.data.items.length === 0 && sections.every((list) => list.isSuccess && list.data?.items.length === 0 && !list.hasNextPage);
@@ -69,17 +84,23 @@ export function ChatsLayout() {
   // The archived list takes the column at /chats/archived, and stays beside an archived bot's details.
   const detailBotId = /^\/chats\/bots\/([^/]+)/.exec(pathname)?.[1];
   const onArchived = pathname === "/chats/archived" || (!!detailBotId && !!bots.byId.get(decodeURIComponent(detailBotId))?.archived);
-  const inDetail = /^\/chats\/[^/]+/.test(pathname) && pathname !== "/chats/archived";
   const [newOpen, setNewOpen] = useState(false);
-  const openNew = useCallback(() => setNewOpen(true), []);
+  // Opens once the dialog's code is here (it always settles; a failed fetch is shown by its LazyPart).
+  const openNew = useCallback(() => void NewBotDialog.preload().then(() => setNewOpen(true)), []);
   return (
     <NewChatContext.Provider value={openNew}>
     {firstRun ? <main className="flex min-w-0 flex-1 flex-col bg-ground">
       <ColumnHeader title="Chats" />
-      <div className="flex flex-1 items-start shell:items-center"><FirstChat onCreate={openNew} /></div>
+      <div className="flex flex-1 items-start shell:items-center">
+        <LazyPart what="The setup steps" fallback={<ListSkeleton rows={3} label="Loading" />}><FirstChat onCreate={openNew} /></LazyPart>
+      </div>
     </main> : <div className="flex min-w-0 flex-1">
       <div className={cn("w-full shrink-0 border-line shell:flex shell:w-[280px] shell:border-r", inDetail ? "hidden" : "flex")}>
-        {onArchived ? <ArchivedColumn /> : <ChatList pathname={pathname} lists={lists} />}
+        {onArchived ? (
+          <LazyPart what="The archived bots" fallback={<ListSkeleton rows={3} label="Loading archived bots" />}><ArchivedColumn /></LazyPart>
+        ) : (
+          <ChatList pathname={pathname} lists={lists} />
+        )}
       </div>
       <div className={cn("min-w-0 flex-1", inDetail ? "flex" : "hidden shell:flex")}>
         <InboxUnreadContext.Provider value={selectedUnread}>
@@ -88,7 +109,11 @@ export function ChatsLayout() {
       </div>
     </div>}
     {/* Remounted on each open so it suggests a colour and shape no other bot has yet. */}
-    {newOpen && <NewBotDialog open onClose={() => setNewOpen(false)} bots={bots.data?.items ?? []} />}
+    {newOpen && (
+      <LazyPart what="The new chat form" fallback={null}>
+        <NewBotDialog open onClose={() => setNewOpen(false)} bots={bots.data?.items ?? []} />
+      </LazyPart>
+    )}
     </NewChatContext.Provider>
   );
 }
@@ -180,6 +205,25 @@ export function sharedDirectChats(conversations: readonly Conversation[], viewer
 }
 
 type InboxQuery = ReturnType<typeof useConversations>;
+
+/**
+ * `useConversations(section)` that fetches only while `enabled`; a list it fetched earlier stays
+ * readable meanwhile. Same rows as useConversations: each chat once, in page order.
+ */
+function useInboxSection(section: "bot-dm" | "shared", enabled: boolean): InboxQuery {
+  const query = useInfiniteQuery({ ...inboxOptions(section), enabled });
+  const data = useMemo(() => {
+    if (!query.data) return undefined;
+    const seen = new Set<string>();
+    const items = query.data.pages.flatMap((page) => page.items).filter((row) => {
+      if (seen.has(row.id)) return false;
+      seen.add(row.id);
+      return true;
+    });
+    return { items, firstPage: query.data.pages[0]!.items };
+  }, [query.data]);
+  return { ...query, data };
+}
 type Lookup = { isError: boolean; isFetching: boolean; refetch: () => Promise<unknown> };
 type InboxLists = { personal: InboxQuery; between: InboxQuery; shared: InboxQuery };
 
@@ -191,6 +235,13 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
   const { user } = useViewer();
   const [search, setSearch] = useState("");
   const [groupOpen, setGroupOpen] = useState(false);
+  // The dialog mounts on first open and stays, so closing it hands focus back as usual.
+  const [groupWanted, setGroupWanted] = useState(false);
+  const openGroup = () =>
+    void NewGroupDialog.preload().then(() => {
+      setGroupWanted(true);
+      setGroupOpen(true);
+    });
   const newChat = useNewChat();
 
   // The bot list answered at some point (a failed refresh keeps its last answer). Without it,
@@ -238,10 +289,10 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
         title="Chats"
         action={
           <div className="flex items-center gap-1.5">
-            <IconButton label="New group" variant="secondary" className="max-shell:size-11" onClick={() => setGroupOpen(true)}>
+            <IconButton label="New group" variant="secondary" className="max-shell:size-11" onClick={openGroup} onPointerEnter={preloadNewGroup} onFocus={preloadNewGroup}>
               <Icon.Group size={16} />
             </IconButton>
-            <IconButton label="New chat" variant="secondary" className="max-shell:size-11" onClick={newChat}>
+            <IconButton label="New chat" variant="secondary" className="max-shell:size-11" onClick={newChat} onPointerEnter={preloadNewBot} onFocus={preloadNewBot}>
               <Icon.Plus size={16} />
             </IconButton>
           </div>
@@ -287,7 +338,11 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
           />
         )}
       </nav>
-      <NewGroupDialog open={groupOpen} onClose={() => setGroupOpen(false)} />
+      {groupWanted && (
+        <LazyPart what="The new group form" fallback={null}>
+          <NewGroupDialog open={groupOpen} onClose={() => setGroupOpen(false)} />
+        </LazyPart>
+      )}
     </aside>
   );
 }
@@ -472,9 +527,10 @@ interface BotListItemProps {
  */
 const BotListItem = memo(function BotListItem({ botsKnown, bot, conversation, requests, computer, active, manage, lifecycleBusy, onDetails, onArchive, onDelete }: BotListItemProps) {
   const row = <BotRow botsKnown={botsKnown} bot={bot} conversation={conversation} requests={requests} computer={computer} active={active} />;
-  if (!bot) return <div className={botDivider}>{row}</div>;
+  // `list-row` (styles.css): rows off screen skip layout and paint.
+  if (!bot) return <div className={cn("list-row", botDivider)}>{row}</div>;
   return (
-    <div className={cn("flex items-center", botDivider)}>
+    <div className={cn("list-row flex items-center", botDivider)}>
       <SwipeRow
         id={bot.id}
         className="min-w-0 flex-1"
@@ -512,7 +568,7 @@ const BotListItem = memo(function BotListItem({ botsKnown, bot, conversation, re
 /** The last row of the bot section: how many bots are archived, opening their list. */
 function ArchivedLink({ count }: { count: number }) {
   return (
-    <Link to="/chats/archived" className={rowClass}>
+    <Link to="/chats/archived" className={rowClass} onPointerEnter={preloadArchived} onFocus={preloadArchived}>
       <span className="flex w-8 shrink-0 justify-center text-subtle max-shell:w-10">
         <Icon.Archive size={20} strokeWidth={1.8} />
       </span>

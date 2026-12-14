@@ -190,8 +190,22 @@ interface Entry extends CellKey {
 
 export type UsageStore = ReturnType<typeof usageStore>;
 
-export function usageStore(ctx: AppContext, retentionDays: number) {
+/**
+ * How long a counted call waits for others to be written with it, in milliseconds. A busy workspace
+ * makes one transaction per month partition per window instead of one per call. A call waiting here
+ * when the process dies is not lost: its decision was stored first, and the periodic check counts it.
+ * The in-memory store, which nothing shares, writes at once.
+ */
+export function usageFlushMs(ctx: Pick<AppContext, "config">): number {
+  const raw = ctx.config.env.BOTYARD_USAGE_FLUSH_MS;
+  const value = raw === undefined || raw === "" ? NaN : Number(raw);
+  if (Number.isInteger(value) && value >= 0 && value <= 60_000) return value;
+  return ctx.config.documents === "memory" ? 0 : 500;
+}
+
+export function usageStore(ctx: AppContext, retentionDays: number, options: { flushMs?: number } = {}) {
   let stopped = false;
+  const flushMs = options.flushMs ?? usageFlushMs(ctx);
 
   /** The person a conversation belongs to: its owner, or the owner of the conversation a bot-to-bot chat was started from. */
   const ownerOf = remembered(ctx, async (conversationId) => {
@@ -273,6 +287,47 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
     reject: (error: unknown) => void;
   };
   const queues = new Map<string, Contribution[]>();
+  /** Queues waiting for their window to end, by partition, with what starts their write now. */
+  const waiting = new Map<string, () => void>();
+  const writing = new Set<Promise<void>>();
+  /** Calls on their way into a queue (`count` reads before it queues). */
+  const arriving = new Set<Promise<unknown>>();
+  /** Set once shutdown has flushed: a late call is written at once instead of waiting out a window. */
+  let closing = false;
+
+  function schedule(pk: string, queue: Contribution[]) {
+    let cancel = () => {};
+    const start = () => {
+      if (waiting.get(pk) !== start) return;
+      cancel();
+      waiting.delete(pk);
+      const done = flush(pk, queue);
+      writing.add(done);
+      void done.finally(() => writing.delete(done));
+    };
+    waiting.set(pk, start);
+    if (flushMs > 0 && !closing) {
+      const timer = setTimeout(start, flushMs);
+      cancel = () => clearTimeout(timer);
+    } else {
+      // Still coalesces the calls that arrive in the same turn of the event loop.
+      const immediate = setImmediate(start);
+      cancel = () => clearImmediate(immediate);
+    }
+  }
+
+  /** Writes every waiting count now and waits for writes under way. On shutdown, after turns have drained. */
+  async function flushAll(): Promise<void> {
+    while (arriving.size || waiting.size || writing.size) {
+      await Promise.allSettled([...arriving]);
+      for (const start of [...waiting.values()]) start();
+      await Promise.allSettled([...writing]);
+    }
+  }
+  ctx.onShutdown(async () => {
+    closing = true;
+    await flushAll();
+  }, "compute");
 
   async function commit(pk: string, batch: Contribution[]) {
     try {
@@ -363,7 +418,14 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
    */
   async function count(stored: RoutingDecision, sourceExpiresAt?: number | null): Promise<boolean> {
     // Never priced here: a stored call without a cost is counted as unpriced, not at today's price.
-    const decision = await marked(stored);
+    const marking = marked(stored);
+    arriving.add(marking);
+    let decision: RoutingDecision;
+    try {
+      decision = await marking;
+    } finally {
+      arriving.delete(marking);
+    }
     const at = idTime(decision.id);
     const iso = new Date(at).toISOString();
     const day = iso.slice(8, 10);
@@ -388,8 +450,8 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
         const queue: Contribution[] = [];
         queues.set(pk, queue);
         pending = queue;
-        // Coalesce this turn's arrivals and those received during each commit.
-        setImmediate(() => { void flush(pk, queue); });
+        // Coalesce the arrivals of the window and those received during each commit.
+        schedule(pk, queue);
       }
       const expiresAt = sourceExpiresAt === undefined ? decision.at + retentionDays * DAY : sourceExpiresAt ?? undefined;
       pending.push({ marker, at: decision.at, ...(expiresAt !== undefined && { expiresAt }), day, delta, owner, cells: cellTargets, subjects: subjectTargets, resolve, reject });
@@ -583,5 +645,5 @@ export function usageStore(ctx: AppContext, retentionDays: number) {
     };
   }
 
-  return { attributed, priced, marked, booked, count, check, checkRecent, start, report, subject };
+  return { attributed, priced, marked, booked, count, check, checkRecent, start, report, subject, flushAll };
 }

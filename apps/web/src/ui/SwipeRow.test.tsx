@@ -1,4 +1,5 @@
 import { fireEvent, render, screen } from "@testing-library/react";
+import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SwipeList, SwipeRow, type SwipeAction } from "./SwipeRow.tsx";
 
@@ -246,5 +247,58 @@ describe("SwipeRow", () => {
     expect(document.querySelector("[data-swipe-row]")).toBeNull();
     swipe(fg("Atlas"), [-40, -200]);
     expect(screen.queryByRole("button", { name: "Archive" })).toBeNull();
+  });
+
+  it("follows the finger without re-rendering on every move, sliding its actions with transforms", () => {
+    let commits = 0;
+    render(
+      <Profiler id="rows" onRender={() => void commits++}>
+        <SwipeList>
+          <SwipeRow id="a" actions={[
+            { key: "delete", label: "Delete", tone: "delete", onSelect: () => {} },
+            { key: "archive", label: "Archive", tone: "archive", onSelect: () => {} },
+          ]}>
+            <button type="button">Atlas</button>
+          </SwipeRow>
+        </SwipeList>
+      </Profiler>,
+    );
+    const el = screen.getByRole("button", { name: "Atlas" }).parentElement!;
+    fireEvent.pointerDown(el, { clientX: 300, clientY: 100, pointerId: 1, pointerType: "touch" });
+    commits = 0;
+    for (let dx = 10; dx <= 150; dx += 7) {
+      clock += 16;
+      fireEvent.pointerMove(el, { clientX: 300 - dx, clientY: 100, pointerId: 1, pointerType: "touch" });
+    }
+    // Once when the drag starts; never per move (21 of them), and no full swipe was crossed.
+    expect(commits).toBe(1);
+    expect(translate(el)).toBe(-150);
+    const [del, archive] = [...document.querySelectorAll<HTMLElement>("[data-swipe-actions] > button")];
+    // 150px revealed, shared by two actions: Delete from 150px in from the right edge, Archive from 75px.
+    expect(del!.style.transform).toBe("translateX(calc(100% - 150px))");
+    expect(archive!.style.transform).toBe("translateX(calc(100% - 75px))");
+    expect(del!.style.width).toBe("");
+  });
+
+  it("adds one change listener per media query however many rows there are", () => {
+    const listeners = new Map<string, number>();
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: false,
+      media: query,
+      addEventListener: () => listeners.set(query, (listeners.get(query) ?? 0) + 1),
+      removeEventListener: () => listeners.set(query, (listeners.get(query) ?? 0) - 1),
+    }));
+    const view = render(
+      <SwipeList>
+        {Array.from({ length: 512 }, (_, i) => (
+          <SwipeRow key={i} id={`r${i}`} actions={[]}>
+            <span>Row {i}</span>
+          </SwipeRow>
+        ))}
+      </SwipeList>,
+    );
+    expect([...listeners.values()].reduce((a, b) => a + b, 0)).toBe(2);
+    view.unmount();
+    expect([...listeners.values()].every((n) => n === 0)).toBe(true);
   });
 });

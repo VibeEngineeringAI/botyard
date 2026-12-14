@@ -12,9 +12,9 @@
  * query invalidations; `subscribeEvents()` lets a screen react to events too
  * (e.g. the "Wren is working…" rows come from `useWorkingBots()`).
  */
-import { useEffect, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useSyncExternalStore } from "react";
 import { hashKey, useQueryClient, type InvalidateQueryFilters, type QueryClient, type QueryKey } from "@tanstack/react-query";
-import type { Computer, ComputerEvent, WorkspaceEvent } from "@botyard/core";
+import type { Computer, ComputerEvent, Conversation, WorkspaceEvent } from "@botyard/core";
 import { api, ApiError, authedFetch, type List } from "./api.ts";
 import { apiUrl, captureSession } from "./connection.ts";
 import { clearInboxUnread, refreshInbox } from "../features/chat/inbox.ts";
@@ -253,6 +253,8 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
       queueInvalidation(client, qk.webhooks.deliveries(e.endpointId));
       return;
     case "checkpoint.created":
+      // The thread asks for its newest checkpoint only while the conversation names one: name it now.
+      client.setQueryData<Conversation>(qk.conversations.detail(e.conversationId), (c) => c && { ...c, latestCheckpointId: e.checkpointId });
       queueInvalidation(client, qk.conversations.checkpoints(e.conversationId));
       queueInvalidation(client, qk.conversations.detail(e.conversationId));
       return;
@@ -279,8 +281,14 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
 // --- Working bots -------------------------------------------------------------
 
 const working = new Map<string, ReadonlySet<string>>();
-const workingListeners = new Set<() => void>();
+/** Per conversation, so an event about one chat wakes only what shows that chat (one row of a long list). */
+const workingListeners = new Map<string, Set<() => void>>();
 const EMPTY: ReadonlySet<string> = new Set();
+
+function notifyWorking(conversationId: string) {
+  const listeners = workingListeners.get(conversationId);
+  if (listeners) for (const l of [...listeners]) l();
+}
 
 /** When the last `bot.working` event for each conversation arrived. */
 const workingEventAt = new Map<string, number>();
@@ -295,7 +303,11 @@ function pruneWorkingEventAt(now: number) {
 function setWorking(conversationId: string, botId: string, active: boolean) {
   const now = Date.now();
   workingEventAt.set(conversationId, now);
-  const cur = new Set(working.get(conversationId) ?? []);
+  pruneWorkingEventAt(now);
+  const was = working.get(conversationId) ?? EMPTY;
+  // A repeated event (a reconnect replays them) changes nothing: keep the same set and wake no one.
+  if (was.has(botId) === active) return;
+  const cur = new Set(was);
   if (active) cur.add(botId);
   else cur.delete(botId);
   if (cur.size === 0) {
@@ -303,8 +315,7 @@ function setWorking(conversationId: string, botId: string, active: boolean) {
   } else {
     working.set(conversationId, cur);
   }
-  pruneWorkingEventAt(now);
-  for (const l of workingListeners) l();
+  notifyWorking(conversationId);
 }
 
 subscribeEvents((e) => {
@@ -328,8 +339,12 @@ export function syncWorkingBots(conversationId: string, turn: { botId?: string }
     working.set(conversationId, next);
   }
   pruneWorkingEventAt(Date.now());
-  if (next.size === cur.size && [...next].every((id) => cur.has(id))) return;
-  for (const l of workingListeners) l();
+  if (next.size === cur.size && [...next].every((id) => cur.has(id))) {
+    // Same bots: keep the set readers already have, so nothing re-renders.
+    if (next.size) working.set(conversationId, cur);
+    return;
+  }
+  notifyWorking(conversationId);
 }
 
 /**
@@ -357,21 +372,34 @@ function recoverWorkingBots(client: QueryClient): void {
 
 /** Ids of the bots currently working in a conversation, whichever device or stream started them. */
 export function useWorkingBots(conversationId: string): ReadonlySet<string> {
-  return useSyncExternalStore(
-    (cb) => {
-      workingListeners.add(cb);
-      return () => workingListeners.delete(cb);
+  // Stable per conversation: a new function each render would make React unsubscribe and subscribe again.
+  const subscribe = useCallback(
+    (cb: () => void) => {
+      let listeners = workingListeners.get(conversationId);
+      if (!listeners) workingListeners.set(conversationId, (listeners = new Set()));
+      listeners.add(cb);
+      return () => {
+        listeners.delete(cb);
+        if (listeners.size === 0 && workingListeners.get(conversationId) === listeners) workingListeners.delete(conversationId);
+      };
     },
-    () => working.get(conversationId) ?? EMPTY,
-    () => EMPTY,
+    [conversationId],
   );
+  const snapshot = useCallback(() => working.get(conversationId) ?? EMPTY, [conversationId]);
+  return useSyncExternalStore(subscribe, snapshot, () => EMPTY);
+}
+
+/** Conversations with something listening for their working bots, and how many listeners each has; for tests. */
+export function workingBotListeners(): Map<string, number> {
+  return new Map([...workingListeners].map(([id, listeners]) => [id, listeners.size]));
 }
 
 /** Clears working state, for tests. */
 export function resetWorkingBots(): void {
+  const had = [...working.keys()];
   working.clear();
   workingEventAt.clear();
-  for (const l of workingListeners) l();
+  for (const id of had) notifyWorking(id);
 }
 
 // --- The stream --------------------------------------------------------------

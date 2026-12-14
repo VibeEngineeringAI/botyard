@@ -502,6 +502,29 @@ describe("FailoverModel within one turn", () => {
     expect(calls).toEqual([expect.objectContaining({ failedAfterContent: "timeout", attempts: [expect.objectContaining({ ok: false, error: "timeout" })] })]);
   });
 
+  it("does not take a reader that is slow to pull for a provider that stalled, and keeps one timer for the stream", async () => {
+    const { model: quick } = model(answer("All of it"), true);
+    const failover = new FailoverModel({
+      task: "chat", initial: [candidate], plan: async () => [candidate], firstChunkTimeoutMs: 1_000, chunkTimeoutMs: 20,
+      resolve: async (ref) => ({ ref, kind: "openai-compatible", model: quick }), newCallId: () => "dec_1",
+    });
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    const reader = (await failover.doStream(call as never)).stream.getReader();
+    const before = timers.mock.calls.filter(([, ms]) => ms === 20).length;
+    const parts: any[] = [];
+    for (;;) {
+      // Longer than the chunk timeout between reads: the parts were there all along.
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const next = await reader.read();
+      if (next.done) break;
+      parts.push(next.value);
+    }
+    expect(parts.map((p) => p.type)).toEqual(["stream-start", "text-start", "text-delta", "text-end", "finish"]);
+    // One for the answer, and one more for the read after `finish` (the timer is dropped once the answer is done); not one per part.
+    expect(timers.mock.calls.filter(([, ms]) => ms === 20).length - before).toBeLessThanOrEqual(2);
+    timers.mockRestore();
+  });
+
   it("gives a locked model's later step the same deadline to start answering", async () => {
     const signals: AbortSignal[] = [];
     let steps = 0;

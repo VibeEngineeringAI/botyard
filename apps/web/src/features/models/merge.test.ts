@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { mergeDrafts, toDraft } from "./merge.ts";
+import { ReviewSettings, reviewSettings as coreReviewSettings } from "@botyard/core";
+import { DEFAULT_REVIEW_SETTINGS, mergeDrafts, reviewSettings, toDraft } from "./merge.ts";
 import { policy } from "./testkit.ts";
 
 const base = toDraft(policy("p", "P", { tasks: { chat: { simple: ["a"], standard: ["a"], complex: ["a"] } } }));
@@ -38,5 +39,23 @@ describe("mergeDrafts", () => {
     // Theirs equal to a valid value typed on the way to the held text still clashes with what is typed.
     const typed = { ...base, complexity: { ...base.complexity, recentTurns: 10 } };
     expect(mergeDrafts(base, typed, theirs, held).conflicts).toEqual([{ kind: "setting", group: "complexity", field: "recentTurns" }]);
+  });
+});
+
+describe("reviewSettings", () => {
+  it("defaults to core's ReviewSettings defaults (kept locally so the policy pages load no zod)", () => {
+    expect(DEFAULT_REVIEW_SETTINGS).toEqual(ReviewSettings.parse({}));
+    expect(reviewSettings(undefined)).toEqual(coreReviewSettings(undefined));
+    expect(reviewSettings({})).toEqual(coreReviewSettings({}));
+  });
+
+  it("returns a policy's own settings as a copy the caller may change", () => {
+    const own = { ...ReviewSettings.parse({}), everyMessages: 20 };
+    const got = reviewSettings({ review: own });
+    expect(got).toEqual(own);
+    got.everyMessages = 3;
+    expect(own.everyMessages).toBe(20);
+    reviewSettings(undefined).enabled = false;
+    expect(DEFAULT_REVIEW_SETTINGS.enabled).toBe(true);
   });
 });

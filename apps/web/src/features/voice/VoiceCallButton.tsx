@@ -4,6 +4,7 @@
  */
 import { cn } from "../../lib/cn.ts";
 import { Icon, IconButton } from "../../ui/index.ts";
+import { preloadVoiceTransport } from "./loadTransport.ts";
 import type { VoiceCallState } from "./types.ts";
 
 export interface VoiceCallButtonProps {
@@ -39,6 +40,10 @@ export function VoiceCallButton({
         title={title}
         aria-pressed={isLive || panelOpen}
         onClick={onClick}
+        // A tap in a direct chat starts the call at once: fetch its transport's code on the way there.
+        onPointerEnter={() => preloadVoiceTransport()}
+        onPointerDown={() => preloadVoiceTransport()}
+        onFocus={() => preloadVoiceTransport()}
         className={cn(
           isLive &&
             (isSpeaking

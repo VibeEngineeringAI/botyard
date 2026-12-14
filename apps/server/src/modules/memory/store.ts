@@ -379,13 +379,14 @@ export class MemoryStore implements MemoryService {
     const maxEntries = options.maxEntries ?? 20;
     const maxChars = options.maxChars ?? 3500;
     const sections: { heading: string; entries: MemoryEntry[] }[] = [];
-    if (options.userId) {
-      const entries = await this.list({ scope: "user", ownerId: options.userId }, { pinnedOnly: true, limit: maxEntries });
-      if (entries.length) sections.push({ heading: "User memory (private to this user)", entries });
-    }
-    const botEntries = await this.list({ scope: "bot", botId: options.botId }, { pinnedOnly: true, limit: maxEntries });
+    // Three partitions, read side by side.
+    const [userEntries, botEntries, wsEntries] = await Promise.all([
+      options.userId ? this.list({ scope: "user", ownerId: options.userId }, { pinnedOnly: true, limit: maxEntries }) : [],
+      this.list({ scope: "bot", botId: options.botId }, { pinnedOnly: true, limit: maxEntries }),
+      this.list({ scope: "workspace" }, { pinnedOnly: true, limit: maxEntries }),
+    ]);
+    if (userEntries.length) sections.push({ heading: "User memory (private to this user)", entries: userEntries });
     if (botEntries.length) sections.push({ heading: "Bot memory", entries: botEntries });
-    const wsEntries = await this.list({ scope: "workspace" }, { pinnedOnly: true, limit: maxEntries });
     if (wsEntries.length) sections.push({ heading: "Workspace memory", entries: wsEntries });
     if (!sections.length) return "";
 

@@ -1,6 +1,6 @@
 // A computer's data disk on the host: one sparse ext4 image file, labelled kwdata.
-import { execFile, type ChildProcess } from "node:child_process";
-import { closeSync, constants, copyFileSync, fstatSync, ftruncateSync, openSync, readSync, rmSync, writeSync } from "node:fs";
+import { execFile, execFileSync, type ChildProcess } from "node:child_process";
+import { chmodSync, closeSync, constants, copyFileSync, fstatSync, ftruncateSync, openSync, readSync, rmSync, writeSync } from "node:fs";
 import { chmod, copyFile, open, rename, rm, stat, type FileHandle } from "node:fs/promises";
 
 export const MiB = 1024 ** 2;
@@ -51,12 +51,12 @@ export function isZero(chunk: Uint8Array) {
  * borders of the image, so a little data in a large chunk does not make all of it count.
  */
 export function* dataRuns(chunk: Uint8Array, position: number): Generator<[number, number]> {
-  // Fast-path: an entire zero chunk yields no data runs without allocating piece subarrays.
-  if (isZero(chunk)) return;
+  // One pass over the chunk: each piece is compared once, in place, and a zero chunk costs no more
+  // than a whole-chunk isZero would. Callers need not check the chunk for zeros first.
   let start = -1;
   for (let offset = 0; offset < chunk.length;) {
     const end = Math.min(chunk.length, offset + pieceBytes - (position + offset) % pieceBytes);
-    if (isZero(chunk.subarray(offset, end))) {
+    if (zeroChunk.compare(chunk, offset, end, 0, end - offset) === 0) {
       if (start >= 0) yield [start, offset];
       start = -1;
     } else if (start < 0) start = offset;
@@ -74,11 +74,9 @@ export class SparseWriter {
   private readonly file: FileHandle;
   constructor(file: FileHandle) { this.file = file; }
   async write(chunk: Uint8Array) {
-    if (!isZero(chunk)) {
-      for (const [start, end] of dataRuns(chunk, this.position)) {
-        for (let done = start; done < end;) {
-          done += (await this.file.write(chunk, done, end - done, this.position + done)).bytesWritten;
-        }
+    for (const [start, end] of dataRuns(chunk, this.position)) {
+      for (let done = start; done < end;) {
+        done += (await this.file.write(chunk, done, end - done, this.position + done)).bytesWritten;
       }
     }
     this.position += chunk.length;
@@ -118,9 +116,7 @@ export async function copyImage(source: string, target: string) {
       for (;;) {
         const { bytesRead } = await input.read(buffer, 0, chunkBytes, writer.position);
         if (!bytesRead) break;
-        const view = buffer.subarray(0, bytesRead);
-        if (isZero(view)) writer.position += bytesRead;
-        else await writer.write(view);
+        await writer.write(buffer.subarray(0, bytesRead));
       }
       await writer.end();
     } finally { await output.close(); }
@@ -138,6 +134,20 @@ export function copyImageSync(source: string, target: string) {
   } catch {
     rmSync(target, { force: true });
   }
+  if (process.platform === "linux") {
+    // cp skips holes with SEEK_DATA instead of reading and comparing every byte (2 GiB holding
+    // 55 MiB: 0.2 s rather than 2.4 s), which matters while the guest's block I/O waits on this
+    // thread. execFileSync blocks the thread just as the copy below does. The target exists
+    // (0600) before cp opens it, so cp keeps that mode rather than taking the source's.
+    try {
+      closeSync(openSync(target, "wx", 0o600));
+      execFileSync("cp", ["--sparse=always", "--reflink=auto", "--", source, target], { stdio: "ignore", timeout: toolTimeoutMs, killSignal: "SIGKILL" });
+      chmodSync(target, 0o600);
+      return;
+    } catch {
+      rmSync(target, { force: true });
+    }
+  }
   const input = openSync(source, "r");
   try {
     const info = fstatSync(input);
@@ -152,11 +162,8 @@ export function copyImageSync(source: string, target: string) {
       for (;;) {
         const count = readSync(input, buffer, 0, chunkBytes, position);
         if (!count) break;
-        const view = buffer.subarray(0, count);
-        if (!isZero(view)) {
-          for (const [start, end] of dataRuns(view, position)) {
-            for (let done = start; done < end;) done += writeSync(output, buffer, done, end - done, position + done);
-          }
+        for (const [start, end] of dataRuns(buffer.subarray(0, count), position)) {
+          for (let done = start; done < end;) done += writeSync(output, buffer, done, end - done, position + done);
         }
         position += count;
       }

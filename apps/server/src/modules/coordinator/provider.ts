@@ -1,10 +1,13 @@
 import type { PreparedDisk } from "./disk.ts";
 import { SpawnError, type BrowserAction, type BrowserFence, type BrowserInputEvent, type BrowserObservation, type BrowserProfileScope, type ComputerSpec, type ExecOptions, type ExecResult, type GuestProcess, type ScreenFrame, type ScreenMode, type SpawnProcessOptions } from "@botyard/core";
 export { SpawnError };
+export { ExportError, ImportError, deadline, guestFileLimit, monotonicMs, outputLimit, truncated } from "./guest-values.ts";
 
 /** Raw byte-stream pipe connected to guest Chromium's `--remote-debugging-pipe` (fd 3 in / fd 4 out). */
 export interface CdpPipe {
   readonly closed: boolean;
+  /** True when the pipe reattached to a Chromium process that survived a VM memory resume. */
+  readonly reused?: boolean;
   write(data: Uint8Array): Promise<void>;
   close(): Promise<void>;
   onData(listener: (chunk: Uint8Array) => void): () => void;
@@ -79,8 +82,8 @@ export interface GuestBrowser {
    * rejects when it cannot start (callers treat that as best-effort and ignore it).
    */
   prewarm?(options?: { profile?: BrowserProfileScope; signal?: AbortSignal }): Promise<void>;
-  /** Fences and drains browser activity before snapshot/stop/disconnect. For "snapshot", returns a disposer to release the fence after sync. */
-  fenceLifecycle?(reason: "snapshot" | "restore" | "disconnect"): Promise<(() => void) | void>;
+  /** Fences and drains browser activity before snapshot/suspend/stop/disconnect. For "snapshot", returns a disposer to release the fence after sync. */
+  fenceLifecycle?(reason: "snapshot" | "restore" | "disconnect" | "suspend"): Promise<(() => void) | void>;
   close?(): Promise<void>;
 }
 
@@ -119,6 +122,8 @@ export interface SnapshotExport {
   sha256?: string;
   /** Stored compressed byte length when known up front. */
   storedBytes?: number;
+  /** The snapshot encoding the runner packed it with (see snapshot.ts); kept as the stored object's `encoding`. */
+  encoding: string;
   /** Call after reading or aborting to clean up any runner-side temporary copy. */
   close?: () => Promise<void>;
 }
@@ -131,6 +136,57 @@ export interface SnapshotImport {
   key: string;
   etag: string;
   encoding?: string;
+  /** Unkernel `.kwsnap` disk seal written beside the imported disk when this snapshot has a matching memory save. */
+  diskUid?: string;
+  diskGen?: number;
+}
+
+/** Metadata returned when a guest suspends and saves its memory image alongside its sealed disk. */
+export interface MemorySaveResult {
+  /** Byte length of the uncompressed encoded unkernel snapshot (`encodeSnapshot`). */
+  bytes: number;
+  /** CPU count the VM ran with when saved. */
+  cpus: number;
+  /** Unkernel data disk seal (`<disk>.kwsnap` uid and write generation). */
+  diskUid: string;
+  diskGen: number;
+  /** Detachable Chromium CDP PTY session metadata if Chromium was warm when suspended. */
+  cdpSessionId?: string;
+  cdpUserDataDir?: string;
+}
+
+/** Streamed zstd-compressed memory save exported from a remote runner when suspending a guest. */
+export interface MemoryExport extends MemorySaveResult {
+  stream: ReadableStream<Uint8Array>;
+  encoding: string;
+  close?: () => Promise<void>;
+}
+
+/** Streamed zstd-compressed memory save imported onto a remote runner before a resumed boot. */
+export interface MemoryImport {
+  stream: ReadableStream<Uint8Array>;
+  bytes: number;
+  sha256: string;
+  encoding: string;
+}
+
+/** Memory restore parameters passed to `provider.boot()`. */
+export interface RestoreMemoryOptions {
+  /** Local provider: path to the uncompressed encoded unkernel snapshot beside the computer's disk. */
+  path?: string;
+  /** Remote provider: staged memory token returned by `importMemory()`. */
+  token?: string;
+  /** Expected unkernel data disk seal (`<disk>.kwsnap` uid and generation). */
+  diskUid: string;
+  diskGen: number;
+  /**
+   * Freshly unpacked file's `size=<bytes> mtime=<mtimeNs>` stamp when the disk was restored from object
+   * storage onto another host or replaced locally. Omitted when resuming against the untouched local disk.
+   */
+  restoredDiskStamp?: string;
+  /** Detachable Chromium CDP PTY session to reattach after resume, if Chromium was warm at suspend. */
+  cdpSessionId?: string;
+  cdpUserDataDir?: string;
 }
 
 export interface Guest {
@@ -142,6 +198,10 @@ export interface Guest {
   incarnation?: string;
   /** The base image it booted (see `Computer.image`). Unset when it has none. */
   image?: string;
+  /** True when this guest resumed from saved memory rather than booting fresh from disk. */
+  resumed?: boolean;
+  /** Plain sentence explaining why a memory resume fell back to a normal disk boot, when it did. */
+  resumeFallbackReason?: string;
   exited: Promise<string | void>;
   exec(command: string, options: ExecOptions): Promise<ExecResult>;
   readFile(path: string, options?: { signal?: AbortSignal }): Promise<Uint8Array>;
@@ -169,6 +229,11 @@ export interface Guest {
   spawn?(command: string, args: string[], options?: SpawnProcessOptions): Promise<GuestProcess>;
   /** Optional high-level browser surface (remote runners and mock guests). */
   browser?: GuestBrowser;
+  /**
+   * Flushes guest disks, writes an encoded memory snapshot to `target`, seals the data disk (`.kwsnap`),
+   * and stops the VM atomically. Leaves the guest running if snapshotting fails.
+   */
+  saveMemory?(target: string, options?: { signal?: AbortSignal }): Promise<MemorySaveResult>;
   stop(): Promise<void>;
   kill(): Promise<void>;
 }
@@ -193,71 +258,30 @@ export interface ComputerProvider {
   exportSnapshot?(computerId: string, runnerId: string, options?: { live?: boolean; signal?: AbortSignal; incarnation?: string; ownerSession?: string }): Promise<SnapshotExport>;
   /** Stream a snapshot directly onto a target remote runner's disk before booting. */
   importSnapshot?(computerId: string, runnerId: string, snapshot: SnapshotImport, signal?: AbortSignal): Promise<{ hostId: string }>;
+  /** Suspend a running guest on a remote runner, sealing its disk and streaming its zstd-compressed memory save. */
+  suspendMemory?(computerId: string, runnerId: string, options?: { signal?: AbortSignal; incarnation?: string; ownerSession?: string }): Promise<MemoryExport | null>;
+  /** Stream a zstd-compressed memory save onto a target remote runner before a resumed boot. */
+  importMemory?(computerId: string, runnerId: string, memory: MemoryImport, signal?: AbortSignal): Promise<{ token: string }>;
   /** Select a runner for a new boot (or verify a required runner for a dirty local disk). */
   selectRunner?(options?: { preferredRunnerId?: string; requiredRunnerId?: string }): Promise<string>;
   /** `keepFreeBytes`: what a copy made during boot (beyond growing the disk) must leave free on the data volume. */
-  boot(spec: ComputerSpec, disk: string, signal: AbortSignal, options?: { keepFreeBytes?: number; computerId?: string; cold?: boolean; hostId?: string; ownerSession?: string; incarnation?: string }): Promise<Guest>;
+  boot(spec: ComputerSpec, disk: string, signal: AbortSignal, options?: {
+    keepFreeBytes?: number;
+    computerId?: string;
+    cold?: boolean;
+    hostId?: string;
+    ownerSession?: string;
+    incarnation?: string;
+    restore?: RestoreMemoryOptions;
+  }): Promise<Guest>;
+  /** Number of vCPUs this provider boots for `distro` (used to skip mismatched memory saves upfront). */
+  cpusFor?(distro: string): number;
   /**
    * The image a boot of `distro` would use now, named as `Guest.image` names it. A computer
    * running another one has an update. Throws when the image a boot needs is missing or invalid.
    * Optional: remote or image-less providers omit it.
    */
   currentImage?(distro: string): Promise<string | undefined>;
-}
-
-/**
- * Milliseconds on the clock the coordinator and its VM children share for watchdog deadlines.
- * Node reads process.hrtime from CLOCK_MONOTONIC on Linux, which counts from boot for every
- * process on the machine (forked children stay in the parent's time namespace), and a wall-clock
- * step does not move it. It stands still while the machine is suspended, as do the timers.
- */
-export const monotonicMs = () => Number(process.hrtime.bigint()) / 1e6;
-
-const exportFailures = {
-  too_large: "The file is larger than the limit for one shared file.",
-  timeout: "Copying the file out of the computer took too long.",
-  unreadable: "Could not read the file. Choose a regular file that the computer's user can read.",
-} as const;
-
-/** Why a guest file could not be copied out. The message holds no guest path or content, so it may cross the process boundary. */
-export class ExportError extends Error {
-  readonly reason: keyof typeof exportFailures;
-  constructor(reason: keyof typeof exportFailures) {
-    super(exportFailures[reason]);
-    this.name = "ExportError";
-    this.reason = reason;
-  }
-}
-
-const importFailures = {
-  exists: "A file already exists at that path on the computer. Choose another path.",
-  timeout: "Copying the file into the computer took too long.",
-  unwritable: "Could not write the file on the computer. Choose a path in a folder the computer's user can write to, with room on its disk.",
-} as const;
-
-/** Why a file could not be copied into a guest. Like ExportError, the message holds no path or content. */
-export class ImportError extends Error {
-  readonly reason: keyof typeof importFailures;
-  constructor(reason: keyof typeof importFailures) {
-    super(importFailures[reason]);
-    this.name = "ImportError";
-    this.reason = reason;
-  }
-}
-
-/** Maximum bytes returned by one guest file read, including binary chat images. */
-export const guestFileLimit = 5 * 1024 * 1024;
-export const outputLimit = 256 * 1024;
-export const truncated = "\n[output truncated]";
-export async function deadline<T>(work: Promise<T>, ms: number, message: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([work, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(message)), ms);
-    })]);
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 /**

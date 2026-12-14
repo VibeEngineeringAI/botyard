@@ -15,8 +15,7 @@ const inFlow = (el: Element) => el.tagName !== "DIALOG" && el.getClientRects().l
 
 /**
  * What a row of the column lays out as, or null when it takes no space. A `display: contents`
- * wrapper (ThreadPage marks each message row that way for focus handoff) has no box of its own:
- * the one element inside it stands in for it.
+ * wrapper has no box of its own: the one element inside it stands in for it.
  */
 function boxOf(row: Element): Element | null {
   if (inFlow(row)) return row;
@@ -35,6 +34,9 @@ const STICK_SLACK = 80;
  * row under the top edge is remembered after every scroll and every layout, and
  * whenever content changes (older messages prepended, a stream growing, an image
  * loading, the viewport resizing) that row is scrolled back to the same offset.
+ * While the view follows the bottom there is no place to hold, so no row is
+ * looked up at all: a streaming answer costs a scroll to the bottom per chunk.
+ * The anchor is taken again as soon as the view leaves the bottom.
  * Several changes can land in any order (a stream chunk while an older page is
  * still loading, then the page) and each is corrected on its own. Rows stay in
  * the DOM, so screen readers, focus, find in page and copying are unaffected.
@@ -75,12 +77,17 @@ export function ThreadScroller({
   const noticeRef = useRef<HTMLDivElement>(null);
   const hadNotice = useRef(false);
 
+  /** Remembers the scroll position and height as they are now. */
+  const see = (el: HTMLElement) => {
+    seen.current = { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight };
+  };
+
   /** Remembers the position and the first row under the top edge, as they are now. */
   const remember = useCallback(() => {
     const el = ref.current;
     const column = columnRef.current;
     if (!el || !column) return;
-    seen.current = { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight };
+    see(el);
     const top = el.getBoundingClientRect().top;
     const rows = column.children;
     // The header and the "Load earlier" control come first and are not messages.
@@ -130,13 +137,23 @@ export function ThreadScroller({
     if (Math.abs(shift) >= 1) el.scrollTop += shift;
   }, []);
 
+  /** Following the bottom: there is no row to hold, so the anchor is dropped rather than looked up. */
+  const follow = (el: HTMLElement) => {
+    anchor.current = null;
+    see(el);
+  };
+
   /** Puts the view back where the reader expects it after content or size changed. */
   const settle = useCallback(() => {
     const el = ref.current;
     if (!el) return;
     noticeUserScroll(el);
-    if (stick.current) el.scrollTop = el.scrollHeight;
-    else restore(el);
+    if (stick.current) {
+      el.scrollTop = el.scrollHeight;
+      follow(el);
+      return;
+    }
+    restore(el);
     remember();
   }, [remember, restore]);
 
@@ -146,10 +163,14 @@ export function ThreadScroller({
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < STICK_SLACK;
     // Moving down (a smooth "Jump to latest", or our own anchor correction) never unsticks.
     stick.current = el.scrollTop < seen.current.scrollTop ? nearBottom : stick.current || nearBottom;
-    if (stick.current) setShowJump(false);
+    if (stick.current) {
+      setShowJump(false);
+      follow(el);
+      return;
+    }
     // Layout may have shifted since the last look (an image decoded) with the resize callback
     // still to come; correct it before re-reading the anchor, or the shift becomes the new normal.
-    else restore(el);
+    restore(el);
     remember();
   }, [remember, restore]);
 
@@ -187,8 +208,10 @@ export function ThreadScroller({
     const rows = anchor.current?.rows.filter(({ row }) => row.isConnected) ?? [];
     const row = (rows.find(({ offset }) => offset >= 0) ?? rows[0])?.row;
     if (!(row instanceof HTMLElement)) return;
-    if (!row.hasAttribute("tabindex")) row.tabIndex = -1;
-    row.focus({ preventScroll: true });
+    // A message's row may wrap it: the message itself (its article) is what a screen reader should land on.
+    const target = row.tagName === "ARTICLE" ? row : (row.querySelector<HTMLElement>(":scope > article") ?? row);
+    if (!target.hasAttribute("tabindex")) target.tabIndex = -1;
+    target.focus({ preventScroll: true });
   }, [hasOlder]);
 
   // Images, late layout and a resized window change sizes without a new key.
@@ -254,7 +277,7 @@ export function ThreadScroller({
               if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
               stick.current = true;
               // A scroll event still queued from before the click must not read as scrolling away.
-              remember();
+              if (el) follow(el);
               setShowJump(false);
             }}
           >

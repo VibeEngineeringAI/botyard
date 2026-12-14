@@ -71,6 +71,7 @@ describe("the route rules in @botyard/core", () => {
         "GET /api/auth/oidc/callback",
         "POST /api/auth/exchange",
         "POST /hooks/:endpointId",
+        "POST /internal/events/wake",
         "GET /api/library/download/:token",
       ].sort(),
     );
