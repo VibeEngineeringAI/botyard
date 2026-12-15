@@ -744,7 +744,25 @@ export interface WaitingMessage {
   /** Bots the message names (`mentions`, else @Names), in order. Group chats only. */
   addressed: string[];
   useComputer: boolean;
+  /** When true, store this message when the running turn settles without steering or starting a new turn. */
+  noReply?: boolean;
   createdAt: number;
+}
+
+// The JPEG already lives in object storage. Its base64 copy can exceed the document limit.
+type StoredWaitingMessage = WaitingMessage & { handbackImageId?: string };
+
+export function handbackImagePart(id: string, jpeg: Uint8Array) {
+  const url = `data:image/jpeg;base64,${Buffer.from(jpeg.buffer, jpeg.byteOffset, jpeg.byteLength).toString("base64")}`;
+  return { type: "file", mediaType: "image/jpeg", filename: `${id}.jpg`, url };
+}
+
+async function hydrateWaiting(ctx: AppContext, conversationId: string, stored: StoredWaitingMessage): Promise<WaitingMessage> {
+  if (!stored.handbackImageId) return stored;
+  const { handbackImageId, ...waiting } = stored;
+  const image = await ctx.objects.get(keys.messageParts(conversationId, handbackImageId));
+  if (!image) throw new Error("The browser handback image is missing.");
+  return { ...waiting, parts: [...waiting.parts, handbackImagePart(handbackImageId, await image.bytes())] };
 }
 
 /**
@@ -754,7 +772,7 @@ export interface WaitingMessage {
  * the write are one transaction, so a message is never left behind a turn
  * that has already released the conversation.
  */
-export async function acceptWaiting(ctx: AppContext, conversationId: string, waiting: WaitingMessage, with_: TransactOp[] = []): Promise<boolean> {
+export async function acceptWaiting(ctx: AppContext, conversationId: string, waiting: StoredWaitingMessage, with_: TransactOp[] = []): Promise<boolean> {
   try {
     await ctx.docs.transact(keys.messages(conversationId), [
       { type: "check", sk: LOCK_SK, condition: "exists" },
@@ -805,7 +823,8 @@ export async function findSent(ctx: AppContext, conversationId: string, userId: 
 }
 
 export async function getWaiting(ctx: AppContext, conversationId: string, waitingId: string): Promise<WaitingMessage | null> {
-  return (await ctx.docs.get<WaitingMessage>(keys.messages(conversationId), waitingKey(waitingId)))?.data ?? null;
+  const doc = await ctx.docs.get<StoredWaitingMessage>(keys.messages(conversationId), waitingKey(waitingId));
+  return doc ? hydrateWaiting(ctx, conversationId, doc.data) : null;
 }
 
 /** The client id a stored or waiting message was sent with. */
@@ -816,7 +835,9 @@ export function clientIdOf(message: Pick<Message, "parts">): string | undefined 
 
 /** Waiting messages, oldest first. */
 export async function listWaiting(ctx: AppContext, conversationId: string): Promise<WaitingMessage[]> {
-  return (await queryAll<WaitingMessage>(ctx.docs, keys.messages(conversationId), { prefix: WAITING_PREFIX })).map((doc) => doc.data);
+  const waiting = (await queryAll<StoredWaitingMessage>(ctx.docs, keys.messages(conversationId), { prefix: WAITING_PREFIX })).map((doc) => doc.data);
+  if (!waiting.some((message) => message.handbackImageId)) return waiting;
+  return Promise.all(waiting.map((message) => hydrateWaiting(ctx, conversationId, message)));
 }
 
 /** A waiting message in the shape of a stored one. `id` is still its waiting id. */

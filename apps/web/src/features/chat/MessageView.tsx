@@ -451,6 +451,7 @@ function partKey(p: ChatPart, i: number): string {
 function showsNothing(part: ChatPart): boolean {
   if (part.type === "text" || part.type === "reasoning") return !part.text.trim();
   if (part.type === "data-webhook-run") return !webhookRunId(part);
+  if (part.type === "data-takeover") return !botyardDataPart(part);
   if (part.type === "file" || part.type === "source-url" || part.type === "data-botyard-status" || part.type === "data-botyard-note" || unavailableReason(part)) return false;
   return !isToolPart(part);
 }
@@ -580,7 +581,8 @@ function PartContent({ part, ctx, botName, streaming, onApproval, awaitingApprov
       );
     }
     case "data-botyard-status":
-    case "data-botyard-note": {
+    case "data-botyard-note":
+    case "data-takeover": {
       const d = botyardDataPart(part);
       if (!d) return null;
       if (d.kind === "note")

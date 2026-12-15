@@ -811,7 +811,18 @@ export class ChatEngine {
         : !request.useComputer
           ? "the computer is turned off for this turn"
           : undefined;
-    let preemptedBy: { by: string; epoch: number } | undefined;
+    const screens = lease ? coordinator?.screens : undefined;
+    const computerId = computerIdForBot(bot.id);
+    // A pre-existing controller still blocks browser tools, but the bot can answer in chat.
+    // Capture the epoch before loading history and connecting tools, which may take a while.
+    const initialHumanEpoch = screens?.isHumanControlled(computerId, conversation.id)
+      ? screens.currentEpoch(computerId, conversation.id)
+      : undefined;
+    let takeover: { type: "data-takeover"; data: { by: string; epoch: number; message: string } } | undefined;
+    const onTakeover = ({ by, epoch }: { by: string; epoch: number }) => {
+      if (initialHumanEpoch !== undefined && epoch <= initialHumanEpoch) return;
+      takeover ??= { type: "data-takeover", data: { by, epoch, message: `${by} took control of the browser.` } };
+    };
     let unsubPreempt: (() => void) | undefined;
     // MCP servers connect while the history loads and any hand-offs run. If the turn fails before
     // it uses them, `setup` stops a connection still being made, and `cleanup` closes one that was.
@@ -835,6 +846,7 @@ export class ChatEngine {
     };
 
     try {
+      unsubPreempt = screens?.onPreempt?.(computerId, conversation.id, onTakeover);
       let source = await this.loadHistory(conversation.id, compactor);
       // Bots the person picked with @ get the message before this bot answers; their replies are notes it reads.
       if (conversation.kind === "direct" && !request.continueMessageId) {
@@ -1043,10 +1055,6 @@ export class ChatEngine {
           }
         }
         const effectiveProfile = canUseBotProfile ? "bot" as const : "conversation" as const;
-        const computerId = computerIdForBot(bot.id);
-        unsubPreempt = coordinator.screens?.onPreempt?.(computerId, conversation.id, (info) => {
-          preemptedBy = info;
-        });
         Object.assign(tools, withPlainErrors(browserTools({
           ctx,
           coordinator,
@@ -1056,7 +1064,7 @@ export class ChatEngine {
           profile: effectiveProfile,
           unattended: request.mode === "unattended",
           supportsVision,
-          onHumanTakeoverDetected: (info) => { preemptedBy = info; },
+          onHumanTakeoverDetected: onTakeover,
           onUnattendedTakeover: async (info) => {
             unattendedTakeover = {
               requestId: info.requestId ?? newId("tkv", ctx.now()),
@@ -1275,7 +1283,8 @@ export class ChatEngine {
         try {
           for (const waiting of await listWaiting(ctx, conversation.id)) {
             // A message that picks bots to bring in waits for the next turn, which passes it on first (handoff.ts).
-            if (handed.has(waiting.id) || !mine(waiting)) continue;
+            // A `noReply` waiting message (such as a `continue: false` browser handback) is stored on settle without steering.
+            if (handed.has(waiting.id) || waiting.noReply || !mine(waiting)) continue;
             if (!sameComputer(waiting)) break;
             if (handoffsOf(waiting.parts as { type: string; data?: unknown }[]).length) continue;
             // Exactly what a later turn will send for the stored message, so the prompt only grows.
@@ -1303,12 +1312,10 @@ export class ChatEngine {
       };
 
       const humanTookControl: StopCondition<ToolSet> = () => {
-        if (preemptedBy) return true;
-        if (lease && coordinator?.screens?.isHumanControlled(computerIdForBot(bot.id), conversation.id)) {
-          preemptedBy = { by: "A person", epoch: coordinator.screens.currentEpoch(computerIdForBot(bot.id), conversation.id) };
-          return true;
+        if (!takeover && screens?.isHumanControlled(computerId, conversation.id)) {
+          onTakeover({ by: "A person", epoch: screens.currentEpoch(computerId, conversation.id) });
         }
-        return false;
+        return Boolean(takeover);
       };
       const hasAnyTools = effectiveToolNames.length > 0;
       const result = streamText({
@@ -1431,7 +1438,10 @@ export class ChatEngine {
               category = errorCategory(lastStreamError);
             }
             if (chunk.type === "abort") sawAbort = true;
-            if (chunk.type === "finish" && error) forward({ type: "message-metadata", messageMetadata: { incomplete: true } });
+            if (chunk.type === "finish") {
+              if (error) forward({ type: "message-metadata", messageMetadata: { incomplete: true } });
+              if (takeover) forward(takeover);
+            }
             if (chunk.type === STEERING_PART) {
               joined.set(chunk.id, { at: ctx.now(), tally: tally() });
               // The model got the message with its time stamp in front; the reader gets it as it was written.
@@ -1461,12 +1471,7 @@ export class ChatEngine {
             data: { incomplete: true, reason: aborted ? "aborted" : "error", ...(error ? { error, category: category ?? "error" } : {}) },
           });
         }
-        if (preemptedBy) {
-          parts.push({
-            type: "data-takeover",
-            data: { by: preemptedBy.by, epoch: preemptedBy.epoch, message: `${preemptedBy.by} took control of the browser.` },
-          });
-        }
+        if (takeover) parts.push(takeover);
         const isPending = hasPendingApproval(parts);
         let nextApprovalState: StoredApprovalState | undefined;
         let approvalStateOp: TransactOp | undefined;

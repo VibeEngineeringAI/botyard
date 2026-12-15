@@ -757,6 +757,9 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
       if (error.code === "insufficient_memory") {
         throw new HttpError(422, error.code, error.message);
       }
+      if (error.code === "input_timeout") {
+        throw new HttpError(504, error.code, error.message);
+      }
       if (error.code === "not_running") {
         throw new HttpError(404, error.code, error.message);
       }
