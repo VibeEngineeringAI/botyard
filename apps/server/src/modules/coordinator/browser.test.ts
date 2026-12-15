@@ -1364,6 +1364,30 @@ describe("BrowserDriver round trips", () => {
     expect(methodsOf(fake.commands)).not.toContain("Target.getTargetInfo");
   });
 
+  it.each([
+    { method: "Input.dispatchMouseEvent", event: { t: "move", x: 0.5, y: 0.5 } },
+    { method: "Input.dispatchKeyEvent", event: { t: "key", code: "KeyA", key: "a", down: true } },
+    { method: "Input.insertText", event: { t: "text", s: "hello" } },
+  ] as const)("times out a stalled human $method dispatch and accepts the next input", async ({ method, event }) => {
+    let stalled = false;
+    const { driver } = scriptedBrowser({}, {
+      driverOptions: { humanInputTimeoutMs: 25 },
+      onCommand: (cmd) => {
+        if (!stalled && cmd.method === method) {
+          stalled = true;
+          return new Promise(() => {});
+        }
+        return undefined;
+      },
+    });
+    await driver.observe("c", { screenshot: false, fence: BOT });
+    const taken = await driver.control("c", { action: "take", epoch: 1, controllerSession: "s1", userId: "u1" });
+    const fence = { actor: "human", epoch: taken.epoch, controllerSession: "s1", userId: "u1" } as const;
+    await expect(driver.input("c", { fence, events: [event] })).rejects.toMatchObject({ code: "input_timeout" });
+    await expect(driver.input("c", { fence, events: [event] })).resolves.toMatchObject({ ok: true, epoch: taken.epoch });
+    await driver.close();
+  });
+
   it("keeps one isolated world for the sensitive-field check until navigation, a context event or a failed token check retires it", async () => {
     let staleNext = false;
     let failCachedNext = false;

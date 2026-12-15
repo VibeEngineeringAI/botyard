@@ -461,6 +461,18 @@ describe("bot activity", () => {
     expect(within(article).getByText("Didn't finish")).toBeTruthy();
     expect(within(article).queryByText("Worked without writing a reply.")).toBeNull();
   });
+
+  it("shows a browser takeover note instead of the worked-without-reply fallback", async () => {
+    show(botMessage([
+      { type: "step-start" },
+      reasoning,
+      ran,
+      { type: "data-takeover", data: { by: "Admin", epoch: 1, message: "Admin took control of the browser." } },
+    ] as ChatMessage["parts"]));
+    const article = await screen.findByRole("article", { name: "Atlas said" });
+    expect(within(article).getByText("Admin took control of the browser.")).toBeTruthy();
+    expect(within(article).queryByText("Worked without writing a reply.")).toBeNull();
+  });
 });
 
 describe("images in messages", () => {

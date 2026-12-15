@@ -37,6 +37,8 @@ const MAX_CDP_BUFFER_BYTES = 16 * 1024 * 1024;
 const MAX_AX_TEXT_CHARS = 6_000;
 const MAX_UNACKED_SCREENCAST = 2;
 const CDP_CALL_TIMEOUT_MS = 30_000;
+/** Tighter CDP timeout for interactive human pointer/key/text events so a busy renderer never stalls the input queue for 30s. */
+const HUMAN_INPUT_TIMEOUT_MS = 5_000;
 const DRAIN_TIMEOUT_MS = 10_000;
 const MAX_WAIT_MS = 10_000;
 /** Matches the 512 MiB default bot: the least a headless Chromium loads pages with (see ComputerSpec.memoryMiB). */
@@ -96,6 +98,7 @@ export class BrowserDriverError extends Error {
     | "stale_ref"
     | "invalid_url"
     | "insufficient_memory"
+    | "input_timeout"
     | "not_running"
     | "protocol";
   constructor(code: BrowserDriverError["code"], message: string, options?: { cause?: unknown }) {
@@ -851,6 +854,8 @@ export interface BrowserDriverOptions {
   screencastAckMs?: { interactive?: number; passive?: number; loading?: number };
   /** Maximum wait for disposing conversation tabs/contexts during close or suspend (default DISPOSE_TIMEOUT_MS). */
   disposeTimeoutMs?: number;
+  /** Maximum wait for interactive human pointer/key/text CDP dispatch (default HUMAN_INPUT_TIMEOUT_MS). */
+  humanInputTimeoutMs?: number;
 }
 
 export class BrowserDriver implements GuestBrowser {
@@ -864,6 +869,7 @@ export class BrowserDriver implements GuestBrowser {
   private readonly firstFrameFallbackMs: number;
   private readonly screencastAckMs: { interactive: number; passive: number; loading: number };
   private readonly disposeTimeoutMs: number;
+  private readonly humanInputTimeoutMs: number;
 
   private pipe?: CdpPipe;
   /** Profile scope the running Chromium was launched for (its user data dir). */
@@ -906,6 +912,7 @@ export class BrowserDriver implements GuestBrowser {
       loading: options.screencastAckMs?.loading ?? SCREENCAST_LOADING_ACK_MS,
     };
     this.disposeTimeoutMs = options.disposeTimeoutMs ?? DISPOSE_TIMEOUT_MS;
+    this.humanInputTimeoutMs = options.humanInputTimeoutMs ?? HUMAN_INPUT_TIMEOUT_MS;
   }
 
   async prewarm(options: { profile?: BrowserProfileScope; signal?: AbortSignal } = {}): Promise<void> {
@@ -1413,13 +1420,22 @@ export class BrowserDriver implements GuestBrowser {
     }
   }
 
-  private async cdpSend(method: string, params: Record<string, unknown> = {}, sessionId?: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  private async cdpSend(
+    method: string,
+    params: Record<string, unknown> = {},
+    sessionId?: string,
+    signal?: AbortSignal,
+    options?: { timeoutMs?: number; timeoutCode?: BrowserDriverError["code"]; timeoutMessage?: string },
+  ): Promise<Record<string, unknown>> {
     signal?.throwIfAborted();
     const pipe = this.pipe;
     if (!pipe || pipe.closed) throw new BrowserDriverError("not_running", "The browser CDP pipe is not open.");
     const id = this.nextId++;
     const payload = JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) });
     const bytes = Buffer.concat([Buffer.from(payload, "utf8"), Buffer.from([0])]);
+    const timeoutMs = options?.timeoutMs ?? CDP_CALL_TIMEOUT_MS;
+    const timeoutCode = options?.timeoutCode ?? "protocol";
+    const timeoutMessage = options?.timeoutMessage ?? `Browser command ${method} timed out.`;
 
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const onAbort = () => {
@@ -1431,9 +1447,9 @@ export class BrowserDriver implements GuestBrowser {
       const timer = setTimeout(() => {
         if (this.pending.delete(id)) {
           signal?.removeEventListener("abort", onAbort);
-          reject(new BrowserDriverError("protocol", `Browser command ${method} timed out.`));
+          reject(new BrowserDriverError(timeoutCode, timeoutMessage));
         }
-      }, CDP_CALL_TIMEOUT_MS);
+      }, timeoutMs);
       timer.unref?.();
       signal?.addEventListener("abort", onAbort, { once: true });
       this.pending.set(id, {
@@ -2615,6 +2631,11 @@ export class BrowserDriver implements GuestBrowser {
       };
       if (types) await verifyOrigin();
       // Pipeline contiguous pointer/wheel events on the single FIFO CDP pipe instead of awaiting each round-trip.
+      const inputTimeout = {
+        timeoutMs: this.humanInputTimeoutMs,
+        timeoutCode: "input_timeout" as const,
+        timeoutMessage: "The page was busy and didn't accept that input. Try again.",
+      };
       const pendingPointer: Promise<unknown>[] = [];
       const flushPointer = async () => {
         if (pendingPointer.length === 0) return;
@@ -2630,7 +2651,7 @@ export class BrowserDriver implements GuestBrowser {
             x: Math.round(ev.x * BROWSER_VIEWPORT.width),
             y: Math.round(ev.y * BROWSER_VIEWPORT.height),
             buttons: buttonsBitmask(state.heldButtons),
-          }, tab.sessionId, options.signal));
+          }, tab.sessionId, options.signal, inputTimeout));
         } else if (ev.t === "down" || ev.t === "up") {
           const x = Math.round(ev.x * BROWSER_VIEWPORT.width);
           const y = Math.round(ev.y * BROWSER_VIEWPORT.height);
@@ -2654,7 +2675,7 @@ export class BrowserDriver implements GuestBrowser {
             button: mapBtn(ev.b),
             buttons: buttonsBitmask(state.heldButtons),
             clickCount,
-          }, tab.sessionId, options.signal));
+          }, tab.sessionId, options.signal, inputTimeout));
         } else if (ev.t === "wheel") {
           pendingPointer.push(this.cdpSend("Input.dispatchMouseEvent", {
             type: "mouseWheel",
@@ -2662,15 +2683,15 @@ export class BrowserDriver implements GuestBrowser {
             y: Math.round(ev.y * BROWSER_VIEWPORT.height),
             deltaX: clampWheelDelta(ev.dx),
             deltaY: clampWheelDelta(ev.dy),
-          }, tab.sessionId, options.signal));
+          }, tab.sessionId, options.signal, inputTimeout));
         } else if (ev.t === "key") {
           await flushPointer();
           if (ev.down) state.heldKeys.add(ev.code);
           else state.heldKeys.delete(ev.code);
-          await this.cdpSend("Input.dispatchKeyEvent", resolveHumanKeyEvent(ev), tab.sessionId, options.signal);
+          await this.cdpSend("Input.dispatchKeyEvent", resolveHumanKeyEvent(ev), tab.sessionId, options.signal, inputTimeout);
         } else if (ev.t === "text") {
           await flushPointer();
-          await this.cdpSend("Input.insertText", { text: ev.s }, tab.sessionId, options.signal);
+          await this.cdpSend("Input.insertText", { text: ev.s }, tab.sessionId, options.signal, inputTimeout);
         } else if (ev.t === "nav") {
           await flushPointer();
           const runNav = async (

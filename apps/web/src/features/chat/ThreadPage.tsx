@@ -27,8 +27,9 @@ import {
   StatusPill,
   useToast,
 } from "../../ui/index.ts";
+import { browserApi } from "../browser/api.ts";
 import { useControlLease } from "../browser/useControlLease.ts";
-import { useScreenSession } from "../browser/useScreenSession.ts";
+import { screenQueryKey, useScreenSession } from "../browser/useScreenSession.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { archivedDivider, hasSavedFiles } from "../bots/archive.tsx";
 import { ArchivedBar, ArchivedGroupBar, DeletedGroupBar, groupClosedByDeletion } from "./ArchivedBar.tsx";
@@ -201,6 +202,8 @@ function Thread({
   const latestCheckpoint = useLatestCheckpoint(conversation.id, !!conversation.latestCheckpointId);
   const { mutate: togglePin } = usePinMessage(conversation.id);
   const storedIds = useMemo(() => new Set(historyQuery.history.map((m) => m.id)), [historyQuery.history]);
+  const client = useQueryClient();
+  const [returningScreen, setReturningScreen] = useState(false);
   const { user: me, isAdmin, mayManage } = useViewer();
   const toast = useToast();
   const names = usePeopleNames(conversation);
@@ -350,6 +353,22 @@ function Thread({
     },
     [shell],
   );
+  const handleReleaseScreen = useCallback(async () => {
+    if (!activeScreenBot || returningScreen) return;
+    setReturningScreen(true);
+    try {
+      const next = await browserApi.control(conversation.id, {
+        action: "return",
+        continue: false,
+        botId: activeScreenBot.id,
+      });
+      client.setQueryData(screenQueryKey(conversation.id, activeScreenBot.id), next);
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      setReturningScreen(false);
+    }
+  }, [activeScreenBot, client, conversation.id, returningScreen, toast]);
   const canTakeControl = !readOnly && !archivedBot && !closedGroup && !groupArchived && (
     directBot
       ? (!directBot.computer.browser || directBot.computer.browser.profile !== "bot" || mayManage(directBot.createdBy))
@@ -712,9 +731,14 @@ function Thread({
                 <StatusDot className="text-accent" />
                 <span className="truncate">Controlling {activeScreenBot?.name ?? "bot"}&rsquo;s browser</span>
               </span>
-              <Button size="sm" variant="primary" onClick={() => openBrowserScreen(activeScreenBot?.id, true)}>
-                Open screen
-              </Button>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button size="sm" variant="ghost" disabled={returningScreen} onClick={() => void handleReleaseScreen()}>
+                  {returningScreen ? "Releasing…" : "Release"}
+                </Button>
+                <Button size="sm" variant="primary" onClick={() => openBrowserScreen(activeScreenBot?.id, true)}>
+                  Open screen
+                </Button>
+              </div>
             </div>
           )}
           {archivedBot ? (

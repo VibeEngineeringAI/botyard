@@ -945,6 +945,9 @@ export class ScreenHub implements ScreenService {
       if (error instanceof BrowserDriverError && (error.code === "stale_fence" || error.code === "lifecycle_fenced")) {
         throw new HttpError(409, "stale_epoch", error.message);
       }
+      if (error instanceof BrowserDriverError && error.code === "input_timeout") {
+        throw new HttpError(504, "input_timeout", error.message);
+      }
       throw error;
     }
   }

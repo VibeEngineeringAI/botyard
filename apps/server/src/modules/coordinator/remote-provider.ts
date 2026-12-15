@@ -1108,6 +1108,7 @@ export class RemoteGuest implements Guest {
           || error.code === "stale_ref"
           || error.code === "invalid_url"
           || error.code === "insufficient_memory"
+          || error.code === "input_timeout"
         ) {
           throw new BrowserDriverError(error.code, error.message, { cause: error });
         }

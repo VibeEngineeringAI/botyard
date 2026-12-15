@@ -620,6 +620,38 @@ describe("ScreenHub", () => {
     ac.abort();
   });
 
+  it("maps BrowserDriverError(input_timeout) from browser.input to HTTP 504 input_timeout", async () => {
+    const { ctx } = await createTestApp({ modules: [] });
+    const browser = {
+      control: async () => ({ mode: "human-control" as const, epoch: 1, origin: "https://example.com", url: "https://example.com/", title: "Ex" }),
+      info: async () => ({ mode: "human-control" as const, epoch: 1 }),
+      input: async () => {
+        throw new BrowserDriverError("input_timeout", "The page was busy and didn't accept that input. Try again.");
+      },
+    } as unknown as GuestBrowser;
+    const hub = new ScreenHub(ctx, {
+      getBrowser: () => browser,
+      acquireLease: async () => ({ computerId: "cmp_timeout", leaseId: "l1", release: async () => {} } as unknown as ComputerHandle),
+      getTakeoverMaxMs: async () => 30 * 60_000,
+      heartbeatMs: 60_000,
+    });
+    const session = await hub.claim("cmp_timeout", "bot_1", "conv-to", {
+      userId: "u1",
+      name: "Alice",
+      controllerSession: "s1",
+      profile: "conversation",
+    });
+    await expect(
+      hub.input("cmp_timeout", "conv-to", {
+        userId: "u1",
+        controllerSession: "s1",
+        epoch: session.epoch,
+        events: [{ t: "down", b: 0, x: 0.5, y: 0.5 }],
+      }),
+    ).rejects.toMatchObject({ status: 504, code: "input_timeout" });
+    await hub.onComputerStopped("cmp_timeout");
+  });
+
   it("closes a controller viewer when the upstream stream ends mid-takeover even if browser.info() still reports human-control", async () => {
     const { ctx } = await createTestApp({ modules: [] });
     let endUpstream: (() => void) | undefined;
