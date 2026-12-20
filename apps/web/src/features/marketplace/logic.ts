@@ -184,3 +184,71 @@ export function runsOnHost(item: Pick<MarketplaceItemDetail, "mcp">, members?: P
   const onHost = (i: Pick<MarketplaceItemDetail, "mcp">) => i.mcp?.transport === "stdio" && i.mcp.runsOn === "host";
   return onHost(item) || (members ?? []).some(onHost);
 }
+
+// --- Grants: what puts an item on bots ------------------------------------------
+// Computed by the server from the installed records and bundle snapshots
+// (`GET /api/installs/:itemId/grants`, apps/server/src/modules/marketplace/index.ts).
+
+export type BotList = "all" | string[];
+
+/** One install record that puts an item on bots: its own install, or an installed bundle containing it. */
+export interface Grant {
+  kind: "direct" | "bundle";
+  bundleId?: string;
+  botIds: BotList;
+  installedBy?: string;
+}
+
+/** What uninstalling would do to one item. `after` null: the item is gone. */
+export interface RemovalEffect {
+  itemId: string;
+  type: MarketplaceItemType;
+  before: BotList;
+  after: BotList | null;
+  grantsAfter: Grant[];
+  secretsKept: string[];
+  secretsDeleted: string[];
+}
+
+export type RemovalPreview = { allowed: true; effects: RemovalEffect[] } | { allowed: false; code: string; message: string };
+
+export interface InstallGrants {
+  install: PublicInstall;
+  grants: Grant[];
+  reach: BotList;
+  uninstall: RemovalPreview;
+  names: Record<string, string>;
+  /** Ids among `names` no longer in the catalog: they can be uninstalled but not changed. */
+  delisted?: string[];
+}
+
+export function botsLabel(bots: BotList, name: (id: string) => string): string {
+  if (bots === "all") return "all bots";
+  return bots.length ? joinNames(bots.map(name)) : "no bots";
+}
+
+/** Does this bot list cover the bot? */
+export function covers(bots: BotList, botId: string): boolean {
+  return bots === "all" || bots.includes(botId);
+}
+
+/** Which bots lose an item going from `before` to `after` (null: gone), as words; null when none do. */
+export function lostLabel(before: BotList, after: BotList | null, name: (id: string) => string): string | null {
+  if (after === null) return botsLabel(before, name);
+  if (after === "all") return null;
+  if (before === "all") return after.length ? `every bot except ${joinNames(after.map(name))}, including bots added later,` : "all bots";
+  const lost = before.filter((id) => !after.includes(id));
+  return lost.length ? joinNames(lost.map(name)) : null;
+}
+
+/** "its own install", "the Ops kit bundle", "its own install and the Ops kit and Dev kit bundles". */
+export function grantSources(grants: Grant[], names: Record<string, string>): string {
+  const bundles = grants.flatMap((g) => (g.kind === "bundle" && g.bundleId ? [names[g.bundleId] ?? g.bundleId] : []));
+  const parts = [grants.some((g) => g.kind === "direct") ? "its own install" : "", bundles.length ? `the ${joinNames(bundles)} ${bundles.length === 1 ? "bundle" : "bundles"}` : ""];
+  return parts.filter(Boolean).join(" and ");
+}
+
+/** Lists secret names for a sentence: "EXAMPLE_KEY", "A and B". */
+export function secretList(names: string[]): string {
+  return joinNames([...names].sort());
+}

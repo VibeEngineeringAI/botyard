@@ -49,6 +49,9 @@ export function BrowsePage({ search, onSearch }: { search: BrowseSearch; onSearc
   const setTab = (k: BrowseTab) => onSearch({ ...search, tab: k === "all" ? undefined : k, category: undefined });
   const shown = items.data ? filterForTab(items.data.items, tab, installs.byItem) : [];
   const filtered = !!(search.q || search.category);
+  // Installed items whose catalog entry is gone still reach bots, so the Installed tab keeps listing them.
+  const listed = new Set((items.data?.items ?? []).map((i) => i.id));
+  const delisted = tab === "installed" && !filtered && items.data && !items.isPlaceholderData && installs.data ? [...installs.byItem.values()].filter((i) => !listed.has(i.itemId)) : [];
 
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-ground">
@@ -113,16 +116,35 @@ export function BrowsePage({ search, onSearch }: { search: BrowseSearch; onSearc
           <GridSkeleton />
         ) : items.error && !items.data ? (
           <ErrorState message={errorMessage(items.error)} onRetry={() => void items.refetch()} />
-        ) : shown.length === 0 ? (
+        ) : shown.length === 0 && delisted.length === 0 ? (
           <EmptyResult tab={tab} filtered={filtered} onClear={() => { setText(""); onSearch({ tab: search.tab }); }} />
         ) : (
-          <ul aria-label="Marketplace items" className="m-0 grid list-none grid-cols-[repeat(auto-fill,minmax(min(280px,100%),1fr))] content-start gap-4 p-4 shell:p-6">
-            {shown.map((item) => (
-              <li key={item.id} className="flex">
-                <ItemCard item={item} install={installs.byItem.get(item.id)} />
-              </li>
-            ))}
-          </ul>
+          <>
+            {shown.length > 0 && (
+              <ul aria-label="Marketplace items" className="m-0 grid list-none grid-cols-[repeat(auto-fill,minmax(min(280px,100%),1fr))] content-start gap-4 p-4 shell:p-6">
+                {shown.map((item) => (
+                  <li key={item.id} className="flex">
+                    <ItemCard item={item} install={installs.byItem.get(item.id)} />
+                  </li>
+                ))}
+              </ul>
+            )}
+            {delisted.length > 0 && (
+              <section aria-label="No longer in the catalog" className="flex flex-col gap-2 px-4 pb-6 shell:px-6">
+                <h2 className="m-0 text-[13px] font-semibold">No longer in the catalog</h2>
+                <p className="m-0 text-[13px] text-subtle">Still installed: bots keep using these until they are uninstalled.</p>
+                <ul className="m-0 flex list-none flex-col gap-1 p-0">
+                  {delisted.map((install) => (
+                    <li key={install.itemId}>
+                      <Link to="/marketplace/$itemId" params={{ itemId: install.itemId }} className="font-mono text-[13px] text-accent hover:underline">
+                        {install.itemId}
+                      </Link>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+          </>
         )}
       </div>
     </main>

@@ -1,8 +1,9 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import type { InstallInput, MarketplaceItemType, PublicInstall } from "@botyard/core";
-import { api } from "../../lib/api.ts";
+import { api, request } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
+import type { InstallGrants } from "./logic.ts";
 
 export function useMarketplaceItems(filters: { type?: MarketplaceItemType; q?: string; category?: string }) {
   // Only defined keys go into the query key, so {} and {type: undefined} share a cache entry.
@@ -25,6 +26,18 @@ export function useInstalls() {
   const query = useQuery({ queryKey: qk.marketplace.installs, queryFn: api.marketplace.installs });
   const byItem = useMemo(() => new Map<string, PublicInstall>((query.data?.items ?? []).map((i) => [i.itemId, i])), [query.data]);
   return { ...query, byItem };
+}
+
+export const grantsKey = (itemId: string) => [...qk.marketplace.all, "grants", itemId] as const;
+
+export const fetchInstallGrants = (itemId: string) => request<InstallGrants>("GET", `/api/installs/${encodeURIComponent(itemId)}/grants`);
+
+/**
+ * What puts an installed item on bots and what uninstalling it would do, as the
+ * server computes it. A 404 means the item is not installed.
+ */
+export function useInstallGrants(itemId: string, enabled = true) {
+  return useQuery({ queryKey: grantsKey(itemId), queryFn: () => fetchInstallGrants(itemId), enabled });
 }
 
 export function useBotList() {

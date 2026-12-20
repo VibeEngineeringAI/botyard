@@ -72,6 +72,56 @@ export function effectiveBots(installs: Installs, bundles: BundleIndex): Map<str
   return out;
 }
 
+/** One install record that puts an item on bots: its own ("direct"), or an installed bundle containing it. */
+export interface Grant {
+  kind: "direct" | "bundle";
+  bundleId?: string;
+  botIds: BotList;
+  installedBy?: string;
+}
+
+/** The grants behind one skill or MCP server, by the same rule as `effectiveBots` and the capability cache. */
+export function grantsOf(installs: Installs, bundles: BundleIndex, itemId: string): Grant[] {
+  const record = installs.get(itemId)?.data;
+  if (!record || record.type === "bundle") return [];
+  const own: Grant = { kind: "direct", botIds: record.botIds, ...(record.installedBy ? { installedBy: record.installedBy } : {}) };
+  if (isAuthored(record)) return [own];
+  // A record a bundle installed holds the union of its bundles' bots: those bundles are its grants.
+  const grants: Grant[] = record.viaBundle ? [] : [own];
+  for (const [bundleId, members] of bundles) {
+    const bundle = installs.get(bundleId)?.data;
+    if (!bundle || !members.includes(itemId)) continue;
+    grants.push({ kind: "bundle", bundleId, botIds: bundle.botIds, ...(bundle.installedBy ? { installedBy: bundle.installedBy } : {}) });
+  }
+  return grants;
+}
+
+/** What uninstalling would do to one item. `after` null: the item is gone. */
+export interface RemovalEffect {
+  itemId: string;
+  type: Install["type"];
+  before: BotList;
+  after: BotList | null;
+  grantsAfter: Grant[];
+  secretsKept: string[];
+  secretsDeleted: string[];
+}
+
+export type RemovalPreview =
+  | { allowed: true; effects: RemovalEffect[] }
+  | { allowed: false; code: string; message: string };
+
+const TOO_MANY_CHANGES = "This change touches too many installs at once. Uninstall some bundles first.";
+
+/** How many operations `commit` would put in its transaction for this plan (keep in step with it). */
+function operationCount(plan: Plan, installs: Installs): number {
+  let count = 0;
+  for (const [id, record] of plan.changes) if (record !== null || installs.has(id)) count++;
+  for (const id of plan.reads) if (installs.has(id) && !plan.changes.has(id)) count++;
+  if (count === 0) return 0;
+  return count + (plan.checks?.size ?? 0) + 1;
+}
+
 interface Plan {
   /** itemId -> new record, or null to delete it. */
   changes: Map<string, StoredInstall | null>;
@@ -303,25 +353,77 @@ export class InstallService {
   }
 
   async remove(itemId: string, viewer: Viewer): Promise<void> {
-    await this.commit(async (installs, bundles, now) => {
-      const current = installs.get(itemId)?.data;
-      if (!current) throw notFound("Install");
-      if (!mayManage(viewer, current.installedBy)) {
-        const name = (await this.catalog.get(itemId))?.name ?? itemId;
-        throw new HttpError(403, "not_owner", `Only the person who installed ${name} or an admin can remove it.`);
+    await this.commit((installs, bundles, now) => this.planRemoval(itemId, installs, bundles, now, viewer));
+  }
+
+  /**
+   * What `remove` would do right now, computed from the same plan without
+   * writing it: every item whose bots or secrets change. Bundle membership
+   * comes from the installed snapshots, as for capabilities. A concurrent
+   * change can still make the real removal differ; callers re-read afterwards.
+   */
+  async previewRemoval(itemId: string, viewer: Viewer, read?: { installs: Installs; bundles: BundleIndex }): Promise<RemovalPreview> {
+    const installs = read?.installs ?? (await this.load());
+    const bundles = read?.bundles ?? (await this.bundleIndex(installs));
+    const now = this.ctx.now();
+    let plan: Plan;
+    try {
+      plan = await this.planRemoval(itemId, installs, bundles, now, viewer);
+    } catch (error) {
+      if (error instanceof HttpError && (error.status === 403 || error.status === 409)) return { allowed: false, code: error.code, message: error.message };
+      throw error;
+    }
+    this.normalize(plan, installs, bundles, now);
+    if (operationCount(plan, installs) > MAX_TRANSACT_OPS) return { allowed: false, code: "too_many_changes", message: TOO_MANY_CHANGES };
+    const after: Installs = new Map(installs);
+    for (const [id, record] of plan.changes) {
+      if (record === null) after.delete(id);
+      else after.set(id, { ...(installs.get(id) as Doc<StoredInstall>), data: record });
+    }
+    const afterBundles: BundleIndex = new Map([...bundles].filter(([id]) => after.get(id)?.data.type === "bundle"));
+    const beforeBots = effectiveBots(installs, bundles);
+    const afterBots = effectiveBots(after, afterBundles);
+    const effects: RemovalEffect[] = [];
+    for (const [id, doc] of installs) {
+      const next = after.get(id)?.data;
+      const before = doc.data.type === "bundle" ? doc.data.botIds : (beforeBots.get(id) ?? doc.data.botIds);
+      const reach = !next ? null : next.type === "bundle" ? next.botIds : (afterBots.get(id) ?? next.botIds);
+      if (next && !plan.changes.has(id) && sameBots(before, reach!)) continue;
+      const names = Object.keys(doc.data.secretsEnc).sort();
+      const kept = next ? Object.keys(next.secretsEnc).sort() : [];
+      effects.push({
+        itemId: id,
+        type: doc.data.type,
+        before,
+        after: reach,
+        grantsAfter: next ? grantsOf(after, afterBundles, id) : [],
+        secretsKept: kept,
+        secretsDeleted: names.filter((name) => !kept.includes(name)),
+      });
+    }
+    // The item itself first.
+    effects.sort((a, b) => Number(b.itemId === itemId) - Number(a.itemId === itemId) || a.itemId.localeCompare(b.itemId));
+    return { allowed: true, effects };
+  }
+
+  private async planRemoval(itemId: string, installs: Installs, bundles: BundleIndex, now: number, viewer: Viewer): Promise<Plan> {
+    const current = installs.get(itemId)?.data;
+    if (!current) throw notFound("Install");
+    if (!mayManage(viewer, current.installedBy)) {
+      const name = (await this.catalog.get(itemId))?.name ?? itemId;
+      throw new HttpError(403, "not_owner", `Only the person who installed ${name} or an admin can remove it.`);
+    }
+    const plan: Plan = { changes: new Map([[itemId, null]]), materialize: [], reads: new Set() };
+    if (current.type !== "bundle") {
+      const containing = [...bundles].filter(([, members]) => members.includes(itemId)).map(([bundleId]) => bundleId);
+      if (containing.length && current.viaBundle) {
+        const name = (await this.catalog.get(containing[0]!))?.name ?? containing[0]!;
+        throw new HttpError(409, "installed_by_bundle", `This item was installed by the ${name} bundle. Uninstall the bundle instead.`);
       }
-      const plan: Plan = { changes: new Map([[itemId, null]]), materialize: [], reads: new Set() };
-      if (current.type !== "bundle") {
-        const containing = [...bundles].filter(([, members]) => members.includes(itemId)).map(([bundleId]) => bundleId);
-        if (containing.length && current.viaBundle) {
-          const name = (await this.catalog.get(containing[0]!))?.name ?? containing[0]!;
-          throw new HttpError(409, "installed_by_bundle", `This item was installed by the ${name} bundle. Uninstall the bundle instead.`);
-        }
-        // Removing the direct install of an item a bundle also needs hands it back to the bundle.
-        if (containing.length) plan.changes.set(itemId, { ...current, viaBundle: containing[0]!, updatedAt: now });
-      }
-      return plan;
-    });
+      // Removing the direct install of an item a bundle also needs hands it back to the bundle.
+      if (containing.length) plan.changes.set(itemId, { ...current, viaBundle: containing[0]!, updatedAt: now });
+    }
+    return plan;
   }
 
   private buildRecord(
@@ -422,7 +524,7 @@ export class InstallService {
       if (ops.length === 0) return plan.changes;
       for (const [sk, version] of plan.checks ?? []) ops.push({ type: "check", sk, condition: { version } });
       ops.push({ type: "put", sk: REVISION_KEY, data: {}, condition: revision ? { version: revision.version } : "absent" });
-      if (ops.length > MAX_TRANSACT_OPS) throw new HttpError(400, "too_many_changes", "This change touches too many installs at once. Uninstall some bundles first.");
+      if (ops.length > MAX_TRANSACT_OPS) throw new HttpError(400, "too_many_changes", TOO_MANY_CHANGES);
       const staged: StoredInstall[] = [];
 
       for (const item of plan.materialize) {

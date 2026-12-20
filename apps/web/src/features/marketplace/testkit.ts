@@ -75,3 +75,9 @@ export function detail(over: Partial<MarketplaceItemDetail> & { id: string }): M
 export function install(over: Partial<PublicInstall> & { itemId: string }): PublicInstall {
   return { id: over.itemId, type: "skill", version: "1.0.0", botIds: "all", installedAt: 1, updatedAt: 1, secretNames: [], ...over };
 }
+
+/** The last request that was not a read (installs refetch their grants after every change). */
+export const lastWrite = (server: { calls: Call[] }) => server.calls.filter((c) => c.method !== "GET").at(-1);
+
+/** Replies to `GET /api/installs/:itemId/grants` with a server report (see logic.ts `InstallGrants`). */
+export const grantsRoute = (itemId: string, reply: (call: Call) => { status?: number; body: unknown }) => on("GET", `/api/installs/${itemId}/grants`, reply);

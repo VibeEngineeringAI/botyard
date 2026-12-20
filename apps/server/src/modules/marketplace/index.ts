@@ -5,15 +5,17 @@
  *
  * Routes: see `[marketplace]` in packages/core/src/api.ts, plus
  *   POST /api/marketplace/refresh -> { registries: RegistryReport[] }   (re-fetches BOTYARD_REGISTRIES)
+ *   GET  /api/installs/:itemId/grants -> InstallGrants   (what puts an installed item on bots, and what uninstalling it would do)
  */
-import { InstallInput, MarketplaceItemType, keys, type Bot, type Install, type MarketplaceItem, type MarketplaceItemDetail, type MarketplaceItemSummary } from "@botyard/core";
+import { InstallInput, MarketplaceItemType, keys, type Bot, type Install, type MarketplaceItem, type MarketplaceItemDetail, type MarketplaceItemSummary, type PublicInstall } from "@botyard/core";
 import { HttpError, notFound, type ServerModule } from "../../context.ts";
 import { viewerOf } from "../../lib/auth.ts";
 import { readJson } from "../../lib/http.ts";
 import { CapabilityCache } from "./capabilities.ts";
 import { Catalog, DEFAULT_CATALOG_DIR, loadBuiltinCatalog } from "./catalog.ts";
 import { AuthoredAssignments, isAuthored, readAuthored, type AuthoredInstall } from "./authored.ts";
-import { effectiveBots, InstallService, toPublic } from "./installs.ts";
+import { contentId, effectiveBots, grantsOf, InstallService, toPublic, unionBots, type BotList, type Grant, type RemovalPreview } from "./installs.ts";
+import { readSnapshot } from "./installed.ts";
 import { parseRegistryList, refreshRegistries, type RegistryReport } from "./registries.ts";
 import { ToolServerGuard, type Resolve } from "./toolservers.ts";
 
@@ -36,6 +38,24 @@ export interface MarketplaceOptions {
   revalidateMs?: number;
   /** Resolves a registry tool server's host name. Default: the system resolver. */
   resolve?: Resolve;
+}
+
+/**
+ * `GET /api/installs/:itemId/grants`. Not in the core API contract yet: the web
+ * client needs it to say truthfully what an install reaches and what an
+ * uninstall leaves behind (bundle membership is the installed snapshot's).
+ */
+export interface InstallGrants {
+  install: PublicInstall;
+  /** For a skill or MCP server: every record putting it on bots. Empty for a bundle. */
+  grants: Grant[];
+  /** The bots it is on through all its grants (a bundle: its own list). */
+  reach: BotList;
+  uninstall: RemovalPreview;
+  /** Display names of every item id mentioned above. */
+  names: Record<string, string>;
+  /** Those of them no longer in the catalog: they can be uninstalled but not changed. */
+  delisted: string[];
 }
 
 function summarize(item: MarketplaceItem, installedOn: MarketplaceItemSummary["installedOn"]): MarketplaceItemSummary {
@@ -161,6 +181,39 @@ export function createMarketplaceModule(options: MarketplaceOptions = {}): Serve
         const items = await Promise.all([...(await installs.load()).values()].map(doc => publicInstall(doc.data, assignments)));
         items.sort((a, b) => a.itemId.localeCompare(b.itemId));
         return c.json({ items });
+      });
+
+      app.get("/api/installs/:itemId/grants", async (c) => {
+        const itemId = c.req.param("itemId");
+        const current = await installs.load();
+        const doc = current.get(itemId);
+        if (!doc) throw notFound("Install");
+        const bundles = await installs.bundleIndex(current);
+        const grants = isAuthored(doc.data) ? [] : grantsOf(current, bundles, itemId);
+        // One read of the records serves the grants and the preview, so they describe the same moment.
+        const uninstall = isAuthored(doc.data)
+          ? ({ allowed: false, code: "authored", message: "" } as const)
+          : await installs.previewRemoval(itemId, viewerOf(c), { installs: current, bundles });
+        const ids = new Set([itemId, ...grants.flatMap((g) => g.bundleId ?? [])]);
+        if (uninstall.allowed) for (const effect of uninstall.effects) for (const id of [effect.itemId, ...effect.grantsAfter.flatMap((g) => g.bundleId ?? [])]) ids.add(id);
+        const names: Record<string, string> = {};
+        const delisted: string[] = [];
+        for (const id of ids) {
+          const record = current.get(id)?.data;
+          const listed = await catalog.get(id);
+          if (!listed) delisted.push(id);
+          // A delisted item keeps the name it was installed under.
+          names[id] = listed?.name ?? (record ? (await readSnapshot(ctx.objects, id, contentId(record)))?.name : undefined) ?? id;
+        }
+        const body: InstallGrants = {
+          install: await publicInstall(doc.data),
+          grants,
+          reach: grants.length ? unionBots(grants.map((g) => g.botIds)) : doc.data.botIds,
+          uninstall,
+          names,
+          delisted: delisted.sort(),
+        };
+        return c.json(body);
       });
 
       app.put("/api/installs/:itemId", async (c) => {
