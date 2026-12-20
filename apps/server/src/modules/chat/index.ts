@@ -2,6 +2,7 @@
  * The chat runtime: conversations, the streaming chat endpoint, tool approvals,
  * group-chat follow-ups and the BotRunner service. Wire contract: PROTOCOL.md.
  */
+import { createHash } from "node:crypto";
 import { createUIMessageStreamResponse } from "ai";
 import { z } from "zod";
 import {
@@ -17,6 +18,7 @@ import {
   type PersonSummary,
   type User,
   type Viewer,
+  ConditionFailedError,
   KEY_PATTERN,
   MAX_CONVERSATION_BOTS,
   mayManage,
@@ -40,6 +42,10 @@ import { readableInlineFile } from "./prompt.ts";
 import {
   acceptWaiting,
   changeConversation,
+  claimSent,
+  clientIdOf,
+  findSent,
+  getWaiting,
   createConversation,
   deleteConversation,
   findDirect,
@@ -59,10 +65,12 @@ import {
   recordMessage,
   requestStop,
   requireConversation,
+  runningTurn,
   storeWaiting,
   TurnInProgressError,
   turnState,
   waitingAsMessage,
+  type SentRecord,
   type TurnLock,
   type WaitingMessage,
 } from "./store.ts";
@@ -160,10 +168,66 @@ const ChatBody = ChatRequest.extend({
   detached: z.boolean().optional(),
 });
 
-/** A waiting message as clients see it: a user message under its waiting id, marked as not stored yet. */
-function waitingView(conversationId: string, waiting: WaitingMessage): Message {
+/**
+ * A waiting message as clients see it: a user message under its waiting id, marked as not stored yet.
+ * `ownTurn`: the running turn will not take it (see `heldForOwnTurn`); it is answered in a turn of its own.
+ */
+function waitingView(conversationId: string, waiting: WaitingMessage, ownTurn = false): Message {
   const message = waitingAsMessage(conversationId, waiting);
-  return { ...message, parts: [...message.parts, { type: "data-botyard-waiting", data: { mode: waiting.mode, addressed: waiting.addressed } }] };
+  const data = { mode: waiting.mode, addressed: waiting.addressed, ...(ownTurn ? { ownTurn: true } : {}) };
+  return { ...message, parts: [...message.parts, { type: "data-botyard-waiting", data }] };
+}
+
+/**
+ * Ids of the waiting messages the running turn will not take, as engine.ts decides: those for the
+ * answering bot that chose differently about its computer, and every later one for that bot, which
+ * waits behind them to keep the order. They are answered in a turn of their own once it ends.
+ */
+function heldForOwnTurn(conversation: Pick<Conversation, "kind">, waiting: WaitingMessage[], running: { botId?: string; computer?: boolean } | null): Set<string> {
+  const apart = new Set<string>();
+  if (!running?.botId || running.computer === undefined) return apart;
+  let blocked = false;
+  for (const message of waiting) {
+    if (conversation.kind !== "direct" && !(message.addressed.length === 1 && message.addressed[0] === running.botId)) continue;
+    blocked ||= message.useComputer !== running.computer;
+    if (blocked) apart.add(message.id);
+  }
+  return apart;
+}
+
+/** Waiting messages as clients see them, each marked with what the running turn will do with it. */
+async function waitingViews(ctx: AppContext, conversation: Pick<Conversation, "id" | "kind">, waiting: WaitingMessage[]): Promise<Message[]> {
+  if (!waiting.length) return [];
+  const apart = heldForOwnTurn(conversation, waiting, await runningTurn(ctx, conversation.id));
+  return waiting.map((message) => waitingView(conversation.id, message, apart.has(message.id)));
+}
+
+/** What a client sent, as compared when the same client id comes again: the parts, and the choices that shape the answer. */
+function fingerprintOf(parts: Message["parts"], body: { mentions?: string[] | undefined; useComputer?: boolean | undefined; whenBusy?: string | undefined }): string {
+  const choices = { mentions: [...new Set(body.mentions ?? [])], useComputer: body.useComputer ?? true, whenBusy: body.whenBusy ?? "steer" };
+  return createHash("sha256").update(JSON.stringify({ parts, ...choices })).digest("hex");
+}
+
+const reusedClientId = () =>
+  new HttpError(409, "client_id_reused", "This message was already sent with different content or options, so it was not sent again. Send it as a new message.");
+
+/**
+ * Whether a message that was already stored should be answered again when its sender
+ * retries it: nothing came after it but answers that failed with an error (or nothing at
+ * all, when the turn could not start). An answer that finished, a stop, or a newer
+ * message from anyone means the retry only repeats a send whose response was lost.
+ */
+async function retriesAnswer(ctx: AppContext, conversationId: string, clientId: string, userId: string): Promise<boolean> {
+  const recent = await recentMessages(ctx, conversationId, 50);
+  const at = recent.findLastIndex((message) => message.role === "user" && message.userId === userId && clientIdOf(message) === clientId);
+  if (at < 0) return false;
+  return recent.slice(at + 1).every((message) => message.role !== "user" && message.parts.some((part) => part.type === "data-botyard-status" && (part.data as { reason?: unknown } | undefined)?.reason === "error"));
+}
+
+/** How many of the oldest waiting messages made the same choice about the computer. */
+function sameComputer(waiting: WaitingMessage[]): number {
+  const end = waiting.findIndex((message) => message.useComputer !== waiting[0]?.useComputer);
+  return end < 0 ? waiting.length : end;
 }
 
 const approvalPending = async (ctx: AppContext, conversationId: string) =>
@@ -372,12 +436,14 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             const waiting = await listWaiting(ctx, conversationId);
             const conversation = waiting.length ? await getConversation(ctx, conversationId) : null;
             if (conversation && !(await approvalPending(ctx, conversationId))) {
-              for (const message of waiting) {
+              // One turn answers messages that agree on using the computer; the rest start the next round.
+              const round = stopped ? waiting : waiting.slice(0, sameComputer(waiting));
+              for (const message of round) {
                 const stored = await storeWaiting(ctx, lock, message);
                 if (stopped && conversation.kind === "direct") await engine.settleStoppedHandoffs(conversation, stored, lock);
               }
               progressed = true;
-              if (!stopped) await answerWaiting(conversation, waiting, lock);
+              if (!stopped) await answerWaiting(conversation, round, lock);
             }
           } catch (error) {
             failed = true;
@@ -562,7 +628,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
 
       app.get("/api/conversations/:id/messages", async (c) => {
         const id = c.req.param("id");
-        await readableConversation(ctx, viewerOf(c), id);
+        const conversation = await readableConversation(ctx, viewerOf(c), id);
         const member = isMemberViewer(viewerOf(c));
         const rawLimit = c.req.query("limit");
         const limit = rawLimit === undefined ? 100 : Number(rawLimit);
@@ -571,7 +637,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         const latest = c.req.query("latest") === "1" || c.req.query("latest") === "true";
         const page = await pageMessages(ctx, id, { limit, latest, ...(cursor ? { cursor } : {}) });
         // Messages sent while a bot was answering that no turn has taken yet. With the first page only.
-        const waiting = cursor ? [] : (await listWaiting(ctx, id)).map((message) => waitingView(id, message));
+        const waiting = cursor ? [] : await waitingViews(ctx, conversation, await listWaiting(ctx, id));
         return c.json({ ...(member ? { ...page, items: page.items.map(memberMessage) } : page), ...(waiting.length ? { waiting } : {}) });
       });
 
@@ -593,9 +659,24 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         if (members.length === 0) throw await noOneAnswers(ctx, conversation);
         // In a direct chat, bots picked with @ are hand-offs the chat's bot must make (handoff.ts).
         const handoffs = conversation.kind === "direct" && body.mentions?.length ? checkHandoffs(members[0]!, await listBots(ctx), body.mentions) : [];
-        const parts = [...sent, ...handoffPart(handoffs)];
-
         const useComputer = body.useComputer ?? true;
+        const parts = [...sent, ...handoffPart(handoffs, useComputer)];
+        const clientId = body.message.id;
+        // Bound to the client id: the same id with other content or choices is refused, never confirmed as accepted.
+        const fingerprint = fingerprintOf(sent, body);
+        /**
+         * The answer to a message this person sent before (a resend after a lost response):
+         * 202 with the message as it was accepted, and no second copy or turn. Its choices
+         * (computer, mentions) are the ones it was first sent with.
+         */
+        const replay = async (earlier: SentRecord): Promise<Response> => {
+          const waiting = earlier.waitingId ? await getWaiting(ctx, conversation.id, earlier.waitingId) : null;
+          // Stored already: what was sent is what this request carries (the fingerprints match).
+          const view = waiting
+            ? (await waitingViews(ctx, conversation, await listWaiting(ctx, conversation.id))).find((m) => m.id === waiting.id) ?? waitingView(conversation.id, waiting)
+            : waitingView(conversation.id, { id: earlier.waitingId ?? newId("wait", earlier.at), clientId, parts, viewer, mode: "steer", addressed: [], useComputer, createdAt: earlier.at });
+          return c.json({ waiting: view }, 202, { "Idempotent-Replayed": "true" });
+        };
         // A turn that is just finishing frees the conversation within moments: wait that long for it.
         let lock = body.whenBusy === "refuse" ? await engine.lock(conversation.id, "chat") : await engine.lockWhenFree(conversation.id, "chat", engine.options.busyGraceMs);
         // A bot is answering: leave the message for its turn (§15). The turn may end at any moment,
@@ -614,9 +695,16 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             useComputer,
             createdAt: ctx.now(),
           };
-          if (!(await acceptWaiting(ctx, conversation.id, waiting))) return null;
+          if (!(await acceptWaiting(ctx, conversation.id, waiting, [claimSent(ctx, { clientId, userId: viewer.userId, waitingId: waiting.id, fingerprint, at: waiting.createdAt })]))) {
+            // Either no turn holds the conversation any more, or this client id got here first.
+            const first = await findSent(ctx, conversation.id, viewer.userId, clientId);
+            if (!first) return null;
+            if (first.fingerprint !== fingerprint) throw reusedClientId();
+            return replay(first);
+          }
           ctx.events.publish({ type: "message.created", conversationId: conversation.id, messageId: waiting.id });
-          return c.json({ waiting: waitingView(conversation.id, waiting) }, 202);
+          const view = (await waitingViews(ctx, conversation, await listWaiting(ctx, conversation.id))).find((m) => m.id === waiting.id) ?? waitingView(conversation.id, waiting);
+          return c.json({ waiting: view }, 202);
         };
         for (let attempt = 0; !lock && body.whenBusy !== "refuse" && attempt < 8; attempt++) {
           if (conversation.kind === "direct") await engine.checkBudget(members[0]!, viewer);
@@ -626,16 +714,26 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         }
         if (!lock) throw new TurnInProgressError();
         let handedOff = false;
+        /** Gives up the conversation; messages left for it meanwhile are answered first (they may be another copy of this one). */
+        const handOn = (held: TurnLock) => {
+          handedOff = true;
+          engine.track(() => settle(conversation.id, held, false));
+        };
         try {
           if (body.detached) {
             // The sender thought a bot was answering and reads no stream. Take the message as if the
             // turn had just ended: it waits for a pending approval, or starts the next turn on the server.
             if (conversation.kind === "direct") await engine.checkBudget(members[0]!, viewer);
-            const accepted = await leave();
+            let accepted: Response | null;
+            try {
+              accepted = await leave();
+            } catch (error) {
+              // This request holds the conversation: whatever waits (perhaps the first copy) is answered when it lets go.
+              handOn(lock);
+              throw error;
+            }
             if (!accepted) throw new TurnInProgressError();
-            const held = lock;
-            handedOff = true;
-            engine.track(() => settle(conversation.id, held, false));
+            handOn(lock);
             return accepted;
           }
           const responders = conversation.kind === "group" ? await chooseResponders(engine, members, text, body.mentions, { conversationId: conversation.id, userId: viewer.userId }) : [members[0]!];
@@ -643,19 +741,54 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           await engine.checkBudget(first, viewer);
           await expirePendingApprovals(ctx, conversation.id, lock);
           // Messages still waiting (the bot was stopped, or its server went away) come before this one.
-          for (const waiting of await listWaiting(ctx, conversation.id)) await storeWaiting(ctx, lock, waiting);
+          // A copy of this very message accepted while this request waited is stored as itself.
+          // One that chose differently about the computer keeps waiting for a turn of its own.
+          let stored = false;
+          const leftover = await listWaiting(ctx, conversation.id);
+          // Checked before anything is stored, so a refused request leaves the waiting messages to `settle`.
+          if (leftover.some((waiting) => waiting.clientId === clientId && waiting.viewer.userId === viewer.userId)) {
+            const first = await findSent(ctx, conversation.id, viewer.userId, clientId);
+            if (first && first.fingerprint !== fingerprint) {
+              handOn(lock);
+              throw reusedClientId();
+            }
+          }
+          for (const waiting of leftover) {
+            if (waiting.useComputer !== useComputer) continue;
+            await storeWaiting(ctx, lock, waiting);
+            if (waiting.clientId === clientId && waiting.viewer.userId === viewer.userId) stored = true;
+          }
           const queue = responders.slice(1).map(bot => bot.id);
-          const userMessage: Message = {
-            id: newId("msg", ctx.now()),
-            conversationId: conversation.id,
-            author: { type: "user" },
-            role: "user",
-            userId: viewer.userId,
-            parts: [...parts, { type: "data-botyard-client-id", data: body.message.id }],
-            meta: {},
-            createdAt: ctx.now(),
-          };
-          await recordMessage(ctx, userMessage, { lock });
+          if (!stored) {
+            const userMessage: Message = {
+              id: newId("msg", ctx.now()),
+              conversationId: conversation.id,
+              author: { type: "user" },
+              role: "user",
+              userId: viewer.userId,
+              parts: [...parts, { type: "data-botyard-client-id", data: clientId }],
+              meta: {},
+              createdAt: ctx.now(),
+            };
+            try {
+              await recordMessage(ctx, userMessage, { lock, with: [claimSent(ctx, { clientId, userId: viewer.userId, fingerprint, at: userMessage.createdAt })] });
+            } catch (error) {
+              // The claim on the client id is checked only here, in the write: a first send costs no extra read.
+              const first = error instanceof ConditionFailedError ? await findSent(ctx, conversation.id, viewer.userId, clientId) : null;
+              if (!first) throw error;
+              if (first.fingerprint !== fingerprint) {
+                handOn(lock);
+                throw reusedClientId();
+              }
+              // Sent before. Only a stored message whose answer failed is answered again (the Retry button);
+              // otherwise this is a resend after a lost response. A copy still waiting is answered when this
+              // request lets go of the conversation.
+              if (!(await retriesAnswer(ctx, conversation.id, clientId, viewer.userId))) {
+                handOn(lock);
+                return await replay(first);
+              }
+            }
+          }
           // No request signal: the turn outlives this connection. It stops through POST .../stop (the lock's signal).
           const turn = await engine.startTurn({
             conversation,

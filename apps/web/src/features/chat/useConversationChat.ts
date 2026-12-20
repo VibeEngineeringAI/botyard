@@ -172,8 +172,8 @@ export function useConversationChat(conversationId: string) {
 
   const stored = useMemo(() => storedIds(historyQuery.history), [historyQuery.history]);
   const lastSent = useMemo(() => chat.messages.findLast((m) => m.role === "user")?.id, [chat.messages]);
-  /** The server has the message this client sent last, so its turn exists whatever became of the connection. */
-  const accepted = lastSent !== undefined && stored.clientIds.has(lastSent);
+  /** The server has the message this client sent last (stored, or waiting for a bot), so it was not lost whatever became of the connection. */
+  const accepted = lastSent !== undefined && (stored.clientIds.has(lastSent) || waiting.some((m) => clientIdOf(m.parts) === lastSent));
   /** The connection broke after the server took the message: the turn runs on, and that is not an error. */
   const lostStream = watch.current.state === "broken" && (watch.current.opened || accepted);
 
@@ -255,6 +255,13 @@ export function useConversationChat(conversationId: string) {
     [conversationId, messagesKey, queryClient],
   );
 
+  /**
+   * The last message sent through `useChat`, with the choices it was sent with, for Retry.
+   * It goes again under the same id: the server takes it once, and answers it again only
+   * when its answer failed.
+   */
+  const lastSend = useRef<{ message: ChatMessage; body: Record<string, unknown> } | undefined>(undefined);
+
   const send = useCallback(
     ({ text, mentions, useComputer, whenBusy, files }: ComposerSend) => {
       if (answeringRef.current) {
@@ -266,10 +273,34 @@ export function useConversationChat(conversationId: string) {
       const body: Record<string, unknown> = {};
       if (mentions.length) body.mentions = mentions;
       if (useComputer !== undefined) body.useComputer = useComputer;
-      void chatRef.current.sendMessage({ text, ...(files?.length ? { files } : {}), metadata: { author: { type: "user" }, createdAt: Date.now() } }, { body });
+      // Attachments first, then the text: the order `sendMessage({ text, files })` uses.
+      const message: ChatMessage = { id: generateId(), role: "user", parts: [...(files ?? []), { type: "text", text }], metadata: { author: { type: "user" }, createdAt: Date.now() } };
+      lastSend.current = { message, body };
+      void chatRef.current.sendMessage(message, { body });
     },
     [deliver],
   );
+
+  /**
+   * The error banner's Retry: the last message again, with the same id, computer choice and
+   * mentions. `regenerate()` would send neither, and has nothing to send once the failed
+   * answer has been handed back to history.
+   */
+  const retry = useCallback(() => {
+    const last = lastSend.current;
+    const live = chatRef.current;
+    if (!last) {
+      void live.regenerate();
+      return;
+    }
+    // Drop the copy still on screen (and the failed answer after it), then send it again. The function
+    // form reads `useChat`'s current list: a refetch may have emptied it since this render.
+    live.setMessages((messages) => {
+      const at = messages.findIndex((m) => m.id === last.message.id);
+      return at < 0 ? messages : messages.slice(0, at);
+    });
+    void live.sendMessage(last.message, { body: last.body });
+  }, []);
 
   /** Sends a message that failed to reach the server again, or drops it. */
   const retrySend = useCallback(
@@ -338,6 +369,7 @@ export function useConversationChat(conversationId: string) {
     /** What to show as the chat's error: nothing while a broken stream is being looked into. */
     error: checking || lostStream ? undefined : chat.error,
     send,
+    retry,
     stop,
     retrySend,
     discardSend,

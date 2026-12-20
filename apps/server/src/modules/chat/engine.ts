@@ -539,8 +539,8 @@ export class ChatEngine {
    * `GET /api/conversations/:id/turn` reads, then as a live event. In that order, so a client that
    * asks after hearing the event never gets the earlier answer.
    */
-  private async announce(lock: TurnLock, botId: string, active: boolean): Promise<void> {
-    await lock.answering(active ? botId : null);
+  private async announce(lock: TurnLock, botId: string, active: boolean, computer?: boolean): Promise<void> {
+    await lock.answering(active ? botId : null, computer);
     this.ctx.events.publish({ type: "bot.working", conversationId: lock.conversationId, botId, active });
   }
 
@@ -553,7 +553,9 @@ export class ChatEngine {
     await this.checkBudget(bot, request.viewer);
     this.shutdown.signal.throwIfAborted();
     lock.signal.throwIfAborted();
-    await this.announce(lock, bot.id, true);
+    // Recorded with the bot so the messages route can tell which waiting messages this turn will not take.
+    const capable = Boolean(this.ctx.services.coordinator && bot.computer.enabled);
+    await this.announce(lock, bot.id, true, capable ? request.useComputer : undefined);
     try {
       return await this.beginTurn(request);
     } catch (error) {
@@ -584,12 +586,24 @@ export class ChatEngine {
 
     // Someone is reading along. Only then can a person's message join the turn while it runs.
     const attended = request.mode === "interactive" && Boolean(request.viewer) && (conversation.kind === "direct" || conversation.kind === "group");
+    const coordinator = ctx.services.coordinator;
+    const computerOn = Boolean(coordinator && bot.computer.enabled && request.useComputer);
     /** In a group a waiting message joins a bot's turn only when it names that bot and no other. */
     const mine = (waiting: WaitingMessage) => conversation.kind === "direct" || (waiting.addressed.length === 1 && waiting.addressed[0] === bot.id);
+    /**
+     * A message that chose differently about the computer never joins: the tools are fixed for the
+     * turn. It waits and starts a turn of its own (settle in index.ts), and so does every message
+     * sent after it, so they are answered in the order they were sent.
+     */
+    const sameComputer = (waiting: WaitingMessage) => Boolean(coordinator && bot.computer.enabled && waiting.useComputer) === computerOn;
     // Messages that waited for this bot come first in a new turn. A turn that continues after an
     // approval gets them from the steering object instead, after the approved tool's result.
     if (attended && !request.continueMessageId && !request.waitingTaken) {
-      for (const waiting of await listWaiting(ctx, conversation.id)) if (mine(waiting)) await storeWaiting(ctx, request.lock, waiting);
+      for (const waiting of await listWaiting(ctx, conversation.id)) {
+        if (!mine(waiting)) continue;
+        if (!sameComputer(waiting)) break;
+        await storeWaiting(ctx, request.lock, waiting);
+      }
     }
 
     const policy = await policyFor(ctx, bot.id);
@@ -632,8 +646,6 @@ export class ChatEngine {
     if (attended && conversation.kind === "direct" && request.viewer && mayManage(request.viewer, bot.createdBy)) {
       Object.assign(tools, withPlainErrors(creationTools(ctx, bot, request.viewer)));
     }
-    const coordinator = ctx.services.coordinator;
-    const computerOn = Boolean(coordinator && bot.computer.enabled && request.useComputer);
     const lease = computerOn ? new LeaseManager(ctx, coordinator!, bot.id, `chat:${conversation.id}`, this.options.heartbeatMs) : null;
     if (lease) {
       Object.assign(tools, withPlainErrors(computerTools(lease)));
@@ -644,7 +656,7 @@ export class ChatEngine {
     if (messageable.length) {
       Object.assign(
         tools,
-        withPlainErrors(messageBotTool({ bot, allBots, chain: request.chain, send: (target, text, signal) => this.messageBot(bot, target, text, request.chain, signal, request.conversation) })),
+        withPlainErrors(messageBotTool({ bot, allBots, chain: request.chain, send: (target, text, signal) => this.messageBot(bot, target, text, request.chain, signal, request.conversation, request.useComputer) })),
       );
     }
     if (skills.length) Object.assign(tools, withPlainErrors(skillTools(skills)));
@@ -827,7 +839,9 @@ export class ChatEngine {
         try {
           for (const waiting of await listWaiting(ctx, conversation.id)) {
             // A message that picks bots to bring in waits for the next turn, which passes it on first (handoff.ts).
-            if (handed.has(waiting.id) || !mine(waiting) || handoffsOf(waiting.parts as { type: string; data?: unknown }[]).length) continue;
+            if (handed.has(waiting.id) || !mine(waiting)) continue;
+            if (!sameComputer(waiting)) break;
+            if (handoffsOf(waiting.parts as { type: string; data?: unknown }[]).length) continue;
             // Exactly what a later turn will send for the stored message, so the prompt only grows.
             const [message] = await convertToModelMessages(transcriptFor(bot, [waitingAsMessage(conversation.id, waiting)], names));
             if (message?.role !== "user") continue;
@@ -1214,7 +1228,8 @@ export class ChatEngine {
    */
   async run(
     request: BotRunRequest,
-    internal: { author?: MessageAuthor; chain?: string[]; conversation?: Conversation; beforeDelivery?: () => Promise<void> } = {},
+    /** `useComputer`: false when the run answers a bot whose turn was not allowed the computer (default true: routines, webhooks). */
+    internal: { author?: MessageAuthor; chain?: string[]; conversation?: Conversation; beforeDelivery?: () => Promise<void>; useComputer?: boolean } = {},
   ): Promise<BotRunResult> {
     const { ctx } = this;
     const bot = await getBot(ctx, request.botId);
@@ -1253,7 +1268,7 @@ export class ChatEngine {
         lock,
         mode: "unattended",
         attached: false,
-        useComputer: true,
+        useComputer: internal.useComputer ?? true,
         chain: internal.chain ?? [bot.id],
         ...(request.signal ? { signal: request.signal } : {}),
         trigger,
@@ -1313,7 +1328,8 @@ export class ChatEngine {
       let text: string;
       let result: HandoffResult = { ...base, state: "done", ok: false };
       try {
-        const reply = await this.messageBot(self, target, handoffRequest(handoff.text), request.chain, signal, conversation);
+        // The person's choice for the message travels with it: a bot they picked uses its computer only if they allowed it.
+        const reply = await this.messageBot(self, target, handoffRequest(handoff.text), request.chain, signal, conversation, handoff.useComputer ?? request.useComputer);
         result = { ...result, ok: true, conversationId: reply.conversationId };
         text = `The person picked ${target.name} for their message above, so Botyard passed it on. ${target.name} replied:\n\n${reply.reply}`;
       } catch (error) {
@@ -1349,7 +1365,11 @@ export class ChatEngine {
     }
   }
 
-  private async messageBot(from: Bot, to: Bot, text: string, chain: string[], signal: AbortSignal | undefined, source: Conversation): Promise<MessageBotResult> {
+  /**
+   * `useComputer`: the asking turn's choice. A person who turned the computer off for a message has
+   * not agreed to it for the work other bots do on that message either, so the answering turn inherits it.
+   */
+  private async messageBot(from: Bot, to: Bot, text: string, chain: string[], signal: AbortSignal | undefined, source: Conversation, useComputer: boolean): Promise<MessageBotResult> {
     // The callers' bot records are from the start of the turn; a creator may have disconnected the bots since.
     const allowed = async () => {
       const [sender, target] = await Promise.all([getBot(this.ctx, from.id), getBot(this.ctx, to.id)]);
@@ -1361,7 +1381,7 @@ export class ChatEngine {
     try {
       const result = await this.run(
         { botId: to.id, conversationId: conversation.id, prompt: text, trigger: { type: "bot", ref: from.id }, ...(signal ? { signal } : {}) },
-        { author: { type: "bot", botId: from.id }, chain: [...chain, to.id], conversation, beforeDelivery: allowed },
+        { author: { type: "bot", botId: from.id }, chain: [...chain, to.id], conversation, beforeDelivery: allowed, useComputer },
       );
       return { botId: to.id, botName: to.name, conversationId: conversation.id, reply: result.text };
     } catch (error) {
