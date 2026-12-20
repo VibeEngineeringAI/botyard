@@ -92,17 +92,42 @@ const dueAt = (routine: Routine) =>
   routine.enabled && routine.trigger.type === "schedule" ? routine.nextRunAt : undefined;
 
 /**
+ * Retry delay after a routine's `failures`-th consecutive failure: one minute,
+ * doubling, at most the full-refresh interval. Bounds reads and log lines for a
+ * routine that keeps failing.
+ */
+export const retryDelay = (failures: number) => Math.min(MIN_INTERVAL_MS * 2 ** (failures - 1), SCHEDULE_REFRESH_MS);
+
+/**
+ * What a log line may say about an error. JSON parse errors quote the stored
+ * text, which can hold a routine's private prompt, so their message is left out.
+ */
+function errorSummary(error: unknown): string {
+  for (let cause = error; cause instanceof Error; cause = cause.cause) {
+    if (cause instanceof SyntaxError) return "SyntaxError: the stored routine is not valid JSON.";
+  }
+  if (error instanceof Error) return `${error.name}: ${error.message}`.slice(0, 300);
+  return "A non-error value was thrown.";
+}
+
+/**
  * Starts due scheduled routines. Every process polls, but it keeps the next
  * due time of each routine in memory, so a poll with nothing due reads
  * nothing: a routine is read only when it is due or a `routine.changed` event
  * (from any process) says it changed, and all routines are re-read every
  * SCHEDULE_REFRESH_MS in case an event was lost. Starting a run is
  * conditional on the routine's version, so processes never start one twice.
+ *
+ * A failure that belongs to one routine (its read, its stored schedule, its
+ * run) is logged and retried with backoff without holding up the others.
+ * Listing the routines failing is not per-routine: the poll stops and logs it.
  */
 function createScheduler(ctx: AppContext, runs: ReturnType<typeof createRuns>) {
   let due: Map<string, number> | undefined;
   let loadedAt = 0;
   const changed = new Set<string>();
+  /** Routines whose last attempt failed: how many times in a row, and when to try again. */
+  const failing = new Map<string, { failures: number; retryAt: number }>();
   const unsubscribe = ctx.events.subscribe((event) => {
     if (event.type === "routine.changed") changed.add(event.routineId);
   });
@@ -125,49 +150,97 @@ function createScheduler(ctx: AppContext, runs: ReturnType<typeof createRuns>) {
     return nextRunAt;
   }
 
+  /** Reads one due routine and starts it if it is still due. Returns when to look at it next, or undefined to forget it. */
+  async function step(id: string, now: number): Promise<number | undefined> {
+    const doc = await ctx.docs.get<Routine>(keys.workspace, keys.routine(id));
+    const next = doc ? dueAt(doc.data) : undefined;
+    // A stored value like "abc" or null would compare as never due or always due; treat it as a broken row.
+    if (next !== undefined && !Number.isFinite(next)) throw new TypeError("The stored routine has no valid next run time.");
+    if (next === undefined || next > now) return next;
+    try {
+      return await fire(doc!, now);
+    } catch (error) {
+      // Another process started it or the routine changed: read it again at the next poll.
+      if (error instanceof ConditionFailedError) return -Infinity;
+      throw error;
+    }
+  }
+
+  function failed(id: string, now: number, error: unknown): number {
+    const failures = (failing.get(id)?.failures ?? 0) + 1;
+    const retryAt = now + retryDelay(failures);
+    failing.set(id, { failures, retryAt });
+    ctx.log("routines", "Could not schedule a routine; other routines are not affected. It will be retried.", {
+      routineId: id, failures, retryInSeconds: (retryAt - now) / 1000, error: errorSummary(error),
+    });
+    return retryAt;
+  }
+
+  function recovered(id: string) {
+    const entry = failing.get(id);
+    if (!entry) return;
+    failing.delete(id);
+    ctx.log("routines", "Scheduling a routine works again.", { routineId: id, failuresBefore: entry.failures });
+  }
+
   async function tick() {
     runs.startWorker();
     const now = ctx.now();
     if (!due || now - loadedAt >= SCHEDULE_REFRESH_MS || now < loadedAt) {
       const fresh = new Map<string, number>();
       for (const doc of await list(ctx)) {
-        const at = dueAt(doc.data);
-        if (at !== undefined) fresh.set(doc.data.id, at);
+        const id = doc.sk.slice(keys.routine("").length);
+        let at: number | undefined;
+        try {
+          at = dueAt(doc.data);
+        } catch {
+          // A malformed row: step() reads it again, logs why it fails and backs off.
+          at = -Infinity;
+        }
+        // A full re-read does not cut a failing routine's backoff short, but a clock
+        // that stepped back must not stretch it beyond one retry delay from now.
+        const backoff = failing.get(id);
+        const retryAt = backoff ? Math.min(backoff.retryAt, now + retryDelay(backoff.failures)) : -Infinity;
+        if (at !== undefined) fresh.set(id, Math.max(at, retryAt));
       }
+      for (const id of failing.keys()) if (!fresh.has(id)) failing.delete(id);
       due = fresh;
       loadedAt = now;
     }
     // Changed routines are read again below. (A change the list above already saw costs one extra read.)
     for (const id of changed) due.set(id, -Infinity);
     changed.clear();
+    let attempted = 0;
+    let errors = 0;
+    let lastError: unknown;
     for (const [id, at] of due) {
       const now = ctx.now();
       if (at > now) continue;
-      const doc = await ctx.docs.get<Routine>(keys.workspace, keys.routine(id));
-      const next = doc ? dueAt(doc.data) : undefined;
+      attempted++;
+      let next: number | undefined;
+      try {
+        next = await step(id, now);
+        // Deleted or switched off: nothing to report as working again.
+        if (next !== undefined) recovered(id);
+      } catch (error) {
+        errors++;
+        lastError = error;
+        next = failed(id, now, error);
+      }
       if (next === undefined) {
         due.delete(id);
-        continue;
-      }
-      due.set(id, next);
-      if (next > now) continue;
-      try {
-        due.set(id, await fire(doc!, now));
-      } catch (error) {
-        if (error instanceof ConditionFailedError) {
-          // Another process started it or the routine changed: read it again at the next poll.
-          due.set(id, -Infinity);
-          continue;
-        }
-        ctx.log("routines", "Could not schedule a routine.", { routineId: id, error: String(error) });
-        due.set(id, now + MIN_INTERVAL_MS);
-      }
+        failing.delete(id);
+      } else due.set(id, next);
+    }
+    if (attempted > 1 && errors === attempted) {
+      // Every routine failed: most likely the store, not the routines.
+      ctx.log("routines", "Could not schedule any due routine; check the document store.", { routines: attempted, error: errorSummary(lastError) });
     }
   }
 
   let active: Promise<void> | undefined;
   const timer = setInterval(() => {
-    active ??= tick().catch((error) => ctx.log("routines", "Could not poll scheduled routines.", { error: String(error) })).finally(() => { active = undefined; });
+    active ??= tick().catch((error) => ctx.log("routines", "Could not poll scheduled routines; no routine is being started. Retrying at the next poll.", { error: errorSummary(error) })).finally(() => { active = undefined; });
   }, POLL_MS).unref();
   return {
     async stop() {
