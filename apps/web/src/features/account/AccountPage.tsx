@@ -1,13 +1,15 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { useRef, useState, type FormEvent } from "react";
-import type { PublicUser } from "@botyard/core";
+import type { AuthConfig, PublicUser } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { beginSignOut, endSession } from "../../lib/session.ts";
 import { useViewer } from "../../lib/viewer.tsx";
+import { useAuthConfig } from "../auth/SignInPage.tsx";
 import { Button, Card, Field, Icon, Input, PageHeader, Pill, SectionLabel, useToast } from "../../ui/index.ts";
 import { PersonAvatar } from "./PersonAvatar.tsx";
 import { PICTURE_ACCEPT, preparePicture } from "./picture.ts";
+import { accountSignIn, SignInCheck, signInOf, type SignIn } from "./signIn.tsx";
 
 const MIN_PASSWORD = 10;
 
@@ -41,16 +43,18 @@ const dateAndTime = (ts: number) => new Date(ts).toLocaleString(undefined, { yea
 /** /account. The signed-in person's own page: who they are, what their role allows, their name, password and sessions. */
 export function AccountPage() {
   const { user } = useViewer();
+  const config = useAuthConfig();
+  const signIn = signInOf(config.data);
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-ground">
       <PageHeader title="Account" subtitle="Only you and admins see this." />
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex w-full max-w-[880px] flex-col gap-4 p-4 pb-10 shell:p-6">
           <ProfileCard user={user} />
-          <AccessCard user={user} />
+          <AccessCard user={user} signIn={signIn} checking={config.isPending} />
           <div className="grid gap-4 wide:grid-cols-2">
             <NameCard user={user} />
-            <PasswordCard user={user} />
+            <PasswordCard user={user} config={config} signIn={signIn} />
           </div>
           <SignOutCard />
         </div>
@@ -121,11 +125,17 @@ function ProfileCard({ user }: { user: PublicUser }) {
   );
 }
 
-function AccessCard({ user }: { user: PublicUser }) {
+function waysToSignIn(user: PublicUser, signIn: SignIn | null, checking: boolean): string {
+  if (signIn) return accountSignIn(user, signIn).ways;
+  if (checking) return "Checking…";
+  // The server's options are unknown: say what the account itself has.
+  return [user.hasPassword ? "Password" : null, user.oidc ? "Single sign-on" : null].filter(Boolean).join(" and ") || "Not set up yet";
+}
+
+function AccessCard({ user, signIn, checking }: { user: PublicUser; signIn: SignIn | null; checking: boolean }) {
   const role = ROLES[user.role];
-  const signIn = [user.hasPassword ? "Password" : null, user.oidc ? "Single sign-on" : null].filter(Boolean).join(" and ") || "Not set up yet";
   const facts: [string, string][] = [
-    ["Signs in with", signIn],
+    ["Signs in with", waysToSignIn(user, signIn, checking)],
     ["Joined", longDate(user.createdAt)],
     ["Last signed in", user.lastLoginAt ? dateAndTime(user.lastLoginAt) : "Never"],
   ];
@@ -192,7 +202,7 @@ function NameCard({ user }: { user: PublicUser }) {
         <Field label="Name" hint="How you appear to bots and other people in group chats.">
           {({ id, describedBy }) => <Input id={id} aria-describedby={describedBy} value={name} maxLength={80} autoComplete="name" onChange={(e) => setName(e.target.value)} />}
         </Field>
-        <Field label="Email" hint="Ask an admin to change it.">
+        <Field label="Email" hint="The address you sign in with. It can't be changed.">
           {({ id, describedBy }) => <Input id={id} aria-describedby={describedBy} value={user.email} readOnly className="text-subtle" />}
         </Field>
         <div>
@@ -205,7 +215,32 @@ function NameCard({ user }: { user: PublicUser }) {
   );
 }
 
-function PasswordCard({ user }: { user: PublicUser }) {
+function PasswordCard({ user, config, signIn }: { user: PublicUser; config: UseQueryResult<AuthConfig>; signIn: SignIn | null }) {
+  if (!signIn) {
+    return (
+      <Card className="flex flex-col gap-3 p-4">
+        <SectionLabel as="h3">Password</SectionLabel>
+        <SignInCheck config={config} />
+      </Card>
+    );
+  }
+  if (!user.hasPassword) {
+    // The server refuses to let an account without a password give itself one (PATCH /api/auth/me
+    // answers no_password); only an admin can set it, and only password sign-in would use it.
+    const { status, action } = accountSignIn(user, signIn).noPassword;
+    return (
+      <Card className="flex flex-col gap-3 p-4">
+        <SectionLabel as="h3">Password</SectionLabel>
+        <p className="m-0 text-[13px]">{status}</p>
+        <p className="m-0 text-[13px] text-subtle">{action}</p>
+      </Card>
+    );
+  }
+  const sso = signIn.sso ?? "single sign-on";
+  return <ChangePasswordCard localOff={!signIn.password} sso={sso} />;
+}
+
+function ChangePasswordCard({ localOff, sso }: { localOff: boolean; sso: string }) {
   const toast = useToast();
   const setMe = useSetMe();
   const [error, setError] = useState<string | null>(null);
@@ -213,7 +248,7 @@ function PasswordCard({ user }: { user: PublicUser }) {
     mutationFn: (input: { currentPassword?: string; newPassword: string }) => api.auth.updateMe(input),
     onSuccess: (u) => {
       setMe(u);
-      toast.success(user.hasPassword ? "Password changed." : "Password set.");
+      toast.success("Password changed. Your other sessions were signed out.");
     },
     onError: (err) => setError(errorMessage(err)),
   });
@@ -229,24 +264,22 @@ function PasswordCard({ user }: { user: PublicUser }) {
     if (newPassword.length < MIN_PASSWORD) return setError(`Use at least ${MIN_PASSWORD} characters for the new password.`);
     if (newPassword !== confirm) return setError("The new passwords don't match.");
     // Passwords stay in the fields and this one request, never in React state.
-    change.mutate(user.hasPassword ? { currentPassword, newPassword } : { newPassword }, { onSuccess: () => form.reset() });
+    change.mutate({ currentPassword, newPassword }, { onSuccess: () => form.reset() });
   };
 
   return (
     <Card className="flex flex-col gap-4 p-4">
       <SectionLabel as="h3">Password</SectionLabel>
-      {!user.hasPassword && <p className="m-0 text-[13px] text-subtle">You sign in with single sign-on. You can also set a password here.</p>}
-      <form className="flex flex-col gap-4" onSubmit={onSubmit} aria-label={user.hasPassword ? "Change password" : "Set a password"}>
+      {localOff && <p className="m-0 text-[13px] text-subtle">This server only allows signing in with {sso} right now, so your password isn't used to sign in.</p>}
+      <form className="flex flex-col gap-4" onSubmit={onSubmit} aria-label="Change password">
         {error && (
           <p role="alert" className="m-0 text-[13px] text-danger">
             {error}
           </p>
         )}
-        {user.hasPassword && (
-          <Field label="Current password">
-            {({ id, describedBy }) => <Input id={id} aria-describedby={describedBy} name="currentPassword" type="password" autoComplete="current-password" required />}
-          </Field>
-        )}
+        <Field label="Current password">
+          {({ id, describedBy }) => <Input id={id} aria-describedby={describedBy} name="currentPassword" type="password" autoComplete="current-password" required />}
+        </Field>
         <Field label="New password" hint={`At least ${MIN_PASSWORD} characters.`}>
           {({ id, describedBy }) => <Input id={id} aria-describedby={describedBy} name="newPassword" type="password" autoComplete="new-password" required />}
         </Field>
@@ -255,7 +288,7 @@ function PasswordCard({ user }: { user: PublicUser }) {
         </Field>
         <div>
           <Button type="submit" variant="primary" loading={change.isPending}>
-            {user.hasPassword ? "Change password" : "Set password"}
+            Change password
           </Button>
         </div>
       </form>
