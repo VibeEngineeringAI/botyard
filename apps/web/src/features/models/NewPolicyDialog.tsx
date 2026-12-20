@@ -24,6 +24,7 @@ export function NewPolicyDialog({ open, onClose, onCreated }: { open: boolean; o
         description: description.trim(),
         tasks: source ? structuredClone(source.tasks) : {},
         ...(source && { complexity: structuredClone(source.complexity), compaction: structuredClone(source.compaction) }),
+        ...(source?.review && { review: structuredClone(source.review) }),
       });
     },
     onSuccess: (p) => {

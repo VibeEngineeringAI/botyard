@@ -79,12 +79,18 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
   const [baseline, setBaseline] = useState(policy);
   const [draft, setDraft] = useState<Draft>(() => toDraft(policy));
   const [tab, setTab] = useState<TabKey>(initialTab);
-  const [invalid, setInvalid] = useState<ReadonlySet<string>>(new Set());
   const [changedElsewhere, setChangedElsewhere] = useState<ModelPolicy | null>(null);
   const [renaming, setRenaming] = useState(false);
+  // Bumped whenever the draft is replaced wholesale, so the settings forms drop
+  // any half-typed text instead of keeping it over the value they now show.
+  const [formsKey, setFormsKey] = useState(0);
   const [deleting, setDeleting] = useState(false);
   const patch = policyPatch(baseline, draft);
   const dirty = Object.keys(patch).length > 0;
+  // Text in a field that cannot be saved yet is an edit too, even when the draft
+  // matches what is stored (pasted "999" never passes a valid value up).
+  const [invalid, setInvalid] = useState<ReadonlySet<string>>(new Set());
+  const edited = dirty || invalid.size > 0;
 
   const onInvalid = useCallback((key: string, bad: boolean) => {
     setInvalid((cur) => {
@@ -99,14 +105,15 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
   // Follow changes made elsewhere when there is nothing to lose; otherwise say so.
   useEffect(() => {
     if (policy.updatedAt === baseline.updatedAt) return;
-    if (!dirty) {
+    if (!edited) {
       setBaseline(policy);
       setDraft(toDraft(policy));
+      setFormsKey((k) => k + 1);
     } else setChangedElsewhere(policy);
     // Only a new server version matters here.
   }, [policy.updatedAt]);
 
-  const { leaving, dialog } = useUnsavedChanges(dirty, `Your changes to ${baseline.name} will be lost.`);
+  const { leaving, dialog } = useUnsavedChanges(edited, `Your changes to ${baseline.name} will be lost.`);
 
   const applySaved = (saved: ModelPolicy) => {
     client.setQueryData(qk.models.policy(saved.id), saved);
@@ -114,6 +121,14 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
     setBaseline(saved);
     setDraft(toDraft(saved));
     setChangedElsewhere(null);
+    setFormsKey((k) => k + 1);
+  };
+
+  // A rename saves only the name and description: unsaved settings stay in the draft.
+  const applyRenamed = (saved: ModelPolicy) => {
+    client.setQueryData(qk.models.policy(saved.id), saved);
+    void client.invalidateQueries({ queryKey: qk.models.policies });
+    setBaseline(saved);
   };
 
   const save = useMutation({
@@ -142,6 +157,7 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
     setBaseline(to);
     setDraft(toDraft(to));
     setChangedElsewhere(null);
+    setFormsKey((k) => k + 1);
   };
 
   const usedBy = (bots.data?.items ?? []).filter((b) => b.modelPolicyId === baseline.id || (baseline.isDefault && !b.modelPolicyId && !b.routing));
@@ -160,8 +176,8 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
         subtitle={subtitle}
         actions={
           <>
-            {dirty && <span className="hidden text-[12px] text-subtle wide:inline">Unsaved changes</span>}
-            {dirty && (
+            {edited && <span className="hidden text-[12px] text-subtle wide:inline">Unsaved changes</span>}
+            {edited && (
               <Button onClick={discard} className="max-shell:hidden">
                 Discard
               </Button>
@@ -193,7 +209,7 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
       />
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex w-full max-w-[1240px] flex-col gap-4 p-4 shell:p-6">
-          {dirty && (
+          {edited && (
             <div className="flex items-center justify-between gap-3 rounded-panel border border-line bg-surface px-4 py-2.5 text-[13px] shell:hidden">
               <span className="text-subtle">Unsaved changes</span>
               <Button size="sm" onClick={discard}>
@@ -205,7 +221,9 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
             <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-panel border border-line bg-surface px-4 py-3 text-[13px]">
               <span className="flex items-center gap-2">
                 <Icon.Info size={16} className="text-accent" />
-                Someone else changed this policy while you were editing. Saving keeps your version of the parts you changed.
+                {invalid.size > 0
+                  ? "Someone else changed this policy while you were editing. What you typed is kept: fix the highlighted settings and save to keep your version of the parts you changed, or load theirs."
+                  : "Someone else changed this policy while you were editing. Saving keeps your version of the parts you changed."}
               </span>
               <Button size="sm" onClick={discard}>
                 Load their version
@@ -234,7 +252,15 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
           <Tabs<TabKey>
             label="Policy"
             value={tab}
-            onChange={setTab}
+            onChange={(next) => {
+              // Leaving the tab would unmount a field holding text that cannot be saved, and the draft
+              // would keep the last valid value typed on the way to it. Stay until it is fixed.
+              if (invalid.size > 0) {
+                document.querySelector<HTMLElement>('[role="tabpanel"] [aria-invalid="true"]')?.focus();
+                return;
+              }
+              setTab(next);
+            }}
             items={[
               {
                 key: "models",
@@ -244,13 +270,14 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
               {
                 key: "complexity",
                 label: "Complexity",
-                panel: <ComplexityForm value={draft.complexity} onChange={(complexity) => setDraft((d) => ({ ...d, complexity }))} onInvalid={onInvalid} />,
+                panel: <ComplexityForm key={formsKey} value={draft.complexity} onChange={(complexity) => setDraft((d) => ({ ...d, complexity }))} onInvalid={onInvalid} />,
               },
               {
                 key: "compaction",
                 label: "Compaction",
                 panel: (
                   <CompactionForm
+                    key={formsKey}
                     value={draft.compaction}
                     onChange={(compaction) => setDraft((d) => ({ ...d, compaction }))}
                     onInvalid={onInvalid}
@@ -262,7 +289,7 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
               {
                 key: "review",
                 label: "Reviews",
-                panel: <ReviewForm value={draft.review} onChange={(review) => setDraft((d) => ({ ...d, review }))} onInvalid={onInvalid} />,
+                panel: <ReviewForm key={formsKey} value={draft.review} onChange={(review) => setDraft((d) => ({ ...d, review }))} onInvalid={onInvalid} />,
               },
               { key: "try", label: "Try it", panel: <PreviewPanel policy={baseline} profiles={profileMap} unsaved={dirty} /> },
             ]}
@@ -270,7 +297,7 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
         </div>
       </div>
 
-      {renaming && <RenameDialog policy={baseline} onClose={() => setRenaming(false)} onSaved={applySaved} />}
+      {renaming && <RenameDialog policy={baseline} onClose={() => setRenaming(false)} onSaved={applyRenamed} />}
       {deleting && (
         <DeletePolicyDialog
           policy={baseline}

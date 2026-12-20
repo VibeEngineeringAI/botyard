@@ -118,20 +118,30 @@ function CellEditor({ task, tier, tasks, profiles, byId, onChange, announce }: C
   const name = cellName(task, tier);
   const resolved = resolveCell(tasks, task, tier, byId);
   const spread = contextSpread(ids, byId);
-  const listRef = useRef<HTMLOListElement>(null);
-  const pendingFocus = useRef<{ id: string; control: "up" | "down" | "remove" } | "add" | null>(null);
+  const sectionRef = useRef<HTMLElement>(null);
+  /**
+   * Where focus goes after a change re-renders the cell: a row's control, or
+   * the picker. The picker is gone once the cell is full or every profile is
+   * listed, and the list is gone once it is empty, so each falls back to the other,
+   * and to the cell itself when neither is left.
+   */
+  const pendingFocus = useRef<{ id: string; control: "up" | "down" | "remove" } | { add: true; id?: string } | null>(null);
 
   useEffect(() => {
     const p = pendingFocus.current;
     if (!p) return;
     pendingFocus.current = null;
-    if (p === "add") {
-      listRef.current?.parentElement?.querySelector<HTMLElement>("[data-control=add] select")?.focus();
+    const section = sectionRef.current;
+    if (!section) return;
+    const picker = () => section.querySelector<HTMLElement>("[data-control=add] select");
+    const row = (id: string | undefined) => (id === undefined ? null : section.querySelector<HTMLElement>(`[data-profile="${CSS.escape(id)}"]`));
+    const btn = (r: HTMLElement | null, c: string) => r?.querySelector<HTMLElement>(`button[data-control="${c}"]:not(:disabled)`);
+    if ("add" in p) {
+      (picker() ?? btn(row(p.id), "remove") ?? section).focus();
       return;
     }
-    const row = listRef.current?.querySelector<HTMLElement>(`[data-profile="${CSS.escape(p.id)}"]`);
-    const btn = (c: string) => row?.querySelector<HTMLElement>(`button[data-control="${c}"]:not(:disabled)`);
-    (btn(p.control) ?? btn(p.control === "up" ? "down" : "up") ?? btn("remove"))?.focus();
+    const r = row(p.id);
+    (btn(r, p.control) ?? btn(r, p.control === "up" ? "down" : "up") ?? btn(r, "remove") ?? picker() ?? section).focus();
   });
 
   const label = (id: string) => byId.get(id)?.label ?? id;
@@ -143,13 +153,13 @@ function CellEditor({ task, tier, tasks, profiles, byId, onChange, announce }: C
   };
   const remove = (i: number) => {
     const next = ids[i + 1] ?? ids[i - 1];
-    pendingFocus.current = next ? { id: next, control: "remove" } : "add";
+    pendingFocus.current = next ? { id: next, control: "remove" } : { add: true };
     onChange(ids.filter((_, j) => j !== i));
     announce(`Removed ${label(ids[i]!)} from ${name}.`);
   };
   const add = (id: string) => {
     if (!id || ids.includes(id) || ids.length >= MAX_PER_CELL) return;
-    pendingFocus.current = "add";
+    pendingFocus.current = { add: true, id };
     onChange([...ids, id]);
     announce(`Added ${label(id)} to ${name}.`);
   };
@@ -163,10 +173,10 @@ function CellEditor({ task, tier, tasks, profiles, byId, onChange, announce }: C
   const toolTask = task === "tool-use";
 
   return (
-    <section aria-label={name} className="flex min-w-0 flex-col gap-1.5 rounded-control border border-line bg-ground p-2">
+    <section ref={sectionRef} tabIndex={-1} aria-label={name} className="flex min-w-0 flex-col gap-1.5 rounded-control border border-line bg-ground p-2">
       {isTiered(task) && <h4 className="m-0 px-1 label-caps">{COMPLEXITY_LABEL[tier]}</h4>}
       {ids.length > 0 && (
-        <ol ref={listRef} aria-label={`${name} models`} className="m-0 flex list-none flex-col gap-1 p-0">
+        <ol aria-label={`${name} models`} className="m-0 flex list-none flex-col gap-1 p-0">
           {ids.map((id, i) => {
             const p = byId.get(id);
             return (
